@@ -466,10 +466,10 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     expect(teamBudgetItem!.title).toContain('90%');
     expect(teamBudgetItem!.count).toBe(2);
 
-    // - >3 people without pending requests collapsed into 1 grouped item linking to /people?status=near_cap
+    // - >3 users without pending requests collapsed into 1 grouped item linking to /people?status=near_cap
     const groupedPeople = orgBody.items.find((i) => i.id === 'budget:people');
     expect(groupedPeople).toBeDefined();
-    expect(groupedPeople!.title).toMatch(/^\d+ people passed a limit$/);
+    expect(groupedPeople!.title).toMatch(/^\d+ users reached a budget threshold$/);
     expect(groupedPeople!.openPath).toBe('/people?status=near_cap');
 
     // - People who already have an open request (Jordan Kim, Maya Lin) are excluded from budget alerts
@@ -495,7 +495,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     // - Access review wording matches prompt pattern
     const reviewItem = orgBody.items.find((i) => i.id === 'access:review:rev-q4-inbox');
     expect(reviewItem).toBeDefined();
-    expect(reviewItem!.title).toBe('Q4 access review: 2 people left, due 31 December');
+    expect(reviewItem!.title).toBe('Q4 access review: 2 pending, due December 31');
 
     // - Zero prompt/answer text leaks and zero forbidden jargon anywhere in list
     const orgRawText = JSON.stringify(orgBody);
@@ -527,13 +527,13 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     expect(teamBudgetDetailRes.statusCode).toBe(200);
     const teamBudgetDetail = teamBudgetDetailRes.json() as InboxItemDetail;
     expect(teamBudgetDetail.facts.map((f) => f.label)).toEqual(
-      expect.arrayContaining(['Monthly cap', 'Spent this month', 'Likely at month end', 'Runout estimate']),
+      expect.arrayContaining(['Monthly limit', 'Spent this month', 'Projected month-end', 'Limit forecast']),
     );
     expect(teamBudgetDetail.breakdownTitle).toBe('Top spenders this month');
     expect(teamBudgetDetail.breakdown.length).toBeGreaterThan(0);
     expect(JSON.stringify(teamBudgetDetail)).not.toMatch(FORBIDDEN_JARGON_REGEX);
 
-    // Check spend anomaly detail (observed, usual baseline, main driver)
+    // Check spend anomaly detail (observed, daily baseline, main driver)
     const spendDetailRes = await built.app.inject({
       method: 'GET',
       url: `/api/v1/inbox/${encodeURIComponent('spend:anm-inbox-payments')}`,
@@ -542,7 +542,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     expect(spendDetailRes.statusCode).toBe(200);
     const spendDetail = spendDetailRes.json() as InboxItemDetail;
     expect(spendDetail.facts.map((f) => f.label)).toEqual(
-      expect.arrayContaining(['Observed', 'Usual baseline', 'Main driver']),
+      expect.arrayContaining(['Observed', 'Daily baseline', 'Main driver']),
     );
     expect(spendDetail.daily).toHaveLength(14);
     expect(JSON.stringify(spendDetail)).not.toMatch(FORBIDDEN_JARGON_REGEX);
@@ -588,7 +588,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     expect(buBody.counts.all).toBeLessThan(orgBody.counts.all);
     expect(buBody.counts.access).toBe(1);
     const buReview = buBody.items.find((i) => i.id === 'access:review:rev-q4-inbox');
-    expect(buReview?.title).toBe('Q4 access review: 1 person left, due 31 December');
+    expect(buReview?.title).toBe('Q4 access review: 1 pending, due December 31');
     expect(buBody.items.some((i) => i.id === noahKeyGroup!.id)).toBe(false);
     // Out-of-BU detail returns 404
     const buOutOfScope = await built.app.inject({
@@ -716,7 +716,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     const res4 = (await built.app.inject({ method: 'GET', url: '/api/v1/inbox?kind=budget' })).json() as InboxResponse;
     expect(res4.counts.budget).toBe(1);
     expect(res4.items[0].id).toBe('budget:people');
-    expect(res4.items[0].title).toBe('4 people passed a limit');
+    expect(res4.items[0].title).toBe('4 users reached a budget threshold');
     expect(res4.items[0].openPath).toBe('/people?status=near_cap');
 
     // Closing the grouped `budget:people` item closes all 4 alerts and is idempotent
@@ -998,9 +998,9 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
       items: 3,
       records: 4,
       types: expect.arrayContaining([
-        { code: 'API_KEY_SECRET', label: 'Masked API key', items: 1 },
-        { code: 'CREDIT_CARD', label: 'Masked card number', items: 1 },
-        { code: 'EMAIL_ADDRESS', label: 'Masked email address', items: 1 },
+        { code: 'API_KEY_SECRET', label: 'API key', items: 1 },
+        { code: 'CREDIT_CARD', label: 'Payment card number', items: 1 },
+        { code: 'EMAIL_ADDRESS', label: 'Email address', items: 1 },
       ]),
     });
     expect((await list('priya', '')).urgent).toBeGreaterThanOrEqual(2);
@@ -1155,7 +1155,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     const selfItem = mgrInbox.items.find((i) => i.id === `request:${selfReq.requestId}`);
     expect(selfItem).toBeDefined();
     expect(selfItem!.actions).toEqual(['open']);
-    expect(selfItem!.note).toBe('You asked for this, so someone else has to decide');
+    expect(selfItem!.note).toBe('Requesters cannot approve their own budget requests.');
     // Currency formatting follows org's THB setting
     expect(selfItem!.title).toContain('฿');
     expect(selfItem!.title).not.toContain('$');
@@ -1163,7 +1163,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     const bigItemForMgr = mgrInbox.items.find((i) => i.id === `request:${bigReq.requestId}`);
     expect(bigItemForMgr).toBeDefined();
     expect(bigItemForMgr!.actions).toEqual(['open']);
-    expect(bigItemForMgr!.note).toContain('need a unit or organization administrator');
+    expect(bigItemForMgr!.note).toContain('require business unit or organization administrator approval');
 
     // BU admin CAN decide the $300 request (under $500 org threshold), and detail includes maxApproveUsd + team-no-room warning
     const bigDetailRes = await built.app.inject({
@@ -1178,8 +1178,8 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     expect(detail.daily).toHaveLength(14);
     expect(detail.breakdown.some((b) => b.label === 'Gemini 4 Hydrogen')).toBe(true);
     expect(detail.effectsTitle).toBe('If you approve');
-    expect(detail.effects.some((e) => e.after.includes('No room left'))).toBe(true);
-    expect(detail.effects.some((e) => e.after.includes('Still stopped until'))).toBe(true);
+    expect(detail.effects.some((e) => e.after.includes('Budget exhausted'))).toBe(true);
+    expect(detail.effects.some((e) => e.after.includes('Remains paused until'))).toBe(true);
   });
 
   // -------------------------------------------------------------------------

@@ -84,13 +84,13 @@ export function SensitivityMatrixCard({
 
   const holdContext = [
     plan.reasoningPct > 0 ? `reasoning −${plan.reasoningPct}%` : 'reasoning 0%',
-    plan.capOn ? `cap ${formatMoney(plan.capUsd)}/person` : 'no per-person cap',
+    plan.capOn ? `limit ${formatMoney(plan.capUsd)}/user` : 'no per-user limit',
   ].join(' · ');
 
   const findingText =
     best && best.result.monthlySavingsUsd > 0
-      ? `Peak combo saves **${formatMoney(best.result.monthlySavingsUsd)} / mo** (${best.result.savingsPct.toFixed(1)}%). Click any cell to apply.`
-      : 'Click any Shift × Cache combination to apply it directly to the sliders.';
+      ? `Optimal combination saves **${formatMoney(best.result.monthlySavingsUsd)} / mo** (${best.result.savingsPct.toFixed(1)}%). Select any cell to apply.`
+      : 'Select any model shift and cache combination to apply it directly to the sliders.';
 
   return (
     <Card
@@ -98,9 +98,9 @@ export function SensitivityMatrixCard({
       wide
       icon={Grid2x2}
       tone="blue"
-      title="2D sensitivity matrix"
+      title="Savings sensitivity matrix"
       finding={findingText}
-      info="Evaluates projected monthly savings across every combination of Frontier-to-Economy model shift % (rows) and Prompt Cache hit target % (columns), holding your current target model, reasoning cut, and per-person cap steady. Note: the simulator caps model shift at 80%."
+      info="Evaluates projected monthly savings across every combination of premium-to-economy model shift (%) (rows) and prompt cache hit target (%) (columns), holding your target model, reasoning reduction, and per-user limit steady. Model shift is capped at 80%."
       action={
         <Chip tone="blue" className="font-mono-tabular">
           {plan.shiftPct}% shift · {plan.cachePct}% cache
@@ -127,8 +127,8 @@ export function SensitivityMatrixCard({
         }}
         header={
           <p className="text-caption text-mid">
-            Rows: <strong className="font-medium text-ink">Frontier-to-Economy shift %</strong> · Columns:{' '}
-            <strong className="font-medium text-ink">Cache hit target %</strong> ({holdContext})
+            Rows: <strong className="font-medium text-ink">Premium-to-economy model shift (%)</strong> · Columns:{' '}
+            <strong className="font-medium text-ink">Prompt cache hit target (%)</strong> ({holdContext})
           </p>
         }
       />

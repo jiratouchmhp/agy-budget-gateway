@@ -78,10 +78,10 @@ export function buildAlertsSummaryFromSeries(
 
   let limitsFinding: string | null = null;
   if (totalAlerts > 0) {
-    if (atCap === 0) limitsFinding = 'Nobody reached a cap.';
-    else if (atCap >= totalAlerts) limitsFinding = 'Every alert is about a **full cap**.';
+    if (atCap === 0) limitsFinding = 'No hard stops triggered.';
+    else if (atCap >= totalAlerts) limitsFinding = 'All alerts reached the **100% hard stop**.';
     else {
-      limitsFinding = `**${atCap.toLocaleString('en-US')} of ${totalAlerts.toLocaleString('en-US')}** are about a full cap.`;
+      limitsFinding = `**${atCap.toLocaleString('en-US')} of ${totalAlerts.toLocaleString('en-US')}** reached the 100% hard stop.`;
     }
   }
 
@@ -430,7 +430,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
     <div className="space-y-[18px]" data-testid="audit-alerts-view">
       <AuditTopRow filters={filters}>
         <Link to={{ page: 'inbox', params: { kind: 'budget' } }} className={`${linkClass} text-small`}>
-          Waiting in Inbox
+          Pending in Inbox
         </Link>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           {kind === 'budget' || shownAnomalies.length === 0 || displayedAlertTotal > serverPagedAlerts.length ? (
@@ -465,7 +465,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
               className="ledger-btn-secondary"
             >
               <RefreshCw className={`size-3.5 ${checkingSpend ? 'animate-spin' : ''}`} strokeWidth={1.75} aria-hidden="true" />
-              {checkingSpend ? 'Checking…' : 'Check spend now'}
+              {checkingSpend ? 'Scanning…' : 'Run anomaly scan'}
             </button>
           ) : null}
           {canAckBudgetAlerts && openBudgetAlertsCount > 0 ? (
@@ -488,7 +488,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             <EmptyArt
               scene="done"
               title={range === 'all' && !fromDate && !toDate ? 'No alerts yet' : 'No alerts in this period'}
-              detail="Budgets that get close to their cap and unusual spend appear here."
+              detail="Budget threshold alerts and spend anomalies appear here."
               action={
                 range === 'all' && !fromDate && !toDate ? undefined : (
                   <button
@@ -528,7 +528,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
                     )
                   : null
               }
-              info="Exact server counts across the entire selected period. Select a color or a day to filter the lists below."
+              info="Covers all alerts across the selected period. Select a category or day to filter the lists below."
               loading={isChartLoading}
               error={chartError}
               onRetry={() => {
@@ -542,10 +542,10 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
               wide
               icon={Gauge}
               tone="hot"
-              title="Limits passed"
+              title="Thresholds triggered"
               testId="audit-alerts-thresholds-card"
               finding={chartModel?.limitsFinding ?? null}
-              info="Exact server totals of how much of its cap a person, team, or unit had used when the alert fired. At 90% requests move to a cheaper model, and at 100% they stop."
+              info="Budget thresholds crossed when alerts fired. Requests switch to fallback models or are blocked according to your guardrail policy."
             >
               {chartError ? (
                 <LoadError what="Alert thresholds" detail={chartError} onRetry={seriesLoad.reload} />
@@ -554,7 +554,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
               ) : (
                 <>
                   <ColumnChart
-                    label="Alerts by limit"
+                    label="Alerts by threshold"
                     height={178}
                     hideAxis
                     track
@@ -572,11 +572,11 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
                   />
                   <div className="mt-auto pt-4">
                     <SplitBar
-                      label="Limit alerts handled"
+                      label="Threshold alerts handled"
                       parts={[
                         {
                           id: 'open',
-                          label: 'Waiting',
+                          label: 'Pending',
                           value: limitWaiting,
                           color: 'var(--viz-1)',
                           display: limitWaiting.toLocaleString('en-US'),
@@ -595,7 +595,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
                       items={[
                         {
                           id: 'open',
-                          label: 'Waiting',
+                          label: 'Pending',
                           color: 'var(--viz-1)',
                           display: limitWaiting.toLocaleString('en-US'),
                         },
@@ -622,8 +622,8 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
           <SearchBox
             value={q}
             onChange={(next) => filters.set({ q: next || undefined })}
-            label="Search alerts by scope, person, or model"
-            placeholder="Search team, person, model…"
+            label="Search alerts by scope, user, or model"
+            placeholder="Search team, user, model…"
           />
           <FilterSelect
             label="Filter by alert type"
@@ -671,7 +671,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
                 ? `**${countOf(displayedAlertTotal, 'alert', 'alerts')}**${hasAnyFilter ? ' match' : ', newest first'}.`
                 : null
             }
-            info="Sent when a person, team, unit or the organization passes one of the limits set in Guardrails."
+            info="Triggered when a user, team, business unit, or organization crosses a threshold configured in Guardrails."
           >
             <AlertList
               load={pagedAlertLoad}
@@ -708,7 +708,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
                 ? `**${countOf(shownAnomalies.length, 'event', 'events')}**${hasAnyFilter ? ' match' : ', newest first'}.`
                 : null
             }
-            info="Spend in a day or an hour that is far above what is usual for the same person, team or unit."
+            info="Hourly or daily spend significantly above the historical baseline for the same user, team, or business unit."
           >
             <AnomalyList
               load={anomalyLoad}

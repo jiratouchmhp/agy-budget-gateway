@@ -203,7 +203,7 @@ export function ReliabilityBreakdownCard({
       }
       const slowest = [...allSurfaces].sort((a, b) => (b.p99LatencyMs ?? 0) - (a.p99LatencyMs ?? 0))[0];
       return slowest && slowest.p99LatencyMs !== null
-        ? `All apps meet target; **${formatClientSurfaceLabel(slowest.clientSurface)}** has the longest tail at **${formatMs(slowest.p99LatencyMs)}** (slowest 1%).`
+        ? `All client apps meet target; **${formatClientSurfaceLabel(slowest.clientSurface)}** has the longest tail at **${formatMs(slowest.p99LatencyMs)}** (slowest 1%).`
         : `All ${allSurfaces.length} active client apps meet the ${targetPct.toFixed(1)}% target.`;
     }
     if (allModels.length === 0) return null;
@@ -232,9 +232,9 @@ export function ReliabilityBreakdownCard({
       flush
       icon={ServerCrash}
       tone={anyBelowTarget ? 'warn' : 'blue'}
-      title={`Errors & tail latency by model and app${where}`}
+      title={`Errors & tail latency by model and client app${where}`}
       finding={!error ? finding : null}
-      info={`Isolates availability, server and client errors, and slowest 1% response tails across individual models and client surfaces over ${windowLabel}.`}
+      info={`Isolates availability, server and client errors, and slowest 1% response tails across individual models and client apps over ${windowLabel}.`}
       testId="health-reliability-breakdown-card"
       action={
         <div className="flex flex-wrap items-center gap-2">
@@ -258,7 +258,7 @@ export function ReliabilityBreakdownCard({
             onChange={setTab}
             options={[
               { id: 'models', label: 'By model', count: allModels.length },
-              { id: 'surfaces', label: 'By app', count: allSurfaces.length },
+              { id: 'surfaces', label: 'By client app', count: allSurfaces.length },
             ]}
           />
         </div>
@@ -321,7 +321,7 @@ export function ReliabilityBreakdownCard({
                             {row.displayName || row.modelId}
                           </p>
                           <p className="text-caption text-muted">
-                            {formatProviderLabel(row.provider)} · {isVertex ? 'Google Vertex' : 'Partner model'}
+                            {formatProviderLabel(row.provider)} · {isVertex ? 'Vertex AI (1P)' : 'Partner model'}
                           </p>
                         </div>
                       </div>
@@ -383,7 +383,7 @@ export function ReliabilityBreakdownCard({
           <thead>
             <tr>
               <Th>Client app</Th>
-              <Th align="right">People</Th>
+              <Th align="right">Users</Th>
               <Th align="right" sorted={sortedFor('requests')} onSort={() => toggleSort('requests')}>
                 Requests
               </Th>

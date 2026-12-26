@@ -73,9 +73,9 @@ const signatureOf = (f: PartnerForm) => ({
 });
 
 function missingKey(f: PartnerForm): string | null {
-  if (f.method === 'jwks_url' && !f.jwksUrl.trim()) return 'Enter the address of the public keys.';
-  if (f.method === 'public_key_pem' && !f.publicKeyPem.trim()) return 'Paste the public key.';
-  if (f.method === 'hmac_secret' && !f.secretEnvVar.trim()) return 'Enter the name of the shared secret.';
+  if (f.method === 'jwks_url' && !f.jwksUrl.trim()) return 'Enter the JWKS URL.';
+  if (f.method === 'public_key_pem' && !f.publicKeyPem.trim()) return 'Paste the public key in PEM format.';
+  if (f.method === 'hmac_secret' && !f.secretEnvVar.trim()) return 'Enter the shared secret name.';
   return null;
 }
 
@@ -170,8 +170,8 @@ export function PartnerDrawer({
     <SlideOverDrawer
       open={open}
       onClose={() => !saving && onClose()}
-      title={partner ? `Edit ${partner.name}` : 'Add a portal'}
-      subtitle="People who signed in there come here without signing in again."
+      title={partner ? `Edit ${partner.name}` : 'Add partner portal'}
+      subtitle="Allows users authenticated by a partner portal to access this console without signing in again."
       widthClass="max-w-xl"
       testId="partner-federation-drawer"
       footer={
@@ -222,7 +222,7 @@ export function PartnerDrawer({
         </div>
 
         <section className="space-y-4 border-t border-line pt-5">
-          <h3 className="text-body font-semibold text-secondary-ink">How we know it is them</h3>
+          <h3 className="text-body font-semibold text-secondary-ink">Token verification</h3>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
               id="partner-issuer-input"
@@ -248,21 +248,21 @@ export function PartnerDrawer({
           <SelectField
             id="partner-verification-method"
             testId="partner-verification-method"
-            label="Signature"
+            label="Verification method"
             value={form.method}
             onChange={(method) => set({ method: method as PartnerVerificationMethod })}
             options={[
-              { value: 'jwks_url', label: 'Public keys at an address (recommended)' },
-              { value: 'public_key_pem', label: 'One public key' },
-              { value: 'hmac_secret', label: 'Shared secret' },
+              { value: 'jwks_url', label: 'JWKS URL (recommended)' },
+              { value: 'public_key_pem', label: 'Static public key (PEM)' },
+              { value: 'hmac_secret', label: 'Shared secret (HMAC)' },
             ]}
           />
           {form.method === 'jwks_url' ? (
             <Field
               id="partner-jwks-url"
               testId="partner-jwks-url"
-              label="Address of the public keys (JWKS)"
-              hint="It must be public and start with https://."
+              label="JWKS URL"
+              hint="Must be publicly reachable over HTTPS."
               type="url"
               look="code"
               required
@@ -286,8 +286,8 @@ export function PartnerDrawer({
             <Field
               id="partner-secret-env-var"
               testId="partner-secret-env-var"
-              label="Name of the shared secret"
-              hint="The server looks up the secret by this name. The secret itself is not stored here."
+              label="Shared secret name"
+              hint="Referenced from deployment configuration. The secret value is never stored here."
               look="code"
               required
               placeholder="THAID_PORTAL_HMAC_SECRET"
@@ -306,7 +306,7 @@ export function PartnerDrawer({
               className="ledger-btn-secondary"
             >
               <RefreshCw className={cn('size-3.5', testing && 'animate-spin')} strokeWidth={1.75} aria-hidden="true" />
-              {testing ? 'Testing…' : 'Test the signature'}
+              {testing ? 'Testing…' : 'Test verification'}
             </button>
             {testError ? (
               <Notice tone="bad" icon={CircleAlert} role="alert" testId="partner-test-error">
@@ -316,8 +316,8 @@ export function PartnerDrawer({
             {result ? (
               <Notice tone={result.ok ? 'good' : 'bad'} icon={result.ok ? CircleCheck : CircleAlert} testId="partner-test-result">
                 <p className="flex flex-wrap items-center gap-2 font-semibold">
-                  {result.ok ? 'It works' : 'It does not work yet'}
-                  {testedWith !== signature ? <Chip tone="warn">Changed since the test</Chip> : null}
+                  {result.ok ? 'Verification succeeded' : 'Verification failed'}
+                  {testedWith !== signature ? <Chip tone="warn">Settings changed — re-test</Chip> : null}
                 </p>
                 <p className="text-mid">{result.message}</p>
                 {result.remediation ? <p className="mt-1 text-mid">{result.remediation}</p> : null}
@@ -328,7 +328,7 @@ export function PartnerDrawer({
                   {result.ok && result.keyIds?.length ? (
                     <Chip title={result.keyIds.join(', ')}>
                       {result.keyIds.slice(0, 3).join(', ')}
-                      {result.keyIds.length > 3 ? ` and ${result.keyIds.length - 3} more` : ''}
+                      {result.keyIds.length > 3 ? ` +${result.keyIds.length - 3} more` : ''}
                     </Chip>
                   ) : null}
                 </p>
@@ -338,12 +338,12 @@ export function PartnerDrawer({
         </section>
 
         <section className="space-y-4 border-t border-line pt-5">
-          <h3 className="text-body font-semibold text-secondary-ink">The people it sends</h3>
+          <h3 className="text-body font-semibold text-secondary-ink">User provisioning and default limits</h3>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
               id="partner-citizen-claim"
               testId="partner-citizen-claim"
-              label="Claim with the ID number"
+              label="Citizen ID claim"
               look="code"
               required
               placeholder="pid"
@@ -352,7 +352,7 @@ export function PartnerDrawer({
             />
             <Field
               id="partner-email-domain"
-              label="Domain for people without an email"
+              label="Fallback email domain"
               look="code"
               required
               placeholder={DEFAULT_DOMAIN}
@@ -363,13 +363,13 @@ export function PartnerDrawer({
           <SelectField
             id="partner-default-team"
             testId="partner-default-team"
-            label="Team they join"
+            label="Default team"
             value={form.defaultTeamId}
             onChange={(id) => set({ defaultTeamId: id })}
-            options={[{ value: '', label: 'The default team' }, ...teams.map((t) => ({ value: t.teamId, label: `${t.name} (${t.buName})` }))]}
+            options={[{ value: '', label: 'Organization default team' }, ...teams.map((t) => ({ value: t.teamId, label: `${t.name} (${t.buName})` }))]}
           />
           <fieldset>
-            <legend className="ledger-label">Other teams the portal may choose (optional)</legend>
+            <legend className="ledger-label">Allowed teams (optional)</legend>
             <div data-testid="partner-allowed-teams-list" className="max-h-40 space-y-0.5 overflow-y-auto rounded-xl border border-line p-2">
               {teams.length === 0 ? <p className="p-1 text-small text-muted">No active teams.</p> : null}
               {teams.map((t) => (
@@ -404,7 +404,7 @@ export function PartnerDrawer({
             <Field
               id="partner-monthly-usd"
               testId="partner-monthly-usd"
-              label="Monthly cap (USD)"
+              label="Monthly limit (USD)"
               type="number"
               look="figures"
               min={0}
@@ -415,7 +415,7 @@ export function PartnerDrawer({
             <Field
               id="partner-daily-usd"
               testId="partner-daily-usd"
-              label="Daily cap (USD)"
+              label="Daily limit (USD)"
               type="number"
               look="figures"
               min={0}
@@ -426,7 +426,7 @@ export function PartnerDrawer({
             <Field
               id="partner-max-parallel"
               testId="partner-max-parallel"
-              label="Requests at once"
+              label="Max concurrent requests"
               type="number"
               look="figures"
               min={1}
@@ -436,10 +436,10 @@ export function PartnerDrawer({
             />
           </div>
           <CheckField id="partner-autoprovision-checkbox" checked={form.autoProvision} onChange={(autoProvision) => set({ autoProvision })}>
-            Create an account for new people
+            Auto-provision new users
           </CheckField>
           <CheckField id="partner-enabled-checkbox" checked={form.enabled} onChange={(enabled) => set({ enabled })}>
-            Portal is on
+            Enable partner portal
           </CheckField>
         </section>
       </form>

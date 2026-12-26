@@ -27,8 +27,8 @@ export function SetupGuideCard() {
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'The setup guide could not be reset',
-        description: err instanceof Error ? err.message : 'Try again.',
+        title: 'Could not reset setup guide',
+        description: err instanceof Error ? err.message : 'Please try again.',
       });
     } finally {
       setResetting(false);
@@ -42,8 +42,8 @@ export function SetupGuideCard() {
       tone={setupFinished ? 'good' : 'warn'}
       testId="ops-setup-wizard-card"
       title="Setup guide"
-      finding={setupFinished ? 'Finished' : 'Not finished yet'}
-      info="Walks through sign-in, first budgets and billing. You can open it again at any time."
+      finding={setupFinished ? 'Completed' : 'Incomplete'}
+      info="Walks through sign-in, initial budgets, and billing. You can reopen it at any time."
     >
       <div className="flex flex-wrap gap-2">
         <button
@@ -78,7 +78,7 @@ export function SetupGuideCard() {
           onConfirm={() => void reset()}
           onClose={() => setAsking(false)}
         >
-          <p>The guide starts from the beginning. Budgets, models and people stay as they are.</p>
+          <p>The guide restarts from step 1. Existing budgets, models, and users remain unchanged.</p>
         </ConfirmDialog>
       ) : null}
     </Card>
@@ -109,7 +109,7 @@ export function ConfigurationFileCard({ onImported }: { onImported: () => Promis
     try {
       await work();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'That did not work. Try again.');
+      setError(err instanceof Error ? err.message : 'Operation failed. Please try again.');
     } finally {
       setBusy(null);
     }
@@ -123,7 +123,7 @@ export function ConfigurationFileCard({ onImported }: { onImported: () => Promis
         JSON.stringify(config, null, 2),
         'application/json;charset=utf-8',
       );
-      pushToast({ variant: 'success', title: 'Configuration downloaded', description: 'Secrets and chat addresses are left out.' });
+      pushToast({ variant: 'success', title: 'Configuration downloaded', description: 'Secrets and webhook URLs are excluded.' });
     });
 
   async function check(e: ChangeEvent<HTMLInputElement>) {
@@ -135,9 +135,9 @@ export function ConfigurationFileCard({ onImported }: { onImported: () => Promis
       try {
         config = JSON.parse(await file.text()) as TenantConfigExport;
       } catch {
-        throw new Error('This file is not valid JSON.');
+        throw new Error('The selected file is not a valid configuration file.');
       }
-      if (!config || typeof config !== 'object') throw new Error('This file is not a configuration.');
+      if (!config || typeof config !== 'object') throw new Error('The selected file is not a valid configuration file.');
       setStaged({ name: file.name, config, preview: await importTenantConfig(config, true) });
     });
     if (input.current) input.current.value = '';
@@ -159,7 +159,7 @@ export function ConfigurationFileCard({ onImported }: { onImported: () => Promis
       icon={FileJson}
       testId="ops-tenant-config-portability"
       title="Configuration file"
-      info="Holds units, teams, budgets, models and guardrails. Secrets and chat addresses are left out. An import shows what would change before anything is saved."
+      info="Includes business units, teams, budgets, models, and guardrails. Secrets and webhook URLs are excluded. Imports display a dry-run preview before applying changes."
     >
       <div className="space-y-4">
         <div className="flex flex-wrap gap-2">
@@ -205,12 +205,12 @@ export function ConfigurationFileCard({ onImported }: { onImported: () => Promis
         {staged && summary ? (
           <div data-testid="tenant-config-dryrun-preview" className="anim-fade rounded-xl bg-paper p-3.5">
             <p className="text-small font-semibold break-all text-ink">{staged.name}</p>
-            <p className="text-caption text-mid">Nothing has changed yet. This file would update:</p>
+            <p className="text-caption text-mid">Dry-run preview (no changes applied yet):</p>
             <FactList
               className="mt-1"
               items={[
                 { label: 'Organizations', value: summary.organizationsUpserted },
-                { label: 'Units', value: summary.businessUnitsUpserted },
+                { label: 'Business units', value: summary.businessUnitsUpserted },
                 { label: 'Teams', value: summary.teamsUpserted },
                 { label: 'Budgets', value: summary.policiesUpserted },
                 { label: 'Models', value: summary.modelsUpserted },

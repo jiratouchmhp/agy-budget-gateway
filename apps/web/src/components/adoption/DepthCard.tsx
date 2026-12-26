@@ -26,7 +26,7 @@ export function depthGroupForBucketId(id: string): DepthGroup {
   return 'regular';
 }
 
-const people = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'person' : 'people'}`;
+const users = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'user' : 'users'}`;
 
 /** How much people use it: three groups, and the clickable spend steps behind them. */
 export function DepthCard({
@@ -50,19 +50,25 @@ export function DepthCard({
   const groups: ReadonlyArray<{ id: DepthGroup; label: string; value: number; color: string }> = [
     { id: 'regular', label: 'Regular', value: regular, color: 'var(--viz-1)' },
     { id: 'occasional', label: 'Occasional', value: occasional, color: 'var(--heat-2)' },
-    { id: 'dormant', label: 'Not active yet', value: notActive, color: 'var(--viz-0)' },
+    { id: 'dormant', label: 'Dormant', value: notActive, color: 'var(--viz-0)' },
   ];
-  /** The upper end of a step. Short, because seven of them stand side by side on a phone. */
+  /** Short axis labels for compact responsive columns. */
   const step = (b: (typeof buckets)[number]) =>
-    b.id === 'zero' ? formatMoney(0) : b.maxUsd === null ? `over ${formatMoney(b.minUsd)}` : `to ${formatMoney(b.maxUsd)}`;
+    b.id === 'zero'
+      ? formatMoney(0)
+      : b.maxUsd === null
+        ? `${formatMoney(b.minUsd)}+`
+        : b.id === '1_10'
+          ? `<${formatMoney(b.maxUsd)}`
+          : `${formatMoney(b.minUsd)}–${formatMoney(b.maxUsd)}`;
   const inFull = (b: (typeof buckets)[number]) =>
     b.id === 'zero'
-      ? 'Spent nothing'
+      ? `${formatMoney(0)} (no spend)`
       : b.maxUsd === null
-        ? `Spent ${formatMoney(b.minUsd)} or more`
+        ? `${formatMoney(b.minUsd)}+`
         : b.id === '1_10'
-          ? `Spent less than ${formatMoney(b.maxUsd)}`
-          : `Spent ${formatMoney(b.minUsd)} to ${formatMoney(b.maxUsd)}`;
+          ? `Under ${formatMoney(b.maxUsd)}`
+          : `${formatMoney(b.minUsd)}–${formatMoney(b.maxUsd)}`;
 
   const selectedBucketIndex =
     depthFilter?.kind === 'bucket'
@@ -113,7 +119,7 @@ export function DepthCard({
       icon={Gauge}
       title="Usage depth"
       finding={describeDepth({ regular, occasional, notActive })}
-      info={`Regular people spent ${line} or more in this period. Occasional people spent less than ${line}. The others have access and sent nothing. Select any band to filter matching rows below.`}
+      info={`Regular users spent ${line} or more this period; occasional users spent under ${line}; dormant users have access with no recorded requests. Select any band to filter rows below.`}
       action={
         depthFilter && onSelectFilter ? (
           <button
@@ -122,17 +128,17 @@ export function DepthCard({
             onClick={() => onSelectFilter(null)}
             className={linkClass}
           >
-            Show all bands
+            Clear filter
           </button>
         ) : undefined
       }
       testId="adoption-depth-section"
     >
       {total === 0 ? (
-        <EmptyArt size="sm" title="No people with access yet" detail="Add people to a team to see how much they use it." />
+        <EmptyArt size="sm" title="No provisioned users yet" detail="Add users to a team to track usage depth." />
       ) : (
         <>
-          <SplitBar height={14} label="People" parts={groups.map((g) => ({ ...g, display: people(g.value) }))} />
+          <SplitBar height={14} label="Users" parts={groups.map((g) => ({ ...g, display: users(g.value) }))} />
           <Legend
             className="mt-2.5 mb-3"
             selected={onSelectFilter ? selectedGroupId : undefined}
@@ -145,11 +151,11 @@ export function DepthCard({
             }))}
           />
           <ColumnChart
-            label="People by what they spent"
+            label="Users by spend band"
             height={150}
             x={buckets.map(step)}
             titles={buckets.map(inFull)}
-            series={[{ id: 'people', label: 'People', values: buckets.map((b) => b.userCount), color: 'var(--viz-1)' }]}
+            series={[{ id: 'people', label: 'Users', values: buckets.map((b) => b.userCount), color: 'var(--viz-1)' }]}
             format={formatCount}
             selected={selectedBucketIndex}
             onSelect={onSelectFilter ? handleSelectColumn : undefined}
@@ -159,7 +165,7 @@ export function DepthCard({
             table={{
               columns: [
                 { label: 'Spend band' },
-                { label: 'People', align: 'right' },
+                { label: 'Users', align: 'right' },
               ],
               rows: buckets.map((b) => [inFull(b), formatCount(b.userCount)]),
             }}

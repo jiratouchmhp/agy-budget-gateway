@@ -110,7 +110,7 @@ export function ReadinessStrip({ wizard }: { wizard: ModelWizard }) {
   const open = visibleChecks.filter((c) => c.status !== 'pass');
   return (
     <section
-      aria-label="Is the gateway ready"
+      aria-label="Gateway readiness"
       data-testid="model-wizard-readiness-strip"
       className="flex items-center gap-2 border-b border-line bg-paper px-4 py-1.5 text-caption sm:px-6"
     >
@@ -120,13 +120,13 @@ export function ReadinessStrip({ wizard }: { wizard: ModelWizard }) {
             {readiness.overallStatus === 'blocked'
               ? 'Not ready'
               : readiness.overallStatus === 'degraded'
-                ? 'Ready, with advice'
+                ? 'Ready with warnings'
                 : 'Ready'}
           </span>
           <div
             tabIndex={0}
             role="group"
-            aria-label="What was checked"
+            aria-label="Readiness checks"
             className="no-scrollbar flex min-w-0 items-center gap-1.5 overflow-x-auto rounded-full"
           >
             {visibleChecks.map((chk) => {
@@ -162,15 +162,15 @@ export function ReadinessStrip({ wizard }: { wizard: ModelWizard }) {
         </>
       ) : (
         <span className="py-[3px] text-mid">
-          {loadingReadiness ? 'Checking the gateway…' : 'The state of the gateway is not known.'}
+          {loadingReadiness ? 'Checking gateway readiness…' : 'Gateway readiness unavailable.'}
         </span>
       )}
       <button
         type="button"
         disabled={loadingReadiness}
         onClick={() => void loadReadiness()}
-        aria-label="Check the gateway again"
-        title="Check again"
+        aria-label="Re-check gateway readiness"
+        title="Re-check"
         className="-mr-1.5 ml-auto grid size-10 shrink-0 place-items-center rounded-lg text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-60 sm:size-7"
       >
         <RefreshCw

@@ -19,26 +19,30 @@ describe('chargeback findings', () => {
   });
 
   it('says who is over budget and who will be', () => {
-    expect(describeBudgets([row('A', 50, 80), row('B', 60, 90), row('C', 10, null)])).toBe('All three are inside budget.');
-    expect(describeBudgets([row('A', 50, 80), row('B', 10, null)])).toBe('Both are inside budget.');
+    expect(describeBudgets([row('A', 50, 80), row('B', 60, 90), row('C', 10, null)])).toBe('All cost centers are within budget.');
+    expect(describeBudgets([row('A', 50, 80), row('B', 10, null)])).toBe('All cost centers are within budget.');
     expect(describeBudgets([row('A', 50, 80), row('B', 60, 120, { runsOutOn: '2026-12-30' })])).toBe(
-      'Inside budget today. **B** will likely go over on 30 December.',
+      'All within budget today; **B** is projected to exceed budget on December 30.',
     );
-    expect(describeBudgets([row('A', 50, 130), row('B', 60, 120)])).toBe('Inside budget today. **Two** will likely go over by month end.');
+    expect(describeBudgets([row('A', 50, 130), row('B', 60, 120)])).toBe(
+      'All within budget today; **2 cost centers** are projected to exceed budget by month end.',
+    );
     expect(describeBudgets([row('A', 101, null), row('B', 60, 120)])).toBe('**A** is over budget.');
     expect(describeBudgets([row('A', 1, null, { budgetUsd: null })])).toBeNull();
     expect(describeBudgets([])).toBeNull();
   });
 
-  it('names the largest share and the most spend outside Google', () => {
-    expect(describeBillShare([{ name: 'A', usd: 41 }, { name: 'B', usd: 59 }])).toBe('**B** carries 59%.');
+  it('names the largest share and the most spend on non-Google providers', () => {
+    expect(describeBillShare([{ name: 'A', usd: 41 }, { name: 'B', usd: 59 }])).toBe('**B** accounts for **59%** of billable spend.');
     expect(describeBillShare([{ name: 'A', usd: 0.03 }])).toBeNull();
     const google = { provider: 'google', usd: 42 };
     expect(describeVendorMix([{ name: 'A', totalUsd: 100, vendors: [google, { provider: 'openai', usd: 58 }] }, { name: 'B', totalUsd: 42, vendors: [google] }])).toBe(
-      '**A** spends the most outside Google: 58%.',
+      '**A** has the highest non-Google share at **58%**.',
     );
     expect(describeVendorMix([{ name: 'B', totalUsd: 42, vendors: [google] }])).toBe('All spend is on Google models.');
-    expect(describeVendorMix([{ name: 'A', totalUsd: 100, vendors: [{ provider: 'google', usd: 60 }, { provider: 'openai', usd: 40 }] }, { name: 'Small', totalUsd: 1, vendors: [{ provider: 'openai', usd: 1 }] }])).toBe('**40%** is spent outside Google.');
+    expect(describeVendorMix([{ name: 'A', totalUsd: 100, vendors: [{ provider: 'google', usd: 60 }, { provider: 'openai', usd: 40 }] }, { name: 'Small', totalUsd: 1, vendors: [{ provider: 'openai', usd: 1 }] }])).toBe(
+      '**40%** of spend is on non-Google providers.',
+    );
     expect(describeVendorMix([])).toBeNull();
   });
 });

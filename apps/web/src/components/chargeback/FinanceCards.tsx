@@ -71,27 +71,27 @@ export function SummaryMessageCard({
     <Card
       flush
       icon={MessageSquareText}
-      title="Summary message"
+      title="Stakeholder digest"
       finding={digest ? `Spend **${formatMoney(digest.mtdSpendUsd)}**, saved **${formatMoney(kept)}**.` : null}
-      info="A short note about spend and savings for the finance or engineering channel in Slack or Teams."
+      info="A concise summary of spend and savings for finance or engineering channels in Slack or Teams."
       action={
         <span className="flex flex-wrap items-center gap-2">
           {!digest ? null : !ready ? (
             canOpenPage('settings', access) ? (
               <Link to={{ page: 'settings', view: 'notifications' }} className="ledger-btn-secondary ledger-btn-sm">
-                Connect chat
+                Configure Slack or Teams
               </Link>
             ) : null
           ) : maySend ? (
             <>
               <select aria-label="Send to" value={channel} onChange={(e) => setChannel(e.target.value as Channel)} className="ledger-input !w-auto">
                 <option value="all">All channels</option>
-                {digest.slackConfigured ? <option value="slack">Only Slack</option> : null}
-                {digest.teamsConfigured ? <option value="teams">Only Teams</option> : null}
+                {digest.slackConfigured ? <option value="slack">Slack only</option> : null}
+                {digest.teamsConfigured ? <option value="teams">Teams only</option> : null}
               </select>
               <button type="button" data-testid="btn-send-finops-digest" disabled={sending} aria-busy={sending} onClick={() => void send()} className="ledger-btn-secondary">
                 {sending ? null : <Send className="size-3.5" strokeWidth={1.75} aria-hidden="true" />}
-                {sending ? 'Sending…' : 'Send summary'}
+                {sending ? 'Sending…' : 'Send digest'}
               </button>
             </>
           ) : null}
@@ -123,19 +123,19 @@ export function SummaryMessageCard({
                         {d.effectiveBudgetUsd ? ` of ${formatMoney(d.effectiveBudgetUsd)}` : ''}
                         {!finished && d.projectedEomUsd > 0 ? (
                           <>
-                            , likely <strong>{formatMoney(d.projectedEomUsd)}</strong> at month end
+                            , projected <strong>{formatMoney(d.projectedEomUsd)}</strong> at month-end
                           </>
                         ) : null}
                       </p>
                       <p>
                         Saved <strong>{formatMoney(savedTotal)}</strong>
-                        {savedTotal > 0 ? `: ${formatMoney(d.cacheSavingsUsd)} from reused prompts, ${formatMoney(d.downgradeSavingsUsd)} from cheaper models` : ''}
+                        {savedTotal > 0 ? `: ${formatMoney(d.cacheSavingsUsd)} from prompt caching, ${formatMoney(d.downgradeSavingsUsd)} from economy model downgrades` : ''}
                       </p>
                       <p>
-                        <strong>{d.activeUsersCount.toLocaleString('en-US')}</strong> of {d.provisionedUsersCount.toLocaleString('en-US')} people active
-                        {d.pendingTopupsCount > 0 ? `, ${d.pendingTopupsCount} budget ${d.pendingTopupsCount === 1 ? 'request' : 'requests'} waiting` : ''}
+                        <strong>{d.activeUsersCount.toLocaleString('en-US')}</strong> of {d.provisionedUsersCount.toLocaleString('en-US')} users active
+                        {d.pendingTopupsCount > 0 ? `, ${d.pendingTopupsCount} budget ${d.pendingTopupsCount === 1 ? 'request' : 'requests'} pending` : ''}
                       </p>
-                      {d.topRecommendation ? <p>Best next step: {sanitizePlainText(d.topRecommendation.title)}</p> : null}
+                      {d.topRecommendation ? <p>Top recommendation: {sanitizePlainText(d.topRecommendation.title)}</p> : null}
                     </div>
                     {d.utilizationPct !== null ? <CapMeter className="mt-3 max-w-[460px]" label={d.scopeName} usedPct={d.utilizationPct} projectedPct={finished ? null : d.projectedEomPct} /> : null}
                   </div>
@@ -158,8 +158,8 @@ export function FocusCard({ report }: { report: ChargebackReportResponse }) {
       flush
       icon={Sheet}
       tone="plain"
-      title="FOCUS 1.2 lines"
-      finding={`**${report.summary.totalFocusRows.toLocaleString('en-US')}** rows this month.`}
+      title="FOCUS 1.2 export preview"
+      finding={`**${report.summary.totalFocusRows.toLocaleString('en-US')}** records this month.`}
       action={
         <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)} className="ledger-btn-secondary ledger-btn-sm">
           {open ? 'Hide preview' : 'Preview'}
@@ -169,13 +169,13 @@ export function FocusCard({ report }: { report: ChargebackReportResponse }) {
       testId="focus-preview-section"
     >
       {!open ? null : rows.length === 0 ? (
-        <EmptyArt size="sm" scene="list" title="No lines yet" detail="Lines appear with the first request of the month." />
+        <EmptyArt size="sm" scene="list" title="No FOCUS 1.2 records yet" detail="Records appear once requests are logged this month." />
       ) : (
-        <Table bare label="FOCUS 1.2 lines" minWidth={780}>
+        <Table bare label="FOCUS 1.2 export preview" minWidth={780}>
           <thead>
             <tr>
               <Th>Date</Th>
-              <Th>Unit</Th>
+              <Th>Business unit</Th>
               <Th>SKU</Th>
               <Th align="right">Million tokens</Th>
               <Th align="right">List cost</Th>

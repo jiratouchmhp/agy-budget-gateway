@@ -98,7 +98,7 @@ export function ScenarioCompareCard({
     () => [
       {
         id: 'baseline',
-        label: 'As now',
+        label: 'Current baseline',
         values: baselineSeries,
         color: 'var(--subtle)',
         dashed: true,
@@ -129,7 +129,7 @@ export function ScenarioCompareCard({
       tone="blue"
       title="Compare scenarios"
       finding={findingText}
-      info="Save up to three combinations of sliders to compare projected monthly bills, savings, and people affected over the next 30 days. Every scenario runs on the same real historical baseline."
+      info="Save up to three combinations of levers to compare projected monthly bills, savings, and users affected over the next 30 days. Every scenario runs on the same historical baseline."
       action={
         <div className="flex flex-wrap items-center gap-1.5">
           {SCENARIO_SLOTS.map(({ slot, color }) => {
@@ -181,7 +181,7 @@ export function ScenarioCompareCard({
               className="ledger-btn-primary ledger-btn-sm"
             >
               <BookmarkPlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Snapshot current as A
+              Save current as A
             </button>
             <button
               type="button"
@@ -207,7 +207,7 @@ export function ScenarioCompareCard({
                 <thead>
                   <tr>
                     <Th>Metric</Th>
-                    <Th align="right">As now</Th>
+                    <Th align="right">Current baseline</Th>
                     {evaluated.map(({ scenario }) => {
                       const active = isSameAsCurrent(scenario.plan);
                       return (
@@ -321,7 +321,7 @@ export function ScenarioCompareCard({
                     ))}
                   </tr>
                   <tr>
-                    <td className="text-mid">Heavy model shift</td>
+                    <td className="text-mid">Premium model shift</td>
                     <td className="text-right font-mono-tabular text-muted">0%</td>
                     {evaluated.map(({ scenario }) => (
                       <td key={scenario.slot} className="text-right font-mono-tabular text-ink">
@@ -346,7 +346,7 @@ export function ScenarioCompareCard({
                     ))}
                   </tr>
                   <tr>
-                    <td className="text-mid">Reasoning cut</td>
+                    <td className="text-mid">Reasoning reduction</td>
                     <td className="text-right font-mono-tabular text-muted">0%</td>
                     {evaluated.map(({ scenario }) => (
                       <td key={scenario.slot} className="text-right font-mono-tabular text-ink">
@@ -355,7 +355,7 @@ export function ScenarioCompareCard({
                     ))}
                   </tr>
                   <tr>
-                    <td className="text-mid">Per-person cap</td>
+                    <td className="text-mid">Per-user limit</td>
                     <td className="text-right font-mono-tabular text-muted">Off</td>
                     {evaluated.map(({ scenario, result }) => {
                       const stopped = result.capImpact.usersHittingHardStopCount;
@@ -367,7 +367,7 @@ export function ScenarioCompareCard({
                               <span>{formatMoney(scenario.plan.capUsd)}</span>
                               <span className="block text-caption text-muted">
                                 {affected > 0
-                                  ? `${affected} hit (${stopped} stop)`
+                                  ? `${affected} affected (${stopped} blocked)`
                                   : '0 affected'}
                               </span>
                             </>
@@ -395,7 +395,7 @@ export function ScenarioCompareCard({
               header={
                 <Legend
                   items={[
-                    { label: 'As now', color: 'var(--subtle)', display: formatMoney(baselineRunRate) },
+                    { label: 'Current baseline', color: 'var(--subtle)', display: formatMoney(baselineRunRate) },
                     ...evaluated.map(({ scenario, result }) => ({
                       label: scenario.name,
                       color: scenario.color,
@@ -405,7 +405,7 @@ export function ScenarioCompareCard({
                 />
               }
               table={{
-                columns: ['Day', 'As now', ...evaluated.map(({ scenario }) => scenario.name)],
+                columns: ['Day', 'Current baseline', ...evaluated.map(({ scenario }) => scenario.name)],
                 rows: days.map((day, idx) => [
                   day,
                   formatMoney(baselineSeries[idx] ?? 0),

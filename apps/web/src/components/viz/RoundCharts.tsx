@@ -72,7 +72,7 @@ const polar = (x: number, y: number, cx: number, cy: number) => ({
   turn: (Math.atan2(x - cx, cy - y) / (2 * Math.PI) + 1) % 1,
 });
 
-const share = (v: number) => (v > 0 && v < 0.01 ? 'under 1%' : `${Math.round(v * 100)}%`);
+const share = (v: number) => (v > 0 && v < 0.01 ? '<1%' : `${Math.round(v * 100)}%`);
 
 export interface DonutPart {
   id: string;

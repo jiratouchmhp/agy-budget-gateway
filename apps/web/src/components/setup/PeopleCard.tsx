@@ -29,7 +29,7 @@ export function PeopleCard({
         email: u.email,
         team: `${u.teamName} (${u.buName})`,
         role: u.role,
-        cap: u.monthlyUncapped ? 'No cap' : formatDisplayCurrency(u.effectiveLimitUsd, { decimals: 0 }),
+        cap: u.monthlyUncapped ? 'Uncapped' : formatDisplayCurrency(u.effectiveLimitUsd, { decimals: 0 }),
         status: u.userStatus,
       }))
     : (summary?.users ?? [])
@@ -48,7 +48,7 @@ export function PeopleCard({
     <Card
       flush
       icon={Users}
-      title={`${active.toLocaleString('en-US')} ${active === 1 ? 'person has' : 'people have'} access`}
+      title={`Active users (${active.toLocaleString('en-US')})`}
       action={
         left > 0 || showLeft ? (
           <button
@@ -58,7 +58,7 @@ export function PeopleCard({
             onClick={people.toggleLeft}
             className="ledger-btn-secondary ledger-btn-sm"
           >
-            {showLeft ? 'Hide people without access' : `Show ${left.toLocaleString('en-US')} without access`}
+            {showLeft ? 'Hide inactive users' : `Show ${left.toLocaleString('en-US')} inactive`}
           </button>
         ) : null
       }
@@ -71,7 +71,7 @@ export function PeopleCard({
         />
         <input
           type="search"
-          aria-label="Search people by name or email"
+          aria-label="Search users by name or email"
           value={people.search}
           onChange={(e) => people.setSearch(e.target.value)}
           placeholder="Search by name or email"
@@ -81,7 +81,7 @@ export function PeopleCard({
       <Table
         bare
         minWidth={640}
-        label="People with access"
+        label="Active users"
         testId="onboarding-synced-users-table"
         footer={
           list && (list.total > list.pageSize || people.page > 1) ? (
@@ -90,7 +90,7 @@ export function PeopleCard({
               pageSize={list.pageSize}
               total={list.total}
               totalPages={list.totalPages}
-              itemLabel="people"
+              itemLabel="users"
               onPageChange={people.setPage}
             />
           ) : null
@@ -98,10 +98,10 @@ export function PeopleCard({
       >
         <thead>
           <tr>
-            <Th>Person</Th>
+            <Th>User</Th>
             <Th>Team</Th>
             <Th>Role</Th>
-            <Th align="right">Monthly cap</Th>
+            <Th align="right">Monthly limit</Th>
             <Th>Status</Th>
           </tr>
         </thead>
@@ -109,7 +109,7 @@ export function PeopleCard({
           {rows.length === 0 ? (
             <tr>
               <td colSpan={5} className="py-6 text-center text-muted">
-                {people.search.trim() ? 'Nobody matches this search.' : 'Nobody here yet.'}
+                {people.search.trim() ? 'No matching users.' : 'No users yet.'}
               </td>
             </tr>
           ) : (

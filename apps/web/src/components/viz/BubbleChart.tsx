@@ -34,7 +34,7 @@ const TOP = 30;
 const FOOT = 38;
 const LARGEST = 24;
 
-const exact: Format = (v) => (v > 0 && v < 1 ? 'under 1%' : `${Number(v.toFixed(1))}%`);
+const exact: Format = (v) => (v > 0 && v < 1 ? '<1%' : `${Number(v.toFixed(1))}%`);
 
 /** Two shares against each other, with a circle for each item. */
 export function BubbleChart({
@@ -99,7 +99,7 @@ export function BubbleChart({
         const from = Math.max(xScale.min, yScale.min);
         const to = Math.min(xScale.max, yScale.max);
         const line = fairLine && to > from ? { x1: at(from), y1: y(from), x2: at(to), y2: y(to) } : null;
-        const lineText = typeof fairLine === 'string' ? fairLine : 'Fair share line';
+        const lineText = typeof fairLine === 'string' ? fairLine : 'Equal share (1:1)';
         let lineNote: { x: number; y: number } | null = null;
         if (line) {
           const w = textWidth(lineText);

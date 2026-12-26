@@ -64,8 +64,8 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
   return (
     <div data-testid="model-wizard-panel-4" className="space-y-4">
       <StepTitle
-        title="Does it work?"
-        info="Sends one short message through the gateway and checks the address, the sign-in, the protection and the budgets. People can use the model only after this passes."
+        title="Verify connection"
+        info="Sends a test prompt through the gateway and verifies routing, credentials, prompt protection, and budget integration. Models can only be enabled after verification passes."
         action={
           <>
             <button
@@ -128,7 +128,7 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
                 {state === 'error'
                   ? check.error
                   : state === 'passed'
-                    ? 'You can turn it on in the next step.'
+                    ? 'Proceed to the next step to configure access.'
                     : summary.detail}
               </p>
             </div>
@@ -148,7 +148,7 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
                 {passed && result.verificationExpiresAt ? (
                   <span data-testid="model-wizard-token-countdown">
                     <Chip tone="good" icon={Clock} className="font-mono-tabular">
-                      Good for {check.remaining}
+                      Valid for {check.remaining}
                     </Chip>
                   </span>
                 ) : null}
@@ -233,7 +233,7 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
       {result && (result.probeResponseText || usage) ? (
         <Card
           icon={MessageSquareText}
-          title="What the model answered"
+          title="Model response"
           testId="model-wizard-probe-preview"
           className={cn('transition-opacity [--i:1]', running && 'opacity-50')}
           finding={
@@ -253,7 +253,7 @@ export function CheckStep({ wizard }: { wizard: ModelWizard }) {
 
       {!passed ? (
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-2xl border border-dashed border-line-strong px-4 py-3 text-small">
-          <span className="text-mid">Nobody can use the model until the checks pass.</span>
+          <span className="text-mid">This model cannot be enabled for users until checks pass.</span>
           <button
             type="button"
             data-testid="model-wizard-save-draft-link"

@@ -44,7 +44,7 @@ export function isLocalProvider(provider: IdpProvider): boolean {
 }
 
 export function sourceTypeLabel(provider: IdpProvider): string {
-  return provider === 'saml_sso' ? 'SAML 2.0 sign-in' : formatIdpProviderLabel(provider);
+  return provider === 'saml_sso' ? 'SAML 2.0' : formatIdpProviderLabel(provider);
 }
 
 /** Primary first, then by priority and name. */
@@ -247,7 +247,7 @@ export function buildFallbackAuthPostureReadiness(
   if (verifiedAdminSsoSources.length === 0) {
     blockers.push({
       code: 'SSO_ADMIN_UNVERIFIED',
-      message: 'Complete a live Test SSO Sign-In as an organization admin before disabling platform passwords.',
+      message: 'Complete Test live SSO as an organization admin before disabling platform passwords.',
       severity: 'error',
     });
   }
@@ -275,13 +275,13 @@ export function sourceTarget(source: IdpSourceConfig, item: IdpSourceStatusItem 
     case 'gcp_cloud_identity':
       return source.gcpDomain.trim() || source.gcpCustomerId.trim() || 'Google Workspace';
     case 'entra_id':
-      return source.entraTenantId.trim() || source.entraIssuerUrl.trim() || 'Not set up yet';
+      return source.entraTenantId.trim() || source.entraIssuerUrl.trim() || 'Not configured';
     case 'generic_oidc':
-      return source.oidcIssuerUrl.trim() || 'Not set up yet';
+      return source.oidcIssuerUrl.trim() || 'Not configured';
     case 'saml_sso':
-      return source.samlEntityId?.trim() || source.samlSsoUrl?.trim() || 'Not set up yet';
+      return source.samlEntityId?.trim() || source.samlSsoUrl?.trim() || 'Not configured';
     default:
-      return 'Managed in this console';
+      return 'Managed in console';
   }
 }
 
@@ -292,7 +292,7 @@ export const PLANNED_ACTIONS: Record<IdpSyncPlannedActionType, { label: string; 
   update: { label: 'Update', tone: 'blue' },
   offboard: { label: 'Offboard', tone: 'bad' },
   skip_admin_suspended: { label: 'Stays suspended', tone: 'warn' },
-  link_identity: { label: 'Link sign-in', tone: 'blue' },
-  unlink_secondary_identity: { label: 'Unlink second source', tone: 'warn' },
+  link_identity: { label: 'Link identity', tone: 'blue' },
+  unlink_secondary_identity: { label: 'Unlink secondary provider', tone: 'warn' },
   conflict_flagged: { label: 'Needs review', tone: 'warn' },
 };

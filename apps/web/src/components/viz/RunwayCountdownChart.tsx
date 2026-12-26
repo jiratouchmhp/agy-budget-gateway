@@ -77,7 +77,7 @@ function badgeFor(
     return { text: item.badge ?? 'Uncapped', bg: 'var(--well)', fg: 'var(--muted)' };
   }
   if (risk === 'exhausted' || (isNum(item.daysToHardStop) && item.daysToHardStop <= 0)) {
-    return { text: item.badge ?? 'Exhausted', bg: 'var(--bad-soft)', fg: 'var(--bad)' };
+    return { text: item.badge ?? 'Limit reached', bg: 'var(--bad-soft)', fg: 'var(--bad)' };
   }
   if (isNum(item.daysToHardStop) && item.daysToHardStop <= daysRemaining) {
     const d = Math.max(1, Math.ceil(item.daysToHardStop));
@@ -157,7 +157,7 @@ export function buildRunwayCountdownDrawing(
   );
 
   const left = clamp(Math.ceil(maxLabelW) + 14, 96, Math.max(108, Math.floor(width * 0.32)));
-  const badgeColW = clamp(Math.ceil(maxBadgeW) + 10, 72, 108);
+  const badgeColW = clamp(Math.ceil(maxBadgeW) + 10, 72, 128);
   const plotRight = Math.max(left + 72, width - badgeColW);
   const computedHeight = TOP + n * ROW_H + BASE_LABEL;
   const bottom = computedHeight - BASE_LABEL;
@@ -194,7 +194,7 @@ export function buildRunwayCountdownDrawing(
         title: item.label,
         rows: [
           { label: 'Runway', value: badge.text, color: badge.fg },
-          { label: 'Cap used', value: item.limitUsd === null ? 'Uncapped' : percent(safe(item.utilizationPct)) },
+          { label: 'Limit used', value: item.limitUsd === null ? 'Uncapped' : percent(safe(item.utilizationPct)) },
           ...(typeof item.spendUsd === 'number'
             ? [
                 {
@@ -212,7 +212,7 @@ export function buildRunwayCountdownDrawing(
           ...(isNum(item.daysToDowngrade)
             ? [
                 {
-                  label: '90% downgrade',
+                  label: 'Downgrade threshold',
                   value: item.daysToDowngrade <= 0 ? 'Reached' : `In ${Math.ceil(item.daysToDowngrade)}d`,
                   color: 'var(--warn-fill)',
                 },
@@ -221,7 +221,7 @@ export function buildRunwayCountdownDrawing(
           ...(isNum(item.daysToHardStop)
             ? [
                 {
-                  label: '100% hard stop',
+                  label: 'Hard stop',
                   value: item.daysToHardStop <= 0 ? 'Reached' : `In ${Math.ceil(item.daysToHardStop)}d`,
                   color: 'var(--bad-fill)',
                 },
@@ -231,7 +231,7 @@ export function buildRunwayCountdownDrawing(
             ? [{ label: 'Projected overrun', value: format(item.projectedOverrunUsd), color: 'var(--bad-fill)' }]
             : []),
         ],
-        ...(item.subtitle ? { note: item.subtitle } : onSelect ? { note: 'Click to open policy' } : {}),
+        ...(item.subtitle ? { note: item.subtitle } : onSelect ? { note: 'Select to open policy' } : {}),
       };
     },
     mark: (i) => (
@@ -550,8 +550,8 @@ export function RunwayCountdownChart({
       columns: [
         { label: 'Scope', align: 'left' },
         { label: 'Used', align: 'right' },
-        { label: '90% crossing', align: 'right' },
-        { label: 'Hard stop', align: 'right' },
+        { label: 'Downgrade ETA', align: 'right' },
+        { label: 'Limit ETA', align: 'right' },
         { label: 'Status', align: 'right' },
       ],
       rows: ordered.map((item) => {
@@ -592,7 +592,7 @@ export function RunwayCountdownChart({
           className="inline-block h-3 w-[2.5px] rounded-full"
           style={{ backgroundColor: 'var(--warn-fill)' }}
         />
-        90% downgrade
+        Downgrade threshold
       </span>
       <span className="inline-flex items-center gap-1.5">
         <span
@@ -600,7 +600,7 @@ export function RunwayCountdownChart({
           className="inline-block size-2.5 rounded-full"
           style={{ backgroundColor: 'var(--bad-fill)' }}
         />
-        100% hard stop
+        Hard stop
       </span>
     </div>
   ) : null;

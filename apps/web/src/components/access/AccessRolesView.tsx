@@ -89,7 +89,7 @@ function RoleCard({
   canOpenPeople: boolean;
 }) {
   const levels = PERMISSIONS.map((p) => p.resolve(entry).level);
-  const count = countOf(entry.activeUserCount, 'person', 'people');
+  const count = countOf(entry.activeUserCount, 'user', 'users');
   return (
     <Card
       span={4}
@@ -119,7 +119,7 @@ function RoleCard({
       <SplitBar
         className="mt-3.5"
         height={8}
-        label={`What the role ${formatRoleLabel(entry.role)} can do in ${PERMISSIONS.length} areas`}
+        label={`Permissions granted to ${formatRoleLabel(entry.role)} across ${PERMISSIONS.length} areas`}
         parts={LEVELS.map((l) => {
           const n = levels.filter((x) => x === l.id).length;
           return { id: l.id, label: l.label, color: l.color, value: n, display: `${n} of ${levels.length}` };
@@ -189,11 +189,11 @@ export function AccessRolesView() {
   return (
     <div className="space-y-[18px]" data-testid="roles-permissions-page">
       <Grid>
-        <Card span={12} label="How roles are given" testId="roles-posture-strip">
+        <Card span={12} label="Role provisioning posture" testId="roles-posture-strip">
           <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
             <dl className="flex flex-1 flex-wrap gap-x-6 gap-y-3.5">
               <Fact icon={KeyRound} label={describeSignIn(data.authPosture)} value={formatIdpProviderLabel(data.activeProvider)} />
-              <Fact icon={UserCog} label="Roles" value={managedHere ? 'This console' : 'Sign-in groups'} />
+              <Fact icon={UserCog} label="Roles" value={managedHere ? 'Managed in console' : 'Identity provider groups'} />
               <Fact
                 icon={UserMinus}
                 label="Offboarding"
@@ -249,11 +249,11 @@ export function AccessRolesView() {
           flush
           icon={Table2}
           title="Permissions"
-          info="The server checks these permissions on every request."
+          info="Permissions are enforced on every API request."
           testId="roles-permissions-matrix-card"
           action={<Legend className="hidden lg:flex" items={LEVELS} />}
         >
-          <Table bare label="What each role can do" minWidth={980} testId="roles-permissions-table">
+          <Table bare label="Role permissions matrix" minWidth={980} testId="roles-permissions-table">
             <thead>
               <tr>
                 <Th className="w-[26%]">Area</Th>
@@ -289,7 +289,7 @@ export function AccessRolesView() {
           icon={ShieldCheck}
           tone="good"
           title="Built-in safeguards"
-          info="The server enforces them, so no single account can bypass an approval or change its own limits."
+          info="Enforced automatically so no single account can bypass approvals or modify its own spending limits."
           testId="roles-sod-card"
         >
           <ul className="grid gap-x-8 gap-y-1 md:grid-cols-2">

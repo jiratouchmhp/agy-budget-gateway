@@ -59,7 +59,7 @@ export function Lever({
           ) : null}
           <input
             id={id}
-            aria-label={typeof label === 'string' ? undefined : 'Monthly limit per person'}
+            aria-label={typeof label === 'string' ? undefined : 'Monthly limit per user'}
             aria-valuetext={display}
             type="range"
             min={min}
@@ -74,7 +74,7 @@ export function Lever({
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-small text-mid">
         <span className="min-w-0">{children ?? (today ? today.label : null)}</span>
         <span className={savesUsd > 0 ? 'font-mono-tabular font-semibold text-good' : 'text-muted'}>
-          {savesUsd > 0 ? `saves ${formatMoney(savesUsd)}` : 'no effect'}
+          {savesUsd > 0 ? `Saves ${formatMoney(savesUsd)}` : 'No change'}
         </span>
       </div>
     </div>

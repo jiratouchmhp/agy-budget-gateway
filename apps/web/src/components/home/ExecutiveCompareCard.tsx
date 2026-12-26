@@ -306,7 +306,7 @@ export function computeTrajectoryMetrics(
       momBasis = `Projected vs ${formatMonthShort(prev.month, false)}`;
     } else if (home.changes.previousPeriodUsd > 0) {
       momDeltaPct = (home.changes.totalDeltaUsd / home.changes.previousPeriodUsd) * 100;
-      momBasis = 'Same-day MTD pace';
+      momBasis = 'Month-to-date pace';
     } else if (prev && priorPrev && priorPrev.spendUsd > 0) {
       momDeltaPct = ((prev.spendUsd - priorPrev.spendUsd) / priorPrev.spendUsd) * 100;
       momBasis = `${formatMonthShort(prev.month, false)} vs ${formatMonthShort(priorPrev.month, false)}`;
@@ -563,7 +563,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
     [home, tree],
   );
   const canCompare = compareScopeType !== null && candidates.length >= 2;
-  const compareLabel = compareScopeType === 'team' ? 'Compare teams' : 'Compare units';
+  const compareLabel = compareScopeType === 'team' ? 'Compare teams' : 'Compare business units';
   const unitNounPlural = compareScopeType === 'team' ? 'teams' : 'business units';
   const unitNounSingular = compareScopeType === 'team' ? 'team' : 'business unit';
 
@@ -820,11 +820,11 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
     if (trajectoryMetrics.annualizedRunRateUsd > 0) {
       const paceText =
         trajectoryMetrics.momDeltaPct !== null
-          ? `, ${formatSignedPct(trajectoryMetrics.momDeltaPct)} MoM (${trajectoryMetrics.momBasis.toLowerCase()})`
+          ? `, ${formatSignedPct(trajectoryMetrics.momDeltaPct)} month-over-month (${trajectoryMetrics.momBasis.toLowerCase()})`
           : '';
       return `Annualized run-rate is **${formatMoney(trajectoryMetrics.annualizedRunRateUsd)}**${paceText}.`;
     }
-    return `Monthly spend and ${isPerson ? 'active days' : 'active developer'} trajectory over the last ${trajectoryWindow} months.`;
+    return `Monthly spend and ${isPerson ? 'active days' : 'active user'} trajectory over the last ${trajectoryWindow} months.`;
   }, [mode, compareLoad.data, unitNounPlural, trajectoryMetrics, isPerson, trajectoryWindow]);
 
   const showSingleScopeNote =
@@ -872,12 +872,12 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
       wide
       icon={BarChart3}
       tone="blue"
-      title={mode === 'compare' ? `Executive comparison · ${compareLabel}` : 'Executive trajectory'}
+      title={mode === 'compare' ? compareLabel : 'Spend and adoption trajectory'}
       finding={cardFinding}
       info={
         mode === 'compare'
-          ? `Compares up to ${MAX_COMPARE_SCOPES} ${unitNounPlural} side by side. Pace Ratio compares budget utilization against elapsed time (1.00× is right on budget pace). Click any row to drill into that ${unitNounSingular}.`
-          : 'Bars show settled monthly spend (left axis) and the line tracks distinct active developers per month (right axis). Annualized run-rate scales the projected current month-end spend by 12.'
+          ? `Compares up to ${MAX_COMPARE_SCOPES} ${unitNounPlural} side by side. Pace ratio compares budget utilization against elapsed time (1.00× is on budget pace). Select any row to drill into that ${unitNounSingular}.`
+          : 'Bars show settled monthly spend (left axis) and the line tracks distinct active users per month (right axis). Annualized run-rate scales the projected current month-end spend by 12.'
       }
       action={
         <Segmented
@@ -911,7 +911,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
             <EmptyArt
               size="sm"
               title="No multi-month history yet"
-              detail="Monthly spend bars, annualized run-rate, and active developer trends appear here once requests are recorded."
+              detail="Monthly spend bars, annualized run-rate, and active user trends appear here once requests are recorded."
             />
           ) : (
             <>
@@ -928,7 +928,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                 </div>
 
                 <div className="rounded-xl border border-line bg-paper/70 px-3.5 py-2.5">
-                  <p className="text-caption font-medium text-mid">MoM spend pace</p>
+                  <p className="text-caption font-medium text-mid">Month-over-month spend</p>
                   <div className="mt-0.5 flex flex-wrap items-center gap-2">
                     <p className="font-mono-tabular text-title font-semibold text-secondary-ink">
                       {trajectoryMetrics.momDeltaPct !== null
@@ -965,21 +965,21 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
 
                 <div className="rounded-xl border border-line bg-paper/70 px-3.5 py-2.5">
                   <p className="text-caption font-medium text-mid">
-                    {isPerson ? 'Active days (latest mo)' : 'Active developers (latest mo)'}
+                    {isPerson ? 'Active days (latest month)' : 'Active users (latest month)'}
                   </p>
                   <p className="mt-0.5 font-mono-tabular text-title font-semibold text-secondary-ink">
                     <CountUp value={trajectoryMetrics.latestActiveCount} format={formatCount} />
                   </p>
                   <p className="mt-0.5 font-mono-tabular text-caption text-muted">
                     {trajectoryMetrics.spendPerActiveDevUsd !== null
-                      ? `${formatMoney(trajectoryMetrics.spendPerActiveDevUsd)} / active dev`
+                      ? `${formatMoney(trajectoryMetrics.spendPerActiveDevUsd)} / active user`
                       : `Peak ${formatCount(trajectoryMetrics.peakActiveCount)} in window`}
                   </p>
                 </div>
               </div>
 
               <DualAxisChart
-                label={`${trajectoryWindow}-month spend and ${isPerson ? 'active days' : 'active developers'}`}
+                label={`${trajectoryWindow}-month spend and ${isPerson ? 'active days' : 'active users'}`}
                 height={276}
                 x={trajectoryPoints.map((p) => p.shortLabel)}
                 titles={trajectoryPoints.map((p) => p.fullLabel)}
@@ -993,7 +993,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                 }}
                 right={{
                   id: 'active-devs',
-                  label: isPerson ? 'Active days' : 'Active developers',
+                  label: isPerson ? 'Active days' : 'Active users',
                   values: trajectoryPoints.map((p) =>
                     isPerson ? p.activeDays : p.activeDevelopers,
                   ),
@@ -1005,7 +1005,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                   showCapLine && monthlyCap !== null
                     ? {
                         value: monthlyCap,
-                        label: `Monthly cap ${formatMoneyShort(monthlyCap)}`,
+                        label: `Monthly limit ${formatMoneyShort(monthlyCap)}`,
                         axis: 'left',
                         color: 'var(--warn-fill)',
                       }
@@ -1015,7 +1015,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                   columns: [
                     { label: 'Month' },
                     { label: 'Spend', align: 'right' },
-                    { label: isPerson ? 'Active days' : 'Active developers', align: 'right' },
+                    { label: isPerson ? 'Active days' : 'Active users', align: 'right' },
                     { label: 'Requests', align: 'right' },
                   ],
                   rows: trajectoryPoints.map((p) => [
@@ -1037,7 +1037,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
               <Info className="size-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
               <span>
                 {candidates.length === 0
-                  ? `No ${unitNounPlural} configured yet — add at least two ${unitNounPlural} to unlock side-by-side comparison.`
+                  ? `No ${unitNounPlural} configured yet — add at least two ${unitNounPlural} to enable side-by-side comparison.`
                   : `Only 1 ${unitNounSingular} (${candidates[0].name}) in this scope — add a second ${unitNounSingular} to compare ${unitNounPlural} side by side.`}
               </span>
             </div>
@@ -1191,10 +1191,10 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                   </h3>
                   <p className="text-caption text-muted">
                     {compareWindow === 'mtd'
-                      ? 'Budget % and Pace Ratio measured against current billing month cap'
+                      ? 'Budget used and pace ratio measured against the current billing month limit'
                       : compareWindow === '30d'
-                        ? 'Budget % and Pace Ratio measured against 1× monthly cap'
-                        : `Budget % and Pace Ratio show average monthly burn across ${compareWindow} vs monthly cap`}
+                        ? 'Budget used and pace ratio measured against 1× monthly limit'
+                        : `Budget used and pace ratio show average monthly spend across ${compareWindow} vs. monthly limit`}
                   </p>
                 </div>
 
@@ -1219,42 +1219,42 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                         sorted={sortKey === 'budget' ? sortDir : null}
                         onSort={() => toggleSort('budget')}
                       >
-                        Budget %
+                        Budget used
                       </Th>
                       <Th
                         align="right"
                         sorted={sortKey === 'pace' ? sortDir : null}
                         onSort={() => toggleSort('pace')}
                       >
-                        Pace Ratio
+                        Pace ratio
                       </Th>
                       <Th
                         align="right"
                         sorted={sortKey === 'cache' ? sortDir : null}
                         onSort={() => toggleSort('cache')}
                       >
-                        Cache Hit %
+                        Cache hit rate
                       </Th>
                       <Th
                         align="right"
                         sorted={sortKey === 'adoption' ? sortDir : null}
                         onSort={() => toggleSort('adoption')}
                       >
-                        Adoption %
+                        Adoption rate
                       </Th>
                       <Th
                         align="right"
                         sorted={sortKey === 'perDev' ? sortDir : null}
                         onSort={() => toggleSort('perDev')}
                       >
-                        $/Active Dev
+                        Spend / active user
                       </Th>
                       <Th
                         align="right"
                         sorted={sortKey === 'error' ? sortDir : null}
                         onSort={() => toggleSort('error')}
                       >
-                        Error %
+                        Error rate
                       </Th>
                     </tr>
                   </thead>
@@ -1312,14 +1312,14 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                                 tone={pace.budgetTone}
                                 title={
                                   card.effectiveLimitUsd !== null
-                                    ? `Monthly cap: ${formatMoney(card.effectiveLimitUsd)}`
+                                    ? `Monthly limit: ${formatMoney(card.effectiveLimitUsd)}`
                                     : undefined
                                 }
                               >
                                 {formatPctCompact(pace.budgetPct)}
                               </Chip>
                             ) : (
-                              <span className="text-caption text-muted">No cap</span>
+                              <span className="text-caption text-muted">Uncapped</span>
                             )}
                           </td>
                           <td className="text-right font-mono-tabular">
@@ -1339,7 +1339,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                           </td>
                           <td
                             className="text-right font-mono-tabular text-ink"
-                            title={`${formatCount(card.activeUsersCount)} of ${formatCount(card.provisionedUsersCount)} provisioned developers active`}
+                            title={`${formatCount(card.activeUsersCount)} of ${formatCount(card.provisionedUsersCount)} active users`}
                           >
                             {card.provisionedUsersCount > 0 ? (
                               <>

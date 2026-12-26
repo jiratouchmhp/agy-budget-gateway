@@ -41,26 +41,26 @@ export function TrendCell({ trends, id, name, color, className = 'w-[72px] min-[
 }
 
 export function StatusChip({ usedPct, capUsd, outlook, limits }: { usedPct: number; capUsd: number | null; outlook?: ChildSpendRow; limits: Limits }) {
-  if (capUsd === null) return <Chip>No cap</Chip>;
-  if (usedPct >= limits.stop) return <Chip tone="bad">Cap reached</Chip>;
+  if (capUsd === null) return <Chip>Uncapped</Chip>;
+  if (usedPct >= limits.stop) return <Chip tone="bad">Limit reached</Chip>;
   if (outlook?.stopsOn)
     return (
       <Chip tone="warn" icon={Clock}>
-        Full on {dayAndMonth(outlook.stopsOn)}
+        Exhausts {dayAndMonth(outlook.stopsOn)}
       </Chip>
     );
-  if (usedPct >= limits.cheaper) return <Chip tone="hot">Close to the cap</Chip>;
+  if (usedPct >= limits.cheaper) return <Chip tone="hot">Near limit</Chip>;
   if (outlook?.cheaperFrom)
     return (
       <Chip tone="warn" icon={Shuffle}>
-        Cheaper from {dayAndMonth(outlook.cheaperFrom)}
+        Est. downgrade {dayAndMonth(outlook.cheaperFrom)}
       </Chip>
     );
   if (usedPct >= limits.warn) return <Chip tone="warn">Past {Math.round(limits.warn)}%</Chip>;
   return <Chip tone="good">On track</Chip>;
 }
 
-const CAP_LABEL = { now: 'Cap used', month: 'Cap used', other: 'Cap used this month', filtered: 'Cap used by everything' } as const;
+const CAP_LABEL = { now: 'Limit used', month: 'Limit used', other: 'Limit used this month', filtered: 'Total limit used' } as const;
 
 const nameLink = 'inline-flex max-w-full items-center gap-1 rounded font-semibold text-secondary-ink hover:text-plot hover:underline max-sm:-my-2 max-sm:min-h-10';
 
@@ -199,12 +199,12 @@ export function ChildrenTable({
               ) : null}
               {people ? null : (
                 <td className="text-right font-mono-tabular whitespace-nowrap">
-                  {row.activeUsersCount === undefined ? 'Not known' : `${formatCount(row.activeUsersCount)} of ${formatCount(row.provisionedUsersCount ?? row.activeUsersCount)}`}
+                  {row.activeUsersCount === undefined ? '—' : `${formatCount(row.activeUsersCount)} of ${formatCount(row.provisionedUsersCount ?? row.activeUsersCount)}`}
                 </td>
               )}
               <td className="text-right font-mono-tabular whitespace-nowrap">
                 {formatCount(row.requestCount)}
-                {row.blockedCount > 0 ? <span className="block text-caption text-bad">{formatCount(row.blockedCount)} stopped</span> : null}
+                {row.blockedCount > 0 ? <span className="block text-caption text-bad">{formatCount(row.blockedCount)} blocked</span> : null}
               </td>
               <td className="text-right font-mono-tabular whitespace-nowrap text-mid">
                 {formatTokenCount(row.totalTokens)}
@@ -233,7 +233,7 @@ export function ModelsTable({ rows, trends, canViewRequests, footer }: { rows: r
           <Th align="right">Spend</Th>
           <Th align="right">Requests</Th>
           <Th align="right">Tokens</Th>
-          <Th align="right">From cache</Th>
+          <Th align="right">Cache hit rate</Th>
         </tr>
       </thead>
       <tbody>
@@ -265,7 +265,7 @@ export function ModelsTable({ rows, trends, canViewRequests, footer }: { rows: r
             <td className="text-right font-mono-tabular font-semibold whitespace-nowrap text-secondary-ink">{formatMoney(m.totalUsd)}</td>
             <td className="text-right font-mono-tabular">{formatCount(m.requestCount)}</td>
             <td className="text-right font-mono-tabular text-mid">{formatTokenCount(m.totalTokens)}</td>
-            <td className="text-right font-mono-tabular text-mid">{m.totalInputTokens > 0 ? formatShare(m.cacheHitRatePct) : 'Not used'}</td>
+            <td className="text-right font-mono-tabular text-mid">{m.totalInputTokens > 0 ? formatShare(m.cacheHitRatePct) : '—'}</td>
           </tr>
         ))}
       </tbody>
@@ -333,7 +333,7 @@ export function AttributionTable({ label, rows }: { label: string; rows: readonl
           <Th className="w-[28%]">Share of spend</Th>
           <Th align="right">Spend</Th>
           <Th align="right">Requests</Th>
-          <Th align="right">Active people</Th>
+          <Th align="right">Active users</Th>
         </tr>
       </thead>
       <tbody>

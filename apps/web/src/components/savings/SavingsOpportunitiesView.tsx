@@ -31,10 +31,10 @@ import { RecommendationCards } from './RecommendationCards';
 import { UnusualSpendCard } from './UnusualSpendCard';
 
 const PART_LOOK: Partial<Record<FinOpsRecommendation['category'], { label: string; color: string }>> = {
-  prompt_cache: { label: 'Reuse prompts', color: 'var(--viz-1)' },
-  long_context: { label: 'Shorten prompts', color: 'var(--viz-2)' },
-  model_routing: { label: 'Use cheaper models', color: 'var(--viz-3)' },
-  thinking_tax: { label: 'Reduce reasoning', color: 'var(--viz-4)' },
+  prompt_cache: { label: 'Prompt caching', color: 'var(--viz-1)' },
+  long_context: { label: 'Long-context trimming', color: 'var(--viz-2)' },
+  model_routing: { label: 'Model routing', color: 'var(--viz-3)' },
+  thinking_tax: { label: 'Reasoning optimization', color: 'var(--viz-4)' },
 };
 
 function ListPriceCard({ usage }: { usage: Request<ExtendedTokenUsageAnalyticsResponse> }) {
@@ -46,9 +46,9 @@ function ListPriceCard({ usage }: { usage: Request<ExtendedTokenUsageAnalyticsRe
       wide
       icon={TrendingDown}
       tone="good"
-      title="List price vs paid"
+      title="List price vs. actual spend"
       finding={s ? (describeListPrice(s.totalUsd, saved) ?? 'No savings off list price yet.') : null}
-      info="The first column is the bill without savings. Reused prompts are read from the cache at a lower price. Requests near a cap move to a cheaper model."
+      info="Starts from list-price spend before discounts. Prompt caching serves repeated inputs at reduced rates, and auto-downgrade routes requests near limits to fallback models."
       action={
         s ? (
           <span data-testid="savings-already-realised" title={formatUsdSubtitle(saved, 0) ?? undefined}>
@@ -60,21 +60,21 @@ function ListPriceCard({ usage }: { usage: Request<ExtendedTokenUsageAnalyticsRe
       <Loaded request={usage} what="List price" height={284}>
         {({ summary }) => (
           <StepsChart
-            label="From list price to what you paid"
+            label="Spend bridge from list price to actual spend"
             height={244}
             steps={[
               { id: 'list', label: 'List price', value: summary.totalUsd + saved, kind: 'total', color: 'var(--viz-0)' },
-              { id: 'cache', label: 'Cache reuse', value: -summary.cacheSavingsUsd, kind: 'change', color: 'var(--good-fill)' },
-              { id: 'cheaper', label: 'Cheaper models', value: -summary.downgradeSavingsUsd, kind: 'change', color: 'var(--good-fill)' },
-              { id: 'paid', label: 'Paid', value: summary.totalUsd, kind: 'total', color: 'var(--viz-1)' },
+              { id: 'cache', label: 'Prompt cache', value: -summary.cacheSavingsUsd, kind: 'change', color: 'var(--good-fill)' },
+              { id: 'cheaper', label: 'Model downgrades', value: -summary.downgradeSavingsUsd, kind: 'change', color: 'var(--good-fill)' },
+              { id: 'paid', label: 'Actual spend', value: summary.totalUsd, kind: 'total', color: 'var(--viz-1)' },
             ]}
             table={{
               columns: ['Step', 'Amount'],
               rows: [
                 ['List price', formatMoney(summary.totalUsd + saved)],
-                ['Cache reuse', formatMoney(-summary.cacheSavingsUsd)],
-                ['Cheaper models', formatMoney(-summary.downgradeSavingsUsd)],
-                ['Paid', formatMoney(summary.totalUsd)],
+                ['Prompt cache', formatMoney(-summary.cacheSavingsUsd)],
+                ['Model downgrades', formatMoney(-summary.downgradeSavingsUsd)],
+                ['Actual spend', formatMoney(summary.totalUsd)],
               ],
             }}
           />
@@ -109,12 +109,12 @@ function PotentialCard({ efficiency, longRequests }: { efficiency: FinOpsEfficie
       wide
       icon={Sparkles}
       tone="good"
-      title="Still available"
+      title="Potential monthly savings"
       finding={total > 0 ? `**${amount} / month** combined.` : null}
-      info="The changes overlap, so together they are worth a little less than one by one."
+      info="Combined estimate accounts for overlapping optimizations so savings are not double-counted."
       action={
         <Link to={{ page: 'savings', view: 'plan' }} className="ledger-btn-secondary ledger-btn-sm">
-          Try it
+          Open planner
         </Link>
       }
     >
@@ -122,7 +122,7 @@ function PotentialCard({ efficiency, longRequests }: { efficiency: FinOpsEfficie
         <div className="flex flex-1 flex-wrap items-center gap-x-5 gap-y-3">
           <div className="w-[164px] shrink-0 max-sm:mx-auto">
             <DonutChart
-              label="Possible savings by change"
+              label="Estimated monthly savings by lever"
               height={164}
               parts={shown.map((p) => ({ id: p.id, label: p.label, value: p.usd, color: p.color }))}
               centre={
@@ -134,7 +134,7 @@ function PotentialCard({ efficiency, longRequests }: { efficiency: FinOpsEfficie
                   >
                     <CountUp value={total} format={(v) => formatMoney(total >= 100 ? Math.round(v) : v)} display={amount} />
                   </span>
-                  <span className="text-caption text-muted">a month</span>
+                  <span className="text-caption text-muted">per month</span>
                 </>
               }
             />
@@ -146,7 +146,7 @@ function PotentialCard({ efficiency, longRequests }: { efficiency: FinOpsEfficie
         </div>
       ) : (
         <div data-testid="savings-combined-potential" className="flex flex-1">
-          <EmptyArt size="sm" scene="done" title="Nothing large to save yet" detail={`A change is suggested once it saves ${formatMoney(1)} a month or more.`} />
+          <EmptyArt size="sm" scene="done" title="No significant savings opportunities" detail={`Recommendations appear when an optimization saves at least ${formatMoney(1)} per month.`} />
         </div>
       )}
     </Card>
@@ -170,9 +170,9 @@ function ModelCards({ efficiency }: { efficiency: FinOpsEfficiencyResponse }) {
           span={6}
           wide
           icon={Target}
-          title="Spend vs request share"
+          title="Spend vs. request share"
           finding={describeModelShare(models)}
-          info="Each circle is a model, and a larger circle means more spend. Above the line, a model takes more of the spend than of the requests."
+          info="Bubble size reflects total spend. Models above the diagonal account for a higher share of spend than request volume."
           action={
             <Link to={{ page: 'models' }} className={linkClass}>
               Models
@@ -195,7 +195,7 @@ function ModelCards({ efficiency }: { efficiency: FinOpsEfficiencyResponse }) {
               icon: <ModelVendorIcon provider={m.provider} modelId={m.modelId} size={14} />,
             }))}
             table={{
-              columns: ['Model', 'Requests', 'Spend share', 'Spend', 'Per 1M tokens', 'Reused', 'Reasoning'],
+              columns: ['Model', 'Request share', 'Spend share', 'Spend', 'Effective rate / 1M', 'Cache hit', 'Reasoning'],
               rows: models.map((m) => [
                 m.displayName,
                 formatPercent(m.requestSharePct),
@@ -214,9 +214,9 @@ function ModelCards({ efficiency }: { efficiency: FinOpsEfficiencyResponse }) {
           span={several ? 6 : 12}
           wide
           icon={DollarSign}
-          title="Price per 1M tokens"
+          title="Effective rate per 1M tokens"
           finding={describePriceSpread(priced.map((m) => ({ displayName: m.displayName, usdPer1m: m.effectiveUsdPer1mTokens })))}
-          info="What each model really cost you, after reused prompts and with your mix of short and long answers."
+          info="Effective blended rate per 1M tokens after cache discounts and observed input/output ratios."
           action={
             priced.length > 6 ? (
               <button type="button" onClick={() => setShowAllPrices((v) => !v)} className={linkClass}>
@@ -226,7 +226,7 @@ function ModelCards({ efficiency }: { efficiency: FinOpsEfficiencyResponse }) {
           }
         >
           <BarList
-            label="Real price per 1M tokens"
+            label="Effective rate per 1M tokens"
             items={shownPriced.map((m) => ({
               id: m.modelId,
               label: m.displayName,
@@ -287,7 +287,7 @@ export function SavingsOpportunitiesView({
       <div data-testid="savings-opportunities-view">
         <Grid>
           <Card label="Savings">
-            <EmptyArt title="No requests in this period" detail="Suggestions appear once people use models." />
+            <EmptyArt title="No requests in this period" detail="Recommendations appear once model usage is recorded." />
           </Card>
         </Grid>
       </div>
@@ -300,8 +300,8 @@ export function SavingsOpportunitiesView({
         <Grid>
           <Card label="Savings">
             <EmptyArt
-              title="Not enough usage yet to spot savings"
-              detail={`This period has ${totalRequests.toLocaleString('en-US')} ${totalRequests === 1 ? 'request' : 'requests'} (${formatMoney(totalSpendUsd)}). Savings ideas and model comparisons appear once your team sends more traffic.`}
+              title="Insufficient usage for savings analysis"
+              detail={`This period has ${totalRequests.toLocaleString('en-US')} ${totalRequests === 1 ? 'request' : 'requests'} (${formatMoney(totalSpendUsd)}). Recommendations and model comparisons appear once more traffic is recorded.`}
             />
           </Card>
         </Grid>

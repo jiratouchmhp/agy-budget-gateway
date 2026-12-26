@@ -61,7 +61,7 @@ export function StepProvider({ wizard }: { wizard: IdpWizard }) {
   const { form, set, showRank, providerChoice, iapProtected, localAuthEnabled } = wizard;
   return (
     <div className="space-y-5">
-      <div role="group" aria-label="Where people sign in" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div role="group" aria-label="Identity provider" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {PROVIDERS.map((p) => {
           const selected =
             p.id === providerChoice ||
@@ -95,8 +95,8 @@ export function StepProvider({ wizard }: { wizard: IdpWizard }) {
           id="wizard-source-name"
           testId="wizard-source-name"
           className={showRank ? 'sm:col-span-6' : 'sm:col-span-12'}
-          label="Name to show"
-          hint="People see it on the sign-in screen."
+          label="Display name"
+          hint="Shown to users on the sign-in screen."
           required
           minLength={2}
           maxLength={120}
@@ -110,13 +110,13 @@ export function StepProvider({ wizard }: { wizard: IdpWizard }) {
               id="wizard-source-role"
               testId="wizard-source-role"
               className="sm:col-span-4"
-              label="Order"
-              hint="The primary source wins when two disagree."
+              label="Precedence"
+              hint="The primary provider wins when two disagree."
               value={form.isPrimary ? 'primary' : 'secondary'}
               onChange={(next) => wizard.setPrimary(next === 'primary')}
               options={[
                 { value: 'primary', label: 'Primary source' },
-                { value: 'secondary', label: 'Second source' },
+                { value: 'secondary', label: 'Secondary source' },
               ]}
             />
             <Field
@@ -124,7 +124,7 @@ export function StepProvider({ wizard }: { wizard: IdpWizard }) {
               testId="wizard-source-priority"
               className="sm:col-span-2"
               label="Priority"
-              hint="Lower wins."
+              hint="Lower numbers take precedence."
               type="number"
               look="figures"
               min={1}

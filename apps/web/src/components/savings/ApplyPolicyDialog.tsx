@@ -90,10 +90,10 @@ export function ApplyPolicyDialog({
       Math.min(100, Math.round(Number(applyDowngradePct) || 90)),
     );
     if (!Number.isFinite(monthlyUsdLimit) || monthlyUsdLimit < 0) {
-      throw new Error('Monthly limit per person must be zero or a positive number.');
+      throw new Error('Monthly limit per user must be zero or a positive number.');
     }
     if (!id) {
-      throw new Error('Choose a unit or team to apply this policy to.');
+      throw new Error('Select a business unit or team.');
     }
     return {
       ...(kind === 'bu'
@@ -143,8 +143,8 @@ export function ApplyPolicyDialog({
       const count = res.updatedCount ?? res.affectedCount ?? res.affectedUserCount ?? 0;
       pushToast({
         variant: 'success',
-        title: `Policy applied to ${pluralize(count, 'person', 'people')}`,
-        description: `Monthly limit set to ${formatMoney(payload.monthlyUsdLimit)}, moving to a cheaper model at ${payload.downgradePct}%.`,
+        title: `Policy applied to ${pluralize(count, 'user', 'users')}`,
+        description: `Monthly limit set to ${formatMoney(payload.monthlyUsdLimit)}, downgrade threshold set to ${payload.downgradePct}%.`,
       });
       await reloadTree();
       onApplied();
@@ -160,7 +160,7 @@ export function ApplyPolicyDialog({
 
   return (
     <Dialog
-      title="Apply monthly cap policy"
+      title="Apply monthly limit policy"
       testId="whatif-apply-modal"
       busy={applySubmitting || previewLoading}
       onClose={onClose}
@@ -185,15 +185,15 @@ export function ApplyPolicyDialog({
             onClick={() => void handleConfirmApply()}
             className="ledger-btn-primary"
           >
-            {applySubmitting ? 'Applying…' : `Apply to ${pluralize(affectedPreviewCount, 'person', 'people')}`}
+            {applySubmitting ? 'Applying…' : `Apply to ${pluralize(affectedPreviewCount, 'user', 'users')}`}
           </button>
         </>
       }
     >
       <div className="space-y-4 text-body">
         <p className="text-small text-mid">
-          Choose who this monthly limit applies to. Daily limits stay unchanged, and you can
-          review the exact list of affected people before confirming.
+          Select who this monthly limit applies to. Daily limits remain unchanged, and you can
+          review affected users before confirming.
         </p>
 
         {applyError ? (
@@ -226,7 +226,7 @@ export function ApplyPolicyDialog({
               {buOptions.length > 0 ? <option value="bu">Business unit</option> : null}
               {teamOptions.length > 0 ? <option value="team">Team</option> : null}
               {scopeType === 'user' && scopeId ? (
-                <option value="user">Selected person ({scopeName})</option>
+                <option value="user">Selected user ({scopeName})</option>
               ) : null}
             </select>
           </div>
@@ -237,7 +237,7 @@ export function ApplyPolicyDialog({
                 ? 'Business unit'
                 : applyTargetKind === 'team'
                   ? 'Team'
-                  : 'Person'}
+                  : 'User'}
             </label>
             {applyTargetKind === 'bu' ? (
               <SearchableSelect
@@ -254,8 +254,8 @@ export function ApplyPolicyDialog({
                   label: b.name,
                   searchText: `${b.name} ${b.buId}`,
                 }))}
-                placeholder="Choose a unit…"
-                searchPlaceholder="Search units…"
+                placeholder="Select a business unit…"
+                searchPlaceholder="Search business units…"
               />
             ) : applyTargetKind === 'team' ? (
               <SearchableSelect
@@ -272,7 +272,7 @@ export function ApplyPolicyDialog({
                   label: `${t.buName} / ${t.name}`,
                   searchText: `${t.buName} ${t.name} ${t.teamId}`,
                 }))}
-                placeholder="Choose a team…"
+                placeholder="Select a team…"
                 searchPlaceholder="Search teams…"
               />
             ) : (
@@ -290,7 +290,7 @@ export function ApplyPolicyDialog({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label htmlFor="whatif-apply-monthly-cap" className="ledger-label">
-              Monthly limit per person (USD)
+              Monthly limit per user (USD)
             </label>
             <input
               id="whatif-apply-monthly-cap"
@@ -308,7 +308,7 @@ export function ApplyPolicyDialog({
           </div>
           <div>
             <label htmlFor="whatif-apply-downgrade-pct" className="ledger-label">
-              Move to cheaper model at (%)
+              Downgrade threshold (%)
             </label>
             <input
               id="whatif-apply-downgrade-pct"
@@ -328,10 +328,10 @@ export function ApplyPolicyDialog({
         </div>
 
         <p className="text-small text-muted">
-          This sets per-person monthly caps and the cheaper-model threshold only (model routing, prompt caching, and reasoning sliders are estimates).
+          Applies per-user monthly limits and the downgrade threshold only. Model routing, prompt caching, and reasoning sliders are estimates.
           {capSavingsUsd > 0 ? (
             <>
-              {' '}Estimated cap savings:{' '}
+              {' '}Estimated limit savings:{' '}
               <strong className="font-mono-tabular text-positive">
                 {formatMoney(capSavingsUsd)} / month
               </strong>.
@@ -350,16 +350,16 @@ export function ApplyPolicyDialog({
                 data-testid="whatif-affected-count"
                 className="font-mono-tabular font-semibold text-plot"
               >
-                {pluralize(affectedPreviewCount, 'person', 'people')} affected
+                {pluralize(affectedPreviewCount, 'user', 'users')} affected
               </span>
             </div>
 
             {(applyPreview.customCapsOverriddenCount ?? 0) > 0 ? (
               <p className="text-small text-status-alert">
-                {pluralize(applyPreview.customCapsOverriddenCount ?? 0, 'person', 'people')}{' '}
+                {pluralize(applyPreview.customCapsOverriddenCount ?? 0, 'user', 'users')}{' '}
                 {(applyPreview.customCapsOverriddenCount ?? 0) === 1
-                  ? 'currently has a custom cap that will be replaced.'
-                  : 'currently have custom caps that will be replaced.'}
+                  ? 'currently has a custom limit that will be replaced.'
+                  : 'currently have custom limits that will be replaced.'}
               </p>
             ) : null}
 
@@ -373,7 +373,7 @@ export function ApplyPolicyDialog({
                     <span className="font-medium text-ink">{u.displayName}</span>
                     <span className="shrink-0 font-mono-tabular text-mid">
                       {u.currentMonthlyUncapped
-                        ? 'No cap'
+                        ? 'Uncapped'
                         : formatMoney(u.currentMonthlyUsdLimit)}{' '}
                       →{' '}
                       <strong className="text-ink">{formatMoney(u.nextMonthlyUsdLimit)}</strong>
@@ -383,7 +383,7 @@ export function ApplyPolicyDialog({
               </ul>
             ) : (
               <p className="text-small text-muted">
-                No active people found in the selected scope.
+                No active users found in the selected scope.
               </p>
             )}
           </div>

@@ -41,8 +41,8 @@ import { useAuditFilters, usePage } from './useAuditFilters';
 const STATUSES: ReadonlyArray<{ id: TopUpStatus; label: string; color: string }> = [
   { id: 'approved', label: 'Approved', color: 'var(--good-fill)' },
   { id: 'rejected', label: 'Declined', color: 'var(--bad-fill)' },
-  { id: 'pending', label: 'Waiting', color: 'var(--viz-1)' },
-  { id: 'expired', label: 'Approved (ended)', color: 'var(--viz-0)' },
+  { id: 'pending', label: 'Pending', color: 'var(--viz-1)' },
+  { id: 'expired', label: 'Expired', color: 'var(--viz-0)' },
 ];
 
 const LATENCY_BUCKET_ORDER: ReadonlyArray<{ serverKey: string; label: string }> = [
@@ -73,10 +73,10 @@ export function describeServerRequestResults(statusCounts: Readonly<Record<strin
   const rejected = statusCounts.rejected ?? 0;
   const decided = approved + rejected;
   if (decided === 0) {
-    return waiting > 0 ? `**${waiting.toLocaleString('en-US')}** still waiting, none decided yet.` : null;
+    return waiting > 0 ? `**${waiting.toLocaleString('en-US')}** pending review; none decided yet.` : null;
   }
-  if (approved === decided) return 'Every decision was a **yes**.';
-  return `**${approved.toLocaleString('en-US')} of ${decided.toLocaleString('en-US')}** decisions were a yes.`;
+  if (approved === decided) return `All **${decided.toLocaleString('en-US')}** requests approved.`;
+  return `**${approved.toLocaleString('en-US')} of ${decided.toLocaleString('en-US')}** requests approved.`;
 }
 
 /** Summarizes server decision latency buckets cleanly. */
@@ -208,7 +208,7 @@ export function AuditRequestsView() {
         title: isRevoke
           ? `Revoked ${formatDisplayCurrency(req.approvedUsd ?? req.requestedUsd)} grant for ${req.scopeName}`
           : `Canceled request for ${req.scopeName}`,
-        description: isRevoke ? 'The extra budget was removed immediately.' : 'The waiting request was withdrawn.',
+        description: isRevoke ? 'The temporary budget top-up was removed immediately.' : 'The pending request was withdrawn.',
       });
       reload();
       refreshInbox();
@@ -232,7 +232,7 @@ export function AuditRequestsView() {
         ? [
             { id: 'approved', label: 'Approved', color: 'var(--good-fill)', values: topupsSeries.approvedCount },
             { id: 'rejected', label: 'Declined', color: 'var(--bad-fill)', values: topupsSeries.deniedCount },
-            { id: 'pending', label: 'Waiting', color: 'var(--viz-1)', values: topupsSeries.pendingCount },
+            { id: 'pending', label: 'Pending', color: 'var(--viz-1)', values: topupsSeries.pendingCount },
           ]
         : [],
     [topupsSeries],
@@ -285,7 +285,7 @@ export function AuditRequestsView() {
     <div className="space-y-[18px]" data-testid="audit-requests-view">
       <AuditTopRow filters={filters}>
         <Link to={{ page: 'inbox', params: { kind: 'request' } }} className={`${linkClass} text-small`}>
-          {waiting > 0 ? `${waiting.toLocaleString('en-US')} waiting in Inbox` : 'Open Inbox'}
+          {waiting > 0 ? `${waiting.toLocaleString('en-US')} pending in Inbox` : 'Open Inbox'}
         </Link>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <a
@@ -300,12 +300,12 @@ export function AuditRequestsView() {
           <RefreshButton loading={list.loading || seriesLoad.loading} onClick={reload} />
           {canRequest ? (
             <button type="button" data-testid="btn-new-topup-request" onClick={() => setDrawerMode('request')} className="ledger-btn-secondary">
-              Request more budget
+              Request budget top-up
             </button>
           ) : null}
           {canIssueEmergency ? (
             <button type="button" data-testid="btn-emergency-topup" onClick={() => setDrawerMode('emergency')} className="ledger-btn-primary">
-              Grant emergency budget
+              Grant budget top-up
             </button>
           ) : null}
         </div>
@@ -326,7 +326,7 @@ export function AuditRequestsView() {
                 filters={filters}
                 action={metricToggle}
                 finding={topupsSeries ? describeRecordDays(days, byDayCount, 'request', 'requests') : null}
-                info="Exact server counts across the selected period. Switch to Dollar volume ($) to compare requested vs approved budget grants."
+                info="Covers all requests in the selected period. Switch to Dollar volume ($) to compare requested vs. approved budget grants."
                 loading={seriesLoad.loading}
                 error={chartError}
                 onRetry={seriesLoad.reload}
@@ -385,10 +385,10 @@ export function AuditRequestsView() {
             <Card
               span={3}
               icon={CircleCheckBig}
-              title="How they ended"
+              title="Request outcomes"
               testId="topups-status-donut-card"
               finding={topupsSeries ? describeServerRequestResults(statusCounts) : null}
-              info="Exact server totals across the selected period. Expired means the extra budget has run out."
+              info="Covers all requests in the selected period. Expired indicates a temporary budget top-up whose duration has ended."
             >
               {chartError ? (
                 <LoadError what="Request outcomes" detail={chartError} onRetry={seriesLoad.reload} />
@@ -398,7 +398,7 @@ export function AuditRequestsView() {
                 ) : (
                   <DonutList
                     size={128}
-                    label="Budget requests by result"
+                    label="Budget requests by outcome"
                     parts={STATUSES.map((s) => ({ ...s, value: statusCounts[s.id] ?? 0 }))}
                     centre={
                       <>
@@ -420,20 +420,20 @@ export function AuditRequestsView() {
             <Card
               span={3}
               icon={Clock}
-              title="Time to a decision"
+              title="Decision time"
               testId="topups-decision-latency-card"
               finding={topupsSeries ? describeServerLatencyFinding(latencyBuckets) : null}
-              info="Exact server distribution from asking to the answer, for every decided request in the selected period."
+              info="Time elapsed from submission to approval or decline for decided requests in the selected period."
             >
               {chartError ? (
                 <LoadError what="Decision latency" detail={chartError} onRetry={seriesLoad.reload} />
               ) : !topupsSeries ? (
                 <Skeleton className="h-[240px] w-full" />
               ) : decidedCount === 0 ? (
-                <EmptyArt size="sm" title="Nothing decided yet" />
+                <EmptyArt size="sm" title="No decided requests yet" />
               ) : (
                 <div className="my-auto">
-                  <BarList label="Decisions by how long they took" items={latencyBuckets} />
+                  <BarList label="Decisions by review duration" items={latencyBuckets} />
                 </div>
               )}
             </Card>
@@ -450,22 +450,22 @@ export function AuditRequestsView() {
               ? `**${countOf(total, 'request', 'requests')}**${hasAnyFilter ? ' match' : ', newest first'}.`
               : null
           }
-          info="All charts and table totals are computed on the server across the full selected date range."
+          info="Covers all budget requests across the selected date range."
         >
           {isEmpty ? null : (
             <FilterRow filters={filters}>
               <SearchBox
                 value={q}
                 onChange={(next) => filters.set({ q: next || undefined })}
-                label="Search budget requests by person, scope, or reason"
-                placeholder="Search person or reason…"
+                label="Search budget requests by user, scope, or reason"
+                placeholder="Search user or reason…"
               />
               <FilterSelect
                 label="Filter budget requests by status"
                 value={status ?? ''}
                 options={[
                   { value: '', label: 'All requests' },
-                  { value: 'pending', label: 'Waiting for decision' },
+                  { value: 'pending', label: 'Pending' },
                   { value: 'approved', label: 'Approved' },
                   { value: 'rejected', label: 'Declined' },
                   { value: 'expired', label: 'Expired' },
@@ -494,12 +494,12 @@ export function AuditRequestsView() {
           ) : rows.length === 0 ? (
             <EmptyArt
               scene={isEmpty ? 'list' : 'search'}
-              title={isEmpty ? 'No budget requests yet' : 'Nothing matches these filters'}
-              detail={isEmpty ? 'When someone asks for more budget, the request and its answer appear here.' : undefined}
+              title={isEmpty ? 'No budget requests yet' : 'No requests match these filters'}
+              detail={isEmpty ? 'Budget top-up requests and their approval decisions appear here.' : undefined}
               action={
                 isEmpty && canRequest ? (
                   <button type="button" onClick={() => setDrawerMode('request')} className="ledger-btn-secondary">
-                    Request more budget
+                    Request budget top-up
                   </button>
                 ) : undefined
               }
@@ -566,8 +566,8 @@ export function AuditRequestsView() {
           <div className="space-y-4">
             <p className="text-body text-mid">
               {confirmTarget.status === 'approved'
-                ? `This removes the temporary ${formatDisplayCurrency(grantUsd)} increase for ${confirmTarget.scopeName} immediately.`
-                : `This withdraws the waiting request for ${confirmTarget.scopeName}.`}
+                ? `This removes the temporary ${formatDisplayCurrency(grantUsd)} budget top-up for ${confirmTarget.scopeName} immediately.`
+                : `This withdraws the pending request for ${confirmTarget.scopeName}.`}
             </p>
             <div>
               <label htmlFor="revoke-grant-reason" className="ledger-label">

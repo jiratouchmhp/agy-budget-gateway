@@ -30,21 +30,21 @@ export function normalWeekday(days: readonly ActiveDay[]): number | null {
 
 export function describeSpread(activeUsers: number, people: number): Finding {
   const pct = wholePercent(activeUsers, people);
-  return pct === null ? null : `**${pct}%** used it in the last 7 days.`;
+  return pct === null ? null : `**${pct}%** of provisioned users were active in the last 7 days.`;
 }
 
 export function describeActiveDays(days: readonly ActiveDay[]): Finding {
   const weekday = normalWeekday(days);
   const weekend = median(days.filter((d) => isWeekend(d.date)).map((d) => d.activeUsers));
   if (weekday === null || weekday < 5) return null;
-  if (weekend === null) return `About **${weekday.toLocaleString('en-US')} people** on a normal weekday.`;
-  return `About **${weekday.toLocaleString('en-US')} people** on a weekday and ${Math.round(weekend).toLocaleString('en-US')} at the weekend.`;
+  if (weekend === null) return `Typical weekday: **${weekday.toLocaleString('en-US')} active users**.`;
+  return `Typical weekday: **${weekday.toLocaleString('en-US')} active users** (${Math.round(weekend).toLocaleString('en-US')} on weekends).`;
 }
 
-/** Needs at least ten people, because one in ten of fewer is nobody. */
+/** Needs at least ten active users to compute a meaningful top-10% share. */
 export function describeConcentration(activeUsers: number, topTenthSpendPct: number): Finding {
   if (activeUsers < 10) return null;
-  return `**1 in 10 people** makes **${Math.round(topTenthSpendPct)}%** of it.`;
+  return `The **top 10% of users** account for **${Math.round(topTenthSpendPct)}%** of total spend.`;
 }
 
 export interface ScopeAdoption {
@@ -59,30 +59,30 @@ export function describeScopes(rows: readonly ScopeAdoption[]): Finding {
   const waiting = rows.filter((r) => r.people > 0 && r.activeUsers === 0);
   if (waiting.length > 0 && waiting.length < rows.length) {
     return waiting.length === 1
-      ? `**${waiting[0].name}** has not started yet.`
-      : `**${waiting.length} of ${rows.length}** have not started yet.`;
+      ? `**${waiting[0].name}** has no active usage yet.`
+      : `**${waiting.length} of ${rows.length}** groups have no active usage yet.`;
   }
   if (used.length < 2) return null;
   const costs = used.map((r) => r.usdPerActiveUser);
   const times = Math.max(...costs) / Math.min(...costs);
-  return times >= 1.5 ? `Spend per person differs by **${times.toFixed(1).replace(/\.0$/, '')} times**.` : null;
+  return times >= 1.5 ? `Spend per active user varies by **${times.toFixed(1).replace(/\.0$/, '')}×** across groups.` : null;
 }
 
 export function describeDepth(counts: { regular: number; occasional: number; notActive: number }): Finding {
   const total = counts.regular + counts.occasional + counts.notActive;
   if (total < 5) return null;
   const pct = wholePercent(counts.regular, total) ?? 0;
-  return pct > 0 ? `**${pct}%** use it a lot.` : 'Nobody uses it a lot yet.';
+  return pct > 0 ? `**${pct}%** of users are regular users.` : 'No regular users yet.';
 }
 
 export function describeAdoptionOutcomes(completed: number, ended: number): Finding {
   const pct = wholePercent(completed, completed + ended);
-  return pct === null || completed + ended < 5 ? null : `**${pct}%** of requests got an answer.`;
+  return pct === null || completed + ended < 5 ? null : `**${pct}%** of requests completed successfully.`;
 }
 
 export function describeToolCalls(calls: number, successPct: number): Finding {
   return calls > 0
-    ? `**${calls.toLocaleString('en-US')}** tool ${calls === 1 ? 'call' : 'calls'}, ${Math.round(successPct)}% succeeded.`
+    ? `**${calls.toLocaleString('en-US')}** tool ${calls === 1 ? 'call' : 'calls'} (${Math.round(successPct)}% success rate).`
     : null;
 }
 
@@ -91,19 +91,21 @@ export function describeMostFailingTool(tools: readonly { toolName: string; invo
   const enough = tools.filter((t) => t.invocations >= 20 && t.errorRatePct >= 1);
   if (enough.length === 0) return null;
   const top = enough.reduce((a, b) => (b.errorRatePct > a.errorRatePct ? b : a));
-  return `**${top.toolName}** fails most often, at ${Math.round(top.errorRatePct)}%.`;
+  return `**${top.toolName}** has the highest failure rate at **${Math.round(top.errorRatePct)}%**.`;
 }
 
 export function describeMcpServers(servers: readonly { mcpServer: string; invocations: number; shareOfMcpPct: number }[]): Finding {
   if (servers.length === 0) return null;
   const top = servers.reduce((a, b) => (b.invocations > a.invocations ? b : a));
   return servers.length === 1
-    ? `Only **${top.mcpServer}** is in use.`
-    : `**${top.mcpServer}** takes ${Math.round(top.shareOfMcpPct)}% of the calls.`;
+    ? `Only **${top.mcpServer}** is active.`
+    : `**${top.mcpServer}** accounts for **${Math.round(top.shareOfMcpPct)}%** of MCP calls.`;
 }
 
 export function describeClients(clients: readonly { label: string; people: number }[]): Finding {
   if (clients.length === 0) return null;
   const top = clients.reduce((a, b) => (b.people > a.people ? b : a));
-  return `**${top.label}** has the most people: ${countOf(top.people, 'person', 'people')}.`;
+  return clients.length === 1
+    ? `All active users (**${countOf(top.people, 'user', 'users')}**) use **${top.label}**.`
+    : `**${top.label}** is the most used client (${countOf(top.people, 'active user', 'active users')}).`;
 }

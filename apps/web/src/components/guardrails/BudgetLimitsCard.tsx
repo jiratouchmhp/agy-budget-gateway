@@ -230,15 +230,15 @@ export function BudgetLimitsCard({
       pushToast({
         variant: 'success',
         title: 'Budget limits saved',
-        description: `They now apply to ${inWords(next.changed.people, 'person', 'people')} and take effect within 15 seconds.`,
+        description: `Applied to ${inWords(next.changed.people, 'user')} and takes effect within 15 seconds.`,
       });
     } catch (err) {
       setAsking(false);
       const stale = err instanceof ApiError && err.status === 409;
       pushToast({
         variant: stale ? 'warning' : 'error',
-        title: stale ? 'Limits changed elsewhere' : 'Could not save the limits',
-        description: stale ? 'Loaded the latest limits so nothing is overwritten.' : err instanceof Error ? err.message : 'Save failed.',
+        title: stale ? 'Budget limits updated by another admin' : 'Could not save budget limits',
+        description: stale ? 'Loaded the latest limits to avoid overwriting recent changes.' : err instanceof Error ? err.message : 'Save failed.',
       });
       if (stale) onRetry();
     } finally {
@@ -247,8 +247,8 @@ export function BudgetLimitsCard({
   }
 
   const counts = data && rule ? peopleByLimit(data, rule) : null;
-  const cheaperName = cheaperOn ? 'Cheaper model' : 'Cheaper model (off)';
-  const stopName = watchOnly ? 'Stop (off)' : 'Stop';
+  const cheaperName = cheaperOn ? 'Auto-downgrade' : 'Auto-downgrade (off)';
+  const stopName = watchOnly ? 'Hard stop (off)' : 'Hard stop';
 
   return (
     <Card
@@ -256,10 +256,10 @@ export function BudgetLimitsCard({
       title="Budget limits"
       finding={data && rule ? describeBudgetLimits(data, rule) : null}
       testId="budget-limits-card"
-      info="Drag a marker, use the arrow keys, or type a number. The figures on the bar are people today, by how much of their own cap they used. A change reaches every unit, team and person whose budget follows these limits. Budgets with their own limits keep them. New budgets start at 70, 90 and 100%."
+      info="Drag a handle, use the arrow keys, or enter a percentage. Segment counts show current users by budget utilization. Changes apply to all business units, teams, and users inheriting default limits; custom overrides are preserved. Default thresholds for new budgets are 70%, 90%, and 100%."
       action={
         <>
-          {watchOnly ? <Chip tone="warn">Watch only</Chip> : null}
+          {watchOnly ? <Chip tone="warn">Monitor only</Chip> : null}
           {canEdit && dirty ? (
             <button type="button" onClick={() => data && setDraft(data.rule)} className="ledger-btn-secondary">
               Discard
@@ -316,7 +316,7 @@ export function BudgetLimitsCard({
               ))}
               {data.own.people + data.own.teams + data.own.units > 0 ? (
                 <span className="text-small text-muted sm:ml-auto">
-                  {inWords(data.own.people + data.own.teams + data.own.units, 'budget')} with other limits
+                  {inWords(data.own.people + data.own.teams + data.own.units, 'custom budget override')}
                 </span>
               ) : null}
             </div>
@@ -327,7 +327,7 @@ export function BudgetLimitsCard({
         <LimitsDialog
           data={data}
           rule={rule}
-          names={['Fine', 'Told', cheaperName, stopName]}
+          names={['Under limit', 'Alert', cheaperName, stopName]}
           saving={saving}
           onClose={() => setAsking(false)}
           onSave={() => void save()}
@@ -395,19 +395,19 @@ export function HistoricalBacktestStrip({
         <div className="mt-2.5 grid grid-cols-1 gap-3 border-t border-line/70 pt-2.5 sm:grid-cols-3">
           {/* 1. Users who would have hit alert / downgrade / hard stop */}
           <div className="min-w-0" data-testid="backtest-users-impact">
-            <p className="text-caption text-muted">Users hitting limits (30d)</p>
+            <p className="text-caption text-muted">Users reaching thresholds (30d)</p>
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-tabular text-small font-semibold text-ink">
               <span className="inline-flex items-center gap-1.5" title={`Users reaching ${rule.alertPct1}% alert`}>
                 <span aria-hidden="true" className="size-2 rounded-full bg-[var(--warn-fill)]" />
                 {summary.alertUsers.toLocaleString('en-US')} alert
               </span>
-              <span className="inline-flex items-center gap-1.5" title={`Users reaching ${rule.downgradePct}% cheaper model`}>
+              <span className="inline-flex items-center gap-1.5" title={`Users reaching ${rule.downgradePct}% auto-downgrade`}>
                 <span aria-hidden="true" className="size-2 rounded-full bg-[var(--hot-fill)]" />
-                {summary.downgradeUsers.toLocaleString('en-US')} cheaper
+                {summary.downgradeUsers.toLocaleString('en-US')} downgraded
               </span>
               <span className="inline-flex items-center gap-1.5" title={`Users reaching ${rule.hardStopPct}% hard stop`}>
                 <span aria-hidden="true" className="size-2 rounded-full bg-[var(--bad-fill)]" />
-                {summary.hardStopUsers.toLocaleString('en-US')} stop
+                {summary.hardStopUsers.toLocaleString('en-US')} hard-stopped
               </span>
             </div>
             <p className="mt-0.5 text-caption text-muted">
@@ -426,7 +426,7 @@ export function HistoricalBacktestStrip({
               <span className="font-semibold text-bad">
                 {summary.wouldBlockRequests.toLocaleString('en-US')}{' '}
                 <span className="font-sans font-normal text-mid">
-                  {isDirty ? 'would stop' : 'blocked'} ({summary.wouldBlockRequestsPct.toFixed(1)}%)
+                  {isDirty ? 'would block' : 'blocked'} ({summary.wouldBlockRequestsPct.toFixed(1)}%)
                 </span>
               </span>
             </div>
@@ -445,7 +445,7 @@ export function HistoricalBacktestStrip({
                   },
                   {
                     id: 'blocked',
-                    label: isDirty ? 'Would stop' : 'Blocked',
+                    label: isDirty ? 'Would block' : 'Blocked',
                     value: summary.wouldBlockRequests,
                     color: 'var(--bad-fill)',
                     display: summary.wouldBlockRequests.toLocaleString('en-US'),
@@ -480,7 +480,7 @@ export function HistoricalBacktestStrip({
               {isDirty
                 ? `Simulated cap savings: ${formatDisplayCurrency(summary.simulatedSavingsUsd)} (live: ${formatDisplayCurrency(summary.baselineSavingsUsd)})`
                 : summary.liveDowngradeSavingsUsd > 0
-                  ? `Plus ${formatDisplayCurrency(summary.liveDowngradeSavingsUsd)} saved via cheaper models`
+                  ? `Plus ${formatDisplayCurrency(summary.liveDowngradeSavingsUsd)} saved via fallback models`
                   : 'Matches current live limits'}
             </p>
           </div>
@@ -513,7 +513,7 @@ function LimitsDialog({
   const colors = ['var(--viz-1)', ...LIMITS.map((l) => l.color)];
   return (
     <Dialog
-      title="Change the limits for everyone?"
+      title="Update default budget limits?"
       icon={Users}
       tone={next[2] + next[3] > now[2] + now[3] ? 'warn' : 'blue'}
       size="lg"
@@ -532,20 +532,20 @@ function LimitsDialog({
       }
     >
       <p className="text-body text-mid">
-        This changes the budgets of <b className="font-semibold text-ink">{inWords(data.follow.people, 'person', 'people')}</b>,{' '}
-        {inWords(data.follow.teams, 'team')}, {inWords(data.follow.units, 'unit')} and the organization.
-        {own > 0 ? ` ${inWords(own, 'budget')} with other limits ${own === 1 ? 'keeps its' : 'keep their'} own.` : ''}
+        Updates budgets for <b className="font-semibold text-ink">{inWords(data.follow.people, 'user')}</b>,{' '}
+        {inWords(data.follow.teams, 'team')}, {inWords(data.follow.units, 'business unit')}, and the organization.
+        {own > 0 ? ` ${inWords(own, 'custom budget override')} will remain unchanged.` : ''}
         {data.peopleWithoutCap > 0
-          ? ` ${inWords(data.peopleWithoutCap, 'person', 'people')} without a personal cap ${data.peopleWithoutCap === 1 ? 'follows' : 'follow'} the budget of the team.`
+          ? ` ${inWords(data.peopleWithoutCap, 'user')} without an individual cap ${data.peopleWithoutCap === 1 ? 'follows' : 'follow'} the team budget.`
           : ''}
       </p>
       <table data-testid="budget-limits-effect" className="mt-4 w-full text-small">
         <thead>
           <tr className="text-left text-muted">
-            <th scope="col" className="pb-2 font-medium">People today</th>
-            <th scope="col" className="pb-2 text-right font-medium">From</th>
-            <th scope="col" className="pb-2 text-right font-medium">Now</th>
-            <th scope="col" className="pb-2 text-right font-medium">After</th>
+            <th scope="col" className="pb-2 font-medium">Limit tier</th>
+            <th scope="col" className="pb-2 text-right font-medium">Threshold</th>
+            <th scope="col" className="pb-2 text-right font-medium">Current users</th>
+            <th scope="col" className="pb-2 text-right font-medium">Projected users</th>
           </tr>
         </thead>
         <tbody className="font-mono-tabular">

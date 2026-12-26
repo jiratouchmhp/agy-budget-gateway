@@ -31,7 +31,7 @@ export function SettingsPage() {
       <PageBar
         title="Settings"
         scope="none"
-        note={unsaved > 0 ? <Chip tone="warn">{unsaved === 1 ? '1 unsaved card' : `${unsaved} unsaved cards`}</Chip> : null}
+        note={unsaved > 0 ? <Chip tone="warn">{unsaved === 1 ? '1 unsaved section' : `${unsaved} unsaved sections`}</Chip> : null}
       />
       <ViewTabs page="settings" views={views} active={view} />
 
@@ -39,8 +39,8 @@ export function SettingsPage() {
         <ReadOnlyNotice
           message={
             view === 'distribution'
-              ? 'You can view these settings and download the files for managed laptops of your unit.'
-              : 'You can view these settings. Organization admins can change them.'
+              ? 'Read-only view. You can inspect these settings and download managed device bundles for your business unit.'
+              : 'Read-only view. Organization admins can change these settings.'
           }
         />
       )}

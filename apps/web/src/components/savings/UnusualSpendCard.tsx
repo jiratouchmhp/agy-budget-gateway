@@ -21,7 +21,7 @@ const STATUS: Record<FinOpsAnomalyStatus, string> = {
   open: 'Open',
   acked: 'Acknowledged',
   resolved: 'Resolved',
-  false_positive: 'Not an issue',
+  false_positive: 'Dismissed',
 };
 
 function when(anomaly: FinOpsAnomaly, timeZone?: string): string {
@@ -53,8 +53,8 @@ function Compare({ observed, usual }: { observed: number; usual: number }) {
   );
   return (
     <span className="grid w-full max-w-[420px] gap-1">
-      {row('Spent', observed, 'var(--hot-fill)')}
-      {row('Usual', usual, 'var(--viz-0)')}
+      {row('Observed', observed, 'var(--hot-fill)')}
+      {row('Baseline', usual, 'var(--viz-0)')}
     </span>
   );
 }
@@ -110,8 +110,8 @@ export function UnusualSpendCard({
           const fresh = res.newlyDetectedCount ?? res.newlyDetected ?? 0;
           pushToast({
             variant: fresh > 0 ? 'warning' : 'success',
-            title: 'Spend check finished',
-            description: fresh > 0 ? `Found ${fresh} new unusual spend ${fresh === 1 ? 'event' : 'events'}.` : 'No new unusual spend was found.',
+            title: 'Anomaly check complete',
+            description: fresh > 0 ? `Detected ${fresh} new spend ${fresh === 1 ? 'anomaly' : 'anomalies'}.` : 'No new spend anomalies detected.',
           });
           if (fresh > 0) {
             refreshInbox();
@@ -120,9 +120,9 @@ export function UnusualSpendCard({
         }
       } catch (err) {
         if (signal?.aborted) return;
-        const message = err instanceof Error ? err.message : 'Unusual spend could not be loaded.';
+        const message = err instanceof Error ? err.message : 'Unable to load spend anomalies.';
         setError(message);
-        if (evaluate) pushToast({ variant: 'error', title: 'Spend check failed', description: message });
+        if (evaluate) pushToast({ variant: 'error', title: 'Anomaly check failed', description: message });
       } finally {
         if (!signal?.aborted) {
           setLoading(false);
@@ -185,16 +185,16 @@ export function UnusualSpendCard({
       wide
       icon={Activity}
       tone="warn"
-      title="Unusual spend"
-      finding={total > 0 && !error ? `**${total}** ${filter === 'open' ? 'open' : 'in total'}.` : null}
-      info="Days and hours that cost much more than usual for that team or person. Checked every hour."
+      title="Spend anomalies"
+      finding={total > 0 && !error ? `**${total}** ${filter === 'open' ? 'open' : 'total'}.` : null}
+      info="Hourly or daily spend spikes significantly above baseline. Evaluated hourly."
       action={
         <span className="flex flex-wrap items-center gap-2.5">
           <Link to={{ page: 'inbox', params: { kind: 'spend' } }} className={linkClass}>
             Inbox
           </Link>
           <Segmented
-            label="Filter unusual spend"
+            label="Filter spend anomalies"
             value={filter}
             onChange={setFilter}
             options={[
@@ -211,7 +211,7 @@ export function UnusualSpendCard({
               className="ledger-btn-secondary ledger-btn-sm"
             >
               <RefreshCw className={cn('size-3.5', checking && 'animate-spin')} strokeWidth={1.75} aria-hidden="true" />
-              {checking ? 'Checking…' : 'Check'}
+              {checking ? 'Checking…' : 'Run check'}
             </button>
           ) : null}
         </span>
@@ -219,11 +219,11 @@ export function UnusualSpendCard({
       testId="savings-anomalies-section"
     >
       {error ? (
-        <LoadError what="Unusual spend" detail={error} onRetry={() => void load(false)} />
+        <LoadError what="Spend anomalies" detail={error} onRetry={() => void load(false)} />
       ) : loading && items.length === 0 ? (
         <Skeleton className="h-[180px] w-full" />
       ) : items.length === 0 ? (
-        <EmptyArt size="sm" scene="done" title={filter === 'open' ? 'No open events' : 'No events so far'} detail="Spend is close to what is usual." />
+        <EmptyArt size="sm" scene="done" title={filter === 'open' ? 'No open anomalies' : 'No anomalies detected'} detail="Spend remains within expected baseline." />
       ) : (
         <ul className={cn('divide-y divide-line', total > PER_PAGE ? 'border-t border-line px-[18px]' : '-my-3')}>
           {items.map((a) => {
@@ -241,12 +241,12 @@ export function UnusualSpendCard({
               <div className="min-w-0 flex-[1_1_220px]">
                 <p className="flex flex-wrap items-center gap-2 text-small font-semibold text-ink">
                   {a.scopeName}
-                  <Chip tone={a.severity === 'critical' ? 'bad' : 'warn'}>{a.severity === 'critical' ? 'High' : 'Watch'}</Chip>
+                  <Chip tone={a.severity === 'critical' ? 'bad' : 'warn'}>{a.severity === 'critical' ? 'Critical' : 'Warning'}</Chip>
                   {a.status !== 'open' ? <Chip>{STATUS[a.status]}</Chip> : null}
                 </p>
                 <p className="mt-0.5 text-small text-mid">
-                  {a.anomalyType === 'hourly_runaway' ? '1h' : '1d'} · {when(a, efficiency.timezone)}
-                  {a.baselineUsd > 0 ? ` · ${(a.observedUsd / a.baselineUsd).toFixed(1)}× usual` : ''}
+                  {a.anomalyType === 'hourly_runaway' ? 'Hourly' : 'Daily'} · {when(a, efficiency.timezone)}
+                  {a.baselineUsd > 0 ? ` · ${(a.observedUsd / a.baselineUsd).toFixed(1)}× baseline` : ''}
                 </p>
               </div>
               <div className="flex flex-[1_1_300px]">
@@ -281,7 +281,7 @@ export function UnusualSpendCard({
           pageSize={PER_PAGE}
           total={total}
           totalPages={Math.ceil(total / PER_PAGE)}
-          itemLabel="events"
+          itemLabel="anomalies"
           onPageChange={(next) => setPaging({ listKey, page: next })}
         />
       ) : null}

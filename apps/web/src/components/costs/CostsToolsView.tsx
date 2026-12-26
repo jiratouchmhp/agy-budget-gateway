@@ -264,13 +264,13 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
               <thead>
                 <tr>
                   <Th>Time</Th>
-                  <Th>Person</Th>
+                  <Th>User</Th>
                   <Th>Tool</Th>
                   <Th>Source</Th>
-                  <Th>Result</Th>
+                  <Th>Outcome</Th>
                   <Th align="right">Duration</Th>
                   <Th align="right">Size</Th>
-                  <Th align="right">Details</Th>
+                  <Th align="right">Trace</Th>
                 </tr>
               </thead>
               <tbody>
@@ -287,7 +287,7 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                       ? `${formatTokenCount(ev.toolSchemaEstTokens)} schema`
                       : ev.argBytes
                         ? `${ev.argBytes.toLocaleString('en-US')} bytes`
-                        : 'Not measured';
+                        : '—';
                   return (
                     <tr
                       key={ev.eventId}
@@ -324,7 +324,7 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                       <td>
                         <ResultChip label={result.label} tone={result.tone} />
                       </td>
-                      <td className="text-right font-mono-tabular whitespace-nowrap">{ev.durationMs !== null ? formatLatency(ev.durationMs) : 'Not measured'}</td>
+                      <td className="text-right font-mono-tabular whitespace-nowrap">{ev.durationMs !== null ? formatLatency(ev.durationMs) : '—'}</td>
                       <td className="text-right font-mono-tabular whitespace-nowrap text-mid">{size}</td>
                       <td className="text-right whitespace-nowrap">
                         {ev.traceId ? (
@@ -336,10 +336,10 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                             }}
                             className="ledger-btn-secondary ledger-btn-sm"
                           >
-                            Timeline
+                            View trace
                           </button>
                         ) : (
-                          <span className="text-caption text-muted">No timeline</span>
+                          <span className="text-caption text-muted">—</span>
                         )}
                       </td>
                     </tr>

@@ -66,7 +66,7 @@ export function buildModelLatencyItems(
     .map((row) => ({
       id: row.modelId,
       label: modelNames?.get(row.modelId) ?? row.displayName ?? row.modelId,
-      subtitle: `${formatCount(row.requestCount)} reqs · ${formatPercent(row.availabilityPct, 1)} ok`,
+      subtitle: `${formatCount(row.requestCount)} requests · ${formatPercent(row.availabilityPct, 1)} available`,
       p50: metric === 'ttft' ? row.p50TtftMs : row.p50LatencyMs,
       p95: metric === 'ttft' ? row.p95TtftMs : row.p95LatencyMs,
       p99: metric === 'ttft' ? null : row.p99LatencyMs,
@@ -244,7 +244,7 @@ function describeCostSpeedFrontier(points: readonly QuadrantScatterPoint[]): str
   const fastEcon = points.filter((p) => p.x <= midX && p.y <= midY);
   if (fastEcon.length > 0) {
     const cheapest = [...fastEcon].sort((a, b) => a.y - b.y)[0];
-    return `**${cheapest.label}** leads the fast & economical quadrant at **${formatModelRate(cheapest.y)}**/1M and **${formatLatencyReadout(cheapest.x)}**.`;
+    return `**${cheapest.label}** leads the low-latency, cost-efficient quadrant at **${formatModelRate(cheapest.y)}**/1M and **${formatLatencyReadout(cheapest.x)}**.`;
   }
   const lowestCost = [...points].sort((a, b) => a.y - b.y)[0];
   return `**${lowestCost.label}** delivers the lowest effective rate at **${formatModelRate(lowestCost.y)}**/1M tokens.`;
@@ -467,14 +467,14 @@ export function ModelDeepDiveSection({
             span={6}
             wide
             icon={Compass}
-            title="Cost vs speed frontier"
+            title="Cost vs. latency frontier"
             finding={!reliabilityError ? describeCostSpeedFrontier(frontierPoints) : null}
             info={`Plots slowest 5% response time against effective cost per 1 million tokens for ${scopeCaption}. Larger bubbles indicate more requests. Select any bubble to inspect its catalog entry.`}
             testId="model-cost-speed-frontier-card"
           >
             {reliabilityError ? (
               <LoadError
-                what="Cost vs speed frontier"
+                what="Cost vs. latency frontier"
                 detail={reliabilityError}
                 onRetry={() => setAttempt((n) => n + 1)}
               />
@@ -488,7 +488,7 @@ export function ModelDeepDiveSection({
               />
             ) : (
               <QuadrantScatterChart
-                label="Model cost versus speed frontier"
+                label="Model cost versus latency frontier"
                 testId="model-cost-speed-scatter"
                 height={320}
                 points={frontierPoints}
@@ -502,7 +502,7 @@ export function ModelDeepDiveSection({
                   'Fast frontier',
                   'Expensive & slow',
                   'Fast & economical',
-                  'Slow economical',
+                  'Slow & economical',
                 ]}
                 onSelect={handleSelectModel}
               />

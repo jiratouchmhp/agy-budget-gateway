@@ -22,7 +22,7 @@ import { DonutChart, PeopleDots, formatMoney, formatPercentWhole } from '../viz'
 import { describeSpendRange, spendPresets, writeSpendRange, type SpendRange } from './peopleFilters';
 
 const CHART_HEIGHT = 184;
-const STATUS_WORDS = { healthy: 'Fine', alert: 'Close to cap', downgraded: 'Cheaper model', blocked: 'Stopped' } as const;
+const STATUS_WORDS = { healthy: 'On track', alert: 'Near limit', downgraded: 'Downgraded', blocked: 'Limit reached' } as const;
 
 /** Loads one thing for a card, and lets the card show its own error. */
 function useLoaded<T>(load: (signal: AbortSignal) => Promise<T>, key: string) {
@@ -71,7 +71,7 @@ function CapRing({ person, onSelect }: { person: DirectoryPerson; onSelect: (per
           total={100}
           format={formatPercentWhole}
           parts={[{ id: 'used', label: 'Used', value: Math.min(100, pct), color }]}
-          centre={<b className="text-body font-semibold text-ink">{uncapped ? 'No cap' : pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`}</b>}
+          centre={<b className="text-body font-semibold text-ink">{uncapped ? 'Uncapped' : pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`}</b>}
         />
       </span>
       <span className="mt-2 block truncate text-small font-semibold text-ink">{person.displayName}</span>
@@ -138,24 +138,24 @@ function NeedsALookCard({ scope, version, onSelect, onSeeAll, connectLink }: { s
       wide
       icon={Gauge}
       tone={look > 0 ? 'warn' : 'good'}
-      title="Who needs a look"
+      title="Users near limit"
       finding={data ? describePeopleNeedingALook(data.facets) : null}
-      info="Active people who have used the most of their personal cap this month. Select one to change the cap."
+      info="Active users who have used the most of their personal cap this month. Select one to edit their cap."
       testId="people-needs-look"
       action={
         look > 4 ? (
           <button type="button" data-testid="people-see-closest" onClick={onSeeAll} className={linkClass}>
-            See all
+            View all
           </button>
         ) : undefined
       }
     >
       {error ? (
-        <LoadError what="People close to a cap" detail={error} onRetry={retry} />
+        <LoadError what="Users near limit" detail={error} onRetry={retry} />
       ) : !data ? (
         <Skeleton className="h-[150px] w-full" />
       ) : data.items.length === 0 ? (
-        <EmptyArt size="sm" scene="list" title="No active people here" />
+        <EmptyArt size="sm" scene="list" title="No active users here" />
       ) : shown.length === 0 ? (
         <EmptyArt size="sm" scene="list" title="No personal caps set" />
       ) : (
@@ -193,34 +193,34 @@ function SpreadCard({ scope, version, range, onRange }: { scope: PeopleScope; ve
       span={7}
       wide
       icon={Users}
-      title="Every dot is a person"
+      title="Monthly spend distribution"
       finding={
         data && data.activeCount <= 1
           ? data.activeCount === 1
-            ? '1 active person this month.'
+            ? '1 active user this month.'
             : null
-          : `Further right means more spend this month.${finding ? ` ${finding}` : ''}`
+          : finding || 'Spend distribution across active users this month.'
       }
-      info="One dot for each person who used it this month. The large dots are the highest spenders. Select a group of dots or a range to filter the list below."
+      info="Each dot represents an active user this month; larger dots indicate the highest spenders. Select a cluster or range to filter the directory below."
       testId="people-spread"
     >
       {error ? (
-        <LoadError what="Spend by person" detail={error} onRetry={retry} />
+        <LoadError what="Spend by user" detail={error} onRetry={retry} />
       ) : !data ? (
         <Skeleton className="h-[232px] w-full" />
       ) : data.activeCount === 0 ? (
-        <EmptyArt size="sm" title="Nobody has used it this month" detail="A dot appears with each person’s first request." />
+        <EmptyArt size="sm" title="No active spend this month" detail="Spend distribution appears once users record activity." />
       ) : data.activeCount === 1 && data.top.length === 1 ? (
         <div className="my-auto flex flex-wrap items-center justify-between gap-4 rounded-xl bg-well/60 px-4 py-4">
           <div className="min-w-0">
             <p className="text-small font-semibold text-ink">{data.top[0].displayName}</p>
-            <p className="text-caption text-muted">Comparison dots appear once two or more people have spend.</p>
+            <p className="text-caption text-muted">Spend distribution appears once at least two users record activity.</p>
           </div>
           <p className="font-mono-tabular text-title font-semibold text-secondary-ink">{formatMoney(data.top[0].spendUsd)}</p>
         </div>
       ) : (
         <PeopleDots
-          label="People by spend this month"
+          label="Users by spend this month"
           height={CHART_HEIGHT}
           bins={bins}
           top={data.top}
@@ -242,7 +242,7 @@ function SpreadCard({ scope, version, range, onRange }: { scope: PeopleScope; ve
             ) : undefined
           }
           table={{
-            columns: ['Spend this month', 'People'],
+            columns: ['Spend this month', 'Users'],
             rows: bins.filter((b) => b.count > 0).map((b) => [`${formatMoney(b.fromUsd)} to ${formatMoney(b.toUsd)}`, b.count]),
           }}
         />

@@ -15,7 +15,13 @@ function parseOpenPath(openPath: string): RouteInput {
   return parseRoute(pathname, search ? `?${search}` : '') ?? { page: 'home' };
 }
 
-const FAILED = { approve: 'Approval did not go through', amount: 'Could not approve this amount', decline: 'Could not decline the request', acknowledge: 'Could not acknowledge this', resolve: 'Could not resolve this' };
+const FAILED = {
+  approve: 'Approval failed',
+  amount: 'Unable to approve custom amount',
+  decline: 'Unable to decline request',
+  acknowledge: 'Unable to acknowledge item',
+  resolve: 'Unable to resolve item',
+};
 
 /** The note for the audit log and the buttons this person may use. One set for every kind of item. */
 export function ItemActions({ detail, onCompleted }: { detail: InboxItemDetail; onCompleted: (opts: { reloadTree?: boolean }) => void }) {
@@ -44,10 +50,14 @@ export function ItemActions({ detail, onCompleted }: { detail: InboxItemDetail; 
       onCompleted({ reloadTree });
     } catch (err) {
       if (err instanceof ApiError && (err.status === 409 || err.status === 404)) {
-        pushToast({ variant: 'info', title: 'Someone else already decided this', description: 'The list is up to date again.' });
+        pushToast({
+          variant: 'info',
+          title: 'Already resolved',
+          description: 'Another administrator already acted on this item. The list has been refreshed.',
+        });
         onCompleted({ reloadTree: false });
       } else {
-        pushToast({ variant: 'error', title: FAILED[kind], description: err instanceof Error ? err.message : 'Try again in a moment.' });
+        pushToast({ variant: 'error', title: FAILED[kind], description: err instanceof Error ? err.message : 'Please try again.' });
       }
     } finally {
       setBusy(false);
@@ -61,7 +71,7 @@ export function ItemActions({ detail, onCompleted }: { detail: InboxItemDetail; 
       async () => {
         await decideTopUp(requestId, { decision: 'approved', approvedUsd, decisionNote: decisionNote.trim() || undefined });
         const usd = approvedUsd ?? item.amountUsd;
-        return { title: `Approved ${usd === null ? 'the request' : formatMoney(usd)} for ${name}`, description: 'The new cap is active now.' };
+        return { title: `Approved ${usd === null ? 'the request' : formatMoney(usd)} for ${name}`, description: 'The updated limit is now active.' };
       },
       true,
     );
@@ -74,7 +84,7 @@ export function ItemActions({ detail, onCompleted }: { detail: InboxItemDetail; 
     run(action, async () => {
       const res = await closeInboxItem(item.id, { action, note: note.trim() || undefined });
       return res.closed === 0
-        ? { title: 'Already closed', description: 'Someone else already closed this item.', info: true }
+        ? { title: 'Already resolved', description: 'Another reviewer already closed this item.', info: true }
         : { title: `${action === 'acknowledge' ? 'Acknowledged' : 'Resolved'}: ${item.title}` };
     });
 
@@ -104,7 +114,7 @@ export function ItemActions({ detail, onCompleted }: { detail: InboxItemDetail; 
               {item.amountUsd === null ? 'Approve' : `Approve ${formatMoney(item.amountUsd)}`}
             </button>
             <button type="button" disabled={busy} onClick={() => setOpen('amount')} className="ledger-btn-secondary">
-              Another amount
+              Custom amount
             </button>
             {canDecline ? (
               <button type="button" disabled={busy} onClick={() => setOpen('decline')} className="ledger-btn-secondary">

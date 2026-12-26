@@ -100,7 +100,7 @@ export function PeopleCsvImportDialog({
         description:
           res.skipped > 0
             ? `${res.created} added, ${res.updated} updated, ${res.skipped} skipped.`
-            : `${res.created} added and ${res.updated} updated. Caps are active right away.`,
+            : `${res.created} added and ${res.updated} updated. Caps are now active.`,
       });
       onImported();
       onClose();
@@ -236,26 +236,26 @@ export function PeopleCsvImportDialog({
               label="Rows in this file"
               height={10}
               parts={[
-                { id: 'add', label: 'Will add', value: preview.created, color: 'var(--good-fill)', display: String(preview.created) },
-                { id: 'update', label: 'Will update', value: preview.updated, color: 'var(--viz-1)', display: String(preview.updated) },
-                { id: 'skip', label: 'Skipped', value: preview.skipped, color: 'var(--warn-fill)', display: String(preview.skipped) },
+                { id: 'add', label: 'To add', value: preview.created, color: 'var(--good-fill)', display: String(preview.created) },
+                { id: 'update', label: 'To update', value: preview.updated, color: 'var(--viz-1)', display: String(preview.updated) },
+                { id: 'skip', label: 'To skip', value: preview.skipped, color: 'var(--warn-fill)', display: String(preview.skipped) },
               ]}
             />
             <div className="grid grid-cols-3 gap-4">
               <div>
-                <p className="text-caption text-muted">Will add</p>
+                <p className="text-caption text-muted">To add</p>
                 <p className="mt-0.5 font-mono-tabular text-title font-semibold text-positive">
                   {preview.created}
                 </p>
               </div>
               <div>
-                <p className="text-caption text-muted">Will update</p>
+                <p className="text-caption text-muted">To update</p>
                 <p className="mt-0.5 font-mono-tabular text-title font-semibold text-plot">
                   {preview.updated}
                 </p>
               </div>
               <div>
-                <p className="text-caption text-muted">Skipped</p>
+                <p className="text-caption text-muted">To skip</p>
                 <p
                   className={cn(
                     'mt-0.5 font-mono-tabular text-title font-semibold',
@@ -277,7 +277,7 @@ export function PeopleCsvImportDialog({
                 ))}
                 {preview.errors.length > 20 ? (
                   <p className="text-muted">
-                    And {preview.errors.length - 20} more skipped rows.
+                    {pluralize(preview.errors.length - 20, 'additional skipped row')}.
                   </p>
                 ) : null}
               </div>

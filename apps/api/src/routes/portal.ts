@@ -239,7 +239,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       if (idpConfig.unmappedUserPolicy === 'deny') {
         return reply.code(403).send({
           error:
-            'Your account is not in an authorized IdP group mapped to a team. Contact your organization administrator for access.',
+            'Your account is not in an authorized group linked to a team. Contact your organization administrator for access.',
           code: 'UNMAPPED_IDP_GROUP',
         });
       }
@@ -352,7 +352,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           (requestedEmail && requestedEmail.toLowerCase() !== authUser.email.toLowerCase())
         ) {
           return reply.code(403).send({
-            error: 'Cannot inspect another user portal profile without admin role',
+            error: 'Administrator permissions are required to view another user’s usage profile.',
             code: 'FORBIDDEN_USER_SCOPE',
           });
         }
@@ -398,13 +398,13 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       if (authUser?.role === 'bu_admin' && targetUser.userId !== authUser.userId) {
         if (targetUser.buId !== authUser.buId) {
           return reply.code(403).send({
-            error: 'BU admins can only inspect developer portal profiles within their own business unit',
+            error: 'Business unit admins can only view usage profiles within their own business unit.',
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
         if (targetUser.role === 'org_admin') {
           return reply.code(403).send({
-            error: 'BU admins cannot inspect an organization administrator portal profile',
+            error: 'Business unit admins cannot view an organization administrator’s usage profile.',
             code: 'FORBIDDEN_ROLE_ESCALATION',
           });
         }
@@ -967,11 +967,11 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           macosLinux: [
             `# Recommended ${clientVersionTag} zero-key setup (VS Code / Antigravity IDE VSIX or agy-connect CLI — zero static key on disk):`,
             `# Option A (IDE Extension): Install '${extensionPublisherId}' from ${publicEndpoints.setupBaseUrl}/extension.vsix and click "Sign In"`,
-            `# Option B (CLI ${clientVersionTag}): Enroll with ES256 + DPoP hardware-bound session:`,
+            `# Option B (CLI ${clientVersionTag}): Enroll with hardware-bound device sign-in:`,
             `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
             `agy-connect usage`,
             ``,
-            `# Or manual Phase 1 shell env vars (Testing / POC Only — dynamically scoped to your allowed models):`,
+            `# Or manual legacy static key shell env vars (Testing / POC Only — dynamically scoped to your allowed models):`,
             `export AGY_LLM_GATEWAY_URL="${gwHost}"`,
             `export AGY_LLM_GATEWAY_API_KEY="<PASTE_YOUR_PERSONAL_KEY>"`,
             `export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"`,
@@ -984,7 +984,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           windowsPowerShell: [
             `# Recommended ${clientVersionTag} zero-key setup (VS Code / Antigravity IDE VSIX or agy-connect CLI — zero static key on disk):`,
             `# Option A (IDE Extension): Install '${extensionPublisherId}' from ${publicEndpoints.setupBaseUrl}/extension.vsix and click "Sign In"`,
-            `# Option B (CLI ${clientVersionTag}): Enroll with ES256 + DPoP hardware-bound session:`,
+            `# Option B (CLI ${clientVersionTag}): Enroll with hardware-bound device sign-in:`,
             `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
             `agy-connect usage`,
             ``,
@@ -1022,7 +1022,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             2,
           ),
           phase2Helper: [
-            `# ${clientVersionTag} Zero-Key-Exposure ES256 + DPoP Broker (recommended):`,
+            `# ${clientVersionTag} hardware-bound device sign-in (recommended):`,
             `# Option A (Zero-Terminal): Install VS Code / Antigravity IDE VSIX (${extensionPublisherId}) from ${publicEndpoints.setupBaseUrl}/extension.vsix`,
             `# Option B (CLI Daemon): Run agy-connect ${clientVersionTag} local loopback proxy:`,
             `agy-connect login --broker "${publicEndpoints.brokerPublicUrl}"`,
@@ -1045,14 +1045,14 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     if (opsSettings.deploymentProfile === 'government_citizen') {
       return reply.code(403).send({
         error:
-          'Phase 1 static API keys are permanently disabled in Government / Citizen deployment profile. Use the Zero-Key-Exposure ES256 + DPoP broker.',
+          'Static personal API keys are disabled for this deployment profile. Connect your device using device sign-in instead.',
         code: 'CITIZEN_PROFILE_STATIC_KEYS_DISABLED',
       });
     }
     if (!opsSettings.allowPhase1StaticKeys) {
       return reply.code(403).send({
         error:
-          'Phase 1 static API keys (Testing / POC Only) are closed by organization policy. Use corporate mTLS workstation certificates managed by IT.',
+          'Static personal API keys are disabled by organization policy. Use device sign-in or IT-managed workstation certificates instead.',
         code: 'PHASE1_STATIC_KEYS_DISABLED',
       });
     }
@@ -1060,7 +1060,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     const authUser = getAuthenticatedUser(req);
     if (authUser && !isAdminRole(authUser.role) && input.userId !== authUser.userId) {
       return reply.code(403).send({
-        error: 'Cannot issue virtual keys for another user without admin role',
+        error: 'Administrator permissions are required to issue API keys for another user.',
         code: 'FORBIDDEN_USER_SCOPE',
       });
     }
@@ -1072,13 +1072,13 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     if (authUser?.role === 'bu_admin' && user.userId !== authUser.userId) {
       if (user.buId !== authUser.buId) {
         return reply.code(403).send({
-          error: 'BU admins can only issue virtual keys for users within their own business unit',
+          error: 'Business unit admins can only issue API keys for users within their own business unit.',
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
       if (user.role === 'org_admin') {
         return reply.code(403).send({
-          error: 'BU admins cannot issue virtual keys for an organization administrator',
+          error: 'Business unit admins cannot issue API keys for an organization administrator.',
           code: 'FORBIDDEN_ROLE_ESCALATION',
         });
       }
@@ -1158,26 +1158,26 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     const owner = await services.repo.getUser(existing.userId);
     if (authUser && !isAdminRole(authUser.role) && existing.userId !== authUser.userId) {
       return reply.code(403).send({
-        error: 'Cannot revoke another user virtual key without admin role',
+        error: 'Administrator permissions are required to revoke another user’s API key.',
         code: 'FORBIDDEN_USER_SCOPE',
       });
     }
     if (authUser?.role === 'bu_admin' && existing.userId !== authUser.userId) {
       if (!owner) {
         return reply.code(403).send({
-          error: 'Cannot verify key ownership; only organization administrators may revoke orphaned keys',
+          error: 'Cannot verify key ownership; only organization administrators may revoke orphaned keys.',
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
       if (owner.buId !== authUser.buId) {
         return reply.code(403).send({
-          error: 'BU admins can only revoke virtual keys for users within their own business unit',
+          error: 'Business unit admins can only revoke API keys for users within their own business unit.',
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
       if (owner.role === 'org_admin') {
         return reply.code(403).send({
-          error: 'BU admins cannot revoke virtual keys belonging to an organization administrator',
+          error: 'Business unit admins cannot revoke API keys belonging to an organization administrator.',
           code: 'FORBIDDEN_ROLE_ESCALATION',
         });
       }
@@ -1280,7 +1280,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           sessionUser.role !== 'org_admin')
       ) {
         return reply.code(403).send({
-          error: 'Cannot exchange an ephemeral token for another user without org_admin role',
+          error: 'Organization administrator permissions are required to exchange tokens for another user.',
           code: 'FORBIDDEN_USER_SCOPE',
         });
       }

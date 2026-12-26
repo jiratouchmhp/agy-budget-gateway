@@ -132,18 +132,18 @@ export function buildTopNonOverlappingSavings(params: {
   const labelFor = (rec: FinOpsRecommendation): string => {
     switch (rec.category) {
       case 'prompt_cache':
-        return 'Reuse more prompts';
+        return 'Improve prompt cache reuse';
       case 'long_context':
         return 'Shorten long prompts';
       case 'thinking_tax':
-        return 'Think less on routine edits';
+        return 'Use lighter reasoning for routine edits';
       case 'model_routing': {
         const heavy = params.modelEfficiency.find(
           (m) => m.tier === 'frontier' || m.tier === 'pro',
         );
         return heavy
-          ? `Move routine work off ${heavy.displayName}`
-          : 'Move routine work to a faster model';
+          ? `Route routine requests from ${heavy.displayName}`
+          : 'Route routine requests to faster models';
       }
       default:
         return rec.title;

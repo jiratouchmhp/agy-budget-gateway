@@ -46,7 +46,7 @@ export function PeriodCloseDialog({
         description:
           nextStatus === 'locked' && saved.exportSha256
             ? `Exchange rate frozen (${saved.frozenCurrency}) with verification checksum ${saved.exportSha256.slice(0, 12)}…`
-            : 'The month is open again for billing adjustments.',
+            : 'The billing period is reopened for adjustments.',
       });
       onCompleted();
       onClose();

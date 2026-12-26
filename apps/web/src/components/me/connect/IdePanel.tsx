@@ -85,7 +85,7 @@ export function IdePanel({
         {made ? (
           <div data-testid="portal-bootstrap-fallback-ide" className="anim-fade space-y-2.5 rounded-xl border border-line bg-paper p-3.5 text-small [--d:0ms]">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-ink">{tp.fallbackHeading}</span>
+              <span className="font-semibold text-ink">{tp.ideFallbackHeading}</span>
               <span className="font-mono-tabular text-caption text-muted">
                 {copy.common.expires} {format.time(made.expiresAt)}
               </span>

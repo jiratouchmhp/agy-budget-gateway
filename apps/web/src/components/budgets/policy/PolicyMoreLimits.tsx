@@ -8,7 +8,7 @@ export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: P
   return (
     <details className="border-t border-line pt-4">
       <summary className="cursor-pointer select-none text-body font-semibold text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 rounded">
-        More limits
+        Advanced limits
         {moreLimitsCount > 0 ? (
           <span className="ml-2 font-mono-tabular text-small font-normal text-muted">
             ({moreLimitsCount} set)
@@ -178,7 +178,7 @@ export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: P
 
             <div>
               <label htmlFor="policy-max-input-tokens" className="ledger-label">
-                Max input tokens / req
+                Max input tokens per request
               </label>
               <input
                 id="policy-max-input-tokens"
@@ -196,7 +196,7 @@ export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: P
 
             <div>
               <label htmlFor="policy-max-cost-usd" className="ledger-label">
-                Max cost / req (USD)
+                Max cost per request (USD)
               </label>
               <input
                 id="policy-max-cost-usd"
@@ -217,10 +217,10 @@ export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: P
         <section className="space-y-3 border-t border-line pt-4">
           <div>
             <h4 className="text-small font-semibold text-ink">
-              Cheaper model routing at {downgradePct || 90}%
+              Economy model fallback at {downgradePct || 90}%
             </h4>
             <p className="mt-0.5 text-small text-muted">
-              Choose which model handles requests once spend reaches {downgradePct || 90}%.
+              Choose which fallback model handles requests once spend reaches {downgradePct || 90}%.
             </p>
           </div>
           <div className="divide-y divide-line rounded-xl border border-line bg-card">
@@ -238,7 +238,7 @@ export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: P
                     aria-hidden="true"
                   />
                   <select
-                    aria-label={`Cheaper model for ${modelLabel(sourceModel)}`}
+                    aria-label={`Fallback model for ${modelLabel(sourceModel)}`}
                     value={downgradeMap[sourceModel] ?? fallbackOptions[0] ?? ''}
                     onChange={(e) =>
                       setDowngradeMap((prev) => ({

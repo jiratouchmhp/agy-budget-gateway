@@ -35,7 +35,7 @@ export function StepTest({ wizard }: { wizard: IdpWizard }) {
 
       {failed ? (
         <Notice tone="bad" icon={CircleAlert} testId="wizard-critical-failure-note">
-          Fix what failed, here or in the step before, and test again to go on.
+          Resolve the failed checks above or in the previous step, then re-run the test to continue.
         </Notice>
       ) : fresh?.overallStatus === 'warning' ? (
         <div data-testid="wizard-warning-ack-label">
@@ -45,9 +45,9 @@ export function StepTest({ wizard }: { wizard: IdpWizard }) {
               testId="wizard-ack-warning"
               checked={wizard.warningAccepted}
               onChange={wizard.setWarningAccepted}
-              hint="For example, people get their team at sign-in until the directory can be read."
+              hint="Users will be provisioned on sign-in until directory read access is configured."
             >
-              Go on with these warnings
+              Acknowledge warnings and continue
             </CheckField>
           </Notice>
         </div>

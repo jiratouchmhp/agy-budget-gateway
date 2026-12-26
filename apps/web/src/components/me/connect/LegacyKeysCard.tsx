@@ -213,7 +213,7 @@ function PersonalKeys({ user, models, keys, onKeysChanged, connection, copy, for
               onClick={() => setShowAllKeys((prev) => !prev)}
               className="text-small font-medium text-plot hover:underline"
             >
-              {showAllKeys ? 'Show less' : `Show all (${keys.length})`}
+              {showAllKeys ? tp.showFewerRequests : `${tp.showMoreRequests} (${keys.length})`}
             </button>
           ) : null}
         </div>

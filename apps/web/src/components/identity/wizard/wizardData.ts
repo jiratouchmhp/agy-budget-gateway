@@ -67,14 +67,14 @@ const DEFAULT_NAMES: Record<WizardProviderChoice, string> = {
   gcp_cloud_identity: 'Google Workspace',
   entra_id: 'Microsoft Entra ID',
   okta: 'Okta',
-  generic_oidc: 'Company sign-in (OIDC)',
+  generic_oidc: 'OpenID Connect (OIDC)',
   saml_sso: 'SAML 2.0 SSO',
   standalone_local: 'Local accounts',
   self_serve: 'Local accounts',
 };
 
 export const defaultSourceName = (choice: WizardProviderChoice, second: boolean): string =>
-  second ? `${DEFAULT_NAMES[choice]} (second)` : DEFAULT_NAMES[choice];
+  second ? `${DEFAULT_NAMES[choice]} (secondary)` : DEFAULT_NAMES[choice];
 
 export const entraIssuerFor = (tenantId: string): string =>
   tenantId.trim() ? `https://login.microsoftonline.com/${encodeURIComponent(tenantId.trim())}/v2.0` : '';
@@ -232,7 +232,7 @@ export function getProviderCompatibility(
   if (localDisabled && isLocalProvider(providerId)) {
     return {
       blocked: true,
-      warning: 'Platform password auth is disabled. Re-enable Platform Auth in Sign-in posture to add local accounts.',
+      warning: 'Platform password sign-in is disabled. Re-enable platform sign-in in Sign-in posture to add local accounts.',
     };
   }
 
@@ -241,24 +241,24 @@ export function getProviderCompatibility(
     if (isLocalProvider(providerId)) {
       return {
         blocked: true,
-        warning: 'Google sign-in protects this site, so local password accounts are turned off.',
+        warning: 'Google Cloud IAP protects this console, so local password accounts are disabled.',
       };
     }
     if (providerId === 'saml_sso') {
       return {
         blocked: true,
-        warning: 'Google IAP intercepts sign-in requests before SAML 2.0 can start.',
+        warning: 'Google Cloud IAP intercepts sign-in requests before SAML 2.0 can start.',
       };
     }
     if (!isPrimarySelection) {
       return {
         blocked: false,
-        warning: 'Works next to Google sign-in, for directory sync and linked accounts.',
+        warning: 'Runs alongside Google Cloud IAP for directory sync and linked accounts.',
       };
     }
     return {
       blocked: true,
-      warning: 'Google sign-in is the primary source of this site. Add this one as a second source.',
+      warning: 'Google Cloud IAP is the primary provider for this console. Add this provider as a secondary source.',
     };
   }
 
@@ -270,7 +270,7 @@ export function getProviderCompatibility(
     if (isLocalProvider(providerId)) {
       return {
         blocked: true,
-        warning: 'This site uses single sign-on, so password accounts are turned off.',
+        warning: 'This console enforces single sign-on (SSO), so local password accounts are disabled.',
       };
     }
     return { blocked: false, warning: null };
@@ -280,7 +280,7 @@ export function getProviderCompatibility(
     if (isLocalProvider(providerId)) return { blocked: false, warning: null };
     return {
       blocked: false,
-      warning: 'Runs alongside Platform Auth in Hybrid mode until you switch to IdP-Only.',
+      warning: 'Runs alongside platform sign-in in hybrid mode until you switch to SSO-only.',
     };
   }
 

@@ -267,7 +267,7 @@ export function buildQuadrantScatterDrawing(
           ...(p.size !== undefined ? [{ label: sizeLabel, value: sizeFormat(sizes[i]) }] : []),
           ...(p.meta ?? []),
         ],
-        ...(onSelect ? { note: 'Click to inspect' } : {}),
+        ...(onSelect ? { note: 'Select to inspect' } : {}),
       };
     },
     mark: (k) => {

@@ -75,7 +75,7 @@ export interface MonthSummaryResult {
   forecastFormatted: string | null;
   /** Rounded likely range `[low, high]`, or null when omitted. */
   likelyRangeFormatted: [string, string] | null;
-  /** Human-readable period label (e.g. "December" or "15 Dec–14 Jan"). */
+  /** Human-readable period label (e.g. "December" or "Dec 15–Jan 14"). */
   periodName: string;
 }
 
@@ -123,7 +123,7 @@ function formatDateDayMonth(dateKey: string): string {
   const monthIdx = Number(match[2]) - 1;
   const day = Number(match[3]);
   const monthName = MONTH_NAMES[monthIdx] ?? match[2];
-  return `${day} ${monthName}`;
+  return `${monthName} ${day}`;
 }
 
 function formatDateShortDayMonth(dateKey: string): string {
@@ -132,18 +132,18 @@ function formatDateShortDayMonth(dateKey: string): string {
   const monthIdx = Number(match[2]) - 1;
   const day = Number(match[3]);
   const monthName = SHORT_MONTH_NAMES[monthIdx] ?? match[2];
-  return `${day} ${monthName}`;
+  return `${monthName} ${day}`;
 }
 
 function describePeriod(
   billingMonth: string,
   billingCycleStartDay: number,
 ): {
-  /** Standalone period name: "December" or "15 Dec–14 Jan". */
+  /** Standalone period name: "December" or "Dec 15–Jan 14". */
   shortName: string;
-  /** Used mid-sentence after "finish" / "in" / "for": "December" or "the 15 Dec–14 Jan billing cycle". */
+  /** Used mid-sentence after "finish" / "in" / "for": "December" or "the Dec 15–Jan 14 billing cycle". */
   inSentence: string;
-  /** Capitalized for sentence starts: "December" or "The 15 Dec–14 Jan billing cycle". */
+  /** Capitalized for sentence starts: "December" or "The Dec 15–Jan 14 billing cycle". */
   atStart: string;
   /** Unit word: "month" or "billing cycle". */
   noun: 'month' | 'billing cycle';
@@ -280,8 +280,8 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
       }
     }
     const clause = likelyRangeFormatted
-      ? `At this pace the ${period.noun} closes near ${forecastFormatted}, most likely between ${likelyRangeFormatted[0]} and ${likelyRangeFormatted[1]}.`
-      : `At this pace the ${period.noun} closes near ${forecastFormatted}.`;
+      ? `At the current pace, projected spend is ${forecastFormatted} (likely range: ${likelyRangeFormatted[0]}–${likelyRangeFormatted[1]}).`
+      : `At the current pace, projected spend is ${forecastFormatted}.`;
     return { clause, forecastFormatted, likelyRangeFormatted };
   };
 
@@ -325,7 +325,7 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
         'plain',
       );
     }
-    const shadowNote = isShadow ? ' Limits were only being watched.' : '';
+    const shadowNote = isShadow ? ' Enforcement was in monitor-only mode.' : '';
     if (isZeroCap) {
       return make(
         `${period.atStart} finished ${spentFmt} over budget`,
@@ -351,7 +351,7 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
       );
     }
     return make(
-      `${period.atStart} finished right on budget`,
+      `${period.atStart} finished on budget`,
       `${spentFmt} spent of ${capFmt}.${shadowNote}`,
       'good',
     );
@@ -362,27 +362,27 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
     if (isShadow) {
       if (spent > 0) {
         return make(
-          `Limits are only being watched for ${period.inSentence}`,
-          `${spentFmt} spent against a ${capFmt} cap. Requests are not stopped while limits are only being watched.`,
+          `${period.atStart} spend exceeds its ${capFmt} cap (monitor only)`,
+          `${spentFmt} spent against a ${capFmt} cap. Requests continue because enforcement is in monitor-only mode.`,
           'watch',
         );
       }
       return make(
         `No spend yet in ${period.inSentence}`,
-        `${spentFmt} spent against a ${capFmt} cap. Limits are only being watched.`,
+        `${spentFmt} spent against a ${capFmt} cap. Enforcement is in monitor-only mode.`,
         'plain',
       );
     }
     if (spent > 0) {
       return make(
-        `Requests are stopped — ${period.inSentence} has a ${capFmt} cap`,
-        `${spentFmt} spent against a ${capFmt} cap. Raise the cap to allow new requests.`,
+        `New requests are blocked — ${period.inSentence} has a ${capFmt} cap`,
+        `${spentFmt} spent against a ${capFmt} cap. Raise the cap above ${capFmt} to allow new requests.`,
         'bad',
       );
     }
     return make(
-      `Budget cap is ${capFmt} for ${period.inSentence}`,
-      `${spentFmt} spent of ${capFmt}. New requests are stopped until a monthly cap is set.`,
+      `${period.atStart} budget is paused (${capFmt} cap)`,
+      `${spentFmt} spent of ${capFmt}. New requests are blocked until the monthly cap is raised above ${capFmt}.`,
       'watch',
     );
   }
@@ -399,7 +399,7 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
     if (isShadow) {
       return make(
         `No spend yet in ${period.inSentence}`,
-        `${spentFmt} spent of ${capFmt}. Limits are only being watched and will not stop requests.`,
+        `${spentFmt} spent of ${capFmt}. Enforcement is in monitor-only mode, so requests will not be blocked.`,
         'plain',
       );
     }
@@ -415,14 +415,14 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
     if (isLastDay) {
       return make(
         `No monthly cap is set for ${period.inSentence}`,
-        `${spentFmt} spent on the last day of ${period.inSentence}.`,
+        `${spentFmt} spent on the final day.`,
         'plain',
       );
     }
     if (isTooEarly || projected === null) {
       return make(
         `No monthly cap is set for ${period.inSentence}`,
-        `${spentFmt} spent so far on day ${daysElapsed} of ${daysInMonth}. Too early for a reliable forecast.`,
+        `${spentFmt} spent on day ${daysElapsed} of ${daysInMonth}. Forecasts appear after 2 full days of usage.`,
         'plain',
       );
     }
@@ -442,38 +442,38 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
       const over = spent - cap!;
       const overNote = over > 0.005 ? ` (${formatActualMoney(over, currency, rate)} over)` : '';
       return make(
-        `Limits are only being watched — ${period.inSentence} is past its cap`,
-        `${spentFmt} spent of ${capFmt}${overNote}. Requests continue because limits are not enforced.`,
+        `${period.atStart} spend exceeds its cap (monitor only)`,
+        `${spentFmt} spent of ${capFmt}${overNote}. Requests continue because limits are monitored, not enforced.`,
         'watch',
       );
     }
     if (isLastDay) {
       return make(
-        `Limits are only being watched — ${period.inSentence} ends today under its cap`,
-        `${spentFmt} spent of ${capFmt}. Limits are not enforced.`,
+        `${period.atStart} ends today under budget (monitor only)`,
+        `${spentFmt} spent of ${capFmt}. Enforcement is in monitor-only mode.`,
         'plain',
       );
     }
     if (isTooEarly || projected === null) {
       return make(
-        `Limits are only being watched for ${period.inSentence}`,
-        `${spentFmt} spent of ${capFmt} on day ${daysElapsed} of ${daysInMonth}. Too early to forecast the ${period.noun} end.`,
+        `Too early to forecast ${period.inSentence} (monitor only)`,
+        `${spentFmt} spent of ${capFmt} (day ${daysElapsed} of ${daysInMonth}). Forecasts appear after 2 full days of usage.`,
         'plain',
       );
     }
     const pace = buildPaceClause();
     if (projected > cap!) {
       return make(
-        `Limits are only being watched — pace is above the ${period.inSentence} cap`,
-        `${spentFmt} spent of ${capFmt}. ${pace.clause} Limits are not enforced.`,
+        `${period.atStart} is projected to exceed its cap (monitor only)`,
+        `${spentFmt} spent of ${capFmt}. ${pace.clause} Enforcement is in monitor-only mode.`,
         'watch',
         pace.forecastFormatted,
         pace.likelyRangeFormatted,
       );
     }
     return make(
-      `Limits are only being watched — on track under the ${period.inSentence} cap`,
-      `${spentFmt} spent of ${capFmt}. ${pace.clause} Limits are not enforced.`,
+      `On track to finish ${period.inSentence} under budget (monitor only)`,
+      `${spentFmt} spent of ${capFmt}. ${pace.clause} Enforcement is in monitor-only mode.`,
       'plain',
       pace.forecastFormatted,
       pace.likelyRangeFormatted,
@@ -490,38 +490,38 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
         ? 'downgraded'
         : 'healthy');
 
-  // 6. Used up / blocked at 100% / cap set below what was already spent
+  // 6. Cap reached / blocked at 100% / cap set below what was already spent
   if (effectiveStatus === 'blocked' || spent >= cap!) {
     const over = spent - cap!;
     if (over > 0.005) {
       const overFmt = formatActualMoney(over, currency, rate);
       return make(
-        `${period.atStart} budget is used up — requests are stopped`,
-        `${spentFmt} spent against a ${capFmt} cap (${overFmt} over). New requests are stopped until the cap is raised.`,
+        `${period.atStart} budget cap reached — new requests are blocked`,
+        `${spentFmt} spent against a ${capFmt} cap (${overFmt} over). Raise the cap to resume requests.`,
         'bad',
       );
     }
     return make(
-      `${period.atStart} budget is used up — requests are stopped`,
-      `${spentFmt} spent of ${capFmt}. New requests are stopped until the cap is raised.`,
+      `${period.atStart} budget cap reached — new requests are blocked`,
+      `${spentFmt} spent of ${capFmt}. Raise the cap to resume requests.`,
       'bad',
     );
   }
 
-  // 7. Cheaper models already in use (downgraded)
+  // 7. Fallback models already active (downgraded)
   if (effectiveStatus === 'downgraded') {
     if (isLastDay) {
       return make(
-        `Cheaper models are in use for ${period.inSentence}`,
-        `${spentFmt} spent of ${capFmt} on the last day of ${period.inSentence}. Requests are routed to cheaper models to stay inside the cap.`,
+        `Fallback models active for ${period.inSentence}`,
+        `${spentFmt} spent of ${capFmt} on the final day. Requests are routed to lower-cost fallback models to stay within budget.`,
         'watch',
       );
     }
     if (input.projectedCapDate) {
       const pace = projected !== null ? buildPaceClause() : null;
       return make(
-        `Cheaper models are in use for ${period.inSentence}`,
-        `${spentFmt} spent of ${capFmt}. At this pace the budget runs out on ${formatDateDayMonth(input.projectedCapDate)}.`,
+        `Fallback models active for ${period.inSentence}`,
+        `${spentFmt} spent of ${capFmt}. At the current pace, spend is projected to reach the cap on ${formatDateDayMonth(input.projectedCapDate)}.`,
         'watch',
         pace?.forecastFormatted ?? null,
         pace?.likelyRangeFormatted ?? null,
@@ -530,7 +530,7 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
     if (!isTooEarly && projected !== null) {
       const pace = buildPaceClause();
       return make(
-        `Cheaper models are in use for ${period.inSentence}`,
+        `Fallback models active for ${period.inSentence}`,
         `${spentFmt} spent of ${capFmt}. ${pace.clause}`,
         'watch',
         pace.forecastFormatted,
@@ -538,8 +538,8 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
       );
     }
     return make(
-      `Cheaper models are in use for ${period.inSentence}`,
-      `${spentFmt} spent of ${capFmt}. Requests are routed to cheaper models near the cap.`,
+      `Fallback models active for ${period.inSentence}`,
+      `${spentFmt} spent of ${capFmt}. Requests are routed to lower-cost fallback models as spend nears the cap.`,
       'watch',
     );
   }
@@ -552,7 +552,7 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
       const pace = buildPaceClause();
       return make(
         `${period.atStart} ends today and may finish over budget`,
-        `${spentFmt} spent of ${capFmt} on the last day of ${period.inSentence}. ${pace.clause}`,
+        `${spentFmt} spent of ${capFmt} on the final day. ${pace.clause}`,
         'watch',
         pace.forecastFormatted,
         pace.likelyRangeFormatted,
@@ -560,7 +560,7 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
     }
     return make(
       `${period.atStart} ends today under budget`,
-      `${spentFmt} spent of ${capFmt} (${remainingFmt} remaining) on the last day of ${period.inSentence}.`,
+      `${spentFmt} spent of ${capFmt} (${remainingFmt} remaining) on the final day.`,
       'good',
     );
   }
@@ -569,18 +569,18 @@ export function describeMonth(input: MonthSummaryInput): MonthSummaryResult {
   if (isTooEarly || projected === null) {
     return make(
       `Too early to forecast ${period.inSentence}`,
-      `${spentFmt} spent of ${capFmt} on day ${daysElapsed} of ${daysInMonth}. A forecast needs a few days of usage.`,
+      `${spentFmt} spent of ${capFmt} (day ${daysElapsed} of ${daysInMonth}). Forecasts appear after 2 full days of usage.`,
       'plain',
     );
   }
 
   const pace = buildPaceClause();
 
-  // 10. Heading over budget
+  // 10. Projected to exceed budget
   if (projected > cap!) {
     const headline = input.projectedCapDate
-      ? `Heading over ${period.inSentence} budget by ${formatDateDayMonth(input.projectedCapDate)}`
-      : `Heading over ${period.inSentence} budget`;
+      ? `Projected to exceed ${period.inSentence} budget on ${formatDateDayMonth(input.projectedCapDate)}`
+      : `Projected to exceed ${period.inSentence} budget`;
     return make(
       headline,
       `${spentFmt} spent of ${capFmt}. ${pace.clause}`,

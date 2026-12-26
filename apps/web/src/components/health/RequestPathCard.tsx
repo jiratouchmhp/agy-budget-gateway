@@ -25,7 +25,7 @@ function pathSteps(summary: ExtendedOpsHealthSummaryResponse, requests: number, 
     {
       id: 'laptop',
       icon: Laptop,
-      label: 'Laptop',
+      label: 'Workstations',
       detail: laptops > 0 ? `${laptops.toLocaleString('en-US')} connected` : keys > 0 ? countOf(keys, 'key in use', 'keys in use') : 'None yet',
       state: laptops + keys > 0 ? 'ok' : 'off',
     },
@@ -33,39 +33,39 @@ function pathSteps(summary: ExtendedOpsHealthSummaryResponse, requests: number, 
       id: 'gateway',
       icon: Cpu,
       label: 'Gateway',
-      detail: !gateway || gateway.status === 'unconfigured' ? 'Simulated' : gateway.status === 'down' ? 'No answer' : ms(gateway.latencyMs, 'Working'),
+      detail: !gateway || gateway.status === 'unconfigured' ? 'Simulated' : gateway.status === 'down' ? 'Unreachable' : ms(gateway.latencyMs, 'Healthy'),
       state: !gateway || gateway.status === 'unconfigured' ? 'off' : gateway.status === 'healthy' ? 'ok' : 'attention',
     },
     {
       id: 'budget',
       icon: Wallet,
       label: 'Budget check',
-      detail: cache?.status === 'down' ? 'No answer' : cache?.status === 'degraded' ? 'Starting' : ms(slo.avgBudgetCheckMs ?? cache?.latencyMs, 'In memory'),
+      detail: cache?.status === 'down' ? 'Unreachable' : cache?.status === 'degraded' ? 'Starting' : ms(slo.avgBudgetCheckMs ?? cache?.latencyMs, 'In memory'),
       state: !cache || cache.status === 'healthy' ? 'ok' : 'attention',
     },
     {
       id: 'protection',
       icon: ShieldCheck,
       label: 'Protection',
-      // A status the console may not read says nothing about the protection itself. The gateway's own checks do.
+      // A status the console lacks permission to read says nothing about the protection itself. The gateway's own checks do.
       ...(!armor || armor.status === 'unconfigured'
         ? { detail: 'Off', state: 'off' as const }
         : armor.status === 'healthy' || (armor.status === 'needs_access' && armor.workedLast24h === true)
-          ? { detail: ms(slo.avgModelArmorMs ?? (armor.status === 'healthy' ? armor.latencyMs : null), 'Working'), state: 'ok' as const }
-          : { detail: armor.status === 'needs_access' && armor.workedLast24h !== false ? 'Check needs access' : 'Needs attention', state: 'attention' as const }),
+          ? { detail: ms(slo.avgModelArmorMs ?? (armor.status === 'healthy' ? armor.latencyMs : null), 'Healthy'), state: 'ok' as const }
+          : { detail: armor.status === 'needs_access' && armor.workedLast24h !== false ? 'Missing permission' : 'Needs attention', state: 'attention' as const }),
     },
     {
       id: 'model',
       icon: Sparkles,
       label: 'Model',
-      detail: ms(slo.p50LatencyMs, requests > 0 ? 'Not measured' : 'Not used'),
+      detail: ms(slo.p50LatencyMs, requests > 0 ? 'Not measured' : 'Idle'),
       state: requests > 0 ? 'ok' : 'off',
     },
     {
       id: 'log',
       icon: Database,
       label: 'Usage log',
-      detail: !log || log.status === 'unconfigured' ? 'Database' : log.status === 'healthy' ? ms(log.latencyMs, 'Working') : 'Needs attention',
+      detail: !log || log.status === 'unconfigured' ? 'Database' : log.status === 'healthy' ? ms(log.latencyMs, 'Healthy') : 'Needs attention',
       state: !log || log.status === 'unconfigured' || log.status === 'healthy' ? 'ok' : 'attention',
     },
   ];
@@ -91,7 +91,7 @@ export function RequestPathCard({
       icon={Network}
       title="Request path"
       finding={requests > 0 ? `**${countOf(requests, 'request', 'requests')}** in 24h.` : 'No requests in 24h.'}
-      info="Checks and models show their usual time in the last 24 hours. The gateway and the usage log show how fast they answered just now."
+      info="Gateway checks and model timings reflect 24-hour medians; gateway and log latency show the latest health probe."
       action={
         <button
           type="button"
@@ -106,7 +106,7 @@ export function RequestPathCard({
         </button>
       }
     >
-      <RequestPath label="The path of a request" steps={pathSteps(summary, requests, isLocal)} live={isFlowing} />
+      <RequestPath label="Request processing path" steps={pathSteps(summary, requests, isLocal)} live={isFlowing} />
     </Card>
   );
 }

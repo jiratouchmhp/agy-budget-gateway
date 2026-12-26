@@ -6,7 +6,7 @@ import { Chip } from '../ui/Chip';
 
 const STATUS = {
   active: { label: 'Active', tone: 'good' },
-  disabled_in_idp: { label: 'Turned off at the source', tone: 'warn' },
+  disabled_in_idp: { label: 'Disabled in provider', tone: 'warn' },
   unlinked: { label: 'Unlinked', tone: 'plain' },
 } as const;
 
@@ -46,14 +46,14 @@ export function IdentityLinkRow({
           <p className="flex flex-wrap items-center gap-1.5">
             <span className="text-small font-semibold text-ink">{sourceName}</span>
             <Chip tone={status.tone}>{status.label}</Chip>
-            {link.isAuthoritative ? <Chip tone="blue">Decides team and role</Chip> : null}
+            {link.isAuthoritative ? <Chip tone="blue">Authoritative</Chip> : null}
           </p>
           <p className="mt-0.5 flex items-center gap-1 text-caption text-mid">
             {link.externalEmail}
             {link.emailVerified ? <CircleCheck className="size-3 shrink-0 text-positive" strokeWidth={2} aria-label="Verified email" /> : null}
           </p>
           <p className="max-w-[300px] truncate text-caption text-muted" title={link.idpSubject}>
-            {formatIdpProviderLabel(link.idpProvider)}, account {link.idpSubject}
+            {formatIdpProviderLabel(link.idpProvider)} · Subject {link.idpSubject}
           </p>
         </div>
         {!canManage || link.status === 'unlinked' ? null : onlyActive ? (

@@ -47,7 +47,7 @@ export function toRunwayCountdownItems(rows: readonly BudgetRunwayRow[]): Runway
       parts.push(row.parentName);
     }
     if (row.enforcementMode === 'shadow') {
-      parts.push('Shadow');
+      parts.push('Monitor only');
     }
 
     return {
@@ -67,9 +67,9 @@ export function toRunwayCountdownItems(rows: readonly BudgetRunwayRow[]): Runway
 }
 
 function levelNoun(level: RunwayLevel): [string, string] {
-  if (level === 'bu') return ['unit', 'units'];
+  if (level === 'bu') return ['business unit', 'business units'];
   if (level === 'team') return ['team', 'teams'];
-  return ['person', 'people'];
+  return ['user', 'users'];
 }
 
 /** One-sentence executive finding summarizing the current runway view. */
@@ -138,11 +138,11 @@ export function BudgetRunwayCard({
   const levelOptions = useMemo(() => {
     const opts: Array<{ id: RunwayLevel; label: string; testId: string }> = [];
     if (allowUnits) {
-      opts.push({ id: 'bu', label: 'Units', testId: 'runway-level-bu' });
+      opts.push({ id: 'bu', label: 'Business units', testId: 'runway-level-bu' });
     }
     opts.push(
       { id: 'team', label: 'Teams', testId: 'runway-level-team' },
-      { id: 'user', label: 'At-risk people', testId: 'runway-level-user' },
+      { id: 'user', label: 'At-risk users', testId: 'runway-level-user' },
     );
     return opts;
   }, [allowUnits]);
@@ -174,7 +174,7 @@ export function BudgetRunwayCard({
       tone={buckets && buckets.critical > 0 ? 'bad' : buckets && buckets.warning > 0 ? 'warn' : 'blue'}
       title="Budget burn runway"
       finding={finding}
-      info="Ranks scopes by earliest projected cap exhaustion using trailing 7-day spend pace. Amber ticks mark 90% downgrade; red markers mark 100% hard stop."
+      info="Ranks scopes by earliest projected cap exhaustion using trailing 7-day spend pace. Amber markers indicate the downgrade threshold; red markers indicate the hard stop."
       action={
         <Segmented
           label="Budget runway level"
@@ -240,7 +240,7 @@ export function BudgetRunwayCard({
                         </span>
                       ) : null}
                       <span className="font-mono-tabular">
-                        Day {res.daysElapsed} of {res.daysInMonth} ({res.daysRemaining}d left)
+                        Day {res.daysElapsed} of {res.daysInMonth} ({res.daysRemaining}d remaining)
                       </span>
                     </div>
                   </div>
@@ -263,7 +263,7 @@ export function BudgetRunwayCard({
                     header={
                       onSelectRow ? (
                         <span className="text-caption text-muted">
-                          Click any bar to edit cap or add budget
+                          Select any bar to edit the cap or grant a top-up
                         </span>
                       ) : undefined
                     }

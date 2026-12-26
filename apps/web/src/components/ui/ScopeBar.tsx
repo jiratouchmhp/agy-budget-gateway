@@ -35,7 +35,7 @@ export function useScope(): SelectedScope | null {
             ? units.find((u) => u.buId === scopeId)?.name
             : scopeType === 'team'
               ? teams.find((t) => t.teamId === scopeId)?.name
-              : 'Selected person';
+              : 'Selected user';
       if (label) return { scopeType: scopeType as ScopeType, scopeId, label, isDefault: false };
     }
     if (role === 'team_manager' && teamId) {
@@ -50,7 +50,7 @@ export function useScope(): SelectedScope | null {
       return {
         scopeType: 'bu',
         scopeId: buId,
-        label: units.find((u) => u.buId === buId)?.name ?? 'Your unit',
+        label: units.find((u) => u.buId === buId)?.name ?? 'Your business unit',
         isDefault: true,
       };
     }

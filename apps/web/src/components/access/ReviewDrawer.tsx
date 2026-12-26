@@ -31,10 +31,10 @@ type Change = 'certify' | 'downgrade' | 'revoke';
 
 /** What can happen to a person in a review, in the order of the ring. */
 export const REVIEW_PARTS = [
-  { id: 'certify', label: 'Kept', color: 'var(--good-fill)' },
-  { id: 'downgrade', label: 'Reduced', color: 'var(--warn-fill)' },
-  { id: 'revoke', label: 'Removed', color: 'var(--bad-fill)' },
-  { id: 'pending', label: 'Waiting', color: 'var(--viz-0)' },
+  { id: 'certify', label: 'Certified', color: 'var(--good-fill)' },
+  { id: 'downgrade', label: 'Downgraded', color: 'var(--warn-fill)' },
+  { id: 'revoke', label: 'Revoked', color: 'var(--bad-fill)' },
+  { id: 'pending', label: 'Pending', color: 'var(--viz-0)' },
 ] as const satisfies ReadonlyArray<{ id: Decision; label: string; color: string }>;
 
 const TONES: Record<Decision, Tone> = { certify: 'good', downgrade: 'warn', revoke: 'bad', pending: 'plain' };
@@ -181,14 +181,14 @@ export function ReviewDrawer({
         variant: decision === 'revoke' ? 'warning' : 'success',
         title:
           decision === 'certify'
-            ? `${item.displayName} keeps access`
+            ? `Certified ${item.displayName}`
             : decision === 'downgrade'
-              ? `${item.displayName} is now a developer`
-              : `Removed access for ${item.displayName}`,
+              ? `Downgraded ${item.displayName} to developer`
+              : `Revoked access for ${item.displayName}`,
         description:
           decision === 'revoke'
-            ? `Account suspended, ${pluralize(res.revokedKeysCount ?? 0, 'key')} and ${pluralize(res.revokedDevicesCount ?? 0, 'laptop')} revoked.`
-            : 'The decision is in the audit log.',
+            ? `Account suspended; ${pluralize(res.revokedKeysCount ?? 0, 'key')} and ${pluralize(res.revokedDevicesCount ?? 0, 'device')} revoked.`
+            : 'Recorded in the audit log.',
       });
       onDecided();
     } catch (err) {
@@ -236,11 +236,11 @@ export function ReviewDrawer({
         variant: decision === 'revoke' ? 'warning' : 'success',
         title:
           decision === 'certify'
-            ? `Certified ${pluralize(decidedCount, 'person', 'people')}`
-            : `Revoked access for ${pluralize(decidedCount, 'person', 'people')}`,
+            ? `Certified ${pluralize(decidedCount, 'user')}`
+            : `Revoked access for ${pluralize(decidedCount, 'user')}`,
         description:
           decision === 'revoke'
-            ? `${pluralize(revokedKeysCount, 'key')} and ${pluralize(revokedDevicesCount, 'laptop')} revoked.${skippedCount > 0 ? ` ${pluralize(skippedCount, 'item')} skipped.` : ''}`
+            ? `${pluralize(revokedKeysCount, 'key')} and ${pluralize(revokedDevicesCount, 'device')} revoked.${skippedCount > 0 ? ` ${pluralize(skippedCount, 'item')} skipped.` : ''}`
             : skippedCount > 0
               ? `Recorded in the audit log (${pluralize(skippedCount, 'item')} skipped).`
               : 'All selected decisions are recorded in the audit log.',
@@ -329,7 +329,7 @@ export function ReviewDrawer({
         open={reviewId !== null}
         onClose={onClose}
         title={review?.name ?? 'Access review'}
-        subtitle={review ? `${review.quarterLabel} · ${countOf(total, 'person', 'people')}` : undefined}
+        subtitle={review ? `${review.quarterLabel} · ${countOf(total, 'user', 'users')}` : undefined}
         widthClass="max-w-3xl"
         testId="access-review-detail-drawer"
       >
@@ -368,8 +368,8 @@ export function ReviewDrawer({
 
             <div className="flex flex-wrap items-center gap-2">
               <SearchField
-                label="Search people in this review"
-                placeholder="Search name, email or role"
+                label="Search users in this review"
+                placeholder="Search name, email, or role"
                 clearLabel="Clear review search"
                 className="min-w-[200px] flex-1"
                 value={search}
@@ -379,13 +379,13 @@ export function ReviewDrawer({
                 }}
               />
               <Segmented
-                label="Filter people by decision"
+                label="Filter users by decision"
                 value={filter}
                 onChange={(next) => {
                   setFilter(next);
                   setPage(1);
                 }}
-                options={[{ id: 'all', label: 'All' }, { id: 'pending', label: 'Waiting' }, ...REVIEW_PARTS.slice(0, 3)]}
+                options={[{ id: 'all', label: 'All' }, { id: 'pending', label: 'Pending' }, ...REVIEW_PARTS.slice(0, 3)]}
               />
             </div>
 
@@ -395,7 +395,7 @@ export function ReviewDrawer({
                 className="anim-fade flex flex-wrap items-center justify-between gap-2 rounded-xl border border-plot/30 bg-accent-subtle px-3.5 py-2.5 text-small"
               >
                 <span className="font-medium text-ink">
-                  {pluralize(selectedIds.size, 'person', 'people')} selected
+                  {pluralize(selectedIds.size, 'user')} selected
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -431,7 +431,7 @@ export function ReviewDrawer({
             ) : null}
 
             {pageItems.length === 0 && !itemsLoading ? (
-              <EmptyArt size="sm" scene="search" title="No people match this filter" />
+              <EmptyArt size="sm" scene="search" title="No users match this filter" />
             ) : (
               <div className="overflow-hidden rounded-xl border border-line bg-card" aria-busy={itemsLoading || undefined}>
                 {canWrite && campaignOpen && pendingOnPage.length > 0 ? (
@@ -444,7 +444,7 @@ export function ReviewDrawer({
                         onChange={toggleSelectAllOnPage}
                         className="size-4 accent-plot"
                       />
-                      Select all waiting on this page ({pendingOnPage.length})
+                      Select all pending on this page ({pendingOnPage.length})
                     </label>
                   </div>
                 ) : null}
@@ -454,12 +454,12 @@ export function ReviewDrawer({
                     const isPending = item.decision === 'pending';
                     const facts = [
                       formatRoleLabel(item.currentRole),
-                      pluralize(item.activeDeviceCount, 'laptop'),
+                      pluralize(item.activeDeviceCount, 'device'),
                       pluralize(item.activeKeyCount, 'key'),
                       item.monthlyUncapped
-                        ? 'no cap'
+                        ? 'Uncapped'
                         : typeof item.monthlyUsdLimit === 'number'
-                          ? `${formatDisplayCurrency(item.monthlyUsdLimit)} a month`
+                          ? `${formatDisplayCurrency(item.monthlyUsdLimit)}/mo`
                           : '',
                     ].filter(Boolean);
                     return (
@@ -485,7 +485,7 @@ export function ReviewDrawer({
                             {item.displayName}
                             <Chip tone={TONES[item.decision]}>
                               {item.decision === 'downgrade' && item.newRole
-                                ? `Now ${formatRoleLabel(item.newRole).toLowerCase()}`
+                                ? `Downgraded to ${formatRoleLabel(item.newRole).toLowerCase()}`
                                 : REVIEW_PARTS.find((p) => p.id === item.decision)?.label}
                             </Chip>
                           </p>
@@ -504,7 +504,7 @@ export function ReviewDrawer({
                               className="ledger-btn-secondary ledger-btn-sm"
                             >
                               <Check className="size-3.5 text-good" strokeWidth={2} aria-hidden="true" />
-                              Keep
+                              Certify
                             </button>
                             <MenuButton
                               label={`More actions for ${item.displayName}`}
@@ -514,8 +514,8 @@ export function ReviewDrawer({
                                   ? [
                                       {
                                         id: 'demote',
-                                        label: 'Reduce to developer',
-                                        hint: 'Takes away admin or manager access',
+                                        label: 'Downgrade to developer',
+                                        hint: 'Removes administrator or manager privileges',
                                         icon: UserMinus,
                                         disabled: saving || bulkBusy,
                                         onSelect: () => setToConfirm({ item, decision: 'downgrade' }),
@@ -524,8 +524,8 @@ export function ReviewDrawer({
                                   : []),
                                 {
                                   id: 'revoke',
-                                  label: 'Remove access',
-                                  hint: 'Suspends the account, revokes keys and laptops',
+                                  label: 'Revoke access',
+                                  hint: 'Suspends the account and revokes active keys and devices',
                                   icon: ShieldOff,
                                   danger: true,
                                   disabled: saving || bulkBusy,
@@ -545,7 +545,7 @@ export function ReviewDrawer({
                     pageSize={PAGE_SIZE}
                     total={totalFiltered}
                     totalPages={pages}
-                    itemLabel="people"
+                    itemLabel="users"
                     onPageChange={setPage}
                   />
                 ) : null}
@@ -559,8 +559,8 @@ export function ReviewDrawer({
         <Dialog
           title={
             toConfirm.decision === 'revoke'
-              ? `Remove access for ${toConfirm.item.displayName}?`
-              : `Reduce ${toConfirm.item.displayName} to developer?`
+              ? `Revoke access for ${toConfirm.item.displayName}?`
+              : `Downgrade ${toConfirm.item.displayName} to developer?`
           }
           icon={toConfirm.decision === 'revoke' ? ShieldOff : UserMinus}
           tone={toConfirm.decision === 'revoke' ? 'bad' : 'warn'}
@@ -579,7 +579,7 @@ export function ReviewDrawer({
                 onClick={() => void decide(toConfirm.item, toConfirm.decision)}
                 className={toConfirm.decision === 'revoke' ? 'ledger-btn-danger' : 'ledger-btn-primary'}
               >
-                {confirming ? 'Saving…' : toConfirm.decision === 'revoke' ? 'Remove access' : 'Reduce to developer'}
+                {confirming ? 'Saving…' : toConfirm.decision === 'revoke' ? 'Revoke access' : 'Downgrade to developer'}
               </button>
             </>
           }
@@ -587,13 +587,13 @@ export function ReviewDrawer({
           <p className="text-body text-mid">
             {toConfirm.decision === 'revoke' ? (
               <>
-                This suspends <strong className="font-semibold text-ink">{toConfirm.item.userEmail}</strong> and revokes their keys and
-                laptops at once.
+                This suspends <strong className="font-semibold text-ink">{toConfirm.item.userEmail}</strong> and revokes their active
+                keys and enrolled devices immediately.
               </>
             ) : (
               <>
-                Their role changes from {formatRoleLabel(toConfirm.item.currentRole).toLowerCase()} to developer. The audit log
-                records it.
+                Their role changes from {formatRoleLabel(toConfirm.item.currentRole).toLowerCase()} to developer. This decision is
+                recorded in the audit log.
               </>
             )}
           </p>
@@ -602,7 +602,7 @@ export function ReviewDrawer({
 
       {bulkConfirm === 'revoke' ? (
         <Dialog
-          title={`Revoke access for ${pluralize(selectedIds.size, 'person', 'people')}?`}
+          title={`Revoke access for ${pluralize(selectedIds.size, 'user')}?`}
           icon={ShieldOff}
           tone="bad"
           busy={bulkBusy}
@@ -620,13 +620,13 @@ export function ReviewDrawer({
                 onClick={() => void runBulkDecision('revoke')}
                 className="ledger-btn-danger"
               >
-                {bulkBusy ? 'Revoking…' : `Revoke ${pluralize(selectedIds.size, 'person', 'people')}`}
+                {bulkBusy ? 'Revoking…' : `Revoke ${pluralize(selectedIds.size, 'user')}`}
               </button>
             </>
           }
         >
           <p className="text-body text-mid">
-            This suspends all {pluralize(selectedIds.size, 'selected account')} and revokes their active keys and enrolled laptops immediately.
+            This suspends all {pluralize(selectedIds.size, 'selected account')} and revokes their active keys and enrolled devices immediately.
           </p>
         </Dialog>
       ) : null}

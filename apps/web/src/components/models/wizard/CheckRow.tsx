@@ -10,7 +10,7 @@ import { CHECK_LABEL } from './constants';
 
 export const ROW_LOOK: Record<ModelCandidateTestCheck['status'], { icon: LucideIcon; tone: Tone; label: string }> = {
   pass: { icon: CheckCircle2, tone: 'good', label: 'Passed' },
-  warn: { icon: AlertTriangle, tone: 'warn', label: 'Advice' },
+  warn: { icon: AlertTriangle, tone: 'warn', label: 'Warning' },
   fail: { icon: XCircle, tone: 'bad', label: 'Failed' },
   skipped: { icon: MinusCircle, tone: 'plain', label: 'Skipped' },
 };
@@ -57,7 +57,7 @@ export function CheckRow({ check, action }: { check: RichCheck; action?: ReactNo
               <span className="font-mono-tabular text-caption text-muted">{formatLatency(check.latencyMs)}</span>
             ) : null}
             <span className="hidden text-caption text-muted sm:inline">
-              {check.severity === 'critical' ? 'must pass' : 'advice only'}
+              {check.severity === 'critical' ? 'Required' : 'Advisory'}
             </span>
             <Chip tone={look.tone}>{look.label}</Chip>
           </span>
@@ -72,7 +72,7 @@ export function CheckRow({ check, action }: { check: RichCheck; action?: ReactNo
           >
             {check.remediation ? (
               <p>
-                <span className="font-semibold">What to do: </span>
+                <span className="font-semibold">Recommended action: </span>
                 {check.remediation}
               </p>
             ) : null}

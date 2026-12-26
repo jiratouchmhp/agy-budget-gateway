@@ -39,7 +39,7 @@ const CHARTS: ReadonlyArray<{ id: CostChart; label: string }> = [
   { id: 'tokens', label: 'Token mix' },
   { id: 'savings', label: 'Savings' },
   { id: 'requests', label: 'Requests' },
-  { id: 'people', label: 'Per person' },
+  { id: 'people', label: 'Per user' },
 ];
 
 export function parseCostChart(raw?: string): CostChart {
@@ -67,19 +67,19 @@ const MODEL_STACK_COLORS = [
 ] as const;
 
 export const TOKEN_KINDS = [
-  { id: 'input', label: 'New input', tokens: 'uncachedInputTokens', usd: 'inputCostUsd' },
-  { id: 'cached', label: 'From cache', tokens: 'cachedInputTokens', usd: 'cachedInputCostUsd' },
+  { id: 'input', label: 'Uncached input', tokens: 'uncachedInputTokens', usd: 'inputCostUsd' },
+  { id: 'cached', label: 'Cached input', tokens: 'cachedInputTokens', usd: 'cachedInputCostUsd' },
   { id: 'output', label: 'Output', tokens: 'outputTokens', usd: 'outputCostUsd' },
   { id: 'thinking', label: 'Reasoning', tokens: 'thinkingTokens', usd: 'thinkingCostUsd' },
 ] as const;
 
 export const OUTCOME_KINDS: ReadonlyArray<{ id: Exclude<keyof OutcomeSeries, 'keys' | 'p50Ms' | 'p95Ms'>; label: string; color: string }> = [
-  { id: 'answered', label: 'Answered', color: colorFor('kind', 'answered') },
-  { id: 'cheaper', label: 'Cheaper model', color: colorFor('kind', 'cheaper') },
-  { id: 'stopped', label: 'Stopped', color: colorFor('kind', 'stopped') },
-  { id: 'protected', label: 'Blocked to protect data', color: colorFor('kind', 'protected') },
+  { id: 'answered', label: 'Completed', color: colorFor('kind', 'answered') },
+  { id: 'cheaper', label: 'Downgraded', color: colorFor('kind', 'cheaper') },
+  { id: 'stopped', label: 'Blocked (limit)', color: colorFor('kind', 'stopped') },
+  { id: 'protected', label: 'Blocked by Model Armor', color: colorFor('kind', 'protected') },
   { id: 'failed', label: 'Failed', color: colorFor('kind', 'failed') },
-  { id: 'other', label: 'Ended early', color: colorFor('kind', 'outcome_other') },
+  { id: 'other', label: 'Canceled', color: colorFor('kind', 'outcome_other') },
 ];
 
 const perMillion = (usd: number, tokens: number) => (tokens > 0 ? (usd / tokens) * 1e6 : 0);
@@ -138,8 +138,8 @@ export function CostChartCard(props: CostChartCardProps) {
     const answered = outcomes ? outcomeTotals(outcomes) : null;
     const answeredPct = answered && answered.all > 0 ? (100 * answered.answered) / answered.all : null;
     const notAsAsked = [
-      summary.downgradedCount > 0 ? `${formatCount(summary.downgradedCount)} cheaper` : '',
-      summary.blockedCount > 0 ? `${formatCount(summary.blockedCount)} stopped` : '',
+      summary.downgradedCount > 0 ? `${formatCount(summary.downgradedCount)} downgraded` : '',
+      summary.blockedCount > 0 ? `${formatCount(summary.blockedCount)} blocked` : '',
     ].filter(Boolean);
     const requestTone: Tone = answeredPct === null ? 'plain' : answeredPct >= 90 ? 'good' : answeredPct >= 75 ? 'plain' : 'warn';
     return [
@@ -156,15 +156,15 @@ export function CostChartCard(props: CostChartCardProps) {
         : {
             id: 'person',
             icon: Users,
-            label: 'Per person',
+            label: 'Per user',
             value: summary.avgCostPerActiveUserUsd,
             format: formatMoney,
             chip:
               summary.activeUsersCount === 0
                 ? null
                 : summary.activeUsersCount < 3 || !median
-                  ? { text: `${formatCount(summary.activeUsersCount)} active ${summary.activeUsersCount === 1 ? 'person' : 'people'}` }
-                  : { text: `Middle person: ${formatMoney(median)}`, shortText: `Mid: ${formatMoney(median)}` },
+                  ? { text: `${formatCount(summary.activeUsersCount)} active ${summary.activeUsersCount === 1 ? 'user' : 'users'}` }
+                  : { text: `Median: ${formatMoney(median)}`, shortText: `Median: ${formatMoney(median)}` },
           },
       {
         id: 'requests',
@@ -174,7 +174,7 @@ export function CostChartCard(props: CostChartCardProps) {
         format: formatCount,
         chip:
           answeredPct !== null
-            ? { text: `${formatShare(answeredPct)} answered as asked`, shortText: `${formatShare(answeredPct)} as asked`, tone: requestTone }
+            ? { text: `${formatShare(answeredPct)} completed`, shortText: `${formatShare(answeredPct)} completed`, tone: requestTone }
             : filtered && notAsAsked.length > 0
               ? { text: notAsAsked.join(', ') }
               : null,
@@ -236,7 +236,7 @@ function CapStrip({ data, limits }: { data: ExtendedTokenUsageAnalyticsResponse;
       <div className="min-w-40 flex-1">
         <CapMeter usedPct={used} projectedPct={end === null ? null : (100 * end) / cap} thresholds={limits} label={data.scope.scopeName} />
       </div>
-      {end === null ? null : <Chip tone={end >= cap * (limits.stop / 100) ? 'warn' : 'plain'}>Likely {formatMoney(end)}</Chip>}
+      {end === null ? null : <Chip tone={end >= cap * (limits.stop / 100) ? 'warn' : 'plain'}>Projected {formatMoney(end)}</Chip>}
     </div>
   );
 }
@@ -270,7 +270,7 @@ function ChartBody({
     return (
       <EmptyArt
         title={filtered ? 'Nothing matches these filters' : 'No usage in this period'}
-        detail={filtered ? undefined : 'Spend appears here once people send requests through the gateway.'}
+        detail={filtered ? undefined : 'Spend appears here once users send requests through the gateway.'}
         action={
           filtered ? (
             <button type="button" className="ledger-btn-secondary" onClick={onClearFilters}>
@@ -352,8 +352,8 @@ function ChartBody({
             value={modelScale}
             onChange={setModelScale}
             options={[
-              { id: 'usd', label: '$' },
-              { id: 'pct', label: '% share' },
+              { id: 'usd', label: 'Spend' },
+              { id: 'pct', label: 'Share (%)' },
             ]}
           />
         }
@@ -382,7 +382,7 @@ function ChartBody({
         cheaperPct={limits.cheaper}
         stopPct={limits.stop}
         header={<span />}
-        table={{ columns: ['Day', 'Spend', 'Total so far'], rows: days.map((d, i) => [formatShortDate(d.date), formatMoney(d.totalUsd), formatMoney(sums[i])]) }}
+        table={{ columns: ['Day', 'Spend', 'Cumulative spend'], rows: days.map((d, i) => [formatShortDate(d.date), formatMoney(d.totalUsd), formatMoney(sums[i])]) }}
       />
     );
   }
@@ -392,7 +392,7 @@ function ChartBody({
     const used = series.filter((s) => s.values.some((v) => v > 0));
     return (
       <ColumnChart
-        label={`Cost by kind of token for ${place}`}
+        label={`Token cost breakdown for ${place}`}
         height={HEIGHT}
         stacked
         x={groups.labels}
@@ -408,11 +408,11 @@ function ChartBody({
     const cache = pick((d) => d.cacheSavingsUsd);
     const cheaper = pick((d) => d.downgradeSavingsUsd);
     if (total(cache) + total(cheaper) <= 0) {
-      return <EmptyArt title="No savings yet" detail="Reused prompts and cheaper models show up here as money saved." />;
+      return <EmptyArt title="No savings yet" detail="Prompt caching and model downgrades appear here as cost savings." />;
     }
     const series = [
-      { id: 'cache', label: `Reused prompts ${formatMoney(total(cache))}`, short: 'Reused prompts', color: 'var(--viz-1)', values: cache },
-      { id: 'cheaper', label: `Cheaper models ${formatMoney(total(cheaper))}`, short: 'Cheaper models', color: 'var(--viz-2)', values: cheaper },
+      { id: 'cache', label: `Prompt cache ${formatMoney(total(cache))}`, short: 'Prompt cache', color: 'var(--viz-1)', values: cache },
+      { id: 'cheaper', label: `Model downgrades ${formatMoney(total(cheaper))}`, short: 'Model downgrades', color: 'var(--viz-2)', values: cheaper },
     ].filter((s) => total(s.values) > 0);
     return (
       <ColumnChart
@@ -537,12 +537,12 @@ export function PeopleSpreadChart({
   selected?: number | readonly [first: number, last: number] | null;
 }) {
   const spread = (state.data as SeriesResponse | null)?.peopleSpread;
-  if (state.error || (state.data && !spread)) return <LoadError what="Spend per person" detail={state.error} onRetry={state.retry} />;
+  if (state.error || (state.data && !spread)) return <LoadError what="Spend per user" detail={state.error} onRetry={state.retry} />;
   if (!spread) return <div style={{ height: height + 40 }}><Skeleton className="h-full w-full" /></div>;
-  if (spread.activeCount === 0) return <EmptyArt title="Nobody has spent anything yet" detail="One dot for each person appears here." />;
+  if (spread.activeCount === 0) return <EmptyArt title="No user spend yet" detail="Per-user spend distribution appears once usage is recorded." />;
   return (
     <PeopleDots
-      label={`Spend per person, ${place}`}
+      label={`Spend per user, ${place}`}
       height={height}
       bins={spread.bins}
       top={spread.top}
@@ -550,7 +550,7 @@ export function PeopleSpreadChart({
       selected={selected}
       header={header}
       table={{
-        columns: ['Spend', 'People'],
+        columns: ['Spend', 'Users'],
         rows: spread.bins.filter((b) => b.count > 0).map((b) => [`${formatMoney(b.fromUsd)} to ${formatMoney(b.toUsd)}`, formatCount(b.count)]),
       }}
     />

@@ -43,7 +43,7 @@ export function TokenCostCard({ summary }: { summary: TokenCostBreakdown }) {
       icon={Layers}
       title="Token mix"
       finding={describeTokenCost(summary)}
-      info="New input is what the model reads for the first time. Input from the cache was read before and costs much less. Output is the answer, and reasoning is what the model works out before it."
+      info="Compares token volume against cost across uncached input, cached input, output, and reasoning tokens."
       testId="costs-token-mix"
     >
       {shown.length === 0 ? (
@@ -152,12 +152,12 @@ export function VendorsCard({ rows, picked, onPick }: { rows: readonly ModelUsag
   const models = [...rows].filter((m) => m.totalUsd > 0).sort((a, b) => b.totalUsd - a.totalUsd).slice(0, 4);
   const lines: ShareRow[] = vendors.map((v) => ({ ...v, right: formatShare((100 * v.value) / spend), mark: <VendorMark provider={v.id as ModelUsageRow['provider']} />, fixed: parseProviderFilter(v.id) === 'all' }));
   return (
-    <Card span={5} icon={Cpu} title="Vendors" finding={describeVendors(vendors)} testId="costs-vendors">
+    <Card span={5} icon={Cpu} title="Providers" finding={describeVendors(vendors)} testId="costs-vendors">
       {vendors.length === 0 ? (
-        <EmptyArt size="sm" title="No spend by vendor yet" />
+        <EmptyArt size="sm" title="No spend by provider yet" />
       ) : (
         <>
-          <SplitBar label="Spend by vendor" parts={vendors} />
+          <SplitBar label="Spend by provider" parts={vendors} />
           <ShareList rows={lines} picked={picked} onPick={onPick} className={vendors.length > 2 ? 'mt-2 grid flex-1 auto-rows-fr' : 'mt-2'} />
           {vendors.length <= 2 ? (
             <BarList
@@ -196,7 +196,7 @@ const HOURS_METRIC_OPTIONS: ReadonlyArray<{ id: HoursMetric; label: string }> = 
   { id: 'requests', label: 'Requests' },
   { id: 'spend', label: 'Spend' },
   { id: 'tokens', label: 'Tokens' },
-  { id: 'p95', label: 'P95 ms' },
+  { id: 'p95', label: 'Slowest 5%' },
 ];
 
 const WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
@@ -245,8 +245,8 @@ export function HoursCard({
       case 'p95':
         return {
           grid: week?.p95LatencyGrid,
-          unitLabel: 'P95 latency',
-          chartLabel: 'P95 response latency by weekday and hour',
+          unitLabel: 'Slowest 5% latency',
+          chartLabel: 'Slowest 5% response latency by weekday and hour',
           format: formatLatency,
           aggregate: 'max' as const,
           emptyTitle: 'No latency data in this period',
@@ -347,7 +347,7 @@ export function WhoUsedItCard({ data, limits, showCap }: { data: ExtendedTokenUs
   const cap = data.scope.effectiveLimitUsd ?? 0;
   const usedPct = cap > 0 ? (100 * data.summary.totalUsd) / cap : 0;
   return (
-    <Card span={4} icon={Building2} title="Who used it" finding={describeWhoUsedIt(items, data.summary.requestCount)} testId="costs-who">
+    <Card span={4} icon={Building2} title="Top usage" finding={describeWhoUsedIt(items, data.summary.requestCount)} testId="costs-who">
       {items.length === 0 ? <EmptyArt size="sm" title="No requests yet" /> : <BarList items={items} label="Requests" />}
       {showCap ? (
         <div className="mt-auto border-t border-line pt-4">
@@ -375,7 +375,7 @@ export function WhoUsedItCard({ data, limits, showCap }: { data: ExtendedTokenUs
           )}
           {data.forecast && data.forecast.projectedEomUsd > 0 ? (
             <p className={usedPct < 25 ? 'mt-1.5 text-small text-mid' : 'mt-2 text-center text-small text-mid'}>
-              Likely <b className="font-semibold text-ink">{formatMoney(data.forecast.projectedEomUsd)}</b> at month end
+              Projected <b className="font-semibold text-ink">{formatMoney(data.forecast.projectedEomUsd)}</b> at month end
             </p>
           ) : null}
         </div>

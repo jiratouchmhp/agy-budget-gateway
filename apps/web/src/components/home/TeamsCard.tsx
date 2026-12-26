@@ -90,7 +90,7 @@ export function TeamsCard({
         label: r.name,
         value: r.usd,
         capPct: used,
-        note: full ? 'cap used up' : r.stopsOn && !past ? `full ${shortDay(r.stopsOn)}` : undefined,
+        note: full ? 'Limit reached' : r.stopsOn && !past ? `Exhausts ${shortDay(r.stopsOn)}` : undefined,
         alert: full || (Boolean(r.stopsOn) && !past),
         to: isTeam
           ? { page: 'costs', params: { scopeType: 'user', scopeId: r.id } }
@@ -112,7 +112,7 @@ export function TeamsCard({
         return [
           ...shown.map((r) => ({ id: r.id, label: r.name, color: placeColor(home, tree, isTeam ? r.unitId : r.id), tiles: [tile(r)] })),
           ...(!bars && restUsd > 0.005
-            ? [{ id: 'rest', label: 'Everyone else', color: NEUTRAL_COLOR, tiles: [{ id: 'rest', label: 'Everyone else', value: restUsd, capPct: null }] }]
+            ? [{ id: 'rest', label: 'Other users', color: NEUTRAL_COLOR, tiles: [{ id: 'rest', label: 'Other users', value: restUsd, capPct: null }] }]
             : []),
         ];
       }
@@ -138,7 +138,7 @@ export function TeamsCard({
         const leftUsd = left.reduce((n, r) => n + r.usd, 0);
         return {
           id: unitId,
-          label: units.get(unitId) ?? 'Closed unit',
+          label: units.get(unitId) ?? 'Archived business unit',
           color: colorFor('unit', unitId),
           tiles: [
             ...unitShown.map(tile),
@@ -154,7 +154,7 @@ export function TeamsCard({
         if (otherUsd > 0) {
           result.push({
             id: 'other-units',
-            label: `${otherUnits.length} other units`,
+            label: `${otherUnits.length} other business units`,
             color: NEUTRAL_COLOR,
             tiles: [
               {
@@ -172,20 +172,20 @@ export function TeamsCard({
     const everyone = people?.data?.total ?? rows.length;
     const table: VizTable = {
       columns: [
-        { label: isTeam ? 'Person' : 'Team' },
+        { label: isTeam ? 'User' : 'Team' },
         { label: 'Spent', align: 'right' },
-        ...(isTeam && past ? [] : [{ label: 'Cap', align: 'right' as const }, { label: 'Used', align: 'right' as const }]),
-        ...(isTeam || past ? [] : [{ label: 'Full on', align: 'right' as const }]),
+        ...(isTeam && past ? [] : [{ label: 'Limit', align: 'right' as const }, { label: 'Used', align: 'right' as const }]),
+        ...(isTeam || past ? [] : [{ label: 'Projected limit date', align: 'right' as const }]),
       ],
       rows: [
         ...rows.map((r) => [
           r.name,
           formatMoney(r.usd),
-          ...(isTeam && past ? [] : [r.capUsd ? formatMoney(r.capUsd) : 'No cap', r.capUsd ? `${Math.round(usedPct(r) ?? 0)}%` : '']),
+          ...(isTeam && past ? [] : [r.capUsd ? formatMoney(r.capUsd) : 'Uncapped', r.capUsd ? `${Math.round(usedPct(r) ?? 0)}%` : '']),
           ...(isTeam || past ? [] : [r.stopsOn ? shortDay(r.stopsOn) : '']),
         ]),
         ...(everyone > rows.length
-          ? [['Everyone else', formatMoney(Math.max(0, total - rows.reduce((n, r) => n + r.usd, 0))), '', '']]
+          ? [['Other users', formatMoney(Math.max(0, total - rows.reduce((n, r) => n + r.usd, 0))), '', '']]
           : []),
       ],
     };
@@ -212,28 +212,28 @@ export function TeamsCard({
       span={7}
       wide
       icon={Layers}
-      title="Where the money goes"
+      title={isTeam ? 'Spend by user' : 'Spend by team'}
       finding={source.data ? finding : null}
-      info={`A bigger tile means more spend. The bar inside shows how much of the cap is used, and turns red when the cap is used up or will be this month. Select a tile to open that ${isTeam ? 'person’s costs' : 'team'}.`}
+      info={`Tile area reflects spend. Each bar tracks monthly budget utilization and turns red when a limit is reached or projected to be exceeded. Select a tile to inspect that ${isTeam ? 'user’s costs' : 'team'}.`}
       testId="home-teams-card"
     >
       {source.error && !source.data ? (
-        <LoadError what={isTeam ? 'People' : 'Teams'} detail={source.error} onRetry={source.reload} />
+        <LoadError what={isTeam ? 'Users' : 'Teams'} detail={source.error} onRetry={source.reload} />
       ) : !source.data ? (
         <Skeleton className="h-[334px] w-full" />
       ) : rows.length === 0 || total <= 0 ? (
-        <EmptyArt size="sm" title="Nothing to share out yet" detail={`Each ${isTeam ? 'person' : 'team'} gets a tile once there is spend.`} />
+        <EmptyArt size="sm" title="No spend recorded yet" detail={`Spend breakdown appears once ${isTeam ? 'users' : 'teams'} record usage.`} />
       ) : (
         <>
           <TileMap
-            label={isTeam ? 'Spend by person' : 'Spend by team'}
+            label={isTeam ? 'Spend by user' : 'Spend by team'}
             groups={groups}
             bars={bars}
             height={HEIGHT}
             table={table}
             header={
               home.scope.scopeType === 'org' && groups.length > 1 ? undefined : (
-                <p className="text-small text-mid">{isTeam ? (bars ? 'Highest spenders' : 'By person') : 'By team'}</p>
+                <p className="text-small text-mid">{isTeam ? (bars ? 'Top spenders' : 'By user') : 'By team'}</p>
               )
             }
           />
@@ -243,7 +243,7 @@ export function TeamsCard({
           {rest ? (
             <p className="mt-3 flex justify-between gap-3 border-t border-line pt-3 text-small text-mid">
               <span>
-                {formatCount(rest.count)} other {rest.count === 1 ? 'person' : 'people'}
+                {formatCount(rest.count)} other {rest.count === 1 ? 'user' : 'users'}
               </span>
               <b className="font-mono-tabular font-semibold text-ink">{formatMoney(rest.usd)}</b>
             </p>

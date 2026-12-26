@@ -26,7 +26,7 @@ export function CapLimitsBar({ limits, usedPct, usedUsd }: { limits: CapLimits; 
   // Labels need room. The last limit matters most, so labels are placed from the right.
   const labels = [stop, cheaper, firstAlert, secondAlert].reduce<number[]>((kept, pct) => (kept.every((k) => Math.abs(k - pct) / end > 0.09) ? [...kept, pct] : kept), []);
   const now = clamp((100 * usedPct) / end, 0, 100);
-  const text = `First alert at ${firstAlert}%, second alert at ${secondAlert}%, cheaper model at ${cheaper}%, stop at ${stop}%. ${formatPercentWhole(usedPct)} of the cap is used now.`;
+  const text = `First alert at ${firstAlert}%, second alert at ${secondAlert}%, downgrade at ${cheaper}%, hard stop at ${stop}%. ${formatPercentWhole(usedPct)} of the cap is currently used.`;
 
   return (
     <div data-viz="CapLimits" role="img" aria-label={text} className="pt-7 pb-6">
@@ -65,7 +65,7 @@ export function CapLimitsBar({ limits, usedPct, usedUsd }: { limits: CapLimits; 
           className="absolute top-full mt-1.5 text-caption whitespace-nowrap text-mid transition-[left] duration-300"
           style={{ left: `${now}%`, transform: `translateX(-${clamp(now, 0, 100)}%)` }}
         >
-          Now <b className="font-semibold text-ink">{formatPercentWhole(usedPct)}</b>, {formatMoney(usedUsd)}
+          Current: <b className="font-semibold text-ink">{formatPercentWhole(usedPct)}</b> ({formatMoney(usedUsd)})
         </span>
       </div>
     </div>

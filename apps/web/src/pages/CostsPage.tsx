@@ -121,8 +121,8 @@ export function CostsPage() {
       },
       {
         id: 'people-csv',
-        label: 'People spend (CSV)',
-        hint: 'Everyone in this scope ranked by spend',
+        label: 'User spend (CSV)',
+        hint: 'Users in this scope ranked by spend',
         href: buildTopSpendersCsvUrl({
           scopeType,
           scopeId,
@@ -139,7 +139,7 @@ export function CostsPage() {
     if (can.canViewFinopsAndToolAudit) {
       items.push({
         id: 'requests-csv',
-        label: 'Requests log (CSV)',
+        label: 'Request log (CSV)',
         hint: 'Individual request metadata matching your filters',
         href: buildFinOpsExportCsvUrl({
           buId: scopeType === 'bu' ? scopeId : undefined,
@@ -207,7 +207,7 @@ export function CostsPage() {
         const active = provider === opt.id;
         items.push({
           id: `provider-${opt.id}`,
-          label: opt.id === 'all' ? 'All vendors' : `Vendor: ${opt.label}`,
+          label: opt.id === 'all' ? 'All providers' : `Provider: ${opt.label}`,
           hint: active ? 'Selected' : undefined,
           onSelect: () =>
             setParams({ kind: opt.id === 'all' ? undefined : opt.id }, { replace: true }),
@@ -219,7 +219,7 @@ export function CostsPage() {
         const active = telemetrySource === opt.id;
         items.push({
           id: `source-${opt.id}`,
-          label: opt.id === 'all' ? 'All data sources' : `Source: ${opt.label}`,
+          label: opt.id === 'all' ? 'All sources' : `Source: ${opt.label}`,
           hint: active ? `Selected · ${opt.hint}` : opt.hint,
           onSelect: () =>
             setParams({ source: opt.id === 'all' ? undefined : opt.id }, { replace: true }),
@@ -234,7 +234,7 @@ export function CostsPage() {
     provider !== 'all' ? (
       <FilterPill
         key="provider"
-        name="Vendor"
+        name="Provider"
         value={providerFilterLabel(provider)}
         onRemove={() => setParams({ kind: undefined }, { replace: true })}
         testId="costs-filter-pill-provider"
@@ -298,7 +298,7 @@ export function CostsPage() {
       {!scope ? (
         treeError ? (
           <LoadError
-            what="Organization structure"
+            what="Organization hierarchy"
             detail={treeError}
             onRetry={() => void reloadTree()}
           />

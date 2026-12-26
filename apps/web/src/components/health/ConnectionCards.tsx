@@ -32,12 +32,12 @@ export function KeyWarningsCard({ summary, timeZone }: { summary: ExtendedOpsHea
       tone={expired > 0 ? 'bad' : 'warn'}
       title="Expiring keys"
       finding={[expired > 0 ? `**${countOf(expired, 'key', 'keys')}** expired` : '', soon > 0 ? `**${countOf(soon, 'key', 'keys')}** ${soon === 1 ? 'expires' : 'expire'} soon` : ''].filter(Boolean).join(', ').concat('.')}
-      info="Models outside Google Cloud stop working when their key expires. People with an expired laptop key have to connect again."
+      info="Models outside Google Cloud stop working when their key expires. Users with an expired workstation key must reconnect."
       testId="health-expiring-credentials"
       action={
         can.canManageModelsAndVault && provider.length > 0 ? (
           <Link to={{ page: 'models', view: 'credentials' }} data-testid="health-open-provider-vault-btn" className={linkClass}>
-            Open Provider keys
+            Open provider keys
           </Link>
         ) : null
       }
@@ -82,7 +82,7 @@ export function KeyWarningsCard({ summary, timeZone }: { summary: ExtendedOpsHea
           <li className="flex flex-wrap items-center gap-x-4 gap-y-2 py-2.5">
             <IconTile icon={KeyRound} tone="warn" />
             <div className="min-w-0 flex-[1_1_180px]">
-              <p className="text-body font-semibold text-secondary-ink">{countOf(laptopKeys, 'laptop key', 'laptop keys')}</p>
+              <p className="text-body font-semibold text-secondary-ink">{countOf(laptopKeys, 'workstation key', 'workstation keys')}</p>
               <p className="text-small text-muted">{countOf(summary.workstationAuth.activePhase1Keys + summary.workstationAuth.activeLoopbackKeys, 'key in use', 'keys in use')}</p>
             </div>
             <StatusTag label="Within 7 days" tone="alert" />
@@ -98,7 +98,13 @@ export function KeyWarningsCard({ summary, timeZone }: { summary: ExtendedOpsHea
   );
 }
 
-/** How laptops sign in, and how the requests of the last day arrived. */
+function formatAuthMethodInline(label: string): string {
+  return label.replace(/^[A-Z][a-z]+/, (word) =>
+    /^(Direct|Google|Vertex|Cloud|Antigravity)$/.test(word) ? word : word.toLowerCase(),
+  );
+}
+
+/** How workstations sign in, and how the requests of the last day arrived. */
 export function ConnectionsCard({ summary }: { summary: ExtendedOpsHealthSummaryResponse }) {
   const { can } = useSession();
   const auth = summary.workstationAuth;
@@ -122,13 +128,13 @@ export function ConnectionsCard({ summary }: { summary: ExtendedOpsHealthSummary
       span={5}
       wide
       icon={Laptop}
-      title="Laptop connections"
-      finding={methods.length === 1 ? `All by **${methods[0][0].toLowerCase()}**.` : methods.length > 1 ? `Mostly **${methods[0][0].toLowerCase()}**.` : null}
-      info="Secure connections and device certificates cannot be copied to another laptop. Static keys can, so turn them off when nobody needs them."
+      title="Workstation connections"
+      finding={methods.length === 1 ? `All via **${formatAuthMethodInline(methods[0][0])}**.` : methods.length > 1 ? `Mostly **${formatAuthMethodInline(methods[0][0])}**.` : null}
+      info="Short-lived tokens and device certificates are bound to a single workstation. Disable static keys once they are no longer needed."
       action={
         canViewSettings ? (
           <Link to={{ page: 'settings', view: 'workstations' }} className={linkClass}>
-            Policy
+            Manage policy
           </Link>
         ) : null
       }
@@ -141,7 +147,7 @@ export function ConnectionsCard({ summary }: { summary: ExtendedOpsHealthSummary
       ) : null}
       <FactList
         items={[
-          { label: 'Connected laptops', value: (auth.activeEnrolledDevices ?? auth.activeLoopbackKeys).toLocaleString('en-US') },
+          { label: 'Connected workstations', value: (auth.activeEnrolledDevices ?? auth.activeLoopbackKeys).toLocaleString('en-US') },
           { label: 'Static keys', value: auth.activePhase1Keys.toLocaleString('en-US') },
           { label: 'New static keys', value: auth.allowPhase1StaticKeys ? 'Allowed' : 'Off' },
           { label: 'Certificates', value: auth.mtlsEnabled ? 'Required' : 'Off' },

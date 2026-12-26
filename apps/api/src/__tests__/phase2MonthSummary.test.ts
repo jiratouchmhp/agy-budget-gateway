@@ -40,7 +40,7 @@ describe('describeMonth', () => {
     expect(res.tone).toBe('good');
     expect(res.headline).toBe('On track to finish December under budget');
     expect(res.subline).toBe(
-      '$16,225 spent of $25,000. At this pace the month closes near $23,000, most likely between $21,500 and $24,500.',
+      '$16,225 spent of $25,000. At the current pace, projected spend is $23,000 (likely range: $21,500–$24,500).',
     );
     expect(res.spentFormatted).toBe('$16,225');
     expect(res.capFormatted).toBe('$25,000');
@@ -63,8 +63,8 @@ describe('describeMonth', () => {
     expect(res.tone).toBe('good');
     expect(res.spentFormatted).toBe('$42.37');
     expect(res.subline).toContain('$42.37 spent of $200');
-    expect(res.subline).toContain('near $130');
-    expect(res.subline).toContain('between $110 and $160');
+    expect(res.subline).toContain('projected spend is $130');
+    expect(res.subline).toContain('$110–$160');
   });
 
   it('flags when the likely range crosses the cap (may go over)', () => {
@@ -80,8 +80,8 @@ describe('describeMonth', () => {
     expect(res.tone).toBe('watch');
     expect(res.headline).toBe('December may finish over budget');
     expect(res.subline).toContain('$18,120 spent of $25,000');
-    expect(res.subline).toContain('near $24,000');
-    expect(res.subline).toContain('between $22,500 and $26,000');
+    expect(res.subline).toContain('projected spend is $24,000');
+    expect(res.subline).toContain('$22,500–$26,000');
   });
 
   it('flags heading over budget with the projected runout date', () => {
@@ -96,12 +96,12 @@ describe('describeMonth', () => {
       }),
     );
     expect(res.tone).toBe('bad');
-    expect(res.headline).toBe('Heading over December budget by 27 December');
+    expect(res.headline).toBe('Projected to exceed December budget on December 27');
     expect(res.subline).toContain('$20,410 spent of $25,000');
-    expect(res.subline).toContain('near $29,000');
+    expect(res.subline).toContain('projected spend is $29,000');
   });
 
-  it('flags heading over budget calmly even when no runout date is provided', () => {
+  it('flags projected overrun calmly even when no cap date is provided', () => {
     const res = describeMonth(
       baseInput({
         spentUsd: 20_410,
@@ -113,10 +113,10 @@ describe('describeMonth', () => {
       }),
     );
     expect(res.tone).toBe('bad');
-    expect(res.headline).toBe('Heading over December budget');
+    expect(res.headline).toBe('Projected to exceed December budget');
   });
 
-  it('describes cheaper models already in use (downgraded)', () => {
+  it('describes fallback models already active (downgraded)', () => {
     const res = describeMonth(
       baseInput({
         spentUsd: 23_145,
@@ -129,13 +129,13 @@ describe('describeMonth', () => {
       }),
     );
     expect(res.tone).toBe('watch');
-    expect(res.headline).toBe('Cheaper models are in use for December');
+    expect(res.headline).toBe('Fallback models active for December');
     expect(res.subline).toBe(
-      '$23,145 spent of $25,000. At this pace the budget runs out on 29 December.',
+      '$23,145 spent of $25,000. At the current pace, spend is projected to reach the cap on December 29.',
     );
   });
 
-  it('describes budget used up and requests being stopped at 100%', () => {
+  it('describes budget cap reached and requests being blocked at 100%', () => {
     const res = describeMonth(
       baseInput({
         spentUsd: 25_000,
@@ -145,9 +145,9 @@ describe('describeMonth', () => {
       }),
     );
     expect(res.tone).toBe('bad');
-    expect(res.headline).toBe('December budget is used up — requests are stopped');
+    expect(res.headline).toBe('December budget cap reached — new requests are blocked');
     expect(res.subline).toBe(
-      '$25,000 spent of $25,000. New requests are stopped until the cap is raised.',
+      '$25,000 spent of $25,000. Raise the cap to resume requests.',
     );
   });
 
@@ -160,9 +160,9 @@ describe('describeMonth', () => {
       }),
     );
     expect(res.tone).toBe('bad');
-    expect(res.headline).toBe('December budget is used up — requests are stopped');
+    expect(res.headline).toBe('December budget cap reached — new requests are blocked');
     expect(res.subline).toContain('$14,350 spent against a $12,000 cap ($2,350 over)');
-    expect(res.subline).toContain('New requests are stopped');
+    expect(res.subline).toContain('Raise the cap to resume requests.');
   });
 
   it('describes uncapped scopes without inventing a budget verdict', () => {
@@ -179,11 +179,11 @@ describe('describeMonth', () => {
     expect(res.tone).toBe('plain');
     expect(res.headline).toBe('No monthly cap is set for December');
     expect(res.subline).toContain('$16,225 spent so far');
-    expect(res.subline).toContain('near $23,000');
+    expect(res.subline).toContain('projected spend is $23,000');
     expect(res.capFormatted).toBeNull();
   });
 
-  it('describes shadow mode accurately (limits are only being watched)', () => {
+  it('describes shadow mode accurately (monitor-only mode)', () => {
     const underShadow = describeMonth(
       baseInput({
         enforcementMode: 'shadow',
@@ -193,8 +193,8 @@ describe('describeMonth', () => {
       }),
     );
     expect(underShadow.tone).toBe('plain');
-    expect(underShadow.headline).toContain('Limits are only being watched');
-    expect(underShadow.subline).toContain('Limits are not enforced.');
+    expect(underShadow.headline).toBe('On track to finish December under budget (monitor only)');
+    expect(underShadow.subline).toContain('Enforcement is in monitor-only mode.');
 
     const overShadow = describeMonth(
       baseInput({
@@ -205,10 +205,10 @@ describe('describeMonth', () => {
       }),
     );
     expect(overShadow.tone).toBe('watch');
-    expect(overShadow.headline).toBe('Limits are only being watched — December is past its cap');
+    expect(overShadow.headline).toBe('December spend exceeds its cap (monitor only)');
     expect(overShadow.subline).toContain('$26,450 spent of $25,000 ($1,450 over)');
     expect(overShadow.subline).toContain('Requests continue');
-    expect(overShadow.headline).not.toContain('stopped');
+    expect(overShadow.headline).not.toContain('blocked');
   });
 
   it('describes zero spend (empty month) without fabricating a forecast', () => {
@@ -241,7 +241,7 @@ describe('describeMonth', () => {
     expect(day1.tone).toBe('plain');
     expect(day1.headline).toBe('Too early to forecast December');
     expect(day1.subline).toBe(
-      '$480 spent of $25,000 on day 1 of 31. A forecast needs a few days of usage.',
+      '$480 spent of $25,000 (day 1 of 31). Forecasts appear after 2 full days of usage.',
     );
     expect(day1.forecastFormatted).toBeNull();
 
@@ -256,7 +256,7 @@ describe('describeMonth', () => {
     );
     expect(day2.tone).toBe('plain');
     expect(day2.headline).toBe('Too early to forecast December');
-    expect(day2.subline).toContain('on day 2 of 31');
+    expect(day2.subline).toContain('(day 2 of 31)');
 
     const sparseHistory = describeMonth(
       baseInput({
@@ -285,7 +285,7 @@ describe('describeMonth', () => {
     );
     expect(res.tone).toBe('good');
     expect(res.headline).toBe('December ends today under budget');
-    expect(res.subline).toBe('$22,900 spent of $25,000 ($2,100 remaining) on the last day of December.');
+    expect(res.subline).toBe('$22,900 spent of $25,000 ($2,100 remaining) on the final day.');
   });
 
   it('handles past months under budget, over budget, right on budget, uncapped, and empty', () => {
@@ -322,7 +322,7 @@ describe('describeMonth', () => {
       }),
     );
     expect(exact.tone).toBe('good');
-    expect(exact.headline).toBe('November finished right on budget');
+    expect(exact.headline).toBe('November finished on budget');
 
     const uncapped = describeMonth(
       baseInput({
@@ -358,8 +358,8 @@ describe('describeMonth', () => {
       }),
     );
     expect(enforcedEmpty.tone).toBe('watch');
-    expect(enforcedEmpty.headline).toBe('Budget cap is $0 for December');
-    expect(enforcedEmpty.subline).toContain('stopped until a monthly cap is set');
+    expect(enforcedEmpty.headline).toBe('December budget is paused ($0 cap)');
+    expect(enforcedEmpty.subline).toContain('blocked until the monthly cap is raised above $0');
 
     const enforcedWithSpend = describeMonth(
       baseInput({
@@ -369,7 +369,7 @@ describe('describeMonth', () => {
       }),
     );
     expect(enforcedWithSpend.tone).toBe('bad');
-    expect(enforcedWithSpend.headline).toBe('Requests are stopped — December has a $0 cap');
+    expect(enforcedWithSpend.headline).toBe('New requests are blocked — December has a $0 cap');
     expect(enforcedWithSpend.subline).toContain('$120 spent against a $0 cap');
 
     const shadowZero = describeMonth(
@@ -381,7 +381,7 @@ describe('describeMonth', () => {
       }),
     );
     expect(shadowZero.tone).toBe('watch');
-    expect(shadowZero.headline).toBe('Limits are only being watched for December');
+    expect(shadowZero.headline).toBe('December spend exceeds its $0 cap (monitor only)');
     expect(shadowZero.subline).toContain('$45.50 spent against a $0 cap');
   });
 
@@ -402,7 +402,7 @@ describe('describeMonth', () => {
     expect(thb.capFormatted).toBe('฿70,000');
     expect(thb.forecastFormatted).toBe('฿52,000');
     expect(thb.subline).toContain('฿35,000 spent of ฿70,000');
-    expect(thb.subline).toContain('near ฿52,000');
+    expect(thb.subline).toContain('projected spend is ฿52,000');
 
     const jpy = describeMonth(
       baseInput({
@@ -429,9 +429,9 @@ describe('describeMonth', () => {
         historyDaysWithSpend: 11,
       }),
     );
-    expect(current.periodName).toBe('15 Dec–14 Jan');
-    expect(current.headline).toBe('On track to finish the 15 Dec–14 Jan billing cycle under budget');
-    expect(current.subline).toContain('At this pace the billing cycle closes near $23,000');
+    expect(current.periodName).toBe('Dec 15–Jan 14');
+    expect(current.headline).toBe('On track to finish the Dec 15–Jan 14 billing cycle under budget');
+    expect(current.subline).toContain('At the current pace, projected spend is $23,000');
 
     const past = describeMonth(
       baseInput({
@@ -442,8 +442,8 @@ describe('describeMonth', () => {
         capUsd: 25_000,
       }),
     );
-    expect(past.periodName).toBe('15 Nov–14 Dec');
-    expect(past.headline).toBe('The 15 Nov–14 Dec billing cycle finished $2,100 under budget');
+    expect(past.periodName).toBe('Nov 15–Dec 14');
+    expect(past.headline).toBe('The Nov 15–Dec 14 billing cycle finished $2,100 under budget');
   });
 });
 

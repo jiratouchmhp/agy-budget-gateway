@@ -129,7 +129,7 @@ export function DesktopPanel({
             {made ? (
               <div data-testid="portal-bootstrap-fallback-desktop" className="anim-fade space-y-2.5 [--d:0ms]">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-small">
-                  <span className="font-semibold text-ink">{hasInstaller ? tp.fallbackHeading : tp.desktopQuickStepsTitle}</span>
+                  <span className="font-semibold text-ink">{hasInstaller ? tp.desktopFallbackHeading : tp.desktopQuickStepsTitle}</span>
                   <span className="font-mono-tabular text-caption text-muted">
                     {copy.common.expires} {format.time(made.expiresAt)}
                   </span>

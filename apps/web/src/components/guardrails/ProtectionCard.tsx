@@ -10,8 +10,8 @@ import { useConfirm } from './useConfirm';
 import { saveSettings, useDraft, useSave, type GuardrailCardProps } from './useGuardrailSettings';
 
 const MODES: ReadonlyArray<{ id: ModelArmorMode; icon: LucideIcon; label: string; effect: string }> = [
-  { id: 'enforce_mask', icon: EyeOff, label: 'Hide and block', effect: 'Masks secrets, blocks attacks' },
-  { id: 'observe_only', icon: Eye, label: 'Only watch', effect: 'Logs only' },
+  { id: 'enforce_mask', icon: EyeOff, label: 'Mask and block', effect: 'Masks sensitive data, blocks attacks' },
+  { id: 'observe_only', icon: Eye, label: 'Monitor only', effect: 'Logs findings without blocking' },
   { id: 'disabled', icon: ShieldOff, label: 'Off', effect: 'Disabled' },
 ];
 
@@ -30,9 +30,9 @@ export function ProtectionCard({ settings, canEdit, onSaved, onStale }: Guardrai
   function choose(mode: ModelArmorMode) {
     if (mode !== 'disabled' || draft.modelArmorMode === 'disabled') return set({ modelArmorMode: mode });
     ask({
-      title: 'Turn off prompt protection?',
-      body: 'Nobody’s prompts will be checked for attacks, personal data or secrets until you turn it back on.',
-      confirmLabel: 'Turn off protection',
+      title: 'Disable prompt protection?',
+      body: 'Prompts will not be screened for prompt injection, personal data, or secrets until protection is re-enabled.',
+      confirmLabel: 'Disable protection',
       danger: true,
       onConfirm: () => set({ modelArmorMode: 'disabled' }),
     });
@@ -59,8 +59,8 @@ export function ProtectionCard({ settings, canEdit, onSaved, onStale }: Guardrai
       icon={ShieldCheck}
       tone={settings.modelArmorMode === 'enforce_mask' ? 'good' : on ? 'warn' : 'bad'}
       title="Prompt protection"
-      finding={on ? null : '**Off.** Prompts are not checked.'}
-      info="Google Cloud Model Armor checks every prompt for attacks and sensitive data before it leaves for a model. The template decides what counts as sensitive."
+      finding={on ? null : '**Disabled.** Prompts are not screened.'}
+      info="Google Cloud Model Armor screens every prompt for prompt injection and sensitive data before it reaches a model. The template defines which categories are detected."
       testId="prompt-protection-card"
     >
       <div role={canEdit ? 'radiogroup' : undefined} aria-label="Prompt protection" className="space-y-2">
@@ -123,7 +123,7 @@ export function ProtectionCard({ settings, canEdit, onSaved, onStale }: Guardrai
         ) : (
           <>
             <p className="ledger-label">Model Armor template</p>
-            <p className="font-code text-small break-all text-ink">{settings.modelArmorTemplateId || 'Not set'}</p>
+            <p className="font-code text-small break-all text-ink">{settings.modelArmorTemplateId || 'Not configured'}</p>
           </>
         )}
       </div>

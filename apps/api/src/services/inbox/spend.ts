@@ -47,10 +47,10 @@ function buildSpendItem(
     ? `${scopeName} spent ${obsStr} in one hour`
     : `${scopeName} spent ${obsStr}`;
   const detail = isRunaway
-    ? `Hourly alert level is ${baseStr}`
+    ? `Hourly threshold: ${baseStr}`
     : ratio >= 1.2
-      ? `${ratio.toFixed(1)} times a usual day`
-      : `Usual day is ${baseStr}`;
+      ? `${ratio.toFixed(1)}× daily baseline (${baseStr})`
+      : `Daily baseline: ${baseStr}`;
 
   const canResolve = canResolveSpendAnomalies(authUser);
   const actions: InboxAction[] = canResolve ? ['resolve', 'open'] : ['open'];
@@ -181,10 +181,10 @@ export async function getSpendItemDetail(
       value: fmtMoney(ctx.opsSettings, anomaly.observedUsd),
     },
     {
-      label: 'Usual baseline',
+      label: isRunaway ? 'Hourly threshold' : 'Daily baseline',
       value: isRunaway
         ? `${fmtMoney(ctx.opsSettings, anomaly.baselineUsd)} per hour`
-        : `${fmtMoney(ctx.opsSettings, anomaly.baselineUsd)} on a normal ${dayKind}`,
+        : `${fmtMoney(ctx.opsSettings, anomaly.baselineUsd)} (${dayKind} average)`,
     },
     {
       label: 'Difference',
@@ -208,7 +208,7 @@ export async function getSpendItemDetail(
     anomaly.scopeType === 'user'
       ? 'Spend by model'
       : topPeople.length > 0
-        ? 'Main spenders'
+        ? 'Top spenders'
         : 'Spend by model';
 
   return {

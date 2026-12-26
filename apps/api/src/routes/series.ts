@@ -795,10 +795,10 @@ async function readFindingsByDay(ctx: SeriesContext): Promise<FindingSeries> {
     const key = `${code}:${blocked}`;
     let type = types.get(key);
     if (!type) {
-      const { shortLabel } = describeSecurityFinding(code);
+      const { shortLabel } = describeSecurityFinding(code, blocked ? 'BLOCKED' : 'MASKED');
       type = {
         code,
-        label: blocked ? shortLabel.replace(/^Masked/, 'Blocked') : shortLabel,
+        label: shortLabel,
         blocked,
         values: ctx.days.map(() => 0),
       };
@@ -966,7 +966,7 @@ async function readAccessSummary(ctx: SeriesContext): Promise<AccessSummary> {
         ? 'This week'
         : i === 5
           ? 'Later'
-          : new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(
+          : new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(
               new Date(`${addDaysToDateKey(monday, i * 7)}T00:00:00Z`),
             ),
     count: 0,

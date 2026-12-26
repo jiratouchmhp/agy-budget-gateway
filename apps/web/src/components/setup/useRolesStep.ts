@@ -150,7 +150,7 @@ export function useRolesStep({
       return null;
     }
     if (!local && (mode === 'platform_managed' || others === 'jit_default_team') && !defaultTeamId) {
-      setProblem('Choose a default team for new people.');
+      setProblem('Choose a default team for new users.');
       return null;
     }
 

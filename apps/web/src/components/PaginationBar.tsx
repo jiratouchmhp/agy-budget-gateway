@@ -6,8 +6,16 @@ interface PaginationBarProps {
   total: number;
   totalPages: number;
   itemLabel?: string;
+  singularLabel?: string;
   onPageChange: (nextPage: number) => void;
   onPageSizeChange?: (nextSize: number) => void;
+}
+
+function singularizeLabel(label: string): string {
+  if (label === 'people') return 'person';
+  if (label.endsWith('ies')) return `${label.slice(0, -3)}y`;
+  if (label.endsWith('s') && !label.endsWith('ss')) return label.slice(0, -1);
+  return label;
 }
 
 export function PaginationBar({
@@ -16,11 +24,13 @@ export function PaginationBar({
   total,
   totalPages,
   itemLabel = 'records',
+  singularLabel,
   onPageChange,
   onPageSizeChange,
 }: PaginationBarProps) {
   const from = total === 0 ? 0 : (page - 1) * pageSize + 1;
   const to = Math.min(page * pageSize, total);
+  const displayLabel = total === 1 ? (singularLabel ?? singularizeLabel(itemLabel)) : itemLabel;
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-b-[inherit] border-t border-line bg-card px-4 py-2.5 text-small text-mid">
@@ -28,7 +38,7 @@ export function PaginationBar({
         Showing <strong className="font-semibold text-ink">{from.toLocaleString('en-US')}</strong>–
         <strong className="font-semibold text-ink">{to.toLocaleString('en-US')}</strong> of{' '}
         <strong className="font-semibold text-ink">{total.toLocaleString('en-US')}</strong>{' '}
-        {itemLabel}
+        {displayLabel}
       </span>
 
       <div className="flex items-center gap-3">

@@ -22,9 +22,9 @@ const SORTS: ReadonlyArray<{ value: ChildSort; label: string }> = [
   { value: 'name_asc', label: 'Name A–Z' },
 ];
 const LEVELS: Record<string, { one: string; many: string }> = {
-  bu: { one: 'Unit', many: 'Units' },
+  bu: { one: 'Business unit', many: 'Business units' },
   team: { one: 'Team', many: 'Teams' },
-  user: { one: 'Person', many: 'People' },
+  user: { one: 'User', many: 'Users' },
 };
 
 /** Usage without a repository or project name is not a row of its own. */
@@ -116,7 +116,7 @@ export function CostsBreakdownTable({
   const many = level?.many.toLowerCase() ?? '';
 
   return (
-    <Card span={12} flush label="Spend in detail" testId="costs-breakdown-section">
+    <Card span={12} flush label="Spend breakdown" testId="costs-breakdown-section">
       <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
         <Segmented options={tabs} value={tab} onChange={onTab} label="Cost breakdown" />
         {tab === 'children' ? (
@@ -192,7 +192,7 @@ export function CostsBreakdownTable({
         )
       ) : tab === 'surface' ? (
         apps.length === 0 ? (
-          <EmptyArt size="sm" scene="list" title="No app has been used in this period" />
+          <EmptyArt size="sm" scene="list" title="No client app usage in this period" />
         ) : (
           <AppsTable rows={apps} trends={trendOf('spendByApp')} picked={app} onPick={onApp} />
         )
@@ -200,8 +200,8 @@ export function CostsBreakdownTable({
         <EmptyArt
           size="sm"
           scene="list"
-          title={mode === 'repo' ? 'Repository names are not being sent yet' : 'Project tags are not being sent yet'}
-          detail={mode === 'repo' ? 'They appear once people use a version that sends the name of the git repository.' : 'They appear once people or automations send a project with their requests.'}
+          title={mode === 'repo' ? 'No repository metadata recorded' : 'No project tags recorded'}
+          detail={mode === 'repo' ? 'Repository attribution appears once clients report git repository metadata.' : 'Project attribution appears once clients or automations include project tags.'}
         />
       ) : (
         <>

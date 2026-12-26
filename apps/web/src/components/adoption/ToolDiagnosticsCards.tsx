@@ -23,7 +23,7 @@ import {
   Repeat2,
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
-import { formatDateTime, formatLatency, formatPercent, formatTokens } from '../../utils/format';
+import { formatDateTime, formatLatency, formatPercent, formatTokens, pluralize } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import { BarList, Legend } from '../ui/Bars';
 import { Card } from '../ui/Card';
@@ -89,13 +89,13 @@ export function formatTerminationReasonLabel(raw: string): string {
     case 'canceled':
     case 'cancelled':
     case 'aborted':
-      return 'Canceled by developer';
+      return 'Canceled by user';
     case 'tool_error':
     case 'error':
       return 'Stopped on tool error';
     case 'budget_exceeded':
     case 'budget_blocked':
-      return 'Stopped by budget cap';
+      return 'Blocked by budget cap';
     case 'rate_limited':
       return 'Rate limited';
     case 'timeout':
@@ -202,7 +202,7 @@ export function McpReliabilityQuadrantCard({
             label: 'Typical latency',
             value: m.p50DurationMs !== null ? formatLatency(m.p50DurationMs) : 'Not reported',
           },
-          { label: 'Tools', value: `${num(m.distinctTools)} tools · ${num(m.uniqueUsers)} devs` },
+          { label: 'Tools', value: `${pluralize(m.distinctTools, 'tool')} · ${pluralize(m.uniqueUsers, 'user')}` },
           { label: 'Avg returned', value: `${formatTokens(m.avgResultEstTokens)} tokens` },
           { label: 'Spend', value: formatMoney(m.attributedUsd) },
         ],
@@ -223,7 +223,7 @@ export function McpReliabilityQuadrantCard({
       ? null
       : bottleneckCount > 0
         ? `**${num(bottleneckCount)}** of ${num(points.length)} MCP ${points.length === 1 ? 'server' : 'servers'} sit in the slow and high-failure bottleneck zone.`
-        : `**${num(points.length)}** connected MCP ${points.length === 1 ? 'server' : 'servers'} plotted by slowest 5% run time and success rate.`;
+        : `**${num(points.length)}** connected MCP ${points.length === 1 ? 'server' : 'servers'} plotted by slowest 5% latency and success rate.`;
 
   return (
     <Card
@@ -231,9 +231,9 @@ export function McpReliabilityQuadrantCard({
       wide
       icon={Plug}
       tone={bottleneckCount > 0 ? 'warn' : 'blue'}
-      title="MCP server reliability vs latency"
+      title="MCP server reliability vs. latency"
       finding={finding}
-      info="Horizontal axis shows slowest 5% run time; vertical axis shows call success percentage; bubble size reflects total invocations."
+      info="Horizontal axis shows slowest 5% latency; vertical axis shows call success rate; bubble size reflects total calls."
       testId="tools-mcp-quadrant-card"
     >
       {scatterPoints.length === 0 ? (
@@ -247,7 +247,7 @@ export function McpReliabilityQuadrantCard({
         <div className="space-y-2.5">
           {measuredCount === 0 ? (
             <p className="rounded-xl border border-line bg-well/50 px-3 py-2 text-caption text-mid">
-              Server run times are not reported yet; servers are placed at 0 ms horizontally until editor telemetry is enabled.
+              Server latencies are not reported yet; servers are placed at 0 ms horizontally until editor telemetry is enabled.
             </p>
           ) : null}
           <QuadrantScatterChart
@@ -263,7 +263,7 @@ export function McpReliabilityQuadrantCard({
             xThreshold={xThreshold}
             yThreshold={yThreshold}
             quadrantLabels={[
-              'Fast & reliable',
+              'Fast and reliable',
               'Slow but reliable',
               'Fast failures',
               'Critical bottlenecks',
@@ -326,7 +326,7 @@ export function ToolErrorParetoCard({
             }))}
           />
           <p className="mt-auto pt-3 text-caption text-muted">
-            {formatCount(totalErrors)} total failures across {num(rows.length)} distinct error patterns.
+            {pluralize(totalErrors, 'total failure')} across {pluralize(rows.length, 'distinct error pattern')}.
           </p>
         </div>
       )}
@@ -369,10 +369,10 @@ export function ToolRetryLoopsCard({
       title="Consecutive retry loops"
       finding={
         rows.length > 0
-          ? `**${num(rows.length)}** conversations repeated the same tool 3 or more times (**${formatMoney(totalWasteUsd)}** attributed spend).`
+          ? `**${num(rows.length)}** ${rows.length === 1 ? 'conversation' : 'conversations'} repeated the same tool 3 or more times (**${formatMoney(totalWasteUsd)}** attributed spend).`
           : null
       }
-      info="Highlights agent conversations that invoked the same tool three or more times consecutively. Select any row to open its request timeline."
+      info="Highlights agent conversations that called the same tool three or more times consecutively. Select any row to inspect its request trace."
       testId="tools-retry-loops-card"
     >
       {inspectNotice ? (
@@ -414,13 +414,13 @@ export function ToolRetryLoopsCard({
         >
           <thead>
             <tr>
-              <Th>Person & conversation</Th>
+              <Th>User and conversation</Th>
               <Th>Tool</Th>
               <Th align="right">Attempts</Th>
               <Th align="right">Failures</Th>
               <Th align="right">Returned tokens</Th>
               <Th align="right">Spend</Th>
-              <Th align="right">Timeline</Th>
+              <Th align="right">Trace</Th>
             </tr>
           </thead>
           <tbody>
@@ -480,7 +480,7 @@ export function ToolRetryLoopsCard({
                       }}
                       className="ledger-btn-secondary ledger-btn-sm"
                     >
-                      {busy ? 'Opening…' : 'Timeline'}
+                      {busy ? 'Opening…' : 'View trace'}
                     </button>
                   </td>
                 </tr>
@@ -594,14 +594,14 @@ export function SchemaBloatCard({
   const groupLabels: Record<ToolSchemaBloatRow['groupType'], string> = {
     mcp_server: 'MCP servers',
     model: 'Models',
-    surface: 'Apps',
+    surface: 'Clients',
     team: 'Teams',
-    user: 'People',
+    user: 'Users',
   };
 
   const finding =
     totalSchemaTokens > 0
-      ? `Tool definitions added **${formatTokens(totalSchemaTokens)}** schema tokens (est. **${formatMoney(totalSchemaTaxUsd)}** input overhead).`
+      ? `Tool definitions added **${formatTokens(totalSchemaTokens)}** schema tokens (estimated **${formatMoney(totalSchemaTaxUsd)}** input overhead).`
       : resultRows.length > 0
         ? `**${resultRows[0].label}** returned the largest tool payload footprint (**${formatTokens(resultRows[0].totalTokens)}** tokens).`
         : null;
@@ -699,7 +699,7 @@ export function SchemaBloatCard({
                       { label: 'Avg tools', align: 'right' },
                       { label: 'Avg schema tokens', align: 'right' },
                       { label: 'Total schema tokens', align: 'right' },
-                      { label: 'Est. schema cost', align: 'right' },
+                      { label: 'Estimated schema cost', align: 'right' },
                     ],
                     rows: filteredSchema.map((r) => [
                       formatSchemaLabel(r),
@@ -714,13 +714,13 @@ export function SchemaBloatCard({
 
               <div className="min-w-0 lg:col-span-5">
                 <p className="mb-2 text-small font-medium text-ink">
-                  Total schema tokens & estimated cost
+                  Total schema tokens and estimated cost
                 </p>
                 <BarList
                   label="Total schema tokens by group"
                   items={filteredSchema.map((r) => ({
                     id: `${r.groupType}:${r.groupKey}`,
-                    label: `${formatSchemaLabel(r)} (${r.avgDeclaredTools.toFixed(0)} tools)`,
+                    label: `${formatSchemaLabel(r)} (${pluralize(Math.round(r.avgDeclaredTools), 'tool')})`,
                     value: r.totalSchemaEstTokens,
                     display: formatTokens(r.totalSchemaEstTokens),
                     right: formatMoney(r.estimatedSchemaTaxUsd),
@@ -774,7 +774,7 @@ export function SchemaBloatCard({
                 id: r.id,
                 label: r.bytesLabel ? `${r.label} (${r.bytesLabel})` : r.label,
                 value: r.avgTokens,
-                display: `${formatTokens(r.avgTokens)} tok`,
+                display: `${formatTokens(r.avgTokens)} tokens`,
                 right: `${formatCount(r.invocations)}×`,
                 color: 'var(--viz-3)',
               }))}
@@ -894,7 +894,7 @@ export function TurnTerminationCard({
       title="Agent turn completions"
       finding={
         totalTurns > 0 && top
-          ? `**${formatPercent(top.sharePct)}** of ${formatCount(totalTurns)} agent turns ended as **${formatTerminationReasonLabel(top.terminationReason).toLowerCase()}**.`
+          ? `**${formatPercent(top.sharePct)}** of ${formatCount(totalTurns)} agent turns ended with: **${formatTerminationReasonLabel(top.terminationReason)}**.`
           : null
       }
       info="Shows how multi-step agent turns ended, including normal completions, cancellations, turn limits, and errors."
@@ -1042,7 +1042,7 @@ export function ModelToolMatrixCard({
             { label: 'Calls', value: formatCount(hit.invocations) },
             { label: 'Failures', value: `${formatCount(hit.errorCount)} (${formatPercent(hit.errorRatePct)})` },
             ...(hit.avgDurationMs !== null
-              ? [{ label: 'Avg run time', value: formatLatency(hit.avgDurationMs) }]
+              ? [{ label: 'Avg latency', value: formatLatency(hit.avgDurationMs) }]
               : []),
             { label: 'Attributed spend', value: formatMoney(hit.attributedUsd) },
           ],
@@ -1061,10 +1061,10 @@ export function ModelToolMatrixCard({
       title="Models by tool category"
       finding={
         matrix
-          ? `Comparing **${num(matrix.rows.length)}** served ${matrix.rows.length === 1 ? 'model' : 'models'} across **${num(matrix.cols.length)}** tool categories.`
+          ? `Comparing **${num(matrix.rows.length)}** active ${matrix.rows.length === 1 ? 'model' : 'models'} across **${num(matrix.cols.length)}** ${matrix.cols.length === 1 ? 'tool category' : 'tool categories'}.`
           : null
       }
-      info="Shows which served models drive each tool category and where tool failure rates concentrate."
+      info="Shows which active models drive each tool category and where tool failure rates concentrate."
       action={
         <Segmented
           label="Matrix metric"
@@ -1083,11 +1083,11 @@ export function ModelToolMatrixCard({
         <EmptyArt
           size="sm"
           title="No model-to-tool correlations yet"
-          detail="This matrix populates once tool calls are paired with served models."
+          detail="This matrix populates once tool calls are matched with active models."
         />
       ) : (
         <MatrixHeatmap
-          label="Served models versus tool categories"
+          label="Active models versus tool categories"
           rows={matrix.rows}
           cols={matrix.cols}
           cells={matrix.cells}
@@ -1097,8 +1097,8 @@ export function ModelToolMatrixCard({
           format={metric === 'calls' ? formatCount : (v) => formatPercent(v)}
           showRowSummary
           showColSummary
-          rowSummaryLabel={metric === 'calls' ? 'Total' : 'Avg fail'}
-          colSummaryLabel={metric === 'calls' ? 'Total' : 'Avg fail'}
+          rowSummaryLabel={metric === 'calls' ? 'Total' : 'Avg failure rate'}
+          colSummaryLabel={metric === 'calls' ? 'Total' : 'Avg failure rate'}
         />
       )}
     </Card>

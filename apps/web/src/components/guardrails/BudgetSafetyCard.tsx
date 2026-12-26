@@ -14,8 +14,8 @@ import { useConfirm } from './useConfirm';
 import { saveSettings, useDraft, useSave, type GuardrailCardProps } from './useGuardrailSettings';
 
 const MODES = [
-  { id: 'enforce', label: 'Stop requests', testId: 'guardrail-mode-enforce' },
-  { id: 'shadow', label: 'Watch only', testId: 'guardrail-mode-shadow' },
+  { id: 'enforce', label: 'Enforce caps', testId: 'guardrail-mode-enforce' },
+  { id: 'shadow', label: 'Monitor only', testId: 'guardrail-mode-shadow' },
 ] as const;
 
 /** One cheaper model for everything, when the organization's budget names exactly one. */
@@ -54,9 +54,9 @@ export function BudgetSafetyCard({
   const chooseMode = (mode: BudgetEnforcementMode) =>
     mode === 'shadow' && draft.mode === 'enforce'
       ? ask({
-          title: 'Only watch budgets?',
-          body: 'Budget caps will no longer stop requests or move them to a cheaper model. What would have happened is still recorded.',
-          confirmLabel: 'Switch to watch only',
+          title: 'Switch budgets to monitor-only mode?',
+          body: 'Budget caps will no longer block requests or auto-downgrade models. Threshold breaches will continue to be logged.',
+          confirmLabel: 'Switch to monitor only',
           danger: true,
           onConfirm: () => set({ mode }),
         })
@@ -64,8 +64,8 @@ export function BudgetSafetyCard({
   const chooseFailClosed = (failClosed: boolean) =>
     !failClosed && draft.failClosed
       ? ask({
-          title: 'Let requests through when budgets cannot be checked?',
-          body: 'During an outage of the budget check, requests continue without any cap until it is back.',
+          title: 'Allow requests during budget service outages?',
+          body: 'If the budget service is unavailable, requests will proceed without cap enforcement until service recovers.',
           confirmLabel: 'Allow during outages',
           danger: true,
           onConfirm: () => set({ failClosed }),
@@ -74,9 +74,9 @@ export function BudgetSafetyCard({
   const chooseCheaper = (cheaper: boolean) =>
     !cheaper && draft.cheaper
       ? ask({
-          title: 'Stop moving people to a cheaper model?',
-          body: 'People close to their cap stay on dearer models and reach the stop sooner.',
-          confirmLabel: 'Turn off',
+          title: 'Disable automatic model downgrade?',
+          body: 'Users nearing their budget cap will remain on higher-cost models and hit their hard stop sooner.',
+          confirmLabel: 'Disable auto-downgrade',
           onConfirm: () => set({ cheaper }),
         })
       : set({ cheaper });
@@ -130,31 +130,31 @@ export function BudgetSafetyCard({
       wide
       icon={Wallet}
       title="Budget safety"
-      info="How strictly the organization's budget is applied, and what happens when the budget check itself is down."
+      info="Controls how strictly organization budget caps are enforced, and whether requests fail closed during a budget service outage."
       testId="budget-safety-card"
     >
       <SettingRow
         icon={OctagonX}
         wide
-        title="At the cap"
-        detail={draft.mode === 'shadow' ? 'Log only' : `Stop at ${stopAt}%`}
-        info="Watch only lets every request through and records which ones would have been stopped. Useful while you try out caps."
+        title="Enforcement mode"
+        detail={draft.mode === 'shadow' ? 'Monitor only' : `Hard stop at ${stopAt}%`}
+        info="Monitor-only mode allows all requests through while logging which ones would have been downgraded or blocked. Useful when validating new caps."
         control={
           canEdit ? (
-            <Segmented options={MODES} value={draft.mode} onChange={chooseMode} label="At the cap" />
+            <Segmented options={MODES} value={draft.mode} onChange={chooseMode} label="Enforcement mode" />
           ) : (
-            <Chip tone={savedMode === 'shadow' ? 'warn' : 'good'}>{savedMode === 'shadow' ? 'Watch only' : 'Stop requests'}</Chip>
+            <Chip tone={savedMode === 'shadow' ? 'warn' : 'good'}>{savedMode === 'shadow' ? 'Monitor only' : 'Enforce caps'}</Chip>
           )
         }
       />
       <SettingRow
         icon={ArrowRightLeft}
-        title="Cheaper model"
+        title="Auto-downgrade"
         detail={`At ${from}%`}
-        info="People keep working on a cheaper model until the cap. Choose one model for all, or set it for each model on the Models page."
+        info="Routes users to a lower-cost fallback model once they reach the downgrade threshold. Select a global fallback here, or configure per-model fallbacks on the Models page."
         control={
           canEdit ? (
-            <ToggleSwitch id="toggle-auto-downgrade" testId="toggle-auto-downgrade" label="Switch to a cheaper model" checked={draft.cheaper} onChange={chooseCheaper} />
+            <ToggleSwitch id="toggle-auto-downgrade" testId="toggle-auto-downgrade" label="Enable automatic model downgrade" checked={draft.cheaper} onChange={chooseCheaper} />
           ) : settings.autoDowngradeEnabled ? (
             'On'
           ) : (
@@ -165,16 +165,16 @@ export function BudgetSafetyCard({
         {canEdit && draft.cheaper ? (
           <div className="anim-fade">
             <label htmlFor="guardrails-downgrade-target" className="ledger-label">
-              Cheaper model
+              Fallback model
             </label>
             <select id="guardrails-downgrade-target" value={draft.target} onChange={(e) => set({ target: e.target.value })} className="ledger-input max-w-md">
-              <option value="">As set for each model</option>
+              <option value="">Use per-model fallback</option>
               {draft.target && !enabled.some((m) => m.modelId === draft.target) ? (
                 <option value={draft.target}>{models.find((m) => m.modelId === draft.target)?.displayName ?? draft.target}</option>
               ) : null}
               {enabled.map((m) => (
                 <option key={m.modelId} value={m.modelId}>
-                  Always {m.displayName}
+                  Always use {m.displayName}
                 </option>
               ))}
             </select>
@@ -185,17 +185,17 @@ export function BudgetSafetyCard({
             </p>
           </div>
         ) : !canEdit ? (
-          <p className="text-small text-mid">{targetName ? `Always ${targetName}` : 'As set for each model'}</p>
+          <p className="text-small text-mid">{targetName ? `Always use ${targetName}` : 'Use per-model fallback'}</p>
         ) : null}
       </SettingRow>
       <SettingRow
         icon={Lock}
-        title="Stop on check outage"
-        detail={draft.failClosed ? 'Block in outage' : 'Allow in outage'}
-        info="When the live budget check cannot be reached, new requests are refused, so no spend goes uncounted."
+        title="Fail-closed on budget outage"
+        detail={draft.failClosed ? 'Block requests' : 'Allow requests'}
+        info="When the live budget service cannot be reached, new requests are blocked so spend does not go uncounted."
         control={
           canEdit ? (
-            <ToggleSwitch id="toggle-fail-closed" testId="toggle-fail-closed" label="Stop if budgets cannot be checked" checked={draft.failClosed} onChange={chooseFailClosed} />
+            <ToggleSwitch id="toggle-fail-closed" testId="toggle-fail-closed" label="Fail-closed during budget service outages" checked={draft.failClosed} onChange={chooseFailClosed} />
           ) : settings.failClosedOnRedisError ? (
             'On'
           ) : (

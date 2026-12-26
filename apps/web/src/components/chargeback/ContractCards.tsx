@@ -17,8 +17,8 @@ import { StepsChart, formatMoney, formatPercentWhole, type ChartStep } from '../
 
 const TYPES: Record<CommitmentType, string> = {
   gcp_cud: 'Committed use discount',
-  provisioned_throughput_gsu: 'Reserved throughput',
-  enterprise_commit: 'Enterprise commit',
+  provisioned_throughput_gsu: 'Provisioned throughput',
+  enterprise_commit: 'Enterprise spend commitment',
 };
 
 export interface DiscountWaterfallSummary {
@@ -152,7 +152,7 @@ export function computeDiscountWaterfall(
     if (commitmentSavingsUsd > 0.005) {
       steps.push({
         id: 'commitments',
-        label: 'Commitment CUD',
+        label: 'Commitments',
         value: -commitmentSavingsUsd,
         kind: 'change',
         color: 'var(--teal)',
@@ -262,7 +262,7 @@ export function computeCommitmentCoverage(
     },
     {
       id: 'on-demand',
-      label: 'On-Demand',
+      label: 'On-demand',
       value: onDemandUsd,
       color: 'var(--viz-0)',
       display: `${formatMoney(onDemandUsd)} (${formatPercentWhole(onDemandPct)})`,
@@ -378,9 +378,9 @@ export function DiscountCoverageCard({
       span={12}
       icon={Percent}
       tone={waterfall.totalSavedUsd > 0.005 ? 'good' : 'blue'}
-      title="Discount waterfall & commitment coverage"
+      title="Discount waterfall and commitment coverage"
       finding={finding}
-      info="Bridges gross List cost through negotiated rate cards, prompt caching, model downgrades, and commitment CUDs to net Effective cost. Click any bar to inspect."
+      info="Bridges gross list cost through negotiated rate cards, prompt caching, model downgrades, and commitment discounts to net effective cost. Select any bar to inspect."
       testId="discount-coverage-card"
     >
       {waterfall.listCostUsd <= 0 && activePools.length === 0 ? (
@@ -395,7 +395,7 @@ export function DiscountCoverageCard({
           <div className="min-w-0 lg:col-span-7">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-small font-semibold text-secondary-ink">
-                List → Contracted → Effective cost
+                List → contracted → effective cost
               </h3>
               {waterfall.totalSavedUsd > 0.005 ? (
                 <Chip tone="good">
@@ -439,7 +439,7 @@ export function DiscountCoverageCard({
               </div>
               <SplitBar
                 height={20}
-                label="Spend split between Committed, Negotiated, and On-Demand"
+                label="Spend split between committed, negotiated, and on-demand"
                 parts={coverage.parts}
               />
               <Legend
@@ -456,7 +456,7 @@ export function DiscountCoverageCard({
                     display: formatPercentWhole(coverage.negotiatedPct),
                   },
                   {
-                    label: 'On-Demand',
+                    label: 'On-demand',
                     color: 'var(--viz-0)',
                     display: formatPercentWhole(coverage.onDemandPct),
                   },
@@ -513,7 +513,7 @@ export function DiscountCoverageCard({
                               ? 'Rolling term'
                               : term.isExpired
                                 ? 'Ended'
-                                : `${term.daysRemaining}d to end`}
+                                : `${term.daysRemaining}d remaining`}
                           </Chip>
                         </div>
                         <CapMeter
@@ -526,7 +526,7 @@ export function DiscountCoverageCard({
                         />
                         <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-muted">
                           <span className="font-mono-tabular">
-                            {formatPercentWhole(pool.utilizationPct)} burned ({formatMoney(pool.realizedSpendUsd)} / {formatMoney(pool.monthlyCommitmentUsd)})
+                            {formatPercentWhole(pool.utilizationPct)} utilized ({formatMoney(pool.realizedSpendUsd)} / {formatMoney(pool.monthlyCommitmentUsd)})
                           </span>
                           <span>
                             {pool.effectiveTo
@@ -568,7 +568,7 @@ export function CommitmentsCard({
       icon={Handshake}
       title="Commitments"
       finding={any && s ? `**${formatPercentWhole(s.overallUtilizationPct)}** used this month.` : null}
-      info="Spend you agreed on with a vendor, such as a committed use discount. The bar compares it with the use of this month."
+      info="Monthly vendor commitments compared against current-month usage."
       action={
         mayEdit ? (
           <button type="button" data-testid="btn-add-commitment" onClick={onAdd} className="ledger-btn-secondary ledger-btn-sm">
@@ -596,7 +596,7 @@ export function CommitmentsCard({
                             <p className="text-small font-semibold text-ink">{pool.name}</p>
                             {pool.effectiveTo ? (
                               <Chip tone={term.tone}>
-                                {term.isExpired ? 'Ended' : `${term.daysRemaining}d left`}
+                                {term.isExpired ? 'Ended' : `${term.daysRemaining}d remaining`}
                               </Chip>
                             ) : null}
                           </div>
@@ -632,7 +632,7 @@ export function CommitmentsCard({
                       />
                       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-caption text-muted">
                         <span>
-                          {pool.overageUsd > 0 ? `${formatMoney(pool.overageUsd)} above the commitment` : `${formatMoney(pool.idleWasteUsd)} not used yet`}
+                          {pool.overageUsd > 0 ? `${formatMoney(pool.overageUsd)} above commitment` : `${formatMoney(pool.idleWasteUsd)} unused commitment`}
                         </span>
                         {term.termElapsedPct !== null ? (
                           <span className={cn('font-mono-tabular', term.tone === 'hot' || term.tone === 'bad' ? 'text-hot' : undefined)}>
@@ -645,8 +645,8 @@ export function CommitmentsCard({
                 })}
               </ul>
               <div className="mt-auto grid grid-cols-2 gap-2.5 pt-4">
-                <Figure label="Committed each month" value={formatMoney(summary.totalMonthlyCommitmentUsd)} />
-                <Figure label="Likely discount" value={formatMoney(summary.totalEstimatedDiscountSavingsUsd)} tone="good" />
+                <Figure label="Monthly commitment" value={formatMoney(summary.totalMonthlyCommitmentUsd)} />
+                <Figure label="Estimated savings" value={formatMoney(summary.totalEstimatedDiscountSavingsUsd)} tone="good" />
               </div>
             </>
           )
@@ -662,18 +662,18 @@ export function RateCardsCard({ request, mayEdit, onAdd }: { request: Request<En
     <Card
       span={6}
       icon={Tags}
-      title="Contracted prices"
-      info="Your negotiated prices change the effective cost in the FOCUS 1.2 export from the day they start."
+      title="Contracted rate cards"
+      info="Negotiated rate cards adjust effective cost in FOCUS 1.2 exports from their effective date."
       action={
         mayEdit ? (
           <button type="button" data-testid="btn-add-rate-card" onClick={onAdd} className="ledger-btn-secondary ledger-btn-sm">
             <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Add price
+            Add rate card
           </button>
         ) : undefined
       }
     >
-      <Loaded request={request} what="Contracted prices" height={200}>
+      <Loaded request={request} what="Contracted rate cards" height={200}>
         {(cards) =>
           cards.length === 0 ? (
             <EmptyArt size="sm" scene="list" title="List prices apply" />

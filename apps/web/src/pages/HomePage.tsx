@@ -99,11 +99,11 @@ export function HomePage() {
   const summaryLoad = useLoad(
     [scopeType, scopeId, month].join('|'),
     (signal) => getHomeSummary({ scopeType, scopeId, month }, signal),
-    'Spend could not be loaded.',
+    'Unable to load spend summary.',
     true,
   );
   const home = summaryLoad.data;
-  const inbox = useLoad('inbox', (signal) => getInbox({ pageSize: ATTENTION_ROWS }, signal), 'Inbox items could not be loaded.');
+  const inbox = useLoad('inbox', (signal) => getInbox({ pageSize: ATTENTION_ROWS }, signal), 'Unable to load inbox items.');
 
   // The headline and the first chart are painted before the other cards are drawn.
   const [showRest, setShowRest] = useState(false);
@@ -130,17 +130,17 @@ export function HomePage() {
   const series = useLoad(
     scope && include.length > 0 ? [scope.scopeId, home?.billingMonth, include.join()].join('|') : null,
     (signal) => getSeries(include, { ...place, range: 'mtd', month: home?.isPastMonth ? month : undefined }, signal),
-    'This breakdown could not be loaded.',
+    'Unable to load spend breakdown.',
   );
   const people = useLoad(
     scope && currentTeam ? scope.scopeId : null,
     (signal) => getPaginatedUsers({ teamId: scope?.scopeId, userStatus: 'active', sortBy: 'spend_desc', pageSize: 12 }, { signal }),
-    'People could not be loaded.',
+    'Unable to load users.',
   );
   const calendar = useLoad(
     scope && showCalendar ? scope.scopeId : null,
     (signal) => getSeries(['outcomes_by_day'], { ...place, range: '90d' }, signal),
-    'Activity could not be loaded.',
+    'Unable to load activity.',
   );
 
   const { displayCurrency: currency, exchangeRateToUsd } = capabilities;
@@ -172,7 +172,7 @@ export function HomePage() {
     {
       id: 'copy-link',
       label: 'Copy link',
-      hint: 'Opens this scope, month and chart',
+      hint: 'Share this scope, period, and view',
       onSelect: () => {
         const failed = () =>
           pushToast({ variant: 'error', title: 'Could not copy link', description: 'Copy the address from your browser bar instead.' });
@@ -184,8 +184,8 @@ export function HomePage() {
       ? [
           {
             id: 'executive-report',
-            label: 'Open printable report',
-            hint: 'A summary to print or save as PDF',
+            label: 'Executive report',
+            hint: 'Printable summary for leadership review',
             href: buildExecutiveReportUrl({ scopeType: reportScopeType, scopeId: reportScopeId, range: 'mtd', month, format: 'html' }),
           },
         ]
@@ -247,14 +247,14 @@ export function HomePage() {
         scopeLabel={scope?.scopeType === 'user' ? scope.scopeName : undefined}
         actions={<MenuButton label="Share" leadIcon={Share2} items={shareItems} testId="home-share-menu" />}
       />
-      {treeError && !home ? <LoadError what="Units and teams" detail={treeError} onRetry={() => void reloadTree()} /> : null}
+      {treeError && !home ? <LoadError what="Organization hierarchy" detail={treeError} onRetry={() => void reloadTree()} /> : null}
       {home && summary ? (
         <>
           <Outlook {...outlookLook(home, summary)} title={summary.headline} detail={withTotals(summary, home.spend.totalUsd)} testId="home-outlook" />
           {cards(home, summary)}
         </>
       ) : summaryLoad.error ? (
-        <LoadError what="This month" detail={summaryLoad.error} onRetry={summaryLoad.reload} />
+        <LoadError what="Monthly summary" detail={summaryLoad.error} onRetry={summaryLoad.reload} />
       ) : (
         <LoadingCards />
       )}

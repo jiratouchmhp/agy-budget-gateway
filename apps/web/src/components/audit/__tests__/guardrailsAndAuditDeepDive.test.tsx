@@ -141,8 +141,8 @@ describe('GuardrailsPage: BudgetLimitsCard 30-day Historical Backtest Strip', ()
     expect(html).toContain('30-day historical backtest (60% / 80% / 95%)');
     expect(html).toContain('Previewing draft');
     expect(html).toContain('34 alert');
-    expect(html).toContain('20 cheaper');
-    expect(html).toContain('9 stop');
+    expect(html).toContain('20 downgraded');
+    expect(html).toContain('9 hard-stopped');
     expect(html).toContain('280');
     expect(html).toContain('165');
     expect(html).toContain('+$145.75');
@@ -283,7 +283,7 @@ describe('AuditAlertsView: zero 200-row truncation via server alerts_by_day', ()
       { pct: 90, count: 420 },
       { pct: 100, count: 610 },
     ]);
-    expect(model.limitsFinding).toBe('**610 of 1,250** are about a full cap.');
+    expect(model.limitsFinding).toBe('**610 of 1,250** reached the 100% hard stop.');
 
     const allAcked = buildAlertsSummaryFromSeries(series, 0, true);
     expect(allAcked.waitingAlerts).toBe(0);
@@ -319,7 +319,7 @@ describe('AuditRequestsView: zero 200-row truncation & Requested vs Approved ($)
     ]);
 
     expect(describeServerRequestResults(serverSeries.statusCounts)).toBe(
-      '**550 of 650** decisions were a yes.',
+      '**550 of 650** requests approved.',
     );
     expect(describeServerLatencyFinding(latency)).toBe(
       'Half of **600** decisions finish in **1 to 4 hours**.',
@@ -467,7 +467,7 @@ describe('AuditSecurityView: BU × Category Heatmap & Review Pace / Case Aging',
     expect(platApiKey?.value).toBe(2);
     expect(platApiKey?.meta).toEqual([
       { label: 'Blocked', value: '0' },
-      { label: 'Hidden', value: '2' },
+      { label: 'Masked', value: '2' },
     ]);
   });
 

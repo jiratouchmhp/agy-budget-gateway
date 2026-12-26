@@ -45,14 +45,14 @@ export const PAGES: Record<PageId, PageSpec> = {
       { id: 'people', label: 'People' },
       { id: 'requests', label: 'Requests' },
       { id: 'tools', label: 'Tool calls' },
-      { id: 'deep-dive', label: 'Deep dive' },
+      { id: 'deep-dive', label: 'Diagnostics' },
     ],
   },
   savings: {
     label: 'Savings',
     views: [
       { id: 'opportunities', label: 'Opportunities' },
-      { id: 'plan', label: 'Try a change' },
+      { id: 'plan', label: 'Scenario planner' },
     ],
   },
   adoption: {
@@ -71,7 +71,7 @@ export const PAGES: Record<PageId, PageSpec> = {
       { id: 'catalog', label: 'Catalog' },
       { id: 'garden', label: 'Model Garden MaaS' },
       { id: 'credentials', label: 'Provider keys' },
-      { id: 'test', label: 'Test a model' },
+      { id: 'test', label: 'Model test' },
     ],
   },
   guardrails: { label: 'Guardrails', views: [] },
@@ -118,7 +118,7 @@ export interface MenuGroup {
 export const MENU: readonly MenuGroup[] = [
   { label: null, pages: ['home', 'inbox'] },
   { label: 'FinOps', pages: ['costs', 'savings', 'adoption', 'chargeback'] },
-  { label: 'Govern', pages: ['budgets', 'people', 'models', 'guardrails'] },
+  { label: 'Governance', pages: ['budgets', 'people', 'models', 'guardrails'] },
   { label: 'Admin', pages: ['access', 'audit', 'health', 'settings'] },
 ];
 

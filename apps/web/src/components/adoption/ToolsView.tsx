@@ -18,7 +18,7 @@ import { getDeepDiveSessions } from '../../api/deepDive';
 import { Link } from '../../router';
 import { canOpenPage, type RouteParams } from '../../routes';
 import { useSession } from '../../session';
-import { formatLatency, formatShortDate, formatTokens } from '../../utils/format';
+import { formatLatency, formatShortDate, formatTokens, pluralize } from '../../utils/format';
 import { getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Figure, KeyList } from '../finops/parts';
 import type { Request } from '../finops/useRequest';
@@ -48,7 +48,7 @@ type Data = ExtendedToolUsageAnalyticsResponse;
 
 const num = (n: number) => n.toLocaleString('en-US');
 const rate = (pct: number) => (pct > 0 && pct < 10 ? `${pct.toFixed(1)}%` : formatPercentWhole(pct));
-const calls = (n: number) => `${num(n)} ${n === 1 ? 'call' : 'calls'}`;
+const shortConversation = (id: string) => (id.length <= 16 ? id : `${id.slice(0, 8)}…${id.slice(-6)}`);
 
 /** Calls by kind, failures or MCP calls, by day. The figures on top choose which. */
 function DailyCard({ data }: { data: Data }) {
@@ -109,7 +109,7 @@ function DailyCard({ data }: { data: Data }) {
             todayIsPartial={partial}
             header={
               <p className="text-small text-mid">
-                {num(s.errorCount)} errors, {num(s.deniedCount)} denied, {num(s.canceledCount)} canceled
+                {pluralize(s.errorCount, 'error')}, {num(s.deniedCount)} denied, {num(s.canceledCount)} canceled
               </p>
             }
             table={{ columns: ['Day', 'Calls', 'Failed', 'Failure rate'], rows: days.map((d, i) => [x[i], d.totalInvocations, d.errorCount, rate(d.errorRatePct)]) }}
@@ -151,11 +151,11 @@ function MixCard({ data, category, onFilter }: { data: Data; category: 'all' | T
       icon={SquareTerminal}
       title="Tool mix"
       finding={describeToolCalls(total, data.summary.successRatePct)}
-      info="Select a kind to see only its tools on this page."
+      info="Select a category to filter tools on this page."
       action={
         category === 'all' ? undefined : (
           <button type="button" onClick={() => onFilter({ kind: undefined })} className={linkClass}>
-            Show all kinds
+            Clear filter
           </button>
         )
       }
@@ -164,7 +164,7 @@ function MixCard({ data, category, onFilter }: { data: Data; category: 'all' | T
       <div className="flex flex-1 flex-wrap items-center gap-x-5 gap-y-3">
         <div className="w-[156px] shrink-0 max-sm:mx-auto">
           <DonutChart
-            label="Tool calls by kind"
+            label="Tool calls by category"
             height={156}
             format={formatCount}
             parts={data.categoryMix.map((c) => ({ id: c.category, label: formatToolCategoryLabel(c.category), value: c.invocations, color: toolColor(c.category) }))}
@@ -197,7 +197,7 @@ type Rank = 'invocations' | 'spend' | 'error_rate' | 'latency';
 const RANKS: ReadonlyArray<{ id: Rank; label: string }> = [
   { id: 'invocations', label: 'Calls' },
   { id: 'error_rate', label: 'Failures' },
-  { id: 'latency', label: 'Slowest' },
+  { id: 'latency', label: 'Latency' },
   { id: 'spend', label: 'Spend' },
 ];
 
@@ -225,8 +225,8 @@ function RankCard({ data }: { data: Data }) {
       finding={describeMostFailingTool(data.topTools)}
       info={
         timed
-          ? `Half of all calls take less than ${formatLatency(s.p50DurationMs)}, and 5% take longer than ${formatLatency(s.p95DurationMs ?? s.p50DurationMs)}. "Slowest" shows that 5% limit for each tool.`
-          : 'Run times appear once usage reports from the editor are turned on.'
+          ? `Half of all calls complete in under ${formatLatency(s.p50DurationMs)}, and 5% exceed ${formatLatency(s.p95DurationMs ?? s.p50DurationMs)}. "Latency" ranks each tool by that slowest 5% threshold.`
+          : 'Latencies appear once editor telemetry is enabled.'
       }
       action={<Segmented label="Rank tools by" value={by} onChange={setBy} options={RANKS} />}
       testId="tools-leaderboard-card"
@@ -248,8 +248,8 @@ function RankCard({ data }: { data: Data }) {
               <p className="flex flex-wrap items-baseline gap-x-3 text-small">
                 <span className="min-w-0 font-code font-medium break-all text-ink">{t.toolName}</span>
                 {t.mcpServer ? <span className="text-caption text-muted">{t.mcpServer}</span> : null}
-                <span className="ml-auto font-mono-tabular font-semibold text-ink">{by === 'error_rate' ? calls(t.invocations) : write(t)}</span>
-                <span className={`w-[70px] text-right font-mono-tabular text-caption ${bad ? 'font-semibold text-hot' : 'text-muted'}`}>{rate(t.errorRatePct)} fail</span>
+                <span className="ml-auto font-mono-tabular font-semibold text-ink">{by === 'error_rate' ? pluralize(t.invocations, 'call') : write(t)}</span>
+                <span className={`w-[70px] text-right font-mono-tabular text-caption ${bad ? 'font-semibold text-hot' : 'text-muted'}`}>{rate(t.errorRatePct)} failed</span>
               </p>
               <div className="mt-1.5 h-2 rounded-full bg-well">
                 <div style={{ width }} className="transition-[width] duration-300">
@@ -284,11 +284,11 @@ function McpCard({ data }: { data: Data }) {
       icon={Plug}
       title="MCP servers"
       finding={describeMcpServers(servers)}
-      info="Use, speed and failures of each connected server. Speed is the time that only 5% of the calls exceed."
+      info="Call volume, slowest 5% latency, and failure rate for each connected MCP server."
       testId="tools-workflow-health-card"
     >
       {servers.length === 0 ? (
-        <EmptyArt size="sm" scene="list" title="No MCP server used" detail="Connected servers appear with their first call." />
+        <EmptyArt size="sm" scene="list" title="No MCP server activity" detail="Connected servers appear with their first call." />
       ) : (
         <ul className="grid gap-4">
           {servers.slice(0, 6).map((m) => {
@@ -298,9 +298,9 @@ function McpCard({ data }: { data: Data }) {
                 <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-small">
                   <span className="font-code font-semibold text-ink">{m.mcpServer}</span>
                   <span className="text-muted">
-                    {num(m.toolCount)} {m.toolCount === 1 ? 'tool' : 'tools'}, {num(m.uniqueUsers)} {m.uniqueUsers === 1 ? 'person' : 'people'}
+                    {pluralize(m.toolCount, 'tool')}, {pluralize(m.uniqueUsers, 'user')}
                   </span>
-                  <span className="ml-auto font-mono-tabular text-body font-semibold text-secondary-ink">{calls(m.invocations)}</span>
+                  <span className="ml-auto font-mono-tabular text-body font-semibold text-secondary-ink">{pluralize(m.invocations, 'call')}</span>
                 </p>
                 <div className="mt-2" style={{ width: `${Math.max(4, (100 * m.invocations) / most)}%` }}>
                   <SplitBar
@@ -313,7 +313,7 @@ function McpCard({ data }: { data: Data }) {
                   />
                 </div>
                 <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted">
-                  <span className={`font-mono-tabular font-semibold ${m.errorRatePct >= 7.5 ? 'text-hot' : 'text-ink'}`}>{rate(m.errorRatePct)} fail</span>
+                  <span className={`font-mono-tabular font-semibold ${m.errorRatePct >= 7.5 ? 'text-hot' : 'text-ink'}`}>{rate(m.errorRatePct)} failed</span>
                   {m.p95DurationMs ? (
                     <span className="inline-flex items-center gap-1.5 font-mono-tabular">
                       <span>Slowest 5%:</span>
@@ -323,7 +323,7 @@ function McpCard({ data }: { data: Data }) {
                       </span>
                     </span>
                   ) : null}
-                  <span className="font-mono-tabular">{formatTokens(m.resultEstTokens)} tok</span>
+                  <span className="font-mono-tabular">{formatTokens(m.resultEstTokens)} tokens</span>
                 </p>
               </li>
             );
@@ -344,26 +344,26 @@ function ClientsCard({ data, settingsLink }: { data: Data; settingsLink?: ReactN
       span={5}
       wide
       icon={MonitorSmartphone}
-      title="Apps"
+      title="Clients"
       finding={describeClients(named.map((c) => ({ label: c.label, people: c.uniqueUsers })))}
       info={
         reporting
-          ? 'Versions and run times are reported by connected editors.'
-          : 'Editors do not send reports yet. Turn them on in Usage data settings for versions and exact run times.'
+          ? 'Client versions and latencies are reported by connected editors.'
+          : 'Editor telemetry is not enabled yet. Configure it in Usage data settings for versions and latency.'
       }
       action={!reporting && settingsLink ? settingsLink : undefined}
     >
       {named.length === 0 ? (
-        <EmptyArt size="sm" scene="list" title="No apps yet" detail="Apps appear with their first tool call." />
+        <EmptyArt size="sm" scene="list" title="No clients yet" detail="Clients appear with their first tool call." />
       ) : (
         <BarList
-          label="People by app and version"
+          label="Users by client and version"
           items={[...named].sort((a, b) => b.uniqueUsers - a.uniqueUsers).slice(0, 7).map((c) => ({
             id: `${c.clientSurface}-${c.clientVersion}`,
             label: c.label,
             value: c.uniqueUsers,
-            display: `${num(c.uniqueUsers)} ${c.uniqueUsers === 1 ? 'person' : 'people'}`,
-            right: c.otlpEnabled ? 'reports' : undefined,
+            display: pluralize(c.uniqueUsers, 'user'),
+            right: c.otlpEnabled ? 'Telemetry on' : undefined,
           }))}
         />
       )}
@@ -371,7 +371,7 @@ function ClientsCard({ data, settingsLink }: { data: Data; settingsLink?: ReactN
         <Figure
           label="Calls per turn"
           value={s.avgLlmCallsPerAgentTurn !== null ? `${s.avgLlmCallsPerAgentTurn.toFixed(1)}×` : '—'}
-          note={s.totalAgentTurns > 0 ? `${num(s.totalAgentTurns)} turns` : 'No reports'}
+          note={s.totalAgentTurns > 0 ? pluralize(s.totalAgentTurns, 'turn') : 'Requires editor telemetry'}
         />
         <Figure
           label="Tool token cost"
@@ -466,11 +466,11 @@ export function ToolsView(props: {
           }
         }
         setInspectNotice(
-          `No recorded trace timeline was found for ${row.toolName} in conversation ${row.conversationId}.`,
+          `No recorded request trace was found for ${row.toolName} in conversation ${shortConversation(row.conversationId)}.`,
         );
       } catch {
         setInspectNotice(
-          `Unable to load trace timeline for ${row.toolName} right now. Try again in a moment.`,
+          `Unable to load request trace for ${row.toolName} right now. Try again in a moment.`,
         );
       } finally {
         setInspectingKey(null);
@@ -514,14 +514,14 @@ export function ToolsView(props: {
     <div data-testid="adoption-tools-view">
       {coverage.truncated ? (
         <p data-testid="tools-truncated-notice" className="mb-3 text-small text-muted">
-          Showing the most recent 20,000 tool calls. Pick a shorter period or one team for exact totals.
+          Showing the most recent 20,000 tool calls. Select a shorter period or narrower scope for exact totals.
         </p>
       ) : null}
       <Grid>
         {diag ? (
           <TelemetryCoverageCard coverage={diag.coverage} loading={diagnostics?.loading} />
         ) : diagnostics?.loading ? (
-          <Card span={12} label="Client telemetry fleet coverage">
+          <Card span={12} label="Editor telemetry coverage">
             <Skeleton className="h-[118px] w-full" />
           </Card>
         ) : null}

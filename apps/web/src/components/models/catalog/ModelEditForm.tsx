@@ -116,9 +116,9 @@ const ALL_PROVIDERS: readonly ModelProvider[] = [
 ];
 const BACKENDS: ReadonlyArray<{ id: ModelDeploymentBackend; label: string }> = [
   { id: 'vertex_model_garden_maas', label: 'Vertex AI Model Garden' },
-  { id: 'vertex_dedicated_endpoint', label: 'Vertex AI Dedicated Endpoint' },
-  { id: 'external_provider_key', label: 'External Provider Key' },
-  { id: 'openai_compatible_custom', label: 'Custom OpenAI-Compatible Endpoint' },
+  { id: 'vertex_dedicated_endpoint', label: 'Vertex AI dedicated endpoint' },
+  { id: 'external_provider_key', label: 'External provider key' },
+  { id: 'openai_compatible_custom', label: 'Custom OpenAI-compatible endpoint' },
 ];
 const WIRE_PROTOCOLS: readonly ModelWireProtocol[] = ['genai', 'openai', 'anthropic'];
 
@@ -650,7 +650,7 @@ export function ModelEditForm({
           title="Connection & routing"
           info={
             lifecycle === 'draft'
-              ? 'Repair routing or credentials freely on drafts. Run the check above once ready to publish.'
+              ? 'Repair routing or credentials freely on drafts. Run the connection check above once ready to publish.'
               : 'Editing routing or authentication on a live model requires passing the live connection check before saving.'
           }
           testId="model-connection-routing-section"
@@ -677,7 +677,7 @@ export function ModelEditForm({
                   <p className="font-medium">{model.lastLiveTestError}</p>
                   {model.lastLiveTestRemediation ? (
                     <p className="mt-1 text-ink">
-                      <span className="font-semibold">What to do: </span>
+                      <span className="font-semibold">Recommended action: </span>
                       {model.lastLiveTestRemediation}
                     </p>
                   ) : null}
@@ -1094,13 +1094,13 @@ export function ModelEditForm({
                           ? 'Verification expired — test again before saving'
                           : testStale
                             ? 'Routing edited — test connection again before saving'
-                            : 'Test Connection (Required before saving)'}
+                            : 'Connection check required before saving'}
                     </p>
                     <p className="mt-0.5 text-caption text-mid">
                       {connectionTestPassed && expiresAt ? (
                         <span className="inline-flex items-center gap-1 font-mono-tabular text-good">
                           <Clock className="size-3" aria-hidden="true" />
-                          Good for {formatCountdown(remainingSec)}
+                          Valid for {formatCountdown(remainingSec)}
                         </span>
                       ) : (
                         'Live models require a passing through-gateway check before committing routing changes.'
@@ -1254,15 +1254,15 @@ export function ModelEditForm({
 
         <DrawerSection
           icon={CircleDollarSign}
-          title="Price for 1M tokens, in US dollars"
-          info="These prices decide what every request costs in this console. The bar shows a request with 100,000 input tokens, half of them cached, and 4,000 output tokens."
+          title="Pricing per 1M tokens (USD)"
+          info="These rates calculate request costs in this console. The bar illustrates a sample request with 100,000 input tokens (50% cached) and 4,000 output tokens."
         >
           <div className="grid grid-cols-2 gap-4">
             {price('model-input-usd', 'Input', 'input')}
             {price('model-output-usd', 'Output', 'output')}
             {price('model-cached-usd', 'Cached input', 'cached')}
             {price('model-thinking-usd', 'Reasoning', 'thinking')}
-            <Field id="model-lc-threshold" label="Long prompt from (tokens)">
+            <Field id="model-lc-threshold" label="Long-context threshold (tokens)">
               <input
                 id="model-lc-threshold"
                 type="number"
@@ -1273,7 +1273,7 @@ export function ModelEditForm({
                 className="ledger-input font-mono-tabular"
               />
             </Field>
-            <Field id="model-lc-mult" label="Long prompt price, times">
+            <Field id="model-lc-mult" label="Long-context price multiplier">
               <input
                 id="model-lc-mult"
                 type="number"
@@ -1287,7 +1287,7 @@ export function ModelEditForm({
           </div>
           <div className="mt-4 rounded-xl bg-paper p-3.5">
             <p className="mb-2 flex items-baseline justify-between gap-2 text-small text-mid">
-              A sample request costs
+              Sample request estimate
               <b className="font-mono-tabular text-body font-semibold text-ink">{cents(sample.costUsd)}</b>
             </p>
             <SplitBar parts={parts} label="Sample request" />
@@ -1297,17 +1297,17 @@ export function ModelEditForm({
 
         <DrawerSection
           icon={ArrowRightLeft}
-          title="On a low budget"
-          info="When somebody comes close to a cap, their requests move to this model. Guardrails sets from which percentage."
+          title="Budget downgrade"
+          info="When a user reaches the downgrade threshold, requests automatically route to this fallback model. Thresholds are configured in Guardrails."
         >
-          <Field id="model-downgrade-target" label="Cheaper model">
+          <Field id="model-downgrade-target" label="Fallback model">
             <select
               id="model-downgrade-target"
               value={form.cheaper}
               onChange={(e) => set({ cheaper: e.target.value })}
               className="ledger-input"
             >
-              <option value="">None, stay on this model</option>
+              <option value="">None (stay on this model)</option>
               {currentCheaperEntry ? (
                 <option value={currentCheaperEntry.modelId}>
                   {currentCheaperEntry.displayName} ({formatTierLabel(currentCheaperEntry.tier)}, currently unavailable)
@@ -1335,7 +1335,7 @@ export function ModelEditForm({
                   onChange={(e) => set({ enabled: e.target.checked })}
                   className="size-4 accent-plot"
                 />
-                People can use this model
+                Available to users
               </label>
               <label className="flex cursor-pointer items-center gap-2.5 text-body text-ink">
                 <input
@@ -1346,7 +1346,7 @@ export function ModelEditForm({
                   onChange={(e) => set({ deprecated: e.target.checked })}
                   className="size-4 accent-plot"
                 />
-                Deprecated, with a note for people
+                Mark as deprecated
               </label>
               {form.deprecated ? (
                 <div className={cn('anim-fade space-y-3 sm:pl-6')}>
@@ -1356,13 +1356,13 @@ export function ModelEditForm({
                       data-testid="model-deprecation-notice"
                       type="text"
                       maxLength={300}
-                      placeholder="Retires on 1 March, use Gemini 4 Neon"
+                      placeholder="Retires March 1 — use Gemini 4 Neon"
                       value={form.notice}
                       onChange={(e) => set({ notice: e.target.value })}
                       className="ledger-input"
                     />
                   </Field>
-                  <Field id="model-replacement-select" label="Use instead">
+                  <Field id="model-replacement-select" label="Recommended replacement">
                     <select
                       id="model-replacement-select"
                       value={form.replacement}
@@ -1395,7 +1395,7 @@ export function ModelEditForm({
 
       {downgradeConflict ? (
         <Dialog
-          title={`${model.displayName} is the cheaper model for others`}
+          title={`${model.displayName} is configured as a downgrade target`}
           icon={TriangleAlert}
           tone="warn"
           onClose={() => setDowngradeConflict(null)}

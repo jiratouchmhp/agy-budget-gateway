@@ -42,7 +42,7 @@ export function ModelsCard({ home, span, wide }: { home: HomeSummaryResponse; sp
       testId="home-models-card"
     >
       {shown.length === 0 ? (
-        <EmptyArt size="sm" title="No model used yet" />
+        <EmptyArt size="sm" title="No model usage yet" />
       ) : (
         <>
           <BarList
@@ -86,33 +86,33 @@ export function SavingsCard({ home, span, wide }: { home: HomeSummaryResponse; s
       title="Available savings"
       finding={
         describeSavings(home.savings.totalMonthlyUsd, items.length, formatMoney) ??
-        (sparseNoSavings ? 'More usage is needed before savings show up.' : 'All good for now.')
+        (sparseNoSavings ? 'Not enough usage data to estimate savings.' : 'No optimization opportunities detected.')
       }
       action={
         <Link to={{ page: 'savings' }} className={linkClass}>
           Review
         </Link>
       }
-      info={`The gauge shows how much of the prompts came from the cache, which costs a fraction of the normal price. The mark is the target of ${targetPct}%.`}
+      info={`Share of input tokens served from prompt cache. The marker shows the ${targetPct}% target.`}
       testId="home-savings-card"
     >
       <GaugeChart
-        label="Prompts reused from cache"
+        label="Prompt cache hit rate"
         value={hitRatePct}
         color="var(--good-fill)"
         marks={targetPct > 0 ? [{ value: targetPct, label: `${targetPct}%`, color: 'var(--good)' }] : []}
         height={156}
         centre={
           <>
-            <span className="text-display font-semibold tracking-tight">{hitRatePct > 0 && hitRatePct < 1 ? 'under 1' : Math.round(hitRatePct)}%</span>
-            <span className="text-small text-mid">reused from cache</span>
+            <span className="text-display font-semibold tracking-tight">{hitRatePct > 0 && hitRatePct < 1 ? '<1' : Math.round(hitRatePct)}%</span>
+            <span className="text-small text-mid">cache hit rate</span>
           </>
         }
       />
       {items.length > 0 ? (
         <BarList
           className="mt-3"
-          label="Savings a month"
+          label="Estimated monthly savings"
           items={items.map((it) => ({
             id: it.id,
             label: it.label,
@@ -185,12 +185,12 @@ export function ActivityCard({ home, calendar, span, wide }: { home: HomeSummary
 }
 
 const OUTCOMES: ReadonlyArray<{ id: keyof OutcomeCounts; label: string; color: string }> = [
-  { id: 'answered', label: 'Answered', color: colorFor('kind', 'answered') },
-  { id: 'cheaper', label: 'Cheaper model', color: colorFor('kind', 'cheaper') },
-  { id: 'stopped', label: 'Stopped', color: colorFor('kind', 'stopped') },
-  { id: 'protected', label: 'Blocked for safety', color: colorFor('kind', 'protected') },
+  { id: 'answered', label: 'Completed', color: colorFor('kind', 'answered') },
+  { id: 'cheaper', label: 'Downgraded', color: colorFor('kind', 'cheaper') },
+  { id: 'stopped', label: 'Blocked (limit)', color: colorFor('kind', 'stopped') },
+  { id: 'protected', label: 'Blocked by Model Armor', color: colorFor('kind', 'protected') },
   { id: 'failed', label: 'Failed', color: colorFor('kind', 'failed') },
-  { id: 'other', label: 'Ended early', color: colorFor('kind', 'outcome_other') },
+  { id: 'other', label: 'Canceled', color: colorFor('kind', 'outcome_other') },
 ];
 
 type Outcomes = NonNullable<SeriesResponse['outcomesByDay']>;
@@ -202,7 +202,7 @@ export function OutcomesCard({ series, span, wide }: { series: Loaded<SeriesResp
   const total = OUTCOMES.reduce((n, { id }) => n + counts[id], 0);
   const parts = OUTCOMES.filter(({ id }) => counts[id] > 0).map((p) => ({ ...p, value: counts[p.id], display: formatCount(counts[p.id]) }));
   return (
-    <Card span={span} wide={wide} icon={ChartPie} title="Request results" finding={describeHomeOutcomes(counts)} testId="home-outcomes-card">
+    <Card span={span} wide={wide} icon={ChartPie} title="Request outcomes" finding={describeHomeOutcomes(counts)} testId="home-outcomes-card">
       {series.error && !series.data ? (
         <LoadError what="Requests" detail={series.error} onRetry={series.reload} />
       ) : !series.data ? (
@@ -213,7 +213,7 @@ export function OutcomesCard({ series, span, wide }: { series: Loaded<SeriesResp
         <div className="flex flex-1 flex-wrap items-center gap-x-5 gap-y-3">
           <div className="mx-auto w-[150px] shrink-0">
             <DonutChart
-              label="Requests by result"
+              label="Requests by outcome"
               parts={parts}
               format={formatCount}
               height={150}

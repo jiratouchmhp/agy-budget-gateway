@@ -87,7 +87,7 @@ export function KeyFrame({
       ) : null}
       <div className="mt-4 flex min-h-10 flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
         <span className="min-w-0 text-small text-mid" title={models?.map((m) => m.displayName).join(', ')}>
-          {models === null ? '' : models.length === 0 ? 'Not used by a model' : `Used by ${pluralize(models.length, 'model')}`}
+          {models === null ? '' : models.length === 0 ? 'Not bound to any model' : `Used by ${pluralize(models.length, 'model')}`}
         </span>
         {children ? <span className="flex items-center gap-1.5">{children}</span> : null}
       </div>
@@ -99,7 +99,7 @@ export function KeyFrame({
 export function DaysRing({ credential }: { credential: ProviderCredential }) {
   const left = daysLeft(credential.expiresAt);
   const total = daysInTotal(credential);
-  if (left === null || total === null) return <EndlessRing text="No end" label={`${credential.name} has no expiry date`} />;
+  if (left === null || total === null) return <EndlessRing text="No expiry" label={`${credential.name} has no expiry date`} />;
   const color = left < 0 ? 'var(--bad-fill)' : left <= 30 ? 'var(--warn-fill)' : 'var(--viz-1)';
   return (
     <DonutChart
@@ -131,10 +131,10 @@ export function EndlessRing({ text, label }: { text: string; label: string }) {
 }
 
 const STATES: Record<ProviderCredential['status'], { tone: Tone; label: string }> = {
-  verified: { tone: 'good', label: 'Works' },
+  verified: { tone: 'good', label: 'Verified' },
   error: { tone: 'bad', label: 'Failed' },
   unverified: { tone: 'warn', label: 'Not tested' },
-  disabled: { tone: 'plain', label: 'Off' },
+  disabled: { tone: 'plain', label: 'Disabled' },
 };
 
 export function stateOf(c: ProviderCredential): { tone: Tone; label: string } {

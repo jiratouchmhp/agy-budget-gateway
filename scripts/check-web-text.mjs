@@ -30,6 +30,12 @@ const ts = require('typescript');
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB_SRC_DIR = path.join(REPO_ROOT, 'apps/web/src');
+const SHARED_COPY_TARGETS = [
+  path.join(REPO_ROOT, 'packages/shared/src/findings'),
+  path.join(REPO_ROOT, 'packages/shared/src/monthSummary.ts'),
+  path.join(REPO_ROOT, 'packages/shared/src/inbox.ts'),
+  path.join(REPO_ROOT, 'packages/shared/src/rbac.ts'),
+];
 
 /** Kept empty now that all Phase 2 pages are redesigned; every file is checked strictly. */
 export const LEGACY_JARGON_PENDING_REMOVAL = new Set([]);
@@ -41,7 +47,7 @@ const TAILWIND_CLASS_HINT_RE =
   /\b(text-|font-|flex|block|inline|grid|px-|py-|pt-|pb-|pl-|pr-|tracking-|rounded|border|bg-|w-|h-|p-|gap-|items-|justify-|leading-)/;
 
 const JARGON_RE =
-  /\b(Plane\s+[ABC]|agy:(?:alerts|model|budget|quota|spend|policy|user|team|bu|org|rate|cap|key|device|dpop)[\w:-]*|Redis|Phase\s+[12]|DPoP|MTD|EOM|P10|P50|P90|OTLP|BigQuery\s+ag_\w+)\b/g;
+  /\b(Plane\s+[ABC]|agy:(?:alerts|model|budget|quota|spend|policy|user|team|bu|org|rate|cap|key|device|dpop)[\w:-]*|Redis|Phase\s+[12]|DPoP|MTD|EOM|P10|P50|P90|P95|P99|OTLP|BigQuery\s+ag_\w+)\b/g;
 
 /** Folders where every colour must be a variable from `index.css`. */
 const COLOR_CHECKED_DIRS = ['apps/web/src/components/viz/', 'apps/web/src/components/ui/', 'apps/web/src/pages/'];
@@ -76,6 +82,9 @@ const VISIBLE_JSX_ATTRS = new Set([
   'summary',
   'detail',
   'helperText',
+  'info',
+  'finding',
+  'unitLabel',
 ]);
 
 const VISIBLE_OBJECT_KEYS = new Set([
@@ -95,6 +104,19 @@ const VISIBLE_OBJECT_KEYS = new Set([
   'heading',
   'caption',
   'emptyText',
+  'what',
+  'info',
+  'p50',
+  'p95',
+  'p99',
+  'shortLabel',
+  'singleTitle',
+  'blockedSingleTitle',
+  'pluralPhrase',
+  'blockedPluralPhrase',
+  'explanation',
+  'headline',
+  'subline',
 ]);
 
 const COMPARISON_OPS = new Set([
@@ -193,7 +215,7 @@ function isInClassContext(node) {
   return false;
 }
 
-function isVisibleStringContext(node) {
+function isVisibleStringContext(node, isSharedCopy = false) {
   if (isInComparisonOrCase(node)) return false;
 
   // Walk up to find the nearest enclosing semantic context.
@@ -217,8 +239,9 @@ function isVisibleStringContext(node) {
       return Boolean(key && VISIBLE_OBJECT_KEYS.has(key));
     }
 
-    // Inside a `return '...'` of a `format*Label` function.
+    // Inside a `return '...'` of a `format*Label` function, or any return in shared copy files.
     if (ts.isReturnStatement(p)) {
+      if (isSharedCopy) return true;
       let fn = p.parent;
       while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (fn && ts.isFunctionDeclaration(fn) && fn.name && /^format.*Label$/.test(fn.name.text)) {
@@ -393,11 +416,16 @@ export function analyzeSource(filePath, sourceText) {
     // String literals & template chunks
     const chunks = extractStringChunks(node);
     if (chunks.length > 0) {
-      const inClassCtx = isInClassContext(node);
-      const visible = !inClassCtx && isVisibleStringContext(node);
+      const isSharedCopy = filePath.startsWith('packages/shared/src/');
+      const inClassCtx = !isSharedCopy && isInClassContext(node);
+      const visible = isSharedCopy
+        ? !isInComparisonOrCase(node) && isVisibleStringContext(node, true)
+        : !inClassCtx && isVisibleStringContext(node, false);
       for (const chunk of chunks) {
-        checkTextForClassRules(chunk.text, chunk.pos, inClassCtx);
-        checkTextForColors(chunk.text, chunk.pos);
+        if (!isSharedCopy) {
+          checkTextForClassRules(chunk.text, chunk.pos, inClassCtx);
+          checkTextForColors(chunk.text, chunk.pos);
+        }
         if (visible) {
           checkTextForJargon(chunk.text, chunk.pos);
         }
@@ -424,10 +452,30 @@ function collectFiles(dir, out = []) {
   return out;
 }
 
+function collectDefaultFiles() {
+  const out = collectFiles(WEB_SRC_DIR);
+  for (const target of SHARED_COPY_TARGETS) {
+    if (!fs.existsSync(target)) continue;
+    if (fs.statSync(target).isDirectory()) {
+      collectFiles(target, out);
+    } else {
+      out.push(target);
+    }
+  }
+  return out.sort();
+}
+
 function listChangedWebFiles(baseRef) {
+  const scopePaths = [
+    'apps/web/src',
+    'packages/shared/src/findings',
+    'packages/shared/src/monthSummary.ts',
+    'packages/shared/src/inbox.ts',
+    'packages/shared/src/rbac.ts',
+  ];
   const args = baseRef
-    ? ['diff', '--name-only', '--diff-filter=ACMRT', `${baseRef}...HEAD`, '--', 'apps/web/src']
-    : ['status', '--porcelain', '--', 'apps/web/src'];
+    ? ['diff', '--name-only', '--diff-filter=ACMRT', `${baseRef}...HEAD`, '--', ...scopePaths]
+    : ['status', '--porcelain', '--', ...scopePaths];
   const raw = execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' });
   const paths = [];
   for (const line of raw.split('\n')) {
@@ -491,7 +539,7 @@ function main() {
     enforceAllJargon = true;
     files = listChangedWebFiles(changedBase);
   } else {
-    files = collectFiles(WEB_SRC_DIR).sort();
+    files = collectDefaultFiles();
   }
 
   const blocking = [];

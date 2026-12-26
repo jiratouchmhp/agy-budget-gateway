@@ -61,7 +61,7 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
       {state.kind === 'bu' || state.kind === 'team' ? (
         <div>
           <label htmlFor="entity-slug" className="ledger-label">
-            Short ID (optional)
+            Custom ID (optional)
           </label>
           <input
             id="entity-slug"
@@ -98,7 +98,7 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <label htmlFor="entity-email" className="text-caption font-medium text-mid">
               {state.kind === 'bu' || state.kind === 'edit-bu'
-                ? 'Unit owner email (optional)'
+                ? 'Business unit admin email (optional)'
                 : state.kind === 'team' || state.kind === 'edit-team'
                   ? 'Team manager email'
                   : 'Work email'}
@@ -130,7 +130,7 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
               htmlFor="entity-team-expires-at"
               className="text-caption font-medium text-mid"
             >
-              End date for temporary group (optional)
+              Expiration date (optional)
             </label>
             {expiresAtDate ? (
               <button
@@ -173,7 +173,7 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
           {entityStatus === 'inactive' ? (
             <p className="mt-1.5 text-small text-status-alert">
               {state.kind === 'edit-bu' && state.bu.userCount > 0
-                ? `${pluralize(state.bu.userCount, 'person', 'people')} still belong to this unit. Move them before archiving.`
+                ? `${pluralize(state.bu.userCount, 'person', 'people')} still belong to this business unit. Move them before archiving.`
                 : state.kind === 'edit-team' && state.team.userCount > 0
                   ? `${pluralize(state.team.userCount, 'person', 'people')} still belong to this team. Past spend stays visible when you show archived teams.`
                   : 'Archiving hides this from new assignments while keeping past spend records.'}

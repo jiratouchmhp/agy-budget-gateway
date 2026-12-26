@@ -21,7 +21,7 @@ import { useWhen } from './useWhen';
 
 type Status = 'all' | AdminApiTokenStatus;
 const STATUSES = [
-  { value: 'active', label: 'In use' },
+  { value: 'active', label: 'Active' },
   { value: 'revoked', label: 'Revoked' },
   { value: 'all', label: 'All statuses' },
 ] as const;
@@ -38,13 +38,13 @@ function DaysLeftCard({ tokens }: { tokens: readonly AdminApiToken[] }) {
   const withEnd = dated.filter((d): d is { t: AdminApiToken; days: number } => d.days !== null);
   const never = dated.length - withEnd.length;
   return (
-    <Card span={8} icon={Clock} title="Days left" finding={describeTokenExpiry(dated.map((d) => ({ daysLeft: d.days })))} testId="token-days-card">
+    <Card span={8} icon={Clock} title="Token expiration" finding={describeTokenExpiry(dated.map((d) => ({ daysLeft: d.days })))} testId="token-days-card">
       {withEnd.length === 0 ? (
-        <EmptyArt size="sm" scene="done" title="No token has an end date" detail="An end date limits the harm when a token leaks." />
+        <EmptyArt size="sm" scene="done" title="No expiring tokens" detail="Setting an expiration date limits exposure if a token is compromised." />
       ) : (
         <>
           <BarList
-            label="Days left on each token"
+            label="Days remaining by token"
             items={withEnd.slice(0, MAX_BARS).map(({ t, days }) => ({
               id: t.tokenId,
               label: t.name,
@@ -56,8 +56,8 @@ function DaysLeftCard({ tokens }: { tokens: readonly AdminApiToken[] }) {
           {withEnd.length > MAX_BARS || never > 0 ? (
             <p className="mt-3.5 text-small text-muted">
               {[
-                withEnd.length > MAX_BARS ? `${withEnd.length - MAX_BARS} more with an end date` : '',
-                never > 0 ? `${never} without an end date` : '',
+                withEnd.length > MAX_BARS ? `${withEnd.length - MAX_BARS} more with expiration dates` : '',
+                never > 0 ? `${never} with no expiration` : '',
               ]
                 .filter(Boolean)
                 .join(', ')}
@@ -74,7 +74,7 @@ function LastUseCard({ tokens }: { tokens: readonly AdminApiToken[] }) {
   const recent = tokens.filter((t) => t.lastUsedAt && Date.now() - Date.parse(t.lastUsedAt) < MONTH_MS).length;
   const parts = [
     { id: 'recent', label: 'Last 30 days', value: recent, color: 'var(--viz-1)' },
-    { id: 'older', label: 'Longer ago', value: tokens.length - recent - never, color: 'var(--heat-2)' },
+    { id: 'older', label: 'Over 30 days ago', value: tokens.length - recent - never, color: 'var(--heat-2)' },
     { id: 'never', label: 'Never', value: never, color: 'var(--viz-0)' },
   ].filter((p) => p.value > 0);
   return (
@@ -198,7 +198,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
     () => new Map((tree?.organizations ?? []).flatMap((o) => o.businessUnits).map((b) => [b.buId, b.name])),
     [tree],
   );
-  const unitText = (id: string | null) => (id ? (units.get(id) ?? id) : 'Whole organization');
+  const unitText = (id: string | null) => (id ? (units.get(id) ?? id) : 'Organization');
   const totalCount = pageData?.total ?? 0;
   const totalPages = Math.max(1, pageData?.totalPages ?? Math.ceil(totalCount / place.size));
   const currentPage = Math.min(page, totalPages);
@@ -212,7 +212,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
     try {
       await revokeAdminApiToken(token.tokenId);
       setToRevoke(null);
-      pushToast({ variant: 'success', title: `Revoked token "${token.name}"`, description: 'Requests with it are refused from now on.' });
+      pushToast({ variant: 'success', title: `Revoked token "${token.name}"`, description: 'Requests authenticating with this token will be rejected immediately.' });
       reload();
     } catch (err) {
       pushToast({ variant: 'error', title: 'Could not revoke token', description: err instanceof Error ? err.message : 'Try again in a moment.' });
@@ -227,8 +227,8 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
     <div className="space-y-[18px]" data-testid="admin-api-tokens-panel">
       {capabilities.iapProtected ? (
         <Notice icon={ShieldAlert} testId="admin-tokens-iap-notice">
-          <strong className="font-semibold">A token alone is not enough on this site.</strong> Google sign-in protects it, so a
-          script has to pass Google sign-in too.
+          <strong className="font-semibold">Google Cloud IAP protects this console.</strong> Automated clients must authenticate
+          through IAP in addition to presenting an API token.
         </Notice>
       ) : null}
       {created ? <NewTokenNotice token={created} onClose={() => setCreated(null)} /> : null}
@@ -236,7 +236,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
       <Grid>
         {!tokens && !error ? (
           <>
-            <Card span={8} icon={Clock} title="Days left">
+            <Card span={8} icon={Clock} title="Token expiration">
               <Skeleton className="h-[230px] w-full" />
             </Card>
             <Card span={4} icon={Activity} title="Last used">
@@ -255,8 +255,8 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
             <SearchField
               id="admin-tokens-search-input"
               testId="admin-tokens-search-input"
-              label="Search API tokens by name, first letters, role or limit"
-              placeholder="Search name, token, role"
+              label="Search API tokens by name, prefix, role, or scope"
+              placeholder="Search name, prefix, role, scope"
               clearLabel="Clear token search"
               value={search}
               onChange={setSearch}
@@ -283,7 +283,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
               className="border-t border-line"
               scene={neverAny ? 'list' : 'search'}
               title={neverAny ? 'No API tokens yet' : query.trim() ? 'No API tokens match your search' : 'No API tokens with this status'}
-              detail={neverAny ? 'Create one for scheduled exports, Terraform or your own tools.' : undefined}
+              detail={neverAny ? 'Create a token for scheduled exports, Terraform, or internal automation.' : undefined}
               action={
                 query.trim() ? (
                   <button type="button" onClick={() => setSearch('')} className="ledger-btn-secondary">
@@ -318,8 +318,8 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
               <thead>
                 <tr>
                   <Th>Token</Th>
-                  <Th>Role and unit</Th>
-                  <Th>Limited to</Th>
+                  <Th>Role and business unit</Th>
+                  <Th>Scopes</Th>
                   <Th>Expires</Th>
                   <Th>Last used</Th>
                   <Th align="right">Action</Th>
@@ -353,12 +353,12 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
                             {t.scopes.length > 3 ? ` +${t.scopes.length - 3}` : ''}
                           </span>
                         ) : (
-                          'What the role allows'
+                          'Full role permissions'
                         )}
                       </td>
                       <td className="whitespace-nowrap">
                         <Chip tone={t.status === 'revoked' ? 'plain' : days !== null && days <= 7 ? 'bad' : daysTone(days, 30)}>
-                          {days === null ? 'No end date' : days === 0 ? 'Expired' : `${daysText(days)} left`}
+                          {days === null ? 'No expiration' : days === 0 ? 'Expired' : `${daysText(days)} left`}
                         </Chip>
                         {t.expiresAt ? <p className="mt-0.5 text-caption text-muted">{when.day(t.expiresAt)}</p> : null}
                       </td>
@@ -421,7 +421,8 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
           }
         >
           <p className="text-body text-mid">
-            Every script that sends <span className="font-code text-ink">{toRevoke.tokenPrefix}…</span> loses access at once.
+            Any client authenticating with <span className="font-code text-ink">{toRevoke.tokenPrefix}…</span> will lose access
+            immediately.
           </p>
         </Dialog>
       ) : null}

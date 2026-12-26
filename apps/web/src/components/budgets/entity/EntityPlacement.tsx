@@ -64,7 +64,7 @@ export function EntityPlacement({ form, state }: { form: EntityForm; state: NonN
               </select>
               {state.kind === 'edit-team' ? (
                 <p className="ledger-hint">
-                  Moving this team moves all of its members into the chosen unit right away.
+                  Moving this team moves all of its members into the selected business unit immediately.
                 </p>
               ) : null}
             </div>

@@ -106,7 +106,7 @@ export function CommitmentBreakevenPanel({
             tone={tone}
           />
           <Figure
-            label="Net CUD/GSU"
+            label="Net commitment"
             value={netLabel}
             note={`${analysis.weightedDiscountPct.toFixed(0)}% avg discount`}
             tone={analysis.simulatedNetSavingsUsd >= 0 ? 'good' : 'bad'}
@@ -163,8 +163,8 @@ export function CommitmentBreakevenPanel({
             </span>
             <span>
               {analysis.simulatedOverageUsd > 0
-                ? `${formatMoney(analysis.simulatedOverageUsd)} PAYG overage`
-                : `${formatMoney(analysis.simulatedIdleUsd)} unutilized commit`}
+                ? `${formatMoney(analysis.simulatedOverageUsd)} on-demand overage`
+                : `${formatMoney(analysis.simulatedIdleUsd)} unused commitment`}
             </span>
           </div>
         </div>

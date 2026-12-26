@@ -37,7 +37,7 @@ export function GroupRules({
             className="ledger-btn-secondary ledger-btn-sm"
           >
             <RefreshCw className={`size-3.5 ${finding ? 'animate-spin' : ''}`} strokeWidth={1.75} aria-hidden="true" />
-            {finding ? 'Looking…' : 'Find groups'}
+            {finding ? 'Discovering…' : 'Discover groups'}
           </button>
           <button
             type="button"
@@ -87,7 +87,7 @@ export function GroupRules({
       ) : null}
 
       {rules.length === 0 ? (
-        <EmptyArt size="sm" scene="list" title="No rules yet" detail="Find groups in your directory, or add a rule by hand." />
+        <EmptyArt size="sm" scene="list" title="No group rules yet" detail="Discover groups from your directory, or add a rule manually." />
       ) : (
         <ol className="space-y-3">
           {rules.map((rule, i) => (

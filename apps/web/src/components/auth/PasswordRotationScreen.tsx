@@ -52,9 +52,17 @@ export function PasswordRotationScreen({
   const matchesConfirm = confirmPassword.length > 0 && newPassword === confirmPassword;
   const score = Number(hasLength) + Number(hasLetter) + Number(hasDigit);
 
+  const title = isAdmin
+    ? th
+      ? 'ตั้งรหัสผ่านผู้ดูแลระบบองค์กรของคุณ'
+      : 'Set your organization admin password'
+    : th
+      ? 'ตั้งรหัสผ่านใหม่ของคุณ'
+      : 'Set a new password';
+
   useEffect(() => {
-    document.title = `${isAdmin ? 'Set your organization admin password' : 'Set a new password'} · Antigravity FinOps`;
-  }, [isAdmin]);
+    document.title = `${title} · Antigravity FinOps`;
+  }, [title]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -80,7 +88,7 @@ export function PasswordRotationScreen({
       setError(
         th
           ? 'รหัสผ่านใหม่ต้องมีตัวอักษรอย่างน้อย 1 ตัวและตัวเลขอย่างน้อย 1 ตัว'
-          : 'New password must include at least one letter and one digit.',
+          : 'New password must include at least one letter and one number.',
       );
       return;
     }
@@ -131,18 +139,10 @@ export function PasswordRotationScreen({
     }
   }
 
-  const title = isAdmin
-    ? th
-      ? 'ตั้งรหัสผ่านผู้ดูแลระบบองค์กรของคุณ'
-      : 'Set your organization admin password'
-    : th
-      ? 'ตั้งรหัสผ่านใหม่ของคุณ'
-      : 'Set a new password';
-
   const detail = isAdmin
     ? th
       ? 'เปลี่ยนรหัสผ่านเริ่มต้นก่อนเข้าสู่คอนโซลการจัดการ'
-      : 'Replace the initial bootstrap password with a strong personal password before entering the console.'
+      : 'Replace the temporary administrator password with a strong personal password before entering the console.'
     : th
       ? 'ผู้ดูแลระบบกำหนดให้คุณตั้งรหัสผ่านใหม่ก่อนเริ่มใช้งาน'
       : 'Replace your temporary password before continuing to the console.';
@@ -170,7 +170,9 @@ export function PasswordRotationScreen({
           detail={
             th
               ? 'บัญชีของคุณพร้อมใช้งานแล้ว แนะนำให้เปิดการยืนยันสองขั้นตอนเพื่อความปลอดภัยเพิ่มเติม'
-              : 'Your new password is active. Protect your admin account with two-step verification or continue straight to the console.'
+              : isAdmin
+                ? 'Your new password is active. Protect your administrator account with two-step verification or continue to the console.'
+                : 'Your new password is active. Enable two-step verification for added security or continue to the console.'
           }
           chip={
             twoStepEnabled ? (
@@ -328,7 +330,7 @@ export function PasswordRotationScreen({
               />
               {confirmPassword.length > 0 && !matchesConfirm ? (
                 <p className="mt-1 text-caption text-bad">
-                  {th ? 'รหัสผ่านไม่ตรงกัน' : 'Passwords do not match yet.'}
+                  {th ? 'รหัสผ่านไม่ตรงกัน' : 'Passwords do not match.'}
                 </p>
               ) : null}
             </div>

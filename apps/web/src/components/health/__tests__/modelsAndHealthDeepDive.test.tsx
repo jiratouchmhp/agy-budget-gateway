@@ -614,12 +614,12 @@ describe('SystemHealthPage reliability deep-dive cards & breakdown table', () =>
         error: null,
         onRetry: noop,
         windowLabel: 'last 7 days',
-        where: ', your unit',
+        where: ' (business unit)',
       }),
     );
-    expect(availHtml).toContain('Availability &amp; error budget, your unit');
+    expect(availHtml).toContain('Availability &amp; error budget (business unit)');
     expect(availHtml).toContain('data-testid="health-error-budget-badge"');
-    expect(availHtml).toContain('42.5% left');
+    expect(availHtml).toContain('42.5% remaining');
     expect(availHtml).toContain('data-viz="TrendChart"');
     expect(availHtml).toContain('data-testid="health-uptime-strip"');
     expect(availHtml).toContain('2 of 4 active days met target');
@@ -674,7 +674,7 @@ describe('SystemHealthPage reliability deep-dive cards & breakdown table', () =>
     expect(breakdownHtml).toContain('Claude Sonnet 4');
     expect(breakdownHtml).toContain('4 server');
     expect(breakdownHtml).toContain('Slowest 1%');
-    expect(breakdownHtml).toContain('By app');
+    expect(breakdownHtml).toContain('By client app');
   });
 });
 

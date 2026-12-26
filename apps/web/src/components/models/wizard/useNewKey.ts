@@ -83,7 +83,7 @@ export function useNewKey(form: WizardForm, setForm: SetForm, sources: WizardSou
     setOpen(true);
     setFields({
       ...EMPTY,
-      name: `${formatProviderLabel(provider)} Key`,
+      name: `${formatProviderLabel(provider)} key`,
       secretRef: readiness?.defaultGcpProjectId
         ? `projects/${readiness.defaultGcpProjectId}/secrets/agy-ext-${provider}-prod/versions/latest`
         : '',

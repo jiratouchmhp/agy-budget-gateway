@@ -10,12 +10,12 @@ export interface UsageSource {
 export function usageSources(settings: OpsSettings, capabilities: OpsCapabilities): UsageSource[] {
   return [
     { id: 'log', label: 'Request log', setUp: true },
-    { id: 'proxy', label: 'LiteLLM', setUp: capabilities.liveGatewayConnected },
+    { id: 'proxy', label: 'Gateway proxy', setUp: capabilities.liveGatewayConnected },
     {
       id: 'direct',
       label: 'Direct calls',
       setUp: capabilities.directVertexPaygConfigured ?? Boolean(settings.bqAgyVertexDirectTable || settings.bqAgyVertexAuditTable),
     },
-    { id: 'bill', label: 'Google bill', setUp: capabilities.billingExportConfigured },
+    { id: 'bill', label: 'Cloud billing export', setUp: capabilities.billingExportConfigured },
   ];
 }

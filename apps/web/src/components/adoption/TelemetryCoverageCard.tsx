@@ -4,6 +4,7 @@ import { Link } from '../../router';
 import { canOpenPage } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
+import { pluralize } from '../../utils/format';
 import { SplitBar } from '../ui/Bars';
 import { Card } from '../ui/Card';
 import { Chip } from '../ui/Chip';
@@ -48,9 +49,9 @@ export function TelemetryCoverageCard({
 
   const finding =
     totalUsers === 0
-      ? 'No active tool callers in this window yet.'
+      ? 'No active tool users in this period.'
       : pct === 0
-        ? `**${num(coverage.gatewayWireUsers)}** active ${coverage.gatewayWireUsers === 1 ? 'developer' : 'developers'} captured at the gateway; **0%** sending editor telemetry yet.`
+        ? `**${num(coverage.gatewayWireUsers)}** active ${coverage.gatewayWireUsers === 1 ? 'user' : 'users'} captured at the gateway; **0%** sending editor telemetry yet.`
         : `**${formatPercentWhole(pct)}** of active tool users (**${num(coverage.clientOtlpUsers)}** of **${num(totalUsers)}**) send direct editor telemetry alongside gateway capture.`;
 
   return (
@@ -59,9 +60,9 @@ export function TelemetryCoverageCard({
       wide
       icon={pct >= 85 ? CheckCircle2 : pct > 0 ? Radio : TriangleAlert}
       tone={tone}
-      title="Client telemetry fleet coverage"
+      title="Editor telemetry coverage"
       finding={finding}
-      info="Gateway capture sees every tool call routed through the proxy. Editor telemetry adds exact run times, programming languages, client versions, and turn termination reasons."
+      info="Gateway capture records every tool call routed through the proxy. Editor telemetry adds exact latencies, programming languages, client versions, and turn completion reasons."
       action={
         partialOrMissing ? (
           <div className="flex flex-wrap items-center gap-2">
@@ -92,26 +93,26 @@ export function TelemetryCoverageCard({
             <div className="flex items-center justify-between text-caption text-mid">
               <span>Editor telemetry adoption</span>
               <span className="font-mono-tabular font-semibold text-ink">
-                {formatPercentWhole(pct)} ({num(coverage.clientOtlpUsers)}/{num(totalUsers)} devs)
+                {formatPercentWhole(pct)} ({num(coverage.clientOtlpUsers)}/{num(totalUsers)} users)
               </span>
             </div>
             <SplitBar
               height={10}
-              label="Active developers by telemetry layer"
+              label="Active users by telemetry source"
               parts={[
                 {
                   id: 'editor',
                   label: 'Editor telemetry',
                   value: coverage.clientOtlpUsers,
                   color: 'var(--good-fill)',
-                  display: `${num(coverage.clientOtlpUsers)} devs`,
+                  display: pluralize(coverage.clientOtlpUsers, 'user'),
                 },
                 {
                   id: 'gateway-only',
-                  label: 'Gateway wire only',
+                  label: 'Gateway only',
                   value: gatewayOnlyUsers,
                   color: 'var(--viz-0)',
-                  display: `${num(gatewayOnlyUsers)} devs`,
+                  display: pluralize(gatewayOnlyUsers, 'user'),
                 },
               ]}
             />
@@ -119,9 +120,9 @@ export function TelemetryCoverageCard({
 
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:col-span-7">
             <div className="rounded-xl border border-line bg-well/45 px-3 py-2">
-              <p className="text-caption text-muted">Gateway wire</p>
+              <p className="text-caption text-muted">Gateway capture</p>
               <p className="mt-0.5 font-mono-tabular text-body font-semibold text-ink">
-                {num(coverage.gatewayWireUsers)} devs
+                {pluralize(coverage.gatewayWireUsers, 'user')}
               </p>
               <p className="font-mono-tabular text-caption text-muted">
                 {formatCount(coverage.gatewayWireEvents)} calls
@@ -130,19 +131,19 @@ export function TelemetryCoverageCard({
             <div className="rounded-xl border border-line bg-well/45 px-3 py-2">
               <p className="text-caption text-muted">Editor telemetry</p>
               <p className="mt-0.5 font-mono-tabular text-body font-semibold text-ink">
-                {num(coverage.clientOtlpUsers)} devs
+                {pluralize(coverage.clientOtlpUsers, 'user')}
               </p>
               <p className="font-mono-tabular text-caption text-muted">
                 {formatCount(coverage.clientOtlpEvents)} calls
               </p>
             </div>
             <div className="col-span-2 rounded-xl border border-line bg-well/45 px-3 py-2 sm:col-span-1">
-              <p className="text-caption text-muted">Coalesced overlap</p>
+              <p className="text-caption text-muted">Matched events</p>
               <p className="mt-0.5 font-mono-tabular text-body font-semibold text-ink">
                 {formatPercentWhole(coverage.coalesceOverlapPct)}
               </p>
               <p className="font-mono-tabular text-caption text-muted">
-                {formatCount(coverage.deduplicatedEvents)} matched
+                {formatCount(coverage.deduplicatedEvents)} deduplicated
               </p>
             </div>
           </div>
@@ -160,8 +161,8 @@ export function TelemetryCoverageCard({
                   tone={hasEditor ? 'good' : 'plain'}
                   title={`${formatCount(s.gatewayWireEvents)} gateway calls, ${formatCount(s.clientOtlpEvents)} editor telemetry events`}
                 >
-                  {label} · {num(s.uniqueUsers)} {s.uniqueUsers === 1 ? 'dev' : 'devs'}
-                  {hasEditor ? ` (${Math.round(s.otlpCoveragePct)}%)` : ' (wire only)'}
+                  {label} · {pluralize(s.uniqueUsers, 'user')}
+                  {hasEditor ? ` (${Math.round(s.otlpCoveragePct)}%)` : ' (gateway only)'}
                 </Chip>
               );
             })}
@@ -171,12 +172,12 @@ export function TelemetryCoverageCard({
         {partialOrMissing && !compact ? (
           <p className="text-caption text-mid">
             {pct === 0
-              ? 'Run times, programming language mix, and agent turn completion reasons require direct editor telemetry. Share the '
-              : 'Some active editors still report at the gateway only. Use the '}
+              ? 'Latencies, programming language mix, and agent turn completion reasons require direct editor telemetry. Share the '
+              : 'Some active editors still report through gateway capture only. Use the '}
             <a href="/setup" className="font-medium text-plot underline-offset-2 hover:underline">
-              workstation setup guide (/setup)
+              workstation setup guide
             </a>
-            {' to enable full client reporting across remaining machines.'}
+            {' to enable full client telemetry across remaining workstations.'}
           </p>
         ) : null}
       </div>

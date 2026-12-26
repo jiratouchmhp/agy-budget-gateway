@@ -30,8 +30,8 @@ export function FallbackEditor({
   return (
     <DrawerSection
       icon={Route}
-      title="After an error"
-      info="These models are tried in order when this one returns an error. Slow answers are not replaced."
+      title="Error failover chain"
+      info="Tried in order when this model returns an error or rate limit. Slow responses do not trigger failover."
       testId="model-fallback-chain-editor"
     >
       {value.length > 0 ? (
@@ -80,14 +80,14 @@ export function FallbackEditor({
         <select
           id="model-add-fallback-select"
           data-testid="model-add-fallback-select"
-          aria-label="Add a model to try after an error"
+          aria-label="Add a failover model"
           value=""
           onChange={(e) => {
             if (e.target.value && !value.includes(e.target.value)) onChange([...value, e.target.value]);
           }}
           className="ledger-input"
         >
-          <option value="">{value.length === 0 ? 'None. Add a model…' : 'Add another model…'}</option>
+          <option value="">{value.length === 0 ? 'Select a failover model…' : 'Add another failover model…'}</option>
           {models
             .filter((m) => m.modelId !== model.modelId && !value.includes(m.modelId) && isModelSelectableForRouting(m))
             .map((m) => (

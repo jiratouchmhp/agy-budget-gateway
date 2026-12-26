@@ -46,7 +46,7 @@ const wholeMoney = (usd: number) => formatDisplayCurrency(usd, { decimals: usd %
 
 function isTimeZone(name: string): boolean {
   try {
-    new Intl.DateTimeFormat('en-GB', { timeZone: name });
+    new Intl.DateTimeFormat('en-US', { timeZone: name });
     return true;
   } catch {
     return false;
@@ -70,8 +70,8 @@ function TimeCard() {
       state={card}
       icon={Clock}
       title="Time and billing"
-      finding={`Starts day ${settings.billingCycleStartDay ?? 1}`}
-      info="Daily and monthly budgets start again at midnight in this time zone. The start day also sets the month in Chargeback and My usage."
+      finding={`Resets on day ${settings.billingCycleStartDay ?? 1}`}
+      info="Daily and monthly budgets reset at midnight in this time zone. The billing start day also defines the monthly period in Chargeback and My usage."
       facts={[
         { label: 'Time zone', value: settings.defaultResetTimezone },
         { label: 'Next reset', value: nextReset(settings.defaultResetTimezone, String(settings.billingCycleStartDay ?? 1)) },
@@ -79,7 +79,7 @@ function TimeCard() {
       onSave={() =>
         void card.submit(() => {
           const defaultResetTimezone = zone.trim() || 'UTC';
-          if (!isTimeZone(defaultResetTimezone)) throw new Invalid('Choose a time zone from the list, for example Asia/Bangkok.');
+          if (!isTimeZone(defaultResetTimezone)) throw new Invalid('Select a valid IANA time zone (e.g., Asia/Bangkok).');
           return { defaultResetTimezone, billingCycleStartDay: Number(day) };
         }, 'Time and billing saved')
       }
@@ -99,7 +99,7 @@ function TimeCard() {
               ))}
             </select>
           </Field>
-          <Field label="Month starts on" htmlFor="ops-billing-cycle-start-day" hint={`Next reset: ${nextReset(zone, day)}`}>
+          <Field label="Billing cycle start day" htmlFor="ops-billing-cycle-start-day" hint={`Next reset: ${nextReset(zone, day)}`}>
             <select
               id="ops-billing-cycle-start-day"
               data-testid="ops-billing-cycle-start-day"
@@ -146,7 +146,7 @@ function CurrencyCard() {
       info="Changes how money is shown in the console. Budgets and exports stay in US dollars."
       facts={[
         { label: 'Currency', value: saved.code },
-        { label: 'Rate', value: saved.code === 'USD' ? '1.00' : `${settings.exchangeRateToUsd ?? 1} per $1` },
+        { label: 'Rate', value: saved.code === 'USD' ? '1.00' : `${settings.exchangeRateToUsd ?? 1} per USD` },
       ]}
       onSave={() =>
         void card.submit(() => {
@@ -172,7 +172,7 @@ function CurrencyCard() {
             </select>
           </Field>
           <Field
-            label={`${chosen.code} for 1 US dollar`}
+            label={`Exchange rate (${chosen.code} per USD)`}
             htmlFor="ops-exchange-rate"
             hint={valid ? `$100 is shown as ${formatDisplayCurrency(100, { currency: chosen.code, rate: amount })}` : 'Enter a rate above zero.'}
           >
@@ -205,23 +205,23 @@ function NewPeopleCard() {
       state={card}
       icon={Wallet}
       title="Default budget"
-      info="Applies to people added by directory sync or by their first sign-in. Budgets people already have do not change."
+      info="Applied to users added via directory sync or first sign-in. Existing user budgets are not modified."
       facts={[
         { label: 'Monthly', value: wholeMoney(month) },
-        { label: 'Daily', value: day === null ? 'No cap' : wholeMoney(day) },
+        { label: 'Daily', value: day === null ? 'Uncapped' : wholeMoney(day) },
       ]}
       onSave={() =>
         void card.submit(() => {
           const monthly = Number(card.value.month);
           const daily = card.value.day.trim() === '' ? null : Number(card.value.day);
           if (card.value.month.trim() === '' || !(monthly >= 0) || (daily !== null && !(daily >= 0)))
-            throw new Invalid('Enter amounts of zero or more.');
+            throw new Invalid('Enter non-negative amounts.');
           return { defaultUserMonthlyUsdLimit: monthly, defaultUserDailyUsdLimit: daily };
-        }, 'Budget for new people saved')
+        }, 'Default user budget saved')
       }
       form={
         <>
-          <Field label="Each month (USD)" htmlFor="ops-default-user-monthly">
+          <Field label="Monthly limit (USD)" htmlFor="ops-default-user-monthly">
             <input
               id="ops-default-user-monthly"
               type="number"
@@ -232,13 +232,13 @@ function NewPeopleCard() {
               className="ledger-input font-mono-tabular"
             />
           </Field>
-          <Field label="Each day (USD)" htmlFor="ops-default-user-daily" hint="Leave empty for no daily cap.">
+          <Field label="Daily limit (USD)" htmlFor="ops-default-user-daily" hint="Leave blank for no daily limit.">
             <input
               id="ops-default-user-daily"
               type="number"
               min="0"
               step="1"
-              placeholder="No daily cap"
+              placeholder="Uncapped"
               value={card.value.day}
               onChange={(e) => card.set({ day: e.target.value })}
               className="ledger-input font-mono-tabular"
@@ -264,17 +264,17 @@ function SavingsGoalCard() {
       state={card}
       icon={Target}
       title="Savings goal"
-      info="The cache goal estimates what you save when more prompts are reused. The seat price compares your spend with fixed licenses on Adoption and value. It counts active people only and stays hidden until you enter your own price."
+      info="The cache target estimates potential savings from higher prompt cache reuse. The benchmark seat price compares actual usage spend against fixed seat licenses on Adoption and value. Only active users are counted, and the comparison remains hidden until you enter a price."
       facts={[
-        { label: 'Cache goal', value: `${settings.cacheTargetPct ?? 70}%` },
-        { label: 'Seat price to compare', value: seat === null ? 'Not set' : `${formatDisplayCurrency(seat, { decimals: 2 })} a month` },
+        { label: 'Cache target', value: `${settings.cacheTargetPct ?? 70}%` },
+        { label: 'Benchmark seat price', value: seat === null ? 'Not configured' : `${formatDisplayCurrency(seat, { decimals: 2 })} / month` },
       ]}
       onSave={() =>
         void card.submit(() => {
           const goal = Number(cache);
-          if (cache.trim() === '' || !(goal >= 10 && goal <= 95)) throw new Invalid('Enter a cache goal from 10% to 95%.');
+          if (cache.trim() === '' || !(goal >= 10 && goal <= 95)) throw new Invalid('Enter a cache target from 10% to 95%.');
           const amount = Number(price);
-          if (compare && !(amount > 0 && amount <= 1000)) throw new Invalid('Enter a seat price from $1 to $1,000, or turn the comparison off.');
+          if (compare && !(amount > 0 && amount <= 1000)) throw new Invalid('Enter a seat price from $1 to $1,000, or disable the comparison.');
           return {
             cacheTargetPct: Math.round(goal),
             seatBenchmarkUsdPerUser: compare ? amount : 0,
@@ -284,7 +284,7 @@ function SavingsGoalCard() {
       }
       form={
         <>
-          <Field label="Cache goal (%)" htmlFor="ops-cache-target">
+          <Field label="Cache target (%)" htmlFor="ops-cache-target">
             <input
               id="ops-cache-target"
               data-testid="ops-cache-target"
@@ -309,7 +309,7 @@ function SavingsGoalCard() {
             Compare with a fixed seat price
           </label>
           {compare ? (
-            <Field label="Seat price (USD per person, each month)" htmlFor="ops-seat-benchmark">
+            <Field label="Monthly seat price (USD / user)" htmlFor="ops-seat-benchmark">
               <input
                 id="ops-seat-benchmark"
                 data-testid="ops-seat-benchmark"
@@ -317,7 +317,7 @@ function SavingsGoalCard() {
                 min="1"
                 max="1000"
                 step="any"
-                placeholder="For example 30"
+                placeholder="e.g., 30"
                 value={price}
                 onChange={(e) => card.set({ price: e.target.value })}
                 className="ledger-input font-mono-tabular"
@@ -337,19 +337,19 @@ function AddressesCard() {
     <SettingsCard
       state={card}
       icon={Globe}
-      title="Web addresses"
-      info="The console address is used for links in alert emails and budget messages. The gateway address is written into the files that set up laptops."
+      title="Service URLs"
+      info="The console URL is used in alert emails and budget notifications. The gateway URL is embedded in workstation configuration bundles."
       facts={[
-        { label: 'Console', value: settings.controlPlaneHost ? <Code>{settings.controlPlaneHost}</Code> : 'Not set' },
-        { label: 'Gateway', value: settings.gatewayPublicHost ? <Code>{settings.gatewayPublicHost}</Code> : 'Not set' },
+        { label: 'Console', value: settings.controlPlaneHost ? <Code>{settings.controlPlaneHost}</Code> : 'Not configured' },
+        { label: 'Gateway', value: settings.gatewayPublicHost ? <Code>{settings.gatewayPublicHost}</Code> : 'Not configured' },
       ]}
       onSave={() =>
         void card.submit(() => {
           const controlPlaneHost = card.value.console.trim();
           const gatewayPublicHost = card.value.gateway.trim();
-          if (!controlPlaneHost || !gatewayPublicHost) throw new Invalid('Enter both addresses.');
+          if (!controlPlaneHost || !gatewayPublicHost) throw new Invalid('Enter both service URLs.');
           return { controlPlaneHost, gatewayPublicHost };
-        }, 'Web addresses saved')
+        }, 'Service URLs saved')
       }
       form={
         <>
@@ -395,7 +395,7 @@ export function SettingsGeneralView({ onImported }: { onImported: () => Promise<
         span={4}
         icon={Bell}
         title="Alerts"
-        finding={chat.length === 0 ? 'Chat off' : chat.join(' & ')}
+        finding={chat.length === 0 ? 'Chat webhooks off' : chat.join(' & ')}
         action={
           <Link
             to={{ page: 'settings', view: 'notifications' }}
@@ -410,17 +410,17 @@ export function SettingsGeneralView({ onImported }: { onImported: () => Promise<
         <FactList
           className="-my-2"
           items={[
-            { label: 'Email', value: email === undefined ? 'Unknown' : email === 'none' ? 'Not set up' : 'Set up' },
-            { label: 'People to tell', value: settings.alertEmailRecipients.length },
+            { label: 'Email', value: email === undefined ? 'Unknown' : email === 'none' ? 'Not configured' : 'Configured' },
+            { label: 'Recipients', value: settings.alertEmailRecipients.length },
           ]}
         />
       </Card>
       <Card
         span={4}
         icon={ShieldCheck}
-        title="Records"
+        title="Usage & audit records"
         action={
-          <Link to={{ page: 'settings', view: 'data' }} aria-label="View Records" className="ledger-btn-secondary ledger-btn-sm">
+          <Link to={{ page: 'settings', view: 'data' }} aria-label="View Usage & audit records" className="ledger-btn-secondary ledger-btn-sm">
             View
           </Link>
         }
@@ -428,8 +428,8 @@ export function SettingsGeneralView({ onImported }: { onImported: () => Promise<
         <FactList
           className="-my-2"
           items={[
-            { label: 'Kept for', value: `${capabilities.deployedPromptAuditRetentionDays ?? settings.promptAuditRetentionDays} days` },
-            { label: 'Sources', value: `${sources.filter((s) => s.setUp).length} of ${sources.length} set up` },
+            { label: 'Retention period', value: `${capabilities.deployedPromptAuditRetentionDays ?? settings.promptAuditRetentionDays} days` },
+            { label: 'Sources', value: `${sources.filter((s) => s.setUp).length} of ${sources.length} configured` },
           ]}
         />
       </Card>

@@ -9,12 +9,12 @@ import type { SetupTeam } from './types';
 import type { RolesStep } from './useRolesStep';
 
 const ROLE_SUMMARY: Record<UserRole, { label: string; detail: string }> = {
-  org_admin: { label: 'Organization admin', detail: 'Full control of budgets, people, models, guardrails, sign-in and audit logs.' },
-  bu_admin: { label: 'Unit admin', detail: 'Manages teams, people, caps, approvals and audit logs in their own unit.' },
-  team_manager: { label: 'Team manager', detail: 'Manages caps, approvals and laptops for their own team.' },
-  finops_viewer: { label: 'FinOps viewer', detail: 'Read-only view of costs, savings, adoption and system health.' },
-  security_auditor: { label: 'Security auditor', detail: 'Read-only view of security findings, request logs, admin changes and system health.' },
-  developer: { label: 'Developer', detail: 'Sees My usage, connects laptops and asks for extra budget.' },
+  org_admin: { label: 'Organization admin', detail: 'Full control of budgets, users, models, guardrails, SSO, and audit logs.' },
+  bu_admin: { label: 'Business unit admin', detail: 'Manages teams, users, spending limits, approvals, and audit logs within their own business unit.' },
+  team_manager: { label: 'Team manager', detail: 'Manages spending limits, approvals, and devices for their own team.' },
+  finops_viewer: { label: 'FinOps viewer', detail: 'Read-only view of costs, savings, adoption, and system health.' },
+  security_auditor: { label: 'Security auditor', detail: 'Read-only view of security findings, request logs, admin changes, and system health.' },
+  developer: { label: 'Developer', detail: 'Views My usage, connects devices, and requests budget top-ups.' },
 };
 
 const RIGHTS: ReadonlyArray<{ key: keyof RolePermissionEntry['permissions']; label: string }> = [
@@ -79,27 +79,27 @@ export function SetupStepRoles({
           <Card
             testId="onboarding-role-mode-section"
             icon={ShieldCheck}
-            title="Who decides roles"
-            info="Start with roles in this console. Use groups when your company already keeps one group per team and role. Then teams and roles are updated at every sign-in and sync."
+            title="Role assignment"
+            info="Start by managing roles in this console, or map directory groups if your organization maintains one group per team and role."
           >
             <Choices
-              label="Who decides roles"
+              label="Role assignment"
               value={roles.mode}
               onChange={roles.setMode}
               options={[
                 {
                   id: 'platform_managed',
                   icon: MonitorCog,
-                  label: 'This console',
+                  label: 'Manage in console',
                   badge: 'Recommended',
-                  detail: 'Administrators set them under People',
+                  detail: 'Administrators assign roles under People',
                   testId: 'onboarding-role-mode-platform',
                 },
                 {
                   id: 'idp_group_mapped',
                   icon: Network,
                   label: 'Directory groups',
-                  detail: 'Each group leads to a team and a role',
+                  detail: 'Map directory groups to teams and roles',
                   testId: 'onboarding-role-mode-groups',
                 },
               ]}
@@ -109,7 +109,7 @@ export function SetupStepRoles({
                 id="onboarding-platform-default-team"
                 testId="onboarding-platform-default-team"
                 label="Default team"
-                info="New people start here as developers, until you move them."
+                info="New users start in this team as developers until reassigned."
                 value={roles.defaultTeamId}
                 onChange={roles.setDefaultTeamId}
                 teams={teams}
@@ -124,27 +124,27 @@ export function SetupStepRoles({
               <Card
                 testId="onboarding-unmapped-policy-section"
                 icon={UserX}
-                title="People without a group"
-                info="What happens when someone signs in and is in none of the groups above."
+                title="Unmapped users"
+                info="Controls what happens when a user signs in without belonging to any mapped directory group."
               >
                 <Choices
-                  label="People without a group"
+                  label="Unmapped users"
                   value={roles.others}
                   onChange={roles.setOthers}
                   options={[
                     {
                       id: 'deny',
                       icon: Hourglass,
-                      label: 'They wait',
+                      label: 'Block access',
                       badge: 'Recommended',
-                      detail: 'Until they are added to a group',
+                      detail: 'Require membership in a mapped directory group',
                       testId: 'onboarding-policy-deny',
                     },
                     {
                       id: 'jit_default_team',
                       icon: UserPlus,
-                      label: 'They get in',
-                      detail: 'As developers in a default team',
+                      label: 'Assign default team',
+                      detail: 'Provision as Developer in the default team',
                       testId: 'onboarding-policy-jit',
                     },
                   ]}
@@ -166,8 +166,8 @@ export function SetupStepRoles({
         </>
       )}
 
-      <Disclosure icon={ShieldCheck} title="What each role can do" finding={`${ROLE_PERMISSIONS_MATRIX.length} roles compared`}>
-        <Table bare minWidth={720} label="What each role can do" testId="onboarding-rbac-matrix">
+      <Disclosure icon={ShieldCheck} title="Role permissions" finding={`${ROLE_PERMISSIONS_MATRIX.length} roles compared`}>
+        <Table bare minWidth={720} label="Role permissions" testId="onboarding-rbac-matrix">
           <thead>
             <tr>
               <Th>Role</Th>

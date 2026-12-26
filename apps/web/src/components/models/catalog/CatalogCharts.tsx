@@ -49,18 +49,18 @@ export function PriceCard({ models, usage }: { models: readonly ModelCatalogEntr
     <Card
       span={5}
       icon={CircleDollarSign}
-      title="Pick a model by price"
+      title="Model token pricing"
       finding={describeCatalogPrices(
         shown.map((m) => ({ modelId: m.modelId, displayName: m.displayName, usdPer1m: rate(m) })),
         label.toLowerCase(),
         mostUsedId,
       )}
-      info="List price in US dollars for 1 million tokens. Output is what the model writes, input is what it reads. Cached input was read before and is cheaper."
+      info="List price in USD per 1 million tokens. Output is generated tokens; input is prompt tokens. Cached input is reused across prompts at a lower rate."
       testId="model-prices-card"
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <Segmented options={RATES} value={kind} onChange={setKind} label="Price for" />
-        <span className="text-small text-muted">for 1M tokens</span>
+        <span className="text-small text-muted">per 1M tokens</span>
       </div>
       <BarList
         label={`${label} price for 1 million tokens`}
@@ -120,7 +120,7 @@ export function SpendCard({
       info={
         points.length < FEW
           ? contextLead
-          : `${contextLead} Each circle is a model, and a larger circle cost more. Above the dashed line a model takes more of the spend than of the requests.`
+          : `${contextLead} Each bubble represents a model sized by spend. Models above the diagonal account for a larger share of spend than requests.`
       }
       testId="model-spend-card"
     >
@@ -130,12 +130,12 @@ export function SpendCard({
         <Skeleton className="h-[424px]" />
       ) : points.length === 0 ? (
         <EmptyArt
-          title={periodLabel ? `No requests in ${periodLabel.toLowerCase()}` : 'No requests this month'}
+          title={periodLabel ? `No requests recorded for ${periodLabel}` : 'No requests this month'}
           detail="Each model appears here after its first request."
           action={
             canOpenTest ? (
               <Link to={{ page: 'models', view: 'test' }} className="ledger-btn-secondary">
-                Test a model
+                Model test
               </Link>
             ) : null
           }
@@ -158,7 +158,7 @@ export function SpendCard({
             icon: <ModelVendorIcon provider={p.provider} size={14} />,
           }))}
           table={{
-            columns: ['Model', 'Spend', 'Share', 'Requests', 'Share'],
+            columns: ['Model', 'Spend', 'Spend share', 'Requests', 'Request share'],
             rows: points.map((p) => [p.displayName, formatMoney(p.spendUsd), share(p.spendPct), formatCount(p.requests), share(p.requestPct)]),
           }}
         />
@@ -188,7 +188,7 @@ function FewModels({ points }: { points: ReadonlyArray<ModelUsage & { id: string
         {[
           { label: 'Spend', value: formatMoney(spend) },
           { label: 'Requests', value: formatCount(requests) },
-          { label: 'For one request', value: requests > 0 ? formatMoney(spend / requests) : formatMoney(0) },
+          { label: 'Avg cost / request', value: requests > 0 ? formatMoney(spend / requests) : formatMoney(0) },
         ].map((f) => (
           <div key={f.label}>
             <dt className="text-small text-muted">{f.label}</dt>
@@ -209,8 +209,8 @@ function FewModels({ points }: { points: ReadonlyArray<ModelUsage & { id: string
       />
       {parts.length > 0 ? (
         <div>
-          <p className="mb-2 text-small text-ink">What the money paid for</p>
-          <SplitBar parts={parts} label="Spend by kind of token" />
+          <p className="mb-2 text-small text-ink">Spend by token type</p>
+          <SplitBar parts={parts} label="Spend by token type" />
           <Legend className="mt-3" items={parts} />
         </div>
       ) : null}

@@ -20,12 +20,12 @@ export function ClearRoutineDialog({ routine, seenAt, onClose, onDone }: { routi
       const res = await closeRoutineFindings({ seenAt, note: note.trim() || undefined });
       pushToast(
         res.items === 0
-          ? { variant: 'info', title: 'Already closed', description: 'Someone else closed these findings.' }
-          : { variant: 'success', title: `Closed ${res.items} routine ${res.items === 1 ? 'finding' : 'findings'}`, description: 'The audit log has the list.' },
+          ? { variant: 'info', title: 'Already closed', description: 'Another administrator already closed these findings.' }
+          : { variant: 'success', title: `Closed ${res.items} routine ${res.items === 1 ? 'finding' : 'findings'}`, description: 'Recorded in the audit log.' },
       );
       onDone();
     } catch (err) {
-      pushToast({ variant: 'error', title: 'Could not close the findings', description: err instanceof Error ? err.message : 'Try again in a moment.' });
+      pushToast({ variant: 'error', title: 'Unable to close findings', description: err instanceof Error ? err.message : 'Please try again.' });
       setBusy(false);
     }
   }
@@ -54,7 +54,7 @@ export function ClearRoutineDialog({ routine, seenAt, onClose, onDone }: { routi
           label="Findings by kind"
           items={routine.types.map((t) => ({ id: t.code, label: t.label, value: t.items, display: t.items.toLocaleString('en-US'), color: colorFor('kind', 'security') }))}
         />
-        <p className="pt-2.5 text-small text-mid">Blocked attacks, requests and budget alerts stay in the list.</p>
+        <p className="pt-2.5 text-small text-mid">Blocked threats, budget requests, and limit alerts remain open.</p>
         <div>
           <label htmlFor="inbox-routine-note" className="ledger-label">
             Note for the audit log (optional)

@@ -34,16 +34,16 @@ export function InboxSummary({ list, kinds, active, onCleared }: { list: InboxRe
   );
 
   return (
-    <Card flush label="Waiting items by kind" testId="inbox-summary" className="lg:col-span-12">
+    <Card flush label="Pending items by category" testId="inbox-summary" className="lg:col-span-12">
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 px-[18px] py-4">
         <p className="shrink-0 text-small text-mid">
           <span className="mr-1.5 text-display font-semibold tracking-[-0.025em] text-secondary-ink">
             <CountUp value={counts.all} format={formatCount} />
           </span>{' '}
-          waiting{urgent > 0 ? `, ${formatCount(urgent)} urgent` : ''}
+          pending{urgent > 0 ? `, ${formatCount(urgent)} urgent` : ''}
         </p>
         <div className="min-w-0 flex-[1_1_320px]">
-          <SplitBar label="Waiting by kind" parts={kindParts(counts)} height={12} />
+          <SplitBar label="Pending items by category" parts={kindParts(counts)} height={12} />
           <nav aria-label="Inbox filters" className="-mx-2.5 mt-1.5 flex flex-wrap gap-0.5">
             {filter(null, 'All', counts.all)}
             {order.map((kind) => filter(kind, KIND_LABELS[kind], counts[kind]))}
@@ -52,7 +52,7 @@ export function InboxSummary({ list, kinds, active, onCleared }: { list: InboxRe
         {routine ? (
           <button type="button" onClick={() => setClearing(true)} data-testid="inbox-clear-routine" className="ledger-btn-secondary shrink-0">
             <Check className="size-3.5" aria-hidden="true" />
-            Clear {formatCount(routine.items)} routine
+            Close {formatCount(routine.items)} routine
           </button>
         ) : null}
       </div>

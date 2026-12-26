@@ -35,7 +35,7 @@ export function DailyActivityCard({ data, period }: { data: ExtendedTokenUsageAn
     <Card
       span={12}
       icon={CalendarDays}
-      title="Day by day"
+      title="Daily activity"
       info={`The calendar shows the last ${activityHeatmap.length || 90} days. Weekday and weekend averages cover the last 14 days, and office hours cover the selected period in ${tz}.`}
       testId="costs-usage-patterns"
     >
@@ -86,10 +86,10 @@ export function BillingMatchCard({ data }: { data: ExtendedTokenUsageAnalyticsRe
   const rows = data.reconciliation?.rows ?? [];
   if (!data.reconciliation || rows.length === 0) return null;
   return (
-    <Card span={12} icon={Landmark} title="Match with Cloud Billing" info="The last 7 days. Google Cloud can take a day or two to export its charges." action={<ReconciliationStatusTag status={data.reconciliation.status} />} testId="costs-billing-match">
+    <Card span={12} icon={Landmark} title="Cloud Billing reconciliation" info="The last 7 days. Google Cloud can take a day or two to export its charges." action={<ReconciliationStatusTag status={data.reconciliation.status} />} testId="costs-billing-match">
       <div className="grid items-start gap-6 lg:grid-cols-2">
         <ColumnChart
-          label="Counted by the gateway and billed by Google Cloud"
+          label="Gateway estimate vs. Cloud Billing"
           height={220}
           x={rows.map((r) => formatShortDate(r.usageDate))}
           series={[
@@ -98,7 +98,7 @@ export function BillingMatchCard({ data }: { data: ExtendedTokenUsageAnalyticsRe
           ]}
           header={<Legend items={[{ label: 'Gateway', color: 'var(--viz-1)' }, { label: 'Cloud Billing', color: 'var(--viz-2)' }]} />}
         />
-        <Table label="Match with Cloud Billing by day" minWidth={460}>
+        <Table label="Cloud Billing reconciliation by day" minWidth={460}>
           <thead>
             <tr>
               <Th>Date</Th>
@@ -112,8 +112,8 @@ export function BillingMatchCard({ data }: { data: ExtendedTokenUsageAnalyticsRe
               <tr key={r.usageDate}>
                 <td className="whitespace-nowrap">{formatShortDate(r.usageDate)}</td>
                 <td className="text-right">{formatMoney(r.gatewayEstimatedUsd)}</td>
-                <td className="text-right">{r.gcpBilledNetUsd === null ? 'Waiting for export' : formatMoney(r.gcpBilledNetUsd)}</td>
-                <td className="text-right text-mid">{r.variancePct === null ? 'Not measured' : `${r.variancePct > 0 ? '+' : ''}${r.variancePct.toFixed(1)}%`}</td>
+                <td className="text-right">{r.gcpBilledNetUsd === null ? 'Pending export' : formatMoney(r.gcpBilledNetUsd)}</td>
+                <td className="text-right text-mid">{r.variancePct === null ? '—' : `${r.variancePct > 0 ? '+' : ''}${r.variancePct.toFixed(1)}%`}</td>
               </tr>
             ))}
           </tbody>

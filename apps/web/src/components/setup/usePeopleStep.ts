@@ -111,7 +111,7 @@ export function usePeopleStep({
         description: `${res.syncResult.usersCreated} added, ${res.syncResult.usersUpdated} updated.`,
       });
     } catch (err) {
-      setProblem(problemText(err, 'Could not sync people from your directory.'));
+      setProblem(problemText(err, 'Could not sync users from your directory.'));
     } finally {
       setSyncing(false);
     }
@@ -143,7 +143,7 @@ export function usePeopleStep({
       const email = row.email.trim();
       const displayName = row.displayName.trim();
       if (!email && !displayName) continue;
-      if (!email.includes('@')) return problem('Enter a valid email address for every person.');
+      if (!email.includes('@')) return problem('Enter a valid email address for every user.');
       if (displayName.length < 2) return problem(`Enter at least 2 characters for ${email}’s name.`);
       if (!row.teamId) return problem(`Choose a team for ${email}.`);
       if (row.tempPassword && row.tempPassword.length < MIN_PASSWORD) {
@@ -169,7 +169,7 @@ export function usePeopleStep({
     const users = readRows();
     if (!users) return;
     if (users.length === 0) {
-      setProblem('Add at least one person before saving.');
+      setProblem('Add at least one user before saving.');
       return;
     }
     setSavingRows(true);
@@ -178,13 +178,13 @@ export function usePeopleStep({
       setRows([]);
       pushToast({
         variant: 'success',
-        title: 'People saved',
+        title: 'Users saved',
         description: `${res.createdCount} added, ${res.updatedCount} updated.`,
       });
       await onPeopleChanged(res.onboardingState);
       await loadPeople();
     } catch (err) {
-      setProblem(problemText(err, 'Could not save these people.'));
+      setProblem(problemText(err, 'Could not save users.'));
     } finally {
       setSavingRows(false);
     }

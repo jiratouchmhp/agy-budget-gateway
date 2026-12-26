@@ -86,10 +86,10 @@ export const STEPS: ReadonlyArray<{
   /** What the step decides, in a few words. */
   about: string;
 }> = [
-  { step: 1, icon: KeyRound, label: 'Sign-in', title: 'Choose sign-in', about: 'Platform Auth or corporate IdP' },
-  { step: 2, icon: Wallet, label: 'Budgets', title: 'Set budgets and teams', about: 'Caps for units and teams' },
-  { step: 3, icon: ShieldCheck, label: 'Roles', title: 'Choose roles and access', about: 'Who may do what' },
-  { step: 4, icon: Rocket, label: 'People', title: 'Add people and finish', about: 'Access and laptops' },
+  { step: 1, icon: KeyRound, label: 'Sign-in', title: 'Choose sign-in', about: 'Platform sign-in or corporate SSO' },
+  { step: 2, icon: Wallet, label: 'Budgets', title: 'Set budgets and teams', about: 'Limits for business units and teams' },
+  { step: 3, icon: ShieldCheck, label: 'Roles', title: 'Choose roles and access', about: 'Role assignment and group rules' },
+  { step: 4, icon: Rocket, label: 'People', title: 'Add people and finish', about: 'Users and device setup' },
 ];
 
 export function isStandaloneProvider(provider: IdpProvider): boolean {
@@ -105,12 +105,12 @@ export function getIdpIncompatibilityReason(
   if (iapProtected) {
     if (providerId === 'gcp_cloud_identity') return null;
     if (providerId === 'standalone_local') {
-      return 'Not possible while Google sign-in protects this console.';
+      return 'Unavailable while Google Cloud IAP protects this console.';
     }
     if (providerId === 'saml_sso') {
-      return 'Google IAP intercepts sign-in requests before SAML 2.0 can start.';
+      return 'Google Cloud IAP intercepts sign-in requests before SAML 2.0 can start.';
     }
-    return 'Company OIDC sign-in is not turned on for this IAP-protected deployment.';
+    return 'External OIDC sign-in is unavailable on an IAP-protected deployment.';
   }
   if (
     !authMode ||
@@ -122,7 +122,7 @@ export function getIdpIncompatibilityReason(
   }
   if (authMode === 'oidc_sso') {
     if (providerId === 'standalone_local' && options?.localAuthEnabled === false) {
-      return 'Not possible while platform passwords are disabled.';
+      return 'Unavailable while platform passwords are disabled.';
     }
     return null;
   }

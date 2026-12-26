@@ -134,7 +134,7 @@ export function AddCommitmentDialog({
             >
               <option value="gcp_cud">Committed use discount</option>
               <option value="provisioned_throughput_gsu">Provisioned throughput</option>
-              <option value="enterprise_commit">Enterprise spend commit</option>
+              <option value="enterprise_commit">Enterprise spend commitment</option>
             </select>
           </div>
           <div>

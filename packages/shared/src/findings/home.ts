@@ -3,10 +3,10 @@ import { countOf, wholePercent, type Finding } from './format.js';
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const DAY_MS = 86_400_000;
 
-/** "28 December" for a YYYY-MM-DD date. */
+/** "December 28" for a YYYY-MM-DD date. */
 function dayAndMonth(date: string): string {
   const [, month, day] = date.split('-').map(Number);
-  return `${day} ${MONTHS[month - 1]}`;
+  return `${MONTHS[month - 1]} ${day}`;
 }
 
 function listOf(parts: readonly string[]): string {
@@ -23,26 +23,28 @@ export interface HomeCapOutlook {
   stopsOn: string | null;
 }
 
-/** Whose cap is used up, or will be first. */
-export function describeCapsRunningOut(rows: readonly HomeCapOutlook[]): Finding {
+/** Which budgets have reached their cap, or are projected to reach it first. */
+export function describeCapsRunningOut(rows: readonly HomeCapOutlook[], noun = 'budgets'): Finding {
   const names = (list: readonly HomeCapOutlook[]) =>
-    list.length > 2 ? `**${list.length} teams**` : listOf(list.map((r) => `**${r.name}**`));
+    list.length > 2 ? `**${list.length.toLocaleString('en-US')} ${noun}**` : listOf(list.map((r) => `**${r.name}**`));
   const empty = rows.filter((r) => r.usedPct !== null && r.usedPct >= 100);
-  if (empty.length > 0) return `${names(empty)} ${empty.length === 1 ? 'has' : 'have'} used up the cap.`;
+  if (empty.length > 0) {
+    return `${names(empty)} ${empty.length === 1 ? 'has' : 'have'} reached ${empty.length === 1 ? 'its' : 'their'} monthly cap.`;
+  }
   const next = rows.filter((r) => r.stopsOn !== null).sort((a, b) => a.stopsOn!.localeCompare(b.stopsOn!));
   if (next.length === 0) return null;
   const first = next.filter((r) => r.stopsOn === next[0].stopsOn);
-  return `${names(first)} will use up ${first.length === 1 ? 'the cap' : 'their caps'} on ${dayAndMonth(next[0].stopsOn!)}.`;
+  return `${names(first)} ${first.length === 1 ? 'is' : 'are'} projected to reach ${first.length === 1 ? 'its' : 'their'} cap on ${dayAndMonth(next[0].stopsOn!)}.`;
 }
 
-/** The largest part of the spend, when it stands out and there is something to compare it with. */
+/** The largest share of spend, when it stands out and there is something to compare it with. */
 export function describeLargestShare(rows: ReadonlyArray<{ name: string; usd: number }>, totalUsd: number): Finding {
   const positive = rows.filter((r) => r.usd > 0);
   const top = [...positive].sort((a, b) => b.usd - a.usd)[0];
   const share = top ? wholePercent(top.usd, totalUsd) : null;
   if (!top || share === null || share < 10 || rows.length < 2) return null;
-  if (positive.length === 1 && top.usd >= totalUsd - 1e-9) return `**${top.name}** is all of it.`;
-  return share >= 90 ? `**${top.name}** is nearly all of it.` : `**${top.name}** is ${share}% of spend.`;
+  if (positive.length === 1 && top.usd >= totalUsd - 1e-9) return `**${top.name}** accounts for 100% of spend.`;
+  return `**${top.name}** accounts for **${Math.min(99, share)}%** of spend.`;
 }
 
 /**
@@ -77,18 +79,18 @@ export function describeChange(input: {
     ? `**${input.deltaUsd > 0 ? 'Up' : 'Down'} ${absText}**`
     : `**${input.deltaUsd > 0 ? '+' : '−'}${absText}**`;
   const since = input.deltaUsd > 0 ? findStepUp(input.days) : null;
-  const span = input.wholeMonth ? 'on the month before' : 'on the same days';
-  return `${amount} ${span}.${since ? ` Daily spend is higher since ${dayAndMonth(since)}.` : ''}`;
+  const span = input.wholeMonth ? 'vs. prior month' : 'vs. same period last month';
+  return `${amount} ${span}.${since ? ` Daily spend increased starting ${dayAndMonth(since)}.` : ''}`;
 }
 
-/** The savings on offer, as one amount. */
+/** The estimated savings available, as one amount. */
 export function describeSavings(monthlyUsd: number, changes: number, money: (usd: number) => string): Finding {
   if (changes === 0 || monthlyUsd <= 0) return null;
-  return `**${money(monthlyUsd)} a month** from ${changes === 1 ? 'one change' : changes === 2 ? 'two changes' : `${changes} changes`}.`;
+  return `Estimated **${money(monthlyUsd)}/month** from ${countOf(changes, 'optimization', 'optimizations')}.`;
 }
 
 /**
- * Whether people use it more on working days. Compares the first three weeks with the last three and leaves weekends
+ * Whether users are more active on working days. Compares the first three weeks with the last three and leaves weekends
  * out. `days` are YYYY-MM-DD without the day that is not over yet.
  */
 export function describeWeekdayUse(days: readonly string[], values: readonly number[]): Finding {
@@ -104,7 +106,7 @@ export function describeWeekdayUse(days: readonly string[], values: readonly num
   const middle = new Date(Date.parse(weekdays[0].date) + 10 * DAY_MS);
   const part = middle.getUTCDate() <= 10 ? 'early' : middle.getUTCDate() <= 20 ? 'mid' : 'late';
   const month = MONTHS[middle.getUTCMonth()];
-  return `Weekday use is ${change > 0 ? 'up' : 'down'} **${Math.abs(change)}%** since ${part}${part === 'mid' ? '-' : ' '}${month}.`;
+  return `Weekday activity is ${change > 0 ? 'up' : 'down'} **${Math.abs(change)}%** since ${part}${part === 'mid' ? '-' : ' '}${month}.`;
 }
 
 export interface OutcomeCounts {
@@ -116,21 +118,21 @@ export interface OutcomeCounts {
   other: number;
 }
 
-/** "8 answered, 1 on a cheaper model, 4 stopped by a budget." */
+/** "8 completed, 1 routed to fallback, 4 blocked by budget." */
 export function describeHomeOutcomes(c: OutcomeCounts): Finding {
   const n = (value: number) => value.toLocaleString('en-US');
   const parts = [
-    c.answered > 0 ? `${n(c.answered)} answered` : null,
-    c.cheaper > 0 ? `${n(c.cheaper)} on a cheaper model` : null,
-    c.stopped > 0 ? `${n(c.stopped)} stopped by a budget or rule` : null,
-    c.protected > 0 ? `${n(c.protected)} blocked for safety` : null,
+    c.answered > 0 ? `${n(c.answered)} completed` : null,
+    c.cheaper > 0 ? `${n(c.cheaper)} routed to fallback` : null,
+    c.stopped > 0 ? `${n(c.stopped)} blocked by budget` : null,
+    c.protected > 0 ? `${n(c.protected)} blocked by Model Armor` : null,
     c.failed > 0 ? `${n(c.failed)} failed` : null,
   ].filter((p): p is string => p !== null);
   return parts.length < 2 ? null : `${parts.slice(0, 3).join(', ')}.`;
 }
 
-/** "62 waiting, 11 urgent". */
+/** "62 open items (**11 urgent**)." */
 export function describeWaiting(waiting: number, urgent: number): Finding {
   if (waiting === 0) return null;
-  return `${countOf(waiting, 'item', 'items')} waiting${urgent > 0 ? `, **${urgent.toLocaleString('en-US')} urgent**` : ''}`;
+  return `${countOf(waiting, 'open item', 'open items')}${urgent > 0 ? ` (**${urgent.toLocaleString('en-US')} urgent**)` : ''}.`;
 }

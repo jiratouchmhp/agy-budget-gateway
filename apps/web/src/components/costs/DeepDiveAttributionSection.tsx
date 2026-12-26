@@ -53,8 +53,8 @@ const ATTRIBUTION_SORT_OPTIONS: ReadonlyArray<{ value: AttributionSortBy; label:
 
 const WORKFLOW_SERIES_META = [
   { id: 'interactive_ide', label: 'Interactive IDE', field: 'interactiveIdeUsd', color: SERIES_COLORS[0] },
-  { id: 'ci_agent', label: 'CI Agent', field: 'ciAgentUsd', color: SERIES_COLORS[1] },
-  { id: 'background_subagent', label: 'Background Subagent', field: 'backgroundSubagentUsd', color: SERIES_COLORS[2] },
+  { id: 'ci_agent', label: 'CI agent', field: 'ciAgentUsd', color: SERIES_COLORS[1] },
+  { id: 'background_subagent', label: 'Background agent', field: 'backgroundSubagentUsd', color: SERIES_COLORS[2] },
   { id: 'api', label: 'API', field: 'apiUsd', color: SERIES_COLORS[3] },
   { id: 'unattributed', label: 'Unattributed', field: 'unattributedUsd', color: NEUTRAL_COLOR },
 ] as const;
@@ -175,8 +175,8 @@ export function DeepDiveAttributionSection({
               value={workflowScale}
               onChange={setWorkflowScale}
               options={[
-                { id: 'usd', label: '$' },
-                { id: 'pct', label: '% share' },
+                { id: 'usd', label: 'Spend' },
+                { id: 'pct', label: 'Share (%)' },
               ]}
             />
           ) : undefined
@@ -213,7 +213,7 @@ export function DeepDiveAttributionSection({
         wide
         icon={GitBranch}
         title="Attribution coverage"
-        info="Share of requests carrying git repository, project tag, and workflow metadata. Click a workflow below to filter the entire Deep dive view."
+        info="Share of requests carrying git repository, project tag, and workflow metadata. Select a workflow below to filter the Diagnostics view."
         testId="costs-deep-dive-attribution-coverage"
       >
         {error ? (
@@ -292,8 +292,8 @@ export function DeepDiveAttributionSection({
         span={12}
         flush
         icon={FolderGit2}
-        title="Repository & project attribution"
-        info="Click any repository or project row to cross-filter every chart and table on the Deep dive tab."
+        title="Repository and project attribution"
+        info="Select any repository or project row to cross-filter every chart and table on the Diagnostics tab."
         testId="costs-deep-dive-attribution-table-card"
         className={cn('transition-opacity duration-200', loading && rows.length > 0 && 'opacity-70')}
       >
@@ -396,7 +396,7 @@ export function DeepDiveAttributionSection({
                   Tokens
                 </Th>
                 <Th align="right" sorted={sortBy === 'cacheHitRatePct' ? 'desc' : null} onSort={() => onSortBy('cacheHitRatePct')}>
-                  Cache hit %
+                  Cache hit rate
                 </Th>
                 <Th align="right">Blocked / error %</Th>
                 <Th align="right" sorted={sortBy === 'activeUsersCount' ? 'desc' : null} onSort={() => onSortBy('activeUsersCount')}>
@@ -474,7 +474,7 @@ export function DeepDiveAttributionSection({
                     <td className="text-right font-mono-tabular whitespace-nowrap">
                       <span className="font-semibold text-secondary-ink">{formatMoney(row.totalUsd)}</span>
                       <span className="block text-caption text-muted">
-                        {formatCount(row.requestCount)} reqs
+                        {formatCount(row.requestCount)} {row.requestCount === 1 ? 'request' : 'requests'}
                       </span>
                     </td>
                     <td className="text-right font-mono-tabular whitespace-nowrap text-mid">

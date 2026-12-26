@@ -42,13 +42,13 @@ export function BudgetCard({
       icon={ChartNoAxesColumn}
       title="Budgets"
       finding={loading ? null : describeBudgets(rows)}
-      info="The bar is what was spent. The full width is the budget. The dark mark is where the month will likely end."
+      info="Filled bars show current spend against allocated budget; markers indicate projected month-end spend."
     >
       {rows.length === 0 ? (
         <EmptyArt
           size="sm"
           title="No cost centers yet"
-          detail="Give your units a cost center to split the bill."
+          detail="Assign cost center codes to business units in Budgets to allocate monthly spend."
           action={
             <Link to={{ page: 'budgets' }} className="ledger-btn-secondary ledger-btn-sm">
               Open Budgets
@@ -65,7 +65,7 @@ export function BudgetCard({
                   {r.code ? <span className="text-caption text-muted">{r.code}</span> : null}
                   <span className="ml-auto text-small whitespace-nowrap text-mid">
                     <strong className="font-mono-tabular font-semibold text-ink">{formatMoney(r.spentUsd)}</strong>{' '}
-                    {r.budgetUsd === null ? 'without a cap' : `of ${formatMoney(r.budgetUsd)}`}
+                    {r.budgetUsd === null ? 'uncapped' : `of ${formatMoney(r.budgetUsd)}`}
                   </span>
                 </p>
                 <CapMeter
@@ -83,8 +83,8 @@ export function BudgetCard({
             <Legend
               items={[
                 { label: 'Spent', color: 'var(--viz-1)' },
-                { label: 'Left', color: 'var(--line-strong)' },
-                ...(likely ? [{ label: 'Likely end', color: 'var(--secondary-ink)' }] : []),
+                { label: 'Remaining', color: 'var(--line-strong)' },
+                ...(likely ? [{ label: 'Projected month-end', color: 'var(--secondary-ink)' }] : []),
               ]}
             />
             {rows.length > FIRST ? (
@@ -97,13 +97,13 @@ export function BudgetCard({
             <Figure
               label="Budget"
               value={formatMoney(s.totalEffectiveBudgetUsd)}
-              note={s.totalTopUpsGrantedUsd > 0 ? `+${formatMoney(s.totalTopUpsGrantedUsd)} extra` : 'No extra'}
+              note={s.totalTopUpsGrantedUsd > 0 ? `+${formatMoney(s.totalTopUpsGrantedUsd)} top-ups` : 'Base allocation only'}
             />
-            <Figure label={left >= 0 ? 'Left' : 'Over'} value={formatMoney(Math.abs(left))} tone={left >= 0 ? 'good' : 'bad'} />
+            <Figure label={left >= 0 ? 'Remaining' : 'Over budget'} value={formatMoney(Math.abs(left))} tone={left >= 0 ? 'good' : 'bad'} />
             <Figure
-              label="Hardly used"
+              label="Underutilized budget"
               value={s.underUtilizedCount > 0 ? formatMoney(s.strandedBudgetUsd) : 'None'}
-              note={`${s.underUtilizedCount} under 25% · ${s.constrainedCount} near cap`}
+              note={`${s.underUtilizedCount} under 25% · ${s.constrainedCount} near limit`}
             />
           </div>
         </>
@@ -175,14 +175,14 @@ export function ShareCard({
   ];
   const text = formatMoney(total);
   return (
-    <Card span={5} wide icon={ChartPie} title="Bill share" finding={describeBillShare(forFinding)}>
+    <Card span={5} wide icon={ChartPie} title="Spend by cost center" finding={describeBillShare(forFinding)}>
       {parts.length === 0 ? (
-        <EmptyArt size="sm" title="Nothing spent in this month" detail="The bill is split here once people send requests." />
+        <EmptyArt size="sm" title="No spend this month" detail="Cost center spend allocation appears once requests are recorded." />
       ) : (
         <div className="flex flex-1 flex-wrap items-center gap-x-5 gap-y-4">
           <div className="w-[176px] shrink-0 max-sm:mx-auto">
             <DonutChart
-              label="Share of the bill"
+              label="Spend by cost center"
               height={176}
               thickness={22}
               parts={parts.map((p) => ({ id: p.id, label: p.name, value: p.value, color: p.color }))}
@@ -205,9 +205,9 @@ export function ShareCard({
 }
 
 const MOST = 8;
-const TITLES = { org: 'Vendors by unit', bu: 'Vendors by team', team: 'Vendors by person' } as const;
+const TITLES = { org: 'Providers by business unit', bu: 'Providers by team', team: 'Providers by user' } as const;
 
-/** Vendors behind the spend of each unit, team or person. */
+/** Providers behind the spend of each business unit, team, or user. */
 export function VendorCard({ series, scopeType }: { series: Request<SeriesResponse>; scopeType: 'org' | 'bu' | 'team' }) {
   const rows = [...(series.data?.vendorsByChild ?? [])].filter((r) => r.totalUsd > 0).sort((a, b) => b.totalUsd - a.totalUsd);
   const most = rows[0]?.totalUsd ?? 0;
@@ -221,14 +221,14 @@ export function VendorCard({ series, scopeType }: { series: Request<SeriesRespon
       finding={describeVendorMix(rows.map((r) => ({ name: r.scopeName, totalUsd: r.totalUsd, vendors: r.vendors })))}
       action={
         <Link to={{ page: 'costs' }} className={linkClass}>
-          See costs
+          View costs
         </Link>
       }
     >
-      <Loaded request={series} what="Vendors" height={150}>
+      <Loaded request={series} what="Providers" height={150}>
         {() =>
           rows.length === 0 ? (
-            <EmptyArt size="sm" title="Nothing bought in this month" detail="Vendors appear with the first request." />
+            <EmptyArt size="sm" title="No provider spend this month" detail="Provider breakdown appears once model requests are recorded." />
           ) : (
             <>
               {(() => {

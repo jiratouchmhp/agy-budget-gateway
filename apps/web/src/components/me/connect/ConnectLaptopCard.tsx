@@ -180,7 +180,15 @@ export function ConnectLaptopCard({
               <p className="mt-1">{tp.revertIdeDesc}</p>
             </div>
             <div className="space-y-2">
-              <Command title={`${tp.revertDesktopTitle}. ${tp.revertDesktopDesc}`} value="agy-connect revert --yes" copy={copy} />
+              <Command
+                title={
+                  format.locale === 'th'
+                    ? `${tp.revertDesktopTitle} — ${tp.revertDesktopDesc}`
+                    : `${tp.revertDesktopTitle}. ${tp.revertDesktopDesc}`
+                }
+                value="agy-connect revert --yes"
+                copy={copy}
+              />
             </div>
           </div>
         </Disclosure>

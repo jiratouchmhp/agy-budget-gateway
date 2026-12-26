@@ -57,7 +57,7 @@ export function BudgetMap({ total, levels, format, tickFormat: _, ...frame }: Bu
         track: b.capUsd === null ? 100 : Math.max(4, (100 * b.capUsd) / widest),
         fill: b.capUsd === null ? 0 : clamp((100 * safe(b.usedUsd)) / (b.capUsd || 1), 0, 100),
         color: b.color ?? 'var(--viz-1)',
-        note: over > 0 ? `The caps below add up to ${show(over)} more` : b.capUsd === null ? 'No cap' : undefined,
+        note: over > 0 ? `Child limits exceed parent budget by ${show(over)}` : b.capUsd === null ? 'Uncapped' : undefined,
         alert: over > 0,
         nested,
         to: b.to,
@@ -111,8 +111,8 @@ export function BudgetMap({ total, levels, format, tickFormat: _, ...frame }: Bu
             {
               id: `${label}-${row}-${from}`,
               kind: over ? 'over' : 'free',
-              label: over ? `+${short(size)}` : 'Not given out',
-              text: over ? 'over' : show(size),
+              label: over ? `+${short(size)}` : 'Unallocated',
+              text: over ? 'over-allocated' : show(size),
               cap: size,
               used: 0,
               color: over ? 'var(--bad-fill)' : 'var(--line-strong)',
@@ -128,7 +128,7 @@ export function BudgetMap({ total, levels, format, tickFormat: _, ...frame }: Bu
           {
             id: 'total',
             kind: 'cap',
-            label: total.capUsd === null ? `${total.label}, no cap` : `${total.label} ${show(total.capUsd)}`,
+            label: total.capUsd === null ? `${total.label} (uncapped)` : `${total.label} ${show(total.capUsd)}`,
             text: `${show(total.usedUsd)} used`,
             cap: total.capUsd,
             used: safe(total.usedUsd),
@@ -145,7 +145,7 @@ export function BudgetMap({ total, levels, format, tickFormat: _, ...frame }: Bu
           for (const b of blocks) {
             const wide = need(b, row);
             put(
-              { id: b.id, kind: 'cap', label: b.label, text: b.capUsd === null ? 'No cap' : show(b.capUsd), cap: b.capUsd, used: safe(b.usedUsd), color: b.color, to: b.to, group },
+              { id: b.id, kind: 'cap', label: b.label, text: b.capUsd === null ? 'Uncapped' : show(b.capUsd), cap: b.capUsd, used: safe(b.usedUsd), color: b.color, to: b.to, group },
               x,
               own(b),
               row,
@@ -185,16 +185,16 @@ export function BudgetMap({ total, levels, format, tickFormat: _, ...frame }: Bu
             const c = order[i];
             const at = { x: c.rect.x + c.rect.w / 2, y: c.rect.y + c.rect.h / 2 };
             if (c.kind === 'over')
-              return { ...at, title: `${c.group}: over by ${show(safe(c.cap))}`, rows: [], note: 'The caps below add up to more than this cap.' };
-            if (c.kind === 'free') return { ...at, title: `${c.group}: not given out`, rows: [{ label: 'Left to give', value: show(safe(c.cap)) }] };
+              return { ...at, title: `${c.group}: over-allocated by ${show(safe(c.cap))}`, rows: [], note: 'Child limits exceed this parent budget.' };
+            if (c.kind === 'free') return { ...at, title: `${c.group}: unallocated`, rows: [{ label: 'Unallocated budget', value: show(safe(c.cap)) }] };
             const p = pct(c);
             return {
               ...at,
               title: c.id === 'total' ? total.label : c.label,
               rows: [
-                { label: 'Cap', value: c.cap === null ? 'No cap' : show(c.cap) },
+                { label: 'Limit', value: c.cap === null ? 'Uncapped' : show(c.cap) },
                 { label: 'Used', value: show(c.used), color: c.color },
-                ...(c.cap === null ? [] : [{ label: 'Share used', value: p > 0 && p < 1 ? 'under 1%' : `${Math.round(p)}%` }]),
+                ...(c.cap === null ? [] : [{ label: 'Utilization', value: p > 0 && p < 1 ? '<1%' : `${Math.round(p)}%` }]),
               ],
             };
           },
@@ -212,7 +212,7 @@ export function BudgetMap({ total, levels, format, tickFormat: _, ...frame }: Bu
                 const labelSize = compactOver ? 12 : 13;
                 const label =
                   fitOrDrop(c.label, inner, 600, labelSize) ||
-                  (c.kind === 'cap' ? fitOrDrop(c.text, inner, 600, labelSize) : fitOrDrop(c.kind === 'free' ? 'Left' : 'Over', inner, 600, labelSize));
+                  (c.kind === 'cap' ? fitOrDrop(c.text, inner, 600, labelSize) : fitOrDrop(c.kind === 'free' ? 'Unalloc.' : 'Over', inner, 600, labelSize));
                 const text = label && label !== c.text && label !== 'Over' && textWidth(c.text, 400, 12) <= inner ? c.text : '';
                 const p = pct(c);
                 return (

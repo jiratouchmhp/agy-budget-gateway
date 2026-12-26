@@ -15,7 +15,7 @@ type ChartId = 'total' | 'day' | 'saved' | 'people';
 const CHARTS: readonly ChartId[] = ['total', 'day', 'saved', 'people'];
 
 const sum = (values: readonly number[]) => values.reduce((n, v) => n + v, 0);
-const pctText = (v: number) => (v > 0 && v < 1 ? 'under 1%' : `${Math.round(v)}%`);
+const pctText = (v: number) => (v > 0 && v < 1 ? '<1%' : `${Math.round(v)}%`);
 
 /** With spend on this many days or fewer, a line says little. Columns show the days themselves. */
 export const FEW_DAYS = 3;
@@ -58,25 +58,25 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
       label: current ? 'Spent so far' : 'Spent',
       value: total,
       format: formatMoney,
-      chip: cap ? { text: `${pctText((100 * total) / cap)} of cap`, tone: total >= cap ? 'bad' : 'blue' } : { text: 'No cap' },
+      chip: cap ? { text: `${pctText((100 * total) / cap)} of limit`, tone: total >= cap ? 'bad' : 'blue' } : { text: 'Uncapped' },
       spark: few ? undefined : running,
     },
     few
       ? {
           id: 'day',
           icon: Flag,
-          label: 'Likely month end',
+          label: 'Projected month end',
           value: forecast ? home.forecast.projectedEndUsd : 0,
           format: formatMoney,
-          display: forecast ? undefined : 'Too early',
+          display: forecast ? undefined : 'Pending',
           chip: forecast
             ? { text: `${formatMoneyShort(home.forecast.likelyLowUsd)} to ${formatMoneyShort(home.forecast.likelyHighUsd)}` }
-            : { text: 'Needs a few days' },
+            : { text: 'Insufficient data' },
         }
       : {
           id: 'day',
           icon: Flag,
-          label: 'By day',
+          label: 'Daily average',
           value: perDay,
           format: formatMoney,
           chip: { text: current && recent.length >= 7 ? '7-day average' : 'Average' },
@@ -91,7 +91,7 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
       chip:
         home.saved.totalUsd > 0
           ? { text: `${pctText(savedPct)} off list`, tone: 'good', icon: TrendingDown }
-          : { text: 'Nothing yet' },
+          : { text: 'No savings yet' },
       spark: few || home.saved.totalUsd <= 0 ? undefined : saved,
       sparkColor: 'var(--good-fill)',
     },
@@ -108,7 +108,7 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
       : {
           id: 'people',
           icon: Users,
-          label: 'Active people',
+          label: 'Active users',
           value: activePeople,
           format: formatCount,
           chip: { text: `of ${formatCount(allPeople)}` },
@@ -123,7 +123,7 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
       ...(hasBefore ? [{ label: `Same day, ${previousName(home)}`, align: 'right' as const }] : []),
       { label: 'Requests', align: 'right' },
       { label: 'Saved', align: 'right' },
-      ...(isPerson ? [] : [{ label: 'Active people', align: 'right' as const }]),
+      ...(isPerson ? [] : [{ label: 'Active users', align: 'right' as const }]),
     ],
     rows: days.map((d, i) => [
       shortDay(d.date),
@@ -150,7 +150,7 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
       stopPct={home.scope.hardStopPct}
       watchOnly={home.scope.enforcementMode === 'shadow'}
       table={table}
-      header={few ? <p className="text-small text-mid">Total and likely finish</p> : undefined}
+      header={few ? <p className="text-small text-mid">Cumulative spend and projection</p> : undefined}
     />
   );
 
@@ -172,7 +172,7 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
       return (
         <EmptyArt
           title={current ? 'No requests yet' : 'No requests in this month'}
-          detail={current ? 'Spend, savings and active people appear here with the first request.' : undefined}
+          detail={current ? 'Spend, savings, and active users appear here once requests are recorded.' : undefined}
           className="min-h-[326px]"
         />
       );
@@ -230,19 +230,19 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
             table={table}
             header={facts([
               ['List price', formatMoney(home.saved.listUsd)],
-              ['You paid', formatMoney(total)],
+              ['Actual spend', formatMoney(total)],
             ])}
           />
         );
       case 'people':
         return (
           <ColumnChart
-            label={isPerson ? 'Requests by day' : 'Active people by day'}
+            label={isPerson ? 'Requests by day' : 'Active users by day'}
             x={x}
             series={[
               isPerson
                 ? { id: 'requests', label: 'Requests', values: requests, color: 'var(--viz-1)' }
-                : { id: 'people', label: 'Active people', values: people, color: 'var(--viz-1)' },
+                : { id: 'people', label: 'Active users', values: people, color: 'var(--viz-1)' },
             ]}
             format={formatCount}
             mutedIndexes={weekendIndexes(dates)}
@@ -255,14 +255,14 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
               ) : (
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                   {facts([
-                    ['Per active person', activePeople > 0 ? formatMoney(home.adoption.avgSpendPerActiveUserUsd) : 'None yet'],
+                    ['Spend per active user', activePeople > 0 ? formatMoney(home.adoption.avgSpendPerActiveUserUsd) : '—'],
                     ...(activePeople >= 10
-                      ? [['Top 10% of people', `${Math.round(home.adoption.top10PctSpendShare)}% of spend`] as [string, string]]
+                      ? [['Top 10% of users', `${Math.round(home.adoption.top10PctSpendShare)}% of spend`] as [string, string]]
                       : []),
                   ])}
                   {canOpenPage('adoption', access) ? (
                     <Link to={{ page: 'adoption' }} className={`${linkClass} text-small`}>
-                      See adoption
+                      View adoption
                     </Link>
                   ) : null}
                 </div>
@@ -276,7 +276,7 @@ export function SpendCard({ home, summary, height = 286 }: { home: HomeSummaryRe
   return (
     <Card span={8} wide flush label="Spend this month" testId="home-spend-card">
       <KpiTabs
-        label="Choose a chart"
+        label="Spend metrics"
         items={items}
         active={active}
         onChange={(id) => setParams({ chart: id === 'total' ? undefined : id }, { replace: true })}

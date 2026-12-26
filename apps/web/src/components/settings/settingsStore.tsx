@@ -60,7 +60,7 @@ export function useSettingsSource(canEdit: boolean) {
       const settings = await getOpsSettings();
       change((now) => ({ ...now, settings }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Settings could not be loaded.');
+      setError(err instanceof Error ? err.message : 'Could not load settings.');
     }
   }, [change]);
 
@@ -157,7 +157,7 @@ export function useSettingsCard<T extends object>(id: string, saved: T) {
     } catch (err) {
       if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
         await reload();
-        setError('Someone else changed the settings. The latest values are loaded and your changes are still here. Check them and save again.');
+        setError('Settings were updated by another admin. Latest values have been loaded while preserving your edits—review and save again.');
       } else {
         setError(reasonOf(err));
       }
@@ -192,7 +192,7 @@ export class Invalid extends Error {}
 export function httpsAddress(text: string): string | null {
   const address = text.trim();
   if (!address) return null;
-  if (!/^https:\/\//i.test(address) || !URL.canParse(address)) throw new Invalid('Enter a full address that starts with https://.');
+  if (!/^https:\/\//i.test(address) || !URL.canParse(address)) throw new Invalid('Enter a valid URL starting with https://.');
   return address;
 }
 
@@ -201,6 +201,6 @@ function reasonOf(err: unknown): string {
   const fields = err instanceof ApiError ? (err.details as { fieldErrors?: Record<string, string[]> } | null | undefined)?.fieldErrors : undefined;
   const reasons = Object.values(fields ?? {}).flat().filter((r) => r && r !== 'Invalid input');
   if (reasons.length > 0) return `${reasons.join('. ')}.`;
-  if (fields) return 'The server did not accept this value. Check it and try again.';
-  return err instanceof Error ? err.message : 'The settings could not be saved.';
+  if (fields) return 'Invalid value. Review your input and try again.';
+  return err instanceof Error ? err.message : 'Could not save settings.';
 }

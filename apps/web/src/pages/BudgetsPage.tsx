@@ -137,12 +137,12 @@ export function BudgetsPage() {
     moreItems.push({ id: 'add-unit', label: 'Add business unit', icon: Plus, onSelect: () => setEntityDrawer({ kind: 'bu', defaultOrgId: org.orgId }) });
   }
   if (org && can.canEditMemberCaps) {
-    moreItems.push({ id: 'bulk-apply-cap', label: 'Set cap for many people', hint: 'Personal monthly and daily caps together', icon: Users, onSelect: () => setBulkOpen(true) });
+    moreItems.push({ id: 'bulk-apply-cap', label: 'Bulk edit user caps', hint: 'Update monthly and daily caps across multiple users', icon: Users, onSelect: () => setBulkOpen(true) });
   }
   if (archivedCount > 0) {
     moreItems.push({
       id: 'toggle-archived',
-      label: showArchived ? 'Hide archived units and teams' : `Show archived (${archivedCount})`,
+      label: showArchived ? 'Hide archived business units and teams' : `Show archived (${archivedCount})`,
       icon: Archive,
       onSelect: () => setShowArchived((v) => !v),
     });
@@ -352,11 +352,11 @@ export function BudgetsPage() {
               detail={
                 overBy > 0.5 ? (
                   <span data-testid="budgets-overallocation-note">
-                    Unit caps add up to <b>{formatCapMoney(unitCaps)}</b>, which is <b>{formatCapMoney(overBy)} more</b> than the organization cap.
+                    Business unit caps add up to <b>{formatCapMoney(unitCaps)}</b>, which is <b>{formatCapMoney(overBy)} more</b> than the organization cap.
                   </span>
                 ) : (
                   <>
-                    <b>{formatMoney(root.node.monthlySpendUsd)}</b> {rootCap === null ? 'used this month, without a cap.' : `of ${formatCapMoney(rootCap)} used this month.`}
+                    <b>{formatMoney(root.node.monthlySpendUsd)}</b> {rootCap === null ? 'used this month (uncapped).' : `of ${formatCapMoney(rootCap)} used this month.`}
                   </>
                 )
               }
@@ -379,13 +379,13 @@ export function BudgetsPage() {
               />
             ) : null}
 
-            <Card flush label="Units and teams" testId="budgets-table-card">
+            <Card flush label="Business units and teams" testId="budgets-table-card">
               <div className="flex flex-wrap items-center gap-2.5 px-4 py-3.5">
                 <SearchBox
                   value={query}
                   onChange={(q) => setParams({ q: q || undefined }, { replace: true })}
-                  label="Search units and teams"
-                  placeholder="Search units and teams"
+                  label="Search business units or teams"
+                  placeholder="Search units or teams"
                   testId="budgets-search-input"
                 />
                 <Segmented
@@ -394,9 +394,9 @@ export function BudgetsPage() {
                   onChange={setFilter}
                   options={[
                     { id: 'all', label: 'All', testId: 'budgets-status-all' },
-                    { id: 'over', label: 'Will go over', count: counts.over, testId: 'budgets-status-over' },
-                    { id: 'near_cap', label: 'Near cap', count: counts.near_cap, testId: 'budgets-status-near_cap' },
-                    { id: 'stopped', label: 'Stopped', count: counts.stopped, testId: 'budgets-status-stopped' },
+                    { id: 'over', label: 'Overrun risk', count: counts.over, testId: 'budgets-status-over' },
+                    { id: 'near_cap', label: 'Near limit', count: counts.near_cap, testId: 'budgets-status-near_cap' },
+                    { id: 'stopped', label: 'Limit reached', count: counts.stopped, testId: 'budgets-status-stopped' },
                   ]}
                 />
                 <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
@@ -433,7 +433,7 @@ export function BudgetsPage() {
 
               {forecastError && !forecasts ? (
                 <div className="px-4 pb-3.5">
-                  <LoadError what="Trends and likely month ends" detail={forecastError} onRetry={retry} />
+                  <LoadError what="Spend forecasts" detail={forecastError} onRetry={retry} />
                 </div>
               ) : null}
 
@@ -464,8 +464,8 @@ export function BudgetsPage() {
                     <EmptyArt
                       size="sm"
                       scene={filter === 'over' && !query ? 'done' : 'search'}
-                      title={filter === 'over' && !query ? 'No unit or team will go over' : 'No unit or team matches'}
-                      detail={filter === 'over' && !query ? 'At today’s pace every cap lasts until month end.' : 'Try another search or filter.'}
+                      title={filter === 'over' && !query ? 'No budgets projected to exceed cap' : 'No matching business units or teams'}
+                      detail={filter === 'over' && !query ? 'At the current pace, all budgets stay within cap through month-end.' : 'Try another search or filter.'}
                       action={
                         <button type="button" onClick={clearFilters} className="ledger-btn-secondary">
                           Clear filters
@@ -477,7 +477,7 @@ export function BudgetsPage() {
                       size="sm"
                       scene="list"
                       title="No business units yet"
-                      detail="Add one to group teams and give them a cap."
+                      detail="Create a business unit to organize teams and set shared monthly budgets."
                       action={
                         canManageOrgAndBus ? (
                           <button type="button" onClick={() => setEntityDrawer({ kind: 'bu', defaultOrgId: org.orgId })} className="ledger-btn-secondary">

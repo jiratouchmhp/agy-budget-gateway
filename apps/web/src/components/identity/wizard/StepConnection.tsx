@@ -12,13 +12,13 @@ function guideFor(wizard: IdpWizard): ReactNode[] {
   if (wizard.oktaPreset && wizard.form.provider === 'generic_oidc') {
     return [
       <>
-        In Okta Admin, create an <b>OIDC Web Application</b> with <b>Authorization Code</b> and add the redirect address below.
+        In Okta Admin, create an <b>OIDC Web Application</b> with <b>Authorization Code</b> and add the redirect URI below.
       </>,
       <>
         Copy your authorization server issuer (e.g. <Code>https://company.okta.com/oauth2/default</Code>) and Client ID.
       </>,
       <>
-        For confidential clients, store the Okta client secret in Secret Manager and paste its resource name below — zero redeploy required.
+        For confidential clients, store the Okta client secret in Secret Manager and paste its resource name below — applied without redeploying.
       </>,
     ];
   }
@@ -26,35 +26,35 @@ function guideFor(wizard: IdpWizard): ReactNode[] {
     case 'gcp_cloud_identity':
       return [
         <>
-          Find the <b>customer ID</b> in the Google Admin console, under Account, Account settings.
+          Find the <b>customer ID</b> in the Google Admin console under Account → Account settings.
         </>,
         <>
-          Give the service account below the admin role <b>Groups Reader</b>. It reads groups and notices when people leave.
+          Assign the service account below the admin role <b>Groups Reader</b>. It reads groups and detects offboarded users.
         </>,
-        <>Without Google IAP in front of this site, add the redirect address to your OAuth client.</>,
+        <>Without Google Cloud IAP in front of this console, add the redirect URI below to your OAuth client.</>,
       ];
     case 'entra_id':
       return [
         <>
-          Create an <b>app registration</b> for the web and add the redirect address below.
+          Create an <b>app registration</b> for the web and add the redirect URI below.
         </>,
         <>
-          Store the client secret in Secret Manager and paste its resource name below (or use the deployment default secret) — zero redeploy required.
+          Store the client secret in Secret Manager and paste its resource name below (or use the deployment default secret) — applied without redeploying.
         </>,
         <>
-          For directory sync, allow <Code>GroupMember.Read.All</Code> and <Code>User.Read.All</Code> with admin consent.
+          For directory sync, grant <Code>GroupMember.Read.All</Code> and <Code>User.Read.All</Code> with admin consent.
         </>,
       ];
     case 'generic_oidc':
       return [
         <>
-          Create a web client with <b>Authorization Code and PKCE</b> and add the redirect address below.
+          Create a web client with <b>Authorization Code and PKCE</b> and add the redirect URI below.
         </>,
         <>
-          Send the groups of a person in the claim <Code>{wizard.form.oidcGroupsClaim || 'groups'}</Code>.
+          Include group memberships in the claim <Code>{wizard.form.oidcGroupsClaim || 'groups'}</Code>.
         </>,
         <>
-          For confidential clients, reference a Secret Manager secret below. For ThaID, <Code>pid</Code> is only kept as a hash.
+          For confidential clients, reference a Secret Manager secret below. For ThaID, <Code>pid</Code> is stored only as a cryptographic hash.
         </>,
       ];
     case 'saml_sso':
@@ -66,7 +66,7 @@ function guideFor(wizard: IdpWizard): ReactNode[] {
           Configure NameID (EmailAddress) or an <Code>email</Code> attribute so users match cleanly.
         </>,
         <>
-          Paste your IdP Entity ID, SSO URL, and X.509 signing certificate (PEM) on the left. After saving, run <b>Test SSO Sign-In</b>.
+          Paste your IdP Entity ID, SSO URL, and X.509 signing certificate (PEM). After saving, run <b>Test live SSO</b>.
         </>,
       ];
     default:
@@ -134,8 +134,8 @@ function ProviderFields({ wizard }: { wizard: IdpWizard }) {
           <Field
             id="wizard-entra-issuer"
             testId="wizard-entra-issuer"
-            label="Issuer address"
-            hint="Filled in from the tenant ID. Change it only for a national cloud."
+            label="Issuer URL"
+            hint="Populated from the tenant ID. Change only for a sovereign cloud."
             type="url"
             look="code"
             placeholder="https://login.microsoftonline.com/<tenant-id>/v2.0"
@@ -150,7 +150,7 @@ function ProviderFields({ wizard }: { wizard: IdpWizard }) {
           <Field
             id="wizard-oidc-issuer"
             testId="wizard-oidc-issuer"
-            label={wizard.oktaPreset ? 'Okta issuer address' : 'Issuer address'}
+            label={wizard.oktaPreset ? 'Okta issuer URL' : 'Issuer URL'}
             type="url"
             look="code"
             placeholder={
@@ -174,7 +174,7 @@ function ProviderFields({ wizard }: { wizard: IdpWizard }) {
             <Field
               id="wizard-oidc-groups-claim"
               testId="wizard-oidc-groups-claim"
-              label="Claim with the groups"
+              label="Groups claim"
               look="code"
               placeholder="groups"
               value={form.oidcGroupsClaim}
@@ -191,7 +191,7 @@ function ProviderFields({ wizard }: { wizard: IdpWizard }) {
                 className={cn('ledger-btn-secondary', wizard.showThaid && 'border-plot text-plot')}
               >
                 <Sparkles className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                {wizard.showThaid ? 'Hide national ID fields' : 'Use ThaID or a national ID'}
+                {wizard.showThaid ? 'Hide national ID fields' : 'Configure ThaID or national ID'}
               </button>
               {wizard.showThaid ? (
                 <div className="grid gap-4 sm:grid-cols-3">
@@ -208,7 +208,7 @@ function ProviderFields({ wizard }: { wizard: IdpWizard }) {
                   <Field
                     id="wizard-oidc-citizen-claim"
                     testId="wizard-oidc-citizen-claim"
-                    label="Claim with the ID"
+                    label="Citizen ID claim"
                     look="code"
                     placeholder="pid"
                     value={form.oidcCitizenIdClaim}
@@ -314,12 +314,12 @@ export function StepConnection({ wizard }: { wizard: IdpWizard }) {
       ? [{ id: 'sa', label: 'Service account', value: wizard.serviceAccount, testId: 'wizard-copy-sa-email' }]
       : []),
     ...(google || form.provider === 'entra_id' || form.provider === 'generic_oidc'
-      ? [{ id: 'redirect', label: 'Redirect address', value: wizard.redirectUri, testId: 'wizard-copy-redirect-uri' }]
+      ? [{ id: 'redirect', label: 'Redirect URI', value: wizard.redirectUri, testId: 'wizard-copy-redirect-uri' }]
       : []),
     ...(saml
       ? [
           { id: 'saml-entity', label: 'SP Entity ID', value: wizard.samlSpEntityId, testId: 'wizard-copy-saml-entity-id' },
-          { id: 'saml-acs', label: 'Reply URL (ACS)', value: wizard.samlAcsUrl, testId: 'wizard-copy-saml-acs-url' },
+          { id: 'saml-acs', label: 'ACS URL', value: wizard.samlAcsUrl, testId: 'wizard-copy-saml-acs-url' },
           { id: 'saml-meta', label: 'SP Metadata URL', value: wizard.samlSpMetadataUrl, testId: 'wizard-copy-saml-metadata-url' },
         ]
       : []),
@@ -335,7 +335,7 @@ export function StepConnection({ wizard }: { wizard: IdpWizard }) {
             id="wizard-client-secret-ref"
             testId="wizard-client-secret-ref"
             label="Client secret in Secret Manager (optional)"
-            hint="Read live at sign-in with zero redeploy. Leave empty for PKCE public clients or the deployment default secret."
+            hint="Resolved live at sign-in and applied without redeploying. Leave blank for PKCE public clients or the deployment default secret."
             look="code"
             placeholder="projects/<project>/secrets/agy-idp-<name>/versions/latest"
             value={form.clientSecretRef}
@@ -375,7 +375,7 @@ export function StepConnection({ wizard }: { wizard: IdpWizard }) {
 
       <aside className="lg:col-span-5">
         <div className="rounded-2xl bg-paper p-4">
-          <h3 className="text-body font-semibold text-secondary-ink">{wizard.local ? 'Good to know' : 'What to do at the provider'}</h3>
+          <h3 className="text-body font-semibold text-secondary-ink">{wizard.local ? 'Notes' : 'Provider setup steps'}</h3>
           <ol className="mt-3 space-y-3">
             {guideFor(wizard).map((line, i) => (
               <li key={i} className="flex gap-2.5 text-small text-mid [&_b]:font-semibold [&_b]:text-ink">
@@ -392,7 +392,7 @@ export function StepConnection({ wizard }: { wizard: IdpWizard }) {
                 <div key={v.id} className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <dt className="text-caption text-muted">{v.label}</dt>
-                    <dd className="font-code text-caption break-all text-ink">{v.value ?? 'Found by itself on Cloud Run'}</dd>
+                    <dd className="font-code text-caption break-all text-ink">{v.value ?? 'Auto-detected when deployed'}</dd>
                   </div>
                   {v.value ? (
                     <CopyChip testId={v.testId} name="Copy" value={v.value} copied={copied === v.id} onCopy={() => copy(v.id, v.value!)} />

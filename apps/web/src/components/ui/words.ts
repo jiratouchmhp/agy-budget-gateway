@@ -26,9 +26,9 @@ export interface UiWordList {
 }
 
 export const ENGLISH_WORDS: UiWordList = {
-  seeNumbers: 'See the numbers',
-  seeChart: 'See the chart',
-  nothingToShow: 'Nothing to show for this period',
+  seeNumbers: 'View table',
+  seeChart: 'View chart',
+  nothingToShow: 'No data for this period',
   arrowKeys: 'Use the arrow keys to read each value.',
   asTable: 'as a table',
   chart: 'chart',
@@ -37,7 +37,7 @@ export const ENGLISH_WORDS: UiWordList = {
   mark: 'Mark',
   about: (title) => `About ${title}`,
   aboutCard: 'About this card',
-  notLoaded: (what) => `${what} could not be loaded`,
+  notLoaded: (what) => `Unable to load ${what}`,
   tryAgain: 'Try again',
   close: 'Close',
 };

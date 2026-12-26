@@ -17,8 +17,8 @@ export function UnitsAndTeams({ budgets }: { budgets: BudgetStep }) {
       <EmptyArt
         size="sm"
         scene="list"
-        title="No units yet"
-        detail="The organization cap still applies. Add units and teams later under Budgets."
+        title="No business units yet"
+        detail="The organization cap still applies. Add business units and teams later under Budgets."
       />
     );
   }
@@ -60,7 +60,7 @@ function CapProblem({ error, zero, what }: { error?: string; zero: boolean; what
   if (!error && !zero) return null;
   return (
     <p role={error ? 'alert' : undefined} className={cn('col-span-2 col-start-2 text-caption font-medium', error ? 'text-bad' : 'text-warn')}>
-      {error ?? `A $0 cap stops this ${what} right away.`}
+      {error ?? `A $0 cap blocks this ${what} immediately.`}
     </p>
   );
 }
@@ -89,7 +89,7 @@ function UnitRow({ budgets, unit }: { budgets: BudgetStep; unit: EditableBuRow }
           className={cn('ledger-input pl-6 font-mono-tabular font-semibold', error && 'border-status-blocked')}
         />
       </MoneyFrame>
-      <CapProblem error={error} zero={isExplicitZeroCap(unit.monthlyUsdLimit)} what="unit" />
+      <CapProblem error={error} zero={isExplicitZeroCap(unit.monthlyUsdLimit)} what="business unit" />
     </div>
   );
 }
@@ -157,7 +157,7 @@ export function NewTeamForm({ budgets, managerPlaceholder }: { budgets: BudgetSt
           onChange={(name) => changeDraft({ name })}
           autoFocus
         />
-        <Field id="onboarding-new-team-bu" label="Unit">
+        <Field id="onboarding-new-team-bu" label="Business unit">
           <select
             id="onboarding-new-team-bu"
             data-testid="onboarding-new-team-bu"
@@ -203,7 +203,7 @@ export function NewTeamForm({ budgets, managerPlaceholder }: { budgets: BudgetSt
           onClick={budgets.addDraft}
           className="ledger-btn-secondary"
         >
-          Add to list
+          Add team
         </button>
       </div>
     </div>

@@ -92,7 +92,7 @@ export const TELEMETRY_SOURCE_OPTIONS: ReadonlyArray<{
 }> = [
   { id: 'all', label: 'All sources', hint: 'Gateway and direct Vertex AI combined' },
   { id: 'custom_logs', label: 'Gateway logs', hint: 'Requests recorded by the gateway' },
-  { id: 'litellm', label: 'LiteLLM', hint: 'Usage reported by LiteLLM' },
+  { id: 'litellm', label: 'Gateway proxy', hint: 'Usage reported by the gateway proxy' },
   {
     id: 'antigravity_direct',
     label: 'Direct Vertex AI',
@@ -157,8 +157,8 @@ export function formatTokenCount(tokens: number): string {
 
 /** A share as a whole number that never hides a small one. */
 export function formatShare(pct: number): string {
-  if (pct > 0 && pct < 0.5) return 'under 1%';
-  if (pct < 100 && pct >= 99.5) return 'over 99%';
+  if (pct > 0 && pct < 0.5) return '<1%';
+  if (pct < 100 && pct >= 99.5) return '>99%';
   return `${Math.round(pct)}%`;
 }
 
@@ -166,7 +166,7 @@ export function formatWorkflowLabel(raw: string | null | undefined): string {
   const value = (raw ?? '').trim().toLowerCase();
   switch (value) {
     case 'interactive_ide':
-      return 'Interactive editor';
+      return 'Interactive IDE';
     case 'ci_agent':
       return 'CI agent';
     case 'background_subagent':
@@ -276,12 +276,12 @@ export const REQUEST_RESULT_OPTIONS: ReadonlyArray<{
   value: RequestResultFilter;
   label: string;
 }> = [
-  { value: '', label: 'All results' },
-  { value: 'answered', label: 'Answered' },
-  { value: 'downgraded', label: 'Moved to a cheaper model' },
-  { value: 'stopped', label: 'Stopped at cap' },
+  { value: '', label: 'All outcomes' },
+  { value: 'answered', label: 'Completed' },
+  { value: 'downgraded', label: 'Downgraded' },
+  { value: 'stopped', label: 'Blocked (limit)' },
   { value: 'model_armor', label: 'Blocked by Model Armor' },
-  { value: 'denied', label: 'Not allowed by policy' },
+  { value: 'denied', label: 'Denied by policy' },
   { value: 'failed', label: 'Failed' },
   { value: 'errors', label: 'All blocked or failed' },
 ];
@@ -344,7 +344,7 @@ export function describeRequestResult(ev: FinOpsEvent): RequestResultDisplay {
     if (isUpstream) {
       return { label: 'Provider rate limit', tone: 'warn' };
     }
-    return { label: 'Stopped at cap', tone: 'bad' };
+    return { label: 'Blocked (limit)', tone: 'bad' };
   }
 
   if (
@@ -354,7 +354,7 @@ export function describeRequestResult(ev: FinOpsEvent): RequestResultDisplay {
     code.includes('FORBIDDEN') ||
     code.includes('CLIENT_ONLY')
   ) {
-    return { label: 'Not allowed by policy', tone: 'warn' };
+    return { label: 'Denied by policy', tone: 'warn' };
   }
 
   if (ev.httpStatus >= 500 || ev.httpStatus >= 400) {
@@ -362,14 +362,14 @@ export function describeRequestResult(ev: FinOpsEvent): RequestResultDisplay {
   }
 
   if (ev.budgetAction === 'BLOCK') {
-    return { label: 'Stopped at cap', tone: 'bad' };
+    return { label: 'Blocked (limit)', tone: 'bad' };
   }
 
   if (ev.budgetAction === 'DOWNGRADE' || ev.wasDowngraded) {
-    return { label: 'Moved to a cheaper model', tone: 'hot' };
+    return { label: 'Downgraded', tone: 'hot' };
   }
 
-  return { label: 'Answered', tone: 'good' };
+  return { label: 'Completed', tone: 'good' };
 }
 
 export const TOOL_CATEGORY_OPTIONS: ReadonlyArray<{ value: '' | ToolCategory; label: string }> = [

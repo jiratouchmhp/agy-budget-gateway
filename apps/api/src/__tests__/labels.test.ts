@@ -19,16 +19,18 @@ describe('Names of client apps', () => {
     ['Browser workspace', ['web', 'browser', 'website']],
     ['CI runner', ['ci', 'ci-agent', 'ci_workload']],
     ['API client', ['api', 'sdk']],
-    ['Console test', ['ops-live-console', 'ops-model-test', 'simulator']],
+    ['Test console', ['ops-live-console', 'ops-model-test', 'simulator']],
+    ['Direct Vertex AI', ['antigravity-direct']],
+    ['Unspecified client', ['antigravity-gateway']],
   ])('%s', (label, spellings) => {
     expect(spellings.map((s) => formatClientSurfaceLabel(s))).toEqual(spellings.map(() => label));
     expect(new Set(spellings.map((s) => normalizeClientSurface(s))).size).toBe(1);
   });
 
-  it('are readable for an app nobody has named yet, and for a missing one', () => {
+  it('are readable for a client nobody has named yet, and for a missing one', () => {
     expect(formatClientSurfaceLabel('new_editor-beta')).toBe('New editor beta');
-    expect(formatClientSurfaceLabel('  ')).toBe('Unknown app');
-    expect(formatClientSurfaceLabel(null)).toBe('Unknown app');
+    expect(formatClientSurfaceLabel('  ')).toBe('Unknown client');
+    expect(formatClientSurfaceLabel(null)).toBe('Unknown client');
   });
 });
 

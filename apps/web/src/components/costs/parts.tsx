@@ -144,10 +144,14 @@ export function ShareList({ rows, picked, onPick, className }: { rows: readonly 
 
 const RESULT_ICONS: Record<string, LucideIcon> = {
   Answered: Check,
+  Allowed: Check,
   Completed: Check,
+  Downgraded: Shuffle,
   'Moved to a cheaper model': Shuffle,
+  'Blocked (limit)': Ban,
   'Stopped at cap': Ban,
   'Blocked by Model Armor': ShieldAlert,
+  'Denied by policy': CircleSlash,
   'Not allowed by policy': CircleSlash,
   Denied: CircleSlash,
   Canceled: CircleSlash,
@@ -180,7 +184,7 @@ export function CapCell({
   /** Shown beside the words, when there is something to say. */
   status?: ReactNode;
 }) {
-  if (capUsd === null) return <span className="text-small text-muted">No cap</span>;
+  if (capUsd === null) return <span className="text-small text-muted">Uncapped</span>;
   return (
     <div className="min-w-32">
       <div className="mb-1.5 flex items-center justify-between gap-2">

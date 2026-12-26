@@ -53,7 +53,7 @@ function buildAccessReviewItem(
   const pending = Math.max(0, review.pendingItems ?? 0);
   const total = Math.max(pending, review.totalItems ?? pending);
   const decided = Math.max(0, total - pending);
-  const leftText = `${pending} ${pending === 1 ? 'person' : 'people'} left`;
+  const leftText = `${pending} pending`;
   const dueText = review.dueDate ? `, due ${formatDayMonth(review.dueDate, ctx.timeZone)}` : '';
   const dueMs = review.dueDate ? Date.parse(review.dueDate) : NaN;
   const nowMs = ctx.now.getTime();
@@ -299,8 +299,8 @@ export async function getAccessItemDetail(
         label: 'Due date',
         value: summary.dueDate ? formatDayMonth(summary.dueDate, ctx.timeZone) : 'No due date set',
       },
-      { label: 'Progress', value: `${decided} of ${total} people reviewed` },
-      { label: 'Remaining', value: `${pending} ${pending === 1 ? 'person' : 'people'} left` },
+      { label: 'Progress', value: `${decided} of ${total} reviewed` },
+      { label: 'Remaining', value: `${pending} pending` },
     ];
 
     const records: InboxRecord[] = pendingItems.slice(0, MAX_DETAIL_RECORDS).map((i) => ({
@@ -338,10 +338,10 @@ export async function getAccessItemDetail(
       headline: item.title,
       quote: null,
       facts: [
-        { label: 'People affected', value: String(conflicts.length) },
+        { label: 'Users affected', value: String(conflicts.length) },
         {
-          label: 'What to do',
-          value: 'Open sign-in settings to choose which directory source wins for each person.',
+          label: 'Recommended action',
+          value: 'Open sign-in settings to select the authoritative directory source for each user.',
         },
       ],
       daily: [],
@@ -367,7 +367,7 @@ export async function getAccessItemDetail(
     if (!user || !user.identityConflict) return null;
     const item = buildSingleIdentityConflictItem(user);
     const teamName = ctx.teamById.get(user.teamId)?.name ?? 'No team assigned';
-    const buName = ctx.buById.get(user.buId)?.name ?? 'No unit assigned';
+    const buName = ctx.buById.get(user.buId)?.name ?? 'No business unit assigned';
     return {
       item,
       headline: item.title,
@@ -413,7 +413,7 @@ export async function getAccessItemDetail(
               ? formatDateTimeShort(source.lastSyncAt, ctx.timeZone)
               : 'Not recorded',
         },
-        { label: 'What happened', value: item.detail },
+        { label: 'Details', value: item.detail },
       ],
       daily: [],
       dailyTitle: null,

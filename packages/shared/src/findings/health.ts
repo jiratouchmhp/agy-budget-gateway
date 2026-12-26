@@ -67,10 +67,10 @@ export function describeHealth(input: {
       tone: 'bad',
       about: 'credentials',
       title: `${countOf(input.expiredKeys, 'provider key has', 'provider keys have')} expired`,
-      detail: 'Models that use an expired key do not work until it is replaced.',
+      detail: 'Models using an expired key will fail until the key is replaced.',
     };
   }
-  // The console may not read the status, and the gateway shows a problem as well.
+  // The console cannot read the status, and the gateway shows a problem as well.
   const unprotected = having('needs_access').filter((c) => c.workedLast24h === false);
   const degraded = [...having('degraded'), ...unprotected];
   if (degraded.length > 0) {
@@ -79,15 +79,17 @@ export function describeHealth(input: {
       tone: 'warn',
       about: first.id,
       title: `${names(degraded)} ${plural(degraded) ? 'need' : 'needs'} attention`,
-      detail: unprotected.includes(first) ? 'Some prompts were not checked in the last 24 hours, and the console may not read why.' : input.detailOf(first),
+      detail: unprotected.includes(first)
+        ? 'Some prompts were not inspected in the last 24 hours, and the console lacks permission to check the cause.'
+        : input.detailOf(first),
     };
   }
   if (input.requests > 0 && input.failed > 0 && input.failed / input.requests >= FAILED_WARN_SHARE) {
     return {
       tone: 'warn',
       about: 'requests',
-      title: `${countOf(input.failed, 'request', 'requests')} of ${input.requests.toLocaleString('en-US')} failed`,
-      detail: 'All services respond now. The last 24 hours below show when it happened.',
+      title: `${input.failed.toLocaleString('en-US')} of ${countOf(input.requests, 'request', 'requests')} failed`,
+      detail: 'All services are currently responding. See the 24-hour timeline below for failure windows.',
     };
   }
 
@@ -96,31 +98,34 @@ export function describeHealth(input: {
   if (blind.length > 0) {
     const first = blind[0];
     const label = input.labelOf(first.id);
-    const why = first.missingRole ? 'because one permission is missing' : 'because it could not sign in';
+    const why = first.missingRole ? 'a required permission is missing' : 'authentication failed';
     return {
       tone: 'good',
       about: first.id,
-      title: `${flowing ? 'Requests are flowing' : 'Everything else responds'}. ${blind.length === 1 ? 'One check needs' : `${blind.length} checks need`} access.`,
+      title: `${flowing ? 'Traffic is healthy' : 'Core services are healthy'} — ${countOf(blind.length, 'health check needs', 'health checks need')} access`,
       detail:
         first.workedLast24h === true
-          ? `${label} is working. The console just cannot read its status, ${why}.`
-          : `The console cannot read the status of ${label.toLowerCase()}, ${why}. It does not mean that it is off.`,
+          ? `${label} processed traffic normally, but the console cannot read its status because ${why}.`
+          : `The console cannot read ${label.toLowerCase()} status because ${why}. This does not indicate a service outage.`,
     };
   }
-  const unset = having('unconfigured').filter((c) => c.id === 'alert_delivery').length > 0 && !isLocal ? ' Alert email is not set up.' : '';
+  const unset =
+    having('unconfigured').filter((c) => c.id === 'alert_delivery').length > 0 && !isLocal
+      ? ' Alert email delivery is not configured.'
+      : '';
   if (!flowing) {
     return {
       tone: isLocal ? 'blue' : 'good',
       about: null,
-      title: isLocal ? 'Ready to try out' : 'Everything responds',
-      detail: `${isLocal ? 'This setup runs without a gateway, so requests are simulated. ' : ''}No requests in the last 24 hours.${unset}`,
+      title: isLocal ? 'Local simulation mode' : 'All services healthy',
+      detail: `${isLocal ? 'Running without a live gateway; requests are simulated locally. ' : ''}No requests recorded in the last 24 hours.${unset}`,
     };
   }
   return {
     tone: 'good',
     about: null,
-    title: `Healthy: ${workedPercent(input.requests, input.failed)} of requests worked`,
-    detail: `${isLocal ? 'This setup runs without a gateway, so requests are simulated.' : 'Every service that is set up responds.'}${unset}`,
+    title: `Healthy — ${workedPercent(input.requests, input.failed)} request success rate`,
+    detail: `${isLocal ? 'Running without a live gateway; requests are simulated locally.' : 'All configured services are operational.'}${unset}`,
   };
 }
 
@@ -132,13 +137,13 @@ export function describeHealthResults(o: Pick<OutcomeSeries, 'answered' | 'cheap
   const total = failed + sum(o.answered) + sum(o.cheaper) + sum(o.stopped) + sum(o.protected) + sum(o.other);
   if (total === 0) return null;
   const all = total.toLocaleString('en-US');
-  if (failed > 0) return `**${failed.toLocaleString('en-US')} failed** out of ${all}.`;
+  if (failed > 0) return `**${failed.toLocaleString('en-US')} of ${all}** requests failed.`;
   const stopped = sum(o.stopped) + sum(o.protected);
-  if (stopped > 0) return `None failed. **${stopped.toLocaleString('en-US')}** of ${all} stopped by a rule.`;
-  return total === 1 ? 'The only request worked.' : `None of the ${all} failed.`;
+  if (stopped > 0) return `0 failures; **${stopped.toLocaleString('en-US')} of ${all}** requests were blocked by policy or budget limits.`;
+  return total === 1 ? '1 request succeeded (0 failures).' : `All ${all} requests succeeded (0 failures).`;
 }
 
-/** When requests failed, or when it was busy. `labels` are the hours, such as "14:00". */
+/** When requests failed, or when traffic peaked. `labels` are the hours, such as "14:00". */
 export function describeFailureHours(labels: readonly string[], totals: readonly number[], failed: readonly number[]): Finding {
   const total = sum(totals);
   if (total === 0) return null;
@@ -146,10 +151,10 @@ export function describeFailureHours(labels: readonly string[], totals: readonly
   const hours = failed.filter((v) => v > 0).length;
   if (bad > 0) {
     return hours === 1
-      ? `**${countOf(bad, 'failure', 'failures')}**, at ${labels[failed.findIndex((v) => v > 0)]}.`
-      : `**${countOf(bad, 'failure', 'failures')}**, in ${hours} different hours.`;
+      ? `**${countOf(bad, 'failure', 'failures')}** recorded during the ${labels[failed.findIndex((v) => v > 0)]} hour.`
+      : `**${countOf(bad, 'failure', 'failures')}** across ${countOf(hours, 'hour', 'hours')}.`;
   }
-  return `Busiest at **${labels[totals.indexOf(Math.max(...totals))]}**.`;
+  return `Peak traffic at **${labels[totals.indexOf(Math.max(...totals))]}**.`;
 }
 
 /** The parts of a normal request, in milliseconds. Null when the gateway did not measure its own checks. */
@@ -170,18 +175,18 @@ export function formatMs(ms: number): string {
 
 export function describeRequestTime(parts: ReturnType<typeof splitRequestTime>): Finding {
   if (!parts) return null;
-  return `Our checks add **${formatMs(parts.budgetMs + parts.protectionMs)}**. The model takes the rest.`;
+  return `Gateway checks add **${formatMs(parts.budgetMs + parts.protectionMs)}**; model latency accounts for the remainder.`;
 }
 
 export function describeServices(statuses: readonly Status[]): Finding {
   if (statuses.length === 0) return null;
   const count = (s: Status) => statuses.filter((x) => x === s).length;
   const parts = [
-    [count('healthy'), 'working'],
-    [count('down'), 'not responding'],
-    [count('degraded'), count('degraded') === 1 ? 'needs attention' : 'need attention'],
-    [count('needs_access'), count('needs_access') === 1 ? 'needs access' : 'need access'],
-    [count('unconfigured'), 'not set up'],
+    [count('healthy'), 'operational'],
+    [count('down'), 'unresponsive'],
+    [count('degraded'), 'degraded'],
+    [count('needs_access'), 'missing access'],
+    [count('unconfigured'), 'not configured'],
   ]
     .filter(([n]) => (n as number) > 0)
     .map(([n, text]) => `${n} ${text}`);

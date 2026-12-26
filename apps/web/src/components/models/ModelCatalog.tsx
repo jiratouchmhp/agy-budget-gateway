@@ -166,8 +166,8 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange, onResolve
         <div className="rounded-2xl border border-line bg-card shadow-[var(--elevation-card)]">
           <EmptyArt
             scene={filtered ? 'search' : 'list'}
-            title={filtered ? 'No model matches' : 'No models yet'}
-            detail={filtered ? 'Try another word or clear the filters.' : 'Add a model to make it available through the gateway.'}
+            title={filtered ? 'No matching models' : 'No models yet'}
+            detail={filtered ? 'Try a different search term or reset filters.' : 'Add a model to make it available through the gateway.'}
             action={
               filtered ? (
                 <button type="button" onClick={() => setParams({ q: undefined, source: undefined, status: undefined })} className="ledger-btn-secondary">
@@ -224,14 +224,14 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange, onResolve
           }
         >
           <p className="text-body text-mid">
-            It leaves the catalog and the gateway, and no longer appears in the setup of people’s laptops. Past spend stays in the reports.
+            Removes this model from the catalog, gateway routing, and workstation configs. Historical spend remains in reports.
           </p>
         </Dialog>
       ) : null}
 
       {conflict ? (
         <Dialog
-          title={`${conflict.model.displayName} is the cheaper model for others`}
+          title={`${conflict.model.displayName} is configured as a downgrade target`}
           icon={TriangleAlert}
           tone="warn"
           busy={conflict.action === 'delete' ? catalog.deleting : catalog.switchingId === conflict.model.modelId}
@@ -240,7 +240,7 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange, onResolve
           footer={
             <>
               <button type="button" onClick={catalog.dismissInUse} className="ledger-btn-secondary">
-                {conflict.action === 'delete' ? 'Keep model' : 'Keep on'}
+                {conflict.action === 'delete' ? 'Keep model' : 'Keep enabled'}
               </button>
               <button
                 type="button"
@@ -256,7 +256,7 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange, onResolve
                 }}
                 className="ledger-btn-danger"
               >
-                {conflict.action === 'delete' ? 'Delete anyway' : 'Turn off anyway'}
+                {conflict.action === 'delete' ? 'Delete anyway' : 'Disable anyway'}
               </button>
             </>
           }

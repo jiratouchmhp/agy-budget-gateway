@@ -264,7 +264,7 @@ export function DeepDiveSessionsSection({
           <div className="px-4 py-3.5">
             <div className="flex items-center gap-2 text-small text-mid">
               <IconTile icon={Flame} tone="warn" size="sm" />
-              <span>P95 cost / session</span>
+              <span>Top 5% cost / session</span>
             </div>
             <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
               {summary ? <CountUp value={p95CostUsd} format={formatMoney} /> : '—'}
@@ -276,7 +276,7 @@ export function DeepDiveSessionsSection({
           <div className="px-4 py-3.5">
             <div className="flex items-center gap-2 text-small text-mid">
               <IconTile icon={AlertTriangle} tone={overFiveCount > 0 ? 'hot' : 'plain'} size="sm" />
-              <span>Sessions &gt;$5</span>
+              <span>Sessions &gt;{formatMoney(5)}</span>
             </div>
             <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
               {scatterData ? <CountUp value={overFiveCount} format={formatCount} /> : '—'}
@@ -284,7 +284,7 @@ export function DeepDiveSessionsSection({
             <p className="mt-0.5 text-caption text-muted">
               {overFiveCount > 0
                 ? `${formatMoney(overFiveUsd)} combined spend`
-                : 'No runaway sessions above $5'}
+                : `No sessions above ${formatMoney(5)}`}
             </p>
           </div>
           <div className="px-4 py-3.5">
@@ -329,10 +329,10 @@ export function DeepDiveSessionsSection({
               xThreshold={xThreshold}
               yThreshold={yThreshold}
               quadrantLabels={[
-                'Expensive Single-Shot',
-                'Runaway Multi-Turn',
-                'Quick & Cheap',
-                'Deep Efficient',
+                'High-cost single-turn',
+                'High-cost multi-turn',
+                'Low-cost quick',
+                'Efficient multi-turn',
               ]}
               onSelect={handleSelectPoint}
               selectedId={selectedConversationId}
@@ -354,7 +354,7 @@ export function DeepDiveSessionsSection({
             <SearchBox
               testId="costs-deep-dive-sessions-search"
               label="Search conversations by ID, user email, repository, project, or model"
-              placeholder="Search conversation ID, user, repo, model…"
+              placeholder="Search conversations…"
               value={search}
               onChange={onSearch}
             />
@@ -417,18 +417,18 @@ export function DeepDiveSessionsSection({
               <tr>
                 <Th>Conversation</Th>
                 <Th>User</Th>
-                <Th>Repo &amp; workflow</Th>
+                <Th>Repository and workflow</Th>
                 <Th align="right" sorted={sortBy === 'turnsCount' ? 'desc' : null} onSort={() => onSortBy('turnsCount')}>
                   Turns
                 </Th>
                 <Th align="right" sorted={sortBy === 'totalUsd' ? 'desc' : null} onSort={() => onSortBy('totalUsd')}>
-                  Total $
+                  Total spend
                 </Th>
                 <Th align="right" sorted={sortBy === 'totalTokens' ? 'desc' : null} onSort={() => onSortBy('totalTokens')}>
                   Context tokens
                 </Th>
                 <Th align="right" sorted={sortBy === 'cacheHitRatePct' ? 'desc' : null} onSort={() => onSortBy('cacheHitRatePct')}>
-                  Cache %
+                  Cache hit rate
                 </Th>
                 <Th>Top model</Th>
                 <Th align="right" sorted={sortBy === 'toolCallCount' ? 'desc' : null} onSort={() => onSortBy('toolCallCount')}>
@@ -459,7 +459,7 @@ export function DeepDiveSessionsSection({
                       </p>
                       <p className="text-caption text-muted" title={formatDateTime(row.lastEventAt)}>
                         {formatRelativeTime(row.lastEventAt)}
-                        {row.p95LatencyMs ? ` · p95 ${formatLatency(row.p95LatencyMs)}` : ''}
+                        {row.p95LatencyMs ? ` · slowest 5% ${formatLatency(row.p95LatencyMs)}` : ''}
                       </p>
                     </td>
                     <td>
@@ -484,7 +484,7 @@ export function DeepDiveSessionsSection({
                               e.stopPropagation();
                               onFilterRepo(row.repoSlug!);
                             }}
-                            title={`Filter Deep dive by ${row.repoSlug}`}
+                            title={`Filter diagnostics by ${row.repoSlug}`}
                             className="block max-w-[160px] truncate font-code text-small font-medium text-plot hover:underline"
                           >
                             {row.repoSlug}
@@ -548,7 +548,11 @@ export function DeepDiveSessionsSection({
                         </span>
                         {retries > 0 ? (
                           <Chip tone={row.errorCount > 0 || row.blockedCount > 0 ? 'bad' : 'warn'} icon={RotateCw}>
-                            {formatCount(retries)} {row.errorCount > 0 ? 'errors' : 'reroutes'}
+                            {row.errorCount > 0 && row.blockedCount + row.downgradedCount === 0
+                              ? `${formatCount(row.errorCount)} ${row.errorCount === 1 ? 'error' : 'errors'}`
+                              : row.errorCount === 0 && row.blockedCount === 0
+                                ? `${formatCount(row.downgradedCount)} ${row.downgradedCount === 1 ? 'downgrade' : 'downgrades'}`
+                                : `${formatCount(retries)} ${retries === 1 ? 'issue' : 'issues'}`}
                           </Chip>
                         ) : null}
                       </div>
@@ -564,10 +568,10 @@ export function DeepDiveSessionsSection({
                           }}
                           className="ledger-btn-secondary ledger-btn-sm"
                         >
-                          Timeline
+                          View trace
                         </button>
                       ) : (
-                        <span className="text-caption text-muted">No trace</span>
+                        <span className="text-caption text-muted">—</span>
                       )}
                     </td>
                   </tr>

@@ -15,7 +15,7 @@ import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
 import { Link } from '../../router';
 import { canOpenPage } from '../../routes';
 import { useSession } from '../../session';
-import { formatShortDate, formatTokens } from '../../utils/format';
+import { formatShortDate, formatTokens, pluralize } from '../../utils/format';
 import { getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Figure, KeyList, Loaded } from '../finops/parts';
 import type { Request } from '../finops/useRequest';
@@ -58,37 +58,37 @@ function SpreadCard({
   const rings = [
     { id: isWeek ? '7d' : 'period', label: period.label, value: share(active), text: `${num(active)} of ${num(people)}`, color: 'var(--viz-1)' },
     ...(last7.data && !isWeek ? [{ id: '7d', label: 'Last 7 days', value: last7.data.pct, text: num(last7.data.activeUsers), color: 'var(--viz-2)' }] : []),
-    ...(weekday === null ? [] : [{ id: 'weekday', label: 'Normal weekday', value: share(weekday), text: `about ${num(weekday)}`, color: 'var(--viz-3)' }]),
+    ...(weekday === null ? [] : [{ id: 'weekday', label: 'Typical weekday', value: share(weekday), text: `~${num(weekday)}`, color: 'var(--viz-3)' }]),
   ];
   const lastDay = data.dailySeries?.[data.dailySeries.length - 1]?.date;
   const isPastPeriod = lastDay ? lastDay < today : Boolean(period.month);
   const waiting = (!isPastPeriod && last7.loading && !last7.data) || (efficiency.loading && !efficiency.data);
   const periodFinding =
     people > 0 && active > 0
-      ? `**${Math.round((100 * active) / people)}%** used it in ${period.label}.`
+      ? `**${Math.round((100 * active) / people)}%** active in ${period.label}.`
       : null;
   return (
     <Card
       span={4}
       icon={Users}
-      title="Reach"
+      title="Active adoption"
       finding={last7.data ? describeSpread(last7.data.activeUsers, last7.data.people) : isPastPeriod ? periodFinding : null}
-      info="People who sent at least one request, out of everyone with access."
+      info="Share of provisioned users who sent at least one request."
     >
       {people === 0 ? (
-        <EmptyArt size="sm" title="No people with access yet" detail="Add people to a team to see how use spreads." />
+        <EmptyArt size="sm" title="No provisioned users yet" detail="Add users to a team to track active adoption." />
       ) : waiting ? (
         <Skeleton className="h-[326px] w-full" />
       ) : (
         <>
           <RingsChart
-            label="Active people as a share of everyone with access"
+            label="Active users as a share of provisioned users"
             height={176}
             rings={rings.map((r) => ({ ...r, display: `${r.text}, ${formatPercentWhole(r.value)}` }))}
             table={{
               columns: [
                 { label: 'Window' },
-                { label: 'Active people', align: 'right' },
+                { label: 'Active users', align: 'right' },
                 { label: 'Share', align: 'right' },
               ],
               rows: [
@@ -129,40 +129,40 @@ function ActiveDaysCard({ efficiency }: { efficiency: Request<FinOpsEfficiencyRe
       span={8}
       wide
       icon={ChartNoAxesColumn}
-      title={cost ? 'Cost per active person by day' : 'Active people by day'}
-      finding={cost ? (average > 0 ? `**${formatMoney(average)}** for each active person on an average day.` : null) : describeActiveDays(daily.filter((d) => d.date !== today))}
-      info="Weekends are paler. Today is not over yet."
+      title={cost ? 'Daily cost per active user' : 'Daily active users'}
+      finding={cost ? (average > 0 ? `**${formatMoney(average)}** average daily spend per active user.` : null) : describeActiveDays(daily.filter((d) => d.date !== today))}
+      info="Weekends are shaded lighter. Today’s data is still in progress."
       action={
         <Segmented
           label="Chart"
           value={view}
           onChange={setView}
           options={[
-            { id: 'people', label: 'People' },
-            { id: 'cost', label: 'Cost each' },
+            { id: 'people', label: 'Active users' },
+            { id: 'cost', label: 'Cost per user' },
           ]}
         />
       }
     >
-      <Loaded request={efficiency} what="Active people" height={330}>
+      <Loaded request={efficiency} what="Active users" height={330}>
         {({ unitEconomicsDaily: days }) =>
           personDays === 0 ? (
-            <EmptyArt size="sm" title="No active people yet" detail="Daily activity appears once someone sends a request." />
+            <EmptyArt size="sm" title="No active users yet" detail="Daily activity appears once a request is recorded." />
           ) : (
             <ColumnChart
               key={view}
-              label={cost ? 'Cost per active person by day' : 'Active people by day'}
+              label={cost ? 'Daily cost per active user' : 'Daily active users'}
               height={286}
               x={days.map((d) => formatShortDate(d.date))}
               series={[
                 cost
-                  ? { id: 'cost', label: 'Cost per person', values: days.map((d) => d.usdPerActiveDev), color: 'var(--viz-1)' }
-                  : { id: 'people', label: 'Active people', values: days.map((d) => d.activeUsers), color: 'var(--viz-1)' },
+                  ? { id: 'cost', label: 'Cost per user', values: days.map((d) => d.usdPerActiveDev), color: 'var(--viz-1)' }
+                  : { id: 'people', label: 'Active users', values: days.map((d) => d.activeUsers), color: 'var(--viz-1)' },
               ]}
               format={cost ? undefined : formatCount}
               mutedIndexes={weekendIndexes(days.map((d) => d.date))}
               table={{
-                columns: ['Day', 'Active people', 'Cost per person', 'Spend'],
+                columns: ['Day', 'Active users', 'Cost per user', 'Spend'],
                 rows: days.map((d) => [formatShortDate(d.date), d.activeUsers, formatMoney(d.usdPerActiveDev), formatMoney(d.totalUsd)]),
               }}
             />
@@ -179,32 +179,32 @@ function ConcentrationCard({ data, efficiency, spread, span }: { span: 5 | 6; da
   const top = c?.top10PctUserCount ?? 0;
   const pair = (peoplePart: number, rest: number, show: (v: number) => string) => [
     { id: 'top', label: 'Top 10%', value: peoplePart, color: 'var(--viz-1)', display: show(peoplePart) },
-    { id: 'rest', label: 'Everyone else', value: rest, color: 'var(--heat-1)', display: show(rest) },
+    { id: 'rest', label: 'Remaining 90%', value: rest, color: 'var(--heat-1)', display: show(rest) },
   ];
   return (
     <Card
       span={span}
       icon={Target}
-      title="Spend share"
+      title="Spend concentration"
       finding={c ? describeConcentration(c.activeUsersCount, c.top10PctSpendShare) : null}
       action={
         canOpenPage('costs', access) ? (
           <Link to={{ page: 'costs', view: 'people' }} className="ledger-btn-secondary ledger-btn-sm">
-            See people
+            View users
           </Link>
         ) : undefined
       }
     >
-      <Loaded request={efficiency} what="Spend per person" height={236}>
+      <Loaded request={efficiency} what="Spend concentration" height={236}>
         {() =>
           !c || c.activeUsersCount === 0 ? (
-            <EmptyArt size="sm" title="No spend yet" detail="Shows how spend is spread over people." />
+            <EmptyArt size="sm" title="No spend yet" detail="Shows how spend is distributed across active users." />
           ) : (
             <>
               {c.activeUsersCount >= 10 ? (
                 <>
-                  <p className="mb-1.5 text-small text-mid">People</p>
-                  <SplitBar height={34} label="People" parts={pair(top, c.activeUsersCount - top, (v) => `${num(v)} people`)} />
+                  <p className="mb-1.5 text-small text-mid">Users</p>
+                  <SplitBar height={34} label="Users" parts={pair(top, c.activeUsersCount - top, (v) => pluralize(v, 'user'))} />
                   <p className="mt-3 mb-1.5 text-small text-mid">Spend</p>
                   {(() => {
                     const topShare = Math.min(100, Math.max(0, Math.round(c.top10PctSpendShare)));
@@ -215,15 +215,15 @@ function ConcentrationCard({ data, efficiency, spread, span }: { span: 5 | 6; da
                     className="mt-3"
                     items={[
                       { label: `Top 10% (${num(top)})`, color: 'var(--viz-1)' },
-                      { label: 'Others', color: 'var(--heat-1)' },
+                      { label: 'Remaining 90%', color: 'var(--heat-1)' },
                     ]}
                   />
                 </>
               ) : (
-                <Loaded request={spread} what="Spend per person" height={90}>
+                <Loaded request={spread} what="Spend per user" height={90}>
                   {({ peopleSpread }) => (
                     <BarList
-                      label="People by spend"
+                      label="Users by spend"
                       items={(peopleSpread?.top ?? []).slice(0, 4).map((t) => ({
                         id: t.userId,
                         label: t.displayName,
@@ -236,8 +236,8 @@ function ConcentrationCard({ data, efficiency, spread, span }: { span: 5 | 6; da
                 </Loaded>
               )}
               <div className="mt-auto grid grid-cols-2 gap-2.5 pt-4">
-                <Figure label="Average" value={formatMoney(data.adoption?.avgSpendPerActiveUserUsd ?? data.summary.avgCostPerActiveUserUsd)} />
-                <Figure label="Middle person" value={formatMoney(data.adoption?.medianSpendPerActiveUserUsd ?? c.medianUserSpendUsd)} />
+                <Figure label="Average per user" value={formatMoney(data.adoption?.avgSpendPerActiveUserUsd ?? data.summary.avgCostPerActiveUserUsd)} />
+                <Figure label="Median per user" value={formatMoney(data.adoption?.medianSpendPerActiveUserUsd ?? c.medianUserSpendUsd)} />
               </div>
             </>
           )
@@ -258,25 +258,25 @@ function OutcomeCard({ data, span, wide }: { data: Usage; span: 5 | 6; wide?: bo
       tone="good"
       title="Outcomes"
       finding={o ? describeAdoptionOutcomes(o.completedRequests, o.erroredRequests) : null}
-      info="A request counts as answered when the model finished it. The others failed or were stopped by a budget or a rule."
+      info="Completed requests returned a model response. Unsuccessful requests failed or were blocked by a budget cap or guardrail."
     >
       {!o || ended === 0 ? (
-        <EmptyArt size="sm" title="No requests in this period" detail="Shows how many requests got an answer, and what one costs." />
+        <EmptyArt size="sm" title="No requests in this period" detail="Shows request completion rate and average cost per completed request." />
       ) : (
         <div className="flex flex-1 flex-wrap items-center gap-x-6 gap-y-4">
           <div className="w-[150px] shrink-0 max-sm:mx-auto">
             <DonutChart
-              label="Requests that got an answer"
+              label="Request outcomes"
               height={150}
               format={formatCount}
               parts={[
-                { id: 'done', label: 'Answered', value: o.completedRequests, color: 'var(--good-fill)' },
-                { id: 'ended', label: 'Failed or stopped', value: o.erroredRequests, color: 'var(--hot-fill)' },
+                { id: 'done', label: 'Completed', value: o.completedRequests, color: 'var(--good-fill)' },
+                { id: 'ended', label: 'Blocked or failed', value: o.erroredRequests, color: 'var(--hot-fill)' },
               ]}
               centre={
                 <>
                   <span className="text-title font-semibold">{formatPercentWhole((100 * o.completedRequests) / ended)}</span>
-                  <span className="text-caption text-muted">answered</span>
+                  <span className="text-caption text-muted">completed</span>
                 </>
               }
             />
@@ -284,15 +284,15 @@ function OutcomeCard({ data, span, wide }: { data: Usage; span: 5 | 6; wide?: bo
           <KeyList
             className="min-w-[200px] flex-1"
             rows={[
-              { id: 'done', color: 'var(--good-fill)', label: 'Answered', note: `${formatMoney(o.costPerCompletedRequestUsd)} each`, value: num(o.completedRequests) },
+              { id: 'done', color: 'var(--good-fill)', label: 'Completed', note: `${formatMoney(o.costPerCompletedRequestUsd)} per request`, value: num(o.completedRequests) },
               {
                 id: 'ended',
                 color: 'var(--hot-fill)',
-                label: 'Stopped or failed',
-                note: o.errorLoopWasteUsd > 0 ? `${formatMoney(o.errorLoopWasteUsd)} lost` : formatMoney(0),
+                label: 'Blocked or failed',
+                note: o.errorLoopWasteUsd > 0 ? `${formatMoney(o.errorLoopWasteUsd)} retry waste` : formatMoney(0),
                 value: num(o.erroredRequests),
               },
-              { id: 'tokens', label: 'Tokens / request', value: formatTokens(data.summary.avgTokensPerRequest) },
+              { id: 'tokens', label: 'Tokens per request', value: formatTokens(data.summary.avgTokensPerRequest) },
             ]}
           />
         </div>
@@ -310,10 +310,10 @@ function PersonSpendCard({ data }: { data: Usage }) {
       wide
       icon={DollarSign}
       title="Spend by day"
-      finding={summary.requestCount > 0 ? `**${formatMoney(summary.totalUsd)}** for ${num(summary.requestCount)} requests and ${formatTokens(summary.totalTokens)} tokens.` : null}
+      finding={summary.requestCount > 0 ? `**${formatMoney(summary.totalUsd)}** across ${pluralize(summary.requestCount, 'request')} and ${formatTokens(summary.totalTokens)} tokens.` : null}
     >
       {summary.requestCount === 0 ? (
-        <EmptyArt title="Not used in this period" detail="Choose another period, or check again later." />
+        <EmptyArt title="No activity in this period" detail="Select another period or check back later." />
       ) : (
         <ColumnChart
           label="Spend by day"

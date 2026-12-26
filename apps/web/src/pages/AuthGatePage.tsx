@@ -351,7 +351,9 @@ export function AuthGatePage({
   const footerPostureLabel = (() => {
     const providerSummary =
       sortedProviders.length > 1
-        ? `${sortedProviders.length} providers`
+        ? th
+          ? `ผู้ให้บริการ ${sortedProviders.length} ราย`
+          : `${sortedProviders.length} providers`
         : sortedProviders.length === 1
           ? sortedProviders[0].name
           : formatIdpProviderLabel(capabilities.activeIdpProvider);
@@ -359,12 +361,12 @@ export function AuthGatePage({
       return 'Google Cloud IAP';
     }
     if (methods.authPosture === 'idp_only') {
-      return `Corporate SSO only · ${providerSummary}`;
+      return th ? `SSO องค์กรเท่านั้น · ${providerSummary}` : `Corporate SSO only · ${providerSummary}`;
     }
     if (methods.authPosture === 'hybrid') {
-      return `Hybrid · ${providerSummary}`;
+      return th ? `ไฮบริด · ${providerSummary}` : `Hybrid · ${providerSummary}`;
     }
-    return formatAuthModeLabel(capabilities.authMode);
+    return th ? 'บัญชีแพลตฟอร์ม' : formatAuthModeLabel(capabilities.authMode);
   })();
 
   return (
@@ -386,15 +388,13 @@ export function AuthGatePage({
           title={
             <span className="inline-flex items-center gap-1.5">
               <Laptop className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-              {th
-                ? 'เข้าสู่ระบบเพื่อยืนยันเครื่องทำงานของคุณ (agy-connect)'
-                : 'Sign in to authorize your workstation (agy-connect)'}
+              {th ? 'เข้าสู่ระบบเพื่อยืนยันการเชื่อมต่ออุปกรณ์' : 'Sign in to authorize your device'}
             </span>
           }
         >
           <p className="text-mid">
             {th
-              ? 'หลังเข้าสู่ระบบ ระบบจะพากลับไปยังหน้ากรอกรหัส 8 หลักที่แสดงในเทอร์มินัลหรือโปรแกรมแก้ไขโค้ดของคุณ'
+              ? 'หลังเข้าสู่ระบบ ระบบจะพากลับไปยังหน้ากรอกรหัส 8 ตัวอักษรที่แสดงในเทอร์มินัลหรือ IDE ของคุณ'
               : 'After signing in, you will confirm the 8-character code shown in your terminal or editor.'}
           </p>
         </Callout>
@@ -435,7 +435,7 @@ export function AuthGatePage({
           <Callout
             tone="warn"
             testId="break-glass-audit-warning"
-            title={th ? 'การเข้าสู่ระบบฉุกเฉินถูกบันทึกแจ้งเตือนความปลอดภัย' : 'High-severity security audit active'}
+            title={th ? 'ระบบจะบันทึกการเข้าสู่ระบบฉุกเฉินนี้ในบันทึกตรวจสอบความปลอดภัย' : 'High-severity security audit active'}
           >
             <p className="text-mid">
               {th
@@ -477,7 +477,7 @@ export function AuthGatePage({
           detail={
             th
               ? 'หน่วยงานของคุณใช้การเข้าสู่ระบบอัตโนมัติผ่านผู้ให้บริการยืนยันตัวตน'
-              : 'Your organization uses single sign-in. You are being routed to your identity provider.'
+              : 'Your organization uses single sign-on (SSO). You are being routed to your identity provider.'
           }
           chip={setupChip}
         >
@@ -713,7 +713,7 @@ export function AuthGatePage({
               />
               <div className="flex items-center gap-3 text-caption text-muted" role="separator">
                 <span className="flex-1 border-t border-line" />
-                {th ? t.orLocalAccount : 'or sign in with platform credentials'}
+                {t.orLocalAccount}
                 <span className="flex-1 border-t border-line" />
               </div>
               <LoginForm copy={copy} locale={locale} onAuthenticated={onAuthenticated} />
@@ -750,7 +750,7 @@ export function AuthGatePage({
           ) : null}
           {registering ? (
             <>
-              <RegisterForm copy={copy} capabilities={capabilities} onAuthenticated={onAuthenticated} />
+              <RegisterForm copy={copy} locale={locale} capabilities={capabilities} onAuthenticated={onAuthenticated} />
               <p className="border-t border-line pt-4 text-center text-small text-muted">
                 {t.alreadyHaveAccount}{' '}
                 <button type="button" onClick={() => setTab('login')} className={linkClass}>

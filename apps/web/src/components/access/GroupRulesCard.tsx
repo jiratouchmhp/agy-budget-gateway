@@ -94,7 +94,7 @@ export function GroupRulesCard({
         title:
           nextMode === 'platform_managed'
             ? 'Roles are now managed in this console'
-            : 'Roles are now assigned from sign-in groups',
+            : 'Roles are now assigned from identity provider groups',
       });
       await onRefreshAll();
     } catch (err) {
@@ -123,7 +123,7 @@ export function GroupRulesCard({
           res.groups.length > 0
             ? `Found ${pluralize(res.groups.length, 'group')}`
             : `Group discovery finished (${formatSyncModeLabel(res.syncMode)})`,
-        description: res.warning ?? 'Select a group to make a rule for it.',
+        description: res.warning ?? 'Select a group to create a mapping rule.',
       });
     } catch (err) {
       pushToast({
@@ -177,22 +177,22 @@ export function GroupRulesCard({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <Segmented<IdpRoleManagementMode>
-              label="Where roles come from"
+              label="Role assignment"
               value={activeRoleMode}
               onChange={(mode) => canManageIdentity && void handleChangeRoleMode(mode)}
               options={[
-                { id: 'platform_managed', label: 'Manage roles here', testId: 'role-mode-platform-managed' },
-                { id: 'idp_group_mapped', label: 'From sign-in groups', testId: 'role-mode-idp-group-mapped' },
+                { id: 'platform_managed', label: 'Manage in console', testId: 'role-mode-platform-managed' },
+                { id: 'idp_group_mapped', label: 'Identity provider groups', testId: 'role-mode-idp-group-mapped' },
               ]}
             />
             <div className="flex flex-wrap items-center gap-2">
               {sources.length > 1 ? (
                 <FilterSelect
                   testId="mappings-source-filter"
-                  label="Filter rules by sign-in source"
+                  label="Filter rules by identity provider"
                   value={mappingSourceFilter}
                   onChange={setMappingSourceFilter}
-                  options={[{ value: 'all', label: 'All sign-in sources' }, ...sources.map((s) => ({ value: s.sourceId, label: s.name }))]}
+                  options={[{ value: 'all', label: 'All identity providers' }, ...sources.map((s) => ({ value: s.sourceId, label: s.name }))]}
                 />
               ) : null}
               {canManageIdentity ? (
@@ -205,7 +205,7 @@ export function GroupRulesCard({
                     className="ledger-btn-secondary"
                   >
                     <Search className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                    {discovering ? 'Looking…' : 'Find groups'}
+                    {discovering ? 'Discovering…' : 'Discover groups'}
                   </button>
                   <button
                     type="button"
@@ -269,7 +269,7 @@ export function GroupRulesCard({
           ) : null}
 
           {filteredMappings.length === 0 ? (
-            <EmptyNote title="No group rules yet" body="Find the groups of your sign-in source, or add a rule by hand." />
+            <EmptyNote title="No group rules yet" body="Discover groups from your identity provider, or add a rule manually." />
           ) : (
             <div className="grid items-start gap-5 lg:grid-cols-[220px_minmax(0,1fr)]">
               <div className="pt-1">
@@ -371,7 +371,7 @@ export function GroupRulesCard({
           }
         >
           <p className="text-body text-mid">
-            People in{' '}
+            Users in{' '}
             <strong className="font-semibold text-ink">{mappingToDelete.idpGroupName}</strong> will
             no longer be assigned automatically by this rule on future sign-ins or syncs.
           </p>

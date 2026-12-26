@@ -42,8 +42,8 @@ function setupText({
 }): string {
   if (signIn === 'zero_exposure') {
     return app === 'ide_extension'
-      ? `# 1. People sign in at ${portal}\n# 2. Install the Antigravity Connect extension\n# 3. Click Connect IDE. No key is saved on the laptop.`
-      : `# 1. People sign in at ${portal} and install agy-connect\n# 2. Link their laptop:\nagy-connect login --broker-url "${broker}" --gateway-url "${gateway}"`;
+      ? `# 1. Users sign in at ${portal}\n# 2. Install the Antigravity Connect extension\n# 3. Click Connect IDE. No static key is stored on the device.`
+      : `# 1. Users sign in at ${portal} and install agy-connect\n# 2. Link their device:\nagy-connect login --broker-url "${broker}" --gateway-url "${gateway}"`;
   }
   if (os === 'windows') {
     return signIn === 'mtls'
@@ -132,13 +132,13 @@ export function LaptopsCard({
     <Card
       testId="onboarding-workstation-kit"
       icon={Laptop}
-      title="How laptops connect"
-      info="My usage shows people the way you choose here. The safest is sign-in tied to the device: its tokens are short-lived and no key is saved on the laptop. Personal keys are for trying things out. You can turn them off later in Settings."
+      title="How devices connect"
+      info="My usage shows users the connection method selected here. Device authentication is the safest option: tokens are short-lived and no static keys are stored on disk. Static API keys are for evaluation or legacy clients and can be disabled later in Settings."
     >
       <div className="space-y-5">
-        <Group title="With">
+        <Group title="Distribution channel">
           <Choices
-            label="How laptops connect"
+            label="Distribution channel"
             value={laptopApp}
             onChange={people.setLaptopApp}
             options={[
@@ -160,9 +160,9 @@ export function LaptopsCard({
             ]}
           />
         </Group>
-        <Group title="Signed in by">
+        <Group title="Authentication method">
           <Choices
-            label="How laptops sign in"
+            label="Authentication method"
             columns={3}
             value={laptopSignIn}
             onChange={people.setLaptopSignIn}
@@ -170,23 +170,23 @@ export function LaptopsCard({
               {
                 id: 'zero_exposure',
                 icon: Fingerprint,
-                label: 'The device',
-                detail: 'Short-lived, no key on disk',
+                label: 'Device authentication',
+                detail: 'Short-lived tokens, no static keys on disk',
                 testId: 'onboarding-auth-zero-exposure',
               },
               {
                 id: 'mtls',
                 icon: BadgeCheck,
                 label: 'Certificates',
-                detail: 'Installed by your device management',
+                detail: 'Provisioned via device management (MDM)',
                 unavailable: notForCitizens,
                 testId: 'onboarding-auth-mtls',
               },
               {
                 id: 'phase1',
                 icon: KeyRound,
-                label: 'Personal keys',
-                detail: 'For trying things out',
+                label: 'Static API keys',
+                detail: 'For evaluation or legacy clients',
                 unavailable: notForCitizens,
                 testId: 'onboarding-auth-phase1',
               },
@@ -197,7 +197,7 @@ export function LaptopsCard({
         <div className="overflow-hidden rounded-xl border border-line">
           <div className="flex flex-wrap items-center gap-2 border-b border-line bg-head/60 px-3.5 py-2">
             <SquareTerminal className="size-4 text-muted" strokeWidth={1.75} aria-hidden="true" />
-            <span className="mr-auto text-small font-medium text-ink">Laptop setup</span>
+            <span className="mr-auto text-small font-medium text-ink">Device setup</span>
             {laptopSignIn !== 'zero_exposure' ? (
               <>
                 <Segmented label="Operating system" options={OS} value={os} onChange={setOs} />
@@ -225,7 +225,7 @@ export function LaptopsCard({
         </div>
 
         <CopyRow
-          label="Link for your people"
+          label="User portal URL"
           value={shareLink}
           copyLabel="Copy link"
           copyTestId="btn-copy-portal-url"

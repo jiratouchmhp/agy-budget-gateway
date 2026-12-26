@@ -53,7 +53,7 @@ export function usePeopleActions({
           description:
             res.skippedCount > 0
               ? `${pluralize(res.skippedCount, 'person', 'people')} skipped (${res.skippedReasons[0]?.reason ?? 'restricted'}).`
-              : 'Changes apply right away.',
+              : 'Changes take effect immediately.',
         });
       }
       setConfirmAction(null);
@@ -77,7 +77,7 @@ export function usePeopleActions({
       pushToast({
         variant: 'warning',
         title: `Suspended ${user.displayName}`,
-        description: 'Their access is paused. You can restore access any time.',
+        description: 'Access is paused. You can restore access at any time.',
       });
       setConfirmAction(null);
       await refresh(false);
@@ -96,16 +96,16 @@ export function usePeopleActions({
     setActionBusy(true);
     try {
       const res = await revokeUser(user.userId, {
-        reason: 'Marked as left company from People',
+        reason: 'Offboarded from People directory',
         offboard: true,
       });
       pushToast({
         variant: 'warning',
-        title: `Marked ${user.displayName} as left the company`,
+        title: `Offboarded ${user.displayName}`,
         description:
           res.revokedKeysCount > 0
-            ? `Revoked ${pluralize(res.revokedKeysCount, 'active key')}. Past spend stays in reports.`
-            : 'Access stopped and past spend stays in reports.',
+            ? `Revoked ${pluralize(res.revokedKeysCount, 'active key')}. Historical spend remains in reports.`
+            : 'Access revoked and historical spend remains in reports.',
       });
       setConfirmAction(null);
       await refresh(false);
@@ -145,7 +145,7 @@ export function usePeopleActions({
     if (!confirmAction) return;
     if (confirmAction.kind === 'single_suspend') void handleSingleSuspend(confirmAction.user);
     else if (confirmAction.kind === 'single_offboard') void handleSingleOffboard(confirmAction.user);
-    else void handleBulkAssign({ targetStatus: confirmAction.status }, confirmAction.status === 'suspended' ? 'Suspended people' : 'Marked people as left the company');
+    else void handleBulkAssign({ targetStatus: confirmAction.status }, confirmAction.status === 'suspended' ? 'Suspended users' : 'Offboarded users');
   }
 
   return { actionBusy, confirmAction, setConfirmAction, confirm, handleBulkAssign, handleRestoreUser };

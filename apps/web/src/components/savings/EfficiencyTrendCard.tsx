@@ -14,10 +14,10 @@ type TrendMode = 'single' | 'correlate';
 type CorrelationPair = 'cache_vs_rate' | 'reasoning_vs_rate';
 
 const ABOUT: Record<Metric, string> = {
-  usd_per_1m: 'Price per 1M tokens',
-  cache_hit: 'Prompts reused',
-  thinking_share: 'Reasoning, share of output spend',
-  usd_per_dev: 'Cost per active person',
+  usd_per_1m: 'Effective rate per 1M tokens',
+  cache_hit: 'Cache hit rate',
+  thinking_share: 'Reasoning share of output spend',
+  usd_per_dev: 'Cost per active user',
 };
 
 /** The four figures that decide how much the same work costs, with single-metric and dual-axis correlation views. */
@@ -84,11 +84,11 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
     {
       id: 'cache_hit',
       icon: RefreshCcw,
-      label: 'Prompts reused',
+      label: 'Cache hit rate',
       value: kpis.cacheHitRatePct,
       format: formatPercentWhole,
       chip: {
-        text: `Goal ${thresholds.cacheTargetPct}%`,
+        text: `Target ${thresholds.cacheTargetPct}%`,
         tone: kpis.cacheHitRatePct >= thresholds.cacheTargetPct ? 'good' : 'warn',
       },
       spark: spark('cache_hit'),
@@ -96,13 +96,13 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
     {
       id: 'thinking_share',
       icon: Brain,
-      label: 'Reasoning of output',
+      label: 'Reasoning share',
       value: kpis.thinkingCostSharePct,
       format: formatPercentWhole,
       chip:
         thinkingBillSharePct > 0
           ? {
-              text: `${formatMoney(kpis.thinkingTaxUsd)} · ${thinkingBillSharePct}% of bill`,
+              text: `${formatMoney(kpis.thinkingTaxUsd)} · ${thinkingBillSharePct}% of spend`,
               shortText: `${formatMoney(kpis.thinkingTaxUsd)} (${thinkingBillSharePct}%)`,
             }
           : { text: `${formatMoney(kpis.thinkingTaxUsd)} spent` },
@@ -111,7 +111,7 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
     {
       id: 'usd_per_dev',
       icon: User,
-      label: 'Per person / day',
+      label: 'Cost per user / day',
       value: perPersonDay,
       format: formatMoney,
       chip: null,
@@ -169,13 +169,13 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
     const { r } = corrStat;
     const rText = `r = ${r < 0 ? '−' : r > 0 ? '+' : ''}${Math.abs(r).toFixed(2)}`;
     if (isCacheCorr) {
-      if (r <= -0.3) return { text: `${rText} · higher cache lowers $/1M`, tone: 'good' as const };
+      if (r <= -0.3) return { text: `${rText} · higher cache lowers token rate`, tone: 'good' as const };
       if (r >= 0.3) return { text: `${rText} · model mix offsets cache`, tone: 'warn' as const };
-      return { text: `${rText} · mixed daily link`, tone: 'plain' as const };
+      return { text: `${rText} · weak daily correlation`, tone: 'plain' as const };
     }
-    if (r >= 0.3) return { text: `${rText} · reasoning raises $/1M`, tone: 'warn' as const };
-    if (r <= -0.3) return { text: `${rText} · inverse daily link`, tone: 'good' as const };
-    return { text: `${rText} · mixed daily link`, tone: 'plain' as const };
+    if (r >= 0.3) return { text: `${rText} · reasoning raises token rate`, tone: 'warn' as const };
+    if (r <= -0.3) return { text: `${rText} · negative correlation`, tone: 'good' as const };
+    return { text: `${rText} · weak daily correlation`, tone: 'plain' as const };
   }, [corrStat, isCacheCorr]);
 
   const values = seriesByMetric[metric];
@@ -187,7 +187,7 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
     mode === 'correlate' ? (isCacheCorr ? 'cache_hit' : 'thinking_share') : metric;
 
   return (
-    <Card flush label="How efficient the spend is" testId="unit-economics-trend">
+    <Card flush label="Unit economics" testId="unit-economics-trend">
       <KpiTabs
         label="Efficiency figures"
         items={items}
@@ -214,8 +214,8 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
                 value={pair}
                 onChange={handlePairChange}
                 options={[
-                  { id: 'cache_vs_rate', label: 'Cache hit % vs $/1M', testId: 'efficiency-corr-cache' },
-                  { id: 'reasoning_vs_rate', label: 'Reasoning % vs $/1M', testId: 'efficiency-corr-reasoning' },
+                  { id: 'cache_vs_rate', label: 'Cache hit vs. token rate', testId: 'efficiency-corr-cache' },
+                  { id: 'reasoning_vs_rate', label: 'Reasoning vs. token rate', testId: 'efficiency-corr-reasoning' },
                 ]}
               />
             ) : null}
@@ -233,15 +233,15 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
             testId="efficiency-correlation-chart"
             label={
               isCacheCorr
-                ? 'Cache hit percentage compared with effective price per 1M tokens, by day'
-                : 'Reasoning token cost share compared with effective price per 1M tokens, by day'
+                ? 'Cache hit rate compared with effective rate per 1M tokens, by day'
+                : 'Reasoning token cost share compared with effective rate per 1M tokens, by day'
             }
             height={236}
             x={xLabels}
             titles={xTitles}
             left={{
               id: isCacheCorr ? 'cache_hit' : 'thinking_share',
-              label: isCacheCorr ? 'Cache hit %' : 'Reasoning share %',
+              label: isCacheCorr ? 'Cache hit rate' : 'Reasoning share',
               values: leftCorrValues,
               color: isCacheCorr ? 'var(--viz-2)' : 'var(--viz-3)',
               format: formatPercentWhole,
@@ -252,7 +252,7 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
             }}
             right={{
               id: 'usd_per_1m',
-              label: 'Effective $/1M tokens',
+              label: 'Effective rate / 1M tokens',
               values: rateValues,
               color: 'var(--viz-1)',
               format: formatRate,
@@ -262,7 +262,7 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
               isCacheCorr
                 ? {
                     value: thresholds.cacheTargetPct,
-                    label: `Goal ${thresholds.cacheTargetPct}%`,
+                    label: `Target ${thresholds.cacheTargetPct}%`,
                     axis: 'left',
                     color: 'var(--good)',
                   }
@@ -271,8 +271,8 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
             table={{
               columns: [
                 { label: 'Day', align: 'left' },
-                { label: isCacheCorr ? 'Cache hit %' : 'Reasoning share %', align: 'right' },
-                { label: 'Effective $/1M', align: 'right' },
+                { label: isCacheCorr ? 'Cache hit rate' : 'Reasoning share', align: 'right' },
+                { label: 'Effective rate / 1M', align: 'right' },
                 { label: 'Daily spend', align: 'right' },
                 { label: 'Requests', align: 'right' },
               ],
@@ -298,7 +298,7 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
             max={isPct ? 80 : undefined}
             target={
               metric === 'cache_hit'
-                ? { value: thresholds.cacheTargetPct, label: `Goal ${thresholds.cacheTargetPct}%` }
+                ? { value: thresholds.cacheTargetPct, label: `Target ${thresholds.cacheTargetPct}%` }
                 : undefined
             }
             todayIsPartial={metric === 'usd_per_dev' && last?.date === getTodayDateKeyInTz(timezone)}
@@ -307,13 +307,13 @@ export function EfficiencyTrendCard({ efficiency }: { efficiency: FinOpsEfficien
                 <p className="text-small text-mid">
                   {ABOUT[metric]}
                   {metric === 'thinking_share'
-                    ? ` · ${kpis.thinkingToOutputRatio.toFixed(1)}× reasoning to answer`
+                    ? ` · ${kpis.thinkingToOutputRatio.toFixed(1)}× reasoning-to-output ratio`
                     : ''}
                 </p>
               )
             }
             table={{
-              columns: ['Day', 'Per 1M tokens', 'Reused', 'Reasoning (% out)', 'Per person', 'People'],
+              columns: ['Day', 'Rate / 1M tokens', 'Cache hit', 'Reasoning share', 'Per user', 'Users'],
               rows: daily
                 .filter((d) => d.requests > 0)
                 .map((d) => [

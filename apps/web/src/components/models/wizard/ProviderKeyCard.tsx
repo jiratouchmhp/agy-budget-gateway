@@ -10,9 +10,9 @@ import { ChoiceGroup, Field, Notice, PickMark, SecretInput, VendorPicker, pickab
 import type { ModelWizard } from './useModelWizard';
 
 const STATUS_CHIP = {
-  verified: { tone: 'good', label: 'Works' },
-  error: { tone: 'bad', label: 'Does not work' },
-  disabled: { tone: 'warn', label: 'Turned off' },
+  verified: { tone: 'good', label: 'Verified' },
+  error: { tone: 'bad', label: 'Failed' },
+  disabled: { tone: 'warn', label: 'Disabled' },
   unverified: { tone: 'warn', label: 'Not tested' },
 } as const;
 
@@ -33,8 +33,8 @@ function NewKeyForm({ wizard }: { wizard: ModelWizard }) {
     {
       mode: 'litellm_encrypted_vault' as const,
       icon: ServerCog,
-      title: 'In the gateway',
-      text: keysAllowed ? 'Stored encrypted. You paste the key here.' : 'Not allowed in your organization.',
+      title: 'Encrypted vault',
+      text: keysAllowed ? 'Stored encrypted in the gateway.' : 'Not allowed by your organization policy.',
       allowed: keysAllowed,
     },
   ];
@@ -50,7 +50,7 @@ function NewKeyForm({ wizard }: { wizard: ModelWizard }) {
 
       {error ? <Notice icon={XCircle}>{error}</Notice> : null}
 
-      <ChoiceGroup label="Where to keep the key" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <ChoiceGroup label="Credential storage" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {stores.map((s) => (
           <button
             key={s.mode}
@@ -118,7 +118,7 @@ function NewKeyForm({ wizard }: { wizard: ModelWizard }) {
           <Field
             id="inline-cred-key"
             label="API key"
-            info="After saving nobody can read the key here again."
+            info="Key values cannot be viewed after saving."
             className="sm:col-span-2"
           >
             <SecretInput
@@ -144,7 +144,7 @@ function NewKeyForm({ wizard }: { wizard: ModelWizard }) {
       </div>
 
       {testResult?.ok ? (
-        <Notice tone="good" icon={CheckCircle2} title={`The key works (${formatLatency(testResult.latencyMs)})`}>
+        <Notice tone="good" icon={CheckCircle2} title={`Connection verified (${formatLatency(testResult.latencyMs)})`}>
           {testResult.message}
         </Notice>
       ) : stale ? (
@@ -239,7 +239,7 @@ export function ProviderKeyCard({ wizard }: { wizard: ModelWizard }) {
                       {c.name} (
                       {c.storageMode === 'gcp_secret_manager'
                         ? 'Secret Manager'
-                        : (c.maskedKeyPreview ?? 'in the gateway')}
+                        : (c.maskedKeyPreview ?? 'encrypted vault')}
                       )
                     </option>
                   ))}
@@ -271,7 +271,7 @@ export function ProviderKeyCard({ wizard }: { wizard: ModelWizard }) {
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  <Chip>{inGateway ? 'In the gateway' : 'Secret Manager'}</Chip>
+                  <Chip>{inGateway ? 'Encrypted vault' : 'Secret Manager'}</Chip>
                   <Chip tone={status.tone}>{status.label}</Chip>
                 </div>
               </div>
@@ -284,13 +284,13 @@ export function ProviderKeyCard({ wizard }: { wizard: ModelWizard }) {
                   <div className="min-w-0 flex-1">
                     <Field
                       id="wiz-ephemeral-vault-key"
-                      label="Paste this key once more (optional for saved vault keys)"
+                      label="One-time API key (optional for saved vault keys)"
                       info="Only needed if this legacy vault key was created before gateway credential persistence. Used once in memory and never stored here."
                     >
                       <SecretInput
                         id="wiz-ephemeral-vault-key"
                         testId="wiz-ephemeral-vault-key"
-                        placeholder="Only if the checks ask for it"
+                        placeholder="Leave blank unless verification requests it"
                         value={form.oneTimeKey}
                         onChange={(oneTimeKey) => setForm({ oneTimeKey })}
                       />

@@ -206,7 +206,7 @@ export function ReplaceKeyDrawer({
               id="rotate-reason"
               type="text"
               maxLength={250}
-              placeholder="Yearly replacement"
+              placeholder="Scheduled annual rotation"
               value={reason}
               onChange={(e) => setReason(e.target.value)}
               className="ledger-input"

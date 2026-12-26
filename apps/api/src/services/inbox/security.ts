@@ -186,7 +186,7 @@ export async function loadSecurityFindingGroups(
 }
 
 function buildSecurityItem(ctx: InboxSharedContext, group: SecurityFindingGroup): InboxItem {
-  const desc = describeSecurityFinding(group.findingCode);
+  const desc = describeSecurityFinding(group.findingCode, group.hasBlocked ? 'BLOCKED' : 'MASKED');
   const user = ctx.userByEmail.get(group.userEmail);
   const personName = user?.displayName ?? deriveNameFromEmail(group.userEmail);
   const count = group.openRecords.length;
@@ -362,7 +362,7 @@ export async function getSecurityItemDetail(
   await hydrateUsersIntoContext(services, ctx, { emails: [group.userEmail] });
 
   const item = buildSecurityItem(ctx, group);
-  const desc = describeSecurityFinding(group.findingCode);
+  const desc = describeSecurityFinding(group.findingCode, group.hasBlocked ? 'BLOCKED' : 'MASKED');
   const user = ctx.userByEmail.get(group.userEmail);
   const personName = user?.displayName ?? deriveNameFromEmail(group.userEmail);
 
@@ -378,7 +378,7 @@ export async function getSecurityItemDetail(
     { label: 'Person', value: `${personName} (${group.userEmail})` },
     { label: 'Occurrences (last 7 days)', value: String(group.openRecords.length) },
     { label: 'Severity', value: group.hasBlocked ? 'High' : desc.severity },
-    { label: 'What happened', value: desc.explanation },
+    { label: 'Details', value: desc.explanation },
     {
       label: 'Models',
       value: modelDisplayNames.length > 0 ? modelDisplayNames.join(', ') : 'Model not recorded',

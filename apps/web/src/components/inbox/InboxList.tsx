@@ -63,7 +63,7 @@ export function InboxList({
 
   return (
     <div className="flex min-w-0 flex-1 flex-col">
-      <ul aria-label="Waiting items">
+      <ul aria-label="Pending items">
         {items.map((item, idx) => {
           const isSelected = item.id === selectedId;
           const age = formatCompactAge(item.openedAt);

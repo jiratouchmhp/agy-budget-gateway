@@ -6,9 +6,9 @@ import { onFontsLoaded, textWidth } from '../viz/text';
 
 export type LimitKey = keyof BudgetLimitRule;
 export const LIMITS: ReadonlyArray<{ key: LimitKey; name: string; color: string }> = [
-  { key: 'alertPct1', name: 'Tell people', color: 'var(--warn-fill)' },
-  { key: 'downgradePct', name: 'Cheaper model', color: 'var(--hot-fill)' },
-  { key: 'hardStopPct', name: 'Stop', color: 'var(--bad-fill)' },
+  { key: 'alertPct1', name: 'Alert', color: 'var(--warn-fill)' },
+  { key: 'downgradePct', name: 'Auto-downgrade', color: 'var(--hot-fill)' },
+  { key: 'hardStopPct', name: 'Hard stop', color: 'var(--bad-fill)' },
 ];
 
 /** The bar runs a little past 100%, so that "stop" has room at the end. */
@@ -27,8 +27,8 @@ export function clampLimit(rule: BudgetLimitRule, key: LimitKey, value: number):
 export function LimitBar({
   rule,
   counts,
-  stopName = 'Stop',
-  cheaperName = 'Cheaper model',
+  stopName = 'Hard stop',
+  cheaperName = 'Auto-downgrade',
   onChange,
 }: {
   rule: BudgetLimitRule;
@@ -52,7 +52,7 @@ export function LimitBar({
     return () => watcher.disconnect();
   }, []);
 
-  const names = ['Fine', 'Tell people', cheaperName, stopName];
+  const names = ['Under limit', 'Alert', cheaperName, stopName];
   const edges = [0, rule.alertPct1, rule.downgradePct, rule.hardStopPct, FULL];
   const colors = ['var(--viz-1)', ...LIMITS.map((l) => l.color)];
   const px = (pct: number) => (pct / FULL) * width;
@@ -86,7 +86,7 @@ export function LimitBar({
               <div
                 key={p.name}
                 role="img"
-                aria-label={`${p.name}: ${text(p.count)} ${p.count === 1 ? 'person' : 'people'}`}
+                aria-label={`${p.name}: ${text(p.count)} ${p.count === 1 ? 'user' : 'users'}`}
                 style={{
                   left: `${(p.from / FULL) * 100}%`,
                   width: `calc(${(p.size / FULL) * 100}% - ${i === parts.length - 1 || p.size === 0 ? 0 : 3}px)`,
@@ -139,7 +139,7 @@ export function LimitBar({
                   aria-valuemin={clampLimit(rule, key, 0)}
                   aria-valuemax={clampLimit(rule, key, 100)}
                   aria-valuenow={at}
-                  aria-valuetext={`${at}% of a budget`}
+                  aria-valuetext={`${at}% of budget`}
                   style={place}
                   onPointerDown={(e) => {
                     e.currentTarget.setPointerCapture(e.pointerId);

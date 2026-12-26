@@ -22,7 +22,7 @@ import { useWhen } from './useWhen';
 
 type Status = 'all' | ServiceAccountStatus;
 const STATUSES = [
-  { value: 'active', label: 'In use' },
+  { value: 'active', label: 'Active' },
   { value: 'revoked', label: 'Revoked' },
   { value: 'all', label: 'All statuses' },
 ] as const;
@@ -65,7 +65,7 @@ function BudgetsCard({ accounts, spend, onRetry }: { accounts: readonly ServiceA
       icon={Gauge}
       title="Spend against budget"
       finding={spend.ready ? describeWorkloadBudgets(rows.map((r) => ({ name: r.a.name, ...r }))) : null}
-      info="Each workload has its own monthly budget. When it is used up, its requests stop until next month."
+      info="Each workload has its own monthly spending limit. Requests are blocked once the limit is reached until the next billing cycle."
       testId="workload-budgets-card"
     >
       {spend.error ? (
@@ -210,7 +210,7 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
     try {
       await revokeServiceAccount(account.saId, 'admin_console_revocation');
       setToRevoke(null);
-      pushToast({ variant: 'success', title: `Revoked "${account.name}"`, description: 'Its requests are refused from now on.' });
+      pushToast({ variant: 'success', title: `Revoked "${account.name}"`, description: 'Requests from this workload will be rejected immediately.' });
       reload();
     } catch (err) {
       pushToast({ variant: 'error', title: 'Could not revoke workload', description: err instanceof Error ? err.message : 'Try again in a moment.' });
@@ -265,7 +265,7 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
               className="border-t border-line"
               scene={neverAny ? 'chart' : 'search'}
               title={neverAny ? 'No workloads yet' : query.trim() ? 'No workloads match your search' : 'No workloads with this status'}
-              detail={neverAny ? 'Let a build pipeline call models without a stored key, with its own monthly budget.' : undefined}
+              detail={neverAny ? 'Allow CI/CD pipelines to call models using federated workload identity with a dedicated monthly spending limit.' : undefined}
               action={
                 query.trim() ? (
                   <button type="button" onClick={() => setSearch('')} className="ledger-btn-secondary">
@@ -301,8 +301,8 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
                 <tr>
                   <Th>Workload</Th>
                   <Th>Team</Th>
-                  <Th>Signs in as</Th>
-                  <Th>Allowed addresses</Th>
+                  <Th>Federated identity</Th>
+                  <Th>Allowed IP ranges</Th>
                   <Th>This month</Th>
                   <Th>Last used</Th>
                   <Th align="right">Action</Th>
@@ -443,7 +443,8 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
           }
         >
           <p className="text-body text-mid">
-            Every pipeline that signs in as <strong className="font-semibold text-ink">{toRevoke.name}</strong> is refused from now on.
+            All pipelines authenticating as <strong className="font-semibold text-ink">{toRevoke.name}</strong> will lose access
+            immediately.
           </p>
         </Dialog>
       ) : null}

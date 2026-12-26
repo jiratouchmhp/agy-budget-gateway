@@ -148,16 +148,16 @@ export function belongsToSelectedUnit(
 }
 
 const inWords = (day: string, options: Intl.DateTimeFormatOptions) =>
-  new Intl.DateTimeFormat('en-GB', { ...options, timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`));
+  new Intl.DateTimeFormat('en-US', { ...options, timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`));
 
-/** "22 Dec". */
+/** "Dec 22". */
 export const shortDay = (day: string) => inWords(day, { day: 'numeric', month: 'short' });
-/** "Tuesday 22 December". */
+/** "Tuesday, December 22". */
 export const longDay = (day: string) => inWords(day, { weekday: 'long', day: 'numeric', month: 'long' });
 
 /** "10:28" in the organization's time zone. */
 export function clockTime(iso: string, timeZone: string): string {
-  return new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone }).format(new Date(iso));
+  return new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(new Date(iso));
 }
 
 /** A readable name for someone without an account in the console. */
@@ -208,16 +208,16 @@ const ADMIN_ACTION_LABELS: Readonly<Record<string, string>> = {
   'budget.policy_update': 'Budget cap updated',
   'budget.bulk_apply': 'Bulk budget updated',
   'budget.rebalance': 'Budget rebalanced',
-  'topup.create': 'Budget request created',
-  'topup.decide': 'Budget request decided',
-  'topup.emergency': 'Emergency budget granted',
-  'topup.cancel': 'Budget request canceled',
-  'topup.revoke': 'Budget grant revoked',
-  'user.create': 'Person added',
+  'topup.create': 'Budget top-up requested',
+  'topup.decide': 'Budget top-up decided',
+  'topup.emergency': 'Budget top-up granted',
+  'topup.cancel': 'Budget top-up canceled',
+  'topup.revoke': 'Budget top-up revoked',
+  'user.create': 'User added',
   'user.update': 'Account updated',
   'user.delete': 'Account removed',
   'user.revoke': 'Access revoked',
-  'user.bulk_assign': 'People reassigned',
+  'user.bulk_assign': 'Users reassigned',
   'team.create': 'Team created',
   'team.update': 'Team updated',
   'team.delete': 'Team removed',
@@ -229,10 +229,10 @@ const ADMIN_ACTION_LABELS: Readonly<Record<string, string>> = {
   'model.update': 'Model updated',
   'model.delete': 'Model removed',
   'idp.sync': 'Directory sync',
-  'idp.config_update': 'Sign-in settings updated',
-  'idp.source_create': 'Sign-in source added',
-  'idp.source_update': 'Sign-in source updated',
-  'idp.source_delete': 'Sign-in source removed',
+  'idp.config_update': 'SSO settings updated',
+  'idp.source_create': 'Identity provider added',
+  'idp.source_update': 'Identity provider updated',
+  'idp.source_delete': 'Identity provider removed',
   'idp.mapping_create': 'Group mapping added',
   'idp.mapping_update': 'Group mapping updated',
   'idp.mapping_delete': 'Group mapping removed',
@@ -260,7 +260,7 @@ export function formatAdminTargetType(targetType: string): string {
       return 'Budget request';
     case 'idp':
     case 'idp_source':
-      return 'Sign-in source';
+      return 'Identity provider';
     case 'bu':
       return 'Business unit';
     case 'org':

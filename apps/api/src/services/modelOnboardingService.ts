@@ -165,7 +165,7 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
     description:
-      'High-throughput 1P Gemini 4 Flash workhorse and default 90% auto-downgrade safety target on Vertex AI PAYG.',
+      'High-throughput Gemini 4 Flash model and default 90% budget fallback target on Vertex AI.',
   },
   {
     modelId: 'gemini-helium',
@@ -192,7 +192,7 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
     description:
-      'Fast 1P Gemini Helium Flash model for interactive coding, tool use, and high-throughput agentic workloads on Vertex AI PAYG.',
+      'Fast Gemini Helium Flash model for interactive coding, tool use, and high-throughput agentic workloads on Vertex AI.',
   },
   {
     modelId: 'gemini-4-neon',
@@ -219,7 +219,7 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
     description:
-      'Balanced 1P Gemini 4 Pro reasoning and agentic coding model served via keyless Vertex AI ADC.',
+      'Balanced Gemini 4 Pro reasoning and agentic coding model served via keyless Vertex AI authentication.',
   },
   {
     modelId: 'gemini-4-carbon',
@@ -246,7 +246,7 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
     description:
-      'Frontier 1P Gemini 4 orchestrator for multi-step repository planning and complex architectural synthesis.',
+      'Frontier Gemini 4 orchestrator for multi-step repository planning and complex architectural synthesis.',
   },
   {
     modelId: 'gemini-4-argon',
@@ -273,7 +273,7 @@ export const CURATED_MODEL_GARDEN_PRESETS: ModelGardenPreset[] = [
     longContextThreshold: 1_000_000,
     longContextMultiplier: 1.0,
     description:
-      'Frontier 1P Gemini 4 deep-reasoning model for long-horizon analysis and verification workflows.',
+      'Frontier Gemini 4 deep-reasoning model for long-horizon analysis and verification workflows.',
   },
 ];
 
@@ -878,7 +878,7 @@ export function verifyModelVerificationToken(
       valid: false,
       code: 'PREFLIGHT_TOKEN_EXPIRED',
       reason:
-        'Pre-flight verification token has expired (15-minute validity window). Re-run Test Connection before publishing.',
+        'Connection verification expired (valid for 15 minutes). Re-run the connection test before publishing.',
     };
   }
 
@@ -889,7 +889,7 @@ export function verifyModelVerificationToken(
         valid: false,
         code: 'PREFLIGHT_TOKEN_INVALID',
         reason:
-          'Pre-flight verification token is bound to an authenticated operator session. Re-run Test Connection.',
+          'Connection verification is bound to an authenticated session. Re-run the connection test.',
       };
     }
     const tokenSubBuf = Buffer.from(tokenActor, 'utf8');
@@ -902,7 +902,7 @@ export function verifyModelVerificationToken(
         valid: false,
         code: 'PREFLIGHT_TOKEN_INVALID',
         reason:
-          'Pre-flight verification token was issued to a different operator. Re-run Test Connection under your own session.',
+          'Connection verification was issued to a different operator. Re-run the connection test under your own session.',
       };
     }
   }
@@ -914,7 +914,7 @@ export function verifyModelVerificationToken(
       valid: false,
       code: 'PREFLIGHT_SPEC_MISMATCH',
       reason:
-        'Model routing parameters or bound credential changed after pre-flight verification. Re-run Test Connection for the current specification.',
+        'Model settings or bound credentials changed after verification. Re-run the connection test before publishing.',
     };
   }
 
@@ -1575,129 +1575,131 @@ export async function checkModelOnboardingReadiness(
   if (gatewayResult.mode === 'local') {
     checks.push({
       id: 'gateway_router',
-      label: 'LiteLLM OSS Gateway Router',
+      label: 'Gateway router',
       severity: 'critical',
       status: 'warn',
       latencyMs: 0,
-      detail: 'Local dev mode — routes run in memory (LITELLM_INTERNAL_URL is not configured).',
+      detail: 'Local dev mode — routes run in memory (remote gateway not configured).',
       remediation:
-        'Configure LITELLM_INTERNAL_URL and LITELLM_MASTER_KEY to enable live LiteLLM OSS dynamic model routing.',
+        'Configure the remote gateway URL and credentials in deployment settings to enable dynamic model routing.',
     });
   } else if (gatewayResult.detailedModels !== null) {
     const dbCount = gatewayResult.detailedModels.filter((m) => m.isDbModel).length;
+    const totalCount = gatewayResult.detailedModels.length;
     gatewayStoreModelInDb = gatewayResult.dbReadiness.storeModelInDb;
     checks.push({
       id: 'gateway_router',
-      label: 'LiteLLM OSS Gateway Router',
+      label: 'Gateway router',
       severity: 'critical',
       status: gatewayStoreModelInDb ? 'pass' : 'warn',
       latencyMs: gatewayResult.latencyMs,
       detail: gatewayStoreModelInDb
-        ? `LiteLLM OSS Gateway reachable (${gatewayResult.detailedModels.length} route(s) active, ${dbCount} DB-backed).`
-        : `LiteLLM OSS Gateway reachable (${gatewayResult.detailedModels.length} static route(s)), but DB-backed dynamic model storage was not confirmed${gatewayResult.dbReadiness.detail ? ` (${gatewayResult.dbReadiness.detail})` : ''}.`,
+        ? `Gateway reachable (${totalCount} ${totalCount === 1 ? 'route' : 'routes'} active, ${dbCount} dynamic).`
+        : `Gateway reachable (${totalCount} static ${totalCount === 1 ? 'route' : 'routes'}), but database-backed dynamic routing is not confirmed${gatewayResult.dbReadiness.detail ? ` (${gatewayResult.dbReadiness.detail})` : ''}.`,
       remediation: gatewayStoreModelInDb
         ? null
-        : 'Ensure general_settings.store_model_in_db: true, DATABASE_URL, and LITELLM_SALT_KEY are configured on the LiteLLM OSS Gateway.',
+        : 'Enable database-backed dynamic model storage and encryption keys in the gateway deployment configuration.',
     });
   } else if (gatewayResult.servedModels !== null) {
+    const servedCount = gatewayResult.servedModels.size;
     checks.push({
       id: 'gateway_router',
-      label: 'LiteLLM OSS Gateway Router',
+      label: 'Gateway router',
       severity: 'critical',
       status: 'warn',
       latencyMs: gatewayResult.latencyMs,
-      detail: `Gateway /v1/models reachable (${gatewayResult.servedModels.size} model(s)), but /model/info did not respond.`,
+      detail: `Gateway model list reachable (${servedCount} ${servedCount === 1 ? 'model' : 'models'}), but detailed route inspection did not respond.`,
       remediation:
-        'Verify LITELLM_MASTER_KEY permissions and ensure general_settings.store_model_in_db: true is enabled.',
+        'Verify gateway management credentials and ensure database-backed dynamic model storage is enabled.',
     });
   } else {
     checks.push({
       id: 'gateway_router',
-      label: 'LiteLLM OSS Gateway Router',
+      label: 'Gateway router',
       severity: 'critical',
       status: 'fail',
       latencyMs: gatewayResult.latencyMs,
-      detail: 'LiteLLM OSS Gateway is unreachable or rejected Control Plane authentication.',
+      detail: 'AI Gateway is unreachable or rejected console authentication.',
       remediation:
-        'Check LITELLM_INTERNAL_URL, LITELLM_MASTER_KEY, and Cloud Run IAM invoker binding.',
+        'Verify the gateway URL, management credentials, and service-to-service IAM permissions.',
     });
   }
 
-  // 2. Redis Policy Sync
+  // 2. Budget & Policy Sync
   if (services.budgetEngine.mode === 'local') {
     checks.push({
       id: 'redis_policy_sync',
-      label: 'Redis Policy & Model Sync',
+      label: 'Budget and policy sync',
       severity: 'critical',
       status: 'pass',
       latencyMs: redisResult.latencyMs,
-      detail: 'In-memory policy engine active (local dev mode — agy:model:* synced locally).',
+      detail: 'In-memory policy store active (local dev mode).',
       remediation: null,
     });
   } else if (redisResult.ok && services.budgetEngine.policiesSynced) {
     checks.push({
       id: 'redis_policy_sync',
-      label: 'Redis Policy & Model Sync',
+      label: 'Budget and policy sync',
       severity: 'critical',
       status: 'pass',
       latencyMs: redisResult.latencyMs,
-      detail: 'Memorystore Redis reachable; agy:model:* pricing and budget policies synced.',
+      detail: 'Policy store reachable; model pricing and budget policies synced.',
       remediation: null,
     });
   } else if (redisResult.ok) {
     checks.push({
       id: 'redis_policy_sync',
-      label: 'Redis Policy & Model Sync',
+      label: 'Budget and policy sync',
       severity: 'critical',
       status: 'warn',
       latencyMs: redisResult.latencyMs,
-      detail: 'Memorystore Redis reachable, but initial policy synchronization is still pending.',
-      remediation: 'Wait a few seconds for policy resync or inspect BudgetEngine logs.',
+      detail: 'Policy store reachable, but initial policy synchronization is still pending.',
+      remediation: 'Wait a few seconds for policy sync to finish or inspect budget engine logs.',
     });
   } else {
     checks.push({
       id: 'redis_policy_sync',
-      label: 'Redis Policy & Model Sync',
+      label: 'Budget and policy sync',
       severity: 'critical',
       status: 'fail',
       latencyMs: redisResult.latencyMs,
-      detail: `Memorystore Redis ping failed (${services.budgetEngine.lastRedisError ?? 'unreachable'}) — agy:model:* enforcement cannot sync.`,
+      detail: `Policy store unreachable (${services.budgetEngine.lastRedisError ?? 'connection failed'}) — budget enforcement cannot sync.`,
       remediation:
-        'Verify Memorystore Redis VPC connector, TLS CA certificate, and Redis AUTH credentials.',
+        'Verify VPC connectivity, TLS certificates, and authentication credentials for the budget policy store.',
     });
   }
 
-  // 3. Vertex AI ADC
+  // 3. Vertex AI Authentication
   if (defaultGcpProjectId && adcResult.token) {
     checks.push({
       id: 'vertex_ai_adc',
-      label: 'Vertex AI Keyless ADC',
+      label: 'Vertex AI authentication',
       severity: 'warning',
       status: 'pass',
       latencyMs: adcResult.latencyMs,
-      detail: `GCP ADC active for project '${defaultGcpProjectId}' (region default: ${defaultGcpRegion}).`,
+      detail: `Google Cloud keyless authentication active for project '${defaultGcpProjectId}' (default region: ${defaultGcpRegion}).`,
       remediation: null,
     });
   } else if (defaultGcpProjectId) {
     checks.push({
       id: 'vertex_ai_adc',
-      label: 'Vertex AI Keyless ADC',
+      label: 'Vertex AI authentication',
       severity: 'info',
       status: 'warn',
       latencyMs: adcResult.latencyMs,
-      detail: `GCP project '${defaultGcpProjectId}' configured; GCE metadata ADC unavailable in this local/non-GCE runtime.`,
+      detail: `Google Cloud project '${defaultGcpProjectId}' configured; metadata credentials unavailable in this local runtime.`,
       remediation:
-        'Run on Cloud Run/GCE with roles/aiplatform.user attached for keyless Vertex AI Model Garden access.',
+        'Run on Google Cloud with the Vertex AI User role attached for keyless Model Garden access.',
     });
   } else {
     checks.push({
       id: 'vertex_ai_adc',
-      label: 'Vertex AI Keyless ADC',
+      label: 'Vertex AI authentication',
       severity: 'info',
       status: 'warn',
       latencyMs: adcResult.latencyMs,
-      detail: 'GCP_PROJECT_ID is not set — specify an explicit Vertex Project when adding Model Garden models.',
-      remediation: 'Configure GCP_PROJECT_ID on the Control Plane and LiteLLM Gateway services.',
+      detail: 'Google Cloud project ID is not configured — specify an explicit Vertex AI project when adding Model Garden models.',
+      remediation: 'Configure the Google Cloud project ID in deployment settings for the console and gateway.',
     });
   }
 
@@ -1706,29 +1708,29 @@ export async function checkModelOnboardingReadiness(
   if (activeModelArmorMode === 'enforce_mask') {
     checks.push({
       id: 'model_armor_guardrail',
-      label: 'Model Armor SDP Guardrail',
+      label: 'Model Armor prompt protection',
       severity: 'info',
       status: 'pass',
-      detail: `Active in enforce_mask mode (template: ${opsSettings.modelArmorTemplateId}).`,
+      detail: `Active in mask and block mode (template: ${opsSettings.modelArmorTemplateId}).`,
       remediation: null,
     });
   } else if (activeModelArmorMode === 'observe_only') {
     checks.push({
       id: 'model_armor_guardrail',
-      label: 'Model Armor SDP Guardrail',
+      label: 'Model Armor prompt protection',
       severity: 'warning',
       status: 'warn',
-      detail: `Running in observe_only mode (template: ${opsSettings.modelArmorTemplateId}) — detections logged without masking.`,
-      remediation: 'Switch Model Armor to enforce_mask in Ops Settings before GA rollout.',
+      detail: `Running in monitor-only mode (template: ${opsSettings.modelArmorTemplateId}) — findings are logged without masking.`,
+      remediation: 'Switch Model Armor to mask and block mode in Guardrails before production rollout.',
     });
   } else {
     checks.push({
       id: 'model_armor_guardrail',
-      label: 'Model Armor SDP Guardrail',
+      label: 'Model Armor prompt protection',
       severity: 'warning',
       status: 'warn',
-      detail: 'Model Armor SDP guardrail is currently disabled.',
-      remediation: 'Enable Model Armor in Ops Settings to protect prompts across all onboarded models.',
+      detail: 'Model Armor prompt protection is currently disabled.',
+      remediation: 'Enable Model Armor in Guardrails to protect prompts across all onboarded models.',
     });
   }
 
@@ -1736,12 +1738,12 @@ export async function checkModelOnboardingReadiness(
   const allowManagedVaultApiKeys = Boolean(opsSettings.allowManagedVaultApiKeys);
   checks.push({
     id: 'credential_vault',
-    label: 'External Provider Credential Vault',
+    label: 'Provider credential vault',
     severity: 'info',
     status: 'pass',
     detail: allowManagedVaultApiKeys
-      ? 'GCP Secret Manager (agy-ext-*) + LiteLLM Encrypted Vault enabled (raw keys never stored in Control Plane DB).'
-      : 'Strict GCP Secret Manager Only mode active (managed vault raw API key uploads disabled by policy).',
+      ? 'Secret Manager references and managed encrypted vault enabled (raw keys are never stored in the console database).'
+      : 'Strict Secret Manager mode active (managed vault key uploads disabled by organization policy).',
     remediation: null,
   });
 
@@ -2255,7 +2257,7 @@ export async function discoverModelGardenCatalog(
       location,
       liveDiscoveryStatus: 'presets_only',
       liveDiscoveryMessage:
-        'GCP project ID is not configured — showing 1P Gemini offline fallback presets.',
+        'Google Cloud project ID is not configured — showing built-in Gemini fallback presets.',
       presets,
       dedicatedEndpoints,
       serviceUsageChecked: false,
@@ -2274,7 +2276,7 @@ export async function discoverModelGardenCatalog(
       location,
       liveDiscoveryStatus: 'presets_only',
       liveDiscoveryMessage:
-        'GCP ADC metadata token is unavailable in this environment — showing 1P Gemini offline fallback presets.',
+        'Google Cloud metadata credentials are unavailable in this environment — showing built-in Gemini fallback presets.',
       presets,
       dedicatedEndpoints,
       serviceUsageChecked: false,
@@ -2646,7 +2648,7 @@ export async function discoverModelGardenCatalog(
       consoleEnableUrl: merged.consoleEnableUrl,
       requiresDataSharingProvider,
       openSourceCategory: merged.openSourceCategory,
-      description: `Live discovered Vertex AI Model Garden MaaS model (${merged.publisher}).`,
+      description: `Serverless Vertex AI Model Garden model from ${merged.publisher}.`,
       isLiveDiscovered: true,
       resourceName: merged.resourceName,
     };
@@ -2715,7 +2717,7 @@ export async function discoverModelGardenCatalog(
         projectId,
         location,
         liveDiscoveryStatus: 'live',
-        liveDiscoveryMessage: `Live Vertex AI Model Garden wildcard discovery succeeded for project '${projectId}' across ${locationsToQuery.join(', ')}; discovered ${presets.length} MaaS ${presets.length === 1 ? 'model' : 'models'} across ${discoveredPublishers.length} ${discoveredPublishers.length === 1 ? 'publisher' : 'publishers'}.`,
+        liveDiscoveryMessage: `Discovered ${presets.length} Model Garden ${presets.length === 1 ? 'model' : 'models'} across ${discoveredPublishers.length} ${discoveredPublishers.length === 1 ? 'publisher' : 'publishers'} in project '${projectId}' (${locationsToQuery.join(', ')}).`,
         presets,
         dedicatedEndpoints,
         serviceUsageChecked: serviceUsageResult.checked,
@@ -2729,8 +2731,8 @@ export async function discoverModelGardenCatalog(
         liveDiscoveryStatus: 'presets_only',
         liveDiscoveryMessage:
           failureNotes.length > 0
-            ? `Live Vertex AI discovery fell back to 1P presets (${failureNotes.join(', ')}). Ensure roles/aiplatform.viewer is granted on project '${projectId}'.`
-            : `Live Vertex AI discovery could not reach aiplatform.googleapis.com — showing 1P Gemini offline fallback presets.`,
+            ? `Live Vertex AI discovery fell back to built-in presets (${failureNotes.join(', ')}). Ensure the Vertex AI Viewer role is granted on project '${projectId}'.`
+            : `Live Vertex AI discovery could not reach Vertex AI — showing built-in Gemini fallback presets.`,
         presets,
         dedicatedEndpoints,
         serviceUsageChecked: serviceUsageResult.checked,
@@ -3299,10 +3301,10 @@ export async function enableModelGardenModel(
       steps: [
         {
           id: 'enable_data_sharing',
-          label: 'Publisher Data-Sharing Consent',
+          label: 'Publisher data-sharing consent',
           status: 'fail',
           detail:
-            'Explicit administrator consent (confirmDataSharingConsent=true) is required before enabling publisher data sharing.',
+            'Administrator consent confirmation is required before enabling publisher data sharing.',
         },
       ],
       consoleEnableUrl,
@@ -3318,10 +3320,10 @@ export async function enableModelGardenModel(
       steps: [
         {
           id: 'management_policy',
-          label: 'In-App Model Garden Enablement Policy',
+          label: 'In-app Model Garden enablement policy',
           status: 'fail',
           detail:
-            'In-app Model Garden enablement is disabled on this deployment (ENABLE_MODEL_GARDEN_MANAGEMENT=false). Enable via Google Cloud Console or gcloud/curl.',
+            'In-app Model Garden enablement is disabled by deployment policy. Enable this model in Google Cloud Console or via CLI.',
         },
       ],
       consoleEnableUrl,
@@ -3338,14 +3340,14 @@ export async function enableModelGardenModel(
       steps: [
         {
           id: 'gcp_project',
-          label: 'GCP Project Resolution',
+          label: 'Google Cloud project resolution',
           status: 'fail',
-          detail: 'GCP_PROJECT_ID is not configured on this Control Plane.',
+          detail: 'Google Cloud project ID is not configured for this deployment.',
         },
       ],
       consoleEnableUrl,
       cliCommand: buildCli(),
-      message: 'Configure GCP_PROJECT_ID or pass projectId to enable Vertex AI Model Garden models.',
+      message: 'Configure a Google Cloud project ID to enable Vertex AI Model Garden models.',
     };
   }
 
@@ -3358,15 +3360,15 @@ export async function enableModelGardenModel(
       steps: [
         {
           id: 'gcp_adc_token',
-          label: 'GCP ADC Authentication',
+          label: 'Google Cloud authentication',
           status: 'fail',
-          detail: `Could not acquire Control Plane GCP ADC access token (${tokenRes.error ?? 'metadata server unreachable'}).`,
+          detail: `Could not acquire Google Cloud credentials (${tokenRes.error ?? 'metadata server unreachable'}).`,
         },
       ],
       consoleEnableUrl,
       cliCommand: buildCli(),
       message:
-        'Control Plane GCP ADC token is unavailable in this environment. Enable via Google Cloud Console or CLI command below.',
+        'Google Cloud credentials are unavailable in this environment. Enable via Google Cloud Console or the CLI command below.',
     };
   }
 
@@ -3561,9 +3563,9 @@ export async function enableModelGardenModel(
                 hasFailed = true;
                 steps.push({
                   id: 'enable_partner_service',
-                  label: 'Enable Partner Model Service',
+                  label: 'Enable partner model service',
                   status: 'fail',
-                  detail: `Partner service '${partnerServiceName}' LRO failed: ${pollRes.errorMessage}`,
+                  detail: `Enabling partner service '${partnerServiceName}' failed: ${pollRes.errorMessage}`,
                 });
               }
             }
@@ -3573,7 +3575,7 @@ export async function enableModelGardenModel(
             }
             steps.push({
               id: 'enable_partner_service',
-              label: 'Enable Partner Model Service',
+              label: 'Enable partner model service',
               status: 'pass',
               detail: `Enabled partner service '${partnerServiceName}' on project '${projectId}'.`,
             });
@@ -3586,9 +3588,9 @@ export async function enableModelGardenModel(
           hasPermissionDenied = true;
           steps.push({
             id: 'enable_partner_service',
-            label: 'Enable Partner Model Service',
+            label: 'Enable partner model service',
             status: 'fail',
-            detail: `Control Plane SA lacks serviceusage.services.enable for '${partnerServiceName}' (HTTP 403): ${rawText.slice(0, 220)}`,
+            detail: `The console service account lacks permission to enable partner services ('${partnerServiceName}'): ${rawText.slice(0, 220)}`,
           });
         } else if (
           res.status === 400 ||
@@ -3670,68 +3672,68 @@ export async function enableModelGardenModel(
             if (pollRes.ok) {
               steps.push({
                 id: 'enable_data_sharing',
-                label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+                label: `Enable ${input.enableDataSharingProvider} data sharing`,
                 status: 'pass',
-                detail: `Set PublisherModelConfig.dataSharingEnabledProvider='${input.enableDataSharingProvider}' for publishers/${publisher}/models/${modelSlug} (${location}).`,
+                detail: `Enabled ${input.enableDataSharingProvider} data sharing for ${publisher}/${modelSlug} (${location}).`,
               });
             } else if (pollRes.errorCode === 7 || pollRes.errorCode === 403) {
               hasPermissionDenied = true;
               steps.push({
                 id: 'enable_data_sharing',
-                label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+                label: `Enable ${input.enableDataSharingProvider} data sharing`,
                 status: 'fail',
-                detail: `Permission denied setting PublisherModelConfig: ${pollRes.errorMessage}`,
+                detail: `Permission denied updating publisher data-sharing settings: ${pollRes.errorMessage}`,
               });
             } else {
               hasFailed = true;
               steps.push({
                 id: 'enable_data_sharing',
-                label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+                label: `Enable ${input.enableDataSharingProvider} data sharing`,
                 status: 'fail',
-                detail: `setPublisherModelConfig LRO failed: ${pollRes.errorMessage}`,
+                detail: `Enabling publisher data sharing failed: ${pollRes.errorMessage}`,
               });
             }
           }
         } else {
           steps.push({
             id: 'enable_data_sharing',
-            label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+            label: `Enable ${input.enableDataSharingProvider} data sharing`,
             status: 'pass',
-            detail: `Set PublisherModelConfig.dataSharingEnabledProvider='${input.enableDataSharingProvider}' for publishers/${publisher}/models/${modelSlug} (${location}).`,
+            detail: `Enabled ${input.enableDataSharingProvider} data sharing for ${publisher}/${modelSlug} (${location}).`,
           });
         }
       } else if (res.status === 403) {
         hasPermissionDenied = true;
         steps.push({
           id: 'enable_data_sharing',
-          label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+          label: `Enable ${input.enableDataSharingProvider} data sharing`,
           status: 'fail',
-          detail: `Control Plane SA lacks aiplatform.endpoints.setPublisherModelConfig (HTTP 403): ${rawText.slice(0, 220)}`,
+          detail: `The console service account lacks permission to update publisher model settings: ${rawText.slice(0, 220)}`,
         });
       } else if (res.status === 400 || /FAILED_PRECONDITION/i.test(rawText)) {
         needsConsoleAction = true;
         steps.push({
           id: 'enable_data_sharing',
-          label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+          label: `Enable ${input.enableDataSharingProvider} data sharing`,
           status: 'warn',
-          detail: `Vertex AI returned precondition failure setting data sharing (HTTP ${res.status}): ${rawText.slice(0, 220)}`,
+          detail: `Vertex AI returned a precondition failure updating data sharing: ${rawText.slice(0, 220)}`,
         });
       } else {
         hasFailed = true;
         steps.push({
           id: 'enable_data_sharing',
-          label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+          label: `Enable ${input.enableDataSharingProvider} data sharing`,
           status: 'fail',
-          detail: `setPublisherModelConfig failed (HTTP ${res.status}): ${rawText.slice(0, 220)}`,
+          detail: `Enabling publisher data sharing failed (status ${res.status}): ${rawText.slice(0, 220)}`,
         });
       }
     } catch (err) {
       hasFailed = true;
       steps.push({
         id: 'enable_data_sharing',
-        label: `Enable ${input.enableDataSharingProvider} Data Sharing`,
+        label: `Enable ${input.enableDataSharingProvider} data sharing`,
         status: 'fail',
-        detail: `setPublisherModelConfig request failed: ${err instanceof Error ? err.message : 'network error'}`,
+        detail: `Enabling publisher data sharing failed: ${err instanceof Error ? err.message : 'network error'}`,
       });
     }
   }
@@ -3750,7 +3752,7 @@ export async function enableModelGardenModel(
     ok = false;
     status = 'permission_denied';
     message =
-      'Control Plane service account lacks required Model Garden enablement IAM permissions. Grant agyModelGardenEnabler custom role or use the Console link / CLI command.';
+      'The console service account lacks Model Garden enablement permissions. Grant the required IAM role or use the Console link or CLI command below.';
   } else if (needsConsoleAction) {
     ok = false;
     status = 'console_action_required';
@@ -4215,9 +4217,9 @@ export async function testProviderCredentialLive(
       latencyMs: Math.max(1, Date.now() - startedMs),
       maskedKeyPreview,
       message:
-        'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+        'Managed vault API keys are disabled by organization policy.',
       remediation:
-        'Use GCP Secret Manager (agy-ext-*) credentials or enable allowManagedVaultApiKeys in Ops Settings.',
+        'Use Secret Manager credentials or enable managed vault keys in Settings.',
     });
   }
 
@@ -4385,7 +4387,7 @@ export async function testProviderCredentialLive(
       latencyMs,
       maskedKeyPreview,
       discoveredUpstreamModels,
-      message: `Verified ${provider} API key (${maskedKeyPreview ?? 'masked'}) — ${discoveredUpstreamModels.length} upstream model(s) discovered.`,
+      message: `Verified ${provider} API key (${maskedKeyPreview ?? 'masked'}) — ${discoveredUpstreamModels.length} upstream ${discoveredUpstreamModels.length === 1 ? 'model' : 'models'} discovered.`,
       remediation: null,
     });
   } catch (err) {
@@ -4939,7 +4941,7 @@ export async function runModelCandidateLiveTest(
       latencyMs: readiness.checks.reduce((acc, c) => acc + (c.latencyMs ?? 0), 0),
       detail:
         readiness.overallStatus === 'completed'
-          ? 'LiteLLM OSS Gateway router and Redis policy sync are healthy.'
+          ? 'Gateway router and budget policy sync are healthy.'
           : 'Platform ready for model onboarding (local/non-blocking advisories present).',
       remediation: null,
     });
@@ -5003,10 +5005,10 @@ export async function runModelCandidateLiveTest(
 
   if (input.allowKeylessAuth && deploymentBackend !== 'openai_compatible_custom') {
     routeErrors.push(
-      'allowKeylessAuth is only permitted for openai_compatible_custom endpoints.',
+      'Keyless authentication is only supported for custom OpenAI-compatible endpoints.',
     );
     routeRemediation =
-      routeRemediation ?? 'Disable allowKeylessAuth or select openai_compatible_custom backend.';
+      routeRemediation ?? 'Disable keyless authentication or select a custom OpenAI-compatible endpoint.';
   }
 
   const effectiveRawApiBase =
@@ -5035,11 +5037,11 @@ export async function runModelCandidateLiveTest(
 
   if (input.inlineApiKey && opsSettings.allowManagedVaultApiKeys === false) {
     routeErrors.push(
-      'Inline API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+      'Inline API keys are disabled by organization policy.',
     );
     routeRemediation =
       routeRemediation ??
-      'Store the API key in GCP Secret Manager under agy-ext-* and reference it via credentialId.';
+      'Store the API key in Google Cloud Secret Manager and select a saved provider credential.';
   }
 
   const effectiveVertexProject =
@@ -5075,62 +5077,62 @@ export async function runModelCandidateLiveTest(
     if (services.litellmClient.isRemote && !effectiveVertexProject) {
       routeErrors.push('Vertex AI project ID is required for remote Model Garden routing.');
       routeRemediation =
-        routeRemediation ?? 'Specify vertexProject or configure GCP_PROJECT_ID on the Control Plane.';
+        routeRemediation ?? 'Specify a Vertex AI project ID or configure a default Google Cloud project in deployment settings.';
     }
   } else if (deploymentBackend === 'vertex_dedicated_endpoint') {
     if (!normalizeNullableString(input.vertexEndpointId)) {
-      routeErrors.push('vertexEndpointId is required for Vertex AI Dedicated Endpoint models.');
+      routeErrors.push('Vertex AI endpoint ID is required for Vertex AI Dedicated Endpoint models.');
       routeRemediation =
-        routeRemediation ?? 'Enter the Vertex AI Endpoint ID or full resource path from Model Garden.';
+        routeRemediation ?? 'Enter the Vertex AI endpoint ID or full resource path from Model Garden.';
     }
     if (services.litellmClient.isRemote && !effectiveVertexProject) {
       routeErrors.push('Vertex AI project ID is required for Vertex AI Dedicated Endpoint routing.');
       routeRemediation =
-        routeRemediation ?? 'Specify vertexProject or configure GCP_PROJECT_ID on the Control Plane.';
+        routeRemediation ?? 'Specify a Vertex AI project ID or configure a default Google Cloud project in deployment settings.';
     }
   } else if (deploymentBackend === 'external_provider_key') {
     if (!input.credentialId && !input.inlineApiKey) {
-      routeErrors.push('External provider models require either a saved credentialId or an inlineApiKey.');
+      routeErrors.push('External provider models require either a saved provider credential or a one-time API key.');
       routeRemediation =
-        routeRemediation ?? 'Bind a Provider Credential (GCP Secret Manager or Vault) before testing.';
+        routeRemediation ?? 'Bind a saved provider credential (Secret Manager or encrypted vault) before testing.';
     }
     if (input.provider === 'azure_openai' && !effectiveRawApiBase) {
-      routeErrors.push('Azure OpenAI models require an https:// apiBase resource URL.');
+      routeErrors.push('Azure OpenAI models require an HTTPS API base URL.');
       routeRemediation =
-        routeRemediation ?? 'Provide https://<resource-name>.openai.azure.com in apiBase.';
+        routeRemediation ?? 'Provide an https://<resource-name>.openai.azure.com API base URL.';
     }
     if (input.provider === 'aws_bedrock' && !normalizeNullableString(input.awsRegion)) {
-      routeErrors.push('AWS Bedrock models require an explicit awsRegion (e.g. us-east-1).');
+      routeErrors.push('AWS Bedrock models require an explicit AWS region (for example, us-east-1).');
       routeRemediation =
-        routeRemediation ?? 'Specify the AWS Bedrock region (e.g. us-east-1 or ap-southeast-1).';
+        routeRemediation ?? 'Specify the AWS Bedrock region (for example, us-east-1 or ap-southeast-1).';
     }
   } else if (deploymentBackend === 'openai_compatible_custom') {
     if (!effectiveRawApiBase) {
-      routeErrors.push('OpenAI-compatible custom models require an apiBase URL.');
+      routeErrors.push('Custom OpenAI-compatible models require an HTTPS API base URL.');
       routeRemediation =
         routeRemediation ?? 'Provide the custom OpenAI-compatible https:// endpoint URL.';
     }
     if (!input.allowKeylessAuth && !input.credentialId && !input.inlineApiKey) {
-      routeErrors.push('Custom OpenAI-compatible endpoints require a bound credentialId, inlineApiKey, or explicit allowKeylessAuth.');
+      routeErrors.push('Custom OpenAI-compatible endpoints require a saved provider credential, a one-time API key, or keyless authentication.');
       routeRemediation =
-        routeRemediation ?? 'Attach a Provider Credential, supply an inline API key, or enable allowKeylessAuth for internal VPC endpoints.';
+        routeRemediation ?? 'Attach a saved provider credential, supply a one-time API key, or enable keyless authentication for internal VPC endpoints.';
     }
   }
 
   if (routeErrors.length === 0) {
     checks.push({
       id: 'route_and_ssrf_safety',
-      label: 'Route & SSRF Safety Validation',
+      label: 'Route and endpoint safety',
       severity: 'critical',
       status: 'pass',
       latencyMs: Math.max(1, Date.now() - routeCheckStart),
-      detail: `Validated unique route '${canonicalModelId}', SSRF/DNS guards, zero env interpolations, and '${deploymentBackend}' parameters.`,
+      detail: 'Route ID, endpoint URL security checks, and backend configuration passed.',
       remediation: null,
     });
   } else {
     checks.push({
       id: 'route_and_ssrf_safety',
-      label: 'Route & SSRF Safety Validation',
+      label: 'Route and endpoint safety',
       severity: 'critical',
       status: 'fail',
       latencyMs: Math.max(1, Date.now() - routeCheckStart),
@@ -5146,10 +5148,10 @@ export async function runModelCandidateLiveTest(
   if (routeFailed) {
     checks.push({
       id: 'credential_and_iam_access',
-      label: 'Credential & IAM Access Verification',
+      label: 'Credential and IAM access',
       severity: 'critical',
       status: 'skipped',
-      detail: 'Skipped because route & SSRF safety validation failed.',
+      detail: 'Skipped because route and endpoint safety validation failed.',
       remediation: null,
     });
   } else if (!isExternalBackend) {
@@ -5159,34 +5161,34 @@ export async function runModelCandidateLiveTest(
     if (tokenRes.token) {
       checks.push({
         id: 'credential_and_iam_access',
-        label: 'Credential & IAM Access Verification',
+        label: 'Credential and IAM access',
         severity: 'critical',
         status: 'pass',
         latencyMs: credLatency,
-        detail: `Keyless GCP ADC verified for project '${effectiveVertexProject ?? 'default'}' (location: ${effectiveVertexLocation}).`,
+        detail: `Keyless Google Cloud authentication verified for project '${effectiveVertexProject ?? 'default'}' (location: ${effectiveVertexLocation}).`,
         remediation: null,
       });
     } else if (services.config.nodeEnv === 'production' || Boolean(services.oidcFetchImpl)) {
       checks.push({
         id: 'credential_and_iam_access',
-        label: 'Credential & IAM Access Verification',
+        label: 'Credential and IAM access',
         severity: 'critical',
         status: 'fail',
         latencyMs: credLatency,
-        detail: `GCP ADC metadata check failed: ${tokenRes.error ?? 'unavailable'}.`,
+        detail: `Google Cloud metadata authentication check failed: ${tokenRes.error ?? 'unavailable'}.`,
         remediation:
-          'Verify Cloud Run service account metadata access and IAM role roles/aiplatform.user.',
+          'Verify service account metadata access and the Vertex AI User IAM role.',
       });
     } else {
       checks.push({
         id: 'credential_and_iam_access',
-        label: 'Credential & IAM Access Verification',
+        label: 'Credential and IAM access',
         severity: 'critical',
         status: 'pass',
         latencyMs: credLatency,
         detail: services.litellmClient.isRemote
-          ? `Keyless GCP ADC configured for Vertex AI project '${effectiveVertexProject ?? 'default'}' (non-production dev/test mode — verified via Gateway probe).`
-          : `Keyless GCP ADC configured for '${effectiveVertexProject ?? 'local-dev'}' (local dev mode).`,
+          ? `Keyless Google Cloud authentication configured for Vertex AI project '${effectiveVertexProject ?? 'default'}' (non-production mode — verified via gateway check).`
+          : `Keyless Google Cloud authentication configured for '${effectiveVertexProject ?? 'local-dev'}' (local dev mode).`,
         remediation: null,
       });
     }
@@ -5196,17 +5198,17 @@ export async function runModelCandidateLiveTest(
       if (!boundCredential) {
         checks.push({
           id: 'credential_and_iam_access',
-          label: 'Credential & IAM Access Verification',
+          label: 'Credential and IAM access',
           severity: 'critical',
           status: 'fail',
           latencyMs: Math.max(1, Date.now() - credStart),
           detail: `Bound provider credential '${input.credentialId}' was not found.`,
-          remediation: 'Select an existing Provider Credential from the vault or create one first.',
+          remediation: 'Select an existing provider credential from the vault or create one first.',
         });
       } else if (boundCredential.status === 'disabled') {
         checks.push({
           id: 'credential_and_iam_access',
-          label: 'Credential & IAM Access Verification',
+          label: 'Credential and IAM access',
           severity: 'critical',
           status: 'fail',
           latencyMs: Math.max(1, Date.now() - credStart),
@@ -5216,12 +5218,12 @@ export async function runModelCandidateLiveTest(
       } else if (isCredentialExpired(boundCredential)) {
         checks.push({
           id: 'credential_and_iam_access',
-          label: 'Credential & IAM Access Verification',
+          label: 'Credential and IAM access',
           severity: 'critical',
           status: 'fail',
           latencyMs: Math.max(1, Date.now() - credStart),
           detail: `Bound credential '${boundCredential.name}' expired on ${boundCredential.expiresAt}.`,
-          remediation: 'Rotate the expired credential in Provider Credentials before onboarding.',
+          remediation: 'Rotate the expired credential in Provider keys before onboarding.',
         });
       } else if (boundCredential.storageMode === 'gcp_secret_manager') {
         const credTest = await testProviderCredentialLive(
@@ -5236,7 +5238,7 @@ export async function runModelCandidateLiveTest(
         );
         checks.push({
           id: 'credential_and_iam_access',
-          label: 'Credential & IAM Access Verification',
+          label: 'Credential and IAM access',
           severity: 'critical',
           status: credTest.ok ? 'pass' : 'fail',
           latencyMs: credTest.latencyMs,
@@ -5247,12 +5249,12 @@ export async function runModelCandidateLiveTest(
         if (opsSettings.allowManagedVaultApiKeys === false) {
           checks.push({
             id: 'credential_and_iam_access',
-            label: 'Credential & IAM Access Verification',
+            label: 'Credential and IAM access',
             severity: 'critical',
             status: 'fail',
             latencyMs: Math.max(1, Date.now() - credStart),
-            detail: 'LiteLLM Encrypted Vault credentials are disabled by enterprise policy.',
-            remediation: 'Use a GCP Secret Manager (agy-ext-*) credential or enable allowManagedVaultApiKeys.',
+            detail: 'Managed vault credentials are disabled by organization policy.',
+            remediation: 'Use a Secret Manager credential or enable managed vault keys in Settings.',
           });
         } else if (input.inlineApiKey) {
           const credTest = await testProviderCredentialLive(
@@ -5268,7 +5270,7 @@ export async function runModelCandidateLiveTest(
           );
           checks.push({
             id: 'credential_and_iam_access',
-            label: 'Credential & IAM Access Verification',
+            label: 'Credential and IAM access',
             severity: 'critical',
             status: credTest.ok ? 'pass' : 'fail',
             latencyMs: credTest.latencyMs,
@@ -5281,36 +5283,36 @@ export async function runModelCandidateLiveTest(
         ) {
           checks.push({
             id: 'credential_and_iam_access',
-            label: 'Credential & IAM Access Verification',
+            label: 'Credential and IAM access',
             severity: 'critical',
             status: 'pass',
             latencyMs: Math.max(1, Date.now() - credStart),
             detail: boundCredential.litellmCredentialName
-              ? `Bound reusable LiteLLM encrypted vault credential '${boundCredential.name}' (${boundCredential.litellmCredentialName}) ready for Through-Gateway verification.`
+              ? `Bound reusable encrypted vault credential '${boundCredential.name}' ready for gateway verification.`
               : `Bound encrypted vault credential '${boundCredential.name}' (${boundCredential.maskedKeyPreview ?? 'masked'}) is verified.`,
             remediation: null,
           });
         } else {
           checks.push({
             id: 'credential_and_iam_access',
-            label: 'Credential & IAM Access Verification',
+            label: 'Credential and IAM access',
             severity: 'critical',
             status: 'fail',
             latencyMs: Math.max(1, Date.now() - credStart),
             detail: `Bound encrypted vault credential '${boundCredential.name}' has status '${boundCredential.status}' and requires verification.`,
-            remediation: 'Verify the credential or provide an inlineApiKey to test upstream access.',
+            remediation: 'Verify the credential or provide a one-time API key to test upstream access.',
           });
         }
       } else {
         // gcp_adc_keyless bound to external backend
         checks.push({
           id: 'credential_and_iam_access',
-          label: 'Credential & IAM Access Verification',
+          label: 'Credential and IAM access',
           severity: 'critical',
           status: 'fail',
           latencyMs: Math.max(1, Date.now() - credStart),
-          detail: 'Keyless GCP ADC credentials cannot authenticate external provider endpoints.',
-          remediation: 'Bind a GCP Secret Manager (agy-ext-*) or LiteLLM Encrypted Vault credential.',
+          detail: 'Keyless Google Cloud authentication cannot authenticate external provider endpoints.',
+          remediation: 'Bind a Secret Manager or encrypted vault provider credential.',
         });
       }
     } else if (input.inlineApiKey) {
@@ -5402,14 +5404,14 @@ export async function runModelCandidateLiveTest(
       ) {
         checks.push({
           id: 'live_inference_smoke_test',
-          label: 'Live Inference Smoke Test',
+          label: 'Live inference check',
           severity: 'critical',
           status: 'fail',
           latencyMs: Math.max(1, Date.now() - smokeStart),
           detail:
-            'Saved LiteLLM Encrypted Vault credential is not registered in LiteLLM /credentials and cannot be decrypted by the Control Plane.',
+            'Saved encrypted vault credential is not registered in the gateway credential store and cannot be decrypted by the console.',
           remediation:
-            'Provide the provider key once in inlineApiKey, re-create the credential on a LiteLLM gateway supporting /credentials, or use a reusable GCP Secret Manager (agy-ext-*) credential.',
+            'Provide the provider API key once, recreate the credential on a gateway supporting reusable vault credentials, or use a Secret Manager credential.',
         });
       } else {
         let candidatePayload: LiteLlmRegisterModelPayload | null = null;
@@ -5500,11 +5502,11 @@ export async function runModelCandidateLiveTest(
               };
               checks.push({
                 id: 'live_inference_smoke_test',
-                label: 'Live Inference Smoke Test',
+                label: 'Live inference check',
                 severity: 'critical',
                 status: 'pass',
                 latencyMs: gwProbe.latencyMs,
-                detail: `Through-Gateway ${detectedWireProtocol} probe succeeded (HTTP ${gwProbe.httpStatus}, ${gwProbe.latencyMs} ms, ${gwProbe.usageMetadata.inputTokens} in / ${gwProbe.usageMetadata.outputTokens} out tokens${gwProbe.streamVerified ? ', streaming verified' : ''}).`,
+                detail: `Gateway live inference check succeeded (${gwProbe.latencyMs} ms, ${gwProbe.usageMetadata.inputTokens} input / ${gwProbe.usageMetadata.outputTokens} output tokens${gwProbe.streamVerified ? ', streaming verified' : ''}).`,
                 remediation: null,
               });
             } else {
@@ -5543,7 +5545,7 @@ export async function runModelCandidateLiveTest(
               latencyMs: Math.max(1, Date.now() - smokeStart),
               detail: `Through-Gateway probe threw an upstream error: ${safeErr}`,
               remediation:
-                'Verify LiteLLM OSS Gateway reachability, provider credentials, and upstream timeout settings.',
+                'Verify AI Gateway reachability, provider credentials, and upstream timeout settings.',
             });
           }
 
@@ -5575,10 +5577,10 @@ export async function runModelCandidateLiveTest(
                 severity: 'critical',
                 status: 'fail',
                 latencyMs: Math.max(1, Date.now() - smokeStart),
-                detail: `Failed to register ephemeral probe route on legacy LiteLLM OSS Gateway: ${errMsg}`,
+                detail: `Failed to register temporary test route on AI Gateway: ${errMsg}`,
                 remediation: isDbDisabled
-                  ? 'Enable general_settings.store_model_in_db: true and configure DATABASE_URL + LITELLM_SALT_KEY on the LiteLLM OSS Gateway.'
-                  : 'Check LiteLLM OSS Gateway logs, model parameters, and master key permissions.',
+                  ? 'Enable database-backed dynamic model storage and encryption keys on the AI Gateway.'
+                  : 'Check AI Gateway logs, model parameters, and management key permissions.',
               });
             }
 
@@ -5619,11 +5621,11 @@ export async function runModelCandidateLiveTest(
                   };
                   checks.push({
                     id: 'live_inference_smoke_test',
-                    label: 'Live Inference Smoke Test',
+                    label: 'Live inference check',
                     severity: 'critical',
                     status: 'pass',
                     latencyMs: liveRes.latencyMs,
-                    detail: `Live ${detectedWireProtocol} probe succeeded via LiteLLM OSS Gateway (HTTP ${liveRes.httpStatus}, ${liveRes.latencyMs} ms, ${liveRes.usageMetadata.inputTokens} in / ${liveRes.usageMetadata.outputTokens} out tokens).`,
+                    detail: `Gateway live inference check succeeded (${liveRes.latencyMs} ms, ${liveRes.usageMetadata.inputTokens} input / ${liveRes.usageMetadata.outputTokens} output tokens).`,
                     remediation: null,
                   });
                 } else {
@@ -5660,7 +5662,7 @@ export async function runModelCandidateLiveTest(
                   latencyMs: Math.max(1, Date.now() - smokeStart),
                   detail: `Live inference smoke test threw an upstream error: ${safeErr}`,
                   remediation:
-                    'Verify LiteLLM OSS Gateway reachability, provider credentials, and upstream timeout settings.',
+                    'Verify AI Gateway reachability, provider credentials, and upstream timeout settings.',
                 });
               } finally {
                 if (tempKeyHash) {
@@ -5680,14 +5682,14 @@ export async function runModelCandidateLiveTest(
       // Production MUST NOT pass Check 4 or mint verification tokens without a real remote Gateway!
       checks.push({
         id: 'live_inference_smoke_test',
-        label: 'Live Inference Smoke Test',
+        label: 'Live inference check',
         severity: 'critical',
         status: 'fail',
         latencyMs: 0,
         detail:
-          'Offline simulated pre-flight is disabled in production (LITELLM_INTERNAL_URL is not configured).',
+          'Offline simulated verification is disabled in production (remote AI Gateway is not configured).',
         remediation:
-          'Configure LITELLM_INTERNAL_URL and LITELLM_MASTER_KEY on the Control Plane to run live Through-Gateway verification.',
+          'Configure the remote gateway URL and credentials in deployment settings to run live gateway verification.',
       });
     } else if (
       isExternalBackend &&
@@ -5797,11 +5799,11 @@ export async function runModelCandidateLiveTest(
         );
         checks.push({
           id: 'live_inference_smoke_test',
-          label: 'Live Inference Smoke Test',
+          label: 'Live inference check',
           severity: 'critical',
           status: 'pass',
           latencyMs: Math.max(1, Date.now() - localStart),
-          detail: `Local dev mode — validated ${detectedWireProtocol} LiteLLM routing payload for '${canonicalModelId}' (live inference runs when LITELLM_INTERNAL_URL is configured).`,
+          detail: `Local development mode — validated routing configuration for '${canonicalModelId}' (live inference runs when a remote gateway is configured).`,
           remediation: null,
         });
       } catch (err) {
@@ -5830,10 +5832,12 @@ export async function runModelCandidateLiveTest(
 
   if (opsSettings.modelArmorMode === 'disabled') {
     hasGovWarning = true;
-    govNotes.push('Model Armor SDP is disabled.');
+    govNotes.push('Model Armor prompt protection is disabled.');
   } else {
+    const modeLabel =
+      opsSettings.modelArmorMode === 'enforce_mask' ? 'mask and block' : 'monitor only';
     govNotes.push(
-      `Model Armor SDP (${opsSettings.modelArmorMode}) covers '${detectedWireProtocol}' traffic via Gateway callback.`,
+      `Model Armor (${modeLabel}) inspects traffic to this model automatically through the gateway.`,
     );
   }
 
@@ -5860,27 +5864,27 @@ export async function runModelCandidateLiveTest(
 
   if (boundaries.egressBoundary === 'external_egress') {
     govNotes.push(
-      'External Egress: prompts leave the GCP VPC perimeter and spend reconciliation uses gateway_estimated_only (separate vendor billing).',
+      'External egress: prompts leave the Google Cloud perimeter and spend uses gateway estimates (billed separately by the vendor).',
     );
     if (!input.complianceAcknowledged) {
       hasGovWarning = true;
-      govNotes.push('Compliance sign-off (complianceAcknowledged) will be required before publishing.');
+      govNotes.push('External egress compliance acknowledgement is required before publishing.');
     }
   } else {
-    govNotes.push('In-perimeter GCP Vertex AI routing with Cloud Billing Export reconciliation.');
+    govNotes.push('In-perimeter Vertex AI routing with Cloud Billing Export reconciliation.');
   }
 
   checks.push({
     id: 'governance_and_finops_readiness',
-    label: 'Governance, DLP & FinOps Readiness',
+    label: 'Governance and FinOps readiness',
     severity: hasGovWarning ? 'warning' : 'info',
     status: hasGovWarning ? 'warn' : 'pass',
     latencyMs: Math.max(1, Date.now() - govStart),
     detail: govNotes.join(' '),
     remediation: hasGovWarning
       ? boundaries.egressBoundary === 'external_egress' && !input.complianceAcknowledged
-        ? 'Confirm External Egress & separate vendor billing compliance acknowledgement before publishing.'
-        : 'Enable Model Armor SDP and maintain at least one enabled Flash model for 90% auto-downgrade.'
+        ? 'Confirm external egress and separate vendor billing compliance acknowledgement before publishing.'
+        : 'Enable Model Armor and maintain at least one enabled Flash model for 90% auto-downgrade.'
       : null,
   });
 

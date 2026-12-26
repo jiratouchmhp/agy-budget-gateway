@@ -55,16 +55,16 @@ function Trend({ person, trends, failed }: { person: DirectoryPerson; trends: Tr
     );
   }
   if (values || failed || person.monthlySpendUsd <= 0) {
-    return <span className="text-caption text-muted">{failed && person.monthlySpendUsd > 0 ? 'Not loaded' : 'No use yet'}</span>;
+    return <span className="text-caption text-muted">{failed && person.monthlySpendUsd > 0 ? 'Not loaded' : 'No spend'}</span>;
   }
   return <Skeleton className="h-7 w-[84px]" />;
 }
 
 const STATUS_CHIPS: Record<BudgetStatus, { tone: Tone; icon?: LucideIcon; label: string }> = {
-  healthy: { tone: 'good', icon: Check, label: 'Fine' },
-  alert: { tone: 'warn', label: 'Close to cap' },
-  downgraded: { tone: 'hot', icon: ArrowDownRight, label: 'Cheaper model' },
-  blocked: { tone: 'bad', icon: Ban, label: 'Stopped' },
+  healthy: { tone: 'good', icon: Check, label: 'On track' },
+  alert: { tone: 'warn', label: 'Near limit' },
+  downgraded: { tone: 'hot', icon: ArrowDownRight, label: 'Downgraded' },
+  blocked: { tone: 'bad', icon: Ban, label: 'Limit reached' },
 };
 
 function PersonStatus({ person, capUsageByScopeId }: { person: DirectoryPerson; capUsageByScopeId: ReadonlyMap<string, number> }) {
@@ -81,7 +81,7 @@ function PersonStatus({ person, capUsageByScopeId }: { person: DirectoryPerson; 
       ) : person.userStatus === 'suspended' ? (
         <Chip tone="warn">Suspended</Chip>
       ) : (
-        <Chip>Left the company</Chip>
+        <Chip>Offboarded</Chip>
       )}
       {above ? <span className={cn('text-caption font-medium', above.toneClass)}>{above.label}</span> : null}
       {person.identityConflict ? (
@@ -98,7 +98,7 @@ export type ClientPosture = 'device' | 'mtls' | 'key';
 const POSTURE_BADGES: Record<ClientPosture, { label: string; title: string; tone: Tone; icon: LucideIcon }> = {
   device: {
     label: 'Device proof',
-    title: 'Signed workstation device proof-of-possession',
+    title: 'Verified workstation device binding',
     tone: 'good',
     icon: ShieldCheck,
   },
@@ -191,7 +191,7 @@ export function PeopleTable({
           <Th {...sortable('name_asc', 'asc')}>Person</Th>
           {hideTeamColumn ? null : <Th className={NOT_PHONE}>Team</Th>}
           <Th className={WIDE_ONLY}>Role</Th>
-          <Th className={NOT_PHONE}>This month</Th>
+          <Th className={NOT_PHONE}>Daily trend</Th>
           <Th align="right" className={WIDE_ONLY} {...sortable('spend_desc', 'desc')}>
             Spend
           </Th>
@@ -282,7 +282,7 @@ export function PeopleTable({
               <td>
                 <p className="mb-1.5 text-caption whitespace-nowrap text-muted">
                   <span className={NARROW_ONLY}>{spend} · </span>
-                  {uncapped ? 'No cap' : `${formatPercentWhole(usedPercent(p))} of ${formatCapMoney(p.effectiveLimitUsd)}`}
+                  {uncapped ? 'Uncapped' : `${formatPercentWhole(usedPercent(p))} of ${formatCapMoney(p.effectiveLimitUsd)}`}
                 </p>
                 <CapMeter
                   usedPct={uncapped ? null : usedPercent(p)}

@@ -162,7 +162,7 @@ export function DraftCheck({
       setTestedSpec(specKey);
       setNowMs(Date.now());
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'The check could not run.');
+      setError(err instanceof Error ? err.message : 'Could not run connection check.');
       setTestedSpec(null);
     } finally {
       setTesting(false);
@@ -183,13 +183,13 @@ export function DraftCheck({
       setInlineApiKey('');
       pushToast({
         variant: 'success',
-        title: stage === 'active' ? `${model.displayName} is now on for everyone` : `${model.displayName} is now on for the pilot`,
+        title: stage === 'active' ? `${model.displayName} enabled for all users` : `${model.displayName} enabled for pilot teams`,
       });
       setResult(null);
       setTestedSpec(null);
       await onTurnedOn();
     } catch (err) {
-      pushToast({ variant: 'error', title: 'Could not turn on the model', description: err instanceof Error ? err.message : 'Please try again.' });
+      pushToast({ variant: 'error', title: 'Could not enable model', description: err instanceof Error ? err.message : 'Please try again.' });
     } finally {
       setSaving(false);
     }
@@ -200,12 +200,12 @@ export function DraftCheck({
       <div className="flex flex-wrap items-center gap-3">
         <IconTile icon={ClipboardCheck} tone="warn" />
         <div className="min-w-0 flex-1 basis-44">
-          <p className="text-body font-semibold text-ink">Check this draft to turn it on</p>
-          <p className="text-mid">Tests routing, credentials, and a real answer through the gateway.</p>
+          <p className="text-body font-semibold text-ink">Verify draft before publishing</p>
+          <p className="text-mid">Tests routing, credentials, and a live model response through the gateway.</p>
         </div>
         <button type="button" disabled={testing} onClick={() => void check()} className="ledger-btn-secondary">
           <RefreshCw className={cn('size-3.5', testing && 'animate-spin')} aria-hidden="true" />
-          {testing ? 'Checking…' : 'Run the check'}
+          {testing ? 'Checking…' : 'Run connection check'}
         </button>
       </div>
 
@@ -233,14 +233,14 @@ export function DraftCheck({
           <div className="flex flex-wrap items-center justify-between gap-2">
             {passed && expiresAt ? (
               <Chip tone="good" icon={Clock} className="font-mono-tabular">
-                Verified · Good for {formatCountdown(remainingSec)}
+                Verified · Valid for {formatCountdown(remainingSec)}
               </Chip>
             ) : expired ? (
               <Chip tone="warn" icon={Clock}>
-                Verification expired — run the check again
+                Verification expired — re-run connection check
               </Chip>
             ) : stale ? (
-              <Chip tone="warn">Settings changed — run the check again</Chip>
+              <Chip tone="warn">Settings changed — re-run connection check</Chip>
             ) : null}
           </div>
           <ul className="anim-fade divide-y divide-line rounded-xl border border-line bg-card">
@@ -273,11 +273,11 @@ export function DraftCheck({
       {passed ? (
         <div className="anim-fade space-y-3 border-t border-line pt-3">
           <Segmented
-            label="Who can use it"
+            label="Access scope"
             value={stage}
             onChange={setStage}
             options={[
-              { id: 'active', label: 'Everyone' },
+              { id: 'active', label: 'All users' },
               { id: 'pilot', label: 'Pilot teams' },
             ]}
           />
@@ -303,7 +303,7 @@ export function DraftCheck({
               </div>
             ) : (
               <p className="text-caption font-medium text-warn">
-                No teams exist yet. Choose Everyone or create a team before starting a pilot.
+                No teams exist yet. Select All users or create a team before starting a pilot.
               </p>
             )
           ) : null}
@@ -321,7 +321,7 @@ export function DraftCheck({
             onClick={() => void turnOn()}
             className="ledger-btn-secondary border-plot text-plot"
           >
-            {saving ? 'Turning on…' : stage === 'active' ? 'Turn on for everyone' : 'Turn on for pilot teams'}
+            {saving ? 'Enabling…' : stage === 'active' ? 'Enable for all users' : 'Enable for pilot teams'}
           </button>
         </div>
       ) : null}

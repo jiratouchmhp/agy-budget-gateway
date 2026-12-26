@@ -22,39 +22,39 @@ export function formatExactMoney(
   });
 }
 
-/** Formats a date as "22 December" in the organization's time zone. */
+/** Formats a date as "December 22" in the organization's time zone. */
 export function formatHumanDate(isoOrDate: string | null | undefined, timeZone?: string): string {
   if (!isoOrDate) return 'Not set';
   const normalized = isoOrDate.length === 10 ? `${isoOrDate}T00:00:00Z` : isoOrDate;
   const d = new Date(normalized);
   if (Number.isNaN(d.getTime())) return isoOrDate;
   try {
-    return new Intl.DateTimeFormat('en-GB', {
-      day: 'numeric',
+    return new Intl.DateTimeFormat('en-US', {
       month: 'long',
+      day: 'numeric',
       timeZone: isoOrDate.length === 10 ? 'UTC' : (timeZone || 'UTC'),
     }).format(d);
   } catch {
-    return new Intl.DateTimeFormat('en-GB', {
-      day: 'numeric',
+    return new Intl.DateTimeFormat('en-US', {
       month: 'long',
+      day: 'numeric',
       timeZone: 'UTC',
     }).format(d);
   }
 }
 
-/** Formats a date and time as "22 Dec, 10:28" in the organization's time zone. */
+/** Formats a date and time as "Dec 22, 10:28" in the organization's time zone. */
 export function formatHumanDateTime(iso: string | null | undefined, timeZone?: string): string {
   if (!iso) return 'Not recorded';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   try {
-    const datePart = new Intl.DateTimeFormat('en-GB', {
-      day: 'numeric',
+    const datePart = new Intl.DateTimeFormat('en-US', {
       month: 'short',
+      day: 'numeric',
       timeZone: timeZone || 'UTC',
     }).format(d);
-    const timePart = new Intl.DateTimeFormat('en-GB', {
+    const timePart = new Intl.DateTimeFormat('en-US', {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
@@ -136,27 +136,22 @@ export function sanitizePlainText(raw: string): string {
     .replace(/\bPlane\s*C\b/gi, 'admin changes')
     .replace(/\bMTD\b/g, 'this month')
     .replace(/\bEOM\b/g, 'month end')
-    .replace(/\bP50\b/g, 'median')
+    .replace(/\bP50\b/g, 'typical')
+    .replace(/\bP95\b/g, 'slowest 5%')
+    .replace(/\bP99\b/g, 'slowest 1%')
     .replace(/\bP90\b/g, '90th percentile')
     .replace(/\bP10\b/g, '10th percentile')
-    .replace(/\bOTLP\b/g, 'client telemetry')
-    .replace(/\bRedis\b/gi, 'live limits')
+    .replace(/\bOTLP\b/g, 'editor telemetry')
+    .replace(/\bLiteLLM\b/gi, 'gateway proxy')
+    .replace(/\bRedis\b/gi, 'rate-limit store')
     .replace(/\bDPoP\b/g, 'secure connection')
     .replace(/\bRFC\s+\d+\b/g, 'standard')
-    .replace(/\bBU\b/g, 'unit')
-    .replace(/\bBUs\b/g, 'units')
+    .replace(/\bBU\b/g, 'business unit')
+    .replace(/\bBUs\b/g, 'business units')
     .replace(/\b1\s+requests\b/g, '1 request')
     .replace(/\bprovisioned\b/gi, 'with access')
-    .replace(/\btop-ups\b/gi, 'budget increases')
-    .replace(/\btop-up\b/gi, 'budget increase')
-    .replace(/\bhard[- ]stop\b/gi, 'cap stop')
-    .replace(/\bdowngrad(e|ed|es|ing)\b/gi, (_, suffix: string) =>
-      suffix === 'ed'
-        ? 'moved to a cheaper model'
-        : suffix === 'ing'
-          ? 'moving to a cheaper model'
-          : 'move to a cheaper model',
-    );
+    .replace(/(?<!\bbudget\s)\btop-ups\b/gi, 'budget top-ups')
+    .replace(/(?<!\bbudget\s)\btop-up\b/gi, 'budget top-up');
 }
 
 export type { SavingsPart };

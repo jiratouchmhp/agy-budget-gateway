@@ -26,12 +26,14 @@ interface StatusTagProps {
   tone: TagTone;
   mono?: boolean;
   icon?: LucideIcon;
+  title?: string;
   className?: string;
 }
 
-export function StatusTag({ label, tone, mono = false, icon: Icon, className }: StatusTagProps) {
+export function StatusTag({ label, tone, mono = false, icon: Icon, title, className }: StatusTagProps) {
   return (
     <span
+      title={title}
       className={cn(
         'inline-flex min-h-[22px] items-center gap-1 rounded-full px-2 py-[3px] text-caption font-semibold whitespace-nowrap',
         mono && 'font-mono-tabular',
@@ -50,11 +52,11 @@ export function BudgetStatusTag({ status }: { status: BudgetStatus }) {
     case 'healthy':
       return <StatusTag label="On track" tone="healthy" />;
     case 'alert':
-      return <StatusTag label="Near cap" tone="alert" />;
+      return <StatusTag label="Near limit" tone="alert" />;
     case 'downgraded':
-      return <StatusTag label="Cheaper model" tone="downgraded" />;
+      return <StatusTag label="Downgraded" tone="downgraded" />;
     case 'blocked':
-      return <StatusTag label="Stopped at cap" tone="blocked" />;
+      return <StatusTag label="Limit reached" tone="blocked" />;
   }
 }
 
@@ -98,7 +100,7 @@ export function BudgetDecisionTag({
     code.includes('SUSPENDED') ||
     code.includes('OFFBOARDED')
   ) {
-    return <StatusTag label="Not allowed" tone="alert" />;
+    return <StatusTag label="Denied by policy" tone="alert" />;
   }
 
   if (httpStatus === 429) {
@@ -112,20 +114,20 @@ export function BudgetDecisionTag({
     if (isUpstreamRateLimit) {
       return <StatusTag label="Provider rate limit" tone="alert" />;
     }
-    return <StatusTag label="Stopped at cap" tone="blocked" />;
+    return <StatusTag label="Blocked (limit)" tone="blocked" />;
   }
 
   if (typeof httpStatus === 'number' && httpStatus >= 500) {
-    return <StatusTag label={`Provider error (${httpStatus})`} tone="blocked" mono />;
+    return <StatusTag label="Provider error" title={`Status ${httpStatus}`} tone="blocked" />;
   }
 
   switch (decision) {
     case 'ALLOW':
       return <StatusTag label="Allowed" tone="healthy" />;
     case 'DOWNGRADE':
-      return <StatusTag label="Cheaper model" tone="downgraded" />;
+      return <StatusTag label="Downgraded" tone="downgraded" />;
     case 'BLOCK':
-      return <StatusTag label="Stopped at cap" tone="blocked" />;
+      return <StatusTag label="Blocked (limit)" tone="blocked" />;
   }
 }
 
@@ -143,7 +145,7 @@ export function ModelArmorVerdictTag({ verdict }: { verdict: ModelArmorVerdict }
 export function TopUpStatusTag({ status }: { status: TopUpStatus }) {
   switch (status) {
     case 'pending':
-      return <StatusTag label="Waiting" tone="alert" />;
+      return <StatusTag label="Pending" tone="alert" />;
     case 'approved':
       return <StatusTag label="Approved" tone="healthy" />;
     case 'rejected':
@@ -167,16 +169,16 @@ export function UserStatusTag({ status }: { status: UserStatus }) {
 export function ReconciliationStatusTag({ status }: { status: ReconciliationStatus }) {
   switch (status) {
     case 'RECONCILED':
-      return <StatusTag label="Matched" tone="healthy" />;
+      return <StatusTag label="Reconciled" tone="healthy" />;
     case 'PENDING_BILLING_EXPORT':
-      return <StatusTag label="Waiting for billing export" tone="neutral" />;
+      return <StatusTag label="Export pending" tone="neutral" />;
     case 'RATE_DRIFT_REVIEW':
-      return <StatusTag label="Rate difference" tone="alert" />;
+      return <StatusTag label="Rate variance" tone="alert" />;
     case 'MISSING_BILLING_DATA':
-      return <StatusTag label="Missing billing data" tone="blocked" />;
+      return <StatusTag label="Missing export" tone="blocked" />;
     case 'QUERY_FAILED':
-      return <StatusTag label="Could not check" tone="blocked" />;
+      return <StatusTag label="Check failed" tone="blocked" />;
     case 'NOT_CONFIGURED':
-      return <StatusTag label="Billing export not set up" tone="neutral" />;
+      return <StatusTag label="Not configured" tone="neutral" />;
   }
 }

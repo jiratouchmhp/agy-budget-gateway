@@ -178,7 +178,7 @@ function NameCard({
   return (
     <Card icon={Tag} title="Name" className="[--i:1]">
       <div className={FIELDS}>
-        <Field id={ids.name} label="Name people see">
+        <Field id={ids.name} label="Display name">
           <input
             id={ids.name}
             data-testid="wiz-display-name"
@@ -192,7 +192,7 @@ function NameCard({
         <Field
           id={ids.tier}
           label="Tier"
-          info="Groups models by price and ability. Budgets and the cheaper model use it."
+          info="Groups models by pricing and capability tier for budget and downgrade routing."
         >
           <select
             id={ids.tier}
@@ -210,7 +210,7 @@ function NameCard({
         <Field
           id={ids.model}
           label="Model ID"
-          info="The lowercase ID that Antigravity and laptops use to ask for this model."
+          info="Lowercase identifier used by Antigravity and workstations to request this model."
           note={note}
           className="sm:col-span-2"
         >
@@ -308,7 +308,7 @@ function EndpointFields({ wizard }: { wizard: ModelWizard }) {
               strokeWidth={1.75}
               aria-hidden="true"
             />
-            {discovering ? 'Looking…' : 'Find endpoints'}
+            {discovering ? 'Discovering…' : 'Discover endpoints'}
           </button>
         }
       >
@@ -759,10 +759,10 @@ export function ConnectionStep({ wizard }: { wizard: ModelWizard }) {
       <StepTitle
         title={
           sourceChoice === 'vertex_model_garden_maas'
-            ? 'Which model?'
+            ? 'Model and connection'
             : sourceChoice === 'vertex_dedicated_endpoint'
-              ? 'Which endpoint?'
-              : 'Which provider?'
+              ? 'Endpoint and connection'
+              : 'Provider and connection'
         }
       />
       {sourceChoice === 'vertex_model_garden_maas' ? <GardenFields wizard={wizard} /> : null}

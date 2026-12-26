@@ -14,7 +14,7 @@ import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
 import { Table, Th } from '../ui/Table';
-import { formatCount } from '../viz';
+import { formatCount, formatMoney } from '../viz';
 import { RequestCharts } from './RequestCharts';
 import {
   REQUEST_RESULT_OPTIONS,
@@ -36,15 +36,9 @@ import { FilterSelect, ResultChip, SearchBox } from './parts';
 
 type RequestQuickFilter = 'all' | 'over_1usd' | 'over_100k';
 
-const QUICK_FILTER_OPTIONS: ReadonlyArray<{ id: RequestQuickFilter; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'over_1usd', label: '>$1' },
-  { id: 'over_100k', label: '>100k tokens' },
-];
-
 const AUTH_METHOD_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: '', label: 'All sign-in methods' },
-  { value: 'phase1_portal', label: 'Key' },
+  { value: 'phase1_portal', label: 'Static API key' },
   { value: 'phase2_broker', label: 'Secure connection' },
   { value: 'phase2_loopback', label: 'Local sign-in' },
   { value: 'mtls_cert', label: 'Device certificate' },
@@ -297,7 +291,11 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                 testId="costs-requests-quick-filter"
                 value={quickFilter}
                 onChange={setQuickFilter}
-                options={QUICK_FILTER_OPTIONS}
+                options={[
+                  { id: 'all', label: 'All' },
+                  { id: 'over_1usd', label: `>${formatMoney(1)}` },
+                  { id: 'over_100k', label: '>100k tokens' },
+                ]}
               />
               <FilterSelect
                 testId="costs-requests-provider-filter"
@@ -394,13 +392,13 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
               <thead>
                 <tr>
                   <Th>Time</Th>
-                  <Th>Person</Th>
+                  <Th>User</Th>
                   <Th>Model</Th>
-                  <Th>Result</Th>
+                  <Th>Outcome</Th>
                   <Th align="right">Tokens</Th>
                   <Th align="right">Cost</Th>
-                  <Th align="right">Time taken</Th>
-                  <Th align="right">Details</Th>
+                  <Th align="right">Latency</Th>
+                  <Th align="right">Trace</Th>
                 </tr>
               </thead>
               <tbody>
@@ -447,7 +445,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                       </td>
                       <td className="text-right font-mono-tabular whitespace-nowrap">
                         {formatTokenCount(ev.inputTokens + ev.outputTokens + ev.thinkingTokens)}
-                        {ev.cachedInputTokens > 0 ? <span className="block text-caption text-muted">{formatTokenCount(ev.cachedInputTokens)} from cache</span> : null}
+                        {ev.cachedInputTokens > 0 ? <span className="block text-caption text-muted">{formatTokenCount(ev.cachedInputTokens)} cached</span> : null}
                       </td>
                       <td className="text-right font-mono-tabular font-semibold whitespace-nowrap text-secondary-ink">{formatMoneyRequest(ev.estimatedUsd)}</td>
                       <td className="text-right font-mono-tabular whitespace-nowrap text-mid">{formatLatency(ev.latencyMs)}</td>
@@ -461,7 +459,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                           }}
                           className="ledger-btn-secondary ledger-btn-sm"
                         >
-                          Timeline
+                          View trace
                         </button>
                       </td>
                     </tr>

@@ -151,7 +151,7 @@ export function AvailabilityBudgetCard({
       return `**${avail}** availability across **${formatCount(summary.totalRequests)}** requests (${windowLabel}) with zero server errors.`;
     }
     if (summary.availabilityPct >= targetPct) {
-      return `**${avail}** availability meets the **${targetPct.toFixed(1)}%** target with **${formatPercent(budgetRemaining ?? 0, 1)}** error budget left.`;
+      return `**${avail}** availability meets the **${targetPct.toFixed(1)}%** target with **${formatPercent(budgetRemaining ?? 0, 1)}** error budget remaining.`;
     }
     return `**${avail}** availability is below the **${targetPct.toFixed(1)}%** target (**${formatCount(summary.error5xxCount)}** server errors).`;
   }, [summary, targetPct, budgetRemaining, windowLabel]);
@@ -170,7 +170,7 @@ export function AvailabilityBudgetCard({
       tone={summary && summary.totalRequests > 0 ? budgetTone : 'blue'}
       title={`Availability & error budget${where}`}
       finding={!error ? finding : null}
-      info={`Daily successful-request share compared against the ${targetPct.toFixed(1)}% availability target over ${windowLabel}. Only 5xx server failures consume error budget.`}
+      info={`Daily successful-request share compared against the ${targetPct.toFixed(1)}% availability target over ${windowLabel}. Only server errors consume error budget.`}
       testId="health-availability-budget-card"
       action={
         summary && summary.totalRequests > 0 && budgetRemaining !== null ? (
@@ -178,7 +178,7 @@ export function AvailabilityBudgetCard({
             <Chip tone={budgetTone}>
               {budgetRemaining <= 0
                 ? 'Error budget exhausted'
-                : `Error budget ${formatPercent(budgetRemaining, 1)} left`}
+                : `Error budget: ${formatPercent(budgetRemaining, 1)} remaining`}
             </Chip>
           </span>
         ) : undefined

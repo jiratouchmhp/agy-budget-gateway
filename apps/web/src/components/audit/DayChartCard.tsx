@@ -50,7 +50,7 @@ export function DayChartCard({
   return (
     <Card span={span} wide icon={ChartColumn} title={title} finding={error ? null : finding} info={info} action={action}>
       {error ? (
-        <LoadError what="The chart" detail={error} onRetry={onRetry} />
+        <LoadError what={title} detail={error} onRetry={onRetry} />
       ) : loading && days.length === 0 ? (
         <Skeleton className="w-full" style={{ height: height + 40 }} />
       ) : (

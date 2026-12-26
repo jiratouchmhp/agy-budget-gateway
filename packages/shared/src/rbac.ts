@@ -64,24 +64,24 @@ export interface RolePermissionMatrixEntry extends RolePermissionEntry {
 
 export const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
   org_admin:
-    'Full organization governance: Org/BU/Team structure, budgets, model catalog, vault, guardrails, IdP sync, and SOC/admin audit.',
+    'Full organization administration across business units, teams, budgets, model catalog, provider credentials, guardrails, identity provider sync, and all audit logs.',
   bu_admin:
-    'Manages teams, users, caps, top-ups, and SOC/admin audit within own Business Unit; read-only models, settings, and IdP.',
+    'Manages teams, users, budget limits, budget top-up requests, and audit logs within their assigned business unit, with read-only access to models, settings, and identity configuration.',
   team_manager:
-    'Views own team spend, edits member caps (non-self), approves team top-ups, manages devices/keys, and runs gateway simulator.',
+    'Views team spend, sets budget limits for other team members, approves team budget top-up requests, manages team devices and keys, and runs model tests.',
   finops_viewer:
-    'Organization-wide read-only FinOps analytics, spend ledgers, and system health; no budget edits, prompt bodies, or admin audit.',
+    'Organization-wide read-only access to cost analytics, spend reports, and system health. Cannot modify budgets or view prompt content and admin activity logs.',
   security_auditor:
-    'Organization-wide read-only audit access to Plane B SOC Prompt Audit (with case triage), Plane A FinOps/Tool audit, Plane C Admin Audit, RBAC matrix, and system health; strictly no mutating privileges.',
+    'Organization-wide audit access across prompt security findings (including case triage), spend and tool logs, admin activity logs, role permissions, and system health. Cannot modify budgets, users, policies, or models.',
   developer:
-    'Self-serve Developer Portal access for personal virtual keys/devices, quota tracking, model catalog viewing, and top-up requests.',
+    'Self-service access to personal spend and usage, API keys and devices, available models, and budget top-up requests.',
 };
 
 export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
   {
     role: 'org_admin',
-    label: 'Org Admin',
-    scope: 'Full Organization',
+    label: 'Organization admin',
+    scope: 'Entire organization',
     summary: ROLE_DESCRIPTIONS.org_admin,
     description: ROLE_DESCRIPTIONS.org_admin,
     canViewOrgAndFinops: true,
@@ -127,8 +127,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
   },
   {
     role: 'bu_admin',
-    label: 'BU Admin',
-    scope: 'Own Business Unit',
+    label: 'Business unit admin',
+    scope: 'Assigned business unit',
     summary: ROLE_DESCRIPTIONS.bu_admin,
     description: ROLE_DESCRIPTIONS.bu_admin,
     canViewOrgAndFinops: true,
@@ -174,8 +174,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
   },
   {
     role: 'team_manager',
-    label: 'Team Manager',
-    scope: 'Own Team',
+    label: 'Team manager',
+    scope: 'Assigned team',
     summary: ROLE_DESCRIPTIONS.team_manager,
     description: ROLE_DESCRIPTIONS.team_manager,
     canViewOrgAndFinops: true,
@@ -221,8 +221,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
   },
   {
     role: 'finops_viewer',
-    label: 'FinOps Viewer',
-    scope: 'Full Organization (Read-Only)',
+    label: 'FinOps viewer',
+    scope: 'Entire organization (read-only)',
     summary: ROLE_DESCRIPTIONS.finops_viewer,
     description: ROLE_DESCRIPTIONS.finops_viewer,
     canViewOrgAndFinops: true,
@@ -268,8 +268,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
   },
   {
     role: 'security_auditor',
-    label: 'Security Auditor',
-    scope: 'Full Organization (Audit Read-Only & SOC Triage)',
+    label: 'Security auditor',
+    scope: 'Entire organization (audit and case triage)',
     summary: ROLE_DESCRIPTIONS.security_auditor,
     description: ROLE_DESCRIPTIONS.security_auditor,
     canViewOrgAndFinops: true,
@@ -316,7 +316,7 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
   {
     role: 'developer',
     label: 'Developer',
-    scope: 'Own Account',
+    scope: 'Personal account',
     summary: ROLE_DESCRIPTIONS.developer,
     description: ROLE_DESCRIPTIONS.developer,
     canViewOrgAndFinops: false,
@@ -387,32 +387,32 @@ export const SEGREGATION_OF_DUTIES_RULES: Array<{
 }> = [
   {
     id: 'no_self_cap_editing',
-    title: 'No self-cap editing',
+    title: 'No self-budget editing',
     description:
-      'BU Admins cannot edit their own Business Unit cap or personal user cap; Team Managers cannot edit their own team cap or personal user cap.',
+      'Business unit admins cannot edit their own business unit or personal budget caps; team managers cannot edit their own team or personal budget caps.',
   },
   {
     id: 'no_self_approval_or_emergency_topup',
-    title: 'No self-approval or self-emergency top-up',
+    title: 'No self-approval or self-granted budget top-ups',
     description:
-      'No user may approve their own top-up request, and BU Admins cannot issue emergency top-ups to their own Business Unit or personal user account.',
+      'Users cannot approve their own budget top-up requests, and business unit admins cannot grant emergency budget top-ups to their own business unit or personal account.',
   },
   {
     id: 'last_org_admin_protection',
-    title: 'Last Org Admin protection',
+    title: 'Last organization admin protection',
     description:
-      'The final active Org Admin cannot be demoted, suspended, or offboarded, preventing accidental loss of organization-level administrative access.',
+      'The last active organization admin cannot be demoted, suspended, or offboarded, preventing accidental lockout from organization administration.',
   },
   {
     id: 'anti_escalation_and_bu_boundary',
-    title: 'Anti-escalation & Business Unit boundary',
+    title: 'Privilege boundary enforcement',
     description:
-      'BU Admins cannot create, edit, reset passwords for, or offboard Org Admin users or any users outside their own Business Unit.',
+      'Business unit admins cannot create, edit, reset passwords for, or offboard organization admins or users outside their assigned business unit.',
   },
   {
     id: 'security_auditor_read_only_separation',
-    title: 'Security Auditor read-only separation',
+    title: 'Security auditor read-only separation',
     description:
-      'Security Auditors have organization-wide visibility across Plane B SOC Prompt Audit (with case triage), Plane A FinOps/Tool audit, Plane C Admin Audit, RBAC matrix, and system health, but are strictly prohibited from mutating budgets, users, policies, models, IdP configs, keys, devices, or top-up approvals.',
+      'Security auditors have organization-wide visibility across prompt security findings (with case triage), spend and tool logs, admin activity logs, role permissions, and system health, but cannot modify budgets, users, policies, models, identity provider settings, keys, devices, or budget top-up approvals.',
   },
 ];

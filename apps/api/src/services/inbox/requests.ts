@@ -23,7 +23,6 @@ import {
   canSeeRequests,
   DAY_MS,
   explainCannotDecide,
-  firstNameOf,
   fmtMoney,
   formatDayMonth,
   getScopeLiveMonthlySpendUsd,
@@ -137,7 +136,7 @@ function buildRequestItem(
 
   const targetName = resolveScopeDisplayName(ctx, req.scopeType, req.scopeId, req.scopeName);
   const amountStr = fmtMoney(ctx.opsSettings, req.requestedUsd);
-  const title = `${targetName} asks for ${amountStr}`;
+  const title = `${targetName} requested ${amountStr}`;
 
   const utilRounded = Math.round(snap?.utilPct ?? 0);
   const isBlocked = snap?.status === 'blocked' || Boolean(snap?.dailyBlocked);
@@ -145,19 +144,19 @@ function buildRequestItem(
 
   let detail: string;
   if (snap?.dailyBlocked && snap.status !== 'blocked') {
-    detail = 'Stopped at the daily cap';
+    detail = 'Daily limit reached';
   } else if (isBlocked) {
-    detail = `Stopped at ${Math.max(100, utilRounded)}% of the cap`;
+    detail = `Limit reached at ${Math.max(100, utilRounded)}%`;
   } else if (isDowngraded) {
-    detail = `On a cheaper model at ${utilRounded}% of the cap`;
+    detail = `Fallback model active at ${utilRounded}% of limit`;
   } else if (!snap?.policy || snap.policy.monthlyUncapped) {
     detail = `${fmtMoney(ctx.opsSettings, snap?.spendUsd ?? 0)} spent this month`;
   } else if (req.scopeType === 'team') {
-    detail = `Team at ${utilRounded}% of cap`;
+    detail = `Team at ${utilRounded}% of limit`;
   } else if (req.scopeType === 'bu') {
-    detail = `Unit at ${utilRounded}% of cap`;
+    detail = `Business unit at ${utilRounded}% of limit`;
   } else {
-    detail = `At ${utilRounded}% of the cap`;
+    detail = `At ${utilRounded}% of limit`;
   }
 
   const actions: InboxAction[] = evalRes.allowed
@@ -250,13 +249,13 @@ export async function getRequestItemDetail(
   const targetName = resolveScopeDisplayName(ctx, req.scopeType, req.scopeId, req.scopeName);
   const amountStr = fmtMoney(ctx.opsSettings, req.requestedUsd);
   const dayWord = req.durationDays === 1 ? 'day' : 'days';
-  const headline = `${targetName} asks for ${amountStr} for ${req.durationDays} ${dayWord}`;
+  const headline = `${targetName} requested ${amountStr} for ${req.durationDays} ${dayWord}`;
 
   const facts: InboxFact[] = [];
   const requester = ctx.userById.get(req.requesterUserId);
   if (req.scopeType !== 'user' || req.requesterUserId !== req.scopeId) {
     facts.push({
-      label: 'Asked by',
+      label: 'Requested by',
       value: requester
         ? `${requester.displayName} (${requester.email})`
         : req.requesterName || req.requesterEmail,
@@ -268,27 +267,27 @@ export async function getRequestItemDetail(
   facts.push({
     label: 'Spent this month',
     value: uncapped
-      ? `${fmtMoney(ctx.opsSettings, spendUsd)} (no monthly cap)`
+      ? `${fmtMoney(ctx.opsSettings, spendUsd)} (uncapped)`
       : `${fmtMoney(ctx.opsSettings, spendUsd)} of ${fmtMoney(ctx.opsSettings, effLimitUsd)} (${Math.round(snap?.utilPct ?? 0)}%)`,
   });
 
-  // Compute "If you approve" effects: cap change, parent room, and whether work resumes
+  // Compute "If you approve" effects: limit change, parent headroom, and model access after approval
   const untilDate = formatDayMonth(
     new Date(ctx.now.getTime() + req.durationDays * DAY_MS).toISOString(),
     ctx.timeZone,
   );
   const capLabel =
     req.scopeType === 'user'
-      ? `Personal cap until ${untilDate}`
+      ? `Personal limit until ${untilDate}`
       : req.scopeType === 'team'
-        ? `Team cap until ${untilDate}`
-        : `Unit cap until ${untilDate}`;
+        ? `Team limit until ${untilDate}`
+        : `Business unit limit until ${untilDate}`;
 
   const effects: InboxEffect[] = [
     {
       label: capLabel,
-      before: uncapped ? 'No cap' : fmtMoney(ctx.opsSettings, effLimitUsd),
-      after: uncapped ? 'No cap' : fmtMoney(ctx.opsSettings, effLimitUsd + req.requestedUsd),
+      before: uncapped ? 'Uncapped' : fmtMoney(ctx.opsSettings, effLimitUsd),
+      after: uncapped ? 'Uncapped' : fmtMoney(ctx.opsSettings, effLimitUsd + req.requestedUsd),
     },
   ];
 
@@ -345,21 +344,21 @@ export async function getRequestItemDetail(
       };
       let afterText: string;
       if (roomLeft <= 0) {
-        afterText = `No room left — ${parent.name} is already at its ${fmtMoney(ctx.opsSettings, parentLimit)} cap`;
+        afterText = `Budget exhausted — ${parent.name} has reached its ${fmtMoney(ctx.opsSettings, parentLimit)} limit`;
       } else if (roomLeft < req.requestedUsd) {
-        afterText = `${fmtMoney(ctx.opsSettings, roomLeft)} of ${fmtMoney(ctx.opsSettings, parentLimit)} (less than the ${amountStr} asked for)`;
+        afterText = `${fmtMoney(ctx.opsSettings, roomLeft)} of ${fmtMoney(ctx.opsSettings, parentLimit)} (less than the ${amountStr} requested)`;
       } else {
         afterText = `${fmtMoney(ctx.opsSettings, roomLeft)} of ${fmtMoney(ctx.opsSettings, parentLimit)}`;
       }
       effects.push({
-        label: `Room left in the ${parent.name} budget`,
+        label: `Remaining ${parent.name} budget`,
         before: null,
         after: afterText,
       });
     }
   }
 
-  // Work resumes on
+  // Model access after approval
   const newCap = effLimitUsd + req.requestedUsd;
   const newUtil = uncapped ? 0 : computeUtilizationPct(spendUsd, newCap, false);
   const hardStopPct = snap?.policy?.hardStopPct ?? 100;
@@ -367,23 +366,23 @@ export async function getRequestItemDetail(
 
   let resumesText: string;
   if (blockedParentName) {
-    resumesText = `Still stopped until the ${blockedParentName} budget is raised`;
+    resumesText = `Remains paused until ${blockedParentName} budget is increased`;
   } else if (!uncapped && newUtil >= hardStopPct) {
-    resumesText = 'Still stopped at the cap — this amount does not cover spend so far';
+    resumesText = 'Remains paused at limit — this amount does not cover current spend';
   } else if (!uncapped && newUtil >= downgradePct && ctx.opsSettings.autoDowngradeEnabled) {
-    resumesText = 'A cheaper model until spend drops below the switch threshold';
+    resumesText = 'Fallback model until spend is below the threshold';
   } else if (downgradedParentName && ctx.opsSettings.autoDowngradeEnabled) {
-    resumesText = `A cheaper model while ${downgradedParentName} is near its cap`;
+    resumesText = `Fallback model while ${downgradedParentName} is near its limit`;
   } else if (req.scopeType === 'user') {
-    resumesText = `the model ${firstNameOf(targetName)} asked for`;
+    resumesText = 'Requested model restored';
   } else if (req.scopeType === 'team') {
-    resumesText = 'the models the team asks for';
+    resumesText = 'Team’s requested models restored';
   } else {
-    resumesText = 'the models the unit asks for';
+    resumesText = 'Business unit’s requested models restored';
   }
 
   effects.push({
-    label: 'Work resumes on',
+    label: 'Model access after approval',
     before: null,
     after: resumesText,
   });
@@ -396,7 +395,7 @@ export async function getRequestItemDetail(
     daily,
     dailyTitle: 'Last 14 days',
     breakdown,
-    breakdownTitle: 'Where it went this month',
+    breakdownTitle: 'Spend by model',
     effects,
     effectsTitle: 'If you approve',
     records: [],

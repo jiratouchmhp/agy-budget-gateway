@@ -32,9 +32,9 @@ const STAGES: ReadonlyArray<{
   title: string;
   text: string;
 }> = [
-  { id: 'pilot', icon: Users, title: 'A few teams', text: 'Try it with the teams you choose.' },
-  { id: 'active', icon: Globe, title: 'Everyone', text: 'All teams can use it right away.' },
-  { id: 'draft', icon: FileText, title: 'Nobody yet', text: 'Save it as a draft and turn it on later.' },
+  { id: 'pilot', icon: Users, title: 'Pilot teams', text: 'Limit initial rollout to selected teams.' },
+  { id: 'active', icon: Globe, title: 'All users', text: 'Available to all teams immediately.' },
+  { id: 'draft', icon: FileText, title: 'Draft', text: 'Save as a draft and enable later.' },
 ];
 
 function PilotTeams({ wizard }: { wizard: ModelWizard }) {
@@ -54,8 +54,8 @@ function PilotTeams({ wizard }: { wizard: ModelWizard }) {
   return (
     <Card
       icon={Users}
-      title="Teams in the pilot"
-      finding={`**${form.pilotTeamIds.length} of ${teams.length}** chosen. Other teams cannot use the model yet.`}
+      title="Pilot teams"
+      finding={`**${form.pilotTeamIds.length} of ${teams.length}** selected. Other teams cannot use this model yet.`}
       testId="pilot-teams-selector"
       action={
         teams.length > 6 ? (
@@ -80,8 +80,8 @@ function PilotTeams({ wizard }: { wizard: ModelWizard }) {
       {shown.length === 0 ? (
         <p className="text-small text-mid">
           {teams.length === 0
-            ? 'No teams are available to select for a pilot. Choose Everyone, save as a draft, or create a team first.'
-            : 'No team matches.'}
+            ? 'No teams are available for a pilot. Select All users, save as a draft, or create a team first.'
+            : 'No matching teams.'}
         </p>
       ) : (
         <div className="-mr-2 grid max-h-52 grid-cols-1 gap-2 overflow-y-auto p-px pr-2 sm:grid-cols-2">
@@ -155,8 +155,9 @@ function Review({ wizard }: { wizard: ModelWizard }) {
   const { form, external, credential, sources } = wizard;
   const dedicated = form.sourceChoice === 'vertex_dedicated_endpoint';
   const keyless = external && form.provider === 'custom_openai' && form.allowKeylessAuth;
+  const project = form.vertexProject.trim() || sources.readiness?.defaultGcpProjectId || '';
   return (
-    <Card icon={FileText} title="What will be added" testId="model-wizard-review-summary" className="[--i:3]">
+    <Card icon={FileText} title="Configuration summary" testId="model-wizard-review-summary" className="[--i:3]">
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <ReviewTile
           mark={form.provider}
@@ -181,15 +182,15 @@ function Review({ wizard }: { wizard: ModelWizard }) {
             <ReviewTile
               icon={KeyRound}
               tone="good"
-              label="Sign-in"
+              label="Authentication"
               value="Keyless (internal VPC)"
               lines={['No API key header sent']}
             />
           ) : (
             <ReviewTile
               icon={KeyRound}
-              label="Sign-in"
-              value={credential?.name ?? 'The chosen key'}
+              label="Authentication"
+              value={credential?.name ?? 'Selected key'}
               lines={[credential?.secretManagerRef || credential?.maskedKeyPreview || 'Hidden']}
             />
           )
@@ -197,44 +198,42 @@ function Review({ wizard }: { wizard: ModelWizard }) {
           <ReviewTile
             icon={KeyRound}
             tone="good"
-            label="Sign-in"
-            value="The gateway’s own account"
-            lines={[
-              `Project ${form.vertexProject.trim() || sources.readiness?.defaultGcpProjectId || 'of the gateway'}`,
-            ]}
+            label="Authentication"
+            value="Gateway service account"
+            lines={[project ? `Project ${project}` : 'Default gateway project']}
           />
         )}
         <ReviewTile
           icon={CreditCard}
           tone={external ? 'warn' : 'good'}
-          label="Data and bill"
+          label="Data residency and billing"
           value={external ? 'Leaves Google Cloud' : 'Stays in Google Cloud'}
-          lines={[external ? 'Billed by the provider, estimated here' : 'On your Google Cloud bill']}
+          lines={[external ? 'Billed by provider (estimated here)' : 'Included on Google Cloud billing']}
         />
         <ReviewTile
           icon={CircleDollarSign}
-          label="Price for 1M tokens"
+          label="Pricing per 1M tokens"
           value={`${formatModelRate(priceOf(form.inputUsd))} in, ${formatModelRate(priceOf(form.outputUsd))} out`}
-          lines={[`At 90% of a budget: ${cheaperLabel(wizard)}`]}
+          lines={[`At 90% budget: ${cheaperLabel(wizard)}`]}
         />
         <ReviewTile
           icon={Users}
-          label="Who can use it"
+          label="Access"
           value={accessLabel(wizard)}
-          lines={[wizard.check.passed ? 'Checks passed' : wizard.check.expired ? 'Verification expired' : 'Checks have not passed']}
+          lines={[wizard.check.passed ? 'Checks passed' : wizard.check.expired ? 'Verification expired' : 'Checks not passed']}
         />
       </div>
     </Card>
   );
 }
 
-/** Step 5: who gets the model, and a last look at everything. */
+/** Step 5: who gets the model, and a final review. */
 export function AccessStep({ wizard }: { wizard: ModelWizard }) {
   const { form, setForm, check, external, isDraft, publishError, jumpTo } = wizard;
   const { passed, expired, summary } = check;
   return (
     <div data-testid="model-wizard-panel-5" className="space-y-4">
-      <StepTitle title="Who can use it?" />
+      <StepTitle title="Rollout and access" />
 
       {publishError ? (
         <Notice icon={AlertCircle} testId="model-wizard-publish-error">
@@ -265,12 +264,12 @@ export function AccessStep({ wizard }: { wizard: ModelWizard }) {
           <span className="font-mono-tabular text-small font-medium text-good">{summary.detail}</span>
         ) : (
           <button type="button" onClick={() => jumpTo(4)} className="ledger-btn-secondary ledger-btn-sm">
-            Back to the checks
+            Back to checks
           </button>
         )}
       </div>
 
-      <ChoiceGroup label="Who can use the model" className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <ChoiceGroup label="Model rollout scope" className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         {STAGES.map((stage, i) => (
           <ChoiceCard
             key={stage.id}

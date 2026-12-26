@@ -149,7 +149,7 @@ export function ToolTableCard({
   const pagedScope = sortedScope.slice((safeScopePage - 1) * subPageSize, safeScopePage * subPageSize);
 
   const { totalTools, totalPages } = data.tablePagination;
-  const scopeTabLabel = data.scope.scopeType === 'team' ? 'People' : data.scope.scopeType === 'bu' ? 'Teams' : 'Units';
+  const scopeTabLabel = data.scope.scopeType === 'team' ? 'Users' : data.scope.scopeType === 'bu' ? 'Teams' : 'Business units';
   const none = (text: string, columns: number) => (
     <tr>
       <td colSpan={columns} className="!py-8 text-center text-muted">
@@ -162,8 +162,8 @@ export function ToolTableCard({
     <Card
       flush
       icon={Table2}
-      title="All figures"
-      finding={category === 'all' ? null : `Only **${formatToolCategoryLabel(category)}**.`}
+      title="Tool usage breakdown"
+      finding={category === 'all' ? null : `Filtered to **${formatToolCategoryLabel(category)}**.`}
       action={
         can.canViewFinopsAndToolAudit ? (
           <Link to={{ page: 'costs', view: 'tools' }} className={linkClass}>
@@ -188,28 +188,28 @@ export function ToolTableCard({
         <div className="flex flex-wrap items-center gap-2">
           <SearchField value={search} onChange={(q) => onFilter({ q: q || undefined })} label="Filter tools or MCP servers" placeholder="Find a tool or server" className="w-52" />
           <select
-            aria-label="Filter by where calls were counted"
+            aria-label="Filter by telemetry source"
             value={source}
             onChange={(e) => onFilter({ source: e.target.value === 'all' ? undefined : e.target.value })}
             className="ledger-input !w-auto"
           >
             <option value="all">All sources</option>
-            <option value="gateway_wire">Counted at the gateway</option>
-            <option value="client_otlp">Reported by editors</option>
+            <option value="gateway_wire">Gateway capture</option>
+            <option value="client_otlp">Editor telemetry</option>
           </select>
           {by === 'tools' ? (
             <select aria-label="Sort tools" data-testid="tools-table-sort" value={sort} onChange={(e) => onSort(e.target.value as ToolSort)} className="ledger-input !w-auto">
               <option value="invocations_desc">Most called</option>
               <option value="spend_desc">Highest spend</option>
               <option value="error_rate_desc">Highest failure rate</option>
-              <option value="latency_desc">Slowest runs</option>
+              <option value="latency_desc">Highest latency</option>
               <option value="name_asc">Name (A–Z)</option>
             </select>
           ) : by === 'mcp' ? (
             <select aria-label="Sort MCP servers" data-testid="tools-mcp-sort" value={mcpSort} onChange={(e) => setMcpSort(e.target.value as McpTableSort)} className="ledger-input !w-auto">
               <option value="invocations_desc">Most called</option>
               <option value="error_rate_desc">Highest failure rate</option>
-              <option value="latency_desc">Slowest runs</option>
+              <option value="latency_desc">Highest latency</option>
               <option value="tokens_desc">Most returned tokens</option>
               <option value="spend_desc">Highest spend</option>
               <option value="name_asc">Name (A–Z)</option>
@@ -220,7 +220,7 @@ export function ToolTableCard({
               <option value="mcp_desc">Most MCP calls</option>
               <option value="error_rate_desc">Highest failure rate</option>
               <option value="spend_desc">Highest spend</option>
-              <option value="users_desc">Most people</option>
+              <option value="users_desc">Most users</option>
               <option value="name_asc">Name (A–Z)</option>
             </select>
           )}
@@ -263,17 +263,17 @@ export function ToolTableCard({
             <thead>
               <tr>
                 <Th>Tool</Th>
-                <Th>Kind</Th>
+                <Th>Category</Th>
                 <Th align="right">Calls</Th>
                 <Th align="right">Failure rate</Th>
-                <Th align="right">Normal run time</Th>
+                <Th align="right">Median latency</Th>
                 <Th align="right">Spend</Th>
-                <Th align="right">People</Th>
+                <Th align="right">Users</Th>
               </tr>
             </thead>
             <tbody>
               {data.topTools.length === 0
-                ? none('No tool matches.', 7)
+                ? none('No matching tools.', 7)
                 : data.topTools.map((t) => (
                     <tr key={t.toolName}>
                       <td className="font-code font-medium text-ink">{t.toolName}</td>
@@ -310,12 +310,12 @@ export function ToolTableCard({
                 <Th align="right">Slowest 5%</Th>
                 <Th align="right">Returned tokens</Th>
                 <Th align="right">Spend</Th>
-                <Th align="right">People</Th>
+                <Th align="right">Users</Th>
               </tr>
             </thead>
             <tbody>
               {pagedMcp.length === 0
-                ? none(qLower ? 'No MCP server matches.' : 'No MCP server was used in this period.', 8)
+                ? none(qLower ? 'No matching MCP servers.' : 'No MCP server activity in this period.', 8)
                 : pagedMcp.map((m) => (
                     <tr key={m.mcpServer}>
                       <td className="font-code font-semibold text-ink">{m.mcpServer}</td>
@@ -346,12 +346,12 @@ export function ToolTableCard({
                 <Th align="right">MCP calls</Th>
                 <Th align="right">Failure rate</Th>
                 <Th align="right">Spend</Th>
-                <Th align="right">People</Th>
+                <Th align="right">Users</Th>
               </tr>
             </thead>
             <tbody>
               {pagedScope.length === 0
-                ? none(qLower ? `No ${scopeTabLabel.toLowerCase()} match.` : 'Nothing to show for this period.', 7)
+                ? none(qLower ? `No matching ${scopeTabLabel.toLowerCase()}.` : 'No tool usage recorded in this period.', 7)
                 : pagedScope.map((s) => (
                     <tr key={s.scopeId}>
                       <td>

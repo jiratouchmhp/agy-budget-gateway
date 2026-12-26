@@ -183,7 +183,7 @@ export function useBudgetStep({ setProblem }: { setProblem: (message: string | n
     setProblem(null);
     const limits = readLimits(form);
     if (!limits) {
-      setProblem('The four limits must be between 1% and 100%, each the same as or higher than the one before.');
+      setProblem('Thresholds must be between 1% and 100% in ascending order.');
       return null;
     }
 
@@ -197,7 +197,7 @@ export function useBudgetStep({ setProblem }: { setProblem: (message: string | n
     const businessUnits = units.map((u) => ({
       buId: u.buId,
       name: u.name.trim() || undefined,
-      monthlyUsdLimit: cap(`bu:${u.buId}`, u.monthlyUsdLimit, `Unit "${u.name || u.buId}" monthly cap`),
+      monthlyUsdLimit: cap(`bu:${u.buId}`, u.monthlyUsdLimit, `Business unit "${u.name || u.buId}" monthly cap`),
     }));
     const savedTeams = teams.map((t) => ({
       teamId: t.teamId,

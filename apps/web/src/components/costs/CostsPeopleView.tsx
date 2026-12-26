@@ -39,7 +39,7 @@ type CapStatusFilter = 'all' | Exclude<BudgetStatus, 'healthy'>;
 
 const SORTS: ReadonlyArray<{ value: PeopleSort; label: string }> = [
   { value: 'spend_desc', label: 'Highest spend' },
-  { value: 'utilization_desc', label: 'Highest cap usage' },
+  { value: 'utilization_desc', label: 'Highest limit usage' },
   { value: 'tokens_desc', label: 'Most tokens' },
   { value: 'requests_desc', label: 'Most requests' },
   { value: 'name_asc', label: 'Name A–Z' },
@@ -47,9 +47,9 @@ const SORTS: ReadonlyArray<{ value: PeopleSort; label: string }> = [
 
 const CAP_STATUS_OPTIONS: ReadonlyArray<{ id: CapStatusFilter; label: string }> = [
   { id: 'all', label: 'All' },
-  { id: 'alert', label: 'Alert' },
+  { id: 'alert', label: 'Near limit' },
   { id: 'downgraded', label: 'Downgraded' },
-  { id: 'blocked', label: 'Stopped' },
+  { id: 'blocked', label: 'Limit reached' },
 ];
 
 const LIMITS: Limits = { warn: 70, cheaper: 90, stop: 100 };
@@ -86,11 +86,11 @@ function parseCapStatus(raw?: string): CapStatusFilter {
 function capStatusLabel(status: CapStatusFilter): string {
   switch (status) {
     case 'alert':
-      return 'Alert';
+      return 'Near limit';
     case 'downgraded':
       return 'Downgraded';
     case 'blocked':
-      return 'Stopped';
+      return 'Limit reached';
     default:
       return 'All';
   }
@@ -117,9 +117,9 @@ function sortPeopleRows(rows: readonly TopSpenderLeaderboardRow[], sortBy: Peopl
 }
 
 function BudgetChip({ row }: { row: TopSpenderLeaderboardRow }) {
-  if (row.status === 'blocked') return <Chip tone="bad">Stopped</Chip>;
-  if (row.status === 'downgraded') return <Chip tone="hot">Cheaper model</Chip>;
-  if (row.status === 'alert') return <Chip tone="warn">Close to cap</Chip>;
+  if (row.status === 'blocked') return <Chip tone="bad">Limit reached</Chip>;
+  if (row.status === 'downgraded') return <Chip tone="hot">Downgraded</Chip>;
+  if (row.status === 'alert') return <Chip tone="warn">Near limit</Chip>;
   return null;
 }
 
@@ -317,9 +317,9 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
               span={8}
               wide
               icon={Users}
-              title="Spend per person"
+              title="Spend per user"
               finding={spreadData ? describeTopSpenders(spreadData) : null}
-              info="Each dot is one person, or a few when there are many. The further right, the more they spent. Click any spend group to filter the table below."
+              info="Shows spend distribution across active users. Select any spend range to filter the table below."
               testId="costs-people-spread"
             >
               <PeopleSpreadChart
@@ -331,8 +331,8 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                 header={
                   spreadData && spreadData.activeCount > 2 ? (
                     <span className="text-small text-mid">
-                      Middle person: <b className="font-semibold text-ink">{formatMoney(spreadData.medianUsd)}</b>
-                      <span className="ml-2 text-caption text-muted">Click a spend bin to filter</span>
+                      Median: <b className="font-semibold text-ink">{formatMoney(spreadData.medianUsd)}</b>
+                      <span className="ml-2 text-caption text-muted">Select a range to filter</span>
                     </span>
                   ) : (
                     <span />
@@ -340,16 +340,16 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                 }
               />
             </Card>
-            <Card span={4} wide icon={Trophy} title="Highest spenders" testId="costs-people-top">
+            <Card span={4} wide icon={Trophy} title="Top spenders" testId="costs-people-top">
               {spread.error ? (
-                <LoadError what="Highest spenders" detail={spread.error} onRetry={spread.retry} />
+                <LoadError what="Top spenders" detail={spread.error} onRetry={spread.retry} />
               ) : !spreadData ? (
                 <Skeleton className="h-52 w-full" />
               ) : topItems.length === 0 ? (
                 <EmptyArt size="sm" scene="list" title="No spend yet" />
               ) : (
                 <BarList
-                  label="Highest spenders"
+                  label="Top spenders"
                   items={topItems.map((p) => ({
                     id: p.userId,
                     label: p.displayName,
@@ -440,7 +440,7 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
             <EmptyArt
               size="sm"
               scene={hasAnyFilter ? 'search' : 'list'}
-              title={hasAnyFilter ? 'Nobody matches these filters' : 'No people here yet'}
+              title={hasAnyFilter ? 'No matching users' : 'No user activity yet'}
               action={
                 hasAnyFilter ? (
                   <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
@@ -452,7 +452,7 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
           ) : (
             <Table
               bare
-              label="People by spend"
+              label="Users by spend"
               minWidth={960}
               footer={
                 effectiveTotal > pageSize || effectivePage > 1 ? (
@@ -461,7 +461,7 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                     pageSize={hasClientFilter ? pageSize : data.pageSize}
                     total={effectiveTotal}
                     totalPages={effectiveTotalPages}
-                    itemLabel="people"
+                    itemLabel="users"
                     onPageChange={(next) => setPaging({ selection, page: next })}
                     onPageSizeChange={(next) => {
                       setPageSize(next);
@@ -476,11 +476,11 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                   <Th align="right" className="w-12">
                     #
                   </Th>
-                  <Th>Person</Th>
-                  <Th>Team and unit</Th>
+                  <Th>User</Th>
+                  <Th>Team and business unit</Th>
                   {trends === null ? null : <Th>Trend</Th>}
                   <Th align="right">Spend</Th>
-                  <Th className="w-[14%]">{rolling || month ? 'Personal cap this month' : 'Personal cap'}</Th>
+                  <Th className="w-[14%]">{rolling || month ? 'Monthly limit (this month)' : 'Monthly limit'}</Th>
                   <Th>Top model</Th>
                   <Th align="right">Requests</Th>
                 </tr>
@@ -542,11 +542,11 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                             <p className="max-w-[140px] truncate text-ink" title={row.topModelName}>
                               {row.topModelName}
                             </p>
-                            {row.cacheHitRatePct > 0 ? <p className="text-caption text-muted">{formatShare(row.cacheHitRatePct)} from cache</p> : null}
+                            {row.cacheHitRatePct > 0 ? <p className="text-caption text-muted">{formatShare(row.cacheHitRatePct)} cache hit</p> : null}
                           </div>
                         </div>
                       ) : (
-                        <span className="text-muted">Not used yet</span>
+                        <span className="text-muted">—</span>
                       )}
                     </td>
                     <td className="text-right font-mono-tabular whitespace-nowrap">

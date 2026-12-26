@@ -19,7 +19,7 @@ function GroupRules({ wizard }: { wizard: IdpWizard }) {
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-body font-semibold text-secondary-ink">Which group gets which team and role</h3>
+        <h3 className="text-body font-semibold text-secondary-ink">Group-to-role rules</h3>
         <button type="button" data-testid="wizard-add-mapping-row" onClick={() => wizard.addRule()} className="ledger-btn-secondary ledger-btn-sm">
           <Plus className="size-3.5" strokeWidth={2} aria-hidden="true" />
           Add rule
@@ -56,7 +56,7 @@ function GroupRules({ wizard }: { wizard: IdpWizard }) {
 
       {rules.length === 0 ? (
         <p className="rounded-xl border border-dashed border-line-strong px-4 py-5 text-center text-small text-mid">
-          No rules yet. Add one, or let people without a rule join a team below.
+          No rules configured yet. Add a mapping rule, or allow unmapped users to join the default team below.
         </p>
       ) : (
         <ul className="space-y-2.5">
@@ -77,7 +77,7 @@ function GroupRules({ wizard }: { wizard: IdpWizard }) {
               />
               <Field
                 id={`wizard-map-group-name-${r.localId}`}
-                label="Name to show"
+                label="Display name"
                 placeholder="Platform engineering"
                 value={r.groupName}
                 onChange={(groupName) => wizard.changeRule(r.localId, { groupName })}
@@ -134,15 +134,15 @@ export function StepGroups({ wizard }: { wizard: IdpWizard }) {
       )}
 
       {!wizard.local ? (
-        <section className="space-y-3" role="group" aria-label="Where roles come from">
-          <h3 className="text-body font-semibold text-secondary-ink">Where roles come from</h3>
+        <section className="space-y-3" role="group" aria-label="Role assignment">
+          <h3 className="text-body font-semibold text-secondary-ink">Role assignment</h3>
           <div className="grid gap-3 sm:grid-cols-2">
             <ChoiceTile
               testId="wizard-role-mode-platform-managed"
               selected={form.roleManagementMode === 'platform_managed'}
               onClick={() => set({ roleManagementMode: 'platform_managed' })}
               icon={<IconTile icon={UserCog} size="sm" />}
-              title="This console (recommended)"
+              title="Manage in console (recommended)"
               text="Admins assign roles on the People page. No group mapping is required."
             />
             <ChoiceTile
@@ -150,8 +150,8 @@ export function StepGroups({ wizard }: { wizard: IdpWizard }) {
               selected={form.roleManagementMode === 'idp_group_mapped'}
               onClick={() => set({ roleManagementMode: 'idp_group_mapped' })}
               icon={<IconTile icon={Split} size="sm" />}
-              title="Sign-in groups"
-              text="Directory groups decide each person’s team and role on sign-in and sync."
+              title="Identity provider groups"
+              text="Directory groups assign each user’s team and role on sign-in and sync."
             />
           </div>
         </section>
@@ -160,36 +160,36 @@ export function StepGroups({ wizard }: { wizard: IdpWizard }) {
       {byGroups ? <GroupRules wizard={wizard} /> : null}
 
       <section className="space-y-4">
-        <h3 className="text-body font-semibold text-secondary-ink">People and sync</h3>
+        <h3 className="text-body font-semibold text-secondary-ink">Provisioning and sync</h3>
         <div className={cn('grid gap-4', byGroups || wizard.local ? 'sm:grid-cols-3' : 'sm:grid-cols-2')}>
           {byGroups || wizard.local ? (
             <SelectField
               id="wizard-unmapped-policy"
               testId="wizard-unmapped-policy"
-              label="People without a rule"
+              label="Unmapped users"
               value={form.unmappedUserPolicy}
               onChange={(next) => set({ unmappedUserPolicy: next as UnmappedUserPolicy })}
               options={[
-                { value: 'deny', label: 'Cannot sign in' },
-                { value: 'jit_default_team', label: 'Join the team on the right' },
+                { value: 'deny', label: 'Block access' },
+                { value: 'jit_default_team', label: 'Assign to default team' },
               ]}
             />
           ) : null}
           <SelectField
             id="wizard-default-team"
             testId="wizard-default-team"
-            label="Default team for new people"
+            label="Default team for new users"
             value={form.defaultTeamId}
             onChange={(defaultTeamId) => set({ defaultTeamId })}
             options={[
-              { value: '', label: 'The first active team' },
+              { value: '', label: 'First active team' },
               ...wizard.allTeamsFlat.map((t) => ({ value: t.teamId, label: `${t.name} (${t.buName})` })),
             ]}
           />
           <Field
             id="wizard-sync-interval"
             testId="wizard-sync-interval"
-            label="Minutes between syncs"
+            label="Sync interval (minutes)"
             type="number"
             look="figures"
             min={5}
@@ -200,13 +200,13 @@ export function StepGroups({ wizard }: { wizard: IdpWizard }) {
         </div>
         <div className="space-y-3">
           <CheckField id="wizard-auto-offboard" testId="wizard-auto-offboard" checked={form.autoOffboard} onChange={(autoOffboard) => set({ autoOffboard })}>
-            Offboard people when they leave the directory
+            Automatically offboard users removed from the directory
           </CheckField>
           {!wizard.local ? (
             <p className="text-caption text-muted">
-              Saving keeps Platform Auth active in Hybrid mode so nobody is locked out. Run{' '}
-              <strong className="font-semibold text-ink">Test SSO Sign-In</strong> afterwards, then
-              switch to IdP-Only from the Sign-in posture card.
+              Saving keeps platform sign-in active in hybrid mode to prevent lockout. Run{' '}
+              <strong className="font-semibold text-ink">Test live SSO</strong> afterwards, then
+              switch to SSO-only from the Sign-in posture card.
             </p>
           ) : null}
         </div>
@@ -215,7 +215,7 @@ export function StepGroups({ wizard }: { wizard: IdpWizard }) {
       {wizard.local || wizard.isSaml ? null : (
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-body font-semibold text-secondary-ink">What would change</h3>
+            <h3 className="text-body font-semibold text-secondary-ink">Sync preview</h3>
             <button
               type="button"
               data-testid="wizard-preview-sync-diff-btn"
@@ -235,17 +235,17 @@ export function StepGroups({ wizard }: { wizard: IdpWizard }) {
           {preview ? (
             <div data-testid="wizard-sync-preview-result" className="space-y-4">
               <PlannedChanges result={preview} withUnlinks />
-              {actions.length === 0 ? <p className="text-small text-mid">Nobody would change.</p> : null}
+              {actions.length === 0 ? <p className="text-small text-mid">No account changes detected.</p> : null}
               {preview.warning ? (
                 <Notice tone="warn" icon={TriangleAlert}>
                   {preview.warning}
                 </Notice>
               ) : null}
               {actions.length > 0 ? <PlannedActionsTable actions={actions.slice(0, MAX_ACTIONS)} teamName={wizard.teamName} withReason /> : null}
-              {actions.length > MAX_ACTIONS ? <p className="text-small text-muted">and {actions.length - MAX_ACTIONS} more</p> : null}
+              {actions.length > MAX_ACTIONS ? <p className="text-small text-muted">+{actions.length - MAX_ACTIONS} more</p> : null}
             </div>
           ) : (
-            <p className="text-small text-mid">See who would be added, moved or removed. Nothing is saved yet.</p>
+            <p className="text-small text-mid">Preview which users would be added, updated, or offboarded. No changes are saved yet.</p>
           )}
         </section>
       )}

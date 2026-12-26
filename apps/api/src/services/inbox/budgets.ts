@@ -204,16 +204,16 @@ function buildSingleBudgetInboxItem(
   const urgent = rep.actionTaken === 'BLOCK' || rep.thresholdPct >= 100;
 
   const title = isDaily
-    ? `${group.scopeName} passed ${rep.thresholdPct}% of their daily cap`
-    : `${group.scopeName} passed ${rep.thresholdPct}%`;
+    ? `${group.scopeName} reached ${rep.thresholdPct}% of daily limit`
+    : `${group.scopeName} reached ${rep.thresholdPct}% of limit`;
 
   const baseSpend =
     rep.effectiveLimitUsd > 0 ? `${spentStr} of ${limitStr}` : `${spentStr} spent`;
   const statusSuffix =
     rep.actionTaken === 'BLOCK'
-      ? ' · Stopped at the cap'
+      ? ' · Limit reached'
       : rep.actionTaken === 'DOWNGRADE'
-        ? ' · Moved to a cheaper model'
+        ? ' · Fallback model active'
         : '';
 
   const isAuditor = authUser?.role === 'security_auditor';
@@ -269,10 +269,10 @@ function buildGroupedPeopleBudgetItem(
   const totalAlerts = userGroups.reduce((sum, g) => sum + g.alerts.length, 0);
 
   const parts: string[] = [];
-  if (stoppedCount > 0) parts.push(`${stoppedCount} stopped`);
-  if (downgradedCount > 0) parts.push(`${downgradedCount} on a cheaper model`);
-  if (notifyCount > 0 && parts.length < 2) parts.push(`${notifyCount} with an early warning`);
-  const detail = parts.join(', ') || `${userGroups.length} people near their personal cap`;
+  if (stoppedCount > 0) parts.push(`${stoppedCount} at limit`);
+  if (downgradedCount > 0) parts.push(`${downgradedCount} on fallback model`);
+  if (notifyCount > 0 && parts.length < 2) parts.push(`${notifyCount} near limit`);
+  const detail = parts.join(', ') || `${userGroups.length} users near personal limit`;
 
   const isAuditor = authUser?.role === 'security_auditor';
   const actions: InboxAction[] = canAcknowledgeBudgetAlerts(authUser)
@@ -282,7 +282,7 @@ function buildGroupedPeopleBudgetItem(
   return {
     id: 'budget:people',
     kind: 'budget',
-    title: `${userGroups.length} people passed a limit`,
+    title: `${userGroups.length} users reached a budget threshold`,
     detail,
     urgent: stoppedCount > 0,
     scopeType: null,
@@ -362,13 +362,13 @@ export async function getBudgetItemDetail(
     ).length;
     const notifyCount = userGroups.length - stoppedCount - downgradedCount;
     const facts: InboxFact[] = [
-      { label: 'People affected', value: String(userGroups.length) },
+      { label: 'Users affected', value: String(userGroups.length) },
     ];
-    if (stoppedCount > 0) facts.push({ label: 'Stopped at the cap', value: String(stoppedCount) });
+    if (stoppedCount > 0) facts.push({ label: 'Limit reached', value: String(stoppedCount) });
     if (downgradedCount > 0) {
-      facts.push({ label: 'Moved to a cheaper model', value: String(downgradedCount) });
+      facts.push({ label: 'Fallback model active', value: String(downgradedCount) });
     }
-    if (notifyCount > 0) facts.push({ label: 'Past early warning', value: String(notifyCount) });
+    if (notifyCount > 0) facts.push({ label: 'Near limit', value: String(notifyCount) });
     facts.push({ label: 'Open alerts this month', value: String(item.count) });
 
     const breakdown = [...userGroups]
@@ -387,7 +387,7 @@ export async function getBudgetItemDetail(
           return {
             at: a.eventTs,
             who: g.scopeName,
-            what: `Passed ${a.thresholdPct}% (${fmtMoney(ctx.opsSettings, a.spendUsd)} of ${fmtMoney(ctx.opsSettings, a.effectiveLimitUsd)})`,
+            what: `Reached ${a.thresholdPct}% (${fmtMoney(ctx.opsSettings, a.spendUsd)} of ${fmtMoney(ctx.opsSettings, a.effectiveLimitUsd)})`,
             where: teamName,
           };
         }),
@@ -487,19 +487,19 @@ export async function getBudgetItemDetail(
 
   let paceText: string;
   if (effectiveCapUsd !== null && spentUsd >= effectiveCapUsd) {
-    paceText = 'Already at the cap';
+    paceText = 'Already at limit';
   } else if (forecast.projectedHardStopDate) {
-    paceText = `On track to reach the cap on ${formatDayMonth(forecast.projectedHardStopDate, ctx.timeZone)}`;
+    paceText = `Projected to reach limit on ${formatDayMonth(forecast.projectedHardStopDate, ctx.timeZone)}`;
   } else if (forecast.projectedDowngradeDate) {
-    paceText = `On track to move to a cheaper model on ${formatDayMonth(forecast.projectedDowngradeDate, ctx.timeZone)}`;
+    paceText = `Projected to reach fallback threshold on ${formatDayMonth(forecast.projectedDowngradeDate, ctx.timeZone)}`;
   } else {
-    paceText = 'On track to stay within the cap this month';
+    paceText = 'On track to stay within limit this month';
   }
 
   const facts: InboxFact[] = [
     {
-      label: rep.scopeType === 'user_daily' ? 'Daily cap' : 'Monthly cap',
-      value: effectiveCapUsd !== null ? fmtMoney(ctx.opsSettings, effectiveCapUsd) : 'No cap',
+      label: rep.scopeType === 'user_daily' ? 'Daily limit' : 'Monthly limit',
+      value: effectiveCapUsd !== null ? fmtMoney(ctx.opsSettings, effectiveCapUsd) : 'Uncapped',
     },
     {
       label: 'Spent this month',
@@ -509,11 +509,11 @@ export async function getBudgetItemDetail(
           : fmtMoney(ctx.opsSettings, spentUsd),
     },
     {
-      label: 'Likely at month end',
+      label: 'Projected month-end',
       value: fmtMoney(ctx.opsSettings, forecast.projectedEomUsd),
     },
     {
-      label: 'Runout estimate',
+      label: 'Limit forecast',
       value: paceText,
     },
     {
@@ -534,7 +534,7 @@ export async function getBudgetItemDetail(
       ? buildModelBreakdown(buckets, ctx, monthBounds.startDate, 6)
       : buildTopSpendersBreakdown(buckets, ctx, monthBounds.startDate, 6);
   const breakdownTitle =
-    scopeType === 'user' ? 'Where it went this month' : 'Top spenders this month';
+    scopeType === 'user' ? 'Spend by model' : 'Top spenders this month';
 
   const records: InboxRecord[] = [...group.alerts]
     .sort((a, b) => Date.parse(b.eventTs) - Date.parse(a.eventTs))
@@ -546,14 +546,14 @@ export async function getBudgetItemDetail(
       return {
         at: a.eventTs,
         who: actor,
-        what: `Passed ${a.thresholdPct}% (${describeAlertActionShort(a.actionTaken)})`,
+        what: `Reached ${a.thresholdPct}% (${describeAlertActionShort(a.actionTaken)})`,
         where: resolveModelDisplayName(a.requestedModel, ctx.modelById),
       };
     });
 
   const periodWord = rep.scopeType === 'user_daily' ? 'daily' : 'monthly';
   const poss = scopeType === 'user' ? 'their' : 'its';
-  const headline = `${group.scopeName} passed ${rep.thresholdPct}% of ${poss} ${periodWord} cap`;
+  const headline = `${group.scopeName} reached ${rep.thresholdPct}% of ${poss} ${periodWord} limit`;
 
   return {
     item,

@@ -14,7 +14,7 @@ export interface PromptPreset {
 export const TEST_PRESETS: PromptPreset[] = [
   {
     id: 'quick-check',
-    label: 'Quick answer',
+    label: 'Latency check',
     recommendedTier: 'economy',
     prompt: 'Confirm the model is ready in one short sentence.',
     inputTokens: 16_000,
@@ -24,7 +24,7 @@ export const TEST_PRESETS: PromptPreset[] = [
   },
   {
     id: 'budget-downgrade',
-    label: 'Cheaper model',
+    label: 'Budget downgrade',
     recommendedTier: 'pro',
     prompt:
       'Compare prompt caching and automatic 90% model switching for keeping monthly AI spending predictable in three short bullet points.',
@@ -35,7 +35,7 @@ export const TEST_PRESETS: PromptPreset[] = [
   },
   {
     id: 'prompt-protection',
-    label: 'Hidden ID number',
+    label: 'Sensitive data masking',
     prompt:
       'Verification test: a sample support note mentions test SSN 123-45-6780 and test email audit-test@company.example.com. Confirm receipt in one sentence without repeating sensitive details.',
     inputTokens: 14_000,

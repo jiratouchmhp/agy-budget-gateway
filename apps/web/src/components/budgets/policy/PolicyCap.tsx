@@ -25,7 +25,7 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
                 onChange={(e) => setMonthlyUncapped(e.target.checked)}
                 className="rounded border-line accent-plot"
               />
-              No cap
+              Uncapped
             </label>
           </div>
           <input
@@ -37,14 +37,14 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
             required={!monthlyUncapped}
             disabled={monthlyUncapped}
             value={monthlyUncapped ? '' : monthlyUsdLimit}
-            placeholder={monthlyUncapped ? 'No cap at this level' : '0.00'}
+            placeholder={monthlyUncapped ? 'Uncapped at this level' : '0.00'}
             onChange={(e) => setMonthlyUsdLimit(e.target.value)}
             className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
           />
           <p className="ledger-hint">
             {monthlyUncapped
               ? 'No limit at this level. Parent and child caps still apply.'
-              : 'Set $0 to stop new requests right away.'}
+              : 'Set to $0 to pause all new requests immediately.'}
           </p>
           {exceedsParent ? (
             <p className="mt-1.5 text-small text-status-alert">
@@ -71,15 +71,15 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
               onChange={(e) => setDailyUsdLimit(e.target.value)}
               className="ledger-input font-mono-tabular"
             />
-            <p className="ledger-hint">Stops runaway loops overnight.</p>
+            <p className="ledger-hint">Protects against runaway agent loops.</p>
           </div>
         ) : (
           <p className="pt-5 text-small text-mid">
             {target.scopeType === 'org'
               ? 'Covers every business unit.'
               : target.scopeType === 'bu'
-                ? 'Covers every team in this unit.'
-                : 'Shared by everyone in this team. Daily caps are set per person.'}
+                ? 'Covers every team in this business unit.'
+                : 'Shared by everyone in this team. Daily caps are set per user.'}
           </p>
         )}
       </div>

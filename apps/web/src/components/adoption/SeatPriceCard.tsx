@@ -78,13 +78,13 @@ export function SeatPriceCard({
         className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-small text-mid"
       >
         <Settings className="size-4 text-muted" strokeWidth={1.75} aria-hidden="true" />
-        <span>Compare with seats?</span>
+        <span>Compare against per-seat pricing</span>
         {maySet ? (
           <Link to={{ page: 'settings' }} className={linkClass}>
             Set seat price
           </Link>
         ) : (
-          <span>Ask an admin to set a seat price.</span>
+          <span>An organization admin can configure a seat benchmark in Settings.</span>
         )}
       </div>
     );
@@ -120,9 +120,9 @@ export function SeatPriceCard({
       wide
       icon={Armchair}
       tone={savingsDeltaUsd >= 0 ? 'good' : 'warn'}
-      title="Compared with a price per seat"
-      finding={`Pay-as-you-go is **${formatMoney(Math.abs(savingsDeltaUsd))} ${savingsDeltaUsd >= 0 ? 'less' : 'more'}** than ${formatMoney(draftPrice)}/month fixed seats for ${num(activeCount)} active people.`}
-      info="Slide the monthly seat benchmark to see what share of active developers cost less on pay-as-you-go versus exceeding a fixed per-seat license."
+      title="Pay-as-you-go vs. per-seat pricing"
+      finding={`Pay-as-you-go is **${formatMoney(Math.abs(savingsDeltaUsd))} ${savingsDeltaUsd >= 0 ? 'less' : 'more'}** than ${formatMoney(draftPrice)}/month fixed seats for ${num(activeCount)} active ${activeCount === 1 ? 'user' : 'users'}.`}
+      info="Adjust the monthly seat benchmark to see what share of active users cost less on pay-as-you-go compared with a fixed per-seat license."
       action={
         <div className="flex flex-wrap items-center gap-2">
           {isCustomDraft && onSeatPriceChange ? (
@@ -164,7 +164,7 @@ export function SeatPriceCard({
               step={5}
               value={Math.min(200, Math.max(5, draftPrice))}
               onChange={(e) => setDraftPrice(Number(e.target.value))}
-              aria-label="Seat price benchmark per person per month"
+              aria-label="Seat price benchmark per user per month"
               className="h-2 min-w-[140px] flex-1 cursor-pointer accent-plot"
             />
             <div className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2 py-1">
@@ -172,7 +172,7 @@ export function SeatPriceCard({
               <input
                 type="number"
                 data-testid="seat-benchmark-input"
-                aria-label="Seat price in dollars per person per month"
+                aria-label="Seat price in USD per user per month"
                 min={1}
                 max={1000}
                 step={1}
@@ -183,7 +183,7 @@ export function SeatPriceCard({
                 }}
                 className="w-14 bg-transparent font-mono-tabular text-small font-semibold text-ink focus:outline-none"
               />
-              <span className="text-caption text-muted">/ dev</span>
+              <span className="text-caption text-muted">/ user</span>
             </div>
           </div>
 
@@ -213,22 +213,22 @@ export function SeatPriceCard({
         {hasBins ? (
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3" data-testid="seat-breakeven-summary">
             <Figure
-              label="Cheaper on pay-as-you-go"
+              label="Below seat price"
               value={formatPercentWhole(belowPct)}
-              note={`${num(belowCount)} of ${num(activeCount)} active people`}
+              note={`${num(belowCount)} of ${num(activeCount)} active ${activeCount === 1 ? 'user' : 'users'}`}
             />
             <Figure
               label="Above seat price"
               value={formatPercentWhole(abovePct)}
-              note={`${num(aboveCount)} ${aboveCount === 1 ? 'person' : 'people'} over ${formatMoney(draftPrice)}`}
+              note={`${num(aboveCount)} ${aboveCount === 1 ? 'user' : 'users'} over ${formatMoney(draftPrice)}`}
             />
             <Figure
-              label={savingsDeltaUsd >= 0 ? 'Estimated savings vs seats' : 'Extra cost vs seats'}
+              label={savingsDeltaUsd >= 0 ? 'Estimated savings vs. seats' : 'Additional cost vs. seats'}
               value={formatMoney(Math.abs(savingsDeltaUsd))}
               note={
                 cohorts?.loading
                   ? 'Updating distribution…'
-                  : `vs ${formatMoney(equivalentSeatUsd)} fixed seats`
+                  : `vs. ${formatMoney(equivalentSeatUsd)} fixed seats`
               }
             />
           </div>
@@ -245,10 +245,10 @@ export function SeatPriceCard({
               data-testid="seat-breakeven-chart"
             >
               <p className="mb-2 text-small font-medium text-ink">
-                Developer spend distribution vs {formatMoney(draftPrice)} seat price
+                Active user spend distribution vs. {formatMoney(draftPrice)} seat benchmark
               </p>
               <ColumnChart
-                label="People grouped by spend compared with seat price benchmark"
+                label="Active users grouped by spend compared with seat benchmark"
                 height={196}
                 stacked
                 track
@@ -259,7 +259,7 @@ export function SeatPriceCard({
                 series={[
                   {
                     id: 'below-seat',
-                    label: 'Cheaper on pay-as-you-go',
+                    label: 'Below seat price',
                     values: bins.map((b) => (b.isBelowSeatPrice ? b.userCount : 0)),
                     color: 'var(--good-fill)',
                   },
@@ -273,7 +273,7 @@ export function SeatPriceCard({
                 header={
                   <Legend
                     items={[
-                      { label: 'Cheaper on pay-as-you-go', color: 'var(--good-fill)' },
+                      { label: 'Below seat price', color: 'var(--good-fill)' },
                       { label: 'Above seat price', color: 'var(--hot-fill)' },
                     ]}
                   />
@@ -281,17 +281,17 @@ export function SeatPriceCard({
                 table={{
                   columns: [
                     { label: 'Spend band', align: 'left' },
-                    { label: 'People', align: 'right' },
+                    { label: 'Users', align: 'right' },
                     { label: 'Share', align: 'right' },
                     { label: 'Total spend', align: 'right' },
-                    { label: 'Vs seat', align: 'left' },
+                    { label: 'vs. seat', align: 'left' },
                   ],
                   rows: bins.map((b) => [
                     b.label,
                     formatCount(b.userCount),
                     formatPercentWhole(b.userSharePct),
                     formatMoney(b.totalSpendUsd),
-                    b.isBelowSeatPrice ? 'Cheaper on pay-as-you-go' : 'Above seat price',
+                    b.isBelowSeatPrice ? 'Below seat price' : 'Above seat price',
                   ]),
                 }}
               />
@@ -301,18 +301,18 @@ export function SeatPriceCard({
           <div className={cn('min-w-0 flex flex-col justify-center', hasBins ? 'lg:col-span-5' : 'lg:col-span-12')}>
             <p className="mb-2 text-small font-medium text-ink">Total spend comparison</p>
             <BarList
-              label="What you paid next to the price of seats"
+              label="Pay-as-you-go spend versus fixed-seat cost"
               items={[
                 {
                   id: 'paid',
-                  label: 'What you paid',
+                  label: 'Actual pay-as-you-go spend',
                   value: actualSpendUsd,
                   display: formatMoney(actualSpendUsd),
                   color: 'var(--viz-1)',
                 },
                 {
                   id: 'seats',
-                  label: `Seats for ${num(activeCount)} people`,
+                  label: `Equivalent seats (${num(activeCount)} ${activeCount === 1 ? 'user' : 'users'})`,
                   value: equivalentSeatUsd,
                   display: formatMoney(equivalentSeatUsd),
                   color: 'var(--viz-0)',

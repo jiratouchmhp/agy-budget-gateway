@@ -27,25 +27,25 @@ export function triageLabel(status: SocTriageStatus): { label: string; tone: 'al
   }
 }
 
-/** What someone sent, for "David Chen sent …", a short name for a label, and an icon. */
-const KINDS: Readonly<Record<string, { sent: string; label: string; icon: LucideIcon }>> = {
-  PROMPT_INJECTION: { sent: 'a prompt injection', label: 'Prompt injection', icon: ShieldAlert },
-  MALICIOUS_URI: { sent: 'a suspicious link', label: 'Suspicious link', icon: Link2 },
-  PRIVATE_KEY_BLOCK: { sent: 'a private key', label: 'Private key', icon: FileKey2 },
-  API_KEY_SECRET: { sent: 'an API key', label: 'API key', icon: KeyRound },
-  CREDIT_CARD: { sent: 'a card number', label: 'Card number', icon: CreditCard },
-  US_SSN: { sent: 'a social security number', label: 'Social security number', icon: IdCard },
-  EMAIL_ADDRESS: { sent: 'an email address', label: 'Email address', icon: Mail },
-  PHONE_NUMBER: { sent: 'a phone number', label: 'Phone number', icon: Phone },
-  MODEL_ARMOR_POLICY: { sent: 'a prompt against the safety rules', label: 'Safety rules', icon: ShieldX },
-  MODEL_ARMOR_SDP: { sent: 'sensitive data', label: 'Sensitive data', icon: ShieldAlert },
+/** Display label and icon for each normalized Model Armor finding category. */
+const KINDS: Readonly<Record<string, { label: string; icon: LucideIcon }>> = {
+  PROMPT_INJECTION: { label: 'Prompt injection', icon: ShieldAlert },
+  MALICIOUS_URI: { label: 'Suspicious link', icon: Link2 },
+  PRIVATE_KEY_BLOCK: { label: 'Private key', icon: FileKey2 },
+  API_KEY_SECRET: { label: 'API key', icon: KeyRound },
+  CREDIT_CARD: { label: 'Payment card number', icon: CreditCard },
+  US_SSN: { label: 'US SSN', icon: IdCard },
+  EMAIL_ADDRESS: { label: 'Email address', icon: Mail },
+  PHONE_NUMBER: { label: 'Phone number', icon: Phone },
+  MODEL_ARMOR_POLICY: { label: 'Policy violation', icon: ShieldX },
+  MODEL_ARMOR_SDP: { label: 'Sensitive data', icon: ShieldAlert },
 };
 
-export function kindOf(code: string): { sent: string; label: string; icon: LucideIcon } {
+export function kindOf(code: string): { label: string; icon: LucideIcon } {
   const known = KINDS[normalizeSecurityFindingCode(code)];
   if (known) return known;
   const { shortLabel } = describeSecurityFinding(code);
-  return { sent: `something sensitive (${shortLabel.toLowerCase()})`, label: shortLabel, icon: ShieldAlert };
+  return { label: shortLabel, icon: ShieldAlert };
 }
 
 /** One record in words. `kind` is null for a prompt without a finding. */
@@ -54,13 +54,13 @@ export function describeFindingEvent(item: SocAuditEvent) {
     return {
       kind: null,
       icon: ShieldCheck,
-      title: 'Prompt checked and passed',
+      title: 'Prompt passed inspection',
       explanation: 'Model Armor inspected this prompt and found no blocked or masked items.',
       extraCount: 0,
     };
   }
   const code = pickPrimarySecurityFindingCode(item.detectedFindings, item.modelArmorVerdict);
-  const words = describeSecurityFinding(code);
+  const words = describeSecurityFinding(code, item.modelArmorVerdict);
   const kind = kindOf(code);
   const found = new Set(item.detectedFindings.map((c) => c.trim().toUpperCase()).filter(Boolean));
   return {

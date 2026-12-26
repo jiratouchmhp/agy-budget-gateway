@@ -89,8 +89,8 @@ export function PeopleRiskQuadrantCard({
     cappedCount === 0
       ? null
       : capRiskCount > 0
-        ? `**${capRiskCount.toLocaleString('en-US')}** of ${cappedCount.toLocaleString('en-US')} capped people in this view are near or above their warning threshold.`
-        : `All **${cappedCount.toLocaleString('en-US')}** capped people in this view are within healthy cap headroom.`;
+        ? `**${capRiskCount.toLocaleString('en-US')}** of ${cappedCount.toLocaleString('en-US')} capped ${cappedCount === 1 ? 'user' : 'users'} in this view ${capRiskCount === 1 ? 'is' : 'are'} near or above the warning threshold.`
+        : `All **${cappedCount.toLocaleString('en-US')}** capped ${cappedCount === 1 ? 'user' : 'users'} in this view are within healthy cap headroom.`;
 
   return (
     <Card
@@ -98,17 +98,17 @@ export function PeopleRiskQuadrantCard({
       wide
       icon={ShieldAlert}
       tone={capRiskCount > 0 ? 'warn' : 'good'}
-      title="Spend vs cap utilization risk"
+      title="Spend vs. cap utilization"
       finding={finding}
-      info="Plots monthly spend against share of personal cap used for visible capped people. Bubble size reflects the monthly cap. Select any person to open their budget policy."
+      info="Plots monthly spend against share of personal cap used for visible capped users. Bubble size reflects the monthly cap. Select any user to open their budget policy."
       testId="people-risk-quadrant-card"
     >
       {points.length === 0 ? (
         <EmptyArt
           size="sm"
           scene="chart"
-          title="No capped people in this view"
-          detail="People with a monthly personal cap appear here so you can spot cap pressure early."
+          title="No capped users in this view"
+          detail="Users with a monthly personal cap appear here so you can spot cap pressure early."
         />
       ) : (
         <QuadrantScatterChart
@@ -123,7 +123,7 @@ export function PeopleRiskQuadrantCard({
           sizeFormat={formatCapMoney}
           xThreshold={xThreshold}
           yThreshold={yThreshold}
-          quadrantLabels={['Tight cap', 'Cap risk', 'Under-utilized', 'High-spend safe']}
+          quadrantLabels={['Tight cap', 'At risk', 'Underutilized', 'High spend, within cap']}
           onSelect={(userId) => {
             const match = byUserId.get(userId);
             if (match) onSelectPerson(match);

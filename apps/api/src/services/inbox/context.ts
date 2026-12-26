@@ -55,7 +55,7 @@ export const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
 
 export const ROLE_DISPLAY_NAMES: Record<string, string> = {
   org_admin: 'Organization admin',
-  bu_admin: 'Unit admin',
+  bu_admin: 'Business unit admin',
   team_manager: 'Team manager',
   finops_viewer: 'FinOps viewer',
   security_auditor: 'Security auditor',
@@ -159,7 +159,7 @@ export function formatDayMonth(isoOrDate: string, timeZone: string): string {
   const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(trimmed);
   const parsed = new Date(isDateOnly ? `${trimmed}T12:00:00Z` : trimmed);
   if (Number.isNaN(parsed.getTime())) return trimmed;
-  return new Intl.DateTimeFormat('en-GB', {
+  return new Intl.DateTimeFormat('en-US', {
     day: 'numeric',
     month: 'long',
     timeZone: isDateOnly ? 'UTC' : timeZone,
@@ -169,12 +169,12 @@ export function formatDayMonth(isoOrDate: string, timeZone: string): string {
 export function formatDateTimeShort(iso: string, timeZone: string): string {
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return iso;
-  const datePart = new Intl.DateTimeFormat('en-GB', {
+  const datePart = new Intl.DateTimeFormat('en-US', {
     day: 'numeric',
     month: 'short',
     timeZone,
   }).format(parsed);
-  const timePart = new Intl.DateTimeFormat('en-GB', {
+  const timePart = new Intl.DateTimeFormat('en-US', {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
@@ -298,11 +298,11 @@ export function alertActionRank(action: BudgetAlertEvent['actionTaken']): number
 export function describeAlertActionShort(action: BudgetAlertEvent['actionTaken']): string {
   switch (action) {
     case 'BLOCK':
-      return 'Stopped at the cap';
+      return 'Limit reached';
     case 'DOWNGRADE':
-      return 'Moved to a cheaper model';
+      return 'Fallback model active';
     case 'NOTIFY':
-      return 'Early warning';
+      return 'Alert threshold reached';
   }
 }
 
@@ -427,32 +427,32 @@ export function explainCannotDecide(
     case null:
       return null;
     case 'self_requester':
-      return 'You asked for this, so someone else has to decide';
+      return 'Requesters cannot approve their own budget requests.';
     case 'own_envelope':
       if (request.scopeType === 'user') {
-        return 'You cannot decide on your own budget, so someone else has to decide';
+        return 'You cannot approve increases to your own budget.';
       }
       if (request.scopeType === 'team') {
-        return 'An administrator has to decide on your own team’s budget';
+        return 'Requires an administrator to approve your team’s budget.';
       }
-      return 'An organization administrator has to decide on your own unit’s budget';
+      return 'Requires an organization administrator to approve your business unit’s budget.';
     case 'exceeds_org_admin_threshold': {
       const cap = opsSettings.topupOrgAdminThresholdUsd ?? 0;
       return cap > 0
-        ? `Amounts above ${fmtMoney(opsSettings, cap)} need an organization administrator to decide`
-        : 'This amount needs an organization administrator to decide';
+        ? `Amounts above ${fmtMoney(opsSettings, cap)} require organization administrator approval.`
+        : 'This amount requires organization administrator approval.';
     }
     case 'exceeds_bu_admin_threshold': {
       const cap = opsSettings.topupBuAdminThresholdUsd ?? 0;
       return cap > 0
-        ? `Amounts above ${fmtMoney(opsSettings, cap)} need a unit or organization administrator to decide`
-        : 'This amount needs a unit or organization administrator to decide';
+        ? `Amounts above ${fmtMoney(opsSettings, cap)} require business unit or organization administrator approval.`
+        : 'This amount requires business unit or organization administrator approval.';
     }
     case 'not_pending':
-      return 'This request has already been decided';
+      return 'This request has already been decided.';
     case 'out_of_scope':
     case 'role_cannot_decide':
-      return 'Another administrator has to decide on this request';
+      return 'Requires another authorized administrator to review.';
   }
 }
 

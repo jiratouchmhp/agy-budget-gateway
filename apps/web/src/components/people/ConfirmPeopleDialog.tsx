@@ -21,10 +21,10 @@ export function ConfirmPeopleDialog({
         action.kind === 'single_suspend'
           ? `Suspend ${action.user.displayName}?`
           : action.kind === 'single_offboard'
-            ? `Mark ${action.user.displayName} as left the company?`
+            ? `Offboard ${action.user.displayName}?`
             : action.status === 'suspended'
               ? `Suspend ${pluralize(action.count, 'person', 'people')}?`
-              : `Mark ${pluralize(action.count, 'person', 'people')} as left the company?`
+              : `Offboard ${pluralize(action.count, 'person', 'people')}?`
       }
       busy={busy}
       icon={UserX}
@@ -54,19 +54,21 @@ export function ConfirmPeopleDialog({
                   (action.kind === 'bulk_status' &&
                     action.status === 'suspended')
                 ? 'Suspend access'
-                : 'Mark as left company'}
+                : action.kind === 'single_offboard'
+                  ? 'Offboard user'
+                  : 'Offboard selected'}
           </button>
         </>
       }
     >
       <p className="text-body text-mid">
         {action.kind === 'single_suspend'
-          ? `This pauses access for ${action.user.displayName} (${action.user.email}) right away. You can restore access any time.`
+          ? `This pauses access for ${action.user.displayName} (${action.user.email}) immediately. Access can be restored at any time.`
           : action.kind === 'single_offboard'
-            ? `This stops access for ${action.user.displayName} (${action.user.email}) and revokes their active keys right away. Their past spend stays in reports.`
+            ? `This revokes access and active keys for ${action.user.displayName} (${action.user.email}) immediately. Historical spend remains in reports.`
             : action.status === 'suspended'
-              ? `This pauses access for ${pluralize(action.count, 'selected person', 'selected people')} right away. You can restore access any time.`
-              : `This stops access for ${pluralize(action.count, 'selected person', 'selected people')} and revokes their active keys right away. Past spend stays in reports.`}
+              ? `This pauses access for ${pluralize(action.count, 'selected person', 'selected people')} immediately. Access can be restored at any time.`
+              : `This revokes access and active keys for ${pluralize(action.count, 'selected person', 'selected people')} immediately. Historical spend remains in reports.`}
       </p>
     </Dialog>
   );

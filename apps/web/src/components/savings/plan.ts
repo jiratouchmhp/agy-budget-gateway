@@ -290,7 +290,7 @@ export function computeCommitmentBreakeven(
   const scopeNote =
     scopeType === 'org'
       ? null
-      : 'Commitment pools apply org-wide; showing org pace adjusted by this scope’s simulated reduction.';
+      : 'Commitment pools apply organization-wide; showing organization pace adjusted for this scope’s simulated savings.';
 
   return {
     activePoolsCount: active.length,

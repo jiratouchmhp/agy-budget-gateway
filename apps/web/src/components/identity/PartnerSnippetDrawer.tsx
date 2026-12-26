@@ -31,8 +31,8 @@ export function PartnerSnippetDrawer({
     <SlideOverDrawer
       open={partner !== null}
       onClose={onClose}
-      title={partner ? `Code for ${partner.name}` : 'Code'}
-      subtitle="Give it to the developers of the portal."
+      title={partner ? `Integration code: ${partner.name}` : 'Integration code'}
+      subtitle="Share this snippet with the partner engineering team."
       widthClass="max-w-2xl"
       testId="partner-snippet-drawer"
       footer={
@@ -59,8 +59,8 @@ export function PartnerSnippetDrawer({
           <dl className="grid gap-3 rounded-xl bg-paper p-3.5 text-small sm:grid-cols-2">
             {[
               ['Portal ID', partner.partnerId],
-              ['Claim with the ID number', partner.citizenIdClaim],
-              ['Signature', methodLabel],
+              ['Citizen ID claim', partner.citizenIdClaim],
+              ['Verification', methodLabel],
               ['Audience', partner.audience],
               ['Issuer', partner.issuer],
             ].map(([label, value]) => (
@@ -71,12 +71,12 @@ export function PartnerSnippetDrawer({
             ))}
           </dl>
           <Segmented<Kind>
-            label="Which code"
+            label="Integration flow"
             value={kind}
             onChange={setKind}
             options={[
-              { id: 'handoff', label: 'Hand over a person', testId: 'partner-snippet-handoff' },
-              { id: 'sso', label: 'Open in the browser', testId: 'partner-snippet-sso' },
+              { id: 'handoff', label: 'Server-to-server handoff', testId: 'partner-snippet-handoff' },
+              { id: 'sso', label: 'Browser SSO redirect', testId: 'partner-snippet-sso' },
             ]}
           />
           <pre tabIndex={0} className="overflow-x-auto rounded-xl border border-line bg-paper p-4 font-code text-caption text-ink">

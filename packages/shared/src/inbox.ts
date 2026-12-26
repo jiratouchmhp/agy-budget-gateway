@@ -176,10 +176,12 @@ export interface SecurityFindingTranslation {
   pluralPhrase: string;
   /** Grouped noun phrase when any record in the group was blocked. */
   blockedPluralPhrase?: string;
-  /** Short plain label for metadata rows. */
+  /** Short verdict-neutral label for metadata rows and summary badges. */
   shortLabel: string;
-  /** Plain-language explanation for the reading pane. */
+  /** Plain-language explanation for the reading pane (default / masked verdict). */
   explanation: string;
+  /** Plain-language explanation when the verdict is specifically BLOCKED. */
+  blockedExplanation?: string;
   severity: 'High' | 'Medium';
   /** True when blocked findings of this kind are urgent in the Inbox. */
   urgentWhenBlocked: boolean;
@@ -198,79 +200,93 @@ export const SECURITY_FINDING_TRANSLATIONS: Readonly<Record<string, SecurityFind
     blockedPluralPhrase: 'prompts blocked for prompt injection',
     shortLabel: 'Prompt injection',
     explanation:
-      'Model Armor detected instructions attempting to override safety rules and stopped the request.',
+      'Model Armor detected instructions attempting to override safety rules and blocked the request.',
+    blockedExplanation:
+      'Model Armor detected instructions attempting to override safety rules and blocked the request.',
     severity: 'High',
     urgentWhenBlocked: true,
   },
   API_KEY_SECRET: {
     code: 'API_KEY_SECRET',
-    singleTitle: 'API key masked in a prompt',
-    blockedSingleTitle: 'Prompt with an API key blocked',
+    singleTitle: 'API key masked in prompt',
+    blockedSingleTitle: 'API key blocked in prompt',
     pluralPhrase: 'prompts with a masked API key',
     blockedPluralPhrase: 'prompts blocked for containing an API key',
-    shortLabel: 'Masked API key',
+    shortLabel: 'API key',
     explanation:
-      'Model Armor found an API key or access token in the prompt and masked it before it left the organization.',
+      'Model Armor detected an API key or access token in the prompt and masked it before reaching the model.',
+    blockedExplanation:
+      'Model Armor detected an API key or access token in the prompt and blocked the request.',
     severity: 'High',
     urgentWhenBlocked: true,
   },
   PRIVATE_KEY_BLOCK: {
     code: 'PRIVATE_KEY_BLOCK',
-    singleTitle: 'Private key masked in a prompt',
-    blockedSingleTitle: 'Prompt with a private key blocked',
+    singleTitle: 'Private key masked in prompt',
+    blockedSingleTitle: 'Private key blocked in prompt',
     pluralPhrase: 'prompts with a masked private key',
     blockedPluralPhrase: 'prompts blocked for containing a private key',
-    shortLabel: 'Masked private key',
+    shortLabel: 'Private key',
     explanation:
-      'Model Armor found a private cryptographic key in the prompt and masked it before it reached the model.',
+      'Model Armor detected a private cryptographic key in the prompt and masked it before reaching the model.',
+    blockedExplanation:
+      'Model Armor detected a private cryptographic key in the prompt and blocked the request.',
     severity: 'High',
     urgentWhenBlocked: true,
   },
   CREDIT_CARD: {
     code: 'CREDIT_CARD',
-    singleTitle: 'Card number masked in a prompt',
-    blockedSingleTitle: 'Prompt with a card number blocked',
-    pluralPhrase: 'prompts with a masked card number',
-    blockedPluralPhrase: 'prompts blocked for containing a card number',
-    shortLabel: 'Masked card number',
+    singleTitle: 'Payment card number masked in prompt',
+    blockedSingleTitle: 'Payment card number blocked in prompt',
+    pluralPhrase: 'prompts with a masked payment card number',
+    blockedPluralPhrase: 'prompts blocked for containing a payment card number',
+    shortLabel: 'Payment card number',
     explanation:
-      'Model Armor found a payment card number in the prompt and masked it before sending it to the model.',
+      'Model Armor detected a payment card number in the prompt and masked it before reaching the model.',
+    blockedExplanation:
+      'Model Armor detected a payment card number in the prompt and blocked the request.',
     severity: 'Medium',
     urgentWhenBlocked: true,
   },
   US_SSN: {
     code: 'US_SSN',
-    singleTitle: 'SSN masked in a prompt',
-    blockedSingleTitle: 'Prompt with an SSN blocked',
-    pluralPhrase: 'prompts with a masked SSN',
-    blockedPluralPhrase: 'prompts blocked for containing an SSN',
-    shortLabel: 'Masked SSN',
+    singleTitle: 'US SSN masked in prompt',
+    blockedSingleTitle: 'US SSN blocked in prompt',
+    pluralPhrase: 'prompts with a masked US SSN',
+    blockedPluralPhrase: 'prompts blocked for containing a US SSN',
+    shortLabel: 'US SSN',
     explanation:
-      'Model Armor found a Social Security number in the prompt and masked it before sending it to the model.',
+      'Model Armor detected a Social Security number in the prompt and masked it before reaching the model.',
+    blockedExplanation:
+      'Model Armor detected a Social Security number in the prompt and blocked the request.',
     severity: 'Medium',
     urgentWhenBlocked: true,
   },
   EMAIL_ADDRESS: {
     code: 'EMAIL_ADDRESS',
-    singleTitle: 'Email address masked in a prompt',
-    blockedSingleTitle: 'Prompt with an email address blocked',
+    singleTitle: 'Email address masked in prompt',
+    blockedSingleTitle: 'Email address blocked in prompt',
     pluralPhrase: 'prompts with a masked email address',
     blockedPluralPhrase: 'prompts blocked for containing an email address',
-    shortLabel: 'Masked email address',
+    shortLabel: 'Email address',
     explanation:
-      'Model Armor found an email address in the prompt and masked it under the organization’s data policy.',
+      'Model Armor detected an email address in the prompt and masked it before reaching the model.',
+    blockedExplanation:
+      'Model Armor detected an email address in the prompt and blocked the request.',
     severity: 'Medium',
     urgentWhenBlocked: false,
   },
   PHONE_NUMBER: {
     code: 'PHONE_NUMBER',
-    singleTitle: 'Phone number masked in a prompt',
-    blockedSingleTitle: 'Prompt with a phone number blocked',
+    singleTitle: 'Phone number masked in prompt',
+    blockedSingleTitle: 'Phone number blocked in prompt',
     pluralPhrase: 'prompts with a masked phone number',
     blockedPluralPhrase: 'prompts blocked for containing a phone number',
-    shortLabel: 'Masked phone number',
+    shortLabel: 'Phone number',
     explanation:
-      'Model Armor found a phone number in the prompt and masked it before sending it to the model.',
+      'Model Armor detected a phone number in the prompt and masked it before reaching the model.',
+    blockedExplanation:
+      'Model Armor detected a phone number in the prompt and blocked the request.',
     severity: 'Medium',
     urgentWhenBlocked: false,
   },
@@ -282,7 +298,9 @@ export const SECURITY_FINDING_TRANSLATIONS: Readonly<Record<string, SecurityFind
     blockedPluralPhrase: 'prompts blocked for a suspicious link',
     shortLabel: 'Suspicious link',
     explanation:
-      'Model Armor found a link associated with phishing or malware and stopped the request.',
+      'Model Armor detected a link associated with phishing or malware and blocked the request.',
+    blockedExplanation:
+      'Model Armor detected a link associated with phishing or malware and blocked the request.',
     severity: 'High',
     urgentWhenBlocked: true,
   },
@@ -292,21 +310,25 @@ export const SECURITY_FINDING_TRANSLATIONS: Readonly<Record<string, SecurityFind
     blockedSingleTitle: 'Prompt blocked by safety policy',
     pluralPhrase: 'prompts flagged by safety policy',
     blockedPluralPhrase: 'prompts blocked by safety policy',
-    shortLabel: 'Safety policy block',
+    shortLabel: 'Safety policy violation',
     explanation:
+      'Model Armor blocked the request because it matched one of the organization’s safety filters.',
+    blockedExplanation:
       'Model Armor blocked the request because it matched one of the organization’s safety filters.',
     severity: 'High',
     urgentWhenBlocked: true,
   },
   MODEL_ARMOR_SDP: {
     code: 'MODEL_ARMOR_SDP',
-    singleTitle: 'Sensitive data masked in a prompt',
-    blockedSingleTitle: 'Prompt with sensitive data blocked',
+    singleTitle: 'Sensitive data masked in prompt',
+    blockedSingleTitle: 'Sensitive data blocked in prompt',
     pluralPhrase: 'prompts with masked sensitive data',
     blockedPluralPhrase: 'prompts blocked for sensitive data',
-    shortLabel: 'Masked sensitive data',
+    shortLabel: 'Sensitive data',
     explanation:
-      'Model Armor found sensitive data in the prompt and masked it before sending it to the model.',
+      'Model Armor detected sensitive data in the prompt and masked it before reaching the model.',
+    blockedExplanation:
+      'Model Armor detected sensitive data in the prompt and blocked the request.',
     severity: 'Medium',
     urgentWhenBlocked: true,
   },
@@ -369,20 +391,32 @@ export function pickPrimarySecurityFindingCode(
   return normalized[0];
 }
 
-export function describeSecurityFinding(code: string): SecurityFindingTranslation {
+export function describeSecurityFinding(
+  code: string,
+  verdict?: 'MASKED' | 'BLOCKED' | string,
+): SecurityFindingTranslation {
   const normalized = normalizeSecurityFindingCode(code);
+  const isBlocked = typeof verdict === 'string' && verdict.trim().toUpperCase() === 'BLOCKED';
   const known = SECURITY_FINDING_TRANSLATIONS[normalized];
-  if (known) return known;
+  if (known) {
+    if (isBlocked && known.blockedExplanation) {
+      return { ...known, explanation: known.blockedExplanation };
+    }
+    return known;
+  }
   const readable = normalized.toLowerCase().replace(/_/g, ' ');
   return {
     code: normalized,
-    singleTitle: `Sensitive data masked (${readable})`,
+    singleTitle: `Security finding masked (${readable})`,
     blockedSingleTitle: `Prompt blocked (${readable})`,
     pluralPhrase: `prompts flagged for ${readable}`,
     blockedPluralPhrase: `prompts blocked for ${readable}`,
     shortLabel: readable.charAt(0).toUpperCase() + readable.slice(1),
-    explanation:
-      'Model Armor flagged this prompt under the organization’s security guardrails.',
+    explanation: isBlocked
+      ? 'Model Armor detected a security finding in the prompt and blocked the request.'
+      : 'Model Armor flagged this prompt under the organization’s security guardrails.',
+    blockedExplanation:
+      'Model Armor detected a security finding in the prompt and blocked the request.',
     severity: 'Medium',
     urgentWhenBlocked: true,
   };

@@ -33,8 +33,8 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
     if (![auto, unit, org].every(valid)) {
       return pushToast({
         variant: 'error',
-        title: 'Check the amounts',
-        description: 'Enter amounts of zero or more, or leave a field empty to skip that step.',
+        title: 'Invalid approval amounts',
+        description: 'Enter non-negative amounts, or leave a field blank to skip that tier.',
       });
     }
     void run(async () => {
@@ -42,7 +42,7 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
         await saveSettings(settings, { topupAutoApproveMaxUsd: auto, topupBuAdminThresholdUsd: unit, topupOrgAdminThresholdUsd: org }),
       );
       return { title: 'Approval rules saved' };
-    }, 'Could not save the approval rules');
+    }, 'Could not save approval rules');
   }
 
   const amount = (id: string, name: string, value: string, field: 'auto' | 'unit' | 'org') =>
@@ -75,25 +75,25 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
       wide
       icon={HandCoins}
       title="Budget approvals"
-      info="Amounts are in US dollars. A request up to the first amount is approved at once. Above the second it goes to the unit admin, and above the third to an organization admin. Leave a field empty to skip that step."
+      info="Amounts are in USD. Requests up to the auto-approve threshold are approved automatically; higher requests route to the team manager, business unit admin, or organization admin. Leave a threshold blank to skip that tier."
       testId="ops-topup-approval-policy"
     >
       <ol className="relative">
         <span aria-hidden="true" className="absolute top-5 bottom-5 left-[13px] w-0.5 rounded-full bg-line" />
         <Step icon={Zap} tone="good" off={skipped(auto)} title="Auto-approve" detail={skipped(auto) ? 'Off' : `Up to ${usd(auto!)}`}>
-          {amount('ops-topup-auto-approve', 'Approved at once up to, in US dollars', draft.auto, 'auto')}
+          {amount('ops-topup-auto-approve', 'Auto-approve threshold (USD)', draft.auto, 'auto')}
         </Step>
         <Step
           icon={UsersRound}
           tone="blue"
           title="Team manager"
-          detail={skipped(unit) && skipped(org) ? (skipped(auto) ? 'Every request' : 'Everything above') : `Up to ${usd(Math.min(skipped(unit) ? Infinity : unit!, skipped(org) ? Infinity : org!))}`}
+          detail={skipped(unit) && skipped(org) ? (skipped(auto) ? 'Every request' : 'All higher amounts') : `Up to ${usd(Math.min(skipped(unit) ? Infinity : unit!, skipped(org) ? Infinity : org!))}`}
         />
-        <Step icon={Building2} tone="blue" off={skipped(unit)} title="Unit admin" detail={skipped(unit) ? 'Off' : `Above ${usd(unit!)}${!skipped(org) && org! > unit! ? `, up to ${usd(org!)}` : ''}`}>
-          {amount('ops-topup-bu-threshold', 'Unit admin above, in US dollars', draft.unit, 'unit')}
+        <Step icon={Building2} tone="blue" off={skipped(unit)} title="Business unit admin" detail={skipped(unit) ? 'Off' : `Above ${usd(unit!)}${!skipped(org) && org! > unit! ? `, up to ${usd(org!)}` : ''}`}>
+          {amount('ops-topup-bu-threshold', 'Business unit admin threshold (USD)', draft.unit, 'unit')}
         </Step>
         <Step icon={Landmark} tone="blue" off={skipped(org)} title="Organization admin" detail={skipped(org) ? 'Off' : `Above ${usd(org!)}`}>
-          {amount('ops-topup-org-threshold', 'Organization admin above, in US dollars', draft.org, 'org')}
+          {amount('ops-topup-org-threshold', 'Organization admin threshold (USD)', draft.org, 'org')}
         </Step>
       </ol>
       <SaveBar dirty={canEdit && dirty} saving={saving} label="Save approval rules" onSave={save} onDiscard={discard} />

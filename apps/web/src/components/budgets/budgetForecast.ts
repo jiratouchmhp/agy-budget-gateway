@@ -107,9 +107,9 @@ export function toCap(kind: BudgetKind, node: BudgetNode, forecasts: BudgetForec
   };
 }
 
-/** "28 Dec" from "2026-12-28". */
+/** "Dec 28" from "2026-12-28". */
 export function shortDay(day: string): string {
-  return new Date(`${day.slice(0, 10)}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  return new Date(`${day.slice(0, 10)}T00:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
 export interface CapStatus {
@@ -122,22 +122,22 @@ export interface CapStatus {
 /** One status for a budget: what has happened, or else what comes first. */
 export function capStatus(cap: CapForecast, node: BudgetNode, known: boolean): CapStatus {
   if (!node.active) return { tone: 'plain', mark: 'none', label: 'Archived' };
-  if (cap.capUsd === null) return { tone: 'plain', mark: 'none', label: 'No cap' };
-  if (cap.capUsd <= 0) return { tone: 'bad', mark: 'stop', label: 'Paused', title: `The cap is ${formatDisplayCurrency(0, { decimals: 0 })}, so new requests stop` };
-  const logOnly = node.policy.enforcementMode === 'shadow';
-  if (logOnly) {
+  if (cap.capUsd === null) return { tone: 'plain', mark: 'none', label: 'Uncapped' };
+  if (cap.capUsd <= 0) return { tone: 'bad', mark: 'stop', label: 'Paused', title: `The cap is ${formatDisplayCurrency(0, { decimals: 0 })}, so new requests are blocked` };
+  const monitorOnly = node.policy.enforcementMode === 'shadow';
+  if (monitorOnly) {
     return willGoOver(cap)
-      ? { tone: 'warn', mark: 'none', label: 'Over, log only', title: 'This cap is recorded but does not stop requests' }
-      : { tone: 'plain', mark: 'none', label: 'Log only', title: 'This cap is recorded but does not stop requests' };
+      ? { tone: 'warn', mark: 'none', label: 'Over (monitor only)', title: 'Monitor-only mode: threshold breaches are logged without downgrading or blocking requests' }
+      : { tone: 'plain', mark: 'none', label: 'Monitor only', title: 'Monitor-only mode: threshold breaches are logged without downgrading or blocking requests' };
   }
-  if (cap.status === 'blocked') return { tone: 'bad', mark: 'stop', label: 'Stopped' };
+  if (cap.status === 'blocked') return { tone: 'bad', mark: 'stop', label: 'Limit reached' };
   if (cap.stopsOn) {
-    const title = cap.status === 'downgraded' ? 'Already on cheaper models' : cap.cheaperFrom ? `Cheaper models from ${shortDay(cap.cheaperFrom)}` : undefined;
-    return { tone: 'bad', mark: 'clock', label: `Full on ${shortDay(cap.stopsOn)}`, title };
+    const title = cap.status === 'downgraded' ? 'Currently on economy fallback' : cap.cheaperFrom ? `Downgrades ${shortDay(cap.cheaperFrom)}` : undefined;
+    return { tone: 'bad', mark: 'clock', label: `Exhausts ${shortDay(cap.stopsOn)}`, title };
   }
-  if (cap.status === 'downgraded') return { tone: 'hot', mark: 'cheaper', label: 'Cheaper model' };
-  if (cap.cheaperFrom) return { tone: 'warn', mark: 'cheaper', label: `Cheaper from ${shortDay(cap.cheaperFrom)}` };
-  if (cap.status === 'alert') return { tone: 'warn', mark: 'none', label: `Past ${node.policy.alertPct1}%` };
-  if (cap.usedUsd <= 0) return { tone: 'plain', mark: 'none', label: 'Not used yet' };
+  if (cap.status === 'downgraded') return { tone: 'hot', mark: 'cheaper', label: 'Downgraded' };
+  if (cap.cheaperFrom) return { tone: 'warn', mark: 'cheaper', label: `Downgrade ${shortDay(cap.cheaperFrom)}` };
+  if (cap.status === 'alert') return { tone: 'warn', mark: 'none', label: `Near limit (${node.policy.alertPct1}%+)` };
+  if (cap.usedUsd <= 0) return { tone: 'plain', mark: 'none', label: 'No spend' };
   return known ? { tone: 'good', mark: 'check', label: 'On track' } : { tone: 'good', mark: 'check', label: 'Within cap' };
 }

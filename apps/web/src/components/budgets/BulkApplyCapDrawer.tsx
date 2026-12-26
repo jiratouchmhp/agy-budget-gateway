@@ -201,8 +201,8 @@ export function BulkApplyCapDrawer({
     <SlideOverDrawer
       open={open}
       onClose={onClose}
-      title="Set cap for many people"
-      subtitle="Personal monthly and daily caps. You see who is affected first."
+      title="Bulk edit user caps"
+      subtitle="Update monthly and daily caps across multiple users. Preview affected accounts before applying."
       testId="bulk-apply-drawer"
       footer={
         <>
@@ -223,7 +223,7 @@ export function BulkApplyCapDrawer({
                 className="ledger-btn-secondary"
                 disabled={saving || previewing}
               >
-                {previewing ? 'Checking…' : 'Check again'}
+                {previewing ? 'Refreshing…' : 'Refresh preview'}
               </button>
               <button
                 type="submit"
@@ -265,7 +265,7 @@ export function BulkApplyCapDrawer({
 
         <div>
           <label htmlFor="bulk-target-type" className="ledger-label">
-            Who to update
+            Target scope
           </label>
           <select
             id="bulk-target-type"
@@ -286,12 +286,12 @@ export function BulkApplyCapDrawer({
           >
             {selectedUsers.length > 0 ? (
               <option value="selected_users">
-                Selected people ({selectedUsers.length})
+                Selected users ({selectedUsers.length})
               </option>
             ) : null}
-            <option value="users_in_team">Everyone active in a team</option>
+            <option value="users_in_team">All active users in a team</option>
             {!isTeamManager ? (
-              <option value="users_in_bu">Everyone active in a business unit</option>
+              <option value="users_in_bu">All active users in a business unit</option>
             ) : null}
           </select>
         </div>
@@ -351,8 +351,8 @@ export function BulkApplyCapDrawer({
                       searchText: `${u.name} ${u.buId}`,
                     }))
               }
-              placeholder={targetType === 'users_in_team' ? 'Choose a team…' : 'Choose a unit…'}
-              searchPlaceholder={targetType === 'users_in_team' ? 'Search teams…' : 'Search units…'}
+              placeholder={targetType === 'users_in_team' ? 'Choose a team…' : 'Choose a business unit…'}
+              searchPlaceholder={targetType === 'users_in_team' ? 'Search teams…' : 'Search business units…'}
             />
           </div>
         )}
@@ -372,7 +372,7 @@ export function BulkApplyCapDrawer({
                 }}
                 className="rounded border-line accent-plot"
               />
-              No personal cap
+              Uncapped
             </label>
           </div>
           <input
@@ -383,7 +383,7 @@ export function BulkApplyCapDrawer({
             required={!monthlyUncapped}
             disabled={monthlyUncapped}
             value={monthlyUncapped ? '' : monthlyUsd}
-            placeholder={monthlyUncapped ? 'Use team and unit caps only' : '250'}
+            placeholder={monthlyUncapped ? 'Use team and business unit caps only' : '250'}
             onChange={(e) => {
               setMonthlyUsd(e.target.value);
               setPreview(null);
@@ -502,22 +502,22 @@ export function BulkApplyCapDrawer({
                     </span>
                     <span className="font-mono-tabular text-mid">
                       {su.currentMonthlyUncapped
-                        ? 'No cap'
+                        ? 'Uncapped'
                         : formatDisplayCurrency(su.currentMonthlyUsdLimit, { decimals: 0 })}{' '}
                       →{' '}
                       <strong className="font-semibold text-ink">
                         {monthlyUncapped
-                          ? 'No cap'
+                          ? 'Uncapped'
                           : formatDisplayCurrency(su.nextMonthlyUsdLimit, { decimals: 0 })}
                       </strong>
-                      {' · daily '}
+                      {' · Daily: '}
                       {su.currentDailyUsdLimit === null
-                        ? 'none'
+                        ? 'None'
                         : formatDisplayCurrency(su.currentDailyUsdLimit, { decimals: 0 })}{' '}
                       →{' '}
                       <strong className="font-semibold text-ink">
                         {su.nextDailyUsdLimit === null
-                          ? 'none'
+                          ? 'None'
                           : formatDisplayCurrency(su.nextDailyUsdLimit, { decimals: 0 })}
                       </strong>
                     </span>
@@ -525,7 +525,7 @@ export function BulkApplyCapDrawer({
                 ))}
               </ul>
             ) : (
-              <p className="text-small text-muted">No active people match this selection.</p>
+              <p className="text-small text-muted">No active users match this selection.</p>
             )}
           </div>
         ) : null}

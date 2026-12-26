@@ -55,7 +55,7 @@ export function setupSteps(session: Session, requests: number): SetupStepItem[] 
       ? {
           id: 'signin',
           title: 'Platform sign-in active',
-          detail: 'Connect Google Workspace, Entra ID, Okta, or SAML 2.0 anytime in Identity & Access',
+          detail: 'Connect Google Workspace, Entra ID, Okta, or SAML 2.0 anytime in Identity and access',
           done: true,
           to: open('access'),
           action: 'Connect IdP',
@@ -64,7 +64,7 @@ export function setupSteps(session: Session, requests: number): SetupStepItem[] 
       : {
           id: 'signin',
           title: 'Connect sign-in',
-          detail: 'Connect Google Workspace, Entra ID, Okta, or SAML 2.0 in Identity & Access',
+          detail: 'Connect Google Workspace, Entra ID, Okta, or SAML 2.0 in Identity and access',
           done: false,
           to: open('access'),
           action: 'Open sign-in',
@@ -82,42 +82,42 @@ export function setupSteps(session: Session, requests: number): SetupStepItem[] 
     signInStep,
     {
       id: 'caps',
-      title: capped ? 'First caps set' : 'Set the first caps',
+      title: capped ? 'Budgets configured' : 'Configure budgets',
       detail: capped
-        ? `${formatCount(units.length)} ${units.length === 1 ? 'unit' : 'units'}, ${formatCount(teams)} ${teams === 1 ? 'team' : 'teams'}`
-        : 'For units, teams and people',
+        ? `${formatCount(units.length)} ${units.length === 1 ? 'business unit' : 'business units'}, ${formatCount(teams)} ${teams === 1 ? 'team' : 'teams'}`
+        : 'Set limits for business units, teams, and users',
       done: capped,
       to: open('budgets'),
       action: 'Open budgets',
     },
     {
       id: 'laptop',
-      title: laptop ? 'First laptop connected' : 'Connect a laptop',
-      detail: laptop ? 'Antigravity uses this gateway' : 'My usage has the installer',
+      title: laptop ? 'Workstation connected' : 'Connect a workstation',
+      detail: laptop ? 'Antigravity is connected to this gateway' : 'Download the installer from My usage',
       done: laptop,
       to: { page: 'me' },
       action: 'My usage',
     },
     {
       id: 'request',
-      title: requests > 0 ? 'First request sent' : 'Send a first request',
-      detail: requests > 0 ? 'Requests are arriving' : 'Checks limits and costs end to end',
+      title: requests > 0 ? 'First request recorded' : 'Send a test request',
+      detail: requests > 0 ? 'Requests are flowing through the gateway' : 'Verify budget enforcement and cost tracking',
       done: requests > 0,
       to: test ?? { page: 'me' },
-      action: test ? 'Test a model' : 'My usage',
+      action: test ? 'Model test' : 'My usage',
     },
     {
       id: 'people',
-      title: people > 1 ? 'People added' : 'Invite a team',
-      detail: people > 1 ? `${formatCount(people)} people with access` : 'Charts need more people',
+      title: people > 1 ? 'Team members added' : 'Add team members',
+      detail: people > 1 ? `${formatCount(people)} active users` : 'Invite users or sync your corporate directory',
       done: people > 1,
       to: open('people'),
       action: 'Invite',
     },
     {
       id: 'email',
-      title: email ? 'Alert email on' : 'Turn on alert email',
-      detail: email ? 'Limits are reported by email' : 'No alerts go out by email today',
+      title: email ? 'Email alerts enabled' : 'Enable email alerts',
+      detail: email ? 'Budget and anomaly alerts are delivered by email' : 'Email notifications are not configured',
       done: email,
       to: open('settings', 'notifications'),
       action: 'Set up',
@@ -134,7 +134,7 @@ export function SetupCard({ steps, primary }: { steps: readonly SetupStepItem[];
       wide
       icon={Flag}
       tone="good"
-      title={primary ? 'Finish setting up' : 'Get the most from it'}
+      title={primary ? 'Complete setup' : 'Recommended next steps'}
       finding={`${done} of ${steps.length} done`}
       action={
         openSetup ? (

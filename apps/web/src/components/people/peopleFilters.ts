@@ -9,7 +9,7 @@ export type PeopleSort = NonNullable<PaginatedUsersParams['sortBy']>;
 
 export const ROLE_OPTIONS: ReadonlyArray<{ id: UserRole; label: string }> = [
   { id: 'org_admin', label: 'Organization admin' },
-  { id: 'bu_admin', label: 'Unit admin' },
+  { id: 'bu_admin', label: 'Business unit admin' },
   { id: 'team_manager', label: 'Team manager' },
   { id: 'finops_viewer', label: 'FinOps viewer' },
   { id: 'security_auditor', label: 'Security auditor' },
@@ -18,19 +18,19 @@ export const ROLE_OPTIONS: ReadonlyArray<{ id: UserRole; label: string }> = [
 
 export const STATUS_OPTIONS: ReadonlyArray<{ id: Exclude<PeopleStatusFilter, 'all'>; label: string }> = [
   { id: 'active', label: 'Active' },
-  { id: 'near_cap', label: 'Near cap' },
-  { id: 'cheaper_model', label: 'Cheaper model' },
-  { id: 'stopped', label: 'Stopped' },
+  { id: 'near_cap', label: 'Near limit' },
+  { id: 'cheaper_model', label: 'Downgraded' },
+  { id: 'stopped', label: 'Limit reached' },
   { id: 'suspended', label: 'Suspended' },
-  { id: 'offboarded', label: 'Left company' },
+  { id: 'offboarded', label: 'Offboarded' },
   { id: 'conflict', label: 'Sign-in conflict' },
 ];
 
 export const SORT_OPTIONS: ReadonlyArray<{ id: PeopleSort; label: string }> = [
   { id: 'spend_desc', label: 'Highest spend' },
-  { id: 'utilization_desc', label: 'Highest cap usage' },
+  { id: 'utilization_desc', label: 'Highest utilization' },
   { id: 'requests_desc', label: 'Most requests' },
-  { id: 'name_asc', label: 'Name A–Z' },
+  { id: 'name_asc', label: 'Name (A–Z)' },
 ];
 
 /** Names used by links from earlier releases. */

@@ -57,11 +57,11 @@ const CLIENT_APPS = indexSpellings([
   ['web', 'Browser workspace', ['browser', 'website', 'browser-workspace', 'web-browser']],
   ['ci', 'CI runner', ['ci-agent', 'ci-runner', 'ci-workload']],
   ['api', 'API client', ['sdk', 'api-client']],
-  ['antigravity-direct', 'Direct to Vertex AI', []],
-  ['antigravity-gateway', 'App not recorded', []],
+  ['antigravity-direct', 'Direct Vertex AI', []],
+  ['antigravity-gateway', 'Unspecified client', []],
   [
     'console-test',
-    'Console test',
+    'Test console',
     ['ops-live-console', 'ops-simulator', 'ops-model-test', 'ops-model-preflight', 'simulator'],
   ],
 ] as const);
@@ -81,7 +81,7 @@ export function clientSurfaceSpellings(raw: string): string[] {
 
 export function formatClientSurfaceLabel(raw: string | null | undefined): string {
   const id = normalizeClientSurface(raw);
-  if (!id) return 'Unknown app';
+  if (!id) return 'Unknown client';
   return CLIENT_APPS.labelById.get(id) ?? toReadableName(id);
 }
 

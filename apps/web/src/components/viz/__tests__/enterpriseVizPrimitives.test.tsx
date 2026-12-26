@@ -69,7 +69,7 @@ describe('StackedAreaChart', () => {
     expect(html).toContain('aria-label="Series legend"');
     expect(html).toContain('Gemini Pro');
     expect(html).toContain('Claude Sonnet');
-    expect(html).toContain('See the numbers');
+    expect(html).toContain('View table');
 
     const drawing = buildStackedAreaDrawing(720, 276, {
       uid: 'test-stack',
@@ -115,7 +115,7 @@ describe('StackedAreaChart', () => {
     const emptyHtml = renderToStaticMarkup(
       createElement(StackedAreaChart, { label: 'Empty spend', x: [], series: [] }),
     );
-    expect(emptyHtml).toContain('Nothing to show for this period');
+    expect(emptyHtml).toContain('No data for this period');
   });
 });
 
@@ -151,7 +151,7 @@ describe('DualAxisChart', () => {
     expect(html).toContain('Daily requests');
     expect(html).toContain('Availability');
     expect(html).toContain('Target 99.5%');
-    expect(html).toContain('See the numbers');
+    expect(html).toContain('View table');
 
     const drawing = buildDualAxisDrawing(720, 276, {
       uid: 'dual-1',
@@ -188,7 +188,7 @@ describe('DualAxisChart', () => {
     const emptyHtml = renderToStaticMarkup(
       createElement(DualAxisChart, { label: 'Empty dual', x: [], left, right }),
     );
-    expect(emptyHtml).toContain('Nothing to show for this period');
+    expect(emptyHtml).toContain('No data for this period');
   });
 });
 
@@ -227,7 +227,7 @@ describe('MatrixHeatmap', () => {
       }),
     );
     expect(html).toContain('data-viz="MatrixHeatmap"');
-    expect(html).toContain('See the numbers');
+    expect(html).toContain('View table');
 
     const drawing = buildMatrixHeatmapDrawing(720, 260, {
       rows,
@@ -274,7 +274,7 @@ describe('MatrixHeatmap', () => {
     const emptyHtml = renderToStaticMarkup(
       createElement(MatrixHeatmap, { label: 'Empty matrix', rows: [], cols: [], cells: [] }),
     );
-    expect(emptyHtml).toContain('Nothing to show for this period');
+    expect(emptyHtml).toContain('No data for this period');
   });
 });
 
@@ -309,9 +309,9 @@ describe('PercentileBandChart', () => {
       }),
     );
     expect(html).toContain('data-viz="PercentileBandChart"');
-    expect(html).toContain('Median');
-    expect(html).toContain('p95');
-    expect(html).toContain('See the numbers');
+    expect(html).toContain('Typical');
+    expect(html).toContain('Slowest 5%');
+    expect(html).toContain('View table');
 
     const drawing = buildPercentileBandDrawing(720, 276, {
       mode: 'timeseries',
@@ -337,7 +337,7 @@ describe('PercentileBandChart', () => {
       }),
     );
     expect(html).toContain('data-viz="PercentileBandChart"');
-    expect(html).toContain('p99 cap');
+    expect(html).toContain('Slowest 1%');
 
     const drawing = buildPercentileBandDrawing(680, 200, {
       mode: 'horizontal',
@@ -356,7 +356,7 @@ describe('PercentileBandChart', () => {
     const emptyHtml = renderToStaticMarkup(
       createElement(PercentileBandChart, { label: 'Empty latency', mode: 'timeseries', points: [] }),
     );
-    expect(emptyHtml).toContain('Nothing to show for this period');
+    expect(emptyHtml).toContain('No data for this period');
   });
 });
 
@@ -382,7 +382,7 @@ describe('QuadrantScatterChart', () => {
       }),
     );
     expect(html).toContain('data-viz="QuadrantScatterChart"');
-    expect(html).toContain('See the numbers');
+    expect(html).toContain('View table');
 
     const drawing = buildQuadrantScatterDrawing(720, 320, {
       points,
@@ -411,7 +411,7 @@ describe('QuadrantScatterChart', () => {
         yLabel: 'Errors',
       }),
     );
-    expect(emptyHtml).toContain('Nothing to show for this period');
+    expect(emptyHtml).toContain('No data for this period');
   });
 });
 
@@ -467,8 +467,8 @@ describe('RunwayCountdownChart', () => {
     );
     expect(html).toContain('data-viz="RunwayCountdownChart"');
     expect(html).toContain('Elapsed day');
-    expect(html).toContain('90% downgrade');
-    expect(html).toContain('100% hard stop');
+    expect(html).toContain('Downgrade threshold');
+    expect(html).toContain('Hard stop');
 
     const drawing = buildRunwayCountdownDrawing(720, 260, {
       items,
@@ -478,7 +478,7 @@ describe('RunwayCountdownChart', () => {
     });
     const svg = renderSvgMarkup(drawing.svg);
     expect(svg).toContain('Day 15 of 30');
-    expect(svg).toContain('Exhausted');
+    expect(svg).toContain('Limit reached');
     expect(svg).toContain('5d left');
     expect(svg).toContain('On track');
     expect(svg).not.toMatch(/NaN|Infinity/);
@@ -497,7 +497,7 @@ describe('RunwayCountdownChart', () => {
         daysInMonth: 30,
       }),
     );
-    expect(emptyHtml).toContain('Nothing to show for this period');
+    expect(emptyHtml).toContain('No data for this period');
   });
 });
 

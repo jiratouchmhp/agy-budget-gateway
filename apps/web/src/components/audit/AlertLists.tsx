@@ -19,8 +19,8 @@ const PAGE_SIZE = 25;
 const smallButton = 'ledger-btn-secondary ledger-btn-sm max-sm:min-h-10';
 
 const ACTIONS: Record<BudgetAlertEvent['actionTaken'], { label: string; tone: 'blocked' | 'downgraded' | 'alert'; icon: LucideIcon; badge: Tone }> = {
-  BLOCK: { label: 'Stopped at cap', tone: 'blocked', icon: Ban, badge: 'bad' },
-  DOWNGRADE: { label: 'Cheaper model', tone: 'downgraded', icon: Shuffle, badge: 'hot' },
+  BLOCK: { label: 'Blocked', tone: 'blocked', icon: Ban, badge: 'bad' },
+  DOWNGRADE: { label: 'Fallback model', tone: 'downgraded', icon: Shuffle, badge: 'hot' },
   NOTIFY: { label: 'Notified', tone: 'alert', icon: Bell, badge: 'warn' },
 };
 
@@ -83,7 +83,7 @@ function ListFrame<T>({
     );
   }
   if (!load.data) return <TimelineSkeleton rows={4} />;
-  if (items.length === 0) return <EmptyArt size="sm" scene="done" title="Nothing here for these filters" className="border-t border-line" />;
+  if (items.length === 0) return <EmptyArt size="sm" scene="done" title="No events match these filters" className="border-t border-line" />;
   if (serverPagination) {
     return (
       <>
@@ -204,8 +204,8 @@ function AgainstUsual({ observed, usual }: { observed: number; usual: number }) 
   return (
     <span
       role="img"
-      aria-label={`Spent ${formatDisplayCurrency(observed)}, usually ${formatDisplayCurrency(usual)}`}
-      title={`Spent ${formatDisplayCurrency(observed)}, usually ${formatDisplayCurrency(usual)}`}
+      aria-label={`Spent ${formatDisplayCurrency(observed)}, baseline ${formatDisplayCurrency(usual)}`}
+      title={`Spent ${formatDisplayCurrency(observed)}, baseline ${formatDisplayCurrency(usual)}`}
       className="flex w-[150px] flex-col gap-[3px]"
     >
       <span className="anim-grow-x h-[7px] rounded-full bg-[var(--viz-2)]" style={{ width: `${Math.max(2, (100 * observed) / full)}%` }} />
@@ -249,8 +249,8 @@ export function AnomalyList({
                 title={`${name} spent ${formatDisplayCurrency(anomaly.observedUsd)} in ${anomaly.anomalyType === 'hourly_runaway' ? 'an hour' : 'a day'}`}
                 sub={
                   anomaly.baselineUsd > 0
-                    ? `Usually ${formatDisplayCurrency(anomaly.baselineUsd)}${times ? `, so ${times.toFixed(1)} times as much` : ''}`
-                    : 'Usually nothing'
+                    ? `Baseline ${formatDisplayCurrency(anomaly.baselineUsd)}${times ? ` (${times.toFixed(1)}× normal)` : ''}`
+                    : 'No prior baseline'
                 }
                 aside={
                   <>

@@ -38,7 +38,7 @@ export function AnotherAmountDialog({
   function submit() {
     const usd = Number(amount);
     if (!Number.isFinite(usd) || usd <= 0) return setProblem('Enter an amount greater than zero.');
-    if (usd > MOST_USD) return setProblem('The amount cannot be more than $500,000.');
+    if (usd > MOST_USD) return setProblem(`The amount cannot be more than ${formatMoney(MOST_USD)}.`);
     if (maxUsd !== null && usd > maxUsd) return setProblem(`You can approve up to ${formatMoney(maxUsd)}.`);
     setProblem(null);
     onSubmit(usd, text);
@@ -46,7 +46,7 @@ export function AnotherAmountDialog({
 
   return (
     <Dialog
-      title="Approve another amount"
+      title="Approve custom amount"
       busy={busy}
       onClose={onClose}
       testId="inbox-custom-approve-dialog"
@@ -56,14 +56,14 @@ export function AnotherAmountDialog({
             Cancel
           </button>
           <button type="button" disabled={busy} aria-busy={busy} onClick={submit} className="ledger-btn-primary">
-            Approve amount
+            Approve
           </button>
         </>
       }
     >
       <div className="space-y-4 pt-1">
         <p className="text-body text-mid">
-          {name} asked for <b className="font-semibold text-ink">{askedUsd === null ? 'more budget' : formatMoney(askedUsd)}</b>.
+          {name} requested <b className="font-semibold text-ink">{askedUsd === null ? 'a budget top-up' : formatMoney(askedUsd)}</b>.
         </p>
         <div>
           <label htmlFor="inbox-custom-amount" className="ledger-label">
@@ -89,7 +89,7 @@ export function AnotherAmountDialog({
             type="text"
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder="Reason for the other amount"
+            placeholder="Reason for adjusting the requested amount"
             className="ledger-input"
           />
         </div>
@@ -104,7 +104,7 @@ export function DeclineDialog({ note, busy, onClose, onSubmit }: { note: string;
   const [problem, setProblem] = useState<string | null>(null);
 
   function submit() {
-    if (reason.trim().length < 3) return setProblem('Write a short reason, so the person knows why.');
+    if (reason.trim().length < 3) return setProblem('Enter a brief reason for declining this request.');
     setProblem(null);
     onSubmit(reason.trim());
   }
@@ -135,10 +135,10 @@ export function DeclineDialog({ note, busy, onClose, onSubmit }: { note: string;
             id="inbox-decline-reason"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="For example: please use Gemini 4 Hydrogen until next month."
+            placeholder="Example: Use economy-tier models until the next billing cycle."
             className="ledger-input"
           />
-          <p className="ledger-hint">The person who asked will read this.</p>
+          <p className="ledger-hint">Visible to the requester.</p>
         </div>
         <Problem text={problem} />
       </div>

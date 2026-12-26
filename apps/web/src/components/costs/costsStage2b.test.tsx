@@ -157,7 +157,7 @@ describe('Stage 2B Overview chart upgrades', () => {
     );
     expect(chartHtml).toContain('By model');
     expect(chartHtml).toContain('data-viz="StackedAreaChart"');
-    expect(chartHtml).toContain('% share');
+    expect(chartHtml).toContain('Share (%)');
     expect(chartHtml).toContain('Gemini 2.5 Pro');
     expect(chartHtml).toContain('Claude Sonnet 4');
 
@@ -173,7 +173,7 @@ describe('Stage 2B Overview chart upgrades', () => {
     expect(hoursHtml).toContain('Requests');
     expect(hoursHtml).toContain('Spend');
     expect(hoursHtml).toContain('Tokens');
-    expect(hoursHtml).toContain('P95 ms');
+    expect(hoursHtml).toContain('Slowest 5%');
     expect(hoursHtml).toContain('data-viz="HourGrid"');
   });
 });
@@ -471,7 +471,7 @@ describe('Stage 2B Deep dive sections SSR integrity', () => {
     );
     expect(sessionsHtml).toContain('data-viz="QuadrantScatterChart"');
     expect(sessionsHtml).toContain('Avg cost / session');
-    expect(sessionsHtml).toContain('P95 cost / session');
+    expect(sessionsHtml).toContain('Top 5% cost / session');
     expect(sessionsHtml).toContain('conv-run');
     expect(sessionsHtml).toContain('acme/core-api');
     expect(sessionsHtml).not.toMatch(/NaN|Infinity/);
@@ -523,7 +523,7 @@ describe('Stage 2B Deep dive sections SSR integrity', () => {
     );
     expect(govHtml).toContain('data-viz="ColumnChart"');
     expect(govHtml).toContain('data-viz="MatrixHeatmap"');
-    expect(govHtml).toContain('BUDGET_HARD_STOP (429)');
+    expect(govHtml).toContain('Budget limit reached');
     expect(govHtml).toContain('200k–272k');
     expect(govHtml).not.toMatch(/NaN|Infinity/);
   });

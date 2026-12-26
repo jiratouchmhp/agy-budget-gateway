@@ -92,11 +92,11 @@ export function ProviderKeys({
       setVertexTest(res);
       pushToast({
         variant: res.ok ? 'success' : 'warning',
-        title: res.ok ? 'Google Cloud access works' : 'Google Cloud access does not work',
+        title: res.ok ? 'Google Cloud access verified' : 'Google Cloud access failed',
         description: res.message,
       });
     } catch (err) {
-      pushToast({ variant: 'error', title: 'The test could not run', description: err instanceof Error ? err.message : 'Please try again.' });
+      pushToast({ variant: 'error', title: 'Connection test failed', description: err instanceof Error ? err.message : 'Please try again.' });
     } finally {
       setTestingId(null);
     }
@@ -113,12 +113,12 @@ export function ProviderKeys({
       });
       pushToast({
         variant: res.ok ? 'success' : 'warning',
-        title: res.ok ? `${c.name} works (${formatLatency(res.latencyMs)})` : `${c.name} does not work`,
+        title: res.ok ? `${c.name} verified (${formatLatency(res.latencyMs)})` : `${c.name} failed`,
         description: res.message,
       });
       await load();
     } catch (err) {
-      pushToast({ variant: 'error', title: 'The test could not run', description: err instanceof Error ? err.message : 'Please try again.' });
+      pushToast({ variant: 'error', title: 'Connection test failed', description: err instanceof Error ? err.message : 'Please try again.' });
     } finally {
       setTestingId(null);
     }
@@ -156,7 +156,7 @@ export function ProviderKeys({
     keys.map((k) => ({ name: k.name, failed: k.status === 'error', daysLeft: daysLeft(k.expiresAt) })),
   );
   const access = [
-    { id: 'vertex', label: 'Vertex AI, no key', value: onVertex.length, color: colorFor('vendor', 'google') },
+    { id: 'vertex', label: 'Vertex AI (keyless)', value: onVertex.length, color: colorFor('vendor', 'google') },
     ...keys.map((k) => ({
       id: k.credentialId,
       label: k.name,
@@ -176,8 +176,8 @@ export function ProviderKeys({
         <Card
           icon={outlook?.tone === 'good' || !outlook ? CircleCheck : TriangleAlert}
           tone={outlook?.tone ?? 'good'}
-          title={outlook?.title ?? 'No keys to look after'}
-          finding={keys.length === 0 ? 'Models on Vertex AI use Google Cloud access.' : 'How your models get into each vendor.'}
+          title={outlook?.title ?? 'No external keys configured'}
+          finding={keys.length === 0 ? 'Models on Vertex AI use Google Cloud authentication.' : 'Active credential bindings across external providers.'}
           info={`Keys are never shown after saving. ${
             vaultAllowed
               ? 'They may be kept in Google Cloud Secret Manager or in the encrypted vault.'
@@ -202,13 +202,13 @@ export function ProviderKeys({
           provider="google"
           name="Google Cloud Vertex AI"
           detail={gcpProjectId || 'Built-in service account'}
-          state={vertexTest ? (vertexTest.ok ? { tone: 'good', label: 'Works' } : { tone: 'warn', label: 'Look at this' }) : { tone: 'blue', label: 'Built in' }}
+          state={vertexTest ? (vertexTest.ok ? { tone: 'good', label: 'Verified' } : { tone: 'warn', label: 'Needs attention' }) : { tone: 'blue', label: 'Built in' }}
           message={vertexTest && !vertexTest.ok ? vertexTest.message : null}
           messageTone={vertexTest && !vertexTest.ok ? 'warn' : 'plain'}
           ring={<EndlessRing text="No key needed" label="Google Cloud access has no key and does not expire" />}
           facts={[
             { label: 'Kept in', value: 'No key' },
-            { label: 'Last check', value: vertexTest ? `Just now, ${formatLatency(vertexTest.latencyMs)}` : 'Not in this visit' },
+            { label: 'Last check', value: vertexTest ? `Just now, ${formatLatency(vertexTest.latencyMs)}` : 'Not checked this session' },
             { label: 'Expires', value: 'Never' },
           ]}
           models={models === null ? null : onVertex}
@@ -336,7 +336,7 @@ export function ProviderKeys({
           <p className="text-body text-mid">
             {deleteCount > 0
               ? `${pluralize(deleteCount, 'model')} still ${deleteCount === 1 ? 'uses' : 'use'} this key. Reassign or delete ${deleteCount === 1 ? 'that model' : 'those models'} first.`
-              : 'The console forgets this key. A secret in Google Cloud Secret Manager stays where it is.'}
+              : 'Removes this key reference from the gateway console. The underlying secret in Google Cloud Secret Manager is unchanged.'}
           </p>
           {deleteBoundModels.length > 0 ? (
             <div className="mt-3 flex flex-wrap gap-1.5" data-testid="delete-credential-bound-models">

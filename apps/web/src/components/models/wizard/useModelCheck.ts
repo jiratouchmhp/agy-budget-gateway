@@ -177,7 +177,7 @@ export function useModelCheck({
     } catch (err) {
       if (reqId !== requestIdRef.current || controller.signal.aborted) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
-      setError(err instanceof Error ? err.message : 'The checks could not run.');
+      setError(err instanceof Error ? err.message : 'Could not run verification checks.');
       setResult(null);
       setTestedFingerprint(null);
     } finally {
@@ -259,26 +259,26 @@ function summaryOf(
 ): { tone: Tone; chip: string; title: string; detail: string } {
   switch (state) {
     case 'running':
-      return { tone: 'blue', chip: 'Running', title: 'Testing the model', detail: 'This sends one short message.' };
+      return { tone: 'blue', chip: 'Running', title: 'Testing model connection', detail: 'Sending a live verification prompt.' };
     case 'passed':
       return {
         tone: 'good',
         chip: 'Passed',
         title:
           counts.warn > 0
-            ? `${counts.pass} of ${counts.total} checks passed, ${counts.warn} with advice`
+            ? `${counts.pass} of ${counts.total} checks passed (${counts.warn} ${counts.warn === 1 ? 'warning' : 'warnings'})`
             : `${counts.pass} of ${counts.total} checks passed`,
-        detail: `Good for ${formatCountdown(remainingSec)}`,
+        detail: `Valid for ${formatCountdown(remainingSec)}`,
       };
     case 'error':
-      return { tone: 'bad', chip: 'Failed', title: 'The checks could not run', detail: 'Try again in step 4.' };
+      return { tone: 'bad', chip: 'Failed', title: 'Verification checks failed to run', detail: 'Try again in the Checks step.' };
     case 'failed':
-      return { tone: 'bad', chip: 'Failed', title: 'Some checks failed', detail: 'Fix them, then run the checks again.' };
+      return { tone: 'bad', chip: 'Failed', title: 'Some checks failed', detail: 'Resolve the issues below and re-run checks.' };
     case 'changed':
-      return { tone: 'warn', chip: 'Run again', title: 'You changed something', detail: 'Run the checks again.' };
+      return { tone: 'warn', chip: 'Re-check', title: 'Configuration changed', detail: 'Re-run checks before enabling.' };
     case 'expired':
-      return { tone: 'warn', chip: 'Run again', title: 'The result is too old', detail: 'Run the checks again.' };
+      return { tone: 'warn', chip: 'Re-check', title: 'Verification expired', detail: 'Re-run checks before enabling.' };
     case 'waiting':
-      return { tone: 'plain', chip: 'Not run yet', title: 'Not tested yet', detail: 'Runs in step 4.' };
+      return { tone: 'plain', chip: 'Not run yet', title: 'Not tested yet', detail: 'Runs in the Checks step.' };
   }
 }

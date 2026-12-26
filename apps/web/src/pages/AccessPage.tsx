@@ -32,7 +32,7 @@ export function AccessPage() {
   const add: Record<string, { id: string; label: string; onClick: () => void; allowed: boolean }> = {
     sources: {
       id: 'btn-hero-connect-idp',
-      label: 'Connect sign-in source',
+      label: 'Connect identity provider',
       onClick: () => setConnectRequest((n) => n + 1),
       allowed: can.canManageIdentityAndSync,
     },

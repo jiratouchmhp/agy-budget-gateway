@@ -27,14 +27,14 @@ export function SourceStep({ wizard }: { wizard: ModelWizard }) {
       ]
     : [
         { icon: Route, label: 'Requests', value: 'Stay in Google Cloud', warn: false },
-        { icon: KeyRound, label: 'Sign-in', value: 'The gateway’s own account, no key', warn: false },
-        { icon: CreditCard, label: 'Bill', value: 'Your Google Cloud bill', warn: false },
+        { icon: KeyRound, label: 'Authentication', value: 'Gateway service account (keyless)', warn: false },
+        { icon: CreditCard, label: 'Billing', value: 'Google Cloud billing', warn: false },
       ];
   return (
     <div data-testid="model-wizard-panel-1" className="space-y-4">
-      <StepTitle title="Where does the model run?" />
+      <StepTitle title="Deployment source" />
       <ChoiceGroup
-        label="Where the model runs"
+        label="Deployment source"
         className={modelGardenMaasOnly ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-1 gap-3 md:grid-cols-3'}
       >
         <ChoiceCard
@@ -76,8 +76,8 @@ export function SourceStep({ wizard }: { wizard: ModelWizard }) {
               onSelect={() => chooseSource('external_provider_key')}
               icon={Globe}
               tone="warn"
-              title="Another provider, with your key"
-              text="Straight to the provider, or to a server that speaks the OpenAI format."
+              title="External provider or custom endpoint"
+              text="Connect directly to a third-party provider or an OpenAI-compatible server."
             >
               <Logos providers={EXTERNAL_PROVIDERS} />
               <span className="flex flex-wrap gap-1.5">

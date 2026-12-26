@@ -389,8 +389,8 @@ export function useModelWizard({
     if (!isDraft && !check.token) {
       setPublishError(
         check.expired
-          ? 'Your connection check expired. Run the checks in step 4 again before turning the model on.'
-          : 'Run the checks in step 4 again before you turn the model on.',
+          ? 'Verification expired. Re-run checks in the Checks step before enabling this model.'
+          : 'Complete verification in the Checks step before enabling this model.',
       );
       return;
     }
@@ -399,7 +399,7 @@ export function useModelWizard({
       return;
     }
     if (!isDraft && pilotNeedsTeam) {
-      setPublishError('Choose at least one team for the pilot, or select Everyone.');
+      setPublishError('Select at least one team for the pilot, or select All users.');
       return;
     }
 
@@ -459,10 +459,10 @@ export function useModelWizard({
         variant: 'success',
         title: isDraft ? `Saved "${created.displayName}" as a draft` : `Added "${created.displayName}"`,
         description: isDraft
-          ? 'Run the checks before you turn it on.'
+          ? 'Run verification checks before enabling.'
           : capabilities.liveGatewayConnected
-            ? 'The gateway has it and it is ready to use.'
-            : 'Saved to the catalog on this machine.',
+            ? 'Synced to the gateway and ready for requests.'
+            : 'Saved to the local catalog.',
       });
       onClose();
     } catch (err) {

@@ -62,7 +62,7 @@ export function UnitFilter({ filters }: { filters: AuditFilters }) {
     <FilterSelect
       label="Filter by business unit"
       value={filters.unitId}
-      options={[{ value: '', label: 'All units' }, ...units]}
+      options={[{ value: '', label: 'All business units' }, ...units]}
       onChange={(id) => filters.set(id ? { scopeType: 'bu', scopeId: id } : { scopeType: undefined, scopeId: undefined })}
     />
   );

@@ -234,7 +234,7 @@ export function AddRateCardDialog({
           </div>
           <div>
             <label htmlFor="rc-input-usd" className="ledger-label">
-              Input / 1M
+              Input (USD / 1M)
             </label>
             <input
               id="rc-input-usd"
@@ -249,7 +249,7 @@ export function AddRateCardDialog({
           </div>
           <div>
             <label htmlFor="rc-output-usd" className="ledger-label">
-              Output / 1M
+              Output (USD / 1M)
             </label>
             <input
               id="rc-output-usd"
@@ -267,7 +267,7 @@ export function AddRateCardDialog({
         <div className="grid grid-cols-2 gap-2.5">
           <div>
             <label htmlFor="rc-cached-usd" className="ledger-label">
-              Cached input / 1M
+              Cached input (USD / 1M)
             </label>
             <input
               id="rc-cached-usd"
@@ -283,7 +283,7 @@ export function AddRateCardDialog({
           </div>
           <div>
             <label htmlFor="rc-thinking-usd" className="ledger-label">
-              Reasoning output / 1M
+              Reasoning output (USD / 1M)
             </label>
             <input
               id="rc-thinking-usd"

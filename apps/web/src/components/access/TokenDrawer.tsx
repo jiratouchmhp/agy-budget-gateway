@@ -94,7 +94,7 @@ export function TokenDrawer({ open, onClose, onCreated }: { open: boolean; onClo
       open={open}
       onClose={() => !creating && onClose()}
       title="Create API token"
-      subtitle="For scripts and scheduled exports. You see the token once."
+      subtitle="For automation and scheduled exports. The token is displayed only once."
       testId="create-admin-token-drawer"
       footer={
         <>
@@ -189,7 +189,7 @@ export function TokenDrawer({ open, onClose, onCreated }: { open: boolean; onClo
         {!isBuAdmin && buOptions.length > 0 ? (
           <div>
             <label htmlFor="pat-bu" className="ledger-label">
-              Only for one unit (optional)
+              Business unit scope (optional)
             </label>
             <select
               id="pat-bu"
@@ -197,7 +197,7 @@ export function TokenDrawer({ open, onClose, onCreated }: { open: boolean; onClo
               onChange={(e) => setBuId(e.target.value)}
               className="ledger-input"
             >
-              <option value="">Whole organization</option>
+              <option value="">Organization (all business units)</option>
               {buOptions.map((b) => (
                 <option key={b.buId} value={b.buId}>
                   {b.name}
@@ -209,7 +209,7 @@ export function TokenDrawer({ open, onClose, onCreated }: { open: boolean; onClo
 
         <div>
           <label htmlFor="pat-scopes" className="ledger-label">
-            Limit to (optional, separate with commas)
+            Scopes (optional, comma-separated)
           </label>
           <input
             id="pat-scopes"
@@ -221,7 +221,7 @@ export function TokenDrawer({ open, onClose, onCreated }: { open: boolean; onClo
             className="ledger-input font-code"
           />
           <p className="ledger-hint">
-            Leave empty to allow everything the role may do.
+            Leave blank to inherit all permissions from the assigned role.
           </p>
         </div>
       </form>

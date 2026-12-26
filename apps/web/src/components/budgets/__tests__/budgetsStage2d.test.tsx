@@ -204,7 +204,7 @@ describe('BudgetRunwayCard helpers', () => {
     expect(items).toHaveLength(2);
     expect(items[0].label).toBe('Payments Core');
     expect(items[0].subtitle).toBe('Platform');
-    expect(items[1].subtitle).toBe('Platform · Shadow');
+    expect(items[1].subtitle).toBe('Platform · Monitor only');
     expect(describeRunwayFinding(response, 'team')).toContain('2 teams');
     expect(describeRunwayFinding(response, 'team')).toContain('$3,200');
   });
@@ -295,13 +295,14 @@ describe('BudgetTable sorting and daily-cap / shadow pills', () => {
     );
     expect(html).toContain('Name');
     expect(html).toContain('Spent');
-    expect(html).toContain('Utilization %');
+    expect(html).toContain('Utilization');
     expect(html).toContain('Cap');
-    expect(html).toContain('Likely month-end');
+    expect(html).toContain('Projected month-end');
     expect(html).toContain('Days left');
     expect(html).toContain('budget-pill-daily-cap');
     expect(html).toContain('$120/d');
-    expect(html).toContain('budget-pill-shadow');
-    expect(html).toContain('Shadow');
+    expect(html).toContain('Over (monitor only)');
+    expect(html).toContain('Monitor only');
+    expect(html).not.toContain('>Shadow<');
   });
 });

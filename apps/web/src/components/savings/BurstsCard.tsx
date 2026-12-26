@@ -63,9 +63,13 @@ export function BurstsCard({
       wide
       icon={Flame}
       tone="hot"
-      title="Expensive hours"
-      finding={bursts.length > 0 ? `**${bursts.length >= 20 ? '20+' : bursts.length}** in 14d (from ${formatMoney(thresholds.runawayHourlyUsdThreshold)}/hr).` : null}
-      info={`One person spent ${formatMoney(thresholds.runawayHourlyUsdThreshold)} or more, or sent at least ${thresholds.runawayHourlyReqThreshold} requests, within one hour. Always the last 14 days.`}
+      title="Hourly spend bursts"
+      finding={
+        bursts.length > 0
+          ? `**${bursts.length >= 20 ? '20+' : bursts.length} ${bursts.length === 1 ? 'burst' : 'bursts'}** in the last 14 days (threshold: ${formatMoney(thresholds.runawayHourlyUsdThreshold)}/hr).`
+          : null
+      }
+      info={`Users who spent ${formatMoney(thresholds.runawayHourlyUsdThreshold)} or more, or sent at least ${thresholds.runawayHourlyReqThreshold} requests, within a single hour over the last 14 days.`}
       action={
         can.canViewFinopsAndToolAudit ? (
           <Link to={{ page: 'costs', view: 'requests' }} className={linkClass}>
@@ -76,18 +80,18 @@ export function BurstsCard({
       testId="savings-burst-watch-section"
     >
       {bursts.length === 0 ? (
-        <EmptyArt size="sm" scene="done" title="No expensive hours" detail="Nobody went over the hourly limits in the last 14 days." />
+        <EmptyArt size="sm" scene="done" title="No hourly spend bursts" detail="No user exceeded hourly spend or request thresholds in the last 14 days." />
       ) : (
         <>
-          <Table label="Expensive hours" bare minWidth={860}>
+          <Table label="Hourly spend bursts" bare minWidth={860}>
             <thead>
               <tr>
-                <Th>Person</Th>
-                <Th>When</Th>
-                <Th>Why</Th>
+                <Th>User</Th>
+                <Th>Timestamp</Th>
+                <Th>Trigger</Th>
                 <Th align="right">Requests</Th>
                 <Th align="right">Average prompt</Th>
-                <Th>Spend in the hour</Th>
+                <Th>Hourly spend</Th>
                 <Th align="right">
                   <span className="sr-only">Actions</span>
                 </Th>
@@ -138,11 +142,11 @@ export function BurstsCard({
                     <span className="inline-flex items-center gap-3">
                       {b.sampleTraceId ? (
                         <button type="button" onClick={() => setTraceId(b.sampleTraceId)} className="ledger-btn-secondary ledger-btn-sm">
-                          Inspect trace
+                          View trace
                         </button>
                       ) : null}
                       <Link to={{ page: 'budgets' }} className={linkClass}>
-                        Review cap
+                        Review limit
                       </Link>
                     </span>
                   </td>
@@ -154,7 +158,7 @@ export function BurstsCard({
           {bursts.length > 4 ? (
             <div className="border-t border-line px-[18px] py-3">
               <button type="button" onClick={() => setAll((v) => !v)} className={`${linkClass} text-small`}>
-                {all ? 'Show fewer' : `Top ${Math.min(bursts.length, 12)}`}
+                {all ? 'Show fewer' : `Show top ${Math.min(bursts.length, 12)}`}
               </button>
             </div>
           ) : null}

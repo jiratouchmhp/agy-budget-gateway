@@ -68,7 +68,7 @@ export function ReadOnlyNotice({ message }: { message?: string }) {
       className="flex items-center gap-2.5 rounded-xl border border-line bg-card px-4 py-3 text-body text-mid shadow-ledger"
     >
       <Lock className="size-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
-      {message ?? 'Read-only view. Organization administrators can change these settings.'}
+      {message ?? 'Read-only view. Organization admins can change these settings.'}
     </p>
   );
 }

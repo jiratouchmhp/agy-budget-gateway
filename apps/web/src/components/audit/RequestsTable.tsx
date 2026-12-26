@@ -28,10 +28,10 @@ export function RequestsTable({
     <Table label="Budget requests" minWidth={860} bare>
       <thead>
         <tr>
-          <Th>For</Th>
+          <Th>Scope</Th>
           <Th align="right">Amount</Th>
           <Th>Reason</Th>
-          <Th>Answer</Th>
+          <Th>Decision</Th>
           <Th align="right">Action</Th>
         </tr>
       </thead>
@@ -57,7 +57,7 @@ export function RequestsTable({
                       {name}
                     </p>
                     <p className="text-caption text-muted" title={req.requesterEmail}>
-                      {isForSelf ? `Asked ${asked}` : `${req.requesterName} asked ${asked}`}
+                      {isForSelf ? `Requested ${asked}` : `${req.requesterName} requested ${asked}`}
                     </p>
                   </div>
                 </div>
@@ -68,7 +68,7 @@ export function RequestsTable({
                   for {req.durationDays} {req.durationDays === 1 ? 'day' : 'days'}
                 </p>
                 {granted !== req.requestedUsd ? (
-                  <p className="text-caption text-muted">asked for {formatDisplayCurrency(req.requestedUsd)}</p>
+                  <p className="text-caption text-muted">requested {formatDisplayCurrency(req.requestedUsd)}</p>
                 ) : null}
               </td>
               <td className="min-w-[200px] text-small">
@@ -95,7 +95,7 @@ export function RequestsTable({
                       to={{ page: 'inbox', params: { kind: 'request', item: `request:${req.requestId}` } }}
                       className={isOwn ? 'ledger-btn-secondary ledger-btn-sm max-sm:min-h-10' : 'ledger-btn-secondary ledger-btn-sm text-plot max-sm:min-h-10'}
                     >
-                      {isOwn ? 'View' : 'Decide'}
+                      {isOwn ? 'View' : 'Review'}
                     </Link>
                     {canCancel ? (
                       <button

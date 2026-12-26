@@ -33,12 +33,12 @@ export function StaticKeysCard() {
       setAsking(null);
       card.cancel();
       await Promise.all([reload(), refresh()]);
-      pushToast({ variant: 'success', title: 'Static keys turned off', description: `Revoked ${pluralize(revokedCount, 'key')}.` });
+      pushToast({ variant: 'success', title: 'Static keys disabled', description: `Revoked ${pluralize(revokedCount, 'key')}.` });
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'The static keys could not be revoked',
-        description: err instanceof Error ? err.message : 'Try again.',
+        title: 'Could not revoke static keys',
+        description: err instanceof Error ? err.message : 'Please try again.',
       });
     } finally {
       setRevoking(false);
@@ -53,12 +53,12 @@ export function StaticKeysCard() {
       testId="ops-workstation-auth-policy"
       title="Static keys"
       finding={describeStaticKeys(allowed, active)}
-      info="Long-lived personal keys are meant for early trials. When they are off, nobody can create one and the gateway refuses existing ones. Short-lived tokens and device certificates keep working."
+      info="Long-lived personal keys are intended for early pilots only. When disabled, no new static keys can be created and the gateway rejects existing ones. Short-lived tokens and device certificates continue working."
       onSave={() =>
         void card.submit(() => {
           if (closing && mustConfirm && !isClose(card.value.typed)) throw new Invalid('Type CLOSE to confirm.');
           return { allowPhase1StaticKeys: card.value.allowed };
-        }, card.value.allowed ? 'Static keys allowed' : 'Static keys turned off')
+        }, card.value.allowed ? 'Static keys allowed' : 'Static keys disabled')
       }
     >
       <div className="divide-y divide-line [&>*]:py-1.5 [&>*:first-child]:pt-0">
@@ -76,7 +76,7 @@ export function StaticKeysCard() {
         </div>
         {card.canEdit ? null : (
           <div className="flex min-h-8 items-center justify-between gap-3 text-small text-ink">
-            Keys in use
+            Active keys
             <b className="font-mono-tabular text-body font-semibold">{active.toLocaleString('en-US')}</b>
           </div>
         )}
@@ -84,7 +84,7 @@ export function StaticKeysCard() {
 
       {closing && mustConfirm && card.canEdit ? (
         <div role="alert" data-testid="ops-phase1-mtls-gate" className="anim-fade space-y-2.5 rounded-xl bg-warn-soft p-3 text-small text-warn">
-          <p>Device certificates are off. Check that everyone can connect with a short-lived token, then type CLOSE.</p>
+          <p>Device certificates are disabled. Confirm all users can connect with short-lived tokens, then type CLOSE.</p>
           <input
             id="ops-phase1-close-confirm"
             type="text"
@@ -131,7 +131,7 @@ export function StaticKeysCard() {
           }}
           onClose={() => setAsking(null)}
         >
-          <p>People can then create long-lived keys in My usage. Keep this off when short-lived tokens or device certificates are in use.</p>
+          <p>Users will be able to create long-lived static keys in My usage. Keep disabled when short-lived tokens or device certificates are active.</p>
         </ConfirmDialog>
       ) : null}
 
@@ -148,8 +148,8 @@ export function StaticKeysCard() {
           onClose={() => setAsking(null)}
         >
           <p>
-            {pluralize(active, 'key')} stop working at once and nobody can create new ones. Short-lived tokens and device certificates keep
-            working.
+            {pluralize(active, 'key')} will stop working immediately, and new static keys will be disabled. Short-lived tokens and device
+            certificates continue working.
           </p>
           {mustConfirm ? (
             <Field label="Device certificates are off. Type CLOSE to continue." htmlFor="revoke-dialog-close-input">

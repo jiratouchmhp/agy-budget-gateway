@@ -50,7 +50,7 @@ const EXTENDED_ERRORS: Record<string, InlineErrorMessage> = {
     tone: 'warn',
     en: {
       title: 'Identity provider not configured',
-      detail: 'Single sign-in has not been finished for this organization yet.',
+      detail: 'Single sign-on (SSO) has not been configured for this organization yet.',
       action: 'Ask your organization administrator to complete setup in Identity and access.',
     },
     th: {
@@ -127,8 +127,8 @@ const EXTENDED_ERRORS: Record<string, InlineErrorMessage> = {
   local_auth_disabled: {
     tone: 'warn',
     en: {
-      title: 'Password sign-in is turned off',
-      detail: 'This organization requires corporate single sign-in.',
+      title: 'Password sign-in is disabled',
+      detail: 'This organization requires corporate single sign-on (SSO).',
       action: 'Sign in using your corporate identity provider below.',
     },
     th: {
@@ -140,9 +140,9 @@ const EXTENDED_ERRORS: Record<string, InlineErrorMessage> = {
   bootstrap_admin_retired: {
     tone: 'warn',
     en: {
-      title: 'Password sign-in has been retired',
-      detail: 'Local platform passwords are turned off for this organization.',
-      action: 'Use your enterprise identity provider below to sign in.',
+      title: 'Password sign-in disabled',
+      detail: 'Platform password sign-in is disabled for this organization.',
+      action: 'Use your corporate identity provider below to sign in.',
     },
     th: {
       title: 'ยกเลิกรหัสผ่านแพลตฟอร์มแล้ว',
@@ -167,8 +167,8 @@ const EXTENDED_ERRORS: Record<string, InlineErrorMessage> = {
     tone: 'bad',
     en: {
       title: 'SAML signature could not be verified',
-      detail: 'The signed SAML response did not match the configured IdP X.509 certificate.',
-      action: 'Ask your administrator to verify the SAML signing certificate in Identity and access.',
+      detail: 'Your SAML sign-in response could not be verified against the configured signing certificate.',
+      action: 'Ask your administrator to check the signing certificate in Identity and access.',
     },
     th: {
       title: 'ตรวจสอบลายเซ็น SAML ไม่ผ่าน',
@@ -218,9 +218,9 @@ const EXTENDED_ERRORS: Record<string, InlineErrorMessage> = {
   saml_assertion_invalid: {
     tone: 'bad',
     en: {
-      title: 'Invalid SAML assertion',
-      detail: 'The SAML response was malformed or missing a required email / NameID attribute.',
-      action: 'Ask your administrator to verify the SAML NameID and attribute mapping.',
+      title: 'Invalid SAML sign-in response',
+      detail: 'The SAML sign-in response was invalid or missing a required email attribute.',
+      action: 'Ask your administrator to check the email and NameID attribute mapping in Identity and access.',
     },
     th: {
       title: 'ข้อมูลยืนยัน SAML ไม่ถูกต้อง',
@@ -232,8 +232,8 @@ const EXTENDED_ERRORS: Record<string, InlineErrorMessage> = {
     tone: 'bad',
     en: {
       title: 'SAML audience mismatch',
-      detail: 'The SAML assertion audience did not match this console’s Service Provider Entity ID.',
-      action: 'Ask your administrator to copy the SP Entity ID from Identity and access into your IdP.',
+      detail: 'This console was not recognized as the target audience for your SAML sign-in.',
+      action: 'Ask your administrator to check the SP Entity ID in Identity and access.',
     },
     th: {
       title: 'SAML Audience ไม่ตรงกับระบบนี้',
@@ -244,9 +244,9 @@ const EXTENDED_ERRORS: Record<string, InlineErrorMessage> = {
   saml_destination_mismatch: {
     tone: 'bad',
     en: {
-      title: 'SAML ACS URL mismatch',
-      detail: 'The SAML response destination did not match this console’s Assertion Consumer Service URL.',
-      action: 'Ask your administrator to verify the ACS callback URL in your IdP.',
+      title: 'SAML callback URL mismatch',
+      detail: 'Your SAML sign-in response was sent to an unexpected callback URL.',
+      action: 'Ask your administrator to check the ACS URL in Identity and access.',
     },
     th: {
       title: 'SAML ACS URL ไม่ตรงกัน',

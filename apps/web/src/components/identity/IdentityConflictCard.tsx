@@ -38,7 +38,7 @@ export function IdentityConflictCard({
     const linked = new Set(data.identities.filter((i) => i.status !== 'unlinked').map((i) => i.sourceId));
     const known = [...sources]
       .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.priority - b.priority)
-      .map((s) => ({ id: s.sourceId, name: s.name, label: `${s.name} (${formatIdpProviderLabel(s.provider)}${s.isPrimary ? ', main source' : ''})` }));
+      .map((s) => ({ id: s.sourceId, name: s.name, label: `${s.name} (${formatIdpProviderLabel(s.provider)}${s.isPrimary ? ', primary' : ''})` }));
     for (const i of data.identities) {
       if (i.sourceId && !known.some((k) => k.id === i.sourceId)) {
         const name = i.sourceName ?? i.sourceId;
@@ -56,7 +56,7 @@ export function IdentityConflictCard({
     e.preventDefault();
     if (!canManage) return;
     if (!sourceId) {
-      setError('Choose the source to follow.');
+      setError('Select an authoritative provider.');
       return;
     }
     setError(null);
@@ -70,8 +70,8 @@ export function IdentityConflictCard({
       });
       pushToast({
         variant: 'success',
-        title: `Resolved the sign-in conflict of ${user.displayName}`,
-        description: `${options.find((o) => o.id === sourceId)?.name ?? 'The chosen source'} now decides their team and role.`,
+        title: `Resolved identity conflict for ${user.displayName}`,
+        description: `${options.find((o) => o.id === sourceId)?.name ?? 'The selected provider'} is now authoritative for team and role assignments.`,
       });
       await onResolved();
     } catch (err) {
@@ -86,8 +86,8 @@ export function IdentityConflictCard({
       <div className="flex items-start gap-3">
         <IconTile icon={TriangleAlert} tone="warn" />
         <div className="min-w-0">
-          <h3 className="text-body font-semibold text-ink">Two sign-in sources disagree</h3>
-          <p className="text-small text-mid">{data.identityConflictDetail ?? user.identityConflictDetail ?? 'They give this person a different team or role.'}</p>
+          <h3 className="text-body font-semibold text-ink">Conflicting identity providers</h3>
+          <p className="text-small text-mid">{data.identityConflictDetail ?? user.identityConflictDetail ?? 'Multiple identity providers returned different team or role assignments for this user.'}</p>
         </div>
       </div>
 
@@ -100,14 +100,14 @@ export function IdentityConflictCard({
           ) : null}
           <div>
             <label htmlFor="resolve-authoritative-source" className="ledger-label">
-              Source to follow
+              Authoritative provider
             </label>
             <select id="resolve-authoritative-source" data-testid="resolve-authoritative-source" required value={sourceId} onChange={(e) => setSourceId(e.target.value)} className="ledger-input">
-              {options.length === 0 ? <option value="">No sign-in source available</option> : null}
+              {options.length === 0 ? <option value="">No identity provider available</option> : null}
               {options.map((o) => (
                 <option key={o.id} value={o.id}>
                   {o.label}
-                  {o.linked ? ', in use' : ''}
+                  {o.linked ? ', linked' : ''}
                 </option>
               ))}
             </select>

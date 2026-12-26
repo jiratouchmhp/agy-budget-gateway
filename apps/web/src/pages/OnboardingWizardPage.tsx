@@ -19,7 +19,7 @@ import { Callout } from '../components/ui/Callout';
 import { IconTile } from '../components/ui/Chip';
 import { LoadError, Skeleton } from '../components/ui/Page';
 import { useSession } from '../session';
-import { formatDisplayCurrency, formatIdpProviderLabel } from '../utils/format';
+import { formatDisplayCurrency, formatIdpProviderLabel, pluralize } from '../utils/format';
 
 const FORM_ID = 'setup-form';
 
@@ -97,7 +97,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
       setStep(Math.min(4, Math.max(1, res.onboardingState?.currentStep || 1)) as WizardStep);
       setStatus(res);
     } catch (err) {
-      setLoadProblem(err instanceof Error ? err.message : 'The server did not answer.');
+      setLoadProblem(err instanceof Error ? err.message : 'Unable to reach the server.');
     }
     // The steps only set their own state here, so this never has to run again when they change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -124,7 +124,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
     pushToast({
       variant: 'success',
       title: 'ThaID preset applied',
-      description: 'Citizen sign-in is filled in and personal keys are off.',
+      description: 'National digital ID settings applied and static keys disabled.',
     });
   }
 
@@ -144,7 +144,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
     const res = await budgets.save();
     if (!res) return;
     setStepsDone(res.stepsCompleted);
-    pushToast({ variant: 'success', title: 'Budgets and teams saved', description: `${res.caps} caps are in place.` });
+    pushToast({ variant: 'success', title: 'Budgets and teams saved', description: `${pluralize(res.caps, 'budget limit')} saved.` });
     const fresh = await getOnboardingStatus().catch(() => null);
     if (fresh) {
       setStatus(fresh);
@@ -165,7 +165,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
 
   async function finish() {
     if (!(await people.finish())) return;
-    pushToast({ variant: 'success', title: 'Setup complete', description: 'You can change everything later in Settings.' });
+    pushToast({ variant: 'success', title: 'Setup complete', description: 'You can adjust these settings anytime from the console.' });
     await Promise.all([reloadTree(), refreshSession()]);
     await onCompleted();
   }
@@ -177,9 +177,9 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
     done: Object.fromEntries(STEPS.map((s) => [s.step, finishedBefore || Boolean(stepsDone[String(s.step)])])) as Record<WizardStep, boolean>,
     summary: {
       1: local ? 'Platform sign-in' : formatIdpProviderLabel(form.activeProvider),
-      2: `${formatDisplayCurrency(Number(budgets.form.orgCap) || 0, { decimals: 0 })} a month, ${budgets.teams.length} ${budgets.teams.length === 1 ? 'team' : 'teams'}`,
-      3: !local && roles.mode === 'idp_group_mapped' ? `${roles.rules.length} group ${roles.rules.length === 1 ? 'rule' : 'rules'}` : 'Set in this console',
-      4: `${activePeople.toLocaleString('en-US')} ${activePeople === 1 ? 'person' : 'people'}`,
+      2: `${formatDisplayCurrency(Number(budgets.form.orgCap) || 0, { decimals: 0 })}/mo, ${pluralize(budgets.teams.length, 'team')}`,
+      3: !local && roles.mode === 'idp_group_mapped' ? `${pluralize(roles.rules.length, 'group rule')}` : 'Managed in console',
+      4: `${pluralize(activePeople, 'user')}`,
     } satisfies Record<WizardStep, string>,
   };
 

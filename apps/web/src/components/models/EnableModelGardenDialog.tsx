@@ -185,8 +185,8 @@ export function detectModelGardenEnablementAction(input: {
       provider,
       partnerServiceName,
       buttonLabel: isAnthropic
-        ? 'Enable Anthropic Data Sharing & Re-test'
-        : 'Enable Publisher Data Sharing & Re-test',
+        ? 'Enable Anthropic data sharing and re-test'
+        : 'Enable publisher data sharing and re-test',
     };
   }
 
@@ -202,7 +202,7 @@ export function detectModelGardenEnablementAction(input: {
       code: 'VERTEX_PARTNER_SERVICE_DISABLED',
       provider: null,
       partnerServiceName,
-      buttonLabel: 'Enable Partner Service & Re-test',
+      buttonLabel: 'Enable partner service and re-test',
     };
   }
 
@@ -220,7 +220,7 @@ export function detectModelGardenEnablementAction(input: {
       code: 'VERTEX_EULA_REQUIRED',
       provider: null,
       partnerServiceName,
-      buttonLabel: 'Enable in Vertex AI & Re-test',
+      buttonLabel: 'Enable in Vertex AI and re-test',
     };
   }
 
@@ -436,7 +436,7 @@ function statusBadgeFor(status: ModelGardenEnablementStatus | undefined): {
     case 'ready_1p':
       return { label: 'Ready (1P Google)', tone: 'blue' };
     case 'enabled':
-      return { label: 'Enabled in GCP', tone: 'good' };
+      return { label: 'Enabled in Google Cloud', tone: 'good' };
     case 'needs_data_sharing':
       return { label: 'Needs data sharing', tone: 'warn' };
     case 'needs_eula':
@@ -735,7 +735,7 @@ export function EnableModelGardenDialog({
               className="ledger-btn-primary"
             >
               <Sparkles className="size-3.5" aria-hidden="true" />
-              {runningFollowUp ? 'Testing & activating…' : afterEnabledActionLabel}
+              {runningFollowUp ? 'Testing and activating…' : afterEnabledActionLabel}
             </button>
           ) : (
             <button
@@ -781,7 +781,7 @@ export function EnableModelGardenDialog({
             type="button"
             disabled={loadingStatus || submitting}
             onClick={() => void loadStatus(target)}
-            aria-label="Refresh GCP status"
+            aria-label="Refresh Google Cloud status"
             className="ledger-btn-secondary ledger-btn-sm shrink-0"
           >
             <RefreshCw
@@ -922,7 +922,7 @@ export function EnableModelGardenDialog({
                   className="mt-0.5 size-4 shrink-0 accent-plot"
                 />
                 <span className="min-w-0">
-                  <span className="block font-semibold text-ink">Enable partner Cloud Service</span>
+                  <span className="block font-semibold text-ink">Enable partner cloud service</span>
                   <span className="block break-all font-code text-caption text-mid">
                     {effectivePartnerService}
                   </span>
@@ -947,14 +947,11 @@ export function EnableModelGardenDialog({
                   />
                   <span className="min-w-0">
                     <span className="block font-semibold text-ink">
-                      Enable Publisher Data Sharing ({publisherLabel})
+                      Enable publisher data sharing ({publisherLabel})
                     </span>
                     <span className="block text-caption text-mid">
-                      Sets{' '}
-                      <code className="font-code">
-                        PublisherModelConfig.data_sharing_enabled_provider
-                      </code>{' '}
-                      for {publisherLabel} in {effectiveLocation} while preserving existing logging settings.
+                      Enables Vertex AI publisher data sharing for {publisherLabel} in{' '}
+                      {effectiveLocation} while preserving existing logging settings.
                     </span>
                   </span>
                 </label>
@@ -990,7 +987,7 @@ export function EnableModelGardenDialog({
             {!showEulaOption && !showPartnerServiceOption && !needsDataSharingOption ? (
               <p className="text-small text-mid">
                 {effectiveEnablementStatus === 'enabled' || effectiveEnablementStatus === 'ready_1p'
-                  ? 'No pending Vertex AI enablement steps were detected for this model. You can close this dialog and run Test & Activate directly.'
+                  ? 'No pending Vertex AI enablement steps were detected for this model. You can close this dialog and run Test and activate directly.'
                   : `Automated in-app enablement steps are not available for ${publisherLabel}. Use the Google Cloud Console link or CLI command below to enable this model.`}
               </p>
             ) : null}

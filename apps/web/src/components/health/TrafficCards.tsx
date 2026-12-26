@@ -62,24 +62,24 @@ export function ResultsCard({ results, where }: { results: Results | null; where
       icon={ChartPie}
       title={`Request results${where}`}
       finding={lists ? describeHealthResults(lists) : null}
-      info="A request worked unless a server failed. Requests stopped by a budget, a rule or prompt protection count as working, because that is what the rule is for."
+      info="Requests succeeded unless a server error occurred. Policy-enforced budget stops and prompt blocks count toward availability."
       testId="health-kpi-availability"
     >
       {results ? (
         <DonutList
           label="Requests by result"
           parts={[
-            { id: 'answered', label: 'Answered', value: results.answered, color: colorFor('kind', 'answered') },
-            { id: 'cheaper', label: 'Cheaper model', value: results.cheaper, color: colorFor('kind', 'cheaper') },
-            { id: 'stopped', label: 'Stopped', value: results.stopped, color: colorFor('kind', 'stopped') },
-            { id: 'protected', label: 'Blocked', value: results.protected, color: colorFor('kind', 'protected') },
+            { id: 'answered', label: 'Completed', value: results.answered, color: colorFor('kind', 'answered') },
+            { id: 'cheaper', label: 'Downgraded', value: results.cheaper, color: colorFor('kind', 'cheaper') },
+            { id: 'stopped', label: 'Blocked (limit)', value: results.stopped, color: colorFor('kind', 'stopped') },
+            { id: 'protected', label: 'Blocked by Model Armor', value: results.protected, color: colorFor('kind', 'protected') },
             { id: 'failed', label: 'Failed', value: results.failed, color: colorFor('kind', 'failed') },
             { id: 'other', label: 'Other', value: results.other, color: colorFor('kind', 'outcome_other') },
           ]}
           centre={
             <>
               <b className="font-mono-tabular text-title leading-6 font-semibold">{workedPercent(totalOf(results), results.failed)}</b>
-              <span className="text-caption text-muted">worked</span>
+              <span className="text-caption text-muted">availability</span>
             </>
           }
         />
@@ -114,8 +114,8 @@ export function HoursCard({
   const failed = hours?.failed ?? [];
   const other = hours?.other ?? [];
   const series = [
-    { id: 'worked', label: 'Answered', values: worked, color: 'var(--viz-1)' },
-    { id: 'stopped', label: 'Stopped', values: stopped, color: 'var(--warn-fill)' },
+    { id: 'worked', label: 'Completed', values: worked, color: 'var(--viz-1)' },
+    { id: 'stopped', label: 'Policy-stopped', values: stopped, color: 'var(--warn-fill)' },
     { id: 'failed', label: 'Failed', values: failed, color: 'var(--bad-fill)' },
     ...(sum(other) > 0 ? [{ id: 'other', label: 'Other', values: other, color: 'var(--viz-0)' }] : []),
   ];
@@ -126,7 +126,7 @@ export function HoursCard({
       icon={Activity}
       title={`Last 24 hours${where}`}
       finding={hours ? describeFailureHours(labels, worked.map((w, i) => w + stopped[i] + failed[i] + other[i]), failed) : null}
-      info={`Requests by hour, in the time zone ${timeZone}. The first and the last hour are only parts of an hour.`}
+      info={`Hourly request counts (${timeZone}). The first and latest buckets may reflect partial hours.`}
       action={
         canInspect ? (
           <Link to={{ page: 'costs', view: 'requests' }} className={linkClass}>
@@ -136,7 +136,7 @@ export function HoursCard({
       }
     >
       {error ? (
-        <LoadError what="The hours" detail={error} onRetry={onRetry} />
+        <LoadError what="Hourly request volume" detail={error} onRetry={onRetry} />
       ) : hours ? (
         <ColumnChart
           stacked
@@ -188,19 +188,19 @@ export function RequestTimeCard({ slo, hours, timeZone }: { slo: Slo; hours: Out
       icon={Timer}
       title="Response time"
       finding={describeRequestTime(parts)}
-      info="A normal request is the one in the middle: half are faster. The checks are averages. Requests that were stopped before a model are not in the lines."
+      info="Typical latency is the median across completed requests; gateway check timings are averages. Requests blocked before reaching a model are excluded."
     >
       <div className="my-auto space-y-4">
         {parts ? (
           <div className="space-y-3">
-            <SplitBar label="Time of a normal request" height={38} parts={shown} />
+            <SplitBar label="Typical request latency breakdown" height={38} parts={shown} />
             <Legend items={shown} />
           </div>
         ) : null}
         <div className="flex flex-wrap gap-x-8 gap-y-3">
-          <BigTime ms={slo.p50LatencyMs} label="Normal" />
+          <BigTime ms={slo.p50LatencyMs} label="Typical" />
           <BigTime ms={slo.p95LatencyMs} label="Slowest 5%" />
-          <BigTime ms={slo.p95TtftMs} label="First word (5%)" />
+          <BigTime ms={slo.p95TtftMs} label="First response (slowest 5%)" />
         </div>
         {hours && measured > 3 ? (
           <TrendChart
@@ -208,13 +208,13 @@ export function RequestTimeCard({ slo, hours, timeZone }: { slo: Slo; hours: Out
             height={150}
             x={labels}
             series={[
-              { id: 'p50', label: 'Normal', values: hours.p50Ms, color: 'var(--viz-1)' },
+              { id: 'p50', label: 'Typical', values: hours.p50Ms, color: 'var(--viz-1)' },
               { id: 'p95', label: 'Slowest 5%', values: hours.p95Ms, color: 'var(--viz-0)' },
             ]}
             format={formatMs}
-            header={<Legend items={[{ label: 'Normal', color: 'var(--viz-1)' }, { label: 'Slowest 5%', color: 'var(--viz-0)' }]} />}
+            header={<Legend items={[{ label: 'Typical', color: 'var(--viz-1)' }, { label: 'Slowest 5%', color: 'var(--viz-0)' }]} />}
             table={{
-              columns: ['Hour', 'Normal', 'Slowest 5%'],
+              columns: ['Hour', 'Typical', 'Slowest 5%'],
               rows: hours.keys.flatMap((k, i) =>
                 hours.p50Ms[i] === null ? [] : [[formatHumanDateTime(k, timeZone), formatMs(hours.p50Ms[i] ?? 0), formatMs(hours.p95Ms[i] ?? 0)]],
               ),

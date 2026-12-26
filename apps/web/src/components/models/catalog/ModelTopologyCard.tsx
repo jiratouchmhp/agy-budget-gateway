@@ -220,12 +220,12 @@ export function ModelTopologyCard({
   const finding = useMemo(() => {
     if (rows.length === 0) return null;
     if (stats.brokenLinks > 0) {
-      return `**${pluralize(stats.brokenLinks, 'routing target')}** is turned off or missing from the catalog.`;
+      return `**${pluralize(stats.brokenLinks, 'routing target')}** ${stats.brokenLinks === 1 ? 'is' : 'are'} disabled or missing from the catalog.`;
     }
     if (stats.uncoveredHighTier > 0) {
-      return `**${pluralize(stats.withDowngrade, 'model')}** step down at ${downgradePct}% cap; **${pluralize(stats.uncoveredHighTier, 'frontier or pro model')}** have no budget downgrade target.`;
+      return `**${pluralize(stats.withDowngrade, 'model')}** ${stats.withDowngrade === 1 ? 'steps' : 'step'} down at ${downgradePct}% cap; **${pluralize(stats.uncoveredHighTier, 'frontier or pro model')}** ${stats.uncoveredHighTier === 1 ? 'has' : 'have'} no budget downgrade target.`;
     }
-    return `**${pluralize(stats.withDowngrade, 'model')}** step down at ${downgradePct}% cap and **${pluralize(stats.withFallback, 'model')}** carry error failover chains.`;
+    return `**${pluralize(stats.withDowngrade, 'model')}** ${stats.withDowngrade === 1 ? 'steps' : 'step'} down at ${downgradePct}% cap and **${pluralize(stats.withFallback, 'model')}** ${stats.withFallback === 1 ? 'carries' : 'carry'} error failover chains.`;
   }, [rows.length, stats, downgradePct]);
 
   return (
@@ -274,7 +274,7 @@ export function ModelTopologyCard({
             </Chip>
             {stats.uncoveredHighTier > 0 ? (
               <Chip tone="warn" icon={ShieldAlert}>
-                {pluralize(stats.uncoveredHighTier, 'tier model')} without downgrade
+                {pluralize(stats.uncoveredHighTier, 'frontier/pro model')} without downgrade
               </Chip>
             ) : null}
             <span className="ml-auto text-caption text-muted">Select any node to open model settings</span>
@@ -352,7 +352,7 @@ export function ModelTopologyCard({
                         />
                         <span className="inline-flex min-w-[144px] items-center gap-1.5 rounded-lg bg-accent-subtle px-2.5 py-1 text-caption font-semibold text-plot">
                           <GitBranch className="size-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />
-                          On error / 429
+                          On error or rate limit
                         </span>
                         <ArrowRight className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
                         {row.fallbacks.length > 0 ? (

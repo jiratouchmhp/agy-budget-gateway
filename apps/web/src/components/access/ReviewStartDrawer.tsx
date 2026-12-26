@@ -82,7 +82,7 @@ export function ReviewStartDrawer({
       pushToast({
         variant: 'success',
         title: `Started "${created.name}"`,
-        description: `${countOf(created.items.length, 'person', 'people')} to check.`,
+        description: `${countOf(created.items.length, 'user', 'users')} pending review.`,
       });
       onStarted(created);
     } catch (err) {
@@ -97,7 +97,7 @@ export function ReviewStartDrawer({
       open={open}
       onClose={() => !launching && onClose()}
       title="Start access review"
-      subtitle="Lists everyone with an account as they are today, so you can keep or remove access one by one."
+      subtitle="Snapshots active users in scope so reviewers can certify, downgrade, or revoke access."
       testId="launch-access-review-drawer"
       footer={
         <>
@@ -195,7 +195,7 @@ export function ReviewStartDrawer({
               }}
               className="ledger-input"
             >
-              {!isBuAdmin ? <option value="org">Whole organization</option> : null}
+              {!isBuAdmin ? <option value="org">Organization</option> : null}
               <option value="bu">Business unit</option>
               <option value="team">Team</option>
             </select>
@@ -217,7 +217,7 @@ export function ReviewStartDrawer({
                   label: b.name,
                   searchText: `${b.name} ${b.buId}`,
                 }))}
-                placeholder="Select unit…"
+                placeholder="Select business unit…"
                 searchPlaceholder="Search business units…"
               />
             </div>

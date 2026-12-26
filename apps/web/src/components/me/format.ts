@@ -7,9 +7,9 @@ export interface MyFormat {
   /** "$4.20", "under $0.01". */
   money: (usd: number) => string;
   percent: (value: number) => string;
-  /** "22 Dec" for a day such as 2026-12-22. */
+  /** "Dec 22" for a day such as 2026-12-22. */
   day: (dateKey: string) => string;
-  /** "22 Dec, 10:28". */
+  /** "Dec 22, 10:28". */
   time: (iso: string | null | undefined) => string;
   /** "3 hours ago". */
   ago: (iso: string | null | undefined) => string;
@@ -22,7 +22,7 @@ const STEPS: Array<[unit: Intl.RelativeTimeFormatUnit, seconds: number]> = [
 ];
 
 export function makeMyFormat(locale: PortalLocale, timeZone: string): MyFormat {
-  const language = locale === 'th' ? 'th-TH' : 'en-GB';
+  const language = locale === 'th' ? 'th-TH' : 'en-US';
   const dayFormat = new Intl.DateTimeFormat(language, { day: 'numeric', month: 'short', timeZone: 'UTC' });
   const under = (text: string) => (locale === 'th' ? text.replace(/^under /, 'ไม่ถึง ') : text);
   const timeOptions = { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false } as const;

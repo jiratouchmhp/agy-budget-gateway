@@ -49,11 +49,11 @@ function ChatCard({ channel }: { channel: keyof typeof CHAT }) {
       tone={saved ? 'blue' : 'plain'}
       title={name}
       finding={saved ? 'Connected' : 'Off'}
-      info={`Create an incoming webhook in ${name} and paste its address here. Budget warnings then appear in that channel.`}
-      facts={[{ label: 'Channel', value: <OnOff on={Boolean(saved)} off="Not set up" /> }]}
+      info={`Create an incoming webhook in ${name} and paste its URL here. Budget alerts will be posted to that channel.`}
+      facts={[{ label: 'Channel', value: <OnOff on={Boolean(saved)} off="Not configured" /> }]}
       onSave={() => void card.submit(() => ({ [field]: httpsAddress(url) }), `${name} saved`)}
       form={
-        <Field label="Webhook address" htmlFor={input} hint="Starts with https://. Leave empty to turn it off.">
+        <Field label="Webhook URL" htmlFor={input} hint="Must start with https://. Leave blank to disable.">
           <input
             id={input}
             type="url"
@@ -90,7 +90,7 @@ function ChatCard({ channel }: { channel: keyof typeof CHAT }) {
 const TRANSPORT = {
   smtp: { label: 'Mail server', ok: true },
   webhook: { label: 'Email service', ok: true },
-  none: { label: 'Not set up', ok: false },
+  none: { label: 'Not configured', ok: false },
 } as const;
 
 function EmailCard() {
@@ -123,10 +123,10 @@ function EmailCard() {
       testId="ops-email-settings"
       title="Email"
       finding={describeAlertRecipients(recipients.length, transport ? transport.ok : null)}
-      info="Budget alerts go to these addresses. The mail server itself is part of the deployment settings, not of this page."
+      info="Budget alerts are sent to these recipients. Mail server credentials are configured in deployment settings."
       facts={[
         {
-          label: 'Sent with',
+          label: 'Delivery method',
           value: (
             <span data-testid="ops-email-status">
               {transport ? <Chip tone={transport.ok ? 'good' : 'warn'}>{transport.label}</Chip> : 'Unknown'}
@@ -134,7 +134,7 @@ function EmailCard() {
           ),
         },
         {
-          label: 'Sent to',
+          label: 'Recipients',
           value:
             recipients.length > 0 ? (
               <span className="flex flex-col items-end gap-0.5 text-small break-all">
@@ -143,7 +143,7 @@ function EmailCard() {
                 ))}
               </span>
             ) : (
-              'Nobody'
+              'None configured'
             ),
         },
       ]}
@@ -203,13 +203,13 @@ function EmailCard() {
 }
 
 const EVENTS: ReadonlyArray<{ icon: LucideIcon; title: string }> = [
-  { icon: TriangleAlert, title: 'Cap warning' },
-  { icon: BellRing, title: 'Cap reached' },
-  { icon: Zap, title: 'Unusual spend' },
-  { icon: Inbox, title: 'Budget request' },
+  { icon: TriangleAlert, title: 'Budget alert' },
+  { icon: BellRing, title: 'Limit reached' },
+  { icon: Zap, title: 'Spend anomaly' },
+  { icon: Inbox, title: 'Budget top-up request' },
 ];
 
-/** What makes the console send a message: the marks on a budget, then the other events. */
+/** What triggers notifications: organization budget thresholds and system events. */
 function EventsCard() {
   const { tree } = useSession();
   const policy = tree?.organizations[0]?.policy;
@@ -218,10 +218,10 @@ function EventsCard() {
   const downgrade = policy?.downgradePct ?? DEFAULT_BUDGET_THRESHOLDS.downgradePct;
   const stop = policy?.hardStopPct ?? DEFAULT_BUDGET_THRESHOLDS.hardStopPct;
   const marks = [
-    { at: alert1, label: 'First warning', color: 'var(--warn-fill)' },
-    { at: alert2, label: 'Second warning', color: 'var(--warn-fill)' },
-    { at: downgrade, label: 'Cheaper models', color: 'var(--hot-fill)' },
-    { at: stop, label: 'Stop', color: 'var(--bad-fill)' },
+    { at: alert1, label: 'First alert', color: 'var(--warn-fill)' },
+    { at: alert2, label: 'Second alert', color: 'var(--warn-fill)' },
+    { at: downgrade, label: 'Auto-downgrade', color: 'var(--hot-fill)' },
+    { at: stop, label: 'Hard stop', color: 'var(--bad-fill)' },
   ];
   return (
     <Card
@@ -229,7 +229,7 @@ function EventsCard() {
       icon={BellRing}
       title="Alert triggers"
       finding={`First alert at **${alert1}%**`}
-      info="These are the organization marks. A unit, team, or personal budget can have its own, and then alerts follow those. Every alert also appears in the Inbox."
+      info="Default organization budget thresholds. Business units, teams, and users with custom overrides follow their own thresholds. Every alert also appears in the Inbox."
       action={
         <Link to={{ page: 'guardrails' }} className={linkClass}>
           Guardrails

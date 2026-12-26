@@ -77,7 +77,7 @@ export function IdpSetupWizard(props: IdpSetupWizardProps) {
 
   return (
     <Dialog
-      title={editing ? `Set up ${editing.name}` : 'Connect a sign-in source'}
+      title={editing ? `Configure ${editing.name}` : 'Connect identity provider'}
       icon={KeyRound}
       size="xl"
       busy={applying}
@@ -112,7 +112,7 @@ export function IdpSetupWizard(props: IdpSetupWizardProps) {
               className="ledger-btn-primary"
             >
               <ShieldCheck className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              {applying ? 'Saving…' : 'Save and turn on'}
+              {applying ? 'Saving…' : 'Save and enable'}
             </button>
           )}
         </>

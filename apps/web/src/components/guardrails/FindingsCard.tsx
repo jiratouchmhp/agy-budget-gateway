@@ -21,7 +21,7 @@ type Range = (typeof RANGES)[number]['id'];
 const HIDDEN_COLORS = ['var(--viz-1)', 'var(--viz-2)', 'var(--viz-3)', 'var(--viz-4)'];
 const BLOCKED_COLORS = ['var(--bad-fill)', 'color-mix(in srgb, var(--bad-fill) 55%, var(--card))'];
 const day = (iso: string, month: 'short' | 'long') =>
-  new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-GB', { month, day: 'numeric', timeZone: 'UTC' });
+  new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-US', { month, day: 'numeric', timeZone: 'UTC' });
 
 /** Each kind of finding once, with a colour. The smallest kinds share one. */
 function toSeries({ types, days }: FindingSeries) {
@@ -37,7 +37,7 @@ function toSeries({ types, days }: FindingSeries) {
     ];
   };
   return [
-    ...pick(hidden, HIDDEN_COLORS, { label: 'Other hidden data', color: 'var(--viz-0)' }),
+    ...pick(hidden, HIDDEN_COLORS, { label: 'Other masked data', color: 'var(--viz-0)' }),
     ...pick(blocked, BLOCKED_COLORS, { label: 'Other blocked', color: BLOCKED_COLORS[1] }),
   ];
 }
@@ -54,7 +54,7 @@ export function FindingsCard({ protectionOff }: { protectionOff: boolean }) {
       setError(null);
       try {
         const res = await getSeries(['findings_by_day'], { range }, signal);
-        if (!res.findingsByDay) throw new Error('The records of prompt protection could not be read.');
+        if (!res.findingsByDay) throw new Error('Could not load prompt protection findings.');
         setFound({ range, data: res.findingsByDay });
       } catch (err) {
         if (!signal?.aborted) setError(err instanceof Error ? err.message : 'Please try again.');
@@ -79,7 +79,7 @@ export function FindingsCard({ protectionOff }: { protectionOff: boolean }) {
       icon={ShieldCheck}
       title="Prompt findings"
       finding={data ? describeCaughtFindings(data) : null}
-      info="Each prompt counts once, under its most serious finding. Hidden data was removed before the prompt reached the model. Blocked prompts never reached it."
+      info="Each prompt is counted once under its highest-severity finding. Sensitive data was masked before reaching the model; blocked prompts never reached the model."
       testId="findings-by-day-card"
       action={<Segmented options={RANGES} value={range} onChange={(id) => setParams({ range: id === '7d' ? undefined : id })} label="Period" />}
     >
@@ -90,11 +90,11 @@ export function FindingsCard({ protectionOff }: { protectionOff: boolean }) {
       ) : series.length === 0 ? (
         <EmptyArt
           scene="done"
-          title="Nothing caught"
-          detail={protectionOff ? 'Prompt protection is off, so no prompt is checked.' : 'No secrets or attacks in this period.'}
+          title="No findings recorded"
+          detail={protectionOff ? 'Prompt protection is disabled; prompts are not screened.' : 'No secrets or prompt attacks detected in this period.'}
           action={
             <Link to={{ page: 'audit' }} className="ledger-btn-secondary">
-              Open the audit log
+              View audit log
             </Link>
           }
         />

@@ -57,9 +57,43 @@ const BUDGET_ACTION_META: ReadonlyArray<{
   { action: 'ALLOW', label: 'Allowed', color: 'var(--viz-1)', enforced: false },
   { action: 'DOWNGRADE', label: 'Downgraded', color: 'var(--hot-fill)', enforced: true },
   { action: 'BLOCK', label: 'Blocked', color: 'var(--bad-fill)', enforced: true },
-  { action: 'SHADOW_DOWNGRADE', label: 'Shadow downgrade', color: 'var(--warn-fill)', enforced: true },
-  { action: 'SHADOW_BLOCK', label: 'Shadow block', color: 'var(--viz-3)', enforced: true },
+  { action: 'SHADOW_DOWNGRADE', label: 'Monitor-only downgrade', color: 'var(--warn-fill)', enforced: true },
+  { action: 'SHADOW_BLOCK', label: 'Monitor-only block', color: 'var(--viz-3)', enforced: true },
 ];
+
+function formatErrorCauseLabel(errorCode: string, httpStatus: number | null): string {
+  const code = errorCode.trim().toUpperCase();
+  if (code.includes('BUDGET_HARD_STOP') || code.includes('BUDGET_EXCEEDED') || code.includes('CAP_EXCEEDED')) {
+    return 'Budget limit reached';
+  }
+  if (code.includes('MODEL_ARMOR') || code.includes('PROMPT_BLOCKED') || code.includes('CONTENT_BLOCKED')) {
+    return 'Blocked by Model Armor';
+  }
+  if (
+    code.includes('UPSTREAM_RATE_LIMIT') ||
+    code.includes('RATE_LIMIT') ||
+    code.includes('RESOURCE_EXHAUSTED')
+  ) {
+    return 'Provider rate limit';
+  }
+  if (code.includes('TIMEOUT') || code.includes('DEADLINE_EXCEEDED')) {
+    return 'Provider timeout';
+  }
+  if (code.includes('MODEL_NOT_ALLOWED') || code.includes('POLICY') || code.includes('FORBIDDEN')) {
+    return 'Denied by policy';
+  }
+  if (
+    code.includes('FAIL_CLOSED') ||
+    code.includes('REDIS_UNAVAILABLE') ||
+    code.includes('BUDGET_SERVICE_UNAVAILABLE')
+  ) {
+    return 'Budget check unavailable';
+  }
+  if (httpStatus === 429) return 'Rate or budget limit';
+  if (httpStatus !== null && httpStatus >= 500) return 'Provider error';
+  const words = errorCode.replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return words ? words[0].toUpperCase() + words.slice(1) : 'Unknown error';
+}
 
 interface DeepDiveGovernanceSectionProps {
   governance: DeepDiveGovernanceResponse | null;
@@ -269,7 +303,7 @@ export function DeepDiveGovernanceSection({
       })
       .map(([k]) => k);
 
-    const labels = scopeKeys.map((k) => (k === 'none' ? 'No cap hit' : formatScopeLabel(k)));
+    const labels = scopeKeys.map((k) => (k === 'none' ? 'Within limit' : formatScopeLabel(k)));
     const series: ColumnSeries[] = activeActions
       .map((m) => ({
         id: m.action,
@@ -293,13 +327,13 @@ export function DeepDiveGovernanceSection({
         wide
         icon={TrendingUp}
         tone={totalSurchargeUsd > 0 ? 'warn' : 'blue'}
-        title="Long-context cliff (>100k / >200k / >272k)"
+        title="Long-context prompt tiers"
         finding={
           totalLongCtxReqs > 0 || totalSurchargeUsd > 0
-            ? `**${formatCount(totalLongCtxReqs)} requests** crossed 100k input tokens, adding **${formatMoney(totalSurchargeUsd)}** in long-context surcharges.`
-            : 'No requests crossed the long-context pricing cliff in this period.'
+            ? `**${formatCount(totalLongCtxReqs)} ${totalLongCtxReqs === 1 ? 'request' : 'requests'}** exceeded 100k input tokens, adding **${formatMoney(totalSurchargeUsd)}** in long-context surcharges.`
+            : 'No requests exceeded the long-context pricing tier in this period.'
         }
-        info="Many frontier models double input/output rates once a prompt exceeds 128k–272k tokens. Compare request volume against surcharge USD impact across the 4 prompt-length tiers."
+        info="Many frontier models increase token rates once a prompt exceeds 128k–272k tokens. Compare request volume against surcharge cost impact across the 4 prompt-length tiers."
         action={
           totalTierRequests > 0 ? (
             <Segmented
@@ -421,7 +455,7 @@ export function DeepDiveGovernanceSection({
                     {formatCount(t.requests)}
                   </dd>
                   <dd className="font-mono-tabular text-caption text-muted">
-                    {t.surchargeUsd > 0 ? `+${formatMoney(t.surchargeUsd)} cliff` : formatMoney(t.costUsd)}
+                    {t.surchargeUsd > 0 ? `+${formatMoney(t.surchargeUsd)} surcharge` : formatMoney(t.costUsd)}
                   </dd>
                 </div>
               ))}
@@ -435,17 +469,17 @@ export function DeepDiveGovernanceSection({
         wide
         flush
         icon={Layers}
-        title="Top long-context offenders"
-        info="People, teams, repositories, and sessions generating the highest >100k / >200k / >272k input token volume."
+        title="Top long-context usage"
+        info="Users, teams, repositories, and sessions generating the highest >100k, >200k, and >272k input token volume."
         action={
           <Segmented
-            label="Long-context offender view"
+            label="Long-context usage view"
             testId="costs-deep-dive-offenders-tab"
             value={offenderTab}
             onChange={setOffenderTab}
             options={[
-              { id: 'people', label: 'People & teams', count: offenders.length },
-              { id: 'repos', label: 'Repos', count: longContextRepos.length },
+              { id: 'people', label: 'Users and teams', count: offenders.length },
+              { id: 'repos', label: 'Repositories', count: longContextRepos.length },
               { id: 'sessions', label: 'Sessions', count: longContextSessions.length },
             ]}
           />
@@ -454,7 +488,7 @@ export function DeepDiveGovernanceSection({
       >
         {governanceError ? (
           <div className="px-[18px] pb-4">
-            <LoadError what="Long-context offenders" detail={governanceError} onRetry={onRetryGovernance} />
+            <LoadError what="Long-context usage" detail={governanceError} onRetry={onRetryGovernance} />
           </div>
         ) : governanceLoading && !governance ? (
           <div className="px-[18px] pb-[18px]">
@@ -462,13 +496,13 @@ export function DeepDiveGovernanceSection({
           </div>
         ) : offenderTab === 'people' ? (
           offenders.length === 0 ? (
-            <EmptyArt size="sm" title="No >100k prompt offenders in this period" />
+            <EmptyArt size="sm" title="No >100k prompt usage in this period" />
           ) : (
             <Table bare label="Top long-context users and teams" minWidth={640}>
               <thead>
                 <tr>
-                  <Th>Person &amp; team</Th>
-                  <Th align="right">&gt;100k reqs</Th>
+                  <Th>User and team</Th>
+                  <Th align="right">&gt;100k requests</Th>
                   <Th align="right">Max input</Th>
                   <Th align="right">Surcharge</Th>
                   <Th>Top model</Th>
@@ -575,7 +609,7 @@ export function DeepDiveGovernanceSection({
           <Table bare label="Top long-context sessions" minWidth={600}>
             <thead>
               <tr>
-                <Th>User &amp; repo</Th>
+                <Th>User and repository</Th>
                 <Th align="right">Turns</Th>
                 <Th align="right">Input tokens</Th>
                 <Th align="right">Spend</Th>
@@ -612,7 +646,7 @@ export function DeepDiveGovernanceSection({
                         }}
                         className="ledger-btn-secondary ledger-btn-sm"
                       >
-                        Timeline
+                        View trace
                       </button>
                     ) : (
                       <span className="text-caption text-muted">—</span>
@@ -630,13 +664,13 @@ export function DeepDiveGovernanceSection({
         span={12}
         wide
         icon={ArrowRightLeft}
-        title="Model downgrade & reroute matrix"
+        title="Model downgrade matrix"
         finding={
           governance && governance.summary.downgradeCount > 0
-            ? `**${formatCount(governance.summary.downgradeCount)} requests** (${formatShare(governance.summary.downgradeRatePct)}) moved to lower-cost models, saving **${formatMoney(governance.summary.estimatedDowngradeSavingsUsd)}**.`
+            ? `**${formatCount(governance.summary.downgradeCount)} ${governance.summary.downgradeCount === 1 ? 'request' : 'requests'}** (${formatShare(governance.summary.downgradeRatePct)}) routed to fallback models, saving **${formatMoney(governance.summary.estimatedDowngradeSavingsUsd)}**.`
             : null
         }
-        info="Rows show the originally requested model; columns show the model served after budget downgrade or routing policy."
+        info="Rows show the originally requested model; columns show the model served after auto-downgrade or routing policy."
         action={
           downgradeMatrix ? (
             <Segmented
@@ -646,7 +680,7 @@ export function DeepDiveGovernanceSection({
               onChange={setMatrixMetric}
               options={[
                 { id: 'count', label: 'Requests' },
-                { id: 'saved', label: 'Saved $' },
+                { id: 'saved', label: 'Savings' },
               ]}
             />
           ) : undefined
@@ -693,7 +727,7 @@ export function DeepDiveGovernanceSection({
             ? `**${formatCount(governance.summary.downgradeCount)} downgraded** and **${formatCount(governance.summary.blockCount)} blocked** across **${formatCount(governance.summary.totalRequests)} evaluated requests**.`
             : null
         }
-        info="Breakdown of gateway budget actions (ALLOW, DOWNGRADE, BLOCK, SHADOW_*) grouped by which budget scope triggered the rule."
+        info="Budget enforcement actions grouped by the budget level that triggered them, including monitor-only evaluations."
         action={
           scopeActionChart?.hasInterventions ? (
             <Segmented
@@ -758,35 +792,35 @@ export function DeepDiveGovernanceSection({
         wide
         icon={AlertOctagon}
         tone={errorPareto.length > 0 ? 'bad' : 'blue'}
-        title="Error code Pareto"
+        title="Top error causes"
         finding={
           governance && governance.summary.errorCount > 0
-            ? `**${formatCount(governance.summary.errorCount)} failed or blocked requests** ranked by root-cause error code.`
+            ? `**${formatCount(governance.summary.errorCount)} failed or blocked ${governance.summary.errorCount === 1 ? 'request' : 'requests'}** ranked by root cause.`
             : null
         }
-        info="Most frequent gateway and upstream error codes ranked by count, with share and cumulative Pareto percentage."
+        info="Most frequent policy denials and provider errors ranked by count, share, and cumulative share."
         testId="costs-deep-dive-error-pareto-card"
       >
         {governanceError ? (
-          <LoadError what="Error code Pareto" detail={governanceError} onRetry={onRetryGovernance} />
+          <LoadError what="Top error causes" detail={governanceError} onRetry={onRetryGovernance} />
         ) : governanceLoading && !governance ? (
           <Skeleton className="h-[240px] w-full" />
         ) : errorPareto.length === 0 ? (
           <EmptyArt
             size="sm"
             title="No errors recorded in this period"
-            detail="HTTP 4xx/5xx and policy error codes appear here ranked by frequency."
+            detail="Policy denials and provider errors appear here ranked by frequency."
           />
         ) : (
           <div className="space-y-3">
             <div className="flex items-center justify-between text-caption text-muted">
-              <span>Error code (HTTP status)</span>
+              <span>Error reason</span>
               <span>Count · Share · Cumulative</span>
             </div>
             <BarList
-              label="Error codes ranked by frequency"
+              label="Error causes ranked by frequency"
               items={errorPareto.map((row) => {
-                const statusBadge = row.httpStatus ? ` (${row.httpStatus})` : '';
+                const reasonLabel = formatErrorCauseLabel(row.errorCode, row.httpStatus);
                 const modelHint = row.topModel
                   ? ` · ${resolveModelDisplayName(row.topModel, modelNames)}`
                   : '';
@@ -795,7 +829,7 @@ export function DeepDiveGovernanceSection({
                   /BLOCK|STOP|EXCEEDED/i.test(row.errorCode);
                 return {
                   id: `${row.errorCode}-${row.httpStatus ?? 'na'}`,
-                  label: `${row.errorCode}${statusBadge}${modelHint}`,
+                  label: `${reasonLabel}${modelHint}`,
                   value: row.count,
                   display: `${formatCount(row.count)} (${formatShare(row.sharePct)})`,
                   right: `${Math.round(row.cumulativePct)}%`,
@@ -805,9 +839,12 @@ export function DeepDiveGovernanceSection({
             />
             {errorPareto.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2.5 text-caption text-muted">
-                <Chip tone="plain">Top {errorPareto.length} codes</Chip>
+                <Chip tone="plain">
+                  Top {errorPareto.length} {errorPareto.length === 1 ? 'cause' : 'causes'}
+                </Chip>
                 <span>
-                  Cover {formatShare(errorPareto[errorPareto.length - 1]?.cumulativePct ?? 0)} of all errors
+                  {errorPareto.length === 1 ? 'Covers' : 'Cover'}{' '}
+                  {formatShare(errorPareto[errorPareto.length - 1]?.cumulativePct ?? 0)} of all errors
                 </span>
               </div>
             ) : null}

@@ -1,47 +1,55 @@
 import { countOf, type Finding } from './format.js';
 
-/** "15 minutes", "1 hour" or "7 min 30 s" for a length given in seconds. */
+/** "15 minutes", "1 hour", or "7m 30s" for a length given in seconds. */
 export function describeDuration(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   if (total > 0 && total % 3600 === 0) return countOf(total / 3600, 'hour', 'hours');
   if (total % 60 === 0) return countOf(total / 60, 'minute', 'minutes');
   if (total < 60) return countOf(total, 'second', 'seconds');
-  return `${Math.floor(total / 60)} min ${total % 60} s`;
+  return `${Math.floor(total / 60)}m ${total % 60}s`;
 }
 
 /** Which chat channels receive alerts. */
 export function describeChatAlerts(on: { slack: boolean; teams: boolean }): Finding {
-  if (on.slack && on.teams) return '**Slack and Teams** get alerts';
-  if (on.slack) return '**Slack** gets alerts, Teams is off';
-  if (on.teams) return '**Teams** gets alerts, Slack is off';
-  return 'Slack and Teams are off';
+  if (on.slack && on.teams) return '**Slack and Teams** alert webhooks are enabled.';
+  if (on.slack) return '**Slack** alerts enabled; Teams disabled.';
+  if (on.teams) return '**Teams** alerts enabled; Slack disabled.';
+  return 'Slack and Teams alerts are disabled.';
 }
 
-/** How many of the three ways to connect a laptop are open. */
+/** How many of the three workstation authentication methods are enabled. */
 export function describeConnections(on: { token: boolean; certificate: boolean; staticKey: boolean }): Finding {
   const open = [on.token, on.certificate, on.staticKey].filter(Boolean).length;
-  if (open === 0) return '**No laptop can connect**: every way is off';
-  if (open === 1 && on.token) return 'Laptops connect with **short-lived tokens only**';
-  return `**${open} of 3** ways to connect are on`;
+  if (open === 0) return '**All workstation auth methods are disabled** — clients cannot connect.';
+  if (open === 1 && on.token) return 'Workstations authenticate with **short-lived tokens only**.';
+  return `**${open} of 3** workstation authentication methods enabled.`;
 }
 
 export function describeStaticKeys(allowed: boolean, active: number): Finding {
-  if (allowed) return active > 0 ? `**${countOf(active, 'key', 'keys')}** in use, new ones allowed` : 'Allowed, none in use';
-  return active > 0 ? `Off, **${countOf(active, 'key', 'keys')}** not yet revoked` : 'Off, none in use';
+  if (allowed) {
+    return active > 0
+      ? `**${countOf(active, 'static key', 'static keys')}** active; new key issuance enabled.`
+      : 'Enabled; no static keys active.';
+  }
+  return active > 0
+    ? `Disabled for new issuance; **${countOf(active, 'active key', 'active keys')}** still unrevoked.`
+    : 'Disabled; no static keys active.';
 }
 
 export function describeInstallChoices(on: number): Finding {
-  return on === 0 ? '**No way to install** is on' : `People can choose from **${countOf(on, 'way', 'ways')}** to install`;
+  return on === 0
+    ? '**No distribution channels** are enabled.'
+    : `**${countOf(on, 'installation method', 'installation methods')}** enabled for users.`;
 }
 
 export function describeUsageSources(setUp: number, total: number): Finding {
-  return `**${setUp} of ${total}** sources are set up`;
+  return `**${setUp} of ${total}** telemetry sources configured.`;
 }
 
 export function describeAlertRecipients(count: number, canSend: boolean | null): Finding {
-  if (count === 0) return 'Nobody gets alert emails';
-  if (canSend === false) return 'Nothing is sent yet';
-  return `**${countOf(count, 'address gets', 'addresses get')}** alert emails`;
+  if (count === 0) return 'No alert email recipients configured.';
+  if (canSend === false) return `**${countOf(count, 'recipient', 'recipients')}** configured, but email delivery is not ready.`;
+  return `**${countOf(count, 'recipient', 'recipients')}** configured for alert emails.`;
 }
 
 /**

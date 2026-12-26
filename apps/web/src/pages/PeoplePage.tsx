@@ -228,7 +228,7 @@ export function PeoplePage() {
     const { self, higher, inScope } = rightsOver(p);
     if (self) return 'You cannot bulk-edit your own account';
     if (higher) return 'Organization admin accounts require an organization admin';
-    return inScope ? null : 'Outside your unit';
+    return inScope ? null : 'Outside your business unit';
   };
   const selectable = people.filter((p) => blockedReason(p) === null);
   const chosenHere = selectable.filter((p) => selected.has(p.userId)).length;
@@ -275,9 +275,9 @@ export function PeoplePage() {
   };
 
   const moreItems: MenuItem[] = [
-    ...(canManageUsers ? [{ id: 'import-csv', label: 'Import from CSV', hint: 'Add or update many people, with a preview', icon: Upload, onSelect: () => setImportOpen(true) }] : []),
+    ...(canManageUsers ? [{ id: 'import-csv', label: 'Import from CSV', hint: 'Add or update multiple people with a preview', icon: Upload, onSelect: () => setImportOpen(true) }] : []),
     { id: 'export-csv', label: 'Export CSV', hint: 'Everyone in the current filter', icon: Download, href: buildUsersExportCsvUrl(query) },
-    ...(canEditMemberCaps ? [{ id: 'bulk-set-cap', label: 'Set cap for many people', hint: 'For a whole team or unit', icon: Users, onSelect: () => setBulkCapUsers([]) }] : []),
+    ...(canEditMemberCaps ? [{ id: 'bulk-set-cap', label: 'Bulk edit user caps', hint: 'For an entire team or business unit', icon: Users, onSelect: () => setBulkCapUsers([]) }] : []),
   ];
 
   const option = (id: string, label: string) => ({ id, label });
@@ -307,7 +307,7 @@ export function PeoplePage() {
           />
         ) : null}
 
-        <Card flush label="List of people">
+        <Card flush label="People directory">
           <PeopleToolbar
             filters={filters}
             setParams={setParams}
@@ -365,7 +365,7 @@ export function PeoplePage() {
             <div className="border-t border-line p-4">
               <EmptyArt
                 scene={filtered ? 'search' : 'list'}
-                title={filtered ? 'Nobody matches these filters' : 'Nobody has access yet'}
+                title={filtered ? 'No matching people' : 'No users provisioned yet'}
                 detail={filtered ? 'Remove a filter or try another search.' : 'Add a person or connect your sign-in directory.'}
                 action={
                   filtered ? (

@@ -75,10 +75,10 @@ function PriceComparison({ wizard }: { wizard: ModelWizard }) {
   const dearer = others.filter((m) => of(m) > price).length;
   const finding =
     cheaper === others.length
-      ? `${word} costs **more than every model** you have on.`
+      ? `${word} costs **more than every active model**.`
       : dearer === others.length
-        ? `${word} costs **less than every model** you have on.`
-        : `${word} costs **more than ${cheaper} of ${others.length}** models you have on.`;
+        ? `${word} costs **less than every active model**.`
+        : `${word} costs **more than ${cheaper} of ${others.length}** active models.`;
 
   const closest = [...others].sort((a, b) => Math.abs(of(a) - price) - Math.abs(of(b) - price)).slice(0, NEIGHBORS);
   const items: BarItem[] = [
@@ -103,7 +103,7 @@ function PriceComparison({ wizard }: { wizard: ModelWizard }) {
   return (
     <Card
       icon={BarChart3}
-      title="Next to your other models"
+      title="Catalog price comparison"
       finding={finding}
       testId="model-wizard-price-comparison"
       className="[--i:1]"
@@ -115,7 +115,7 @@ function PriceComparison({ wizard }: { wizard: ModelWizard }) {
         onChange={setKind}
         className="mb-4 self-start"
       />
-      <BarList label={`${word} price for 1M tokens`} items={items} />
+      <BarList label={`${word} price per 1M tokens`} items={items} />
       {others.length > NEIGHBORS ? (
         <p className="mt-3 text-caption text-muted">
           The {NEIGHBORS} closest of {pluralize(others.length, 'model')}.
@@ -151,12 +151,12 @@ function SampleRequest({ wizard }: { wizard: ModelWizard }) {
   return (
     <Card
       icon={Receipt}
-      title="One request"
-      info="100,000 tokens in, half of them from the cache, and 4,000 tokens out."
+      title="Sample request estimate"
+      info="100,000 input tokens (50% cached) and 4,000 output tokens."
       testId="model-wizard-cost-estimator"
       className="[--i:2]"
       action={
-        <Chip tone={external ? 'warn' : 'plain'}>{external ? 'Estimate, billed elsewhere' : 'On your Google bill'}</Chip>
+        <Chip tone={external ? 'warn' : 'plain'}>{external ? 'Estimated (external billing)' : 'Google Cloud billing'}</Chip>
       }
     >
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -188,14 +188,14 @@ function CheaperModel({ wizard }: { wizard: ModelWizard }) {
   return (
     <Card
       icon={Gauge}
-      title="Limits"
+      title="Downgrade and long-context pricing"
       className="[--i:3]"
-      info="At 90% of a budget, requests move to the cheaper model until the budget resets. Some providers charge more for long prompts; if yours does not, leave the price at 1."
+      info="At 90% of a budget cap, requests automatically route to the fallback model until the budget resets. Some providers apply a multiplier for long-context prompts; leave at 1 if not applicable."
     >
       <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2.5 rounded-xl bg-paper p-3">
         <VendorMark provider={form.provider} size={30} />
         <span className="flex items-center gap-1.5 text-caption font-semibold text-mid">
-          at 90% of a budget
+          at 90% budget cap
           <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
         </span>
         {target ? (
@@ -206,12 +206,12 @@ function CheaperModel({ wizard }: { wizard: ModelWizard }) {
         ) : (
           <span className="flex items-center gap-2 text-small font-semibold text-ink">
             <IconTile icon={TrendingDown} tone="plain" size="sm" />
-            The gateway’s cheapest model
+            Lowest-cost active model
           </span>
         )}
       </div>
       <div className="grid grid-cols-1 gap-x-4 gap-y-3.5 sm:grid-cols-2">
-        <Field id="wiz-downgrade-target" label="Cheaper model" className="sm:col-span-2">
+        <Field id="wiz-downgrade-target" label="Fallback model" className="sm:col-span-2">
           <select
             id="wiz-downgrade-target"
             data-testid="wiz-downgrade-target"
@@ -219,7 +219,7 @@ function CheaperModel({ wizard }: { wizard: ModelWizard }) {
             onChange={(e) => setForm({ downgradeTarget: e.target.value })}
             className="ledger-input"
           >
-            <option value="">None chosen</option>
+            <option value="">None selected</option>
             {candidates.map((m) => (
               <option key={m.modelId} value={m.modelId}>
                 {m.displayName} ({formatTierLabel(m.tier)}
@@ -228,7 +228,7 @@ function CheaperModel({ wizard }: { wizard: ModelWizard }) {
             ))}
           </select>
         </Field>
-        <Field id="wiz-long-threshold" label="Long prompts start at (tokens)">
+        <Field id="wiz-long-threshold" label="Long-context threshold (tokens)">
           <input
             id="wiz-long-threshold"
             type="number"
@@ -240,7 +240,7 @@ function CheaperModel({ wizard }: { wizard: ModelWizard }) {
             className={NUMBER_BOX}
           />
         </Field>
-        <Field id="wiz-long-multiplier" label="Long prompt price (times)">
+        <Field id="wiz-long-multiplier" label="Long-context price multiplier">
           <input
             id="wiz-long-multiplier"
             type="number"
@@ -262,11 +262,11 @@ export function PriceStep({ wizard }: { wizard: ModelWizard }) {
   const { form, setForm } = wizard;
   return (
     <div data-testid="model-wizard-panel-3" className="space-y-4">
-      <StepTitle title="What does it cost?" />
+      <StepTitle title="Pricing and budget controls" />
       <Card
         icon={CircleDollarSign}
-        title="Price for 1M tokens"
-        info="In US dollars. Spend, budgets and chargeback use these prices as soon as the model is on."
+        title="Pricing per 1M tokens"
+        info="In USD. Spend, budgets, and chargeback apply these rates once the model is enabled."
       >
         <div className="grid grid-cols-2 gap-x-4 gap-y-3.5 lg:grid-cols-4">
           {PRICES.map((p) => (

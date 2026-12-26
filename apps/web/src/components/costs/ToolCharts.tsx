@@ -212,12 +212,12 @@ export function ToolCharts({
         icon={Hourglass}
         title="Slowest tools"
         finding={describeSlowTools(slow.map((t) => ({ label: t.name, ms: t.ms })))}
-        info="The time that 95 of 100 calls stay under. The smaller figure is what half of the calls stay under."
+        info="Shows slowest 5% duration (primary) and typical duration (secondary) for each tool."
         testId="costs-tools-slowest"
       >
         {placeholder('Slowest tools') ??
           (slow.length === 0 ? (
-            <EmptyArt size="sm" title="Durations are not measured yet" />
+            <EmptyArt size="sm" title="No duration metrics recorded yet" />
           ) : (
             <>
               <p className="mb-1 flex justify-end gap-2 text-caption text-muted">

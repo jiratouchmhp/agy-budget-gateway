@@ -106,8 +106,8 @@ export function SavingsPlannerView({
   if (baseline.currentMonthlyRunRateUsd <= 0 && baseline.models.length === 0) {
     return (
       <Grid>
-        <Card label="Try a change">
-          <EmptyArt title="No use to plan with yet" detail="Once people send requests, you can see here what a change is worth before you make it." />
+        <Card label="Scenario planner">
+          <EmptyArt title="No usage data to model" detail="Model cost scenarios once usage is recorded for this scope." />
         </Card>
       </Grid>
     );
@@ -127,7 +127,7 @@ export function SavingsPlannerView({
   const fit = levers > result.monthlySavingsUsd && levers > 0 ? result.monthlySavingsUsd / levers : 1;
   const suggestedCap = plan.capUsd;
 
-  const count = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'person' : 'people'}`;
+  const count = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'user' : 'users'}`;
   const nextFreeSlot = SCENARIO_SLOTS.find((s) => !scenarios.some((saved) => saved.slot === s.slot))?.slot ?? 'C';
 
   return (
@@ -137,8 +137,8 @@ export function SavingsPlannerView({
           span={5}
           wide
           icon={SlidersHorizontal}
-          title="What would you change?"
-          info={`Based on the last ${baseline.periodDays} days of real use in ${efficiency.scope.scopeName}. Changes are combined without counting anything twice. Nothing happens until you apply a policy.`}
+          title="Optimization levers"
+          info={`Based on the last ${baseline.periodDays} days of actual usage in ${efficiency.scope.scopeName}. Combined estimates avoid double-counting overlapping levers. No changes take effect until you apply a policy.`}
           action={
             <span className="flex flex-wrap items-center gap-1.5">
               <button
@@ -171,7 +171,7 @@ export function SavingsPlannerView({
           <div className="divide-y divide-line">
             <Lever
               id="plan-frontier-shift"
-              label="Move heavy model use"
+              label="Shift premium model traffic"
               color={COLORS.shift}
               value={plan.shiftPct}
               display={`${plan.shiftPct}%`}
@@ -199,7 +199,7 @@ export function SavingsPlannerView({
             </Lever>
             <Lever
               id="plan-cache-target"
-              label="Reuse more prompts"
+              label="Target cache hit rate"
               color={COLORS.cache}
               value={plan.cachePct}
               display={`${plan.cachePct}%`}
@@ -212,7 +212,7 @@ export function SavingsPlannerView({
             />
             <Lever
               id="plan-thinking-cut"
-              label="Use less reasoning"
+              label="Reduce reasoning tokens"
               color={COLORS.reasoning}
               value={plan.reasoningPct}
               display={plan.reasoningPct === 0 ? '0%' : `−${plan.reasoningPct}%`}
@@ -222,7 +222,7 @@ export function SavingsPlannerView({
               savesUsd={worth.thinkingDisciplineUsd}
               onChange={(reasoningPct) => set({ reasoningPct })}
             >
-              {formatMoney(baseline.currentThinkingCostUsd)} a month today
+              {formatMoney(baseline.currentThinkingCostUsd)} / month today
             </Lever>
             <Lever
               id="plan-user-cap"
@@ -234,7 +234,7 @@ export function SavingsPlannerView({
                     onChange={(e) => set({ capOn: e.target.checked })}
                     className="size-4 rounded accent-[var(--plot-fill)]"
                   />
-                  Monthly limit per person
+                  Monthly limit per user
                 </label>
               }
               color={COLORS.cap}
@@ -263,78 +263,78 @@ export function SavingsPlannerView({
               ? `**${formatMoney(result.simulatedMonthlyUsd)}** vs ${formatMoney(result.baselineMonthlyUsd)} now.`
               : `**${formatMoney(result.baselineMonthlyUsd)}**, unchanged.`
           }
-          info="Both lines add up day by day at the pace of the selected period. Weekends count as much as they did so far."
+          info="Projects 30-day cumulative spend from the selected period's run rate, preserving weekday and weekend usage patterns."
         >
           <div className="mb-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <Figure
-              label="Saved each month"
+              label="Estimated monthly savings"
               testId="sim-monthly-savings"
               value={formatMoney(result.monthlySavingsUsd)}
-              note={`${result.savingsPct.toFixed(1)}% less`}
+              note={`${result.savingsPct.toFixed(1)}% reduction`}
               tone={result.monthlySavingsUsd > 0 ? 'good' : 'plain'}
             />
-            <Figure label="Saved in 12 months" value={formatMoney(result.annualizedSavingsUsd)} note="at this pace" />
+            <Figure label="Estimated annual savings" value={formatMoney(result.annualizedSavingsUsd)} note="at current pace" />
             <Figure
-              label="People affected"
-              value={plan.capOn ? `${(stopped + cheaper).toLocaleString('en-US')} of ${people.toLocaleString('en-US')}` : 'Nobody'}
-              note={plan.capOn ? `${stopped.toLocaleString('en-US')} stopped at the limit` : 'without a limit'}
+              label="Users affected"
+              value={plan.capOn ? `${(stopped + cheaper).toLocaleString('en-US')} of ${people.toLocaleString('en-US')}` : '0 users'}
+              note={plan.capOn ? `${stopped.toLocaleString('en-US')} at limit` : 'No per-user limit enabled'}
               tone={plan.capOn && stopped > 0 ? 'warn' : 'plain'}
             />
           </div>
           <TrendChart
-            label="Spend added up over the next 30 days, as now and with the change"
+            label="Projected 30-day cumulative spend: current baseline vs. simulated"
             height={250}
             x={days}
             series={[
-              { id: 'now', label: 'As now', values: asNow, color: 'var(--subtle)', dashed: true },
-              { id: 'plan', label: 'With the change', values: changed, color: 'var(--viz-1)' },
+              { id: 'now', label: 'Current baseline', values: asNow, color: 'var(--subtle)', dashed: true },
+              { id: 'plan', label: 'Simulated', values: changed, color: 'var(--viz-1)' },
             ]}
             max={result.baselineMonthlyUsd}
             header={
               <Legend
                 items={[
-                  { label: 'As now', color: 'var(--subtle)', display: formatMoney(result.baselineMonthlyUsd) },
-                  { label: 'With the change', color: 'var(--viz-1)', display: formatMoney(result.simulatedMonthlyUsd) },
+                  { label: 'Current baseline', color: 'var(--subtle)', display: formatMoney(result.baselineMonthlyUsd) },
+                  { label: 'Simulated', color: 'var(--viz-1)', display: formatMoney(result.simulatedMonthlyUsd) },
                 ]}
               />
             }
-            table={{ columns: ['Day', 'As now', 'With the change'], rows: days.map((d, i) => [d, formatMoney(asNow[i]), formatMoney(changed[i])]) }}
+            table={{ columns: ['Day', 'Current baseline', 'Simulated'], rows: days.map((d, i) => [d, formatMoney(asNow[i]), formatMoney(changed[i])]) }}
           />
           <div className="mt-auto flex flex-wrap items-center justify-end gap-2 pt-4">
             {!can.canEditMemberCaps ? (
-              <p className="mr-auto text-small text-muted">An administrator can apply monthly caps.</p>
+              <p className="mr-auto text-small text-muted">An administrator can apply monthly limits.</p>
             ) : !plan.capOn ? (
-              <p className="mr-auto text-small text-muted">Enable per-person cap to apply.</p>
+              <p className="mr-auto text-small text-muted">Enable per-user limit to apply.</p>
             ) : null}
             <Link to={{ page: 'budgets' }} className="ledger-btn-secondary">
-              Open Budgets
+              Open budgets
             </Link>
             {can.canEditMemberCaps ? (
               <button
                 type="button"
                 data-testid="btn-whatif-apply-policy"
                 disabled={!plan.capOn}
-                title={plan.capOn ? undefined : 'Turn on Monthly limit per person first'}
+                title={plan.capOn ? undefined : 'Enable Monthly limit per user first'}
                 onClick={() => setApplying(true)}
                 className="ledger-btn-primary"
               >
-                Apply monthly caps
+                Apply monthly limits
               </button>
             ) : null}
           </div>
         </Card>
 
-        <Card span={7} wide icon={ListChecks} title="Savings by change">
+        <Card span={7} wide icon={ListChecks} title="Savings by lever">
           <StepsChart
-            label="From the bill as now to the bill with every change"
+            label="Spend bridge from baseline to simulated scenario"
             height={230}
             steps={[
-              { id: 'now', label: 'As now', value: result.baselineMonthlyUsd, kind: 'total', color: 'var(--viz-0)' },
-              { id: 'shift', label: 'Cheaper models', value: -worth.modelRoutingUsd * fit, kind: 'change', color: COLORS.shift },
-              { id: 'cache', label: 'Reused prompts', value: -worth.promptCacheUsd * fit, kind: 'change', color: COLORS.cache },
-              { id: 'reasoning', label: 'Less reasoning', value: -worth.thinkingDisciplineUsd * fit, kind: 'change', color: COLORS.reasoning },
-              { id: 'cap', label: 'Limit per person', value: -worth.userCapUsd * fit, kind: 'change', color: COLORS.cap },
-              { id: 'then', label: 'With the change', value: result.simulatedMonthlyUsd, kind: 'total', color: 'var(--viz-1)' },
+              { id: 'now', label: 'Current baseline', value: result.baselineMonthlyUsd, kind: 'total', color: 'var(--viz-0)' },
+              { id: 'shift', label: 'Model routing', value: -worth.modelRoutingUsd * fit, kind: 'change', color: COLORS.shift },
+              { id: 'cache', label: 'Prompt cache', value: -worth.promptCacheUsd * fit, kind: 'change', color: COLORS.cache },
+              { id: 'reasoning', label: 'Reasoning reduction', value: -worth.thinkingDisciplineUsd * fit, kind: 'change', color: COLORS.reasoning },
+              { id: 'cap', label: 'Per-user limit', value: -worth.userCapUsd * fit, kind: 'change', color: COLORS.cap },
+              { id: 'then', label: 'Simulated', value: result.simulatedMonthlyUsd, kind: 'total', color: 'var(--viz-1)' },
             ]}
           />
         </Card>
@@ -343,40 +343,40 @@ export function SavingsPlannerView({
           span={5}
           wide
           icon={Users}
-          title="Who notices"
+          title="User limit impact"
           finding={
             plan.capOn
               ? stopped + cheaper > 0
-                ? `**${count(stopped + cheaper)}** would hit ${formatMoney(plan.capUsd)}.`
-                : 'Nobody would hit this limit.'
-              : 'No per-person limit set.'
+                ? `**${count(stopped + cheaper)}** would reach ${formatMoney(plan.capUsd)}.`
+                : 'No users would reach this limit.'
+              : 'No per-user limit set.'
           }
         >
           <div className="flex flex-1 flex-col justify-center gap-4">
             <SplitBar
               height={34}
-              label="People"
+              label="Users"
               parts={[
-                { id: 'same', label: 'No difference', value: plan.capOn ? same : people, color: 'var(--heat-1)', display: count(plan.capOn ? same : people) },
-                { id: 'cheaper', label: 'Moved to a cheaper model', value: plan.capOn ? cheaper : 0, color: 'var(--hot-fill)', display: count(cheaper) },
-                { id: 'stopped', label: 'Stopped at the limit', value: plan.capOn ? stopped : 0, color: 'var(--bad-fill)', display: count(stopped) },
+                { id: 'same', label: 'Unaffected', value: plan.capOn ? same : people, color: 'var(--heat-1)', display: count(plan.capOn ? same : people) },
+                { id: 'cheaper', label: 'Downgraded', value: plan.capOn ? cheaper : 0, color: 'var(--hot-fill)', display: count(cheaper) },
+                { id: 'stopped', label: 'Limit reached', value: plan.capOn ? stopped : 0, color: 'var(--bad-fill)', display: count(stopped) },
               ]}
             />
             <Legend
               className="flex-col"
               items={[
-                { label: 'No difference', color: 'var(--heat-1)', display: count(plan.capOn ? same : people) },
+                { label: 'Unaffected', color: 'var(--heat-1)', display: count(plan.capOn ? same : people) },
                 ...(plan.capOn
                   ? [
-                      { label: 'Moved to a cheaper model', color: 'var(--hot-fill)', display: count(cheaper) },
-                      { label: 'Stopped at the limit', color: 'var(--bad-fill)', display: count(stopped) },
+                      { label: 'Downgraded', color: 'var(--hot-fill)', display: count(cheaper) },
+                      { label: 'Limit reached', color: 'var(--bad-fill)', display: count(stopped) },
                     ]
                   : []),
               ]}
             />
             {plan.capOn ? null : (
               <button type="button" onClick={() => set({ capOn: true })} className="ledger-btn-secondary self-start">
-                Test a limit
+                Enable per-user limit
               </button>
             )}
           </div>

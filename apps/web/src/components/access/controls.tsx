@@ -326,12 +326,12 @@ export function daysTone(days: number | null, warnAt = 7): Tone {
 }
 
 const REVOKE_REASONS: Record<string, string> = {
-  admin_revoked_from_console: 'By an admin',
-  admin_console_single_key_revocation: 'By an admin',
-  admin_single_key_revocation: 'By an admin',
-  user_revoked_from_portal: 'By its owner',
-  user_revoked: 'By its owner',
-  client_revoked: 'From the laptop',
+  admin_revoked_from_console: 'Revoked by administrator',
+  admin_console_single_key_revocation: 'Revoked by administrator',
+  admin_single_key_revocation: 'Revoked by administrator',
+  user_revoked_from_portal: 'Revoked by owner',
+  user_revoked: 'Revoked by owner',
+  client_revoked: 'Revoked from device',
 };
 
 /** Why a laptop or key lost access. */

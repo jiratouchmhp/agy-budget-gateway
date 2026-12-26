@@ -305,28 +305,28 @@ export function useModelTest() {
       if (outcome.budgetAction === 'BLOCK' || outcome.httpStatus === 429) {
         pushToast({
           variant: 'error',
-          title: 'Request stopped at the budget cap',
-          description: 'Grant extra budget to continue.',
+          title: 'Request blocked at budget cap',
+          description: 'Grant a budget top-up to continue.',
         });
       } else if (outcome.wasDowngraded) {
         pushToast({
           variant: 'warning',
-          title: `Moved to ${modelDisplayName(models, outcome.servedModel)}`,
-          description: `The request ran on the cheaper model for ${formatDisplayCurrency(outcome.usage.estimatedUsd, { decimals: 4 })}.`,
+          title: `Downgraded to ${modelDisplayName(models, outcome.servedModel)}`,
+          description: `Routed to fallback model for ${formatDisplayCurrency(outcome.usage.estimatedUsd, { decimals: 4 })}.`,
         });
       } else if (outcome.modelArmorVerdict === 'MASKED') {
         pushToast({
           variant: 'info',
-          title: 'Personal data was hidden before sending',
+          title: 'Sensitive data masked before sending',
           description:
             outcome.detectedFindings.length > 0
-              ? `Hidden: ${outcome.detectedFindings.map((f) => describeSecurityFinding(f).shortLabel.replace(/^Masked /, '')).join(', ')}`
-              : 'The model did not see it.',
+              ? `Masked: ${outcome.detectedFindings.map((f) => describeSecurityFinding(f).shortLabel).join(', ')}`
+              : 'Sensitive entities were redacted before reaching the model.',
         });
       } else if (outcome.httpStatus >= 400) {
         pushToast({
           variant: 'error',
-          title: `Request returned status ${outcome.httpStatus}`,
+          title: `Model returned error (${outcome.httpStatus})`,
           description: outcome.errorMessage ?? 'The model provider did not complete the request.',
         });
       }
@@ -355,8 +355,8 @@ export function useModelTest() {
       }
       pushToast({
         variant: 'info',
-        title: 'Three requests sent',
-        description: 'The budgets and the list below are up to date.',
+        title: '3x burst completed',
+        description: 'Budget utilization and session history have been updated.',
       });
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {

@@ -22,20 +22,20 @@ export function ProviderFields({
     <TextField id={id} label={label} mono value={String(form[key])} onChange={(value) => change({ [key]: value })} {...more} />
   );
   const syncEvery = (id: string) =>
-    text('syncIntervalMinutes', id, 'Check the directory every (minutes)', {
+    text('syncIntervalMinutes', id, 'Directory sync interval (minutes)', {
       type: 'number',
       min: 5,
       max: 1440,
-      info: 'Between 5 and 1,440 minutes. Groups and leavers are updated this often.',
+      info: 'Between 5 and 1,440 minutes. Directory groups and offboarded users sync on this schedule.',
     });
   const redirect = (info?: ReactNode) => (
     <CopyRow
-      label="Redirect address"
+      label="Redirect URI"
       value={redirectUri}
-      copyLabel="Copy address"
+      copyLabel="Copy URI"
       copyTestId="btn-copy-redirect-uri"
       testId="onboarding-redirect-uri"
-      info={info ?? 'Add this address to the application in your identity provider.'}
+      info={info ?? 'Add this redirect URI to the application in your identity provider.'}
     />
   );
 
@@ -59,13 +59,13 @@ export function ProviderFields({
             {syncEvery('onboarding-sync-interval')}
           </Columns>
           <CopyRow
-            label="Service account that reads groups"
+            label="Directory reader service account"
             value={serviceAccountEmail}
-            shown={serviceAccountEmail ?? 'Known once this runs on Cloud Run'}
+            shown={serviceAccountEmail ?? 'Available once deployed'}
             copyLabel="Copy email"
             copyTestId="btn-copy-sa-email"
             testId="onboarding-sa-email"
-            info="Give this account the Groups Reader role in the Google Admin console. Without it, groups cannot be found or synced."
+            info="Assign this service account the Groups Reader role in the Google Admin console so groups can be discovered and synced."
           />
         </>
       );
@@ -77,7 +77,7 @@ export function ProviderFields({
             {text('entraClientId', 'onboarding-entra-client', 'Application client ID', {
               placeholder: '11111111-1111-1111-1111-111111111111',
             })}
-            {text('entraIssuerUrl', 'onboarding-entra-issuer', 'Issuer address', {
+            {text('entraIssuerUrl', 'onboarding-entra-issuer', 'Issuer URL', {
               type: 'url',
               placeholder: 'https://login.microsoftonline.com/<tenant-id>/v2.0',
             })}
@@ -85,7 +85,7 @@ export function ProviderFields({
           </Columns>
           {redirect(
             <>
-              Add this address to the application in Entra. To sync people, also give it the Microsoft Graph permissions{' '}
+              Add this redirect URI to the application in Entra ID. To sync users, also grant Microsoft Graph permissions{' '}
               <code>GroupMember.Read.All</code> and <code>User.Read.All</code>.
             </>,
           )}
@@ -95,7 +95,7 @@ export function ProviderFields({
       return (
         <>
           <Columns>
-            {text('oidcIssuerUrl', 'onboarding-oidc-issuer', 'Issuer address', {
+            {text('oidcIssuerUrl', 'onboarding-oidc-issuer', 'Issuer URL', {
               type: 'url',
               placeholder: 'https://idp.company.example.com/oauth2/default',
               className: 'sm:col-span-2',
@@ -128,15 +128,15 @@ export function ProviderFields({
             <CopyRow
               label="SP Entity ID / Metadata URL"
               value={spMetadataUrl}
-              copyLabel="Copy address"
+              copyLabel="Copy URL"
               copyTestId="btn-copy-onboarding-saml-metadata"
               testId="onboarding-saml-metadata-url"
               info="Enter this as the Audience URI / SP Entity ID in your SAML 2.0 identity provider."
             />
             <CopyRow
-              label="Reply URL (ACS)"
+              label="ACS URL"
               value={acsUrl}
-              copyLabel="Copy address"
+              copyLabel="Copy URL"
               copyTestId="btn-copy-onboarding-saml-acs"
               testId="onboarding-saml-acs-url"
               info="Enter this as the Single Sign-On / Assertion Consumer Service URL in your IdP."
@@ -187,8 +187,8 @@ export function ProviderFields({
         <div className="space-y-4">
           <Callout tone="good" testId="onboarding-platform-auth-callout" title="Platform sign-in active">
             <p>
-              Platform sign-in active — connect Google Workspace, Entra ID, Okta, or SAML 2.0 anytime
-              in Identity &amp; Access with zero redeploy.
+              Connect Google Workspace, Microsoft Entra ID, Okta, or SAML 2.0 anytime in Identity and
+              access without redeploying.
             </p>
           </Callout>
           <CheckRow

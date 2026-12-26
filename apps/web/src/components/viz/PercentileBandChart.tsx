@@ -40,7 +40,7 @@ export type PercentileBandChartProps = VizBaseProps & {
   tickFormat?: Format;
   /** Optional reference budget/SLO latency line. */
   target?: { value: number; label: string; color?: string };
-  /** Override legend/row names (defaults: Median, p95, p99). */
+  /** Override legend/row names (defaults: Typical, Slowest 5%, Slowest 1%). */
   labels?: { p50?: string; p95?: string; p99?: string };
 } & (
   | {
@@ -95,9 +95,9 @@ export function buildPercentileBandDrawing(
 ): VizDrawing {
   const show = props.format ?? defaultLatency;
   const tickShow = props.tickFormat ?? show;
-  const p50Name = props.labels?.p50 ?? 'Median';
-  const p95Name = props.labels?.p95 ?? 'p95';
-  const p99Name = props.labels?.p99 ?? 'p99';
+  const p50Name = props.labels?.p50 ?? 'Typical';
+  const p95Name = props.labels?.p95 ?? 'Slowest 5%';
+  const p99Name = props.labels?.p99 ?? 'Slowest 1%';
 
   if (props.mode === 'timeseries') {
     const { points, target } = props;
@@ -403,7 +403,7 @@ export function buildPercentileBandDrawing(
   const rightMargin = clamp(
     Math.ceil(Math.max(textWidth(p95Name, 600), ...readoutTexts.map((t) => textWidth(t, 600)))) + 12,
     56,
-    92,
+    104,
   );
   const plotRight = Math.max(left + 60, width - rightMargin);
   const headerTop = target ? 24 : 18;
@@ -436,7 +436,7 @@ export function buildPercentileBandDrawing(
           ...(isNum(it.p99) ? [{ label: p99Name, value: show(it.p99), color: 'var(--viz-3)' }] : []),
           ...(typeof it.count === 'number' ? [{ label: 'Samples', value: count(it.count) }] : []),
         ],
-        ...(it.subtitle ? { note: it.subtitle } : onSelect ? { note: 'Click to inspect' } : {}),
+        ...(it.subtitle ? { note: it.subtitle } : onSelect ? { note: 'Select to inspect' } : {}),
       };
     },
     mark: (i) => (
@@ -638,9 +638,9 @@ export function buildPercentileBandDrawing(
 export function PercentileBandChart(props: PercentileBandChartProps) {
   const { format, tickFormat, target, labels, header, table, mode, ...frame } = props;
   const show = format ?? defaultLatency;
-  const p50Name = labels?.p50 ?? 'Median';
-  const p95Name = labels?.p95 ?? 'p95';
-  const p99Name = labels?.p99 ?? 'p99';
+  const p50Name = labels?.p50 ?? 'Typical';
+  const p95Name = labels?.p95 ?? 'Slowest 5%';
+  const p99Name = labels?.p99 ?? 'Slowest 1%';
 
   const empty =
     props.mode === 'timeseries' ? props.points.length === 0 : props.items.length === 0;
@@ -731,7 +731,7 @@ export function PercentileBandChart(props: PercentileBandChartProps) {
               style={{ backgroundColor: 'color-mix(in srgb, var(--viz-1) 24%, transparent)' }}
             />
           )}
-          {mode === 'horizontal' ? `${p99Name} cap` : `${p50Name}–${p99Name} band`}
+          {mode === 'horizontal' ? p99Name : `${p50Name}–${p99Name} band`}
         </span>
       )}
     </div>

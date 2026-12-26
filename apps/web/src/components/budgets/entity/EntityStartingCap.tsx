@@ -40,7 +40,7 @@ export function EntityStartingCap({ form, state }: { form: EntityForm; state: No
                   onChange={(e) => setDailyUsdLimit(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
-                <p className="ledger-hint">Stops runaway loops overnight.</p>
+                <p className="ledger-hint">Protects against runaway agent loops.</p>
               </div>
             ) : null}
           </div>

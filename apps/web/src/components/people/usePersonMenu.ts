@@ -41,7 +41,7 @@ export function usePersonMenu({
       {
         id: 'see-costs',
         icon: ChartNoAxesColumn,
-        label: 'See costs',
+        label: 'View costs',
         onSelect: () =>
           navigate({ page: 'costs', params: { scopeType: 'user', scopeId: u.userId } }),
       },
@@ -69,7 +69,7 @@ export function usePersonMenu({
       items.push({
         id: 'topup',
         icon: CirclePlus,
-        label: opts.canEmergencyTopUpUser ? 'Give extra budget' : 'Ask for extra budget',
+        label: opts.canEmergencyTopUpUser ? 'Grant budget top-up' : 'Request budget top-up',
         onSelect: () =>
           setTopUpTarget({
             mode: opts.canEmergencyTopUpUser ? 'emergency' : 'request',
@@ -97,14 +97,14 @@ export function usePersonMenu({
         });
         items.push({
           id: 'offboard',
-        icon: LogOut,
-          label: 'Mark as left company',
+          icon: LogOut,
+          label: 'Offboard user',
           onSelect: () => setConfirmAction({ kind: 'single_offboard', user: u }),
         });
       } else {
         items.push({
           id: 'restore',
-        icon: RotateCcw,
+          icon: RotateCcw,
           label: 'Restore access',
           onSelect: () => void restore(u),
         });
@@ -112,7 +112,7 @@ export function usePersonMenu({
       items.push({
         id: 'delete',
         icon: Trash2,
-        label: 'Remove access permanently',
+        label: 'Delete account permanently',
         danger: true,
         onSelect: () => setDeleteTarget({ kind: 'user', user: u }),
       });

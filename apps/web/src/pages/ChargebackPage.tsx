@@ -116,7 +116,7 @@ export function ChargebackPage() {
           hint: data ? `${data.summary.totalFocusRows.toLocaleString('en-US')} FinOps Foundation FOCUS 1.2 rows` : 'FinOps Foundation FOCUS 1.2 rows',
           href: buildFocusExportCsvUrl(query),
         },
-        { id: 'billing-csv', label: 'Download billing CSV', hint: 'Spend and savings summary by unit or team', href: billingCsv },
+        { id: 'billing-csv', label: 'Download billing CSV', hint: 'Spend and savings summary by business unit or team', href: billingCsv },
         ...(mayReadContracts
           ? [
               {
@@ -135,7 +135,7 @@ export function ChargebackPage() {
   const centres = rows.length;
   const closed = step === 'closed';
   const headline = !locksKnown
-    ? `${monthName} so far`
+    ? `${monthName} (in progress)`
     : closed
       ? `${monthName} is closed`
       : step === 'review'
@@ -196,10 +196,10 @@ export function ChargebackPage() {
                 spent{target.scopeType !== 'org' ? '' : centres === 1 ? ' across 1 cost center' : ` across ${centres.toLocaleString('en-US')} cost centers`}
                 {data.summary.totalEffectiveBudgetUsd > 0 ? (
                   <>
-                    , <b className="font-mono-tabular">{formatMoney(Math.abs(left))}</b> {left >= 0 ? 'of budget left' : 'over budget'}
+                    , <b className="font-mono-tabular">{formatMoney(Math.abs(left))}</b> {left >= 0 ? 'remaining' : 'over budget'}
                   </>
                 ) : null}
-                .{scope?.scopeType === 'user' ? ` Statements are for units and teams, so this shows ${data.scope.scopeName}.` : ''}
+                .{scope?.scopeType === 'user' ? ` Showing ${data.scope.scopeName} (chargeback statements apply to business units and teams).` : ''}
               </>
             }
             action={

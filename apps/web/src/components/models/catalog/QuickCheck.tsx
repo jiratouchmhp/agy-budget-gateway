@@ -52,13 +52,13 @@ export function QuickCheck({
       if (!res.ok) {
         pushToast({
           variant: 'warning',
-          title: `The model answered with status ${res.httpStatus}`,
-          description: res.error ?? 'The request was not completed.',
+          title: `Model returned error (${res.httpStatus})`,
+          description: res.error ?? 'The request could not be completed.',
         });
       }
       await onChecked?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'The check could not run.');
+      setError(err instanceof Error ? err.message : 'Could not run quick check.');
       await onChecked?.();
     } finally {
       setRunning(false);
@@ -119,7 +119,7 @@ export function QuickCheck({
           <p>{error}</p>
           {model.lastLiveTestRemediation ? (
             <p className="text-caption text-ink">
-              <span className="font-semibold">What to do: </span>
+              <span className="font-semibold">Recommended action: </span>
               {model.lastLiveTestRemediation}
             </p>
           ) : null}
@@ -149,13 +149,13 @@ export function QuickCheck({
             data-testid="model-test-response-text"
             className="max-h-40 overflow-y-auto rounded-xl border border-line bg-card p-3 text-body whitespace-pre-wrap text-ink"
           >
-            {result.ok ? result.responseText || 'Empty answer' : result.error || result.responseText || 'The request failed'}
+            {result.ok ? result.responseText || 'Empty response' : result.error || result.responseText || 'Request failed'}
           </div>
           {remediation || enablementFix ? (
             <div className="space-y-2 rounded-xl bg-bad-soft px-3 py-2 text-small text-ink">
               {remediation ? (
                 <p>
-                  <span className="font-semibold">What to do: </span>
+                  <span className="font-semibold">Recommended action: </span>
                   {remediation}
                 </p>
               ) : null}

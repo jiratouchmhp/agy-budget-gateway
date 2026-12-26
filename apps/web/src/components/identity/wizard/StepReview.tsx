@@ -28,15 +28,15 @@ export function StepReview({ wizard }: { wizard: IdpWizard }) {
   ].filter(Boolean);
   const byGroups = !local && form.roleManagementMode === 'idp_group_mapped';
   const facts: Array<{ icon: LucideIcon; label: string; value: string; note?: string }> = [
-    { icon: KeyRound, label: 'Source', value: form.name, note: wizard.oktaPreset ? 'Okta (OIDC)' : sourceTypeLabel(form.provider) },
-    { icon: ListOrdered, label: 'Order', value: form.isPrimary ? 'Primary source' : 'Second source', note: `Priority ${form.priority}` },
+    { icon: KeyRound, label: 'Provider', value: form.name, note: wizard.oktaPreset ? 'Okta (OIDC)' : sourceTypeLabel(form.provider) },
+    { icon: ListOrdered, label: 'Precedence', value: form.isPrimary ? 'Primary source' : 'Secondary source', note: `Priority ${form.priority}` },
     {
       icon: Link2,
-      label: 'Connects to',
-      value: local ? 'This console' : target || 'Not filled in',
+      label: 'Target',
+      value: local ? 'Console-managed' : target || 'Not configured',
       note: [
         domains.domains.length > 0 ? domains.domains.map((d) => `@${d}`).join(', ') : '',
-        !local && !isSaml && form.clientSecretRef.trim() ? 'Secret Manager ref set' : '',
+        !local && !isSaml && form.clientSecretRef.trim() ? 'Secret Manager reference configured' : '',
       ]
         .filter(Boolean)
         .join(' · ') || undefined,
@@ -47,29 +47,29 @@ export function StepReview({ wizard }: { wizard: IdpWizard }) {
       value: byGroups
         ? form.unmappedUserPolicy === 'deny'
           ? 'Must match a group rule'
-          : 'Join default team'
-        : 'Join default team',
+          : 'Assign to default team'
+        : 'Assign to default team',
       note:
         byGroups && form.unmappedUserPolicy === 'deny'
           ? undefined
           : form.defaultTeamId
             ? wizard.teamName(form.defaultTeamId)
-            : 'The first active team',
+            : 'First active team',
     },
     {
       icon: RefreshCw,
       label: 'Sync',
       value: isSaml ? 'On sign-in (or SCIM)' : `Every ${form.syncInterval} minutes`,
-      note: form.autoOffboard ? 'People who leave are offboarded' : 'Offboarding by hand',
+      note: form.autoOffboard ? 'Automatic offboarding enabled' : 'Manual offboarding',
     },
     {
       icon: Split,
       label: 'Roles',
       value: local
-        ? 'Managed in this console'
+        ? 'Managed in console'
         : byGroups
           ? `From groups (${pluralize(wizard.rules.length, 'rule')})`
-          : 'Managed in this console',
+          : 'Managed in console',
       note: byGroups ? changes.join(', ') || 'No changes' : 'Assigned on the People page',
     },
   ];
@@ -107,9 +107,9 @@ export function StepReview({ wizard }: { wizard: IdpWizard }) {
             testId="wizard-run-initial-sync"
             checked={wizard.syncAfter}
             onChange={wizard.setSyncAfter}
-            hint={testResult?.directorySyncMode === 'directory_api_live' ? 'The test could read the directory.' : undefined}
+            hint={testResult?.directorySyncMode === 'directory_api_live' ? 'Directory read access verified.' : undefined}
           >
-            Sync people right after saving
+            Run initial directory sync after saving
           </CheckField>
         </div>
       )}

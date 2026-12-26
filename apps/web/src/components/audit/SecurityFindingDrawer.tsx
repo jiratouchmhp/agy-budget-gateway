@@ -114,7 +114,7 @@ export function SecurityFindingDrawer({
         subtitle={
           detail
             ? `${detail.userName ?? detail.userEmail} · ${formatHumanDateTime(detail.eventTs, timeZone)}`
-            : 'Loading redacted record…'
+            : 'Loading masked record…'
         }
         widthClass="max-w-2xl"
         testId="audit-finding-detail-drawer"
@@ -137,7 +137,7 @@ export function SecurityFindingDrawer({
 
             <FactList
               items={[
-                { label: 'Person', value: <span title={detail.userEmail}>{detail.userName ?? detail.userEmail}</span> },
+                { label: 'User', value: <span title={detail.userEmail}>{detail.userName ?? detail.userEmail}</span> },
                 ...(detail.userName ? [{ label: 'Email', value: detail.userEmail }] : []),
                 { label: 'Model', value: resolveFriendlyModelName(detail.servedModel, modelNames) },
                 { label: 'Outcome', value: <ModelArmorVerdictTag verdict={detail.modelArmorVerdict} /> },
@@ -162,21 +162,21 @@ export function SecurityFindingDrawer({
                   onClick={() => setSelectedTraceId(detail.traceId)}
                   className="ledger-btn-secondary h-9"
                 >
-                  Inspect request trace
+                  View request timeline
                 </button>
               </div>
             ) : null}
 
-            {/* Redacted prompt & response */}
+            {/* Masked prompt & response */}
             <div className="space-y-4 border-t border-line pt-5">
               <div>
-                <h3 className="text-small font-semibold text-ink">Redacted prompt</h3>
+                <h3 className="text-small font-semibold text-ink">Masked prompt</h3>
                 <div className="mt-1.5 max-h-60 overflow-auto rounded-lg border border-line bg-paper p-3 font-code text-caption leading-relaxed text-ink whitespace-pre-wrap">
                   <HighlightedRedactedText text={detail.redactedPromptJson} />
                 </div>
               </div>
               <div>
-                <h3 className="text-small font-semibold text-ink">Redacted response</h3>
+                <h3 className="text-small font-semibold text-ink">Masked response</h3>
                 <div className="mt-1.5 max-h-52 overflow-auto rounded-lg border border-line bg-paper p-3 font-code text-caption leading-relaxed text-ink whitespace-pre-wrap">
                   <HighlightedRedactedText text={detail.redactedResponseText} />
                 </div>

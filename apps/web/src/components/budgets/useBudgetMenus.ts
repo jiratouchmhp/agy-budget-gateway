@@ -58,7 +58,7 @@ export function useBudgetMenus({
     const items: MenuItem[] = [
       {
         id: 'org-costs',
-        label: 'See costs',
+        label: 'View costs',
         onSelect: () =>
           navigate({
             page: 'costs',
@@ -67,14 +67,14 @@ export function useBudgetMenus({
       },
       {
         id: 'org-people',
-        label: 'See people',
+        label: 'View people',
         onSelect: () => navigate({ page: 'people' }),
       },
     ];
     if (isOrgAdmin && can.canIssueEmergencyTopUp) {
       items.push({
         id: 'org-topup',
-        label: 'Give extra budget',
+        label: 'Grant budget top-up',
         onSelect: () =>
           setTopUpTarget({
             mode: 'emergency',
@@ -104,21 +104,21 @@ export function useBudgetMenus({
     if (!isTeamManager) {
       items.push({
         id: 'bu-costs',
-        label: 'See costs',
+        label: 'View costs',
         onSelect: () =>
           navigate({ page: 'costs', params: { scopeType: 'bu', scopeId: bu.buId } }),
       });
     }
     items.push({
       id: 'bu-people',
-      label: 'See people',
+      label: 'View people',
       onSelect: () =>
         navigate({ page: 'people', params: { scopeType: 'bu', scopeId: bu.buId } }),
     });
     if (isOrgAdmin && can.canIssueEmergencyTopUp) {
       items.push({
         id: 'bu-topup',
-        label: 'Give extra budget',
+        label: 'Grant budget top-up',
         onSelect: () =>
           setTopUpTarget({
             mode: 'emergency',
@@ -142,8 +142,8 @@ export function useBudgetMenus({
       const cannotDelete = bu.active && activeBusinessUnits.length <= 1;
       items.push({
         id: 'bu-delete',
-        label: 'Delete unit',
-        hint: cannotDelete ? 'Cannot delete the only active unit' : undefined,
+        label: 'Delete business unit',
+        hint: cannotDelete ? 'Cannot delete the only active business unit' : undefined,
         disabled: cannotDelete,
         danger: true,
         onSelect: () =>
@@ -162,21 +162,21 @@ export function useBudgetMenus({
     if (canInspectTeamUsage(tm)) {
       items.push({
         id: 'team-costs',
-        label: 'See costs',
+        label: 'View costs',
         onSelect: () =>
           navigate({ page: 'costs', params: { scopeType: 'team', scopeId: tm.teamId } }),
       });
     }
     items.push({
       id: 'team-people',
-      label: 'See people',
+      label: 'View people',
       onSelect: () =>
         navigate({ page: 'people', params: { scopeType: 'team', scopeId: tm.teamId } }),
     });
     if (canManageTeamInBu(tm.buId) && can.canIssueEmergencyTopUp) {
       items.push({
         id: 'team-topup',
-        label: 'Give extra budget',
+        label: 'Grant budget top-up',
         onSelect: () =>
           setTopUpTarget({
             mode: 'emergency',
@@ -193,7 +193,7 @@ export function useBudgetMenus({
     } else if (isTeamManager && userTeamId === tm.teamId) {
       items.push({
         id: 'team-request-topup',
-        label: 'Ask for extra budget',
+        label: 'Request budget top-up',
         onSelect: () =>
           setTopUpTarget({
             mode: 'request',

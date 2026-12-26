@@ -40,17 +40,17 @@ export function ConnectionPicture({
 }) {
   const ways: Way[] = [
     { id: 'token', icon: Timer, label: 'Short-lived token', detail: tokenLife, on: token },
-    { id: 'certificate', icon: BadgeCheck, label: 'Device certificate', detail: 'On managed laptops', on: certificate },
-    { id: 'key', icon: KeyRound, label: 'Static key', detail: 'For early trials', on: staticKey },
+    { id: 'certificate', icon: BadgeCheck, label: 'Device certificate', detail: 'On managed devices', on: certificate },
+    { id: 'key', icon: KeyRound, label: 'Static key', detail: 'For early pilots', on: staticKey },
   ];
   return (
     <div
       data-viz="connection"
       role="group"
-      aria-label="Ways a laptop connects to the gateway"
+      aria-label="Workstation connection methods to the gateway"
       className="flex flex-col items-stretch gap-3 rounded-xl bg-paper p-3 sm:flex-row sm:gap-4 sm:p-4"
     >
-      <End icon={Laptop} label="Laptop" detail={`Up to ${devices} per person`} />
+      <End icon={Laptop} label="Workstation" detail={`Up to ${devices} per user`} />
       <ul className="ml-[21px] min-w-0 flex-1 space-y-2 border-l-2 border-line-strong pl-4 sm:ml-0 sm:border-l-0 sm:pl-0">
         {ways.map(({ icon: Icon, ...way }) => (
           <li key={way.id} className="relative flex items-center sm:justify-center">

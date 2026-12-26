@@ -79,9 +79,9 @@ export function buildStepsDrawing(
       title: b.label,
       rows: [
         { label: b.kind === 'total' ? 'Total' : 'Change', value: b.text, color: b.color },
-        ...(b.kind === 'change' ? [{ label: 'After this', value: show(b.after) }] : []),
+        ...(b.kind === 'change' ? [{ label: 'Running total', value: show(b.after) }] : []),
       ],
-      ...(onSelect ? { note: 'Click to inspect' } : {}),
+      ...(onSelect ? { note: 'Select to inspect' } : {}),
     };
   };
 

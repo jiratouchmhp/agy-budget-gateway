@@ -4,13 +4,13 @@ import type { SelectedPeriod } from '../ui/ScopeBar';
 
 const utc = (ymd: string) => new Date(`${ymd}T00:00:00Z`);
 
-/** "30 Dec" */
+/** "Dec 30" */
 export function dayAndMonth(ymd: string): string {
   const date = utc(ymd);
-  return `${date.getUTCDate()} ${date.toLocaleDateString('en-US', { month: 'short', timeZone: 'UTC' })}`;
+  return `${date.toLocaleDateString('en-US', { month: 'short', timeZone: 'UTC' })} ${date.getUTCDate()}`;
 }
 
-/** "November" for a whole month, otherwise "8 to 30 Nov" or "25 Sep to 23 Dec". */
+/** "November" for a whole month, otherwise "Nov 8–30" or "Sep 25–Dec 23". */
 export function nameDays(first: string, last: string): string {
   const from = utc(first);
   const to = utc(last);
@@ -18,7 +18,7 @@ export function nameDays(first: string, last: string): string {
   const sameMonth = first.slice(0, 7) === last.slice(0, 7);
   const wholeMonth = sameMonth && from.getUTCDate() === 1 && new Date(to.getTime() + 86_400_000).getUTCDate() === 1;
   if (wholeMonth) return from.toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' });
-  return sameMonth ? `${from.getUTCDate()} to ${dayAndMonth(last)}` : `${dayAndMonth(first)} to ${dayAndMonth(last)}`;
+  return sameMonth ? `${dayAndMonth(first)}–${to.getUTCDate()}` : `${dayAndMonth(first)}–${dayAndMonth(last)}`;
 }
 
 /** Compact period label for narrow phone chips: "Nov" or "Sep–Dec". */

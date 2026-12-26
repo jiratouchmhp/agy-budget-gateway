@@ -2,17 +2,18 @@ import type { PeopleSpread } from '../series.js';
 import type { PaginatedUsersFacets } from '../types.js';
 import { countOf, wholePercent, type Finding } from './format.js';
 
-/** People with access who are close to a cap, on cheaper models or stopped, and how many are fine. */
+/** Users near a budget cap, on fallback models, or blocked, versus users within limits. */
 export function describePeopleNeedingALook(
   facets: Pick<PaginatedUsersFacets, 'healthy' | 'alert' | 'downgraded' | 'blocked'>,
 ): Finding {
   const look = facets.alert + facets.downgraded + facets.blocked;
   if (look + facets.healthy === 0) return null;
-  if (look === 0) return facets.healthy === 1 ? 'Far from any cap.' : 'Nobody is close to a cap.';
+  if (look === 0) {
+    return facets.healthy === 1 ? '1 user is within budget thresholds.' : 'All users are within budget thresholds.';
+  }
   const rest = facets.healthy;
-  const start = `**${countOf(look, 'person', 'people')}** ${look === 1 ? 'is' : 'are'} close to a cap or past it.`;
-  if (rest === 0) return start;
-  return `${start} The other ${rest.toLocaleString('en-US')} ${rest === 1 ? 'is' : 'are'} fine.`;
+  if (rest === 0) return `**${countOf(look, 'user', 'users')}** at or nearing a budget cap.`;
+  return `**${countOf(look, 'user', 'users')}** at or nearing a budget cap; ${rest.toLocaleString('en-US')} within limits.`;
 }
 
 /**
@@ -54,5 +55,5 @@ export function describePeopleSpread(
   if (rawShare === null) return null;
   const share = outlierUsd < spread.totalUsd ? Math.min(99, rawShare) : rawShare;
   if (share < 25 || share <= (200 * count) / spread.activeCount) return null;
-  return `**${countOf(count, 'person', 'people')}** ${count === 1 ? 'makes' : 'make'} **${share}%** of the spend.`;
+  return `**${countOf(count, 'user', 'users')}** ${count === 1 ? 'accounts' : 'account'} for **${share}%** of total spend.`;
 }

@@ -288,7 +288,7 @@ describe('ChangeCard clickable waterfall routing', () => {
     );
     expect(html).toContain('home-change-card');
     expect(html).toContain('data-viz="StepsChart"');
-    expect(html).toContain('Since November');
+    expect(html).toContain('Change vs. November');
   });
 });
 
@@ -463,7 +463,7 @@ describe('ExecutiveCompareCard trajectory and compare data logic', () => {
       ),
     );
     expect(multiBuHtml).toContain('exec-mode-compare');
-    expect(multiBuHtml).toContain('Compare units');
+    expect(multiBuHtml).toContain('Compare business units');
     expect(multiBuHtml).not.toContain('exec-single-scope-note');
   });
 });

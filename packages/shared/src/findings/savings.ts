@@ -1,13 +1,13 @@
 import { countOf, wholePercent, type Finding } from './format.js';
 
-/** How far below the list price the bill already is. */
+/** How far below list price effective spend already is. */
 export function describeListPrice(paidUsd: number, savedUsd: number): Finding {
   const less = wholePercent(savedUsd, paidUsd + savedUsd);
-  return less !== null && less >= 1 ? `You already paid **${less}% less** than list price.` : null;
+  return less !== null && less >= 1 ? `Effective spend is **${less}% below** list price.` : null;
 }
 
 const longDay = (dateKey: string): string =>
-  new Date(`${dateKey}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+  new Date(`${dateKey}T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
 
 const mean = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0) / values.length;
 
@@ -25,7 +25,7 @@ export function describeLevelChange(days: readonly { date: string; pct: number |
   }
   if (!best || Math.abs(best.after - best.before) < 4) return null;
   const verb = best.after < best.before ? 'Fell' : 'Rose';
-  return `${verb} from ${Math.round(best.before)}% to ${Math.round(best.after)}% on ${longDay(known[best.at].date)}.`;
+  return `${verb} from **${Math.round(best.before)}%** to **${Math.round(best.after)}%** on ${longDay(known[best.at].date)}.`;
 }
 
 export interface ModelShare {
@@ -34,16 +34,16 @@ export interface ModelShare {
   spendSharePct: number;
 }
 
-/** The model that takes much more of the spend than of the requests. */
+/** The model whose share of spend most exceeds its share of requests. */
 export function describeModelShare(models: readonly ModelShare[]): Finding {
   if (models.length < 2) return null;
   const gap = (m: ModelShare) => m.spendSharePct - m.requestSharePct;
   const top = models.reduce((a, b) => (gap(b) > gap(a) ? b : a));
   if (gap(top) < 5) return null;
-  return `**${top.displayName}** gets ${Math.round(top.requestSharePct)}% of requests but ${Math.round(top.spendSharePct)}% of spend.`;
+  return `**${top.displayName}** accounts for **${Math.round(top.spendSharePct)}%** of spend from **${Math.round(top.requestSharePct)}%** of requests.`;
 }
 
-/** How far apart the real prices of models are. */
+/** Spread between the highest- and lowest-priced models. */
 export function describePriceSpread(models: readonly { displayName: string; usdPer1m: number }[]): Finding {
   const priced = models.filter((m) => m.usdPer1m > 0);
   if (priced.length < 2) return null;
@@ -51,11 +51,11 @@ export function describePriceSpread(models: readonly { displayName: string; usdP
   const low = priced.reduce((a, b) => (b.usdPer1m < a.usdPer1m ? b : a));
   const times = high.usdPer1m / low.usdPer1m;
   if (times < 2) return null;
-  return `**${high.displayName}** cost ${times < 10 ? times.toFixed(1).replace(/\.0$/, '') : Math.round(times)} times as much as ${low.displayName}.`;
+  return `**${high.displayName}** costs **${times < 10 ? times.toFixed(1).replace(/\.0$/, '') : Math.round(times)}×** more per token than **${low.displayName}**.`;
 }
 
-/** Prompts past the point where a model charges more per token. */
+/** Prompts crossing long-context pricing thresholds. */
 export function describeLongPrompts(requests: number, longRequests: number): Finding {
-  if (requests <= 0) return longRequests > 0 ? `${countOf(longRequests, 'prompt was', 'prompts were')} over 100,000 tokens.` : null;
-  return `${countOf(requests, 'request', 'requests')} paid the higher price for very long prompts.`;
+  if (requests <= 0) return longRequests > 0 ? `${countOf(longRequests, 'prompt', 'prompts')} exceeded 100,000 tokens.` : null;
+  return `**${countOf(requests, 'request', 'requests')}** triggered long-context pricing tiers.`;
 }

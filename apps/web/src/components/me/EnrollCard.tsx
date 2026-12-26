@@ -76,7 +76,7 @@ export function EnrollCard({
               searchText: `${t.name} ${t.buName} ${t.teamId}`,
             }))}
             placeholder={tp.iapEnrollTeamAria}
-            searchPlaceholder="Search teams…"
+            searchPlaceholder={tp.enrollSearchTeamsPlaceholder}
             className="w-full sm:w-72"
           />
         ) : null}

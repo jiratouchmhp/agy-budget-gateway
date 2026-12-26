@@ -80,7 +80,7 @@ export function usePortalLocale(): {
 
 /**
  * The day on which monthly budgets start again: the next billing start day in `timeZone`, which is
- * the 1st unless an admin chose another day. Reads `1 Jan` in English or `1 ม.ค.` in Thai.
+ * the 1st unless an admin chose another day. Reads `Jan 1` in English or `1 ม.ค.` in Thai.
  */
 export function formatNextMonthlyResetDate(
   timeZone: string | null | undefined,
@@ -104,7 +104,7 @@ export function formatNextMonthlyResetDate(
     const nextMonthUtc = new Date(
       Date.UTC(y, isBeforeStartDay ? m - 1 : m, startDay, 12, 0, 0),
     );
-    const dateLabel = new Intl.DateTimeFormat(locale === 'th' ? 'th-TH' : 'en-GB', {
+    const dateLabel = new Intl.DateTimeFormat(locale === 'th' ? 'th-TH' : 'en-US', {
       month: 'short',
       day: 'numeric',
       timeZone: 'UTC',
@@ -115,7 +115,7 @@ export function formatNextMonthlyResetDate(
     const nextMonthUtc = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, startDay, 12, 0, 0),
     );
-    const dateLabel = new Intl.DateTimeFormat(locale === 'th' ? 'th-TH' : 'en-GB', {
+    const dateLabel = new Intl.DateTimeFormat(locale === 'th' ? 'th-TH' : 'en-US', {
       month: 'short',
       day: 'numeric',
       timeZone: 'UTC',

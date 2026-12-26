@@ -43,9 +43,15 @@ export function MonthEndSteps({
   const checksum = lock?.exportSha256 ?? null;
 
   const steps = [
-    { label: 'Collecting', note: startDay === 1 ? `1–${formatHumanDate(lastDay)}` : `${formatHumanDate(from)}–${formatHumanDate(lastDay)}` },
+    {
+      label: 'Collecting',
+      note:
+        startDay === 1
+          ? `${formatHumanDate(from)}–${Number(lastDay.slice(8, 10))}`
+          : `${formatHumanDate(from)}–${formatHumanDate(lastDay)}`,
+    },
     { label: 'Review', note: ORDER.indexOf(step) > 0 ? 'Check figures' : `From ${formatHumanDate(endsOn)}` },
-    { label: 'Close month', note: step === 'closed' && lock?.lockedAt ? `Closed ${formatHumanDate(lock.lockedAt, timezone)}` : 'Locks rate' },
+    { label: 'Close month', note: step === 'closed' && lock?.lockedAt ? `Closed ${formatHumanDate(lock.lockedAt, timezone)}` : 'Freezes exchange rate' },
     { label: 'Export', note: 'CSV / FOCUS 1.2' },
   ];
 
@@ -69,7 +75,7 @@ export function MonthEndSteps({
               <span className="mt-2.5 flex items-center gap-1.5 text-body font-semibold text-secondary-ink">
                 {done ? <Check className="size-4 text-good" strokeWidth={2.25} aria-label="Done" /> : null}
                 {i + 1}. {s.label}
-                {current ? <span className="rounded-full bg-accent-subtle px-2 text-caption font-semibold text-plot">Now</span> : null}
+                {current ? <span className="rounded-full bg-accent-subtle px-2 text-caption font-semibold text-plot">Current</span> : null}
               </span>
               <span className={cn('block text-small', current ? 'text-mid' : 'text-muted')}>{s.note}</span>
             </li>
@@ -79,8 +85,8 @@ export function MonthEndSteps({
       {step === 'closed' && lock ? (
         <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line pt-3 text-small text-mid">
           <span>
-            Currency frozen at {lock.frozenCurrency}
-            {lock.frozenCurrency !== 'USD' ? ` (${lock.frozenFxRate})` : ''}.
+            Exchange rate locked ({lock.frozenCurrency}
+            {lock.frozenCurrency !== 'USD' ? ` at ${lock.frozenFxRate}` : ''}).
           </span>
           {checksum ? (
             <button

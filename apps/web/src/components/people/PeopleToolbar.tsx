@@ -5,6 +5,7 @@ import type { RouteParams } from '../../routes';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
 import { SearchBox } from '../ui/SearchBox';
+import { formatMoney } from '../viz';
 import { ROLE_OPTIONS, SORT_OPTIONS, STATUS_OPTIONS, describeSpendRange, type PeopleFilters } from './peopleFilters';
 
 const selectClass =
@@ -88,11 +89,11 @@ export function PeopleToolbar({
           <FilterSelect
             label="Filter by business unit"
             testId="people-unit-filter"
-            all="All units"
+            all="All business units"
             value={unitId}
             options={units}
             onChange={(id) => set(id ? { scopeType: 'bu', scopeId: id } : { scopeType: undefined, scopeId: undefined })}
-            className="max-w-[124px]"
+            className="max-w-[152px]"
           />
         ) : null}
         {teams.length > 0 ? (
@@ -130,7 +131,7 @@ export function PeopleToolbar({
               {filtered ? ` of ${data.facets.total.toLocaleString('en-US')}` : `, ${data.facets.active.toLocaleString('en-US')} active`}
             </>
           ) : (
-            'Loading people'
+            'Loading…'
           )}
         </p>
         <button
@@ -145,7 +146,7 @@ export function PeopleToolbar({
               : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
           )}
         >
-          <span>Dormant ($0)</span>
+          <span>Dormant ({formatMoney(0)})</span>
           {filters.dormant ? <X className="size-3" strokeWidth={2.25} aria-hidden="true" /> : null}
         </button>
         {filters.spend ? (

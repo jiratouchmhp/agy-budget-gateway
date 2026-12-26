@@ -31,7 +31,7 @@ import { useAccessSummary } from './useAccessSummary';
 import { useWhen } from './useWhen';
 
 const STATUSES = [
-  { value: 'active', label: 'In use' },
+  { value: 'active', label: 'Active' },
   { value: 'expiring_soon', label: 'Expiring in 7 days' },
   { value: 'expired', label: 'Expired' },
   { value: 'revoked', label: 'Revoked' },
@@ -40,7 +40,7 @@ const STATUSES = [
 const TYPES = [
   { value: 'all', label: 'All key types' },
   { value: 'phase1_portal', label: 'Personal keys' },
-  { value: 'phase2_broker', label: 'Local sign-in keys' },
+  { value: 'phase2_broker', label: 'Device-issued keys' },
 ] as const;
 
 type Status = (typeof STATUSES)[number]['value'];
@@ -51,7 +51,7 @@ const pick = <T extends string>(options: ReadonlyArray<{ value: T }>, raw: strin
 
 const KEY_TYPES: Record<string, string> = {
   phase1_portal: 'Personal key',
-  phase2_broker: 'Local sign-in key',
+  phase2_broker: 'Device-issued key',
   mtls_cert: 'Device certificate',
 };
 
@@ -61,7 +61,7 @@ function KeyMixCard({ summary }: { summary: PaginatedKeysResponse['summary'] | u
   const local = summary?.phase2ActiveCount ?? 0;
   const parts = [
     { id: 'personal', label: 'Personal keys', value: personal, color: 'var(--viz-1)' },
-    { id: 'local', label: 'Local sign-in keys', value: local, color: 'var(--viz-2)' },
+    { id: 'local', label: 'Device-issued keys', value: local, color: 'var(--viz-2)' },
     { id: 'other', label: 'Other', value: Math.max(0, active - personal - local), color: 'var(--viz-0)' },
   ].filter((p) => p.value > 0);
   const soon = summary?.expiringWithin7dCount ?? 0;
@@ -70,19 +70,19 @@ function KeyMixCard({ summary }: { summary: PaginatedKeysResponse['summary'] | u
     <Card
       span={4}
       icon={KeyRound}
-      title="Keys in use"
-      finding={soon > 0 ? `**${soon.toLocaleString('en-US')}** to replace within 7 days.` : null}
-      info="For laptops that cannot use the app's own sign-in yet. Revoking a key stops it at once."
+      title="Active keys"
+      finding={soon > 0 ? `**${soon.toLocaleString('en-US')}** expiring within 7 days.` : null}
+      info="Static API keys for environments that cannot use interactive device authentication. Revoking a key takes effect immediately."
       testId="access-key-mix-card"
     >
       {!summary ? (
         <Skeleton className="h-[240px] w-full" />
       ) : active === 0 ? (
-        <EmptyArt size="sm" scene="list" title="None right now" />
+        <EmptyArt size="sm" scene="list" title="No active keys" />
       ) : (
         <>
           <DonutChart
-            label="Keys in use by type"
+            label="Active keys by type"
             height={184}
             format={formatCount}
             parts={parts.map((p) => ({ ...p, display: formatCount(p.value) }))}
@@ -172,7 +172,7 @@ export function AccessKeysView() {
       <Grid>
         {never ? null : (
           <>
-            <KeyExpiryCard summary={summary} span={8} title="When keys expire" height={236} withTable />
+            <KeyExpiryCard summary={summary} span={8} title="Key expiration schedule" height={236} withTable />
             <KeyMixCard summary={s} />
           </>
         )}
@@ -182,8 +182,8 @@ export function AccessKeysView() {
             <SearchField
               id="keys-search-input"
               testId="keys-search-input"
-              label="Search keys by person, email, name or first letters"
-              placeholder="Search person, name, key"
+              label="Search keys by user, email, alias, or key prefix"
+              placeholder="Search user, alias, key prefix"
               clearLabel="Clear key search"
               value={search}
               onChange={setSearch}
@@ -221,8 +221,8 @@ export function AccessKeysView() {
             <EmptyArt
               className="border-t border-line"
               scene={filtered ? 'search' : 'done'}
-              title={filtered ? 'No keys match these filters' : 'No keys in use'}
-              detail={filtered ? undefined : 'Laptops use short-lived sign-in instead of keys.'}
+              title={filtered ? 'No keys match these filters' : 'No active keys'}
+              detail={filtered ? undefined : 'Enrolled devices authenticate with short-lived tokens instead of static keys.'}
               action={
                 filtered ? (
                   <button type="button" onClick={() => showOnly('all')} className="ledger-btn-secondary">
@@ -252,8 +252,8 @@ export function AccessKeysView() {
             >
               <thead>
                 <tr>
-                  <Th>Person</Th>
-                  <Th>Unit and team</Th>
+                  <Th>User</Th>
+                  <Th>Business unit and team</Th>
                   <Th>Key</Th>
                   <Th>Type</Th>
                   <Th>Expires</Th>
@@ -298,7 +298,7 @@ export function AccessKeysView() {
                           {item.status === 'expired' ? (
                             <Chip>Expired</Chip>
                           ) : item.daysRemaining === null ? (
-                            <Chip>No end date</Chip>
+                            <Chip>No expiration</Chip>
                           ) : (
                             <Chip tone={daysTone(item.daysRemaining)}>
                               {item.daysRemaining === 0 ? 'Today' : `${item.daysRemaining} ${item.daysRemaining === 1 ? 'day' : 'days'} left`}
@@ -357,8 +357,8 @@ export function AccessKeysView() {
           }
         >
           <p className="text-body text-mid">
-            Any tool that <strong className="font-semibold text-ink">{toRevoke.userDisplayName}</strong> uses with this key (
-            {toRevoke.keyAlias}) stops working at once.
+            Any client that <strong className="font-semibold text-ink">{toRevoke.userDisplayName}</strong> authenticates with this
+            key ({toRevoke.keyAlias}) will lose access immediately.
           </p>
         </Dialog>
       ) : null}

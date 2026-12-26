@@ -119,7 +119,7 @@ export function TrendChart({ x, series, todayIsPartial, target, marker, max, for
         const nowY = now ? y(safe(now.values[n - 1])) : 0;
         const nowPlacement = (() => {
           if (!now) return null;
-          const labelW = textWidth('Today so far') + 8;
+          const labelW = textWidth('Today (partial)') + 8;
           const clearanceFor = (lx: number, ly: number) => {
             const bandLeft = lx - labelW;
             const bandRight = lx;
@@ -234,7 +234,7 @@ export function TrendChart({ x, series, todayIsPartial, target, marker, max, for
                     textAnchor="end"
                     className="viz-halo fill-muted text-caption"
                   >
-                    Today so far
+                    Today (partial)
                   </text>
                 </g>
               )}

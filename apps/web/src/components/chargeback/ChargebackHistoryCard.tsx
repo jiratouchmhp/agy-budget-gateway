@@ -200,7 +200,7 @@ function formatMomChip(deltaUsd: number, deltaPct: number | null, latestUsd: num
     return { label: '0%', tone: 'plain' };
   }
   const rounded = Math.round(deltaPct * 10) / 10;
-  if (Math.abs(rounded) < 0.5) return { label: 'Flat MoM', tone: 'plain' };
+  if (Math.abs(rounded) < 0.5) return { label: 'No change', tone: 'plain' };
   const sign = rounded > 0 ? '+' : '−';
   const text = `${sign}${Math.abs(rounded).toFixed(Math.abs(rounded) >= 10 ? 0 : 1)}%`;
   if (deltaUsd > 0) {
@@ -307,9 +307,9 @@ export function ChargebackHistoryCard({
     if (mom && mom.deltaPct !== null) {
       const dir = mom.deltaUsd >= 0 ? 'up' : 'down';
       const pct = Math.abs(mom.deltaPct).toFixed(Math.abs(mom.deltaPct) >= 10 ? 0 : 1);
-      return `**${formatMoney(history.totalSpendUsd)}** across the last ${months} months; ${mom.latestLabel}${history.lastIsPartial ? ' (MTD)' : ''} is **${dir} ${pct}%** vs ${mom.prevLabel}.`;
+      return `**${formatMoney(history.totalSpendUsd)}** across the last ${months} months; ${mom.latestLabel}${history.lastIsPartial ? ' (in progress)' : ''} is **${dir} ${pct}%** vs. ${mom.prevLabel}.`;
     }
-    return `**${formatMoney(history.totalSpendUsd)}** billed across the last ${months} months (avg **${formatMoney(history.avgMonthlyUsd)}**/mo).`;
+    return `**${formatMoney(history.totalSpendUsd)}** billed across the last ${months} months (**${formatMoney(history.avgMonthlyUsd)}** monthly average).`;
   }, [history, months]);
 
   return (
@@ -318,7 +318,7 @@ export function ChargebackHistoryCard({
       icon={Layers}
       title="Chargeback history"
       finding={finding}
-      info="Monthly chargeback spend across top business units or teams. Switch between dollar totals and 100% share, or click a legend pill to isolate one cost center."
+      info="Monthly chargeback spend across top business units or teams. Switch between dollar totals and 100% share, or select a series in the legend to isolate it."
       action={
         <div className="flex flex-wrap items-center gap-2">
           <Segmented
@@ -388,7 +388,7 @@ export function ChargebackHistoryCard({
                   />
                   <div className="min-w-0 rounded-xl bg-well/70 px-3.5 py-3">
                     <p className="text-caption text-mid">
-                      MoM variance{history.lastIsPartial ? ' (so far)' : ''}
+                      Month-over-month change{history.lastIsPartial ? ' (in progress)' : ''}
                     </p>
                     <div className="mt-1 flex flex-wrap items-center gap-2">
                       {overallChip ? (
@@ -407,7 +407,7 @@ export function ChargebackHistoryCard({
                     </div>
                     {history.overallMom ? (
                       <p className="mt-0.5 text-caption text-muted">
-                        {history.overallMom.latestLabel} vs {history.overallMom.prevLabel}
+                        {history.overallMom.latestLabel} vs. {history.overallMom.prevLabel}
                       </p>
                     ) : null}
                   </div>

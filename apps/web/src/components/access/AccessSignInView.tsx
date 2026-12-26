@@ -241,13 +241,13 @@ export function AccessSignInView({
             : res.overallStatus === 'warning'
               ? 'warning'
               : 'error',
-        title: `Test of "${source.name}" ${TEST_RESULT[res.overallStatus] ?? res.overallStatus}`,
+        title: `Preflight check for "${source.name}" ${TEST_RESULT[res.overallStatus] ?? res.overallStatus}`,
       });
       await refreshAll();
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: `Could not test "${source.name}"`,
+        title: `Could not run preflight check for "${source.name}"`,
         description: err instanceof Error ? err.message : 'Try again in a moment.',
       });
     } finally {
@@ -314,7 +314,7 @@ export function AccessSignInView({
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Could not remove sign-in source',
+        title: 'Could not remove identity provider',
         description: err instanceof Error ? err.message : 'Try again in a moment.',
       });
     } finally {
@@ -330,18 +330,18 @@ export function AccessSignInView({
       await updateIdpSource(source.sourceId, { scimEnabled: nextEnabled });
       pushToast({
         variant: 'success',
-        title: `Automatic accounts ${nextEnabled ? 'turned on' : 'turned off'} for ${source.name}`,
+        title: `SCIM provisioning ${nextEnabled ? 'enabled' : 'disabled'} for ${source.name}`,
         description: !nextEnabled
-          ? 'This source can no longer add or remove people by itself.'
+          ? 'This provider can no longer automatically provision or deprovision users.'
           : scimBaseUrl
-            ? 'Create a token next and paste it into your identity provider.'
+            ? 'Generate a bearer token next and configure it in your identity provider.'
             : SCIM_UNREACHABLE_TEXT,
       });
       await refreshAll();
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Could not change automatic accounts',
+        title: 'Could not update SCIM provisioning',
         description: err instanceof Error ? err.message : 'Try again in a moment.',
       });
     } finally {
@@ -445,7 +445,7 @@ export function AccessSignInView({
                 {activeSsoBanner.verifiedEmail
                   ? `Verified live organization admin authentication as ${activeSsoBanner.verifiedEmail}. `
                   : 'Verified live organization admin authentication. '}
-                Your active session was preserved and this provider is ready for IdP-Only cutover.
+                Your active session was preserved and this provider is ready for SSO-only cutover.
               </span>
             </>
           ) : (
@@ -476,13 +476,13 @@ export function AccessSignInView({
               </Link>
             ) : canManageIdentity ? (
               <button type="button" data-testid="btn-hero-fix-wizard" onClick={handleFixInWizard} className="ledger-btn-secondary">
-                Fix step by step
+                Open setup wizard
               </button>
             ) : undefined
           }
         >
           {failing.length === 0 && conflictCount > 0 ? (
-            `${pluralize(conflictCount, 'sign-in conflict')}.`
+            `${pluralize(conflictCount, 'identity conflict')}.`
           ) : (
             <>
               <strong className="block font-semibold">
@@ -495,7 +495,7 @@ export function AccessSignInView({
       ) : null}
       {!canManageIdentity ? (
         <p data-testid="identity-bu-admin-readonly-note" className="text-small text-muted">
-          Only organization admins can change sign-in.
+          Only organization admins can change sign-in settings.
         </p>
       ) : null}
 
@@ -606,10 +606,10 @@ export function AccessSignInView({
         <FoldCard
           testId="disclosure-partner-federation"
           icon={Globe}
-          title="Partner sign-in"
+          title="Partner federation"
           finding={
             partners.length === 0
-              ? 'None connected.'
+              ? 'No partner portals configured.'
               : `**${pluralize(partners.filter((p) => p.enabled).length, 'portal')}** active.`
           }
           open={partnersOpen}
@@ -691,13 +691,13 @@ export function AccessSignInView({
                 onClick={() => void handleConfirmRemoveSource()}
                 className="ledger-btn-danger"
               >
-                {removingSource ? 'Removing…' : 'Remove source'}
+                {removingSource ? 'Removing…' : 'Remove provider'}
               </button>
             </>
           }
         >
           <p className="text-body text-mid">
-            People will no longer be able to sign in or sync through{' '}
+            Users will no longer be able to sign in or sync through{' '}
             <strong className="font-semibold text-ink">{sourceToRemove.name}</strong>. Existing
             accounts remain in the directory.
           </p>

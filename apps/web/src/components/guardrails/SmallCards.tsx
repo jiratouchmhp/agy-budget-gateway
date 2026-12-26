@@ -31,8 +31,8 @@ export function SpendAlertsCard({ settings, canEdit, onSaved, onStale }: Guardra
     if (!Number.isFinite(usd) || usd < 1 || !Number.isFinite(requests) || requests < 5) {
       return pushToast({
         variant: 'error',
-        title: 'Check the alert limits',
-        description: 'Spend must be at least $1 an hour and requests at least 5 an hour.',
+        title: 'Invalid alert thresholds',
+        description: 'Hourly spend must be at least $1 and hourly requests at least 5.',
       });
     }
     void run(async () => {
@@ -42,8 +42,8 @@ export function SpendAlertsCard({ settings, canEdit, onSaved, onStale }: Guardra
           runawayHourlyReqThreshold: Math.min(1000, Math.round(requests)),
         }),
       );
-      return { title: 'Alert limits saved' };
-    }, 'Could not save the alert limits');
+      return { title: 'Alert thresholds saved' };
+    }, 'Could not save alert thresholds');
   }
 
   const field = (id: string, label: string, key: 'usd' | 'requests', min: number, step: number) => (
@@ -65,24 +65,24 @@ export function SpendAlertsCard({ settings, canEdit, onSaved, onStale }: Guardra
     <Card
       span={6}
       icon={Siren}
-      title="Unusual spend"
-      finding="Per person, per hour."
-      info="An alert goes to the Inbox and does not stop anybody."
+      title="Spend anomaly alerts"
+      finding="Per user, per hour."
+      info="Sends an alert to the Inbox without blocking requests."
       testId="spend-alerts-card"
     >
       <SettingRow
         icon={DollarSign}
-        title="Spend above"
+        title="Hourly spend threshold"
         detail="USD / hour"
-        control={canEdit ? field('ops-runaway-usd', 'Spend in one hour, in US dollars', 'usd', 1, 1) : formatDisplayCurrency(Number(draft.usd), { decimals: 0 })}
+        control={canEdit ? field('ops-runaway-usd', 'Hourly spend threshold (USD)', 'usd', 1, 1) : formatDisplayCurrency(Number(draft.usd), { decimals: 0 })}
       />
       <SettingRow
         icon={MessagesSquare}
-        title="Requests above"
+        title="Hourly request threshold"
         detail="Per hour"
-        control={canEdit ? field('ops-runaway-req', 'Requests in one hour', 'requests', 5, 5) : draft.requests}
+        control={canEdit ? field('ops-runaway-req', 'Hourly request threshold', 'requests', 5, 5) : draft.requests}
       />
-      <SaveBar dirty={canEdit && dirty} saving={saving} label="Save alert limits" onSave={save} onDiscard={discard} />
+      <SaveBar dirty={canEdit && dirty} saving={saving} label="Save alert thresholds" onSave={save} onDiscard={discard} />
     </Card>
   );
 }
@@ -132,7 +132,7 @@ export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: Guardrail
             : 'Secret Manager only',
           next.allowPrivateVpcEndpoints
             ? allowedPrivateEndpointHosts.length > 0
-              ? `Private VPC endpoints allowed (${allowedPrivateEndpointHosts.length} host rules)`
+              ? `Private VPC endpoints allowed (${allowedPrivateEndpointHosts.length} ${allowedPrivateEndpointHosts.length === 1 ? 'host rule' : 'host rules'})`
               : 'Private VPC endpoints allowed (metadata & loopback still blocked)'
             : 'Public HTTPS endpoints only',
         ].join(' · '),
@@ -160,13 +160,13 @@ export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: Guardrail
         icon={Vault}
         title="Encrypted vault"
         detail={draft.allowed ? 'Secret Manager or vault' : 'Secret Manager only'}
-        info="When off, keys can only be references to secrets in Google Cloud Secret Manager."
+        info="When disabled, provider keys must reference secrets in Google Cloud Secret Manager."
         control={
           canEdit ? (
             <ToggleSwitch
               id="toggle-allow-managed-vault-api-keys"
               testId="toggle-allow-managed-vault-api-keys"
-              label="Allow the encrypted vault for provider keys"
+              label="Allow encrypted vault for provider keys"
               checked={draft.allowed}
               onChange={(allowed) => set({ allowed })}
             />
@@ -180,7 +180,7 @@ export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: Guardrail
       <SettingRow
         icon={Network}
         title="Private VPC endpoints"
-        detail={draft.allowPrivateVpc ? 'RFC1918 & .internal allowed' : 'Public HTTPS only'}
+        detail={draft.allowPrivateVpc ? 'Private VPC addresses allowed' : 'Public HTTPS only'}
         info="Allows self-hosted vLLM, SGLang, Ollama, or Vertex PSC endpoints on RFC1918 / .internal addresses. Cloud metadata (169.254.169.254, metadata.google.internal) and loopback addresses are always blocked."
         control={
           canEdit ? (

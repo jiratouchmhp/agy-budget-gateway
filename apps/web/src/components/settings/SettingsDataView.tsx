@@ -25,10 +25,14 @@ const SOURCE: Record<TestId, ConcreteTelemetrySourceId> = {
 /** The answer in words. A failed read keeps the server's reason, because that says what to fix. */
 function wordsFor(id: TestId, { ok, status, message, rowCountSampled }: TestTelemetrySourceResponse): string {
   if (status === 'not_configured')
-    return id === 'proxy' ? 'Not set up. The address of LiteLLM is part of the deployment settings.' : 'Not set up. Enter a table first.';
-  if (!ok) return `Cannot be read: ${sanitizePlainText(message)}`;
+    return id === 'proxy'
+      ? 'Not configured. The gateway proxy address is managed in deployment settings.'
+      : 'Not configured. Enter a table first.';
+  if (!ok) return `Connection failed: ${sanitizePlainText(message)}`;
   if (id === 'proxy') return sanitizePlainText(message);
-  return rowCountSampled === undefined ? 'It can be read.' : `It can be read, ${rowCountSampled.toLocaleString('en-US')} rows checked.`;
+  return rowCountSampled === undefined
+    ? 'Connection verified.'
+    : `Connection verified (${rowCountSampled.toLocaleString('en-US')} rows sampled).`;
 }
 
 /** Asks the server to read a source now. One test at a time. */
@@ -42,7 +46,7 @@ function useSourceTests() {
       const answer = await testTelemetrySource({ source: SOURCE[id], ...(table === undefined ? {} : { tableFqn: table.trim() || null }) });
       result = { ok: answer.ok, message: wordsFor(id, answer) };
     } catch (err) {
-      result = { ok: false, message: err instanceof Error ? err.message : 'The test could not run.' };
+      result = { ok: false, message: err instanceof Error ? err.message : 'Could not run connection test.' };
     }
     setResults((now) => ({ ...now, [id]: result }));
     setRunning(null);
@@ -86,7 +90,7 @@ function pathSteps(sources: UsageSource[], health: ExtendedOpsHealthSummaryRespo
     id,
     icon,
     label,
-    detail: has(id) ? 'Set up' : 'Not set up',
+    detail: has(id) ? 'Configured' : 'Not configured',
     state: has(id) ? 'ok' : 'off',
   });
 
@@ -103,7 +107,7 @@ function pathSteps(sources: UsageSource[], health: ExtendedOpsHealthSummaryRespo
         id: 'log',
         icon: ScrollText,
         label: 'Request log',
-        detail: log === undefined || log === 'unconfigured' ? 'In the console' : log === 'healthy' ? 'In BigQuery' : 'Cannot be read',
+        detail: log === undefined || log === 'unconfigured' ? 'Console database' : log === 'healthy' ? 'Usage warehouse' : 'Unreachable',
         state: log === 'degraded' || log === 'down' ? 'attention' : 'ok',
       },
       results.log,
@@ -112,14 +116,14 @@ function pathSteps(sources: UsageSource[], health: ExtendedOpsHealthSummaryRespo
       {
         id: 'proxy',
         icon: ListChecks,
-        label: 'LiteLLM',
-        detail: !has('proxy') ? 'Not set up' : gateway === 'healthy' ? 'Connected' : 'Not reachable',
+        label: 'Gateway proxy',
+        detail: !has('proxy') ? 'Not configured' : gateway === 'healthy' ? 'Connected' : 'Unreachable',
         state: !has('proxy') ? 'off' : gateway === 'healthy' ? 'ok' : 'attention',
       },
       results.proxy,
     ),
     tested(known('direct', ArrowUpRight, 'Direct calls'), results.direct ?? results.audit),
-    known('bill', ReceiptText, 'Google bill'),
+    known('bill', ReceiptText, 'Cloud billing export'),
   ];
 }
 
@@ -143,17 +147,17 @@ function PathCard({ tests }: { tests: SourceTests }) {
   const sources = usageSources(settings, capabilities);
   const rows = [
     { id: 'log' as const, title: 'Request log' },
-    { id: 'proxy' as const, title: 'LiteLLM' },
+    { id: 'proxy' as const, title: 'Gateway proxy' },
   ];
   return (
     <Card
       icon={Database}
-      title="Where the numbers come from"
+      title="Usage data sources"
       finding={describeUsageSources(sources.filter((s) => s.setUp).length, sources.length)}
-      info="Every request is written to the request log. LiteLLM counts the same requests again, direct calls are added, and the Google bill shows what was really charged."
+      info="Every request is recorded in the request log. Gateway proxy telemetry reconciles routed volume, direct calls are added separately, and the Cloud billing export compares estimates against actual billed charges."
     >
       {error ? (
-        <LoadError what="The live state" detail={error} onRetry={() => setAttempt((n) => n + 1)} />
+        <LoadError what="Data source status" detail={error} onRetry={() => setAttempt((n) => n + 1)} />
       ) : health ? (
         <RequestPath
           label="How usage reaches the console"
@@ -182,7 +186,7 @@ function PathCard({ tests }: { tests: SourceTests }) {
 }
 
 const tableValue = (table: string | null | undefined, elsewhere = false) =>
-  table ? <Code>{table}</Code> : elsewhere ? 'Set at deployment' : 'Not set up';
+  table ? <Code>{table}</Code> : elsewhere ? 'Managed in deployment config' : 'Not configured';
 
 function BillCard() {
   const { settings } = useSettings();
@@ -194,13 +198,13 @@ function BillCard() {
       state={card}
       icon={ReceiptText}
       tone={setUp ? 'blue' : 'plain'}
-      title="Google bill"
+      title="Cloud billing export"
       finding={setUp ? 'Connected' : 'Estimates only'}
-      info="The billing export of Google Cloud in BigQuery. With it, the console compares its estimates with what you were charged."
+      info="Google Cloud billing export table. Compares gateway cost estimates against billed charges."
       facts={[{ label: 'Table', value: tableValue(settings.bqBillingExportTable, setUp) }]}
       onSave={() => void card.submit(() => ({ bqBillingExportTable: card.value.table.trim() || null }), 'Billing table saved')}
       form={
-        <Field label="Billing export table" htmlFor="ops-bq-billing-table" hint="Leave empty if you have none.">
+        <Field label="Billing export table" htmlFor="ops-bq-billing-table" hint="Leave blank if no billing export table is configured.">
           <input
             id="ops-bq-billing-table"
             data-testid="ops-bq-billing-table"
@@ -249,7 +253,7 @@ function DirectCallsCard({ tests }: { tests: SourceTests }) {
       tone={setUp ? 'blue' : 'plain'}
       title="Direct calls"
       finding={setUp ? 'Tracked' : 'Off'}
-      info="Counts calls that skip the gateway: people who call Vertex AI with their own Google identity. The audit log table is the fallback when request logging is off in Vertex AI."
+      info="Tracks calls that bypass the gateway using individual Google identities on Vertex AI. The audit log table serves as a fallback when Vertex AI request logging is disabled."
       facts={tables.map((t) => ({
         label: t.label,
         value: tableValue(settings[t.id === 'direct' ? 'bqAgyVertexDirectTable' : 'bqAgyVertexAuditTable'], elsewhere && t.id === 'direct'),
@@ -303,13 +307,13 @@ function DirectCallsCard({ tests }: { tests: SourceTests }) {
       ) : null}
       {showCommand ? (
         <Dialog
-          title="Send audit logs to BigQuery"
+          title="Configure audit log export"
           icon={SquareTerminal}
           size="lg"
           onClose={() => setShowCommand(false)}
           footer={<CopyButton text={command} label="Copy command" />}
         >
-          <p className="text-body text-mid">Run this once in Google Cloud. It creates the audit log table that you can enter here.</p>
+          <p className="text-body text-mid">Run this command once in Google Cloud to create the audit log export table, then enter its table path above.</p>
           <pre className="mt-3 rounded-xl border border-line bg-paper p-3 font-code text-caption break-words whitespace-pre-wrap text-ink">{command}</pre>
         </Dialog>
       ) : null}
@@ -326,13 +330,13 @@ function RecordsCard({ settings }: { settings: OpsSettings }) {
       icon={ShieldCheck}
       testId="ops-deployed-soc-retention"
       title="Prompt records"
-      info="Security findings and prompt records are removed by a scheduled check. The number of days is part of the deployment settings."
+      info="Security findings and prompt records are purged automatically by a scheduled job. Retention duration is configured in deployment settings."
     >
       <FactList
         className="-my-2"
         items={[
-          { label: 'Kept for', value: `${days} days` },
-          { label: 'Changed in', value: 'Deployment settings' },
+          { label: 'Retention period', value: `${days} days` },
+          { label: 'Managed in', value: 'Deployment config' },
         ]}
       />
     </Card>

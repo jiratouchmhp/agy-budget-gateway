@@ -79,7 +79,7 @@ export function CatalogNotices({ catalog }: { catalog: ModelCatalogState }) {
   const recheck = (
     <button type="button" onClick={() => void reload()} disabled={refreshing} className="ledger-btn-secondary">
       <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} strokeWidth={1.75} aria-hidden="true" />
-      {refreshing ? 'Checking…' : 'Check again'}
+      {refreshing ? 'Checking…' : 'Re-check'}
     </button>
   );
 
@@ -124,7 +124,7 @@ export function CatalogNotices({ catalog }: { catalog: ModelCatalogState }) {
       {drifted.length > 0 && canManage ? (
         <Notice
           tone="warn"
-          title={`The gateway does not know ${pluralize(drifted.length, 'model')} yet`}
+          title={`${pluralize(drifted.length, 'model')} pending gateway sync`}
           action={
             <button
               type="button"
@@ -135,7 +135,7 @@ export function CatalogNotices({ catalog }: { catalog: ModelCatalogState }) {
               className="ledger-btn-secondary"
             >
               <RefreshCw className={cn('size-3.5', syncingAll && 'animate-spin')} aria-hidden="true" />
-              {syncingAll ? 'Sending…' : 'Send all'}
+              {syncingAll ? 'Syncing…' : 'Sync all'}
             </button>
           }
         />

@@ -35,7 +35,7 @@ export function ServicesCard({
       icon={Plug}
       title="Services"
       finding={services.length > 0 ? describeServices(services.map((s) => s.status)) : null}
-      info="Bars show how long a service took to answer the last check. A full bar is one second or more. Select a tile for details and the next step."
+      info="Bars show response time from the latest health check. A full bar represents one second or longer. Select a service for details and remediation."
     >
       <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
         {services.map(({ comp, status }, i) => {
@@ -62,7 +62,7 @@ export function ServicesCard({
                 <span className="mt-2.5 text-small font-semibold text-secondary-ink">{info.label}</span>
                 <span className="text-caption text-muted">
                   {tileText(comp, status, timeZone)}
-                  {status === 'healthy' ? <span className="sr-only">, working</span> : null}
+                  {status === 'healthy' ? <span className="sr-only">, healthy</span> : null}
                 </span>
                 <span aria-hidden="true" className={cn('mt-2 h-[5px] w-full overflow-hidden rounded-full', comp.latencyMs !== null && 'bg-well')}>
                   {comp.latencyMs !== null ? (
@@ -103,7 +103,7 @@ function ServiceDrawer({ comp, status, timeZone, onClose }: { comp: HealthCompon
             <Chip tone={words.tone}>{words.label}</Chip>
             <p className="text-body break-words text-ink">
               {comp.id === 'scheduled_checks' && status === 'unconfigured'
-                ? 'The hourly job does not exist in this setup, so nobody is told about unusual spend.'
+                ? 'Scheduled checks are not configured in this deployment, so spend anomaly alerts are inactive.'
                 : formatComponentDetail(comp, timeZone)}
             </p>
           </div>
@@ -111,7 +111,7 @@ function ServiceDrawer({ comp, status, timeZone, onClose }: { comp: HealthCompon
 
         {step ? (
           <div data-testid={comp.id === 'idp_sync' && status === 'degraded' ? 'idp-sync-degraded-guidance' : undefined}>
-            <h3 className="text-small font-semibold text-ink">Next step</h3>
+            <h3 className="text-small font-semibold text-ink">Remediation</h3>
             <p className="mt-1 text-body text-mid">{step}</p>
             {link ? (
               <Link to={link.to} className="ledger-btn-secondary mt-3">
@@ -127,12 +127,12 @@ function ServiceDrawer({ comp, status, timeZone, onClose }: { comp: HealthCompon
             ...(comp.id === 'gateway' && status === 'down' && comp.detail
               ? [{ label: 'Message', value: <span className="text-small font-normal break-words">{sanitizePlainText(comp.detail)}</span> }]
               : []),
-            ...(comp.latencyMs !== null ? [{ label: 'Answered in', value: formatMs(comp.latencyMs) }] : []),
+            ...(comp.latencyMs !== null ? [{ label: 'Response time', value: formatMs(comp.latencyMs) }] : []),
             ...(status === 'needs_access' && comp.missingRole
               ? [{ label: 'Missing role', value: <span className="font-code text-small">{comp.missingRole.role}</span> }]
               : []),
             ...(comp.workedLast24h !== undefined && comp.workedLast24h !== null
-              ? [{ label: 'Checked prompts in the last 24 hours', value: comp.workedLast24h ? 'Yes' : 'Not all of them' }]
+              ? [{ label: 'Prompt screening (24h)', value: comp.workedLast24h ? 'Full coverage' : 'Partial coverage' }]
               : []),
           ]}
         />

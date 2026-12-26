@@ -53,14 +53,14 @@ export function PlannedActionsTable({
     return a === b ? b : `${a} → ${b}`;
   };
   return (
-    <Table label="Planned changes for each person" minWidth={560} testId={testId}>
+    <Table label="Planned user changes" minWidth={560} testId={testId}>
       <thead>
         <tr>
-          <Th>Person</Th>
+          <Th>User</Th>
           <Th>Change</Th>
           <Th>Team</Th>
           <Th>Role</Th>
-          {withReason ? <Th>Why</Th> : null}
+          {withReason ? <Th>Reason</Th> : null}
         </tr>
       </thead>
       <tbody>
@@ -104,7 +104,7 @@ export function SyncPreviewDrawer({
       open={open && Boolean(result?.dryRun)}
       onClose={onClose}
       title="Sync preview"
-      subtitle={result ? `${result.sourceName ?? formatIdpProviderLabel(result.provider)}. Nothing has changed yet.` : undefined}
+      subtitle={result ? `${result.sourceName ?? formatIdpProviderLabel(result.provider)} · Preview only — no changes have been applied.` : undefined}
       testId="dryrun-sync-drawer"
       widthClass="max-w-2xl"
       footer={
@@ -135,7 +135,7 @@ export function SyncPreviewDrawer({
           <PlannedChanges result={result} />
           {result.offboardSkippedReason ? (
             <Notice tone="warn" icon={TriangleAlert}>
-              <strong className="font-semibold">Nobody is offboarded.</strong> {result.offboardSkippedReason}
+              <strong className="font-semibold">Offboarding paused.</strong> {result.offboardSkippedReason}
             </Notice>
           ) : null}
           {result.warning || result.actionRequired ? (

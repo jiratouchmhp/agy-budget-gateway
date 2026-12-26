@@ -175,11 +175,14 @@ function protocolBadgeLabel(protocol: 'oidc' | 'saml' | 'iap'): string {
   return 'OIDC';
 }
 
-function providerSubtitle(item: NormalizedSsoButtonItem): string {
+function providerSubtitle(item: NormalizedSsoButtonItem, includeProtocol = true): string {
   if (item.domains.length > 0) {
     return item.domains.map((d) => `@${d}`).join(', ');
   }
   const label = formatIdpProviderLabel(item.provider);
+  if (!includeProtocol) {
+    return label;
+  }
   const proto = protocolBadgeLabel(item.protocol);
   if (label.toLowerCase().includes(proto.toLowerCase())) {
     return label;
@@ -299,7 +302,7 @@ export function SsoButtons({
       {items.map((src, i) => {
         const main = emphasizePrimary && i === 0;
         const href = buildSsoStartUrl(src.startUrl, { returnTo, loginHint });
-        const subtitle = providerSubtitle(src);
+        const subtitle = providerSubtitle(src, src.protocol === 'iap');
         if (src.protocol === 'iap') {
           return (
             <button

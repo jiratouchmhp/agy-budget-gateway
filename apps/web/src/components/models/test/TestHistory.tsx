@@ -24,7 +24,7 @@ export function TestHistory({ test, onTrace }: { test: ModelTestState; onTrace: 
       flush
       icon={History}
       title="Tests in this session"
-      finding={history.length === 1 ? 'Send another one to compare.' : `**${history.length}** requests, newest first.`}
+      finding={history.length === 1 ? 'Send another request to compare latency and cost.' : `**${history.length}** requests, newest first.`}
       testId="model-test-history"
     >
       <Table bare label="Tests in this session" minWidth={680}>
@@ -33,9 +33,9 @@ export function TestHistory({ test, onTrace }: { test: ModelTestState; onTrace: 
             <Th>Time</Th>
             <Th>Model</Th>
             <Th>Result</Th>
-            <Th className="w-[18%]">Speed</Th>
+            <Th className="w-[18%]">Latency</Th>
             <Th className="w-[18%]">Cost</Th>
-            <Th aria-label="Details" />
+            <Th aria-label="Trace" />
           </tr>
         </thead>
         <tbody>
@@ -48,7 +48,7 @@ export function TestHistory({ test, onTrace }: { test: ModelTestState; onTrace: 
                   <span className="min-w-0">
                     <span className="block font-medium text-ink">{modelDisplayName(models, o.servedModel)}</span>
                     <span className="block text-caption text-muted">
-                      {o.wasDowngraded ? `Asked for ${modelDisplayName(models, o.requestedModel)}` : `As ${userName}`}
+                      {o.wasDowngraded ? `Requested ${modelDisplayName(models, o.requestedModel)}` : `As ${userName}`}
                     </span>
                   </span>
                 </span>
@@ -67,7 +67,7 @@ export function TestHistory({ test, onTrace }: { test: ModelTestState; onTrace: 
               <td className="text-right text-small whitespace-nowrap">
                 {o.traceId ? (
                   <button type="button" onClick={() => onTrace(o)} className={linkClass}>
-                    Details
+                    Inspect trace
                   </button>
                 ) : null}
               </td>

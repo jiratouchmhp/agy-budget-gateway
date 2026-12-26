@@ -57,11 +57,11 @@ function valueToCopy(source: IdpSourceConfig, status: IdpStatusSummary): { name:
   }
   if (source.provider === 'saml_sso') {
     return {
-      name: 'Metadata address',
+      name: 'Metadata URL',
       value: `${window.location.origin}/api/v1/auth/saml/metadata/${encodeURIComponent(source.sourceId)}`,
     };
   }
-  return isLocalProvider(source.provider) ? null : { name: 'Redirect address', value: status.oidcRedirectUri };
+  return isLocalProvider(source.provider) ? null : { name: 'Redirect URI', value: status.oidcRedirectUri };
 }
 
 export function SourcesCard({
@@ -110,10 +110,10 @@ export function SourcesCard({
           ]
         : []),
       { id: 'edit', label: 'Edit settings', icon: Pencil, onSelect: () => actions.edit(source) },
-      { id: 'wizard', label: 'Set up step by step', icon: Wand2, onSelect: () => actions.openWizard(source) },
+      { id: 'wizard', label: 'Open setup wizard', icon: Wand2, onSelect: () => actions.openWizard(source) },
       ...(source.isPrimary ? [] : [{ id: 'primary', label: 'Make primary', icon: Star, onSelect: () => actions.makePrimary(source) }]),
       ...(!source.isPrimary && sources.length > 1
-        ? [{ id: 'remove', label: 'Remove source', icon: Trash2, danger: true, onSelect: () => actions.remove(source) }]
+        ? [{ id: 'remove', label: 'Remove provider', icon: Trash2, danger: true, onSelect: () => actions.remove(source) }]
         : []),
     ];
   }
@@ -124,20 +124,20 @@ export function SourcesCard({
       flush
       icon={Plug}
       tone={broken > 0 ? 'warn' : 'blue'}
-      title="Sign-in sources"
+      title="Identity providers"
       finding={sources.length === 0 ? null : broken > 0 ? `**${broken} of ${sources.length}** need attention.` : `${sources.length} connected.`}
-      info="Where people sign in, and where their accounts and teams come from."
+      info="Identity providers used for user authentication, directory sync, and group role mapping."
     >
       {sources.length === 0 ? (
         <EmptyArt
           size="sm"
           scene="list"
-          title="No sign-in source yet"
-          detail="Connect Google, Microsoft Entra, Okta, or SAML 2.0 so people use the account they already have."
+          title="No identity providers configured"
+          detail="Connect Google Workspace, Microsoft Entra ID, Okta, or SAML 2.0 so users can sign in with corporate accounts."
           action={
             canManage ? (
               <button type="button" onClick={onConnect} className="ledger-btn-secondary">
-                Connect sign-in source
+                Connect identity provider
               </button>
             ) : undefined
           }
@@ -166,7 +166,7 @@ export function SourcesCard({
                       {source.isPrimary ? <Chip tone="blue">Primary</Chip> : <Chip>Priority {source.priority}</Chip>}
                       {source.provider === 'saml_sso' ? <Chip tone="plain">SAML 2.0</Chip> : null}
                       {source.enabled ? null : <Chip>Off</Chip>}
-                      {attention ? <Chip tone="warn">{item?.overallStatus === 'not_configured' ? 'Not set up' : 'Needs attention'}</Chip> : null}
+                      {attention ? <Chip tone="warn">{item?.overallStatus === 'not_configured' ? 'Incomplete' : 'Needs attention'}</Chip> : null}
                     </p>
                     <p className="mt-0.5 text-small break-words text-mid">
                       {[
@@ -227,7 +227,7 @@ export function SourcesCard({
                           data-testid={`btn-sso-test-source-${source.sourceId}`}
                           className="ledger-btn-secondary ledger-btn-sm"
                         >
-                          Test SSO Sign-In
+                          Test live SSO
                           <ArrowUpRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
                         </a>
                       ) : null}
@@ -238,7 +238,7 @@ export function SourcesCard({
                         onClick={() => actions.test(source)}
                         className="ledger-btn-secondary ledger-btn-sm"
                       >
-                        {testingId === source.sourceId ? 'Testing…' : 'Test now'}
+                        {testingId === source.sourceId ? 'Running…' : 'Run preflight'}
                       </button>
                       <MenuButton label={`More actions for ${source.name}`} icon items={menuFor(source)} />
                     </div>
@@ -267,7 +267,7 @@ export function SourcesCard({
       {testingId || testResult ? (
         <div data-testid="idp-hero-inline-live-test" className="border-t border-line p-[18px]">
           <div className="mb-3 flex items-center justify-between gap-2">
-            <h3 className="text-body font-semibold text-secondary-ink">Test{testedSource ? ` of ${testedSource.name}` : ''}</h3>
+            <h3 className="text-body font-semibold text-secondary-ink">Preflight check{testedSource ? `: ${testedSource.name}` : ''}</h3>
             <button type="button" data-testid="btn-close-inline-live-test" onClick={onCloseTest} className="ledger-btn-secondary ledger-btn-sm">
               Close
             </button>
@@ -312,16 +312,16 @@ function ScimRow({
     : !scimBaseUrl
       ? { label: 'Not reachable', tone: 'warn' }
       : source.scimTokenConfigured
-        ? { label: 'On', tone: 'good' }
-        : { label: 'Needs a token', tone: 'warn' };
+        ? { label: 'Active', tone: 'good' }
+        : { label: 'Token required', tone: 'warn' };
   const id = source.sourceId;
   return (
     <div data-testid={`scim-panel-${id}`} className="mt-3 space-y-2.5 rounded-xl bg-paper px-3.5 py-2.5 sm:ml-[50px]">
       <div className="flex flex-wrap items-center gap-2 text-small">
-        <span className="font-medium text-ink">SCIM sync</span>
+        <span className="font-medium text-ink">SCIM provisioning</span>
         <Chip tone={state.tone}>{state.label}</Chip>
         {scimBaseUrl ? (
-          <CopyChip testId={`copy-scim-url-${id}`} name="Address" value={scimBaseUrl} copied={copied === `scim-${id}`} onCopy={() => copy(`scim-${id}`, scimBaseUrl)} />
+          <CopyChip testId={`copy-scim-url-${id}`} name="Endpoint URL" value={scimBaseUrl} copied={copied === `scim-${id}`} onCopy={() => copy(`scim-${id}`, scimBaseUrl)} />
         ) : (
           <button
             type="button"
@@ -329,7 +329,7 @@ function ScimRow({
             onClick={() => setShowWhy((v) => !v)}
             className="rounded text-small font-medium text-plot underline-offset-2 hover:underline"
           >
-            Why?
+            Why is it unavailable?
           </button>
         )}
         {canManage ? (
@@ -341,13 +341,13 @@ function ScimRow({
               onClick={() => actions.rotateScimToken(source)}
               className="ledger-btn-secondary ledger-btn-sm"
             >
-              {busy ? 'Working…' : source.scimTokenConfigured ? 'Replace token' : 'Create token'}
+              {busy ? 'Updating…' : source.scimTokenConfigured ? 'Rotate token' : 'Generate token'}
             </button>
             <button
               type="button"
               role="switch"
               aria-checked={Boolean(source.scimEnabled)}
-              aria-label={`Automatic accounts for ${source.name}`}
+              aria-label={`SCIM provisioning for ${source.name}`}
               data-testid={`toggle-scim-${id}`}
               disabled={busy}
               onClick={() => actions.toggleScim(source)}

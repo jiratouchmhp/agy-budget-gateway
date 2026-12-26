@@ -25,6 +25,8 @@ export interface RunningTotalProps extends VizValueProps {
   stopPct?: number;
   /** Limits are only watched, so nothing stops at the cap. */
   watchOnly?: boolean;
+  /** Optional locale for inline chart annotations (defaults to 'en'). */
+  locale?: 'en' | 'th';
 }
 
 const TOP = 20;
@@ -54,6 +56,7 @@ export function RunningTotal({
   cheaperPct = 90,
   stopPct = 100,
   watchOnly = false,
+  locale = 'en',
   format,
   tickFormat,
   ...frame
@@ -127,30 +130,57 @@ export function RunningTotal({
           taken.push(chosen.box);
           return chosen;
         };
+        const isTh = locale === 'th';
         const stopNote = drawCap
           ? beside(
-              watchOnly
-                ? [`Cap ${show(stop)}, only watched`, `Cap ${show(stop)}`]
+              isTh
+                ? watchOnly
+                  ? [`วงเงิน ${show(stop)} (เฝ้าระวังเท่านั้น)`, `วงเงิน ${show(stop)}`]
+                  : stopPct === 100
+                  ? [`วงเงิน ${show(stop)} (หยุดคำขอ)`, `วงเงิน ${show(stop)}`]
+                  : [`หยุดคำขอที่ ${show(stop)} (${stopPct}%)`, `หยุดที่ ${show(stop)}`]
+                : watchOnly
+                ? [`Limit ${show(stop)} (monitor only)`, `Limit ${show(stop)}`]
                 : stopPct === 100
-                ? [`Cap ${show(stop)}: requests stop`, `Cap ${show(stop)}`]
-                : [`Requests stop at ${show(stop)}, ${stopPct}% of the cap`, `Stop ${show(stop)}`],
+                ? [`Limit ${show(stop)} (hard stop)`, `Limit ${show(stop)}`]
+                : [`Hard stop at ${show(stop)} (${stopPct}%)`, `Stop ${show(stop)}`],
               600,
               y(stop) - 6,
             )
           : null;
         const cheaperNote =
-          drawCap && cheaper !== null ? beside([`From ${cheaperPct}%: cheaper models only`, `From ${cheaperPct}%`], 400, y(cheaper) + 15) : null;
+          drawCap && cheaper !== null
+            ? beside(
+                isTh
+                  ? [`เกณฑ์สลับโมเดลสำรอง ${cheaperPct}%`, `โมเดลสำรอง ${cheaperPct}%`]
+                  : [`${cheaperPct}% downgrade threshold`, `${cheaperPct}% downgrade`],
+                400,
+                y(cheaper) + 15,
+              )
+            : null;
         const capPct = cap === null ? 0 : (100 * last) / cap;
         const capText =
           cap === null || drawCap
             ? ''
             : pick(
-                `Cap ${show(cap)}, ${last > 0 ? (capPct < 1 ? 'under 1' : Math.round(capPct)) : 0}% used`,
-                `Cap ${show(cap)}`,
+                isTh
+                  ? `วงเงิน ${show(cap)} (ใช้แล้ว ${last > 0 ? (capPct < 1 ? '<1' : Math.round(capPct)) : 0}%)`
+                  : `Limit ${show(cap)} (${last > 0 ? (capPct < 1 ? '<1' : Math.round(capPct)) : 0}% used)`,
+                isTh ? `วงเงิน ${show(cap)}` : `Limit ${show(cap)}`,
               );
 
         // The label for today goes above and to the left of its dot, or wherever else there is room.
-        const nowText = n === N || end === null ? (n === N ? `Total ${show(last)}` : `So far ${show(last)}`) : `Today ${show(last)}`;
+        const nowText = isTh
+          ? n === N || end === null
+            ? n === N
+              ? `รวม ${show(last)}`
+              : `ใช้ไปแล้ว ${show(last)}`
+            : `วันนี้ ${show(last)}`
+          : n === N || end === null
+            ? n === N
+              ? `Total ${show(last)}`
+              : `So far ${show(last)}`
+            : `Today ${show(last)}`;
         const nowX = n > 0 ? at(n) : 0;
         const nowY = y(last);
         const nowWidth = textWidth(nowText, 600);
@@ -199,9 +229,9 @@ export function RunningTotal({
               y: y(v),
               title: dayLabel(days, i),
               rows: [
-                { label: i < n ? 'Total so far' : 'Likely total', value: show(v) },
-                ...(i < n ? [{ label: 'That day', value: show(safe(dayTotals[i])) }] : []),
-                ...(share !== null ? [{ label: 'Of the cap', value: share > 0 && share < 1 ? 'under 1%' : `${Math.round(share)}%` }] : []),
+                { label: i < n ? 'Cumulative spend' : 'Projected cumulative', value: show(v) },
+                ...(i < n ? [{ label: 'Daily spend', value: show(safe(dayTotals[i])) }] : []),
+                ...(share !== null ? [{ label: 'Limit used', value: share > 0 && share < 1 ? '<1%' : `${Math.round(share)}%` }] : []),
                 ...(i === N - 1 && end !== null && high > low ? [{ label: 'Range', value: `${short(low)} to ${short(high)}` }] : []),
               ],
             };

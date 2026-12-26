@@ -24,7 +24,7 @@ export function CapMeter({
   thresholds = { warn: 70, cheaper: 90 },
   color,
   label,
-  markLabel = 'Likely month end',
+  markLabel = 'Projected month end',
   size = 'sm',
   className,
 }: {
@@ -48,14 +48,14 @@ export function CapMeter({
     return (
       <div
         role="img"
-        aria-label={`${label ? `${label}: ` : ''}no cap`}
+        aria-label={`${label ? `${label}: ` : ''}uncapped`}
         className={cn('hatch-soft w-full', large ? 'h-[22px] rounded-[7px]' : 'h-[9px] rounded-full', className)}
       />
     );
   }
   const used = Math.max(0, usedPct);
   const end = projectedPct != null && Number.isFinite(projectedPct) && projectedPct >= 1 ? projectedPct : null;
-  const text = `${label ? `${label}: ` : ''}${used > 0 && used < 1 ? 'under 1' : Math.round(used)}% of the cap used${
+  const text = `${label ? `${label}: ` : ''}${used > 0 && used < 1 ? '<1' : Math.round(used)}% of limit used${
     end === null ? '' : `, ${markLabel.toLowerCase()} ${Math.round(end)}%`
   }`;
   return (
@@ -69,12 +69,12 @@ export function CapMeter({
       className={cn('relative w-full', large ? 'hatch-soft h-[22px] rounded-[7px]' : 'h-[9px] rounded-full bg-well', className)}
       {...tip.bind(
         <>
-          <TipRow label="Used" value={`${used > 0 && used < 1 ? 'under 1' : Math.round(used)}%`} />
+          <TipRow label="Used" value={`${used > 0 && used < 1 ? '<1' : Math.round(used)}%`} />
           {end === null ? null : <TipRow label={markLabel} value={`${Math.round(end)}%`} />}
           {thresholds ? (
             <>
-              <TipRow label="Warning" value={`${thresholds.warn}%`} />
-              <TipRow label="Cheaper models" value={`${thresholds.cheaper}%`} />
+              <TipRow label="First alert" value={`${thresholds.warn}%`} />
+              <TipRow label="Downgrade threshold" value={`${thresholds.cheaper}%`} />
             </>
           ) : null}
         </>,
@@ -248,7 +248,7 @@ export function Legend({
   useColorVersion();
   if (onSelect) {
     return (
-      <div role="group" aria-label="Show only" className={cn('flex flex-wrap gap-1', className)}>
+      <div role="group" aria-label="Filter series" className={cn('flex flex-wrap gap-1', className)}>
         {items.map((item) => {
           const id = item.id ?? item.label;
           const active = selected === id;

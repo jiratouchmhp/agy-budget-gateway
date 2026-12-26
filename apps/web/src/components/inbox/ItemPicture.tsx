@@ -8,9 +8,9 @@ const day = (date: string) =>
 
 /** Facts the drawing already shows. The rest is listed under it. */
 const DRAWN: Record<InboxPicture['type'], readonly string[]> = {
-  budget: ['Monthly cap', 'Spent this month', 'Likely at month end'],
-  people: ['People affected', 'Stopped at the cap', 'Moved to a cheaper model', 'Past early warning'],
-  spike: ['Observed', 'Usual baseline', 'Difference'],
+  budget: ['Monthly cap', 'Monthly limit', 'Spent this month', 'Likely at month end', 'Projected month end', 'Projected month-end'],
+  people: ['People affected', 'Users affected', 'Stopped at the cap', 'Limit reached', 'Moved to a cheaper model', 'Fallback model active', 'Downgraded', 'Past early warning', 'Near limit'],
+  spike: ['Observed', 'Usual baseline', 'Daily baseline', 'Hourly threshold', 'Baseline', 'Difference'],
   findings: ['Occurrences (last 7 days)'],
   progress: ['Progress', 'Remaining'],
 };
@@ -35,28 +35,28 @@ function Drawing({ picture }: { picture: InboxPicture }) {
       return <BudgetGauge picture={picture} />;
     case 'people': {
       const parts = [
-        { id: 'stopped', label: 'Stopped', value: picture.stopped, color: 'var(--bad-fill)' },
-        { id: 'cheaper', label: 'Cheaper model', value: picture.cheaper, color: 'var(--hot-fill)' },
-        { id: 'warned', label: 'Early warning', value: picture.warned, color: 'var(--warn-fill)' },
+        { id: 'stopped', label: 'Limit reached', value: picture.stopped, color: 'var(--bad-fill)' },
+        { id: 'cheaper', label: 'Downgraded', value: picture.cheaper, color: 'var(--hot-fill)' },
+        { id: 'warned', label: 'Near limit', value: picture.warned, color: 'var(--warn-fill)' },
       ]
         .filter((p) => p.value > 0)
         .map((p) => ({ ...p, display: formatCount(p.value) }));
       return (
         <div className="space-y-2.5">
-          <SplitBar label="People by effect" parts={parts} height={16} />
+          <SplitBar label="Affected users by status" parts={parts} height={16} />
           <Legend items={parts} />
         </div>
       );
     }
     case 'spike':
       return (
-        <Titled title={picture.perHour ? 'That hour against a usual one' : 'That day against a usual one'}>
+        <Titled title={picture.perHour ? 'Observed hour vs. baseline' : 'Observed day vs. baseline'}>
           <div className="h-2" />
           <BarList
-            label="Compared with the usual amount"
+            label="Observed spend vs. baseline"
             items={[
-              { id: 'now', label: picture.perHour ? 'That hour' : 'That day', value: picture.observedUsd, display: formatMoney(picture.observedUsd), color: 'var(--hot-fill)' },
-              { id: 'usual', label: 'Usual', value: picture.usualUsd, display: formatMoney(picture.usualUsd), color: 'var(--viz-0)' },
+              { id: 'now', label: picture.perHour ? 'Observed hour' : 'Observed day', value: picture.observedUsd, display: formatMoney(picture.observedUsd), color: 'var(--hot-fill)' },
+              { id: 'usual', label: 'Baseline', value: picture.usualUsd, display: formatMoney(picture.usualUsd), color: 'var(--viz-0)' },
             ]}
           />
         </Titled>
@@ -69,17 +69,17 @@ function Drawing({ picture }: { picture: InboxPicture }) {
         ...(blocked ? [{ id: 'blocked', label: 'Blocked', values: picture.days.map((d) => d.blocked), color: 'var(--bad-fill)' }] : []),
       ];
       return (
-        <Titled title="Prompts by day, last 7 days">
-          <ColumnChart label="Prompts by day" x={picture.days.map((d) => day(d.date))} series={series} stacked track format={formatCount} height={164} />
+        <Titled title="Flagged prompts (last 7 days)">
+          <ColumnChart label="Flagged prompts by day" x={picture.days.map((d) => day(d.date))} series={series} stacked track format={formatCount} height={164} />
           <Legend className="mt-2" items={series} />
         </Titled>
       );
     }
     case 'progress':
       return (
-        <Titled title="People reviewed">
+        <Titled title="Users reviewed">
           <DonutChart
-            label="People reviewed"
+            label="Users reviewed"
             parts={[{ id: 'done', label: 'Reviewed', value: picture.done, color: 'var(--good-fill)', display: formatCount(picture.done) }]}
             total={picture.total}
             height={150}

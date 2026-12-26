@@ -72,19 +72,19 @@ export function ChangeCard({ home }: { home: HomeSummaryResponse }) {
       color: colored ? placeColor(home, tree, d.id) : 'var(--viz-1)',
     })),
     ...(Math.abs(rest) >= 0.01
-      ? [{ id: 'rest', label: 'Everything else', value: rest, kind: 'change' as const, color: NEUTRAL_COLOR }]
+      ? [{ id: 'rest', label: 'Other changes', value: rest, kind: 'change' as const, color: NEUTRAL_COLOR }]
       : []),
     { id: 'now', label: nowLabel, value: home.spend.totalUsd, kind: 'total', color: 'var(--viz-1-strong)' },
   ];
   const wholeDays = home.isPastMonth ? home.dailySeries : home.dailySeries.slice(0, -1);
   const driverHint =
     home.scope.scopeType === 'org'
-      ? 'Select a unit bar to drill into that business unit on Home.'
+      ? 'Select a bar to drill into that business unit.'
       : home.scope.scopeType === 'bu'
-        ? 'Select a team bar to drill into that team on Home.'
+        ? 'Select a bar to drill into that team.'
         : home.scope.scopeType === 'team'
-          ? 'Select a person bar to inspect their detailed costs.'
-          : 'Select a model bar to inspect model costs for this person.';
+          ? 'Select a bar to inspect detailed costs for that user.'
+          : 'Select a bar to inspect model costs for this user.';
 
   return (
     <Card
@@ -92,12 +92,12 @@ export function ChangeCard({ home }: { home: HomeSummaryResponse }) {
       wide
       icon={TrendingUp}
       tone={totalDeltaUsd > 0 ? 'hot' : 'good'}
-      title={`Since ${previousName(home)}`}
+      title={`Change vs. ${previousName(home)}`}
       finding={describeChange({ deltaUsd: totalDeltaUsd, days: wholeDays, wholeMonth: home.isPastMonth, money: formatMoney })}
       info={driverHint}
       action={
         <Link to={{ page: 'costs' }} className={linkClass}>
-          See costs
+          View costs
         </Link>
       }
       testId="home-change-card"

@@ -31,8 +31,8 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
       title="Test request"
       info={
         isLiveGateway
-          ? 'The live gateway is connected. A test counts toward the budget of the person you choose, and the provider charges for it.'
-          : 'No live gateway is connected. The request runs through the budget rules on this machine without calling a provider.'
+          ? 'The live gateway is connected. Test requests count toward the selected user’s budget and incur upstream provider charges.'
+          : 'No live gateway connected. Runs against local budget policies without calling an upstream provider.'
       }
       action={
         <span data-testid="model-test-mode-notice">
@@ -45,7 +45,7 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
         <div>
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <label htmlFor="scope-picker-trigger" className="text-small font-medium text-mid">
-              Person
+              Simulate as user
             </label>
             {test.isSelf ? (
               <span className="text-caption text-muted">You</span>
@@ -104,9 +104,9 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
           {model ? (
             <p className="mt-1.5 flex flex-wrap justify-between gap-x-3 text-caption text-muted">
               <span className="font-mono-tabular">
-                {formatModelRate(model.inputUsdPer1m)} in, {formatModelRate(model.outputUsdPer1m)} out for 1M
+                {formatModelRate(model.inputUsdPer1m)} in, {formatModelRate(model.outputUsdPer1m)} out per 1M
               </span>
-              <span>{cheaper ? `On a low budget: ${cheaper}` : 'Stays on this model'}</span>
+              <span>{cheaper ? `Budget downgrade: ${cheaper}` : 'No downgrade configured'}</span>
             </p>
           ) : null}
         </div>
@@ -153,7 +153,7 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
               className="flex min-h-7 w-full items-center justify-between gap-2 text-left text-small text-mid hover:text-ink"
             >
               <span>
-                Size:{' '}
+                Simulated tokens:{' '}
                 <span className="font-mono-tabular font-medium text-ink">
                   {formatTokens(tokens.input)} in, {formatTokens(tokens.cached)} cached, {formatTokens(tokens.output)} out
                 </span>
@@ -190,7 +190,7 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
           </button>
           {!isLiveGateway ? (
             <button type="button" id="sim-burst-btn" data-testid="sim-burst-btn" disabled={running} onClick={() => void test.sendThree()} className="ledger-btn-secondary">
-              {burstStep ?? 'Send three'}
+              {burstStep ?? 'Run 3x burst'}
             </button>
           ) : null}
         </div>

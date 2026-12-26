@@ -10,7 +10,7 @@ import { CheckField, ChoiceTile, Field, SelectField } from './fields';
 import { isLocalProvider, sourceTypeLabel } from './signInData';
 
 export const SCIM_UNREACHABLE_TEXT =
-  'Outside identity providers cannot reach this site yet, because Google sign-in sits in front of it. An administrator can enable SCIM access in deployment settings.';
+  'External identity providers cannot reach the SCIM endpoint while Google Cloud IAP protects this console. Enable public SCIM routing in deployment settings.';
 
 export interface AccessSourceDrawerProps {
   open: boolean;
@@ -182,7 +182,7 @@ export function AccessSourceDrawer({
       onClose();
       await onSaved();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save the sign-in source.');
+      setError(err instanceof Error ? err.message : 'Unable to save identity provider.');
     } finally {
       setSaving(false);
     }
@@ -195,8 +195,8 @@ export function AccessSourceDrawer({
     <SlideOverDrawer
       open={open}
       onClose={() => !saving && onClose()}
-      title={editingSource ? `Edit ${editingSource.name}` : 'Add sign-in source'}
-      subtitle="Changes work at once."
+      title={editingSource ? `Edit ${editingSource.name}` : 'Add identity provider'}
+      subtitle="Changes take effect immediately."
       testId="identity-source-config-drawer"
       widthClass="max-w-xl"
       footer={
@@ -211,7 +211,7 @@ export function AccessSourceDrawer({
             className="ledger-btn-primary"
             disabled={saving}
           >
-            {saving ? 'Saving…' : editingSource ? 'Save changes' : 'Add source'}
+            {saving ? 'Saving…' : editingSource ? 'Save changes' : 'Add provider'}
           </button>
         </>
       }
@@ -226,7 +226,7 @@ export function AccessSourceDrawer({
         <SelectField
           id="src-provider"
           testId="src-provider"
-          label="Kind"
+          label="Provider type"
           value={form.provider}
           onChange={(next) => {
             const provider = next as IdpProvider;
@@ -235,7 +235,7 @@ export function AccessSourceDrawer({
           options={[
             { value: 'entra_id', label: 'Microsoft Entra ID' },
             { value: 'gcp_cloud_identity', label: 'Google Cloud Identity' },
-            { value: 'generic_oidc', label: 'Company sign-in (OIDC: Okta, Ping, ThaID)' },
+            { value: 'generic_oidc', label: 'OpenID Connect (Okta, Ping, ThaID)' },
             ...(canAddSaml || editingSource?.provider === 'saml_sso' ? [{ value: 'saml_sso', label: 'SAML 2.0 (Okta, Entra ID, ADFS)' }] : []),
             ...(localAuthEnabled || (editingSource && isLocalProvider(editingSource.provider))
               ? [{ value: 'standalone_local', label: 'Local accounts' }]
@@ -246,15 +246,15 @@ export function AccessSourceDrawer({
             canAddSaml
               ? undefined
               : editingSource?.provider === 'saml_sso'
-                ? 'Google sign-in protects this site, so people must pass it before SAML sign-in can start.'
-                : 'SAML is hidden because Google sign-in already protects this site.'
+                ? 'Google Cloud IAP protects this console and intercepts requests before SAML 2.0 sign-in can start.'
+                : 'SAML 2.0 is unavailable while Google Cloud IAP protects this console.'
           }
         />
         <div className="grid gap-4 sm:grid-cols-2">
           <Field
             id="src-name"
             testId="src-name"
-            label="Name to show"
+            label="Display name"
             required
             placeholder="e.g. Corporate Entra ID"
             value={form.name}
@@ -262,7 +262,7 @@ export function AccessSourceDrawer({
           />
           <Field
             id="src-priority"
-            label="Priority (lower wins)"
+            label="Priority (lower takes precedence)"
             type="number"
             look="figures"
             min={1}
@@ -272,24 +272,24 @@ export function AccessSourceDrawer({
           />
         </div>
 
-        <div role="group" aria-label="Where roles come from">
-          <p className="ledger-label">Where roles come from</p>
+        <div role="group" aria-label="Role assignment">
+          <p className="ledger-label">Role assignment</p>
           <div className="grid gap-2.5 sm:grid-cols-2">
             <ChoiceTile
               testId="src-role-mode-platform-managed"
               selected={form.roleMode === 'platform_managed'}
               onClick={() => set({ roleMode: 'platform_managed' })}
               icon={<IconTile icon={UserCog} size="sm" />}
-              title="This console"
-              text="Admins set them on the People page."
+              title="Manage in console"
+              text="Admins assign roles on the People page."
             />
             <ChoiceTile
               testId="src-role-mode-idp-group-mapped"
               selected={form.roleMode === 'idp_group_mapped'}
               onClick={() => set({ roleMode: 'idp_group_mapped' })}
               icon={<IconTile icon={Split} size="sm" />}
-              title="Sign-in groups"
-              text="Groups decide team and role."
+              title="Identity provider groups"
+              text="Directory groups assign teams and roles."
             />
           </div>
         </div>
@@ -320,7 +320,7 @@ export function AccessSourceDrawer({
             />
             <Field
               id="src-entra-issuer"
-              label="Issuer address"
+              label="Issuer URL"
               type="url"
               look="code"
               placeholder="https://login.microsoftonline.com/<tenant-id>/v2.0"
@@ -349,7 +349,7 @@ export function AccessSourceDrawer({
             />
             <Field
               id="src-gcp-client"
-              label="OAuth client ID (optional behind Google sign-in)"
+              label="OAuth client ID (optional behind Google Cloud IAP)"
               look="code"
               placeholder="123456789012-abc.apps.googleusercontent.com"
               value={form.gcpClientId}
@@ -362,7 +362,7 @@ export function AccessSourceDrawer({
               id="src-oidc-issuer"
               testId="src-oidc-issuer"
               className="sm:col-span-2"
-              label="Issuer address"
+              label="Issuer URL"
               type="url"
               look="code"
               placeholder="https://idp.company.example.com/oauth2/default"
@@ -372,7 +372,7 @@ export function AccessSourceDrawer({
             <Field id="src-oidc-client" label="Client ID" look="code" value={form.oidcClientId} onChange={(oidcClientId) => set({ oidcClientId })} />
             <Field
               id="src-oidc-groups"
-              label="Claim with the groups"
+              label="Groups claim"
               look="code"
               value={form.oidcGroupsClaim}
               onChange={(oidcGroupsClaim) => set({ oidcGroupsClaim })}
@@ -382,8 +382,8 @@ export function AccessSourceDrawer({
           <div data-testid="src-saml-fields" className="space-y-4 border-t border-line pt-4">
             <dl className="space-y-2.5 rounded-xl bg-paper p-3.5 text-small">
               {[
-                { id: 'saml-meta', label: 'Metadata address (entity ID)', value: metadataUrl, valueTestId: 'saml-sp-metadata-url', testId: 'btn-copy-saml-metadata-url' },
-                { id: 'saml-acs', label: 'Reply address (ACS)', value: acsUrl, valueTestId: undefined, testId: 'btn-copy-saml-acs-url' },
+                { id: 'saml-meta', label: 'SP Metadata URL (Entity ID)', value: metadataUrl, valueTestId: 'saml-sp-metadata-url', testId: 'btn-copy-saml-metadata-url' },
+                { id: 'saml-acs', label: 'Assertion Consumer Service (ACS) URL', value: acsUrl, valueTestId: undefined, testId: 'btn-copy-saml-acs-url' },
               ].map((row) => (
                 <div key={row.id} className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -399,7 +399,7 @@ export function AccessSourceDrawer({
             <Field
               id="src-saml-entity-id"
               testId="src-saml-entity-id"
-              label="Entity ID of the provider"
+              label="IdP Entity ID"
               look="code"
               required
               placeholder="https://sts.windows.net/<tenant-id>/"
@@ -409,7 +409,7 @@ export function AccessSourceDrawer({
             <Field
               id="src-saml-sso-url"
               testId="src-saml-sso-url"
-              label="Sign-in address"
+              label="IdP SSO URL"
               type="url"
               look="code"
               required
@@ -455,7 +455,7 @@ export function AccessSourceDrawer({
             id="src-client-secret-ref"
             testId="src-client-secret-ref"
             label="Client secret in Secret Manager (optional)"
-            hint="Leave empty to use the secret from the deployment."
+            hint="Leave blank to use the deployment default secret."
             look="code"
             placeholder="projects/<project>/secrets/<secret>/versions/latest"
             value={form.clientSecretRef}
@@ -474,7 +474,7 @@ export function AccessSourceDrawer({
           />
           <Field
             id="src-sync-interval"
-            label="Minutes between syncs"
+            label="Sync interval (minutes)"
             type="number"
             look="figures"
             min={5}
@@ -486,21 +486,21 @@ export function AccessSourceDrawer({
 
         <div className="space-y-3 border-t border-line pt-4">
           <CheckField checked={form.isPrimary} onChange={(isPrimary) => set({ isPrimary })}>
-            Primary sign-in source
+            Primary identity provider
           </CheckField>
           {outside ? (
             <>
               <CheckField checked={form.autoOffboard} onChange={(autoOffboard) => set({ autoOffboard })}>
-                Offboard people and revoke their keys when they leave the directory
+                Automatically offboard users and revoke keys when removed from the directory
               </CheckField>
               <CheckField
                 testId="src-scim-enabled"
                 checked={form.scimEnabled}
                 onChange={(scimEnabled) => set({ scimEnabled })}
                 hintTestId="src-scim-address"
-                hint={scimBaseUrl ? `SCIM address: ${scimBaseUrl}` : SCIM_UNREACHABLE_TEXT}
+                hint={scimBaseUrl ? `SCIM endpoint URL: ${scimBaseUrl}` : SCIM_UNREACHABLE_TEXT}
               >
-                Let this source add and remove people by itself (SCIM)
+                Enable SCIM user provisioning
               </CheckField>
             </>
           ) : null}

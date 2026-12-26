@@ -125,6 +125,17 @@ function modelName(id: string, names: ReadonlyMap<string, string>): string {
   );
 }
 
+function formatErrorCodeLabel(code: string): string {
+  const cleaned = code.trim();
+  if (!cleaned) return '—';
+  const words = cleaned
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : cleaned;
+}
+
 /** Matches a classified request against the compact filter bar (`search`, `model`, `outcome`). */
 export function filterRecentRequests(
   items: readonly ClassifiedRequest[],
@@ -248,6 +259,11 @@ export function RequestDetailContent({
       ? `${req.tokensPerSec.toFixed(1)} ${dc.tokPerSecUnit}`
       : '—';
 
+  const safetyVerdictValue = req.modelArmorVerdict
+    ? (dc.safetyVerdicts[req.modelArmorVerdict.toUpperCase() as keyof typeof dc.safetyVerdicts] ??
+      formatErrorCodeLabel(req.modelArmorVerdict))
+    : null;
+
   const facts: Array<{ label: string; value: ReactNode }> = [
     { label: dc.resultLabel, value: labels[result] },
     { label: dc.requestedLabel, value: asked },
@@ -260,8 +276,17 @@ export function RequestDetailContent({
     ...(thinkingTokens > 0 ? [{ label: tp.tokenReasoning, value: formatTokens(thinkingTokens) }] : []),
     { label: dc.totalTokensLabel, value: formatTokens(totalTokens) },
     ...(typeof req.httpStatus === 'number' ? [{ label: dc.httpStatusLabel, value: String(req.httpStatus) }] : []),
-    ...(req.modelArmorVerdict ? [{ label: dc.safetyVerdictLabel, value: req.modelArmorVerdict }] : []),
-    ...(req.errorCode ? [{ label: dc.errorCodeLabel, value: req.errorCode }] : []),
+    ...(safetyVerdictValue ? [{ label: dc.safetyVerdictLabel, value: safetyVerdictValue }] : []),
+    ...(req.errorCode
+      ? [
+          {
+            label: dc.errorCodeLabel,
+            value: (
+              <span title={req.errorCode}>{formatErrorCodeLabel(req.errorCode)}</span>
+            ),
+          },
+        ]
+      : []),
     ...(req.requestId
       ? [
           {

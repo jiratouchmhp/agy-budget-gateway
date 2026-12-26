@@ -27,7 +27,7 @@ import { updateAuthPosture } from '../../api/client';
 import { cn } from '../../utils/cn';
 import { formatDateTime, formatRoleLabel } from '../../utils/format';
 import { useToast } from '../ToastProvider';
-import { Card } from '../ui/Card';
+import { Card, InfoButton } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
 import { Notice } from './controls';
@@ -46,19 +46,19 @@ const STAGES: ReadonlyArray<{
 }> = [
   {
     stage: 1,
-    title: 'Platform Auth',
-    subtitle: 'Day-0 email, password, and 2FA — zero IdP required',
+    title: 'Platform sign-in',
+    subtitle: 'Built-in email, password, and 2FA without an external identity provider',
     icon: KeyRound,
   },
   {
     stage: 2,
-    title: 'Hybrid (Platform + IdP)',
-    subtitle: 'Corporate OIDC or SAML connected and tested alongside Platform Auth',
+    title: 'Hybrid (platform + SSO)',
+    subtitle: 'Corporate OIDC or SAML connected alongside platform sign-in',
     icon: Building2,
   },
   {
     stage: 3,
-    title: 'IdP-Only',
+    title: 'SSO-only',
     subtitle: 'Corporate SSO enforced; platform passwords disabled',
     icon: ShieldCheck,
   },
@@ -67,8 +67,8 @@ const STAGES: ReadonlyArray<{
 const POSTURE_FINDING: Record<AuthPostureMode, string> = {
   platform_only: 'Stage 1 of 3 · **Platform sign-in active** — connect a corporate identity provider anytime.',
   hybrid: 'Stage 2 of 3 · **Hybrid mode** — corporate SSO and platform passwords both work.',
-  idp_only: 'Stage 3 of 3 · **IdP-only enforced** — corporate SSO is required for every sign-in.',
-  iap_enforced: 'Stage 3 of 3 · **Google IAP enforced** — Cloud Run Identity-Aware Proxy protects every sign-in.',
+  idp_only: 'Stage 3 of 3 · **SSO-only enforced** — corporate SSO is required for every sign-in.',
+  iap_enforced: 'Stage 3 of 3 · **Google IAP enforced** — Google Cloud Identity-Aware Proxy protects every sign-in.',
 };
 
 interface ReadinessChecklistItem {
@@ -161,8 +161,8 @@ export function AuthPostureCard({
       id: 'active-external-idp',
       label: 'Active corporate identity provider',
       detail: hasActiveExternal
-        ? `${countOf(effective.enabledExternalSourceCount, 'enabled OIDC or SAML source', 'enabled OIDC or SAML sources')} ready for sign-in.`
-        : 'Connect and enable at least one OIDC or SAML 2.0 source.',
+        ? `${countOf(effective.enabledExternalSourceCount, 'enabled OIDC or SAML provider', 'enabled OIDC or SAML providers')} ready for sign-in.`
+        : 'Connect and enable at least one OIDC or SAML 2.0 identity provider.',
       passed: hasActiveExternal,
       severity: 'error',
       action: !hasActiveExternal && canManageIdentity ? 'connect' : undefined,
@@ -174,7 +174,7 @@ export function AuthPostureCard({
       detail:
         hasVerifiedAdmin && firstVerified
           ? `Verified via ${firstVerified.name}${firstVerified.verifiedEmail ? ` by ${firstVerified.verifiedEmail}` : ''} on ${formatDateTime(firstVerified.verifiedAt)}.`
-          : 'Run a live Test SSO Sign-In as an organization admin to prove SSO works before disabling passwords.',
+          : 'Run Test live SSO as an organization admin to verify SSO works before disabling passwords.',
       passed: hasVerifiedAdmin,
       severity: 'error',
       action: !hasVerifiedAdmin && hasActiveExternal && canManageIdentity && testTargetSource ? 'test_sso' : undefined,
@@ -231,20 +231,20 @@ export function AuthPostureCard({
           ? countOf(res.revokedLocalSessionsCount, 'local browser session', 'local browser sessions')
           : '',
         typeof res.revokedLocalDevicesCount === 'number' && res.revokedLocalDevicesCount > 0
-          ? countOf(res.revokedLocalDevicesCount, 'workstation refresh token', 'workstation refresh tokens')
+          ? countOf(res.revokedLocalDevicesCount, 'device refresh token', 'device refresh tokens')
           : '',
       ].filter(Boolean);
       pushToast({
         variant: 'success',
-        title: 'Platform Auth disabled — IdP-Only active',
+        title: 'Switched to SSO-only',
         description:
           revokedParts.length > 0
             ? `Revoked ${revokedParts.join(' and ')}. Spend history and budgets were preserved.`
-            : 'Corporate single sign-in is now required for all users.',
+            : 'Corporate single sign-on (SSO) is now required for all users.',
       });
       await onRefresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to switch to IdP-Only right now.');
+      setActionError(err instanceof Error ? err.message : 'Unable to switch to SSO-only right now.');
     } finally {
       setUpdatingPosture(false);
     }
@@ -259,12 +259,12 @@ export function AuthPostureCard({
       setConfirmReenableOpen(false);
       pushToast({
         variant: 'success',
-        title: 'Platform Auth re-enabled (Hybrid mode)',
-        description: 'Platform email/password sign-in works alongside corporate SSO again.',
+        title: 'Platform sign-in re-enabled',
+        description: 'Platform email and password sign-in works alongside corporate SSO again.',
       });
       await onRefresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to re-enable Platform Auth.');
+      setActionError(err instanceof Error ? err.message : 'Unable to re-enable platform sign-in.');
     } finally {
       setUpdatingPosture(false);
     }
@@ -277,10 +277,10 @@ export function AuthPostureCard({
       await updateAuthPosture({ autoRedirectSso: next });
       pushToast({
         variant: 'success',
-        title: next ? 'Automatic SSO redirect turned on' : 'Automatic SSO redirect turned off',
+        title: next ? 'Automatic SSO redirect enabled' : 'Automatic SSO redirect disabled',
         description: next
-          ? 'Visiting /login now redirects straight to your corporate IdP (bypass with ?no_redirect=1).'
-          : 'People see your corporate sign-in button on /login before redirecting.',
+          ? 'Users visiting the sign-in page now redirect automatically to your identity provider.'
+          : 'Users see your corporate sign-in button before redirecting.',
       });
       await onRefresh();
     } catch (err) {
@@ -322,7 +322,7 @@ export function AuthPostureCard({
               className="ledger-btn-primary"
             >
               <Lock className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
-              Disable Platform Auth (Switch to IdP-Only)
+              Switch to SSO-only
             </button>
           )
         : (
@@ -338,7 +338,7 @@ export function AuthPostureCard({
               className="ledger-btn-secondary"
             >
               <RotateCcw className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
-              Re-enable Platform Auth
+              Re-enable platform sign-in
             </button>
           );
 
@@ -352,7 +352,7 @@ export function AuthPostureCard({
         tone={isIdpOnly || isIap ? 'good' : isHybrid ? 'blue' : 'plain'}
         title="Sign-in posture"
         finding={POSTURE_FINDING[effective.currentPosture]}
-        info="Start with built-in Platform Auth on Day-0, connect and live-test your corporate OIDC or SAML identity provider in Hybrid mode, then disable Platform Auth when your team is ready for IdP-Only."
+        info="Start with built-in platform sign-in, connect and verify your corporate OIDC or SAML identity provider in hybrid mode, then switch to SSO-only when ready."
         action={headerAction}
       >
         <div className="space-y-4">
@@ -440,12 +440,16 @@ export function AuthPostureCard({
             >
               <div className="flex flex-wrap items-center justify-between gap-3 lg:col-span-7">
                 <div className="min-w-0 flex-1 basis-56">
-                  <p className="text-small font-semibold text-ink">
-                    Automatically redirect <code className="font-code text-caption">/login</code> to corporate SSO
+                  <p className="flex items-center gap-1.5 text-small font-semibold text-ink">
+                    Automatically redirect sign-in to corporate SSO
+                    <InfoButton
+                      label="About automatic SSO redirect"
+                      text="Skips the sign-in screen and routes users straight to your identity provider. Administrators can append ?no_redirect=1 to the sign-in URL to bypass auto-redirect."
+                    />
                   </p>
                   <p className="mt-0.5 text-small text-mid">
                     {canToggleAutoRedirect
-                      ? 'Skips the sign-in button and starts SSO right away. Append ?no_redirect=1 to bypass auto-redirect.'
+                      ? 'Skips the sign-in screen and routes users straight to your identity provider.'
                       : 'Available when exactly one external identity provider is active.'}
                   </p>
                 </div>
@@ -454,7 +458,7 @@ export function AuthPostureCard({
                     type="button"
                     role="switch"
                     aria-checked={Boolean(effective.autoRedirectSso)}
-                    aria-label="Automatically redirect /login to corporate SSO"
+                    aria-label="Automatically redirect sign-in to corporate SSO"
                     data-testid="toggle-auto-redirect-sso"
                     disabled={!canToggleAutoRedirect || updatingAutoRedirect}
                     onClick={() => void handleToggleAutoRedirect(!effective.autoRedirectSso)}
@@ -494,10 +498,10 @@ export function AuthPostureCard({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-small font-semibold text-secondary-ink">
-                    Prerequisites to switch to IdP-Only
+                    Prerequisites to switch to SSO-only
                   </h3>
                   <Chip tone={effective.canDisableLocalAuth ? 'good' : 'warn'}>
-                    {effective.canDisableLocalAuth ? 'Ready for IdP-Only' : 'Action required'}
+                    {effective.canDisableLocalAuth ? 'Ready for SSO-only' : 'Action required'}
                   </Chip>
                 </div>
                 <ul className="mt-3 divide-y divide-line">
@@ -545,7 +549,7 @@ export function AuthPostureCard({
                           data-testid="btn-posture-test-sso"
                           className="ledger-btn-secondary ledger-btn-sm shrink-0"
                         >
-                          Test SSO Sign-In
+                          Test live SSO
                           <ArrowUpRight className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
                         </a>
                       ) : null}
@@ -591,7 +595,7 @@ export function AuthPostureCard({
                   </dl>
                   <p className="text-caption text-mid">
                     {unlinkedUsersCount > 0 || unlinkedDevicesCount > 0
-                      ? 'Switching to IdP-Only revokes local browser sessions and asks unlinked workstations to re-enroll via corporate SSO. Spend history and budgets stay intact.'
+                      ? 'Switching to SSO-only revokes local browser sessions and prompts unlinked devices to re-enroll via corporate SSO. Spend history and budgets stay intact.'
                       : 'No unlinked local-only users or devices will be disrupted. Spend history and budgets stay intact.'}
                   </p>
                   {unlinkedUsersSample.length > 0 ? (
@@ -622,7 +626,7 @@ export function AuthPostureCard({
       {/* Disable Platform Auth Confirmation Modal */}
       {confirmDisableOpen ? (
         <Dialog
-          title="Disable Platform Auth and switch to IdP-Only?"
+          title="Switch to SSO-only?"
           icon={Lock}
           tone="warn"
           size="lg"
@@ -646,7 +650,7 @@ export function AuthPostureCard({
                 onClick={() => void handleConfirmDisableLocalAuth()}
                 className="ledger-btn-primary"
               >
-                {updatingPosture ? 'Switching to IdP-Only…' : 'Disable Platform Auth'}
+                {updatingPosture ? 'Switching to SSO-only…' : 'Switch to SSO-only'}
               </button>
             </>
           }
@@ -675,7 +679,7 @@ export function AuthPostureCard({
                   <dd className="text-caption text-mid">Active browser sessions revoked immediately</dd>
                 </div>
                 <div className="rounded-lg border border-line bg-card px-3 py-2">
-                  <dt className="text-caption text-muted">Unlinked workstation devices</dt>
+                  <dt className="text-caption text-muted">Unlinked devices</dt>
                   <dd className="font-mono-tabular text-body font-semibold text-ink">
                     {countOf(unlinkedDevicesCount, 'device', 'devices')}
                   </dd>
@@ -719,9 +723,8 @@ export function AuthPostureCard({
             </Notice>
 
             <p className="text-caption text-muted">
-              Emergency recovery: during an IdP outage, an SRE can set{' '}
-              <code className="font-code text-ink">ALLOW_BOOTSTRAP_RECOVERY=true</code> to enable
-              audited break-glass sign-in at <code className="font-code text-ink">/login?breakglass=1</code>.
+              During an identity provider outage, a platform administrator can enable audited
+              emergency recovery in deployment configuration.
             </p>
           </div>
         </Dialog>
@@ -730,7 +733,7 @@ export function AuthPostureCard({
       {/* Re-enable Platform Auth Confirmation Modal */}
       {confirmReenableOpen ? (
         <Dialog
-          title="Re-enable Platform Auth (Hybrid mode)?"
+          title="Re-enable platform sign-in?"
           icon={RotateCcw}
           tone="blue"
           busy={updatingPosture}
@@ -753,7 +756,7 @@ export function AuthPostureCard({
                 onClick={() => void handleConfirmReenableLocalAuth()}
                 className="ledger-btn-primary"
               >
-                {updatingPosture ? 'Updating…' : 'Re-enable Platform Auth'}
+                {updatingPosture ? 'Updating…' : 'Re-enable platform sign-in'}
               </button>
             </>
           }
@@ -766,7 +769,7 @@ export function AuthPostureCard({
             ) : null}
             <p className="text-body text-mid">
               Platform email and password sign-in will work alongside your corporate identity
-              providers again (Hybrid mode). This change is recorded in the admin audit log.
+              providers again in hybrid mode. This change is recorded in the audit log.
             </p>
           </div>
         </Dialog>
@@ -777,12 +780,14 @@ export function AuthPostureCard({
 
 function BreakGlassChip({ active }: { active: boolean }) {
   return (
-    <div data-testid="auth-posture-breakglass-status" className="flex flex-wrap items-center gap-2">
+    <div data-testid="auth-posture-breakglass-status" className="flex flex-wrap items-center gap-1.5">
       <Chip tone={active ? 'warn' : 'plain'} icon={active ? ShieldAlert : Lock}>
-        {active
-          ? 'Break-glass active — /login?breakglass=1 enabled'
-          : 'Break-glass off — SRE sets ALLOW_BOOTSTRAP_RECOVERY=true during an IdP outage'}
+        {active ? 'Emergency recovery: Active' : 'Emergency recovery: Off'}
       </Chip>
+      <InfoButton
+        label="About emergency recovery"
+        text="Platform operators can enable audited emergency recovery in deployment configuration during an identity provider outage."
+      />
     </div>
   );
 }

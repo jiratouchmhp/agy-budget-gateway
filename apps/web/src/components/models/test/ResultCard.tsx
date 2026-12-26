@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { computeCostBreakdown, describeSecurityFinding, describeTestCost, type EnforcementScope, type ModelCatalogEntry } from '@agy/shared';
 import { MessageSquareText, RefreshCw } from 'lucide-react';
 import { Link } from '../../../router';
-import { formatDisplayCurrency, formatLatency, formatTokens } from '../../../utils/format';
+import { formatDisplayCurrency, formatLatency, formatTokens, pluralize } from '../../../utils/format';
 import { BudgetDecisionTag, ModelArmorVerdictTag, StatusTag } from '../../StatusTag';
 import type { TopUpDrawerTarget } from '../../TopUpDrawer';
 import { colorFor } from '../../ui/colors';
@@ -70,7 +70,7 @@ export function ResultCard({
 
   if (!outcome && !answer && !running) {
     return (
-      <Card span={7} wide icon={MessageSquareText} title="Answer" testId="model-test-result-card">
+      <Card span={7} wide icon={MessageSquareText} title="Model response" testId="model-test-result-card">
         <div data-testid="sim-stream-output" className="grid flex-1 place-content-center">
           <EmptyArt scene="chart" title="No test yet" />
         </div>
@@ -119,9 +119,9 @@ export function ResultCard({
       icon={MessageSquareText}
       title={
         !outcome
-          ? 'Answer'
+          ? 'Model response'
           : outcome.wasDowngraded
-            ? `${modelDisplayName(models, outcome.requestedModel)}, answered by ${modelDisplayName(models, outcome.servedModel)}`
+            ? `${modelDisplayName(models, outcome.requestedModel)} → ${modelDisplayName(models, outcome.servedModel)} (downgraded)`
             : modelDisplayName(models, outcome.servedModel)
       }
       finding={parts ? describeTestCost(parts.map((p) => ({ label: p.label, usd: p.value }))) : null}
@@ -131,7 +131,7 @@ export function ResultCard({
             <BudgetDecisionTag decision={outcome.budgetAction} httpStatus={outcome.httpStatus} />
             {outcome.traceId ? (
               <button type="button" id="sim-inspect-trace-btn" data-testid="sim-inspect-trace-btn" onClick={() => onTrace(outcome)} className={linkClass}>
-                Where the time went
+                Inspect trace
               </button>
             ) : null}
           </span>
@@ -149,7 +149,7 @@ export function ResultCard({
             answer
           ) : outcome && stopped ? (
             <>
-              <span className="font-semibold text-bad">Not sent. This budget is full: {charged}.</span>
+              <span className="font-semibold text-bad">Blocked: {charged} budget cap reached.</span>
               {outcome.errorMessage ? <span className="mt-2 block text-small text-muted">{outcome.errorMessage}</span> : null}
             </>
           ) : outcome?.errorMessage ? (
@@ -157,10 +157,10 @@ export function ResultCard({
           ) : running ? (
             <span className="inline-flex items-center gap-2 text-mid">
               <RefreshCw className="size-4 animate-spin text-plot" aria-hidden="true" />
-              Waiting for the answer…
+              Waiting for response…
             </span>
           ) : (
-            <span className="text-muted">The answer was empty.</span>
+            <span className="text-muted">Empty response.</span>
           )}
         </div>
         {outcome?.errorMessage && answer ? <p className="mt-2 text-small text-bad">{outcome.errorMessage}</p> : null}
@@ -175,9 +175,9 @@ export function ResultCard({
                 </>
               ) : null}
             </Figure>
-            <Figure label="Speed" value={formatLatency(outcome.latencyMs)}>
+            <Figure label="Latency" value={formatLatency(outcome.latencyMs)}>
               <p className="mt-1 text-small text-mid">
-                {perSecond ? `${perSecond.toLocaleString('en-US')} tokens a second` : `${formatTokens(written)} tokens written`}
+                {perSecond ? `${perSecond.toLocaleString('en-US')} tokens/sec` : `${formatTokens(written)} output tokens`}
               </p>
             </Figure>
             <div className="min-w-0">
@@ -185,12 +185,12 @@ export function ResultCard({
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                 <ModelArmorVerdictTag verdict={outcome.modelArmorVerdict} />
                 {outcome.detectedFindings.map((f) => (
-                  <StatusTag key={f} label={describeSecurityFinding(f).shortLabel.replace(/^Masked /, '')} tone="alert" />
+                  <StatusTag key={f} label={describeSecurityFinding(f).shortLabel} tone="alert" />
                 ))}
               </div>
               <p className="mt-2 text-small text-mid">
-                {formatTokens(outcome.usage.inputTokens)} read
-                {outcome.usage.cachedInputTokens > 0 ? `, ${formatTokens(outcome.usage.cachedInputTokens)} from cache` : ''}
+                {formatTokens(outcome.usage.inputTokens)} input tokens
+                {outcome.usage.cachedInputTokens > 0 ? `, ${formatTokens(outcome.usage.cachedInputTokens)} cached` : ''}
               </p>
             </div>
           </div>
@@ -198,7 +198,7 @@ export function ResultCard({
 
         {outcome?.modelArmorVerdict === 'MASKED' && outcome.redactedPrompt ? (
           <div className="mt-4 rounded-xl bg-warn-soft px-3.5 py-3 text-small">
-            <p className="font-semibold text-warn">What the model saw</p>
+            <p className="font-semibold text-warn">Masked prompt sent to model</p>
             <p className="mt-1 font-code text-caption break-words text-ink">{outcome.redactedPrompt}</p>
           </div>
         ) : null}
@@ -206,12 +206,12 @@ export function ResultCard({
         {outcome ? (
           <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line pt-3 text-small">
             <span className="text-muted">
-              {stopped ? 'Stopped by' : 'Charged to'} <span className="font-medium text-ink">{charged}</span>
+              {stopped ? 'Blocked by' : 'Charged to'} <span className="font-medium text-ink">{charged}</span>
             </span>
             {stopped ? (
               <>
                 <button type="button" id="sim-emergency-topup-btn" data-testid="sim-emergency-topup-btn" onClick={grant} className="ledger-btn-secondary">
-                  Grant extra budget
+                  Grant budget top-up
                 </button>
                 <Link to={{ page: 'inbox', params: { kind: 'request' } }} data-testid="sim-jump-topups-btn" className={linkClass}>
                   Open budget requests
@@ -220,7 +220,7 @@ export function ResultCard({
             ) : null}
             {headers.length > 0 ? (
               <button type="button" id="sim-toggle-headers" aria-expanded={showHeaders} onClick={() => setShowHeaders((v) => !v)} className={`ml-auto ${linkClass}`}>
-                {showHeaders ? 'Hide headers' : `Show ${headers.length} headers`}
+                {showHeaders ? 'Hide headers' : `Show ${pluralize(headers.length, 'header')}`}
               </button>
             ) : null}
           </div>

@@ -24,18 +24,22 @@ export function ApproveDialog({ item, onClose, onDecided }: { item: InboxItem; o
       pushToast({
         variant: 'success',
         title: `Approved ${item.amountUsd === null ? 'the request' : formatMoney(item.amountUsd)} for ${item.scopeName ?? 'this request'}`,
-        description: 'The new cap is active now.',
+        description: 'The updated limit is now active.',
       });
       onClose();
       onDecided();
     } catch (err) {
       if (err instanceof ApiError && (err.status === 409 || err.status === 404)) {
-        pushToast({ variant: 'info', title: 'Someone else already decided this', description: 'The list is up to date again.' });
+        pushToast({
+          variant: 'info',
+          title: 'Already resolved',
+          description: 'Another administrator already acted on this request. The list has been refreshed.',
+        });
         onClose();
         onDecided();
         return;
       }
-      pushToast({ variant: 'error', title: 'Approval did not go through', description: err instanceof Error ? err.message : 'Try again in a moment.' });
+      pushToast({ variant: 'error', title: 'Approval failed', description: err instanceof Error ? err.message : 'Please try again.' });
       setBusy(false);
     }
   }

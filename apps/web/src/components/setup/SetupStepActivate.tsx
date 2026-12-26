@@ -47,8 +47,8 @@ export function SetupStepActivate({
       {local ? (
         <Card
           icon={UserPlus}
-          title="Add your first people"
-          finding="Platform sign-in is active. You can also invite people or connect Google Workspace, Entra ID, Okta, or SAML 2.0 later."
+          title="Add initial users"
+          finding="Platform sign-in is active. You can also invite users or connect Google Workspace, Microsoft Entra ID, Okta, or SAML 2.0 later."
           action={<AddPersonButton people={people} />}
         >
           {people.rows.length > 0 ? <NewPeople people={people} teams={teams} withPassword /> : null}
@@ -63,11 +63,11 @@ export function SetupStepActivate({
               ? 'Roles are managed in this console — no directory group mapping is required to finish setup.'
               : `Mapped to **${ruleCount} ${ruleCount === 1 ? 'group rule' : 'group rules'}**.`
           }
-          info="SAML 2.0 creates or links accounts on first sign-in. You can also turn on SCIM push provisioning in Identity & Access."
+          info="SAML 2.0 provisions or links accounts on first sign-in. You can also enable SCIM provisioning in Identity and access."
         >
           <p className="text-small text-mid">
-            Finish setup to stay in Hybrid mode, then open <strong className="font-semibold text-ink">Identity &amp; Access</strong> to run a live{' '}
-            <strong className="font-semibold text-ink">Test SSO Sign-In</strong> before disabling platform passwords.
+            Finish setup to stay in hybrid mode, then open <strong className="font-semibold text-ink">Identity and access</strong> to run{' '}
+            <strong className="font-semibold text-ink">Test live SSO</strong> before disabling platform passwords.
           </p>
         </Card>
       ) : (
@@ -78,9 +78,9 @@ export function SetupStepActivate({
           finding={
             ruleCount === null
               ? 'Roles are managed in this console — no directory group mapping is required to finish setup.'
-              : `Brings in the members of **${ruleCount} mapped ${ruleCount === 1 ? 'group' : 'groups'}**.`
+              : `Imports members from **${ruleCount} mapped ${ruleCount === 1 ? 'group' : 'groups'}**.`
           }
-          info="People who left your directory lose access. After setup this runs by itself."
+          info="Users removed from your directory lose access automatically. After setup, directory sync runs automatically on schedule."
           action={
             <button
               type="button"
@@ -105,8 +105,8 @@ export function SetupStepActivate({
         <Disclosure
           testId="onboarding-exception-users-details"
           icon={UserPlus}
-          title="Add someone outside your directory"
-          finding={people.rows.length > 0 ? `${people.rows.length} not saved yet` : 'For a contractor or a backup account'}
+          title="Add directory exception"
+          finding={people.rows.length > 0 ? `${people.rows.length} unsaved` : 'For contractors or backup accounts'}
         >
           <div className="space-y-3 px-[18px] pb-[18px]">
             <AddPersonButton people={people} />
@@ -150,7 +150,7 @@ export function SetupStepActivate({
           icon={KeyRound}
           tone="plain"
           title="Platform password transition"
-          info="Platform passwords remain active in Hybrid mode until an organization administrator completes a live SSO sign-in test so nobody is locked out."
+          info="Platform passwords remain active in hybrid mode until an organization administrator completes Test live SSO to prevent lockout."
         >
           <CheckRow
             id="onboarding-retire-bootstrap"
@@ -160,16 +160,16 @@ export function SetupStepActivate({
             detail={
               verified ? (
                 <span data-testid="onboarding-sso-verified-meta" className="block text-caption font-medium text-good">
-                  Corporate SSO proved by {verifiedEmail || 'an organization administrator'} on {formatDateTime(verifiedAt)}
+                  Corporate SSO verified by {verifiedEmail || 'an organization administrator'} on {formatDateTime(verifiedAt)}
                 </span>
               ) : (
                 <span className="block text-caption font-medium text-mid">
-                  Leave unchecked to finish in Hybrid mode, then run Test SSO Sign-In and switch to IdP-Only in Identity &amp; Access.
+                  Leave unchecked to finish in hybrid mode, then run Test live SSO and switch to SSO-only in Identity and access.
                 </span>
               )
             }
           >
-            Disable Platform Auth (switch to IdP-Only) when setup finishes
+            Switch to SSO-only when setup finishes
           </CheckRow>
         </Card>
       ) : null}

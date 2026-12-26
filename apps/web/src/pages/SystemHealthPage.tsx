@@ -74,13 +74,13 @@ export function SystemHealthPage() {
   const summaryLoad = useLoad(
     canLoadReliability ? `checks:${round}:${autoTick}` : null,
     () => getOpsHealthSummary(round > 0),
-    'The checks could not be completed.',
+    'Could not complete health checks.',
     true,
   );
   const hoursLoad = useLoad(
     canLoadReliability ? `hours:${round}:${autoTick}` : null,
     (signal) => getSeries(['outcomes_by_hour'], { range: '1d' }, signal),
-    'The last 24 hours could not be read.',
+    'Could not load 24-hour request history.',
     true,
   );
   const reliabilityLoad = useLoad(
@@ -96,7 +96,7 @@ export function SystemHealthPage() {
         },
         { signal },
       ),
-    'Reliability metrics could not be read.',
+    'Could not load reliability metrics.',
     true,
   );
 
@@ -104,10 +104,10 @@ export function SystemHealthPage() {
   const timeZone = tree?.organizations[0]?.policy.resetTimezone || 'UTC';
   const checking = summaryLoad.loading;
 
-  // A unit admin sees the hours and reliability metrics of their own unit, while checks are for the whole organization.
-  const where = isUnit ? ', your unit' : '';
+  // A business unit admin sees the hours and reliability metrics of their own business unit, while checks are for the whole organization.
+  const where = isUnit ? ' (business unit)' : '';
   const hours = hoursLoad.data?.outcomesByHour ?? null;
-  const hoursError = hoursLoad.error ?? (hoursLoad.data && !hours ? 'The last 24 hours could not be read.' : null);
+  const hoursError = hoursLoad.error ?? (hoursLoad.data && !hours ? 'Could not load 24-hour request history.' : null);
   const overall = summary ? (hours && !isUnit ? resultsFromSeries(hours) : resultsFromSummary(summary.slo24h)) : null;
   const results = hours ? resultsFromSeries(hours) : hoursError ? overall : null;
   const requests = overall ? totalOf(overall) : 0;
@@ -197,7 +197,7 @@ export function SystemHealthPage() {
             action={
               aboutService ? (
                 <button type="button" onClick={() => openService(aboutService)} className="ledger-btn-secondary">
-                  See the next step
+                  View remediation
                 </button>
               ) : undefined
             }
@@ -243,7 +243,7 @@ export function SystemHealthPage() {
               </>
             ) : (
               <Card span={7} wide label="Last 24 hours">
-                <EmptyArt title="No requests in the last 24 hours" detail="Results and response times appear here once people use a model." />
+                <EmptyArt title="No requests in the last 24 hours" detail="Request outcomes and latency metrics appear here once model traffic is recorded." />
               </Card>
             )}
             <ConnectionsCard summary={summary} />

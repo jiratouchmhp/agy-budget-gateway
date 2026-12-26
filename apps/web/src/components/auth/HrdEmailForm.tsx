@@ -36,7 +36,7 @@ export function HrdEmailForm({
     if (!trimmed || !trimmed.includes('@')) {
       setError(
         th
-          ? 'กรอกอีเมลที่ทำงานของคุณเพื่อเลือกผู้ให้บริการเข้าสู่ระบบ'
+          ? 'กรอกอีเมลทำงานของคุณเพื่อเลือกผู้ให้บริการเข้าสู่ระบบ'
           : 'Enter your work email address to continue.',
       );
       return;

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { IdpSourceConfig, UserIdentityLink, UserNode } from '@agy/shared';
 import { RefreshCw } from 'lucide-react';
 import { getUserIdentities, unlinkUserIdentity, type UserIdentitiesResponse } from '../../api/client';
-import { formatDisplayCurrency, formatIdpProviderLabel, formatRoleLabel, pluralize } from '../../utils/format';
+import { formatDisplayCurrency, formatIdpProviderLabel, formatRoleLabel } from '../../utils/format';
 import { PersonSpendSummary } from '../budgets/SpendTrendChart';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { UserStatusTag } from '../StatusTag';
@@ -38,8 +38,8 @@ export function UserIdentitiesDrawer({ user, onClose, ...rest }: UserIdentitiesD
     <SlideOverDrawer
       open={Boolean(user)}
       onClose={onClose}
-      title={user?.displayName ?? 'Person'}
-      subtitle={user ? 'Spend this month and sign-in accounts' : undefined}
+      title={user?.displayName ?? 'User'}
+      subtitle={user ? 'Monthly spend and linked accounts' : undefined}
       widthClass="max-w-xl"
       testId="user-identities-drawer"
       footer={
@@ -117,30 +117,30 @@ function PersonDetails({ user, sources, allTeamsFlat, canManageIdentity, onChang
 
       <FactList
         items={[
-          { label: 'Daily cap', value: user.dailyLimitUsd != null ? formatDisplayCurrency(user.dailyLimitUsd, { decimals: 2 }) : 'No daily cap' },
+          { label: 'Daily limit', value: user.dailyLimitUsd != null ? formatDisplayCurrency(user.dailyLimitUsd, { decimals: 2 }) : 'Uncapped' },
           { label: 'Active keys', value: user.activeKeyCount.toLocaleString('en-US') },
-          { label: 'Team and role come from', value: nameOf(decidingId) ?? user.authoritativeSourceName ?? decidingId ?? formatIdpProviderLabel(user.idpProvider) },
+          { label: 'Authoritative source', value: nameOf(decidingId) ?? user.authoritativeSourceName ?? decidingId ?? formatIdpProviderLabel(user.idpProvider) },
         ]}
       />
 
       <section>
         <div className="mb-2.5 flex items-center gap-1.5">
-          <h3 className="text-body font-semibold text-ink">{data ? pluralize(identities.length, 'sign-in account') : 'Sign-in accounts'}</h3>
-          <InfoButton label="About sign-in accounts" text="All accounts of one person share the same monthly and daily cap. Signing in another way never gives extra budget." />
+          <h3 className="text-body font-semibold text-ink">{data ? `Linked accounts (${identities.length})` : 'Linked accounts'}</h3>
+          <InfoButton label="About linked accounts" text="All linked accounts for a user share the same monthly and daily spending limits." />
           <button type="button" disabled={loading} onClick={() => void load()} className="ledger-btn-secondary ledger-btn-sm ml-auto">
             <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} aria-hidden="true" />
             Refresh
           </button>
         </div>
         {error ? (
-          <LoadError what="Sign-in accounts" detail={error} onRetry={() => void load()} />
+          <LoadError what="Linked accounts" detail={error} onRetry={() => void load()} />
         ) : !data ? (
           <div data-testid="user-identities-loading" aria-busy="true">
             <Skeleton className="h-28 w-full rounded-2xl" />
           </div>
         ) : identities.length === 0 ? (
           <div className="rounded-2xl border border-line">
-            <EmptyArt size="sm" scene="list" title="No company sign-in linked" detail="This person signs in with a local account." />
+            <EmptyArt size="sm" scene="list" title="No corporate identity linked" detail="This user signs in with a local account." />
           </div>
         ) : (
           <ul data-testid="user-identities-list" className="divide-y divide-line rounded-2xl border border-line">

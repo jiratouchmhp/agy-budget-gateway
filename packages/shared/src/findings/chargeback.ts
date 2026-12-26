@@ -19,29 +19,29 @@ export interface CostCentreOutlook {
   runsOutOn: string | null;
 }
 
-const WORDS = ['No', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'];
-const inWords = (n: number) => WORDS[n] ?? n.toLocaleString('en-US');
-
 const longDate = (dateKey: string): string =>
-  new Date(`${dateKey}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+  new Date(`${dateKey}T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
 
-/** Who is over the budget, and who is heading there. */
+/** Which cost centers are over budget or projected to exceed budget. */
 export function describeBudgets(rows: readonly CostCentreOutlook[]): Finding {
   const capped = rows.filter((r): r is CostCentreOutlook & { budgetUsd: number } => r.budgetUsd !== null && r.budgetUsd > 0);
   if (capped.length === 0) return null;
   const over = capped.filter((r) => r.spentUsd > r.budgetUsd);
   const will = capped.filter((r) => r.spentUsd <= r.budgetUsd && r.likelyUsd !== null && r.likelyUsd > r.budgetUsd);
   if (over.length > 0) {
-    return over.length === 1 ? `**${over[0].name}** is over budget.` : `**${inWords(over.length)}** are over budget.`;
+    return over.length === 1
+      ? `**${over[0].name}** is over budget.`
+      : `**${over.length.toLocaleString('en-US')} cost centers** are over budget.`;
   }
   if (will.length === 1) {
     const when = will[0].runsOutOn ? ` on ${longDate(will[0].runsOutOn)}` : ' by month end';
-    return `Inside budget today. **${will[0].name}** will likely go over${when}.`;
+    return `All within budget today; **${will[0].name}** is projected to exceed budget${when}.`;
   }
-  if (will.length > 1) return `Inside budget today. **${inWords(will.length)}** will likely go over by month end.`;
-  if (capped.length === 1) return `**${capped[0].name}** is inside budget.`;
-  if (capped.length === 2) return 'Both are inside budget.';
-  return `All ${inWords(capped.length).toLowerCase()} are inside budget.`;
+  if (will.length > 1) {
+    return `All within budget today; **${will.length.toLocaleString('en-US')} cost centers** are projected to exceed budget by month end.`;
+  }
+  if (capped.length === 1) return `**${capped[0].name}** is within budget.`;
+  return 'All cost centers are within budget.';
 }
 
 export function describeBillShare(rows: readonly { name: string; usd: number }[]): Finding {
@@ -49,12 +49,12 @@ export function describeBillShare(rows: readonly { name: string; usd: number }[]
   const total = positive.reduce((sum, r) => sum + r.usd, 0);
   if (rows.length < 2 || total <= 0) return null;
   const top = positive.reduce((a, b) => (b.usd > a.usd ? b : a));
-  if (positive.length === 1) return `**${top.name}** carries all of it.`;
+  if (positive.length === 1) return `**${top.name}** accounts for 100% of billable spend.`;
   const pct = Math.min(99, wholePercent(top.usd, total) ?? 0);
-  return `**${top.name}** carries ${pct}%.`;
+  return `**${top.name}** accounts for **${pct}%** of billable spend.`;
 }
 
-/** Who spends the largest share outside Google models, among those with at least 5% of the spend. */
+/** Which cost center spends the largest share on non-Google providers, among those with at least 5% of spend. */
 export function describeVendorMix(
   rows: readonly { name: string; totalUsd: number; vendors: readonly { provider: string; usd: number }[] }[],
 ): Finding {
@@ -69,8 +69,8 @@ export function describeVendorMix(
   if (shares.length === 0) return null;
   const top = shares.reduce((a, b) => (b.pct > a.pct ? b : a));
   if (!anyNonGoogle) return 'All spend is on Google models.';
-  if (top.pct < 1) return 'Almost all spend is on Google models.';
+  if (top.pct < 1) return 'Over 99% of spend is on Google models.';
   return shares.length === 1
-    ? `**${Math.round(top.pct)}%** is spent outside Google.`
-    : `**${top.name}** spends the most outside Google: ${Math.round(top.pct)}%.`;
+    ? `**${Math.round(top.pct)}%** of spend is on non-Google providers.`
+    : `**${top.name}** has the highest non-Google share at **${Math.round(top.pct)}%**.`;
 }

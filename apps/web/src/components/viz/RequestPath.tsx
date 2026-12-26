@@ -23,7 +23,7 @@ const MIN_NODE = 128;
 const SLOT = 186;
 const MIN_GAP = 12;
 
-const STATE_TEXT = { ok: 'Working', attention: 'Needs attention', off: 'Off' } as const;
+const STATE_TEXT = { ok: 'Healthy', attention: 'Degraded', off: 'Disabled' } as const;
 
 /** The stops a request passes, in order. Scrolls sideways when the screen is narrow. */
 export function RequestPath({ steps, live = false, height = 100, ...frame }: RequestPathProps) {

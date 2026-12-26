@@ -21,7 +21,7 @@ export function PolicyModels({ form }: { form: PolicyForm }) {
               !restrictModels ? 'bg-card text-ink shadow-xs' : 'text-muted hover:text-ink'
             }`}
           >
-            Use parent’s list
+            Inherit from parent
           </button>
           <button
             type="button"
@@ -77,7 +77,7 @@ export function PolicyModels({ form }: { form: PolicyForm }) {
               }
               className="ledger-btn-secondary ledger-btn-sm"
             >
-              Cheaper models only
+              Economy models only
             </button>
             <button
               type="button"
@@ -118,7 +118,7 @@ export function PolicyModels({ form }: { form: PolicyForm }) {
                   </span>
                   {blockedByAncestors ? (
                     <span className="shrink-0 text-caption font-medium text-status-alert">
-                      Blocked above
+                      Restricted by parent
                     </span>
                   ) : (
                     <span className="shrink-0 text-caption text-muted">
@@ -150,7 +150,7 @@ export function PolicyModels({ form }: { form: PolicyForm }) {
         ) : null}
         {enabledCatalogModels.length > 0 && effectiveAllowedModelIds.length === 0 ? (
           <p className="text-small font-medium text-status-blocked">
-            No models overlap with the parent list. All requests will be stopped until at
+            No models overlap with the parent allowlist. All requests will be blocked until at
             least one model is shared.
           </p>
         ) : null}

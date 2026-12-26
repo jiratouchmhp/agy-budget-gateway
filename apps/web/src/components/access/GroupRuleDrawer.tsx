@@ -134,7 +134,7 @@ export function GroupRuleDrawer({
       open={target !== null}
       onClose={() => !saving && onClose()}
       title={rule ? `Edit ${rule.idpGroupName}` : 'Add group rule'}
-      subtitle="People in this group get a team and a role."
+      subtitle="Assigns team membership and role to users in this group."
       testId="add-mapping-drawer"
       footer={
         <>
@@ -165,14 +165,14 @@ export function GroupRuleDrawer({
           <SelectField
             id="map-source"
             testId="map-source"
-            label="Sign-in source"
+            label="Identity provider"
             value={form.sourceId}
             onChange={(sourceId) => {
               const source = sources.find((s) => s.sourceId === sourceId);
               set({ sourceId, ...(source && !rule ? { provider: source.provider } : {}) });
             }}
             options={[
-              { value: '', label: 'Any source of this kind' },
+              { value: '', label: 'Any provider of this type' },
               ...sources
                 .filter((s) => !rule || s.provider === rule.idpProvider)
                 .map((s) => ({ value: s.sourceId, label: `${s.name} (${formatIdpProviderLabel(s.provider)})` })),
@@ -181,15 +181,15 @@ export function GroupRuleDrawer({
         ) : null}
         <SelectField
           id="map-provider"
-          label="Kind"
+          label="Provider type"
           disabled={Boolean(rule) || Boolean(form.sourceId)}
           value={isLocalProvider(form.provider) ? 'standalone_local' : form.provider}
           onChange={(provider) => set({ provider: provider as IdpProvider })}
           options={[
             { value: 'gcp_cloud_identity', label: 'Google Cloud Identity' },
             { value: 'entra_id', label: 'Microsoft Entra ID' },
-            { value: 'generic_oidc', label: 'Company sign-in (OIDC)' },
-            ...(form.provider === 'saml_sso' ? [{ value: 'saml_sso', label: 'SAML 2.0 sign-in' }] : []),
+            { value: 'generic_oidc', label: 'OpenID Connect (OIDC)' },
+            ...(form.provider === 'saml_sso' ? [{ value: 'saml_sso', label: 'SAML 2.0' }] : []),
             { value: 'standalone_local', label: 'Local accounts' },
           ]}
         />
@@ -211,7 +211,7 @@ export function GroupRuleDrawer({
         <Field
           id="map-group-name"
           testId="map-group-name"
-          label="Name to show"
+          label="Display name"
           required
           placeholder="e.g. Platform SRE"
           value={form.groupName}
@@ -220,7 +220,7 @@ export function GroupRuleDrawer({
         <div className="grid gap-4 sm:grid-cols-2">
           <SelectField
             id="map-bu"
-            label="Unit"
+            label="Business unit"
             required
             value={form.buId}
             onChange={(buId) => set({ buId, teamId: businessUnits.find((b) => b.buId === buId)?.teams[0]?.teamId ?? '' })}
@@ -244,7 +244,7 @@ export function GroupRuleDrawer({
           <Field
             id="map-priority"
             label="Priority"
-            hint="The lowest number wins."
+            hint="Lower numbers take precedence."
             type="number"
             look="figures"
             min={1}

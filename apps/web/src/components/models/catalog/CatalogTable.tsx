@@ -118,22 +118,22 @@ export function CatalogTable({
     }
     if (!canManage) return items;
     if (lifecycle === 'draft') {
-      items.push({ id: 'verify', label: 'Run the check to turn it on', onSelect: () => onOpen(m.modelId) });
+      items.push({ id: 'verify', label: 'Verify and publish', onSelect: () => onOpen(m.modelId) });
     } else {
       if (lifecycle === 'pilot') {
         items.push({
           id: 'promote',
-          label: needsVerificationBeforeEnable(m) ? 'Verify to open to everyone' : 'Open to everyone',
+          label: needsVerificationBeforeEnable(m) ? 'Verify to promote to all users' : 'Promote to all users',
           disabled: catalog.promotingId === m.modelId,
           onSelect: () => void catalog.promote(m),
         });
       }
       if (needsSync(m)) {
-        items.push({ id: 'sync', label: 'Send to the gateway', disabled: catalog.syncingId === m.modelId, onSelect: () => void catalog.sync(m) });
+        items.push({ id: 'sync', label: 'Sync to gateway', disabled: catalog.syncingId === m.modelId, onSelect: () => void catalog.sync(m) });
       }
       items.push({
         id: 'toggle',
-        label: m.enabled ? 'Turn off' : needsVerificationBeforeEnable(m) ? 'Verify to turn on' : 'Turn on',
+        label: m.enabled ? 'Disable' : needsVerificationBeforeEnable(m) ? 'Verify to enable' : 'Enable',
         disabled: catalog.switchingId === m.modelId,
         onSelect: () => void catalog.switchModel(m),
       });
@@ -147,15 +147,15 @@ export function CatalogTable({
       <thead>
         <tr>
           <Th>Model</Th>
-          <Th>1M tokens: in, cached, out</Th>
+          <Th>Price / 1M tokens (in · cached · out)</Th>
           <Th className="w-[13%]">Share of spend</Th>
           <Th align="right" className={WIDE_ONLY}>
             Spend
           </Th>
-          <Th>From cache</Th>
-          <Th>For</Th>
+          <Th>Cache hit rate</Th>
+          <Th>Access</Th>
           <Th>Connection</Th>
-          <Th>On</Th>
+          <Th>Status</Th>
           <Th aria-label="Actions" />
         </tr>
       </thead>
@@ -167,8 +167,8 @@ export function CatalogTable({
           const waiting = usage === null && !usageError;
           const blank = <span className="text-muted">{waiting ? '…' : usageError ? '–' : '0%'}</span>;
           const switches = [
-            lowBudget ? `Low budget: ${lowBudget}` : null,
-            onError.length > 0 ? `On error: ${onError.join(', then ')}` : null,
+            lowBudget ? `Downgrade: ${lowBudget}` : null,
+            onError.length > 0 ? `Failover: ${onError.join(' → ')}` : null,
           ].filter(Boolean);
           return (
             <tr
@@ -243,7 +243,7 @@ export function CatalogTable({
                 </span>
                 {switches.length > 0 ? (
                   <span title={switches.join('. ')} className="mt-0.5 block max-w-[104px] truncate min-[1380px]:max-w-[150px] text-caption text-muted">
-                    {lowBudget ? `Then ${lowBudget}` : `On error ${onError[0]}`}
+                    {lowBudget ? `Downgrade: ${lowBudget}` : `Failover: ${onError[0]}`}
                   </span>
                 ) : null}
               </td>

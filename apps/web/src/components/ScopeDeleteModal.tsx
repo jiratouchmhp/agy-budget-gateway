@@ -73,7 +73,7 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
           title: `Deleted business unit "${target.bu.name}"`,
           description:
             movedParts.length > 0
-              ? `Moved ${movedParts.join(' and ')} to the chosen unit.`
+              ? `Moved ${movedParts.join(' and ')} to the selected business unit.`
               : 'Its monthly cap was removed and past spend records were kept.',
         });
       } else if (target.kind === 'team') {
@@ -90,7 +90,7 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
           title: `Deleted team "${target.team.name}"`,
           description:
             movedParts.length > 0
-              ? `Moved ${movedParts.join(' and ')} to the chosen team.`
+              ? `Moved ${movedParts.join(' and ')} to the selected team.`
               : 'Its monthly cap was removed and past spend records were kept.',
         });
       } else {
@@ -100,11 +100,11 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
         if (res.devicesRevoked) revokedParts.push(pluralize(res.devicesRevoked, 'device'));
         pushToast({
           variant: 'success',
-          title: `Removed ${target.user.displayName} permanently`,
+          title: `Deleted ${target.user.displayName} permanently`,
           description:
             revokedParts.length > 0
-              ? `Revoked ${revokedParts.join(' and ')}. Past spend and audit records were kept.`
-              : 'Account removed. Past spend and audit records were kept.',
+              ? `Revoked ${revokedParts.join(' and ')}. Historical spend and audit records were kept.`
+              : 'Account deleted. Historical spend and audit records were kept.',
         });
       }
       onDeleted();
@@ -121,14 +121,14 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
       ? `Delete "${target.bu.name}"?`
       : target.kind === 'team'
         ? `Delete "${target.team.name}"?`
-        : `Remove ${target.user.displayName} permanently?`;
+        : `Delete ${target.user.displayName} permanently?`;
 
   const confirmLabel =
     target.kind === 'bu'
       ? 'Delete business unit'
       : target.kind === 'team'
         ? 'Delete team'
-        : 'Remove permanently';
+        : 'Delete permanently';
 
   return (
     <Dialog
@@ -156,7 +156,7 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
             onClick={() => void handleConfirm()}
             className="ledger-btn-danger"
           >
-            {deleting ? 'Removing…' : confirmLabel}
+            {deleting ? 'Deleting…' : confirmLabel}
           </button>
         </>
       }
@@ -210,25 +210,25 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
                   </select>
                 ) : (
                   <p className="text-small text-status-alert">
-                    No other active business unit is available. Add another unit before deleting
-                    this one.
+                    No other active business unit is available. Add another business unit before
+                    deleting this one.
                   </p>
                 )}
               </div>
             ) : null}
 
             <div className="space-y-1.5 border-t border-line pt-3 text-small text-mid">
-              <p>What happens if you delete this unit:</p>
+              <p>Deleting this business unit will:</p>
               <ul className="list-disc space-y-1 pl-5">
-                <li>Its monthly budget cap is removed right away.</li>
+                <li>Remove its monthly budget cap immediately.</li>
                 {unitNeedsReassign ? (
                   <li>
-                    Its {pluralize(target.bu.teamCount, 'team')} and{' '}
-                    {pluralize(target.bu.userCount, 'person', 'people')} move to the unit you chose
-                    above.
+                    Move its {pluralize(target.bu.teamCount, 'team')} and{' '}
+                    {pluralize(target.bu.userCount, 'person', 'people')} to the selected business
+                    unit above.
                   </li>
                 ) : null}
-                <li>Past spend records and audit log entries are kept.</li>
+                <li>Retain historical spend records and audit log entries.</li>
               </ul>
             </div>
           </>
@@ -279,16 +279,16 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
             </div>
 
             <div className="space-y-1.5 border-t border-line pt-3 text-small text-mid">
-              <p>What happens if you delete this team:</p>
+              <p>Deleting this team will:</p>
               <ul className="list-disc space-y-1 pl-5">
-                <li>Its monthly budget cap is removed right away.</li>
+                <li>Remove its monthly budget cap immediately.</li>
                 {reassignId ? (
                   <li>
-                    Its {pluralize(target.team.userCount, 'person', 'people')} and any sign-in group
-                    rules move to the team you chose above.
+                    Move its {pluralize(target.team.userCount, 'person', 'people')} and any sign-in
+                    group rules to the selected team above.
                   </li>
                 ) : null}
-                <li>Past spend records and audit log entries are kept.</li>
+                <li>Retain historical spend records and audit log entries.</li>
               </ul>
             </div>
           </>
@@ -308,9 +308,9 @@ export function ScopeDeleteModal({ target, onClose, onDeleted }: ScopeDeleteModa
                   deleted.
                 </li>
                 <li>
-                  If you may need to restore access later, mark them as left the company instead.
+                  If you may need to restore access later, suspend or offboard the account instead.
                 </li>
-                <li>Past spend records and audit log entries are kept.</li>
+                <li>Historical spend records and audit log entries are retained.</li>
               </ul>
             </div>
           </>

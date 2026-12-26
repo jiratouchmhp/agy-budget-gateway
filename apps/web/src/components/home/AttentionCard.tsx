@@ -44,7 +44,7 @@ export function AttentionCard({
       finding={counts ? describeWaiting(counts.all, inbox.data?.urgent ?? 0) : null}
       action={
         <Link to={{ page: 'inbox' }} className={linkClass}>
-          {counts && counts.all > 0 ? 'See all' : 'Open inbox'}
+          {counts && counts.all > 0 ? 'View all' : 'Open inbox'}
         </Link>
       }
       testId="home-attention-card"
@@ -59,10 +59,10 @@ export function AttentionCard({
           ))}
         </div>
       ) : items.length === 0 ? (
-        <EmptyArt size="sm" scene="done" title="Nothing is waiting for you" detail="Requests, limits, unusual spend and security findings show up here." />
+        <EmptyArt size="sm" scene="done" title="No pending items" detail="Budget requests, limit alerts, spend anomalies, and security findings appear here." />
       ) : (
         <>
-          <SplitBar label="Waiting by kind" parts={kindParts(counts)} height={8} />
+          <SplitBar label="Pending items by category" parts={kindParts(counts)} height={8} />
           <ul className="mt-2 divide-y divide-line">
             {items.map((item) => (
               <li key={item.id} className="flex items-center gap-3 py-2.5">
@@ -81,7 +81,7 @@ export function AttentionCard({
                   </button>
                 ) : (
                   <Link to={{ page: 'inbox', params: { item: item.id } }} className="ledger-btn-secondary ledger-btn-sm shrink-0">
-                    {item.kind === 'security' || item.kind === 'access' ? 'Open' : 'Review'}
+                    Review
                   </Link>
                 )}
               </li>

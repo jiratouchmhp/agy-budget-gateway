@@ -67,8 +67,8 @@ export function RevokeDeviceDialog({
       }
     >
       <p className="text-body text-mid">
-        <strong className="font-semibold text-ink">{device.deviceName}</strong> ({device.userEmail}) loses access at once. To
-        connect it again, its owner has to sign in from it again.
+        <strong className="font-semibold text-ink">{device.deviceName}</strong> ({device.userEmail}) will lose access immediately.
+        The user must sign in again on this device to re-enroll it.
       </p>
     </Dialog>
   );

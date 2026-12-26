@@ -34,7 +34,7 @@ function ConnectionCard() {
       testId="gateway-zero-exposure-broker-card"
       title="Connection"
       finding={describeConnections({ token: card.value.broker, certificate, staticKey })}
-      info="With short-lived tokens a laptop signs in once and renews a token that is tied to it, so no permanent key is stored. Device certificates are set up with your deployment."
+      info="With short-lived tokens, a workstation signs in once and renews device-bound tokens automatically without storing a permanent key. Device certificates are configured in deployment settings."
       onSave={() =>
         void card.submit(() => ({ deploymentProfile: profile, zeroExposureBrokerEnabled: card.value.broker }), 'Connection saved')
       }
@@ -52,14 +52,14 @@ function ConnectionCard() {
                 testId: 'profile-mode-enterprise',
                 icon: Building2,
                 label: 'Enterprise',
-                hint: 'Company sign-in and managed installers. Static keys are possible.',
+                hint: 'Corporate SSO and managed device bundles. Static keys optional.',
               },
               {
                 id: 'government_citizen',
                 testId: 'profile-mode-government_citizen',
                 icon: IdCard,
                 label: 'Citizen-safe',
-                hint: 'One-click set-up and national ID sign-in. Static keys are hidden.',
+                hint: 'One-click setup and national ID sign-in. Static keys hidden.',
               },
             ]}
           />
@@ -95,7 +95,7 @@ function ConnectionCard() {
           }}
           onClose={() => setAsking(false)}
         >
-          <p>Laptops can no longer be added or renew their token. Connected ones lose access when their current token ends.</p>
+          <p>Workstations will no longer be able to enroll or renew tokens. Connected workstations lose access when their current token expires.</p>
         </ConfirmDialog>
       ) : null}
     </SettingsCard>
@@ -116,16 +116,16 @@ function TokenLifeCard() {
     <SettingsCard
       state={card}
       icon={Timer}
-      title="Token life"
-      info="Laptops renew short-lived tokens automatically. A shorter life means a copied token is useful for less time."
+      title="Access token lifetime"
+      info="Workstations renew short-lived tokens automatically. Shorter lifetimes reduce exposure if a token is copied."
       onSave={() =>
         void card.submit(() => {
           if (!valid) throw new Invalid('Enter 300 to 3,600 seconds.');
           return { brokerAccessTokenTtlSeconds: Math.round(typed) };
-        }, 'Token life saved')
+        }, 'Token lifetime saved')
       }
       form={
-        <Field label="Seconds" htmlFor="ops-broker-ttl-seconds" hint="From 300 to 3,600. The usual value is 900.">
+        <Field label="Seconds" htmlFor="ops-broker-ttl-seconds" hint="300–3,600 seconds (default: 900).">
           <input
             id="ops-broker-ttl-seconds"
             data-testid="ops-broker-ttl-seconds"
@@ -146,7 +146,7 @@ function TokenLifeCard() {
           {card.editing ? (
             <input
               type="range"
-              aria-label="Token life"
+              aria-label="Access token lifetime"
               aria-valuetext={describeDuration(shown)}
               min={TTL.min}
               max={TTL.max}
@@ -197,26 +197,26 @@ function LaptopRulesCard() {
     <SettingsCard
       state={card}
       icon={UserCheck}
-      title="Per person"
-      finding={`Max **${saved.max}** each`}
-      info="Adding one more laptop signs out the oldest. Antigravity only stops other tools from using a laptop's token. One grant per person compares the protected national ID at sign-in, so nobody gets two budgets with two email addresses."
+      title="Device and access limits"
+      finding={`Up to **${saved.max}** ${Number(saved.max) === 1 ? 'device' : 'devices'} per user`}
+      info='Adding another device signs out the oldest one. "Antigravity only" prevents other clients from using a workstation token. "One grant per person" deduplicates verified national IDs at sign-in so users cannot claim multiple grants with different email addresses.'
       facts={[
         { label: 'Antigravity only', value: <OnOff on={saved.antigravityOnly} /> },
         { label: 'One grant per person', value: <OnOff on={saved.onePerson} /> },
       ]}
       onSave={() =>
         void card.submit(() => {
-          if (!valid) throw new Invalid('Enter 1 to 10 laptops.');
+          if (!valid) throw new Invalid('Enter between 1 and 10 devices.');
           return {
             maxDevicesPerUser: typed,
             enforceAntigravityClientOnly: card.value.antigravityOnly,
             requireCitizenIdDedup: card.value.onePerson,
           };
-        }, 'Rules per person saved')
+        }, 'Device limits saved')
       }
       form={
         <>
-          <Field label="Laptops per person" htmlFor="ops-max-devices-per-user" hint="From 1 to 10">
+          <Field label="Max devices per user" htmlFor="ops-max-devices-per-user" hint="1 to 10">
             <input
               id="ops-max-devices-per-user"
               data-testid="ops-max-devices-per-user"
@@ -282,22 +282,22 @@ function ClientVersionCard() {
       testId="ops-min-client-version-card"
       title="Client version"
       finding={saved ? 'Minimum set' : 'Any version'}
-      info="Someone with an older version is asked to update before their laptop connects again."
+      info="Users running an older client version will be prompted to update before reconnecting."
       facts={[
-        { label: 'Oldest allowed', value: saved ? <Code>{saved}</Code> : 'Any' },
+        { label: 'Minimum version', value: saved ? <Code>{saved}</Code> : 'Any' },
         { label: 'Latest', value: latest ? <Code>{latest}</Code> : 'Unknown' },
       ]}
       onSave={() =>
-        void card.submit(() => ({ minClientVersion: version || null }), version ? `Oldest version set to ${version}` : 'Every version may connect')
+        void card.submit(() => ({ minClientVersion: version || null }), version ? `Minimum client version set to ${version}` : 'All client versions allowed')
       }
       form={
-        <Field label="Oldest version allowed" htmlFor="ops-min-client-version" hint="Leave empty to allow any version.">
+        <Field label="Minimum client version" htmlFor="ops-min-client-version" hint="Leave blank to allow all client versions.">
           <input
             id="ops-min-client-version"
             data-testid="ops-min-client-version"
             type="text"
             maxLength={64}
-            placeholder={latest ? `For example ${latest}` : 'For example 1.2.0'}
+            placeholder={latest ? `e.g., ${latest}` : 'e.g., 1.2.0'}
             value={card.value.version}
             onChange={(e) => card.set({ version: e.target.value })}
             className="ledger-input font-code"

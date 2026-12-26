@@ -158,7 +158,7 @@ export async function evaluateAuthPostureReadiness(
     blockers.push({
       code: 'NO_ENABLED_EXTERNAL_IDP',
       message:
-        'Connect and enable at least one external OIDC or SAML 2.0 identity provider before disabling Platform Auth.',
+        'Connect and enable at least one external OIDC or SAML 2.0 SSO provider before disabling platform sign-in.',
       severity: 'error',
     });
   }
@@ -168,23 +168,25 @@ export async function evaluateAuthPostureReadiness(
       blockers.push({
         code: 'SSO_ADMIN_UNVERIFIED',
         message:
-          'Complete a real interactive SSO sign-in as an organization administrator on an enabled external IdP before disabling Platform Auth.',
+          'Complete an interactive SSO sign-in as an organization administrator on an enabled external SSO provider before disabling platform sign-in.',
         severity: 'error',
       });
     } else if (validVerifiedAdminSources.length === 0) {
       blockers.push({
         code: 'ORG_ADMIN_GROUP_MAPPING_REQUIRED',
         message:
-          'Add at least one org_admin group mapping on a verified IdP source when using idp_group_mapped role management.',
+          'Map at least one directory group to the Organization admin role on a verified SSO provider when using directory-managed roles.',
         severity: 'error',
       });
     }
   }
 
   if (unlinkedSummary.unlinkedLocalUsersCount > 0) {
+    const userCount = unlinkedSummary.unlinkedLocalUsersCount;
+    const deviceCount = unlinkedSummary.unlinkedLocalDeviceCount;
     blockers.push({
       code: 'UNLINKED_LOCAL_USERS_IMPACT',
-      message: `${unlinkedSummary.unlinkedLocalUsersCount} local-only user(s) and ${unlinkedSummary.unlinkedLocalDeviceCount} active workstation(s) will be signed out immediately and must re-authenticate via corporate SSO.`,
+      message: `${userCount} local-only ${userCount === 1 ? 'user' : 'users'} and ${deviceCount} active ${deviceCount === 1 ? 'device' : 'devices'} will be signed out immediately and must re-authenticate via corporate SSO.`,
       severity: 'warning',
     });
   }
@@ -375,7 +377,7 @@ export async function validateIdpConfigPostureSafety(
       code: 'SSO_ADMIN_UNVERIFIED',
       error:
         firstError?.message ??
-        'Cannot disable Platform Auth until an org_admin completes a verified SSO login on an enabled external IdP.',
+        'Cannot disable platform sign-in until an organization administrator completes a verified SSO login on an enabled external SSO provider.',
       blockers: readinessAfterPatch.blockers,
     };
   }
@@ -393,7 +395,7 @@ export async function validateIdpConfigPostureSafety(
       statusCode: 409,
       code: 'LAST_ACTIVE_IDP_REQUIRED',
       error:
-        'Cannot convert to local or deconfigure the last active external identity provider while Platform Auth is disabled. Re-enable Platform Auth or configure another active external IdP first.',
+        'Cannot convert to local or deconfigure the last active external SSO provider while platform sign-in is disabled. Re-enable platform sign-in or configure another active external SSO provider first.',
       blockers: readinessAfterPatch.blockers,
     };
   }
@@ -427,7 +429,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
     if (services.config.authMode === 'gcp_identity' && input.localAuthEnabled === true) {
       return reply.code(409).send({
-        error: 'Platform password authentication cannot be enabled while AUTH_MODE=gcp_identity.',
+        error: 'Local password sign-in cannot be enabled while Google Cloud IAP authentication is enforced.',
         code: 'IAP_ENFORCED',
       });
     }
@@ -446,7 +448,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       return reply.code(409).send({
         error:
           firstError?.message ??
-          'Cannot disable Platform Auth until an org_admin completes a verified SSO login on an enabled external IdP.',
+          'Cannot disable platform sign-in until an organization administrator completes a verified SSO login on an enabled external SSO provider.',
         code: firstError?.code ?? 'SSO_ADMIN_UNVERIFIED',
         blockers: readinessBefore.blockers,
       });
@@ -463,7 +465,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       if (targetLocalAuthEnabled || readinessBefore.enabledExternalSourceCount !== 1) {
         return reply.code(400).send({
           error:
-            'Automatic SSO redirect requires IdP-Only mode (Platform Auth disabled) with exactly one enabled external identity provider.',
+            'Automatic SSO redirect requires SSO-only mode (platform sign-in disabled) with exactly one enabled external SSO provider.',
           code: 'AUTO_REDIRECT_REQUIRES_SINGLE_IDP',
         });
       }
@@ -710,7 +712,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
           if (otherActiveExternal.length === 0) {
             return reply.code(409).send({
               error:
-                'Cannot disable, convert to local, or deconfigure the last active external identity provider while Platform Auth is disabled. Re-enable Platform Auth or configure another active external IdP first.',
+                'Cannot disable, convert to local, or deconfigure the last active external SSO provider while platform sign-in is disabled. Re-enable platform sign-in or configure another active external SSO provider first.',
               code: 'LAST_ACTIVE_IDP_REQUIRED',
             });
           }
@@ -883,7 +885,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         if (remainingExternalActive.length === 0) {
           return reply.code(409).send({
             error:
-              'Cannot delete the last enabled external identity provider while Platform Auth is disabled. Re-enable Platform Auth or connect another external IdP first.',
+              'Cannot delete the last enabled external SSO provider while platform sign-in is disabled. Re-enable platform sign-in or connect another external SSO provider first.',
             code: 'LAST_ACTIVE_IDP_REQUIRED',
           });
         }
@@ -1066,7 +1068,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
     if (wantsEnableLocalAuth && services.config.authMode === 'gcp_identity') {
       return reply.code(409).send({
-        error: 'Platform password authentication cannot be enabled while AUTH_MODE=gcp_identity.',
+        error: 'Local password sign-in cannot be enabled while Google Cloud IAP authentication is enforced.',
         code: 'IAP_ENFORCED',
       });
     }
@@ -1107,7 +1109,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       if (nextLocalAuthEnabled || readiness.enabledExternalSourceCount !== 1) {
         return reply.code(400).send({
           error:
-            'Automatic SSO redirect requires IdP-Only mode (Platform Auth disabled) with exactly one enabled external identity provider.',
+            'Automatic SSO redirect requires SSO-only mode (platform sign-in disabled) with exactly one enabled external SSO provider.',
           code: 'AUTO_REDIRECT_REQUIRES_SINGLE_IDP',
         });
       }
@@ -1176,7 +1178,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     ];
     if (authUser && !allowedRoles.includes(authUser.role)) {
       return reply.code(403).send({
-        error: `Insufficient role '${authUser.role}' for GET /api/v1/roles/matrix`,
+        error: 'Your role does not have permission to view the roles and permissions matrix.',
         code: 'FORBIDDEN_ROLE',
       });
     }
@@ -1192,11 +1194,11 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
     const currentUserRole: UserRole = authUser?.role ?? 'org_admin';
     let scopedActiveUsers = activeUsers;
-    let scopeLabel = 'Full Organization';
+    let scopeLabel = 'Full organization';
     if (authUser?.role === 'bu_admin') {
       scopedActiveUsers = activeUsers.filter((u) => u.buId === authUser.buId);
       const buName = bus.find((b) => b.buId === authUser.buId)?.name ?? authUser.buId;
-      scopeLabel = `Business Unit: ${buName}`;
+      scopeLabel = `Business unit: ${buName}`;
     } else if (authUser?.role === 'team_manager') {
       scopedActiveUsers = activeUsers.filter((u) => u.teamId === authUser.teamId);
       const teamName = teams.find((t) => t.teamId === authUser.teamId)?.name ?? authUser.teamId;
@@ -1326,7 +1328,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       const currentTeam = await services.repo.getTeam(existing.teamId);
       if (currentTeam && currentTeam.buId !== targetBu.buId) {
         return reply.code(400).send({
-          error: `Cannot assign buId '${targetBu.buId}' while mapping targets team '${currentTeam.teamId}' (belongs to '${currentTeam.buId}'). Reassign teamId as well.`,
+          error: 'Selected business unit does not match the target team. Update the team assignment as well.',
           code: 'BU_TEAM_MISMATCH',
         });
       }
@@ -1806,8 +1808,8 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
           targetType: 'user',
           targetId: user.userId,
           summary: firstDeleteError
-            ? `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s) (${input.reason}; partialFailure during LiteLLM key deletion)`
-            : `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s) (${input.reason})`,
+            ? `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} ${revokedKeys.length === 1 ? 'key' : 'keys'} and ${revokedDevices.length} ${revokedDevices.length === 1 ? 'device' : 'devices'} (${input.reason}; partial failure during gateway key deletion)`
+            : `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} ${revokedKeys.length === 1 ? 'key' : 'keys'} and ${revokedDevices.length} ${revokedDevices.length === 1 ? 'device' : 'devices'} (${input.reason})`,
           before: { status: user.status, statusSource: user.statusSource ?? 'idp' },
           after: {
             status: updatedUser?.status ?? nextStatus,

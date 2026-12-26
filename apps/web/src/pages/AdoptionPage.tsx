@@ -143,7 +143,7 @@ export function AdoptionPage() {
         {
           id: 'usage-csv',
           label: 'Download adoption CSV',
-          hint: 'Spend, active people, and adoption by unit or team',
+          hint: 'Spend, active users, and adoption rate by business unit or team',
           href: buildUsageExportCsvUrl({ scopeType, scopeId, range, month, from, to }),
         },
       ];
@@ -183,7 +183,7 @@ export function AdoptionPage() {
   return (
     <div className="space-y-5" data-testid="adoption-page">
       <PageBar
-        title="Adoption and value"
+        title="Adoption"
         scope="all"
         scopeLabel={scopeLabel}
         actions={exportItems.length > 0 ? <MenuButton label="Export" items={exportItems} testId="adoption-export-menu" /> : undefined}
@@ -191,7 +191,7 @@ export function AdoptionPage() {
       <ViewTabs page="adoption" views={views} active={tools ? 'tools' : 'people'} params={carried} />
 
       {shown.error && !shown.data ? (
-        <LoadError what={tools ? 'Tool use' : 'Adoption and value'} detail={shown.error} onRetry={shown.reload} />
+        <LoadError what={tools ? 'Tool usage' : 'Adoption data'} detail={shown.error} onRetry={shown.reload} />
       ) : tools && toolUse.data ? (
         <div aria-busy={toolUse.loading} className={toolUse.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
           <ToolsView

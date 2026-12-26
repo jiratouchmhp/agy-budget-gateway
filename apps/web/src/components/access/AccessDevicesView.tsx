@@ -27,7 +27,7 @@ const STATUSES = [
   { value: 'all', label: 'All statuses' },
 ] as const;
 
-const SEEN = { day: 'Under a day', week: '1 to 7 days', month: '8 to 30 days', older: 'Longer' } as const;
+const SEEN = { day: '< 24 hours', week: '1–7 days', month: '8–30 days', older: 'Over 30 days' } as const;
 
 const toStatus = (raw: string | undefined): Status => (raw === 'revoked' || raw === 'all' ? raw : 'active');
 
@@ -50,21 +50,21 @@ function DeviceCharts({ summary }: { summary: AccessSummaryState }) {
         ) : (
           <>
             <GaugeChart
-              label={`Laptops on version ${main?.version ?? ''}`}
+              label={`Devices on version ${main?.version ?? ''}`}
               height={others.length > 0 ? 126 : 172}
               value={mainPct}
               color="var(--viz-1)"
               centre={
                 <>
                   <b className="block text-title font-semibold text-secondary-ink">{mainPct}%</b>
-                  <span className="text-caption text-muted">{main?.version ? `on ${main.version}` : 'did not report it'}</span>
+                  <span className="text-caption text-muted">{main?.version ? `on ${main.version}` : 'version unreported'}</span>
                 </>
               }
             />
             {others.length > 0 ? (
               <BarList
                 className="mt-2"
-                label="Laptops on other versions"
+                label="Devices on other versions"
                 items={[
                   ...top.map((v) => ({
                     id: v.version || 'unknown',
@@ -89,10 +89,10 @@ function DeviceCharts({ summary }: { summary: AccessSummaryState }) {
           <Skeleton className="h-[200px] w-full" />
         ) : (
           <ColumnChart
-            label="Laptops by when they were last seen"
+            label="Devices by last activity"
             height={214}
             x={seen.map((s) => SEEN[s.lastSeen])}
-            series={[{ id: 'devices', label: 'Laptops', values: seen.map((s) => s.count), color: 'var(--viz-1)' }]}
+            series={[{ id: 'devices', label: 'Devices', values: seen.map((s) => s.count), color: 'var(--viz-1)' }]}
             format={formatCount}
             topLabels
             track
@@ -134,7 +134,7 @@ export function AccessDevicesView() {
     getBrokerDevices({ status, search: query || undefined, page, pageSize: place.size }, { signal: stop.signal })
       .then(setData)
       .catch((err) => {
-        if (!stop.signal.aborted) setError(err instanceof Error ? err.message : 'Unable to load laptops');
+        if (!stop.signal.aborted) setError(err instanceof Error ? err.message : 'Unable to load devices.');
       })
       .finally(() => {
         if (!stop.signal.aborted) setBusy(false);
@@ -164,24 +164,24 @@ export function AccessDevicesView() {
           </>
         )}
 
-        <Card span={12} flush label="Laptops" testId="enrolled-devices-admin-panel">
+        <Card span={12} flush label="Devices" testId="enrolled-devices-admin-panel">
           <Toolbar
             end={
               <>
                 {data ? (
                   <span className="font-mono-tabular text-small text-muted">
-                    {data.total.toLocaleString('en-US')} {data.total === 1 ? 'laptop' : 'laptops'}
+                    {data.total.toLocaleString('en-US')} {data.total === 1 ? 'device' : 'devices'}
                   </span>
                 ) : null}
-                <RefreshButton id="devices-refresh-btn" label="Refresh laptops" busy={busy} onClick={reload} />
+                <RefreshButton id="devices-refresh-btn" label="Refresh devices" busy={busy} onClick={reload} />
               </>
             }
           >
             <SearchField
               id="devices-search-input"
               testId="devices-search-input"
-              label="Search laptops by person, device name or system"
-              placeholder="Search person, device, system"
+              label="Search devices by user, device name, or system"
+              placeholder="Search user, device, system"
               clearLabel="Clear device search"
               className="w-full sm:w-72"
               value={search}
@@ -190,7 +190,7 @@ export function AccessDevicesView() {
             <FilterSelect
               id="devices-status-filter"
               testId="devices-status-filter"
-              label="Filter laptops by status"
+              label="Filter devices by status"
               value={status}
               onChange={(next) => setParams({ status: next === 'active' ? undefined : next }, { replace: true })}
               options={STATUSES}
@@ -211,7 +211,7 @@ export function AccessDevicesView() {
 
           {error ? (
             <div className="px-[18px] pb-[18px]">
-              <LoadError what="Laptops" detail={error} onRetry={reload} />
+              <LoadError what="Devices" detail={error} onRetry={reload} />
             </div>
           ) : !data ? (
             <div className="px-[18px] pb-[18px]" aria-busy="true">
@@ -221,16 +221,16 @@ export function AccessDevicesView() {
             <EmptyArt
               className="border-t border-line"
               scene={filtered ? 'search' : 'list'}
-              title={filtered ? 'No laptops match these filters' : 'No laptops yet'}
-              detail={filtered ? undefined : 'A laptop appears here after its owner signs in from the app.'}
+              title={filtered ? 'No devices match these filters' : 'No devices enrolled'}
+              detail={filtered ? undefined : 'Devices appear here once users sign in from a client.'}
               action={
                 filtered ? (
                   <button type="button" onClick={showAll} className="ledger-btn-secondary">
-                    Show all laptops
+                    Show all devices
                   </button>
                 ) : canSeeInstallers ? (
                   <Link to={{ page: 'settings', view: 'distribution' }} className="ledger-btn-secondary">
-                    Get the installer
+                    Download installer
                   </Link>
                 ) : undefined
               }
@@ -238,7 +238,7 @@ export function AccessDevicesView() {
           ) : (
             <Table
               bare
-              label="Laptops"
+              label="Devices"
               minWidth={820}
               footer={
                 data.total > place.size || page > 1 ? (
@@ -247,7 +247,7 @@ export function AccessDevicesView() {
                     pageSize={data.pageSize}
                     total={data.total}
                     totalPages={data.totalPages}
-                    itemLabel="laptops"
+                    itemLabel="devices"
                     onPageChange={(next) => setPlace((p) => ({ ...p, page: next, of: filters }))}
                     onPageSizeChange={(size) => setPlace({ page: 1, size, of: filters })}
                   />
@@ -256,8 +256,8 @@ export function AccessDevicesView() {
             >
               <thead>
                 <tr>
-                  <Th>Person</Th>
-                  <Th>Laptop</Th>
+                  <Th>User</Th>
+                  <Th>Device</Th>
                   <Th>System</Th>
                   <Th>Last seen</Th>
                   <Th align="right">Action</Th>
@@ -341,7 +341,7 @@ export function AccessDevicesView() {
             pushToast({ variant: 'success', title: `Revoked ${device.deviceName}`, description: `${device.userEmail} can no longer use it.` });
             reload();
           }}
-          onFailed={(message) => pushToast({ variant: 'error', title: 'Could not revoke the laptop', description: message })}
+          onFailed={(message) => pushToast({ variant: 'error', title: 'Could not revoke device', description: message })}
         />
       ) : null}
     </div>

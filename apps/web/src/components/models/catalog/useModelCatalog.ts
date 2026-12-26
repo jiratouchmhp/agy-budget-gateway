@@ -213,8 +213,8 @@ export function useModelCatalog(
       await updateModel(m.modelId, { enabled: !m.enabled }, force ? { force: true } : undefined);
       pushToast({
         variant: 'success',
-        title: `${m.displayName} turned ${m.enabled ? 'off' : 'on'}`,
-        description: 'The gateway follows within 15 seconds.',
+        title: `${m.displayName} ${m.enabled ? 'disabled' : 'enabled'}`,
+        description: 'Gateway routing updates within 15 seconds.',
       });
       await reload();
     } catch (err) {
@@ -223,7 +223,7 @@ export function useModelCatalog(
       } else {
         pushToast({
           variant: 'error',
-          title: 'Could not change the model',
+          title: 'Could not update model',
           description: err instanceof Error ? err.message : 'Please try again.',
         });
       }
@@ -237,15 +237,15 @@ export function useModelCatalog(
     setSyncingId(m.modelId);
     try {
       await syncModelToGateway(m.modelId);
-      pushToast({ variant: 'success', title: `Sent ${m.displayName} to the gateway` });
+      pushToast({ variant: 'success', title: `Synced ${m.displayName} to gateway` });
       await reload();
     } catch (err) {
       const needsKey = err instanceof ApiError && err.code === 'API_KEY_REQUIRED_FOR_SYNC';
       pushToast({
         variant: needsKey ? 'warning' : 'error',
-        title: needsKey ? 'Provider key needed first' : 'Could not send the model to the gateway',
+        title: needsKey ? 'Provider key required' : 'Could not sync model to gateway',
         description: needsKey
-          ? 'Open the model drawer or Provider keys to supply or rotate the key.'
+          ? 'Open the model drawer or provider keys to supply or rotate the key.'
           : err instanceof Error
             ? err.message
             : 'Please try again.',
@@ -271,7 +271,7 @@ export function useModelCatalog(
     const failed = drifted.length - sent;
     pushToast({
       variant: failed === 0 ? 'success' : 'warning',
-      title: failed === 0 ? `Sent ${pluralize(sent, 'model')} to the gateway` : `Sent ${sent}, ${failed} could not be sent`,
+      title: failed === 0 ? `Synced ${pluralize(sent, 'model')} to gateway` : `Synced ${sent} of ${drifted.length} models (${failed} failed)`,
     });
     await reload();
   }
@@ -290,12 +290,12 @@ export function useModelCatalog(
     setPromotingId(m.modelId);
     try {
       await promoteModelLifecycle(m.modelId, { lifecycleStatus: 'active' });
-      pushToast({ variant: 'success', title: `${m.displayName} is now available to everyone` });
+      pushToast({ variant: 'success', title: `${m.displayName} promoted to all users` });
       await reload();
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Could not open the model to everyone',
+        title: 'Could not promote model to all users',
         description: err instanceof Error ? err.message : 'Please try again.',
       });
     } finally {

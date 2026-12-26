@@ -23,17 +23,17 @@ type Status = HealthComponent['status'];
 
 /** The name of each service, its icon and what it is for. */
 const SERVICES: Partial<Record<HealthComponent['id'], { label: string; icon: LucideIcon; purpose: string }>> = {
-  postgres: { label: 'Database', icon: Database, purpose: 'Keeps people, budgets, settings and the audit log.' },
-  redis: { label: 'Budget cache', icon: Zap, purpose: 'Checks every request against its budget in a few milliseconds.' },
-  gateway: { label: 'Gateway', icon: Cpu, purpose: 'Receives requests from laptops and passes them on to the models.' },
-  bigquery_finops: { label: 'Usage warehouse', icon: ChartColumn, purpose: 'Keeps one record per request, for costs and reports.' },
-  bigquery_soc: { label: 'Audit records', icon: ScrollText, purpose: 'Keeps security findings without the sensitive values.' },
-  cloud_trace: { label: 'Traces', icon: Activity, purpose: 'Shows how long each step of a request took.' },
-  model_armor: { label: 'Prompt protection', icon: ShieldCheck, purpose: 'Model Armor looks for attacks and sensitive data in prompts.' },
-  idp_sync: { label: 'Directory sync', icon: Users, purpose: 'Takes over people and groups from your sign-in provider.' },
-  provider_credentials: { label: 'Provider keys', icon: KeyRound, purpose: 'Keys for models that run outside Google Cloud.' },
-  scheduled_checks: { label: 'Scheduled checks', icon: CalendarCheck2, purpose: 'Look for unusual spend and send alerts every hour.' },
-  alert_delivery: { label: 'Alert email', icon: Bell, purpose: 'Tells people by email when a budget gets close to its cap.' },
+  postgres: { label: 'Database', icon: Database, purpose: 'Stores users, budgets, settings, and audit logs.' },
+  redis: { label: 'Budget cache', icon: Zap, purpose: 'Evaluates every request against its budget within milliseconds.' },
+  gateway: { label: 'Gateway', icon: Cpu, purpose: 'Routes workstation requests to configured models.' },
+  bigquery_finops: { label: 'Usage warehouse', icon: ChartColumn, purpose: 'Stores one record per request for cost tracking and reporting.' },
+  bigquery_soc: { label: 'Audit records', icon: ScrollText, purpose: 'Stores security findings without raw sensitive values.' },
+  cloud_trace: { label: 'Traces', icon: Activity, purpose: 'Captures end-to-end timing for each request stage.' },
+  model_armor: { label: 'Prompt protection', icon: ShieldCheck, purpose: 'Screens prompts for prompt injection and sensitive data.' },
+  idp_sync: { label: 'Directory sync', icon: Users, purpose: 'Syncs users and groups from your identity provider.' },
+  provider_credentials: { label: 'Provider keys', icon: KeyRound, purpose: 'Credentials for models hosted outside Google Cloud.' },
+  scheduled_checks: { label: 'Scheduled checks', icon: CalendarCheck2, purpose: 'Detects unusual spend and dispatches hourly alerts.' },
+  alert_delivery: { label: 'Alert email', icon: Bell, purpose: 'Sends email alerts when budgets approach their thresholds.' },
 };
 
 export function serviceInfo(comp: Pick<HealthComponent, 'id'> & { label?: string }) {
@@ -41,9 +41,9 @@ export function serviceInfo(comp: Pick<HealthComponent, 'id'> & { label?: string
 }
 
 export const STATUS_WORDS: Record<Status, { label: string; tone: Tone; dot: string }> = {
-  healthy: { label: 'Working', tone: 'good', dot: 'var(--good-fill)' },
+  healthy: { label: 'Healthy', tone: 'good', dot: 'var(--good-fill)' },
   degraded: { label: 'Needs attention', tone: 'warn', dot: 'var(--warn-fill)' },
-  needs_access: { label: 'Check needs access', tone: 'warn', dot: 'var(--warn-fill)' },
+  needs_access: { label: 'Missing permission', tone: 'warn', dot: 'var(--warn-fill)' },
   down: { label: 'Not responding', tone: 'bad', dot: 'var(--bad-fill)' },
   unconfigured: { label: 'Off', tone: 'plain', dot: 'var(--line-strong)' },
 };
@@ -55,44 +55,44 @@ export function tileText(comp: HealthComponent, status: Status, timeZone: string
   const last = /\d{4}-\d{2}-\d{2}T[\d:.]+Z/.exec(comp.detail ?? '');
   if (last && (comp.id === 'idp_sync' || comp.id === 'scheduled_checks')) return formatHumanDateTime(last[0], timeZone);
   if (comp.id === 'redis') return 'In memory';
-  return 'Working';
+  return 'Healthy';
 }
 
-/** What to do when a service is not simply working. Null when there is nothing to do. */
+/** What to do when a service is not simply healthy. Null when there is nothing to do. */
 export function nextStep(comp: HealthComponent, status: Status): string | null {
   if (status === 'healthy') return null;
   if (status === 'needs_access') {
     return comp.missingRole
-      ? `In Google Cloud, give the console’s service account the role ${comp.missingRole.name}. Then run the checks again.`
-      : 'Check that the console runs with its own service account. Then run the checks again.';
+      ? `In Google Cloud, grant the console service account the ${comp.missingRole.name} role, then re-run checks.`
+      : 'Verify that the console runs under its own service account, then re-run checks.';
   }
   switch (comp.id) {
     case 'postgres':
-      return 'Check that the database is running and that the console may reach it. Then run the checks again.';
+      return 'Verify that the database is running and reachable from the console, then re-run checks.';
     case 'redis':
       return status === 'down'
-        ? 'Check that the cache is running and that the console and the gateway may reach it.'
-        : 'This usually passes within a minute. Run the checks again.';
+        ? 'Verify that the budget cache is running and reachable from both the console and gateway.'
+        : 'This typically resolves within a minute. Re-run checks to confirm.';
     case 'gateway':
       return status === 'down'
-        ? 'Check that the gateway service is running and look at its logs.'
-        : 'Set the address of a gateway in the deployment to send real requests.';
+        ? 'Verify that the gateway service is running and inspect its logs.'
+        : 'Configure the gateway URL in deployment settings to route live requests.';
     case 'cloud_trace':
-      return status === 'unconfigured' ? 'Set the Google Cloud project in the deployment.' : 'Check that the Cloud Trace API is on and that the console may use it.';
+      return status === 'unconfigured' ? 'Configure the Google Cloud project in deployment settings.' : 'Verify that the Cloud Trace API is enabled and the console service account has access to it.';
     case 'scheduled_checks':
-      return 'Create or turn on the hourly job of this deployment. Then run the checks again.';
+      return 'Create or enable the hourly monitoring schedule for this deployment, then re-run checks.';
     case 'alert_delivery':
-      return 'Set up a mail server and choose who gets the alerts.';
+      return 'Configure a mail server and add alert recipients in notification settings.';
     case 'model_armor':
-      return 'Choose a Model Armor template for this deployment and turn protection on in Guardrails.';
+      return 'Configure a Model Armor template for this deployment and enable prompt protection in Guardrails.';
     case 'idp_sync':
       return status === 'degraded'
-        ? 'Check the directory reader permission and run a dry-run sync in Sign-in settings to restore automatic updates.'
-        : 'Connect your sign-in provider to keep people and groups up to date.';
+        ? 'Verify directory reader permissions and run a dry-run sync in Sign-in settings to restore automatic updates.'
+        : 'Connect your identity provider to keep users and groups in sync.';
     case 'provider_credentials':
-      return 'Replace the keys that have expired.';
+      return 'Rotate expired provider keys.';
     default:
-      return status === 'unconfigured' ? 'Connect a BigQuery table when you want longer history.' : 'Check that the table exists and that the console may read it.';
+      return status === 'unconfigured' ? 'Configure an external usage warehouse in Settings for long-term history.' : 'Verify that the table exists and the console service account can read it.';
   }
 }
 
@@ -128,7 +128,7 @@ export function formatComponentDetail(comp: HealthComponent, timeZone: string): 
 
   if (id === 'gateway') {
     if (comp.status === 'unconfigured') {
-      return 'Running in local stand-in mode. No live model gateway is connected.';
+      return 'Running in local simulation mode. No live gateway is connected.';
     }
     if (comp.status === 'healthy') {
       const countMatch = /\((\d+)\s+models?\s+served\)/i.exec(raw);
@@ -136,26 +136,26 @@ export function formatComponentDetail(comp: HealthComponent, timeZone: string): 
         ? `Reachable and serving ${pluralize(Number(countMatch[1]), 'model')}.`
         : 'Reachable and serving requests.';
     }
-    return 'The gateway does not answer, so requests cannot reach a model.';
+    return 'The gateway is not responding, so requests cannot reach a model.';
   }
 
   if (id === 'bigquery_finops') {
     if (comp.status === 'unconfigured') {
-      return 'Usage is kept in the console database. That is fine for a small or local setup.';
+      return 'Usage is stored in the console database. Suitable for small or local deployments.';
     }
     return cleanServerText(raw, timeZone);
   }
 
   if (id === 'bigquery_soc') {
     if (comp.status === 'unconfigured') {
-      return 'Security findings are kept in the console database.';
+      return 'Security findings are stored in the console database.';
     }
     return cleanServerText(raw, timeZone);
   }
 
   if (id === 'cloud_trace') {
     if (comp.status === 'unconfigured') {
-      return 'Request traces are not collected, because no Google Cloud project is set.';
+      return 'Request traces are not collected because no Google Cloud project is configured.';
     }
     return cleanServerText(raw, timeZone);
   }
@@ -163,14 +163,14 @@ export function formatComponentDetail(comp: HealthComponent, timeZone: string): 
   if (id === 'model_armor') {
     if (comp.status === 'unconfigured') {
       return /disabled/i.test(raw)
-        ? 'Turned off. Prompts are not checked for attacks or sensitive data.'
-        : 'Not set up. Prompts are not checked for attacks or sensitive data.';
+        ? 'Disabled. Prompts are not screened for attacks or sensitive data.'
+        : 'Not configured. Prompts are not screened for attacks or sensitive data.';
     }
     if (comp.status === 'needs_access') {
-      if (comp.workedLast24h === true) return 'The gateway checked prompts in the last 24 hours. Only the console cannot read the status.';
+      if (comp.workedLast24h === true) return 'Prompt screening ran in the last 24 hours, but the console lacks permission to read its live status.';
       return comp.workedLast24h === false
-        ? 'Some prompts were not checked in the last 24 hours, and the console may not read why.'
-        : 'The console may not read the status. This does not mean that prompts are not checked.';
+        ? 'Some prompts were not screened in the last 24 hours, and the console lacks permission to read diagnostic details.'
+        : 'The console lacks permission to read live status. Prompt screening may still be active.';
     }
     const stripped = raw.replace(/\s*\(mode=[^)]+\)\s*/gi, '').trim();
     return cleanServerText(stripped || raw, timeZone);
@@ -178,11 +178,11 @@ export function formatComponentDetail(comp: HealthComponent, timeZone: string): 
 
   if (id === 'idp_sync') {
     if (comp.status === 'unconfigured') {
-      return 'Using local accounts. External identity directory sync is not set up.';
+      return 'Using local accounts. External directory sync is not configured.';
     }
     return cleanServerText(
       raw
-        .replace(/\(running in jit_claims_only fallback mode\)/gi, '(updating roles only when people sign in)')
+        .replace(/\(running in jit_claims_only fallback mode\)/gi, '(updating roles only on sign-in)')
         .replace(/jit_claims_only/gi, 'sign-in only'),
       timeZone,
     );
@@ -220,15 +220,15 @@ export function actionLinkForComponent(
     case 'model_armor':
       return canViewSettings ? { label: 'Open Guardrails', to: { page: 'guardrails' } } : null;
     case 'idp_sync':
-      return canViewIdentity ? { label: 'Open Sign-in settings', to: { page: 'access' } } : null;
+      return canViewIdentity ? { label: 'Open sign-in settings', to: { page: 'access' } } : null;
     case 'provider_credentials':
       return canManageModels
-        ? { label: 'Open Provider keys', to: { page: 'models', view: 'credentials' } }
+        ? { label: 'Open provider keys', to: { page: 'models', view: 'credentials' } }
         : null;
     case 'bigquery_finops':
     case 'bigquery_soc':
       return canViewSettings
-        ? { label: 'Open Usage data', to: { page: 'settings', view: 'data' } }
+        ? { label: 'Open usage data', to: { page: 'settings', view: 'data' } }
         : null;
     default:
       return null;

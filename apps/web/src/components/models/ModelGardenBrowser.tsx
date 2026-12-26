@@ -212,7 +212,7 @@ function launchStageChip(stage?: ModelGardenLaunchStage): { label: string; tone:
     case 'PRIVATE_PREVIEW':
       return { label: 'Private preview', tone: 'warn' };
     case 'EXPERIMENTAL':
-      return { label: 'Exp', tone: 'warn' };
+      return { label: 'Experimental', tone: 'warn' };
     default:
       return null;
   }
@@ -221,7 +221,7 @@ function launchStageChip(stage?: ModelGardenLaunchStage): { label: string; tone:
 function pricingSourceLabel(source?: ModelGardenPreset['pricingSource']): string {
   switch (source) {
     case 'litellm_live':
-      return 'LiteLLM';
+      return 'Live';
     case 'catalog_override':
       return 'Catalog';
     default:
@@ -238,13 +238,13 @@ function gcpStatusBadge(status?: ModelGardenEnablementStatus): {
     case 'ready_1p':
       return { label: 'Ready (1P Google)', tone: 'blue', icon: Sparkles };
     case 'enabled':
-      return { label: 'Enabled in GCP', tone: 'blue', icon: CheckCircle2 };
+      return { label: 'Enabled in Google Cloud', tone: 'blue', icon: CheckCircle2 };
     case 'needs_data_sharing':
-      return { label: 'Needs Data Sharing', tone: 'warn', icon: ShieldAlert };
+      return { label: 'Needs data sharing', tone: 'warn', icon: ShieldAlert };
     case 'needs_eula':
       return { label: 'Needs EULA', tone: 'warn', icon: FileText };
     case 'needs_partner_service':
-      return { label: 'Needs GCP Enablement', tone: 'warn', icon: AlertTriangle };
+      return { label: 'Needs GCP enablement', tone: 'warn', icon: AlertTriangle };
     default:
       return { label: 'Check on activate', tone: 'plain', icon: Cloud };
   }
@@ -535,7 +535,7 @@ export function ModelGardenBrowser() {
                 </Chip>
               </span>
               {discovery?.pricingHintsSource === 'gateway_litellm' ? (
-                <Chip tone="blue">Live LiteLLM pricing</Chip>
+                <Chip tone="blue">Live gateway pricing</Chip>
               ) : null}
             </div>
             <p className="mt-0.5 text-small text-mid">
@@ -562,7 +562,7 @@ export function ModelGardenBrowser() {
               strokeWidth={1.75}
               aria-hidden="true"
             />
-            {refreshing ? 'Refreshing…' : 'Refresh from GCP'}
+            {refreshing ? 'Refreshing…' : 'Refresh from Vertex AI'}
           </button>
         </div>
       </section>
@@ -579,21 +579,21 @@ export function ModelGardenBrowser() {
           },
           {
             id: 'active' as GardenStatusFilter,
-            label: 'Active in Gateway',
+            label: 'Active in gateway',
             value: summaryCounts.active,
             sub: 'Routable for users now',
             tone: 'text-good',
           },
           {
             id: 'ready' as GardenStatusFilter,
-            label: 'Ready to Activate',
+            label: 'Ready to activate',
             value: summaryCounts.ready,
             sub: '1-click probe & enable',
             tone: 'text-plot',
           },
           {
             id: 'needs_enablement' as GardenStatusFilter,
-            label: 'Needs GCP Enablement',
+            label: 'Needs GCP enablement',
             value: summaryCounts.needsEnable,
             sub: 'EULA, partner API, or data sharing',
             tone: summaryCounts.needsEnable > 0 ? 'text-warn' : 'text-mid',
@@ -653,7 +653,7 @@ export function ModelGardenBrowser() {
           <p>{probeErrorBanner.detail}</p>
           {probeErrorBanner.remediation ? (
             <p className="mt-1 text-caption text-ink">
-              <span className="font-semibold">What to do: </span>
+              <span className="font-semibold">Recommended action: </span>
               {probeErrorBanner.remediation}
             </p>
           ) : null}
@@ -672,7 +672,7 @@ export function ModelGardenBrowser() {
               type="search"
               data-testid="garden-search-input"
               aria-label="Search Model Garden models"
-              placeholder="Search models, publishers, or regions"
+              placeholder="Search models or publishers…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="preline-search-soft pr-8 pl-8"
@@ -697,9 +697,9 @@ export function ModelGardenBrowser() {
             className="ledger-input w-auto min-w-[175px]"
           >
             <option value="all">All statuses</option>
-            <option value="active">Active in Gateway</option>
-            <option value="ready">Ready to Activate</option>
-            <option value="needs_enablement">Needs GCP Enablement</option>
+            <option value="active">Active in gateway</option>
+            <option value="ready">Ready to activate</option>
+            <option value="needs_enablement">Needs GCP enablement</option>
           </select>
 
           <select
@@ -827,7 +827,7 @@ export function ModelGardenBrowser() {
               <Th>Model</Th>
               <Th>Regions</Th>
               <Th>Price (1M tokens)</Th>
-              <Th>GCP &amp; Gateway status</Th>
+              <Th>Google Cloud &amp; gateway status</Th>
               <Th align="right">Actions</Th>
             </tr>
           </thead>
@@ -919,7 +919,7 @@ export function ModelGardenBrowser() {
                     <div className="flex flex-wrap items-center gap-1.5">
                       {activeEntry ? (
                         <Chip tone="good" icon={CheckCircle2}>
-                          Active in Gateway
+                          Active in gateway
                         </Chip>
                       ) : (
                         <Chip tone={gcpBadge.tone} icon={gcpBadge.icon}>
@@ -974,7 +974,7 @@ export function ModelGardenBrowser() {
                             onClick={() => void handleQuickActivate(preset)}
                             className="ledger-btn-primary ledger-btn-sm"
                           >
-                            {activating ? 'Testing…' : 'Test & Activate'}
+                            {activating ? 'Testing…' : 'Test and activate'}
                           </button>
                           <button
                             type="button"
@@ -1001,11 +1001,11 @@ export function ModelGardenBrowser() {
         <div className="rounded-2xl border border-line bg-card shadow-[var(--elevation-card)]">
           <EmptyArt
             scene={hasFilters ? 'search' : 'list'}
-            title={hasFilters ? 'No Model Garden model matches' : 'No Model Garden models discovered'}
+            title={hasFilters ? 'No matching Model Garden models' : 'No Model Garden models discovered'}
             detail={
               hasFilters
                 ? 'Try clearing filters or enabling preview and experimental models.'
-                : 'Click Refresh from GCP to query Vertex AI Model Garden.'
+                : 'Click Refresh from Vertex AI to query Vertex AI Model Garden.'
             }
             action={
               hasFilters ? (
@@ -1028,7 +1028,7 @@ export function ModelGardenBrowser() {
                   onClick={() => void loadAll(true)}
                   className="ledger-btn-secondary"
                 >
-                  Refresh from GCP
+                  Refresh from Vertex AI
                 </button>
               )
             }
@@ -1043,7 +1043,7 @@ export function ModelGardenBrowser() {
         onEnabled={async () => {
           await loadAll(true);
         }}
-        afterEnabledActionLabel="Test & Activate in Gateway"
+        afterEnabledActionLabel="Test and activate in gateway"
         onAfterEnabledAction={
           enableTarget
             ? async () => {

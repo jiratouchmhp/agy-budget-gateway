@@ -66,7 +66,7 @@ function timeSplit(spans: readonly TraceSpan[], totalMs: number) {
   // Steps that ran at the same time do not add up to the request, so they are not shown as parts of it.
   if (parts.length < 2 || known > totalMs * 1.02) return null;
   const rest = totalMs - known;
-  if (rest > totalMs * 0.01) parts.push({ id: 'rest', label: 'Between steps', value: rest, color: NEUTRAL_COLOR });
+  if (rest > totalMs * 0.01) parts.push({ id: 'rest', label: 'Overhead', value: rest, color: NEUTRAL_COLOR });
   return parts.map((p) => ({ ...p, display: formatLatency(p.value) }));
 }
 
@@ -80,10 +80,10 @@ function getServiceDisplayName(service: string): string {
       return 'Safety filter';
     case 'vertex-model-garden':
     case 'vertex-ai':
-      return 'Model host';
+      return 'Model endpoint';
     case 'tool-runtime':
     case 'agy-tool-runtime':
-      return 'Tool runner';
+      return 'Tool runtime';
     default:
       return service.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   }
@@ -91,7 +91,7 @@ function getServiceDisplayName(service: string): string {
 
 const ATTRIBUTE_LABELS: Record<string, string> = {
   'auth.mechanism': 'Sign-in method',
-  'enduser.id': 'Person',
+  'enduser.id': 'User',
   'enduser.email': 'Email',
   'gen_ai.system': 'Provider',
   'gen_ai.request.model': 'Requested model',
@@ -102,16 +102,16 @@ const ATTRIBUTE_LABELS: Record<string, string> = {
   'http.status_code': 'Response status',
   'budget.action': 'Budget decision',
   'budget.decision': 'Budget decision',
-  'budget.utilization_pct': 'Cap used',
+  'budget.utilization_pct': 'Limit used',
   'model_armor.verdict': 'Safety check',
   'model_armor.action': 'Safety action',
   'tool.name': 'Tool',
-  'tool.category': 'Tool kind',
+  'tool.category': 'Tool category',
   'tool.status': 'Tool result',
   'mcp.server': 'MCP server',
   request_id: 'Request ID',
-  user_id: 'Person',
-  bu_id: 'Unit',
+  user_id: 'User',
+  bu_id: 'Business unit',
   team_id: 'Team',
 };
 
@@ -143,7 +143,7 @@ function getTraceSource(source: TraceDetailResponse['source']): string {
     case 'bigquery_estimated':
       return 'Estimated';
     case 'bigquery':
-      return 'BigQuery';
+      return 'Audit archive';
     case 'sql':
       return 'Recorded log';
     default:
@@ -337,7 +337,7 @@ export function TraceWaterfallDrawer({
             {[
               { icon: Timer, label: 'Total time', value: formatLatency(trace.totalDurationMs) },
               { icon: ListTree, label: 'Steps', value: String(trace.spans.length) },
-              { icon: trace.source === 'cloud_trace' ? Clock : Database, label: 'Timing', value: getTraceSource(trace.source) },
+              { icon: trace.source === 'cloud_trace' ? Clock : Database, label: 'Source', value: getTraceSource(trace.source) },
             ].map((f) => (
               <div key={f.label} className="flex min-w-0 items-center gap-2.5 rounded-2xl border border-line bg-card p-3 shadow-[var(--elevation-card)]">
                 <IconTile icon={f.icon} className="max-sm:hidden" />
@@ -352,8 +352,8 @@ export function TraceWaterfallDrawer({
           </dl>
 
           {parts ? (
-            <section aria-label="Where the time went" className="rounded-2xl border border-line bg-card p-4 shadow-[var(--elevation-card)]">
-              <h3 className="text-body font-semibold text-secondary-ink">Where the time went</h3>
+            <section aria-label="Latency breakdown" className="rounded-2xl border border-line bg-card p-4 shadow-[var(--elevation-card)]">
+              <h3 className="text-body font-semibold text-secondary-ink">Latency breakdown</h3>
               {finding ? <Finding text={finding} /> : null}
               <SplitBar className="mt-3.5" height={26} label="Time by step" parts={parts} />
               <Legend className="mt-3" items={parts} />
@@ -453,7 +453,7 @@ export function TraceWaterfallDrawer({
           />
         </div>
       ) : (
-        <EmptyArt scene="list" title="No steps were recorded for this request" />
+        <EmptyArt scene="list" title="No trace spans recorded for this request" />
       )}
     </SlideOverDrawer>
   );

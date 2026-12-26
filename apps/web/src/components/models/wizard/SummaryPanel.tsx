@@ -8,13 +8,13 @@ import { Facts } from './parts';
 import type { ModelWizard } from './useModelWizard';
 
 export function accessLabel({ form }: ModelWizard): string {
-  if (form.lifecycleStatus === 'pilot') return `Pilot, ${pluralize(form.pilotTeamIds.length, 'team')}`;
-  return form.lifecycleStatus === 'active' ? 'Everyone' : 'Nobody yet, a draft';
+  if (form.lifecycleStatus === 'pilot') return `Pilot (${pluralize(form.pilotTeamIds.length, 'team')})`;
+  return form.lifecycleStatus === 'active' ? 'All users' : 'Draft (disabled)';
 }
 
 export function cheaperLabel({ form, existingModels }: ModelWizard): string {
   const id = form.downgradeTarget.trim();
-  if (!id) return 'the cheapest model';
+  if (!id) return 'Lowest-cost active model';
   return existingModels.find((m) => m.modelId === id)?.displayName ?? id;
 }
 
@@ -43,7 +43,7 @@ export function SummaryPanel({ wizard }: { wizard: ModelWizard }) {
   return (
     <aside
       data-testid="model-wizard-live-summary"
-      aria-label="The model so far"
+      aria-label="Model configuration summary"
       className="anim-rise overflow-hidden rounded-2xl border border-line bg-card shadow-[var(--elevation-card)] lg:sticky lg:top-0"
     >
       <div className="flex items-center gap-3 border-b border-line bg-paper px-4 py-3.5">
@@ -79,7 +79,7 @@ export function SummaryPanel({ wizard }: { wizard: ModelWizard }) {
       <div className="border-b border-line px-4 py-3">
         <div className="flex items-end justify-between gap-3">
           <div className="min-w-0">
-            <p className="text-caption text-muted">Price for 1M tokens</p>
+            <p className="text-caption text-muted">Pricing per 1M tokens</p>
             <p className="font-mono-tabular text-small font-semibold text-ink">
               {formatModelRate(prices[0])} in, {formatModelRate(prices[2])} out
             </p>
@@ -104,7 +104,7 @@ export function SummaryPanel({ wizard }: { wizard: ModelWizard }) {
               : { label: 'Region', value: form.vertexLocation || 'global' },
             { label: 'Type', value: `${formatProviderLabel(form.provider)}, ${formatTierLabel(form.tier)}` },
             { label: 'Format', value: FORMAT_LABEL[form.wireProtocol] },
-            { label: 'Cheaper model', value: cheaperLabel(wizard) },
+            { label: 'Fallback model', value: cheaperLabel(wizard) },
             { label: 'Access', value: accessLabel(wizard) },
           ]}
         />

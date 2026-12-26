@@ -91,7 +91,7 @@ export function CalendarChart({ days, values, valueLabel = 'Requests', hideKey, 
           point: (i) => ({
             x: cell(i).x + size / 2,
             y: cell(i).y,
-            title: `${LONG_DAYS[place[i] % 7]}, ${dates[i].toLocaleDateString('en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' })}`,
+            title: `${LONG_DAYS[place[i] % 7]}, ${dates[i].toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' })}`,
             rows: [{ label: valueLabel, value: format(safe(values[i])) }],
           }),
           mark: (i) => (

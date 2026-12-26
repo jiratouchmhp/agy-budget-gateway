@@ -1072,22 +1072,24 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const checks = readiness.checks.map((check) => {
       if (check.id !== 'credential_vault') return check;
       if (credScan.expiredBoundToActiveModels.length > 0) {
+        const expCount = credScan.expiredBoundToActiveModels.length;
         return {
           ...check,
           severity: 'warning' as const,
           status: 'warn' as const,
-          detail: `${check.detail} DEGRADED: ${credScan.expiredBoundToActiveModels.length} expired credential(s) bound to active model(s): ${activeExpiredNames}.`,
+          detail: `${check.detail} ${expCount} expired ${expCount === 1 ? 'credential' : 'credentials'} bound to active models: ${activeExpiredNames}.`,
           remediation:
-            'Rotate expired provider credentials immediately in Model Garden -> Provider Credentials.',
+            'Rotate expired provider credentials immediately in Models -> Provider keys.',
         };
       }
+      const totalExp = credScan.expiringCredentials.length;
       return {
         ...check,
         severity: 'warning' as const,
         status: 'warn' as const,
-        detail: `${check.detail} ${credScan.expiringCredentials.length} provider credential(s) expired or expiring within ${CREDENTIAL_EXPIRY_WINDOW_DAYS} days: ${expiringNames}.`,
+        detail: `${check.detail} ${totalExp} provider ${totalExp === 1 ? 'credential' : 'credentials'} expired or expiring within ${CREDENTIAL_EXPIRY_WINDOW_DAYS} days: ${expiringNames}.`,
         remediation:
-          'Plan rotation for expiring provider credentials in Model Garden -> Provider Credentials.',
+          'Plan rotation for expiring provider credentials in Models -> Provider keys.',
       };
     });
 
@@ -1161,7 +1163,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     if (input.enableDataSharingProvider && input.confirmDataSharingConsent !== true) {
       return reply.code(400).send({
         error:
-          'Explicit administrator consent (confirmDataSharingConsent=true) is required before enabling publisher data sharing.',
+          'Administrator consent confirmation is required before enabling publisher data sharing.',
         code: 'DATA_SHARING_CONSENT_REQUIRED',
       });
     }
@@ -1215,7 +1217,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const pilotTeamIds = lifecycleStatus === 'pilot' ? (input.pilotTeamIds ?? []) : [];
     if (lifecycleStatus === 'pilot' && pilotTeamIds.length === 0) {
       return reply.code(400).send({
-        error: 'Pilot models must specify at least one target team in pilotTeamIds.',
+        error: 'Select at least one pilot team before activating a pilot model.',
         code: 'PILOT_TEAMS_REQUIRED',
       });
     }
@@ -1602,7 +1604,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     if (usesManagedVault && opsSettings.allowManagedVaultApiKeys === false) {
       return reply.code(403).send({
         error:
-          'LiteLLM Encrypted Vault & inline API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false). Use GCP Secret Manager (agy-ext-*) or keyless Vertex AI ADC instead.',
+          'Managed vault and inline API keys are disabled by organization policy. Use Secret Manager references or keyless Google Cloud authentication instead.',
         code: 'MANAGED_VAULT_DISABLED',
       });
     }
@@ -1625,14 +1627,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
     if (lifecycleStatus === 'pilot' && (!input.pilotTeamIds || input.pilotTeamIds.length === 0)) {
       return reply.code(400).send({
-        error: 'Pilot models must specify at least one target team in pilotTeamIds.',
+        error: 'Select at least one pilot team before activating a pilot model.',
         code: 'PILOT_TEAMS_REQUIRED',
       });
     }
 
     if (input.allowKeylessAuth && deploymentBackend !== 'openai_compatible_custom') {
       return reply.code(400).send({
-        error: 'allowKeylessAuth is only permitted for openai_compatible_custom backends.',
+        error: 'Keyless authentication is only supported for custom OpenAI-compatible endpoints.',
         code: 'INVALID_MODEL_ROUTE',
       });
     }
@@ -1684,7 +1686,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       if (!input.verificationToken) {
         return reply.code(412).send({
           error:
-            'Pre-flight readiness & live verification status must be Completed before creating a non-draft or enabled model.',
+            'Run and pass connection verification before publishing or enabling this model.',
           code: 'PREFLIGHT_CHECK_INCOMPLETE',
         });
       }
@@ -1944,7 +1946,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       if (usesManagedVault && opsSettings.allowManagedVaultApiKeys === false) {
         return reply.code(403).send({
           error:
-            'LiteLLM Encrypted Vault & inline API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+            'Managed vault and inline API keys are disabled by organization policy.',
           code: 'MANAGED_VAULT_DISABLED',
         });
       }
@@ -1956,7 +1958,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           model,
           litellmModelId: model.litellmModelId ?? null,
           routeSyncStatus: 'offline' as ModelRouteSyncStatus,
-          message: 'LiteLLM OSS Gateway is not configured (local dev mode).',
+          message: 'Remote AI Gateway is not configured (local dev mode).',
         };
       }
 
@@ -1987,7 +1989,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       ) {
         return reply.code(400).send({
           error:
-            'Drifted external models using LiteLLM Encrypted Vault require inlineApiKey to re-register unless backed by a registered LiteLLM credential.',
+            'Drifted external models using managed vault credentials require a one-time API key to re-register unless backed by a registered gateway credential.',
           code: 'API_KEY_REQUIRED_FOR_SYNC',
         });
       }
@@ -2070,7 +2072,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         action: 'model.sync_gateway',
         targetType: 'model',
         targetId: model.modelId,
-        summary: `Reconciled model '${model.modelId}' into LiteLLM OSS Gateway (litellmModelId=${resolvedLitellmModelId})`,
+        summary: `Reconciled model '${model.modelId}' into AI Gateway (litellmModelId=${resolvedLitellmModelId})`,
         before: { litellmModelId: model.litellmModelId ?? null },
         after: { litellmModelId: resolvedLitellmModelId, synced },
       });
@@ -2120,7 +2122,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
       if (nextLifecycle === 'pilot' && nextPilotTeamIds.length === 0) {
         return reply.code(400).send({
-          error: 'Pilot models must specify at least one target team in pilotTeamIds.',
+          error: 'Select at least one pilot team before activating a pilot model.',
           code: 'PILOT_TEAMS_REQUIRED',
         });
       }
@@ -2194,7 +2196,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         if (!input.verificationToken) {
           return reply.code(412).send({
             error:
-              'Pre-flight readiness & live verification status must be Completed before promoting or activating this model.',
+              'Run and pass connection verification before promoting or activating this model.',
             code: 'PREFLIGHT_CHECK_INCOMPLETE',
           });
         }
@@ -2294,7 +2296,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           ) {
             return reply.code(403).send({
               error:
-                'LiteLLM Encrypted Vault credentials are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+                'Managed vault credentials are disabled by organization policy.',
               code: 'MANAGED_VAULT_DISABLED',
             });
           }
@@ -2569,21 +2571,21 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     ) {
       return reply.code(403).send({
         error:
-          'LiteLLM Encrypted Vault credentials are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+          'Managed vault credentials are disabled by organization policy.',
         code: 'MANAGED_VAULT_DISABLED',
       });
     }
 
     if (nextAllowKeylessAuth && nextBackend !== 'openai_compatible_custom') {
       return reply.code(400).send({
-        error: 'allowKeylessAuth is only permitted for openai_compatible_custom backends.',
+        error: 'Keyless authentication is only supported for custom OpenAI-compatible endpoints.',
         code: 'INVALID_MODEL_ROUTE',
       });
     }
 
     if (nextLifecycle === 'pilot' && nextPilotTeamIds.length === 0) {
       return reply.code(400).send({
-        error: 'Pilot models must specify at least one target team in pilotTeamIds.',
+        error: 'Select at least one pilot team before activating a pilot model.',
         code: 'PILOT_TEAMS_REQUIRED',
       });
     }
@@ -2648,7 +2650,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             (referencingModels.length > 0
               ? ` for ${referencingModels.length === 1 ? 'model' : 'models'}: ${referencingModels.join(', ')}`
               : ` in ${referencingPoliciesCount} budget policy downgrade ${referencingPoliciesCount === 1 ? 'map' : 'maps'}`) +
-            '. Reassign downgrade targets first or pass ?force=true.',
+            '. Reassign fallback targets first, or confirm forced removal.',
           code: 'DOWNGRADE_TARGET_IN_USE',
           referencingModels,
           referencingPoliciesCount,
@@ -2692,7 +2694,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       if (!input.verificationToken) {
         return reply.code(412).send({
           error:
-            'Pre-flight readiness & live verification status must be Completed before activating a model or modifying routing/authentication on a live model.',
+            'Run and pass connection verification before activating a model or modifying routing or authentication on a live model.',
           code: 'PREFLIGHT_CHECK_INCOMPLETE',
         });
       }
@@ -2758,7 +2760,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         } catch (err) {
           return reply.code(502).send({
             error: sanitizeRouteError(
-              err instanceof Error ? err.message : 'Failed to remove model route from LiteLLM Gateway.',
+              err instanceof Error ? err.message : 'Failed to remove model route from the AI Gateway.',
               input.inlineApiKey,
             ),
             code: 'LITELLM_SYNC_FAILED',
@@ -2873,7 +2875,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
                   error: sanitizeRouteError(
                     regErr instanceof Error
                       ? regErr.message
-                      : 'LiteLLM /model/new re-registration after drift failed.',
+                      : 'Failed to re-register model route with the AI Gateway.',
                     input.inlineApiKey,
                   ),
                   code: 'LITELLM_SYNC_FAILED',
@@ -2882,7 +2884,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             } else {
               return reply.code(502).send({
                 error: sanitizeRouteError(
-                  err instanceof Error ? err.message : 'LiteLLM /model/update synchronization failed.',
+                  err instanceof Error ? err.message : 'Failed to sync model configuration with the AI Gateway.',
                   input.inlineApiKey,
                 ),
                 code: 'LITELLM_SYNC_FAILED',
@@ -2920,7 +2922,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             } catch (err) {
               return reply.code(502).send({
                 error: sanitizeRouteError(
-                  err instanceof Error ? err.message : 'LiteLLM /model/new registration failed.',
+                  err instanceof Error ? err.message : 'Failed to register model route with the AI Gateway.',
                   input.inlineApiKey,
                 ),
                 code: 'LITELLM_SYNC_FAILED',
@@ -3072,7 +3074,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             (referencingModels.length > 0
               ? ` for ${referencingModels.length === 1 ? 'model' : 'models'}: ${referencingModels.join(', ')}`
               : ` in ${referencingPoliciesCount} budget policy downgrade ${referencingPoliciesCount === 1 ? 'map' : 'maps'}`) +
-            '. Reassign downgrade targets first or pass ?force=true.',
+            '. Reassign fallback targets first, or confirm forced removal.',
           code: 'DOWNGRADE_TARGET_IN_USE',
           referencingModels,
           referencingPoliciesCount,
@@ -3502,7 +3504,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         modelId: model.modelId,
         requestedModel: model.modelId,
         servedModel: reservation.servedModel,
-        responseText: `[Local Dev Mode] Budget check succeeded for ${reservation.servedModel} (no remote LiteLLM Gateway configured).`,
+        responseText: `Local development mode: budget check succeeded for ${reservation.servedModel} (no remote AI Gateway configured).`,
         latencyMs: Math.max(1, Date.now() - startedMs),
         httpStatus: 200,
         budgetAction: reservation.wasDowngraded ? 'DOWNGRADE' : 'ALLOW',
@@ -3567,7 +3569,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     ) {
       return reply.code(403).send({
         error:
-          'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+          'Managed vault API keys are disabled by organization policy.',
         code: 'MANAGED_VAULT_DISABLED',
       });
     }
@@ -3600,7 +3602,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     ) {
       return reply.code(403).send({
         error:
-          'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false). Use GCP Secret Manager (agy-ext-*) instead.',
+          'Managed vault API keys are disabled by organization policy. Use Secret Manager references instead.',
         code: 'MANAGED_VAULT_DISABLED',
       });
     }
@@ -3671,7 +3673,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         if (!credRes.ok && !credRes.unsupported) {
           return reply.code(502).send({
             error: sanitizeRouteError(
-              credRes.error || 'Failed to store credential in LiteLLM Encrypted Vault.',
+              credRes.error || 'Failed to store credential in the encrypted vault.',
               input.apiKey,
             ),
             code: 'LITELLM_CREDENTIAL_SYNC_FAILED',
@@ -3763,7 +3765,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       ) {
         return reply.code(403).send({
           error:
-            'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+            'Managed vault API keys are disabled by organization policy.',
           code: 'MANAGED_VAULT_DISABLED',
         });
       }
@@ -3785,7 +3787,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         if (activeBound.length > 0) {
           const boundModelIds = activeBound.map((m) => m.modelId);
           return reply.code(409).send({
-            error: `Cannot disable credential '${before.name}' because it is bound to ${boundModelIds.length} active ${boundModelIds.length === 1 ? 'model' : 'models'}: ${boundModelIds.join(', ')}. Reassign or demote those models first or pass ?force=true.`,
+            error: `Cannot disable credential '${before.name}' because it is bound to ${boundModelIds.length} active ${boundModelIds.length === 1 ? 'model' : 'models'}: ${boundModelIds.join(', ')}. Reassign or demote those models first, or confirm forced disablement.`,
             code: 'CREDENTIAL_IN_USE',
             boundModelIds,
           });
@@ -3982,7 +3984,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       if (input.apiKey && opsSettings.allowManagedVaultApiKeys === false) {
         return reply.code(403).send({
           error:
-            'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+            'Managed vault API keys are disabled by organization policy.',
           code: 'MANAGED_VAULT_DISABLED',
         });
       }
@@ -4071,7 +4073,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         if (!credUpdate.ok && !credUpdate.unsupported) {
           return reply.code(502).send({
             error: sanitizeRouteError(
-              credUpdate.error || 'Failed to rotate credential in LiteLLM Encrypted Vault.',
+              credUpdate.error || 'Failed to rotate credential in the encrypted vault.',
               input.apiKey,
             ),
             code: 'LITELLM_CREDENTIAL_SYNC_FAILED',
@@ -4208,7 +4210,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             : before.lastTestStatus,
         lastTestMessage: partialSyncFailure
           ? sanitizeRouteError(
-              `Gateway route sync failed for ${failedModelSyncs.length} model(s): ${failedSummary}`,
+              `Gateway route sync failed for ${failedModelSyncs.length} ${failedModelSyncs.length === 1 ? 'model' : 'models'}: ${failedSummary}`,
               input.apiKey,
             ).slice(0, 500)
           : testResult
@@ -4227,7 +4229,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         targetType: 'provider_credential',
         targetId: updated.credentialId,
         summary: partialSyncFailure
-          ? `Rotated provider credential '${updated.name}' (${updated.provider}) with partial sync failure: updated ${updatedGatewayModels}, failed ${failedModelSyncs.length} gateway route(s)`
+          ? `Rotated provider credential '${updated.name}' (${updated.provider}) with partial sync failure: updated ${updatedGatewayModels}, failed ${failedModelSyncs.length} gateway ${failedModelSyncs.length === 1 ? 'route' : 'routes'}`
           : `Rotated provider credential '${updated.name}' (${updated.provider}); updated ${updatedGatewayModels} live gateway ${updatedGatewayModels === 1 ? 'route' : 'routes'}`,
         before: {
           maskedKeyPreview: before.maskedKeyPreview,
@@ -4259,7 +4261,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               ok: false,
               partialSyncFailure: true,
               failedModels: failedModelSyncs,
-              error: `Gateway route sync failed for ${failedModelSyncs.length} bound model(s): ${failedSummary}`,
+              error: `Gateway route sync failed for ${failedModelSyncs.length} bound ${failedModelSyncs.length === 1 ? 'model' : 'models'}: ${failedSummary}`,
               code: 'LITELLM_PARTIAL_SYNC_FAILED',
             }
           : {}),
@@ -4422,7 +4424,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       return {
         status: 'unconfigured',
         latencyMs: null,
-        detail: 'Model Armor disabled (MODEL_ARMOR_ENABLED=false)',
+        detail: 'Model Armor prompt protection is disabled',
       };
     }
     const cleanTpl = templateId.trim();
@@ -4430,7 +4432,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       return {
         status: 'unconfigured',
         latencyMs: null,
-        detail: 'MODEL_ARMOR_TEMPLATE_ID not configured',
+        detail: 'Prompt protection template not configured',
       };
     }
 
@@ -4450,7 +4452,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       return {
         status: 'degraded',
         latencyMs: 1,
-        detail: `MODEL_ARMOR_TEMPLATE_ID '${cleanTpl}' requires GCP_PROJECT_ID (or a full projects/... resource name)`,
+        detail: `Model Armor template '${cleanTpl}' requires a Google Cloud project ID (or a full resource name)`,
       };
     }
 
@@ -4494,14 +4496,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         return {
           status: 'healthy',
           latencyMs,
-          detail: `Model Armor SDP template '${cleanTpl}' reachable (${cleanLoc})`,
+          detail: `Template reachable (${cleanLoc})`,
         };
       }
       if (res.status === 404) {
         return {
           status: 'degraded',
           latencyMs,
-          detail: `Model Armor SDP template '${cleanTpl}' not found in ${cleanLoc} (HTTP 404)`,
+          detail: `Model Armor template '${cleanTpl}' not found in ${cleanLoc}`,
         };
       }
       if (res.status === 401 || res.status === 403) {
@@ -4510,7 +4512,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           return {
             status: 'degraded',
             latencyMs,
-            detail: 'The Model Armor API is turned off in this Google Cloud project.',
+            detail: 'The Model Armor API is disabled in this Google Cloud project.',
           };
         }
         // The console may not read the template. The gateway uses its own account, so this says
@@ -4526,20 +4528,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               }
             : {
                 detail:
-                  'The console could not sign in to Model Armor to read its status. Check that it runs with its own service account.',
+                  'The console could not authenticate to Model Armor to check its status. Verify that it runs with a service account.',
               }),
         };
       }
       return {
         status: 'degraded',
         latencyMs,
-        detail: `Model Armor SDP endpoint probe returned HTTP ${res.status}`,
+        detail: `Model Armor status check failed (status ${res.status})`,
       };
     } catch (err) {
       return {
         status: 'degraded',
         latencyMs: Math.max(1, Date.now() - started),
-        detail: `Model Armor SDP probe failed: ${err instanceof Error ? err.message : 'unreachable'}`,
+        detail: `Model Armor status check failed: ${err instanceof Error ? err.message : 'unreachable'}`,
       };
     }
   };
@@ -4642,7 +4644,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
                   .catch((err) => ({
                     ok: false as const,
                     count: 0,
-                    error: err instanceof Error ? err.message : 'LiteLLM unreachable',
+                    error: err instanceof Error ? err.message : 'AI Gateway unreachable',
                   })),
               )
             : Promise.resolve(null),
@@ -4762,18 +4764,18 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
       components.push({
         id: 'postgres',
-        label: services.repo.driver === 'postgres' ? 'Cloud SQL PostgreSQL' : 'SQLite Control Plane DB',
+        label: 'Primary database',
         status: dbProbe.value ? 'healthy' : 'down',
         latencyMs: dbProbe.latencyMs,
         detail: dbProbe.value
-          ? `${services.repo.driver} connected and responding`
-          : `${services.repo.driver} health ping failed`,
+          ? 'Database connected and responding'
+          : 'Database health check failed',
       });
 
       const redisConfigured = services.budgetEngine.mode === 'redis';
       components.push({
         id: 'redis',
-        label: 'Memorystore Redis Budget Engine',
+        label: 'Budget enforcement store',
         status: !redisConfigured
           ? 'healthy'
           : redisProbe.value && services.budgetEngine.policiesSynced
@@ -4783,17 +4785,17 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               : 'down',
         latencyMs: redisConfigured ? redisProbe.latencyMs : null,
         detail: !redisConfigured
-          ? 'In-memory local budget engine active (non-Redis dev mode)'
+          ? 'In-memory budget store active (local dev mode)'
           : redisProbe.value
             ? services.budgetEngine.policiesSynced
-              ? 'Redis TLS connected; policies & allowlists synced'
-              : 'Redis connected, initial policy sync pending'
-            : 'Redis unreachable (gateway fails closed with HTTP 503)',
+              ? 'Connected; policies and model allowlists synced'
+              : 'Connected; initial policy sync pending'
+            : 'Unavailable — requests are blocked until connectivity is restored',
       });
 
       components.push({
         id: 'gateway',
-        label: 'LiteLLM Enterprise Gateway',
+        label: 'AI Gateway',
         status:
           gatewayProbe === null
             ? 'unconfigured'
@@ -4803,7 +4805,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         latencyMs: gatewayProbe?.latencyMs ?? null,
         detail:
           gatewayProbe === null
-            ? 'Local simulator mode (LITELLM_INTERNAL_URL not configured)'
+            ? 'Local simulator active (remote gateway not configured)'
             : gatewayProbe.value.ok
               ? `Live gateway reachable (${gatewayProbe.value.count} ${gatewayProbe.value.count === 1 ? 'model' : 'models'} served)`
               : gatewayProbe.value.error ?? 'Gateway health check failed',
@@ -4811,7 +4813,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
       components.push({
         id: 'bigquery_finops',
-        label: 'BigQuery FinOps (Plane A)',
+        label: 'Usage analytics warehouse',
         status:
           bqFinopsProbe === null
             ? 'unconfigured'
@@ -4821,13 +4823,13 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         latencyMs: bqFinopsProbe?.latencyMs ?? null,
         detail:
           bqFinopsProbe === null
-            ? 'Using local SQL telemetry (BQ_FINOPS_TABLE not configured)'
+            ? 'Using local database for usage telemetry (warehouse not configured)'
             : bqFinopsProbe.value.message,
       });
 
       components.push({
         id: 'bigquery_soc',
-        label: 'BigQuery SOC CMEK Audit (Plane B)',
+        label: 'Security audit warehouse',
         status:
           bqSocProbe === null
             ? 'unconfigured'
@@ -4837,13 +4839,13 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         latencyMs: bqSocProbe?.latencyMs ?? null,
         detail:
           bqSocProbe === null
-            ? 'BQ_SOC_AUDIT_TABLE not configured'
+            ? 'Dedicated security audit store not configured'
             : bqSocProbe.value.message,
       });
 
       components.push({
         id: 'cloud_trace',
-        label: 'Google Cloud Trace API',
+        label: 'Request tracing',
         status:
           cloudTraceProbe === null
             ? 'unconfigured'
@@ -4853,26 +4855,29 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         latencyMs: cloudTraceProbe?.latencyMs ?? null,
         detail:
           cloudTraceProbe === null
-            ? 'GCP_PROJECT_ID not configured'
+            ? 'Project tracing not configured'
             : cloudTraceProbe.detail,
       });
 
       const modelArmorWorked = didModelArmorWork(slo24h);
+      const modelArmorModeLabel =
+        opsSettings.modelArmorMode === 'enforce_mask' ? 'mask and block' : 'monitor only';
       components.push({
         id: 'model_armor',
-        label: 'Google Cloud Model Armor (SDP)',
+        label: 'Model Armor prompt protection',
         ...(opsSettings.modelArmorMode === 'disabled'
           ? {
               status: 'unconfigured' as const,
               latencyMs: null,
-              detail: 'Model Armor disabled in Ops settings (modelArmorMode=disabled)',
+              detail: 'Disabled in guardrail settings',
             }
           : {
               ...modelArmorProbe,
               detail:
-                modelArmorProbe.status === 'needs_access'
+                modelArmorProbe.status === 'needs_access' ||
+                modelArmorProbe.status === 'unconfigured'
                   ? modelArmorProbe.detail
-                  : `${modelArmorProbe.detail} (mode=${opsSettings.modelArmorMode})`,
+                  : `${modelArmorProbe.detail} — ${modelArmorModeLabel}`,
               workedLast24h: modelArmorWorked,
             }),
       });
@@ -4889,7 +4894,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
       const idpDegradedReasons: string[] = [];
       if (isJitClaimsOnly) {
-        idpDegradedReasons.push('Directory API unavailable (running in jit_claims_only fallback mode)');
+        idpDegradedReasons.push('Directory API unavailable — using sign-in claims only');
       }
       if (zeroGroupsDiscovered) {
         idpDegradedReasons.push('Directory sync discovered 0 groups');
@@ -4901,7 +4906,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         idpDegradedReasons.push(
           idpConfig.lastSyncAt
             ? `Last synced ${idpConfig.lastSyncAt} (exceeds ${Math.round(staleThresholdMs / 60_000)}m staleness window)`
-            : 'Enterprise IdP configured but directory sync has not run yet',
+            : 'Enterprise SSO provider configured but directory sync has not run yet',
         );
       }
 
@@ -4913,14 +4918,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             : 'healthy';
       components.push({
         id: 'idp_sync',
-        label: 'IdP Directory Sync',
+        label: 'Directory sync',
         status: idpStatus,
         latencyMs: null,
         detail:
           idpDegradedReasons.length > 0
             ? idpDegradedReasons.join('; ')
             : isLocalIdp
-              ? `Local directory mode (${idpConfig.activeProvider})`
+              ? 'Local directory active'
               : `Last synced ${idpConfig.lastSyncAt} (interval ${idpConfig.syncIntervalMinutes}m)`,
       });
 
@@ -4935,14 +4940,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               : `${c.displayName} (${c.provider}, ${c.daysRemaining}d left)`,
           )
           .join(', ');
+        const expiredCount = credScan.expiredBoundToActiveModels.length;
+        const expiringCount = credScan.expiringCredentials.length;
         components.push({
           id: 'provider_credentials',
-          label: 'Provider Credentials',
+          label: 'Provider credentials',
           status: hasExpiredActive ? 'degraded' : 'healthy',
           latencyMs: null,
           detail: hasExpiredActive
-            ? `${credScan.expiredBoundToActiveModels.length} expired provider credential(s) bound to active model(s): ${summaryNames}`
-            : `${credScan.expiringCredentials.length} provider credential(s) expiring within ${CREDENTIAL_EXPIRY_WINDOW_DAYS} days: ${summaryNames}`,
+            ? `${expiredCount} expired provider ${expiredCount === 1 ? 'credential' : 'credentials'} bound to active models: ${summaryNames}`
+            : `${expiringCount} provider ${expiringCount === 1 ? 'credential' : 'credentials'} expiring within ${CREDENTIAL_EXPIRY_WINDOW_DAYS} days: ${summaryNames}`,
         });
       }
 
@@ -5155,7 +5162,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     });
     if (!dnsSafe.ok) {
       return reply.code(400).send({
-        error: `Webhook URL failed SSRF DNS validation: ${dnsSafe.error}`,
+        error: `Webhook URL did not pass security validation: ${dnsSafe.error}`,
         code: 'UNSAFE_WEBHOOK_URL',
       });
     }
@@ -5187,8 +5194,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         channel: input.channel,
         statusCode: res.status,
         message: res.ok
-          ? `${input.channel === 'slack' ? 'Slack' : 'Microsoft Teams'} accepted test alert (HTTP ${res.status}).`
-          : `Webhook returned HTTP ${res.status}. Verify the channel webhook URL and permissions.`,
+          ? `Test alert delivered to ${input.channel === 'slack' ? 'Slack' : 'Microsoft Teams'}.`
+          : `Webhook returned an error (status ${res.status}). Verify the channel webhook URL and permissions.`,
       };
       return response;
     } catch (err) {
@@ -5325,7 +5332,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           status: 'not_configured',
           billingModel: 'vertex_payg',
           target: null,
-          message: 'LITELLM_INTERNAL_URL is not configured on this Control Plane instance.',
+          message: 'Remote AI Gateway URL is not configured on this deployment.',
         };
         return out;
       }
@@ -5344,8 +5351,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         rowCountSampled: act.buckets.length,
         message:
           act.summary.connected && !act.error
-            ? `Connected to LiteLLM OSS (${act.summary.syncedTeamsCount} ${act.summary.syncedTeamsCount === 1 ? 'team' : 'teams'}, ${act.summary.litellmRequests ?? 0} ${(act.summary.litellmRequests ?? 0) === 1 ? 'request' : 'requests'} today).`
-            : (act.error ?? 'Unable to reach LiteLLM OSS telemetry API.'),
+            ? `Connected to gateway proxy (${act.summary.syncedTeamsCount} ${act.summary.syncedTeamsCount === 1 ? 'team' : 'teams'}, ${act.summary.litellmRequests ?? 0} ${(act.summary.litellmRequests ?? 0) === 1 ? 'request' : 'requests'} today).`
+            : (act.error ?? 'Unable to reach gateway telemetry API.'),
       };
       return out;
     }
@@ -5368,7 +5375,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         billingModel: 'vertex_payg',
         target: null,
         message:
-          'No Direct Vertex AI PAYG BigQuery table configured yet. Provide a Vertex AI Request-Response or aiplatform.googleapis.com Audit Sink table FQN.',
+          'No Direct Vertex AI usage table configured yet. Provide a Vertex AI Request-Response or Audit Sink table name.',
       };
       return out;
     }

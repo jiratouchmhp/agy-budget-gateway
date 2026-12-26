@@ -15,7 +15,7 @@ export function BudgetGauges({ person, triggered }: { person: TestPerson; trigge
       [
         ['user_monthly', 'This month', user.displayName, user],
         ['team_monthly', 'Team', team.name, team],
-        ['bu_monthly', 'Unit', bu.name, bu],
+        ['bu_monthly', 'Business unit', bu.name, bu],
         ['org_monthly', 'Organization', org.name, org],
       ] as const
     ).map(([scope, label, name, m]) => ({
@@ -37,11 +37,11 @@ export function BudgetGauges({ person, triggered }: { person: TestPerson; trigge
       finding={
         fullest
           ? fullest.pct >= 100
-            ? `**${fullest.label}** is full.`
-            : `Fullest: **${fullest.label.toLowerCase()}** (${formatPercentWhole(fullest.pct)}).`
-          : 'No caps set.'
+            ? `**${fullest.label}** cap reached.`
+            : `Highest utilization: **${fullest.label.toLowerCase()}** (${formatPercentWhole(fullest.pct)}).`
+          : 'All scopes uncapped.'
       }
-      info="Every request must fit into all five budgets. The fullest one decides."
+      info="Every request is evaluated against all five budget scopes; the most constrained scope governs enforcement."
       testId="sim-five-scopes"
     >
       <ul className="grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-3 lg:grid-cols-5">
@@ -54,7 +54,7 @@ export function BudgetGauges({ person, triggered }: { person: TestPerson; trigge
               thickness={9}
               centre={
                 <span className="font-mono-tabular text-lead font-semibold">
-                  {b.cap === null ? <span className="text-small font-medium text-muted">No cap</span> : formatPercentWhole(b.pct)}
+                  {b.cap === null ? <span className="text-small font-medium text-muted">Uncapped</span> : formatPercentWhole(b.pct)}
                 </span>
               }
             />
@@ -68,7 +68,7 @@ export function BudgetGauges({ person, triggered }: { person: TestPerson; trigge
             </p>
             {triggered === b.scope ? (
               <Chip tone="bad" className="mt-1.5">
-                Decided this test
+                Triggering scope
               </Chip>
             ) : null}
           </li>

@@ -59,7 +59,7 @@ function DueChip({ review, day }: { review: AccessReviewCampaign; day: (iso: str
   const late = open && date < new Date().toISOString().slice(0, 10);
   return (
     <Chip icon={CalendarClock} tone={late ? 'bad' : 'plain'}>
-      {late ? 'Was due' : 'Due'} {day(date)}
+      {late ? 'Overdue' : 'Due'} {day(date)}
     </Chip>
   );
 }
@@ -103,7 +103,7 @@ export function AccessReviewsView({ open, onOpen, onClose }: { open: boolean; on
     return names;
   }, [tree]);
   const scopeText = (c: AccessReviewCampaign) =>
-    scopeNames.get(`${c.scopeType}:${c.scopeId}`) ?? (c.scopeType === 'org' ? 'Whole organization' : c.scopeId);
+    scopeNames.get(`${c.scopeType}:${c.scopeId}`) ?? (c.scopeType === 'org' ? 'Organization' : c.scopeId);
 
   const openReview = (id: string) => setParams({ item: id }, { replace: false });
   const rings = (reviews ?? []).filter((c) => c.status !== 'canceled').slice(0, MAX_RINGS);
@@ -157,7 +157,7 @@ export function AccessReviewsView({ open, onOpen, onClose }: { open: boolean; on
           icon={ListChecks}
           title="Reviews"
           finding={reviews ? describeReviewsLeft(reviews.filter((c) => c.status !== 'canceled').map((c) => ({ waiting: c.pendingItems ?? 0 }))) : null}
-          info="Check from time to time who has access, which role they hold and which laptops and keys they use."
+          info="Periodically review user roles, enrolled devices, and active API keys."
         >
           <div className="-mt-3.5">
             <Toolbar end={<RefreshButton label="Refresh access reviews" busy={busy} onClick={reload} />}>
@@ -184,7 +184,7 @@ export function AccessReviewsView({ open, onOpen, onClose }: { open: boolean; on
               className="border-t border-line"
               scene={status === 'all' ? 'done' : 'search'}
               title={status === 'all' ? 'No access reviews yet' : 'No reviews with this status'}
-              detail={status === 'all' ? 'Go through everyone with an account and keep, reduce or remove their access.' : undefined}
+              detail={status === 'all' ? 'Review active accounts in scope to certify, downgrade, or revoke access.' : undefined}
               action={
                 status !== 'all' ? (
                   <button type="button" onClick={() => setParams({ status: undefined }, { replace: true })} className="ledger-btn-secondary">
@@ -202,7 +202,7 @@ export function AccessReviewsView({ open, onOpen, onClose }: { open: boolean; on
               <thead>
                 <tr>
                   <Th>Review</Th>
-                  <Th>Who</Th>
+                  <Th>Scope</Th>
                   <Th className="w-60">Progress</Th>
                   <Th>Due</Th>
                   <Th>Status</Th>

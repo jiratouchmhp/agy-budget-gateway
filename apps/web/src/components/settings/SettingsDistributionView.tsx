@@ -70,21 +70,21 @@ function OpensFirstCard() {
       span={8}
       wide
       icon={Star}
-      title="Opens first"
+      title="Default install channel"
       finding={describeInstallChoices(on)}
-      info="The way that is already selected when someone opens Connect a laptop in My usage. Only ways that are on can be chosen."
-      facts={card.canEdit ? undefined : [{ label: 'Opens first', value: channelById(first).name }]}
+      info="The install method selected by default when users open Connect a device in My usage. Only enabled channels can be selected."
+      facts={card.canEdit ? undefined : [{ label: 'Default channel', value: channelById(first).name }]}
       onSave={() =>
         void card.submit(() => {
           const id = card.value.first as PrimaryDistributionChannel;
-          if (!isChannelOn(settings, id)) throw new Invalid(`${channelById(id).name} is off. Choose another one.`);
+          if (!isChannelOn(settings, id)) throw new Invalid(`${channelById(id).name} is disabled. Select an enabled channel.`);
           return { primaryDistributionChannel: id };
-        }, `${channelById(card.value.first as PrimaryDistributionChannel).name} opens first`)
+        }, `${channelById(card.value.first as PrimaryDistributionChannel).name} set as default install channel`)
       }
     >
       {card.canEdit ? (
         <ChoiceTiles
-          label="Opens first in My usage"
+          label="Default install channel in My usage"
           testId="primary-distribution-channel-selector"
           className="sm:grid-cols-2 xl:grid-cols-4"
           value={card.value.first as PrimaryDistributionChannel}
@@ -116,9 +116,9 @@ function presetChanges(settings: OpsSettings, preset: (typeof PRESETS)[number]) 
     { label: 'Profile', now: profile.name, next: preset.name },
     onOff('IDE extension', isChannelOn(settings, 'ide_extension'), true),
     onOff('Desktop installer', isChannelOn(settings, 'desktop_installer'), true),
-    onOff('Managed laptops', settings.distMdmKitsEnabled ?? true, preset.managed),
+    onOff('Managed devices', settings.distMdmKitsEnabled ?? true, preset.managed),
     onOff('Command line', isChannelOn(settings, 'pipe_to_shell'), false),
-    { label: 'Opens first', now: channelById(firstChannel(settings)).name, next: 'IDE extension' },
+    { label: 'Default install channel', now: channelById(firstChannel(settings)).name, next: 'IDE extension' },
   ].filter((c) => c.now !== c.next);
 }
 
@@ -133,9 +133,9 @@ function PresetCard() {
     <SettingsCard
       state={card}
       icon={SlidersHorizontal}
-      title="Preset"
+      title="Distribution preset"
       finding={`Profile: **${now.name}**`}
-      info="Sets all cards on this page at once. Enterprise offers the installers for managed laptops, Citizen-safe turns them off. Both turn the command line off. The browser workspace stays as it is."
+      info="Updates all install channels at once. Enterprise enables managed device bundles; Citizen-safe disables them. Both disable the command-line installer while preserving browser workspace settings."
       saveLabel="Apply preset"
       onSave={() =>
         void card.submit(() => {
@@ -172,7 +172,7 @@ function PresetCard() {
       </div>
       {chosen ? (
         changes.length === 0 ? (
-          <p className="text-small text-mid">Everything is already set like this.</p>
+          <p className="text-small text-mid">Current settings already match this preset.</p>
         ) : (
           <ul aria-label="What will change" className="anim-fade divide-y divide-line text-small">
             {changes.map((c) => (
@@ -262,7 +262,7 @@ function ChannelCard({
       />
       {saved && !on && first === id ? (
         <p className="rounded-lg bg-warn-soft px-3 py-2 text-small text-warn">
-          {nextFirst === id ? 'Nothing else is on, so people cannot install.' : `${channelById(nextFirst).name} will open first instead.`}
+          {nextFirst === id ? 'No other install channels are enabled; users will have no install option.' : `${channelById(nextFirst).name} will become the default install channel instead.`}
         </p>
       ) : null}
       {on ? children : null}
@@ -335,11 +335,11 @@ export function SettingsDistributionView() {
           testId="dist-card-ide-extension"
           switchId="toggle-dist-ide-extension"
           switchName="Enable IDE extension"
-          info="Set up inside Antigravity. People install it from Open VSX or from the file on this server, with one click."
+          info="Installed inside Antigravity. Users install from Open VSX or directly from the package hosted on this server."
           texts={{ publisher, listing: settings.extensionMarketplaceUrl ?? '' }}
           facts={[
             { label: 'Publisher ID', value: <Code>{publisher}</Code> },
-            { label: 'Open VSX page', value: settings.extensionMarketplaceUrl ? <Code>{settings.extensionMarketplaceUrl}</Code> : 'Not set' },
+            { label: 'Open VSX listing URL', value: settings.extensionMarketplaceUrl ? <Code>{settings.extensionMarketplaceUrl}</Code> : 'Not configured' },
           ]}
           form={(v, set) => (
             <>
@@ -355,7 +355,7 @@ export function SettingsDistributionView() {
               </Field>
               <UrlField
                 id="ops-ext-marketplace-url"
-                label="Open VSX page (optional)"
+                label="Open VSX listing URL (optional)"
                 placeholder="https://open-vsx.org/extension/…"
                 value={v.listing}
                 onChange={(listing) => set({ listing })}
@@ -365,7 +365,7 @@ export function SettingsDistributionView() {
           patch={(v) => {
             const extensionPublisherId = v.publisher.trim() || DEFAULT_PUBLISHER;
             if (!EXTENSION_PUBLISHER_ID_REGEX.test(extensionPublisherId))
-              throw new Invalid(`Write the publisher ID as publisher.extension, for example ${DEFAULT_PUBLISHER}.`);
+              throw new Invalid(`Enter the publisher ID as publisher.extension (e.g., ${DEFAULT_PUBLISHER}).`);
             return { extensionPublisherId, extensionMarketplaceUrl: httpsAddress(v.listing) };
           }}
         >
@@ -382,14 +382,14 @@ export function SettingsDistributionView() {
           testId="dist-card-desktop-installer"
           switchId="toggle-dist-desktop-installer"
           switchName="Enable desktop installer"
-          finding={installers.length > 0 ? `**${installers.length}** ready` : 'No files'}
-          info="Installers for macOS, Windows and Linux. Nobody has to open a terminal. Set a custom download domain or a release URL (such as GitHub Releases) if you host the files elsewhere."
+          finding={installers.length > 0 ? `**${installers.length}** ready` : 'No packages uploaded'}
+          info="Installers for macOS, Windows, and Linux. No terminal setup required. Configure a custom download domain or release URL (such as GitHub Releases) if packages are hosted externally."
           texts={{ domain: settings.officialDownloadDomain ?? '' }}
-          facts={[{ label: 'Download address', value: settings.officialDownloadDomain ? <Code>{settings.officialDownloadDomain}</Code> : 'This server' }]}
+          facts={[{ label: 'Download URL', value: settings.officialDownloadDomain ? <Code>{settings.officialDownloadDomain}</Code> : 'This server' }]}
           form={(v, set) => (
             <UrlField
               id="ops-official-download-domain"
-              label="Download address (optional)"
+              label="Download URL (optional)"
               placeholder="https://downloads.example.com or https://github.com/org/repo/releases/download/<version>"
               hint="Accepts a custom download domain or a static release URL (such as GitHub Releases)."
               value={v.domain}
@@ -412,13 +412,13 @@ export function SettingsDistributionView() {
             testId="dist-card-browser-workspace"
             switchId="toggle-dist-browser-workspace"
             switchName="Enable browser workspace"
-            info="Nothing to install. People open a hosted workspace in the browser. You need to run that workspace yourself and enter its address here."
+            info="Zero local installation. Users open a hosted workspace directly in the browser. Enter the URL of your hosted workspace service."
             texts={{ address: settings.hostedCloudIdeUrl ?? '' }}
-            facts={[{ label: 'Address', value: settings.hostedCloudIdeUrl ? <Code>{settings.hostedCloudIdeUrl}</Code> : 'Not set' }]}
+            facts={[{ label: 'Workspace URL', value: settings.hostedCloudIdeUrl ? <Code>{settings.hostedCloudIdeUrl}</Code> : 'Not configured' }]}
             form={(v, set) => (
               <UrlField
                 id="ops-hosted-cloud-ide-url"
-                label="Workspace address"
+                label="Workspace URL"
                 placeholder="https://workstations.example.com"
                 value={v.address}
                 onChange={(address) => set({ address })}
@@ -432,8 +432,8 @@ export function SettingsDistributionView() {
             testId="dist-card-pipe-to-shell"
             switchId="toggle-dist-pipe-to-shell"
             switchName="Enable command-line install script"
-            finding="Labs only"
-            info="Shows a command to paste into a terminal. Keep it off for everyone else: people who learn to paste commands are easier to trick."
+            finding="Restricted (labs only)"
+            info="Displays a shell command to paste into a terminal. Keep disabled for general staff to prevent copy-paste terminal social-engineering attacks."
             askFirst={(turnOn) => setTurnOnShell(() => turnOn)}
           >
             <ShellWarning />
@@ -445,19 +445,19 @@ export function SettingsDistributionView() {
 
       {turnOnShell ? (
         <ConfirmDialog
-          title="Offer the command line?"
+          title="Enable command-line installer?"
           icon={SquareTerminal}
           danger
           testId="impact-confirmation-dialog"
           confirmId="btn-impact-confirm-proceed"
-          confirm="Turn on for labs"
+          confirm="Enable for labs"
           onConfirm={() => {
             turnOnShell();
             setTurnOnShell(null);
           }}
           onClose={() => setTurnOnShell(null)}
         >
-          <p>My usage then shows a command to paste into a terminal. Keep this off for general staff and the public.</p>
+          <p>My usage will display a shell command for terminal installation. Keep disabled for general staff and public users.</p>
         </ConfirmDialog>
       ) : null}
     </div>

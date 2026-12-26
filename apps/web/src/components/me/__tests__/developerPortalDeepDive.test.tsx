@@ -173,7 +173,7 @@ describe('Portal period picker resolution and URL sync', () => {
       usageRange: '7d',
       usageMonth: undefined,
       isCurrentMonth: false,
-      label: 'Last 7d',
+      label: 'Last 7 days',
     });
 
     expect(resolvePortalPeriod({ range: '14d' }, 'th')).toMatchObject({
@@ -263,7 +263,7 @@ describe('MyRunningTotalCard cumulative burn vs cap forecast', () => {
     expect(htmlEn).toContain('portal-running-total-card');
     expect(htmlEn).toContain('data-viz="RunningTotal"');
     expect(htmlEn).toContain('Cumulative spend and cap pace');
-    expect(htmlEn).toContain('Cheaper models (90%)');
+    expect(htmlEn).toContain('Fallback threshold (90%)');
     expect(htmlEn).toContain('$31.50');
     expect(htmlEn).toContain('$35');
     expect(htmlEn).toContain('$42');
@@ -279,7 +279,7 @@ describe('MyRunningTotalCard cumulative burn vs cap forecast', () => {
       }),
     );
     expect(htmlTh).toContain('ค่าใช้จ่ายสะสมและแนวโน้มเทียบวงเงิน');
-    expect(htmlTh).toContain('โมเดลประหยัด (90%)');
+    expect(htmlTh).toContain('เกณฑ์สลับโมเดลสำรอง (90%)');
 
     const emptyHtml = renderToStaticMarkup(
       createElement(MyRunningTotalCard, {
@@ -354,7 +354,7 @@ describe('MyEfficiencyCard cache-hit trend and attribution', () => {
     expect(html).toContain('portal-efficiency-card');
     expect(html).toContain('data-viz="TrendChart"');
     expect(html).toContain('data-viz="bar-list"');
-    expect(html).toContain('My repos &amp; workflows');
+    expect(html).toContain('Repositories and workflows');
     expect(html).toContain('acme/platform-api');
     expect(html).toContain('portal-attr-tab-repos');
     expect(html).toContain('portal-attr-tab-workflows');
@@ -423,7 +423,7 @@ describe('RecentRequestsCard filters, RBAC trace guard, and inline request detai
     expect(detailHtml).toContain('portal-request-detail-content');
     expect(detailHtml).toContain('Claude Sonnet 4.5');
     expect(detailHtml).toContain('Gemini 2.5 Flash');
-    expect(detailHtml).toContain('Routed to a cheaper model');
+    expect(detailHtml).toContain('Routed to a fallback model');
     expect(detailHtml).toContain('640ms');
     expect(detailHtml).toContain('112.0 tok/s');
   });
@@ -470,11 +470,11 @@ describe('MyDevicesCard Tool Telemetry status pill', () => {
     };
     expect(formatTelemetryPillText(inactiveHealth, 'en')).toEqual({
       active: false,
-      text: 'Wire telemetry only — run agy-connect doctor',
+      text: 'Gateway telemetry only',
     });
   });
 
-  it('renders Tool Telemetry status pill inside MyDevicesCard for both active and inactive states', () => {
+  it('renders Client Telemetry status pill inside MyDevicesCard for both active and inactive states', () => {
     const activeHtml = renderToStaticMarkup(
       createElement(
         ToastProvider,
@@ -498,7 +498,7 @@ describe('MyDevicesCard Tool Telemetry status pill', () => {
       ),
     );
     expect(activeHtml).toContain('portal-telemetry-health');
-    expect(activeHtml).toContain('Tool telemetry');
+    expect(activeHtml).toContain('Client telemetry');
     expect(activeHtml).toContain('Active · v1.1.0 · acme/platform-api');
 
     const wireHtml = renderToStaticMarkup(
@@ -523,7 +523,8 @@ describe('MyDevicesCard Tool Telemetry status pill', () => {
         }),
       ),
     );
-    expect(wireHtml).toContain('Wire telemetry only — run agy-connect doctor');
+    expect(wireHtml).toContain('Gateway telemetry only');
+    expect(wireHtml).toContain('Run agy-connect doctor to troubleshoot.');
   });
 });
 

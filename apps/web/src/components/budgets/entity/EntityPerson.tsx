@@ -6,17 +6,17 @@ import { isLocalIdpProvider, type EntityDrawerState, type EntityForm } from './u
 
 const PLAIN_ROLE_DESCRIPTIONS: Record<UserRole, string> = {
   org_admin:
-    'Manages the whole organization: budgets, people, models, guardrails, sign-in settings, and audit logs.',
+    'Full administrative access across the organization: budgets, people, models, guardrails, sign-in settings, and audit logs.',
   bu_admin:
-    'Manages teams, people, caps, and budget requests inside their own business unit; read-only access to models and settings.',
+    'Manages teams, people, caps, and budget requests within their business unit; read-only access to models and settings.',
   team_manager:
-    'Sees their team’s spend, edits member caps (except their own), approves team budget requests, and manages devices and keys.',
+    'Views team spend, edits member caps (except their own), approves team budget requests, and manages devices and keys.',
   finops_viewer:
     'Read-only access to organization spend, savings, adoption, chargeback, and system health.',
   security_auditor:
     'Read-only access to security findings, audit logs, roles, and system health; cannot change budgets or access.',
   developer:
-    'Views their own usage, sets up their editor connection, and asks for extra budget.',
+    'Views personal usage, sets up workstation connections, and requests budget top-ups.',
 };
 
 /** Role, sign-in, status, password, and 2FA controls of a person. */
@@ -77,7 +77,7 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
           >
             <option value="developer">Developer</option>
             <option value="team_manager">Team manager</option>
-            <option value="bu_admin">Unit admin</option>
+            <option value="bu_admin">Business unit admin</option>
             {canAssignOrgAdmin ? (
               <option value="org_admin">Organization admin</option>
             ) : null}
@@ -101,7 +101,7 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
               {localAuthEnabled ? <option value="standalone_local">Local account</option> : null}
               <option value="gcp_cloud_identity">Google Cloud Identity</option>
               <option value="entra_id">Microsoft Entra ID</option>
-              <option value="generic_oidc">Company sign-in (OIDC)</option>
+              <option value="generic_oidc">Custom OIDC</option>
               <option value="saml_sso">SAML 2.0</option>
             </select>
           </div>
@@ -118,7 +118,7 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
             >
               <option value="active">Active</option>
               <option value="suspended">Suspended</option>
-              <option value="offboarded">Left the company</option>
+              <option value="offboarded">Offboarded</option>
             </select>
           </div>
         )}
@@ -133,15 +133,15 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
           data-testid="entity-local-auth-disabled-notice"
           className="rounded-xl border border-line bg-paper px-3.5 py-2.5 text-small text-mid"
         >
-          Platform password auth is disabled — users sign in via corporate SSO.
+          Local password sign-in is disabled. Users sign in through corporate SSO.
         </p>
       ) : null}
 
       {state.kind === 'edit-user' && status !== 'active' ? (
         <p className="text-small text-status-alert">
           {status === 'suspended'
-            ? 'Suspending pauses access right away. You can restore access later.'
-            : 'Marking someone as left the company stops their access and keeps their past spend for reporting.'}
+            ? 'Suspending pauses access immediately. Access can be restored later.'
+            : 'Offboarding revokes access immediately while retaining historical spend for reporting.'}
         </p>
       ) : null}
 
@@ -166,7 +166,7 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
             />
             <span>Require password change on next sign-in</span>
           </label>
-          <p className="ledger-hint">Lets this person sign in right away with email and password.</p>
+          <p className="ledger-hint">Allows this user to sign in immediately with email and password.</p>
         </div>
       ) : null}
 

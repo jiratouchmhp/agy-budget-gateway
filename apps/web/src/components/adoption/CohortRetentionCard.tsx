@@ -51,7 +51,7 @@ export function CohortRetentionCard({
     const rows: MatrixAxisItem[] = visibleCohorts.map((c) => ({
       key: c.cohortKey,
       label: c.cohortLabel,
-      subtitle: `${num(c.cohortSize)} ${c.cohortSize === 1 ? 'person' : 'people'}`,
+      subtitle: `${num(c.cohortSize)} ${c.cohortSize === 1 ? 'user' : 'users'}`,
       summary: formatMoney(c.avgSpendUsd),
     }));
 
@@ -69,7 +69,7 @@ export function CohortRetentionCard({
             active !== null
               ? [
                   {
-                    label: 'Returning people',
+                    label: 'Returning users',
                     value: `${num(active)} of ${num(c.cohortSize)}`,
                   },
                   {
@@ -94,9 +94,9 @@ export function CohortRetentionCard({
     const ret1 = summary.medianRetentionPeriod1Pct;
     const stick = formatPercentWhole(summary.stickinessPct);
     if (ret1 !== null) {
-      return `**${formatPercentWhole(ret1)}** median next-${periodUnit} return rate, with **${stick}** daily-to-monthly stickiness.`;
+      return `**${formatPercentWhole(ret1)}** median ${periodUnit}-1 retention, with **${stick}** daily-to-monthly stickiness.`;
     }
-    return `**${stick}** daily-to-monthly stickiness across **${num(summary.activeUsers)}** active people.`;
+    return `**${stick}** daily-to-monthly stickiness across **${num(summary.activeUsers)}** active ${summary.activeUsers === 1 ? 'user' : 'users'}.`;
   }, [summary, periodUnit]);
 
   return (
@@ -106,7 +106,7 @@ export function CohortRetentionCard({
       icon={CalendarRange}
       title="Cohort retention and stickiness"
       finding={finding}
-      info="Tracks what share of people who started in each cohort return in later periods (+0 through +8), paired with daily active people and daily-to-monthly return stickiness."
+      info="Share of users in each cohort who remain active in subsequent periods (+0 to +8), paired with daily active users and stickiness."
       action={
         <Segmented
           label="Cohort period"
@@ -130,7 +130,7 @@ export function CohortRetentionCard({
               <EmptyArt
                 size="sm"
                 title="No cohort history yet"
-                detail="Retention heatmaps and return stickiness appear once people send requests across multiple days."
+                detail="Retention heatmaps and stickiness appear once users send requests across multiple days."
               />
             );
           }
@@ -149,7 +149,7 @@ export function CohortRetentionCard({
                 <Figure
                   label="Weekly active"
                   value={num(res.summary.avgWau)}
-                  note="Rolling 7-day avg"
+                  note="Rolling 7-day average"
                 />
                 <Figure
                   label="Monthly active"
@@ -157,7 +157,7 @@ export function CohortRetentionCard({
                   note={`of ${num(res.summary.provisionedUsers)} provisioned`}
                 />
                 <Figure
-                  label="Return stickiness"
+                  label="Stickiness"
                   value={formatPercentWhole(res.summary.stickinessPct)}
                   note={
                     latestStickiness && latestStickiness.wau > 0
@@ -182,7 +182,7 @@ export function CohortRetentionCard({
                       cells={matrix.cells}
                       tone="cobalt"
                       maxValue={100}
-                      valueLabel="Still active"
+                      valueLabel="Retained"
                       format={(v) => `${Math.round(v)}%`}
                       showRowSummary
                       rowSummaryLabel="Avg spend"
@@ -190,19 +190,19 @@ export function CohortRetentionCard({
                   ) : (
                     <EmptyArt
                       size="sm"
-                      title="No cohort rows in this window"
-                      detail="Try a wider period to compare cohorts over time."
+                      title="No cohort rows in this period"
+                      detail="Select a wider period to compare cohorts over time."
                     />
                   )}
                 </div>
 
                 <div className="min-w-0 lg:col-span-5" data-testid="cohort-stickiness-chart">
                   <p className="mb-2 text-small font-medium text-ink">
-                    Active people and stickiness trend
+                    Daily active users and stickiness
                   </p>
                   {hasStickiness ? (
                     <DualAxisChart
-                      label="Daily active people and daily-to-monthly stickiness ratio"
+                      label="Daily active users and daily-to-monthly stickiness ratio"
                       height={276}
                       x={res.stickiness.map((s) => formatShortDate(s.date))}
                       titles={res.stickiness.map((s) => formatShortDate(s.date))}

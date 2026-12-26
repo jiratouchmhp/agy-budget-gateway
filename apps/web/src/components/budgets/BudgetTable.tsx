@@ -132,14 +132,15 @@ export function sortBudgetUnitRows(
     }));
 }
 
-/** Compact inline pills displayed when a daily cap or shadow (log-only) mode is active on a scope. */
+/** Compact inline pills displayed when a daily cap or uncapped monitor-only mode is active on a scope. */
 function PolicyPills({ node }: { node: BudgetNode }) {
   const dailyCap =
     typeof node.policy.dailyUsdLimit === 'number' && Number.isFinite(node.policy.dailyUsdLimit) && node.policy.dailyUsdLimit > 0
       ? node.policy.dailyUsdLimit
       : null;
-  const isShadow = node.policy.enforcementMode === 'shadow';
-  if (dailyCap === null && !isShadow) return null;
+  // Capped monitor-only rows already display "Monitor only" / "Over (monitor only)" in the status column.
+  const showMonitorPill = node.policy.enforcementMode === 'shadow' && Boolean(node.policy.monthlyUncapped);
+  if (dailyCap === null && !showMonitorPill) return null;
 
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
@@ -152,13 +153,13 @@ function PolicyPills({ node }: { node: BudgetNode }) {
           {formatCapMoney(dailyCap)}/d
         </span>
       ) : null}
-      {isShadow ? (
+      {showMonitorPill ? (
         <span
           data-testid="budget-pill-shadow"
-          title="Shadow mode: violations are logged without downgrading or blocking"
+          title="Monitor-only mode: threshold breaches are logged without downgrading or blocking requests"
           className="inline-flex h-[18px] items-center rounded-full border border-status-alert-border bg-warn-soft px-1.5 text-caption font-semibold text-warn"
         >
-          Shadow
+          Monitor only
         </span>
       ) : null}
     </span>
@@ -169,7 +170,7 @@ function Trend({ kind, node, cap, context }: { kind: BudgetKind; node: BudgetNod
   const { forecasts, failed } = context;
   if (!forecasts) return failed ? <span className="text-caption text-muted">Not loaded</span> : <Skeleton className="h-7 w-[84px] min-[1400px]:w-[104px]" />;
   const values = forecasts.byScope.get(scopeKey(kind, nodeId(kind, node)))?.values ?? [];
-  if (!values.some((v) => v > 0)) return node.monthlySpendUsd > 0 ? <NotVisible /> : <span className="text-caption text-muted">No use yet</span>;
+  if (!values.some((v) => v > 0)) return node.monthlySpendUsd > 0 ? <NotVisible /> : <span className="text-caption text-muted">No spend</span>;
   return (
     <span className="block w-[84px] min-[1400px]:w-[104px]">
       <Sparkline
@@ -181,10 +182,10 @@ function Trend({ kind, node, cap, context }: { kind: BudgetKind; node: BudgetNod
   );
 }
 
-/** A unit admin sees the cap above their unit, but not how the rest of the organization spends. The same goes for a team manager. */
+/** A business unit admin sees the cap above their unit, but not how the rest of the organization spends. The same goes for a team manager. */
 const NotVisible = () => (
-  <span className="text-muted" title="Your role does not show spend by day at this level">
-    –<span className="sr-only">Not shown for your role</span>
+  <span className="text-muted" title="Daily spend is restricted for your role at this level.">
+    —<span className="sr-only">Not shown for your role</span>
   </span>
 );
 
@@ -212,7 +213,7 @@ function Figures({ kind, node, context, isRoot }: { kind: BudgetKind; node: Budg
       </td>
       <td>
         <p className="mb-1.5 font-mono-tabular text-caption whitespace-nowrap text-muted">
-          {usedPct === null ? 'No cap' : formatPercentWhole(usedPct)}
+          {usedPct === null ? 'Uncapped' : formatPercentWhole(usedPct)}
         </p>
         <CapMeter
           usedPct={usedPct}
@@ -223,14 +224,14 @@ function Figures({ kind, node, context, isRoot }: { kind: BudgetKind; node: Budg
       </td>
       <td className="text-right whitespace-nowrap">
         {uncapped ? (
-          <span className="text-muted">No cap</span>
+          <span className="text-muted">Uncapped</span>
         ) : (
           <>
             <span className={cn('font-mono-tabular text-ink', strong && 'font-semibold')}>{formatCapMoney(node.effectiveLimitUsd)}</span>
             <span className={cn('block font-mono-tabular text-caption', left.over ? 'font-medium text-status-blocked' : 'text-muted')}>
               {left.over ? left.text : `${left.text} left`}
             </span>
-            {node.activeTopupUsd > 0 ? <span className="block text-caption text-positive">+{formatCapMoney(node.activeTopupUsd)} extra</span> : null}
+            {node.activeTopupUsd > 0 ? <span className="block text-caption text-positive">+{formatCapMoney(node.activeTopupUsd)} top-up</span> : null}
           </>
         )}
       </td>
@@ -240,8 +241,8 @@ function Figures({ kind, node, context, isRoot }: { kind: BudgetKind; node: Budg
         ) : context.forecasts && node.monthlySpendUsd > 0 && !context.forecasts.byScope.has(scopeKey(kind, nodeId(kind, node))) ? (
           <NotVisible />
         ) : cap.projectedEndUsd === null ? (
-          <span className="text-caption text-muted" title="A forecast needs spend on at least two earlier days">
-            {node.monthlySpendUsd > 0 ? 'Too early' : '–'}
+          <span className="text-caption text-muted" title="Requires at least 2 days of spend history to project">
+            —
           </span>
         ) : (
           <span className={cn('font-mono-tabular', over ? 'font-semibold text-status-blocked' : 'text-ink')}>{formatMoney(cap.projectedEndUsd)}</span>
@@ -266,7 +267,7 @@ function DaysLeftStatus({ kind, node, context }: { kind: BudgetKind; node: Budge
         <Chip tone={daysLeft <= 3 ? 'bad' : 'hot'} icon={Clock} title={status.title}>
           {daysLeft}d left
         </Chip>
-        <span className="mt-0.5 block text-caption text-muted">Full {shortDay(cap.stopsOn)}</span>
+        <span className="mt-0.5 block text-caption text-muted">Exhausts {shortDay(cap.stopsOn)}</span>
       </div>
     );
   }
@@ -361,7 +362,7 @@ export function BudgetTable({
   return (
     <>
       <Table
-        label="Budgets of units and teams"
+        label="Budgets of business units and teams"
         minWidth={860}
         bare
         className={cn(
@@ -379,13 +380,13 @@ export function BudgetTable({
               Spent
             </Th>
             <Th className="w-[16%] min-w-[120px]" sorted={sortedDir('utilization')} onSort={() => toggleSort('utilization')}>
-              Utilization %
+              Utilization
             </Th>
             <Th align="right" sorted={sortedDir('cap')} onSort={() => toggleSort('cap')}>
               Cap
             </Th>
             <Th align="right" sorted={sortedDir('projected')} onSort={() => toggleSort('projected')}>
-              Likely month-end
+              Projected month-end
             </Th>
             <Th className="max-sm:hidden" sorted={sortedDir('days_left')} onSort={() => toggleSort('days_left')}>
               Days left
@@ -405,7 +406,7 @@ export function BudgetTable({
                 </div>
                 <p className={CAPTION}>
                   {org.costCenter ? `${org.costCenter} · ` : ''}
-                  {pluralize(org.buCount, 'unit')}, {pluralize(org.teamCount, 'team')}, <PeopleLink count={org.userCount} />
+                  {pluralize(org.buCount, 'business unit')}, {pluralize(org.teamCount, 'team')}, <PeopleLink count={org.userCount} />
                 </p>
                 <PhoneStatus kind="org" node={org} context={context} />
               </td>

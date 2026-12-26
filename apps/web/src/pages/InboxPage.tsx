@@ -113,7 +113,7 @@ export function InboxPage() {
       })
       .catch((err) => {
         if (ctrl.signal.aborted) return;
-        setListError(err instanceof Error ? err.message : 'Inbox could not be loaded.');
+        setListError(err instanceof Error ? err.message : 'Unable to load inbox.');
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setListLoading(false);
@@ -153,7 +153,7 @@ export function InboxPage() {
       .catch((err) => {
         if (ctrl.signal.aborted) return;
         setDetail(null);
-        setDetailError(err instanceof Error ? err.message : 'Item details could not be loaded.');
+        setDetailError(err instanceof Error ? err.message : 'Unable to load item details.');
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setDetailLoading(false);
@@ -233,11 +233,11 @@ export function InboxPage() {
       return (
         <Columns>
           {elsewhere ? <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} /> : null}
-          <Card label="Nothing waiting" className="lg:col-span-12">
+          <Card label="No pending items" className="lg:col-span-12">
             <EmptyArt
               scene="done"
-              title={elsewhere ? `No open ${KIND_LABELS[activeKind].toLowerCase()} items` : 'Nothing is waiting for you'}
-              detail={elsewhere ? undefined : 'Requests, limits, unusual spend, security findings and access tasks show up here.'}
+              title={elsewhere ? `No open ${KIND_LABELS[activeKind].toLowerCase()} items` : 'No pending items'}
+              detail={elsewhere ? undefined : 'Budget requests, limit alerts, spend anomalies, security findings, and access tasks appear here.'}
               action={
                 elsewhere ? (
                   <Link to={{ page: 'inbox' }} className={`${linkClass} text-body`}>
@@ -253,7 +253,7 @@ export function InboxPage() {
     return (
       <Columns>
         {showMobileDetail ? null : <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} />}
-        <Card flush label="Waiting items" className={cn('px-2 py-1.5 lg:col-span-5', showMobileDetail && 'hidden')}>
+        <Card flush label="Pending items" className={cn('px-2 py-1.5 lg:col-span-5', showMobileDetail && 'hidden')}>
           {items.length > 0 ? (
             <InboxList
               items={items}
@@ -268,7 +268,7 @@ export function InboxPage() {
             <EmptyArt
               size="sm"
               scene="done"
-              title="Nothing else is waiting here"
+              title="No remaining items in this filter"
               action={
                 <Link to={{ page: 'inbox' }} className={`${linkClass} text-body`}>
                   Show all
@@ -301,7 +301,7 @@ export function InboxPage() {
         actions={
           canOpenPage('audit', access) ? (
             <Link to={{ page: 'audit' }} className="ledger-btn-secondary">
-              Closed items
+              Audit log
             </Link>
           ) : undefined
         }
@@ -309,7 +309,7 @@ export function InboxPage() {
       {unavailable.length > 0 ? (
         <LoadError
           what={unavailable.join(', ')}
-          detail="Everything else that waits is shown below."
+          detail="Other available inbox items are shown below."
           onRetry={() => setListReloadKey((k) => k + 1)}
         />
       ) : null}

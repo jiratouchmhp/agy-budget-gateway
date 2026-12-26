@@ -227,6 +227,7 @@ export function MyRunningTotalCard({
           cheaperPct={vm.cheaperPct}
           stopPct={vm.stopPct}
           watchOnly={vm.watchOnly}
+          locale={format.locale}
           format={format.money}
           table={table}
           header={

@@ -21,9 +21,9 @@ export interface PartnerFederationTabProps {
 }
 
 const METHODS: Record<PartnerVerificationMethod, string> = {
-  jwks_url: 'Public keys at an address',
-  public_key_pem: 'One public key',
-  hmac_secret: 'Shared secret',
+  jwks_url: 'JWKS URL',
+  public_key_pem: 'Static public key (PEM)',
+  hmac_secret: 'Shared secret (HMAC)',
 };
 
 /** Outside portals, for example ThaID, that may send people here already signed in. */
@@ -70,22 +70,22 @@ export function PartnerFederationTab({
         <EmptyArt
           size="sm"
           scene="list"
-          title="No portal yet"
-          detail="Let a portal such as ThaID send people here without a second sign-in."
+          title="No partner portals configured"
+          detail="Connect a trusted portal such as ThaID for federated sign-in."
           action={addButton}
         />
       ) : (
         <div className="space-y-3">
           {addButton ? <div className="flex justify-end">{addButton}</div> : null}
           <div>
-            <Table label="Portals" minWidth={820}>
+            <Table label="Partner portals" minWidth={820}>
               <thead>
                 <tr>
                   <Th>Portal</Th>
                   <Th>Issuer</Th>
-                  <Th>Signature</Th>
-                  <Th>Team</Th>
-                  <Th>Cap for each person</Th>
+                  <Th>Verification</Th>
+                  <Th>Default team</Th>
+                  <Th>Default limits</Th>
                   <Th align="right">Action</Th>
                 </tr>
               </thead>
@@ -125,18 +125,18 @@ export function PartnerFederationTab({
                         ) : null}
                       </td>
                       <td>
-                        <p className="text-ink">{team?.name ?? 'The default team'}</p>
+                        <p className="text-ink">{team?.name ?? 'Default team'}</p>
                         <p className="text-caption text-muted">
-                          ID from {p.citizenIdClaim}
-                          {others > 0 ? `, ${pluralize(others, 'more team')}` : ''}
+                          Claim {p.citizenIdClaim}
+                          {others > 0 ? ` · +${pluralize(others, 'allowed team')}` : ''}
                         </p>
                       </td>
                       <td className="whitespace-nowrap">
                         <p className="font-mono-tabular text-ink">
-                          {formatDisplayCurrency(p.defaultMonthlyUsdLimit)} a month, {formatDisplayCurrency(p.defaultDailyUsdLimit)} a day
+                          {formatDisplayCurrency(p.defaultMonthlyUsdLimit)}/mo · {formatDisplayCurrency(p.defaultDailyUsdLimit)}/day
                         </p>
                         <p className="text-caption text-muted">
-                          {pluralize(p.maxParallelRequests, 'request')} at once, {p.allowAutoProvision ? 'new people welcome' : 'known people only'}
+                          Max {p.maxParallelRequests} concurrent · {p.allowAutoProvision ? 'auto-provisioning on' : 'pre-provisioned only'}
                         </p>
                       </td>
                       <td className="text-right whitespace-nowrap">
@@ -225,7 +225,9 @@ export function PartnerFederationTab({
             </>
           }
         >
-          <p className="text-body text-mid">People can no longer come here from this portal. Their accounts stay.</p>
+          <p className="text-body text-mid">
+            Users will no longer be able to sign in from this portal. Existing accounts will remain active.
+          </p>
         </Dialog>
       ) : null}
     </div>

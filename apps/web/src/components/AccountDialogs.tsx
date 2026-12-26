@@ -130,14 +130,14 @@ export function ChangePasswordDialog({ onClose, locale = 'en' }: { onClose: () =
       return setProblem(
         th
           ? 'รหัสผ่านต้องมีตัวอักษรอย่างน้อย 1 ตัวและตัวเลขอย่างน้อย 1 ตัว'
-          : 'Include at least one letter and one digit.',
+          : 'Include at least one letter and one number.',
       );
     }
     if (next !== again) {
-      return setProblem(th ? 'รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน' : 'The two new passwords are different.');
+      return setProblem(th ? 'รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน' : 'New passwords do not match.');
     }
     if (next === current) {
-      return setProblem(th ? 'เลือกใช้รหัสผ่านใหม่ที่ต่างจากรหัสผ่านเดิม' : 'Choose a password you are not using now.');
+      return setProblem(th ? 'เลือกใช้รหัสผ่านใหม่ที่ต่างจากรหัสผ่านเดิม' : 'New password must differ from your current password.');
     }
     setBusy(true);
     try {
@@ -214,7 +214,7 @@ export function ChangePasswordDialog({ onClose, locale = 'en' }: { onClose: () =
           th={th}
         />
         <PasswordField
-          label={th ? 'ยืนยันรหัสผ่านใหม่' : 'New password again'}
+          label={th ? 'ยืนยันรหัสผ่านใหม่' : 'Confirm new password'}
           testId="change-pw-confirm"
           autoComplete="new-password"
           value={again}
@@ -324,7 +324,7 @@ export function TwoStepDialog({
   async function submit(e: FormEvent) {
     e.preventDefault();
     setProblem(null);
-    if (code.length !== 6) return setProblem(th ? 'กรอกรหัสให้ครบทั้ง 6 หลัก' : 'Enter all six digits.');
+    if (code.length !== 6) return setProblem(th ? 'กรอกรหัสให้ครบทั้ง 6 หลัก' : 'Enter the 6-digit code.');
     setBusy(true);
     try {
       if (turningOff) {
@@ -351,7 +351,7 @@ export function TwoStepDialog({
           err,
           th
             ? 'รหัสไม่ถูกต้อง โปรดรอรหัสถัดไปแล้วลองอีกครั้ง'
-            : 'That code was not accepted. Wait for the next one and try again.',
+            : 'Invalid verification code. Wait for the next code and try again.',
         ),
       );
     } finally {
@@ -429,7 +429,7 @@ export function TwoStepDialog({
                 tone="warn"
                 title={
                   th
-                    ? 'บันทึกรหัสสำรองฉุกเฉินทั้ง 8 รหัสนี้ทันที'
+                    ? `บันทึกรหัสสำรองฉุกเฉินทั้ง ${recoveryCodes.length} รหัสนี้ทันที`
                     : `Save your ${recoveryCodes.length} single-use recovery codes now`
                 }
               >
@@ -556,7 +556,7 @@ export function TwoStepDialog({
               th={th}
             />
             <CopyRow
-              label={th ? 'ลิงก์ตั้งค่า สำหรับแอปที่รองรับ' : 'Setup link, for apps that accept one'}
+              label={th ? 'ลิงก์ตั้งค่า (URI)' : 'Setup URI (optional)'}
               testId="mfa-otpauth-uri"
               value={setup.otpauthUri}
               th={th}

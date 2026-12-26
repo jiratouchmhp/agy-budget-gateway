@@ -103,8 +103,8 @@ function MovePicture({
             </div>
             <p className={`mt-1 text-caption ${over ? 'font-medium text-status-blocked' : 'text-muted'}`}>
               {over
-                ? `${formatCapMoney(r.usedUsd - r.after)} more is already spent`
-                : `${formatCapMoney(r.after - r.usedUsd)} base headroom left`}
+                ? `Exceeds new cap by ${formatCapMoney(r.usedUsd - r.after)}`
+                : `${formatCapMoney(r.after - r.usedUsd)} headroom remaining`}
             </p>
           </div>
         );
@@ -276,7 +276,7 @@ export function RebalanceBudgetDialog({
 
   const fromSelectOptions = options.map((opt) => ({
     value: opt.id,
-    label: `${opt.shortLabel} · ${formatDisplayCurrency(opt.leftUsd, { decimals: 0 })} base room left`,
+    label: `${opt.shortLabel} · ${formatDisplayCurrency(opt.leftUsd, { decimals: 0 })} available`,
     hint: opt.label !== opt.shortLabel ? `${opt.label} · base cap ${formatDisplayCurrency(opt.limitUsd, { decimals: 0 })}` : `Base cap ${formatDisplayCurrency(opt.limitUsd, { decimals: 0 })}`,
     searchText: opt.label,
   }));
@@ -290,7 +290,7 @@ export function RebalanceBudgetDialog({
 
   return (
     <Dialog
-      title={level === 'bu' ? 'Move budget between units' : 'Move budget between teams'}
+      title={level === 'bu' ? 'Rebalance business unit budgets' : 'Rebalance team budgets'}
       icon={ArrowLeftRight}
       busy={previewing || applying}
       onClose={onClose}
@@ -321,7 +321,7 @@ export function RebalanceBudgetDialog({
             onClick={() => void handleConfirm()}
             className="ledger-btn-primary"
           >
-            {applying ? 'Moving…' : 'Move budget'}
+            {applying ? 'Rebalancing…' : 'Rebalance budget'}
           </button>
         </>
       }
@@ -342,9 +342,9 @@ export function RebalanceBudgetDialog({
 
         {cappedTeams.length >= 2 && cappedUnits.length >= 2 ? (
           <div className="flex items-center justify-between gap-2">
-            <span className="text-small font-medium text-mid">Move between</span>
+            <span className="text-small font-medium text-mid">Rebalance between</span>
             <Segmented
-              label="Move between"
+              label="Rebalance between"
               value={level}
               onChange={switchLevel}
               options={[
@@ -358,13 +358,13 @@ export function RebalanceBudgetDialog({
         {options.length < 2 ? (
           <p className="text-small text-mid">
             At least two active capped {level === 'team' ? 'teams' : 'business units'} are needed
-            to move budget between them.
+            to rebalance budget between them.
           </p>
         ) : (
           <>
             <div>
               <label htmlFor="rebalance-from" className="ledger-label">
-                From (has base room left)
+                {level === 'bu' ? 'Source business unit' : 'Source team'}
               </label>
               <SearchableSelect
                 id="rebalance-from"
@@ -384,7 +384,7 @@ export function RebalanceBudgetDialog({
 
             <div>
               <label htmlFor="rebalance-to" className="ledger-label">
-                To (needs more room)
+                {level === 'bu' ? 'Destination business unit' : 'Destination team'}
               </label>
               <SearchableSelect
                 id="rebalance-to"
@@ -404,7 +404,7 @@ export function RebalanceBudgetDialog({
 
             <div>
               <label htmlFor="rebalance-amount" className="ledger-label">
-                Amount to move (USD)
+                Amount to transfer (USD)
               </label>
               <input
                 id="rebalance-amount"
@@ -452,7 +452,7 @@ export function RebalanceBudgetDialog({
                 className="space-y-2 border-t border-line pt-3 text-small"
               >
                 <p className="font-semibold text-ink">
-                  If you move {formatDisplayCurrency(preview.amountUsd, { decimals: 0 })}:
+                  Transfer summary ({formatDisplayCurrency(preview.amountUsd, { decimals: 0 })}):
                 </p>
                 <div className="space-y-1 font-mono-tabular">
                   <div className="flex items-baseline justify-between gap-3">

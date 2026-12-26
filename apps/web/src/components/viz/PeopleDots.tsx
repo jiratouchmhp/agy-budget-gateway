@@ -29,7 +29,7 @@ const BIG = 7;
 
 type Place = { kind: 'bin'; bin: number; x: number; y: number } | { kind: 'person'; who: number; bin: number; x: number; y: number };
 
-const people = (n: number) => `${count(n)} ${n === 1 ? 'person' : 'people'}`;
+const people = (n: number) => `${count(n)} ${n === 1 ? 'user' : 'users'}`;
 
 /** One dot per person, further right for more spend. The highest spenders are large dots with a name. */
 export function PeopleDots({ bins, top, onSelect, selected, format, tickFormat, ...frame }: PeopleDotsProps) {
@@ -159,7 +159,7 @@ export function PeopleDots({ bins, top, onSelect, selected, format, tickFormat, 
           const x = (Math.min(...set.map((s) => s.x)) + Math.max(...set.map((s) => s.x))) / 2;
           // Only say "over" when every promoted dot sits strictly above the crowd and the rounded labels agree.
           const clearGap = known[lastBin].toUsd <= minPromoted && underUsd <= over;
-          place(x, height - 14, clearGap ? `${people(set.length)} over ${show(over)}` : `The ${set.length} highest`);
+          place(x, height - 14, clearGap ? `${people(set.length)} over ${show(over)}` : `Top ${set.length} spenders`);
         } else if (set.length > 0 && set.length <= 3) {
           for (const s of set) place(s.x, s.y - 14, `${promoted[s.i].displayName}, ${show(promoted[s.i].spendUsd)}`);
         }
@@ -185,7 +185,7 @@ export function PeopleDots({ bins, top, onSelect, selected, format, tickFormat, 
           point: (i) => {
             const p = places[i];
             if (p.kind === 'person') return { x: p.x, y: p.y, title: promoted[p.who].displayName, rows: [{ label: 'Spend', value: show(promoted[p.who].spendUsd) }] };
-            return { x: p.x, y: p.y, title: people(rest[p.bin]), rows: [{ label: 'Spend each', value: range(known[p.bin]) }] };
+            return { x: p.x, y: p.y, title: people(rest[p.bin]), rows: [{ label: 'Spend range', value: range(known[p.bin]) }] };
           },
           mark: (i) => {
             const p = places[i];
@@ -253,7 +253,7 @@ export function PeopleDots({ bins, top, onSelect, selected, format, tickFormat, 
               ))}
               {each > 1 && (
                 <text x={width} y={11} textAnchor="end" className="viz-halo fill-muted text-caption">
-                  {`One small dot is about ${each} people`}
+                  {`Each small dot ≈ ${each} users`}
                 </text>
               )}
             </>

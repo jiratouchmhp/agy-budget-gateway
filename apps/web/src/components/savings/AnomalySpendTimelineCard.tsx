@@ -44,7 +44,7 @@ function spikeLabel(spike: TimelineSpikeDay): string {
       spike.primaryAnomaly.baselineUsd > 0
         ? ` (${(spike.primaryAnomaly.observedUsd / spike.primaryAnomaly.baselineUsd).toFixed(1)}×)`
         : '';
-    return spike.severity === 'critical' ? `High spike${mult}` : `Unusual${mult}`;
+    return spike.severity === 'critical' ? `Critical spike${mult}` : `Warning spike${mult}`;
   }
   if (spike.primaryBurst) {
     return `Burst · ${formatMoney(spike.primaryBurst.spendUsd)}/hr`;
@@ -188,11 +188,11 @@ export function AnomalySpendTimelineCard({
             ? `${anomalySpikeCount} ${anomalySpikeCount === 1 ? 'anomaly' : 'anomalies'}`
             : null,
           burstSpikeCount > 0
-            ? `${burstSpikeCount} expensive ${burstSpikeCount === 1 ? 'hour' : 'hours'}`
+            ? `${burstSpikeCount} hourly ${burstSpikeCount === 1 ? 'burst' : 'bursts'}`
             : null,
         ]
           .filter(Boolean)
-          .join(', ')}) — click any marker to inspect.`
+          .join(', ')}) — select any marker to inspect.`
       : 'Daily spend stayed within normal range across this period.';
 
   function handleSpikeClick(spike: TimelineSpikeDay) {
@@ -217,9 +217,9 @@ export function AnomalySpendTimelineCard({
       wide
       icon={spikeDays.length > 0 ? AlertTriangle : Activity}
       tone={highestTone}
-      title="Spend timeline & spike watch"
+      title="Daily spend and anomaly timeline"
       finding={findingText}
-      info="Daily spend plotted against its trailing 7-day baseline. Coloured markers highlight days with detected spend anomalies or expensive hourly bursts; click a marker to highlight the event below or open its request trace."
+      info="Daily spend plotted against its trailing 7-day baseline. Colored markers highlight days with detected spend anomalies or hourly spend bursts; select a marker to inspect the event below or open its request trace."
       action={
         spikeDays.length > 0 ? (
           <Chip tone={highestTone}>
@@ -265,12 +265,12 @@ export function AnomalySpendTimelineCard({
                 { label: 'Daily spend', color: 'var(--viz-1)' },
                 ...(hasBaseline ? [{ label: '7-day baseline', color: 'var(--subtle)' }] : []),
                 ...(spikeDays.some((s) => s.severity === 'critical')
-                  ? [{ label: 'High anomaly', color: 'var(--bad-fill)' }]
+                  ? [{ label: 'Critical anomaly', color: 'var(--bad-fill)' }]
                   : []),
                 ...(spikeDays.some((s) => s.severity === 'warning')
-                  ? [{ label: 'Watch anomaly', color: 'var(--warn-fill)' }]
+                  ? [{ label: 'Warning anomaly', color: 'var(--warn-fill)' }]
                   : []),
-                ...(burstSpikeCount > 0 ? [{ label: 'Expensive hour', color: 'var(--hot-fill)' }] : []),
+                ...(burstSpikeCount > 0 ? [{ label: 'Hourly burst', color: 'var(--hot-fill)' }] : []),
               ]}
             />
           }
@@ -285,8 +285,12 @@ export function AnomalySpendTimelineCard({
               const flag = spikeDays.find((s) => s.dayIndex === i);
               const flagSummary = flag
                 ? [
-                    flag.anomalies.length > 0 ? `${flag.anomalies.length} anomaly` : null,
-                    flag.bursts.length > 0 ? `${flag.bursts.length} burst` : null,
+                    flag.anomalies.length > 0
+                      ? `${flag.anomalies.length} ${flag.anomalies.length === 1 ? 'anomaly' : 'anomalies'}`
+                      : null,
+                    flag.bursts.length > 0
+                      ? `${flag.bursts.length} ${flag.bursts.length === 1 ? 'burst' : 'bursts'}`
+                      : null,
                   ]
                     .filter(Boolean)
                     .join(', ')
@@ -396,7 +400,7 @@ export function AnomalySpendTimelineCard({
                       className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2 py-0.5 text-caption font-medium text-plot transition-colors hover:border-line-strong hover:bg-well"
                     >
                       <Search className="size-3" strokeWidth={1.75} aria-hidden="true" />
-                      Trace
+                      View trace
                     </button>
                   ) : null}
                 </div>
@@ -414,7 +418,7 @@ export function AnomalySpendTimelineCard({
                     <span>
                       spent <strong className="font-mono-tabular text-ink">{formatMoney(activeSpike.primaryAnomaly.observedUsd)}</strong>
                       {activeSpike.primaryAnomaly.baselineUsd > 0
-                        ? ` vs ${formatMoney(activeSpike.primaryAnomaly.baselineUsd)} usual`
+                        ? ` vs. ${formatMoney(activeSpike.primaryAnomaly.baselineUsd)} baseline`
                         : ''}
                     </span>
                   </>
@@ -455,7 +459,7 @@ export function AnomalySpendTimelineCard({
                     onClick={() => setTraceId(activeSpike.sampleTraceId)}
                     className="ledger-btn-secondary ledger-btn-sm"
                   >
-                    Inspect trace
+                    View trace
                   </button>
                 ) : null}
               </div>

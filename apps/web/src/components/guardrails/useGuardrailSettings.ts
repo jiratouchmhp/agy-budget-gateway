@@ -45,8 +45,8 @@ export function useSave(onStale: () => Promise<void>) {
         if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
           pushToast({
             variant: 'warning',
-            title: 'Settings changed elsewhere',
-            description: 'Reloaded the latest saved values so nothing is overwritten.',
+            title: 'Settings updated by another admin',
+            description: 'Reloaded the latest saved values to avoid overwriting recent changes.',
           });
           await onStale();
         } else {

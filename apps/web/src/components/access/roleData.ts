@@ -20,53 +20,53 @@ export const ROLE_ORDER: UserRole[] = [
 
 export const ROLE_SUMMARIES: Record<UserRole, string> = {
   org_admin:
-    'Manages the whole organization: business units, teams, budgets, models, guardrails, sign-in sources, and all audit logs.',
+    'Manages the entire organization: business units, teams, budgets, models, guardrails, identity providers, and all audit logs.',
   bu_admin:
-    'Manages teams, people, caps, budget requests, and audit logs within their own business unit. Views models, settings, and sign-in read-only.',
+    'Manages teams, users, spending limits, budget requests, and audit logs within their own business unit. Views models, settings, and SSO read-only.',
   team_manager:
-    'Views team spend, edits member caps (except their own), approves team budget requests, and manages team devices and keys.',
+    'Views team spend, edits member spending limits (except their own), approves team budget requests, and manages team devices and keys.',
   finops_viewer:
     'Views organization-wide spend, savings, chargeback, request metadata, and system health. Cannot change settings or view prompt contents.',
   security_auditor:
     'Views security findings (with case review), request metadata, admin changes, roles, and system health across the organization. Cannot change budgets or access.',
   developer:
-    'Views personal usage, manages own workstations and personal keys, browses available models, and requests more budget.',
+    'Views personal usage, manages own devices and personal keys, browses available models, and requests budget top-ups.',
 };
 
 export const ROLE_SCOPES: Record<UserRole, string> = {
-  org_admin: 'Whole organization',
-  bu_admin: 'Own unit',
+  org_admin: 'Organization',
+  bu_admin: 'Own business unit',
   team_manager: 'Own team',
-  finops_viewer: 'Org · read only',
-  security_auditor: 'Org · audit',
+  finops_viewer: 'Organization · read-only',
+  security_auditor: 'Organization · audit',
   developer: 'Own account',
 };
 
 export const SEPARATION_RULES: Record<string, { title: string; description: string }> = {
   no_self_cap_editing: {
-    title: 'No self cap edits',
+    title: 'No self-limit edits',
     description:
-      'Unit admins cannot edit their own business unit cap or personal cap. Team managers cannot edit their own team cap or personal cap.',
+      'Business unit admins cannot edit their own business unit limit or personal limit. Team managers cannot edit their own team limit or personal limit.',
   },
   no_self_approval_or_emergency_topup: {
-    title: 'No self approval',
+    title: 'No self-approval',
     description:
-      'No one can approve their own budget request, and unit admins cannot grant emergency budget to their own business unit or personal account.',
+      'No user can approve their own budget request, and business unit admins cannot grant budget top-ups to their own business unit or personal account.',
   },
   last_org_admin_protection: {
-    title: 'Keep one org admin',
+    title: 'Retain at least one organization admin',
     description:
-      'The final active organization admin cannot be demoted, suspended, or offboarded, preventing accidental lockout.',
+      'The final active organization administrator cannot be downgraded, suspended, or offboarded, preventing accidental lockout.',
   },
   anti_escalation_and_bu_boundary: {
-    title: 'Unit boundary enforced',
+    title: 'Business unit boundary enforced',
     description:
-      'Unit admins cannot create, edit, reset passwords for, or offboard organization admins or anyone outside their own business unit.',
+      'Business unit admins cannot create, edit, reset passwords for, or offboard organization administrators or users outside their own business unit.',
   },
   security_auditor_read_only_separation: {
-    title: 'Read-only auditor',
+    title: 'Read-only auditor separation',
     description:
-      'Security auditors can inspect security findings, update case status, and read request and admin audit logs across the organization, but cannot change budgets, people, models, sign-in settings, keys, devices, or budget decisions.',
+      'Security auditors can inspect security findings, update case status, and read request and admin audit logs across the organization, but cannot modify budgets, users, models, SSO settings, keys, devices, or budget decisions.',
   },
 };
 
@@ -75,8 +75,8 @@ export function plainText(text: string): string {
     .replace(/\bPlane\s+[ABC]\b/gi, '')
     .replace(/\bSOC\s+Prompt\s+Audit\b/gi, 'security findings')
     .replace(/\bSOC\b/g, 'security')
-    .replace(/\bBU\s+Admins?\b/g, 'Unit admins')
-    .replace(/\bBU\b/g, 'unit')
+    .replace(/\bBU\s+Admins?\b/g, 'Business unit admins')
+    .replace(/\bBU\b/g, 'business unit')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
@@ -108,7 +108,7 @@ export const PERMISSIONS: Permission[] = [
       if (e.role === 'finops_viewer' || e.role === 'security_auditor') {
         return { level: 'readonly', label: 'Read' };
       }
-      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own unit' };
+      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
       return { level: 'scoped', label: 'Own team' };
     },
   },
@@ -129,40 +129,40 @@ export const PERMISSIONS: Permission[] = [
       if (!e.canManageTeams) return { level: 'none', label: 'None' };
       return e.role === 'org_admin'
         ? { level: 'full', label: 'All' }
-        : { level: 'scoped', label: 'Own unit' };
+        : { level: 'scoped', label: 'Own business unit' };
     },
   },
   {
     id: 'people_passwords',
-    label: 'People directory and accounts',
-    description: 'Add people, assign roles and teams, set local passwords, and suspend or offboard accounts.',
+    label: 'Users and accounts',
+    description: 'Add users, assign roles and teams, set local passwords, and suspend or offboard accounts.',
     resolve: (e) => {
       if (!e.canManageUsers) return { level: 'none', label: 'None' };
       return e.role === 'org_admin'
         ? { level: 'full', label: 'All' }
-        : { level: 'scoped', label: 'Own unit' };
+        : { level: 'scoped', label: 'Own business unit' };
     },
   },
   {
     id: 'member_caps',
-    label: 'Personal budget caps',
-    description: 'Edit monthly and daily spending limits for other people.',
+    label: 'User spending limits',
+    description: 'Edit monthly and daily spending limits for other users.',
     resolve: (e) => {
       if (!e.canEditMemberCaps) return { level: 'none', label: 'None' };
       if (e.role === 'org_admin') return { level: 'full', label: 'All' };
-      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own unit' };
+      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
       return { level: 'scoped', label: 'Own team' };
     },
   },
   {
     id: 'budget_requests',
-    label: 'Budget requests and emergency grants',
-    description: 'Approve requests for more budget and issue temporary increases.',
+    label: 'Budget requests and top-ups',
+    description: 'Approve budget top-up requests and grant temporary budget increases.',
     resolve: (e) => {
       if (e.canApproveTopUps && e.canIssueEmergencyTopUp) {
         return e.role === 'org_admin'
           ? { level: 'full', label: 'All' }
-          : { level: 'scoped', label: 'Own unit' };
+          : { level: 'scoped', label: 'Own business unit' };
       }
       if (e.canApproveTopUps) {
         return { level: 'scoped', label: 'Own team' };
@@ -205,7 +205,7 @@ export const PERMISSIONS: Permission[] = [
   },
   {
     id: 'identity_sync',
-    label: 'Sign-in sources and directory sync',
+    label: 'Identity providers and directory sync',
     description: 'Connect identity providers, manage group rules, and control offboarding.',
     resolve: (e) => {
       if (e.canManageIdentityAndSync) return { level: 'full', label: 'All' };
@@ -216,23 +216,23 @@ export const PERMISSIONS: Permission[] = [
   {
     id: 'devices_keys',
     label: 'Devices and static keys',
-    description: 'Inspect and revoke enrolled workstations and static keys.',
+    description: 'Inspect and revoke enrolled devices and static API keys.',
     resolve: (e) => {
       if (!e.canManageDevicesAndKeys) return { level: 'none', label: 'None' };
       if (e.role === 'org_admin') return { level: 'full', label: 'All' };
-      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own unit' };
+      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
       return { level: 'scoped', label: 'Own team' };
     },
   },
   {
     id: 'audit_log',
     label: 'Audit log',
-    description: 'Inspect request metadata, redacted security findings, and administrative changes.',
+    description: 'Inspect request metadata, masked security findings, and administrative changes.',
     resolve: (e) => {
       if (e.canViewFinopsAndToolAudit && e.canViewSocPromptAudit && e.canViewAdminAudit) {
         if (e.role === 'org_admin') return { level: 'full', label: 'All' };
         if (e.role === 'security_auditor') return { level: 'full', label: 'All' };
-        return { level: 'scoped', label: 'Own unit' };
+        return { level: 'scoped', label: 'Own business unit' };
       }
       if (e.canViewFinopsAndToolAudit) {
         return e.role === 'finops_viewer'

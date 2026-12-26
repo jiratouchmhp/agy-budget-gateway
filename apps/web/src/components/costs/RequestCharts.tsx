@@ -145,7 +145,7 @@ export function RequestCharts({
     return rows.map((m) => ({
       id: m.modelId,
       label: m.displayName || m.modelId,
-      subtitle: `${formatCount(m.requestCount)} reqs`,
+      subtitle: `${formatCount(m.requestCount)} ${m.requestCount === 1 ? 'request' : 'requests'}`,
       p50: m.p50LatencyMs,
       p95: m.p95LatencyMs,
       p99: m.p99LatencyMs,
@@ -177,14 +177,14 @@ export function RequestCharts({
         span={6}
         wide
         icon={ListChecks}
-        title="What happened to requests"
+        title="Request outcomes"
         finding={o ? describeRequestOutcomes(o) : null}
-        info="Every request is counted once. Moved to a cheaper model and stopped come from your budgets and rules. Ended early means the person stopped it, or the model refused it."
+        info="Each request is counted once. Downgraded and blocked outcomes reflect budget and guardrail policies. Canceled includes client disconnects."
         testId="costs-requests-outcomes"
       >
         {outcomesPlaceholder ?? (
           <ColumnChart
-            label="Requests by result and day"
+            label="Requests by outcome and day"
             height={HEIGHT}
             stacked
             track={
@@ -215,9 +215,9 @@ export function RequestCharts({
         span={6}
         wide
         icon={Timer}
-        title="Response latency percentiles"
+        title="Response latency"
         finding={answeredPoints.length >= 5 ? describeSpeed(p50SeriesForFinding) : null}
-        info="P50 (median), P95, and P99 response latency for requests that reached a model. Shows up to the last 62 days."
+        info="Typical, slowest 5%, and slowest 1% response latency for completed model requests over the last 62 days."
         action={
           modelLatencyItems.length > 1 ? (
             <Segmented
@@ -246,7 +246,7 @@ export function RequestCharts({
         ) : latencyLoading ? (
           <Skeleton className="h-[248px] w-full" />
         ) : answeredPoints.length === 0 && modelLatencyItems.length === 0 ? (
-          <EmptyArt size="sm" title="No answers in this period" />
+          <EmptyArt size="sm" title="No latency data in this period" />
         ) : effectiveLatencyMode === 'by_model' ? (
           <PercentileBandChart
             mode="horizontal"
@@ -254,12 +254,12 @@ export function RequestCharts({
             testId="costs-requests-latency-band"
             items={modelLatencyItems}
             format={seconds}
-            labels={{ p50: 'P50', p95: 'P95', p99: 'P99' }}
+            labels={{ p50: 'Typical', p95: 'Slowest 5%', p99: 'Slowest 1%' }}
           />
         ) : (
           <PercentileBandChart
             mode="timeseries"
-            label="Response latency percentiles over time"
+            label="Response latency over time"
             testId="costs-requests-latency-band"
             height={HEIGHT}
             points={latencyPoints}

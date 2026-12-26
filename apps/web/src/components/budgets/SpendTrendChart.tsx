@@ -26,7 +26,7 @@ export function SpendTrendChart({ trend, name }: { trend: SpendTrend; name: stri
     [trend.days],
   );
   if (!trend.values.some((v) => v > 0)) {
-    return <p className="grid place-items-center rounded-xl bg-well/60 py-6 text-small text-muted">No spend this month yet</p>;
+    return <p className="grid place-items-center rounded-xl bg-well/60 py-6 text-small text-muted">No spend recorded this month</p>;
   }
   return (
     <ColumnChart
@@ -78,13 +78,13 @@ export function PersonSpendSummary({
 }) {
   const uncapped = Boolean(user.monthlyUncapped || user.policy.monthlyUncapped);
   return (
-    <section data-testid="person-spend-summary" aria-label={`Spend of ${user.displayName} this month`} className="rounded-2xl border border-line bg-paper/60 p-4">
+    <section data-testid="person-spend-summary" aria-label={`Monthly spend for ${user.displayName}`} className="rounded-2xl border border-line bg-paper/60 p-4">
       <div className="flex items-baseline justify-between gap-3">
         <p>
           <span className="font-mono-tabular text-title font-semibold text-ink">{formatMoney(user.monthlySpendUsd)}</span>
           <span className="ml-1.5 text-small text-muted">this month</span>
         </p>
-        <p className="text-small text-mid">{uncapped ? 'No personal cap' : `${formatPercentWhole(usedPercent(user))} of ${formatCapMoney(user.effectiveLimitUsd)}`}</p>
+        <p className="text-small text-mid">{uncapped ? 'Uncapped' : `${formatPercentWhole(usedPercent(user))} of ${formatCapMoney(user.effectiveLimitUsd)}`}</p>
       </div>
       <CapMeter
         className="mt-2.5 mb-4"

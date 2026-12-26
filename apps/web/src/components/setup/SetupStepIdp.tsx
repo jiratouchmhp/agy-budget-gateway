@@ -20,8 +20,8 @@ const PROVIDERS: ReadonlyArray<Pick<Choice<IdpProvider>, 'id' | 'icon' | 'label'
 ];
 
 const CONNECT_TITLE: Partial<Record<IdpProvider, string>> = {
-  standalone_local: 'Platform sign-in (Day-0 default)',
-  self_serve: 'Platform sign-in (Day-0 default)',
+  standalone_local: 'Platform sign-in',
+  self_serve: 'Platform sign-in',
   gcp_cloud_identity: 'Connect Google Workspace',
   entra_id: 'Connect Microsoft Entra ID',
   generic_oidc: 'Connect your OIDC provider',
@@ -70,8 +70,8 @@ export function SetupStepIdp({
     >
       <Card
         icon={Users}
-        title="Who uses this console"
-        info="A citizen program signs people in with a national digital ID, gives each citizen one budget, and never allows personal keys. The ThaID preset fills in those settings."
+        title="Deployment profile"
+        info="A public citizen program authenticates users with a national digital ID, assigns each citizen an individual budget, and disables static API keys. The ThaID preset applies these defaults."
         action={
           <button
             type="button"
@@ -85,22 +85,22 @@ export function SetupStepIdp({
         }
       >
         <Choices
-          label="Who uses this console"
+          label="Deployment profile"
           value={form.deploymentProfile}
           onChange={(id) => (id === 'government_citizen' ? onCitizenPreset() : change({ deploymentProfile: id }))}
           options={[
             {
               id: 'enterprise',
               icon: Building2,
-              label: 'A company',
-              detail: 'Budgets for units, teams and people',
+              label: 'Enterprise organization',
+              detail: 'Budgets for business units, teams, and users',
               testId: 'onboarding-profile-enterprise',
             },
             {
               id: 'government_citizen',
               icon: Landmark,
-              label: 'A citizen program',
-              detail: 'National digital ID, one budget each',
+              label: 'Public citizen program',
+              detail: 'National digital ID with individual budgets',
               testId: 'onboarding-profile-gov-citizen',
             },
           ]}
@@ -109,11 +109,11 @@ export function SetupStepIdp({
 
       <Card
         icon={KeyRound}
-        title="How people sign in"
-        info="Start right away with built-in Platform sign-in or connect a corporate OIDC or SAML 2.0 identity provider now. You can add providers and switch to IdP-Only anytime in Identity & Access."
+        title="Sign-in method"
+        info="Start right away with built-in platform sign-in or connect a corporate OIDC or SAML 2.0 identity provider now. You can add providers and switch to SSO-only anytime in Identity and access."
       >
         <Choices
-          label="How people sign in"
+          label="Sign-in method"
           value={local ? 'standalone_local' : form.activeProvider}
           onChange={signIn.chooseProvider}
           options={PROVIDERS.map((p) => ({
@@ -135,10 +135,10 @@ export function SetupStepIdp({
         title={CONNECT_TITLE[form.activeProvider] ?? 'Platform sign-in'}
         info={
           local
-            ? 'You can manage local accounts under People and connect corporate SSO anytime in Identity & Access.'
+            ? 'Manage local accounts under People and connect corporate SSO anytime in Identity and access.'
             : isSaml
-              ? 'The test validates your SAML Entity ID, SSO endpoint, X.509 certificate, and optional metadata URL. It changes nothing.'
-              : 'The test reads your provider’s public settings and looks for groups. It changes nothing.'
+              ? 'Validates your SAML Entity ID, SSO endpoint, X.509 certificate, and optional metadata URL without modifying settings.'
+              : 'Reads your provider’s public configuration and discovers directory groups without modifying settings.'
         }
       >
         <div className="space-y-4">
@@ -154,9 +154,9 @@ export function SetupStepIdp({
               id="onboarding-auto-offboard"
               checked={form.autoOffboardEnabled}
               onChange={(autoOffboardEnabled) => change({ autoOffboardEnabled })}
-              info="When someone is no longer in your directory, their access and keys are turned off at the next sync."
+              info="Revokes access and active keys on the next sync when a user is removed from your directory."
             >
-              Turn off access when someone leaves
+              Automatically offboard removed directory users
             </CheckRow>
           ) : null}
           <div className="flex justify-end">
@@ -215,7 +215,7 @@ function TestResult({
       tone={result.ok ? 'good' : 'bad'}
       alert={!result.ok}
       testId="onboarding-idp-test-result"
-      title={result.ok ? 'The connection works' : 'The connection does not work'}
+      title={result.ok ? 'Connection verified' : 'Connection check failed'}
       action={
         mode ? (
           <Chip tone={mode === 'directory_api_live' ? 'good' : mode === 'jit_claims_only' ? 'warn' : 'plain'}>

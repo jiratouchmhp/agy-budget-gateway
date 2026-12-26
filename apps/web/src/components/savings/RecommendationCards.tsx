@@ -29,17 +29,17 @@ function lookOf(rec: FinOpsRecommendation): { icon: LucideIcon; tone: Tone; titl
   if (isRunaway(rec)) return { icon: TriangleAlert, tone: 'hot', title: 'Runaway sessions' };
   switch (rec.category) {
     case 'prompt_cache':
-      return { icon: RefreshCcw, tone: 'good', title: 'Reuse prompts' };
+      return { icon: RefreshCcw, tone: 'good', title: 'Increase prompt caching' };
     case 'long_context':
-      return { icon: Layers, tone: 'warn', title: 'Shorten prompts' };
+      return { icon: Layers, tone: 'warn', title: 'Trim long-context prompts' };
     case 'thinking_tax':
-      return { icon: Brain, tone: 'blue', title: 'Less reasoning' };
+      return { icon: Brain, tone: 'blue', title: 'Reduce reasoning spend' };
     case 'model_routing':
-      return { icon: Shuffle, tone: 'blue', title: 'Use a cheaper model' };
+      return { icon: Shuffle, tone: 'blue', title: 'Shift to economy models' };
     case 'budget_rightsize':
-      return { icon: WalletCards, tone: 'plain', title: `${rec.scopeName} has budget to spare` };
+      return { icon: WalletCards, tone: 'plain', title: `Underutilized budget: ${rec.scopeName}` };
     case 'chronic_topups':
-      return { icon: Wallet, tone: 'warn', title: `${rec.scopeName} keeps asking for more` };
+      return { icon: Wallet, tone: 'warn', title: `Frequent limit requests: ${rec.scopeName}` };
     default:
       return { icon: KeyRound, tone: 'plain', title: 'Remove unused keys' };
   }
@@ -51,24 +51,24 @@ function useAction(): (rec: FinOpsRecommendation) => { label: string; to: RouteI
   return (rec) => {
     if (isRunaway(rec)) {
       return canOpenPage('guardrails', access)
-        ? { label: 'Set limit', to: { page: 'guardrails' } }
-        : { label: 'Budgets', to: { page: 'budgets' } };
+        ? { label: 'Configure limits', to: { page: 'guardrails' } }
+        : { label: 'Manage budgets', to: { page: 'budgets' } };
     }
     switch (rec.category) {
       case 'long_context':
         return can.canViewFinopsAndToolAudit
-          ? { label: 'See requests', to: { page: 'costs', view: 'requests' } }
-          : { label: 'Models', to: { page: 'models' } };
+          ? { label: 'View requests', to: { page: 'costs', view: 'requests' } }
+          : { label: 'View models', to: { page: 'models' } };
       case 'budget_rightsize':
-        return { label: 'Move budget', to: { page: 'chargeback' } };
+        return { label: 'Rebalance budget', to: { page: 'chargeback' } };
       case 'chronic_topups':
-        return { label: 'Review cap', to: { page: 'budgets' } };
+        return { label: 'Adjust limit', to: { page: 'budgets' } };
       case 'idle_keys':
         return can.canManageDevicesAndKeys
           ? { label: 'Review keys', to: { page: 'access', view: 'keys' } }
-          : { label: 'Open People', to: { page: 'people' } };
+          : { label: 'View users', to: { page: 'people' } };
       default:
-        return { label: 'Try change', to: plan };
+        return { label: 'Model in planner', to: plan };
     }
   };
 }
@@ -90,7 +90,7 @@ function LongPromptChart({ series }: { series: SeriesResponse }) {
       label="Requests by prompt length"
       height={CHART}
       x={labels}
-      titles={[...p.buckets.map((b) => b.label), 'Past the point where the price goes up. Also counted in the columns before.']}
+      titles={[...p.buckets.map((b) => b.label), 'Prompts exceeding the long-context pricing tier (subset of 100k+)']}
       series={[{ id: 'requests', label: 'Requests', values, color: 'var(--viz-1)' }]}
       format={formatCount}
       topLabels
@@ -145,17 +145,17 @@ export function RecommendationCards({
       return {
         chart: (
           <ColumnChart
-            label="The most expensive hours"
+            label="Highest hourly spend bursts"
             height={CHART}
             x={top.map((b) => formatHumanDateTime(b.hourIso, timezone).split(',')[0])}
             titles={top.map((b) => `${b.displayName}, ${formatHumanDateTime(b.hourIso, timezone)}`)}
-            series={[{ id: 'spend', label: 'Spend in one hour', values: top.map((b) => b.spendUsd), color: 'var(--hot-fill)' }]}
+            series={[{ id: 'spend', label: 'Hourly spend', values: top.map((b) => b.spendUsd), color: 'var(--hot-fill)' }]}
             topLabels
             track
             hideAxis
             table={{
               columns: [
-                { label: 'Person' },
+                { label: 'User' },
                 { label: 'Hour' },
                 { label: 'Spend', align: 'right' },
               ],
@@ -166,7 +166,7 @@ export function RecommendationCards({
         note: worst
           ? top.length <= 1
             ? `**${worst.displayName}** · ${worst.requestCount === 1 ? '1 large request' : `${worst.requestCount.toLocaleString('en-US')} requests`}`
-            : `Peak: **${worst.displayName}** (${formatMoney(worst.spendUsd)}) · ${top.length} hrs, ${peopleCount} ${peopleCount === 1 ? 'person' : 'people'}.`
+            : `Peak: **${worst.displayName}** (${formatMoney(worst.spendUsd)}) · ${top.length} hrs, ${peopleCount} ${peopleCount === 1 ? 'user' : 'users'}.`
           : null,
       };
     }
@@ -176,17 +176,17 @@ export function RecommendationCards({
       return {
         chart: (
           <TrendChart
-            label={cache ? 'Share of prompts reused, by day' : 'Reasoning as a share of output spend, by day'}
+            label={cache ? 'Prompt cache hit rate by day' : 'Reasoning share of output spend by day'}
             height={CHART}
             x={days}
-            series={[{ id: rec.category, label: cache ? 'Reused' : 'Reasoning', values, color: 'var(--viz-1)' }]}
+            series={[{ id: rec.category, label: cache ? 'Cache hit' : 'Reasoning', values, color: 'var(--viz-1)' }]}
             max={80}
-            target={cache ? { value: thresholds.cacheTargetPct, label: `Goal ${thresholds.cacheTargetPct}%` } : undefined}
+            target={cache ? { value: thresholds.cacheTargetPct, label: `Target ${thresholds.cacheTargetPct}%` } : undefined}
             format={formatPercentWhole}
             table={{
               columns: [
                 { label: 'Day' },
-                { label: cache ? 'Reused' : 'Reasoning', align: 'right' },
+                { label: cache ? 'Cache hit' : 'Reasoning', align: 'right' },
               ],
               rows: days
                 .map((d, idx) => [d, values[idx] === null ? 'No data' : formatPercentWhole(values[idx]!)])
@@ -196,7 +196,7 @@ export function RecommendationCards({
         ),
         note:
           describeLevelChange(daily.map((d, i) => ({ date: d.date, pct: values[i] }))) ??
-          (cache ? `${Math.round(kpis.cacheHitRatePct)}% reused today.` : `${formatMoney(kpis.thinkingTaxUsd)} on reasoning.`),
+          (cache ? `${Math.round(kpis.cacheHitRatePct)}% cache hit rate today.` : `${formatMoney(kpis.thinkingTaxUsd)} on reasoning.`),
       };
     }
     if (rec.category === 'long_context') {
@@ -237,20 +237,20 @@ export function RecommendationCards({
             {bar('Share of spend', model.spendSharePct)}
           </div>
         ),
-        note: `**${model.displayName}** costs more than its share.`,
+        note: `**${model.displayName}** accounts for a disproportionate share of spend.`,
       };
     }
     const cap = rec.category === 'idle_keys' ? null : capOf(rec);
     return {
       chart: cap ? (
         <GaugeChart
-          label={`${rec.scopeName}, cap used`}
+          label={`${rec.scopeName}, limit used`}
           height={CHART}
           value={cap.usedPct}
           centre={
             <>
               <span className="text-title font-semibold">{formatPercentWhole(cap.usedPct)}</span>
-              <span className="text-caption text-muted">of the cap</span>
+              <span className="text-caption text-muted">of limit</span>
             </>
           }
         />

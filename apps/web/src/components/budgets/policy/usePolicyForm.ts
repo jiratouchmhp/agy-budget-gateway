@@ -378,13 +378,13 @@ export function usePolicyForm({
     }
     if (!(a1 <= a2 && a2 <= dg && dg <= hs)) {
       setFormError(
-        'Thresholds must increase in order: Alert 1 ≤ Alert 2 ≤ Cheaper model ≤ Stop requests.',
+        'Thresholds must increase in order: First alert ≤ Second alert ≤ Downgrade ≤ Hard stop.',
       );
       return;
     }
     if (restrictModels && allowedModelIds.length === 0) {
       setFormError(
-        'Select at least one allowed model, or switch back to using the parent’s models.',
+        'Select at least one allowed model, or switch back to inheriting from parent.',
       );
       return;
     }
@@ -418,13 +418,13 @@ export function usePolicyForm({
         title: `Saved cap for ${target.scopeName}`,
         description: `${
           monthlyUncapped
-            ? 'No monthly cap at this level'
+            ? 'Uncapped at this level'
             : mLimit === 0
               ? `Paused at ${formatDisplayCurrency(0, { decimals: 0 })}`
               : `Monthly cap ${formatDisplayCurrency(mLimit, { decimals: 0 })}`
         }${dLimit !== null ? ` · Daily cap ${formatDisplayCurrency(dLimit, { decimals: 0 })}` : ''}${
-          enforcementMode === 'shadow' ? ' · Log only' : ''
-        }. Takes effect on new requests right away.`,
+          enforcementMode === 'shadow' ? ' · Monitor only' : ''
+        }. Takes effect immediately.`,
       });
       onSaved();
       onClose();

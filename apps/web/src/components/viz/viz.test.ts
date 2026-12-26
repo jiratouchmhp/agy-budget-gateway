@@ -56,13 +56,13 @@ describe('axis numbers', () => {
 describe('amounts', () => {
   it('never call a small amount nothing', () => {
     expect(money(0)).toBe('$0');
-    expect(money(0.004)).toBe('under $0.01');
+    expect(money(0.004)).toBe('<$0.01');
     expect(money(0.035)).toBe('$0.04');
     expect(money(20)).toBe('$20');
     expect(money(4.2)).toBe('$4.20');
     expect(money(16384.79)).toBe('$16,385');
     expect(money(-80)).toBe('−$80');
-    expect(money(-0.006)).toBe('−under $0.01');
+    expect(money(-0.006)).toBe('−<$0.01');
     expect(money(Number.NaN)).toBe('$0');
   });
   it('converts per-million model rates to the active display currency', () => {

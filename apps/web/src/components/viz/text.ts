@@ -6,11 +6,11 @@ export type Format = (value: number) => string;
 
 const currencySign = () => formatDisplayCurrency(0).replace(/[\d.,\s-]+/g, '');
 
-/** An amount as people say it: "$0", "under $0.01", "$4.20", "$16,385". Uses the organization's currency. */
+/** An amount formatted cleanly: "$0", "<$0.01", "$4.20", "$16,385". Uses the organization's currency. */
 export function money(usd: number): string {
   if (!Number.isFinite(usd) || usd === 0) return `${currencySign()}0`;
   const shown = Math.abs(usd) * getActiveDisplayCurrency().rate;
-  if (shown < 0.01) return `${usd < 0 ? '−under ' : 'under '}${currencySign()}0.01`;
+  if (shown < 0.01) return `${usd < 0 ? '−<' : '<'}${currencySign()}0.01`;
   const whole = shown >= 99.995 || Math.abs(shown - Math.round(shown)) < 0.005;
   const text = formatDisplayCurrency(Math.abs(usd), { decimals: whole ? 0 : 2 });
   return usd < 0 ? `−${text}` : text;
@@ -46,7 +46,7 @@ export function moneyTick(usd: number, stepUsd: number): string {
 
 export const count: Format = (v) => Math.round(v).toLocaleString('en-US');
 
-export const percent: Format = (v) => (v > 0 && v < 1 ? 'under 1%' : `${Math.round(v)}%`);
+export const percent: Format = (v) => (v > 0 && v < 1 ? '<1%' : `${Math.round(v)}%`);
 
 /** How round an axis should be, and how to write it, for the format a chart was given. */
 export function axisFor(format: Format | undefined, values: readonly (number | null)[], tickFormat?: Format) {

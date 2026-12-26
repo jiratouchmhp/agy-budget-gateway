@@ -266,7 +266,7 @@ export function useEntityForm({
         pushToast({
           variant: 'success',
           title: `Added business unit "${name.trim()}"`,
-          description: 'Its monthly budget cap is active right away.',
+          description: 'Its monthly budget cap is now active.',
         });
       } else if (state.kind === 'edit-bu') {
         await updateBusinessUnit(state.bu.buId, {
@@ -292,7 +292,7 @@ export function useEntityForm({
         pushToast({
           variant: 'success',
           title: `Added team "${name.trim()}"`,
-          description: 'Its monthly budget cap is active right away.',
+          description: 'Its monthly budget cap is now active.',
         });
       } else if (state.kind === 'edit-team') {
         await updateTeam(state.team.teamId, {
@@ -338,8 +338,8 @@ export function useEntityForm({
           title: `Added ${name.trim()}`,
           description:
             allowInitialPassword && trimmedPassword
-              ? 'Account, password, and budget caps are active right away.'
-              : 'Account and budget caps are active right away.',
+              ? 'Account, password, and budget caps are now active.'
+              : 'Account and budget caps are now active.',
         });
       } else if (state.kind === 'edit-user') {
         await updateUser(state.user.userId, {
@@ -385,7 +385,7 @@ export function useEntityForm({
         title: `Password updated for ${state.user.displayName}`,
         description: resetMustChangePassword
           ? 'They will be asked to choose a new password on next sign-in.'
-          : 'They can sign in with the new password right away.',
+          : 'They can sign in with the new password immediately.',
       });
       onSaved();
     } catch (err) {

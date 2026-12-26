@@ -5,7 +5,7 @@ import { GaugeChart, formatMoney } from '../viz';
 export type BudgetNumbers = Extract<InboxPicture, { type: 'budget' }>;
 
 const pct = (part: number, whole: number) => (whole > 0 ? (100 * part) / whole : 0);
-const whole = (v: number) => (v > 0 && v < 1 ? 'under 1' : Math.round(v));
+const whole = (v: number) => (v > 0 && v < 1 ? '<1' : Math.round(v));
 
 /** How full the budget is, and for a request how full it would be. */
 export function BudgetGauge({ picture, height = 172 }: { picture: BudgetNumbers; height?: number }) {
@@ -37,10 +37,10 @@ export function BudgetGauge({ picture, height = 172 }: { picture: BudgetNumbers;
       <p className="text-center text-caption text-muted">
         {capAfterUsd !== null
           ? capUsd > 0
-            ? `Today: ${whole(today)}% of ${formatMoney(capUsd)}`
-            : 'Today: no budget'
+            ? `Current: ${whole(today)}% of ${formatMoney(capUsd)}`
+            : 'Current: uncapped'
           : likelyEndUsd !== null
-            ? `Likely month end: ${formatMoney(likelyEndUsd)}`
+            ? `Projected month end: ${formatMoney(likelyEndUsd)}`
             : null}
       </p>
     </figure>
@@ -56,12 +56,12 @@ export function ParentRoom({ picture }: { picture: BudgetNumbers }) {
   return (
     <div>
       <p className="mb-2.5 text-small text-mid">
-        {parent.name}: <b className="font-mono-tabular font-semibold text-ink">{formatMoney(room)}</b> left of {formatMoney(parent.capUsd)} (+{formatMoney(parent.addUsd)}).
+        {parent.name}: <b className="font-mono-tabular font-semibold text-ink">{formatMoney(room)}</b> remaining of {formatMoney(parent.capUsd)} (+{formatMoney(parent.addUsd)}).
       </p>
       <CapMeter
         usedPct={pct(parent.spentUsd, parent.capUsd)}
         projectedPct={after}
-        markLabel="With this approval"
+        markLabel="After approval"
         label={parent.name}
       />
     </div>

@@ -167,7 +167,7 @@ export const CHECK_LABEL: Record<string, string> = {
   platform_readiness: 'Gateway',
   route_and_ssrf_safety: 'Address',
   credential_and_iam_access: 'Sign-in',
-  live_inference_smoke_test: 'Answer from the model',
+  live_inference_smoke_test: 'Live response check',
   governance_and_finops_readiness: 'Protection and budgets',
 };
 

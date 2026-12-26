@@ -379,7 +379,7 @@ describe('Adoption People deep-dive visualizations', () => {
     expect(html).toContain('Daily active');
     expect(html).toContain('Weekly active');
     expect(html).toContain('Monthly active');
-    expect(html).toContain('Return stickiness');
+    expect(html).toContain('Stickiness');
     expect(html).toContain('data-viz="MatrixHeatmap"');
     expect(html).toContain('data-viz="DualAxisChart"');
     expect(html).toContain('78%');
@@ -413,10 +413,10 @@ describe('Adoption People deep-dive visualizations', () => {
     expect(html).toContain('seat-benchmark-slider');
     expect(html).toContain('seat-breakeven-chart');
     expect(html).toContain('data-viz="ColumnChart"');
-    expect(html).toContain('Cheaper on pay-as-you-go');
+    expect(html).toContain('Below seat price');
     expect(html).toContain('Above seat price');
     expect(html).toContain('$0 - $15');
-    expect(html).toContain('31 of 40 active people');
+    expect(html).toContain('31 of 40 active users');
   });
 
   it('maps ScopeTableCard client-side sorts safely and filters rows by DepthCard spend band', () => {
@@ -448,7 +448,7 @@ describe('Adoption People deep-dive visualizations', () => {
     expect(classifyScopeRowDepth(dormantRow, true)).toBe('dormant');
     expect(classifyScopeRowDepth(regularRow, true)).toBe('regular');
 
-    const dormantFilter: DepthFilter = { kind: 'group', group: 'dormant', label: 'Not active yet' };
+    const dormantFilter: DepthFilter = { kind: 'group', group: 'dormant', label: 'Dormant' };
     expect(matchesDepthFilter(dormantRow, true, dormantFilter)).toBe(true);
     expect(matchesDepthFilter(regularRow, true, dormantFilter)).toBe(false);
 
@@ -471,7 +471,7 @@ describe('Adoption People deep-dive visualizations', () => {
         onSelectFilter: noop,
       }),
     );
-    expect(depthHtml).toContain('Show all bands');
+    expect(depthHtml).toContain('Clear filter');
 
     const tableHtml = renderWithApp(
       createElement(ScopeTableCard, {
@@ -491,8 +491,8 @@ describe('Adoption People deep-dive visualizations', () => {
         },
       }),
     );
-    expect(tableHtml).toContain('Adoption %');
-    expect(tableHtml).toContain('$/Active dev');
+    expect(tableHtml).toContain('Adoption rate');
+    expect(tableHtml).toContain('Spend per active user');
     expect(tableHtml).toContain('Dormant Squad');
     expect(tableHtml).not.toContain('Core AI');
   });
@@ -506,9 +506,9 @@ describe('Tools & Agents deep-dive diagnostics', () => {
       }),
       'finops_viewer',
     );
-    expect(html).toContain('Client telemetry fleet coverage');
+    expect(html).toContain('Editor telemetry coverage');
     expect(html).toContain('href="/setup"');
-    expect(html).toContain('Gateway wire');
+    expect(html).toContain('Gateway capture');
     expect(html).toContain('Editor telemetry');
     expect(html).toContain('60%');
     expect(html).not.toMatch(/\bOTLP\b/);
@@ -518,7 +518,7 @@ describe('Tools & Agents deep-dive diagnostics', () => {
     const quadHtml = renderToStaticMarkup(
       createElement(McpReliabilityQuadrantCard, { points: SAMPLE_TOOL_DIAGNOSTICS.mcpQuadrant }),
     );
-    expect(quadHtml).toContain('MCP server reliability vs latency');
+    expect(quadHtml).toContain('MCP server reliability vs. latency');
     expect(quadHtml).toContain('data-viz="QuadrantScatterChart"');
     expect(quadHtml).toContain('bottleneck zone');
     expect(quadHtml).not.toMatch(/\bP95\b/);
@@ -537,7 +537,7 @@ describe('Tools & Agents deep-dive diagnostics', () => {
     );
     expect(retryHtml).toContain('Consecutive retry loops');
     expect(retryHtml).toContain('Alex Rivera');
-    expect(retryHtml).toContain('Timeline');
+    expect(retryHtml).toContain('View trace');
 
     const bloatHtml = renderToStaticMarkup(
       createElement(SchemaBloatCard, {
@@ -563,7 +563,7 @@ describe('Tools & Agents deep-dive diagnostics', () => {
     );
     expect(termHtml).toContain('Completed normally');
     expect(termHtml).toContain('Turn limit reached');
-    expect(formatTerminationReasonLabel('user_canceled')).toBe('Canceled by developer');
+    expect(formatTerminationReasonLabel('user_canceled')).toBe('Canceled by user');
 
     const matHtml = renderToStaticMarkup(
       createElement(ModelToolMatrixCard, { cells: SAMPLE_TOOL_DIAGNOSTICS.modelToolMatrix }),
@@ -689,9 +689,9 @@ describe('PeoplePage Risk Quadrant, Dormant ($0) filter, and Client Posture badg
         onSelectPerson: noop,
       }),
     );
-    expect(quadrantHtml).toContain('Spend vs cap utilization risk');
+    expect(quadrantHtml).toContain('Spend vs. cap utilization');
     expect(quadrantHtml).toContain('data-viz="QuadrantScatterChart"');
-    expect(quadrantHtml).toContain('1</strong> of 2 capped people');
+    expect(quadrantHtml).toContain('1</strong> of 2 capped users');
 
     const postureByUserId = new Map<string, ClientPosture>([
       ['u-1', 'device'],

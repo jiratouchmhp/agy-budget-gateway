@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import type { AuthSessionResponse, OpsCapabilities, PublicTeamOption } from '@agy/shared';
 import { getAuthTeams, registerUser } from '../../api/client';
-import type { PortalCopy } from '../../i18n/portalCopy';
+import type { PortalCopy, PortalLocale } from '../../i18n/portalCopy';
 import { cn } from '../../utils/cn';
 import { Callout } from '../ui/Callout';
 import { SearchableSelect } from '../ui/SearchableSelect';
@@ -12,10 +12,12 @@ const MIN_PASSWORD = 10;
 /** A developer creates their own account. Only offered when an administrator allowed it. */
 export function RegisterForm({
   copy,
+  locale = 'en',
   capabilities,
   onAuthenticated,
 }: {
   copy: PortalCopy;
+  locale?: PortalLocale;
   capabilities: OpsCapabilities;
   onAuthenticated: (session: AuthSessionResponse) => Promise<void> | void;
 }) {
@@ -161,7 +163,7 @@ export function RegisterForm({
             searchText: `${team.name} ${team.buName} ${team.teamId}`,
           }))}
           placeholder={teams ? t.noActiveTeams : t.loadingTeams}
-          searchPlaceholder="Search teams…"
+          searchPlaceholder={locale === 'th' ? 'ค้นหาทีม…' : 'Search teams…'}
         />
       </div>
       {capabilities.selfServeInviteRequired ? (

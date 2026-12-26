@@ -10,7 +10,7 @@ import { ItemMark } from './kinds';
 function shortTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
+  return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
 }
 
 function BackButton({ onClick }: { onClick: () => void }) {
@@ -69,8 +69,17 @@ export function InboxDetailPane({
   const isRequest = item.kind === 'request';
   // The gauge and the bar below it already show the room that is left, so only the other effects are written out.
   const parentName = picture?.type === 'budget' ? picture.parent?.name : undefined;
-  const effects = detail.effects.filter((ef) => !(parentName && ef.label === `Room left in the ${parentName} budget`));
-  const known = isRequest ? detail.facts.filter((f) => f.label === 'Asked by') : factsLeftToTell(detail);
+  const effects = detail.effects.filter(
+    (ef) =>
+      !(
+        parentName &&
+        (ef.label === `Remaining ${parentName} budget` ||
+          ef.label === `Room left in the ${parentName} budget`)
+      ),
+  );
+  const known = isRequest
+    ? detail.facts.filter((f) => f.label === 'Requested by' || f.label === 'Asked by')
+    : factsLeftToTell(detail);
   // A sentence reads better as text than squeezed in next to its label.
   const isSentence = (value: string) => value.length > 60 && value.endsWith('.');
   const facts = known.filter((f) => !isSentence(f.value));
@@ -88,7 +97,7 @@ export function InboxDetailPane({
           </h2>
           <p className="mt-0.5 max-w-[66ch] text-small text-mid">
             {item.detail}
-            {detail.quote ? `. “${detail.quote}”` : ''}
+            {detail.quote ? `${item.detail.trim().endsWith('.') ? ' ' : '. '}“${detail.quote}”` : ''}
           </p>
         </div>
       </header>
@@ -114,9 +123,9 @@ export function InboxDetailPane({
 
       {breakdown.length > 0 ? (
         <section className="space-y-3.5">
-          <Heading>{detail.breakdownTitle ?? 'Where it went this month'}</Heading>
+          <Heading>{detail.breakdownTitle ?? 'Spend breakdown (this month)'}</Heading>
           <BarList
-            label={detail.breakdownTitle ?? 'Where it went this month'}
+            label={detail.breakdownTitle ?? 'Spend breakdown (this month)'}
             items={breakdown.map((b, i) => ({ id: `${i}`, label: b.label, value: b.usd, display: formatMoney(b.usd) }))}
           />
         </section>
@@ -124,7 +133,7 @@ export function InboxDetailPane({
 
       {detail.records.length > 0 ? (
         <section>
-          <Heading>Latest ({detail.records.length})</Heading>
+          <Heading>Recent events ({detail.records.length})</Heading>
           <ul className="mt-1.5 max-h-72 divide-y divide-line overflow-y-auto">
             {detail.records.map((rec, i) => (
               <li key={`${rec.at}-${i}`} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 py-2 text-small">

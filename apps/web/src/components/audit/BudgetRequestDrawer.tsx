@@ -3,7 +3,7 @@ import type { PaginatedUsersResponse, ScopeType, TopUpScopeType } from '@agy/sha
 import { applyEmergencyTopUp, createTopUp, getPaginatedUsers } from '../../api/client';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
-import { formatDisplayCurrency } from '../../utils/format';
+import { formatDisplayCurrency, pluralize } from '../../utils/format';
 import { AsyncScopePicker, type ScopeSelection } from '../AsyncScopePicker';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
@@ -21,7 +21,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
     const team = isTeamManager && teamId ? units.flatMap((b) => b.teams).find((t) => t.teamId === teamId) : units[0]?.teams[0];
     return team
       ? { scopeType: 'team', scopeId: team.teamId, label: team.name }
-      : { scopeType: 'user', scopeId: '', label: 'Search person or team…' };
+      : { scopeType: 'user', scopeId: '', label: 'Search user or team…' };
   }
 
   const [scopeSelection, setScopeSelection] = useState<ScopeSelection>(firstTarget);
@@ -103,12 +103,12 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
   async function handleCreateSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!scopeSelection.scopeId) {
-      setFormError('Select a target person, team, or unit first.');
+      setFormError('Select a target user, team, or business unit first.');
       return;
     }
     if (mode === 'emergency' && isBuAdmin) {
       if (scopeSelection.scopeType === 'org' || scopeSelection.scopeType === 'bu') {
-        setFormError('Unit admins cannot grant emergency budget to organization or unit caps.');
+        setFormError('Business unit admins cannot grant budget top-ups to organization or business unit limits.');
         return;
       }
       if (
@@ -116,7 +116,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
         ((userId && scopeSelection.scopeId === userId) ||
           scopeSelection.user?.role === 'org_admin')
       ) {
-        setFormError('Unit admins cannot grant emergency budget to themselves or org admins.');
+        setFormError('Business unit admins cannot grant budget top-ups to themselves or organization admins.');
         return;
       }
     }
@@ -136,7 +136,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
         pushToast({
           variant: 'success',
           title: `Granted ${formatDisplayCurrency(parsedUsd)} to ${scopeSelection.label}`,
-          description: `Active immediately for ${parsedDays} days.`,
+          description: `Active immediately for ${pluralize(parsedDays, 'day')}.`,
         });
         void reloadTree();
       } else {
@@ -171,11 +171,11 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
       open
       onClose={() => !submitting && onClose()}
       title={
-        mode === 'emergency' ? 'Grant emergency budget' : 'Request more budget'
+        mode === 'emergency' ? 'Grant budget top-up' : 'Request budget top-up'
       }
       subtitle={
         mode === 'emergency'
-          ? 'Adds temporary headroom immediately and lifts budget stops.'
+          ? 'Adds temporary headroom immediately and lifts active spending blocks.'
           : 'Submits a request for approval in Inbox.'
       }
       testId="topups-create-drawer"
@@ -199,7 +199,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
             {submitting
               ? 'Saving…'
               : mode === 'emergency'
-                ? 'Grant budget now'
+                ? 'Grant budget'
                 : 'Submit request'}
           </button>
         </>
@@ -216,7 +216,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
         ) : null}
 
         <div>
-          <span className="ledger-label">Target person, team, or unit</span>
+          <span className="ledger-label">Target user, team, or business unit</span>
           {mode === 'emergency' && isBuAdmin ? (
             <div
               data-testid="bu-admin-emergency-target-picker"
@@ -234,7 +234,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
                     buEmergencyTab === 'team' ? 'bg-card text-ink' : 'text-mid hover:text-ink',
                   )}
                 >
-                  Team in your unit
+                  Team in your business unit
                 </button>
                 <button
                   type="button"
@@ -247,17 +247,17 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
                     buEmergencyTab === 'user' ? 'bg-card text-ink' : 'text-mid hover:text-ink',
                   )}
                 >
-                  Person in your unit
+                  User in your business unit
                 </button>
               </div>
 
               <input
                 type="text"
-                aria-label="Filter emergency grant targets"
+                aria-label="Filter budget top-up targets"
                 value={buEmergencyQuery}
                 onChange={(e) => setBuEmergencyQuery(e.target.value)}
                 placeholder={
-                  buEmergencyTab === 'user' ? 'Search people in your unit…' : 'Filter teams…'
+                  buEmergencyTab === 'user' ? 'Search users in your business unit…' : 'Filter teams…'
                 }
                 className="ledger-input"
               />
@@ -266,7 +266,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
                 {buEmergencyTab === 'team' ? (
                   buEmergencyTeams.length === 0 ? (
                     <p className="px-2.5 py-4 text-center text-small text-muted">
-                      No teams found in your unit.
+                      No teams found in your business unit.
                     </p>
                   ) : (
                     <ul className="space-y-0.5">
@@ -291,7 +291,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
                           >
                             <span className="truncate">{tm.name}</span>
                             <span className="shrink-0 font-mono-tabular text-caption text-muted">
-                              {tm.userCount} people
+                              {pluralize(tm.userCount, 'user')}
                             </span>
                           </button>
                         </li>
@@ -302,7 +302,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
                   <p className="px-2.5 py-4 text-center text-small text-muted">Searching…</p>
                 ) : buEmergencyUsers.length === 0 ? (
                   <p className="px-2.5 py-4 text-center text-small text-muted">
-                    No eligible people found.
+                    No eligible users found.
                   </p>
                 ) : (
                   <ul className="space-y-0.5">
@@ -362,7 +362,7 @@ export function BudgetRequestDrawer({ mode, onClose, onSaved }: { mode: 'request
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label htmlFor="tu-amount" className="ledger-label">
-              Extra budget (USD)
+              Budget top-up (USD)
             </label>
             <input
               id="tu-amount"

@@ -38,7 +38,7 @@ export function formatLeftMoney(
   limitUsd: number,
   uncapped: boolean,
 ): { text: string; over: boolean } {
-  if (uncapped) return { text: 'No cap', over: false };
+  if (uncapped) return { text: 'Uncapped', over: false };
   const diff = limitUsd - spendUsd;
   if (diff < -0.005) {
     return { text: `Over by ${money(Math.abs(diff))}`, over: true };
@@ -69,7 +69,7 @@ export function describeParentCap(
       usagePct = capUsageByScopeId.get(u.teamId);
       break;
     case 'bu_monthly':
-      scopeLabel = 'Unit';
+      scopeLabel = 'Business unit';
       usagePct = capUsageByScopeId.get(u.buId);
       break;
     case 'org_monthly':
@@ -123,7 +123,7 @@ export function buildAncestorAllowedModels(
   const buAllowed = parentBu?.policy.allowedModelIds;
   if (parentBu && Array.isArray(buAllowed) && buAllowed.length > 0) {
     ancestors.push({
-      scopeLabel: `Unit (${parentBu.name})`,
+      scopeLabel: `Business unit (${parentBu.name})`,
       allowedModels: buAllowed,
     });
   }

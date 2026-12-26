@@ -12,8 +12,8 @@ import { useWhen } from './useWhen';
 const SHORT_NAME: Record<string, string> = {
   entra_id: 'Microsoft Entra',
   gcp_cloud_identity: 'Google',
-  generic_oidc: 'Company sign-in',
-  saml_sso: 'SAML sign-in',
+  generic_oidc: 'OIDC SSO',
+  saml_sso: 'SAML 2.0',
 };
 
 function minutesText(minutes: number): string {
@@ -71,8 +71,8 @@ export function SignInPath({
     {
       id: 'source',
       icon: local ? KeyRound : Building2,
-      label: local ? 'Passwords' : (SHORT_NAME[provider] ?? sourceTypeLabel(provider)),
-      detail: primaryBroken ? 'Needs a look' : local ? 'Local accounts' : others > 0 ? `Connected, ${others} more` : 'Connected',
+      label: local ? 'Platform sign-in' : (SHORT_NAME[provider] ?? sourceTypeLabel(provider)),
+      detail: primaryBroken ? 'Action required' : local ? 'Local accounts' : others > 0 ? `Connected (+${others} more)` : 'Connected',
       state: primaryBroken ? 'attention' : 'ok',
     },
     {
@@ -86,17 +86,17 @@ export function SignInPath({
       id: 'roles',
       icon: ShieldCheck,
       label: 'Role rules',
-      detail: fromGroups ? pluralize(mappingCount, 'group') : 'Set by admins',
+      detail: fromGroups ? pluralize(mappingCount, 'group') : 'Managed in console',
       state: fromGroups && mappingCount === 0 ? 'attention' : 'ok',
     },
     { id: 'teams', icon: Network, label: 'Teams', detail: pluralize(teamCount, 'team'), state: teamCount > 0 ? 'ok' : 'off' },
     ...(laptops === null
       ? []
-      : [{ id: 'laptops', icon: Laptop, label: 'Laptops', detail: laptops > 0 ? `${laptops.toLocaleString('en-US')} connected` : 'None yet', state: laptops > 0 ? 'ok' : 'off' } as const]),
+      : [{ id: 'laptops', icon: Laptop, label: 'Devices', detail: laptops > 0 ? `${laptops.toLocaleString('en-US')} connected` : 'None enrolled', state: laptops > 0 ? 'ok' : 'off' } as const]),
   ];
 
   const finding = !hasExternalSource
-    ? `**${countOf(status.directorySync.activeUsersCount, 'person', 'people')}** with access, signed in with a password.`
+    ? `**${countOf(status.directorySync.activeUsersCount, 'active user', 'active users')}** using platform sign-in.`
     : lastSync
       ? `Last sync ${when.clock(lastSync)}.${next !== null && next > 0 ? ` Next in ${next < 60 ? pluralize(next, 'minute') : pluralize(Math.round(next / 60), 'hour')}.` : ''}`
       : 'Not synced yet.';
@@ -106,7 +106,7 @@ export function SignInPath({
       span={12}
       icon={KeyRound}
       tone={broken.length > 0 ? 'warn' : 'good'}
-      title="Sign-in path"
+      title="Authentication flow"
       finding={finding}
       testId="sign-in-path-card"
       action={
@@ -123,7 +123,7 @@ export function SignInPath({
         ) : undefined
       }
     >
-      <RequestPath label="How people get in, step by step" steps={steps} live={usedToday && broken.length === 0} height={104} />
+      <RequestPath label="Authentication and provisioning flow" steps={steps} live={usedToday && broken.length === 0} height={104} />
     </Card>
   );
 }

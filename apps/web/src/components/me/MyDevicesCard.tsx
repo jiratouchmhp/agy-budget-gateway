@@ -34,14 +34,14 @@ const OS_ICON: Record<string, LucideIcon> = { windows: Monitor, linux: Terminal 
 /** With more places than this, single tiles would say less than the sentence does. */
 const MOST_SLOTS = 6;
 
-/** Formats the compact live Tool Telemetry pill label from `portalMe.telemetryHealth`. */
+/** Formats the compact live Client Telemetry pill label from `portalMe.telemetryHealth`. */
 export function formatTelemetryPillText(
   health: PortalTelemetryHealth | null | undefined,
   locale: MyFormat['locale'],
 ): { active: boolean; text: string } {
   const tc = getPortalDeepDiveCopy(locale).telemetry;
   if (!health?.otlpActive) {
-    return { active: false, text: tc.wireOnly };
+    return { active: false, text: tc.gatewayOnly };
   }
   const version = health.lastClientVersion
     ? `v${health.lastClientVersion.trim().replace(/^v/i, '')}`
@@ -153,6 +153,8 @@ export function MyDevicesCard({
                 .filter(Boolean)
                 .join(' · ')}
             </p>
+          ) : !telemetry.active ? (
+            <p className="text-caption text-muted">{tc.gatewayOnlyHint}</p>
           ) : null}
         </div>
         <Chip
@@ -196,7 +198,7 @@ export function MyDevicesCard({
                   <div className="min-w-0 flex-1 basis-40">
                     <p className="flex flex-wrap items-center gap-2 text-body font-medium text-ink">
                       {device.deviceName}
-                      {isActive ? null : <Chip>{copy.common.revoked}</Chip>}
+                      {isActive ? null : <Chip>{td.statusDisconnected}</Chip>}
                     </p>
                     <p className="text-small text-mid">
                       {osName(device.os)}

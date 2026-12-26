@@ -125,7 +125,7 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
         testId="disclosure-signin-conflicts"
         icon={UserCheck}
         tone={conflictCount > 0 ? 'warn' : 'blue'}
-        title="People and their sign-ins"
+        title="User sign-in methods"
         badge={conflictCount > 0 ? <Chip tone="warn">{pluralize(conflictCount, 'conflict')}</Chip> : null}
         finding={conflictCount > 0 ? undefined : 'No conflicts.'}
         open={usersSectionOpen}
@@ -135,15 +135,15 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
           <div className="flex flex-wrap items-center gap-2">
             <SearchField
               testId="identity-users-search"
-              label="Search people by name or email"
+              label="Search users by name or email"
               placeholder="Search name or email"
-              clearLabel="Clear people search"
+              clearLabel="Clear user search"
               className="w-full sm:w-56"
               value={userSearch}
               onChange={setUserSearch}
             />
             <FilterSelect
-              label="Filter people by account status"
+              label="Filter users by account status"
               value={userStatusFilter}
               onChange={(next) => {
                 setUserStatusFilter(next as 'all' | UserStatus);
@@ -159,13 +159,13 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
             {sources.length > 1 ? (
               <FilterSelect
                 testId="identity-users-source-filter"
-                label="Filter people by sign-in source"
+                label="Filter users by identity provider"
                 value={userSourceFilter}
                 onChange={(next) => {
                   setUserSourceFilter(next);
                   setUserPage(1);
                 }}
-                options={[{ value: '', label: 'All sign-in sources' }, ...sources.map((s) => ({ value: s.sourceId, label: s.name }))]}
+                options={[{ value: '', label: 'All identity providers' }, ...sources.map((s) => ({ value: s.sourceId, label: s.name }))]}
               />
             ) : null}
             <label className="inline-flex h-10 cursor-pointer items-center gap-2 px-1.5 text-small font-medium text-ink sm:h-9">
@@ -190,18 +190,18 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
           </div>
 
           {usersError ? (
-            <LoadError what="People" detail={usersError} onRetry={() => void loadUsers()} />
+            <LoadError what="Users" detail={usersError} onRetry={() => void loadUsers()} />
           ) : !usersRes ? (
             <Skeleton className="h-64 w-full" />
           ) : usersRes.items.length === 0 ? (
             <EmptyNote
-              title={conflictsOnly ? 'No sign-in conflicts' : 'No people match these filters'}
+              title={conflictsOnly ? 'No identity conflicts' : 'No users match these filters'}
               body={conflictsOnly ? undefined : 'Clear the search or choose another status.'}
             />
           ) : (
             <div>
               <Table
-                label="People and their sign-ins"
+                label="User sign-in methods"
                 minWidth={760}
                 footer={
                   usersRes.total > usersRes.pageSize || userPage > 1 ? (
@@ -210,7 +210,7 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
                       pageSize={usersRes.pageSize}
                       total={usersRes.total}
                       totalPages={usersRes.totalPages}
-                      itemLabel="people"
+                      itemLabel="users"
                       onPageChange={setUserPage}
                     />
                   ) : null
@@ -218,9 +218,9 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
               >
                 <thead>
                   <tr>
-                    <Th>Person</Th>
+                    <Th>User</Th>
                     <Th>Team and role</Th>
-                    <Th>Signs in with</Th>
+                    <Th>Identity provider</Th>
                     <Th>Status</Th>
                     <Th align="right">Action</Th>
                   </tr>
@@ -244,7 +244,7 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
                         </td>
                         <td className="text-mid">
                           {formatIdpProviderLabel(user.idpProvider)}
-                          {linked > 1 ? ` and ${linked - 1} more` : ''}
+                          {linked > 1 ? ` +${linked - 1} more` : ''}
                         </td>
                         <td className="whitespace-nowrap">
                           <UserStatusTag status={user.userStatus} />
@@ -257,7 +257,7 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
                               onClick={() => setInspectingUser(user)}
                               className="ledger-btn-secondary ledger-btn-sm"
                             >
-                              {canManageIdentity && user.identityConflict ? 'Resolve' : 'Sign-ins'}
+                              {canManageIdentity && user.identityConflict ? 'Resolve' : 'Manage'}
                             </button>
                             {canManageIdentity ? (
                               <MenuButton
@@ -339,7 +339,7 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
             <strong className="font-semibold text-ink">{confirmOffboardUser.email}</strong> as
             offboarded and immediately revokes{' '}
             {pluralize(confirmOffboardUser.activeKeyCount, 'active key')} and all enrolled
-            workstations.
+            devices.
           </p>
         </Dialog>
       ) : null}

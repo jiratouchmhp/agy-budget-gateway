@@ -77,12 +77,12 @@ export function ManagedKitsCard() {
       setKit(next);
       if (what === 'preview') return;
       downloadKit(next, timersRef.current);
-      pushToast({ variant: 'success', title: `Files for ${name} downloaded` });
+      pushToast({ variant: 'success', title: `${name} bundle downloaded` });
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: `The files for ${name} could not be made`,
-        description: err instanceof Error ? err.message : 'Try again.',
+        title: `Could not generate ${name} bundle`,
+        description: err instanceof Error ? err.message : 'Please try again.',
       });
     } finally {
       setBusy(null);
@@ -104,9 +104,9 @@ export function ManagedKitsCard() {
         icon={LaptopMinimalCheck}
         tone={on ? 'blue' : 'plain'}
         testId="turnkey-mdm-kits-card"
-        title="Managed laptops"
-        info="Files for Jamf Pro, Intune and Ansible. Your device management rolls these out, so people do nothing. Choose how laptops sign in and whose models they may use, then download the files for each system."
-        onSave={() => void card.submit(() => ({ distMdmKitsEnabled: on }), 'Managed laptops saved')}
+        title="Managed devices"
+        info="Bundles for Jamf Pro, Intune, and Ansible. Deploy these bundles via MDM for zero-touch workstation setup. Choose an authentication mode and model scope, then download the bundle for each OS."
+        onSave={() => void card.submit(() => ({ distMdmKitsEnabled: on }), 'Managed device settings saved')}
       >
         <SwitchRow
           id="toggle-dist-mdm-kits"
@@ -129,22 +129,22 @@ export function ManagedKitsCard() {
                 >
                   <option value="broker">Short-lived token</option>
                   <option value="mtls">{capabilities.mtlsEnabled ? 'Device certificate' : 'Device certificate (not active)'}</option>
-                  <option value="direct_paygo">Directly to Vertex AI</option>
+                  <option value="direct_paygo">Direct Vertex AI (user identity)</option>
                 </select>
               </Field>
-              <Field label="Models of" htmlFor="mdm-kit-scope">
+              <Field label="Model access scope" htmlFor="mdm-kit-scope">
                 <SearchableSelect
                   id="mdm-kit-scope"
                   testId="mdm-kit-scope"
-                  ariaLabel="Models scope"
+                  ariaLabel="Model access scope"
                   value={scope}
                   onChange={choose(setScope)}
                   options={[
-                    { value: '', label: role === 'bu_admin' ? 'My unit' : 'The organization' },
+                    { value: '', label: role === 'bu_admin' ? 'My business unit' : 'Entire organization' },
                     ...scopes.map((s) => ({ value: s.value, label: s.label })),
                   ]}
-                  placeholder={role === 'bu_admin' ? 'My unit' : 'The organization'}
-                  searchPlaceholder="Search units or teams…"
+                  placeholder={role === 'bu_admin' ? 'My business unit' : 'Entire organization'}
+                  searchPlaceholder="Search business units or teams…"
                 />
               </Field>
               {mode === 'direct_paygo' ? (
@@ -169,7 +169,7 @@ export function ManagedKitsCard() {
                   type="button"
                   id={`btn-download-mdm-kit-${os}`}
                   data-testid={`btn-download-mdm-kit-${os}`}
-                  aria-label={`Download the files for ${name}`}
+                  aria-label={`Download ${name} bundle`}
                   aria-busy={busy === os || undefined}
                   disabled={busy !== null}
                   onClick={() => void build(os, os)}
@@ -201,7 +201,7 @@ export function ManagedKitsCard() {
               <div data-testid="mdm-kit-preview" className="anim-fade space-y-3 rounded-xl bg-paper p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-small font-semibold text-ink">Settings for {shown.name}</p>
-                  <CopyButton text={kit.adminSettingsJson} label="Copy JSON" />
+                  <CopyButton text={kit.adminSettingsJson} label="Copy config" />
                 </div>
                 <pre
                   data-testid="mdm-json-preview"
@@ -215,7 +215,7 @@ export function ManagedKitsCard() {
           </div>
         ) : (
           <p data-testid="mdm-kits-disabled-notice" className="text-small text-mid">
-            {card.canEdit ? 'Turn this on to download the files.' : 'An organization administrator turned this off.'}
+            {card.canEdit ? 'Enable this option to download managed device bundles.' : 'Disabled by an organization admin.'}
           </p>
         )}
       </SettingsCard>

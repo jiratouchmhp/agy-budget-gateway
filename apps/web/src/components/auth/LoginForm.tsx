@@ -131,7 +131,7 @@ export function LoginForm({
             ? err.message
             : th
               ? 'รหัสยืนยันไม่ถูกต้องหรือหมดอายุแล้ว โปรดลองอีกครั้ง'
-              : 'That verification code was not accepted. Try again.',
+              : 'Invalid or expired verification code. Try again.',
         );
       }
     } finally {
@@ -193,7 +193,7 @@ export function LoginForm({
         {isRecovery ? (
           <div>
             <label htmlFor="auth-login-recovery-code" className="ledger-label">
-              {th ? 'รหัสสำรองแบบใช้ครั้งเดียว' : 'Single-use backup recovery code'}
+              {th ? 'รหัสสำรองฉุกเฉิน' : 'Backup recovery code'}
             </label>
             <input
               id="auth-login-recovery-code"

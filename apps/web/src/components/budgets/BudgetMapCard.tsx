@@ -56,7 +56,7 @@ function buildLevels(org: OrgNode, units: readonly BusinessUnitNode[]): BudgetBl
   const teamsOf = (unitId: string) => teamBlocks(units.find((u) => u.buId === unitId));
 
   const full = Math.max(capOf(org) ?? 0, addUp(unitBlocks, sizeOf), 1e-9);
-  const { shown, small } = groupSmall(unitBlocks, full, ['unit', 'units'], { id: 'small-units', color: NEUTRAL_COLOR });
+  const { shown, small } = groupSmall(unitBlocks, full, ['business unit', 'business units'], { id: 'small-units', color: NEUTRAL_COLOR });
   const teams = shown.flatMap((block) => {
     if (block.id !== 'small-units') return groupSmall(teamsOf(block.id), full, ['team', 'teams'], { id: `small-teams-${block.id}`, parentId: block.id, color: block.color }).shown;
     const inside = small.flatMap((u) => teamsOf(u.id));
@@ -84,12 +84,12 @@ export function BudgetMapCard({ root, onMove }: { root: BudgetRoot; onMove?: () 
     const row = (name: string, cap: number | null, used: number, below = '') => [
       name,
       below,
-      cap === null ? 'No cap' : formatMoney(cap),
+      cap === null ? 'Uncapped' : formatMoney(cap),
       formatMoney(used),
       cap === null || cap <= 0 ? '' : formatPercentWhole((100 * used) / cap),
     ];
     return {
-      columns: ['Budget', { label: 'Part of', align: 'left' as const }, 'Cap', 'Used', 'Share used'],
+      columns: ['Budget', { label: 'Parent', align: 'left' as const }, 'Cap', 'Used', 'Share used'],
       rows: [
         row(root.node.name, capOf(root.node), root.node.monthlySpendUsd),
         ...(root.kind === 'org' ? root.units : root.kind === 'unit' ? [root.node] : []).flatMap((u) => [
@@ -106,19 +106,23 @@ export function BudgetMapCard({ root, onMove }: { root: BudgetRoot; onMove?: () 
       icon={Wallet}
       title={root.kind === 'team' ? 'Team budget' : 'Budget split'}
       finding={describeBudgetSplit(compared.map((u) => ({ name: u.name, capUsd: capOf(u), usedUsd: u.monthlySpendUsd })))}
-      info={root.kind === 'team' ? 'The colored part is already spent. Everyone in the team shares this cap.' : "Each block is as wide as its cap, and the colored part is already spent. Units sit under the organization and teams under their unit. Small caps are shown together. Select a block to find it in the list."}
+      info={
+        root.kind === 'team'
+          ? 'Shaded fill shows current spend against this shared team monthly cap.'
+          : 'Block width reflects monthly cap; shaded fill shows current spend. Select a block to filter the table below.'
+      }
       testId="budget-map-card"
       action={
         onMove ? (
           <button type="button" data-testid="btn-move-budget" onClick={onMove} className="ledger-btn-secondary">
             <ArrowLeftRight className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
-            <span className="max-sm:sr-only">Move budget</span>
+            <span className="max-sm:sr-only">Rebalance budget</span>
           </button>
         ) : undefined
       }
     >
       <BudgetMap
-        label={`Monthly cap of ${root.node.name} and what is inside it`}
+        label={`Budget allocation for ${root.node.name}`}
         total={{ label: root.kind === 'org' ? 'Organization cap' : `${root.node.name} cap`, capUsd: capOf(root.node), usedUsd: root.node.monthlySpendUsd }}
         levels={levels}
         table={table}

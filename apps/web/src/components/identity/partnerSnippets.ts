@@ -38,7 +38,7 @@ const handoff = await res.json();
 //    Open My Workspace: <a href={handoff.ssoLaunchUrl}>Open AI Quota Portal</a>
 //    First-time install (.vsix): <a href={handoff.downloads.vsixUrl}>Download Extension (.vsix)</a>`;
 
-    const ssoRedirectSnippet = `// Safe 2-Step Seamless Browser SSO (ACC-08 — zero JWT / pid in URLs or logs):
+    const ssoRedirectSnippet = `// Two-step browser SSO redirect (no JWT or citizen ID in URLs or logs):
 // Step 1 (Server-to-server): Call POST /api/v1/auth/partner/handoff with your signed assertion JWT.
 const handoffRes = await fetch("${cpBase}/api/v1/auth/partner/handoff", {
   method: "POST",

@@ -84,7 +84,7 @@ export function connectionHealthOf(m: ModelCatalogEntry): ConnectionHealth {
     return {
       label: 'Drifted',
       tone: 'warn',
-      detail: 'Missing from the live gateway router. Re-verify or send to the gateway.',
+      detail: 'Missing from the live gateway router. Re-verify or sync to the gateway.',
     };
   }
   if (!m.enabled) {
@@ -119,9 +119,9 @@ export const shortRate = (usd: number): string => formatModelRate(usd).replace(/
 
 export function whoCanUse(m: ModelCatalogEntry, teamNames: ReadonlyMap<string, string>): string {
   const lifecycle = lifecycleOf(m);
-  if (lifecycle === 'draft') return 'Nobody yet';
-  if (!m.enabled) return 'Nobody';
-  if (lifecycle !== 'pilot') return 'Everyone';
+  if (lifecycle === 'draft') return 'Draft (not live)';
+  if (!m.enabled) return 'Disabled';
+  if (lifecycle !== 'pilot') return 'All users';
   const ids = m.pilotTeamIds ?? [];
   if (ids.length === 1) return teamNames.get(ids[0]) ?? '1 team';
   return ids.length > 1 ? pluralize(ids.length, 'team') : 'No pilot teams';
@@ -147,12 +147,12 @@ export const readinessName = (id: string, fallback: string): string => CHECK_NAM
 
 export function readinessText(id: string, detail: string, status: string): string {
   if (id === 'gateway_router' && status === 'warn') {
-    return 'No live gateway is connected. Changes stay on this machine.';
+    return 'No live gateway connected. Changes apply locally only.';
   }
   if (id === 'vertex_ai_adc' && status === 'warn') {
-    return 'No default project is set. Enter one when you add a Vertex AI model.';
+    return 'No default project is set. Enter one when adding a Vertex AI model.';
   }
-  if (id === 'model_armor_guardrail' && /observe_only/.test(detail)) return 'Findings are recorded, but nothing is hidden.';
+  if (id === 'model_armor_guardrail' && /observe_only/.test(detail)) return 'Monitor only: findings are logged without masking or blocking.';
   if (id === 'credential_vault' && /expir/i.test(detail)) return 'A provider key has expired or expires within 30 days.';
   return sanitizePlainText(
     detail

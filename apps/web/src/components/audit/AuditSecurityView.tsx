@@ -165,7 +165,7 @@ export function buildBuFindingMatrix(
           value: total,
           meta: [
             { label: 'Blocked', value: blocked.toLocaleString('en-US') },
-            { label: 'Hidden', value: masked.toLocaleString('en-US') },
+            { label: 'Masked', value: masked.toLocaleString('en-US') },
           ],
         });
       } else {
@@ -177,7 +177,7 @@ export function buildBuFindingMatrix(
           value: total,
           meta: [
             { label: 'Blocked', value: (entry?.blocked ?? 0).toLocaleString('en-US') },
-            { label: 'Hidden', value: (entry?.masked ?? 0).toLocaleString('en-US') },
+            { label: 'Masked', value: (entry?.masked ?? 0).toLocaleString('en-US') },
           ],
         });
       }
@@ -431,7 +431,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
   if (forbidden || !canViewSoc) {
     return (
       <Card label="Security findings">
-        <EmptyArt scene="list" title="Only for security auditors and admins" detail="Organization admins, unit admins and security auditors can read redacted findings." />
+        <EmptyArt scene="list" title="Only for security auditors and admins" detail="Organization admins, business unit admins, and security auditors can inspect masked security findings." />
       </Card>
     );
   }
@@ -440,7 +440,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
     {
       id: 'export-json',
       label: 'Export JSON',
-      hint: 'Redacted findings matching your filters',
+      hint: 'Masked findings matching your filters',
       href: exportSocAuditUrl(query),
       disabled: events.length === 0,
     },
@@ -504,7 +504,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               title="Findings by day"
               days={found?.days ?? []}
               series={[
-                { id: 'MASKED', label: 'Hidden from the model', values: hidden, color: HIDDEN_COLOR },
+                { id: 'MASKED', label: 'Masked', values: hidden, color: HIDDEN_COLOR },
                 { id: 'BLOCKED', label: 'Blocked', values: blockedCounts, color: BLOCKED_COLOR },
               ]}
               selected={verdict === 'MASKED' || verdict === 'BLOCKED' ? verdict : null}
@@ -520,7 +520,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
                     )
                   : null
               }
-              info="Prompts in which Model Armor found something. Select a color or a day to see only those in the list. Prompts that passed are not in the chart."
+              info="Prompts flagged by Model Armor. Select a category or day to filter the list below. Prompts that passed inspection are excluded."
               loading={chart.loading}
               error={chartError}
               onRetry={chart.reload}
@@ -529,15 +529,15 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               span={4}
               wide
               icon={Fingerprint}
-              title="What was found"
+              title="Findings by category"
               finding={found ? describeFindingKinds(found) : null}
-              info="Each prompt counts once, under its most serious finding. Red bars were blocked."
+              info="Each prompt counts once under its highest-severity finding. Red bars indicate blocked requests."
             >
               {chartError ? null : !found ? (
                 <Skeleton className="h-[200px] w-full" />
               ) : (
                 <BarList
-                  label="Findings by kind"
+                  label="Findings by category"
                   items={found.types.slice(0, 7).map((t) => {
                     const count = t.values.reduce((a, b) => a + b, 0);
                     return {
@@ -560,11 +560,11 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               wide
               icon={Grid2x2}
               tone="hot"
-              title="Findings by unit and category"
+              title="Findings by business unit and category"
               testId="audit-security-bu-heatmap-card"
               finding={
                 buMatrix.totalFindings > 0
-                  ? `**${countOf(buMatrix.totalFindings, 'finding', 'findings')}** across ${countOf(buMatrix.rows.length, 'unit', 'units')} and ${countOf(buMatrix.cols.length, 'category', 'categories')}.`
+                  ? `**${countOf(buMatrix.totalFindings, 'finding', 'findings')}** across ${countOf(buMatrix.rows.length, 'business unit', 'business units')} and ${countOf(buMatrix.cols.length, 'category', 'categories')}.`
                   : null
               }
               info={`Concentration of masked and blocked findings by business unit and category. ${
@@ -578,7 +578,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               ) : !insightsLoad.data ? (
                 <Skeleton className="h-[220px] w-full" />
               ) : buMatrix.rows.length === 0 ? (
-                <EmptyArt size="sm" scene="done" title="No findings by unit in this period" />
+                <EmptyArt size="sm" scene="done" title="No findings by business unit in this period" />
               ) : (
                 <MatrixHeatmap
                   label="Security findings by business unit and category"
@@ -611,7 +611,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               wide
               icon={Clock}
               tone={triageMetrics.openCount > 0 ? 'warn' : 'good'}
-              title="Case review pace & aging"
+              title="Case review pace and aging"
               testId="audit-security-triage-aging-card"
               finding={agingFinding}
               info={`Computed from finding timestamps and review updates. ${
@@ -733,7 +733,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               <SearchBox
                 value={q}
                 onChange={(next) => filters.set({ q: next || undefined })}
-                label="Search security findings by person or model"
+                label="Search security findings by user or model"
                 placeholder="Search email or model…"
                 testId="audit-search-input"
                 className="sm:w-52"
@@ -744,7 +744,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
                 options={[
                   { value: '', label: 'All outcomes' },
                   { value: 'BLOCKED', label: 'Blocked' },
-                  { value: 'MASKED', label: 'Hidden' },
+                  { value: 'MASKED', label: 'Masked' },
                   { value: 'PASS', label: 'Passed' },
                 ]}
                 onChange={(kind) => filters.set({ kind })}
@@ -777,8 +777,8 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
           ) : events.length === 0 ? (
             <EmptyArt
               scene={hasAnyFilter ? 'search' : 'done'}
-              title={hasAnyFilter ? 'Nothing matches these filters' : 'No findings in this period'}
-              detail="Prompts that were hidden or blocked appear here, without the sensitive values."
+              title={hasAnyFilter ? 'No findings match these filters' : 'No findings in this period'}
+              detail="Prompts that were masked or blocked appear here with sensitive values removed."
               action={
                 hasAnyFilter || range !== 'all' ? (
                   <button
@@ -896,13 +896,17 @@ function FindingRow({ item, model, timeZone, onOpen }: { item: SocAuditEvent; mo
       }
       title={
         <span title={item.userEmail}>
-          {name} sent {what.kind ? what.kind.sent : 'a prompt'}
-          {what.extraCount > 0 ? <span className="font-normal text-muted"> and {what.extraCount} more</span> : null}
+          {name} · {what.kind ? what.kind.label : 'Prompt inspected'}
+          {what.extraCount > 0 ? <span className="font-normal text-muted"> (+{what.extraCount} more)</span> : null}
         </span>
       }
       sub={
         <>
-          {isBlocked ? `Blocked before ${model} saw it` : what.kind ? `Hidden before ${model} saw it` : `Checked for ${model}, nothing found`}
+          {isBlocked
+            ? `Blocked before reaching ${model}`
+            : what.kind
+              ? `Masked before reaching ${model}`
+              : `Passed inspection for ${model}`}
           {item.triage?.resolutionNote ? ` · ${item.triage.resolutionNote}` : ''}
         </>
       }

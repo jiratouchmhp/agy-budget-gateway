@@ -312,8 +312,8 @@ describe('Discount waterfall, commitment coverage, and contract burn-down', () =
     expect(html).toContain('data-viz="StepsChart"');
     expect(html).toContain('data-viz="split-bar"');
     expect(html).toContain('Vertex AI 1yr CUD');
-    expect(html).toContain('Ends 31 December');
-    expect(html).toMatch(/\d+d to end|Ended/);
+    expect(html).toContain('Ends December 31');
+    expect(html).toMatch(/\d+d remaining|Ended/);
   });
 });
 
@@ -413,7 +413,7 @@ describe('StatementCard search, sorting, and constituent teams/models drill-down
     );
     expect(html).toContain('statement-search-input');
     expect(html).toContain('statement-expand-CC-100');
-    expect(html).toContain('Likely month-end');
+    expect(html).toContain('Projected month-end');
     expect(html).toContain('Variance');
   });
 });

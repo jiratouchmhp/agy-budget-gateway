@@ -59,7 +59,7 @@ export function SaveBar({
   if (!dirty) return null;
   return (
     <div className="anim-fade mt-4 flex flex-wrap items-center gap-2 rounded-xl bg-accent-subtle px-3 py-2.5">
-      <span className="mr-auto text-small font-medium text-ink">Not saved yet</span>
+      <span className="mr-auto text-small font-medium text-ink">Unsaved changes</span>
       <button type="button" disabled={saving} onClick={onDiscard} className="ledger-btn-secondary">
         Discard
       </button>

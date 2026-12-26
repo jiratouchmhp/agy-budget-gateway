@@ -403,7 +403,7 @@ describe('DraftCheck inline VERTEX_DATA_SHARING_REQUIRED remediation trigger', (
     const claudeDraft = makeCatalogModel();
     const failedCheck: ModelCandidateTestCheck = {
       id: 'live_inference_smoke_test',
-      label: 'Answer from the model',
+      label: 'Live response check',
       severity: 'critical',
       status: 'fail',
       detail:
@@ -416,7 +416,7 @@ describe('DraftCheck inline VERTEX_DATA_SHARING_REQUIRED remediation trigger', (
     expect(fix).not.toBeNull();
     expect(fix?.action.code).toBe('VERTEX_DATA_SHARING_REQUIRED');
     expect(fix?.action.provider).toBe('ANTHROPIC');
-    expect(fix?.action.buttonLabel).toBe('Enable Anthropic Data Sharing & Re-test');
+    expect(fix?.action.buttonLabel).toBe('Enable Anthropic data sharing and re-test');
     expect(fix?.target.publisher).toBe('anthropic');
     expect(fix?.target.modelSlug).toBe('claude-fable-5-2');
     expect(fix?.target.location).toBe('global');
@@ -429,7 +429,7 @@ describe('DraftCheck inline VERTEX_DATA_SHARING_REQUIRED remediation trigger', (
       }),
     );
     expect(html).toContain('VERTEX_DATA_SHARING_REQUIRED');
-    expect(html).toContain('Enable Anthropic Data Sharing &amp; Re-test');
+    expect(html).toContain('Enable Anthropic data sharing and re-test');
   });
 
   it('detects partner service disabled and EULA required, while ignoring external key models', () => {

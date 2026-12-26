@@ -117,7 +117,7 @@ function PersonForm({
         {withPassword ? (
           <TextField
             id={id('password')}
-            label={`First password (optional, at least ${MIN_PASSWORD} characters)`}
+            label={`Temporary password (optional, min ${MIN_PASSWORD} characters)`}
             type="password"
             autoComplete="new-password"
             minLength={MIN_PASSWORD}

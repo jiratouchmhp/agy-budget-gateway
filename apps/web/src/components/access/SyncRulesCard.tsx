@@ -18,14 +18,14 @@ import { useWhen } from './useWhen';
 
 function describeAccountLinkingLabel(policy: AccountLinkingPolicy): string {
   return policy === 'verified_email'
-    ? 'Verified email (one shared cap)'
-    : 'Separate per sign-in source';
+    ? 'Verified email (shared spending limit)'
+    : 'Separate per identity provider';
 }
 
 function describeConflictPolicyLabel(policy: MultiIdpConflictPolicy): string {
   switch (policy) {
     case 'source_priority':
-      return 'Primary source wins';
+      return 'Primary provider wins';
     case 'highest_privilege':
       return 'Higher role wins';
     case 'manual_review':
@@ -35,8 +35,8 @@ function describeConflictPolicyLabel(policy: MultiIdpConflictPolicy): string {
 
 function describeCrossSourceOffboardLabel(policy: CrossSourceOffboardPolicy): string {
   return policy === 'primary_authoritative'
-    ? 'Offboard when removed from primary source'
-    : 'Offboard only when absent from all sources';
+    ? 'Offboard when removed from primary provider'
+    : 'Offboard only when absent from all providers';
 }
 
 export interface SyncRulesProps {
@@ -200,7 +200,7 @@ export function SyncRulesCard({
         finding={
           hasExternalSource
             ? `Every **${interval} min** · auto-offboard ${autoOffboardInput ? 'on' : 'off'}.`
-            : 'Managed by hand.'
+            : 'Manual management.'
         }
         open={open}
         onToggle={setOpen}
@@ -229,9 +229,9 @@ export function SyncRulesCard({
                       : 'Due now'
                     : hasExternalSource
                       ? `Every ${interval} min`
-                      : 'By hand',
+                      : 'Manual',
                 },
-                { label: 'Offboarded so far', value: countOf(offboarded, 'person', 'people') },
+                { label: 'Total offboarded', value: countOf(offboarded, 'user', 'users') },
               ]}
             />
             {canManageIdentity ? (
@@ -239,7 +239,7 @@ export function SyncRulesCard({
                 <div className="flex flex-wrap items-end gap-2">
                   <div>
                     <label htmlFor="identity-sync-interval-input" className="ledger-label">
-                      Minutes between syncs
+                      Sync interval (minutes)
                     </label>
                     <input
                       id="identity-sync-interval-input"
@@ -277,7 +277,7 @@ export function SyncRulesCard({
                     }}
                     className="mt-0.5 size-4 shrink-0 accent-plot"
                   />
-                  Offboard people and revoke their keys when they leave the directory
+                  Automatically offboard users and revoke keys when removed from the directory
                 </label>
               </>
             ) : null}
@@ -287,19 +287,19 @@ export function SyncRulesCard({
             <div className="flex items-center justify-between gap-2">
               <h3 className="flex items-center gap-2 text-body font-semibold text-secondary-ink">
                 <Users className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
-                People in two sources
+                Multi-provider policies
               </h3>
               {canManageIdentity ? (
                 <button type="button" data-testid="btn-edit-multi-idp-rules" onClick={openPoliciesDrawer} className="ledger-btn-secondary ledger-btn-sm">
-                  Edit rules
+                  Edit policies
                 </button>
               ) : null}
             </div>
             <dl className="divide-y divide-line">
               {[
-                ['Accounts', describeAccountLinkingLabel(status.multiIdpPolicies.accountLinkingPolicy)],
-                ['When they disagree', describeConflictPolicyLabel(status.multiIdpPolicies.multiIdpConflictPolicy)],
-                ['When someone leaves', describeCrossSourceOffboardLabel(status.multiIdpPolicies.crossSourceOffboardPolicy)],
+                ['Account linking', describeAccountLinkingLabel(status.multiIdpPolicies.accountLinkingPolicy)],
+                ['Conflict resolution', describeConflictPolicyLabel(status.multiIdpPolicies.multiIdpConflictPolicy)],
+                ['Cross-provider offboarding', describeCrossSourceOffboardLabel(status.multiIdpPolicies.crossSourceOffboardPolicy)],
               ].map(([label, value]) => (
                 <div key={label} className="py-2">
                   <dt className="text-caption text-muted">{label}</dt>
@@ -319,7 +319,7 @@ export function SyncRulesCard({
                 ? 'Off — corporate single sign-on is enforced. Manage rollback and auto-redirect in the Sign-in posture card above.'
                 : both
                   ? 'Hybrid mode — corporate SSO and platform passwords both work. Complete live SSO verification and cut over in the Sign-in posture card above.'
-                  : 'Platform sign-in is active for Day-0 onboarding. Connect an identity provider in the Sign-in posture card above whenever ready.'}
+                  : 'Platform sign-in is active. Connect an identity provider in the Sign-in posture card above whenever ready.'}
             </p>
             <button
               type="button"
@@ -337,8 +337,8 @@ export function SyncRulesCard({
       <SlideOverDrawer
         open={policiesDrawerOpen}
         onClose={() => !savingPolicies && setPoliciesDrawerOpen(false)}
-        title="People in two sources"
-        subtitle="What happens when someone is in more than one sign-in source."
+        title="Multi-provider policies"
+        subtitle="Control how users present in multiple identity providers are linked, reconciled, and offboarded."
         testId="multi-idp-policies-drawer"
         footer={
           <>
@@ -394,7 +394,7 @@ export function SyncRulesCard({
 
           <div>
             <label htmlFor="policy-conflict-precedence" className="ledger-label">
-              When two sources disagree on team or role
+              Conflict resolution
             </label>
             <select
               id="policy-conflict-precedence"
@@ -403,7 +403,7 @@ export function SyncRulesCard({
               onChange={(e) => setMultiIdpConflictPolicy(e.target.value as MultiIdpConflictPolicy)}
               className="ledger-input"
             >
-              <option value="source_priority">Primary or higher-priority source wins</option>
+              <option value="source_priority">Primary or higher-priority provider wins</option>
               <option value="highest_privilege">Keep the higher role</option>
               <option value="manual_review">Flag for manual admin review</option>
             </select>
@@ -411,7 +411,7 @@ export function SyncRulesCard({
 
           <div>
             <label htmlFor="policy-cross-offboard" className="ledger-label">
-              Offboarding across sources
+              Cross-provider offboarding
             </label>
             <select
               id="policy-cross-offboard"
@@ -423,10 +423,10 @@ export function SyncRulesCard({
               className="ledger-input"
             >
               <option value="primary_authoritative">
-                Offboard when removed from primary source; unlink secondary only
+                Offboard when removed from primary provider; unlink secondary only
               </option>
               <option value="all_sources_absent">
-                Offboard only when absent from every enabled source
+                Offboard only when absent from every enabled provider
               </option>
             </select>
           </div>

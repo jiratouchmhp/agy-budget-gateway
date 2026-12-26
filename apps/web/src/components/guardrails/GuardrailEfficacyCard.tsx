@@ -174,10 +174,10 @@ export function describeGuardrailEfficacy(
         ? `, saving **${formatDisplayCurrency(estimatedDowngradeSavingsUsd)}**`
         : '';
     parts.push(
-      `**${downgradeCount.toLocaleString('en-US')}** downgrades (${share}% of cap interventions) kept people working without a hard stop${saved}`,
+      `**${downgradeCount.toLocaleString('en-US')}** downgrades (${share}% of cap interventions) kept users working without a hard stop${saved}`,
     );
   } else if (blockCount > 0) {
-    parts.push(`**${blockCount.toLocaleString('en-US')}** requests stopped at budget caps`);
+    parts.push(`**${blockCount.toLocaleString('en-US')}** requests blocked at budget caps`);
   }
   if (deniedTools.deniedToolCalls > 0) {
     parts.push(
@@ -266,7 +266,7 @@ export function GuardrailEfficacyCard({
   const scopeSeries = matrix
     ? [
         ...(matrix.downgraded.some((v) => v > 0)
-          ? [{ id: 'DOWNGRADE', label: 'Cheaper model', values: matrix.downgraded, color: 'var(--hot-fill)' }]
+          ? [{ id: 'DOWNGRADE', label: 'Downgraded', values: matrix.downgraded, color: 'var(--hot-fill)' }]
           : []),
         ...(matrix.blocked.some((v) => v > 0)
           ? [{ id: 'BLOCK', label: 'Hard stop', values: matrix.blocked, color: 'var(--bad-fill)' }]
@@ -282,7 +282,7 @@ export function GuardrailEfficacyCard({
       span={12}
       icon={ShieldCheck}
       tone="blue"
-      title="Guardrail efficacy (30 days)"
+      title="Guardrail efficacy"
       finding={gov ? describeGuardrailEfficacy(gov, deniedTools) : null}
       info="Measured across the last 30 days of live gateway traffic: automatic downgrades preventing hard stops, enforcement actions by budget tier, Model Armor prompt screening, and denied tool or MCP server calls."
       testId="guardrail-efficacy-card"
@@ -369,7 +369,7 @@ export function GuardrailEfficacyCard({
                 {!canViewFindings
                   ? 'Visible to security auditors and admins'
                   : protectionOff
-                    ? 'Prompt protection is turned off'
+                    ? 'Prompt protection is disabled'
                     : `${formatCount(armor.maskedCount)} masked · ${formatCount(armor.blockedCount)} blocked`}
               </p>
             </div>

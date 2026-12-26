@@ -65,7 +65,7 @@ export function SetupStepBilling({
             value={form.orgCap}
             error={errors.org}
             errorTestId="onboarding-org-limit-error"
-            warn={isExplicitZeroCap(form.orgCap) ? 'A $0 cap stops all usage right away.' : null}
+            warn={isExplicitZeroCap(form.orgCap) ? 'A $0 cap blocks usage immediately.' : null}
             warnTestId="onboarding-org-limit-zero-warn"
             onChange={(value) => {
               change({ orgCap: value });
@@ -86,17 +86,17 @@ export function SetupStepBilling({
       <Card
         icon={over > 0 ? TriangleAlert : Network}
         tone={over > 0 ? 'warn' : 'blue'}
-        title={`${units.length} ${units.length === 1 ? 'unit' : 'units'}, ${teamCount} ${teamCount === 1 ? 'team' : 'teams'}`}
+        title={`${units.length} ${units.length === 1 ? 'business unit' : 'business units'}, ${teamCount} ${teamCount === 1 ? 'team' : 'teams'}`}
         finding={
           units.length === 0
             ? null
             : over > 0
-              ? `Units add up to **${money(given)}**, ${money(over)} over the organization cap.`
+              ? `Business units total **${money(given)}**, ${money(over)} over the organization cap.`
               : over === 0
-                ? `Units share all of the **${money(orgCap)}** a month.`
-                : `Units share **${money(given)}** a month. ${money(-over)} is not given out.`
+                ? `Business units allocate all **${money(orgCap)}**/mo.`
+                : `Business units allocate **${money(given)}**/mo; **${money(-over)}** unallocated.`
         }
-        info="A request has to fit under every cap above it: the person, the team, the unit and the organization. You will put people into these teams in the next steps."
+        info="Every request is checked against the user, team, business unit, and organization limits. You will assign users to these teams in the next steps."
         action={
           units.length > 0 ? (
             <button
@@ -115,14 +115,14 @@ export function SetupStepBilling({
       >
         {units.length > 0 ? (
           <SplitBar
-            label="Monthly caps of the units"
+            label="Monthly limits by business unit"
             className="mb-4"
             parts={[
               ...units.map((u) => {
                 const value = Number(u.monthlyUsdLimit) || 0;
                 return { id: u.buId, label: u.name, value, color: colorFor('unit', u.buId), display: money(value) };
               }),
-              { id: 'rest', label: 'Not given out', value: Math.max(0, -over), color: 'var(--viz-0)', display: money(Math.max(0, -over)) },
+              { id: 'rest', label: 'Unallocated', value: Math.max(0, -over), color: 'var(--viz-0)', display: money(Math.max(0, -over)) },
             ]}
           />
         ) : null}
@@ -136,13 +136,13 @@ export function SetupStepBilling({
         icon={FileSpreadsheet}
         tone="plain"
         title="Billing export (optional)"
-        finding="Compares what the gateway counted with your Google Cloud invoice."
-        info="The BigQuery table that Google Cloud Billing exports to. You can also add it later in Settings."
+        finding="Reconciles gateway usage against your Google Cloud invoice."
+        info="The Cloud Billing export table in your analytics warehouse. You can also configure this later in Settings."
       >
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
           <TextField
             id="onboarding-bq-table"
-            label="BigQuery table"
+            label="Cloud Billing export table"
             mono
             placeholder="project.dataset.gcp_billing_export_v1_XXXXXX"
             value={form.billingTable}
@@ -169,7 +169,7 @@ export function SetupStepBilling({
             tone={testResult.ok ? 'good' : 'bad'}
             alert={!testResult.ok}
             testId="onboarding-billing-test-result"
-            title={testResult.ok ? 'The table can be read' : 'The table could not be read'}
+            title={testResult.ok ? 'Billing export verified' : 'Unable to read billing table'}
             className="mt-3"
           >
             {testResult.message}
@@ -180,14 +180,14 @@ export function SetupStepBilling({
   );
 }
 
-/** What happens as a budget fills up. The bar follows the numbers below it. */
+/** Budget guardrail thresholds. The bar reflects the thresholds configured below. */
 function LimitsCard({ form, change }: { form: BudgetForm; change: (patch: Partial<BudgetForm>) => void }) {
   const limits = readLimits(form);
   const fields = [
     { key: 'firstAlert', id: 'onboarding-alert-1', label: 'First alert (%)', color: LIMIT_COLORS.first },
     { key: 'secondAlert', id: 'onboarding-alert-2', label: 'Second alert (%)', color: LIMIT_COLORS.second },
-    { key: 'cheaper', id: 'onboarding-downgrade-pct', label: 'Cheaper models (%)', color: LIMIT_COLORS.cheaper },
-    { key: 'stop', id: 'onboarding-hardstop-pct', label: 'Stop (%)', color: LIMIT_COLORS.stop },
+    { key: 'cheaper', id: 'onboarding-downgrade-pct', label: 'Fallback model (%)', color: LIMIT_COLORS.cheaper },
+    { key: 'stop', id: 'onboarding-hardstop-pct', label: 'Hard stop (%)', color: LIMIT_COLORS.stop },
   ] as const;
   const band = (id: string, label: string, from: number, to: number, color: string) => ({
     id,
@@ -200,25 +200,25 @@ function LimitsCard({ form, change }: { form: BudgetForm; change: (patch: Partia
     <Card
       icon={TriangleAlert}
       tone={limits ? 'blue' : 'warn'}
-      title="As a budget fills up"
+      title="Budget guardrail thresholds"
       finding={
         limits
-          ? `Alerts from **${limits.first}%**, cheaper models from **${limits.cheaper}%**, requests stop at **${limits.stop}%**.`
-          : 'Each limit has to be the same as or higher than the one before, up to 100%.'
+          ? `Alerts at **${limits.first}%**, fallback models at **${limits.cheaper}%**, hard stop at **${limits.stop}%**.`
+          : 'Thresholds must be between 1% and 100% in ascending order.'
       }
-      info="Applies to the organization and to every unit and team above. Managers get the alerts. You can change the limits for one team later."
+      info="Applies to the organization, business units, and teams above. Managers receive threshold alerts. Individual teams can be customized later."
     >
       <SplitBar
-        label="What happens as a budget fills up"
+        label="Budget guardrail thresholds"
         className="mb-4"
         parts={
           limits
             ? [
-                band('free', 'Nothing happens', 0, limits.first, LIMIT_COLORS.free),
+                band('free', 'Normal usage', 0, limits.first, LIMIT_COLORS.free),
                 band('first', 'First alert', limits.first, limits.second, LIMIT_COLORS.first),
                 band('second', 'Second alert', limits.second, limits.cheaper, LIMIT_COLORS.second),
-                band('cheaper', 'Cheaper models', limits.cheaper, limits.stop, LIMIT_COLORS.cheaper),
-                band('stop', 'Requests stop', limits.stop, 100, LIMIT_COLORS.stop),
+                band('cheaper', 'Fallback model', limits.cheaper, limits.stop, LIMIT_COLORS.cheaper),
+                band('stop', 'Requests blocked', limits.stop, 100, LIMIT_COLORS.stop),
               ]
             : []
         }

@@ -39,9 +39,9 @@ const keepShortDates = (text: string) =>
   text
     .replace(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\b/gi, '$1\u00A0$2')
     .replace(/\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/gi, '$1\u00A0$2')
-    .replace(/\bfull\s+(\S+)/gi, 'full\u00A0$1');
+    .replace(/\b(full|exhausts)\s+(\S+)/gi, '$1\u00A0$2');
 
-const capText = (t: Tile) => (t.capPct === null ? '' : `${t.capPct > 0 && t.capPct < 1 ? 'under 1' : Math.round(safe(t.capPct))}% used`);
+const capText = (t: Tile) => (t.capPct === null ? '' : `${t.capPct > 0 && t.capPct < 1 ? '<1' : Math.round(safe(t.capPct))}% used`);
 const detail = (t: Tile) => keepShortDates([capText(t), t.note].filter(Boolean).join(', '));
 const barColor = (t: GroupTile) => (t.alert ? 'var(--bad-fill)' : t.color);
 
@@ -177,7 +177,7 @@ export function TileMap({ groups, bars, format, tickFormat: _, ...frame }: TileM
               title: tile.label,
               rows: [
                 { label: tile.group, value: show(tile.value), color: tile.color },
-                ...(tile.capPct !== null ? [{ label: 'Of its cap', value: capText(tile).replace(' used', '') }] : []),
+                ...(tile.capPct !== null ? [{ label: 'Budget used', value: capText(tile).replace(' used', '') }] : []),
               ],
               note: tile.note && tile.note[0].toUpperCase() + tile.note.slice(1),
             };
@@ -196,7 +196,7 @@ export function TileMap({ groups, bars, format, tickFormat: _, ...frame }: TileM
               ))}
               {idle > 0 && (
                 <p className="absolute inset-x-0 bottom-0 text-caption text-muted">
-                  {fit(`${idle} more ${idle === 1 ? 'has' : 'have'} nothing to show yet`, width)}
+                  {fit(`${idle} additional ${idle === 1 ? 'item' : 'items'} with no spend`, width)}
                 </p>
               )}
             </div>

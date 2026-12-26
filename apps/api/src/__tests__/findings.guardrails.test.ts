@@ -18,20 +18,24 @@ describe('findings about guardrails', () => {
     }
   });
 
-  it('says how many people are past a limit', () => {
-    expect(describeBudgetLimits(group({ 10: 1196, 75: 2, 92: 1, 100: 1 }), RULE)).toBe('**4 people** past a limit today, 1,196 below.');
-    expect(describeBudgetLimits(group({ 10: 6, 75: 2 }, 1188), RULE)).toBe('**2 people** past a limit today, 6 below, 1,188 without a personal cap.');
-    expect(describeBudgetLimits(group({ 10: 5 }), RULE)).toBe('All **5 people** are below every limit.');
-    expect(describeBudgetLimits(group({ 0: 1 }), RULE)).toBe('The only person so far is below every limit.');
-    expect(describeBudgetLimits(group({}, 3), RULE)).toBe('Nobody has a personal cap yet.');
+  it('says how many users are above a budget threshold', () => {
+    expect(describeBudgetLimits(group({ 10: 1196, 75: 2, 92: 1, 100: 1 }), RULE)).toBe(
+      '**4 users** above a budget threshold (1,196 below).',
+    );
+    expect(describeBudgetLimits(group({ 10: 6, 75: 2 }, 1188), RULE)).toBe(
+      '**2 users** above a budget threshold (6 below; 1,188 uncapped).',
+    );
+    expect(describeBudgetLimits(group({ 10: 5 }), RULE)).toBe('All **5 users** are below budget thresholds.');
+    expect(describeBudgetLimits(group({ 0: 1 }), RULE)).toBe('1 user is below budget thresholds.');
+    expect(describeBudgetLimits(group({}, 3), RULE)).toBe('No personal budget caps are configured.');
     expect(describeBudgetLimits(group({}), RULE)).toBeNull();
   });
 
   it('says what was caught', () => {
     const caught = (hiddenCount: number, blockedCount: number) => describeCaughtFindings({ days: ['2026-12-21', '2026-12-22'], types: [], hiddenCount, blockedCount });
-    expect(caught(127, 17)).toBe('**144** in 2 days. 127 hidden before the model saw them, 17 blocked.');
-    expect(caught(1, 0)).toBe('**1** in 2 days. All were hidden before the model saw them.');
-    expect(caught(0, 2)).toBe('**2** in 2 days. All were blocked.');
+    expect(caught(127, 17)).toBe('**144 findings** in 2 days (127 masked, 17 blocked).');
+    expect(caught(1, 0)).toBe('**1 finding** in 2 days — all masked before reaching the model.');
+    expect(caught(0, 2)).toBe('**2 findings** in 2 days — all blocked.');
     expect(caught(0, 0)).toBeNull();
   });
 });

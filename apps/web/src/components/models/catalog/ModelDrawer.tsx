@@ -155,7 +155,7 @@ function DrawerBody({
         className="ledger-btn-secondary"
       >
         <UsersRound className="size-3.5" aria-hidden="true" />
-        Open to everyone
+        Promote to all users
       </button>
     ) : null,
     canManage && model.enabled && model.routeSyncStatus === 'drift_missing_in_gateway' ? (
@@ -167,7 +167,7 @@ function DrawerBody({
         className="ledger-btn-secondary"
       >
         <ArrowUpFromLine className="size-3.5" aria-hidden="true" />
-        Send to the gateway
+        Sync to gateway
       </button>
     ) : null,
   ].filter(Boolean);
@@ -226,9 +226,9 @@ function DrawerBody({
       ) : (
         <>
           <section className="rounded-2xl border border-line p-4">
-            <h3 className="mb-3.5 text-body font-semibold text-ink">Price for 1M tokens</h3>
+            <h3 className="mb-3.5 text-body font-semibold text-ink">Pricing per 1M tokens</h3>
             <BarList
-              label="Price for 1 million tokens"
+              label="Pricing per 1 million tokens"
               items={[
                 { id: 'input', label: 'Input', value: model.inputUsdPer1m, color: 'var(--viz-1)' },
                 { id: 'cached', label: 'Cached input', value: model.cachedInputUsdPer1m, color: 'var(--heat-2)' },
@@ -240,10 +240,10 @@ function DrawerBody({
             items={[
               { label: 'Model ID', value: <span className="font-code">{model.modelId}</span> },
               { label: 'Tier', value: formatTierLabel(model.tier) },
-              { label: 'Who can use it', value: whoCanUse(model, teamNames) },
-              { label: 'Reasoning, 1M tokens', value: formatModelRate(model.thinkingOutputUsdPer1m) },
-              { label: 'On a low budget', value: lowBudget ?? 'Stays on this model' },
-              { label: 'After an error', value: onError.length > 0 ? onError.join(', then ') : 'Nothing takes over' },
+              { label: 'Access', value: whoCanUse(model, teamNames) },
+              { label: 'Reasoning / 1M tokens', value: formatModelRate(model.thinkingOutputUsdPer1m) },
+              { label: 'Budget downgrade', value: lowBudget ?? 'None configured' },
+              { label: 'Error failover chain', value: onError.length > 0 ? onError.join(' → ') : 'None configured' },
             ]}
           />
         </>

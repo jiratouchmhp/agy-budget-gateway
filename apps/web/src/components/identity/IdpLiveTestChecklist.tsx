@@ -33,13 +33,13 @@ function copyableIn(check: IdpLiveTestCheck, serviceAccount?: string | null): { 
   const email = EMAIL.exec(advice)?.[0];
   if (email) return { value: email, name: 'Copy email' };
   const url = URL_IN_TEXT.exec(advice)?.[0];
-  if (url) return { value: url.replace(/[.,:;!?]+$/, ''), name: 'Copy address' };
+  if (url) return { value: url.replace(/[.,:;!?]+$/, ''), name: 'Copy URL' };
   const meta = (keys: string[], ok: (v: string) => boolean) =>
     keys.map((k) => check.metadata?.[k]).find((v): v is string => typeof v === 'string' && ok(v.trim()))?.trim();
   const metaEmail = meta(['serviceAccountEmail', 'service_account_email', 'email'], (v) => EMAIL.test(v));
   if (metaEmail) return { value: metaEmail, name: 'Copy email' };
   const metaUrl = meta(['redirectUri', 'redirect_uri', 'jwksUri', 'jwks_uri', 'issuer', 'url'], (v) => v.startsWith('https://'));
-  if (metaUrl) return { value: metaUrl, name: 'Copy address' };
+  if (metaUrl) return { value: metaUrl, name: 'Copy URL' };
   if (serviceAccount && EMAIL.test(serviceAccount) && advice.toLowerCase().includes('service account')) {
     return { value: serviceAccount.trim(), name: 'Copy email' };
   }
@@ -55,30 +55,30 @@ const CHECK: Record<IdpLiveTestCheckStatus, { icon: LucideIcon; tone: Tone; labe
 
 /** What each check is about, in the words of the person who runs it. */
 const CHECK_NAMES: Record<string, string> = {
-  auth_mode_compatibility: 'Works with this site',
-  oidc_discovery: 'The provider answers',
+  auth_mode_compatibility: 'Deployment compatibility',
+  oidc_discovery: 'OIDC discovery endpoint',
   jwks_keys: 'Signing keys',
   client_credentials: 'Client ID and secret',
   saml_config: 'SAML 2.0 configuration',
   saml_sso_url: 'SAML SSO endpoint',
   saml_certificate: 'SAML X.509 signing certificate',
   saml_metadata: 'SAML IdP metadata',
-  directory_api: 'Reading people and groups',
-  admin_lockout_safety: 'Admins can still get in',
-  session_secret: 'Secret for sessions',
-  active_admin: 'An active organization admin',
+  directory_api: 'Directory read access',
+  admin_lockout_safety: 'Admin lockout protection',
+  session_secret: 'Session signing secret',
+  active_admin: 'Active organization administrator',
 };
 
 const OVERALL = {
-  passed: { title: 'Everything works', tone: 'good' },
-  warning: { title: 'It works, with warnings', tone: 'warn' },
-  failed: { title: 'Something needs fixing', tone: 'bad' },
+  passed: { title: 'All checks passed', tone: 'good' },
+  warning: { title: 'Passed with warnings', tone: 'warn' },
+  failed: { title: 'Preflight checks failed', tone: 'bad' },
 } as const;
 
 const OUTCOME: Record<IdpTestUserResolutionPreview['outcome'], { label: string; tone: Tone }> = {
-  mapped: { label: 'Gets in by a rule', tone: 'good' },
-  jit_default_team: { label: 'Joins the default team', tone: 'blue' },
-  denied: { label: 'Cannot sign in', tone: 'bad' },
+  mapped: { label: 'Matched group rule', tone: 'good' },
+  jit_default_team: { label: 'Assigned to default team', tone: 'blue' },
+  denied: { label: 'Access denied', tone: 'bad' },
 };
 
 /** What a test of a sign-in source found, check by check. */
@@ -105,8 +105,8 @@ export function IdpLiveTestChecklist({
           <RefreshCw className="size-5 animate-spin" strokeWidth={1.75} aria-hidden="true" />
         </span>
         <div>
-          <p className="text-body font-semibold text-secondary-ink">Testing the connection</p>
-          <p className="text-small text-mid">Address, keys, permissions and groups. This takes a few seconds.</p>
+          <p className="text-body font-semibold text-secondary-ink">Running preflight checks</p>
+          <p className="text-small text-mid">Checking endpoint reachability, signing keys, permissions, and directory groups.</p>
         </div>
       </div>
     ) : null;
@@ -145,7 +145,7 @@ export function IdpLiveTestChecklist({
             {overall.title}
             {stale ? (
               <span data-testid="idp-live-test-stale-pill">
-                <Chip tone="warn">Settings changed since</Chip>
+                <Chip tone="warn">Settings changed — re-test</Chip>
               </span>
             ) : null}
           </p>
@@ -157,7 +157,7 @@ export function IdpLiveTestChecklist({
         {onRerun ? (
           <button type="button" data-testid="idp-live-test-rerun-btn" disabled={loading} onClick={onRerun} className="ledger-btn-secondary">
             <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} strokeWidth={1.75} aria-hidden="true" />
-            {loading ? 'Testing…' : 'Test again'}
+            {loading ? 'Running…' : 'Re-run checks'}
           </button>
         ) : null}
       </div>
@@ -279,7 +279,7 @@ function PersonTester({
         className="flex min-h-11 w-full items-center gap-2 px-[18px] py-2.5 text-left text-small font-semibold text-ink transition-colors hover:bg-row-hover focus-visible:-outline-offset-2"
       >
         <UserCheck className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
-        Try it with one person
+        Simulate user sign-in
         {preview ? <Chip tone={OUTCOME[preview.outcome].tone}>{OUTCOME[preview.outcome].label}</Chip> : null}
         <ChevronDown className={cn('ml-auto size-4 text-muted transition-transform duration-200', open && 'rotate-180')} aria-hidden="true" />
       </button>
@@ -288,7 +288,7 @@ function PersonTester({
           {/* Not a form: the setup page puts this inside its own form. */}
           <div
             role="group"
-            aria-label="Person to try"
+            aria-label="Simulate user sign-in"
             onKeyDown={(e) => {
               if (e.key !== 'Enter' || !(e.target instanceof HTMLInputElement)) return;
               e.preventDefault();
@@ -308,13 +308,13 @@ function PersonTester({
             <Field
               id="idp-test-sample-groups"
               testId="idp-test-sample-groups"
-              label="Groups to try (optional)"
+              label="Sample groups (optional)"
               placeholder="eng-platform, ai-admins"
               value={groups}
               onChange={(next) => onGroups?.(next)}
             />
             <button type="button" data-testid="idp-test-access-btn" disabled={!ready} onClick={() => onRerun?.()} className="ledger-btn-secondary">
-              {loading ? 'Testing…' : 'Try'}
+              {loading ? 'Simulating…' : 'Simulate'}
             </button>
           </div>
           {preview ? (

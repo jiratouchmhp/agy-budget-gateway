@@ -120,13 +120,13 @@ export function AccessPendingScreen({
       <AuthCard
         icon={UserCheck}
         tone="warn"
-        title="You are signed in, but not set up yet"
-        detail={`${formatIdpProviderLabel(provider)} confirmed who you are. An administrator still has to give you access.`}
+        title="Access pending"
+        detail={`${formatIdpProviderLabel(provider)} verified your identity, but your account does not have access to this console yet. Contact an administrator to request access.`}
       >
         <div className="flex items-center gap-3 rounded-xl border border-line bg-paper px-3.5 py-3">
           <Face name={email ?? '?'} size={34} />
           <p className="min-w-0 flex-1 text-small text-mid">
-            Account to send them
+            Signed-in account
             <strong data-testid="iap-pending-email" className="block text-body font-semibold break-all text-ink">
               {email ?? 'Unknown account'}
             </strong>
@@ -161,7 +161,7 @@ export function AccessPendingScreen({
             className="ledger-btn-primary min-h-10 w-full"
           >
             <RetryIcon />
-            Check again
+            Retry access check
           </button>
           <a
             href="/_gcp_iap/clear_login_cookie"
@@ -169,7 +169,7 @@ export function AccessPendingScreen({
             className="ledger-btn-secondary min-h-10 w-full"
           >
             <RefreshCw className="size-4" strokeWidth={1.75} aria-hidden="true" />
-            Switch Google account
+            Switch account
           </a>
         </div>
       </AuthCard>
@@ -205,10 +205,10 @@ export function SessionExpiredDialog() {
           <IconTile icon={Clock} tone="warn" />
           <div className="min-w-0">
             <h2 id="session-expired-title" className="text-lead font-semibold text-secondary-ink">
-              Your Google sign-in has expired
+              Your session has expired
             </h2>
             <p id="session-expired-body" className="mt-1 text-body text-mid">
-              Sign in again to continue. Anything you had not saved will need to be entered again.
+              Sign in again to continue. Any unsaved changes will be lost.
             </p>
           </div>
         </div>

@@ -297,9 +297,9 @@ export function useIdpWizard({
     if (at === 2) {
       if (domains.invalid.length > 0) return `Not a domain: ${domains.invalid.join(', ')}. Write it like corp.example.com.`;
       const issuer = form.provider === 'entra_id' ? form.entraIssuerUrl.trim() : form.oidcIssuerUrl.trim();
-      if (form.provider === 'generic_oidc' && !issuer) return 'Enter the issuer address first.';
+      if (form.provider === 'generic_oidc' && !issuer) return 'Enter the issuer URL first.';
       if ((form.provider === 'generic_oidc' || form.provider === 'entra_id') && issuer && !issuer.startsWith('https://')) {
-        return 'The issuer address must begin with https://.';
+        return 'The issuer URL must begin with https://.';
       }
       if (form.provider === 'saml_sso') {
         if (!form.samlEntityId.trim()) return 'Enter the IdP Entity ID first.';
@@ -538,11 +538,11 @@ export function useIdpWizard({
       pushToast({
         variant: 'success',
         title: editing ? `Updated "${saved.name}"` : `Connected "${saved.name}"`,
-        description: note || (local ? undefined : 'Run Test SSO Sign-In next to verify live authentication.'),
+        description: note || (local ? undefined : 'Run Test live SSO next to verify live authentication.'),
       });
       onClose();
     } catch (err) {
-      setApplyError(messageOf(err, 'The sign-in source could not be saved'));
+      setApplyError(messageOf(err, 'Unable to save identity provider'));
     } finally {
       setApplying(false);
     }

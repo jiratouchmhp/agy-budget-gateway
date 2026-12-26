@@ -345,8 +345,8 @@ export function AuditChangesView() {
             label="Export"
             testId="audit-changes-export-menu"
             items={[
-              { id: 'csv', label: 'Export CSV', hint: 'For a spreadsheet, matching your filters', href: exportAdminAuditUrl('csv', query), disabled: events.length === 0 },
-              { id: 'ndjson', label: 'Export NDJSON', hint: 'One JSON record per line, for log tools', href: exportAdminAuditUrl('ndjson', query), disabled: events.length === 0 },
+              { id: 'csv', label: 'Export CSV', hint: 'For spreadsheets, matching your filters', href: exportAdminAuditUrl('csv', query), disabled: events.length === 0 },
+              { id: 'ndjson', label: 'Export NDJSON', hint: 'Newline-delimited JSON for SIEM and log pipelines', href: exportAdminAuditUrl('ndjson', query), disabled: events.length === 0 },
             ]}
           />
         </div>
@@ -363,7 +363,7 @@ export function AuditChangesView() {
               onSelect={(id) => filters.set({ kind: id ?? undefined })}
               filters={filters}
               finding={activity && perDay ? describeRecordDays(activity.days, perDay, 'change', 'changes') : null}
-              info="Changes to budgets, people, access, models and settings. They are kept for good. Select a color or a day to see only those in the list."
+              info="Permanent audit trail of changes to budgets, users, access, models, and settings. Select a category or day to filter the log."
               loading={chart.loading}
               error={chartError}
               onRetry={chart.reload}
@@ -372,15 +372,15 @@ export function AuditChangesView() {
               span={4}
               wide
               icon={UserPen}
-              title="Who made them"
+              title="Top actors"
               finding={people ? describeChangePeople({ total: people.total, top: topPeople }, inChart) : null}
-              info="Select a person to see only their changes. Scheduled jobs appear under their own name."
+              info="Select a user to filter by their changes. Scheduled jobs appear under their system identity."
             >
               {chartError ? null : !people || !activity ? (
                 <Skeleton className="h-[200px] w-full" />
               ) : (
                 <>
-                  <ul data-viz="bar-list" aria-label="Changes by person" className="-my-1">
+                  <ul data-viz="bar-list" aria-label="Changes by actor" className="-my-1">
                     {topPeople.map((p, i) => {
                       const active = q.toLowerCase() === p.email;
                       return (
@@ -411,7 +411,7 @@ export function AuditChangesView() {
                     })}
                     {people.total > topPeople.length ? (
                       <li className="pt-2 text-caption text-muted">
-                        {countOf(people.total - topPeople.length, 'other person', 'other people')}, {countOf(restCount, 'change', 'changes')}
+                        {countOf(people.total - topPeople.length, 'other actor', 'other actors')}, {countOf(restCount, 'change', 'changes')}
                       </li>
                     ) : null}
                   </ul>
@@ -437,7 +437,7 @@ export function AuditChangesView() {
               <SearchBox
                 value={q}
                 onChange={(next) => filters.set({ q: next || undefined })}
-                label="Search admin changes by person, action, or summary"
+                label="Search admin changes by user, action, or summary"
                 placeholder="Search email or change…"
                 testId="audit-changes-search"
               />
@@ -469,8 +469,8 @@ export function AuditChangesView() {
           ) : events.length === 0 ? (
             <EmptyArt
               scene={hasAnyFilter ? 'search' : 'list'}
-              title={hasAnyFilter ? 'Nothing matches these filters' : range === 'all' ? 'No changes yet' : 'No changes in this period'}
-              detail="Changes to budgets, roles, models, sign-in and access appear here."
+              title={hasAnyFilter ? 'No changes match these filters' : range === 'all' ? 'No changes yet' : 'No changes in this period'}
+              detail="Changes to budgets, roles, models, SSO, and access appear here."
               action={
                 hasAnyFilter || range !== 'all' ? (
                   <button

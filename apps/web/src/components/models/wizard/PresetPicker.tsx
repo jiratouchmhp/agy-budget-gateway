@@ -140,8 +140,8 @@ export function PresetPicker({ wizard }: { wizard: ModelWizard }) {
   return (
     <Card
       icon={Sparkles}
-      title="Pick a model"
-      finding="Prices are for 1M tokens. Bars compare output prices."
+      title="Select a Model Garden model"
+      finding="Prices are per 1M tokens. Bars compare output pricing."
       info={
         <>
           Picking a model fills in its address and prices. You can change them after.
@@ -185,7 +185,7 @@ export function PresetPicker({ wizard }: { wizard: ModelWizard }) {
             strokeWidth={1.75}
             aria-hidden="true"
           />
-          {discovering ? 'Looking…' : 'Find models'}
+          {discovering ? 'Discovering…' : 'Refresh models'}
         </button>
       </div>
       <div role="group" aria-label="Model publisher" className="no-scrollbar mt-2.5 flex min-w-0 gap-1.5 overflow-x-auto p-px">
@@ -271,7 +271,7 @@ export function PresetPicker({ wizard }: { wizard: ModelWizard }) {
         </div>
       ) : (
         <p className="mt-3 rounded-xl border border-dashed border-line-strong bg-paper px-3 py-5 text-center text-small text-mid">
-          No model matches. Enter its details below.
+          No matching models. Enter details manually below.
         </p>
       )}
     </Card>

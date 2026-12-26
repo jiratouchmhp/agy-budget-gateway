@@ -79,7 +79,7 @@ export function PeopleBulkBar({
                 data-testid="bulk-move-team-btn"
                 disabled={!bulkMoveTeamId || busy}
                 onClick={() =>
-                  void onAssign({ targetTeamId: bulkMoveTeamId }, 'Moved people')
+                  void onAssign({ targetTeamId: bulkMoveTeamId }, 'Updated team')
                 }
                 className="ledger-btn-secondary ledger-btn-sm"
               >
@@ -137,7 +137,7 @@ export function PeopleBulkBar({
               onClick={() => onStatus('offboarded')}
               className="ledger-btn-danger ledger-btn-sm"
             >
-              Mark as left company
+              Offboard selected
             </button>
           </>
         ) : null}

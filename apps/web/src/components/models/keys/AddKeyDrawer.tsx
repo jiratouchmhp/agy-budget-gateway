@@ -274,8 +274,8 @@ export function AddKeyDrawer({
         </div>
 
         <div>
-          <span className="ledger-label">Where the key is kept</span>
-          <div role="radiogroup" aria-label="Where the key is kept" className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <span className="ledger-label">Credential storage</span>
+          <div role="radiogroup" aria-label="Credential storage" className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {place('gcp_secret_manager', Cloud, 'Secret Manager', 'Recommended. Stays in your Google Cloud project.')}
             {place(
               'litellm_encrypted_vault',
@@ -318,7 +318,7 @@ export function AddKeyDrawer({
               value={form.apiKey}
               onChange={(apiKey) => set({ apiKey })}
             />
-            <p className="ledger-hint">Only the last characters stay visible.</p>
+            <p className="ledger-hint">Only the last 4 characters remain visible.</p>
           </div>
         )}
 
@@ -367,7 +367,7 @@ export function AddKeyDrawer({
               onChange={(e) => set({ expires: e.target.value })}
               className="ledger-input font-mono-tabular"
             />
-            <p className="ledger-hint">System health reminds you 30 days before.</p>
+            <p className="ledger-hint">Expiry warnings appear in System health 30 days in advance.</p>
           </div>
         </div>
 

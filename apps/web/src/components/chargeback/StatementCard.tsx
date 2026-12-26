@@ -199,10 +199,10 @@ export function aggregateModelsForCostCentre(
 
 function status(r: CostCentre, spent: boolean) {
   if (!spent) return null;
-  if (r.budgetUsd === null) return <Chip>No cap</Chip>;
+  if (r.budgetUsd === null) return <Chip>Uncapped</Chip>;
   if (r.row.allocationHealth === 'constrained') return <Chip tone="bad">Near limit</Chip>;
-  if (r.likelyUsd !== null && r.likelyUsd > r.budgetUsd) return <Chip tone="warn">Will go over</Chip>;
-  if (r.row.allocationHealth === 'under_utilized') return <Chip>Hardly used</Chip>;
+  if (r.likelyUsd !== null && r.likelyUsd > r.budgetUsd) return <Chip tone="warn">Overrun risk</Chip>;
+  if (r.row.allocationHealth === 'under_utilized') return <Chip>Underutilized</Chip>;
   return <Chip tone="good">On track</Chip>;
 }
 
@@ -351,15 +351,15 @@ export function StatementCard({
     <Card
       flush
       icon={ReceiptText}
-      title="Statement"
+      title="Cost center statement"
       finding={`${formatHumanDate(report.billingPeriodStart, report.timezone)}–${formatHumanDate(last, report.timezone)}`}
-      info={`Days are counted in the time zone ${report.timezone}. Extra budget is what was granted on top of the cap in this month. Click any row to inspect constituent teams and models.`}
+      info={`Billing dates use ${report.timezone}. Top-ups reflect approved temporary increases this month. Select a row to inspect teams and models.`}
       action={
         <span className="flex flex-wrap items-center gap-2">
           {onRebalance ? (
             <button type="button" data-testid="btn-open-rebalance-modal" onClick={onRebalance} className="ledger-btn-secondary ledger-btn-sm">
               <ArrowLeftRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Rebalance
+              Rebalance budget
             </button>
           ) : null}
           {downloadHref && rows.length > 0 ? (
@@ -381,14 +381,14 @@ export function StatementCard({
               value={search}
               onChange={setSearch}
               label="Search cost centers"
-              placeholder="Search cost center, unit, or team"
+              placeholder="Search cost center, business unit, or team"
               testId="statement-search-input"
             />
             <div className="flex items-center gap-2 text-caption text-muted">
               <span className="font-mono-tabular">
                 {search
                   ? `${visibleRows.length} of ${rows.length} cost centers`
-                  : `${rows.length} cost ${rows.length === 1 ? 'center' : 'centers'} · click row to expand`}
+                  : `${rows.length} cost ${rows.length === 1 ? 'center' : 'centers'} · select row to expand`}
               </span>
               {search ? (
                 <button
@@ -408,7 +408,7 @@ export function StatementCard({
                 size="sm"
                 scene="search"
                 title="No cost center matches"
-                detail="Try searching by cost center code, unit name, or team name."
+                detail="Try searching by cost center code, business unit name, or team name."
                 action={
                   <button type="button" onClick={() => setSearch('')} className="ledger-btn-secondary">
                     Clear search
@@ -426,19 +426,19 @@ export function StatementCard({
                   <Th align="right" sorted={sortedDir('budget')} onSort={() => toggleSort('budget')}>
                     Budget
                   </Th>
-                  <Th align="right">Extra budget</Th>
+                  <Th align="right">Top-ups</Th>
                   <Th align="right" sorted={sortedDir('spent')} onSort={() => toggleSort('spent')}>
                     Spent
                   </Th>
                   {likely ? (
                     <Th align="right" sorted={sortedDir('projected')} onSort={() => toggleSort('projected')}>
-                      Likely month-end
+                      Projected month-end
                     </Th>
                   ) : null}
                   <Th align="right" sorted={sortedDir('variance')} onSort={() => toggleSort('variance')}>
                     Variance
                   </Th>
-                  {seats ? <Th align="right">Compared with seats</Th> : null}
+                  {seats ? <Th align="right">vs. fixed seats</Th> : null}
                   <Th>Status</Th>
                   {mayAdjust ? (
                     <Th align="right">
@@ -495,10 +495,10 @@ export function StatementCard({
                           </span>
                         </td>
                         <td title={formatUsdSubtitle(row.allocatedBudgetUsd, 0) ?? undefined} className={cn(right, 'text-ink')}>
-                          {r.budgetUsd === null ? <span className="text-muted">No cap</span> : formatMoney(row.allocatedBudgetUsd)}
+                          {r.budgetUsd === null ? <span className="text-muted">Uncapped</span> : formatMoney(row.allocatedBudgetUsd)}
                         </td>
                         <td title={formatUsdSubtitle(row.topUpsGrantedUsd, 0) ?? undefined} className={cn(right, 'text-mid')}>
-                          {row.topUpsGrantedUsd > 0 ? `+${formatMoney(row.topUpsGrantedUsd)}` : <span className="text-muted">None</span>}
+                          {row.topUpsGrantedUsd > 0 ? `+${formatMoney(row.topUpsGrantedUsd)}` : <span className="text-muted">—</span>}
                         </td>
                         <td title={formatUsdSubtitle(row.actualSpendUsd, 2) ?? undefined} className={right}>
                           <span className="font-semibold text-ink">{formatMoney(row.actualSpendUsd)}</span>
@@ -513,12 +513,18 @@ export function StatementCard({
                         </td>
                         {likely ? (
                           <td className={cn(right, 'text-mid')}>
-                            {r.likelyUsd === null ? <span className="text-muted">Not known</span> : formatMoney(r.likelyUsd)}
+                            {r.likelyUsd === null ? (
+                              <span title="Insufficient daily spend history to project" className="text-muted">
+                                —
+                              </span>
+                            ) : (
+                              formatMoney(r.likelyUsd)
+                            )}
                           </td>
                         ) : null}
                         <td title={formatUsdSubtitle(row.varianceUsd, 0) ?? undefined} className={right}>
                           {r.budgetUsd === null ? (
-                            <span className="text-muted">No cap</span>
+                            <span className="text-muted">Uncapped</span>
                           ) : (
                             <span className={cn('font-medium', row.varianceUsd <= 0 ? 'text-good' : 'text-bad')}>
                               {formatMoney(Math.abs(row.varianceUsd))} {row.varianceUsd <= 0 ? 'left' : 'over'}
@@ -540,7 +546,7 @@ export function StatementCard({
                         {mayAdjust ? (
                           <td className="text-right" onClick={(e) => e.stopPropagation()}>
                             <Link to={{ page: 'budgets' }} className={linkClass}>
-                              Adjust
+                              Manage
                             </Link>
                           </td>
                         ) : null}
@@ -557,7 +563,7 @@ export function StatementCard({
                                     Constituent teams ({teams.length})
                                   </h4>
                                   <span className="text-caption text-muted">
-                                    {pluralize(row.activeUsers, 'active person', 'active people')} of {row.provisionedUsers.toLocaleString('en-US')}
+                                    {pluralize(row.activeUsers, 'active user')} of {row.provisionedUsers.toLocaleString('en-US')}
                                   </span>
                                 </div>
                                 {teams.length === 0 ? (
@@ -578,9 +584,9 @@ export function StatementCard({
                                             </Link>
                                             <p className="truncate text-caption text-muted">
                                               {r.row.buIds.length > 1 && tm.buName ? `${tm.buName} · ` : ''}
-                                              {tm.capUsd === null ? 'No cap' : `Cap ${formatMoney(tm.capUsd)}`}
+                                              {tm.capUsd === null ? 'Uncapped' : `Cap ${formatMoney(tm.capUsd)}`}
                                               {tm.projectedEndUsd !== null && !finished
-                                                ? ` · Likely ${formatMoney(tm.projectedEndUsd)}`
+                                                ? ` · Projected ${formatMoney(tm.projectedEndUsd)}`
                                                 : ''}
                                             </p>
                                           </div>

@@ -195,7 +195,7 @@ export function WorkloadDrawer({
       open={open}
       onClose={() => !creating && onClose()}
       title={isEditing ? 'Edit workload' : 'Add workload'}
-      subtitle="It signs in with its own identity, without a stored key."
+      subtitle="Authenticates via workload identity federation without static keys."
       testId="create-workload-identity-drawer"
       footer={
         <>
@@ -304,7 +304,7 @@ export function WorkloadDrawer({
         <div className="space-y-3 border-t border-line pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor="wi-issuer" className="ledger-label mb-0">
-              Sign-in address (issuer)
+              OIDC issuer URL
             </label>
             <div className="flex flex-wrap gap-1.5">
               {WIF_ISSUER_PRESETS.map((preset) => (
@@ -351,7 +351,7 @@ export function WorkloadDrawer({
               className="ledger-input font-code"
             />
             <p className="ledger-hint">
-              The exact subject, or a pattern with *, that the pipeline signs in with.
+              Exact subject claim or wildcard (*) pattern matched on authentication.
             </p>
           </div>
         </div>
@@ -370,7 +370,7 @@ export function WorkloadDrawer({
             className="ledger-input font-code"
           />
           <p className="ledger-hint">
-            Separate ranges with commas. Leave empty to allow every address.
+            Comma-separated CIDR blocks. Leave blank to allow any source IP.
           </p>
         </div>
       </form>

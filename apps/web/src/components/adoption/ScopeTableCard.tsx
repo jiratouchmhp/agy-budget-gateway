@@ -39,10 +39,10 @@ export interface ScopeTableState {
 type ChildRow = NonNullable<ExtendedTokenUsageAnalyticsResponse['byChildScope']>[number];
 
 const NAMES = {
-  bu: { one: 'Unit', many: 'units', title: 'What each unit gets' },
-  team: { one: 'Team', many: 'teams', title: 'What each team gets' },
-  user: { one: 'Person', many: 'people', title: 'What each person spends' },
-  surface: { one: 'App', many: 'apps', title: 'Which apps they use' },
+  bu: { one: 'Business unit', many: 'business units', title: 'Adoption by business unit' },
+  team: { one: 'Team', many: 'teams', title: 'Adoption by team' },
+  user: { one: 'User', many: 'users', title: 'Spend by user' },
+  surface: { one: 'Client', many: 'clients', title: 'Usage by client' },
 } as const;
 
 const DEPTH_BADGE: Record<DepthGroup, { label: string; tone: 'plain' | 'warn' | 'good' }> = {
@@ -164,7 +164,7 @@ export function ScopeTableCard({
               <X className="size-3" strokeWidth={2.25} aria-hidden="true" />
             </button>
           ) : null}
-          <SearchField value={table.search} onChange={table.onSearch} label={`Search ${names.many}`} placeholder={`Find ${names.many}`} className="w-36" />
+          <SearchField value={table.search} onChange={table.onSearch} label={`Search ${names.many}`} placeholder={`Search ${names.many}`} className="w-36" />
           <select
             aria-label={`Sort ${names.many}`}
             data-testid="adoption-scope-sort"
@@ -173,8 +173,8 @@ export function ScopeTableCard({
             className="ledger-input !w-auto"
           >
             <option value="spend_desc">Highest spend</option>
-            {grouped ? <option value="adoption_desc">Adoption %</option> : null}
-            {grouped ? <option value="spend_per_active_desc">$/Active dev</option> : null}
+            {grouped ? <option value="adoption_desc">Adoption rate</option> : null}
+            {grouped ? <option value="spend_per_active_desc">Spend per active user</option> : null}
             <option value="requests_desc">Most requests</option>
             <option value="tokens_desc">Most tokens</option>
             <option value="name_asc">Name (A–Z)</option>
@@ -193,7 +193,7 @@ export function ScopeTableCard({
               ? 'Select another spend band above or clear the band filter to see all rows.'
               : table.search
                 ? 'Try another name.'
-                : 'They appear once people send requests.'
+                : 'They appear once requests are recorded.'
           }
           action={
             depthFilter && onClearDepthFilter ? (
@@ -226,8 +226,8 @@ export function ScopeTableCard({
           <thead>
             <tr>
               <Th>{names.one}</Th>
-              <Th>{grouped ? 'Started using it' : 'Compared with the highest'}</Th>
-              {grouped ? <Th align="right">Per person</Th> : null}
+              <Th>{grouped ? 'Adoption' : 'Relative spend'}</Th>
+              {grouped ? <Th align="right">Avg per active user</Th> : null}
               <Th align="right">Requests</Th>
               <Th align="right">Spend</Th>
             </tr>
@@ -276,7 +276,7 @@ export function ScopeTableCard({
                       <span className="block text-caption whitespace-nowrap text-mid">
                         {people > 0
                           ? `${active.toLocaleString('en-US')} of ${people.toLocaleString('en-US')} (${Math.round(pct)}%)`
-                          : 'No people yet'}
+                          : 'No provisioned users'}
                       </span>
                     ) : null}
                     <span className="mt-1 block h-2 min-w-[76px] overflow-hidden rounded-full bg-well">
@@ -285,7 +285,7 @@ export function ScopeTableCard({
                   </td>
                   {grouped ? (
                     <td className="text-right whitespace-nowrap font-mono-tabular text-mid">
-                      {active > 0 ? formatMoney(r.avgSpendPerActiveUserUsd ?? 0) : 'Not used yet'}
+                      {active > 0 ? formatMoney(r.avgSpendPerActiveUserUsd ?? 0) : '—'}
                     </td>
                   ) : null}
                   <td className="text-right font-mono-tabular text-mid">{r.requestCount.toLocaleString('en-US')}</td>

@@ -26,10 +26,10 @@ interface PolicyDrawerProps {
 
 /** What the cap being edited would mean for new requests. */
 function outcomeOf({ monthlyUncapped, projectedStatus }: PolicyForm): { tone: Tone; label: string } {
-  if (monthlyUncapped) return { tone: 'plain', label: 'No cap' };
-  if (projectedStatus === 'blocked') return { tone: 'bad', label: 'Stops new requests right away' };
-  if (projectedStatus === 'downgraded') return { tone: 'hot', label: 'Moves to a cheaper model right away' };
-  if (projectedStatus === 'alert') return { tone: 'warn', label: 'Near the cap' };
+  if (monthlyUncapped) return { tone: 'plain', label: 'Uncapped' };
+  if (projectedStatus === 'blocked') return { tone: 'bad', label: 'Hard stop active' };
+  if (projectedStatus === 'downgraded') return { tone: 'hot', label: 'Downgrade active' };
+  if (projectedStatus === 'alert') return { tone: 'warn', label: 'Near limit' };
   return { tone: 'good', label: 'Within cap' };
 }
 
@@ -38,7 +38,7 @@ function CapPicture({ form, target }: { form: PolicyForm; target: PolicyTarget }
   const outcome = outcomeOf(form);
   const likely = target.trend?.projectedEndUsd;
   return (
-    <section data-testid="policy-cap-picture" aria-label="This cap now" className="rounded-2xl border border-line bg-paper/60 p-4">
+    <section data-testid="policy-cap-picture" aria-label="Current cap status" className="rounded-2xl border border-line bg-paper/60 p-4">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
         <p>
           <span className="font-mono-tabular text-title font-semibold text-ink">{formatMoney(target.monthlySpendUsd)}</span>
@@ -47,7 +47,7 @@ function CapPicture({ form, target }: { form: PolicyForm; target: PolicyTarget }
         <Chip tone={outcome.tone}>{outcome.label}</Chip>
       </div>
       {target.activeTopupUsd > 0 && !monthlyUncapped ? (
-        <p className="mt-1 text-caption text-positive">Includes {formatCapMoney(target.activeTopupUsd)} extra</p>
+        <p className="mt-1 text-caption text-positive">Includes {formatCapMoney(target.activeTopupUsd)} temporary top-up</p>
       ) : null}
       {monthlyUncapped ? (
         <div className="hatch-soft mt-4 mb-5 h-9 rounded-xl" />
@@ -68,7 +68,7 @@ function CapPicture({ form, target }: { form: PolicyForm; target: PolicyTarget }
       {target.trend ? <SpendTrendChart trend={target.trend} name={target.scopeName} /> : target.scopeType === 'user' ? <PersonSpendChart userId={target.scopeId} name={target.scopeName} /> : null}
       {likely !== null && likely !== undefined && likely > 0 ? (
         <p className="mt-2 text-small text-mid">
-          Likely <b className="font-semibold text-ink">{formatMoney(likely)}</b> by month end
+          Projected <b className="font-semibold text-ink">{formatMoney(likely)}</b> by month-end
         </p>
       ) : null}
     </section>
@@ -85,7 +85,7 @@ export function PolicyDrawer({ target, models, orgTimezone = 'UTC', onClose, onS
       open={target !== null}
       onClose={onClose}
       title={target ? `Edit cap: ${target.scopeName}` : 'Edit cap'}
-      subtitle={target ? `${formatScopeLabel(target.scopeType)}. New requests follow the change right away.` : undefined}
+      subtitle={target ? `${formatScopeLabel(target.scopeType)} · Changes take effect immediately.` : undefined}
       widthClass="max-w-xl"
       testId="policy-drawer"
       footer={

@@ -63,13 +63,13 @@ export function KeyTestResult({
     <div data-testid={testId} role="status" className="anim-fade rounded-xl border border-line bg-paper p-3.5 text-small">
       <p className="flex items-center gap-1.5 font-semibold text-ink">
         <Icon className={`size-4 ${stale ? 'text-warn' : result.ok ? 'text-good' : 'text-bad'}`} aria-hidden="true" />
-        {stale ? 'Changed since the test. Test again.' : result.ok ? 'The key works' : 'The key does not work'}
+        {stale ? 'Settings changed since last check. Re-test required.' : result.ok ? 'Connection verified' : 'Connection failed'}
         <span className="ml-auto font-mono-tabular text-caption font-normal text-muted">{formatLatency(result.latencyMs)}</span>
       </p>
       <p className="mt-1 text-mid">{result.message}</p>
       {result.remediation && !result.ok && !stale ? (
         <p className="mt-2 rounded-lg bg-bad-soft px-2.5 py-1.5 text-caption text-ink">
-          <span className="font-semibold">What to do: </span>
+          <span className="font-semibold">Recommended action: </span>
           {result.remediation}
         </p>
       ) : null}

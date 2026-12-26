@@ -120,7 +120,7 @@ function WizardDialog({ wizard, onClose }: { wizard: ModelWizard; onClose: () =>
         <header className="flex items-center gap-3 px-4 pt-3.5 pb-3 sm:px-6">
           <IconTile icon={Cpu} />
           <h2 id="model-wizard-title" className="text-lead font-semibold text-secondary-ink">
-            Add a model
+            Add model
           </h2>
           <Chip tone={external ? 'warn' : 'good'}>{external ? 'Leaves Google Cloud' : 'Stays in Google Cloud'}</Chip>
           <button
@@ -144,7 +144,7 @@ function WizardDialog({ wizard, onClose }: { wizard: ModelWizard; onClose: () =>
           className="min-h-0 flex-1 space-y-4 overflow-y-auto bg-paper px-4 py-4 outline-none sm:px-6 sm:py-5"
         >
           {blocked ? (
-            <Notice icon={AlertCircle} title="The gateway is not ready" testId="model-wizard-readiness-blocked-alert">
+            <Notice icon={AlertCircle} title="Gateway prerequisites not met" testId="model-wizard-readiness-blocked-alert">
               {blocked.checks
                 .filter((c) => c.severity === 'critical' && c.status === 'fail')
                 .map((c) => `${READINESS_LABEL[c.id] ?? c.label}: ${c.detail}`)

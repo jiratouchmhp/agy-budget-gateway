@@ -285,7 +285,7 @@ export function buildMatrixHeatmapDrawing(
           },
           ...(cell?.meta ?? []),
         ],
-        ...(onSelect ? { note: 'Click to filter or inspect' } : {}),
+        ...(onSelect ? { note: 'Select to filter' } : {}),
       };
     },
     mark: (i) => {

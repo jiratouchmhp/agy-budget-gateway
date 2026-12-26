@@ -35,11 +35,11 @@ export function systemParts(rows: AccessSummary['devicesByOs']) {
 }
 
 const REACH: Partial<Record<AccessSummary['roles'][number]['role'], string>> = {
-  org_admin: 'All',
-  bu_admin: 'Own unit',
+  org_admin: 'Organization',
+  bu_admin: 'Own business unit',
   team_manager: 'Own team',
-  finops_viewer: 'Costs (read)',
-  security_auditor: 'Audit (read)',
+  finops_viewer: 'Costs (read-only)',
+  security_auditor: 'Audit (read-only)',
 };
 
 export function ExtraAccessCard({ summary, span }: { summary: AccessSummaryState; span: 5 | 12 }) {
@@ -51,7 +51,7 @@ export function ExtraAccessCard({ summary, span }: { summary: AccessSummaryState
       span={span}
       wide
       icon={Users}
-      title="Extra access"
+      title="Elevated roles"
       finding={summary.data ? describeExtraAccess(roles) : null}
       testId="access-more-card"
     >
@@ -60,7 +60,7 @@ export function ExtraAccessCard({ summary, span }: { summary: AccessSummaryState
       ) : !summary.data ? (
         <Skeleton className="h-[260px] w-full" />
       ) : more.length === 0 ? (
-        <EmptyArt size="sm" scene="done" title="Nobody has extra access" />
+        <EmptyArt size="sm" scene="done" title="No elevated roles assigned" />
       ) : (
         <>
           <ul className="-my-2 divide-y divide-line">
@@ -83,7 +83,7 @@ export function ExtraAccessCard({ summary, span }: { summary: AccessSummaryState
             <EmptyArt
               size="sm"
               scene="list"
-              title="Nobody else yet"
+              title="Only one active user"
               action={
                 <Link to={{ page: 'people' }} className="ledger-btn-secondary">
                   Add people
@@ -100,7 +100,7 @@ export function ExtraAccessCard({ summary, span }: { summary: AccessSummaryState
 export function SystemsCard({
   summary,
   span = 4,
-  title = 'Laptops',
+  title = 'Devices',
   height = 190,
   link,
 }: {
@@ -124,25 +124,25 @@ export function SystemsCard({
       action={
         link && total > 0 ? (
           <Link to={link} className={linkClass}>
-            See all
+            View all
           </Link>
         ) : undefined
       }
     >
       {summary.error ? (
-        <LoadError what="Laptops" detail={summary.error} onRetry={summary.reload} />
+        <LoadError what="Devices" detail={summary.error} onRetry={summary.reload} />
       ) : !summary.data ? (
         <Skeleton className="h-[230px] w-full" />
       ) : total === 0 ? (
         <EmptyArt
           size="sm"
           scene="list"
-          title="No laptops yet"
-          detail="They appear here after the first sign-in from the app."
+          title="No devices enrolled"
+          detail="Devices appear here once users sign in from a client."
           action={
             canSeeInstallers ? (
               <Link to={{ page: 'settings', view: 'distribution' }} className="ledger-btn-secondary">
-                Get the installer
+                Download installer
               </Link>
             ) : undefined
           }
@@ -150,14 +150,14 @@ export function SystemsCard({
       ) : (
         <>
           <DonutChart
-            label="Laptops by system"
+            label="Devices by operating system"
             height={height}
             format={formatCount}
             parts={parts.map((p) => ({ ...p, display: formatCount(p.value) }))}
             centre={
               <>
                 <b className="block text-title font-semibold text-secondary-ink">{formatCount(total)}</b>
-                <span className="text-caption text-muted">{total === 1 ? 'laptop' : 'laptops'}</span>
+                <span className="text-caption text-muted">{total === 1 ? 'device' : 'devices'}</span>
               </>
             }
           />
@@ -199,7 +199,7 @@ export function KeyExpiryCard({
       action={
         link && dated + forever > 0 ? (
           <Link to={link} className={linkClass}>
-            See all
+            View all
           </Link>
         ) : undefined
       }
@@ -212,8 +212,8 @@ export function KeyExpiryCard({
         <EmptyArt
           size="sm"
           scene="done"
-          title={forever > 0 ? 'No key has an end date' : 'No keys in use'}
-          detail={forever > 0 ? undefined : 'Laptops use short-lived sign-in instead of keys.'}
+          title={forever > 0 ? 'No expiring keys' : 'No active keys'}
+          detail={forever > 0 ? undefined : 'Enrolled devices authenticate with short-lived tokens instead of static keys.'}
         />
       ) : (
         <ColumnChart

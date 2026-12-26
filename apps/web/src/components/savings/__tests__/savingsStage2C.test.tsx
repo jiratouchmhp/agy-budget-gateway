@@ -336,9 +336,9 @@ describe('Stage 2C: EfficiencyTrendCard dual-axis correlation', () => {
     expect(html).toContain('Single metric');
     expect(html).toContain('Correlate');
     expect(html).toContain('Per 1M tokens');
-    expect(html).toContain('Prompts reused');
-    expect(html).toContain('Reasoning of output');
-    expect(html).toContain('Per person / day');
+    expect(html).toContain('Cache hit rate');
+    expect(html).toContain('Reasoning share');
+    expect(html).toContain('Cost per user / day');
   });
 });
 
@@ -375,7 +375,7 @@ describe('Stage 2C: Anomaly-Annotated Spend Timeline', () => {
     expect(html).toContain('timeline-spike-chip-2026-12-13');
     expect(html).toContain('timeline-spike-chip-2026-12-12');
     expect(html).toContain('timeline-spike-trace-2026-12-12');
-    expect(html).toContain('Trace');
+    expect(html).toContain('View trace');
   });
 });
 
@@ -500,7 +500,7 @@ describe('Stage 2C: Planner Scenario Compare, 2D Sensitivity Matrix & Commitment
     expect(fullPlannerHtml).toContain('plan-frontier-shift');
     expect(fullPlannerHtml).toContain('plan-cache-target');
     expect(fullPlannerHtml).toContain('plan-thinking-cut');
-    expect(fullPlannerHtml).toContain('Monthly limit per person');
+    expect(fullPlannerHtml).toContain('Monthly limit per user');
     expect(fullPlannerHtml).toContain('data-testid="savings-scenario-compare"');
     expect(fullPlannerHtml).toContain('data-testid="savings-sensitivity-matrix"');
     expect(fullPlannerHtml).toContain('data-testid="savings-commitment-breakeven"');
