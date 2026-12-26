@@ -29,7 +29,7 @@ import { useAccessSummary, type AccessSummaryState } from './useAccessSummary';
 import { useWhen } from './useWhen';
 
 const CONNECT_IDE_ROUTE: RouteInput = {
-  page: 'me',
+  page: 'connect',
   params: { connect: 'ide' },
 };
 
@@ -341,7 +341,7 @@ export function AccessDevicesView() {
   }, [setupLinkCopied]);
 
   const handleCopySetupLink = useCallback(() => {
-    const setupUrl = `${window.location.origin}/me?connect=ide`;
+    const setupUrl = `${window.location.origin}/connect?connect=ide`;
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(setupUrl).then(
         () => {

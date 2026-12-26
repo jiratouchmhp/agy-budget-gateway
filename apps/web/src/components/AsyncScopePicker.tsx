@@ -7,6 +7,7 @@ import { formatSpendPrecise, pluralize } from '../utils/format';
 import { colorFor } from './ui/colors';
 import { Face } from './ui/Face';
 import { Popover } from './ui/Popover';
+import { rememberScopedPerson } from './ui/ScopeBar';
 
 export interface ScopeSelection {
   scopeType: ScopeType;
@@ -27,6 +28,13 @@ interface AsyncScopePickerProps {
 
 const SCOPE_LABELS: Record<ScopeType, string> = {
   org: 'Organization',
+  bu: 'Unit',
+  team: 'Team',
+  user: 'Person',
+};
+
+const SCOPE_SHORT_TAGS: Record<ScopeType, string> = {
+  org: 'Org',
   bu: 'Unit',
   team: 'Team',
   user: 'Person',
@@ -210,6 +218,18 @@ export function AsyncScopePicker({
 
   function selectOption(opt: PickerOption | undefined) {
     if (!opt) return;
+    if (activeTab === 'user' && opt.user) {
+      rememberScopedPerson({
+        userId: opt.user.userId,
+        displayName: opt.user.displayName,
+        email: opt.user.email,
+        orgId: opt.user.orgId,
+        buId: opt.user.buId,
+        buName: opt.user.buName,
+        teamId: opt.user.teamId,
+        teamName: opt.user.teamName,
+      });
+    }
     onChange({
       scopeType: activeTab,
       scopeId: opt.id,
@@ -279,7 +299,13 @@ export function AsyncScopePicker({
         className="ledger-btn-secondary max-w-full"
       >
         <ScopeIcon className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
-        <span className="max-w-[200px] truncate" title={`${SCOPE_LABELS[value.scopeType]}: ${value.label}`}>
+        <span
+          data-testid="scope-picker-level-tag"
+          className="shrink-0 rounded-md bg-well px-1.5 py-0.5 text-caption font-medium text-mid"
+        >
+          {SCOPE_SHORT_TAGS[value.scopeType]}
+        </span>
+        <span className="max-w-[180px] truncate" title={`${SCOPE_LABELS[value.scopeType]}: ${value.label}`}>
           {value.label}
         </span>
         <ChevronDown
@@ -335,6 +361,12 @@ export function AsyncScopePicker({
                 );
               })}
             </div>
+          ) : null}
+
+          {allowedScopeTypes.length > 1 ? (
+            <p className="mt-1.5 px-1 text-caption text-muted">
+              Inspect an organization, unit, team, or any single person.
+            </p>
           ) : null}
 
           <div className={cn('relative', allowedScopeTypes.length > 1 ? 'mt-2' : '')}>

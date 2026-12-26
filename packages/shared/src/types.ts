@@ -172,7 +172,8 @@ export type EnableModelGardenStatus =
 export type ModelGardenEnablementActionCode =
   | 'VERTEX_DATA_SHARING_REQUIRED'
   | 'VERTEX_EULA_REQUIRED'
-  | 'VERTEX_PARTNER_SERVICE_DISABLED';
+  | 'VERTEX_PARTNER_SERVICE_DISABLED'
+  | 'VERTEX_MODEL_ACCESS_UNAVAILABLE';
 
 export type ModelTier = 'flash_lite' | 'flash' | 'pro' | 'frontier';
 
@@ -918,6 +919,7 @@ export interface ModelCandidateTestCheck {
   latencyMs?: number;
   detail: string;
   remediation?: string | null;
+  rawDetail?: string | null;
 }
 
 export interface ModelCandidateTestInput {
@@ -950,6 +952,7 @@ export interface ModelCandidateTestInput {
   longContextMultiplier?: number;
   lifecycleStatus?: ModelLifecycleStatus;
   complianceAcknowledged?: boolean;
+  allowExisting?: boolean;
   probePrompt?: string;
   maxOutputTokens?: number;
 }
@@ -1114,6 +1117,8 @@ export interface ModelGardenEnablementActionRequired {
   partnerServiceName?: string | null;
   consoleEnableUrl?: string | null;
   message: string;
+  triedLocations?: string[];
+  rawDetail?: string | null;
 }
 
 export interface QuickActivateModelGardenResponse {
@@ -1122,6 +1127,7 @@ export interface QuickActivateModelGardenResponse {
   model?: ModelCatalogEntry;
   probe: ModelCandidateTestResponse;
   enablementActionRequired?: ModelGardenEnablementActionRequired | null;
+  triedLocations?: string[];
 }
 
 export interface PromoteModelLifecycleInput {

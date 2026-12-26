@@ -51,6 +51,8 @@ export interface EnableModelGardenTarget {
   gcpEnablementStatus?: ModelGardenEnablementStatus;
   requiredActionCode?: ModelGardenEnablementActionCode | null;
   requiredActionMessage?: string | null;
+  triedLocations?: string[] | null;
+  rawDetail?: string | null;
 }
 
 export interface DetectedEnablementAction {
@@ -224,6 +226,21 @@ export function detectModelGardenEnablementAction(input: {
     };
   }
 
+  if (
+    code === 'VERTEX_MODEL_ACCESS_UNAVAILABLE' ||
+    lower.includes('vertex_model_access_unavailable') ||
+    lower.includes('was not found or your project does not have access') ||
+    lower.includes('does not have access to it') ||
+    lower.includes('not found or your project does not have access')
+  ) {
+    return {
+      code: 'VERTEX_MODEL_ACCESS_UNAVAILABLE',
+      provider: null,
+      partnerServiceName,
+      buttonLabel: 'Open in Model Garden',
+    };
+  }
+
   return null;
 }
 
@@ -274,6 +291,8 @@ export function extractModelGardenTargetFromPreset(
     partnerServiceName?: string | null;
     consoleEnableUrl?: string | null;
     message?: string | null;
+    triedLocations?: string[] | null;
+    rawDetail?: string | null;
   } | null,
 ): EnableModelGardenTarget {
   const { publisher, modelSlug } = parsePublisherAndSlug({
@@ -307,6 +326,8 @@ export function extractModelGardenTargetFromPreset(
             : preset.gcpEnablementStatus,
     requiredActionCode: action?.code ?? null,
     requiredActionMessage: action?.message ?? null,
+    triedLocations: action?.triedLocations ?? null,
+    rawDetail: action?.rawDetail ?? null,
   };
 }
 
@@ -380,7 +401,8 @@ export function computeRecommendedEnablementSelections(
     st?.dataSharingEnabledProvider?.toUpperCase() !== 'ANTHROPIC' &&
     (t.requiredActionCode === 'VERTEX_DATA_SHARING_REQUIRED' ||
       stStatus === 'needs_data_sharing' ||
-      t.requiresDataSharingProvider === 'ANTHROPIC');
+      (t.requiredActionCode !== 'VERTEX_MODEL_ACCESS_UNAVAILABLE' &&
+        t.requiresDataSharingProvider === 'ANTHROPIC'));
   return {
     acceptEula: eulaNeeded,
     enablePartnerService: partnerNeeded,
@@ -397,6 +419,7 @@ export function evaluateEnablementSubmitState(input: {
   submitting: boolean;
   resultStatus?: EnableModelGardenStatus | null;
   effectiveEnablementStatus?: ModelGardenEnablementStatus;
+  requiredActionCode?: ModelGardenEnablementActionCode | null;
 }): EnablementSubmitState {
   const selectedStepCount =
     Number(input.acceptEula) + Number(input.enablePartnerService) + Number(input.enableDataSharing);
@@ -407,8 +430,10 @@ export function evaluateEnablementSubmitState(input: {
   const alreadyEnabled =
     input.effectiveEnablementStatus === 'enabled' || input.effectiveEnablementStatus === 'ready_1p';
   const needsManualFallback = selectedStepCount === 0 && !alreadyEnabled;
+  const accessUnavailable = input.requiredActionCode === 'VERTEX_MODEL_ACCESS_UNAVAILABLE';
   const showConsoleFallback =
     !input.canEnableInApp ||
+    accessUnavailable ||
     input.resultStatus === 'console_action_required' ||
     input.resultStatus === 'permission_denied' ||
     needsManualFallback;
@@ -436,7 +461,7 @@ function statusBadgeFor(status: ModelGardenEnablementStatus | undefined): {
     case 'ready_1p':
       return { label: 'Ready (1P Google)', tone: 'blue' };
     case 'enabled':
-      return { label: 'Enabled in Google Cloud', tone: 'good' };
+      return { label: 'API enabled', tone: 'blue' };
     case 'needs_data_sharing':
       return { label: 'Needs data sharing', tone: 'warn' };
     case 'needs_eula':
@@ -602,10 +627,14 @@ export function EnableModelGardenDialog({
     submitting,
     resultStatus: result?.status ?? null,
     effectiveEnablementStatus,
+    requiredActionCode: target?.requiredActionCode ?? null,
   });
 
   if (!open || !target) return null;
 
+  const isAccessUnavailable = target.requiredActionCode === 'VERTEX_MODEL_ACCESS_UNAVAILABLE';
+  const triedLocations = (target.triedLocations ?? []).filter((loc) => Boolean(loc && loc.trim()));
+  const regionSummary = triedLocations.length > 0 ? triedLocations.join(', ') : effectiveLocation;
   const publisherLabel = formatProviderLabel(target.provider ?? target.publisher);
 
   const succeeded = Boolean(
@@ -737,6 +766,34 @@ export function EnableModelGardenDialog({
               <Sparkles className="size-3.5" aria-hidden="true" />
               {runningFollowUp ? 'Testing and activating…' : afterEnabledActionLabel}
             </button>
+          ) : isAccessUnavailable && !submitState.canSubmit ? (
+            <>
+              {onAfterEnabledAction ? (
+                <button
+                  type="button"
+                  data-testid="btn-recheck-model-garden"
+                  disabled={runningFollowUp}
+                  aria-busy={runningFollowUp}
+                  onClick={() => void handleFollowUp()}
+                  className="ledger-btn-secondary"
+                >
+                  <RefreshCw
+                    className={cn('size-3.5', runningFollowUp && 'animate-spin')}
+                    aria-hidden="true"
+                  />
+                  {runningFollowUp ? 'Re-checking…' : 'Re-check access'}
+                </button>
+              ) : null}
+              <a
+                href={safeConsoleUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="btn-open-model-garden-primary"
+                className="ledger-btn-primary"
+              >
+                Open in Model Garden ↗
+              </a>
+            </>
           ) : (
             <button
               type="button"
@@ -792,7 +849,29 @@ export function EnableModelGardenDialog({
           </button>
         </div>
 
-        {target.requiredActionMessage && !result ? (
+        {isAccessUnavailable && !result ? (
+          <Callout
+            tone="warn"
+            testId="enable-mg-access-unavailable-callout"
+            title="Model access is not active in this project yet"
+          >
+            <p>
+              Vertex AI reported that {effectiveProjectId ?? 'this Google Cloud project'} does not
+              have access to {target.displayName ?? target.modelSlug} yet in {regionSummary}. Open
+              Model Garden in Google Cloud Console to complete access approval, then re-check.
+            </p>
+            {triedLocations.length > 0 ? (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="text-caption font-medium text-mid">Tried regions:</span>
+                {triedLocations.map((loc) => (
+                  <Chip key={loc} tone="plain" className="font-mono-tabular">
+                    {loc}
+                  </Chip>
+                ))}
+              </div>
+            ) : null}
+          </Callout>
+        ) : target.requiredActionMessage && !result ? (
           <Callout tone="warn" title="Prerequisite detected during live test">
             <p>{target.requiredActionMessage}</p>
           </Callout>
@@ -986,9 +1065,11 @@ export function EnableModelGardenDialog({
 
             {!showEulaOption && !showPartnerServiceOption && !needsDataSharingOption ? (
               <p className="text-small text-mid">
-                {effectiveEnablementStatus === 'enabled' || effectiveEnablementStatus === 'ready_1p'
-                  ? 'No pending Vertex AI enablement steps were detected for this model. You can close this dialog and run Test and activate directly.'
-                  : `Automated in-app enablement steps are not available for ${publisherLabel}. Use the Google Cloud Console link or CLI command below to enable this model.`}
+                {isAccessUnavailable
+                  ? 'The partner service API is already enabled, so no in-app API toggle is pending. Complete the Model Garden access step in Google Cloud Console below, then click Re-check access.'
+                  : effectiveEnablementStatus === 'enabled' || effectiveEnablementStatus === 'ready_1p'
+                    ? 'No pending Vertex AI enablement steps were detected for this model. You can close this dialog and run Test and activate directly.'
+                    : `Automated in-app enablement steps are not available for ${publisherLabel}. Use the Google Cloud Console link or CLI command below to enable this model.`}
               </p>
             ) : null}
           </div>
@@ -1052,11 +1133,15 @@ export function EnableModelGardenDialog({
                     ? 'In-app Vertex AI enablement is disabled by IAM policy'
                     : result?.status === 'permission_denied'
                       ? 'Additional Google Cloud IAM permission required'
-                      : 'Complete Marketplace or Console approval in Google Cloud'}
+                      : isAccessUnavailable
+                        ? 'Request model access in Vertex AI Model Garden'
+                        : 'Complete Marketplace or Console approval in Google Cloud'}
                 </p>
                 <p className="mt-0.5 text-caption text-ink">
                   {result?.message ??
-                    'Enable this model directly in Vertex AI Model Garden or run the command below with a project admin identity.'}
+                    (isAccessUnavailable
+                      ? `Vertex AI denied access in ${regionSummary}. Open this model in Google Cloud Console to submit the access form, or verify access with the CLI command below.`
+                      : 'Enable this model directly in Vertex AI Model Garden or run the command below with a project admin identity.')}
                 </p>
               </div>
               <a
@@ -1064,10 +1149,13 @@ export function EnableModelGardenDialog({
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid="link-open-vertex-console"
-                className="ledger-btn-secondary ledger-btn-sm shrink-0"
+                className={cn(
+                  isAccessUnavailable ? 'ledger-btn-primary' : 'ledger-btn-secondary',
+                  'ledger-btn-sm shrink-0',
+                )}
               >
-                Open in Vertex AI Model Garden
-                <ExternalLink className="size-3.5" aria-hidden="true" />
+                {isAccessUnavailable ? 'Open in Model Garden ↗' : 'Open in Vertex AI Model Garden'}
+                {!isAccessUnavailable ? <ExternalLink className="size-3.5" aria-hidden="true" /> : null}
               </a>
             </div>
 

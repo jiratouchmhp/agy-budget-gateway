@@ -422,6 +422,446 @@ function hasControlChars(val: string): boolean {
   return /[\r\n\0]/.test(val);
 }
 
+function urlRequestsDataSharing(consoleEnableUrl: string | null | undefined): boolean {
+  if (!consoleEnableUrl) return false;
+  try {
+    const parsed = new URL(consoleEnableUrl);
+    const param = parsed.searchParams.get('dataSharing') ?? parsed.searchParams.get('data_sharing');
+    if (param && param.trim().toLowerCase() === 'true') {
+      return true;
+    }
+  } catch {
+    // Fall back to regex inspection if URL parsing fails
+  }
+  return /[?&]data_?sharing=true(?:&|#|$)/i.test(consoleEnableUrl);
+}
+
+const TRAILING_DOC_LINK_RE =
+  /\s*(?:For more information(?:,\s*see)?|Learn more(?: at)?|More info(?:rmation)?|See(?: also)?|Refer to)\s*:?\s*(?:https?:\/\/\S*)?\.?\s*$/i;
+const TRAILING_PARTIAL_URL_RE =
+  /\s*(?:(?:for more information|learn more|see|visit|at|refer to)\s*:?\s*)?https?:\/\/\S*$/i;
+const LITELLM_WRAPPER_PREFIX_RE =
+  /^(?:litellm\.[A-Za-z0-9_]+:\s*)+(?:[A-Za-z0-9_]+Exception\s*[-:]\s*)?/i;
+const PROVIDER_EXCEPTION_PREFIX_RE =
+  /^(?:Vertex_aiException|OpenAIException|AnthropicException|BedrockException)\s*[-:]\s*/i;
+const PY_BYTES_JSON_START_RE = /(?<![A-Za-z0-9_])b(['"])(?=\s*[\[{])/;
+const JSON_MESSAGE_QUOTED_RE = /"message"\s*:\s*"((?:\\.|[^"\\])*)"/;
+const JSON_MESSAGE_TRUNCATED_RE = /"message"\s*:\s*"((?:\\.|[^"\\])+)/;
+const EMBEDDED_HTTP_CODE_RE = /"code"\s*:\s*(\d{3})\b/;
+
+const DEFAULT_VERTEX_FALLBACK_REGIONS = [
+  'global',
+  'us-central1',
+  'us-east5',
+  'europe-west1',
+] as const;
+const VERTEX_LOCATION_PATH_RE = /locations\/([a-z0-9-]+)\/publishers/gi;
+const VERTEX_LOCATION_PROSE_RE =
+  /\b(?:(?:vertex(?:\s+ai)?\s+)?(?:location|region)\s+['"`]?|in\s+['"`])((?:us|europe|asia|northamerica|southamerica|australia|me|africa)-[a-z0-9-]+|global)['"`]?/gi;
+const VERTEX_PUBLISHER_MODEL_RE = /publishers\/([a-z0-9_-]+)\/models\/([a-z0-9._@-]+)/i;
+const VERTEX_PARTNER_PUBLISHERS = new Set([
+  'anthropic',
+  'mistral',
+  'mistralai',
+  'meta',
+  'deepseek',
+  'deepseek-ai',
+  'openai',
+  'xai',
+  'ai21',
+  'cohere',
+  'qwen',
+  'zai',
+  'zai-org',
+  'moonshot',
+  'minimax',
+  'vertex_partner',
+]);
+const VERTEX_PARTNER_NAME_RE =
+  /\b(?:anthropic|mistral(?:ai)?|meta|deepseek(?:-ai)?|openai|xai|claude-[a-z0-9._-]+|llama-?[0-9][a-z0-9._-]*|mistral-[a-z0-9._-]+|deepseek-[a-z0-9._-]+|grok-[a-z0-9._-]+)\b/i;
+
+function unescapePyBytesFragment(fragment: string): string {
+  return fragment.replace(/\\([nrt'"\\])/g, (match, esc: string) => {
+    switch (esc) {
+      case 'n':
+        return '\n';
+      case 'r':
+        return '\r';
+      case 't':
+        return '\t';
+      case "'":
+        return "'";
+      case '"':
+        return '"';
+      case '\\':
+        return '\\';
+      default:
+        return match;
+    }
+  });
+}
+
+function stripDocLinkFluff(text: string, truncated = false): string {
+  let cleaned = text.trim();
+  if (!cleaned) return '';
+  const stripped = cleaned.replace(TRAILING_DOC_LINK_RE, '').trim();
+  if (stripped) {
+    cleaned = stripped;
+  }
+  if (truncated) {
+    const noUrl = cleaned.replace(TRAILING_PARTIAL_URL_RE, '').trim();
+    if (noUrl) {
+      cleaned = noUrl;
+    }
+  }
+  return cleaned;
+}
+
+function truncateCleanly(text: string, maxLen = 400): string {
+  const cleaned = text.trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  if (maxLen <= 0) return '';
+  const head = cleaned.slice(0, maxLen);
+
+  let bestSentenceEnd = -1;
+  const sentenceRe = /[.!?](?=\s|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = sentenceRe.exec(head)) !== null) {
+    const endPos = match.index + 1;
+    if (endPos === head.length && cleaned.length > maxLen && !/\s/.test(cleaned[maxLen])) {
+      continue;
+    }
+    bestSentenceEnd = endPos;
+  }
+  const minSentenceLen = Math.min(60, Math.max(20, Math.floor(maxLen / 3)));
+  if (bestSentenceEnd >= minSentenceLen) {
+    const candidate = stripDocLinkFluff(head.slice(0, bestSentenceEnd).trim());
+    if (candidate) return candidate;
+  }
+
+  const cutMidToken = cleaned.length > maxLen && !/\s/.test(cleaned[maxLen]);
+  let work = head;
+  if (cutMidToken) {
+    const ws = work.lastIndexOf(' ');
+    if (ws > 20) work = work.slice(0, ws);
+  }
+  work = stripDocLinkFluff(work, true).replace(/[ ,;:-]+$/, '');
+  if (!work) return head.trim();
+  if (/[.!?]$/.test(work)) return work.slice(0, maxLen);
+  if (work.length + 3 <= maxLen) return `${work}...`;
+  const ws2 = work.slice(0, Math.max(1, maxLen - 3)).lastIndexOf(' ');
+  if (ws2 > 20) {
+    const trimmed = work.slice(0, ws2).replace(/[ ,;:-]+$/, '');
+    if (trimmed) return `${trimmed}...`;
+  }
+  return work.slice(0, maxLen).trim();
+}
+
+function extractJsonErrorMessage(obj: unknown): string | null {
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      const found = extractJsonErrorMessage(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (obj && typeof obj === 'object') {
+    const rec = obj as Record<string, unknown>;
+    if (rec.error && typeof rec.error === 'object') {
+      const found = extractJsonErrorMessage(rec.error);
+      if (found) return found;
+    } else if (typeof rec.error === 'string' && rec.error.trim()) {
+      return rec.error.trim();
+    }
+    for (const key of ['message', 'detail', 'error_description'] as const) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim()) {
+        return val.trim();
+      }
+    }
+  }
+  return null;
+}
+
+function extractBalancedJsonValue(text: string, startIdx: number): unknown | undefined {
+  const openCh = text[startIdx];
+  const closeCh = openCh === '[' ? ']' : openCh === '{' ? '}' : null;
+  if (!closeCh) return undefined;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === openCh) {
+      depth += 1;
+    } else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          return JSON.parse(text.slice(startIdx, i + 1));
+        } catch {
+          return undefined;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractMessageFromJsonText(candidate: string): { message: string | null; truncated: boolean } {
+  for (let i = 0; i < candidate.length; i += 1) {
+    if (candidate[i] === '[' || candidate[i] === '{') {
+      const obj = extractBalancedJsonValue(candidate, i);
+      if (obj !== undefined) {
+        const extracted = extractJsonErrorMessage(obj);
+        if (extracted) {
+          return { message: extracted, truncated: false };
+        }
+      }
+    }
+  }
+
+  const quotedMatch = JSON_MESSAGE_QUOTED_RE.exec(candidate);
+  if (quotedMatch) {
+    const rawVal = quotedMatch[1];
+    try {
+      const decoded = JSON.parse(`"${rawVal}"`);
+      if (typeof decoded === 'string' && decoded.trim()) {
+        return { message: decoded.trim(), truncated: false };
+      }
+    } catch {
+      const unesc = unescapePyBytesFragment(rawVal).trim();
+      if (unesc) {
+        return { message: unesc, truncated: false };
+      }
+    }
+  }
+
+  const truncMatch = JSON_MESSAGE_TRUNCATED_RE.exec(candidate);
+  if (truncMatch) {
+    const unesc = unescapePyBytesFragment(truncMatch[1]).trim();
+    if (unesc) {
+      return { message: unesc, truncated: true };
+    }
+  }
+
+  return { message: null, truncated: false };
+}
+
+function unwrapPyBytesJson(text: string): { unwrapped: string | null; truncated: boolean } {
+  const m = PY_BYTES_JSON_START_RE.exec(text);
+  if (!m) return { unwrapped: null, truncated: false };
+  const quoteChar = m[1];
+  const contentStart = m.index + m[0].length;
+  let i = contentStart;
+  let endQuote = -1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === quoteChar) {
+      endQuote = i;
+      break;
+    }
+    i += 1;
+  }
+
+  if (endQuote !== -1) {
+    const decoded = unescapePyBytesFragment(text.slice(contentStart, endQuote));
+    if (!extractMessageFromJsonText(decoded).message) {
+      const laterQ = text.lastIndexOf(quoteChar);
+      if (laterQ > endQuote) {
+        const wider = unescapePyBytesFragment(text.slice(contentStart, laterQ));
+        if (extractMessageFromJsonText(wider).message) {
+          return { unwrapped: wider, truncated: false };
+        }
+      }
+    }
+    return { unwrapped: decoded, truncated: false };
+  }
+
+  return {
+    unwrapped: unescapePyBytesFragment(text.slice(contentStart)),
+    truncated: true,
+  };
+}
+
+/**
+ * Strips raw Python byte-literal JSON (`b'[{\n ...'`) and `litellm.* / Vertex_aiException -`
+ * wrappers from upstream probe error text and extracts a clean, human-readable sentence
+ * matching `gateway/otel_ingest.py::_extract_clean_upstream_error`.
+ */
+export function cleanUpstreamProbeDetail(raw: string, maxLen = 400): string {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+
+  let extracted: string | null = null;
+  let wasTruncated = false;
+
+  let current = text;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const { unwrapped, truncated: bytesTrunc } = unwrapPyBytesJson(current);
+    if (unwrapped !== null) {
+      wasTruncated = wasTruncated || bytesTrunc;
+      const { message, truncated: msgTrunc } = extractMessageFromJsonText(unwrapped);
+      wasTruncated = wasTruncated || msgTrunc;
+      if (message) {
+        extracted = message;
+        current = message;
+        continue;
+      }
+      extracted = unwrapped;
+      break;
+    }
+
+    const { message, truncated: msgTrunc } = extractMessageFromJsonText(current);
+    if (message) {
+      wasTruncated = wasTruncated || msgTrunc;
+      extracted = message;
+      current = message;
+      continue;
+    }
+    break;
+  }
+
+  let result = extracted !== null ? extracted : text;
+  result = result.replace(LITELLM_WRAPPER_PREFIX_RE, '').trim();
+  result = result.replace(PROVIDER_EXCEPTION_PREFIX_RE, '').trim();
+  result = redactSecretsFromText(result)
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/("api_key"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2')
+    .replace(/(api_key=)[^&\s]+/gi, '$1[REDACTED]');
+  result = result.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+  result = stripDocLinkFluff(result, wasTruncated);
+  return truncateCleanly(result, maxLen);
+}
+
+function collectTriedVertexLocations(
+  explicitLocations: readonly (string | null | undefined)[] | null | undefined,
+  text?: string | null,
+): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const add = (raw: string | null | undefined): void => {
+    const loc = (raw ?? '').trim().toLowerCase();
+    if (!loc || !SAFE_VERTEX_LOCATION_REGEX.test(loc) || seen.has(loc)) return;
+    seen.add(loc);
+    ordered.push(loc);
+  };
+
+  if (explicitLocations) {
+    for (const loc of explicitLocations) {
+      add(loc);
+    }
+  }
+
+  if (text) {
+    for (const re of [VERTEX_LOCATION_PATH_RE, VERTEX_LOCATION_PROSE_RE]) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        add(m[1]);
+      }
+    }
+  }
+
+  return ordered;
+}
+
+function formatVertexFallbackRegions(triedLocations: readonly string[]): string | null {
+  const excluded = new Set(triedLocations.map((l) => l.trim().toLowerCase()).filter(Boolean));
+  const candidates = DEFAULT_VERTEX_FALLBACK_REGIONS.filter((r) => !excluded.has(r)).slice(0, 3);
+  if (candidates.length === 0) return null;
+  const quoted = candidates.map((r) => `'${r}'`);
+  if (quoted.length === 1) return quoted[0];
+  if (quoted.length === 2) return `${quoted[0]} or ${quoted[1]}`;
+  return `${quoted.slice(0, -1).join(', ')}, or ${quoted[quoted.length - 1]}`;
+}
+
+function buildVertexAccessUnavailableRemediation(triedLocations: readonly string[]): string {
+  const fallback = formatVertexFallbackRegions(triedLocations);
+  if (fallback) {
+    return `Open Vertex AI Model Garden in Google Cloud Console to complete the model access request or Marketplace agreement for this project, or try an alternate supported region such as ${fallback}.`;
+  }
+  return 'Open Vertex AI Model Garden in Google Cloud Console to complete the model access request or Marketplace agreement for this project and verify regional model availability.';
+}
+
+function buildVertexRegionRemediation(triedLocations: readonly string[]): string {
+  const fallback = formatVertexFallbackRegions(triedLocations);
+  if (fallback) {
+    return `This model is not served in the selected Vertex AI region. Switch vertexLocation to an alternate supported region such as ${fallback}.`;
+  }
+  return 'This model is not served in the tried Vertex AI regions. Choose another supported vertexLocation.';
+}
+
+function isVertexPartnerModel(params: {
+  publisher?: string | null;
+  provider?: ModelProvider | null;
+  combinedMsg: string;
+}): boolean {
+  const pubMatch = VERTEX_PUBLISHER_MODEL_RE.exec(params.combinedMsg);
+  const parsedPub = pubMatch?.[1]?.trim().toLowerCase() ?? null;
+  if (parsedPub) {
+    return parsedPub !== 'google';
+  }
+  const explicitPub = (params.publisher ?? '').trim().toLowerCase();
+  if (explicitPub) {
+    return explicitPub !== 'google';
+  }
+  const prov = (params.provider ?? '').trim().toLowerCase();
+  if (prov) {
+    if (prov === 'google') return false;
+    if (VERTEX_PARTNER_PUBLISHERS.has(prov)) return true;
+    return true;
+  }
+  return VERTEX_PARTNER_NAME_RE.test(params.combinedMsg);
+}
+
+function isVertex404NotFoundOrNoAccess(
+  httpStatus: number,
+  errorCode: string | null | undefined,
+  combinedLower: string,
+): boolean {
+  if (errorCode === 'VERTEX_MODEL_ACCESS_UNAVAILABLE') return true;
+  if (httpStatus !== 404 && httpStatus !== 0) return false;
+  return (
+    combinedLower.includes('was not found or your project does not have access to it') ||
+    combinedLower.includes("was not found or your project doesn't have access to it") ||
+    (combinedLower.includes('not found') &&
+      (combinedLower.includes('does not have access') ||
+        combinedLower.includes("doesn't have access")) &&
+      (combinedLower.includes('publisher model') ||
+        combinedLower.includes('publishers/') ||
+        combinedLower.includes('vertex') ||
+        combinedLower.includes('aiplatform'))) ||
+    (combinedLower.includes('does not have access to') && combinedLower.includes('vertex'))
+  );
+}
+
+function formatLocationList(locations: readonly string[]): string {
+  const quoted = locations.map((l) => `'${l}'`);
+  if (quoted.length === 0) return 'the selected region';
+  if (quoted.length === 1) return quoted[0];
+  if (quoted.length === 2) return `${quoted[0]} and ${quoted[1]}`;
+  return `${quoted.slice(0, -1).join(', ')}, and ${quoted[quoted.length - 1]}`;
+}
+
 function redactSecretsFromText(text: string, candidateSecret?: string | null): string {
   let out = text;
   if (candidateSecret && candidateSecret.trim().length >= 4) {
@@ -2507,9 +2947,14 @@ export async function discoverModelGardenCatalog(
         }
         if (reqAccessMeta.hasRequestAccess) {
           existing.hasRequestAccess = true;
+          const existingHasService = existing.consoleEnableUrl.includes('service=');
+          const incomingHasService = reqAccessMeta.consoleEnableUrl.includes('service=');
+          const existingHasDataSharing = urlRequestsDataSharing(existing.consoleEnableUrl);
+          const incomingHasDataSharing = urlRequestsDataSharing(reqAccessMeta.consoleEnableUrl);
           if (
-            reqAccessMeta.consoleEnableUrl.includes('service=') ||
-            !existing.consoleEnableUrl.includes('service=')
+            (incomingHasService && !existingHasService) ||
+            (incomingHasDataSharing && !existingHasDataSharing) ||
+            (incomingHasService && incomingHasDataSharing)
           ) {
             existing.consoleEnableUrl = reqAccessMeta.consoleEnableUrl;
           }
@@ -2587,7 +3032,8 @@ export async function discoverModelGardenCatalog(
       pubLower === 'anthropic' &&
       (merged.launchStage === 'PUBLIC_PREVIEW' ||
         merged.launchStage === 'PRIVATE_PREVIEW' ||
-        merged.launchStage === 'EXPERIMENTAL')
+        merged.launchStage === 'EXPERIMENTAL' ||
+        urlRequestsDataSharing(merged.consoleEnableUrl))
         ? 'ANTHROPIC'
         : null;
 
@@ -2841,7 +3287,8 @@ async function fetchSinglePublisherModelMeta(params: {
       (params.publisher.toLowerCase() === 'anthropic' &&
         (launchStage === 'PUBLIC_PREVIEW' ||
           launchStage === 'PRIVATE_PREVIEW' ||
-          launchStage === 'EXPERIMENTAL'))
+          launchStage === 'EXPERIMENTAL' ||
+          urlRequestsDataSharing(base.consoleEnableUrl)))
         ? 'ANTHROPIC'
         : null;
     return {
@@ -3790,6 +4237,8 @@ export function extractEnablementActionFromProbe(
     projectId: string | null;
     partnerServiceName?: string | null;
     consoleEnableUrl?: string | null;
+    triedLocations?: readonly string[] | null;
+    supportedLocations?: readonly string[] | null;
   },
 ): ModelGardenEnablementActionRequired | null {
   const failingCheck =
@@ -3797,7 +4246,15 @@ export function extractEnablementActionFromProbe(
     probe.checks.find((c) => c.status === 'fail');
   if (!failingCheck) return null;
 
-  const combined = `${failingCheck.detail} ${failingCheck.remediation ?? ''}`;
+  const cleanedDetail = cleanUpstreamProbeDetail(failingCheck.detail) || failingCheck.detail;
+  const rawDetailCandidate =
+    failingCheck.rawDetail ??
+    (cleanedDetail !== failingCheck.detail ? redactSecretsFromText(failingCheck.detail) : null);
+  const combined = `${failingCheck.detail} ${failingCheck.rawDetail ?? ''} ${failingCheck.remediation ?? ''}`;
+  const triedLocations = collectTriedVertexLocations(
+    context.triedLocations,
+    `${failingCheck.detail} ${failingCheck.rawDetail ?? ''}`,
+  );
   let code: ModelGardenEnablementActionCode | null = null;
 
   if (
@@ -3812,18 +4269,29 @@ export function extractEnablementActionFromProbe(
     code = 'VERTEX_PARTNER_SERVICE_DISABLED';
   } else if (/VERTEX_EULA_REQUIRED/i.test(combined)) {
     code = 'VERTEX_EULA_REQUIRED';
+  } else if (/VERTEX_MODEL_ACCESS_UNAVAILABLE/i.test(combined)) {
+    code = 'VERTEX_MODEL_ACCESS_UNAVAILABLE';
   } else {
-    const httpMatch = /HTTP\s+(\d{3})/i.exec(failingCheck.detail);
+    const httpMatch = /HTTP\s+(\d{3})/i.exec(failingCheck.detail) ?? EMBEDDED_HTTP_CODE_RE.exec(combined);
+    const inferredStatus = httpMatch
+      ? Number(httpMatch[1])
+      : /was not found|not found/i.test(combined)
+        ? 404
+        : 403;
     const classified = classifyProbeError({
-      httpStatus: httpMatch ? Number(httpMatch[1]) : 403,
-      errorMessage: failingCheck.detail,
+      httpStatus: inferredStatus,
+      errorMessage: cleanedDetail,
+      rawErrorMessage: failingCheck.rawDetail ?? failingCheck.detail,
       deploymentBackend: 'vertex_model_garden_maas',
       provider: mapPublisherToModelProvider(context.publisher),
+      publisher: context.publisher,
+      triedLocations,
     });
     if (
       classified.code === 'VERTEX_DATA_SHARING_REQUIRED' ||
       classified.code === 'VERTEX_PARTNER_SERVICE_DISABLED' ||
-      classified.code === 'VERTEX_EULA_REQUIRED'
+      classified.code === 'VERTEX_EULA_REQUIRED' ||
+      classified.code === 'VERTEX_MODEL_ACCESS_UNAVAILABLE'
     ) {
       code = classified.code;
     }
@@ -3845,14 +4313,41 @@ export function extractEnablementActionFromProbe(
       ? 'ANTHROPIC'
       : null;
 
+  const consoleEnableUrl =
+    context.consoleEnableUrl ??
+    buildModelGardenConsoleUrl(context.publisher, context.modelSlug, context.projectId);
+
+  let message: string;
+  if (code === 'VERTEX_MODEL_ACCESS_UNAVAILABLE') {
+    const projectPhrase = context.projectId
+      ? `Project '${context.projectId}'`
+      : 'This Google Cloud project';
+    const triedPhrase = formatLocationList(triedLocations);
+    const untriedSupported = Array.from(
+      new Set(
+        (context.supportedLocations ?? [])
+          .map((loc) => loc.trim().toLowerCase())
+          .filter((loc) => loc.length > 0 && !triedLocations.includes(loc)),
+      ),
+    );
+    const regionHint =
+      untriedSupported.length > 0
+        ? ` You can also try another supported region (${formatLocationList(untriedSupported.slice(0, 3))}).`
+        : '';
+    message = `${projectPhrase} does not have Vertex AI access to '${context.modelSlug}' in ${triedPhrase} yet (HTTP 404). Open Model Garden in Google Cloud Console to complete the model access request or Marketplace agreement.${regionHint}`;
+  } else {
+    const rawMsg = failingCheck.remediation || cleanedDetail;
+    message = cleanUpstreamProbeDetail(rawMsg) || rawMsg;
+  }
+
   return {
     code,
     provider,
     partnerServiceName: discoveredPartnerService,
-    consoleEnableUrl:
-      context.consoleEnableUrl ??
-      buildModelGardenConsoleUrl(context.publisher, context.modelSlug, context.projectId),
-    message: failingCheck.remediation || failingCheck.detail,
+    consoleEnableUrl,
+    message,
+    ...(triedLocations.length > 0 ? { triedLocations } : {}),
+    ...(rawDetailCandidate ? { rawDetail: rawDetailCandidate } : {}),
   };
 }
 
@@ -4447,16 +4942,54 @@ export function classifyProbeError(params: {
   httpStatus: number;
   errorCode?: string | null;
   errorMessage?: string | null;
+  rawErrorMessage?: string | null;
   gatewayRemediation?: string | null;
   deploymentBackend: ModelDeploymentBackend;
   provider: ModelProvider;
+  publisher?: string | null;
+  location?: string | null;
+  triedLocations?: readonly string[] | null;
 }): { code: string; remediation: string } {
   const { httpStatus, errorCode, gatewayRemediation, deploymentBackend, provider } = params;
-  const msg = (params.errorMessage ?? '').trim();
-  const upperMsg = msg.toUpperCase();
+  const rawMsg = (params.rawErrorMessage ?? '').trim();
+  const rawPrimary = (params.errorMessage ?? '').trim();
+  const msg = cleanUpstreamProbeDetail(rawPrimary) || rawPrimary;
+  const combinedMsg = rawMsg && rawMsg !== msg ? `${msg}\n${rawMsg}` : msg;
+  const combinedLower = combinedMsg.toLowerCase();
+  const upperMsg = combinedMsg.toUpperCase();
+  const embeddedCodeMatch = EMBEDDED_HTTP_CODE_RE.exec(combinedMsg);
+  const effectiveStatus =
+    httpStatus || (embeddedCodeMatch ? Number(embeddedCodeMatch[1]) : 0);
   const isVertex =
     deploymentBackend === 'vertex_model_garden_maas' ||
     deploymentBackend === 'vertex_dedicated_endpoint';
+  const triedLocations = collectTriedVertexLocations(
+    [...(params.triedLocations ?? []), params.location],
+    combinedMsg,
+  );
+  const isPartner = isVertexPartnerModel({
+    publisher: params.publisher,
+    provider,
+    combinedMsg,
+  });
+
+  if (
+    isVertex &&
+    (errorCode === 'VERTEX_MODEL_ACCESS_UNAVAILABLE' ||
+      (isPartner && isVertex404NotFoundOrNoAccess(effectiveStatus, errorCode, combinedLower)))
+  ) {
+    return {
+      code: 'VERTEX_MODEL_ACCESS_UNAVAILABLE',
+      remediation: buildVertexAccessUnavailableRemediation(triedLocations),
+    };
+  }
+
+  if (errorCode === 'VERTEX_REGION_UNSUPPORTED') {
+    return {
+      code: 'VERTEX_REGION_UNSUPPORTED',
+      remediation: buildVertexRegionRemediation(triedLocations),
+    };
+  }
 
   if (gatewayRemediation && gatewayRemediation.trim().length > 0) {
     return {
@@ -4484,13 +5017,6 @@ export function classifyProbeError(params: {
       code: errorCode,
       remediation:
         'Accept the Model Garden publisher EULA and enable this model in Google Cloud Console -> Vertex AI -> Model Garden.',
-    };
-  }
-  if (errorCode === 'VERTEX_REGION_UNSUPPORTED') {
-    return {
-      code: errorCode,
-      remediation:
-        'This model is not served in the selected Vertex AI region. Switch vertexLocation (e.g. global, us-central1, or us-east5).',
     };
   }
   if (errorCode === 'VERTEX_IAM_MISSING') {
@@ -4538,7 +5064,9 @@ export function classifyProbeError(params: {
 
   if (isVertex) {
     if (
-      /data_sharing_enabled_provider|setpublishermodelconfig|requires data sharing/i.test(msg)
+      /data_sharing_enabled_provider|setpublishermodelconfig|requires data sharing/i.test(
+        combinedMsg,
+      )
     ) {
       return {
         code: 'VERTEX_DATA_SHARING_REQUIRED',
@@ -4547,10 +5075,12 @@ export function classifyProbeError(params: {
       };
     }
     if (
-      /cloudpartnerservices\.goog/i.test(msg) ||
-      ((httpStatus === 403 || upperMsg.includes('PERMISSION_DENIED') || upperMsg.includes('SERVICE_DISABLED')) &&
-        /service has not been used|is disabled|api has not been enabled/i.test(msg) &&
-        !/aiplatform\.googleapis\.com/i.test(msg))
+      /cloudpartnerservices\.goog/i.test(combinedMsg) ||
+      ((effectiveStatus === 403 ||
+        upperMsg.includes('PERMISSION_DENIED') ||
+        upperMsg.includes('SERVICE_DISABLED')) &&
+        /service has not been used|is disabled|api has not been enabled/i.test(combinedMsg) &&
+        !/aiplatform\.googleapis\.com/i.test(combinedMsg))
     ) {
       return {
         code: 'VERTEX_PARTNER_SERVICE_DISABLED',
@@ -4566,18 +5096,17 @@ export function classifyProbeError(params: {
       };
     }
     if (upperMsg.includes('FAILED_PRECONDITION')) {
-      if (/EULA|TERMS|ENABLE|ACCEPT|MARKETPLACE|PUBLISHER|REQUEST ACCESS/i.test(msg)) {
+      if (/EULA|TERMS|ENABLE|ACCEPT|MARKETPLACE|PUBLISHER|REQUEST ACCESS/i.test(combinedMsg)) {
         return {
           code: 'VERTEX_EULA_REQUIRED',
           remediation:
             'Vertex AI returned FAILED_PRECONDITION: accept the publisher EULA and enable this model in Vertex AI Model Garden Console.',
         };
       }
-      if (/REGION|LOCATION|UNSUPPORTED|NOT AVAILABLE/i.test(msg)) {
+      if (/REGION|LOCATION|UNSUPPORTED|NOT AVAILABLE/i.test(combinedMsg)) {
         return {
           code: 'VERTEX_REGION_UNSUPPORTED',
-          remediation:
-            'Vertex AI returned FAILED_PRECONDITION: this model is not supported in the selected region. Choose a supported vertexLocation (e.g. global, us-central1, or us-east5).',
+          remediation: buildVertexRegionRemediation(triedLocations),
         };
       }
       return {
@@ -4586,8 +5115,8 @@ export function classifyProbeError(params: {
           'Vertex AI returned FAILED_PRECONDITION: verify Model Garden publisher EULA acceptance and regional model availability.',
       };
     }
-    if (upperMsg.includes('RESOURCE_EXHAUSTED') || httpStatus === 429) {
-      if (/QUOTA.*(?:0|ZERO)|LIMIT\s*[:=]\s*0|QUOTA_EXCEEDED/i.test(msg)) {
+    if (upperMsg.includes('RESOURCE_EXHAUSTED') || effectiveStatus === 429) {
+      if (/QUOTA.*(?:0|ZERO)|LIMIT\s*[:=]\s*0|QUOTA_EXCEEDED/i.test(combinedMsg)) {
         return {
           code: 'VERTEX_QUOTA_ZERO',
           remediation:
@@ -4600,8 +5129,8 @@ export function classifyProbeError(params: {
           'Vertex AI rate limit (RPM/TPM) or quota exhausted (HTTP 429). Check Vertex AI Quotas or retry shortly.',
       };
     }
-    if (upperMsg.includes('PERMISSION_DENIED') || httpStatus === 403) {
-      if (/EULA|TERMS|ACCEPT|ENABLE|PUBLISHER|REQUEST ACCESS|NOT ENABLED/i.test(msg)) {
+    if (upperMsg.includes('PERMISSION_DENIED') || effectiveStatus === 403) {
+      if (/EULA|TERMS|ACCEPT|ENABLE|PUBLISHER|REQUEST ACCESS|NOT ENABLED/i.test(combinedMsg)) {
         return {
           code: 'VERTEX_EULA_REQUIRED',
           remediation:
@@ -4612,6 +5141,16 @@ export function classifyProbeError(params: {
         code: 'VERTEX_IAM_MISSING',
         remediation:
           'Vertex AI returned PERMISSION_DENIED (HTTP 403): grant roles/aiplatform.user to the LiteLLM Gateway service account (gateway_sa) on the target GCP project.',
+      };
+    }
+    if (
+      (effectiveStatus === 404 || upperMsg.includes('NOT_FOUND')) &&
+      /not found|not supported|unsupported|not available/i.test(combinedMsg) &&
+      /location|region|publisher model|publishers\/|vertex|aiplatform/i.test(combinedMsg)
+    ) {
+      return {
+        code: 'VERTEX_REGION_UNSUPPORTED',
+        remediation: buildVertexRegionRemediation(triedLocations),
       };
     }
   }
@@ -4965,8 +5504,10 @@ export async function runModelCandidateLiveTest(
   let routeRemediation: string | null = null;
 
   if (existingModel && !input.allowExisting) {
-    routeErrors.push(`Model ID '${canonicalModelId}' already exists in the catalog.`);
-    routeRemediation = 'Choose a unique modelId or edit the existing model entry instead.';
+    routeErrors.push(
+      `Model ID '${canonicalModelId}' is already in your catalog. Pick a different ID or open the existing model to edit it.`,
+    );
+    routeRemediation = 'Pick a different model ID or open the existing model in the catalog to edit it.';
   }
 
   const fieldsToScan: Array<[string, string | null | undefined]> = [
@@ -5510,17 +6051,35 @@ export async function runModelCandidateLiveTest(
                 remediation: null,
               });
             } else {
-              const safeErr = redactSecretsFromText(
+              const redactedRawErr = redactSecretsFromText(
                 gwProbe.errorMessage ?? `Gateway probe returned HTTP ${gwProbe.httpStatus}`,
                 input.inlineApiKey,
               );
+              const gatewayRawBody =
+                gwProbe.rawBody &&
+                typeof gwProbe.rawBody === 'object' &&
+                !Array.isArray(gwProbe.rawBody)
+                  ? (gwProbe.rawBody as Record<string, unknown>)
+                  : null;
+              const gatewayRawErr =
+                typeof gatewayRawBody?.rawError === 'string' && gatewayRawBody.rawError.trim()
+                  ? redactSecretsFromText(gatewayRawBody.rawError.trim(), input.inlineApiKey)
+                  : typeof gatewayRawBody?.raw_error === 'string' && gatewayRawBody.raw_error.trim()
+                    ? redactSecretsFromText(gatewayRawBody.raw_error.trim(), input.inlineApiKey)
+                    : null;
+              const cleanedErr = cleanUpstreamProbeDetail(redactedRawErr) || redactedRawErr;
+              const rawDetail =
+                gatewayRawErr ?? (redactedRawErr !== cleanedErr ? redactedRawErr : null);
               const classified = classifyProbeError({
                 httpStatus: gwProbe.httpStatus,
                 errorCode: gwProbe.errorCode,
-                errorMessage: safeErr,
+                errorMessage: cleanedErr,
+                rawErrorMessage: rawDetail ?? redactedRawErr,
                 gatewayRemediation: gwProbe.remediation,
                 deploymentBackend,
                 provider: input.provider,
+                publisher: input.publisherId ?? null,
+                triedLocations: effectiveVertexLocation ? [effectiveVertexLocation] : undefined,
               });
               checks.push({
                 id: 'live_inference_smoke_test',
@@ -5528,8 +6087,9 @@ export async function runModelCandidateLiveTest(
                 severity: 'critical',
                 status: 'fail',
                 latencyMs: gwProbe.latencyMs,
-                detail: `Through-Gateway ${detectedWireProtocol} probe failed (HTTP ${gwProbe.httpStatus}, ${classified.code}): ${safeErr}`,
+                detail: `Through-Gateway ${detectedWireProtocol} probe failed (HTTP ${gwProbe.httpStatus}, ${classified.code}): ${cleanedErr}`,
                 remediation: classified.remediation,
+                ...(rawDetail ? { rawDetail } : {}),
               });
             }
           } catch (err) {
@@ -5629,15 +6189,20 @@ export async function runModelCandidateLiveTest(
                     remediation: null,
                   });
                 } else {
-                  const safeErr = redactSecretsFromText(
+                  const redactedRawErr = redactSecretsFromText(
                     liveRes.errorMessage ?? `Gateway returned HTTP ${liveRes.httpStatus}`,
                     input.inlineApiKey,
                   );
+                  const cleanedErr = cleanUpstreamProbeDetail(redactedRawErr) || redactedRawErr;
+                  const rawDetail = redactedRawErr !== cleanedErr ? redactedRawErr : null;
                   const classified = classifyProbeError({
                     httpStatus: liveRes.httpStatus,
-                    errorMessage: safeErr,
+                    errorMessage: cleanedErr,
+                    rawErrorMessage: redactedRawErr,
                     deploymentBackend,
                     provider: input.provider,
+                    publisher: input.publisherId ?? null,
+                    triedLocations: effectiveVertexLocation ? [effectiveVertexLocation] : undefined,
                   });
                   checks.push({
                     id: 'live_inference_smoke_test',
@@ -5645,8 +6210,9 @@ export async function runModelCandidateLiveTest(
                     severity: 'critical',
                     status: 'fail',
                     latencyMs: liveRes.latencyMs,
-                    detail: `Live ${detectedWireProtocol} probe failed (HTTP ${liveRes.httpStatus}): ${safeErr}`,
+                    detail: `Live ${detectedWireProtocol} probe failed (HTTP ${liveRes.httpStatus}, ${classified.code}): ${cleanedErr}`,
                     remediation: classified.remediation,
+                    ...(rawDetail ? { rawDetail } : {}),
                   });
                 }
               } catch (err) {

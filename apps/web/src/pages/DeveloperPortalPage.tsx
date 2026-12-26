@@ -1,19 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { HandCoins } from 'lucide-react';
-import type { PrimaryDistributionChannel } from '@agy/shared';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowRight, HandCoins, LaptopMinimal } from 'lucide-react';
 import { AdminPreviewPicker } from '../components/me/AdminPreviewPicker';
 import { BudgetRequestsCard } from '../components/me/BudgetRequestsCard';
-import { ConnectLaptopCard } from '../components/me/connect/ConnectLaptopCard';
-import { LegacyKeysCard } from '../components/me/connect/LegacyKeysCard';
-import {
-  normalizeEditorChoice,
-  readLaptopConnection,
-  writeStoredEditorChoice,
-  type IdeEditorChoice,
-} from '../components/me/connect/connection';
 import { EnrollCard } from '../components/me/EnrollCard';
 import { makeMyFormat } from '../components/me/format';
-import { MyDevicesCard } from '../components/me/MyDevicesCard';
 import { MyEfficiencyCard } from '../components/me/MyEfficiencyCard';
 import { MyGauges } from '../components/me/MyGauges';
 import { readMyLimits } from '../components/me/myLimits';
@@ -39,62 +29,19 @@ import { PageBar } from '../components/ui/PageBar';
 import { PeriodPicker } from '../components/ui/PeriodPicker';
 import { UiWords } from '../components/ui/words';
 import { PortalLocaleToggle, fill, formatNextMonthlyResetDate, usePortalLocale } from '../i18n/portalCopy';
-import { useRoute } from '../router';
+import { Link, useRoute } from '../router';
 import { useSession } from '../session';
+import {
+  parseConnectLaunchIntent,
+  stripTransientConnectSearch,
+  type ConnectLaunchIntent,
+} from './ConnectToolsPage';
 
-export interface ConnectLaunchIntent {
-  channel: PrimaryDistributionChannel;
-  editor?: IdeEditorChoice;
-  fromExtension: boolean;
-}
+export { parseConnectLaunchIntent, stripTransientConnectSearch, type ConnectLaunchIntent };
 
-const TRANSIENT_CONNECT_PARAMS = ['connect', 'editor', 'from'] as const;
-
-/** Parses `?connect=ide|desktop`, `?editor=vscode|antigravity|vscode-insiders`, and `?from=extension`. */
-export function parseConnectLaunchIntent(
-  search: string,
-  routeParams?: Record<string, string | undefined>,
-): ConnectLaunchIntent | null {
-  const qs = new URLSearchParams(search);
-  const rawConnect = (qs.get('connect') ?? routeParams?.connect ?? '').trim().toLowerCase();
-  const rawEditor = qs.get('editor') ?? routeParams?.editor ?? '';
-  const rawFrom = (qs.get('from') ?? routeParams?.from ?? '').trim().toLowerCase();
-
-  let channel: PrimaryDistributionChannel | null = null;
-  if (rawConnect === 'ide' || rawConnect === 'ide_extension') channel = 'ide_extension';
-  else if (rawConnect === 'desktop' || rawConnect === 'desktop_installer') channel = 'desktop_installer';
-  else if (rawConnect === 'browser' || rawConnect === 'browser_workspace') channel = 'browser_workspace';
-  else if (rawConnect === 'shell' || rawConnect === 'pipe_to_shell') channel = 'pipe_to_shell';
-
-  const editor = normalizeEditorChoice(rawEditor) ?? undefined;
-  const fromExtension = rawFrom === 'extension';
-
-  if (!channel && !editor && !fromExtension) return null;
-  return {
-    channel: channel ?? 'ide_extension',
-    editor,
-    fromExtension,
-  };
-}
-
-/** Strips transient connect query parameters while preserving period and other filters. */
-export function stripTransientConnectSearch(search: string): string {
-  const qs = new URLSearchParams(search);
-  let changed = false;
-  for (const key of TRANSIENT_CONNECT_PARAMS) {
-    if (qs.has(key)) {
-      qs.delete(key);
-      changed = true;
-    }
-  }
-  if (!changed) return search;
-  const next = qs.toString();
-  return next ? `?${next}` : '';
-}
-
-/** My usage: what is left, where it went, and how to connect a laptop. In English and Thai. */
+/** My usage: pure personal spend, budgets, models, tokens, efficiency, and recent requests. In English and Thai. */
 export function DeveloperPortalPage() {
-  const { route, setParams } = useRoute();
+  const { route, navigate, setParams } = useRoute();
   const { capabilities, role, userId: sessionUserId, buId: sessionBuId, refresh } = useSession();
   const { pushToast } = useToast();
   const { locale, setLocale, copy } = usePortalLocale();
@@ -107,15 +54,53 @@ export function DeveloperPortalPage() {
   const rangeOptions = useMemo(() => getPortalRangeOptions(locale), [locale]);
   const pastMonths = useMemo(() => recentPortalMonths(6), []);
 
+  const routeParamsRecord = route.params as Record<string, string | undefined>;
+  const connectParam = routeParamsRecord.connect;
+  const editorParam = routeParamsRecord.editor;
+  const fromParam = routeParamsRecord.from;
+
+  const redirectIntent = useMemo(
+    () =>
+      parseConnectLaunchIntent(
+        typeof window !== 'undefined' ? window.location.search : '',
+        { connect: connectParam, editor: editorParam, from: fromParam },
+      ),
+    [connectParam, editorParam, fromParam],
+  );
+
+  // Backward-compatible redirect: legacy `/me?connect=...` deep links open `/connect` cleanly.
+  useEffect(() => {
+    if (!redirectIntent) return;
+    const qs = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const rawConnect = (connectParam ?? qs?.get('connect') ?? '').trim();
+    const rawEditor = (editorParam ?? qs?.get('editor') ?? '').trim();
+    const rawFrom = (fromParam ?? qs?.get('from') ?? '').trim();
+    const channelParam =
+      rawConnect ||
+      (redirectIntent.channel === 'desktop_installer'
+        ? 'desktop'
+        : redirectIntent.channel === 'browser_workspace'
+          ? 'browser'
+          : redirectIntent.channel === 'pipe_to_shell'
+            ? 'shell'
+            : 'ide');
+
+    navigate(
+      {
+        page: 'connect',
+        params: {
+          connect: channelParam,
+          ...(rawEditor ? { editor: rawEditor } : {}),
+          ...(rawFrom ? { from: rawFrom } : {}),
+        },
+      },
+      { replace: true },
+    );
+  }, [redirectIntent, connectParam, editorParam, fromParam, navigate]);
+
   const data = usePortalData(period);
   const { portalMe: me, usage, manifest, load } = data;
   const [topUp, setTopUp] = useState<TopUpDrawerTarget | null>(null);
-  const routeParamsRecord = route.params as Record<string, string | undefined>;
-  const [pendingConnect, setPendingConnect] = useState<ConnectLaunchIntent | null>(() =>
-    typeof window !== 'undefined' ? parseConnectLaunchIntent(window.location.search, routeParamsRecord) : null,
-  );
-  const [appliedConnect, setAppliedConnect] = useState<(ConnectLaunchIntent & { nonce: number }) | null>(null);
-  const connectNonceRef = useRef(0);
 
   const timeZone = usage?.timezone || me?.user.policy?.resetTimezone || 'UTC';
   const format = useMemo(() => makeMyFormat(locale, timeZone), [locale, timeZone]);
@@ -145,64 +130,17 @@ export function DeveloperPortalPage() {
     if (asked.fromHash) window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
   }, [me, canRequestTopUp, action, scope, setParams]);
 
-  // Capture connect deep-link params arriving via SPA route transitions as well as direct page loads.
-  const connectParam = routeParamsRecord.connect;
-  const editorParam = routeParamsRecord.editor;
-  const fromParam = routeParamsRecord.from;
-  useEffect(() => {
-    const intent = parseConnectLaunchIntent(
-      typeof window !== 'undefined' ? window.location.search : '',
-      { connect: connectParam, editor: editorParam, from: fromParam },
-    );
-    if (intent) setPendingConnect(intent);
-  }, [connectParam, editorParam, fromParam]);
-
-  // Apply `?connect=ide|desktop` & `?editor=...` once the portal renders and strip transient params.
-  useEffect(() => {
-    if (!me || !pendingConnect) return;
-    const nextNonce = ++connectNonceRef.current;
-    if (pendingConnect.editor) writeStoredEditorChoice(pendingConnect.editor);
-    setAppliedConnect({ ...pendingConnect, nonce: nextNonce });
-    setPendingConnect(null);
-
-    const paramPatch: Record<string, undefined> = {};
-    for (const key of TRANSIENT_CONNECT_PARAMS) {
-      if (routeParamsRecord[key] !== undefined) paramPatch[key] = undefined;
-    }
-    if (Object.keys(paramPatch).length > 0) {
-      setParams(paramPatch as Parameters<typeof setParams>[0], { replace: true });
-    }
-    if (typeof window !== 'undefined') {
-      const cleanedSearch = stripTransientConnectSearch(window.location.search);
-      if (cleanedSearch !== window.location.search) {
-        window.history.replaceState({}, '', `${window.location.pathname}${cleanedSearch}${window.location.hash}`);
-      }
-    }
-  }, [me, pendingConnect, routeParamsRecord, setParams]);
-
-  // Smoothly scroll to `#portal-zero-exposure-connect` after the card expands for a connect link.
-  const appliedConnectNonce = appliedConnect?.nonce ?? 0;
-  useEffect(() => {
-    if (appliedConnectNonce <= 0 || typeof window === 'undefined') return;
-    const raf = window.requestAnimationFrame?.(() => {
-      document.getElementById('portal-zero-exposure-connect')?.scrollIntoView?.({
-        behavior: 'smooth',
-        block: 'start',
-      });
-    });
-    return () => {
-      if (typeof raf === 'number') window.cancelAnimationFrame?.(raf);
-    };
-  }, [appliedConnectNonce]);
-
   const profile = manifest?.deploymentProfile ?? me?.deploymentProfile ?? capabilities.deploymentProfile ?? 'enterprise';
   const keysAllowed =
     (me?.allowPhase1StaticKeys ?? capabilities.allowPhase1StaticKeys ?? true) && profile !== 'government_citizen';
   const budget = me ? limitingBudget(me) : 'user';
 
   let body;
-  if (me) body = renderPage(me);
-  else if (data.needsEnrollment) {
+  if (redirectIntent) {
+    body = <Loading />;
+  } else if (me) {
+    body = renderPage(me);
+  } else if (data.needsEnrollment) {
     body = (
       <EnrollCard
         teams={data.teams}
@@ -215,9 +153,11 @@ export function DeveloperPortalPage() {
         }}
       />
     );
-  } else if (data.loading) body = <Loading />;
-  else if (data.error) body = <LoadError what={tp.loadErrorWhat} detail={data.error} onRetry={() => void load()} />;
-  else {
+  } else if (data.loading) {
+    body = <Loading />;
+  } else if (data.error) {
+    body = <LoadError what={tp.loadErrorWhat} detail={data.error} onRetry={() => void load()} />;
+  } else {
     body = (
       <div data-testid="portal-empty-state">
         <EmptyArt title={tp.noProfileTitle} detail={data.isAdmin ? tp.noProfileAdminDesc : tp.noProfileDesc} />
@@ -231,35 +171,38 @@ export function DeveloperPortalPage() {
     const reset = formatNextMonthlyResetDate(timeZone, locale, capabilities.billingCycleStartDay);
     const devices = me.enrolledDevices ?? [];
     const activeDevices = devices.filter((d) => d.status === 'active').length;
-    const connection = readLaptopConnection(me, manifest, capabilities);
     const canConnect = me.zeroExposureBrokerEnabled ?? capabilities.zeroExposureBrokerEnabled ?? true;
+    const viewingOwnAccount = !sessionUserId || user.userId === sessionUserId;
+    const showConnectCallout = activeDevices === 0 && viewingOwnAccount && canConnect;
     const requests = me.recentRequests ?? [];
     const shared = { copy, format };
-    const connect = canConnect ? (
-      <ConnectLaptopCard
-        key="connect"
-        {...shared}
-        connection={connection}
-        activeDevices={activeDevices}
-        devices={devices}
-        allowed={user.userStatus === 'active'}
-        onRefreshDevices={() => load(true, user.userId)}
-        requestedChannel={appliedConnect?.channel ?? null}
-        requestedEditor={appliedConnect?.editor ?? null}
-        expandNonce={appliedConnect?.nonce ?? 0}
-        fromExtension={appliedConnect?.fromExtension ?? false}
-      />
-    ) : null;
-    /** Anyone without an active connected device sees Connect a device prominently at the top. */
-    const isNew = activeDevices === 0;
     const activePeriodRange = me.periodRange ?? period.portalRange;
 
     return (
       <div key={user.userId} className="space-y-[18px]">
+        {showConnectCallout ? (
+          <div
+            data-testid="portal-connect-callout"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-border bg-accent-subtle px-4 py-2.5 text-small"
+          >
+            <span className="flex min-w-0 items-center gap-2 text-ink">
+              <LaptopMinimal className="size-4 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              <span className="font-medium">{tp.noDeviceBannerText}</span>
+              <span className="hidden text-mid sm:inline">{tp.noDeviceBannerHint}</span>
+            </span>
+            <Link
+              to={{ page: 'connect' }}
+              data-testid="btn-portal-go-connect"
+              className="ledger-btn-secondary ledger-btn-sm shrink-0"
+            >
+              {tp.connectToolsBtn}
+              <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </Link>
+          </div>
+        ) : null}
         <MyOutlook {...shared} me={me} limits={limits} reset={reset} />
         <MyGauges {...shared} limits={limits} />
         <Grid>
-          {isNew ? connect : null}
           <MyRunningTotalCard
             {...shared}
             runningTotal={me.runningTotal}
@@ -282,29 +225,6 @@ export function DeveloperPortalPage() {
           <MyTipsCard {...shared} coaching={coaching} />
           <RecentRequestsCard {...shared} requests={requests} names={modelNames(me)} role={role} />
           <BudgetRequestsCard {...shared} requests={me.recentTopups ?? []} />
-          {canConnect ? (
-            <MyDevicesCard
-              {...shared}
-              userId={user.userId}
-              initial={devices}
-              max={me.maxDevicesPerUser ?? capabilities.maxDevicesPerUser ?? 2}
-              canDisconnect={role !== 'finops_viewer' && role !== 'security_auditor'}
-              telemetryHealth={me.telemetryHealth}
-              onChanged={() => void load(true, user.userId)}
-            />
-          ) : null}
-          {isNew ? null : connect}
-          {keysAllowed ? (
-            <LegacyKeysCard
-              {...shared}
-              user={user}
-              models={me.effectiveAllowedModels ?? []}
-              keys={data.keys}
-              onKeysChanged={data.refreshKeys}
-              connection={connection}
-              isDemo={capabilities.seedMode === 'demo'}
-            />
-          ) : null}
         </Grid>
       </div>
     );

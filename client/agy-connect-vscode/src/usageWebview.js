@@ -1189,6 +1189,27 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       background: rgba(43, 127, 255, 0.11);
       color: var(--agy-accent-2);
     }
+    .host-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      max-width: 100%;
+      min-width: 0;
+      overflow: hidden;
+      flex-shrink: 1;
+      padding: 3px 9px;
+    }
+    .host-pill-icon {
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .host-pill-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
     .pill-saved {
       border-color: rgba(22, 163, 74, 0.28);
       background: rgba(22, 163, 74, 0.11);
@@ -2178,6 +2199,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       align-items: center;
       text-align: center;
       gap: 10px;
+      overflow: hidden;
+      max-width: 100%;
     }
     .brand-lockup {
       display: inline-flex;
@@ -2489,8 +2512,9 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       </div>
     `;
   } else if (!connected) {
+    const escapedPreconfiguredHost = escapeHtml(preconfiguredHost);
     const hostPillHtml = preconfiguredHost
-      ? `<span class="pill pill-accent">Pre-configured for ${escapeHtml(preconfiguredHost)}</span>`
+      ? `<span class="pill pill-accent host-pill" title="Pre-configured for ${escapedPreconfiguredHost}"><span class="host-pill-icon" aria-hidden="true">${renderUiIconSvg('shield', 11)}</span><span class="host-pill-text">Pre-configured for ${escapedPreconfiguredHost}</span></span>`
       : '';
     bodyHtml = `
       <div class="${rootAnimCls}">

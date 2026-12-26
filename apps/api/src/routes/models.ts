@@ -82,6 +82,7 @@ import {
   checkModelOnboardingReadiness,
   classifyModelBoundaries,
   classifyProbeError,
+  cleanUpstreamProbeDetail,
   clearModelGardenDiscoveryCache,
   computeCandidateSpecFingerprint,
   discoverModelGardenCatalog,
@@ -1241,16 +1242,35 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       });
     }
 
+    const targetResourceName = `publishers/${publisher}/models/${modelSlug.toLowerCase()}`;
     const matchedPreset = discovery?.presets.find(
       (p) =>
-        (p.publisher?.toLowerCase() === publisher && p.modelId.toLowerCase() === modelSlug.toLowerCase()) ||
+        p.resourceName?.toLowerCase() === targetResourceName ||
+        (p.publisher?.toLowerCase() === publisher &&
+          p.modelId.toLowerCase() === modelSlug.toLowerCase()) ||
         p.modelId.toLowerCase() === canonicalModelId,
     );
 
     const effectiveProjectId =
       input.projectId ?? existingModel?.vertexProject ?? resolveDeploymentGcpProjectId(services);
-    const effectiveLocation =
-      input.location ?? matchedPreset?.defaultLocation ?? existingModel?.vertexLocation ?? 'global';
+    const consoleEnableUrl =
+      matchedPreset?.consoleEnableUrl ??
+      buildModelGardenConsoleUrl(publisher, modelSlug, effectiveProjectId);
+    const discoveredSupportedLocations = Array.from(
+      new Set(
+        (matchedPreset?.supportedLocations ?? [])
+          .map((loc) => loc.trim().toLowerCase())
+          .filter((loc) => loc.length > 0),
+      ),
+    );
+    let effectiveLocation = (
+      input.location ??
+      matchedPreset?.defaultLocation ??
+      existingModel?.vertexLocation ??
+      'global'
+    )
+      .trim()
+      .toLowerCase();
     const tier = input.tier ?? matchedPreset?.tier ?? existingModel?.tier ?? inferTierFromModelSlug(modelSlug);
     const fallbackDisplayName =
       modelSlug
@@ -1300,47 +1320,106 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
               opsSettings.defaultDowngradeModelId ?? null,
             );
 
+    const runQuickActivateProbe = (vertexLocation: string) =>
+      runModelCandidateLiveTest(
+        {
+          modelId: canonicalModelId,
+          displayName,
+          provider,
+          publisherId: publisher,
+          tier,
+          deploymentBackend: 'vertex_model_garden_maas',
+          wireProtocol,
+          upstreamModelId,
+          vertexProject: effectiveProjectId,
+          vertexLocation,
+          inputUsdPer1m,
+          outputUsdPer1m,
+          cachedInputUsdPer1m,
+          thinkingOutputUsdPer1m,
+          longContextThreshold,
+          longContextMultiplier,
+          lifecycleStatus,
+          allowExisting: true,
+        },
+        services,
+        req,
+      );
+
     // Mandatory zero-bypass Through-Gateway live verification probe
-    const probe = await runModelCandidateLiveTest(
-      {
-        modelId: canonicalModelId,
-        displayName,
-        provider,
-        publisherId: publisher,
-        tier,
-        deploymentBackend: 'vertex_model_garden_maas',
-        wireProtocol,
-        upstreamModelId,
-        vertexProject: effectiveProjectId,
-        vertexLocation: effectiveLocation,
-        inputUsdPer1m,
-        outputUsdPer1m,
-        cachedInputUsdPer1m,
-        thinkingOutputUsdPer1m,
-        longContextThreshold,
-        longContextMultiplier,
-        lifecycleStatus,
-        allowExisting: true,
-      },
-      services,
-      req,
-    );
+    const triedLocations: string[] = [effectiveLocation];
+    let probe = await runQuickActivateProbe(effectiveLocation);
+
+    // If first probe fails with Vertex HTTP 404 (access/region unavailable) and another
+    // discovered region is available in supportedLocations, automatically probe it once.
+    if (!probe.canPublish) {
+      const firstLiveFail = probe.checks.find(
+        (c) => c.id === 'live_inference_smoke_test' && c.status === 'fail',
+      );
+      const firstCombined = firstLiveFail
+        ? `${firstLiveFail.detail} ${firstLiveFail.rawDetail ?? ''} ${firstLiveFail.remediation ?? ''}`
+        : '';
+      const isRetryableVertex404 =
+        Boolean(firstLiveFail) &&
+        (/\bVERTEX_MODEL_ACCESS_UNAVAILABLE\b|\bVERTEX_REGION_UNSUPPORTED\b/i.test(firstCombined) ||
+          (/\bHTTP\s+404\b/i.test(firstLiveFail?.detail ?? '') &&
+            /not found|does not have access|doesn't have access|not supported|unsupported|location|region/i.test(
+              firstCombined,
+            )));
+      const alternateLocation = isRetryableVertex404
+        ? discoveredSupportedLocations.find((loc) => loc !== effectiveLocation)
+        : undefined;
+      if (alternateLocation) {
+        triedLocations.push(alternateLocation);
+        const retryProbe = await runQuickActivateProbe(alternateLocation);
+        probe = retryProbe;
+        effectiveLocation = alternateLocation;
+      }
+    }
 
     if (!probe.canPublish) {
+      if (triedLocations.length > 1) {
+        probe = {
+          ...probe,
+          checks: probe.checks.map((check) => {
+            if (check.id !== 'live_inference_smoke_test' || check.status !== 'fail') {
+              return check;
+            }
+            const httpMatch = /HTTP\s+(\d{3})/i.exec(check.detail);
+            const codeMatch = /\(\s*HTTP\s+\d{3}\s*,\s*([A-Z0-9_]+)\s*\)/i.exec(check.detail);
+            const reclassified = classifyProbeError({
+              httpStatus: httpMatch ? Number(httpMatch[1]) : 404,
+              errorCode: codeMatch ? codeMatch[1] : null,
+              errorMessage: check.detail,
+              rawErrorMessage: check.rawDetail ?? check.detail,
+              gatewayRemediation: check.remediation ?? null,
+              deploymentBackend: 'vertex_model_garden_maas',
+              provider,
+              publisher,
+              triedLocations,
+            });
+            return {
+              ...check,
+              remediation: reclassified.remediation,
+            };
+          }),
+        };
+      }
       const enablementActionRequired = extractEnablementActionFromProbe(probe, {
         publisher,
         modelSlug,
         projectId: effectiveProjectId,
         partnerServiceName: matchedPreset?.partnerServiceName ?? null,
-        consoleEnableUrl:
-          matchedPreset?.consoleEnableUrl ??
-          buildModelGardenConsoleUrl(publisher, modelSlug, effectiveProjectId),
+        consoleEnableUrl,
+        triedLocations,
+        supportedLocations: discoveredSupportedLocations,
       });
       const failedResp: QuickActivateModelGardenResponse = {
         ok: false,
         activated: false,
         probe,
         enablementActionRequired,
+        triedLocations,
       };
       return failedResp;
     }
@@ -1533,6 +1612,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       model: saved,
       probe,
       enablementActionRequired: null,
+      triedLocations,
     };
     return successResp;
   });
@@ -1541,22 +1621,18 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const input = parseOrReply(ModelCandidateTestInputSchema, req.body, reply);
     if (!input) return;
 
-    const rawBody =
-      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-        ? (req.body as Record<string, unknown>)
-        : null;
     const rawQuery =
       req.query && typeof req.query === 'object' ? (req.query as Record<string, unknown>) : null;
     const explicitAllowExisting =
-      rawBody?.allowExisting !== undefined
-        ? rawBody.allowExisting === true || rawBody.allowExisting === 'true'
+      input.allowExisting !== undefined
+        ? input.allowExisting
         : rawQuery?.allowExisting !== undefined
           ? rawQuery.allowExisting === true || rawQuery.allowExisting === 'true'
           : undefined;
 
     let allowExisting = explicitAllowExisting ?? false;
     if (explicitAllowExisting === undefined) {
-      const existing = await services.repo.getModel(input.modelId);
+      const existing = await services.repo.getModel(input.modelId.trim().toLowerCase());
       if (existing && (existing.lifecycleStatus ?? 'active') === 'draft') {
         allowExisting = true;
       }
@@ -3231,24 +3307,28 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           }
 
           if (internalProbe && !internalProbe.routeNotFound) {
+            const rawProbeErr =
+              internalProbe.errorMessage ?? `Gateway probe failed (HTTP ${internalProbe.httpStatus})`;
+            const cleanedProbeErr = cleanUpstreamProbeDetail(rawProbeErr) || rawProbeErr;
             const classified = !internalProbe.ok
               ? classifyProbeError({
                   httpStatus: internalProbe.httpStatus,
                   errorCode: internalProbe.errorCode,
-                  errorMessage: internalProbe.errorMessage,
+                  errorMessage: cleanedProbeErr,
+                  rawErrorMessage: rawProbeErr,
                   gatewayRemediation: internalProbe.remediation,
                   provider: model.provider,
+                  publisher: model.publisherId ?? null,
                   deploymentBackend,
+                  triedLocations: model.vertexLocation ? [model.vertexLocation] : undefined,
                 })
               : null;
             const persistedError = internalProbe.ok
               ? null
-              : sanitizeRouteError(
-                  internalProbe.errorMessage ?? `Gateway probe failed (HTTP ${internalProbe.httpStatus})`,
-                ).slice(0, 500);
+              : sanitizeRouteError(cleanedProbeErr).slice(0, 500);
             const persistedRemediation = internalProbe.ok
               ? null
-              : (internalProbe.remediation ?? classified?.remediation ?? null);
+              : (classified?.remediation ?? internalProbe.remediation ?? null);
 
             const updatedModel = await services.repo
               .updateModel(model.modelId, {
@@ -3324,19 +3404,23 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             wireProtocol,
           });
 
+          const rawLegacyErr =
+            liveRes.errorMessage ?? `Live model test failed (HTTP ${liveRes.httpStatus})`;
+          const cleanedLegacyErr = cleanUpstreamProbeDetail(rawLegacyErr) || rawLegacyErr;
           const classified = !liveRes.ok
             ? classifyProbeError({
                 httpStatus: liveRes.httpStatus,
-                errorMessage: liveRes.errorMessage,
+                errorMessage: cleanedLegacyErr,
+                rawErrorMessage: rawLegacyErr,
                 provider: model.provider,
+                publisher: model.publisherId ?? null,
                 deploymentBackend,
+                triedLocations: model.vertexLocation ? [model.vertexLocation] : undefined,
               })
             : null;
           const persistedError = liveRes.ok
             ? null
-            : sanitizeRouteError(
-                liveRes.errorMessage ?? `Live model test failed (HTTP ${liveRes.httpStatus})`,
-              ).slice(0, 500);
+            : sanitizeRouteError(cleanedLegacyErr).slice(0, 500);
           const persistedRemediation = liveRes.ok ? null : (classified?.remediation ?? null);
 
           const updatedModel = await services.repo

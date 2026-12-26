@@ -852,8 +852,19 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
       resolve(import.meta.dirname, '../../../pages/DeveloperPortalPage.tsx'),
       'utf8',
     );
-    expect(portalSource).toContain('const isNew = activeDevices === 0;');
-    expect(portalSource).not.toContain('activeDevices === 0 && requests.length === 0');
+    expect(portalSource).toContain('portal-connect-callout');
+    expect(portalSource).not.toContain('ConnectLaptopCard');
+    expect(portalSource).not.toContain('MyDevicesCard');
+    expect(portalSource).not.toContain('LegacyKeysCard');
+
+    const connectSource = readFileSync(
+      resolve(import.meta.dirname, '../../../pages/ConnectToolsPage.tsx'),
+      'utf8',
+    );
+    expect(connectSource).toContain('ConnectLaptopCard');
+    expect(connectSource).toContain('expandNonce={appliedConnect?.nonce ?? 1}');
+    expect(connectSource).toContain('MyDevicesCard');
+    expect(connectSource).toContain('LegacyKeysCard');
   });
 });
 
@@ -878,6 +889,7 @@ describe('Track 4 typography, jargon, and public repo hygiene guard', () => {
       resolve(import.meta.dirname, '../../../i18n/copy.en.ts'),
       resolve(import.meta.dirname, '../../../i18n/copy.th.ts'),
       resolve(import.meta.dirname, '../../../pages/DeveloperPortalPage.tsx'),
+      resolve(import.meta.dirname, '../../../pages/ConnectToolsPage.tsx'),
     ];
     for (const file of files) {
       const content = readFileSync(file, 'utf8');

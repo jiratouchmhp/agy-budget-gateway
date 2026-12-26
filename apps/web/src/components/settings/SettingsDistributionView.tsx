@@ -32,7 +32,7 @@ import { CHANNELS, DEFAULT_PUBLISHER, channelById, firstChannel, firstWithout, i
 import { Invalid, httpsAddress, useSettings, useSettingsCard, type SettingsPatch } from './settingsStore';
 
 const CONNECT_IDE_ROUTE: RouteInput = {
-  page: 'me',
+  page: 'connect',
   params: { connect: 'ide' },
 };
 

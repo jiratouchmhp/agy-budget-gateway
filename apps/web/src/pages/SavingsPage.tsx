@@ -11,6 +11,7 @@ import { useRequest } from '../components/finops/useRequest';
 import { Card, Grid } from '../components/ui/Card';
 import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
+import { PersonScopeBanner } from '../components/ui/PersonScopeBanner';
 import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
 import { allowedViews, resolveActiveView } from '../routes';
@@ -64,6 +65,7 @@ export function SavingsPage() {
   return (
     <div className="space-y-5" data-testid="savings-page">
       <PageBar title="Savings" scope="all" scopeLabel={scopeLabel} />
+      <PersonScopeBanner personName={scopeLabel} />
       <ViewTabs page="savings" views={views} active={view} params={route.params} />
 
       {data ? (

@@ -185,7 +185,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
 
   const ops = status?.opsSettings;
   const origin = originOf(ops?.controlPlaneHost);
-  const portal = `${origin}/me`;
+  const portal = `${origin}/connect`;
   const now = STEPS[step - 1];
   const saving = [signIn.saving, budgets.saving, roles.saving, people.finishing][step - 1];
 

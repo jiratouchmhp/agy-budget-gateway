@@ -3174,8 +3174,13 @@ function deriveBrokerUrlFromPortal(rawUrl) {
   return `${parsed.origin}/api/v1/broker`;
 }
 
+function isExtensionConnected() {
+  return Boolean(activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy));
+}
+
 /**
- * Builds `<portalUrl>/me?connect=ide&from=extension&editor=<uriScheme>` for 1-click portal handoff.
+ * Builds `<portalOrigin>/connect?connect=ide&from=extension&editor=<uriScheme>` for 1-click
+ * onboarding handoff, rewriting `/me` (or root/broker paths) cleanly to `/connect`.
  */
 function buildPortalConnectUrl(rawPortalUrl, editorScheme = 'vscode') {
   const parsed = new URL(String(rawPortalUrl || '').trim());
@@ -3186,7 +3191,11 @@ function buildPortalConnectUrl(rawPortalUrl, editorScheme = 'vscode') {
     cleanedPath.endsWith('/api/v1/broker') ||
     cleanedPath.endsWith('/agy-broker')
   ) {
-    parsed.pathname = '/me';
+    parsed.pathname = '/connect';
+  } else if (cleanedPath === '/me' || cleanedPath.endsWith('/me')) {
+    parsed.pathname = `${cleanedPath.slice(0, -'/me'.length)}/connect`;
+  } else {
+    parsed.pathname = cleanedPath;
   }
   parsed.searchParams.set('connect', 'ide');
   parsed.searchParams.set('from', 'extension');
@@ -3194,6 +3203,31 @@ function buildPortalConnectUrl(rawPortalUrl, editorScheme = 'vscode') {
     'editor',
     typeof editorScheme === 'string' && editorScheme.trim() ? editorScheme.trim() : 'vscode',
   );
+  return parsed.toString();
+}
+
+/**
+ * Builds `<portalOrigin>/me` for Connected users so they land directly on personal usage
+ * analytics, rewriting `/connect` (or root/broker paths) to `/me` and stripping connect params.
+ */
+function buildPortalUsageUrl(rawPortalUrl) {
+  const parsed = new URL(String(rawPortalUrl || '').trim());
+  const cleanedPath = parsed.pathname.replace(/\/+$/, '');
+  if (
+    !cleanedPath ||
+    cleanedPath === '/' ||
+    cleanedPath.endsWith('/api/v1/broker') ||
+    cleanedPath.endsWith('/agy-broker')
+  ) {
+    parsed.pathname = '/me';
+  } else if (cleanedPath === '/connect' || cleanedPath.endsWith('/connect')) {
+    parsed.pathname = `${cleanedPath.slice(0, -'/connect'.length)}/me`;
+  } else {
+    parsed.pathname = cleanedPath;
+  }
+  parsed.searchParams.delete('connect');
+  parsed.searchParams.delete('from');
+  parsed.searchParams.delete('editor');
   return parsed.toString();
 }
 
@@ -3218,8 +3252,10 @@ async function saveLastPortalUrl(context, rawUrl) {
 }
 
 /**
- * Opens `<portalUrl>/me?connect=ide&from=extension&editor=<uriScheme>` in the user's browser,
- * prompting ONCE for the Antigravity Portal URL only when not pre-configured or remembered.
+ * Opens the Antigravity Portal in the user's browser:
+ * - Disconnected (or `options.mode === 'connect'`): `/connect?connect=ide&from=extension&editor=<uriScheme>`
+ * - Connected (or `options.mode === 'usage'` / `'me'`): `/me`
+ * Prompts ONCE for the Antigravity Portal URL only when not pre-configured or remembered.
  */
 async function openPortalInBrowser(context, options = {}) {
   const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
@@ -3281,11 +3317,25 @@ async function openPortalInBrowser(context, options = {}) {
     await saveLastPortalUrl(context, validated.url);
   }
 
+  const explicitMode =
+    typeof options.mode === 'string' ? options.mode.trim().toLowerCase() : '';
+  const resolvedMode =
+    explicitMode === 'connect'
+      ? 'connect'
+      : explicitMode === 'usage' || explicitMode === 'me'
+        ? 'usage'
+        : isExtensionConnected()
+          ? 'usage'
+          : 'connect';
+
   const editorScheme =
     options.editorScheme ||
     (vscode.env && typeof vscode.env.uriScheme === 'string' && vscode.env.uriScheme.trim()) ||
     'vscode';
-  const targetUrl = buildPortalConnectUrl(validated.url, editorScheme);
+  const targetUrl =
+    resolvedMode === 'usage'
+      ? buildPortalUsageUrl(validated.url)
+      : buildPortalConnectUrl(validated.url, editorScheme);
 
   if (vscode.env && typeof vscode.env.openExternal === 'function') {
     await vscode.env.openExternal(vscode.Uri.parse(targetUrl));
@@ -5316,7 +5366,7 @@ async function activate(context, options = {}) {
       const repoSlug = attr && attr.enabled ? attr.repoSlug : null;
       lastRenderedRepoSlug = repoSlug;
       return {
-        connected: Boolean(activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)),
+        connected: isExtensionConnected(),
         userEmail: activeCreds ? activeCreds.userEmail : '',
         teamName: activeCreds ? activeCreds.teamName : '',
         port: activePort,
@@ -5374,6 +5424,8 @@ async function activate(context, options = {}) {
         await handleSignInFromExtension(context);
       } else if (msg.type === 'openPortal') {
         await openPortalInBrowser(context);
+      } else if (msg.type === 'openConnectPortal') {
+        await openPortalInBrowser(context, { mode: 'connect' });
       } else if (msg.type === 'copyDeviceCode') {
         const code = activePendingSignIn ? activePendingSignIn.userCode : '';
         if (code && vscode.env && vscode.env.clipboard && typeof vscode.env.clipboard.writeText === 'function') {
@@ -5743,6 +5795,7 @@ module.exports = {
   generatePkcePair,
   deriveBrokerUrlFromPortal,
   buildPortalConnectUrl,
+  buildPortalUsageUrl,
   openPortalInBrowser,
   finalizeEnrolledCredentials,
   handleSignInFromExtension,

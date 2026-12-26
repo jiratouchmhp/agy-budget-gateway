@@ -73,6 +73,28 @@ function medianOf(values: readonly number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+function computeScatterLeader(
+  cx: number,
+  cy: number,
+  r: number,
+  box: Rect,
+): { x1: number; y1: number; x2: number; y2: number } | null {
+  const tx = clamp(cx, box.x - 2, box.x + box.w + 2);
+  const ty = clamp(cy, box.y + 3, box.y + box.h - 2);
+  const vx = tx - cx;
+  const vy = ty - cy;
+  const dist = Math.hypot(vx, vy);
+  if (dist <= r + 7) return null;
+  const ux = vx / dist;
+  const uy = vy / dist;
+  const x1 = cx + ux * (r + 2);
+  const y1 = cy + uy * (r + 2);
+  const x2 = tx - ux * 3;
+  const y2 = ty - uy * 3;
+  if (Math.hypot(x2 - x1, y2 - y1) < 4) return null;
+  return { x1, y1, x2, y2 };
+}
+
 /** Pure geometry builder for QuadrantScatterChart (exported for unit tests). */
 export function buildQuadrantScatterDrawing(
   width: number,
@@ -215,24 +237,51 @@ export function buildQuadrantScatterDrawing(
       return distB - distA || spots[b].r - spots[a].r;
     });
 
-  const maxLabels = width < 420 ? 3 : 6;
-  const placedNames: Array<{ i: number; x: number; y: number; text: string }> = [];
+  const maxLabels = width < 420 ? 4 : 8;
+  const placedNames: Array<{
+    i: number;
+    x: number;
+    y: number;
+    text: string;
+    leader: { x1: number; y1: number; x2: number; y2: number } | null;
+  }> = [];
   for (const i of outlierOrder) {
     if (placedNames.length >= maxLabels) break;
     const s = spots[i];
     const text = fit(points[i].label, 140, 600);
     if (!text) continue;
     const w = textWidth(text, 600);
-    const candidates = [
-      { x: s.x + s.r + 6, y: s.y + 4 },
-      { x: s.x - s.r - 6 - w, y: s.y + 4 },
-      { x: s.x - w / 2, y: s.y - s.r - 6 },
-      { x: s.x - w / 2, y: s.y + s.r + 15 },
+    const maxX = Math.max(left + 2, width - w - 2);
+    const centeredX = clamp(s.x - w / 2, left + 2, maxX);
+    const diag = Math.round(s.r * 0.72);
+    const candidates: Array<{ x: number; y: number; wantsLeader: boolean }> = [
+      // 4 cardinal directions
+      { x: s.x + s.r + 6, y: s.y + 4, wantsLeader: false },
+      { x: s.x - s.r - 6 - w, y: s.y + 4, wantsLeader: false },
+      { x: centeredX, y: s.y - s.r - 6, wantsLeader: Math.abs(centeredX + w / 2 - s.x) > 14 },
+      { x: centeredX, y: s.y + s.r + 15, wantsLeader: Math.abs(centeredX + w / 2 - s.x) > 14 },
+      // 4 near diagonal offset spots
+      { x: s.x + diag + 11, y: s.y - diag - 7, wantsLeader: true },
+      { x: s.x + diag + 11, y: s.y + diag + 18, wantsLeader: true },
+      { x: s.x - diag - 11 - w, y: s.y - diag - 7, wantsLeader: true },
+      { x: s.x - diag - 11 - w, y: s.y + diag + 18, wantsLeader: true },
+      // 4 extended diagonal offset spots for tight clusters
+      { x: s.x + s.r + 22, y: s.y - s.r - 12, wantsLeader: true },
+      { x: s.x + s.r + 22, y: s.y + s.r + 22, wantsLeader: true },
+      { x: s.x - s.r - 22 - w, y: s.y - s.r - 12, wantsLeader: true },
+      { x: s.x - s.r - 22 - w, y: s.y + s.r + 22, wantsLeader: true },
     ];
     const chosen = candidates.find((c) => clear({ x: c.x, y: c.y - 12, w, h: 15 }, i));
     if (!chosen) continue;
-    taken.push({ x: chosen.x, y: chosen.y - 12, w, h: 15 });
-    placedNames.push({ i, text, ...chosen });
+    const box = { x: chosen.x, y: chosen.y - 12, w, h: 15 };
+    taken.push(box);
+    placedNames.push({
+      i,
+      x: chosen.x,
+      y: chosen.y,
+      text,
+      leader: chosen.wantsLeader ? computeScatterLeader(s.x, s.y, s.r, box) : null,
+    });
   }
 
   const byX = points.map((_, i) => i).sort((a, b) => xs[a] - xs[b]);
@@ -383,9 +432,20 @@ export function buildQuadrantScatterDrawing(
           );
         })}
 
-        {/* Collision-safe point labels */}
+        {/* Collision-safe point labels with subtle hairline leader lines */}
         {placedNames.map((nm) => (
           <g key={nm.i} className="viz-fade" style={delay(280)}>
+            {nm.leader ? (
+              <line
+                x1={nm.leader.x1}
+                y1={nm.leader.y1}
+                x2={nm.leader.x2}
+                y2={nm.leader.y2}
+                className="stroke-line-strong"
+                strokeWidth={1}
+                strokeDasharray="2 2"
+              />
+            ) : null}
             <Note x={nm.x} y={nm.y} anchor="start">
               {nm.text}
             </Note>

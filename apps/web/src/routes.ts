@@ -22,7 +22,8 @@ export type PageId =
   | 'audit'
   | 'health'
   | 'settings'
-  | 'me';
+  | 'me'
+  | 'connect';
 
 export interface PageView {
   id: string;
@@ -108,6 +109,7 @@ export const PAGES: Record<PageId, PageSpec> = {
     ],
   },
   me: { label: 'My usage', views: [] },
+  connect: { label: 'Connect tools', views: [] },
 };
 
 export interface MenuGroup {
@@ -168,6 +170,7 @@ export const SCOPED_PAGES: ReadonlySet<PageId> = new Set<PageId>([
   'costs',
   'savings',
   'adoption',
+  'models',
   'chargeback',
 ]);
 const STICKY_PARAMS: readonly RouteParamName[] = ['month', 'scopeType', 'scopeId'];
@@ -212,7 +215,9 @@ export function normalizeRoute(input: RouteInput): Route {
     delete params.scopeType;
     delete params.scopeId;
   }
-  if (Boolean(params.from) !== Boolean(params.to) && !(input.page === 'me' && params.connect && params.from)) {
+  const isConnectExtensionLink =
+    (input.page === 'me' || input.page === 'connect') && Boolean(params.connect && params.from);
+  if (Boolean(params.from) !== Boolean(params.to) && !isConnectExtensionLink) {
     delete params.from;
     delete params.to;
   }
@@ -559,7 +564,7 @@ export function allowedViews(page: PageId, ctx: AccessContext): PageView[] {
 
 export function canOpenPage(page: PageId, ctx: AccessContext): boolean {
   const c = getRoleCapabilities(ctx.role);
-  if (page === 'me') return true;
+  if (page === 'me' || page === 'connect') return true;
   if (!c.canViewOrgAndFinops) return false;
   const auditor = ctx.role === 'security_auditor';
   switch (page) {

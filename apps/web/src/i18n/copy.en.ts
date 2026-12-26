@@ -132,6 +132,11 @@ export const EN_COPY = {
   },
   portal: {
     pageTitle: 'My usage',
+    connectPageTitle: 'Connect tools',
+    viewMyUsageBtn: 'My usage',
+    connectToolsBtn: 'Connect tools',
+    noDeviceBannerText: 'No editor connected yet.',
+    noDeviceBannerHint: 'Install the extension or CLI to start routing requests.',
     adminPreviewLabel: 'Viewing as',
     adminPreviewAria: 'Preview usage page as another user',
     adminPreviewSearchPlaceholder: 'Search by name or email…',

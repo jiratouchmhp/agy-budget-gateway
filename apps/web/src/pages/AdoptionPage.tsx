@@ -21,6 +21,7 @@ import { Card, Grid } from '../components/ui/Card';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
 import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
+import { PersonScopeBanner } from '../components/ui/PersonScopeBanner';
 import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
 import { allowedViews, resolveActiveView } from '../routes';
@@ -188,6 +189,7 @@ export function AdoptionPage() {
         scopeLabel={scopeLabel}
         actions={exportItems.length > 0 ? <MenuButton label="Export" items={exportItems} testId="adoption-export-menu" /> : undefined}
       />
+      <PersonScopeBanner personName={scopeLabel} />
       <ViewTabs page="adoption" views={views} active={tools ? 'tools' : 'people'} params={carried} />
 
       {shown.error && !shown.data ? (

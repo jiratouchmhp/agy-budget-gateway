@@ -48,7 +48,9 @@ import { Table, Th } from '../ui/Table';
 import type { Tone } from '../ui/tones';
 import {
   EnableModelGardenDialog,
+  detectModelGardenEnablementAction,
   extractModelGardenTargetFromPreset,
+  isSafeGcpConsoleUrl,
   parsePublisherAndSlug,
   type EnableModelGardenTarget,
 } from './EnableModelGardenDialog';
@@ -229,16 +231,23 @@ function pricingSourceLabel(source?: ModelGardenPreset['pricingSource']): string
   }
 }
 
-function gcpStatusBadge(status?: ModelGardenEnablementStatus): {
+export function gcpStatusBadge(status?: ModelGardenEnablementStatus): {
   label: string;
   tone: Tone;
   icon: typeof CheckCircle2;
+  title?: string;
 } {
   switch (status) {
     case 'ready_1p':
       return { label: 'Ready (1P Google)', tone: 'blue', icon: Sparkles };
     case 'enabled':
-      return { label: 'Enabled in Google Cloud', tone: 'blue', icon: CheckCircle2 };
+      return {
+        label: 'API enabled',
+        tone: 'blue',
+        icon: CheckCircle2,
+        title:
+          'Google Cloud partner service is enabled. Run Test and activate to confirm project access.',
+      };
     case 'needs_data_sharing':
       return { label: 'Needs data sharing', tone: 'warn', icon: ShieldAlert };
     case 'needs_eula':
@@ -248,6 +257,219 @@ function gcpStatusBadge(status?: ModelGardenEnablementStatus): {
     default:
       return { label: 'Check on activate', tone: 'plain', icon: Cloud };
   }
+}
+
+export interface SanitizedProbeError {
+  summary: string;
+  rawDetail: string | null;
+}
+
+const RAW_ERROR_NOISE_RE =
+  /\b(?:Vertex_aiException|litellm\.\w+Error)\b|b'\[|b"\[|b'\{|b"\{|\{\s*"error"\s*:/i;
+const INTERNAL_CODE_PREFIX_RE =
+  /^(?:VERTEX_[A-Z0-9_]+|MODEL_[A-Z0-9_]+|AUTH_[A-Z0-9_]+|GATEWAY_[A-Z0-9_]+)\s*:\s*/;
+
+/** Strips raw Vertex/LiteLLM byte dumps and returns a short plain-English summary plus optional raw detail. */
+export function sanitizeProbeErrorDetail(
+  raw: string | null | undefined,
+  modelName?: string,
+  explicitRawDetail?: string | null,
+): SanitizedProbeError {
+  const original = (raw ?? '').trim();
+  const explicitRaw = (explicitRawDetail ?? '').trim() || null;
+  if (!original) {
+    return {
+      summary: 'The live gateway check did not pass for this model.',
+      rawDetail: explicitRaw,
+    };
+  }
+
+  const hasNoise = RAW_ERROR_NOISE_RE.test(original);
+  const lower = original.toLowerCase();
+  const subject = modelName ? modelName : 'this model';
+
+  if (
+    lower.includes('was not found or your project does not have access') ||
+    lower.includes('does not have access to it') ||
+    lower.includes('vertex_model_access_unavailable')
+  ) {
+    return {
+      summary: hasNoise
+        ? `Vertex AI reported this project does not have access to ${subject} yet. Open Model Garden to request or confirm access.`
+        : original.replace(INTERNAL_CODE_PREFIX_RE, '').trim(),
+      rawDetail: explicitRaw ?? (hasNoise || original.length > 160 ? original : null),
+    };
+  }
+
+  if (hasNoise) {
+    // Extract embedded JSON error message if present in Python byte-string dumps.
+    const msgMatch = /"message"\s*:\s*"((?:[^"\\]|\\.)*)/i.exec(original);
+    let extracted = msgMatch
+      ? msgMatch[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').replace(/\s+/g, ' ').trim()
+      : '';
+    // Strip trailing truncated docs URLs (e.g. "Please ensure you have followed ... https://docs.clo").
+    extracted = extracted
+      .replace(/\s*Please ensure you have followed the instructions at\s+https?:\/\/\S*$/i, '')
+      .replace(/\s*https?:\/\/\S*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (extracted) {
+      if (!/[.!?]$/.test(extracted)) extracted = `${extracted}.`;
+      return {
+        summary: extracted,
+        rawDetail: explicitRaw ?? original,
+      };
+    }
+
+    if (lower.includes('404') || lower.includes('not_found') || lower.includes('not found')) {
+      return {
+        summary: `Vertex AI could not find ${subject} or this project does not have access to it yet.`,
+        rawDetail: explicitRaw ?? original,
+      };
+    }
+    if (lower.includes('403') || lower.includes('permission_denied') || lower.includes('permission denied')) {
+      return {
+        summary: `Google Cloud denied access to ${subject}. Check Model Garden enablement and project permissions.`,
+        rawDetail: explicitRaw ?? original,
+      };
+    }
+    return {
+      summary: `Vertex AI returned an error while checking ${subject}. Inspect technical details below or customize settings.`,
+      rawDetail: explicitRaw ?? original,
+    };
+  }
+
+  const cleaned = original
+    .replace(INTERNAL_CODE_PREFIX_RE, '')
+    .replace(/\s*https?:\/\/\S*$/i, '')
+    .trim();
+  const finalSummary = cleaned || 'The live gateway check did not pass for this model.';
+  return {
+    summary: finalSummary,
+    rawDetail: explicitRaw ?? (original.length > 180 ? original : null),
+  };
+}
+
+/** Keeps toast descriptions to a single concise human sentence (never raw JSON bytes). */
+export function summarizeProbeToast(summary: string): string {
+  const clean = summary
+    .replace(/b'[\s\S]*/g, '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return 'Review the details below or open Model Garden.';
+  const firstSentenceMatch = /^(.+?[.!?])(?:\s|$)/.exec(clean);
+  const sentence = firstSentenceMatch ? firstSentenceMatch[1].trim() : clean;
+  if (sentence.length <= 140) return sentence;
+  return `${sentence.slice(0, 137).trimEnd()}…`;
+}
+
+export interface ProbeErrorBannerState {
+  modelName: string;
+  summary: string;
+  remediation?: string | null;
+  triedLocations?: string[];
+  rawDetail?: string | null;
+  consoleEnableUrl?: string | null;
+  canEnableInVertex?: boolean;
+  preset: ModelGardenPreset;
+}
+
+/** Structured, actionable probe failure banner for Model Garden MaaS activation attempts. */
+export function ModelGardenProbeErrorBanner({
+  banner,
+  onOpenEnableDialog,
+  onCustomize,
+  onDismiss,
+}: {
+  banner: ProbeErrorBannerState;
+  onOpenEnableDialog: () => void;
+  onCustomize: () => void;
+  onDismiss: () => void;
+}) {
+  const candidateConsoleUrl = banner.consoleEnableUrl ?? banner.preset.consoleEnableUrl ?? null;
+  const safeConsoleUrl = isSafeGcpConsoleUrl(candidateConsoleUrl) ? candidateConsoleUrl! : null;
+  const triedLocations = (banner.triedLocations ?? []).filter((loc) => Boolean(loc && loc.trim()));
+
+  return (
+    <Callout
+      tone="bad"
+      alert
+      testId="garden-probe-error-banner"
+      title={`${banner.modelName} could not be activated`}
+      action={
+        <button
+          type="button"
+          aria-label="Dismiss error"
+          onClick={onDismiss}
+          className="shrink-0 rounded p-1 text-mid hover:text-ink"
+        >
+          <X className="size-4" aria-hidden="true" />
+        </button>
+      }
+    >
+      <p>{banner.summary}</p>
+      {triedLocations.length > 0 ? (
+        <p data-testid="garden-probe-tried-regions" className="mt-1 font-mono-tabular text-caption text-mid">
+          Tried {triedLocations.join(', ')}
+        </p>
+      ) : null}
+      {banner.remediation && banner.remediation !== banner.summary ? (
+        <p className="mt-1 text-caption text-ink">
+          <span className="font-semibold">Next step: </span>
+          {banner.remediation}
+        </p>
+      ) : null}
+
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        {safeConsoleUrl ? (
+          <a
+            href={safeConsoleUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="btn-banner-open-model-garden"
+            className="ledger-btn-primary ledger-btn-sm"
+          >
+            Open in Model Garden ↗
+          </a>
+        ) : null}
+        {banner.canEnableInVertex ? (
+          <button
+            type="button"
+            data-testid="btn-banner-enable-vertex"
+            onClick={onOpenEnableDialog}
+            className="ledger-btn-secondary ledger-btn-sm"
+          >
+            Enable in Vertex AI
+          </button>
+        ) : null}
+        <button
+          type="button"
+          data-testid="btn-banner-customize"
+          onClick={onCustomize}
+          className="ledger-btn-secondary ledger-btn-sm"
+        >
+          <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+          Customize…
+        </button>
+      </div>
+
+      {banner.rawDetail ? (
+        <details
+          data-testid="garden-probe-technical-details"
+          className="mt-2.5 rounded-lg border border-status-blocked-border/60 bg-card/80 px-3 py-1.5 text-caption text-mid"
+        >
+          <summary className="cursor-pointer font-medium text-ink select-none">
+            Technical details
+          </summary>
+          <pre className="mt-1.5 max-h-40 overflow-auto font-code text-caption break-words whitespace-pre-wrap text-mid">
+            {banner.rawDetail}
+          </pre>
+        </details>
+      ) : null}
+    </Callout>
+  );
 }
 
 /** Live Vertex AI Model Garden MaaS catalog browser with 1-click enablement and activation. */
@@ -272,12 +494,7 @@ export function ModelGardenBrowser() {
   const [page, setPage] = useState(1);
 
   const [activatingId, setActivatingId] = useState<string | null>(null);
-  const [probeErrorBanner, setProbeErrorBanner] = useState<{
-    modelName: string;
-    detail: string;
-    remediation?: string | null;
-    preset: ModelGardenPreset;
-  } | null>(null);
+  const [probeErrorBanner, setProbeErrorBanner] = useState<ProbeErrorBannerState | null>(null);
   const [enableTarget, setEnableTarget] = useState<{
     target: EnableModelGardenTarget;
     preset: ModelGardenPreset;
@@ -422,6 +639,7 @@ export function ModelGardenBrowser() {
       resourceName: preset.resourceName,
       modelId: preset.modelId,
     });
+    const requestedLocation = preset.defaultLocation || preset.supportedLocations?.[0] || 'global';
     setActivatingId(preset.modelId);
     setProbeErrorBanner(null);
     try {
@@ -430,7 +648,7 @@ export function ModelGardenBrowser() {
         modelSlug,
         displayName: preset.displayName,
         modelId: preset.modelId,
-        location: preset.defaultLocation || preset.supportedLocations?.[0] || undefined,
+        location: requestedLocation || undefined,
         projectId: discovery?.projectId || capabilities.gcpProjectId || undefined,
         inputUsdPer1m: preset.inputUsdPer1m,
         outputUsdPer1m: preset.outputUsdPer1m,
@@ -450,41 +668,110 @@ export function ModelGardenBrowser() {
         return;
       }
 
+      const failedCheck = res.probe.checks.find((c) => c.status === 'fail');
+      const triedLocations =
+        res.triedLocations && res.triedLocations.length > 0
+          ? res.triedLocations
+          : res.enablementActionRequired?.triedLocations &&
+              res.enablementActionRequired.triedLocations.length > 0
+            ? res.enablementActionRequired.triedLocations
+            : [requestedLocation];
+      const canEnablePartner =
+        needsGcpEnablement(preset.gcpEnablementStatus) ||
+        Boolean(preset.partnerServiceName) ||
+        Boolean(preset.requiresDataSharingProvider);
+
       if (res.enablementActionRequired) {
-        setEnableTarget({
+        const action = res.enablementActionRequired;
+        const target = extractModelGardenTargetFromPreset(
           preset,
-          target: extractModelGardenTargetFromPreset(
+          discovery?.projectId ?? capabilities.gcpProjectId ?? null,
+          {
+            ...action,
+            triedLocations,
+          },
+        );
+        if (action.code === 'VERTEX_MODEL_ACCESS_UNAVAILABLE') {
+          const sanitized = sanitizeProbeErrorDetail(
+            action.message || failedCheck?.detail,
+            preset.displayName,
+            action.rawDetail ?? failedCheck?.rawDetail ?? null,
+          );
+          setProbeErrorBanner({
+            modelName: preset.displayName,
+            summary: sanitized.summary,
+            remediation: failedCheck?.remediation
+              ? sanitizeProbeErrorDetail(failedCheck.remediation, preset.displayName).summary
+              : null,
+            triedLocations,
+            rawDetail: sanitized.rawDetail,
+            consoleEnableUrl: action.consoleEnableUrl ?? preset.consoleEnableUrl ?? null,
+            canEnableInVertex: canEnablePartner,
             preset,
-            discovery?.projectId ?? capabilities.gcpProjectId ?? null,
-            res.enablementActionRequired,
-          ),
-        });
+          });
+          pushToast({
+            variant: 'warning',
+            title: `${preset.displayName} needs Model Garden access`,
+            description: summarizeProbeToast(sanitized.summary),
+          });
+        }
+        setEnableTarget({ preset, target });
         return;
       }
 
-      const failedCheck = res.probe.checks.find((c) => c.status === 'fail');
+      const sanitized = sanitizeProbeErrorDetail(
+        failedCheck?.detail,
+        preset.displayName,
+        failedCheck?.rawDetail ?? null,
+      );
+      const cleanRemediation = failedCheck?.remediation
+        ? sanitizeProbeErrorDetail(failedCheck.remediation, preset.displayName).summary
+        : null;
+      const detectedAction = failedCheck
+        ? detectModelGardenEnablementAction({
+            detail: failedCheck.detail,
+            remediation: failedCheck.remediation,
+            publisher: pubSlug,
+            provider: preset.provider,
+          })
+        : null;
+
       setProbeErrorBanner({
         modelName: preset.displayName,
-        detail: failedCheck?.detail ?? 'The live gateway probe did not pass for this model.',
-        remediation: failedCheck?.remediation ?? null,
+        summary: sanitized.summary,
+        remediation: cleanRemediation,
+        triedLocations,
+        rawDetail: sanitized.rawDetail,
+        consoleEnableUrl: preset.consoleEnableUrl ?? null,
+        canEnableInVertex:
+          canEnablePartner ||
+          Boolean(detectedAction && detectedAction.code !== 'VERTEX_MODEL_ACCESS_UNAVAILABLE'),
         preset,
       });
       pushToast({
         variant: 'warning',
         title: `${preset.displayName} could not be activated`,
-        description: failedCheck?.detail ?? 'Review the probe result below or customize settings.',
+        description: summarizeProbeToast(sanitized.summary),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Quick activate request failed.';
+      const rawMsg = err instanceof Error ? err.message : 'Quick activate request failed.';
+      const sanitized = sanitizeProbeErrorDetail(rawMsg, preset.displayName);
       setProbeErrorBanner({
         modelName: preset.displayName,
-        detail: msg,
+        summary: sanitized.summary,
+        triedLocations: [requestedLocation],
+        rawDetail: sanitized.rawDetail,
+        consoleEnableUrl: preset.consoleEnableUrl ?? null,
+        canEnableInVertex:
+          needsGcpEnablement(preset.gcpEnablementStatus) ||
+          Boolean(preset.partnerServiceName) ||
+          Boolean(preset.requiresDataSharingProvider),
         preset,
       });
       pushToast({
         variant: 'error',
         title: `Could not activate ${preset.displayName}`,
-        description: msg,
+        description: summarizeProbeToast(sanitized.summary),
       });
     } finally {
       setActivatingId(null);
@@ -625,39 +912,24 @@ export function ModelGardenBrowser() {
       </div>
 
       {probeErrorBanner ? (
-        <Callout
-          tone="bad"
-          alert
-          testId="garden-probe-error-banner"
-          title={`${probeErrorBanner.modelName} failed the live gateway check`}
-          action={
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setCustomizePreset(probeErrorBanner.preset)}
-                className="ledger-btn-secondary ledger-btn-sm"
-              >
-                Customize…
-              </button>
-              <button
-                type="button"
-                aria-label="Dismiss error"
-                onClick={() => setProbeErrorBanner(null)}
-                className="rounded p-1 text-mid hover:text-ink"
-              >
-                <X className="size-4" aria-hidden="true" />
-              </button>
-            </div>
+        <ModelGardenProbeErrorBanner
+          banner={probeErrorBanner}
+          onOpenEnableDialog={() =>
+            setEnableTarget({
+              preset: probeErrorBanner.preset,
+              target: extractModelGardenTargetFromPreset(
+                probeErrorBanner.preset,
+                discovery?.projectId ?? capabilities.gcpProjectId ?? null,
+                {
+                  consoleEnableUrl: probeErrorBanner.consoleEnableUrl,
+                  triedLocations: probeErrorBanner.triedLocations,
+                },
+              ),
+            })
           }
-        >
-          <p>{probeErrorBanner.detail}</p>
-          {probeErrorBanner.remediation ? (
-            <p className="mt-1 text-caption text-ink">
-              <span className="font-semibold">Recommended action: </span>
-              {probeErrorBanner.remediation}
-            </p>
-          ) : null}
-        </Callout>
+          onCustomize={() => setCustomizePreset(probeErrorBanner.preset)}
+          onDismiss={() => setProbeErrorBanner(null)}
+        />
       ) : null}
 
       {/* Filter Bar + Dynamic Publisher Chips */}
@@ -786,8 +1058,9 @@ export function ModelGardenBrowser() {
       {pageRows.length > 0 ? (
         <Table
           label="Vertex AI Model Garden MaaS models"
-          minWidth={980}
+          minWidth={920}
           testId="model-garden-table"
+          className="[&_td]:px-3 [&_th]:px-3"
           footer={
             totalPages > 1 ? (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/60 px-4 py-2.5 text-small text-mid">
@@ -828,7 +1101,9 @@ export function ModelGardenBrowser() {
               <Th>Regions</Th>
               <Th>Price (1M tokens)</Th>
               <Th>Google Cloud &amp; gateway status</Th>
-              <Th align="right">Actions</Th>
+              <Th align="right" className="w-[1%] whitespace-nowrap">
+                Actions
+              </Th>
             </tr>
           </thead>
           <tbody>
@@ -867,7 +1142,10 @@ export function ModelGardenBrowser() {
                           </span>
                           {stageChip ? <Chip tone={stageChip.tone}>{stageChip.label}</Chip> : null}
                         </div>
-                        <p className="truncate font-code text-caption text-muted">
+                        <p
+                          title={`publishers/${pubSlug}/models/${modelSlug}`}
+                          className="max-w-[230px] truncate font-code text-caption text-muted"
+                        >
                           publishers/{pubSlug}/models/{modelSlug}
                         </p>
                       </div>
@@ -893,7 +1171,7 @@ export function ModelGardenBrowser() {
                   </td>
 
                   <td>
-                    <div className="min-w-[205px]">
+                    <div className="min-w-[168px]">
                       <div className="flex items-center gap-1.5 whitespace-nowrap font-mono-tabular text-small text-ink">
                         <span className="whitespace-nowrap">
                           {formatModelRate(preset.inputUsdPer1m)} in ·{' '}
@@ -922,9 +1200,11 @@ export function ModelGardenBrowser() {
                           Active in gateway
                         </Chip>
                       ) : (
-                        <Chip tone={gcpBadge.tone} icon={gcpBadge.icon}>
-                          {gcpBadge.label}
-                        </Chip>
+                        <span title={gcpBadge.title}>
+                          <Chip tone={gcpBadge.tone} icon={gcpBadge.icon}>
+                            {gcpBadge.label}
+                          </Chip>
+                        </span>
                       )}
                       {activeEntry?.lifecycleStatus === 'pilot' ? (
                         <Chip tone="blue">Pilot</Chip>
@@ -932,47 +1212,72 @@ export function ModelGardenBrowser() {
                     </div>
                   </td>
 
-                  <td className="text-right">
-                    <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                      {activeEntry ? (
+                  <td className="text-right align-middle whitespace-nowrap">
+                    {activeEntry ? (
+                      <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
                         <button
                           type="button"
                           data-testid={`btn-open-catalog-${preset.modelId}`}
                           onClick={() =>
                             navigate({ page: 'models', params: { item: activeEntry.modelId } })
                           }
-                          className="ledger-btn-secondary ledger-btn-sm"
+                          className="ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap"
                         >
                           Open in catalog
                           <ArrowRight className="size-3.5" aria-hidden="true" />
                         </button>
-                      ) : canManage ? (
-                        <>
-                          {requiresEnable ? (
+                      </div>
+                    ) : canManage ? (
+                      requiresEnable ? (
+                        <div className="inline-flex flex-col items-end gap-1">
+                          <button
+                            type="button"
+                            data-testid={`btn-enable-garden-${preset.modelId}`}
+                            onClick={() =>
+                              setEnableTarget({
+                                preset,
+                                target: extractModelGardenTargetFromPreset(
+                                  preset,
+                                  discovery?.projectId ?? capabilities.gcpProjectId ?? null,
+                                ),
+                              })
+                            }
+                            className="ledger-btn-secondary ledger-btn-sm shrink-0 border-status-alert-border whitespace-nowrap text-warn"
+                          >
+                            Enable in Vertex AI
+                          </button>
+                          <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              data-testid={`btn-enable-garden-${preset.modelId}`}
-                              onClick={() =>
-                                setEnableTarget({
-                                  preset,
-                                  target: extractModelGardenTargetFromPreset(
-                                    preset,
-                                    discovery?.projectId ?? capabilities.gcpProjectId ?? null,
-                                  ),
-                                })
-                              }
-                              className="ledger-btn-secondary ledger-btn-sm border-status-alert-border text-warn"
+                              data-testid={`btn-quick-activate-${preset.modelId}`}
+                              disabled={activating || activatingId !== null}
+                              aria-busy={activating}
+                              onClick={() => void handleQuickActivate(preset)}
+                              className="ledger-btn-primary ledger-btn-sm shrink-0 whitespace-nowrap"
                             >
-                              Enable in Vertex AI
+                              {activating ? 'Testing…' : 'Test and activate'}
                             </button>
-                          ) : null}
+                            <button
+                              type="button"
+                              data-testid={`btn-customize-garden-${preset.modelId}`}
+                              onClick={() => setCustomizePreset(preset)}
+                              title="Customize pricing, alias, downgrade target, or pilot teams"
+                              className="ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap"
+                            >
+                              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+                              Customize…
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
                           <button
                             type="button"
                             data-testid={`btn-quick-activate-${preset.modelId}`}
                             disabled={activating || activatingId !== null}
                             aria-busy={activating}
                             onClick={() => void handleQuickActivate(preset)}
-                            className="ledger-btn-primary ledger-btn-sm"
+                            className="ledger-btn-primary ledger-btn-sm shrink-0 whitespace-nowrap"
                           >
                             {activating ? 'Testing…' : 'Test and activate'}
                           </button>
@@ -981,16 +1286,16 @@ export function ModelGardenBrowser() {
                             data-testid={`btn-customize-garden-${preset.modelId}`}
                             onClick={() => setCustomizePreset(preset)}
                             title="Customize pricing, alias, downgrade target, or pilot teams"
-                            className="ledger-btn-secondary ledger-btn-sm"
+                            className="ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap"
                           >
                             <SlidersHorizontal className="size-3.5" aria-hidden="true" />
                             Customize…
                           </button>
-                        </>
-                      ) : (
-                        <span className="text-caption text-muted">Read-only</span>
-                      )}
-                    </div>
+                        </div>
+                      )
+                    ) : (
+                      <span className="text-caption text-muted">Read-only</span>
+                    )}
                   </td>
                 </tr>
               );

@@ -1,10 +1,180 @@
-import { useMemo, useSyncExternalStore } from 'react';
-import type { ScopeType, UsageTimeRange } from '@agy/shared';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { X } from 'lucide-react';
+import type { HierarchyTreeResponse, ScopeType, UsageTimeRange } from '@agy/shared';
+import { getPaginatedUsers, getPortalMe } from '../../api/client';
 import { AsyncScopePicker } from '../AsyncScopePicker';
 import { useRoute } from '../../router';
 import { ROUTE_PARAMS } from '../../routes';
 import { useSession } from '../../session';
 import { PeriodPicker } from './PeriodPicker';
+
+export interface ScopedPersonMeta {
+  userId: string;
+  displayName: string;
+  email?: string;
+  orgId?: string;
+  buId?: string;
+  buName?: string;
+  teamId?: string;
+  teamName?: string;
+}
+
+const scopedPersonCache = new Map<string, ScopedPersonMeta>();
+const inflightPersonLookups = new Map<string, Promise<void>>();
+const failedPersonLookups = new Set<string>();
+const scopedPersonListeners = new Set<() => void>();
+
+function notifyScopedPersonListeners(): void {
+  for (const fn of scopedPersonListeners) fn();
+}
+
+function subscribeScopedPerson(listener: () => void): () => void {
+  scopedPersonListeners.add(listener);
+  return () => {
+    scopedPersonListeners.delete(listener);
+  };
+}
+
+/** Caches a person's display name and org/unit/team metadata so scope pickers and banners never flash generic fallbacks. */
+export function rememberScopedPerson(person: ScopedPersonMeta): void {
+  const userId = person.userId.trim();
+  const displayName = person.displayName.trim();
+  if (!userId || !displayName) return;
+  const prev = scopedPersonCache.get(userId);
+  const next: ScopedPersonMeta = {
+    userId,
+    displayName,
+    email: person.email?.trim() || prev?.email,
+    orgId: person.orgId?.trim() || prev?.orgId,
+    buId: person.buId?.trim() || prev?.buId,
+    buName: person.buName?.trim() || prev?.buName,
+    teamId: person.teamId?.trim() || prev?.teamId,
+    teamName: person.teamName?.trim() || prev?.teamName,
+  };
+  failedPersonLookups.delete(userId);
+  if (
+    prev &&
+    prev.displayName === next.displayName &&
+    prev.email === next.email &&
+    prev.orgId === next.orgId &&
+    prev.buId === next.buId &&
+    prev.buName === next.buName &&
+    prev.teamId === next.teamId &&
+    prev.teamName === next.teamName
+  ) {
+    return;
+  }
+  scopedPersonCache.set(userId, next);
+  notifyScopedPersonListeners();
+}
+
+export function getCachedScopedPerson(userId: string | null | undefined): ScopedPersonMeta | null {
+  if (!userId) return null;
+  return scopedPersonCache.get(userId) ?? null;
+}
+
+export function clearScopedPersonCache(): void {
+  scopedPersonCache.clear();
+  inflightPersonLookups.clear();
+  failedPersonLookups.clear();
+  notifyScopedPersonListeners();
+}
+
+function resolveHierarchyNames(
+  tree: HierarchyTreeResponse | null,
+  buId?: string,
+  teamId?: string,
+): { buName?: string; teamName?: string } {
+  if (!tree) return {};
+  const units = tree.organizations.flatMap((o) => o.businessUnits);
+  const bu = buId ? units.find((u) => u.buId === buId) : undefined;
+  const team = teamId ? units.flatMap((u) => u.teams).find((t) => t.teamId === teamId) : undefined;
+  return { buName: bu?.name, teamName: team?.name };
+}
+
+/** Resolves and caches metadata for a scoped person via lightweight directory/portal lookup when not already cached. */
+export function useScopedPerson(userId: string | null | undefined): ScopedPersonMeta | null {
+  const { role, tree, whoAmI, userId: sessionUserId } = useSession();
+  const cached = useSyncExternalStore(
+    subscribeScopedPerson,
+    () => getCachedScopedPerson(userId),
+    () => getCachedScopedPerson(userId),
+  );
+
+  useEffect(() => {
+    if (!userId) return;
+    const own = whoAmI.user;
+    if (own && own.userId === userId) {
+      const names = resolveHierarchyNames(tree, own.buId, own.teamId);
+      rememberScopedPerson({
+        userId: own.userId,
+        displayName: own.displayName,
+        email: own.email,
+        orgId: own.orgId,
+        buId: own.buId,
+        buName: names.buName,
+        teamId: own.teamId,
+        teamName: names.teamName,
+      });
+      return;
+    }
+
+    const existing = getCachedScopedPerson(userId);
+    if (existing?.email && existing?.teamId) return;
+    if (failedPersonLookups.has(userId) || inflightPersonLookups.has(userId)) return;
+
+    const canListUsers = role !== 'developer';
+    const canFetchPortalMe =
+      role === 'org_admin' || role === 'bu_admin' || role === null || userId === sessionUserId;
+    if (!canListUsers && !canFetchPortalMe) return;
+
+    const job = (async () => {
+      try {
+        if (canListUsers) {
+          const res = await getPaginatedUsers({ q: userId, page: 1, pageSize: 10 }).catch(() => null);
+          const match = res?.items.find((u) => u.userId === userId);
+          if (match) {
+            rememberScopedPerson({
+              userId: match.userId,
+              displayName: match.displayName,
+              email: match.email,
+              orgId: match.orgId,
+              buId: match.buId,
+              buName: match.buName,
+              teamId: match.teamId,
+              teamName: match.teamName,
+            });
+            return;
+          }
+        }
+        if (canFetchPortalMe) {
+          const res = await getPortalMe({ userId }).catch(() => null);
+          if (res?.user) {
+            const names = resolveHierarchyNames(tree, res.user.buId, res.user.teamId);
+            rememberScopedPerson({
+              userId: res.user.userId,
+              displayName: res.user.displayName,
+              email: res.user.email,
+              orgId: res.user.orgId,
+              buId: res.user.buId,
+              buName: names.buName,
+              teamId: res.user.teamId,
+              teamName: names.teamName,
+            });
+            return;
+          }
+        }
+        failedPersonLookups.add(userId);
+      } finally {
+        inflightPersonLookups.delete(userId);
+      }
+    })();
+
+    inflightPersonLookups.set(userId, job);
+  }, [userId, role, tree, whoAmI.user, sessionUserId]);
+
+  return cached;
+}
 
 export interface SelectedScope {
   scopeType: ScopeType;
@@ -17,14 +187,32 @@ export interface SelectedScope {
 /** The unit, team or person the page is about. Falls back to the widest scope the role may see. */
 export function useScope(): SelectedScope | null {
   const { route } = useRoute();
-  const { tree, role, buId, teamId } = useSession();
+  const { tree, role, buId, teamId, whoAmI } = useSession();
   const { scopeType, scopeId } = route.params;
+  const resolvedPerson = useScopedPerson(scopeType === 'user' ? scopeId : null);
 
   return useMemo(() => {
     const org = tree?.organizations[0];
     if (!tree || !org) return null;
     const units = tree.organizations.flatMap((o) => o.businessUnits);
     const teams = units.flatMap((u) => u.teams);
+
+    const defaultScope: SelectedScope =
+      role === 'team_manager' && teamId
+        ? {
+            scopeType: 'team',
+            scopeId: teamId,
+            label: teams.find((t) => t.teamId === teamId)?.name ?? 'Your team',
+            isDefault: true,
+          }
+        : role === 'bu_admin' && buId
+          ? {
+              scopeType: 'bu',
+              scopeId: buId,
+              label: units.find((u) => u.buId === buId)?.name ?? 'Your business unit',
+              isDefault: true,
+            }
+          : { scopeType: 'org', scopeId: org.orgId, label: org.name, isDefault: true };
 
     const allowed = ALLOWED_SCOPES[role ?? ''] ?? ['org', 'bu', 'team', 'user'];
     if (scopeType && scopeId && allowed.includes(scopeType as ScopeType)) {
@@ -35,27 +223,17 @@ export function useScope(): SelectedScope | null {
             ? units.find((u) => u.buId === scopeId)?.name
             : scopeType === 'team'
               ? teams.find((t) => t.teamId === scopeId)?.name
-              : 'Selected user';
-      if (label) return { scopeType: scopeType as ScopeType, scopeId, label, isDefault: false };
+              : (resolvedPerson?.displayName ??
+                (whoAmI.user?.userId === scopeId ? whoAmI.user.displayName : null) ??
+                'Person');
+      if (label) {
+        const isDefault =
+          scopeType === defaultScope.scopeType && scopeId === defaultScope.scopeId;
+        return { scopeType: scopeType as ScopeType, scopeId, label, isDefault };
+      }
     }
-    if (role === 'team_manager' && teamId) {
-      return {
-        scopeType: 'team',
-        scopeId: teamId,
-        label: teams.find((t) => t.teamId === teamId)?.name ?? 'Your team',
-        isDefault: true,
-      };
-    }
-    if (role === 'bu_admin' && buId) {
-      return {
-        scopeType: 'bu',
-        scopeId: buId,
-        label: units.find((u) => u.buId === buId)?.name ?? 'Your business unit',
-        isDefault: true,
-      };
-    }
-    return { scopeType: 'org', scopeId: org.orgId, label: org.name, isDefault: true };
-  }, [tree, role, buId, teamId, scopeType, scopeId]);
+    return defaultScope;
+  }, [tree, role, buId, teamId, scopeType, scopeId, resolvedPerson?.displayName, whoAmI.user]);
 }
 
 const RANGES: ReadonlyArray<{ id: UsageTimeRange; label: string }> = [
@@ -273,27 +451,67 @@ export function ScopePickers({
   const effectiveCustom = allowCustom && period.isCustomRange;
   const showsNow = period.month === null && !effectiveCustom && (period.range === 'mtd' || !allowCustom);
 
+  useEffect(() => {
+    if (
+      scope?.scopeType === 'user' &&
+      scopeLabel &&
+      scopeLabel.trim() &&
+      scopeLabel !== 'Person' &&
+      scopeLabel !== scope.scopeId
+    ) {
+      rememberScopedPerson({ userId: scope.scopeId, displayName: scopeLabel });
+    }
+  }, [scope?.scopeType, scope?.scopeId, scopeLabel]);
+
+  const resolvedUserLabel =
+    scope?.scopeType === 'user'
+      ? scope.label !== 'Person'
+        ? scope.label
+        : (scopeLabel ?? scope.label)
+      : (scope?.label ?? '');
+
   return (
     <>
       {scope ? (
-        <AsyncScopePicker
-          tree={tree}
-          value={{
-            scopeType: scope.scopeType,
-            scopeId: scope.scopeId,
-            label: scope.scopeType === 'user' ? (scopeLabel ?? scope.label) : scope.label,
-          }}
-          allowedScopeTypes={ALLOWED_SCOPES[role ?? ''] ?? ['org', 'bu', 'team', 'user']}
-          userTeamId={role === 'team_manager' ? teamId : null}
-          align={align}
-          className="min-w-0"
-          onChange={(next) => {
-            setParams({ scopeType: next.scopeType, scopeId: next.scopeId }, { replace: false });
-            if (!ROUTER_SUPPORTS_CUSTOM_DATES && effectiveCustom && period.from && period.to) {
-              writeCustomRangeToUrl(period.from, period.to);
-            }
-          }}
-        />
+        <div className="flex min-w-0 items-center gap-1.5">
+          <AsyncScopePicker
+            tree={tree}
+            value={{
+              scopeType: scope.scopeType,
+              scopeId: scope.scopeId,
+              label: resolvedUserLabel,
+            }}
+            allowedScopeTypes={ALLOWED_SCOPES[role ?? ''] ?? ['org', 'bu', 'team', 'user']}
+            userTeamId={role === 'team_manager' ? teamId : null}
+            align={align}
+            className="min-w-0"
+            onChange={(next) => {
+              setParams({ scopeType: next.scopeType, scopeId: next.scopeId }, { replace: false });
+              if (!ROUTER_SUPPORTS_CUSTOM_DATES && effectiveCustom && period.from && period.to) {
+                writeCustomRangeToUrl(period.from, period.to);
+              }
+            }}
+          />
+          {!scope.isDefault ? (
+            <button
+              type="button"
+              id="scope-picker-reset"
+              data-testid="scope-picker-reset"
+              aria-label="Reset scope"
+              title="Reset to default scope"
+              onClick={() => {
+                setParams({ scopeType: undefined, scopeId: undefined }, { replace: false });
+                if (!ROUTER_SUPPORTS_CUSTOM_DATES && effectiveCustom && period.from && period.to) {
+                  writeCustomRangeToUrl(period.from, period.to);
+                }
+              }}
+              className="ledger-btn-secondary !gap-1 !px-2.5 text-mid hover:text-ink"
+            >
+              <X className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span className="hidden sm:inline">Reset</span>
+            </button>
+          ) : null}
+        </div>
       ) : (
         <span aria-hidden="true" className="h-[34px] w-44 animate-pulse rounded-[9px] bg-well" />
       )}

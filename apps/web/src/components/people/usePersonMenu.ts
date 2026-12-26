@@ -1,4 +1,4 @@
-import { ChartNoAxesColumn, CirclePause, CirclePlus, KeyRound, LogOut, Pencil, RotateCcw, Trash2 } from 'lucide-react';
+import { Activity, ChartNoAxesColumn, CirclePause, CirclePlus, KeyRound, LogOut, Pencil, RotateCcw, Trash2, Wrench } from 'lucide-react';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
 import type { DirectoryPerson } from '../budgets/budgetsUtils';
@@ -6,6 +6,7 @@ import type { EntityDrawerState } from '../CreateEntityDrawer';
 import type { ScopeDeleteTarget } from '../ScopeDeleteModal';
 import type { TopUpDrawerTarget } from '../TopUpDrawer';
 import type { MenuItem } from '../ui/Menu';
+import { rememberScopedPerson } from '../ui/ScopeBar';
 import type { ConfirmAction } from './usePeopleActions';
 
 /** The row menu of a person, with only what the signed-in person may do. */
@@ -27,7 +28,21 @@ export function usePersonMenu({
   restore: (person: DirectoryPerson) => Promise<void>;
 }) {
   const { navigate } = useRoute();
-  const { userId: currentUserId } = useSession();
+  const { userId: currentUserId, can } = useSession();
+
+  function inspectPerson(u: DirectoryPerson, view?: string) {
+    rememberScopedPerson({
+      userId: u.userId,
+      displayName: u.displayName,
+      email: u.email,
+      orgId: u.orgId,
+      buId: u.buId,
+      buName: u.buName,
+      teamId: u.teamId,
+      teamName: u.teamName,
+    });
+    navigate({ page: 'costs', view, params: { scopeType: 'user', scopeId: u.userId } });
+  }
 
   return function buildPersonMenu(
     u: DirectoryPerson,
@@ -42,8 +57,23 @@ export function usePersonMenu({
         id: 'see-costs',
         icon: ChartNoAxesColumn,
         label: 'View costs',
-        onSelect: () =>
-          navigate({ page: 'costs', params: { scopeType: 'user', scopeId: u.userId } }),
+        onSelect: () => inspectPerson(u),
+      },
+      ...(can.canViewFinopsAndToolAudit
+        ? [
+            {
+              id: 'see-tools',
+              icon: Wrench,
+              label: 'Tool calls',
+              onSelect: () => inspectPerson(u, 'tools'),
+            },
+          ]
+        : []),
+      {
+        id: 'see-diagnostics',
+        icon: Activity,
+        label: 'Diagnostics',
+        onSelect: () => inspectPerson(u, 'deep-dive'),
       },
     ];
 

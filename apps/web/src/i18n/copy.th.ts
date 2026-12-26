@@ -134,6 +134,11 @@ export const TH_COPY: PortalCopy = {
   },
   portal: {
     pageTitle: 'การใช้งานของฉัน',
+    connectPageTitle: 'เชื่อมต่อเครื่องมือ',
+    viewMyUsageBtn: 'การใช้งานของฉัน',
+    connectToolsBtn: 'เชื่อมต่อเครื่องมือ',
+    noDeviceBannerText: 'ยังไม่ได้เชื่อมต่อโปรแกรมแก้ไขโค้ด',
+    noDeviceBannerHint: 'ติดตั้งส่วนขยายหรือ CLI เพื่อเริ่มใช้งานผ่านเกตเวย์',
     adminPreviewLabel: 'กำลังดูในนามของ',
     adminPreviewAria: 'เลือกดูหน้าการใช้งานของผู้ใช้อื่น',
     adminPreviewSearchPlaceholder: 'ค้นหาด้วยชื่อหรืออีเมล…',

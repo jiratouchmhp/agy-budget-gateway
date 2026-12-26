@@ -227,6 +227,7 @@ export const ModelGardenEnablementActionCodeSchema = z.enum([
   'VERTEX_DATA_SHARING_REQUIRED',
   'VERTEX_EULA_REQUIRED',
   'VERTEX_PARTNER_SERVICE_DISABLED',
+  'VERTEX_MODEL_ACCESS_UNAVAILABLE',
 ]);
 
 export const ModelTierSchema = z.enum(['flash_lite', 'flash', 'pro', 'frontier']);
@@ -2275,6 +2276,7 @@ export const ModelCandidateTestCheckSchema = z.object({
   latencyMs: z.number().min(0).optional(),
   detail: z.string(),
   remediation: z.string().nullable().optional(),
+  rawDetail: z.string().nullable().optional(),
 });
 
 export const ModelCandidateTestInputSchema = z.object({
@@ -2306,6 +2308,7 @@ export const ModelCandidateTestInputSchema = z.object({
   longContextMultiplier: z.number().min(1).max(20).optional(),
   lifecycleStatus: ModelLifecycleStatusSchema.optional(),
   complianceAcknowledged: z.boolean().optional(),
+  allowExisting: z.boolean().optional(),
   probePrompt: z.string().trim().min(1).max(4_000).optional(),
   maxOutputTokens: z.number().int().min(1).max(8_192).optional(),
 });
@@ -2482,6 +2485,8 @@ export const ModelGardenEnablementActionRequiredSchema = z.object({
   partnerServiceName: z.string().nullable().optional(),
   consoleEnableUrl: z.string().nullable().optional(),
   message: z.string().min(1),
+  triedLocations: z.array(z.string().min(1)).optional(),
+  rawDetail: z.string().nullable().optional(),
 });
 
 export const QuickActivateModelGardenResponseSchema = z.object({
@@ -2490,6 +2495,7 @@ export const QuickActivateModelGardenResponseSchema = z.object({
   model: ModelCatalogEntrySchema.optional(),
   probe: ModelCandidateTestResponseSchema,
   enablementActionRequired: ModelGardenEnablementActionRequiredSchema.nullable().optional(),
+  triedLocations: z.array(z.string().min(1)).optional(),
 });
 
 export const PromoteModelLifecycleInputSchema = z

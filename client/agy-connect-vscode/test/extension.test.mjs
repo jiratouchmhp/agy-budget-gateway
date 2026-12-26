@@ -5463,6 +5463,20 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       assert.ok(registeredProvider);
       registeredProvider.resolveWebviewView(fakeWebviewView);
 
+      // While disconnected, openPortalInBrowser routes to /connect?connect=ide&from=extension&editor=antigravity
+      const disconnectedPortalUrl = await ext.openPortalInBrowser(mockContext, {
+        allowInsecureLocalhost: true,
+      });
+      assert.equal(
+        disconnectedPortalUrl,
+        `http://127.0.0.1:${brokerPort}/connect?connect=ide&from=extension&editor=antigravity`,
+      );
+      assert.equal(
+        globalStateMap.get(ext.LAST_PORTAL_URL_STATE_KEY),
+        `http://127.0.0.1:${brokerPort}/me`,
+        'Prompted portal URL must be remembered in globalState',
+      );
+
       let pendingSnapshotHtml = '';
       const ok = await ext.handleSignInFromExtension(mockContext, {
         homeDir,
@@ -5508,13 +5522,20 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       assert.ok(fakeWebviewView.webview.html.includes('data-action="openTestTerminal"'));
       assert.ok(fakeWebviewView.webview.html.includes('data-action="copyTestCommand"'));
 
-      // Exercise openPortalInBrowser -> <portalUrl>/me?connect=ide&from=extension&editor=antigravity
+      // Exercise openPortalInBrowser while connected -> personal usage analytics on /me
       const portalUrl = await ext.openPortalInBrowser(mockContext, {
         allowInsecureLocalhost: true,
       });
+      assert.equal(portalUrl, `http://127.0.0.1:${brokerPort}/me`);
+
+      // Explicit connect mode rewrites /me -> /connect with IDE handoff query params
+      const connectPortalUrl = await ext.openPortalInBrowser(mockContext, {
+        allowInsecureLocalhost: true,
+        mode: 'connect',
+      });
       assert.equal(
-        portalUrl,
-        `http://127.0.0.1:${brokerPort}/me?connect=ide&from=extension&editor=antigravity`,
+        connectPortalUrl,
+        `http://127.0.0.1:${brokerPort}/connect?connect=ide&from=extension&editor=antigravity`,
       );
 
       // Exercise handleOpenTestTerminal & handleCopyTestCommand
@@ -5630,6 +5651,187 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       },
     );
     assert.equal(activeHtml.includes("You're connected"), false);
+  });
+
+  it('constrains 65+ char Cloud Run preconfiguredHost pill cleanly inside .empty-state with ellipsis and strict nonce CSP', () => {
+    const longHost = 'agy-control-plane-argolis-496840467055.asia-southeast1.run.app';
+    assert.ok(longHost.length >= 62, `Expected long Cloud Run hostname, got length ${longHost.length}`);
+    const extraLongHost = `enterprise-${longHost}`;
+    assert.ok(extraLongHost.length >= 65, `Expected 65+ char hostname, got length ${extraLongHost.length}`);
+
+    const nonce = 'LongHostPillNonce99';
+    const html = usageWebview.renderUsageWebviewHtml(null, {
+      nonce,
+      state: {
+        connected: false,
+        preconfiguredHost: extraLongHost,
+      },
+    });
+
+    // Strict nonce CSP with zero inline style= or on*= handlers
+    assert.ok(
+      html.includes(
+        `content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';"`,
+      ),
+    );
+    assert.equal(/\sstyle\s*=/i.test(html), false, 'Zero inline style= attributes allowed');
+    assert.equal(/<[a-z][^>]*\son[a-z]+\s*=\s*["']/i.test(html), false, 'Zero inline on*= attributes allowed');
+
+    // Containment CSS on .empty-state, .host-pill, and .host-pill-text
+    assert.match(html, /\.empty-state\s*\{[^}]*overflow:\s*hidden;[^}]*max-width:\s*100%;/s);
+    assert.match(
+      html,
+      /\.host-pill\s*\{[^}]*display:\s*inline-flex;[^}]*max-width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s,
+    );
+    assert.match(
+      html,
+      /\.host-pill-text\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;[^}]*min-width:\s*0;/s,
+    );
+
+    // Markup uses .host-pill + .host-pill-text + full tooltip title while preserving readable copy
+    assert.ok(html.includes(`class="pill pill-accent host-pill"`));
+    assert.ok(html.includes(`title="Pre-configured for ${extraLongHost}"`));
+    assert.ok(html.includes(`<span class="host-pill-text">Pre-configured for ${extraLongHost}</span>`));
+  });
+
+  it('aligns buildPortalConnectUrl, buildPortalUsageUrl, and webview openPortal/openConnectPortal with separated /connect and /me routes', async () => {
+    const openedUrls = [];
+    let webviewMessageHandler = null;
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'defaultPortalUrl') {
+              return 'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me';
+            }
+            return def;
+          },
+        }),
+      },
+      window: {
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: (_id, provider) => {
+          provider.resolveWebviewView({
+            webview: {
+              options: null,
+              html: '',
+              onDidReceiveMessage: (cb) => {
+                webviewMessageHandler = cb;
+              },
+            },
+            onDidDispose: () => {},
+          });
+          return { dispose() {} };
+        },
+        showErrorMessage: async () => undefined,
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => undefined,
+      },
+      commands: { registerCommand: () => ({ dispose() {} }) },
+      env: {
+        uriScheme: 'vscode',
+        openExternal: async (uri) => {
+          openedUrls.push(uri.toString());
+          return true;
+        },
+      },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    let ext;
+    try {
+      delete require.cache[extPath];
+      ext = require('../src/extension.js');
+
+      // Pure URL builder tests: /connect rewrite from /me, /, broker path, and subpath
+      assert.equal(
+        ext.buildPortalConnectUrl(
+          'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me',
+          'antigravity',
+        ),
+        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=antigravity',
+      );
+      assert.equal(
+        ext.buildPortalConnectUrl('https://portal.acme.dev/', 'vscode'),
+        'https://portal.acme.dev/connect?connect=ide&from=extension&editor=vscode',
+      );
+      assert.equal(
+        ext.buildPortalConnectUrl('https://portal.acme.dev/api/v1/broker', 'vscode'),
+        'https://portal.acme.dev/connect?connect=ide&from=extension&editor=vscode',
+      );
+      assert.equal(
+        ext.buildPortalConnectUrl('https://portal.acme.dev/agy/me/', 'vscode'),
+        'https://portal.acme.dev/agy/connect?connect=ide&from=extension&editor=vscode',
+      );
+
+      // Pure URL builder tests: /me rewrite from /connect, /, broker path, and strip transient connect params
+      assert.equal(
+        ext.buildPortalUsageUrl(
+          'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me',
+        ),
+        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me',
+      );
+      assert.equal(
+        ext.buildPortalUsageUrl(
+          'https://portal.acme.dev/connect?connect=ide&from=extension&editor=antigravity',
+        ),
+        'https://portal.acme.dev/me',
+      );
+      assert.equal(
+        ext.buildPortalUsageUrl('https://portal.acme.dev/'),
+        'https://portal.acme.dev/me',
+      );
+      assert.equal(
+        ext.buildPortalUsageUrl('https://portal.acme.dev/agy/connect'),
+        'https://portal.acme.dev/agy/me',
+      );
+
+      const mockContext = {
+        subscriptions: [],
+        secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
+        globalState: { get: () => undefined, update: async () => {} },
+      };
+      await ext.activate(mockContext);
+      assert.ok(webviewMessageHandler, 'Webview message handler must be registered');
+
+      // Disconnected openPortal opens /connect?... even when defaultPortalUrl ends with /me
+      webviewMessageHandler({ type: 'openPortal' });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(
+        openedUrls[0],
+        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=vscode',
+      );
+
+      // Explicit openConnectPortal also opens /connect?...
+      webviewMessageHandler({ type: 'openConnectPortal' });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(
+        openedUrls[1],
+        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/connect?connect=ide&from=extension&editor=vscode',
+      );
+
+      // Explicit usage mode opens /me directly
+      const usageTarget = await ext.openPortalInBrowser(mockContext, { mode: 'usage' });
+      assert.equal(
+        usageTarget,
+        'https://agy-control-plane-argolis-496840467055.asia-southeast1.run.app/me',
+      );
+    } finally {
+      if (ext) {
+        await ext.deactivate();
+      }
+      Module._load = origLoad;
+      delete require.cache[extPath];
+    }
   });
 });
 

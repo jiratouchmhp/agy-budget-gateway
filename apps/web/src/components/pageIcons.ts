@@ -7,6 +7,7 @@ import {
   Home,
   Inbox,
   KeyRound,
+  LaptopMinimal,
   ScrollText,
   Settings,
   ShieldCheck,
@@ -35,4 +36,5 @@ export const PAGE_ICONS: Record<PageId, LucideIcon> = {
   health: Activity,
   settings: Settings,
   me: Gauge,
+  connect: LaptopMinimal,
 };

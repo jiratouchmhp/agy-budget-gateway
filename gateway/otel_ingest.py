@@ -19,6 +19,7 @@ Security & Governance Invariants:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import datetime as dt
 import gzip
@@ -3711,12 +3712,260 @@ _SECRET_REDACTION_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_TRAILING_DOC_LINK_RE = re.compile(
+    r"""\s*(?:For more information(?:,\s*see)?|Learn more(?: at)?|More info(?:rmation)?|See(?: also)?|Refer to)\s*:?\s*(?:https?://\S*)?\.?\s*$""",
+    re.IGNORECASE,
+)
+_TRAILING_PARTIAL_URL_RE = re.compile(
+    r"""\s*(?:(?:for more information|learn more|see|visit|at|refer to)\s*:?\s*)?https?://\S*$""",
+    re.IGNORECASE,
+)
+_LITELLM_WRAPPER_PREFIX_RE = re.compile(
+    r"""^(?:litellm\.[A-Za-z0-9_]+:\s*)+(?:[A-Za-z0-9_]+Exception\s*[-:]\s*)?""",
+    re.IGNORECASE,
+)
+_PROVIDER_EXCEPTION_PREFIX_RE = re.compile(
+    r"""^(?:Vertex_aiException|OpenAIException|AnthropicException|BedrockException)\s*[-:]\s*""",
+    re.IGNORECASE,
+)
+_PY_BYTES_JSON_START_RE = re.compile(r"""(?<![A-Za-z0-9_])b(['"])(?=\s*[\[{])""")
+_JSON_MESSAGE_QUOTED_RE = re.compile(r'"message"\s*:\s*"((?:\\.|[^"\\])*)"')
+_JSON_MESSAGE_TRUNCATED_RE = re.compile(r'"message"\s*:\s*"((?:\\.|[^"\\])+)')
+_EMBEDDED_HTTP_CODE_RE = re.compile(r'"code"\s*:\s*(\d{3})\b')
+
+
+def _unescape_py_bytes_fragment(fragment: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        esc = m.group(1)
+        if esc == "n":
+            return "\n"
+        if esc == "r":
+            return "\r"
+        if esc == "t":
+            return "\t"
+        if esc == "'":
+            return "'"
+        if esc == '"':
+            return '"'
+        if esc == "\\":
+            return "\\"
+        return m.group(0)
+
+    return re.sub(r"\\([nrt'\"\\])", _repl, fragment)
+
+
+def _strip_doc_link_fluff(text: str, *, truncated: bool = False) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    stripped = _TRAILING_DOC_LINK_RE.sub("", cleaned).strip()
+    if stripped:
+        cleaned = stripped
+    if truncated:
+        no_url = _TRAILING_PARTIAL_URL_RE.sub("", cleaned).strip()
+        if no_url:
+            cleaned = no_url
+    return cleaned
+
+
+def _truncate_cleanly(text: str, max_len: int = 400) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 0:
+        return ""
+    head = cleaned[:max_len]
+
+    best_sentence_end = -1
+    for m in re.finditer(r"[.!?](?=\s|$)", head):
+        end_pos = m.end()
+        if end_pos == len(head) and len(cleaned) > max_len and not cleaned[max_len].isspace():
+            continue
+        best_sentence_end = end_pos
+    min_sentence_len = min(60, max(20, max_len // 3))
+    if best_sentence_end >= min_sentence_len:
+        candidate = _strip_doc_link_fluff(head[:best_sentence_end].strip())
+        if candidate:
+            return candidate
+
+    cut_mid_token = len(cleaned) > max_len and not cleaned[max_len].isspace()
+    work = head
+    if cut_mid_token:
+        ws = work.rfind(" ")
+        if ws > 20:
+            work = work[:ws]
+    work = _strip_doc_link_fluff(work, truncated=True)
+    work = work.rstrip(" ,;:-")
+    if not work:
+        return head.strip()
+    if work[-1] in ".!?":
+        return work[:max_len]
+    if len(work) + 3 <= max_len:
+        return f"{work}..."
+    ws2 = work[: max(1, max_len - 3)].rfind(" ")
+    if ws2 > 20:
+        trimmed = work[:ws2].rstrip(" ,;:-")
+        if trimmed:
+            return f"{trimmed}..."
+    return work[:max_len].strip()
+
+
+def _extract_json_error_message(obj: Any) -> Optional[str]:
+    if isinstance(obj, list):
+        for item in obj:
+            found = _extract_json_error_message(item)
+            if found:
+                return found
+        return None
+    if isinstance(obj, dict):
+        err = obj.get("error")
+        if isinstance(err, dict):
+            found = _extract_json_error_message(err)
+            if found:
+                return found
+        elif isinstance(err, str) and err.strip():
+            return err.strip()
+        for key in ("message", "detail", "error_description"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _extract_message_from_json_text(candidate: str) -> Tuple[Optional[str], bool]:
+    decoder = json.JSONDecoder()
+    for m_start in re.finditer(r"[\[{]", candidate):
+        try:
+            obj, _ = decoder.raw_decode(candidate, m_start.start())
+        except Exception:
+            continue
+        extracted = _extract_json_error_message(obj)
+        if extracted:
+            return extracted, False
+
+    m_msg = _JSON_MESSAGE_QUOTED_RE.search(candidate)
+    if m_msg:
+        raw_val = m_msg.group(1)
+        try:
+            decoded = json.loads(f'"{raw_val}"')
+            if isinstance(decoded, str) and decoded.strip():
+                return decoded.strip(), False
+        except Exception:
+            unesc = _unescape_py_bytes_fragment(raw_val).strip()
+            if unesc:
+                return unesc, False
+
+    m_trunc = _JSON_MESSAGE_TRUNCATED_RE.search(candidate)
+    if m_trunc:
+        raw_val = m_trunc.group(1)
+        unesc = _unescape_py_bytes_fragment(raw_val).strip()
+        if unesc:
+            return unesc, True
+
+    return None, False
+
+
+def _unwrap_py_bytes_json(text: str) -> Tuple[Optional[str], bool]:
+    m = _PY_BYTES_JSON_START_RE.search(text)
+    if not m:
+        return None, False
+    quote_char = m.group(1)
+    start = m.start()
+    content_start = m.end()
+    i = content_start
+    n = len(text)
+    end_quote: Optional[int] = None
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote_char:
+            end_quote = i
+            break
+        i += 1
+
+    if end_quote is not None:
+        lit = text[start : end_quote + 1]
+        lit_safe = lit.replace("\r", "\\r").replace("\n", "\\n")
+        decoded_text: Optional[str] = None
+        try:
+            val = ast.literal_eval(lit_safe)
+            if isinstance(val, bytes):
+                decoded_text = val.decode("utf-8", errors="replace")
+        except Exception:
+            decoded_text = _unescape_py_bytes_fragment(text[content_start:end_quote])
+
+        if decoded_text is not None:
+            # Handle hand-crafted fixtures with an unescaped quote inside the message
+            # when a later closing quote exists after a JSON closing bracket.
+            if not _extract_message_from_json_text(decoded_text)[0]:
+                later_q = text.rfind(quote_char)
+                if later_q > end_quote:
+                    wider = _unescape_py_bytes_fragment(text[content_start:later_q])
+                    if _extract_message_from_json_text(wider)[0]:
+                        return wider, False
+            return decoded_text, False
+
+    return _unescape_py_bytes_fragment(text[content_start:]), True
+
+
+def _extract_clean_upstream_error(raw_msg: str, max_len: int = 400) -> str:
+    """Extract a clean, human-readable message from raw LiteLLM / Vertex AI exceptions.
+
+    Unwraps Python byte-literal JSON bodies (e.g. `b'[{\\n "error": {"code": 404, "message": ...}}'`),
+    parses embedded JSON error payloads (with regex fallback for truncated payloads),
+    strips trailing documentation-link fluff, redacts secrets, and trims at clean
+    sentence/word boundaries without mid-URL slicing.
+    """
+    text = str(raw_msg or "").strip()
+    if not text:
+        return ""
+
+    extracted: Optional[str] = None
+    was_truncated = False
+
+    current = text
+    for _ in range(2):
+        unwrapped, bytes_trunc = _unwrap_py_bytes_json(current)
+        if unwrapped is not None:
+            was_truncated = was_truncated or bytes_trunc
+            msg, msg_trunc = _extract_message_from_json_text(unwrapped)
+            was_truncated = was_truncated or msg_trunc
+            if msg:
+                extracted = msg
+                current = msg
+                continue
+            extracted = unwrapped
+            break
+
+        msg, msg_trunc = _extract_message_from_json_text(current)
+        if msg:
+            was_truncated = was_truncated or msg_trunc
+            extracted = msg
+            current = msg
+            continue
+        break
+
+    result = extracted if extracted is not None else text
+    result = _LITELLM_WRAPPER_PREFIX_RE.sub("", result).strip()
+    result = _PROVIDER_EXCEPTION_PREFIX_RE.sub("", result).strip()
+
+    for rx, repl in _SECRET_REDACTION_PATTERNS:
+        result = rx.sub(repl, result)
+
+    result = re.sub(r"[\r\n\t]+", " ", result)
+    result = re.sub(r" {2,}", " ", result).strip()
+    result = _strip_doc_link_fluff(result, truncated=was_truncated)
+    return _truncate_cleanly(result, max_len=max_len)
+
+
 def _sanitize_error_message(raw: Any, max_len: int = 400) -> str:
     text = str(raw or "").strip()
     for rx, repl in _SECRET_REDACTION_PATTERNS:
         text = rx.sub(repl, text)
     text = re.sub(r"[\r\n\t]+", " ", text).strip()
-    return text[:max_len]
+    return _truncate_cleanly(text, max_len=max_len)
 
 
 def _get_expected_master_key() -> str:
@@ -4002,13 +4251,161 @@ def _classify_secret_manager_error(exc: Exception) -> Tuple[int, str, str, str]:
     )
 
 
-def _classify_probe_error(exc: Exception) -> Tuple[int, str, str, str]:
+_DEFAULT_VERTEX_FALLBACK_REGIONS: Tuple[str, ...] = (
+    "global",
+    "us-central1",
+    "us-east5",
+    "europe-west1",
+)
+_VERTEX_LOCATION_PATH_RE = re.compile(r"locations/([a-z0-9-]+)/publishers", re.IGNORECASE)
+_VERTEX_LOCATION_PROSE_RE = re.compile(
+    r"\b(?:vertex(?:\s+ai)?\s+)?(?:location|region)\s+['\"`]?([a-z]{2,}-[a-z0-9-]+|global)['\"`]?",
+    re.IGNORECASE,
+)
+_VERTEX_PUBLISHER_MODEL_RE = re.compile(
+    r"publishers/([a-z0-9_-]+)/models/([a-z0-9._@-]+)",
+    re.IGNORECASE,
+)
+_VERTEX_PARTNER_PUBLISHERS = frozenset({
+    "anthropic",
+    "mistral",
+    "mistralai",
+    "meta",
+    "deepseek",
+    "deepseek-ai",
+    "openai",
+    "xai",
+    "ai21",
+    "cohere",
+    "qwen",
+    "zai",
+    "zai-org",
+    "moonshot",
+    "minimax",
+})
+_VERTEX_PARTNER_NAME_RE = re.compile(
+    r"\b(?:anthropic|mistral(?:ai)?|meta|deepseek(?:-ai)?|openai|xai|"
+    r"claude-[a-z0-9._-]+|llama-?[0-9][a-z0-9._-]*|mistral-[a-z0-9._-]+|"
+    r"deepseek-[a-z0-9._-]+|grok-[a-z0-9._-]+)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_embedded_http_status(raw_msg: str) -> Optional[int]:
+    m = _EMBEDDED_HTTP_CODE_RE.search(raw_msg)
+    if not m:
+        return None
+    try:
+        code = int(m.group(1))
+    except ValueError:
+        return None
+    return code if 400 <= code <= 599 else None
+
+
+def _extract_vertex_location(msg_lower: str, location: Optional[str] = None) -> Optional[str]:
+    explicit = str(location or "").strip().lower()
+    if explicit:
+        return explicit
+    m_path = _VERTEX_LOCATION_PATH_RE.search(msg_lower)
+    if m_path:
+        return m_path.group(1).strip().lower()
+    m_prose = _VERTEX_LOCATION_PROSE_RE.search(msg_lower)
+    if m_prose:
+        return m_prose.group(1).strip().lower()
+    return None
+
+
+def _extract_vertex_publisher_and_model(msg_lower: str) -> Tuple[Optional[str], Optional[str]]:
+    m = _VERTEX_PUBLISHER_MODEL_RE.search(msg_lower)
+    if not m:
+        return None, None
+    pub = m.group(1).strip().lower()
+    model_slug = m.group(2).strip().rstrip(".")
+    return pub or None, model_slug or None
+
+
+def _is_vertex_partner_model(
+    msg_lower: str,
+    *,
+    provider: Optional[str] = None,
+    detected_publisher: Optional[str] = None,
+) -> bool:
+    if detected_publisher:
+        return detected_publisher != "google"
+    prov = str(provider or "").strip().lower()
+    if prov in _VERTEX_PARTNER_PUBLISHERS:
+        return True
+    if prov == "google":
+        return False
+    return bool(_VERTEX_PARTNER_NAME_RE.search(msg_lower))
+
+
+def _format_vertex_fallback_regions(tried_location: Optional[str]) -> str:
+    excluded = str(tried_location or "").strip().lower()
+    candidates = [r for r in _DEFAULT_VERTEX_FALLBACK_REGIONS if r != excluded][:3]
+    if not candidates:
+        candidates = ["us-central1", "us-east5"]
+    quoted = [f"'{r}'" for r in candidates]
+    if len(quoted) == 1:
+        return quoted[0]
+    if len(quoted) == 2:
+        return f"{quoted[0]} or {quoted[1]}"
+    return f"{', '.join(quoted[:-1])}, or {quoted[-1]}"
+
+
+def _infer_probe_provider(
+    *,
+    explicit_provider: Any = None,
+    model_name: str = "",
+    wire_protocol: str = "",
+    custom_llm_provider: Any = None,
+) -> Optional[str]:
+    prov = str(explicit_provider or "").strip().lower()
+    if prov and prov not in ("vertex", "vertex_ai", "vertex_ai_beta"):
+        return prov
+    m = str(model_name or "").strip().lower()
+    wp = str(wire_protocol or "").strip().lower()
+    if "/anthropic/" in m or "claude" in m or wp == "anthropic":
+        return "anthropic"
+    if "/mistral" in m or any(k in m for k in ("mistral", "codestral", "ministral", "pixtral", "mixtral")):
+        return "mistral"
+    if "/meta/" in m or "llama" in m:
+        return "meta"
+    if "deepseek" in m:
+        return "deepseek"
+    if "/xai/" in m or "grok" in m:
+        return "xai"
+    if "/openai/" in m or m.startswith("openai/") or "gpt-" in m:
+        return "openai"
+    if "/google/" in m or "gemini" in m or wp == "genai":
+        return "google"
+    if prov:
+        return prov
+    clp = str(custom_llm_provider or "").strip().lower()
+    return clp or None
+
+
+def _classify_probe_error(
+    exc: Exception,
+    location: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> Tuple[int, str, str, str]:
     """Classify an upstream probe exception into `(status_code, error_code, error_message, remediation)`."""
-    status = _extract_exc_http_status(exc)
-    exc_name = type(exc).__name__.lower()
     raw_msg = str(exc or "")
-    msg_lower = raw_msg.lower()
-    safe_msg = _sanitize_error_message(raw_msg) or f"Upstream error ({type(exc).__name__})"
+    status = _extract_exc_http_status(exc)
+    if status is None:
+        status = _extract_embedded_http_status(raw_msg)
+    exc_name = type(exc).__name__.lower()
+    cleaned_msg = _extract_clean_upstream_error(raw_msg)
+    safe_msg = cleaned_msg or f"Upstream error ({type(exc).__name__})"
+    msg_lower = f"{raw_msg}\n{cleaned_msg}".lower()
+    tried_location = _extract_vertex_location(msg_lower, location=location)
+    detected_publisher, detected_model_slug = _extract_vertex_publisher_and_model(msg_lower)
+    is_partner_model = _is_vertex_partner_model(
+        msg_lower,
+        provider=provider,
+        detected_publisher=detected_publisher,
+    )
 
     if (
         isinstance(exc, (TimeoutError, asyncio.TimeoutError))
@@ -4115,6 +4512,55 @@ def _classify_probe_error(exc: Exception) -> Tuple[int, str, str, str]:
             "Verify the Azure OpenAI deployment name, resource endpoint URL, and supported api_version (e.g. 2024-10-21).",
         )
 
+    is_vertex_404_no_access = (
+        (status == 404 or status is None)
+        and (
+            "was not found or your project does not have access to it" in msg_lower
+            or "was not found or your project doesn't have access to it" in msg_lower
+            or (
+                "not found" in msg_lower
+                and ("does not have access" in msg_lower or "doesn't have access" in msg_lower)
+                and (
+                    "publisher model" in msg_lower
+                    or "publishers/" in msg_lower
+                    or "vertex" in msg_lower
+                    or "aiplatform" in msg_lower
+                )
+            )
+        )
+    )
+    if is_vertex_404_no_access and is_partner_model:
+        fallback_regions = _format_vertex_fallback_regions(tried_location)
+        if detected_model_slug and tried_location:
+            access_msg = (
+                f"Vertex AI reported that this project does not have access to "
+                f"'{detected_model_slug}' in '{tried_location}' (or the model was not found in that region)."
+            )
+        elif tried_location:
+            access_msg = (
+                f"Vertex AI reported that this project does not have access to "
+                f"this model in '{tried_location}' (or the model was not found in that region)."
+            )
+        elif detected_model_slug:
+            access_msg = (
+                f"Vertex AI reported that this project does not have access to "
+                f"'{detected_model_slug}' in the selected region (or the model was not found there)."
+            )
+        else:
+            access_msg = (
+                "Vertex AI reported that this project does not have access to "
+                "this model in the selected region (or the model was not found there)."
+            )
+        return (
+            404,
+            "VERTEX_MODEL_ACCESS_UNAVAILABLE",
+            access_msg,
+            (
+                "Open Vertex AI Model Garden in Google Cloud Console to complete the model access "
+                f"or Marketplace agreement for this project, or try an alternate supported region such as {fallback_regions}."
+            ),
+        )
+
     if (
         ("not found" in msg_lower or "not supported" in msg_lower or "unsupported" in msg_lower)
         and (
@@ -4124,11 +4570,12 @@ def _classify_probe_error(exc: Exception) -> Tuple[int, str, str, str]:
             or "vertex" in msg_lower
         )
     ):
+        fallback_regions = _format_vertex_fallback_regions(tried_location)
         return (
             status or 404,
             "VERTEX_REGION_UNSUPPORTED",
             safe_msg,
-            "The model is not available in the selected Vertex AI region. Try 'global', 'us-central1', or 'us-east5'.",
+            f"The model is not available in the selected Vertex AI region. Try an alternate supported region such as {fallback_regions}.",
         )
 
     if (
@@ -5102,8 +5549,9 @@ def build_internal_ops_router(
             error_code: str,
             error_message: str,
             remediation: str,
+            raw_error: Optional[str] = None,
         ) -> Dict[str, Any]:
-            return {
+            payload: Dict[str, Any] = {
                 "ok": False,
                 "latencyMs": int(round((time.monotonic() - t0) * 1000.0)),
                 "statusCode": int(status_code),
@@ -5126,6 +5574,9 @@ def build_internal_ops_router(
                 "streamingVerified": False,
                 "streamVerified": False,
             }
+            if raw_error:
+                payload["rawError"] = _sanitize_error_message(raw_error)
+            return payload
 
         loop = asyncio.get_running_loop()
 
@@ -5242,6 +5693,24 @@ def build_internal_ops_router(
         ):
             call_params.pop(forbidden_key, None)
 
+        probe_vertex_location = (
+            str(
+                call_params.get("vertex_location")
+                or litellm_params.get("vertex_location")
+                or body.get("vertexLocation")
+                or body.get("vertex_location")
+                or ""
+            ).strip()
+            or None
+        )
+        probe_provider = _infer_probe_provider(
+            explicit_provider=body.get("provider") or litellm_params.get("provider"),
+            model_name=str(call_params.get("model") or litellm_params.get("model") or ""),
+            wire_protocol=wire_protocol,
+            custom_llm_provider=call_params.get("custom_llm_provider")
+            or litellm_params.get("custom_llm_provider"),
+        )
+
         # 4. Execute direct litellm.acompletion inside the Gateway worker (zero DB/budget/FinOps side effects)
         active_acompletion = acompletion_fn
         if active_acompletion is None:
@@ -5343,8 +5812,19 @@ def build_internal_ops_router(
                     think_t,
                 )
         except Exception as exc:
-            st, code, msg, rem = _classify_probe_error(exc)
-            return _fail(status_code=st, error_code=code, error_message=msg, remediation=rem)
+            st, code, msg, rem = _classify_probe_error(
+                exc,
+                location=probe_vertex_location,
+                provider=probe_provider,
+            )
+            raw_clean = _extract_clean_upstream_error(str(exc or ""))
+            return _fail(
+                status_code=st,
+                error_code=code,
+                error_message=msg,
+                remediation=rem,
+                raw_error=raw_clean if raw_clean and raw_clean != msg else None,
+            )
 
         return {
             "ok": True,

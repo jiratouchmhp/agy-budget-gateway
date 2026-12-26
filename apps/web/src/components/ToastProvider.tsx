@@ -28,6 +28,44 @@ const TOAST_LOOK: Record<ToastVariant, { icon: LucideIcon; tone: Tone }> = {
   info: { icon: Info, tone: 'blue' },
 };
 
+export function ToastCard({
+  toast,
+  onDismiss,
+}: {
+  toast: ToastItem;
+  onDismiss: (id: string) => void;
+}) {
+  const look = TOAST_LOOK[toast.variant];
+  return (
+    <motion.div
+      data-testid={`toast-${toast.variant}`}
+      initial={{ opacity: 0, y: 12, scale: 0.98 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: 8, scale: 0.98 }}
+      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+      className="pointer-events-auto flex items-start gap-3 overflow-hidden rounded-2xl border border-line bg-card p-3 shadow-[var(--shadow-popover)]"
+    >
+      <IconTile icon={look.icon} tone={look.tone} size="sm" />
+      <div className="min-w-0 flex-1 self-center">
+        <p className="text-small font-semibold break-words text-ink-primary">{toast.title}</p>
+        {toast.description ? (
+          <p className="mt-0.5 line-clamp-4 text-small leading-relaxed break-words [overflow-wrap:anywhere] text-ink-secondary">
+            {toast.description}
+          </p>
+        ) : null}
+      </div>
+      <button
+        type="button"
+        onClick={() => onDismiss(toast.id)}
+        aria-label="Dismiss notification"
+        className="relative grid size-7 shrink-0 place-items-center rounded-lg text-muted transition-colors before:absolute before:-inset-1.5 hover:bg-well hover:text-ink sm:before:hidden"
+      >
+        <X className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </motion.div>
+  );
+}
+
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -74,38 +112,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         )}
       >
         <AnimatePresence initial={false}>
-          {toasts.map((t) => {
-            const look = TOAST_LOOK[t.variant];
-            return (
-              <motion.div
-                key={t.id}
-                data-testid={`toast-${t.variant}`}
-                initial={{ opacity: 0, y: 12, scale: 0.98 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 8, scale: 0.98 }}
-                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                className="pointer-events-auto flex items-start gap-3 rounded-2xl border border-line bg-card p-3 shadow-[var(--shadow-popover)]"
-              >
-                <IconTile icon={look.icon} tone={look.tone} size="sm" />
-                <div className="min-w-0 flex-1 self-center">
-                  <p className="text-small font-semibold text-ink-primary">{t.title}</p>
-                  {t.description ? (
-                    <p className="mt-0.5 text-small leading-relaxed text-ink-secondary">
-                      {t.description}
-                    </p>
-                  ) : null}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => dismissToast(t.id)}
-                  aria-label="Dismiss notification"
-                  className="relative grid size-7 shrink-0 place-items-center rounded-lg text-muted transition-colors before:absolute before:-inset-1.5 hover:bg-well hover:text-ink sm:before:hidden"
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </motion.div>
-            );
-          })}
+          {toasts.map((t) => (
+            <ToastCard key={t.id} toast={t} onDismiss={dismissToast} />
+          ))}
         </AnimatePresence>
       </div>
     </ToastContext.Provider>

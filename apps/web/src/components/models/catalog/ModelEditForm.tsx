@@ -9,6 +9,7 @@ import {
   SAFE_HTTP_HEADER_NAME_REGEX,
   validateModelApiBaseUrl,
   type EffortLevel,
+  type ModelCandidateTestInput,
   type ModelCandidateTestResponse,
   type ModelCatalogEntry,
   type ModelDeploymentBackend,
@@ -141,6 +142,55 @@ function Field({ id, label, children }: { id: string; label: string; children: R
       {children}
     </div>
   );
+}
+
+/** Builds the candidate connection-check payload when editing an existing catalog model. */
+export function buildEditCandidateTestPayload(params: {
+  model: ModelCatalogEntry;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  deploymentBackend: ModelDeploymentBackend;
+  wireProtocol: ModelWireProtocol;
+  routingPatch: Partial<UpdateModelCatalogInput>;
+  input: string;
+  output: string;
+  cached: string;
+  thinking: string;
+  longFrom: string;
+  longTimes: string;
+}): ModelCandidateTestInput & { allowExisting: true } {
+  const { model, routingPatch } = params;
+  return {
+    modelId: model.modelId,
+    displayName: params.displayName.trim() || model.displayName,
+    provider: params.provider,
+    publisherId: routingPatch.publisherId ?? null,
+    tier: params.tier,
+    deploymentBackend: params.deploymentBackend,
+    wireProtocol: params.wireProtocol,
+    upstreamModelId: routingPatch.upstreamModelId ?? null,
+    vertexProject: routingPatch.vertexProject ?? null,
+    vertexLocation: routingPatch.vertexLocation ?? null,
+    vertexEndpointId: routingPatch.vertexEndpointId ?? null,
+    apiBase: routingPatch.apiBase ?? null,
+    apiVersion: routingPatch.apiVersion ?? null,
+    awsRegion: routingPatch.awsRegion ?? null,
+    extraHeaders: routingPatch.extraHeaders ?? null,
+    authHeaderName: routingPatch.authHeaderName ?? null,
+    authHeaderPrefix: routingPatch.authHeaderPrefix ?? null,
+    allowKeylessAuth: Boolean(routingPatch.allowKeylessAuth),
+    credentialId: routingPatch.credentialId ?? null,
+    ...(routingPatch.inlineApiKey ? { inlineApiKey: routingPatch.inlineApiKey } : {}),
+    inputUsdPer1m: Number(params.input) || 0,
+    outputUsdPer1m: Number(params.output) || 0,
+    cachedInputUsdPer1m: Number(params.cached) || 0,
+    thinkingOutputUsdPer1m: Number(params.thinking) || 0,
+    longContextThreshold: Math.round(Number(params.longFrom) || 1_000_000),
+    longContextMultiplier: Math.max(1, Number(params.longTimes) || 1),
+    allowExisting: true,
+    probePrompt: DEFAULT_TEST_PROMPT,
+  };
 }
 
 /** Everything about a model that an administrator can change, including connection & routing. */
@@ -459,33 +509,22 @@ export function ModelEditForm({
     setTesting(true);
     try {
       const res = await testCandidateModel({
-        modelId: model.modelId,
-        displayName: form.displayName.trim() || model.displayName,
-        provider: form.provider,
-        publisherId: routingPatch.publisherId ?? null,
-        tier: form.tier,
-        deploymentBackend: form.deploymentBackend,
-        wireProtocol: form.wireProtocol,
-        upstreamModelId: routingPatch.upstreamModelId ?? null,
-        vertexProject: routingPatch.vertexProject ?? null,
-        vertexLocation: routingPatch.vertexLocation ?? null,
-        vertexEndpointId: routingPatch.vertexEndpointId ?? null,
-        apiBase: routingPatch.apiBase ?? null,
-        apiVersion: routingPatch.apiVersion ?? null,
-        awsRegion: routingPatch.awsRegion ?? null,
-        extraHeaders: routingPatch.extraHeaders ?? null,
-        authHeaderName: routingPatch.authHeaderName ?? null,
-        authHeaderPrefix: routingPatch.authHeaderPrefix ?? null,
-        allowKeylessAuth: Boolean(routingPatch.allowKeylessAuth),
-        credentialId: routingPatch.credentialId ?? null,
-        ...(routingPatch.inlineApiKey ? { inlineApiKey: routingPatch.inlineApiKey } : {}),
-        inputUsdPer1m: Number(form.input) || 0,
-        outputUsdPer1m: Number(form.output) || 0,
-        cachedInputUsdPer1m: Number(form.cached) || 0,
-        thinkingOutputUsdPer1m: Number(form.thinking) || 0,
-        longContextThreshold: Math.round(Number(form.longFrom) || 1_000_000),
-        longContextMultiplier: Math.max(1, Number(form.longTimes) || 1),
-        probePrompt: DEFAULT_TEST_PROMPT,
+        ...buildEditCandidateTestPayload({
+          model,
+          displayName: form.displayName,
+          provider: form.provider,
+          tier: form.tier,
+          deploymentBackend: form.deploymentBackend,
+          wireProtocol: form.wireProtocol,
+          routingPatch,
+          input: form.input,
+          output: form.output,
+          cached: form.cached,
+          thinking: form.thinking,
+          longFrom: form.longFrom,
+          longTimes: form.longTimes,
+        }),
+        allowExisting: true,
       });
       setTestResult(res);
       setTestedSpec(routingFingerprint);

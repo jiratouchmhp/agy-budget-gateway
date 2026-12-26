@@ -1291,8 +1291,12 @@ export async function quickActivateModelGardenModel(
   );
 }
 
+export type TestCandidateModelPayload =
+  | (ModelCandidateTestInput & { allowExisting?: boolean })
+  | Record<string, unknown>;
+
 export async function testCandidateModel(
-  payload: ModelCandidateTestInput | Record<string, unknown>,
+  payload: TestCandidateModelPayload,
   options?: { signal?: AbortSignal },
 ): Promise<ModelCandidateTestResponse> {
   return requestJson<ModelCandidateTestResponse>('/api/v1/models/test-candidate', {

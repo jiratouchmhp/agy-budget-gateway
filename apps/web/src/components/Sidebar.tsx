@@ -139,8 +139,18 @@ function SidebarBody({
               </div>
             );
           })}
-          <div className="pt-3">
-            <MenuLink page="me" onNavigate={onNavigate} />
+          <div>
+            <p className="px-2.5 pt-[9px] pb-[3px] text-caption leading-5 font-medium text-muted">
+              Personal
+            </p>
+            <ul>
+              <li>
+                <MenuLink page="me" onNavigate={onNavigate} />
+              </li>
+              <li>
+                <MenuLink page="connect" onNavigate={onNavigate} />
+              </li>
+            </ul>
           </div>
         </div>
       </nav>
@@ -267,6 +277,7 @@ export function MobileTopBar({
   onSignOut,
   signingOut,
 }: ShellActions & { hasMenu: boolean; onOpenMenu: () => void }) {
+  const { route } = useRoute();
   const { inboxCounts } = useSession();
   const waiting = inboxCounts?.all ?? 0;
   return (
@@ -277,7 +288,7 @@ export function MobileTopBar({
         hasMenu && 'lg:hidden',
       )}
     >
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 items-center gap-2 sm:gap-4">
         {hasMenu ? (
           <button
             type="button"
@@ -291,6 +302,36 @@ export function MobileTopBar({
           </button>
         ) : null}
         <Brand to={hasMenu ? 'home' : 'me'} />
+        {!hasMenu ? (
+          <nav
+            aria-label="Personal"
+            data-testid="developer-top-nav"
+            className="flex shrink-0 items-center gap-1 rounded-xl bg-well p-1"
+          >
+            {(['me', 'connect'] as const).map((page) => {
+              const active = route.page === page;
+              const Icon = PAGE_ICONS[page];
+              return (
+                <Link
+                  key={page}
+                  to={{ page }}
+                  id={`top-nav-${page}`}
+                  data-testid={`top-nav-${page}`}
+                  aria-current={active ? 'page' : undefined}
+                  className={cn(
+                    'inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 py-1 text-small font-medium whitespace-nowrap transition-colors sm:px-3',
+                    active
+                      ? 'bg-card text-plot shadow-[var(--shadow-ledger)]'
+                      : 'text-mid hover:text-ink',
+                  )}
+                >
+                  <Icon className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{PAGES[page].label}</span>
+                </Link>
+              );
+            })}
+          </nav>
+        ) : null}
       </div>
       {hasMenu ? (
         waiting > 0 ? (

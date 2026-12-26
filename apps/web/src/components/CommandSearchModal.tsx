@@ -13,6 +13,7 @@ import { IconTile } from './ui/Chip';
 import { colorFor } from './ui/colors';
 import { Face, VendorMark } from './ui/Face';
 import { useClosingCopy } from './ui/motion';
+import { rememberScopedPerson } from './ui/ScopeBar';
 
 interface Result {
   id: string;
@@ -21,6 +22,7 @@ interface Result {
   aside?: string;
   mark: ReactNode;
   to: RouteInput;
+  onSelect?: () => void;
 }
 
 interface ResultGroup {
@@ -58,6 +60,8 @@ const PAGE_WORDS: Partial<Record<string, string>> = {
   'settings/notifications': 'slack teams email webhook telemetry',
   'settings/distribution': 'installer mdm extension',
   'settings/workstations': 'device broker mtls',
+  me: 'my usage personal budget spend quota',
+  connect: 'connect tools install setup extension vsix ide vscode antigravity cli devices keys',
 };
 
 function unitMark(id: string): ReactNode {
@@ -127,7 +131,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
     const has = (...parts: Array<string | null | undefined>) =>
       parts.some((p) => p?.toLowerCase().includes(q));
 
-    const pageIds: PageId[] = [...MENU.flatMap((g) => g.pages), 'me'];
+    const pageIds: PageId[] = [...MENU.flatMap((g) => g.pages), 'me', 'connect'];
     const pages = pageIds
       .filter((p) => canOpenPage(p, access))
       .flatMap<Result>((page) => {
@@ -189,6 +193,17 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
           mark: <Face name={u.displayName} size={28} />,
           aside: formatSpendPrecise(u.monthlySpendUsd),
           to: { page: 'costs' as const, params: { scopeType: 'user', scopeId: u.userId } },
+          onSelect: () =>
+            rememberScopedPerson({
+              userId: u.userId,
+              displayName: u.displayName,
+              email: u.email,
+              orgId: u.orgId,
+              buId: u.buId,
+              buName: u.buName,
+              teamId: u.teamId,
+              teamName: u.teamName,
+            }),
         })),
       },
       { label: 'Teams and units', results: canSearchPeople ? scopes.slice(0, MAX_PER_GROUP) : [] },
@@ -244,6 +259,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
 
   function choose(result: Result | undefined) {
     if (!result) return;
+    result.onSelect?.();
     onClose();
     navigate(result.to);
   }

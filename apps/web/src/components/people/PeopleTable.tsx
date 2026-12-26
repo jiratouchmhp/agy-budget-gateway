@@ -1,7 +1,8 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
 import { resolvePersonBudgetStatus, type BudgetStatus } from '@agy/shared';
 import { ArrowDownRight, Ban, Check, KeyRound, Shield, ShieldCheck, type LucideIcon } from 'lucide-react';
 import { getSeries } from '../../api/series';
+import { routeHref } from '../../routes';
 import { cn } from '../../utils/cn';
 import { formatRoleLabel, formatUsdSubtitle } from '../../utils/format';
 import { describeParentCap, formatCapMoney, usedPercent, type DirectoryPerson } from '../budgets/budgetsUtils';
@@ -11,6 +12,7 @@ import { colorFor, useColorVersion } from '../ui/colors';
 import { Face } from '../ui/Face';
 import { MenuButton, type MenuItem } from '../ui/Menu';
 import { Skeleton } from '../ui/Page';
+import { rememberScopedPerson } from '../ui/ScopeBar';
 import { Table, Th } from '../ui/Table';
 import type { Tone } from '../ui/tones';
 import { Sparkline, formatMoney, formatPercentWhole } from '../viz';
@@ -127,6 +129,27 @@ export interface PeopleSelection {
   none: boolean;
 }
 
+function openPersonDeepDive(e: MouseEvent<HTMLAnchorElement>, person: DirectoryPerson) {
+  rememberScopedPerson({
+    userId: person.userId,
+    displayName: person.displayName,
+    email: person.email,
+    orgId: person.orgId,
+    buId: person.buId,
+    buName: person.buName,
+    teamId: person.teamId,
+    teamName: person.teamName,
+  });
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+    return;
+  }
+  e.preventDefault();
+  const href = routeHref({ page: 'costs', params: { scopeType: 'user', scopeId: person.userId } });
+  window.history.pushState({}, '', href);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+  window.scrollTo?.(0, 0);
+}
+
 /** One page of people: their team, spend per day, personal cap and status. */
 export function PeopleTable({
   people,
@@ -239,7 +262,14 @@ export function PeopleTable({
                   <Face name={p.displayName} />
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <p className="font-semibold text-ink">{p.displayName}</p>
+                      <a
+                        href={routeHref({ page: 'costs', params: { scopeType: 'user', scopeId: p.userId } })}
+                        data-testid={`people-inspect-link-${p.userId}`}
+                        onClick={(e) => openPersonDeepDive(e, p)}
+                        className="font-semibold text-ink underline-offset-2 transition-colors hover:text-plot hover:underline"
+                      >
+                        {p.displayName}
+                      </a>
                       {postureMeta ? (
                         <Chip
                           tone={postureMeta.tone}

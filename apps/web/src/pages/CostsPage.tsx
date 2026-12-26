@@ -29,17 +29,21 @@ import { FilterPill } from '../components/costs/parts';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
 import { LoadError, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
+import { PersonScopeBanner } from '../components/ui/PersonScopeBanner';
 import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { useRoute } from '../router';
 import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 export function CostsPage() {
-  const { route, setParams } = useRoute();
+  const { route, navigate, setParams } = useRoute();
   const { access, can, capabilities, treeError, reloadTree } = useSession();
   const scope = useScope();
   const period = usePeriod();
-  const views = useMemo(() => allowedViews('costs', access), [access]);
+  const views = useMemo(() => {
+    const base = allowedViews('costs', access);
+    return scope?.scopeType === 'user' ? base.filter((v) => v.id !== 'people') : base;
+  }, [access, scope?.scopeType]);
   const view = resolveActiveView(route, views, 'overview');
 
   const [resolvedScopeName, setResolvedScopeName] = useState<string | null>(null);
@@ -56,6 +60,13 @@ export function CostsPage() {
       setResolvedScopeName(null);
     }
   }, [scope?.scopeType, scope?.scopeId]);
+
+  // Redirect away from the redundant People sub-tab when drilled down to a single person.
+  useEffect(() => {
+    if (scope?.scopeType === 'user' && route.view === 'people') {
+      navigate({ page: 'costs', view: 'overview', params: route.params }, { replace: true });
+    }
+  }, [scope?.scopeType, route.view, route.params, navigate]);
 
   // Fetch model catalog once so provider filters and model display names stay dynamic.
   useEffect(() => {
@@ -281,6 +292,8 @@ export function CostsPage() {
           </>
         }
       />
+
+      <PersonScopeBanner personName={resolvedScopeName} />
 
       <ViewTabs
         page="costs"

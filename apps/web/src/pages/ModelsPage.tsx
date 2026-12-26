@@ -6,6 +6,7 @@ import { ModelTest } from '../components/models/ModelTest';
 import { ProviderKeys } from '../components/models/ProviderKeys';
 import { ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
+import { PersonScopeBanner } from '../components/ui/PersonScopeBanner';
 import { useScope } from '../components/ui/ScopeBar';
 import { Link, useRoute } from '../router';
 import { activeView, allowedViews, resolveActiveView } from '../routes';
@@ -96,6 +97,7 @@ export function ModelsPage() {
               : null
         }
       />
+      {effectiveView === 'catalog' ? <PersonScopeBanner personName={resolvedScopeName} /> : null}
       <ViewTabs page="models" views={views} active={effectiveView} />
       {effectiveView === 'garden' ? (
         <ModelGardenBrowser />

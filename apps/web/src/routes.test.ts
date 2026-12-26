@@ -134,6 +134,11 @@ describe('parseRoute and routeHref round-trips', () => {
       view: null,
       params: { connect: 'ide', from: 'extension', editor: 'vscode' },
     });
+    expect(parseRoute('/connect', '?connect=ide&from=extension&editor=vscode')).toEqual({
+      page: 'connect',
+      view: null,
+      params: { connect: 'ide', from: 'extension', editor: 'vscode' },
+    });
   });
 
   it('falls back to the default view when an unknown view segment is given', () => {
@@ -301,7 +306,8 @@ describe('translateOldAddress legacy URL compatibility', () => {
 });
 
 describe('withStickyScope', () => {
-  it('carries month, scopeType, and scopeId between FinOps scoped pages', () => {
+  it('carries month, scopeType, and scopeId between FinOps and Models scoped pages', () => {
+    expect(SCOPED_PAGES.has('models')).toBe(true);
     const from = normalizeRoute({
       page: 'costs',
       params: { month: '2026-11', scopeType: 'bu', scopeId: 'bu-1', range: '30d' },
@@ -344,9 +350,9 @@ describe('role access rules, views, and start pages', () => {
       expect(canOpenPage(page, ctx('org_admin'))).toBe(true);
     }
 
-    // Developer only sees /me
+    // Developer sees /me and /connect
     for (const page of ALL_PAGES) {
-      expect(canOpenPage(page, ctx('developer'))).toBe(page === 'me');
+      expect(canOpenPage(page, ctx('developer'))).toBe(page === 'me' || page === 'connect');
     }
 
     // Security auditor cannot open FinOps optimization/budgets/people/models/guardrails/settings
@@ -362,7 +368,7 @@ describe('role access rules, views, and start pages', () => {
     ] as PageId[]) {
       expect(canOpenPage(blocked, ctx('security_auditor'))).toBe(false);
     }
-    for (const allowed of ['inbox', 'audit', 'health', 'access', 'costs', 'me'] as PageId[]) {
+    for (const allowed of ['inbox', 'audit', 'health', 'access', 'costs', 'me', 'connect'] as PageId[]) {
       expect(canOpenPage(allowed, ctx('security_auditor'))).toBe(true);
     }
 

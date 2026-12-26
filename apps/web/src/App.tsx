@@ -68,6 +68,9 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ de
 const DeveloperPortalPage = lazy(() =>
   import('./pages/DeveloperPortalPage').then((m) => ({ default: m.DeveloperPortalPage })),
 );
+const ConnectToolsPage = lazy(() =>
+  import('./pages/ConnectToolsPage').then((m) => ({ default: m.ConnectToolsPage })),
+);
 const OnboardingWizardPage = lazy(() =>
   import('./pages/OnboardingWizardPage').then((m) => ({ default: m.OnboardingWizardPage })),
 );
@@ -124,6 +127,8 @@ function PageOutlet({ page }: { page: Route['page'] }) {
       return <SettingsPage />;
     case 'me':
       return <DeveloperPortalPage />;
+    case 'connect':
+      return <ConnectToolsPage />;
   }
 }
 

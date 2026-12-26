@@ -5,12 +5,14 @@ import type { Redis } from 'ioredis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   EnableModelGardenModelResponseSchema,
+  ModelCandidateTestResponseSchema,
   ModelGardenDiscoveryResponseSchema,
   ModelGardenModelStatusResponseSchema,
   OpsCapabilitiesSchema,
   QuickActivateModelGardenResponseSchema,
   type AdminAuditEvent,
   type EnableModelGardenModelResponse,
+  type ModelCandidateTestResponse,
   type ModelCatalogEntry,
   type ModelGardenDiscoveryResponse,
   type ModelGardenModelStatusResponse,
@@ -23,9 +25,11 @@ import { LiteLlmClient, type FetchImpl } from '../services/litellmClient.js';
 import {
   CURATED_MODEL_GARDEN_PRESETS,
   classifyProbeError,
+  cleanUpstreamProbeDetail,
   clearModelGardenDiscoveryCache,
   computeCandidateSpecFingerprint,
   enableModelGardenModel,
+  extractEnablementActionFromProbe,
   inferTierFromModelSlug,
 } from '../services/modelOnboardingService.js';
 
@@ -1393,6 +1397,487 @@ describe('Dynamic Vertex AI Model Garden MaaS Discovery, 1-Click Enablement & Qu
         wireProtocol: 'openai',
       });
       expect(fpA).not.toBe(fpB);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // =========================================================================
+  // 7. Clean Upstream Error Parsing, dataSharing=true Detection, 404 Partner
+  //    Access Region Retry, and allowExisting on test-candidate
+  // =========================================================================
+
+  it('detects dataSharing=true inside consoleEnableUrl for GA Anthropic models during discovery', async () => {
+    process.env.GCP_PROJECT_ID = TEST_PROJECT;
+    process.env.GCP_REGION = 'us-central1';
+
+    const gcpFetchImpl: FetchImpl = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('metadata.google.internal')) {
+        return jsonResponse({ access_token: 'mock-adc-token' });
+      }
+      if (url.includes('/v1beta1/publishers/*/models')) {
+        if (url.startsWith('https://aiplatform.googleapis.com/')) {
+          return jsonResponse({
+            publisherModels: [
+              {
+                name: 'publishers/anthropic/models/claude-sonnet-5-6',
+                displayName: 'Claude Sonnet 5.6',
+                launchStage: 'GA',
+                supportedActions: {
+                  openGenerationAiStudio: {},
+                  requestAccess: {
+                    references: {
+                      enable: {
+                        uri: 'https://console.cloud.google.com/vertex-ai/publishers/anthropic/model-garden/claude-sonnet-5-6?service=anthropic-936.cloudpartnerservices.goog&dataSharing=true',
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          });
+        }
+        return jsonResponse({ publisherModels: [] });
+      }
+      if (url.includes('serviceusage.googleapis.com')) {
+        return jsonResponse({
+          services: [
+            {
+              name: 'projects/123/services/anthropic-936.cloudpartnerservices.goog',
+              config: { name: 'anthropic-936.cloudpartnerservices.goog' },
+            },
+          ],
+        });
+      }
+      if (url.includes('/endpoints')) {
+        return jsonResponse({ endpoints: [] });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const dbPath = makeTempDb('agy-mg-datasharing-url-');
+    const { app } = await buildApp(
+      {
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        redisUrl: '',
+        litellmInternalUrl: '',
+        sqlitePath: dbPath,
+        authMode: 'gcp_identity',
+        trustIapHeaders: true,
+        seedMode: 'bootstrap',
+        bootstrapAdminEmail: 'priya.nair@acme-fin.internal',
+      },
+      { oidcFetchImpl: gcpFetchImpl },
+    );
+
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/v1/models/discover-model-garden?projectId=${TEST_PROJECT}&refresh=true`,
+        headers: ORG_ADMIN_HEADERS,
+      });
+      expect(res.statusCode).toBe(200);
+      const body = ModelGardenDiscoveryResponseSchema.parse(
+        res.json(),
+      ) as ModelGardenDiscoveryResponse;
+      const sonnet = body.presets.find((p) => p.modelId === 'claude-sonnet-5-6');
+      expect(sonnet).toBeDefined();
+      expect(sonnet?.launchStage).toBe('GA');
+      expect(sonnet?.requiresDataSharingProvider).toBe('ANTHROPIC');
+      expect(sonnet?.consoleEnableUrl).toContain('dataSharing=true');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('cleans raw Python bytes / Vertex_aiException errors, classifies 404 partner access errors as VERTEX_MODEL_ACCESS_UNAVAILABLE, and never recommends already-tried regions', () => {
+    const rawTruncatedVertexErr =
+      "litellm.NotFoundError: Vertex_aiException - b'[{\\n  \"error\": {\\n    \"code\": 404,\\n    \"message\": \"Publisher Model `projects/demo-maas-project/locations/global/publishers/anthropic/models/claude-sonnet-5-6` was not found or your project does not have access to it. Please ensure that model is enabled in Model Garden. For more information, see https://docs.clo";
+
+    const cleaned = cleanUpstreamProbeDetail(rawTruncatedVertexErr);
+    expect(cleaned).not.toContain("b'[");
+    expect(cleaned).not.toContain('Vertex_aiException');
+    expect(cleaned).not.toContain('https://docs.clo');
+    expect(cleaned).toContain(
+      'Publisher Model `projects/demo-maas-project/locations/global/publishers/anthropic/models/claude-sonnet-5-6` was not found or your project does not have access to it.',
+    );
+
+    // Partner 404 classifies as VERTEX_MODEL_ACCESS_UNAVAILABLE and excludes 'global'
+    const partner404 = classifyProbeError({
+      httpStatus: 404,
+      errorMessage: rawTruncatedVertexErr,
+      deploymentBackend: 'vertex_model_garden_maas',
+      provider: 'anthropic',
+      publisher: 'anthropic',
+      triedLocations: ['global'],
+    });
+    expect(partner404.code).toBe('VERTEX_MODEL_ACCESS_UNAVAILABLE');
+    expect(partner404.remediation).not.toContain("'global'");
+    expect(partner404.remediation).toContain("'us-central1'");
+
+    // When both global and us-central1 were tried, neither is suggested
+    const bothTried = classifyProbeError({
+      httpStatus: 404,
+      errorCode: 'VERTEX_REGION_UNSUPPORTED',
+      errorMessage: rawTruncatedVertexErr,
+      gatewayRemediation: "Try 'global' or 'us-central1'.",
+      deploymentBackend: 'vertex_model_garden_maas',
+      provider: 'anthropic',
+      publisher: 'anthropic',
+      triedLocations: ['global', 'us-central1'],
+    });
+    expect(bothTried.code).toBe('VERTEX_MODEL_ACCESS_UNAVAILABLE');
+    expect(bothTried.remediation).not.toContain("'global'");
+    expect(bothTried.remediation).not.toContain("'us-central1'");
+    expect(bothTried.remediation).toContain("'us-east5'");
+
+    // 1P Google model 404 stays VERTEX_REGION_UNSUPPORTED and excludes parsed tried region
+    const google404 = classifyProbeError({
+      httpStatus: 404,
+      errorMessage:
+        'Publisher Model `projects/demo/locations/global/publishers/google/models/gemini-4-neon` was not found or your project does not have access to it.',
+      deploymentBackend: 'vertex_model_garden_maas',
+      provider: 'google',
+      publisher: 'google',
+    });
+    expect(google404.code).toBe('VERTEX_REGION_UNSUPPORTED');
+    expect(google404.remediation).not.toContain("'global'");
+
+    // extractEnablementActionFromProbe returns structured VERTEX_MODEL_ACCESS_UNAVAILABLE with clean message
+    const consoleUrl =
+      'https://console.cloud.google.com/vertex-ai/publishers/anthropic/model-garden/claude-sonnet-5-6?service=anthropic-936.cloudpartnerservices.goog&project=demo-maas-project';
+    const syntheticProbe: ModelCandidateTestResponse = {
+      ok: false,
+      preFlightStatus: 'failed',
+      canPublish: false,
+      verificationToken: null,
+      verificationExpiresAt: null,
+      specFingerprint: 'fp-test',
+      testedAt: new Date().toISOString(),
+      totalLatencyMs: 120,
+      completedChecks: 4,
+      totalChecks: 5,
+      checks: [
+        {
+          id: 'live_inference_smoke_test',
+          label: 'Live Inference Smoke Test',
+          severity: 'critical',
+          status: 'fail',
+          detail: `Through-Gateway anthropic probe failed (HTTP 404, VERTEX_MODEL_ACCESS_UNAVAILABLE): ${rawTruncatedVertexErr}`,
+          remediation: bothTried.remediation,
+          rawDetail: rawTruncatedVertexErr,
+        },
+      ],
+      detectedWireProtocol: 'anthropic',
+      egressBoundary: 'in_perimeter_gcp',
+      billingReconciliation: 'gcp_billing_export',
+    };
+    const action = extractEnablementActionFromProbe(syntheticProbe, {
+      publisher: 'anthropic',
+      modelSlug: 'claude-sonnet-5-6',
+      projectId: 'demo-maas-project',
+      partnerServiceName: 'anthropic-936.cloudpartnerservices.goog',
+      consoleEnableUrl: consoleUrl,
+      triedLocations: ['global', 'us-central1'],
+      supportedLocations: ['global', 'us-central1'],
+    });
+    expect(action).not.toBeNull();
+    expect(action?.code).toBe('VERTEX_MODEL_ACCESS_UNAVAILABLE');
+    expect(action?.consoleEnableUrl).toBe(consoleUrl);
+    expect(action?.triedLocations).toEqual(['global', 'us-central1']);
+    expect(action?.message).toContain("'global' and 'us-central1'");
+    expect(action?.message).toContain('Google Cloud Console');
+    expect(action?.message).not.toContain("b'[");
+    expect(action?.message).not.toContain('Vertex_aiException');
+    expect(action?.message).not.toContain('https://docs.clo');
+    expect(action?.rawDetail).toBe(rawTruncatedVertexErr);
+  });
+
+  it('quick-activate retries alternate supportedLocation once on 404 partner access error, returning VERTEX_MODEL_ACCESS_UNAVAILABLE when both fail and activating on alternate region when retry succeeds', async () => {
+    process.env.GCP_PROJECT_ID = TEST_PROJECT;
+    process.env.GCP_REGION = 'us-central1';
+
+    let allowUsCentral1 = false;
+    const probedLocations: string[] = [];
+    const registeredInLiteLlm: Array<Record<string, unknown>> = [];
+    const expectedConsoleUrl = `https://console.cloud.google.com/vertex-ai/publishers/anthropic/model-garden/claude-sonnet-5-6?service=anthropic-936.cloudpartnerservices.goog&dataSharing=true&project=${TEST_PROJECT}`;
+
+    const mockLiteLlmFetch: FetchImpl = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      const parsedBody = bodyStr ? (JSON.parse(bodyStr) as Record<string, unknown>) : {};
+
+      if (url.endsWith('/model/info')) {
+        return jsonResponse({
+          data: [
+            {
+              model_name: 'gemini-4-hydrogen',
+              litellm_params: { model: 'vertex_ai/gemini-4-hydrogen' },
+              model_info: { id: 'db-hydrogen', db_model: true },
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/v1/models')) {
+        return jsonResponse({ data: [{ id: 'gemini-4-hydrogen' }] });
+      }
+      if (url.endsWith('/agy-internal/pricing-hints')) {
+        return jsonResponse({ ok: true, hints: {} });
+      }
+      if (url.endsWith('/agy-internal/model-probe')) {
+        const params = (parsedBody.litellmParams ?? {}) as Record<string, unknown>;
+        const loc = String(params.vertex_location ?? 'global');
+        probedLocations.push(loc);
+
+        if (allowUsCentral1 && loc === 'us-central1') {
+          return jsonResponse({
+            ok: true,
+            httpStatus: 200,
+            latencyMs: 118,
+            responseText: 'OK — Claude Sonnet 5.6 in us-central1.',
+            modelVersion: 'vertex_ai/claude-sonnet-5-6',
+            usageMetadata: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 8, thinkingTokens: 0 },
+            streamVerified: true,
+          });
+        }
+
+        const rawVertex404 = `litellm.NotFoundError: Vertex_aiException - b'[{\\n  "error": {\\n    "code": 404,\\n    "message": "Publisher Model \`projects/${TEST_PROJECT}/locations/${loc}/publishers/anthropic/models/claude-sonnet-5-6\` was not found or your project does not have access to it. For more information, see https://docs.clo`;
+        return jsonResponse({
+          ok: false,
+          httpStatus: 404,
+          latencyMs: 75,
+          responseText: '',
+          modelVersion: null,
+          usageMetadata: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, thinkingTokens: 0 },
+          errorCode: 'VERTEX_REGION_UNSUPPORTED',
+          errorMessage: rawVertex404,
+          remediation: "Try 'global' or 'us-central1'.",
+        });
+      }
+      if (url.endsWith('/model/new')) {
+        registeredInLiteLlm.push(parsedBody);
+        return jsonResponse({ model_info: { id: `litellm-db-${registeredInLiteLlm.length}` } });
+      }
+      if (url.endsWith('/agy-internal/cache-invalidate')) {
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const gcpFetchImpl: FetchImpl = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('metadata.google.internal')) {
+        return jsonResponse({ access_token: 'mock-adc-token' });
+      }
+      if (url.includes('/v1beta1/publishers/*/models')) {
+        return jsonResponse({
+          publisherModels: [
+            {
+              name: 'publishers/anthropic/models/claude-sonnet-5-6',
+              displayName: 'Claude Sonnet 5.6',
+              launchStage: 'GA',
+              supportedActions: {
+                openGenerationAiStudio: {},
+                requestAccess: {
+                  references: {
+                    enable: {
+                      uri: 'https://console.cloud.google.com/vertex-ai/publishers/anthropic/model-garden/claude-sonnet-5-6?service=anthropic-936.cloudpartnerservices.goog&dataSharing=true',
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('serviceusage.googleapis.com')) {
+        return jsonResponse({
+          services: [
+            {
+              name: 'projects/123/services/anthropic-936.cloudpartnerservices.goog',
+              config: { name: 'anthropic-936.cloudpartnerservices.goog' },
+            },
+          ],
+        });
+      }
+      if (url.includes('/endpoints')) {
+        return jsonResponse({ endpoints: [] });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const mockRedis = createMockRedis();
+    const litellmClient = new LiteLlmClient(
+      loadConfig({
+        nodeEnv: 'test',
+        litellmInternalUrl: LITELLM_URL,
+        litellmMasterKey: LITELLM_MASTER_KEY,
+      }),
+      { fetchImpl: mockLiteLlmFetch },
+    );
+
+    const dbPath = makeTempDb('agy-mg-404-retry-');
+    const { app, services } = await buildApp(
+      {
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        redisUrl: '',
+        litellmInternalUrl: LITELLM_URL,
+        litellmMasterKey: LITELLM_MASTER_KEY,
+        sqlitePath: dbPath,
+        authMode: 'gcp_identity',
+        trustIapHeaders: true,
+        seedMode: 'bootstrap',
+        bootstrapAdminEmail: 'priya.nair@acme-fin.internal',
+      },
+      { oidcFetchImpl: gcpFetchImpl, litellmClient, redisClient: mockRedis.redis },
+    );
+
+    try {
+      // 1. Both global and us-central1 return 404 -> retries alternate region once, returns structured action
+      const failRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/models/model-garden/quick-activate',
+        headers: ORG_ADMIN_HEADERS,
+        payload: {
+          publisher: 'anthropic',
+          modelSlug: 'claude-sonnet-5-6',
+          location: 'global',
+        },
+      });
+      expect(failRes.statusCode).toBe(200);
+      const failBody = QuickActivateModelGardenResponseSchema.parse(
+        failRes.json(),
+      ) as QuickActivateModelGardenResponse;
+
+      expect(probedLocations).toEqual(['global', 'us-central1']);
+      expect(failBody.ok).toBe(false);
+      expect(failBody.activated).toBe(false);
+      expect(failBody.triedLocations).toEqual(['global', 'us-central1']);
+      expect(failBody.enablementActionRequired?.code).toBe('VERTEX_MODEL_ACCESS_UNAVAILABLE');
+      expect(failBody.enablementActionRequired?.consoleEnableUrl).toBe(expectedConsoleUrl);
+      expect(failBody.enablementActionRequired?.triedLocations).toEqual(['global', 'us-central1']);
+      expect(failBody.enablementActionRequired?.message).toContain("'global' and 'us-central1'");
+      expect(failBody.enablementActionRequired?.message).not.toContain("b'[");
+      expect(failBody.enablementActionRequired?.message).not.toContain('Vertex_aiException');
+      expect(failBody.enablementActionRequired?.message).not.toContain('https://docs.clo');
+
+      const liveCheck = failBody.probe.checks.find((c) => c.id === 'live_inference_smoke_test');
+      expect(liveCheck?.detail).not.toContain("b'[");
+      expect(liveCheck?.detail).not.toContain('Vertex_aiException');
+      expect(liveCheck?.remediation).not.toContain("'global'");
+      expect(liveCheck?.remediation).not.toContain("'us-central1'");
+      expect(await services.repo.getModel('claude-sonnet-5-6')).toBeNull();
+
+      // 2. When global fails with 404 but alternate region us-central1 passes -> activates on us-central1!
+      probedLocations.length = 0;
+      allowUsCentral1 = true;
+      const retrySuccessRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/models/model-garden/quick-activate',
+        headers: ORG_ADMIN_HEADERS,
+        payload: {
+          publisher: 'anthropic',
+          modelSlug: 'claude-sonnet-5-6',
+          location: 'global',
+        },
+      });
+      expect(retrySuccessRes.statusCode).toBe(200);
+      const retrySuccessBody = QuickActivateModelGardenResponseSchema.parse(
+        retrySuccessRes.json(),
+      ) as QuickActivateModelGardenResponse;
+
+      expect(probedLocations).toEqual(['global', 'us-central1']);
+      expect(retrySuccessBody.ok).toBe(true);
+      expect(retrySuccessBody.activated).toBe(true);
+      expect(retrySuccessBody.triedLocations).toEqual(['global', 'us-central1']);
+      expect(retrySuccessBody.enablementActionRequired).toBeNull();
+      expect(retrySuccessBody.model?.vertexLocation).toBe('us-central1');
+      expect(registeredInLiteLlm).toHaveLength(1);
+      expect((registeredInLiteLlm[0].litellm_params as Record<string, unknown>).vertex_location).toBe(
+        'us-central1',
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('POST /api/v1/models/test-candidate honors allowExisting: true on an existing ACTIVE model and returns the clearer duplicate-ID message when omitted', async () => {
+    process.env.GCP_PROJECT_ID = TEST_PROJECT;
+    process.env.GCP_REGION = 'us-central1';
+
+    const dbPath = makeTempDb('agy-test-candidate-allow-existing-');
+    const { app, services } = await buildApp({
+      nodeEnv: 'test',
+      logLevel: 'silent',
+      databaseUrl: '',
+      redisUrl: '',
+      litellmInternalUrl: '',
+      sqlitePath: dbPath,
+      authMode: 'gcp_identity',
+      trustIapHeaders: true,
+      seedMode: 'bootstrap',
+      bootstrapAdminEmail: 'priya.nair@acme-fin.internal',
+    });
+
+    try {
+      const existing = await services.repo.getModel('gemini-4-hydrogen');
+      expect(existing?.lifecycleStatus).toBe('active');
+
+      // 1. With allowExisting: true -> Check 2 (route_and_ssrf_safety) passes and all critical checks pass
+      const allowRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/models/test-candidate',
+        headers: ORG_ADMIN_HEADERS,
+        payload: {
+          modelId: 'gemini-4-hydrogen',
+          provider: 'google',
+          deploymentBackend: 'vertex_model_garden_maas',
+          wireProtocol: 'genai',
+          upstreamModelId: 'vertex_ai/gemini-4-hydrogen',
+          vertexProject: TEST_PROJECT,
+          vertexLocation: 'global',
+          allowExisting: true,
+        },
+      });
+      expect(allowRes.statusCode).toBe(200);
+      const allowBody = ModelCandidateTestResponseSchema.parse(
+        allowRes.json(),
+      ) as ModelCandidateTestResponse;
+      const addressCheckPass = allowBody.checks.find((c) => c.id === 'route_and_ssrf_safety');
+      expect(addressCheckPass?.status).toBe('pass');
+      expect(allowBody.canPublish).toBe(true);
+      expect(allowBody.verificationToken).toBeTruthy();
+
+      // 2. Without allowExisting -> Check 2 fails with the clearer duplicate-ID message
+      const dupRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/models/test-candidate',
+        headers: ORG_ADMIN_HEADERS,
+        payload: {
+          modelId: 'gemini-4-hydrogen',
+          provider: 'google',
+          deploymentBackend: 'vertex_model_garden_maas',
+          wireProtocol: 'genai',
+          upstreamModelId: 'vertex_ai/gemini-4-hydrogen',
+          vertexProject: TEST_PROJECT,
+          vertexLocation: 'global',
+        },
+      });
+      expect(dupRes.statusCode).toBe(200);
+      const dupBody = ModelCandidateTestResponseSchema.parse(
+        dupRes.json(),
+      ) as ModelCandidateTestResponse;
+      const addressCheckFail = dupBody.checks.find((c) => c.id === 'route_and_ssrf_safety');
+      expect(addressCheckFail?.status).toBe('fail');
+      expect(addressCheckFail?.detail).toBe(
+        "Model ID 'gemini-4-hydrogen' is already in your catalog. Pick a different ID or open the existing model to edit it.",
+      );
+      expect(dupBody.canPublish).toBe(false);
     } finally {
       await app.close();
     }

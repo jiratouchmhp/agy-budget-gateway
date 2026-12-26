@@ -838,6 +838,301 @@ class InternalOpsAndSsrfTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(rem)
             self.assertNotIn("sk-supersecret1234567890", msg)
 
+    def test_extract_clean_upstream_error_unwraps_vertex_bytes_json_and_trims_cleanly(self) -> None:
+        # 1. Real LiteLLM Vertex_aiException byte-literal JSON array with escaped \n and doc link
+        raw_escaped = (
+            r'''litellm.NotFoundError: Vertex_aiException - b'[{\n'''
+            r'''  "error": {\n'''
+            r'''    "code": 404,\n'''
+            r'''    "message": "Publisher model `projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` was not found or your project does not have access to it. Please ensure you have access to the model and that the model ID is correct. For more information, see: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions",\n'''
+            r'''    "status": "NOT_FOUND"\n'''
+            r'''  }\n}\n]' '''
+        )
+        clean_escaped = otel_ingest._extract_clean_upstream_error(raw_escaped)
+        self.assertNotIn("b'[", clean_escaped)
+        self.assertNotIn("litellm.NotFoundError", clean_escaped)
+        self.assertNotIn("Vertex_aiException", clean_escaped)
+        self.assertNotIn("https://docs.cloud.google.com", clean_escaped)
+        self.assertIn(
+            "Publisher model `projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` "
+            "was not found or your project does not have access to it.",
+            clean_escaped,
+        )
+        self.assertTrue(clean_escaped.endswith("model ID is correct."))
+
+        # 2. Byte-literal JSON array with actual newline inside string
+        raw_literal_nl = (
+            'litellm.NotFoundError: Vertex_aiException - b\'[{\n'
+            ' "error": {"code": 404, "message": "Publisher model '
+            '`projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` '
+            'was not found or your project does not have access to it."}}]\''
+        )
+        clean_nl = otel_ingest._extract_clean_upstream_error(raw_literal_nl)
+        self.assertNotIn("b'[", clean_nl)
+        self.assertNotIn("\n", clean_nl)
+        self.assertEqual(
+            clean_nl,
+            "Publisher model `projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` "
+            "was not found or your project does not have access to it.",
+        )
+
+        # 3. Byte-literal JSON object with escaped single quotes (\')
+        raw_obj_escaped_sq = (
+            r"""litellm.PermissionDeniedError: Vertex_aiException - b'{"error": {"code": 403, """
+            r""""message": "Access to this model requires data sharing to be enabled for publisher \'anthropic\'."}}'"""
+        )
+        clean_sq = otel_ingest._extract_clean_upstream_error(raw_obj_escaped_sq)
+        self.assertNotIn("b'{", clean_sq)
+        self.assertNotIn(r"\'", clean_sq)
+        self.assertEqual(
+            clean_sq,
+            "Access to this model requires data sharing to be enabled for publisher 'anthropic'.",
+        )
+
+        # 4. Double-quoted byte-literal JSON with apostrophe inside message
+        raw_double_quoted = (
+            r'''litellm.NotFoundError: Vertex_aiException - b"[{\n  \"error\": {\n    \"code\": 404, '''
+            r'''\"message\": \"Publisher model `projects/p/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-6` '''
+            r'''was not found or your project doesn't have access to it.\"\n  }\n}]"'''
+        )
+        clean_dq = otel_ingest._extract_clean_upstream_error(raw_double_quoted)
+        self.assertNotIn('b"[', clean_dq)
+        self.assertIn("doesn't have access to it.", clean_dq)
+
+        # 5. Truncated byte-literal sliced mid-URL triggers regex fallback and drops cut-off URL
+        raw_truncated = (
+            r"""litellm.NotFoundError: Vertex_aiException - b'[{\n "error": {\n "code": 404, """
+            r""""message": "Publisher model `projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` """
+            r"""was not found or your project does not have access to it. For more information, see: https://docs.clo"""
+        )
+        clean_trunc = otel_ingest._extract_clean_upstream_error(raw_truncated)
+        self.assertNotIn("b'[", clean_trunc)
+        self.assertNotIn("https://docs.clo", clean_trunc)
+        self.assertEqual(
+            clean_trunc,
+            "Publisher model `projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` "
+            "was not found or your project does not have access to it.",
+        )
+
+        # 6. Long message truncation trims cleanly at sentence/word boundary without mid-URL slicing
+        long_msg = (
+            "Publisher model access check failed in the target project. "
+            "Confirm Model Garden activation in Google Cloud Console before retrying. "
+            "Additional reference documentation is hosted at https://docs.cloud.google.com/vertex-ai/generative-ai/docs/very-long-reference-page"
+        )
+        trimmed = otel_ingest._extract_clean_upstream_error(long_msg, max_len=145)
+        self.assertLessEqual(len(trimmed), 145)
+        self.assertNotIn("https://docs.cloud", trimmed)
+        self.assertTrue(trimmed.endswith("before retrying."))
+
+        # 7. Redacts API keys embedded inside wrapped JSON
+        raw_secret = (
+            r'''litellm.AuthenticationError: OpenAIException - b'{"error": {"message": "Invalid key sk-supersecret1234567890 supplied."}}' '''
+        )
+        clean_secret = otel_ingest._extract_clean_upstream_error(raw_secret)
+        self.assertNotIn("sk-supersecret1234567890", clean_secret)
+        self.assertIn("[REDACTED_KEY]", clean_secret)
+
+    def test_vertex_404_partner_model_access_unavailable_and_dynamic_region_exclusion(self) -> None:
+        class _HttpErr(Exception):
+            def __init__(self, msg: str, status_code: int) -> None:
+                super().__init__(msg)
+                self.status_code = status_code
+
+        # Exact real-world Vertex AI 404 byte-literal error on Anthropic Claude in `global`
+        real_escaped_err = (
+            r'''litellm.NotFoundError: Vertex_aiException - b'[{\n'''
+            r''' "error": {"code": 404, "message": "Publisher model `projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` '''
+            r'''was not found or your project does not have access to it. Please ensure you have access to the model and that the model ID is correct. '''
+            r'''For more information, see: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions"}}]' '''
+        )
+        real_literal_nl_err = (
+            'litellm.NotFoundError: Vertex_aiException - b\'[{\n'
+            ' "error": {"code": 404, "message": "Publisher model '
+            '`projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` '
+            'was not found or your project does not have access to it..."}}]\''
+        )
+
+        for exc in (
+            _HttpErr(real_escaped_err, 404),
+            RuntimeError(real_escaped_err),
+            _HttpErr(real_literal_nl_err, 404),
+            RuntimeError(real_literal_nl_err),
+        ):
+            st, code, msg, rem = otel_ingest.classify_probe_error(exc)
+            self.assertEqual(st, 404)
+            self.assertEqual(code, "VERTEX_MODEL_ACCESS_UNAVAILABLE")
+            self.assertNotIn("b'[", msg)
+            self.assertNotIn("litellm.NotFoundError", msg)
+            self.assertNotIn("https://docs.clo", msg)
+            self.assertIn("global", msg)
+            self.assertIn("does not have access", msg.lower())
+            self.assertIn("Model Garden", rem)
+            self.assertIn("Google Cloud Console", rem)
+            self.assertNotIn("'global'", rem)
+            self.assertNotIn("global", rem.lower())
+            self.assertIn("'us-central1'", rem)
+
+        # Other partner publishers (mistral, meta, deepseek, openai, xai) via resource path or provider param
+        for pub, model_slug, tried_loc in (
+            ("mistralai", "mistral-large-2411", "us-central1"),
+            ("meta", "llama-4-maverick-17b-128e-instruct-maas", "us-east5"),
+            ("deepseek-ai", "deepseek-r1-0528-maas", "global"),
+            ("openai", "gpt-oss-120b-maas", "europe-west1"),
+            ("xai", "grok-3", "global"),
+        ):
+            err_msg = (
+                f"litellm.NotFoundError: Vertex_aiException - b'[{{\"error\": {{\"code\": 404, "
+                f"\"message\": \"Publisher model `projects/p/locations/{tried_loc}/publishers/{pub}/models/{model_slug}` "
+                f"was not found or your project does not have access to it.\"}}}}]'"
+            )
+            st, code, msg, rem = otel_ingest.classify_probe_error(_HttpErr(err_msg, 404))
+            self.assertEqual(st, 404)
+            self.assertEqual(code, "VERTEX_MODEL_ACCESS_UNAVAILABLE", f"Expected partner access code for {pub}")
+            self.assertIn(tried_loc, msg)
+            self.assertNotIn(f"'{tried_loc}'", rem)
+            self.assertNotIn(tried_loc, rem.lower())
+
+        # Partner provider passed explicitly when resource path is absent from error message
+        st_prov, code_prov, msg_prov, rem_prov = otel_ingest.classify_probe_error(
+            _HttpErr("Publisher model was not found or your project does not have access to it.", 404),
+            location="us-east5",
+            provider="anthropic",
+        )
+        self.assertEqual(st_prov, 404)
+        self.assertEqual(code_prov, "VERTEX_MODEL_ACCESS_UNAVAILABLE")
+        self.assertIn("us-east5", msg_prov)
+        self.assertNotIn("'us-east5'", rem_prov)
+        self.assertIn("'global'", rem_prov)
+
+        # Pure VERTEX_REGION_UNSUPPORTED (Google first-party model or region-only 404) dynamically filters tried_location
+        google_global_err = _HttpErr(
+            "litellm.NotFoundError: Vertex_aiException - b'[{\"error\": {\"code\": 404, "
+            "\"message\": \"Publisher model `projects/p/locations/global/publishers/google/models/gemini-4-neon` "
+            "was not found or your project does not have access to it.\"}}]'",
+            404,
+        )
+        st_g, code_g, msg_g, rem_g = otel_ingest.classify_probe_error(google_global_err)
+        self.assertEqual(st_g, 404)
+        self.assertEqual(code_g, "VERTEX_REGION_UNSUPPORTED")
+        self.assertNotIn("b'[", msg_g)
+        self.assertNotIn("'global'", rem_g)
+        self.assertNotIn("global", rem_g.lower())
+        self.assertIn("'us-central1'", rem_g)
+
+        st_reg, code_reg, _msg_reg, rem_reg = otel_ingest.classify_probe_error(
+            _HttpErr("Publisher model not found in vertex location us-central1", 404),
+            location="us-central1",
+        )
+        self.assertEqual(st_reg, 404)
+        self.assertEqual(code_reg, "VERTEX_REGION_UNSUPPORTED")
+        self.assertNotIn("'us-central1'", rem_reg)
+        self.assertIn("'global'", rem_reg)
+
+        # Existing Vertex error codes remain intact even when wrapped in Python bytes JSON
+        st_ds, code_ds, msg_ds, _rem_ds = otel_ingest.classify_probe_error(
+            _HttpErr(
+                r"""litellm.PermissionDeniedError: Vertex_aiException - b'{"error": {"code": 403, """
+                r""""message": "Access to this model requires data sharing to be enabled for publisher \'anthropic\'. """
+                r"""Please set PublisherModelConfig.data_sharing_enabled_provider to \'anthropic\' via setPublisherModelConfig."}}'""",
+                403,
+            )
+        )
+        self.assertEqual(st_ds, 403)
+        self.assertEqual(code_ds, "VERTEX_DATA_SHARING_REQUIRED")
+        self.assertNotIn("b'{", msg_ds)
+
+        st_ps, code_ps, msg_ps, _rem_ps = otel_ingest.classify_probe_error(
+            _HttpErr(
+                'litellm.PermissionDeniedError: Vertex_aiException - b\'{"error": {"code": 403, '
+                '"message": "Service \'anthropic-936.cloudpartnerservices.goog\' has not been used in project 123 before or it is disabled."}}\'',
+                403,
+            )
+        )
+        self.assertEqual(st_ps, 403)
+        self.assertEqual(code_ps, "VERTEX_PARTNER_SERVICE_DISABLED")
+        self.assertNotIn("b'{", msg_ps)
+
+        st_iam, code_iam, msg_iam, _rem_iam = otel_ingest.classify_probe_error(
+            _HttpErr(
+                'litellm.PermissionDeniedError: Vertex_aiException - b\'{"error": {"code": 403, '
+                '"message": "Permission \'aiplatform.endpoints.predict\' denied on resource."}}\'',
+                403,
+            )
+        )
+        self.assertEqual(st_iam, 403)
+        self.assertEqual(code_iam, "VERTEX_IAM_MISSING")
+        self.assertNotIn("b'{", msg_iam)
+
+    async def test_model_probe_passes_vertex_location_and_provider_for_404_partner_access(self) -> None:
+        class _NotFoundErr(Exception):
+            status_code = 404
+
+        async def _fail_real_vertex_404(**_kwargs: Any) -> Any:
+            raise _NotFoundErr(
+                r'''litellm.NotFoundError: Vertex_aiException - b'[{\n'''
+                r''' "error": {"code": 404, "message": "Publisher model `projects/p/locations/global/publishers/anthropic/models/claude-sonnet-5-6` '''
+                r'''was not found or your project does not have access to it. Please ensure you have access to the model and that the model ID is correct. '''
+                r'''For more information, see: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions"}}]' '''
+            )
+
+        async def _fail_short_vertex_404(**_kwargs: Any) -> Any:
+            raise _NotFoundErr(
+                "Vertex_aiException: Publisher model was not found or your project does not have access to it."
+            )
+
+        with mock.patch.dict(os.environ, {"LITELLM_MASTER_KEY": "mk-vertex-404"}, clear=False):
+            router_1 = otel_ingest.build_internal_ops_router(acompletion_fn=_fail_real_vertex_404)
+            probe_1 = {r.path: r.endpoint for r in router_1.routes}["/agy-internal/model-probe"]
+            res_1 = await probe_1(
+                _FakeRequest(
+                    headers={"Authorization": "Bearer mk-vertex-404"},
+                    body=json.dumps({
+                        "litellmParams": {
+                            "model": "vertex_ai/claude-sonnet-5-6",
+                            "vertex_location": "global",
+                        },
+                        "wireProtocol": "anthropic",
+                    }).encode("utf-8"),
+                )
+            )
+            _, body_1 = _resp_status_and_json(res_1)
+            self.assertFalse(body_1["ok"])
+            self.assertEqual(body_1["statusCode"], 404)
+            self.assertEqual(body_1["httpStatus"], 404)
+            self.assertEqual(body_1["errorCode"], "VERTEX_MODEL_ACCESS_UNAVAILABLE")
+            self.assertNotIn("b'[", body_1["errorMessage"])
+            self.assertNotIn("https://docs.clo", body_1["errorMessage"])
+            self.assertIn("global", body_1["errorMessage"])
+            self.assertNotIn("'global'", body_1["remediation"])
+            self.assertNotIn("global", body_1["remediation"].lower())
+            self.assertIn("Model Garden", body_1["remediation"])
+            if body_1.get("rawError"):
+                self.assertNotIn("b'[", body_1["rawError"])
+
+            # Error without `locations/.../publishers/...` relies on passed vertex_location + inferred provider
+            router_2 = otel_ingest.build_internal_ops_router(acompletion_fn=_fail_short_vertex_404)
+            probe_2 = {r.path: r.endpoint for r in router_2.routes}["/agy-internal/model-probe"]
+            res_2 = await probe_2(
+                _FakeRequest(
+                    headers={"Authorization": "Bearer mk-vertex-404"},
+                    body=json.dumps({
+                        "litellmParams": {
+                            "model": "vertex_ai/deepseek-r1-0528-maas",
+                            "vertex_location": "us-central1",
+                        },
+                        "wireProtocol": "openai",
+                    }).encode("utf-8"),
+                )
+            )
+            _, body_2 = _resp_status_and_json(res_2)
+            self.assertFalse(body_2["ok"])
+            self.assertEqual(body_2["statusCode"], 404)
+            self.assertEqual(body_2["errorCode"], "VERTEX_MODEL_ACCESS_UNAVAILABLE")
+            self.assertIn("us-central1", body_2["errorMessage"])
+            self.assertNotIn("'us-central1'", body_2["remediation"])
+            self.assertIn("'global'", body_2["remediation"])
+
     async def test_secret_check_returns_byte_length_without_leaking_secret_and_handles_errors(self) -> None:
         secret_plaintext = "sk-never-leak-this-secret-value-999"
 
