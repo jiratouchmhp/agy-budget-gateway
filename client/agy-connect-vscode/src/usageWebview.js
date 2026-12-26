@@ -497,6 +497,16 @@ function formatPendingExpiry(expiresAtIso, nowMs = Date.now()) {
  *     authError?: { code?: string, message?: string, fix?: string } | null,
  *     preconfiguredHost?: string,
  *     pendingSignIn?: { enrollmentId?: string, userCode?: string, verificationUrl?: string, expiresAt?: string } | null,
+ *     routing?: {
+ *       status?: 'idle' | 'restarting' | 'active' | 'reload_needed' | 'extension_missing' | 'error',
+ *       targetLabel?: string,
+ *       modelCount?: number | null,
+ *       latencyMs?: number | null,
+ *       restartedVia?: string | null,
+ *       lastError?: string | null,
+ *       extensionMissing?: boolean,
+ *       reloadRecommended?: boolean
+ *     } | null,
  *     backupSaved?: boolean,
  *     nowMs?: number
  *   }
@@ -1261,6 +1271,43 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       background: var(--agy-bar-track);
       color: var(--agy-fg);
     }
+
+    /* Gateway Routing status card */
+    .routing-card {
+      gap: 7px;
+    }
+    .routing-status-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      font-size: 11.5px;
+      color: var(--agy-fg);
+    }
+    .routing-status-row .dot {
+      margin-top: 4px;
+    }
+    .routing-status-text {
+      flex: 1;
+      min-width: 0;
+      word-break: break-word;
+    }
+    .routing-metrics {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .routing-actions {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .routing-note {
+      font-size: 10.5px;
+      line-height: 1.35;
+      color: var(--agy-muted);
+      padding-top: 4px;
+      border-top: 1px solid var(--agy-border);
+    }
   `;
 
   const script = `
@@ -1582,6 +1629,118 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         `
         : '';
 
+    const routing = state.routing && typeof state.routing === 'object' ? state.routing : null;
+    const routingStatus =
+      routing && typeof routing.status === 'string' && routing.status.trim()
+        ? routing.status.trim().toLowerCase()
+        : 'idle';
+    const routingTargetLabel =
+      routing && typeof routing.targetLabel === 'string' && routing.targetLabel.trim()
+        ? routing.targetLabel.trim()
+        : '';
+    const routingModelCount =
+      routing &&
+      typeof routing.modelCount === 'number' &&
+      Number.isFinite(routing.modelCount) &&
+      routing.modelCount >= 0
+        ? Math.round(routing.modelCount)
+        : null;
+    const routingLatencyMs =
+      routing &&
+      typeof routing.latencyMs === 'number' &&
+      Number.isFinite(routing.latencyMs) &&
+      routing.latencyMs >= 0
+        ? Math.round(routing.latencyMs)
+        : null;
+    const routingLastError =
+      routing && typeof routing.lastError === 'string' && routing.lastError.trim()
+        ? routing.lastError.trim()
+        : '';
+    const routingExtensionMissing = Boolean(
+      (routing && routing.extensionMissing) || routingStatus === 'extension_missing',
+    );
+    const routingReloadRecommended = Boolean(
+      (routing && routing.reloadRecommended) || routingStatus === 'reload_needed',
+    );
+
+    const modelCountText =
+      routingModelCount !== null
+        ? `${routingModelCount} ${routingModelCount === 1 ? 'model' : 'models'}`
+        : '';
+    const latencyText = routingLatencyMs !== null ? `${routingLatencyMs}ms` : '';
+
+    let routingDotClass = 'dot-ok';
+    let routingLabel = 'Gateway proxy ready';
+    let routingActionsHtml = `
+      <button type="button" class="btn" data-action="verifyRoute">Verify Route</button>
+      <button type="button" class="btn" data-action="restartAntigravity">Restart Antigravity</button>
+    `;
+
+    if (routingStatus === 'restarting') {
+      routingDotClass = 'dot-warn';
+      routingLabel = 'Restarting Antigravity Agent Server\u2026';
+    } else if (routingReloadRecommended) {
+      routingDotClass = 'dot-warn';
+      routingLabel = 'Reload window to activate Gateway routing';
+      routingActionsHtml = `
+        <button type="button" class="btn btn-primary" data-action="reloadWindow">Reload Window</button>
+        <button type="button" class="btn" data-action="verifyRoute">Verify Route</button>
+      `;
+    } else if (routingExtensionMissing) {
+      routingDotClass = 'dot-warn';
+      routingLabel = 'Install Google Antigravity extension to chat in VS Code';
+      routingActionsHtml = `
+        <button type="button" class="btn btn-primary" data-action="installAntigravity">Install Antigravity</button>
+        <button type="button" class="btn" data-action="verifyRoute">Verify Route</button>
+      `;
+    } else if (routingStatus === 'error') {
+      routingDotClass = 'dot-err';
+      routingLabel = routingLastError
+        ? `Gateway route error: ${routingLastError}`
+        : 'Gateway route verification failed';
+      routingActionsHtml = `
+        <button type="button" class="btn btn-primary" data-action="verifyRoute">Verify Route</button>
+        <button type="button" class="btn" data-action="restartAntigravity">Restart Antigravity</button>
+      `;
+    } else if (routingStatus === 'active' || routingModelCount !== null) {
+      routingDotClass = 'dot-ok';
+      const parts = ['Gateway routing active'];
+      if (modelCountText) parts.push(modelCountText);
+      if (latencyText) parts.push(latencyText);
+      routingLabel = parts.join(' \u00b7 ');
+    }
+
+    const showExtraMetricsPills =
+      (routingReloadRecommended || routingExtensionMissing) && Boolean(modelCountText || latencyText);
+    const routingMetricsHtml = showExtraMetricsPills
+      ? `
+          <div class="routing-metrics">
+            ${modelCountText ? `<span class="pill mono">${escapeHtml(modelCountText)} verified</span>` : ''}
+            ${latencyText ? `<span class="pill mono">${escapeHtml(latencyText)}</span>` : ''}
+          </div>
+        `
+      : '';
+
+    const routingCardHtml = !authError
+      ? `
+          <section class="card routing-card" aria-label="Gateway routing">
+            <div class="section-head">
+              <span>Gateway Routing</span>
+              ${routingTargetLabel ? `<span class="pill">${escapeHtml(routingTargetLabel)}</span>` : ''}
+            </div>
+            <div class="routing-status-row">
+              <span class="dot ${routingDotClass}"></span>
+              <span class="routing-status-text">${escapeHtml(routingLabel)}</span>
+            </div>
+            ${routingMetricsHtml}
+            <div class="routing-actions">
+              ${routingActionsHtml}
+            </div>
+            <div class="routing-note">Native default models restore automatically if you disconnect, disable, or uninstall.</div>
+          </section>
+        `
+      : '';
+
     const periodButtonsHtml = PERIOD_KEYS.map(
       (k) =>
         `<button type="button" class="seg-btn${period === k ? ' active' : ''}" data-period="${k}">${PERIOD_LABELS[k]}</button>`,
@@ -1666,6 +1825,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         ${authBannerHtml}
         ${cloudErrorBannerHtml}
         ${readyCardHtml}
+        ${routingCardHtml}
 
         <section class="card" aria-label="Token summary">
           <div class="hero-eyebrow">Total Tokens · ${escapeHtml(PERIOD_LABELS[period])}</div>

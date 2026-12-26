@@ -15,10 +15,12 @@ const __dirname = path.dirname(__filename);
 const EXT_ROOT = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 
+const antigravityBridge = require('../src/antigravityBridge.js');
 const dpopCrypto = require('../src/dpopCrypto.js');
 const uriValidator = require('../src/uriValidator.js');
 const configBackup = require('../src/configBackup.js');
 const loopbackProxy = require('../src/loopbackProxy.js');
+const sessionLease = require('../src/sessionLease.js');
 const uninstallHook = require('../src/uninstallHook.js');
 const usageTracker = require('../src/usageTracker.js');
 const usageWebview = require('../src/usageWebview.js');
@@ -861,10 +863,13 @@ describe('build_vsix.mjs', () => {
         'extension.vsixmanifest',
         'extension/package.json',
         'extension/README.md',
+        'extension/src/antigravityBridge.js',
         'extension/src/configBackup.js',
         'extension/src/dpopCrypto.js',
         'extension/src/extension.js',
         'extension/src/loopbackProxy.js',
+        'extension/src/netTransport.js',
+        'extension/src/sessionLease.js',
         'extension/src/uninstallHook.js',
         'extension/src/uriValidator.js',
         'extension/src/usageTracker.js',
@@ -5536,5 +5541,1532 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       },
     );
     assert.equal(activeHtml.includes('Connected &mdash; Ready to code'), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 14. VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore
+// ---------------------------------------------------------------------------
+describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () => {
+  /**
+   * Helper to load an isolated instance of `extension.js` with full VS Code
+   * extensions/commands/env/secret/globalState/environmentVariableCollection mocks.
+   */
+  function loadRoutingExtensionInstance({
+    localPort = 8787,
+    autoRestartAntigravity = true,
+    enableOtlpTelemetry = true,
+    hasAntigravityExtension = true,
+    hasRestartCommand = true,
+    selfInstalledInitially = true,
+    uriScheme = 'vscode',
+    appName = 'Visual Studio Code',
+    sharedSecretMap = null,
+    sharedGlobalStateMap = null,
+  } = {}) {
+    const secretMap = sharedSecretMap || new Map();
+    const globalStateMap = sharedGlobalStateMap || new Map();
+    const envCollectionMap = new Map();
+    const registeredCommands = new Map();
+    const executedCommands = [];
+    const infoMessages = [];
+    const errorMessages = [];
+    const extChangeListeners = [];
+    let selfInstalled = selfInstalledInitially;
+    const statusBar = {
+      text: '',
+      tooltip: '',
+      command: '',
+      backgroundColor: undefined,
+      show() {},
+      dispose() {},
+    };
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(v) {
+          this.value = v;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return localPort;
+            if (key === 'autoRestartAntigravity') return autoRestartAntigravity;
+            if (key === 'enableOtlpTelemetry') return enableOtlpTelemetry;
+            if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+            return def;
+          },
+        }),
+      },
+      extensions: {
+        getExtension: (id) => {
+          if (id === 'gov-agy.agy-connect') {
+            return selfInstalled ? { id, isActive: true } : undefined;
+          }
+          if (id === 'google.google-antigravity') {
+            return hasAntigravityExtension ? { id, isActive: true } : undefined;
+          }
+          return undefined;
+        },
+        onDidChange: (listener) => {
+          extChangeListeners.push(listener);
+          return {
+            dispose() {
+              const idx = extChangeListeners.indexOf(listener);
+              if (idx >= 0) extChangeListeners.splice(idx, 1);
+            },
+          };
+        },
+      },
+      window: {
+        createStatusBarItem: () => statusBar,
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async (msg, ...rest) => {
+          infoMessages.push({ msg, rest });
+          return undefined;
+        },
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async (msg) => {
+          errorMessages.push(msg);
+          return undefined;
+        },
+        showQuickPick: async () => undefined,
+        showInputBox: async () => undefined,
+      },
+      commands: {
+        registerCommand: (id, cb) => {
+          registeredCommands.set(id, cb);
+          return { dispose() {} };
+        },
+        getCommands: async () => (hasRestartCommand ? ['antigravity.restartServer'] : []),
+        executeCommand: async (id, ...args) => {
+          executedCommands.push({ id, args });
+        },
+      },
+      env: {
+        uriScheme,
+        appName,
+        openExternal: async () => true,
+      },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const mockContext = {
+      subscriptions: [],
+      secrets: {
+        get: async (k) => secretMap.get(k),
+        store: async (k, v) => {
+          secretMap.set(k, v);
+        },
+        delete: async (k) => {
+          secretMap.delete(k);
+        },
+      },
+      globalState: {
+        get: (k) => globalStateMap.get(k),
+        update: async (k, v) => {
+          globalStateMap.set(k, v);
+        },
+      },
+      environmentVariableCollection: {
+        replace: (k, v) => envCollectionMap.set(k, v),
+        delete: (k) => envCollectionMap.delete(k),
+      },
+    };
+
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    let ext;
+    try {
+      delete require.cache[extPath];
+      ext = require('../src/extension.js');
+    } finally {
+      Module._load = origLoad;
+    }
+
+    return {
+      ext,
+      mockContext,
+      secretMap,
+      globalStateMap,
+      envCollectionMap,
+      registeredCommands,
+      executedCommands,
+      infoMessages,
+      errorMessages,
+      statusBar,
+      setSelfInstalled(val) {
+        selfInstalled = Boolean(val);
+      },
+      fireExtensionsChanged() {
+        for (const fn of [...extChangeListeners]) {
+          fn();
+        }
+      },
+      async dispose() {
+        try {
+          await ext.deactivate();
+        } finally {
+          delete require.cache[extPath];
+        }
+      },
+    };
+  }
+
+  /**
+   * Starts a minimal local HTTP stub serving `/v1/models`, `/api/v1/broker/token`,
+   * `/api/v1/broker/revoke`, and `/api/v1/broker/me/usage` for fast offline tests.
+   */
+  async function startLocalGatewayStub({
+    modelIds = ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
+    deviceId = 'dev-vsx-route-1',
+    jwkThumbprint = null,
+  } = {}) {
+    let tokenHits = 0;
+    let modelsHits = 0;
+    const stub = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
+          tokenHits += 1;
+          const accessToken = makeStubBrokerAccessToken(
+            Math.floor(Date.now() / 1000) + 900,
+            `vsx-${tokenHits}`,
+          );
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              deviceId,
+              accessToken,
+              refreshToken: `rt_vsx_rot_${tokenHits}`,
+              expiresIn: 900,
+              gatewayUrl: `http://127.0.0.1:${port}`,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/revoke') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ revoked: true }));
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/api/v1/broker/me/usage') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(makeSampleCloudUsage()));
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
+          modelsHits += 1;
+          if (jwkThumbprint && req.headers.dpop) {
+            const auth = String(req.headers.authorization || '');
+            const token = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
+            dpopCrypto.verifyDpopProofForTest(req.headers.dpop, {
+              expectedMethod: 'GET',
+              expectedUrl: `http://127.0.0.1:${port}/v1/models`,
+              expectedThumbprint: jwkThumbprint,
+              expectedAccessToken: token,
+            });
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              object: 'list',
+              data: modelIds.map((id) => ({ id, object: 'model' })),
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, path: reqUrl.pathname }));
+      });
+    });
+    await new Promise((resolve) => stub.listen(0, '127.0.0.1', resolve));
+    const port = stub.address().port;
+    return {
+      port,
+      baseUrl: `http://127.0.0.1:${port}`,
+      brokerUrl: `http://127.0.0.1:${port}/api/v1/broker`,
+      getModelsHits: () => modelsHits,
+      getTokenHits: () => tokenHits,
+      close: () => new Promise((resolve) => stub.close(resolve)),
+    };
+  }
+
+  // (a) antigravityBridge.js unit & integration tests
+  it('(a) antigravityBridge auto-invokes antigravity.restartServer, debounces rapid duplicates, respects autoRestart: false, recommends reloadWindow on standalone IDE, and detects missing extension in plain VS Code', async () => {
+    let fakeNowMs = 1_700_000_000_000;
+    const executed = [];
+    let restartDelayMs = 0;
+
+    const vscodeWithExt = {
+      extensions: {
+        getExtension: (id) =>
+          id === 'google.google-antigravity' ? { id, isActive: true } : undefined,
+      },
+      commands: {
+        getCommands: async () => ['antigravity.restartServer', 'workbench.action.reloadWindow'],
+        executeCommand: async (cmd, ...args) => {
+          if (restartDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, restartDelayMs));
+          }
+          executed.push({ cmd, args });
+        },
+      },
+      env: { uriScheme: 'vscode', appName: 'Visual Studio Code' },
+      window: { showInformationMessage: async () => undefined },
+    };
+
+    const bridge = antigravityBridge.createAntigravityBridge({
+      debounceMs: 1500,
+      nowFn: () => fakeNowMs,
+    });
+
+    // 1. Auto-invokes antigravity.restartServer on connect
+    const onConnect = await bridge.syncRouting(vscodeWithExt, {
+      mode: 'gateway',
+      reason: 'enroll',
+    });
+    assert.equal(onConnect.restarted, true);
+    assert.equal(onConnect.method, 'restartServer');
+    assert.equal(onConnect.runtime.hasAntigravityExtension, true);
+    assert.equal(onConnect.runtime.hasRestartCommand, true);
+    assert.equal(onConnect.runtime.targetLabel, 'Google Antigravity (VS Code)');
+    assert.equal(executed.length, 1);
+    assert.equal(executed[0].cmd, 'antigravity.restartServer');
+
+    // 2. Debounces rapid duplicate within debounceMs window
+    fakeNowMs += 300;
+    const rapidDup = await bridge.syncRouting(vscodeWithExt, {
+      mode: 'gateway',
+      reason: 'startup',
+    });
+    assert.equal(rapidDup.restarted, false);
+    assert.equal(rapidDup.debounced, true);
+    assert.equal(executed.length, 1);
+
+    // 3. Respects autoRestart: false without invoking restartServer
+    fakeNowMs += 5000;
+    const skipped = await bridge.syncRouting(vscodeWithExt, {
+      mode: 'gateway',
+      reason: 'startup',
+      autoRestart: false,
+    });
+    assert.equal(skipped.restarted, false);
+    assert.equal(skipped.skippedBySetting, true);
+    assert.equal(executed.length, 1);
+
+    // 4. After debounceMs elapses, invokes antigravity.restartServer on startup & disconnect
+    const onStartup = await bridge.syncRouting(vscodeWithExt, {
+      mode: 'gateway',
+      reason: 'startup',
+    });
+    assert.equal(onStartup.restarted, true);
+    assert.equal(executed.length, 2);
+
+    fakeNowMs += 2000;
+    const onDisconnect = await bridge.syncRouting(vscodeWithExt, {
+      mode: 'native',
+      reason: 'disconnect',
+    });
+    assert.equal(onDisconnect.restarted, true);
+    assert.equal(onDisconnect.mode, 'native');
+    assert.equal(executed.length, 3);
+
+    // 5. Concurrent in-flight calls single-flight deduplicate
+    fakeNowMs += 5000;
+    restartDelayMs = 25;
+    const [inflight1, inflight2] = await Promise.all([
+      bridge.syncRouting(vscodeWithExt, { mode: 'gateway', reason: 'enroll' }),
+      bridge.syncRouting(vscodeWithExt, { mode: 'gateway', reason: 'startup' }),
+    ]);
+    restartDelayMs = 0;
+    assert.equal(inflight1.restarted, true);
+    assert.equal(inflight2.restarted, true);
+    assert.equal(executed.length, 4, 'Concurrent restarts must share one single-flight command');
+
+    // 6. Standalone Antigravity IDE (no antigravity.restartServer) -> recommends workbench.action.reloadWindow
+    const standaloneCommands = [];
+    const standalonePrompts = [];
+    const vscodeStandalone = {
+      extensions: { getExtension: () => undefined },
+      commands: {
+        getCommands: async () => ['workbench.action.reloadWindow'],
+        executeCommand: async (cmd, ...args) => {
+          standaloneCommands.push({ cmd, args });
+        },
+      },
+      env: { uriScheme: 'antigravity', appName: 'Antigravity' },
+      window: {
+        showInformationMessage: async (msg, action) => {
+          standalonePrompts.push({ msg, action });
+          return 'Reload Window';
+        },
+      },
+    };
+    const standaloneRes = await bridge.syncRouting(vscodeStandalone, {
+      mode: 'gateway',
+      reason: 'enroll',
+      promptReload: true,
+    });
+    // Allow prompt `.then(...)` microtask to fire reloadWindow
+    await new Promise((r) => setImmediate(r));
+    assert.equal(standaloneRes.restarted, false);
+    assert.equal(standaloneRes.reloadRecommended, true);
+    assert.equal(standaloneRes.method, 'reloadWindow');
+    assert.equal(standaloneRes.runtime.isStandaloneAntigravityIde, true);
+    assert.equal(standaloneRes.runtime.targetLabel, 'Antigravity IDE');
+    assert.equal(standalonePrompts.length, 1);
+    assert.equal(standalonePrompts[0].action, 'Reload Window');
+    assert.ok(
+      standaloneCommands.some((c) => c.cmd === 'workbench.action.reloadWindow'),
+      'Clicking Reload Window prompt must invoke workbench.action.reloadWindow',
+    );
+
+    // 7. Plain VS Code missing google.google-antigravity -> extensionMissing + openInstallExtension fallback
+    const installCalls = [];
+    const vscodePlainMissing = {
+      extensions: { getExtension: () => undefined },
+      commands: {
+        getCommands: async () => [],
+        executeCommand: async (cmd, ...args) => {
+          installCalls.push({ cmd, args });
+          if (cmd === 'extension.open') {
+            throw new Error('extension.open unavailable');
+          }
+        },
+      },
+      env: { uriScheme: 'vscode', appName: 'Visual Studio Code' },
+      window: { showInformationMessage: async () => undefined },
+    };
+    const missingRes = await bridge.syncRouting(vscodePlainMissing, {
+      mode: 'gateway',
+      reason: 'enroll',
+    });
+    assert.equal(missingRes.restarted, false);
+    assert.equal(missingRes.extensionMissing, true);
+    assert.equal(missingRes.method, 'installExtension');
+    assert.equal(missingRes.runtime.hasAntigravityExtension, false);
+    assert.equal(missingRes.runtime.targetLabel, 'VS Code (agy CLI)');
+
+    const openedInstall = await bridge.openInstallExtension(vscodePlainMissing);
+    assert.equal(openedInstall, true);
+    assert.deepEqual(installCalls, [
+      { cmd: 'extension.open', args: ['google.google-antigravity'] },
+      { cmd: 'workbench.extensions.search', args: ['google.google-antigravity'] },
+    ]);
+  });
+
+  // (b1) Single-window sessionLease + deactivate() auto-restore (pre-existing & fresh configs) + reconnect
+  it('(b1) single-window deactivate() synchronously restores config.json & gateway.env, clears env collection, preserves SecretStorage, and next activate() reconnects & restarts Antigravity', async () => {
+    const homeWithPreExisting = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-single-exist-'));
+    const homeFresh = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-single-fresh-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const gwStub = await startLocalGatewayStub({
+      modelIds: ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
+      deviceId: 'dev-single-restore-1',
+      jwkThumbprint: kp.jwkThumbprint,
+    });
+
+    try {
+      // --- Case 1: Pre-existing config.json AND pre-existing gateway.env ---
+      const pathsExist = configBackup.getBackupPaths(homeWithPreExisting);
+      fs.mkdirSync(path.dirname(pathsExist.configPath), { recursive: true });
+      fs.mkdirSync(path.dirname(pathsExist.gatewayEnvPath), { recursive: true });
+      const originalConfigRaw =
+        '{\n  "theme": "paper-light",\n  "mcpServers": { "docs": { "command": "npx" } }\n}\n';
+      const originalEnvRaw = '# User custom gateway env\nexport CUSTOM_AGY_FLAG="keep-me"\n';
+      fs.writeFileSync(pathsExist.configPath, originalConfigRaw, { mode: 0o600 });
+      fs.writeFileSync(pathsExist.gatewayEnvPath, originalEnvRaw, { mode: 0o600 });
+
+      const freePort1 = await allocateFreeLocalPort();
+      const sharedSecrets = new Map();
+      const sharedGlobal = new Map();
+
+      const h1 = loadRoutingExtensionInstance({
+        localPort: freePort1,
+        autoRestartAntigravity: true,
+        sharedSecretMap: sharedSecrets,
+        sharedGlobalStateMap: sharedGlobal,
+      });
+
+      await h1.ext.activate(h1.mockContext, {
+        homeDir: homeWithPreExisting,
+        windowId: 'single-win-1',
+        backgroundVerifyDelayMs: 60_000,
+      });
+
+      const accessToken = makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'single1');
+      await h1.ext.finalizeEnrolledCredentials(
+        h1.mockContext,
+        {
+          deviceId: 'dev-single-restore-1',
+          accessToken,
+          refreshToken: 'rt_single_restore_1',
+          expiresIn: 900,
+          brokerUrl: gwStub.brokerUrl,
+          gatewayUrl: gwStub.baseUrl,
+          userEmail: 'dev@acme.dev',
+          teamName: 'Platform',
+          allowedModels: [
+            {
+              modelId: 'gemini-4-hydrogen',
+              displayName: 'Gemini 4 Hydrogen',
+              provider: 'google',
+              tier: 'flash',
+            },
+            {
+              modelId: 'claude-sonnet-4-5',
+              displayName: 'Claude Sonnet 4.5',
+              provider: 'anthropic',
+              tier: 'pro',
+            },
+          ],
+        },
+        kp,
+        { homeDir: homeWithPreExisting },
+      );
+
+      // Verify config.json has gateway.enabled: true & ONLY Gateway allowedModels
+      const appliedCfg = JSON.parse(fs.readFileSync(pathsExist.configPath, 'utf8'));
+      assert.equal(appliedCfg.gateway.enabled, true);
+      assert.equal(appliedCfg.gateway.url, `http://127.0.0.1:${freePort1}`);
+      assert.deepEqual(
+        appliedCfg.models.list.map((m) => m.modelId),
+        ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
+      );
+      assert.equal(h1.envCollectionMap.has('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'), true);
+      assert.equal(
+        h1.executedCommands.filter((c) => c.id === 'antigravity.restartServer').length,
+        1,
+        'Enrollment must auto-invoke antigravity.restartServer',
+      );
+      assert.equal(
+        sessionLease.pruneDeadLeases({ homeDir: homeWithPreExisting }).length,
+        1,
+      );
+
+      // Deactivate Window #1 -> synchronous restore of config.json + original-gateway.env, clear env, PRESERVE SecretStorage!
+      await h1.dispose();
+
+      assert.equal(
+        fs.readFileSync(pathsExist.configPath, 'utf8'),
+        originalConfigRaw,
+        'deactivate() must restore pre-existing config.json byte-for-byte',
+      );
+      assert.equal(
+        fs.readFileSync(pathsExist.gatewayEnvPath, 'utf8'),
+        originalEnvRaw,
+        'deactivate() must restore pre-existing original-gateway.env byte-for-byte',
+      );
+      assert.equal(fs.existsSync(pathsExist.manifestPath), false);
+      assert.equal(h1.envCollectionMap.size, 0, 'environmentVariableCollection must be cleared');
+      assert.equal(
+        sessionLease.pruneDeadLeases({ homeDir: homeWithPreExisting }).length,
+        0,
+      );
+      assert.ok(
+        sharedSecrets.has(h1.ext.CREDENTIALS_SECRET_KEY),
+        'SecretStorage credentials MUST be preserved across deactivate() for seamless reconnect',
+      );
+
+      // Next activate() with preserved SecretStorage reconnects automatically & triggers antigravity.restartServer!
+      const h1Reconnect = loadRoutingExtensionInstance({
+        localPort: freePort1,
+        autoRestartAntigravity: true,
+        sharedSecretMap: sharedSecrets,
+        sharedGlobalStateMap: sharedGlobal,
+      });
+      try {
+        await h1Reconnect.ext.activate(h1Reconnect.mockContext, {
+          homeDir: homeWithPreExisting,
+          windowId: 'single-win-2',
+          backgroundVerifyDelayMs: 60_000,
+        });
+
+        const reconnectedCfg = JSON.parse(fs.readFileSync(pathsExist.configPath, 'utf8'));
+        assert.equal(reconnectedCfg.gateway.enabled, true);
+        assert.equal(reconnectedCfg.gateway.url, `http://127.0.0.1:${freePort1}`);
+        assert.deepEqual(
+          reconnectedCfg.models.list.map((m) => m.modelId),
+          ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
+          'Reconnect must re-apply cached Gateway allowedModels',
+        );
+        assert.equal(
+          h1Reconnect.executedCommands.filter((c) => c.id === 'antigravity.restartServer').length,
+          1,
+          'Next activate() after auto-restore must auto-invoke antigravity.restartServer',
+        );
+
+        // Explicit handleRevert (Disconnect) also restores config + gateway.env, clears SecretStorage, and restarts Antigravity back to native mode
+        await h1Reconnect.ext.handleRevert(h1Reconnect.mockContext, {
+          homeDir: homeWithPreExisting,
+          skipConfirm: true,
+        });
+        assert.equal(fs.readFileSync(pathsExist.configPath, 'utf8'), originalConfigRaw);
+        assert.equal(fs.readFileSync(pathsExist.gatewayEnvPath, 'utf8'), originalEnvRaw);
+        assert.equal(sharedSecrets.has(h1Reconnect.ext.CREDENTIALS_SECRET_KEY), false);
+        assert.equal(
+          h1Reconnect.executedCommands.filter((c) => c.id === 'antigravity.restartServer').length,
+          2,
+          'Disconnect (handleRevert) must auto-invoke antigravity.restartServer to return to native models',
+        );
+      } finally {
+        await h1Reconnect.dispose();
+      }
+      // Still restored byte-for-byte after deactivate!
+      assert.equal(fs.readFileSync(pathsExist.configPath, 'utf8'), originalConfigRaw);
+      assert.equal(fs.readFileSync(pathsExist.gatewayEnvPath, 'utf8'), originalEnvRaw);
+
+      // --- Case 2: No config.json and no gateway.env existed pre-install -> both removed cleanly ---
+      const pathsFresh = configBackup.getBackupPaths(homeFresh);
+      const freePort2 = await allocateFreeLocalPort();
+      const hFresh = loadRoutingExtensionInstance({
+        localPort: freePort2,
+        autoRestartAntigravity: false,
+      });
+      await hFresh.ext.activate(hFresh.mockContext, {
+        homeDir: homeFresh,
+        windowId: 'fresh-win-1',
+        backgroundVerifyDelayMs: 60_000,
+      });
+      await hFresh.ext.finalizeEnrolledCredentials(
+        hFresh.mockContext,
+        {
+          deviceId: 'dev-fresh-restore-1',
+          accessToken,
+          refreshToken: 'rt_fresh_1',
+          expiresIn: 900,
+          brokerUrl: gwStub.brokerUrl,
+          gatewayUrl: gwStub.baseUrl,
+          userEmail: 'fresh@acme.dev',
+          teamName: 'Platform',
+          allowedModels: [
+            { modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'google' },
+          ],
+        },
+        kp,
+        { homeDir: homeFresh },
+      );
+      assert.equal(fs.existsSync(pathsFresh.configPath), true);
+      assert.equal(fs.existsSync(pathsFresh.gatewayEnvPath), true);
+      assert.equal(
+        hFresh.executedCommands.filter((c) => c.id === 'antigravity.restartServer').length,
+        0,
+        'autoRestartAntigravity: false must suppress automatic restartServer on connect',
+      );
+
+      await hFresh.dispose();
+      assert.equal(
+        fs.existsSync(pathsFresh.configPath),
+        false,
+        'config.json must be removed on deactivate() when none existed pre-install',
+      );
+      assert.equal(
+        fs.existsSync(pathsFresh.gatewayEnvPath),
+        false,
+        'gateway.env must be removed on deactivate() when none existed pre-install',
+      );
+      assert.equal(hFresh.envCollectionMap.size, 0);
+      assert.ok(hFresh.secretMap.has(hFresh.ext.CREDENTIALS_SECRET_KEY));
+    } finally {
+      await gwStub.close();
+      fs.rmSync(homeWithPreExisting, { recursive: true, force: true });
+      fs.rmSync(homeFresh, { recursive: true, force: true });
+    }
+  });
+
+  // (b2) Multi-window lease protection, dead PID pruning & external Go daemon protection
+  it('(b2) preserves config.json across multi-window closes until last lease exits, prunes dead PIDs in sessionLease.js, and leaves external Go daemon configs untouched', async () => {
+    const homeMulti = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-multi-win-'));
+    const homePrune = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-pid-prune-'));
+    const homeGoDaemon = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-go-daemon-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const gwStub = await startLocalGatewayStub({
+      modelIds: ['gemini-4-hydrogen'],
+      deviceId: 'dev-multi-win-1',
+    });
+
+    try {
+      // --- 1. Multi-window: 2 live leases -> Window #1 deactivate preserves config.json -> Window #2 deactivate restores it ---
+      const pathsMulti = configBackup.getBackupPaths(homeMulti);
+      fs.mkdirSync(path.dirname(pathsMulti.configPath), { recursive: true });
+      const origMultiRaw = '{\n  "theme": "multi-window-original"\n}\n';
+      fs.writeFileSync(pathsMulti.configPath, origMultiRaw, { mode: 0o600 });
+
+      const freePort = await allocateFreeLocalPort();
+      const sharedSecrets = new Map();
+      const sharedGlobal = new Map();
+
+      const win1 = loadRoutingExtensionInstance({
+        localPort: freePort,
+        sharedSecretMap: sharedSecrets,
+        sharedGlobalStateMap: sharedGlobal,
+      });
+      const win2 = loadRoutingExtensionInstance({
+        localPort: freePort,
+        sharedSecretMap: sharedSecrets,
+        sharedGlobalStateMap: sharedGlobal,
+      });
+
+      try {
+        await win1.ext.activate(win1.mockContext, {
+          homeDir: homeMulti,
+          windowId: 'win-1',
+          backgroundVerifyDelayMs: 60_000,
+          siblingWatchIntervalMs: 60_000,
+        });
+        await win1.ext.finalizeEnrolledCredentials(
+          win1.mockContext,
+          {
+            deviceId: 'dev-multi-win-1',
+            accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'm1'),
+            refreshToken: 'rt_multi_1',
+            expiresIn: 900,
+            brokerUrl: gwStub.brokerUrl,
+            gatewayUrl: gwStub.baseUrl,
+            userEmail: 'multi@acme.dev',
+            teamName: 'Multi',
+            allowedModels: [
+              { modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'google' },
+            ],
+          },
+          kp,
+          { homeDir: homeMulti },
+        );
+
+        // Window #2 activates and adopts Window #1's proxy, acquiring lease #2
+        await win2.ext.activate(win2.mockContext, {
+          homeDir: homeMulti,
+          windowId: 'win-2',
+          backgroundVerifyDelayMs: 60_000,
+          siblingWatchIntervalMs: 60_000,
+        });
+
+        const leasesBefore = sessionLease.pruneDeadLeases({ homeDir: homeMulti });
+        assert.equal(leasesBefore.length, 2, 'Expected 2 active VS Code window leases');
+        assert.equal(leasesBefore.filter((l) => l.ownsProxy).length, 1);
+
+        // Window #1 closes -> 1 lease still alive -> config.json MUST remain in gateway mode!
+        await win1.dispose();
+        const leasesAfterWin1 = sessionLease.pruneDeadLeases({ homeDir: homeMulti });
+        assert.equal(leasesAfterWin1.length, 1);
+        assert.equal(leasesAfterWin1[0].windowId, 'win-2');
+        const cfgAfterWin1 = JSON.parse(fs.readFileSync(pathsMulti.configPath, 'utf8'));
+        assert.equal(
+          cfgAfterWin1.gateway.enabled,
+          true,
+          'Closing Window #1 while Window #2 holds a live lease must preserve config.json',
+        );
+        assert.equal(fs.existsSync(pathsMulti.manifestPath), true);
+
+        // Window #2 closes -> 0 remaining leases -> config.json MUST be restored byte-for-byte!
+        await win2.dispose();
+        assert.equal(sessionLease.pruneDeadLeases({ homeDir: homeMulti }).length, 0);
+        assert.equal(
+          fs.readFileSync(pathsMulti.configPath, 'utf8'),
+          origMultiRaw,
+          'Closing last remaining VS Code window must restore config.json byte-for-byte',
+        );
+        assert.equal(fs.existsSync(pathsMulti.manifestPath), false);
+        assert.equal(fs.existsSync(sessionLease.getLeaseDir(homeMulti)), false);
+      } finally {
+        await win1.dispose().catch(() => {});
+        await win2.dispose().catch(() => {});
+      }
+
+      // --- 2. Dead PID pruning in sessionLease.js via injected isPidAliveFn ---
+      const alivePids = new Set([22222]);
+      const isPidAliveFn = (pid) => alivePids.has(pid);
+
+      sessionLease.acquireSessionLease({
+        homeDir: homePrune,
+        windowId: 'dead-a',
+        pid: 11111,
+        port: 8787,
+        deviceId: 'dev-1',
+        ownsProxy: true,
+        isPidAliveFn: () => true,
+      });
+      sessionLease.acquireSessionLease({
+        homeDir: homePrune,
+        windowId: 'alive-b',
+        pid: 22222,
+        port: 8787,
+        deviceId: 'dev-1',
+        ownsProxy: false,
+        isPidAliveFn: () => true,
+      });
+      sessionLease.acquireSessionLease({
+        homeDir: homePrune,
+        windowId: 'dead-c',
+        pid: 33333,
+        port: 8787,
+        deviceId: 'dev-1',
+        ownsProxy: false,
+        isPidAliveFn: () => true,
+      });
+      // Drop a corrupt JSON lease file to verify self-healing cleanup
+      fs.writeFileSync(
+        path.join(sessionLease.getLeaseDir(homePrune), '99999-corrupt.json'),
+        '{not-valid-json',
+        { mode: 0o600 },
+      );
+
+      if (process.platform !== 'win32') {
+        const dirMode = fs.statSync(sessionLease.getLeaseDir(homePrune)).mode & 0o777;
+        assert.equal(dirMode, 0o700);
+        const fileMode =
+          fs.statSync(sessionLease.getLeaseFilePath(homePrune, 22222, 'alive-b')).mode & 0o777;
+        assert.equal(fileMode, 0o600);
+      }
+
+      const pruned = sessionLease.pruneDeadLeases({ homeDir: homePrune, isPidAliveFn });
+      assert.equal(pruned.length, 1);
+      assert.equal(pruned[0].pid, 22222);
+      assert.equal(pruned[0].windowId, 'alive-b');
+      assert.equal(
+        fs.existsSync(sessionLease.getLeaseFilePath(homePrune, 11111, 'dead-a')),
+        false,
+      );
+      assert.equal(
+        fs.existsSync(sessionLease.getLeaseFilePath(homePrune, 33333, 'dead-c')),
+        false,
+      );
+      assert.equal(
+        fs.existsSync(path.join(sessionLease.getLeaseDir(homePrune), '99999-corrupt.json')),
+        false,
+      );
+
+      const rel = sessionLease.releaseSessionLease({
+        homeDir: homePrune,
+        windowId: 'alive-b',
+        pid: 22222,
+        isPidAliveFn,
+      });
+      assert.equal(rel.released, true);
+      assert.equal(rel.remainingActiveLeases, 0);
+      assert.equal(rel.remainingProxyOwners, 0);
+      assert.equal(fs.existsSync(sessionLease.getLeaseDir(homePrune)), false);
+
+      // --- 3. External Go daemon (metadata.json without VS Code manifest.json / externalDaemon: true) ---
+      const goDaemonServer = http.createServer((req, res) => {
+        if (req.url === '/healthz' || req.url === '/_agy_connect/health') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              mode: 'standalone_daemon',
+              deviceId: 'dev-go-daemon-99',
+              userEmail: 'go-user@acme.dev',
+              teamName: 'GoDaemonTeam',
+              gatewayUrl: gwStub.baseUrl,
+            }),
+          );
+          return;
+        }
+        if (req.url && req.url.startsWith('/_agy_connect/usage')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, source: 'cloud+local', cloud: makeSampleCloudUsage() }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise((resolve) => goDaemonServer.listen(0, '127.0.0.1', resolve));
+      const goDaemonPort = goDaemonServer.address().port;
+
+      try {
+        const goPaths = configBackup.getBackupPaths(homeGoDaemon);
+        fs.mkdirSync(path.dirname(goPaths.configPath), { recursive: true });
+        fs.mkdirSync(goPaths.backupDir, { recursive: true });
+        const goConfigRaw = `${JSON.stringify(
+          {
+            gateway: {
+              enabled: true,
+              url: `http://127.0.0.1:${goDaemonPort}`,
+              apiKey: 'local-broker-managed',
+              headers: { 'X-AGY-Local-Secret': 'go-daemon-secret-xyz' },
+              customHeaders: { 'X-AGY-Local-Secret': 'go-daemon-secret-xyz' },
+              wireProtocol: 'genai',
+            },
+          },
+          null,
+          2,
+        )}\n`;
+        fs.writeFileSync(goPaths.configPath, goConfigRaw, { mode: 0o600 });
+        // Go daemon writes metadata.json ONLY (no VS Code manifest.json)
+        fs.writeFileSync(
+          goPaths.goMetadataPath,
+          JSON.stringify({ version: 1, existedBefore: false, managedBy: 'agy-connect-go' }),
+          { mode: 0o600 },
+        );
+        assert.equal(configBackup.isManagedByExtension({ homeDir: homeGoDaemon }), false);
+
+        const hGo = loadRoutingExtensionInstance({ localPort: goDaemonPort });
+        await hGo.ext.activate(hGo.mockContext, {
+          homeDir: homeGoDaemon,
+          windowId: 'go-win-1',
+          backgroundVerifyDelayMs: 60_000,
+        });
+        assert.equal(hGo.statusBar.text, '$(shield) Antigravity: Connected');
+
+        await hGo.dispose();
+        assert.equal(
+          fs.readFileSync(goPaths.configPath, 'utf8'),
+          goConfigRaw,
+          'deactivate() MUST NOT touch config.json when managed by standalone Go daemon',
+        );
+        assert.equal(fs.existsSync(goPaths.goMetadataPath), true);
+      } finally {
+        await new Promise((resolve) => goDaemonServer.close(resolve));
+      }
+    } finally {
+      await gwStub.close();
+      fs.rmSync(homeMulti, { recursive: true, force: true });
+      fs.rmSync(homePrune, { recursive: true, force: true });
+      fs.rmSync(homeGoDaemon, { recursive: true, force: true });
+    }
+  });
+
+  // (c) Live vscode.extensions.onDidChange uninstall event
+  it('(c) live vscode.extensions.onDidChange uninstall reverts config.json + gateway.env, stops proxy, and invokes antigravity.restartServer', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-live-uninstall-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const gwStub = await startLocalGatewayStub({
+      modelIds: ['gemini-4-hydrogen'],
+      deviceId: 'dev-live-uninst-1',
+    });
+
+    try {
+      const paths = configBackup.getBackupPaths(homeDir);
+      fs.mkdirSync(path.dirname(paths.configPath), { recursive: true });
+      fs.mkdirSync(path.dirname(paths.gatewayEnvPath), { recursive: true });
+      const origCfg = '{\n  "theme": "native-pre-install"\n}\n';
+      const origEnv = 'export PRE_EXISTING_ENV="preserved"\n';
+      fs.writeFileSync(paths.configPath, origCfg, { mode: 0o600 });
+      fs.writeFileSync(paths.gatewayEnvPath, origEnv, { mode: 0o600 });
+
+      const freePort = await allocateFreeLocalPort();
+      const h = loadRoutingExtensionInstance({
+        localPort: freePort,
+        selfInstalledInitially: true,
+        hasAntigravityExtension: true,
+        hasRestartCommand: true,
+      });
+
+      try {
+        await h.ext.activate(h.mockContext, {
+          homeDir,
+          windowId: 'live-uninst-win',
+          backgroundVerifyDelayMs: 60_000,
+        });
+        await h.ext.finalizeEnrolledCredentials(
+          h.mockContext,
+          {
+            deviceId: 'dev-live-uninst-1',
+            accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'lu'),
+            refreshToken: 'rt_lu_1',
+            expiresIn: 900,
+            brokerUrl: gwStub.brokerUrl,
+            gatewayUrl: gwStub.baseUrl,
+            userEmail: 'live@acme.dev',
+            teamName: 'Live',
+            allowedModels: [
+              { modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'google' },
+            ],
+          },
+          kp,
+          { homeDir },
+        );
+
+        const beforeHealth = await h.ext.probeLocalHealth(freePort);
+        assert.equal(beforeHealth.healthy, true);
+        const restartCountBefore = h.executedCommands.filter(
+          (c) => c.id === 'antigravity.restartServer',
+        ).length;
+        assert.equal(restartCountBefore, 1);
+
+        // Simulate user clicking Uninstall on gov-agy.agy-connect while VS Code stays open
+        h.setSelfInstalled(false);
+        h.fireExtensionsChanged();
+
+        // Poll briefly for async handleLiveUninstallDetected to finish stopping proxy + restarting Antigravity
+        const deadline = Date.now() + 3000;
+        while (
+          Date.now() < deadline &&
+          h.executedCommands.filter((c) => c.id === 'antigravity.restartServer').length <
+            restartCountBefore + 1
+        ) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+
+        assert.equal(
+          fs.readFileSync(paths.configPath, 'utf8'),
+          origCfg,
+          'Live uninstall must restore config.json byte-for-byte',
+        );
+        assert.equal(
+          fs.readFileSync(paths.gatewayEnvPath, 'utf8'),
+          origEnv,
+          'Live uninstall must restore original-gateway.env byte-for-byte',
+        );
+        assert.equal(h.envCollectionMap.size, 0, 'Live uninstall must clear env collection');
+        assert.equal(sessionLease.pruneDeadLeases({ homeDir }).length, 0);
+
+        const afterHealth = await h.ext.probeLocalHealth(freePort, 500);
+        assert.equal(afterHealth.healthy, false, 'Live uninstall must stop the loopback proxy');
+
+        const restartCountAfter = h.executedCommands.filter(
+          (c) => c.id === 'antigravity.restartServer',
+        ).length;
+        assert.equal(
+          restartCountAfter,
+          restartCountBefore + 1,
+          'Live uninstall must invoke antigravity.restartServer to resume native models',
+        );
+      } finally {
+        await h.dispose();
+      }
+    } finally {
+      await gwStub.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  // (d) Hardened uninstallHook.js
+  it('(d) hardened uninstallHook.js cleans up orphaned vscode-leases dir, restores original-gateway.env, and restores/removes config.json', () => {
+    const homeRestore = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-unhook-restore-'));
+    const homeRemove = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-unhook-remove-'));
+    const homeGoOnly = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-unhook-go-'));
+    const silentLogger = { info() {}, warn() {} };
+
+    try {
+      // 1. Pre-existing config.json + pre-existing gateway.env + 2 orphaned leases
+      const pathsR = configBackup.getBackupPaths(homeRestore);
+      fs.mkdirSync(path.dirname(pathsR.configPath), { recursive: true });
+      fs.mkdirSync(path.dirname(pathsR.gatewayEnvPath), { recursive: true });
+      const origCfg = '{\n  "theme": "custom-before-install"\n}\n';
+      const origEnv = '# Personal env\nexport MY_TOKEN="keep"\n';
+      fs.writeFileSync(pathsR.configPath, origCfg, { mode: 0o600 });
+      fs.writeFileSync(pathsR.gatewayEnvPath, origEnv, { mode: 0o600 });
+
+      configBackup.applyGatewayConfig({
+        homeDir: homeRestore,
+        port: 8787,
+        localSecret: 'sec-unhook-1',
+        enableOtlpTelemetry: true,
+        omitDefaultModelsWhenEmpty: true,
+      });
+      sessionLease.acquireSessionLease({
+        homeDir: homeRestore,
+        windowId: 'orphan-1',
+        pid: 44441,
+        ownsProxy: true,
+        isPidAliveFn: () => true,
+      });
+      sessionLease.acquireSessionLease({
+        homeDir: homeRestore,
+        windowId: 'orphan-2',
+        pid: 44442,
+        ownsProxy: false,
+        isPidAliveFn: () => true,
+      });
+      assert.equal(fs.existsSync(sessionLease.getLeaseDir(homeRestore)), true);
+
+      const resRestore = uninstallHook.runUninstallHook({
+        homeDir: homeRestore,
+        logger: silentLogger,
+      });
+      assert.equal(resRestore.reverted, true);
+      assert.equal(resRestore.skipped, false);
+      assert.equal(resRestore.action, 'restored_exact');
+      assert.equal(resRestore.clearedLeases, 2);
+      assert.equal(resRestore.restoredGatewayEnv, true);
+      assert.equal(resRestore.removedGatewayEnv, false);
+      assert.equal(fs.readFileSync(pathsR.configPath, 'utf8'), origCfg);
+      assert.equal(fs.readFileSync(pathsR.gatewayEnvPath, 'utf8'), origEnv);
+      assert.equal(fs.existsSync(sessionLease.getLeaseDir(homeRestore)), false);
+
+      // 2. Fresh install (no prior config.json / gateway.env) + orphaned lease -> removes both cleanly
+      const pathsDel = configBackup.getBackupPaths(homeRemove);
+      configBackup.applyGatewayConfig({
+        homeDir: homeRemove,
+        port: 8787,
+        localSecret: 'sec-unhook-2',
+        enableOtlpTelemetry: true,
+        omitDefaultModelsWhenEmpty: true,
+      });
+      sessionLease.acquireSessionLease({
+        homeDir: homeRemove,
+        windowId: 'orphan-3',
+        pid: 44443,
+        ownsProxy: true,
+        isPidAliveFn: () => true,
+      });
+
+      const resRemove = uninstallHook.runUninstallHook({
+        homeDir: homeRemove,
+        logger: silentLogger,
+      });
+      assert.equal(resRemove.reverted, true);
+      assert.equal(resRemove.action, 'removed_created_config');
+      assert.equal(resRemove.clearedLeases, 1);
+      assert.equal(resRemove.removedGatewayEnv, true);
+      assert.equal(resRemove.restoredGatewayEnv, false);
+      assert.equal(fs.existsSync(pathsDel.configPath), false);
+      assert.equal(fs.existsSync(pathsDel.gatewayEnvPath), false);
+      assert.equal(fs.existsSync(sessionLease.getLeaseDir(homeRemove)), false);
+
+      // 3. Go daemon metadata.json (no manifest.json) + orphaned VS Code lease -> clears lease, leaves Go config untouched
+      const pathsGo = configBackup.getBackupPaths(homeGoOnly);
+      fs.mkdirSync(path.dirname(pathsGo.configPath), { recursive: true });
+      fs.mkdirSync(pathsGo.backupDir, { recursive: true });
+      const goCfg = '{"gateway":{"enabled":true,"url":"http://127.0.0.1:8787","apiKey":"local-broker-managed"}}\n';
+      fs.writeFileSync(pathsGo.configPath, goCfg, { mode: 0o600 });
+      fs.writeFileSync(pathsGo.goMetadataPath, '{"version":1,"existedBefore":false}\n', { mode: 0o600 });
+      sessionLease.acquireSessionLease({
+        homeDir: homeGoOnly,
+        windowId: 'orphan-go',
+        pid: 44444,
+        ownsProxy: false,
+        isPidAliveFn: () => true,
+      });
+
+      const resGo = uninstallHook.runUninstallHook({
+        homeDir: homeGoOnly,
+        logger: silentLogger,
+      });
+      assert.equal(resGo.reverted, false);
+      assert.equal(resGo.skipped, true);
+      assert.equal(resGo.clearedLeases, 1);
+      assert.equal(fs.readFileSync(pathsGo.configPath, 'utf8'), goCfg);
+      assert.equal(fs.existsSync(sessionLease.getLeaseDir(homeGoOnly)), false);
+    } finally {
+      fs.rmSync(homeRestore, { recursive: true, force: true });
+      fs.rmSync(homeRemove, { recursive: true, force: true });
+      fs.rmSync(homeGoOnly, { recursive: true, force: true });
+    }
+  });
+
+  // (e) Gateway-only model focus (omitDefaultModelsWhenEmpty)
+  it('(e) applyGatewayConfig with omitDefaultModelsWhenEmpty: true omits hardcoded fallback models when empty and writes exact Gateway models when non-empty', () => {
+    const homeEmpty = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-models-empty-'));
+    const homePopulated = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vsx-models-exact-'));
+
+    try {
+      // 1. Empty allowedModels + omitDefaultModelsWhenEmpty: true -> NO hardcoded models block, NO AGY_LLM_GATEWAY_MODELS
+      const resEmpty = configBackup.applyGatewayConfig({
+        homeDir: homeEmpty,
+        port: 18787,
+        localSecret: 'sec-empty-models',
+        allowedModels: [],
+        enableOtlpTelemetry: true,
+        omitDefaultModelsWhenEmpty: true,
+      });
+      const cfgEmpty = JSON.parse(fs.readFileSync(resEmpty.configPath, 'utf8'));
+      assert.equal(cfgEmpty.gateway.enabled, true);
+      assert.equal('models' in cfgEmpty, false, 'Empty allowedModels must omit hardcoded fallback models');
+      const envEmpty = fs.readFileSync(resEmpty.gatewayEnvPath, 'utf8');
+      assert.equal(envEmpty.includes('AGY_LLM_GATEWAY_MODELS='), false);
+      assert.equal(envEmpty.includes('AGY_LLM_GATEWAY_TIER_'), false);
+
+      // 2. Non-empty Gateway allowedModels -> writes exact Gateway models (with tier mapping, no leaked `tier` field)
+      const resPop = configBackup.applyGatewayConfig({
+        homeDir: homePopulated,
+        port: 18787,
+        localSecret: 'sec-exact-models',
+        enableOtlpTelemetry: true,
+        omitDefaultModelsWhenEmpty: true,
+        allowedModels: [
+          {
+            modelId: 'gemini-3-5-flash-lite',
+            displayName: 'Gemini 3.5 Flash Lite',
+            provider: 'google',
+            tier: 'flash_lite',
+          },
+          {
+            modelId: 'claude-sonnet-4-5',
+            displayName: 'Claude Sonnet 4.5',
+            provider: 'anthropic',
+            supportsThinking: true,
+            tier: 'pro',
+          },
+          {
+            modelId: 'gpt-5-2-codex',
+            displayName: 'GPT-5.2 Codex',
+            provider: 'openai',
+            tier: 'frontier',
+          },
+        ],
+      });
+      const cfgPop = JSON.parse(fs.readFileSync(resPop.configPath, 'utf8'));
+      assert.deepEqual(
+        cfgPop.models.list.map((m) => m.modelId),
+        ['gemini-3-5-flash-lite', 'claude-sonnet-4-5', 'gpt-5-2-codex'],
+      );
+      for (const entry of cfgPop.models.list) {
+        assert.equal('tier' in entry, false, 'models.list entries must not leak internal tier field');
+      }
+      assert.deepEqual(cfgPop.models.tiers.flashLite, ['gemini-3-5-flash-lite']);
+      assert.deepEqual(cfgPop.models.tiers.pro, ['claude-sonnet-4-5', 'gpt-5-2-codex']);
+      assert.equal(cfgPop.models.defaultModelId, 'claude-sonnet-4-5');
+
+      const envPop = fs.readFileSync(resPop.gatewayEnvPath, 'utf8');
+      assert.ok(
+        envPop.includes("export AGY_LLM_GATEWAY_MODELS='gemini-3-5-flash-lite,claude-sonnet-4-5,gpt-5-2-codex'"),
+      );
+      assert.ok(envPop.includes("export AGY_LLM_GATEWAY_TIER_FLASH_LITE='gemini-3-5-flash-lite'"));
+      assert.ok(envPop.includes("export AGY_LLM_GATEWAY_TIER_PRO='claude-sonnet-4-5'"));
+    } finally {
+      fs.rmSync(homeEmpty, { recursive: true, force: true });
+      fs.rmSync(homePopulated, { recursive: true, force: true });
+    }
+  });
+
+  // (f) loopbackProxy.js GET /_agy_connect/verify-route & client routing counters
+  it('(f) loopbackProxy GET /_agy_connect/verify-route enforces X-AGY-Local-Secret, signs DPoP GET /v1/models, returns model list + latency, and counts only real client traffic', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const localSecret = dpopCrypto.generateLocalSecret(24);
+    let fakeNowMs = Date.parse('2026-12-26T06:00:00.000Z');
+    const accessToken = makeStubBrokerAccessToken(Math.floor(fakeNowMs / 1000) + 900, 'verify');
+    let verifyHits = 0;
+
+    const stubGateway = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
+          verifyHits += 1;
+          assert.equal(req.headers['x-agy-local-secret'], undefined);
+          assert.equal(req.headers.authorization, `Bearer ${accessToken}`);
+          const verified = dpopCrypto.verifyDpopProofForTest(req.headers.dpop, {
+            expectedMethod: 'GET',
+            expectedUrl: `http://127.0.0.1:${stubPort}/v1/models`,
+            expectedThumbprint: kp.jwkThumbprint,
+            expectedAccessToken: accessToken,
+            nowSec: Math.floor(fakeNowMs / 1000),
+          });
+          assert.equal(verified.payload.htm, 'GET');
+          // Advance fake clock slightly to assert non-zero latency measurement
+          fakeNowMs += 37;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              object: 'list',
+              data: [
+                { id: 'gemini-4-neon' },
+                { id: 'claude-sonnet-4-5' },
+                { id: 'gemini-4-hydrogen' },
+              ],
+            }),
+          );
+          return;
+        }
+        if (reqUrl.pathname === '/agy-otel/v1/logs') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ accepted: true }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, path: reqUrl.pathname }));
+      });
+    });
+
+    await new Promise((resolve) => stubGateway.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubGateway.address().port;
+
+    const proxy = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret,
+      deviceId: 'dev-verify-route-1',
+      privateJwk: kp.privateJwk,
+      publicJwk: kp.publicJwk,
+      brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+      gatewayUrl: `http://127.0.0.1:${stubPort}`,
+      refreshToken: 'rt_verify_1',
+      accessToken,
+      accessTokenExpiresAt: fakeNowMs + 900_000,
+      nowFn: () => fakeNowMs,
+    });
+
+    const { port: proxyPort } = await proxy.start();
+    try {
+      // 1. Missing / wrong X-AGY-Local-Secret rejected with 403; non-GET rejected with 405
+      const noSecret = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/verify-route',
+      });
+      assert.equal(noSecret.statusCode, 403);
+
+      const wrongSecret = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/verify-route',
+        headers: { 'X-AGY-Local-Secret': 'wrong-secret' },
+      });
+      assert.equal(wrongSecret.statusCode, 403);
+
+      const wrongMethod = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/_agy_connect/verify-route',
+        headers: { 'X-AGY-Local-Secret': localSecret },
+      });
+      assert.equal(wrongMethod.statusCode, 405);
+
+      // 2. Valid GET /_agy_connect/verify-route sends DPoP-signed GET /v1/models and returns structured payload
+      const verifiedRes = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/verify-route',
+        headers: { 'X-AGY-Local-Secret': localSecret },
+      });
+      assert.equal(verifiedRes.statusCode, 200);
+      assert.equal(verifiedRes.json.ok, true);
+      assert.equal(verifiedRes.json.modelCount, 3);
+      assert.deepEqual(verifiedRes.json.modelIds, [
+        'claude-sonnet-4-5',
+        'gemini-4-hydrogen',
+        'gemini-4-neon',
+      ]);
+      assert.equal(verifiedRes.json.latencyMs, 37);
+      assert.equal(verifiedRes.json.gatewayUrl, `http://127.0.0.1:${stubPort}`);
+      assert.equal(verifyHits, 1);
+
+      // 3. Control endpoints (/healthz, /_agy_connect/health, /_agy_connect/verify-route) and OTLP MUST NOT increment routedClientRequests
+      await rawHttpRequest({ port: proxyPort, method: 'GET', path: '/healthz' });
+      await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1/logs',
+        headers: { 'X-AGY-Local-Secret': localSecret, 'Content-Type': 'application/json' },
+        body: { resourceLogs: [] },
+      });
+      const healthBefore = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/health',
+      });
+      assert.equal(healthBefore.statusCode, 200);
+      assert.equal(healthBefore.json.routedClientRequests, 0);
+      assert.equal(healthBefore.json.lastClientRequestAt, null);
+      assert.equal(healthBefore.json.lastVerifiedRoute.ok, true);
+      assert.equal(healthBefore.json.lastVerifiedRoute.modelCount, 3);
+
+      // 4. Real client discovery & inference requests DO increment routedClientRequests & record metadata
+      fakeNowMs += 1000;
+      const clientModels = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/v1/models',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'User-Agent': 'antigravity-hub/2.0',
+        },
+      });
+      assert.equal(clientModels.statusCode, 200);
+
+      fakeNowMs += 1000;
+      const clientInfer = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-hydrogen:generateContent',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+          'User-Agent': 'antigravity-hub/2.0',
+        },
+        body: { contents: [] },
+      });
+      assert.equal(clientInfer.statusCode, 200);
+
+      const healthAfter = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/health',
+      });
+      assert.equal(healthAfter.statusCode, 200);
+      assert.equal(healthAfter.json.routedClientRequests, 2);
+      assert.equal(healthAfter.json.lastClientRequestAt, new Date(fakeNowMs).toISOString());
+      assert.equal(
+        healthAfter.json.lastClientPath,
+        '/v1beta/models/gemini-4-hydrogen:generateContent',
+      );
+      assert.equal(healthAfter.json.lastClientUserAgent, 'antigravity-hub/2.0');
+
+      // Also verify GenAI `{ models: [{ name: "models/..." }] }` extraction helper
+      assert.deepEqual(
+        loopbackProxy.extractModelIdsFromResponse({
+          models: [
+            { name: 'models/gemini-4-neon' },
+            { name: 'models/gemini-4-hydrogen' },
+            { modelId: 'claude-sonnet-4-5' },
+          ],
+        }),
+        ['claude-sonnet-4-5', 'gemini-4-hydrogen', 'gemini-4-neon'],
+      );
+    } finally {
+      await proxy.stop();
+      await new Promise((resolve) => stubGateway.close(resolve));
+    }
+  });
+
+  // (g) usageWebview.js Gateway Routing status states, strict nonce CSP & XSS escaping
+  it('(g) usageWebview renders all Gateway Routing states (active, restarting, reload_needed, extension_missing) with strict nonce CSP and XSS escaping', () => {
+    const baseSnap = {
+      ok: true,
+      source: 'local_only',
+      cloud: null,
+      localSession: {
+        startedAt: '2026-12-26T00:00:00Z',
+        requestCount: 2,
+        totalTokens: 1200,
+        inputTokens: 700,
+        cachedInputTokens: 100,
+        outputTokens: 400,
+        thinkingTokens: 0,
+        estimatedSpendUsd: 0.002,
+        liveTokensPerSec: 55,
+        recentCalls: [],
+      },
+      lastCloudSyncAt: null,
+      lastCloudError: null,
+      stale: false,
+    };
+
+    const assertStrictNonceCsp = (html, nonce) => {
+      assert.ok(
+        html.includes(
+          `content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';"`,
+        ),
+        'Must enforce strict nonce-only CSP header',
+      );
+      assert.equal(/\sstyle\s*=/i.test(html), false, 'Must not contain inline style= attributes');
+      assert.equal(
+        /<[a-z][^>]*\son[a-z]+\s*=\s*["']/i.test(html),
+        false,
+        'Must not contain inline on*= event handlers',
+      );
+    };
+
+    // 1. active state
+    const activeNonce = 'RoutingActiveNonce1';
+    const activeHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
+      nonce: activeNonce,
+      state: {
+        connected: true,
+        routing: {
+          status: 'active',
+          targetLabel: 'Google Antigravity (VS Code)',
+          modelCount: 4,
+          latencyMs: 142,
+        },
+      },
+    });
+    assertStrictNonceCsp(activeHtml, activeNonce);
+    assert.ok(activeHtml.includes('Gateway Routing'));
+    assert.ok(activeHtml.includes('Google Antigravity (VS Code)'));
+    assert.ok(activeHtml.includes('dot-ok'));
+    assert.ok(activeHtml.includes('Gateway routing active · 4 models · 142ms'));
+    assert.ok(activeHtml.includes('data-action="verifyRoute"'));
+    assert.ok(activeHtml.includes('data-action="restartAntigravity"'));
+    assert.ok(
+      activeHtml.includes(
+        'Native default models restore automatically if you disconnect, disable, or uninstall.',
+      ),
+    );
+
+    // 2. restarting state
+    const restartingNonce = 'RoutingRestartNonce2';
+    const restartingHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
+      nonce: restartingNonce,
+      state: {
+        connected: true,
+        routing: {
+          status: 'restarting',
+          targetLabel: 'Google Antigravity (VS Code)',
+        },
+      },
+    });
+    assertStrictNonceCsp(restartingHtml, restartingNonce);
+    assert.ok(restartingHtml.includes('dot-warn'));
+    assert.ok(restartingHtml.includes('Restarting Antigravity Agent Server\u2026'));
+
+    // 3. reload_needed state (standalone Antigravity IDE)
+    const reloadNonce = 'RoutingReloadNonce3';
+    const reloadHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
+      nonce: reloadNonce,
+      state: {
+        connected: true,
+        routing: {
+          status: 'reload_needed',
+          reloadRecommended: true,
+          targetLabel: 'Antigravity IDE',
+          modelCount: 3,
+          latencyMs: 95,
+        },
+      },
+    });
+    assertStrictNonceCsp(reloadHtml, reloadNonce);
+    assert.ok(reloadHtml.includes('Antigravity IDE'));
+    assert.ok(reloadHtml.includes('Reload window to activate Gateway routing'));
+    assert.ok(reloadHtml.includes('data-action="reloadWindow"'));
+    assert.ok(reloadHtml.includes('Reload Window'));
+    assert.ok(reloadHtml.includes('3 models verified'));
+    assert.ok(reloadHtml.includes('95ms'));
+
+    // 4. extension_missing state (plain VS Code)
+    const missingNonce = 'RoutingMissingNonce4';
+    const missingHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
+      nonce: missingNonce,
+      state: {
+        connected: true,
+        routing: {
+          status: 'extension_missing',
+          extensionMissing: true,
+          targetLabel: 'VS Code (agy CLI)',
+        },
+      },
+    });
+    assertStrictNonceCsp(missingHtml, missingNonce);
+    assert.ok(missingHtml.includes('VS Code (agy CLI)'));
+    assert.ok(missingHtml.includes('Install Google Antigravity extension to chat in VS Code'));
+    assert.ok(missingHtml.includes('data-action="installAntigravity"'));
+    assert.ok(missingHtml.includes('Install Antigravity'));
+
+    // 5. XSS escaping on untrusted targetLabel & lastError
+    const xssNonce = 'RoutingXssNonce5';
+    const xssHtml = usageWebview.renderUsageWebviewHtml(baseSnap, {
+      nonce: xssNonce,
+      state: {
+        connected: true,
+        routing: {
+          status: 'error',
+          targetLabel: '<img src=x onerror=alert(1)>',
+          lastError: 'bad gateway"><script>alert(2)</script>',
+        },
+      },
+    });
+    assertStrictNonceCsp(xssHtml, xssNonce);
+    assert.equal(xssHtml.includes('<img src=x'), false);
+    assert.equal(xssHtml.includes('<script>alert(2)'), false);
+    assert.ok(xssHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.ok(xssHtml.includes('bad gateway&quot;&gt;&lt;script&gt;alert(2)&lt;/script&gt;'));
   });
 });

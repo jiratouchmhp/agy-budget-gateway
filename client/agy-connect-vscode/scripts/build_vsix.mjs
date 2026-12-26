@@ -10,11 +10,13 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
 
 export const REQUIRED_SRC_FILES = [
+  'antigravityBridge.js',
   'configBackup.js',
   'dpopCrypto.js',
   'extension.js',
   'loopbackProxy.js',
   'netTransport.js',
+  'sessionLease.js',
   'uninstallHook.js',
   'uriValidator.js',
   'usageTracker.js',

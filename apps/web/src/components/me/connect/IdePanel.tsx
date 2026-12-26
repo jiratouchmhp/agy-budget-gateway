@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Link2,
   RefreshCw,
+  Undo2,
 } from 'lucide-react';
 import type { EnrolledDevice } from '@agy/shared';
 import { fill, type PortalCopy } from '../../../i18n/portalCopy';
@@ -348,14 +349,20 @@ export function IdePanel({
             <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
               <div
                 data-testid="portal-step3-editor-guide"
-                className="min-w-0 space-y-1.5 rounded-xl border border-line bg-paper px-3.5 py-3"
+                className="min-w-0 space-y-2 rounded-xl border border-line bg-paper px-3.5 py-3"
               >
                 <p className="flex items-center gap-1.5 text-small font-semibold text-ink">
                   <CodeXml className="size-3.5 text-plot" strokeWidth={1.75} aria-hidden="true" />
                   {tp.step3InEditorTitle}
                 </p>
                 <p className="text-small text-mid">{tp.step3InEditorBody}</p>
-                <p className="font-code text-caption text-muted">{tp.step3ConfigFilesNote}</p>
+                <p
+                  data-testid="portal-step3-auto-restore"
+                  className="flex items-start gap-1.5 border-t border-line pt-2 text-caption text-muted"
+                >
+                  <Undo2 className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{tp.step3AutoRestoreNote}</span>
+                </p>
               </div>
               <div data-testid="portal-step3-cli-guide" className="min-w-0">
                 <Command

@@ -24,8 +24,11 @@ const {
   STANDARD_OTEL_ENV_KEYS,
   applyGatewayConfig,
   buildOtlpEnvVars,
+  getBackupPaths,
   getBackupStatus,
+  isConfigManagedForActiveProxy,
   isManagedByExtension,
+  normalizeAllowedModels,
   readConfiguredGatewayInfo,
   readConfiguredLocalSecret,
   removeGatewayEnv,
@@ -33,6 +36,12 @@ const {
   syncAllowedModelsConfig,
   writeGatewayEnv,
 } = require('./configBackup');
+const { createAntigravityBridge } = require('./antigravityBridge');
+const {
+  acquireSessionLease,
+  pruneDeadLeases,
+  releaseSessionLease,
+} = require('./sessionLease');
 const { createWorkspaceAttributionResolver } = require('./workspaceAttribution');
 const {
   DEFAULT_PORT,
@@ -61,10 +70,12 @@ try {
 }
 
 const EXTENSION_VERSION = PACKAGE_VERSION;
+const SELF_EXTENSION_ID = 'gov-agy.agy-connect';
 const CREDENTIALS_SECRET_KEY = 'agyConnect.credentials.v1';
 const PROFILES_SECRET_KEY = 'agyConnect.profiles.v1';
 const LOCAL_SECRET_KEY = 'agyConnect.localSecret.v1';
 const LAST_PORTAL_URL_STATE_KEY = 'agyConnect.lastPortalUrl';
+const CACHED_ALLOWED_MODELS_STATE_KEY = 'agyConnect.cachedAllowedModels.v1';
 const DEFAULT_BUNDLED_DEFAULTS_PATH = path.join(__dirname, '..', 'defaults.json');
 const DEFAULT_PROFILE_NAME = 'default';
 const PROFILE_NAME_RE = /^[a-z0-9_-]{1,32}$/;
@@ -76,6 +87,9 @@ const UPDATE_CHECK_TIMEOUT_MS = 8000;
 const UPSTREAM_ALERT_COOLDOWN_MS = 60 * 1000;
 const DEVICE_POLL_INTERVAL_MS = 2500;
 const DEVICE_POLL_MAX_MS = 3 * 60 * 1000;
+const SIBLING_WATCH_INTERVAL_MS = 5000;
+const POST_ENROLL_VERIFY_WAIT_MS = 2000;
+const STARTUP_VERIFY_DELAY_MS = 50;
 const CLI_TEST_COMMAND = 'source ~/.config/antigravity/gateway.env && agy -p "Hello"';
 
 const BROKER_DOMAIN_404_CODES = new Set([
@@ -84,6 +98,21 @@ const BROKER_DOMAIN_404_CODES = new Set([
   'ENROLLMENT_NOT_FOUND',
   'TEAM_NOT_FOUND',
 ]);
+
+function createDefaultRoutingState() {
+  return {
+    status: 'idle',
+    targetLabel: '',
+    modelCount: null,
+    modelIds: [],
+    latencyMs: null,
+    verifiedAt: null,
+    lastError: null,
+    restartedVia: null,
+    extensionMissing: false,
+    reloadRecommended: false,
+  };
+}
 
 let activeProxy = null;
 let activePort = DEFAULT_PORT;
@@ -108,6 +137,16 @@ let updateCheckTimer = null;
 let lastUpstreamAlertByKey = new Map();
 let activeBundledDefaultsPath = DEFAULT_BUNDLED_DEFAULTS_PATH;
 let activePendingSignIn = null;
+let routingState = createDefaultRoutingState();
+let activeWindowId = crypto.randomUUID();
+let activeLeaseHomeDir = null;
+let hasActiveLease = false;
+let adoptedSiblingProxy = false;
+let siblingProxyTimer = null;
+let backgroundVerifyTimer = null;
+let extensionSelfObserved = false;
+let uninstallCleanupTriggered = false;
+let sessionGeneration = 0;
 
 function logMessage(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}`;
@@ -117,6 +156,18 @@ function logMessage(level, message) {
     console.warn(`[agy-connect] ${message}`);
   }
 }
+
+function makeAntigravityBridge() {
+  return createAntigravityBridge({
+    logger: {
+      info: (msg) => logMessage('INFO', msg),
+      warn: (msg) => logMessage('WARN', msg),
+      error: (msg) => logMessage('ERROR', msg),
+    },
+  });
+}
+
+let antigravityBridge = makeAntigravityBridge();
 
 function normalizePlatform(platform) {
   if (platform === 'win32') return 'windows';
@@ -311,6 +362,7 @@ function getExtensionConfig(options = {}) {
   const exportStandardOtelEnv = cfg.get('exportStandardOtelEnv', false) === true;
   const sendWorkspaceAttribution = cfg.get('sendWorkspaceAttribution', true) !== false;
   const projectTag = String(cfg.get('projectTag', '') || '').trim();
+  const autoRestartAntigravity = cfg.get('autoRestartAntigravity', true) !== false;
 
   return {
     trustedBrokerHosts,
@@ -326,6 +378,7 @@ function getExtensionConfig(options = {}) {
     exportStandardOtelEnv,
     sendWorkspaceAttribution,
     projectTag,
+    autoRestartAntigravity,
   };
 }
 
@@ -451,6 +504,7 @@ function syncOtlpTelemetryEnvironment(
         enableOtlpTelemetry: true,
         exportStandardOtelEnv: Boolean(exportStandardOtelEnv),
         allowedModels,
+        omitDefaultModelsWhenEmpty: true,
       });
       wroteEnvFile = true;
     } catch (err) {
@@ -540,6 +594,90 @@ function fetchExternalDaemonUsage(port, localSecret, { refresh = false, timeoutM
       resolve(null);
     });
     req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
+/**
+ * Fetches `GET http://127.0.0.1:<port>/_agy_connect/verify-route` authenticated via
+ * `X-AGY-Local-Secret` when reusing an external standalone `agy-connect` Go daemon
+ * or sibling VS Code window proxy.
+ *
+ * @param {number} port
+ * @param {string} localSecret
+ * @param {{ timeoutMs?: number }} [options={}]
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   modelCount?: number,
+ *   modelIds?: string[],
+ *   latencyMs?: number,
+ *   verifiedAt?: string,
+ *   gatewayUrl?: string,
+ *   error?: string
+ * }>}
+ */
+function fetchExternalDaemonVerifyRoute(port, localSecret, { timeoutMs = 15000 } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return Promise.resolve({ ok: false, error: 'Invalid loopback proxy port' });
+  }
+  if (typeof localSecret !== 'string' || !localSecret.trim()) {
+    return Promise.resolve({ ok: false, error: 'Missing X-AGY-Local-Secret' });
+  }
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/_agy_connect/verify-route',
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-AGY-Local-Secret': localSecret.trim(),
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        const maxBytes = 2 * 1024 * 1024;
+        res.on('data', (c) => {
+          total += c.length;
+          if (total <= maxBytes) chunks.push(c);
+        });
+        res.on('end', () => {
+          const bodyText = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          try {
+            parsed = bodyText.trim() ? JSON.parse(bodyText) : null;
+          } catch {
+            parsed = null;
+          }
+          if (res.statusCode === 200 && parsed && typeof parsed === 'object') {
+            resolve(parsed);
+            return;
+          }
+          const errMsg =
+            (parsed && typeof parsed.error === 'string' && parsed.error) ||
+            (bodyText && bodyText.trim().slice(0, 200)) ||
+            `HTTP ${res.statusCode || 0}`;
+          resolve({
+            ok: false,
+            ...(parsed && typeof parsed === 'object' ? parsed : {}),
+            error: errMsg,
+          });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, error: `Route verification timed out after ${timeoutMs}ms` });
+    });
+    req.on('error', (err) =>
+      resolve({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
     req.end();
   });
 }
@@ -897,8 +1035,11 @@ async function switchProfile(context, profileName, options = {}) {
   externalAlertEvaluator.reset();
 
   if (targetCreds) {
+    const homeDir = options.homeDir || activeHomeDir || os.homedir();
+    const cachedModels = getCachedAllowedModels(context, target);
     const started = await ensureLoopbackProxyRunning(context, targetCreds, null, 0, {
-      homeDir: options.homeDir || activeHomeDir || os.homedir(),
+      homeDir,
+      allowedModels: cachedModels,
       forceConfigUpdate: true,
     });
     return { activeProfile: target, creds: targetCreds, started };
@@ -906,6 +1047,7 @@ async function switchProfile(context, profileName, options = {}) {
 
   activeCreds = null;
   activeLocalSecret = null;
+  routingState = createDefaultRoutingState();
   clearOtlpEnvironmentCollection(context);
   const cfg = getExtensionConfig();
   updateStatusBar('disconnected', null, cfg.localPort);
@@ -920,6 +1062,7 @@ async function deleteProfile(context, profileName, options = {}) {
   const store = await loadProfileStore(context);
   const existed = Object.prototype.hasOwnProperty.call(store.profiles, target);
   delete store.profiles[target];
+  await clearCachedAllowedModels(context, target);
 
   const wasActive = store.activeProfile === target;
   const remainingNames = Object.keys(store.profiles);
@@ -944,13 +1087,17 @@ async function deleteProfile(context, profileName, options = {}) {
     latestUsageSnapshot = null;
     externalAlertEvaluator.reset();
     if (nextCreds) {
+      const homeDir = options.homeDir || activeHomeDir || os.homedir();
+      const cachedModels = getCachedAllowedModels(context, store.activeProfile);
       await ensureLoopbackProxyRunning(context, nextCreds, null, 0, {
-        homeDir: options.homeDir || activeHomeDir || os.homedir(),
+        homeDir,
+        allowedModels: cachedModels,
         forceConfigUpdate: true,
       });
     } else {
       activeCreds = null;
       activeLocalSecret = null;
+      routingState = createDefaultRoutingState();
       clearOtlpEnvironmentCollection(context);
       const cfg = getExtensionConfig();
       updateStatusBar('disconnected', null, cfg.localPort);
@@ -964,6 +1111,592 @@ async function deleteProfile(context, profileName, options = {}) {
     deleted: existed,
     activeProfile: store.activeProfile,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Gateway-Only Allowed Models Cache (globalState, strictly non-secret)
+// ---------------------------------------------------------------------------
+
+function inferProviderFromModelId(modelId) {
+  const lower = String(modelId || '').trim().toLowerCase();
+  if (lower.startsWith('claude')) return 'anthropic';
+  if (lower.startsWith('gpt-') || /^o[134](-|$)/.test(lower)) return 'openai';
+  if (lower.startsWith('grok')) return 'xai';
+  return 'google';
+}
+
+function buildAllowedModelsFromIds(modelIds, existingCached = []) {
+  if (!Array.isArray(modelIds) || modelIds.length === 0) {
+    return [];
+  }
+  const existingById = new Map();
+  if (Array.isArray(existingCached)) {
+    for (const entry of existingCached) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        typeof entry.modelId === 'string' &&
+        entry.modelId.trim()
+      ) {
+        existingById.set(entry.modelId.trim(), entry);
+      }
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  for (const rawId of modelIds) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const prev = existingById.get(id);
+    if (prev) {
+      out.push({ ...prev, modelId: id });
+    } else {
+      out.push({
+        modelId: id,
+        displayName: id,
+        provider: inferProviderFromModelId(id),
+      });
+    }
+  }
+  return out;
+}
+
+function haveSameModelIdSet(listA, listB) {
+  const setA = new Set(
+    (Array.isArray(listA) ? listA : [])
+      .map((x) => (typeof x === 'string' ? x.trim() : x && typeof x.modelId === 'string' ? x.modelId.trim() : ''))
+      .filter(Boolean),
+  );
+  const setB = new Set(
+    (Array.isArray(listB) ? listB : [])
+      .map((x) => (typeof x === 'string' ? x.trim() : x && typeof x.modelId === 'string' ? x.modelId.trim() : ''))
+      .filter(Boolean),
+  );
+  if (setA.size !== setB.size) return false;
+  for (const id of setA) {
+    if (!setB.has(id)) return false;
+  }
+  return true;
+}
+
+function readConfiguredModelIds({ homeDir = os.homedir() } = {}) {
+  try {
+    const { configPath } = getBackupPaths(homeDir);
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.models && Array.isArray(parsed.models.list)) {
+      return parsed.models.list
+        .map((m) => (m && typeof m.modelId === 'string' ? m.modelId.trim() : ''))
+        .filter(Boolean);
+    }
+  } catch {
+    // Missing or invalid config.json
+  }
+  return [];
+}
+
+function getCachedAllowedModels(context, profileName = null) {
+  const ctx = context || activeExtensionContext;
+  if (!ctx || !ctx.globalState || typeof ctx.globalState.get !== 'function') {
+    return undefined;
+  }
+  const target = profileName ? normalizeProfileName(profileName) : normalizeProfileName(activeProfileName);
+  const rawMap = ctx.globalState.get(CACHED_ALLOWED_MODELS_STATE_KEY);
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+    return undefined;
+  }
+  const entries = normalizeAllowedModels(rawMap[target], { includeTier: true });
+  return entries.length > 0 ? entries : undefined;
+}
+
+async function saveCachedAllowedModels(context, allowedModels, profileName = null) {
+  const ctx = context || activeExtensionContext;
+  if (!ctx || !ctx.globalState || typeof ctx.globalState.update !== 'function') {
+    return [];
+  }
+  const target = profileName ? normalizeProfileName(profileName) : normalizeProfileName(activeProfileName);
+  let normalizedInput = allowedModels;
+  if (Array.isArray(allowedModels) && allowedModels.length > 0 && typeof allowedModels[0] === 'string') {
+    normalizedInput = buildAllowedModelsFromIds(allowedModels, getCachedAllowedModels(ctx, target));
+  }
+  const normalized = normalizeAllowedModels(normalizedInput, { includeTier: true });
+  if (normalized.length === 0) {
+    return [];
+  }
+  const existing = ctx.globalState.get(CACHED_ALLOWED_MODELS_STATE_KEY);
+  const nextMap =
+    existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...existing } : {};
+  nextMap[target] = normalized;
+  try {
+    await ctx.globalState.update(CACHED_ALLOWED_MODELS_STATE_KEY, nextMap);
+  } catch {
+    // Never fail enrollment or refresh if globalState update fails
+  }
+  return normalized;
+}
+
+async function clearCachedAllowedModels(context, profileName = null) {
+  const ctx = context || activeExtensionContext;
+  if (!ctx || !ctx.globalState || typeof ctx.globalState.update !== 'function') {
+    return;
+  }
+  const target = profileName ? normalizeProfileName(profileName) : normalizeProfileName(activeProfileName);
+  const existing = ctx.globalState.get(CACHED_ALLOWED_MODELS_STATE_KEY);
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+    return;
+  }
+  if (!Object.prototype.hasOwnProperty.call(existing, target)) {
+    return;
+  }
+  const nextMap = { ...existing };
+  delete nextMap[target];
+  try {
+    await ctx.globalState.update(CACHED_ALLOWED_MODELS_STATE_KEY, nextMap);
+  } catch {
+    // Ignore globalState cleanup errors
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Antigravity Routing Sync, Live Verification & Sibling Promotion
+// ---------------------------------------------------------------------------
+
+function applySyncRoutingResult(syncRes, mode = 'gateway') {
+  if (!syncRes || typeof syncRes !== 'object') {
+    return;
+  }
+  if (syncRes.runtime && typeof syncRes.runtime.targetLabel === 'string') {
+    routingState.targetLabel = syncRes.runtime.targetLabel;
+  }
+  routingState.extensionMissing = Boolean(syncRes.extensionMissing);
+  routingState.reloadRecommended = Boolean(syncRes.reloadRecommended);
+
+  if (mode === 'native') {
+    routingState.status = 'idle';
+    routingState.modelCount = null;
+    routingState.modelIds = [];
+    routingState.latencyMs = null;
+    routingState.verifiedAt = null;
+    routingState.lastError = syncRes.error || null;
+    routingState.restartedVia = syncRes.restarted ? syncRes.method || 'restartServer' : null;
+    return;
+  }
+
+  if (syncRes.restarted) {
+    routingState.restartedVia = syncRes.method || 'restartServer';
+    routingState.lastError = null;
+    routingState.status = 'active';
+  } else if (syncRes.debounced) {
+    routingState.restartedVia = routingState.restartedVia || syncRes.method || 'restartServer';
+    routingState.lastError = null;
+    routingState.status = 'active';
+  } else if (syncRes.reloadRecommended) {
+    routingState.restartedVia = syncRes.method || 'reloadWindow';
+    routingState.status = 'reload_needed';
+  } else if (syncRes.extensionMissing) {
+    routingState.restartedVia = syncRes.method || 'installExtension';
+    routingState.status = 'extension_missing';
+  } else if (syncRes.skippedBySetting) {
+    routingState.status = 'idle';
+  } else if (syncRes.error) {
+    routingState.lastError = syncRes.error;
+    routingState.status = 'error';
+  } else {
+    routingState.status = 'active';
+  }
+}
+
+async function syncVerifiedModelsToConfigAndCache(
+  context,
+  modelIds,
+  { homeDir = null, profileName = null } = {},
+) {
+  if (!Array.isArray(modelIds) || modelIds.length === 0) {
+    return { synced: false, modelCount: 0 };
+  }
+  const targetHomeDir = homeDir || activeLeaseHomeDir || activeHomeDir || os.homedir();
+  const targetProfile = profileName || activeProfileName;
+  const existingCached = getCachedAllowedModels(context, targetProfile) || [];
+  const mergedModels = buildAllowedModelsFromIds(modelIds, existingCached);
+
+  if (!haveSameModelIdSet(existingCached, modelIds)) {
+    await saveCachedAllowedModels(context, mergedModels, targetProfile);
+  }
+
+  let synced = false;
+  if (!externalDaemonHealthy && targetHomeDir && isManagedByExtension({ homeDir: targetHomeDir })) {
+    const configuredIds = readConfiguredModelIds({ homeDir: targetHomeDir });
+    if (!haveSameModelIdSet(configuredIds, modelIds)) {
+      try {
+        const syncRes = syncAllowedModelsConfig({
+          homeDir: targetHomeDir,
+          allowedModels: mergedModels,
+        });
+        synced = Boolean(syncRes && syncRes.updated);
+        if (synced) {
+          logMessage(
+            'INFO',
+            `Synced ${syncRes.modelCount} live Gateway model(s) from /v1/models to ${syncRes.configPath}`,
+          );
+          const cfg = getExtensionConfig({ context });
+          if (cfg.enableOtlpTelemetry && activeLocalSecret && activePort) {
+            syncOtlpTelemetryEnvironment(context, {
+              homeDir: targetHomeDir,
+              port: activePort,
+              localSecret: activeLocalSecret,
+              enableOtlpTelemetry: true,
+              exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+              allowedModels: mergedModels,
+              externalDaemon: false,
+            });
+          }
+        }
+      } catch (err) {
+        logMessage(
+          'WARN',
+          `Failed to sync verified Gateway models to config.json: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  return { synced, modelCount: mergedModels.length };
+}
+
+function stopBackgroundVerifyTimer() {
+  if (backgroundVerifyTimer) {
+    clearTimeout(backgroundVerifyTimer);
+    backgroundVerifyTimer = null;
+  }
+}
+
+function scheduleBackgroundVerify(
+  context,
+  { homeDir = null, delayMs = STARTUP_VERIFY_DELAY_MS } = {},
+) {
+  stopBackgroundVerifyTimer();
+  const effectiveDelay =
+    typeof delayMs === 'number' && Number.isFinite(delayMs) && delayMs >= 0
+      ? delayMs
+      : STARTUP_VERIFY_DELAY_MS;
+  const gen = sessionGeneration;
+  backgroundVerifyTimer = setTimeout(() => {
+    backgroundVerifyTimer = null;
+    if (gen !== sessionGeneration) return;
+    runVerifyGatewayRoute(context, {
+      silent: true,
+      homeDir,
+      syncConfig: true,
+    }).catch(() => {});
+  }, effectiveDelay);
+  if (typeof backgroundVerifyTimer.unref === 'function') {
+    backgroundVerifyTimer.unref();
+  }
+}
+
+async function runVerifyGatewayRoute(
+  context,
+  { homeDir = null, syncConfig = true } = {},
+) {
+  const gen = sessionGeneration;
+  const targetHomeDir = homeDir || activeLeaseHomeDir || activeHomeDir || os.homedir();
+  const targetProfile = activeProfileName;
+
+  if (!routingState.targetLabel) {
+    try {
+      const runtime = await antigravityBridge.detectRuntime(vscode);
+      if (gen === sessionGeneration && runtime && runtime.targetLabel) {
+        routingState.targetLabel = runtime.targetLabel;
+      }
+    } catch {
+      // Ignore runtime detection errors
+    }
+  }
+
+  let result;
+  if (activeProxy && activeProxy.isRunning) {
+    result = await activeProxy.verifyGatewayRoute();
+  } else if (externalDaemonHealthy && activePort) {
+    let secret = activeLocalSecret || readConfiguredLocalSecret({ homeDir: targetHomeDir });
+    if (!secret && context && context.secrets && typeof context.secrets.get === 'function') {
+      secret = await context.secrets.get(LOCAL_SECRET_KEY);
+    }
+    result = await fetchExternalDaemonVerifyRoute(activePort, secret || '');
+  } else {
+    result = { ok: false, error: 'Antigravity Connect is not connected to a running proxy.' };
+  }
+
+  if (gen !== sessionGeneration) {
+    return { ...result, stale: true };
+  }
+
+  if (result && result.ok) {
+    const modelIds = Array.isArray(result.modelIds) ? [...result.modelIds] : [];
+    const modelCount =
+      typeof result.modelCount === 'number' && Number.isFinite(result.modelCount)
+        ? result.modelCount
+        : modelIds.length;
+    routingState.modelCount = modelCount;
+    routingState.modelIds = modelIds;
+    routingState.latencyMs =
+      typeof result.latencyMs === 'number' && Number.isFinite(result.latencyMs)
+        ? result.latencyMs
+        : null;
+    routingState.verifiedAt = result.verifiedAt || new Date().toISOString();
+    routingState.lastError = null;
+    if (!routingState.reloadRecommended && !routingState.extensionMissing) {
+      routingState.status = 'active';
+    }
+    if (syncConfig && modelIds.length > 0) {
+      await syncVerifiedModelsToConfigAndCache(context, modelIds, {
+        homeDir: targetHomeDir,
+        profileName: targetProfile,
+      });
+    }
+  } else {
+    routingState.lastError = (result && result.error) || 'Gateway route verification failed';
+    routingState.verifiedAt = (result && result.verifiedAt) || new Date().toISOString();
+    if (!routingState.reloadRecommended && !routingState.extensionMissing) {
+      routingState.status = 'error';
+    }
+  }
+
+  refreshUsageUi();
+  return result;
+}
+
+async function handleVerifyRoute(context, options = {}) {
+  const result = await runVerifyGatewayRoute(context, {
+    homeDir: options.homeDir || null,
+    syncConfig: true,
+  });
+
+  if (!options.silent) {
+    if (result && result.ok) {
+      const count =
+        typeof result.modelCount === 'number'
+          ? result.modelCount
+          : Array.isArray(result.modelIds)
+            ? result.modelIds.length
+            : 0;
+      const ms =
+        typeof result.latencyMs === 'number' && Number.isFinite(result.latencyMs)
+          ? Math.round(result.latencyMs)
+          : 0;
+      vscode.window.showInformationMessage(
+        `Gateway route verified: ${count} models ready (${ms}ms)`,
+      );
+    } else {
+      vscode.window.showErrorMessage(
+        `Antigravity Connect: Gateway route verification failed: ${(result && result.error) || 'Unknown error'}`,
+      );
+    }
+  }
+
+  return result;
+}
+
+async function handleRestartAntigravity(context, options = {}) {
+  const connected = Boolean(
+    activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy),
+  );
+  const mode = options.mode || (connected ? 'gateway' : 'native');
+
+  routingState.status = 'restarting';
+  refreshUsageUi();
+
+  const res = await antigravityBridge.syncRouting(vscode, {
+    mode,
+    reason: options.reason || 'manual',
+    autoRestart: true,
+    promptReload: options.promptReload !== false,
+    force: true,
+  });
+
+  applySyncRoutingResult(res, mode);
+  refreshUsageUi();
+
+  if (!options.silent) {
+    if (res && res.restarted) {
+      vscode.window.showInformationMessage(
+        'Antigravity Connect: Restarted Google Antigravity Agent Server.',
+      );
+    } else if (res && res.extensionMissing) {
+      Promise.resolve(
+        vscode.window.showInformationMessage(
+          'Google Antigravity extension is not installed in VS Code.',
+          'Install Extension',
+        ),
+      )
+        .then((choice) => {
+          if (choice === 'Install Extension') {
+            return antigravityBridge.openInstallExtension(vscode);
+          }
+          return undefined;
+        })
+        .catch(() => {});
+    } else if (res && res.error) {
+      vscode.window.showErrorMessage(
+        `Antigravity Connect: Failed to restart Antigravity Agent Server: ${res.error}`,
+      );
+    }
+  }
+
+  return res;
+}
+
+async function handleInstallAntigravity() {
+  return antigravityBridge.openInstallExtension(vscode);
+}
+
+function stopSiblingProxyWatcher() {
+  if (siblingProxyTimer) {
+    clearTimeout(siblingProxyTimer);
+    siblingProxyTimer = null;
+  }
+}
+
+function startSiblingProxyWatcher(
+  context,
+  creds,
+  port,
+  homeDir,
+  { intervalMs = SIBLING_WATCH_INTERVAL_MS } = {},
+) {
+  stopSiblingProxyWatcher();
+  const effectiveInterval =
+    typeof intervalMs === 'number' && Number.isFinite(intervalMs) && intervalMs > 0
+      ? intervalMs
+      : SIBLING_WATCH_INTERVAL_MS;
+  const gen = sessionGeneration;
+
+  const scheduleNext = () => {
+    stopSiblingProxyWatcher();
+    siblingProxyTimer = setTimeout(async () => {
+      siblingProxyTimer = null;
+      if (
+        gen !== sessionGeneration ||
+        !adoptedSiblingProxy ||
+        activeProxy ||
+        !activeCreds ||
+        activeCreds.deviceId !== creds.deviceId
+      ) {
+        return;
+      }
+
+      try {
+        const probe = await probeLocalHealth(port, 1500);
+        if (probe.healthy) {
+          if (gen === sessionGeneration && adoptedSiblingProxy && !activeProxy) {
+            scheduleNext();
+          }
+          return;
+        }
+
+        // Owning VS Code window closed — promote this window to own the loopback proxy.
+        logMessage(
+          'INFO',
+          `Sibling VS Code proxy on 127.0.0.1:${port} stopped; promoting this window to run the loopback proxy.`,
+        );
+        adoptedSiblingProxy = false;
+        externalDaemonHealthy = false;
+        stopExternalUsagePoller();
+
+        const cachedModels = getCachedAllowedModels(context, activeProfileName);
+        await ensureLoopbackProxyRunning(context, creds, null, 0, {
+          homeDir,
+          allowedModels: cachedModels,
+          forceConfigUpdate: false,
+          siblingWatchIntervalMs: effectiveInterval,
+        });
+      } catch (err) {
+        logMessage(
+          'WARN',
+          `Sibling proxy promotion failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        if (gen === sessionGeneration && !activeProxy) {
+          adoptedSiblingProxy = true;
+          scheduleNext();
+        }
+      }
+    }, effectiveInterval);
+    if (typeof siblingProxyTimer.unref === 'function') {
+      siblingProxyTimer.unref();
+    }
+  };
+
+  scheduleNext();
+}
+
+async function handleLiveUninstallDetected(context) {
+  sessionGeneration += 1;
+  stopBackgroundVerifyTimer();
+  stopSiblingProxyWatcher();
+  if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
+    activePendingSignIn.cancel();
+  }
+  activePendingSignIn = null;
+
+  const leaseHomeDir = activeLeaseHomeDir || activeHomeDir || os.homedir();
+  const canRevert = Boolean(
+    (!externalDaemonHealthy || adoptedSiblingProxy) &&
+      leaseHomeDir &&
+      isManagedByExtension({ homeDir: leaseHomeDir }),
+  );
+
+  if (leaseHomeDir && activeWindowId && (hasActiveLease || activeProxy || adoptedSiblingProxy)) {
+    try {
+      releaseSessionLease({
+        homeDir: leaseHomeDir,
+        windowId: activeWindowId,
+        pid: process.pid,
+      });
+    } catch (err) {
+      logMessage(
+        'WARN',
+        `Failed to release lease on live uninstall: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  hasActiveLease = false;
+  activeLeaseHomeDir = null;
+  adoptedSiblingProxy = false;
+
+  if (canRevert) {
+    try {
+      const res = revertGatewayConfig({ homeDir: leaseHomeDir });
+      logMessage('INFO', `Live uninstall restored config: ${res.description}`);
+    } catch (err) {
+      logMessage(
+        'WARN',
+        `Live uninstall failed to revert config.json: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  clearOtlpEnvironmentCollection(context || activeExtensionContext);
+  await stopActiveProxy();
+  activeCreds = null;
+  activeLocalSecret = null;
+  lastAuthError = null;
+  latestUsageSnapshot = null;
+  routingState = createDefaultRoutingState();
+
+  try {
+    await antigravityBridge.syncRouting(vscode, {
+      mode: 'native',
+      reason: 'uninstall',
+      autoRestart: true,
+      promptReload: false,
+      force: true,
+    });
+  } catch (err) {
+    logMessage(
+      'WARN',
+      `Live uninstall failed to restart Antigravity back to native mode: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1847,6 +2580,7 @@ async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } 
   };
 
   externalDaemonHealthy = true;
+  adoptedSiblingProxy = false;
   activePort = targetPort;
   activeCreds = adoptedCreds;
   activeHomeDir = homeDir;
@@ -1859,6 +2593,7 @@ async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } 
     localSecret: configuredSecret,
     enableOtlpTelemetry: cfg.enableOtlpTelemetry,
     exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+    allowedModels: getCachedAllowedModels(context, activeProfileName),
     externalDaemon: true,
   });
 
@@ -1904,6 +2639,8 @@ async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } 
 
 async function stopActiveProxy() {
   stopExternalUsagePoller();
+  stopSiblingProxyWatcher();
+  stopBackgroundVerifyTimer();
   if (usageUnsubscribe) {
     try {
       usageUnsubscribe();
@@ -1922,6 +2659,7 @@ async function stopActiveProxy() {
     }
   }
   externalDaemonHealthy = false;
+  adoptedSiblingProxy = false;
   latestUsageSnapshot = null;
 }
 
@@ -1932,15 +2670,132 @@ async function ensureLoopbackProxyRunning(
   initialExpiresInSec = 0,
   options = {},
 ) {
-  const cfg = getExtensionConfig();
+  const cfg = getExtensionConfig({ context });
   const { localPort } = cfg;
   const homeDir = options.homeDir || activeHomeDir || os.homedir();
-  const allowedModels = Array.isArray(options.allowedModels) ? options.allowedModels : undefined;
+  const targetProfile = options.profileName || activeProfileName;
+  const explicitAllowedModels =
+    Array.isArray(options.allowedModels) && options.allowedModels.length > 0
+      ? options.allowedModels
+      : undefined;
+  if (explicitAllowedModels) {
+    await saveCachedAllowedModels(context, explicitAllowedModels, targetProfile);
+  }
+  const effectiveAllowedModels =
+    explicitAllowedModels || getCachedAllowedModels(context, targetProfile);
   const otlpEndpoint = options.otlpEndpoint || null;
 
   let bindPort = localPort;
   let portConflict = false;
   let conflictingDeviceId = null;
+
+  const adoptExistingHealthyProxy = async (probeData, adoptedPort) => {
+    const liveLeases = pruneDeadLeases({ homeDir });
+    const siblingOwner = liveLeases.find(
+      (lease) =>
+        lease.ownsProxy &&
+        lease.windowId !== activeWindowId &&
+        (!lease.deviceId || lease.deviceId === creds.deviceId) &&
+        (lease.port === null || lease.port === adoptedPort),
+    );
+    const isSiblingVsCodeProxy = Boolean(
+      siblingOwner ||
+        (probeData &&
+          probeData.mode === 'vscode_extension_dpop' &&
+          liveLeases.some((lease) => lease.ownsProxy && lease.windowId !== activeWindowId)),
+    );
+
+    externalDaemonHealthy = true;
+    adoptedSiblingProxy = isSiblingVsCodeProxy;
+    activePort = adoptedPort;
+    activeCreds = creds;
+    activeHomeDir = homeDir;
+    latestUsageSnapshot = null;
+
+    if (isSiblingVsCodeProxy) {
+      try {
+        acquireSessionLease({
+          homeDir,
+          windowId: activeWindowId,
+          pid: process.pid,
+          port: adoptedPort,
+          deviceId: creds.deviceId,
+          ownsProxy: false,
+        });
+        activeLeaseHomeDir = homeDir;
+        hasActiveLease = true;
+      } catch (leaseErr) {
+        logMessage(
+          'WARN',
+          `Failed to acquire sibling session lease: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
+        );
+      }
+      startSiblingProxyWatcher(context, creds, adoptedPort, homeDir, {
+        intervalMs: options.siblingWatchIntervalMs || SIBLING_WATCH_INTERVAL_MS,
+      });
+    } else {
+      stopSiblingProxyWatcher();
+    }
+
+    let reusedSecret = readConfiguredLocalSecret({ homeDir });
+    if (!reusedSecret && context && context.secrets && typeof context.secrets.get === 'function') {
+      reusedSecret = await context.secrets.get(LOCAL_SECRET_KEY);
+    }
+    activeLocalSecret = reusedSecret || null;
+    if (reusedSecret) {
+      syncOtlpTelemetryEnvironment(context, {
+        homeDir,
+        port: adoptedPort,
+        localSecret: reusedSecret,
+        enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+        exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+        allowedModels: effectiveAllowedModels,
+        externalDaemon: true,
+      });
+    }
+    if (probeData && (probeData.lastErrorCode || probeData.upgradeRequired)) {
+      lastAuthError = {
+        code:
+          probeData.lastErrorCode ||
+          (probeData.upgradeRequired ? 'CLIENT_VERSION_UNSUPPORTED' : null),
+        message:
+          probeData.lastErrorMessage || probeData.upgradeHint || probeData.lastErrorCode,
+        upgradeRequired: Boolean(
+          probeData.upgradeRequired ||
+            probeData.lastErrorCode === 'CLIENT_VERSION_UNSUPPORTED' ||
+            probeData.lastErrorCode === 'CLIENT_UPGRADE_REQUIRED',
+        ),
+        minClientVersion: probeData.minClientVersion || null,
+        upgradeHint: probeData.upgradeHint || null,
+      };
+      updateStatusBar(
+        isUpgradeRequiredError(lastAuthError) ? 'upgrade_required' : 're_enroll',
+        creds,
+        adoptedPort,
+        lastAuthError,
+      );
+    } else {
+      lastAuthError = null;
+      updateStatusBar('connected', creds, adoptedPort);
+    }
+    startExternalUsagePoller(context, creds, adoptedPort, homeDir);
+    if (usageViewProvider) {
+      usageViewProvider.refresh();
+    }
+    logMessage(
+      'INFO',
+      isSiblingVsCodeProxy
+        ? `Adopted sibling VS Code loopback proxy on 127.0.0.1:${adoptedPort} owned by matching deviceId ${creds.deviceId}`
+        : `Reusing healthy loopback proxy on 127.0.0.1:${adoptedPort} owned by matching deviceId ${creds.deviceId}`,
+    );
+    return {
+      port: adoptedPort,
+      externalDaemon: true,
+      adoptedSibling: isSiblingVsCodeProxy,
+      portConflict: false,
+      conflictingDeviceId: null,
+    };
+  };
 
   // Check if a standalone `agy-connect` daemon (or another window) is already healthy on the port,
   // verifying strict `deviceId` ownership before reusing (`EUX-07`).
@@ -1950,68 +2805,7 @@ async function ensureLoopbackProxyRunning(
       const probeDeviceId =
         probe.data && typeof probe.data.deviceId === 'string' ? probe.data.deviceId : '';
       if (probeDeviceId && probeDeviceId === creds.deviceId) {
-        externalDaemonHealthy = true;
-        activePort = localPort;
-        activeCreds = creds;
-        activeHomeDir = homeDir;
-        latestUsageSnapshot = null;
-        let reusedSecret = readConfiguredLocalSecret({ homeDir });
-        if (!reusedSecret && context && context.secrets && typeof context.secrets.get === 'function') {
-          reusedSecret = await context.secrets.get(LOCAL_SECRET_KEY);
-        }
-        activeLocalSecret = reusedSecret || null;
-        if (reusedSecret) {
-          syncOtlpTelemetryEnvironment(context, {
-            homeDir,
-            port: localPort,
-            localSecret: reusedSecret,
-            enableOtlpTelemetry: cfg.enableOtlpTelemetry,
-            exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-            allowedModels,
-            externalDaemon: true,
-          });
-        }
-        if (probe.data && (probe.data.lastErrorCode || probe.data.upgradeRequired)) {
-          lastAuthError = {
-            code:
-              probe.data.lastErrorCode ||
-              (probe.data.upgradeRequired ? 'CLIENT_VERSION_UNSUPPORTED' : null),
-            message:
-              probe.data.lastErrorMessage ||
-              probe.data.upgradeHint ||
-              probe.data.lastErrorCode,
-            upgradeRequired: Boolean(
-              probe.data.upgradeRequired ||
-                probe.data.lastErrorCode === 'CLIENT_VERSION_UNSUPPORTED' ||
-                probe.data.lastErrorCode === 'CLIENT_UPGRADE_REQUIRED',
-            ),
-            minClientVersion: probe.data.minClientVersion || null,
-            upgradeHint: probe.data.upgradeHint || null,
-          };
-          updateStatusBar(
-            isUpgradeRequiredError(lastAuthError) ? 'upgrade_required' : 're_enroll',
-            creds,
-            localPort,
-            lastAuthError,
-          );
-        } else {
-          lastAuthError = null;
-          updateStatusBar('connected', creds, localPort);
-        }
-        startExternalUsagePoller(context, creds, localPort, homeDir);
-        if (usageViewProvider) {
-          usageViewProvider.refresh();
-        }
-        logMessage(
-          'INFO',
-          `Reusing healthy loopback proxy on 127.0.0.1:${localPort} owned by matching deviceId ${creds.deviceId}`,
-        );
-        return {
-          port: localPort,
-          externalDaemon: true,
-          portConflict: false,
-          conflictingDeviceId: null,
-        };
+        return adoptExistingHealthyProxy(probe.data, localPort);
       }
 
       // Different deviceId owns localPort: do NOT reuse; start in-process proxy on ephemeral port 0.
@@ -2117,14 +2911,47 @@ async function ensureLoopbackProxyRunning(
           }
         }
       },
-      onAllowedModels: (modelsList) => {
+      onAllowedModels: async (modelsList) => {
         try {
+          await saveCachedAllowedModels(context, modelsList, activeProfileName);
           const syncRes = syncAllowedModelsConfig({ homeDir, allowedModels: modelsList });
           if (syncRes.updated) {
             logMessage(
               'INFO',
               `Synced ${syncRes.modelCount} allowed model(s) to ${syncRes.configPath}`,
             );
+            const cfgNow = getExtensionConfig({ context });
+            if (cfgNow.enableOtlpTelemetry && activeLocalSecret && activePort) {
+              syncOtlpTelemetryEnvironment(context, {
+                homeDir,
+                port: activePort,
+                localSecret: activeLocalSecret,
+                enableOtlpTelemetry: true,
+                exportStandardOtelEnv: cfgNow.exportStandardOtelEnv,
+                allowedModels: modelsList,
+                externalDaemon: false,
+              });
+            }
+            if (syncRes.models && Array.isArray(syncRes.models.list)) {
+              routingState.modelCount = syncRes.modelCount;
+              routingState.modelIds = syncRes.models.list.map((m) => m.modelId);
+              refreshUsageUi();
+            }
+            Promise.resolve(
+              vscode.window.showInformationMessage(
+                `Allowed Gateway models updated (${syncRes.modelCount} models). Restart Antigravity Agent Server to apply.`,
+                'Restart Now',
+              ),
+            )
+              .then((choice) => {
+                if (choice === 'Restart Now') {
+                  return handleRestartAntigravity(context, {
+                    reason: 'allowed_models_updated',
+                  });
+                }
+                return undefined;
+              })
+              .catch(() => {});
           }
         } catch (syncErr) {
           logMessage(
@@ -2143,6 +2970,16 @@ async function ensureLoopbackProxyRunning(
     started = await proxy.start();
   } catch (err) {
     if (bindPort !== 0 && err && err.code === 'EADDRINUSE') {
+      // Check if a sibling VS Code window just won the race for bindPort with our same deviceId.
+      const raceProbe = await probeLocalHealth(bindPort, 800);
+      const raceDeviceId =
+        raceProbe.healthy && raceProbe.data && typeof raceProbe.data.deviceId === 'string'
+          ? raceProbe.data.deviceId
+          : '';
+      if (raceDeviceId && raceDeviceId === creds.deviceId) {
+        return adoptExistingHealthyProxy(raceProbe.data, bindPort);
+      }
+
       portConflict = true;
       needsConfigUpdate = true;
       logMessage(
@@ -2173,7 +3010,8 @@ async function ensureLoopbackProxyRunning(
       otlpEndpoint,
       enableOtlpTelemetry: cfg.enableOtlpTelemetry,
       exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-      allowedModels,
+      allowedModels: effectiveAllowedModels,
+      omitDefaultModelsWhenEmpty: true,
     });
     if (portConflict) {
       logMessage(
@@ -2189,8 +3027,27 @@ async function ensureLoopbackProxyRunning(
   activeHomeDir = homeDir;
   activeLocalSecret = localSecret;
   externalDaemonHealthy = false;
+  adoptedSiblingProxy = false;
   lastAuthError = null;
   latestUsageSnapshot = proxy.getUsageSnapshot();
+
+  try {
+    acquireSessionLease({
+      homeDir,
+      windowId: activeWindowId,
+      pid: process.pid,
+      port: started.port,
+      deviceId: creds.deviceId,
+      ownsProxy: true,
+    });
+    activeLeaseHomeDir = homeDir;
+    hasActiveLease = true;
+  } catch (leaseErr) {
+    logMessage(
+      'WARN',
+      `Failed to acquire VS Code session lease: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
+    );
+  }
 
   syncOtlpTelemetryEnvironment(context, {
     homeDir,
@@ -2198,7 +3055,7 @@ async function ensureLoopbackProxyRunning(
     localSecret,
     enableOtlpTelemetry: cfg.enableOtlpTelemetry,
     exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-    allowedModels,
+    allowedModels: effectiveAllowedModels,
     externalDaemon: false,
   });
 
@@ -2224,6 +3081,7 @@ async function ensureLoopbackProxyRunning(
   return {
     port: started.port,
     externalDaemon: false,
+    adoptedSibling: false,
     portConflict,
     conflictingDeviceId,
   };
@@ -2437,9 +3295,16 @@ async function finalizeEnrolledCredentials(
     await context.secrets.store(LOCAL_SECRET_KEY, localSecret);
   }
 
-  const allowedModels = Array.isArray(enrolled.allowedModels)
-    ? enrolled.allowedModels
-    : undefined;
+  const enrolledAllowedModels =
+    Array.isArray(enrolled.allowedModels) && enrolled.allowedModels.length > 0
+      ? enrolled.allowedModels
+      : undefined;
+  const targetProfile = profileName || activeProfileName;
+  if (enrolledAllowedModels) {
+    await saveCachedAllowedModels(context, enrolledAllowedModels, targetProfile);
+  }
+  const effectiveAllowedModels =
+    enrolledAllowedModels || getCachedAllowedModels(context, targetProfile);
 
   activePendingSignIn = null;
   await stopActiveProxy();
@@ -2450,8 +3315,9 @@ async function finalizeEnrolledCredentials(
     Number(enrolled.expiresIn) || 0,
     {
       homeDir: targetHomeDir,
+      profileName: targetProfile,
       otlpEndpoint: enrolled.otlpEndpoint || null,
-      allowedModels,
+      allowedModels: effectiveAllowedModels,
       forceConfigUpdate: true,
     },
   );
@@ -2465,7 +3331,8 @@ async function finalizeEnrolledCredentials(
       otlpEndpoint: enrolled.otlpEndpoint || null,
       enableOtlpTelemetry: cfg.enableOtlpTelemetry,
       exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-      allowedModels,
+      allowedModels: effectiveAllowedModels,
+      omitDefaultModelsWhenEmpty: true,
     });
     syncOtlpTelemetryEnvironment(context, {
       homeDir: targetHomeDir,
@@ -2473,9 +3340,47 @@ async function finalizeEnrolledCredentials(
       localSecret,
       enableOtlpTelemetry: cfg.enableOtlpTelemetry,
       exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-      allowedModels,
+      allowedModels: effectiveAllowedModels,
       externalDaemon: true,
     });
+  }
+
+  // Automatically sync Antigravity routing so `google.google-antigravity` switches into Gateway mode immediately.
+  routingState = {
+    ...createDefaultRoutingState(),
+    status: 'restarting',
+  };
+  refreshUsageUi();
+
+  const syncRes = await antigravityBridge.syncRouting(vscode, {
+    mode: 'gateway',
+    reason: 'enroll',
+    autoRestart: cfg.autoRestartAntigravity,
+    promptReload: true,
+    force: true,
+  });
+  applySyncRoutingResult(syncRes, 'gateway');
+  refreshUsageUi();
+
+  // Run live route verification right after enrollment so routingState shows verified models + latency
+  // and syncs config.json if enrolled.allowedModels was empty. Bound wait so unreachable test stubs never hang.
+  const verifyPromise = runVerifyGatewayRoute(context, {
+    homeDir: targetHomeDir,
+    syncConfig: true,
+  }).catch(() => null);
+  let waitTimer = null;
+  await Promise.race([
+    verifyPromise,
+    new Promise((resolve) => {
+      waitTimer = setTimeout(resolve, POST_ENROLL_VERIFY_WAIT_MS);
+      if (typeof waitTimer.unref === 'function') {
+        waitTimer.unref();
+      }
+    }),
+  ]);
+  if (waitTimer) {
+    clearTimeout(waitTimer);
+    waitTimer = null;
   }
 
   refreshUsageUi();
@@ -3988,6 +4893,16 @@ async function handleStatus(context) {
       action: 'usage',
     });
     items.push({
+      label: '$(check-all) Verify Gateway Routing',
+      description: 'Run live end-to-end /v1/models check through the Enterprise Gateway',
+      action: 'verifyRoute',
+    });
+    items.push({
+      label: '$(debug-restart) Restart Antigravity Agent Server',
+      description: 'Reload Google Antigravity to apply Gateway model routing',
+      action: 'restartAntigravity',
+    });
+    items.push({
       label: `$(layers) Switch Gateway Profile (active: ${activeProfileName})`,
       description: 'Switch between or enroll named gateway profiles',
       action: 'profile',
@@ -4067,6 +4982,10 @@ async function handleStatus(context) {
 
   if (picked.action === 'usage') {
     await handleOpenUsageMonitor(context);
+  } else if (picked.action === 'verifyRoute') {
+    await handleVerifyRoute(context);
+  } else if (picked.action === 'restartAntigravity') {
+    await handleRestartAntigravity(context);
   } else if (picked.action === 'signIn') {
     await handleSignInFromExtension(context);
   } else if (picked.action === 'profile') {
@@ -4090,8 +5009,8 @@ async function handleStatus(context) {
 }
 
 async function handleRevert(context, options = {}) {
-  const cfg = getExtensionConfig();
-  const homeDir = options.homeDir || activeHomeDir || os.homedir();
+  const cfg = getExtensionConfig({ context });
+  const homeDir = options.homeDir || activeLeaseHomeDir || activeHomeDir || os.homedir();
   if (!options.skipConfirm) {
     const confirm = await vscode.window.showWarningMessage(
       'Disconnect Antigravity Connect, revoke this device, clear saved credentials, and restore your original ~/.gemini/config/config.json?',
@@ -4103,6 +5022,14 @@ async function handleRevert(context, options = {}) {
     }
   }
 
+  sessionGeneration += 1;
+  stopBackgroundVerifyTimer();
+  stopSiblingProxyWatcher();
+  if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
+    activePendingSignIn.cancel();
+  }
+  activePendingSignIn = null;
+
   const creds = await loadStoredCredentials(context);
 
   // 1. Best-effort server-side revocation (never blocks offline revert)
@@ -4110,7 +5037,25 @@ async function handleRevert(context, options = {}) {
     await revokeDeviceBestEffort(creds);
   }
 
-  // 2. Stop in-process loopback proxy & clear integrated terminal OTLP env vars
+  // 2. Release VS Code session lease, stop loopback proxy & clear integrated terminal OTLP env vars
+  if (homeDir && activeWindowId && (hasActiveLease || activeProxy || adoptedSiblingProxy)) {
+    try {
+      releaseSessionLease({
+        homeDir,
+        windowId: activeWindowId,
+        pid: process.pid,
+      });
+    } catch (leaseErr) {
+      logMessage(
+        'WARN',
+        `Failed to release session lease during disconnect: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
+      );
+    }
+  }
+  hasActiveLease = false;
+  activeLeaseHomeDir = null;
+  adoptedSiblingProxy = false;
+
   await stopActiveProxy();
   activeCreds = null;
   activeLocalSecret = null;
@@ -4118,12 +5063,15 @@ async function handleRevert(context, options = {}) {
   latestUsageSnapshot = null;
   lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator.reset();
+  routingState = createDefaultRoutingState();
   activePort = cfg.localPort;
   clearOtlpEnvironmentCollection(context);
 
-  // 3. Clear VS Code SecretStorage entries for the active profile
+  // 3. Clear VS Code SecretStorage entries and cached allowedModels for the active profile
   const profileStore = await loadProfileStore(context);
-  delete profileStore.profiles[profileStore.activeProfile];
+  const removedProfile = profileStore.activeProfile;
+  await clearCachedAllowedModels(context, removedProfile);
+  delete profileStore.profiles[removedProfile];
   if (Object.keys(profileStore.profiles).length === 0) {
     await context.secrets.delete(PROFILES_SECRET_KEY);
     await context.secrets.delete(CREDENTIALS_SECRET_KEY);
@@ -4140,7 +5088,7 @@ async function handleRevert(context, options = {}) {
   }
   await context.secrets.delete(LOCAL_SECRET_KEY);
 
-  // 4. Cleanly restore or surgically revert ~/.gemini/config/config.json
+  // 4. Cleanly restore or surgically revert ~/.gemini/config/config.json & gateway.env
   let revertSummary = 'Original configuration restored.';
   try {
     const revertResult = revertGatewayConfig({ homeDir });
@@ -4153,7 +5101,24 @@ async function handleRevert(context, options = {}) {
     return;
   }
 
-  // 5. Update status bar and notify user
+  // 5. Switch Google Antigravity back to native default models immediately
+  try {
+    const nativeSync = await antigravityBridge.syncRouting(vscode, {
+      mode: 'native',
+      reason: 'disconnect',
+      autoRestart: cfg.autoRestartAntigravity,
+      promptReload: true,
+      force: true,
+    });
+    applySyncRoutingResult(nativeSync, 'native');
+  } catch (syncErr) {
+    logMessage(
+      'WARN',
+      `Failed to sync Antigravity back to native models on disconnect: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+    );
+  }
+
+  // 6. Update status bar and notify user
   updateStatusBar('disconnected', null, cfg.localPort);
   if (usageViewProvider) {
     usageViewProvider.refresh();
@@ -4168,9 +5133,21 @@ async function handleRevert(context, options = {}) {
  * @param {import('vscode').ExtensionContext} context
  */
 async function activate(context, options = {}) {
+  sessionGeneration += 1;
   activeExtensionContext = context;
   const startupHomeDir = (options && options.homeDir) || os.homedir();
   activeHomeDir = startupHomeDir;
+  activeWindowId =
+    options && typeof options.windowId === 'string' && options.windowId.trim()
+      ? options.windowId.trim()
+      : crypto.randomUUID();
+  activeLeaseHomeDir = null;
+  hasActiveLease = false;
+  adoptedSiblingProxy = false;
+  extensionSelfObserved = false;
+  uninstallCleanupTriggered = false;
+  routingState = createDefaultRoutingState();
+  antigravityBridge = makeAntigravityBridge();
   activeBundledDefaultsPath =
     options && typeof options.defaultsPath === 'string'
       ? options.defaultsPath
@@ -4179,6 +5156,35 @@ async function activate(context, options = {}) {
   if (typeof vscode.window.createOutputChannel === 'function') {
     outputChannel = vscode.window.createOutputChannel('Antigravity Connect');
     context.subscriptions.push(outputChannel);
+  }
+
+  // Layer 2 — Live Uninstall Detection (`vscode.extensions.onDidChange`)
+  if (vscode.extensions && typeof vscode.extensions.getExtension === 'function') {
+    try {
+      extensionSelfObserved = Boolean(vscode.extensions.getExtension(SELF_EXTENSION_ID));
+    } catch {
+      extensionSelfObserved = false;
+    }
+    if (typeof vscode.extensions.onDidChange === 'function') {
+      context.subscriptions.push(
+        vscode.extensions.onDidChange(() => {
+          if (!extensionSelfObserved || uninstallCleanupTriggered) {
+            return;
+          }
+          let stillInstalled = true;
+          try {
+            stillInstalled = Boolean(vscode.extensions.getExtension(SELF_EXTENSION_ID));
+          } catch {
+            stillInstalled = true;
+          }
+          if (stillInstalled) {
+            return;
+          }
+          uninstallCleanupTriggered = true;
+          handleLiveUninstallDetected(context).catch(() => {});
+        }),
+      );
+    }
   }
 
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -4217,6 +5223,10 @@ async function activate(context, options = {}) {
         repoSlug,
         projectTag: attr && attr.enabled ? attr.projectTag : null,
         preconfiguredHost: cfgNow.preconfiguredHost || '',
+        routing: {
+          ...routingState,
+          modelIds: [...routingState.modelIds],
+        },
         pendingSignIn: activePendingSignIn
           ? {
               enrollmentId: activePendingSignIn.enrollmentId,
@@ -4235,6 +5245,16 @@ async function activate(context, options = {}) {
         await handleRefreshUsage(context, { force: false });
       } else if (msg.type === 'requestTopUp') {
         await handleRequestTopUp(context);
+      } else if (msg.type === 'verifyRoute') {
+        await handleVerifyRoute(context);
+      } else if (msg.type === 'restartAntigravity') {
+        await handleRestartAntigravity(context);
+      } else if (msg.type === 'installAntigravity') {
+        await handleInstallAntigravity();
+      } else if (msg.type === 'reloadWindow') {
+        if (vscode.commands && typeof vscode.commands.executeCommand === 'function') {
+          await vscode.commands.executeCommand('workbench.action.reloadWindow');
+        }
       } else if (msg.type === 'copyCliCmd') {
         if (vscode.env && vscode.env.clipboard && typeof vscode.env.clipboard.writeText === 'function') {
           await vscode.env.clipboard.writeText('agy-connect usage');
@@ -4286,7 +5306,7 @@ async function activate(context, options = {}) {
         if (e && typeof e.affectsConfiguration === 'function' && !e.affectsConfiguration('agyConnect')) {
           return;
         }
-        const cfg = getExtensionConfig();
+        const cfg = getExtensionConfig({ context });
         if (workspaceAttributionResolver) {
           workspaceAttributionResolver.clearCache();
         }
@@ -4306,6 +5326,7 @@ async function activate(context, options = {}) {
             localSecret: activeLocalSecret,
             enableOtlpTelemetry: cfg.enableOtlpTelemetry,
             exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+            allowedModels: getCachedAllowedModels(context, activeProfileName),
             externalDaemon: externalDaemonHealthy,
           });
         }
@@ -4394,6 +5415,15 @@ async function activate(context, options = {}) {
     vscode.commands.registerCommand('agyConnect.requestTopUp', (opts) =>
       handleRequestTopUp(context, opts),
     ),
+    vscode.commands.registerCommand('agyConnect.verifyRoute', (opts) =>
+      handleVerifyRoute(context, opts),
+    ),
+    vscode.commands.registerCommand('agyConnect.restartAntigravity', (opts) =>
+      handleRestartAntigravity(context, opts),
+    ),
+    vscode.commands.registerCommand('agyConnect.installAntigravity', () =>
+      handleInstallAntigravity(),
+    ),
   );
 
   // On startup:
@@ -4407,8 +5437,57 @@ async function activate(context, options = {}) {
     const existingCreds = await loadStoredCredentials(context);
     startupCreds = existingCreds;
     if (existingCreds) {
-      await ensureLoopbackProxyRunning(context, existingCreds, null, 0, {
+      const cfgAtStartup = getExtensionConfig({ context });
+      let storedSecretAtStartup = '';
+      if (context && context.secrets && typeof context.secrets.get === 'function') {
+        storedSecretAtStartup = (await context.secrets.get(LOCAL_SECRET_KEY)) || '';
+      }
+      if (!storedSecretAtStartup) {
+        storedSecretAtStartup = readConfiguredLocalSecret({ homeDir: startupHomeDir }) || '';
+      }
+      const wasAlreadyConfigured = isConfigManagedForActiveProxy({
         homeDir: startupHomeDir,
+        port: cfgAtStartup.localPort,
+        localSecret: storedSecretAtStartup,
+      });
+
+      const started = await ensureLoopbackProxyRunning(context, existingCreds, null, 0, {
+        homeDir: startupHomeDir,
+        allowedModels: getCachedAllowedModels(context, activeProfileName),
+        siblingWatchIntervalMs: options.siblingWatchIntervalMs,
+      });
+
+      const configChanged =
+        !wasAlreadyConfigured ||
+        started.port !== cfgAtStartup.localPort ||
+        (activeLocalSecret && storedSecretAtStartup && activeLocalSecret !== storedSecretAtStartup);
+
+      if (configChanged && !started.externalDaemon) {
+        routingState.status = 'restarting';
+        refreshUsageUi();
+        const syncRes = await antigravityBridge.syncRouting(vscode, {
+          mode: 'gateway',
+          reason: 'startup',
+          autoRestart: cfgAtStartup.autoRestartAntigravity,
+          promptReload: false,
+        });
+        applySyncRoutingResult(syncRes, 'gateway');
+        refreshUsageUi();
+      } else {
+        try {
+          const runtime = await antigravityBridge.detectRuntime(vscode);
+          if (runtime && runtime.targetLabel) {
+            routingState.targetLabel = runtime.targetLabel;
+          }
+        } catch {
+          // Ignore runtime detection errors
+        }
+        refreshUsageUi();
+      }
+
+      scheduleBackgroundVerify(context, {
+        homeDir: startupHomeDir,
+        delayMs: options.backgroundVerifyDelayMs,
       });
     } else {
       const adopted = await adoptExternalDaemonIfRunning(context, {
@@ -4416,6 +5495,18 @@ async function activate(context, options = {}) {
       });
       if (adopted && adopted.adopted) {
         startupCreds = adopted.creds;
+        try {
+          const runtime = await antigravityBridge.detectRuntime(vscode);
+          if (runtime && runtime.targetLabel) {
+            routingState.targetLabel = runtime.targetLabel;
+          }
+        } catch {
+          // Ignore runtime detection errors
+        }
+        scheduleBackgroundVerify(context, {
+          homeDir: startupHomeDir,
+          delayMs: options.backgroundVerifyDelayMs,
+        });
       }
     }
   } catch (err) {
@@ -4443,6 +5534,9 @@ async function activate(context, options = {}) {
 }
 
 async function deactivate() {
+  sessionGeneration += 1;
+  stopBackgroundVerifyTimer();
+  stopSiblingProxyWatcher();
   if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
     activePendingSignIn.cancel();
   }
@@ -4453,6 +5547,47 @@ async function deactivate() {
     updateCheckTimer = null;
   }
   updateCheckDoneThisSession = false;
+
+  // Layer 1 — Synchronous Lease-Protected Auto-Restore BEFORE awaiting proxy shutdown.
+  // Preserves SecretStorage so closing/disabling VS Code restores native default models
+  // immediately while re-opening/re-enabling reconnects automatically.
+  const leaseHomeDir = activeLeaseHomeDir || activeHomeDir;
+  const shouldAutoRestore = Boolean(
+    ((!externalDaemonHealthy && activeProxy) || adoptedSiblingProxy) &&
+      leaseHomeDir &&
+      isManagedByExtension({ homeDir: leaseHomeDir }),
+  );
+  let leaseRes = { remainingActiveLeases: 0, remainingProxyOwners: 0 };
+  if (leaseHomeDir && activeWindowId && (hasActiveLease || activeProxy || adoptedSiblingProxy)) {
+    try {
+      leaseRes = releaseSessionLease({
+        homeDir: leaseHomeDir,
+        windowId: activeWindowId,
+        pid: process.pid,
+      });
+    } catch (err) {
+      logMessage(
+        'WARN',
+        `Failed to release VS Code session lease in deactivate(): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  hasActiveLease = false;
+  activeLeaseHomeDir = null;
+  adoptedSiblingProxy = false;
+
+  if (shouldAutoRestore && leaseRes.remainingActiveLeases === 0) {
+    try {
+      revertGatewayConfig({ homeDir: leaseHomeDir });
+    } catch (err) {
+      logMessage(
+        'WARN',
+        `Failed to auto-restore ~/.gemini/config/config.json in deactivate(): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    clearOtlpEnvironmentCollection(activeExtensionContext);
+  }
+
   activeProfileName = DEFAULT_PROFILE_NAME;
   await stopActiveProxy();
   activeCreds = null;
@@ -4464,6 +5599,9 @@ async function deactivate() {
   latestUsageSnapshot = null;
   lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator.reset();
+  routingState = createDefaultRoutingState();
+  extensionSelfObserved = false;
+  uninstallCleanupTriggered = false;
   activePort = DEFAULT_PORT;
   if (usageViewProvider) {
     usageViewProvider.dispose();
@@ -4485,10 +5623,12 @@ module.exports = {
   activate,
   deactivate,
   EXTENSION_VERSION,
+  SELF_EXTENSION_ID,
   CREDENTIALS_SECRET_KEY,
   PROFILES_SECRET_KEY,
   LOCAL_SECRET_KEY,
   LAST_PORTAL_URL_STATE_KEY,
+  CACHED_ALLOWED_MODELS_STATE_KEY,
   DEFAULT_PROFILE_NAME,
   PROFILE_NAME_RE,
   CLI_TEST_COMMAND,
@@ -4498,10 +5638,16 @@ module.exports = {
   deriveBrokerUrlFromPortal,
   buildPortalConnectUrl,
   openPortalInBrowser,
+  finalizeEnrolledCredentials,
   handleSignInFromExtension,
   handleOpenTestTerminal,
   handleCopyTestCommand,
   getActivePendingSignIn: () => activePendingSignIn,
+  getRoutingState: () => ({ ...routingState, modelIds: [...routingState.modelIds] }),
+  getActiveWindowId: () => activeWindowId,
+  getCachedAllowedModels,
+  saveCachedAllowedModels,
+  clearCachedAllowedModels,
   validateProfileName,
   normalizeProfileName,
   loadProfileStore,
@@ -4518,6 +5664,7 @@ module.exports = {
   buildEnrollmentConfirmation,
   formatStatusBarPresentation,
   fetchExternalDaemonUsage,
+  fetchExternalDaemonVerifyRoute,
   probeLocalHealth,
   completeBootstrapEnrollment,
   revokeDeviceBestEffort,
@@ -4532,6 +5679,9 @@ module.exports = {
   handleOpenUsageMonitor,
   handleRefreshUsage,
   handleRequestTopUp,
+  handleVerifyRoute,
+  handleRestartAntigravity,
+  handleInstallAntigravity,
   handleUpstreamAlert,
   buildTopUpPortalUrl,
   submitTopUpViaLocalDaemon,

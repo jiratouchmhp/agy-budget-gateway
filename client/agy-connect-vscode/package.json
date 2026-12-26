@@ -81,6 +81,14 @@
       {
         "command": "agyConnect.requestTopUp",
         "title": "Antigravity Connect: Request Budget Top-Up"
+      },
+      {
+        "command": "agyConnect.verifyRoute",
+        "title": "Antigravity Connect: Verify Gateway Routing"
+      },
+      {
+        "command": "agyConnect.restartAntigravity",
+        "title": "Antigravity Connect: Restart Antigravity Agent Server"
       }
     ],
     "configuration": {
@@ -157,6 +165,11 @@
           "type": "string",
           "default": "",
           "description": "Optional project tag sent in X-AGY-Project ([a-zA-Z0-9._:-]{1,64}). Overrides any .agy-project file in the workspace."
+        },
+        "agyConnect.autoRestartAntigravity": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically restart the Google Antigravity Agent Server when connecting, disconnecting, or restoring native models so gateway routing switches without reloading VS Code."
         }
       }
     }

@@ -282,11 +282,12 @@ export const EN_COPY = {
     step3StartUsingTools: 'Start using your AI tools and verify',
     step3LocalProxyTag: 'Local proxy · 127.0.0.1:8787',
     step3IdeIntro:
-      'Connecting backs up your existing config and routes your editor and CLI through your local proxy automatically.',
+      'Once connected, your editor and terminal are ready to use — your original settings are backed up automatically.',
     step3InEditorTitle: 'In your editor',
     step3InEditorBody:
-      'Antigravity IDE chat and new VS Code integrated terminals automatically route through your local proxy (127.0.0.1:8787) — start coding right away.',
-    step3ConfigFilesNote: 'Updated automatically: ~/.gemini/config/config.json and ~/.config/antigravity/gateway.env',
+      'When connected in VS Code, the extension automatically restarts the Google Antigravity Agent Server so only your organization’s approved Gateway models are used. Antigravity IDE chat and new integrated terminals route automatically.',
+    step3AutoRestoreNote:
+      'If you disconnect, disable, or uninstall the extension, your editor automatically restores your default native models — no manual cleanup required.',
     step3InTerminalTitle: 'In any terminal (agy CLI)',
     step3StatusConnected: 'Connected · {device}',
     step3StatusConnectedFallback: 'Connected',
@@ -345,10 +346,10 @@ export const EN_COPY = {
     revertToggleTitle: 'Disconnect and restore',
     revertToggleHint: 'Revert local configuration',
     revertBody:
-      'Your original local config is backed up automatically before connecting. Disconnecting stops the helper and restores your previous settings.',
+      'Your original settings are backed up automatically before connecting. Disconnecting or uninstalling stops the local proxy and restores your default native models and previous settings automatically.',
     revertIdeTitle: 'In the IDE extension',
     revertIdeDesc:
-      'Click Antigravity Connect in the bottom status bar → Disconnect and restore original config.',
+      'Click Antigravity Connect in the bottom status bar → Disconnect and restore original config, or disable or uninstall the extension to restore your default native models automatically.',
     revertDesktopTitle: 'From the desktop helper or CLI',
     revertDesktopDesc: 'Uninstall from your system apps list, or run:',
     advancedLegacyTitle: 'Personal keys (legacy)',

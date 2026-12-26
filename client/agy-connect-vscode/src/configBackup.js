@@ -108,7 +108,8 @@ function buildOtlpEnvVars({
  *   enableOtlpTelemetry?: boolean,
  *   exportStandardOtelEnv?: boolean,
  *   models?: { list?: Array<{ modelId: string }>, tiers?: { flashLite?: string[], flash?: string[], pro?: string[] } } | null,
- *   allowedModels?: unknown
+ *   allowedModels?: unknown,
+ *   omitDefaultModelsWhenEmpty?: boolean
  * }} options
  * @returns {string}
  */
@@ -119,6 +120,7 @@ function renderGatewayEnv({
   exportStandardOtelEnv = false,
   models = null,
   allowedModels = undefined,
+  omitDefaultModelsWhenEmpty = false,
 }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid loopback proxy port: ${String(port)}`);
@@ -129,23 +131,17 @@ function renderGatewayEnv({
 
   const cleanedSecret = localSecret.trim();
   const localBaseUrl = `http://127.0.0.1:${port}`;
+  const hasValidModelsArg = Boolean(
+    models &&
+      typeof models === 'object' &&
+      Array.isArray(models.list) &&
+      models.list.some((m) => m && typeof m.modelId === 'string' && m.modelId.trim()),
+  );
+  const resolvedModels = hasValidModelsArg
+    ? models
+    : buildModelsConfigFromAllowed(allowedModels, null);
   const effectiveModels =
-    models && typeof models === 'object' && Array.isArray(models.list) && models.list.length > 0
-      ? models
-      : buildModelsConfigFromAllowed(allowedModels, null) || defaultAntigravityModelsConfig();
-  const modelIds = effectiveModels.list.map((m) => m.modelId).filter(Boolean);
-  const modelsCsv = modelIds.join(',') || 'gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon';
-  const flashLiteTier =
-    (effectiveModels.tiers && effectiveModels.tiers.flashLite && effectiveModels.tiers.flashLite[0]) ||
-    modelIds[0] ||
-    'gemini-4-hydrogen';
-  const flashTier =
-    (effectiveModels.tiers && effectiveModels.tiers.flash && effectiveModels.tiers.flash[0]) ||
-    flashLiteTier;
-  const proTier =
-    (effectiveModels.tiers && effectiveModels.tiers.pro && effectiveModels.tiers.pro[0]) ||
-    modelIds[0] ||
-    'gemini-4-neon';
+    resolvedModels || (omitDefaultModelsWhenEmpty ? null : defaultAntigravityModelsConfig());
 
   const lines = [
     '# Antigravity Connect — Zero-Key-Exposure Local Loopback Configuration',
@@ -154,11 +150,34 @@ function renderGatewayEnv({
     `export AGY_LLM_GATEWAY_API_KEY=${posixShellQuote(LOCAL_BROKER_MANAGED_API_KEY)}`,
     "export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'",
     `export AGY_LLM_GATEWAY_HEADERS=${posixShellQuote(`${LOCAL_SECRET_HEADER_NAME}:${cleanedSecret}`)}`,
-    `export AGY_LLM_GATEWAY_MODELS=${posixShellQuote(modelsCsv)}`,
-    `export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${posixShellQuote(flashLiteTier)}`,
-    `export AGY_LLM_GATEWAY_TIER_FLASH=${posixShellQuote(flashTier)}`,
-    `export AGY_LLM_GATEWAY_TIER_PRO=${posixShellQuote(proTier)}`,
   ];
+
+  if (effectiveModels) {
+    const modelIds = effectiveModels.list
+      .map((m) => (m && typeof m.modelId === 'string' ? m.modelId.trim() : ''))
+      .filter(Boolean);
+    if (modelIds.length > 0) {
+      const modelsCsv = modelIds.join(',');
+      const flashLiteTier =
+        (effectiveModels.tiers &&
+          effectiveModels.tiers.flashLite &&
+          effectiveModels.tiers.flashLite[0]) ||
+        modelIds[0];
+      const flashTier =
+        (effectiveModels.tiers && effectiveModels.tiers.flash && effectiveModels.tiers.flash[0]) ||
+        flashLiteTier;
+      const proTier =
+        (effectiveModels.tiers && effectiveModels.tiers.pro && effectiveModels.tiers.pro[0]) ||
+        modelIds[0];
+
+      lines.push(
+        `export AGY_LLM_GATEWAY_MODELS=${posixShellQuote(modelsCsv)}`,
+        `export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${posixShellQuote(flashLiteTier)}`,
+        `export AGY_LLM_GATEWAY_TIER_FLASH=${posixShellQuote(flashTier)}`,
+        `export AGY_LLM_GATEWAY_TIER_PRO=${posixShellQuote(proTier)}`,
+      );
+    }
+  }
 
   if (enableOtlpTelemetry) {
     const otlpVars = buildOtlpEnvVars({
@@ -206,7 +225,8 @@ function renderGatewayEnv({
  *   enableOtlpTelemetry?: boolean,
  *   exportStandardOtelEnv?: boolean,
  *   models?: object | null,
- *   allowedModels?: unknown
+ *   allowedModels?: unknown,
+ *   omitDefaultModelsWhenEmpty?: boolean
  * }} options
  */
 function writeGatewayEnv({
@@ -217,6 +237,7 @@ function writeGatewayEnv({
   exportStandardOtelEnv = false,
   models = null,
   allowedModels = undefined,
+  omitDefaultModelsWhenEmpty = false,
 }) {
   const paths = getBackupPaths(homeDir);
   const content = renderGatewayEnv({
@@ -226,6 +247,7 @@ function writeGatewayEnv({
     exportStandardOtelEnv,
     models,
     allowedModels,
+    omitDefaultModelsWhenEmpty,
   });
   writeFileAtomic(paths.gatewayEnvPath, Buffer.from(content, 'utf8'), 0o600, 0o700);
   return {
@@ -299,12 +321,30 @@ function defaultAntigravityModelsConfig() {
 }
 
 /**
+ * Normalizes an optional Gateway model tier string (`flash_lite`, `flash`, `pro`, `frontier`).
+ * @param {unknown} rawTier
+ * @returns {'flash_lite' | 'flash' | 'pro' | 'frontier' | null}
+ */
+function normalizeModelTier(rawTier) {
+  if (typeof rawTier !== 'string') return null;
+  const cleaned = rawTier.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (cleaned === 'flash_lite' || cleaned === 'flashlite') return 'flash_lite';
+  if (cleaned === 'flash') return 'flash';
+  if (cleaned === 'pro') return 'pro';
+  if (cleaned === 'frontier') return 'frontier';
+  return null;
+}
+
+/**
  * Normalizes a broker `allowedModels` array into Antigravity `models.list` entries.
  * Deduplicates by `modelId` while preserving order.
+ * When `includeTier` is `true`, preserves normalized optional `tier` for tier mapping
+ * (default `false` so `models.list[]` never contains unknown Antigravity fields).
  * @param {unknown} allowedModels
- * @returns {Array<{ modelId: string, displayName: string, provider: string, supportsThinking?: boolean, supportsThoughtCirculation?: boolean }>}
+ * @param {{ includeTier?: boolean }} [options={}]
+ * @returns {Array<{ modelId: string, displayName: string, provider: string, supportsThinking?: boolean, supportsThoughtCirculation?: boolean, tier?: 'flash_lite' | 'flash' | 'pro' | 'frontier' }>}
  */
-function normalizeAllowedModels(allowedModels) {
+function normalizeAllowedModels(allowedModels, { includeTier = false } = {}) {
   if (!Array.isArray(allowedModels)) {
     return [];
   }
@@ -333,6 +373,12 @@ function normalizeAllowedModels(allowedModels) {
     if (typeof item.supportsThoughtCirculation === 'boolean') {
       entry.supportsThoughtCirculation = item.supportsThoughtCirculation;
     }
+    if (includeTier) {
+      const normalizedTier = normalizeModelTier(item.tier);
+      if (normalizedTier) {
+        entry.tier = normalizedTier;
+      }
+    }
     out.push(entry);
   }
   return out;
@@ -341,17 +387,51 @@ function normalizeAllowedModels(allowedModels) {
 /**
  * Builds a complete Antigravity `models` config block from a broker `allowedModels` list.
  * Returns `null` when `allowedModels` is empty or invalid.
+ * Uses each model's `tier` field (`flash_lite`, `flash`, `pro`, `frontier`) when present to
+ * map every Gateway model (Gemini 4, Claude, GPT, Grok, custom models) cleanly to Antigravity
+ * `tiers` (`flashLite`, `flash`, `pro`), without writing `tier` into `models.list[]`.
  * @param {unknown} allowedModels
  * @param {Record<string, any> | null} [existingModels=null]
  */
 function buildModelsConfigFromAllowed(allowedModels, existingModels = null) {
-  const list = normalizeAllowedModels(allowedModels);
-  if (list.length === 0) {
+  const normalizedWithTier = normalizeAllowedModels(allowedModels, { includeTier: true });
+  if (normalizedWithTier.length === 0) {
     return null;
   }
 
+  const tierById = new Map();
+  const list = normalizedWithTier.map((entry) => {
+    const { tier, ...modelEntry } = entry;
+    if (tier) {
+      tierById.set(modelEntry.modelId, tier);
+    }
+    return modelEntry;
+  });
+
   const modelIds = list.map((m) => m.modelId);
   const idSet = new Set(modelIds);
+
+  const byFlashLite = [];
+  const byFlash = [];
+  const byPro = [];
+  const byFrontier = [];
+  const untiered = [];
+  for (const id of modelIds) {
+    const tier = tierById.get(id);
+    if (tier === 'flash_lite') {
+      byFlashLite.push(id);
+    } else if (tier === 'flash') {
+      byFlash.push(id);
+    } else if (tier === 'pro') {
+      byPro.push(id);
+    } else if (tier === 'frontier') {
+      byFrontier.push(id);
+    } else {
+      untiered.push(id);
+    }
+  }
+  const hasAnyTierMetadata =
+    byFlashLite.length > 0 || byFlash.length > 0 || byPro.length > 0 || byFrontier.length > 0;
 
   const prevDefault =
     existingModels && typeof existingModels === 'object' && typeof existingModels.defaultModelId === 'string'
@@ -360,44 +440,74 @@ function buildModelsConfigFromAllowed(allowedModels, existingModels = null) {
   const defaultModelId =
     prevDefault && idSet.has(prevDefault)
       ? prevDefault
-      : idSet.has('gemini-4-hydrogen')
-        ? 'gemini-4-hydrogen'
-        : modelIds[0];
+      : hasAnyTierMetadata
+        ? byFlash[0] || byPro[0] || byFlashLite[0] || byFrontier[0] || modelIds[0]
+        : idSet.has('gemini-4-hydrogen')
+          ? 'gemini-4-hydrogen'
+          : modelIds[0];
 
-  const prevTiers =
-    existingModels &&
-    typeof existingModels === 'object' &&
-    existingModels.tiers &&
-    typeof existingModels.tiers === 'object'
-      ? existingModels.tiers
-      : null;
+  let flashLite;
+  let flash;
+  let pro;
 
-  const filterExistingTier = (arr) =>
-    Array.isArray(arr) ? arr.filter((id) => typeof id === 'string' && idSet.has(id)) : [];
+  if (hasAnyTierMetadata) {
+    const proAndFrontier = [...byPro, ...byFrontier, ...untiered];
+    flashLite =
+      byFlashLite.length > 0
+        ? byFlashLite
+        : byFlash.length > 0
+          ? byFlash
+          : [defaultModelId];
+    flash =
+      byFlash.length > 0
+        ? byFlash
+        : byFlashLite.length > 0
+          ? byFlashLite
+          : [defaultModelId];
+    pro =
+      proAndFrontier.length > 0
+        ? proAndFrontier
+        : byFlash.length > 0
+          ? byFlash
+          : byFlashLite.length > 0
+            ? byFlashLite
+            : [defaultModelId];
+  } else {
+    const prevTiers =
+      existingModels &&
+      typeof existingModels === 'object' &&
+      existingModels.tiers &&
+      typeof existingModels.tiers === 'object'
+        ? existingModels.tiers
+        : null;
 
-  const prevFlashLite = filterExistingTier(prevTiers ? prevTiers.flashLite : null);
-  const prevFlash = filterExistingTier(prevTiers ? prevTiers.flash : null);
-  const prevPro = filterExistingTier(prevTiers ? prevTiers.pro : null);
+    const filterExistingTier = (arr) =>
+      Array.isArray(arr) ? arr.filter((id) => typeof id === 'string' && idSet.has(id)) : [];
 
-  const nonHydrogen = modelIds.filter((id) => id !== 'gemini-4-hydrogen');
-  const flashLite =
-    prevFlashLite.length > 0
-      ? prevFlashLite
-      : idSet.has('gemini-4-hydrogen')
-        ? ['gemini-4-hydrogen']
-        : [defaultModelId];
-  const flash =
-    prevFlash.length > 0
-      ? prevFlash
-      : idSet.has('gemini-4-hydrogen')
-        ? ['gemini-4-hydrogen']
-        : [defaultModelId];
-  const pro =
-    prevPro.length > 0
-      ? prevPro
-      : nonHydrogen.length > 0
-        ? nonHydrogen
-        : [defaultModelId];
+    const prevFlashLite = filterExistingTier(prevTiers ? prevTiers.flashLite : null);
+    const prevFlash = filterExistingTier(prevTiers ? prevTiers.flash : null);
+    const prevPro = filterExistingTier(prevTiers ? prevTiers.pro : null);
+
+    const nonHydrogen = modelIds.filter((id) => id !== 'gemini-4-hydrogen');
+    flashLite =
+      prevFlashLite.length > 0
+        ? prevFlashLite
+        : idSet.has('gemini-4-hydrogen')
+          ? ['gemini-4-hydrogen']
+          : [defaultModelId];
+    flash =
+      prevFlash.length > 0
+        ? prevFlash
+        : idSet.has('gemini-4-hydrogen')
+          ? ['gemini-4-hydrogen']
+          : [defaultModelId];
+    pro =
+      prevPro.length > 0
+        ? prevPro
+        : nonHydrogen.length > 0
+          ? nonHydrogen
+          : [defaultModelId];
+  }
 
   return {
     defaultModelId,
@@ -644,6 +754,31 @@ function isManagedByExtension({ homeDir = os.homedir() } = {}) {
 }
 
 /**
+ * Returns `true` iff `~/.gemini/config/config.json` is actively managed by `agy-connect-vscode`
+ * AND already points at `http://127.0.0.1:<port>` with the matching `X-AGY-Local-Secret`.
+ *
+ * @param {{ homeDir?: string, port: number, localSecret: string }} [options={}]
+ * @returns {boolean}
+ */
+function isConfigManagedForActiveProxy({ homeDir = os.homedir(), port, localSecret } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return false;
+  }
+  const expectedSecret = typeof localSecret === 'string' ? localSecret.trim() : '';
+  if (!expectedSecret) {
+    return false;
+  }
+  if (!isManagedByExtension({ homeDir })) {
+    return false;
+  }
+  const gwInfo = readConfiguredGatewayInfo({ homeDir });
+  if (!gwInfo) {
+    return false;
+  }
+  return gwInfo.url === `http://127.0.0.1:${port}` && gwInfo.localSecret === expectedSecret;
+}
+
+/**
  * Updates `models` (`models.list`, `defaultModelId`, `tiers`) in `~/.gemini/config/config.json`
  * from a broker `allowedModels` array WITHOUT disturbing the original backup manifest
  * (`manifest.json`, `metadata.json`, or `original-config.json`).
@@ -717,7 +852,8 @@ function syncAllowedModelsConfig({ homeDir = os.homedir(), allowedModels }) {
  *   enableOtlpTelemetry?: boolean,
  *   exportStandardOtelEnv?: boolean,
  *   models?: object,
- *   allowedModels?: unknown
+ *   allowedModels?: unknown,
+ *   omitDefaultModelsWhenEmpty?: boolean
  * }} options
  */
 function applyGatewayConfig({
@@ -730,6 +866,7 @@ function applyGatewayConfig({
   exportStandardOtelEnv = false,
   models,
   allowedModels,
+  omitDefaultModelsWhenEmpty = false,
 }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid loopback proxy port: ${String(port)}`);
@@ -797,10 +934,19 @@ function applyGatewayConfig({
       Array.isArray(existingCfg.models.list) &&
       existingCfg.models.list.length > 0,
   );
-  existingCfg.models =
-    models ||
-    modelsFromAllowed ||
-    (hasExistingManagedModels ? existingCfg.models : defaultAntigravityModelsConfig());
+  if (models) {
+    existingCfg.models = models;
+  } else if (modelsFromAllowed) {
+    existingCfg.models = modelsFromAllowed;
+  } else if (hasExistingManagedModels) {
+    // Preserve already-managed models list across loopback re-applies.
+  } else if (omitDefaultModelsWhenEmpty) {
+    // Let Antigravity `agy --hub` use Tier 3 Live Gateway Discovery (GET /v1beta/models)
+    // instead of injecting hardcoded default models.
+    delete existingCfg.models;
+  } else {
+    existingCfg.models = defaultAntigravityModelsConfig();
+  }
 
   const encodedCfg = Buffer.from(`${JSON.stringify(existingCfg, null, 2)}\n`, 'utf8');
   writeFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
@@ -813,7 +959,8 @@ function applyGatewayConfig({
       localSecret,
       enableOtlpTelemetry: true,
       exportStandardOtelEnv: Boolean(exportStandardOtelEnv),
-      models: existingCfg.models,
+      models: existingCfg.models || null,
+      omitDefaultModelsWhenEmpty: Boolean(omitDefaultModelsWhenEmpty),
     });
     wroteGatewayEnv = true;
   }
@@ -859,7 +1006,7 @@ function applyGatewayConfig({
 }
 
 /**
- * Restores `~/.gemini/config/config.json` cleanly:
+ * Restores `~/.gemini/config/config.json` and `~/.config/antigravity/gateway.env` cleanly:
  * - If `config.json` did not exist originally and was not modified outside `gateway`/`models`,
  *   removes `config.json`.
  * - If `original-config.json` exists and current hash matches post-write hash (or no unrelated
@@ -867,7 +1014,9 @@ function applyGatewayConfig({
  * - If the user or `agy` edited unrelated keys (e.g. `plugins`) after enrollment, surgically
  *   strips ONLY `gateway` & `models` (restoring original `gateway`/`models` if they existed in
  *   `original-config.json`) while preserving all newer user keys.
- * - Cleans up backup manifest and snapshot after restore.
+ * - If `manifest.gatewayEnvExisted` is true and `original-gateway.env` exists, restores
+ *   `original-gateway.env` atomically with `0600` perms; otherwise removes `gateway.env`.
+ * - Cleans up backup manifest and snapshots after restore.
  *
  * @param {{ homeDir?: string }} [options={}]
  */
@@ -969,7 +1118,18 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     }
   }
 
-  const removedEnvRes = removeGatewayEnv({ homeDir });
+  const origEnvBytes = readFileOrNull(paths.originalGatewayEnvBackup);
+  let restoredGatewayEnv = false;
+  let removedGatewayEnv = false;
+  if (manifest && manifest.gatewayEnvExisted && origEnvBytes !== null) {
+    writeFileAtomic(paths.gatewayEnvPath, origEnvBytes, 0o600, 0o700);
+    restoredGatewayEnv = true;
+    removedGatewayEnv = false;
+  } else {
+    const removedEnvRes = removeGatewayEnv({ homeDir });
+    removedGatewayEnv = removedEnvRes.removed;
+    restoredGatewayEnv = false;
+  }
 
   let clearedBackup = false;
   for (const p of [
@@ -993,7 +1153,8 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     description,
     configPath: paths.configPath,
     gatewayEnvPath: paths.gatewayEnvPath,
-    removedGatewayEnv: removedEnvRes.removed,
+    removedGatewayEnv,
+    restoredGatewayEnv,
     clearedBackup,
   };
 }
@@ -1016,6 +1177,7 @@ module.exports = {
   readConfiguredGatewayInfo,
   readConfiguredLocalSecret,
   isManagedByExtension,
+  isConfigManagedForActiveProxy,
   syncAllowedModelsConfig,
   applyGatewayConfig,
   revertGatewayConfig,

@@ -2,34 +2,57 @@
 
 const os = require('node:os');
 const { isManagedByExtension, revertGatewayConfig } = require('./configBackup');
+const { clearAllSessionLeases } = require('./sessionLease');
 
 /**
  * Safely reverts Antigravity gateway configuration when VS Code / Antigravity uninstalls
  * the `gov-agy.agy-connect` extension (`vscode:uninstall` lifecycle hook).
  *
  * - Runs with zero external dependencies and no VS Code API dependency.
+ * - Always clears any stale VS Code session leases under `~/.config/antigravity/vscode-leases`.
  * - Only reverts when `agy-connect-vscode` actively managed `~/.gemini/config/config.json`
  *   (so uninstalling an unused extension or one alongside a standalone Go `agy-connect` CLI
  *   never clobbers unrelated user configs).
  * - Never throws uncaught exceptions so IDE extension uninstallation always completes cleanly.
  *
  * @param {{ homeDir?: string, logger?: { info?: (...args: any[]) => void, warn?: (...args: any[]) => void } }} [options={}]
- * @returns {{ reverted: boolean, skipped: boolean, action?: string, description?: string, reason?: string, error?: string }}
+ * @returns {{ reverted: boolean, skipped: boolean, action?: string, description?: string, reason?: string, error?: string, clearedLeases?: number, removedGatewayEnv?: boolean, restoredGatewayEnv?: boolean }}
  */
 function runUninstallHook({ homeDir = os.homedir(), logger = console } = {}) {
   try {
+    const leaseCleanup = clearAllSessionLeases({ homeDir });
+    const clearedLeases =
+      leaseCleanup && typeof leaseCleanup.clearedCount === 'number'
+        ? leaseCleanup.clearedCount
+        : 0;
+
     if (!isManagedByExtension({ homeDir })) {
+      if (clearedLeases > 0 && logger && typeof logger.info === 'function') {
+        logger.info(
+          `[agy-connect] Uninstall cleanup cleared ${clearedLeases} stale session lease(s); config already native or unmanaged.`,
+        );
+      }
       return {
         reverted: false,
         skipped: true,
         reason: 'not_managed_by_extension',
+        clearedLeases,
       };
     }
 
     const result = revertGatewayConfig({ homeDir });
     if (logger && typeof logger.info === 'function') {
-      const envNote = result.removedGatewayEnv ? ' (removed ~/.config/antigravity/gateway.env)' : '';
-      logger.info(`[agy-connect] Uninstall cleanup complete: ${result.description}${envNote}`);
+      let envNote = '';
+      if (result.restoredGatewayEnv) {
+        envNote = ' (restored original ~/.config/antigravity/gateway.env)';
+      } else if (result.removedGatewayEnv) {
+        envNote = ' (removed ~/.config/antigravity/gateway.env)';
+      }
+      const leaseNote =
+        clearedLeases > 0 ? ` (cleared ${clearedLeases} session lease(s))` : '';
+      logger.info(
+        `[agy-connect] Uninstall cleanup complete: ${result.description}${envNote}${leaseNote}`,
+      );
     }
     return {
       reverted: true,
@@ -39,7 +62,9 @@ function runUninstallHook({ homeDir = os.homedir(), logger = console } = {}) {
       configPath: result.configPath,
       gatewayEnvPath: result.gatewayEnvPath,
       removedGatewayEnv: Boolean(result.removedGatewayEnv),
+      restoredGatewayEnv: Boolean(result.restoredGatewayEnv),
       clearedBackup: result.clearedBackup,
+      clearedLeases,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

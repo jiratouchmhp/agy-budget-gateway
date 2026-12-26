@@ -603,6 +603,79 @@ function isAllowedProxyPath(cleanPath) {
 }
 
 /**
+ * Returns true when an authenticated local client request targets a model / Antigravity
+ * RPC path (`/v1internal:*`, `/v1beta:*`, `/v1beta/*`, `/v1beta1/*`, `/v1/*`, `/models`,
+ * `/models/*`, `/chat/*`), excluding `/healthz`, `/_agy_connect/*`, and OTLP telemetry
+ * paths (`/agy-otel/*` and bare `/v1/logs`, `/v1/traces`, `/v1/metrics`).
+ * @param {string} cleanPath
+ * @returns {boolean}
+ */
+function isRoutedClientModelPath(cleanPath) {
+  const normalized = String(cleanPath || '').replace(/^\/+/, '');
+  if (!normalized) {
+    return false;
+  }
+  if (isOtlpPath(normalized)) {
+    return false;
+  }
+  if (normalized.startsWith('v1internal:') || normalized.startsWith('v1beta:')) {
+    return true;
+  }
+  if (normalized === 'models' || normalized.startsWith('models/')) {
+    return true;
+  }
+  for (const prefix of ['v1beta/', 'v1beta1/', 'v1/', 'chat/']) {
+    if (normalized.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts sorted unique model IDs from either OpenAI (`{ data: [{ id }] }`)
+ * or GenAI (`{ models: [{ name }] }`) model-list responses, stripping any leading
+ * `models/` prefix for GenAI model resource names.
+ * @param {any} json
+ * @returns {string[]}
+ */
+function extractModelIdsFromResponse(json) {
+  const seen = new Set();
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    return [];
+  }
+
+  if (Array.isArray(json.data)) {
+    for (const item of json.data) {
+      if (!item || typeof item !== 'object') continue;
+      const rawId = typeof item.id === 'string' ? item.id.trim() : '';
+      if (rawId) {
+        seen.add(rawId);
+      }
+    }
+  }
+
+  if (Array.isArray(json.models)) {
+    for (const item of json.models) {
+      if (!item || typeof item !== 'object') continue;
+      let rawName = '';
+      if (typeof item.name === 'string' && item.name.trim()) {
+        rawName = item.name.trim().replace(/^models\//i, '');
+      } else if (typeof item.modelId === 'string' && item.modelId.trim()) {
+        rawName = item.modelId.trim();
+      } else if (typeof item.id === 'string' && item.id.trim()) {
+        rawName = item.id.trim();
+      }
+      if (rawName) {
+        seen.add(rawName);
+      }
+    }
+  }
+
+  return Array.from(seen).sort();
+}
+
+/**
  * Extracts header names listed in `Connection:` hop-by-hop directives.
  * @param {http.IncomingHttpHeaders} headers
  * @returns {Set<string>}
@@ -727,6 +800,71 @@ function postJsonBuiltin(
       reject(err);
     });
     req.end(bodyBuf);
+  });
+}
+
+/**
+ * Sends a small JSON HTTP(S) GET request using Node built-ins (zero external deps),
+ * honoring `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` and custom corporate CA bundles.
+ * @param {string} targetUrl
+ * @param {Record<string, string>} [extraHeaders={}]
+ * @param {number} [timeoutMs=30000]
+ * @param {{ env?: Record<string, string | undefined>, caCertPath?: string | null, adminSettingsPaths?: string[] }} [netOpts={}]
+ * @returns {Promise<{ statusCode: number, headers: Record<string, any>, bodyText: string, json: any }>}
+ */
+function getJsonBuiltin(
+  targetUrl,
+  extraHeaders = {},
+  timeoutMs = DEFAULT_BROKER_TIMEOUT_MS,
+  netOpts = {},
+) {
+  return new Promise((resolve, reject) => {
+    const req = createOutboundRequest(
+      targetUrl,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          ...extraHeaders,
+        },
+        timeout: timeoutMs,
+        ...(netOpts && typeof netOpts === 'object' ? netOpts : {}),
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        const maxRespBytes = 2 * 1024 * 1024;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total <= maxRespBytes) {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          const bodyText = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = bodyText.trim() ? JSON.parse(bodyText) : null;
+          } catch {
+            json = null;
+          }
+          resolve({
+            statusCode: res.statusCode || 0,
+            headers: res.headers || {},
+            bodyText,
+            json,
+          });
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Gateway request timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', (err) => {
+      reject(err);
+    });
+    req.end();
   });
 }
 
@@ -859,6 +997,11 @@ class LoopbackProxy {
     this._upgradeRequired = false;
     this._upgradeHint = null;
     this._lastNotifiedMinVersion = null;
+    this._routedClientRequests = 0;
+    this._lastClientRequestAt = null;
+    this._lastClientPath = null;
+    this._lastClientUserAgent = null;
+    this._lastVerifiedRoute = null;
     this._refreshInFlight = null;
     this._server = null;
 
@@ -942,7 +1085,225 @@ class LoopbackProxy {
       minClientVersion: this._minClientVersion,
       upgradeRequired: this._upgradeRequired,
       upgradeHint: this._upgradeHint,
+      routedClientRequests: this._routedClientRequests,
+      lastClientRequestAt: this._lastClientRequestAt,
+      lastClientPath: this._lastClientPath,
+      lastClientUserAgent: this._lastClientUserAgent,
+      lastVerifiedRoute: this._lastVerifiedRoute
+        ? {
+            ...this._lastVerifiedRoute,
+            ...(Array.isArray(this._lastVerifiedRoute.modelIds)
+              ? { modelIds: [...this._lastVerifiedRoute.modelIds] }
+              : {}),
+          }
+        : null,
     };
+  }
+
+  /**
+   * Records live client-routing telemetry for authenticated model/RPC traffic.
+   * @param {string} decodedPath
+   * @param {http.IncomingHttpHeaders} headers
+   */
+  _recordClientRequest(decodedPath, headers) {
+    this._routedClientRequests += 1;
+    this._lastClientRequestAt = new Date(this._nowFn()).toISOString();
+    this._lastClientPath = String(decodedPath || '');
+    const rawUa = headers && headers['user-agent'];
+    const ua = Array.isArray(rawUa) ? rawUa[0] : rawUa;
+    this._lastClientUserAgent =
+      typeof ua === 'string' && ua.trim() ? ua.trim().slice(0, 200) : null;
+  }
+
+  /**
+   * Internal implementation for `verifyGatewayRoute()` returning both the public verification
+   * payload and HTTP response status metadata for `/_agy_connect/verify-route`.
+   */
+  async _runVerifyGatewayRoute() {
+    const startedAtMs = this._nowFn();
+    const endpoint = `${this._gatewayUrl}/v1/models`;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let accessToken;
+      try {
+        accessToken = await this.getValidAccessToken();
+      } catch (err) {
+        const endedAtMs = this._nowFn();
+        const latencyMs = Math.max(0, endedAtMs - startedAtMs);
+        const verifiedAt = new Date(endedAtMs).toISOString();
+        if (err instanceof BrokerAuthError) {
+          const retryAfterSec =
+            typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0
+              ? err.retryAfterSec
+              : Math.ceil(this._permanentErrorBackoffMs / 1000);
+          const failure = {
+            ok: false,
+            verifiedAt,
+            latencyMs,
+            error: err.message,
+            code: err.code,
+            status: err.grpcStatus,
+            fix: err.fix,
+            portalUrl: err.portalUrl,
+            upgradeRequired: err.upgradeRequired,
+            minClientVersion: err.minClientVersion,
+            reEnrollRequired: err.reEnrollRequired,
+            retryAfterSec,
+            httpStatus: err.httpStatus,
+            gatewayUrl: this._gatewayUrl,
+          };
+          this._lastVerifiedRoute = {
+            ok: false,
+            verifiedAt,
+            latencyMs,
+            error: err.message,
+            code: err.code,
+            httpStatus: err.httpStatus,
+            gatewayUrl: this._gatewayUrl,
+          };
+          return {
+            result: failure,
+            responseStatus: err.httpStatus || 401,
+            retryAfterSec,
+          };
+        }
+        const message = `Unable to obtain broker access token: ${err instanceof Error ? err.message : String(err)}`;
+        const failure = {
+          ok: false,
+          verifiedAt,
+          latencyMs,
+          error: message,
+          httpStatus: 502,
+          gatewayUrl: this._gatewayUrl,
+        };
+        this._lastVerifiedRoute = { ...failure };
+        return { result: failure, responseStatus: 502, retryAfterSec: null };
+      }
+
+      const dpopProof = createDpopProof({
+        privateJwk: this._privateJwk,
+        publicJwk: this._publicJwk,
+        method: 'GET',
+        url: endpoint,
+        accessToken,
+        nowSec: Math.floor(this._nowFn() / 1000),
+      });
+
+      let resp;
+      try {
+        resp = await getJsonBuiltin(
+          endpoint,
+          {
+            Authorization: `Bearer ${accessToken}`,
+            DPoP: dpopProof,
+            'User-Agent': `agy-connect-vscode/${this._clientVersion}`,
+            ...(this._clientVersion ? { 'X-AGY-Client-Version': this._clientVersion } : {}),
+          },
+          this._brokerTimeoutMs,
+          {
+            caCertPath: this._caCertPath,
+            adminSettingsPaths: this._adminSettingsPaths,
+          },
+        );
+      } catch (err) {
+        const endedAtMs = this._nowFn();
+        const latencyMs = Math.max(0, endedAtMs - startedAtMs);
+        const verifiedAt = new Date(endedAtMs).toISOString();
+        const failure = {
+          ok: false,
+          verifiedAt,
+          latencyMs,
+          error: `Gateway route verification failed: ${err instanceof Error ? err.message : String(err)}`,
+          httpStatus: null,
+          gatewayUrl: this._gatewayUrl,
+        };
+        this._lastVerifiedRoute = { ...failure };
+        return { result: failure, responseStatus: 502, retryAfterSec: null };
+      }
+
+      const minVer = extractMinClientVersion(resp.headers, resp.json);
+      if (minVer || resp.statusCode === 426) {
+        this._recordMinClientVersion(minVer, resp.statusCode === 426);
+      }
+
+      if (resp.statusCode === 401 && attempt === 0) {
+        this.invalidateAccessToken(accessToken);
+        continue;
+      }
+
+      const endedAtMs = this._nowFn();
+      const latencyMs = Math.max(0, endedAtMs - startedAtMs);
+      const verifiedAt = new Date(endedAtMs).toISOString();
+
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        const extracted = extractBrokerErrorCodeAndMessage(
+          resp.json,
+          resp.bodyText,
+          resp.statusCode,
+        );
+        const failure = {
+          ok: false,
+          verifiedAt,
+          latencyMs,
+          error: extracted.message || `Gateway returned HTTP ${resp.statusCode}`,
+          ...(extracted.code ? { code: extracted.code } : {}),
+          httpStatus: resp.statusCode,
+          gatewayUrl: this._gatewayUrl,
+        };
+        this._lastVerifiedRoute = { ...failure };
+        return { result: failure, responseStatus: 502, retryAfterSec: null };
+      }
+
+      if (!resp.json || typeof resp.json !== 'object' || Array.isArray(resp.json)) {
+        const failure = {
+          ok: false,
+          verifiedAt,
+          latencyMs,
+          error: 'Gateway returned non-JSON response from /v1/models',
+          httpStatus: resp.statusCode,
+          gatewayUrl: this._gatewayUrl,
+        };
+        this._lastVerifiedRoute = { ...failure };
+        return { result: failure, responseStatus: 502, retryAfterSec: null };
+      }
+
+      const modelIds = extractModelIdsFromResponse(resp.json);
+      const success = {
+        ok: true,
+        verifiedAt,
+        latencyMs,
+        modelCount: modelIds.length,
+        modelIds,
+        gatewayUrl: this._gatewayUrl,
+      };
+      this._lastVerifiedRoute = {
+        ...success,
+        modelIds: [...modelIds],
+      };
+      return { result: success, responseStatus: 200, retryAfterSec: null };
+    }
+
+    const endedAtMs = this._nowFn();
+    const failure = {
+      ok: false,
+      verifiedAt: new Date(endedAtMs).toISOString(),
+      latencyMs: Math.max(0, endedAtMs - startedAtMs),
+      error: 'Gateway route verification failed after retry',
+      httpStatus: 401,
+      gatewayUrl: this._gatewayUrl,
+    };
+    this._lastVerifiedRoute = { ...failure };
+    return { result: failure, responseStatus: 502, retryAfterSec: null };
+  }
+
+  /**
+   * Performs an end-to-end authenticated `GET <gatewayUrl>/v1/models` check using a fresh
+   * RAM broker access token and ES256 DPoP proof (`ath`). Updates `this._lastVerifiedRoute`
+   * and returns the structured verification snapshot without spending inference tokens.
+   */
+  async verifyGatewayRoute() {
+    const { result } = await this._runVerifyGatewayRoute();
+    return result;
   }
 
   _recordMinClientVersion(minVersion, statusUpgradeRequired = false) {
@@ -1415,6 +1776,11 @@ class LoopbackProxy {
               minClientVersion: snap.minClientVersion,
               upgradeRequired: snap.upgradeRequired,
               upgradeHint: snap.upgradeHint,
+              routedClientRequests: snap.routedClientRequests,
+              lastClientRequestAt: snap.lastClientRequestAt,
+              lastClientPath: snap.lastClientPath,
+              lastClientUserAgent: snap.lastClientUserAgent,
+              lastVerifiedRoute: snap.lastVerifiedRoute,
             };
       writeJson(res, 200, body, { 'Cache-Control': 'no-store' });
       return;
@@ -1465,7 +1831,16 @@ class LoopbackProxy {
       return;
     }
 
+    // 5d. Authenticated end-to-end gateway route verification (zero inference spend)
+    if (decodedPath === '/_agy_connect/verify-route') {
+      await this._handleVerifyRoute(req, res);
+      return;
+    }
+
     const cleanPath = decodedPath.replace(/^\/+/, '');
+    if (isRoutedClientModelPath(cleanPath)) {
+      this._recordClientRequest(decodedPath, req.headers);
+    }
 
     // 6. Immediately acknowledge Antigravity /v1internal:* and /v1beta:* RPC probes
     if (cleanPath.startsWith('v1internal:') || cleanPath.startsWith('v1beta:')) {
@@ -1926,6 +2301,20 @@ class LoopbackProxy {
       return;
     }
   }
+
+  async _handleVerifyRoute(req, res) {
+    if ((req.method || 'GET').toUpperCase() !== 'GET') {
+      writeJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+
+    const { result, responseStatus, retryAfterSec } = await this._runVerifyGatewayRoute();
+    const headers = { 'Cache-Control': 'no-store' };
+    if (typeof retryAfterSec === 'number' && retryAfterSec > 0) {
+      headers['Retry-After'] = String(retryAfterSec);
+    }
+    writeJson(res, responseStatus, result, headers);
+  }
 }
 
 /**
@@ -1953,8 +2342,11 @@ module.exports = {
   isAllowedLoopbackOrigin,
   hasPathTraversal,
   isAllowedProxyPath,
+  isRoutedClientModelPath,
+  extractModelIdsFromResponse,
   rewriteUpstreamProxyPath,
   ensureOtlpUserAgent,
   applyAttributionHeaders,
   postJsonBuiltin,
+  getJsonBuiltin,
 };

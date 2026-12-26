@@ -752,6 +752,12 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
     expect(waitingHtml).toContain('btn-copy-ide-code');
     expect(waitingHtml).toContain('portal-ide-step3');
     expect(waitingHtml).toContain('127.0.0.1:8787');
+    expect(waitingHtml).toContain('Google Antigravity Agent Server');
+    expect(waitingHtml).toContain('approved Gateway models');
+    expect(waitingHtml).toContain('portal-step3-auto-restore');
+    expect(waitingHtml).toContain('disconnect, disable, or uninstall the extension');
+    expect(waitingHtml).toContain('restores your default native models');
+    expect(waitingHtml).not.toContain('config.json');
     expect(waitingHtml).toContain('source ~/.config/antigravity/gateway.env &amp;&amp; agy models');
     expect(waitingHtml).toContain('agy -p &quot;Hello&quot;');
     expect(waitingHtml).toContain('Waiting for your editor to connect…');
@@ -791,6 +797,11 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
     expect(ideThHtml).toContain('ตั้งค่าล่วงหน้าสำหรับ ai-portal.acme.com');
     expect(ideThHtml).toContain('เชื่อมต่อใน VS Code');
     expect(ideThHtml).toContain('เริ่มใช้งานเครื่องมือ AI และตรวจสอบการเชื่อมต่อ');
+    expect(ideThHtml).toContain('Google Antigravity Agent Server');
+    expect(ideThHtml).toContain('เฉพาะโมเดลจากเกตเวย์ที่หน่วยงานอนุมัติเท่านั้น');
+    expect(ideThHtml).toContain('portal-step3-auto-restore');
+    expect(ideThHtml).toContain('คืนค่าโมเดลเริ่มต้นเดิมให้อัตโนมัติ');
+    expect(ideThHtml).not.toContain('config.json');
     expect(ideThHtml).toContain('รอการเชื่อมต่อจากโปรแกรมแก้ไขโค้ดของคุณ…');
     expect(ideThHtml).toContain('ตรวจสอบการเชื่อมต่อ');
     expect(ideThHtml).not.toContain('Pre-configured for');
