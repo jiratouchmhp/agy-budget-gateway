@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import { ADMIN_CHANGE_KINDS } from './adminChanges.js';
+import { EFFORT_LEVELS, normalizeEffortLevels } from './modelEffort.js';
 import { DEFAULT_BUDGET_THRESHOLDS } from './pricing.js';
 
 // ---------------------------------------------------------------------------
@@ -230,6 +231,15 @@ export const ModelGardenEnablementActionCodeSchema = z.enum([
 
 export const ModelTierSchema = z.enum(['flash_lite', 'flash', 'pro', 'frontier']);
 
+export const EffortLevelSchema = z.enum(EFFORT_LEVELS);
+
+export const EffortLevelsOverrideSchema = z
+  .array(EffortLevelSchema)
+  .max(5)
+  .transform((arr) => normalizeEffortLevels(arr) ?? [])
+  .nullable()
+  .optional();
+
 export const ModelDeploymentBackendSchema = z.enum([
   'vertex_model_garden_maas',
   'vertex_dedicated_endpoint',
@@ -287,6 +297,8 @@ export const PrimaryDistributionChannelSchema = z.enum([
   'browser_workspace',
   'pipe_to_shell',
 ]);
+
+export const DEFAULT_EXTENSION_PUBLISHER_ID = 'antigravity-gateway.agy-connect';
 
 export const EXTENSION_PUBLISHER_ID_REGEX = /^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$/i;
 
@@ -1930,6 +1942,7 @@ export const ModelCatalogEntrySchema = z.object({
   longContextMultiplier: z.number().min(1).max(20),
   downgradeTargetModelId: z.string().trim().min(1).nullable(),
   fallbackModelIds: z.array(z.string()).nullable().optional(),
+  effortLevels: EffortLevelsOverrideSchema,
   servedByGateway: z.boolean().optional(),
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
@@ -1984,6 +1997,7 @@ export const CreateModelCatalogInputSchema = z.object({
     .transform((arr) => Array.from(new Set(arr)))
     .nullable()
     .optional(),
+  effortLevels: EffortLevelsOverrideSchema,
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
   upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
@@ -2033,6 +2047,7 @@ export const UpdateModelCatalogInputSchema = z.object({
     .transform((arr) => Array.from(new Set(arr)))
     .nullable()
     .optional(),
+  effortLevels: EffortLevelsOverrideSchema,
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
   upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
@@ -2540,7 +2555,7 @@ export const OpsSettingsSchema = z.object({
   distBrowserWorkspaceEnabled: z.boolean().optional().default(false),
   allowPipeToShellInstallers: z.boolean().optional().default(false),
   primaryDistributionChannel: PrimaryDistributionChannelSchema.optional().default('ide_extension'),
-  extensionPublisherId: ExtensionPublisherIdSchema.optional().default('gov-agy.agy-connect'),
+  extensionPublisherId: ExtensionPublisherIdSchema.optional().default(DEFAULT_EXTENSION_PUBLISHER_ID),
   extensionMarketplaceUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
   officialDownloadDomain: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
   hostedCloudIdeUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
@@ -4688,6 +4703,16 @@ export const PaginatedDevicesResponseSchema = z.object({
   page: z.number().int().min(1),
   pageSize: z.number().int().min(1),
   totalPages: z.number().int().min(1),
+});
+
+export const BrokerAllowedModelEntrySchema = z.object({
+  modelId: z.string().trim().min(1),
+  displayName: z.string().trim().min(1),
+  provider: ModelProviderSchema,
+  tier: ModelTierSchema,
+  supportsThinking: z.boolean(),
+  supportsThoughtCirculation: z.boolean().optional(),
+  effortLevels: EffortLevelsOverrideSchema,
 });
 
 export const BrokerDeviceStartInputSchema = z.object({

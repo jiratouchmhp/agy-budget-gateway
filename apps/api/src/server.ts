@@ -1523,15 +1523,8 @@ export async function buildApp(
           'Too many partner handoff requests from this IP address. Please retry later.',
         );
       }
-    } else if (pathname === '/api/v1/broker/device/start') {
-      const res = await rateLimiter.consume(`broker-device-start-ip:${clientIp}`, 20, 60);
-      if (!res.allowed) {
-        return sendRateLimitedReply(
-          reply,
-          res,
-          'Too many device enrollment start requests from this IP address. Please retry later.',
-        );
-      }
+    // Note: /api/v1/broker/device/start (15/60s) and /api/v1/broker/device/poll (60/60s)
+    // enforce per-IP rate limiting directly inside routes/broker.ts.
     } else if (pathname === '/api/v1/broker/me/topups') {
       const isRelay = await isAuthenticatedBrokerRelay(req, services, config);
       const limit = isRelay ? 300 : 30;

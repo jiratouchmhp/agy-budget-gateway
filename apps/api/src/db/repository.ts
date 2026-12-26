@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  normalizeEffortLevels,
   normalizeToolCategory,
   TOOL_CATEGORY_SPELLINGS,
   DEFAULT_BUDGET_THRESHOLDS,
@@ -46,6 +47,7 @@ import {
   type DecideAccessReviewItemInput,
   type DeploymentProfile,
   type DisplayCurrency,
+  type EffortLevel,
   type EnforcementScope,
   type EnrolledDevice,
   type EnrolledDeviceStatus,
@@ -2046,6 +2048,24 @@ function normalizeExtraHeadersRecord(
   return Object.keys(out).length > 0 ? out : null;
 }
 
+function parseEffortLevelsColumn(raw: unknown): EffortLevel[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    return normalizeEffortLevels(parseJson<unknown>(trimmed, null));
+  }
+  return normalizeEffortLevels(raw);
+}
+
+function serializeEffortLevelsColumn(
+  raw: readonly EffortLevel[] | null | undefined,
+): string | null {
+  if (raw === null || raw === undefined) return null;
+  const normalized = normalizeEffortLevels(raw);
+  return normalized === null ? null : JSON.stringify(normalized);
+}
+
 function mapModelRow(r: SqlRow): ModelCatalogEntry {
   const rawPilotTeams = parseJson<unknown>(r.pilot_team_ids_json, []);
   const pilotTeamIds = Array.isArray(rawPilotTeams)
@@ -2054,6 +2074,7 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
   const fallbackModelIds = r.fallback_model_ids_json
     ? normalizeStringList(parseJson<string[] | null>(r.fallback_model_ids_json, null))
     : null;
+  const effortLevels = parseEffortLevelsColumn(r.effort_levels_json);
   const extraHeaders = r.extra_headers_json
     ? normalizeExtraHeadersRecord(
         parseJson<Record<string, string> | null>(r.extra_headers_json, null),
@@ -2074,6 +2095,7 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
     longContextMultiplier: toNum(r.long_context_multiplier, 1.0),
     downgradeTargetModelId: toNullStr(r.downgrade_target_model_id),
     fallbackModelIds,
+    effortLevels,
     deploymentBackend: toModelDeploymentBackend(r.deployment_backend),
     wireProtocol: toModelWireProtocol(r.wire_protocol),
     upstreamModelId: toNullStr(r.upstream_model_id),
@@ -2314,7 +2336,7 @@ function mapOpsRow(r: SqlRow): OpsSettings {
         : toBool(r.allow_pipe_to_shell_installers),
     primaryDistributionChannel: toPrimaryDistributionChannel(r.primary_distribution_channel),
     extensionPublisherId:
-      toNullStr(r.extension_publisher_id) ?? 'gov-agy.agy-connect',
+      toNullStr(r.extension_publisher_id) ?? 'antigravity-gateway.agy-connect',
     extensionMarketplaceUrl: toNullStr(r.extension_marketplace_url),
     officialDownloadDomain: toNullStr(r.official_download_domain),
     hostedCloudIdeUrl: toNullStr(r.hosted_cloud_ide_url),
@@ -3374,6 +3396,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         long_context_multiplier    REAL NOT NULL DEFAULT 1.0,
         downgrade_target_model_id  TEXT,
         fallback_model_ids_json    TEXT,
+        effort_levels_json         TEXT,
         deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
         wire_protocol              TEXT NOT NULL DEFAULT 'genai',
         upstream_model_id          TEXT,
@@ -3439,7 +3462,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         dist_browser_workspace_enabled  INTEGER NOT NULL DEFAULT 0,
         allow_pipe_to_shell_installers  INTEGER NOT NULL DEFAULT 0,
         primary_distribution_channel    TEXT NOT NULL DEFAULT 'ide_extension',
-        extension_publisher_id          TEXT NOT NULL DEFAULT 'gov-agy.agy-connect',
+        extension_publisher_id          TEXT NOT NULL DEFAULT 'antigravity-gateway.agy-connect',
         extension_marketplace_url       TEXT,
         official_download_domain        TEXT,
         hosted_cloud_ide_url            TEXT,
@@ -4099,9 +4122,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!opsCols.some((c) => toStr(c.name) === 'extension_publisher_id')) {
       this.db.exec(
-        "ALTER TABLE ops_settings ADD COLUMN extension_publisher_id TEXT NOT NULL DEFAULT 'gov-agy.agy-connect';",
+        "ALTER TABLE ops_settings ADD COLUMN extension_publisher_id TEXT NOT NULL DEFAULT 'antigravity-gateway.agy-connect';",
       );
     }
+    this.db.exec(
+      "UPDATE ops_settings SET extension_publisher_id = 'antigravity-gateway.agy-connect' WHERE extension_publisher_id = 'gov-agy.agy-connect';",
+    );
     if (!opsCols.some((c) => toStr(c.name) === 'extension_marketplace_url')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN extension_marketplace_url TEXT;');
     }
@@ -4428,6 +4454,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'ALTER TABLE model_catalog ADD COLUMN last_live_test_remediation TEXT;',
       ],
       ['fallback_model_ids_json', 'ALTER TABLE model_catalog ADD COLUMN fallback_model_ids_json TEXT;'],
+      ['effort_levels_json', 'ALTER TABLE model_catalog ADD COLUMN effort_levels_json TEXT;'],
     ];
     for (const [colName, alterSql] of modelMigrations) {
       if (!modelColNames.has(colName)) {
@@ -5959,6 +5986,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       new Set((input.pilotTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
     );
     const fallbackModelIds = normalizeStringList(input.fallbackModelIds);
+    const effortLevelsJson = serializeEffortLevelsColumn(input.effortLevels);
     const extraHeaders = normalizeExtraHeadersRecord(input.extraHeaders);
     this.conn()
       .prepare(
@@ -5966,7 +5994,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            model_id, display_name, provider, publisher_id, tier, enabled,
            input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
            thinking_output_usd_per_1m, long_context_threshold, long_context_multiplier,
-           downgrade_target_model_id, fallback_model_ids_json,
+           downgrade_target_model_id, fallback_model_ids_json, effort_levels_json,
            deployment_backend, wire_protocol, upstream_model_id,
            vertex_project, vertex_location, vertex_endpoint_id,
            api_base, api_version, aws_region,
@@ -5982,7 +6010,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?, ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
-           ?, ?,
+           ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
@@ -6011,6 +6039,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.longContextMultiplier ?? 1.0,
         toTrimmedNull(input.downgradeTargetModelId),
         fallbackModelIds ? JSON.stringify(fallbackModelIds) : null,
+        effortLevelsJson,
         input.deploymentBackend ?? 'vertex_model_garden_maas',
         input.wireProtocol ?? defaultWireProtocolForProvider(input.provider),
         toTrimmedNull(input.upstreamModelId),
@@ -6059,6 +6088,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       input.fallbackModelIds !== undefined
         ? normalizeStringList(input.fallbackModelIds)
         : (existing.fallbackModelIds ?? null);
+    const nextEffortLevels =
+      input.effortLevels !== undefined
+        ? normalizeEffortLevels(input.effortLevels)
+        : (existing.effortLevels ?? null);
     const nextExtraHeaders =
       input.extraHeaders !== undefined
         ? normalizeExtraHeadersRecord(input.extraHeaders)
@@ -6070,6 +6103,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              input_usd_per_1m = ?, output_usd_per_1m = ?, cached_input_usd_per_1m = ?,
              thinking_output_usd_per_1m = ?, long_context_threshold = ?,
              long_context_multiplier = ?, downgrade_target_model_id = ?, fallback_model_ids_json = ?,
+             effort_levels_json = ?,
              deployment_backend = ?, wire_protocol = ?, upstream_model_id = ?,
              vertex_project = ?, vertex_location = ?, vertex_endpoint_id = ?,
              api_base = ?, api_version = ?, aws_region = ?,
@@ -6101,6 +6135,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           ? toTrimmedNull(input.downgradeTargetModelId)
           : existing.downgradeTargetModelId,
         nextFallbackModelIds ? JSON.stringify(nextFallbackModelIds) : null,
+        serializeEffortLevelsColumn(nextEffortLevels),
         input.deploymentBackend ?? existing.deploymentBackend ?? 'vertex_model_garden_maas',
         input.wireProtocol ?? existing.wireProtocol ?? 'genai',
         input.upstreamModelId !== undefined
@@ -6456,7 +6491,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       primaryDistributionChannel:
         input.primaryDistributionChannel ?? current.primaryDistributionChannel ?? 'ide_extension',
       extensionPublisherId:
-        input.extensionPublisherId ?? current.extensionPublisherId ?? 'gov-agy.agy-connect',
+        input.extensionPublisherId ?? current.extensionPublisherId ?? 'antigravity-gateway.agy-connect',
       extensionMarketplaceUrl:
         input.extensionMarketplaceUrl !== undefined
           ? input.extensionMarketplaceUrl
@@ -6613,7 +6648,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         (next.distBrowserWorkspaceEnabled ?? false) ? 1 : 0,
         (next.allowPipeToShellInstallers ?? false) ? 1 : 0,
         next.primaryDistributionChannel ?? 'ide_extension',
-        next.extensionPublisherId ?? 'gov-agy.agy-connect',
+        next.extensionPublisherId ?? 'antigravity-gateway.agy-connect',
         next.extensionMarketplaceUrl ?? null,
         next.officialDownloadDomain ?? null,
         next.hostedCloudIdeUrl ?? null,

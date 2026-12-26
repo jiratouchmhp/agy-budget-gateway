@@ -3040,6 +3040,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         outputUsdPer1m: before.outputUsdPer1m,
         downgradeTargetModelId: before.downgradeTargetModelId,
         fallbackModelIds: before.fallbackModelIds ?? null,
+        effortLevels: before.effortLevels ?? null,
       },
       after: {
         enabled: updated.enabled,
@@ -3048,6 +3049,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         outputUsdPer1m: updated.outputUsdPer1m,
         downgradeTargetModelId: updated.downgradeTargetModelId,
         fallbackModelIds: updated.fallbackModelIds ?? null,
+        effortLevels: updated.effortLevels ?? null,
       },
     });
     return updated;

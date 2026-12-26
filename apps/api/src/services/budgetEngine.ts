@@ -11,6 +11,7 @@ import {
   computeUtilizationPct,
   isModelSelectableForRouting,
   microUsdToUsd,
+  normalizeEffortLevels,
   resolveModelAlias,
   usdToMicroUsd,
   type AlertActionTaken,
@@ -1302,6 +1303,7 @@ export class BudgetEngine {
         ? 'in_perimeter_gcp'
         : 'external_egress');
     const lifecycleStatus = model.lifecycleStatus ?? 'active';
+    const normalizedEffortLevels = normalizeEffortLevels(model.effortLevels);
     return {
       enabled: model.enabled ? 'true' : 'false',
       display_name: model.displayName,
@@ -1314,6 +1316,7 @@ export class BudgetEngine {
       long_context_multiplier: String(model.longContextMultiplier),
       downgrade_target_model_id: model.downgradeTargetModelId ?? '',
       fallback_model_ids: JSON.stringify(model.fallbackModelIds ?? []),
+      effort_levels: normalizedEffortLevels !== null ? JSON.stringify(normalizedEffortLevels) : '',
       deployment_backend: deploymentBackend,
       wire_protocol: wireProtocol,
       egress_boundary: egressBoundary,

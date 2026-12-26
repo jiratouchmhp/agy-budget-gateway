@@ -27,6 +27,11 @@
       "import": "./dist/pricing.js",
       "default": "./dist/pricing.js"
     },
+    "./modelEffort": {
+      "types": "./dist/modelEffort.d.ts",
+      "import": "./dist/modelEffort.js",
+      "default": "./dist/modelEffort.js"
+    },
     "./modelVisibility": {
       "types": "./dist/modelVisibility.d.ts",
       "import": "./dist/modelVisibility.js",

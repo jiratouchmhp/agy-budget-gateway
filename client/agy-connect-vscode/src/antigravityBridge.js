@@ -118,7 +118,7 @@ async function openInstallExtension(vscodeApi, { logger } = {}) {
 
 /**
  * Creates a single-flight, debounced bridge to synchronize routing changes between
- * `gov-agy.agy-connect` and the host Google Antigravity runtime.
+ * `antigravity-gateway.agy-connect` and the host Google Antigravity runtime.
  *
  * @param {{
  *   logger?: { info?: (...args: any[]) => void, warn?: (...args: any[]) => void, error?: (...args: any[]) => void },

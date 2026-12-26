@@ -99,7 +99,7 @@ export function isCohortExpired(
   return Number.isFinite(parsed) && parsed <= nowMs;
 }
 
-export const DEFAULT_EXTENSION_PUBLISHER_ID = 'gov-agy.agy-connect';
+export const DEFAULT_EXTENSION_PUBLISHER_ID = 'antigravity-gateway.agy-connect';
 
 function normalizeHttpsReleaseBaseUrl(raw: string | null | undefined): string | null {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '');

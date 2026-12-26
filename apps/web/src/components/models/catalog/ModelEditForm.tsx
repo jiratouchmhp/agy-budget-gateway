@@ -5,8 +5,10 @@ import {
   hasModelRoutingChanges,
   isForbiddenCustomHeaderName,
   isModelSelectableForRouting,
+  resolveModelEffortLevels,
   SAFE_HTTP_HEADER_NAME_REGEX,
   validateModelApiBaseUrl,
+  type EffortLevel,
   type ModelCandidateTestResponse,
   type ModelCatalogEntry,
   type ModelDeploymentBackend,
@@ -82,6 +84,12 @@ import { SecretInput } from '../wizard/parts';
 import type { HeaderRow } from '../wizard/types';
 import { DrawerSection } from './DrawerSection';
 import { FallbackEditor } from './FallbackEditor';
+import {
+  ReasoningEffortSection,
+  effortPayloadFromState,
+  effortStateFromModel,
+  type EffortMode,
+} from './ReasoningEffortSection';
 import {
   DEFAULT_TEST_PROMPT,
   backendOf,
@@ -209,6 +217,21 @@ export function ModelEditForm({
   });
   const [extraHeaders, setExtraHeaders] = useState<HeaderRow[]>(() => headersToRows(model.extraHeaders));
   const [fallbacks, setFallbacks] = useState<string[]>((model.fallbackModelIds ?? []).filter((id) => id !== model.modelId));
+  const initialEffortState = useMemo(
+    () =>
+      effortStateFromModel(
+        model.effortLevels,
+        resolveModelEffortLevels({
+          modelId: model.modelId,
+          provider: model.provider,
+          tier: model.tier,
+          effortLevels: null,
+        }),
+      ),
+    [model.modelId, model.provider, model.tier, model.effortLevels],
+  );
+  const [effortMode, setEffortMode] = useState<EffortMode>(initialEffortState.mode);
+  const [customEffortLevels, setCustomEffortLevels] = useState<EffortLevel[]>(initialEffortState.customLevels);
   const [error, setError] = useState<string | null>(null);
   const [downgradeConflict, setDowngradeConflict] = useState<string | null>(null);
 
@@ -371,9 +394,22 @@ export function ModelEditForm({
     egressOf(model) !== 'external_egress' &&
     !model.complianceApprovedAt;
   const pilotMissingTeams = lifecycle === 'pilot' && form.pilotTeamIds.length === 0;
+  const customEffortEmpty = effortMode === 'custom' && customEffortLevels.length === 0;
+
+  const autoDetectedEffort = useMemo(
+    () =>
+      resolveModelEffortLevels({
+        modelId: model.modelId,
+        provider: form.provider,
+        tier: form.tier,
+        effortLevels: null,
+      }),
+    [model.modelId, form.provider, form.tier],
+  );
 
   const canSave =
     !pilotMissingTeams &&
+    !customEffortEmpty &&
     (!requiresConnectionTest || (connectionTestPassed && (!needsComplianceAck || form.complianceAcknowledged)));
 
   useEffect(() => {
@@ -499,6 +535,10 @@ export function ModelEditForm({
       setError('Select at least one team for this pilot model.');
       return;
     }
+    if (customEffortEmpty) {
+      setError('Select at least one reasoning effort level, or choose Off.');
+      return;
+    }
     if (requiresConnectionTest && !connectionTestPassed) {
       setError('Run and pass the connection check before saving routing changes to a live model.');
       return;
@@ -531,6 +571,10 @@ export function ModelEditForm({
         longContextMultiplier: Math.max(1, Number(form.longTimes) || 1),
         downgradeTargetModelId: form.cheaper.trim() || null,
         fallbackModelIds: fallbacks.length > 0 ? fallbacks : null,
+        effortLevels: effortPayloadFromState({
+          mode: effortMode,
+          customLevels: customEffortLevels,
+        }),
         lifecycleStatus: next,
         deprecationNotice: next === 'deprecated' ? form.notice.trim() || null : null,
         replacementModelId: next === 'deprecated' ? form.replacement.trim() || null : null,
@@ -644,6 +688,21 @@ export function ModelEditForm({
             </Field>
           </div>
         </DrawerSection>
+
+        <ReasoningEffortSection
+          mode={effortMode}
+          customLevels={customEffortLevels}
+          autoDetectedLevels={autoDetectedEffort}
+          onModeChange={(nextMode) => {
+            setEffortMode(nextMode);
+            if (nextMode === 'custom' && customEffortLevels.length === 0) {
+              setCustomEffortLevels(
+                autoDetectedEffort.length > 0 ? [...autoDetectedEffort] : ['low', 'medium', 'high'],
+              );
+            }
+          }}
+          onCustomLevelsChange={setCustomEffortLevels}
+        />
 
         <DrawerSection
           icon={Waypoints}

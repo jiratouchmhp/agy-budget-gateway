@@ -124,7 +124,7 @@ export interface AppConfig {
   clientReleaseBaseUrl: string;
   /** Latest `agy-connect` client version advertised in setup manifest & portal snippets (`AGY_CONNECT_VERSION`) */
   clientLatestVersion: string;
-  /** Default IDE extension publisher ID (`CLIENT_EXTENSION_PUBLISHER_ID`), retaining `gov-agy.agy-connect` compatibility */
+  /** Default IDE extension publisher ID (`CLIENT_EXTENSION_PUBLISHER_ID`), defaulting to `antigravity-gateway.agy-connect` */
   clientExtensionPublisherId: string;
   /** Optional JSON map of partner HMAC secrets (`PARTNER_HMAC_SECRETS_JSON`) so HS256 secrets stay out of DB */
   partnerHmacSecretsJson: string;
@@ -147,6 +147,7 @@ export interface AppConfig {
 export const DEFAULT_CLIENT_LATEST_VERSION = '1.1.0';
 export const CLIENT_LATEST_VERSION =
   (process.env.AGY_CONNECT_VERSION?.trim() || DEFAULT_CLIENT_LATEST_VERSION).replace(/^v/i, '');
+export const DEFAULT_EXTENSION_PUBLISHER_ID = 'antigravity-gateway.agy-connect';
 export const LEGACY_EXTENSION_PUBLISHER_ID = 'gov-agy.agy-connect';
 const EXTENSION_PUBLISHER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}\.[a-z0-9][a-z0-9-]{0,63}$/i;
 
@@ -160,14 +161,14 @@ export function parseClientExtensionPublisherId(raw: string | undefined): string
   if (cleaned && EXTENSION_PUBLISHER_ID_RE.test(cleaned)) {
     return cleaned;
   }
-  return LEGACY_EXTENSION_PUBLISHER_ID;
+  return DEFAULT_EXTENSION_PUBLISHER_ID;
 }
 
 /**
  * Resolves the effective IDE extension publisher ID:
- * - Explicit non-legacy value saved in `opsSettings` wins.
+ * - Explicit custom (non-default, non-legacy) value saved in `opsSettings` wins.
  * - Otherwise falls back to env-configured `config.clientExtensionPublisherId` (which defaults
- *   to `gov-agy.agy-connect` for backward compatibility with existing VSIX installs).
+ *   to `antigravity-gateway.agy-connect`).
  */
 export function resolveEffectiveExtensionPublisherId(
   opsPublisherId: string | null | undefined,
@@ -178,6 +179,7 @@ export function resolveEffectiveExtensionPublisherId(
   if (
     saved &&
     EXTENSION_PUBLISHER_ID_RE.test(saved) &&
+    saved !== DEFAULT_EXTENSION_PUBLISHER_ID &&
     saved !== LEGACY_EXTENSION_PUBLISHER_ID
   ) {
     return saved;

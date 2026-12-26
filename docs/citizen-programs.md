@@ -4,7 +4,7 @@ Public-sector AI grant programs run on unmanaged personal laptops with no MDM or
 
 This platform solves all three constraints:
 
-- **Zero-terminal onboarding:** Citizens install the Antigravity IDE extension (`gov-agy.agy-connect`) or a signed OS package and enroll with one click via deep link.
+- **Zero-terminal onboarding:** Citizens install the Antigravity IDE extension (`antigravity-gateway.agy-connect`; legacy `gov-agy.agy-connect` installs auto-prompt for 1-click upgrade) or a signed OS package and enroll with one click via deep link.
 - **No static API keys on laptops:** Workstations mint 15-minute `agy_bt_<jwt>` tokens bound to a local P-256 device key in OS Keychain, Windows DPAPI, or VS Code `SecretStorage`.
 - **PDPA-safe deduplication:** National ID claims are hashed in memory with a keyed HMAC-SHA256 digest before storage, so raw 13-digit IDs never touch PostgreSQL, Redis, BigQuery, or logs.
 
@@ -126,7 +126,7 @@ The Control Plane deduplicates or auto-provisions the citizen with the partner's
   "primaryDistributionChannel": "ide_extension",
   "pipeToShellAllowed": false,
   "deepLinks": {
-    "antigravityIde": "antigravity://gov-agy.agy-connect/enroll?code=boot_...&broker=https%3A%2F%2Fagy-gateway.agency.go.th%2Fagy-broker&gateway=https%3A%2F%2Fagy-gateway.agency.go.th&controlPlane=https%3A%2F%2Fai-portal.agency.go.th",
+    "antigravityIde": "antigravity://antigravity-gateway.agy-connect/enroll?code=boot_...&broker=https%3A%2F%2Fagy-gateway.agency.go.th%2Fagy-broker&gateway=https%3A%2F%2Fagy-gateway.agency.go.th&controlPlane=https%3A%2F%2Fai-portal.agency.go.th",
     "desktopApp": "agy-connect://enroll?code=boot_...&broker=https%3A%2F%2Fagy-gateway.agency.go.th%2Fagy-broker&gateway=https%3A%2F%2Fagy-gateway.agency.go.th&controlPlane=https%3A%2F%2Fai-portal.agency.go.th"
   },
   "downloads": {
@@ -188,7 +188,7 @@ curl -X PUT "${CONTROL_PLANE_URL}/api/v1/ops/settings" \
   -d '{
     "primaryDistributionChannel": "ide_extension", "distIdeExtensionEnabled": true, "distDesktopInstallerEnabled": true,
     "distMdmKitsEnabled": false, "distBrowserWorkspaceEnabled": false, "allowPipeToShellInstallers": false,
-    "extensionPublisherId": "gov-agy.agy-connect", "extensionMarketplaceUrl": "https://open-vsx.org/extension/gov-agy/agy-connect",
+    "extensionPublisherId": "antigravity-gateway.agy-connect", "extensionMarketplaceUrl": "https://open-vsx.org/extension/antigravity-gateway/agy-connect",
     "officialDownloadDomain": "https://downloads.agency.go.th"
   }'
 ```

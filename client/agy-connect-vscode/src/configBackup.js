@@ -7,6 +7,25 @@ const path = require('node:path');
 
 const LOCAL_BROKER_MANAGED_API_KEY = 'local-broker-managed';
 const LOCAL_SECRET_HEADER_NAME = 'X-AGY-Local-Secret';
+const EFFORT_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+const EFFORT_LABELS = Object.freeze({
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+});
+const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
+const EFFORT_LEVEL_SET = new Set(EFFORT_LEVELS);
+const NON_REASONING_MODEL_RE =
+  /(?:^|[-_./])(flash[-_]lite|haiku|mini|nano|embed|embedding|imagen|dall-e|image|audio|tts|whisper|moderation|rerank)(?:$|[-_./])/i;
+const OPENAI_OR_XAI_MODEL_RE = /(?:^|[-_./])(gpt-|o[1-9]|grok)/i;
+const GENERIC_REASONING_MODEL_RE =
+  /(?:deepseek-r|qwq|thinking|reasoner|reasoning|(?:^|[-_./])r1(?:$|[-_./]))/i;
+const FLASH_WORKHORSE_MODEL_RE = /(?:^|[-_./])(flash|hydrogen|helium|workhorse)(?:$|[-_./])/i;
+const FLASH_LITE_MODEL_RE = /(?:^|[-_./])(flash[-_]lite|haiku|mini|nano)(?:$|[-_./])/i;
+const TRAILING_DESCRIPTIVE_OR_EFFORT_PAREN_RE =
+  /\s*\((?:low|medium|high|x-?high|max|workhorse|balanced(?:\s+pro)?|frontier(?:\s+reasoning)?|deep\s+reasoning|reasoning|thinking|fast(?:\s+worker)?|economy|preview|public\s+preview|private\s+preview|experimental|beta)\)\s*$/i;
 const STANDARD_OTEL_ENV_KEYS = Object.freeze([
   'OTEL_EXPORTER_OTLP_ENDPOINT',
   'OTEL_EXPORTER_OTLP_PROTOCOL',
@@ -281,43 +300,307 @@ function removeGatewayEnv({ homeDir = os.homedir() } = {}) {
 }
 
 /**
- * Default Antigravity Gemini 4 model catalog matching `client/agy-connect/config_backup.go`.
+ * Infers a provider identifier from a bare model ID when explicit provider metadata is absent.
+ * @param {unknown} modelId
+ * @returns {string}
+ */
+function inferProviderFromModelId(modelId) {
+  const lower = String(modelId || '').trim().toLowerCase();
+  if (lower.includes('claude')) return 'anthropic';
+  if (lower.includes('gemini')) return 'google';
+  if (lower.startsWith('gpt-') || /^o[1-9](?:[-.]|$)/.test(lower)) return 'openai';
+  if (lower.includes('grok')) return 'xai';
+  if (lower.includes('deepseek')) return 'deepseek';
+  if (lower.includes('qwen') || lower.includes('qwq')) return 'qwen';
+  if (lower.includes('llama')) return 'meta';
+  return 'custom_openai';
+}
+
+/**
+ * Normalizes an arbitrary effort-level list into canonical ascending order
+ * (`low`, `medium`, `high`, `xhigh`, `max`), deduplicated.
+ *
+ * - Returns `null` when `raw === null || raw === undefined` (or not an array),
+ *   signaling "Auto — adaptive pattern".
+ * - Returns `[]` when `raw` is an explicitly empty array (`[]`), signaling "Off / disabled".
+ *
+ * @param {unknown} raw
+ * @returns {string[] | null}
+ */
+function normalizeEffortLevels(raw) {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  const valid = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const lower = item.trim().toLowerCase();
+    if (EFFORT_LEVEL_SET.has(lower)) {
+      valid.add(lower);
+    }
+  }
+  return EFFORT_LEVELS.filter((level) => valid.has(level));
+}
+
+/**
+ * Splits a trailing effort suffix (`-low`, `-medium`, `-high`, `-xhigh`, `-max`)
+ * from a model ID, returning the canonical base model ID and parsed effort level.
+ *
+ * @param {string} modelId
+ * @returns {{ baseModelId: string, effort: string | null }}
+ */
+function stripEffortSuffix(modelId) {
+  const trimmed = String(modelId || '').trim();
+  const match = EFFORT_SUFFIX_RE.exec(trimmed);
+  if (!match) {
+    return { baseModelId: trimmed, effort: null };
+  }
+  return {
+    baseModelId: trimmed.slice(0, -match[0].length),
+    effort: match[1].toLowerCase(),
+  };
+}
+
+/**
+ * Produces a clean base model display name suitable for appending `" (Low)"` .. `" (Max)"`
+ * by stripping trailing descriptive parentheticals and existing effort parentheticals.
+ *
+ * @param {string | undefined | null} displayName
+ * @param {string} modelId
+ * @returns {string}
+ */
+function cleanBaseModelDisplayName(displayName, modelId) {
+  const fallback = String(modelId || '').trim();
+  const initial =
+    typeof displayName === 'string' && displayName.trim().length > 0
+      ? displayName.trim()
+      : fallback;
+
+  let cleaned = initial;
+  while (TRAILING_DESCRIPTIVE_OR_EFFORT_PAREN_RE.test(cleaned)) {
+    const next = cleaned.replace(TRAILING_DESCRIPTIVE_OR_EFFORT_PAREN_RE, '').trim();
+    if (!next || next === cleaned) {
+      break;
+    }
+    cleaned = next;
+  }
+
+  return cleaned || initial || fallback;
+}
+
+/**
+ * Resolves the canonical reasoning effort levels for any model using adaptive
+ * provider, tier, and thinking-capability patterns (zero hardcoded model-ID tables).
+ * Parity with `packages/shared/src/modelEffort.ts`.
+ *
+ * @param {{ modelId: string, provider?: string | null, tier?: string | null, supportsThinking?: boolean | null, effortLevels?: string[] | null }} model
+ * @returns {string[]}
+ */
+function resolveModelEffortLevels(model) {
+  if (!model || typeof model !== 'object') {
+    return [];
+  }
+  if (model.effortLevels !== undefined && model.effortLevels !== null) {
+    return normalizeEffortLevels(model.effortLevels) ?? [];
+  }
+
+  const id = String(model.modelId ?? '').trim();
+  if (!id || EFFORT_SUFFIX_RE.test(id)) {
+    return [];
+  }
+
+  const tier =
+    typeof model.tier === 'string' ? model.tier.trim().toLowerCase().replace(/[\s-]+/g, '_') : '';
+
+  if (model.supportsThinking === false || tier === 'flash_lite' || NON_REASONING_MODEL_RE.test(id)) {
+    return [];
+  }
+
+  const provider = typeof model.provider === 'string' ? model.provider.trim().toLowerCase() : '';
+
+  if (provider === 'anthropic' || /claude/i.test(id)) {
+    return ['low', 'medium', 'high', 'max'];
+  }
+
+  if (provider === 'google' || /gemini/i.test(id)) {
+    if (tier === 'frontier' && !/(?:helium|neon|hydrogen)/i.test(id)) {
+      return ['low', 'medium', 'high'];
+    }
+    return ['low', 'medium', 'high', 'xhigh'];
+  }
+
+  if (provider === 'openai' || provider === 'xai' || OPENAI_OR_XAI_MODEL_RE.test(id)) {
+    return ['low', 'medium', 'high', 'xhigh'];
+  }
+
+  if (model.supportsThinking === true || GENERIC_REASONING_MODEL_RE.test(id)) {
+    return ['low', 'medium', 'high'];
+  }
+
+  return [];
+}
+
+/**
+ * Selects the recommended default variant ID for a base model given its resolved
+ * effort levels and optional tier (`-medium` for flash/workhorse, `-high` for pro/frontier).
+ *
+ * @param {string} baseId
+ * @param {string[]} levels
+ * @param {string | null} [tier]
+ * @returns {string}
+ */
+function pickDefaultEffortVariant(baseId, levels, tier = null) {
+  const id = String(baseId || '').trim();
+  const normalized = normalizeEffortLevels(levels) ?? [];
+  if (!id || normalized.length < 2) {
+    return id;
+  }
+
+  const normTier =
+    typeof tier === 'string' ? tier.trim().toLowerCase().replace(/[\s-]+/g, '_') : '';
+  const preferMedium =
+    normTier === 'flash' ||
+    normTier === 'flash_lite' ||
+    (!normTier && FLASH_WORKHORSE_MODEL_RE.test(id));
+  const preferHigh = normTier === 'pro' || normTier === 'frontier' || (!normTier && !preferMedium);
+
+  let chosen = normalized[0];
+  if (preferMedium && normalized.includes('medium')) {
+    chosen = 'medium';
+  } else if (preferHigh && normalized.includes('high')) {
+    chosen = 'high';
+  }
+
+  return `${id}-${chosen}`;
+}
+
+/**
+ * Expands a list of models into Antigravity-native effort variants (`<base>-<effort>`).
+ * Parity with `packages/shared/src/modelEffort.ts`.
+ *
+ * @param {Array<{ modelId: string, displayName?: string | null, provider?: string | null, tier?: string | null, supportsThinking?: boolean | null, supportsThoughtCirculation?: boolean | null, effortLevels?: string[] | null }>} models
+ * @returns {Array<{ modelId: string, displayName: string, provider: string, baseModelId: string, effort?: string, tier?: string, supportsThinking?: boolean, supportsThoughtCirculation?: boolean }>}
+ */
+function expandModelsWithEffortVariants(models) {
+  if (!Array.isArray(models)) {
+    return [];
+  }
+  const seen = new Set();
+  const out = [];
+
+  for (const model of models) {
+    if (!model || typeof model !== 'object') continue;
+    const baseId = String(model.modelId ?? '').trim();
+    if (!baseId) continue;
+
+    const provider =
+      typeof model.provider === 'string' && model.provider.trim().length > 0
+        ? model.provider.trim()
+        : 'google';
+    const tier =
+      typeof model.tier === 'string' && model.tier.trim().length > 0
+        ? model.tier.trim()
+        : undefined;
+    const levels = resolveModelEffortLevels(model);
+
+    if (levels.length >= 2) {
+      const cleanBase = cleanBaseModelDisplayName(model.displayName, baseId);
+      for (const level of levels) {
+        const variantId = `${baseId}-${level}`;
+        if (seen.has(variantId)) continue;
+        seen.add(variantId);
+
+        const entry = {
+          modelId: variantId,
+          displayName: `${cleanBase} (${EFFORT_LABELS[level]})`,
+          provider,
+          baseModelId: baseId,
+          effort: level,
+          supportsThinking: true,
+        };
+        if (tier !== undefined) {
+          entry.tier = tier;
+        }
+        if (typeof model.supportsThoughtCirculation === 'boolean') {
+          entry.supportsThoughtCirculation = model.supportsThoughtCirculation;
+        }
+        out.push(entry);
+      }
+      continue;
+    }
+
+    if (seen.has(baseId)) continue;
+    seen.add(baseId);
+
+    const { baseModelId: strippedBase, effort: existingEffort } = stripEffortSuffix(baseId);
+    const displayName = existingEffort
+      ? typeof model.displayName === 'string' && model.displayName.trim().length > 0
+        ? `${cleanBaseModelDisplayName(model.displayName, strippedBase)} (${EFFORT_LABELS[existingEffort]})`
+        : baseId
+      : cleanBaseModelDisplayName(model.displayName, baseId);
+
+    const entry = {
+      modelId: baseId,
+      displayName,
+      provider,
+      baseModelId: strippedBase,
+    };
+    if (existingEffort !== null) {
+      entry.effort = existingEffort;
+    }
+    if (tier !== undefined) {
+      entry.tier = tier;
+    }
+    if (typeof model.supportsThinking === 'boolean') {
+      entry.supportsThinking = model.supportsThinking;
+    }
+    if (typeof model.supportsThoughtCirculation === 'boolean') {
+      entry.supportsThoughtCirculation = model.supportsThoughtCirculation;
+    }
+    out.push(entry);
+  }
+
+  return out;
+}
+
+/**
+ * Default Antigravity Gemini 4 model catalog matching `client/agy-connect/config_backup.go`,
+ * expanded cleanly with adaptive native effort variants.
  */
 function defaultAntigravityModelsConfig() {
-  return {
-    defaultModelId: 'gemini-4-hydrogen',
-    list: [
-      {
-        modelId: 'gemini-4-hydrogen',
-        displayName: 'Gemini 4 Hydrogen (Workhorse)',
-        provider: 'google',
-        supportsThinking: true,
-      },
-      {
-        modelId: 'gemini-4-neon',
-        displayName: 'Gemini 4 Neon (Balanced Pro)',
-        provider: 'google',
-        supportsThinking: true,
-      },
-      {
-        modelId: 'gemini-4-carbon',
-        displayName: 'Gemini 4 Carbon (Frontier Reasoning)',
-        provider: 'google',
-        supportsThinking: true,
-      },
-      {
-        modelId: 'gemini-4-argon',
-        displayName: 'Gemini 4 Argon (Frontier Reasoning)',
-        provider: 'google',
-        supportsThinking: true,
-      },
-    ],
-    tiers: {
-      flashLite: ['gemini-4-hydrogen'],
-      flash: ['gemini-4-hydrogen'],
-      pro: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon'],
+  return buildModelsConfigFromAllowed([
+    {
+      modelId: 'gemini-4-hydrogen',
+      displayName: 'Gemini 4 Hydrogen (Workhorse)',
+      provider: 'google',
+      tier: 'flash',
+      supportsThinking: true,
     },
-  };
+    {
+      modelId: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon (Balanced Pro)',
+      provider: 'google',
+      tier: 'pro',
+      supportsThinking: true,
+    },
+    {
+      modelId: 'gemini-4-carbon',
+      displayName: 'Gemini 4 Carbon (Frontier Reasoning)',
+      provider: 'google',
+      tier: 'frontier',
+      supportsThinking: true,
+    },
+    {
+      modelId: 'gemini-4-argon',
+      displayName: 'Gemini 4 Argon (Frontier Reasoning)',
+      provider: 'google',
+      tier: 'frontier',
+      supportsThinking: true,
+    },
+  ]);
 }
 
 /**
@@ -336,37 +619,57 @@ function normalizeModelTier(rawTier) {
 }
 
 /**
- * Normalizes a broker `allowedModels` array into Antigravity `models.list` entries.
- * Deduplicates by `modelId` while preserving order.
- * When `includeTier` is `true`, preserves normalized optional `tier` for tier mapping
- * (default `false` so `models.list[]` never contains unknown Antigravity fields).
+ * Normalizes a broker `allowedModels` array (or bare model ID string array) into clean
+ * Antigravity model entries. Deduplicates by `modelId` while preserving order.
+ *
+ * When `includeTier` / `includeEffortLevels` are enabled, preserves normalized optional `tier`
+ * and `effortLevels` metadata for internal effort expansion and tier mapping (default `false`
+ * so directly emitted `models.list[]` entries never contain unknown Antigravity fields).
+ *
  * @param {unknown} allowedModels
- * @param {{ includeTier?: boolean }} [options={}]
- * @returns {Array<{ modelId: string, displayName: string, provider: string, supportsThinking?: boolean, supportsThoughtCirculation?: boolean, tier?: 'flash_lite' | 'flash' | 'pro' | 'frontier' }>}
+ * @param {{ includeTier?: boolean, includeEffortLevels?: boolean, preserveMissingProvider?: boolean }} [options={}]
+ * @returns {Array<{ modelId: string, displayName: string, provider?: string, supportsThinking?: boolean, supportsThoughtCirculation?: boolean, tier?: 'flash_lite' | 'flash' | 'pro' | 'frontier', effortLevels?: string[] }>}
  */
-function normalizeAllowedModels(allowedModels, { includeTier = false } = {}) {
+function normalizeAllowedModels(
+  allowedModels,
+  { includeTier = false, includeEffortLevels = includeTier, preserveMissingProvider = false } = {},
+) {
   if (!Array.isArray(allowedModels)) {
     return [];
   }
   const seen = new Set();
   const out = [];
   for (const item of allowedModels) {
+    if (typeof item === 'string') {
+      const modelId = item.trim();
+      if (!modelId || seen.has(modelId)) continue;
+      seen.add(modelId);
+      out.push({
+        modelId,
+        displayName: modelId,
+        provider: inferProviderFromModelId(modelId),
+      });
+      continue;
+    }
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const modelId = typeof item.modelId === 'string' ? item.modelId.trim() : '';
     if (!modelId || seen.has(modelId)) continue;
     seen.add(modelId);
 
+    const explicitProvider =
+      typeof item.provider === 'string' && item.provider.trim() ? item.provider.trim() : '';
     const entry = {
       modelId,
       displayName:
         typeof item.displayName === 'string' && item.displayName.trim()
           ? item.displayName.trim()
           : modelId,
-      provider:
-        typeof item.provider === 'string' && item.provider.trim()
-          ? item.provider.trim()
-          : 'google',
     };
+    if (explicitProvider) {
+      entry.provider = explicitProvider;
+    } else if (!preserveMissingProvider) {
+      entry.provider = 'google';
+    }
     if (typeof item.supportsThinking === 'boolean') {
       entry.supportsThinking = item.supportsThinking;
     }
@@ -379,31 +682,53 @@ function normalizeAllowedModels(allowedModels, { includeTier = false } = {}) {
         entry.tier = normalizedTier;
       }
     }
+    if (includeEffortLevels && item.effortLevels !== undefined && item.effortLevels !== null) {
+      const normalizedLevels = normalizeEffortLevels(item.effortLevels);
+      if (normalizedLevels !== null) {
+        entry.effortLevels = normalizedLevels;
+      }
+    }
     out.push(entry);
   }
   return out;
 }
 
 /**
- * Builds a complete Antigravity `models` config block from a broker `allowedModels` list.
+ * Builds a complete Antigravity `models` config block from a broker `allowedModels` list
+ * (or bare model ID array), adaptively expanding reasoning models into native `<base>-<effort>`
+ * variants with zero bare-ID enum collisions and strictly schema-clean `models.list[]` objects.
+ *
  * Returns `null` when `allowedModels` is empty or invalid.
- * Uses each model's `tier` field (`flash_lite`, `flash`, `pro`, `frontier`) when present to
- * map every Gateway model (Gemini 4, Claude, GPT, Grok, custom models) cleanly to Antigravity
- * `tiers` (`flashLite`, `flash`, `pro`), without writing `tier` into `models.list[]`.
+ *
  * @param {unknown} allowedModels
  * @param {Record<string, any> | null} [existingModels=null]
  */
 function buildModelsConfigFromAllowed(allowedModels, existingModels = null) {
-  const normalizedWithTier = normalizeAllowedModels(allowedModels, { includeTier: true });
-  if (normalizedWithTier.length === 0) {
+  const normalizedInputs = normalizeAllowedModels(allowedModels, {
+    includeTier: true,
+    includeEffortLevels: true,
+    preserveMissingProvider: true,
+  });
+  if (normalizedInputs.length === 0) {
     return null;
   }
 
-  const tierById = new Map();
-  const list = normalizedWithTier.map((entry) => {
-    const { tier, ...modelEntry } = entry;
-    if (tier) {
-      tierById.set(modelEntry.modelId, tier);
+  const expanded = expandModelsWithEffortVariants(normalizedInputs);
+  if (expanded.length === 0) {
+    return null;
+  }
+
+  const list = expanded.map((item) => {
+    const modelEntry = {
+      modelId: item.modelId,
+      displayName: item.displayName,
+      provider: item.provider,
+    };
+    if (typeof item.supportsThinking === 'boolean') {
+      modelEntry.supportsThinking = item.supportsThinking;
+    }
+    if (typeof item.supportsThoughtCirculation === 'boolean') {
+      modelEntry.supportsThoughtCirculation = item.supportsThoughtCirculation;
     }
     return modelEntry;
   });
@@ -411,47 +736,75 @@ function buildModelsConfigFromAllowed(allowedModels, existingModels = null) {
   const modelIds = list.map((m) => m.modelId);
   const idSet = new Set(modelIds);
 
+  const pushUnique = (arr, id) => {
+    if (id && idSet.has(id) && !arr.includes(id)) {
+      arr.push(id);
+    }
+  };
+
   const byFlashLite = [];
   const byFlash = [];
   const byPro = [];
   const byFrontier = [];
   const untiered = [];
-  for (const id of modelIds) {
-    const tier = tierById.get(id);
-    if (tier === 'flash_lite') {
-      byFlashLite.push(id);
-    } else if (tier === 'flash') {
-      byFlash.push(id);
-    } else if (tier === 'pro') {
-      byPro.push(id);
-    } else if (tier === 'frontier') {
-      byFrontier.push(id);
+  const preferredAll = [];
+  const inferredFlashLite = [];
+  const inferredFlash = [];
+  const inferredPro = [];
+
+  for (const input of normalizedInputs) {
+    const levels = resolveModelEffortLevels(input);
+    const preferred = pickDefaultEffortVariant(input.modelId, levels, input.tier);
+    const resolvedId = idSet.has(preferred) ? preferred : modelIds[0];
+    pushUnique(preferredAll, resolvedId);
+
+    if (input.tier === 'flash_lite') {
+      pushUnique(byFlashLite, resolvedId);
+    } else if (input.tier === 'flash') {
+      pushUnique(byFlash, resolvedId);
+    } else if (input.tier === 'pro') {
+      pushUnique(byPro, resolvedId);
+    } else if (input.tier === 'frontier') {
+      pushUnique(byFrontier, resolvedId);
     } else {
-      untiered.push(id);
+      pushUnique(untiered, resolvedId);
+    }
+
+    const baseId = stripEffortSuffix(input.modelId).baseModelId;
+    if (FLASH_LITE_MODEL_RE.test(baseId)) {
+      pushUnique(inferredFlashLite, resolvedId);
+    } else if (FLASH_WORKHORSE_MODEL_RE.test(baseId)) {
+      pushUnique(inferredFlash, resolvedId);
+    } else {
+      pushUnique(inferredPro, resolvedId);
     }
   }
+
   const hasAnyTierMetadata =
     byFlashLite.length > 0 || byFlash.length > 0 || byPro.length > 0 || byFrontier.length > 0;
 
   const prevDefault =
-    existingModels && typeof existingModels === 'object' && typeof existingModels.defaultModelId === 'string'
+    existingModels &&
+    typeof existingModels === 'object' &&
+    typeof existingModels.defaultModelId === 'string'
       ? existingModels.defaultModelId.trim()
       : '';
   const defaultModelId =
     prevDefault && idSet.has(prevDefault)
       ? prevDefault
       : hasAnyTierMetadata
-        ? byFlash[0] || byPro[0] || byFlashLite[0] || byFrontier[0] || modelIds[0]
-        : idSet.has('gemini-4-hydrogen')
-          ? 'gemini-4-hydrogen'
-          : modelIds[0];
+        ? byFlash[0] || byPro[0] || byFlashLite[0] || byFrontier[0] || preferredAll[0] || modelIds[0]
+        : inferredFlash[0] || inferredPro[0] || inferredFlashLite[0] || preferredAll[0] || modelIds[0];
 
   let flashLite;
   let flash;
   let pro;
 
   if (hasAnyTierMetadata) {
-    const proAndFrontier = [...byPro, ...byFrontier, ...untiered];
+    const proAndFrontier = [];
+    for (const id of [...byPro, ...byFrontier, ...untiered]) {
+      pushUnique(proAndFrontier, id);
+    }
     flashLite =
       byFlashLite.length > 0
         ? byFlashLite
@@ -488,25 +841,30 @@ function buildModelsConfigFromAllowed(allowedModels, existingModels = null) {
     const prevFlash = filterExistingTier(prevTiers ? prevTiers.flash : null);
     const prevPro = filterExistingTier(prevTiers ? prevTiers.pro : null);
 
-    const nonHydrogen = modelIds.filter((id) => id !== 'gemini-4-hydrogen');
     flashLite =
       prevFlashLite.length > 0
         ? prevFlashLite
-        : idSet.has('gemini-4-hydrogen')
-          ? ['gemini-4-hydrogen']
-          : [defaultModelId];
+        : inferredFlashLite.length > 0
+          ? inferredFlashLite
+          : inferredFlash.length > 0
+            ? inferredFlash
+            : [defaultModelId];
     flash =
       prevFlash.length > 0
         ? prevFlash
-        : idSet.has('gemini-4-hydrogen')
-          ? ['gemini-4-hydrogen']
-          : [defaultModelId];
+        : inferredFlash.length > 0
+          ? inferredFlash
+          : inferredFlashLite.length > 0
+            ? inferredFlashLite
+            : [defaultModelId];
     pro =
       prevPro.length > 0
         ? prevPro
-        : nonHydrogen.length > 0
-          ? nonHydrogen
-          : [defaultModelId];
+        : inferredPro.length > 0
+          ? inferredPro
+          : inferredFlash.length > 0
+            ? inferredFlash
+            : [defaultModelId];
   }
 
   return {
@@ -1162,6 +1520,9 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
 module.exports = {
   LOCAL_BROKER_MANAGED_API_KEY,
   LOCAL_SECRET_HEADER_NAME,
+  EFFORT_LEVELS,
+  EFFORT_LABELS,
+  EFFORT_SUFFIX_RE,
   STANDARD_OTEL_ENV_KEYS,
   MANAGED_OTEL_ENV_KEYS,
   getBackupPaths,
@@ -1170,6 +1531,13 @@ module.exports = {
   renderGatewayEnv,
   writeGatewayEnv,
   removeGatewayEnv,
+  inferProviderFromModelId,
+  normalizeEffortLevels,
+  stripEffortSuffix,
+  cleanBaseModelDisplayName,
+  resolveModelEffortLevels,
+  pickDefaultEffortVariant,
+  expandModelsWithEffortVariants,
   defaultAntigravityModelsConfig,
   normalizeAllowedModels,
   buildModelsConfigFromAllowed,

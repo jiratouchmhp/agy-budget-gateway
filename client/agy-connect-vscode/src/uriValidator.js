@@ -1,5 +1,7 @@
 'use strict';
 
+const DEFAULT_EXTENSION_AUTHORITY = 'antigravity-gateway.agy-connect';
+const LEGACY_EXTENSION_AUTHORITY = 'gov-agy.agy-connect';
 const ENROLL_CODE_RE = /^[A-Za-z0-9_-]{8,256}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const ALLOWED_DEEP_LINK_SCHEMES = new Set([
@@ -175,8 +177,9 @@ function validateEndpointUrl(rawUrl, fieldName, options = {}) {
 
 /**
  * Parses and strictly validates an Antigravity / VS Code deep-link enrollment URI:
- *   antigravity://gov-agy.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...
- *   vscode://gov-agy.agy-connect/enroll?...
+ *   antigravity://antigravity-gateway.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...
+ *   vscode://antigravity-gateway.agy-connect/enroll?...
+ *   antigravity://gov-agy.agy-connect/enroll?... (legacy publisher authority accepted)
  *   /enroll?code=...&broker=...
  *
  * @param {string | { scheme?: string, authority?: string, path?: string, query?: string, toString?: (skipEncoding?: boolean) => string }} rawUri
@@ -230,7 +233,7 @@ function parseEnrollUri(rawUri, options = {}) {
     if (trimmed.startsWith('/')) {
       let parsed;
       try {
-        parsed = new URL(trimmed, 'antigravity://gov-agy.agy-connect');
+        parsed = new URL(trimmed, `antigravity://${DEFAULT_EXTENSION_AUTHORITY}`);
       } catch {
         throw new UriValidationError('Malformed enrollment path URI', 'INVALID_URI');
       }
@@ -320,6 +323,8 @@ function parseEnrollUri(rawUri, options = {}) {
 }
 
 module.exports = {
+  DEFAULT_EXTENSION_AUTHORITY,
+  LEGACY_EXTENSION_AUTHORITY,
   ALLOWED_DEEP_LINK_SCHEMES,
   ENROLL_CODE_RE,
   UriValidationError,

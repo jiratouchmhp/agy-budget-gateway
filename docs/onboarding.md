@@ -201,7 +201,7 @@ Review **Settings → Installers** (`/settings/distribution`) before sharing **M
 | `distMdmKitsEnabled` | `true` | Exposes Jamf Pro, Microsoft Intune, and Linux Ansible/systemd MDM bundle downloads. |
 | `distBrowserWorkspaceEnabled` | `false` | Enables a **Launch Browser Workspace** button pointing to `hostedCloudIdeUrl` (for example, Cloud Workstations). |
 | `allowPipeToShellInstallers` | `false` | Server-side kill switch for `install.sh`, `install.ps1`, `uninstall.sh`, and `uninstall.ps1` (returns `HTTP 403 PIPE_TO_SHELL_DISABLED` when `false`). |
-| `extensionPublisherId` | `gov-agy.agy-connect` | Publisher and extension ID (`<publisher>.<name>`) used to build `antigravity://<publisherId>/enroll?...` links (override default via `CLIENT_EXTENSION_PUBLISHER_ID`; existing `gov-agy.agy-connect` installs remain compatible). |
+| `extensionPublisherId` | `antigravity-gateway.agy-connect` | Publisher and extension ID (`<publisher>.<name>`) used to build `antigravity://<publisherId>/enroll?...` links (override default via `CLIENT_EXTENSION_PUBLISHER_ID`; legacy `gov-agy.agy-connect` installs auto-prompt for 1-click upgrade and remain URI-compatible). |
 | `extensionMarketplaceUrl` | `null` | Optional Open VSX listing URL shown beside the direct `.vsix` download. |
 | `officialDownloadDomain` | `null` | Optional `https://` download origin (fronting `/agy-broker/setup` or `/api/v1/setup`) OR static release mirror URL with path (for example `https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/releases/download/v1.1.0`) serving macOS `.pkg` and Windows `.msi` artifacts. |
 | `hostedCloudIdeUrl` | `null` | Required `https://` URL when `distBrowserWorkspaceEnabled` is `true`. |
@@ -393,15 +393,20 @@ Use **Manual Self-Serve** for BYOD laptops and fast pilots (no admin elevation).
 
 Determine `<SETUP_BASE>` from your deployment: `https://<OFFICIAL_DOWNLOAD_DOMAIN>/agy-broker/setup` (or `/api/v1/setup` without IAP) when `officialDownloadDomain` is set, `https://<GATEWAY_HOST>/agy-broker/setup` when Cloud Run IAP is enabled, or `https://<CONTROL_PLANE_HOST>/api/v1/setup` when IAP is disabled.
 
-#### Option A: Antigravity IDE Extension (`gov-agy.agy-connect`, Default)
+#### Option A: Antigravity IDE Extension (`antigravity-gateway.agy-connect`, Default)
 
 Best for Antigravity IDE or VS Code users who want zero terminal commands and no separate binary. See [client/agy-connect-vscode/README.md](../client/agy-connect-vscode/README.md) for settings.
 
-1. Install **Antigravity Zero-Key Connect** (`gov-agy.agy-connect`) from Open VSX, or download `<SETUP_BASE>/extension.vsix` and choose **Extensions → `...` → Install from VSIX...**.
-2. Sign in to **My usage** (`/me`, calls `POST /api/v1/broker/self-bootstrap`) and click **Connect IDE** to launch `antigravity://gov-agy.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...`. If custom links are blocked, run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`) from the Command Palette.
+1. Install **Antigravity Zero-Key Connect** (`antigravity-gateway.agy-connect`) from Open VSX, or download `<SETUP_BASE>/extension.vsix` and choose **Extensions → `...` → Install from VSIX...**. Existing legacy `gov-agy.agy-connect` installs auto-prompt for a 1-click upgrade on activation.
+2. Sign in to **My usage** (`/me`, calls `POST /api/v1/broker/self-bootstrap`) and click **Connect IDE** to launch `antigravity://antigravity-gateway.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...`. If custom links are blocked, run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`) from the Command Palette.
 3. Confirm the broker hostname in the modal prompt (validated against `https://` and `agyConnect.trustedBrokerHosts`).
 
 The extension backs up `config.json`, creates a P-256 keypair inside VS Code `SecretStorage`, starts a loopback proxy on `127.0.0.1:8787` (`agyConnect.localPort`), keeps 15-minute `agy_bt_<jwt>` tokens in RAM, and signs inference and `/agy-otel/*` traffic with DPoP proofs.
+
+> **`.vsix` security boundary:**
+> - **Immune to malicious repo settings:** Security-sensitive extension settings (`defaultBrokerUrl`, `defaultPortalUrl`, `defaultGatewayUrl`, `trustedBrokerHosts`, `localPort`, and telemetry flags) are application-scoped (`"scope": "application"`) and read strictly from user/global config (`globalValue`), ignoring untrusted workspace `.vscode/settings.json` overrides.
+> - **Keychain-backed PKCE + DPoP auth:** Device EC P-256 private keys and rotating refresh tokens live in OS Keychain / DPAPI / `libsecret` via VS Code `SecretStorage`; short-lived 15-minute `agy_bt_` tokens stay in RAM only, and loopback requests require a `0600` per-machine `X-AGY-Local-Secret` on `127.0.0.1`.
+> - **Voluntary channel vs. mandatory corporate lock-down:** Because users control their own VS Code extensions, the `.vsix` is a self-service onboarding channel (disabling or uninstalling it cleanly restores native config). Organizations requiring non-bypassable enforcement should pair it with OS MDM `admin_settings.json` (`authControls.disableConsumerLogin: true`, `gateway.enabled: true` — Section 6 below), and orgs requiring static offline package signatures can distribute a static signed `.vsix` paired with VS Code Enterprise MDM policy (`agyConnect.defaultBrokerUrl` and `trustedBrokerHosts`) instead of portal-stamped `.vsix` downloads.
 
 #### Option B: Signed Desktop Installers and Package Managers (`agy-connect://`)
 

@@ -97,7 +97,7 @@ Developers and program participants connect without storing static API keys in `
 | Component | Key Files & Capabilities |
 | :--- | :--- |
 | **Go DPoP Broker CLI** (`client/agy-connect/`) | `main.go`, `dpop.go`, `proxy.go`, `keychain_*.go`, `config_backup.go`, `uri_handler.go`, `doctor.go`, `usage.go`, `tui.go`, `wrap.go`. Stores a P-256 key in OS Keychain / DPAPI / `libsecret`, runs a local `127.0.0.1:8787` proxy with `/agy-otel` forwarding, backs up and restores config automatically, and provides `agy-connect usage` (`--once`, `--prompt`) and `agy-connect wrap -- agy ...`. |
-| **IDE Extension** (`client/agy-connect-vscode/`) | `src/extension.js`, `loopbackProxy.js`, `dpopCrypto.js`, `usageTracker.js`, `usageWebview.js`, `uriValidator.js`, `configBackup.js`. Builds `agy-connect.vsix` (`gov-agy.agy-connect`) with zero external npm dependencies, an **Antigravity Usage** sidebar, a status bar meter, broker host checks, and 1-click config restore. |
+| **IDE Extension** (`client/agy-connect-vscode/`) | `src/extension.js`, `loopbackProxy.js`, `dpopCrypto.js`, `usageTracker.js`, `usageWebview.js`, `uriValidator.js`, `configBackup.js`. Builds `agy-connect.vsix` (`antigravity-gateway.agy-connect`; legacy `gov-agy.agy-connect` installs auto-prompt for 1-click upgrade) with zero external npm dependencies, an **Antigravity Usage** sidebar, a status bar meter, broker host checks, and 1-click config restore. |
 | **Native Installers & MDM** (`packaging/`, `client/mdm/`) | macOS `.pkg` (`packaging/macos/`), Windows per-user WiX v4 `.msi` (`packaging/windows/`), Linux `.deb`/`.rpm` (`packaging/linux/`), Homebrew and winget manifests (`packaging/homebrew/`, `packaging/winget/`), plus Jamf, Microsoft Intune (including `export_windows_scep_cert.ps1`), and Linux `systemd`/Ansible MDM kits (`client/mdm/`). |
 
 ### Step 5: Test & Deploy on Google Cloud
@@ -420,7 +420,7 @@ Pick one or two questions tailored to the leaders in the room before sharing you
 - **What to Do (Click Sequence):**
   1. Click **My usage** at the bottom of the left sidebar (or open `http://localhost:5173/me`).
   2. Pick **Alex Rivera (`alex.rivera@acme-fin.internal`)** from the user switcher in local demo mode. Optionally toggle the **EN / ไทย** language switcher for APAC or public-sector audiences.
-  3. Point to the personal budget bars (This month at 90%, Today, Team cap, Business unit cap), the **Connect a laptop** card (`gov-agy.agy-connect` 1-click IDE deep link plus signed `.pkg`/`.msi`/`.deb` installers—noting `curl | bash` is off by default), and the **Monitor usage in your editor and terminal** panel.
+  3. Point to the personal budget bars (This month at 90%, Today, Team cap, Business unit cap), the **Connect a laptop** card (`antigravity-gateway.agy-connect` 1-click IDE deep link plus signed `.pkg`/`.msi`/`.deb` installers—noting `curl | bash` is off by default), and the **Monitor usage in your editor and terminal** panel.
   4. *(Optional live terminal, or show `docs/images/vsix-usage-sidebar.png`)* If `agy-connect` is enrolled locally, run these three commands:
 - **Copy-Paste Sample Command (when `agy-connect` is installed locally):**
   ```bash

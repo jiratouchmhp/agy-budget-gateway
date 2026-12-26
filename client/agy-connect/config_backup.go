@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -39,11 +40,49 @@ type BackupMetadata struct {
 
 // AllowedModelEntry defines an organization-approved model synced from the broker.
 type AllowedModelEntry struct {
-	ModelID          string `json:"modelId"`
-	DisplayName      string `json:"displayName,omitempty"`
-	Provider         string `json:"provider,omitempty"`
-	SupportsThinking bool   `json:"supportsThinking"`
+	ModelID                    string   `json:"modelId"`
+	DisplayName                string   `json:"displayName,omitempty"`
+	Provider                   string   `json:"provider,omitempty"`
+	Tier                       string   `json:"tier,omitempty"`
+	SupportsThinking           bool     `json:"supportsThinking"`
+	SupportsThoughtCirculation *bool    `json:"supportsThoughtCirculation,omitempty"`
+	EffortLevels               []string `json:"effortLevels"`
 }
+
+// ExpandedModelVariant represents an Antigravity-ready model entry after adaptive effort expansion.
+type ExpandedModelVariant struct {
+	ModelID                    string
+	DisplayName                string
+	Provider                   string
+	BaseModelID                string
+	Effort                     string
+	Tier                       string
+	SupportsThinking           bool
+	SupportsThoughtCirculation *bool
+}
+
+// CanonicalEffortLevels defines the ascending order of Antigravity reasoning effort levels.
+var CanonicalEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
+
+var (
+	effortLabels = map[string]string{
+		"low":    "Low",
+		"medium": "Medium",
+		"high":   "High",
+		"xhigh":  "XHigh",
+		"max":    "Max",
+	}
+
+	effortSuffixRE                     = regexp.MustCompile(`(?i)-(low|medium|high|xhigh|max)$`)
+	nonReasoningModelRE                = regexp.MustCompile(`(?i)(?:^|[-_./])(flash[-_]lite|haiku|mini|nano|embed|embedding|imagen|dall-e|image|audio|tts|whisper|moderation|rerank)(?:$|[-_./])`)
+	openAIOrXAIModelRE                 = regexp.MustCompile(`(?i)(?:^|[-_./])(gpt-|o[1-9]|grok)`)
+	genericReasoningModelRE            = regexp.MustCompile(`(?i)(?:deepseek-r|qwq|thinking|reasoner|reasoning|(?:^|[-_./])r1(?:$|[-_./]))`)
+	flashWorkhorseModelRE              = regexp.MustCompile(`(?i)(?:^|[-_./])(flash|hydrogen|helium|workhorse)(?:$|[-_./])`)
+	geminiFourLevelFamilyRE            = regexp.MustCompile(`(?i)(?:helium|neon|hydrogen)`)
+	claudeModelRE                      = regexp.MustCompile(`(?i)claude`)
+	geminiModelRE                      = regexp.MustCompile(`(?i)gemini`)
+	trailingDescriptiveOrEffortParenRE = regexp.MustCompile(`(?i)\s*\((?:low|medium|high|x-?high|max|workhorse|balanced(?:\s+pro)?|frontier(?:\s+reasoning)?|deep\s+reasoning|reasoning|thinking|fast(?:\s+worker)?|economy|preview|public\s+preview|private\s+preview|experimental|beta)\)\s*$`)
+)
 
 // ApplyConfigOptions configures managed Antigravity user config & gateway.env generation.
 type ApplyConfigOptions struct {
@@ -468,20 +507,9 @@ func RenderGatewayEnv(opts ApplyConfigOptions) string {
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_API_KEY=%s\n", posixShellQuote(LocalBrokerManagedAPIKey))
 	b.WriteString("export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'\n")
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_HEADERS=%s\n", posixShellQuote(LocalSecretHeaderName+":"+opts.LocalSecret))
-	modelsCSV := "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
-	flashTier := "gemini-4-hydrogen"
-	proTier := "gemini-4-neon"
-	if norm := normalizeAllowedModels(opts.AllowedModels); len(norm) > 0 {
-		ids := make([]string, 0, len(norm))
-		for _, m := range norm {
-			ids = append(ids, m.ModelID)
-		}
-		modelsCSV = strings.Join(ids, ",")
-		flashTier = pickPreferredModelID(norm, "gemini-4-hydrogen")
-		proTier = pickPreferredModelID(norm, "gemini-4-neon")
-	}
+	modelsCSV, flashLiteTier, flashTier, proTier := envModelSettingsForOptions(opts.AllowedModels)
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_MODELS=%s\n", posixShellQuote(modelsCSV))
-	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_FLASH_LITE=%s\n", posixShellQuote(flashTier))
+	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_FLASH_LITE=%s\n", posixShellQuote(flashLiteTier))
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_FLASH=%s\n", posixShellQuote(flashTier))
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_PRO=%s\n", posixShellQuote(proTier))
 	if !opts.NoOtel {
@@ -527,18 +555,7 @@ func RenderLinuxEnvironmentD(opts ApplyConfigOptions) string {
 // using native Fish `set -gx` syntax (0600, zero upstream tokens).
 func RenderFishGatewayConfig(opts ApplyConfigOptions) string {
 	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
-	modelsCSV := "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
-	flashTier := "gemini-4-hydrogen"
-	proTier := "gemini-4-neon"
-	if norm := normalizeAllowedModels(opts.AllowedModels); len(norm) > 0 {
-		ids := make([]string, 0, len(norm))
-		for _, m := range norm {
-			ids = append(ids, m.ModelID)
-		}
-		modelsCSV = strings.Join(ids, ",")
-		flashTier = pickPreferredModelID(norm, "gemini-4-hydrogen")
-		proTier = pickPreferredModelID(norm, "gemini-4-neon")
-	}
+	modelsCSV, flashLiteTier, flashTier, proTier := envModelSettingsForOptions(opts.AllowedModels)
 	var b strings.Builder
 	b.WriteString("# Antigravity Connect — Fish Shell Configuration (chmod 600, zero upstream tokens)\n")
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_URL %s\n", fishShellQuote(localBaseURL))
@@ -546,7 +563,7 @@ func RenderFishGatewayConfig(opts ApplyConfigOptions) string {
 	b.WriteString("set -gx AGY_LLM_GATEWAY_WIRE_PROTOCOL 'genai'\n")
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_HEADERS %s\n", fishShellQuote(LocalSecretHeaderName+":"+opts.LocalSecret))
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_MODELS %s\n", fishShellQuote(modelsCSV))
-	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_FLASH_LITE %s\n", fishShellQuote(flashTier))
+	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_FLASH_LITE %s\n", fishShellQuote(flashLiteTier))
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_FLASH %s\n", fishShellQuote(flashTier))
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_TIER_PRO %s\n", fishShellQuote(proTier))
 	if !opts.NoOtel {
@@ -568,27 +585,286 @@ func defaultAntigravityModelsConfig() map[string]any {
 			ModelID:          "gemini-4-hydrogen",
 			DisplayName:      "Gemini 4 Hydrogen (Workhorse)",
 			Provider:         "google",
+			Tier:             "flash",
 			SupportsThinking: true,
 		},
 		{
 			ModelID:          "gemini-4-neon",
 			DisplayName:      "Gemini 4 Neon (Balanced Pro)",
 			Provider:         "google",
+			Tier:             "pro",
 			SupportsThinking: true,
 		},
 		{
 			ModelID:          "gemini-4-carbon",
 			DisplayName:      "Gemini 4 Carbon (Frontier Reasoning)",
 			Provider:         "google",
+			Tier:             "frontier",
 			SupportsThinking: true,
 		},
 		{
 			ModelID:          "gemini-4-argon",
 			DisplayName:      "Gemini 4 Argon (Frontier Reasoning)",
 			Provider:         "google",
+			Tier:             "frontier",
 			SupportsThinking: true,
 		},
 	})
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func cloneAllowedModels(src []AllowedModelEntry) []AllowedModelEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]AllowedModelEntry, len(src))
+	for i, m := range src {
+		cp := m
+		cp.SupportsThoughtCirculation = cloneBoolPtr(m.SupportsThoughtCirculation)
+		if m.EffortLevels != nil {
+			cp.EffortLevels = append([]string{}, m.EffortLevels...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func normalizeModelTier(raw string) string {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	cleaned = strings.ReplaceAll(cleaned, "-", "_")
+	cleaned = strings.ReplaceAll(cleaned, " ", "_")
+	switch cleaned {
+	case "flash_lite", "flashlite":
+		return "flash_lite"
+	case "flash":
+		return "flash"
+	case "pro":
+		return "pro"
+	case "frontier":
+		return "frontier"
+	default:
+		return ""
+	}
+}
+
+// NormalizeEffortLevels normalizes an effort-level slice into canonical ascending order
+// ("low", "medium", "high", "xhigh", "max"), deduplicated.
+// Returns nil when raw == nil ("Auto — adaptive pattern") and a non-nil empty slice
+// when raw is an explicit empty slice ("Off / disabled").
+func NormalizeEffortLevels(raw []string) []string {
+	if raw == nil {
+		return nil
+	}
+	valid := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		lower := strings.ToLower(strings.TrimSpace(item))
+		if _, ok := effortLabels[lower]; ok {
+			valid[lower] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(valid))
+	for _, level := range CanonicalEffortLevels {
+		if _, ok := valid[level]; ok {
+			out = append(out, level)
+		}
+	}
+	return out
+}
+
+// StripEffortSuffix splits a trailing effort suffix (-low, -medium, -high, -xhigh, -max)
+// from a model ID, returning the canonical base model ID and parsed effort level (or "").
+func StripEffortSuffix(modelID string) (baseModelID string, effort string) {
+	trimmed := strings.TrimSpace(modelID)
+	loc := effortSuffixRE.FindStringSubmatchIndex(trimmed)
+	if loc == nil {
+		return trimmed, ""
+	}
+	return trimmed[:loc[0]], strings.ToLower(trimmed[loc[2]:loc[3]])
+}
+
+// CleanBaseModelDisplayName strips trailing descriptive parentheticals (e.g. "(Workhorse)",
+// "(Balanced Pro)", "(Frontier Reasoning)", "(Preview)") and existing effort parentheticals
+// so expanded variant names format cleanly as "<Base Name> (<Effort>)".
+func CleanBaseModelDisplayName(displayName, modelID string) string {
+	fallback := strings.TrimSpace(modelID)
+	initial := strings.TrimSpace(displayName)
+	if initial == "" {
+		initial = fallback
+	}
+
+	cleaned := initial
+	for trailingDescriptiveOrEffortParenRE.MatchString(cleaned) {
+		next := strings.TrimSpace(trailingDescriptiveOrEffortParenRE.ReplaceAllString(cleaned, ""))
+		if next == "" || next == cleaned {
+			break
+		}
+		cleaned = next
+	}
+
+	if cleaned != "" {
+		return cleaned
+	}
+	if initial != "" {
+		return initial
+	}
+	return modelID
+}
+
+// ResolveModelEffortLevels resolves the canonical reasoning effort levels for any model
+// using adaptive provider, tier, and thinking-capability patterns (mirroring
+// packages/shared/src/modelEffort.ts with zero hardcoded model-ID lookup tables).
+func ResolveModelEffortLevels(model AllowedModelEntry) []string {
+	if model.EffortLevels != nil {
+		return NormalizeEffortLevels(model.EffortLevels)
+	}
+
+	id := strings.TrimSpace(model.ModelID)
+	if id == "" || effortSuffixRE.MatchString(id) {
+		return nil
+	}
+
+	tier := normalizeModelTier(model.Tier)
+	if !model.SupportsThinking || tier == "flash_lite" || nonReasoningModelRE.MatchString(id) {
+		return nil
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(model.Provider))
+
+	if provider == "anthropic" || claudeModelRE.MatchString(id) {
+		return []string{"low", "medium", "high", "max"}
+	}
+
+	if provider == "google" || geminiModelRE.MatchString(id) {
+		if tier == "frontier" && !geminiFourLevelFamilyRE.MatchString(id) {
+			return []string{"low", "medium", "high"}
+		}
+		return []string{"low", "medium", "high", "xhigh"}
+	}
+
+	if provider == "openai" || provider == "xai" || openAIOrXAIModelRE.MatchString(id) {
+		return []string{"low", "medium", "high", "xhigh"}
+	}
+
+	if model.SupportsThinking || genericReasoningModelRE.MatchString(id) {
+		return []string{"low", "medium", "high"}
+	}
+
+	return nil
+}
+
+// PickDefaultEffortVariant selects the recommended default variant ID for a base model:
+// prefers "medium" for flash/workhorse models, "high" for pro/frontier models, and falls back
+// to the first resolved level (or bare baseID when fewer than 2 effort levels exist).
+func PickDefaultEffortVariant(baseID string, levels []string, tier string) string {
+	id := strings.TrimSpace(baseID)
+	normalized := NormalizeEffortLevels(levels)
+	if id == "" || len(normalized) < 2 {
+		return id
+	}
+
+	normTier := normalizeModelTier(tier)
+	preferMedium := normTier == "flash" || normTier == "flash_lite" ||
+		(normTier == "" && flashWorkhorseModelRE.MatchString(id))
+	preferHigh := normTier == "pro" || normTier == "frontier" ||
+		(normTier == "" && !preferMedium)
+
+	hasLevel := func(target string) bool {
+		for _, l := range normalized {
+			if l == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	chosen := normalized[0]
+	if preferMedium && hasLevel("medium") {
+		chosen = "medium"
+	} else if preferHigh && hasLevel("high") {
+		chosen = "high"
+	}
+	return id + "-" + chosen
+}
+
+// ExpandModelsWithEffortVariants expands multi-effort models into "<modelId>-<effort>" entries
+// with clean "<Base Name> (<Effort>)" labels and zero bare-ID duplicates, while keeping
+// single/non-effort models flat and deduplicating by modelId in input order.
+func ExpandModelsWithEffortVariants(models []AllowedModelEntry) []ExpandedModelVariant {
+	seen := make(map[string]struct{}, len(models)*4)
+	out := make([]ExpandedModelVariant, 0, len(models)*4)
+
+	for _, model := range models {
+		baseID := strings.TrimSpace(model.ModelID)
+		if baseID == "" {
+			continue
+		}
+
+		provider := strings.TrimSpace(model.Provider)
+		if provider == "" {
+			provider = "google"
+		}
+		tier := normalizeModelTier(model.Tier)
+		levels := ResolveModelEffortLevels(model)
+
+		if len(levels) >= 2 {
+			cleanBase := CleanBaseModelDisplayName(model.DisplayName, baseID)
+			for _, level := range levels {
+				variantID := baseID + "-" + level
+				if _, dup := seen[variantID]; dup {
+					continue
+				}
+				seen[variantID] = struct{}{}
+				out = append(out, ExpandedModelVariant{
+					ModelID:                    variantID,
+					DisplayName:                fmt.Sprintf("%s (%s)", cleanBase, effortLabels[level]),
+					Provider:                   provider,
+					BaseModelID:                baseID,
+					Effort:                     level,
+					Tier:                       tier,
+					SupportsThinking:           true,
+					SupportsThoughtCirculation: cloneBoolPtr(model.SupportsThoughtCirculation),
+				})
+			}
+			continue
+		}
+
+		if _, dup := seen[baseID]; dup {
+			continue
+		}
+		seen[baseID] = struct{}{}
+
+		strippedBase, existingEffort := StripEffortSuffix(baseID)
+		var displayName string
+		if existingEffort != "" {
+			if strings.TrimSpace(model.DisplayName) != "" {
+				displayName = fmt.Sprintf("%s (%s)", CleanBaseModelDisplayName(model.DisplayName, strippedBase), effortLabels[existingEffort])
+			} else {
+				displayName = baseID
+			}
+		} else {
+			displayName = CleanBaseModelDisplayName(model.DisplayName, baseID)
+		}
+
+		out = append(out, ExpandedModelVariant{
+			ModelID:                    baseID,
+			DisplayName:                displayName,
+			Provider:                   provider,
+			BaseModelID:                strippedBase,
+			Effort:                     existingEffort,
+			Tier:                       tier,
+			SupportsThinking:           model.SupportsThinking,
+			SupportsThoughtCirculation: cloneBoolPtr(model.SupportsThoughtCirculation),
+		})
+	}
+
+	return out
 }
 
 func normalizeAllowedModels(entries []AllowedModelEntry) []AllowedModelEntry {
@@ -614,26 +890,21 @@ func normalizeAllowedModels(entries []AllowedModelEntry) []AllowedModelEntry {
 		if provider == "" {
 			provider = "google"
 		}
+		var effortCopy []string
+		if entry.EffortLevels != nil {
+			effortCopy = NormalizeEffortLevels(entry.EffortLevels)
+		}
 		out = append(out, AllowedModelEntry{
-			ModelID:          id,
-			DisplayName:      displayName,
-			Provider:         provider,
-			SupportsThinking: entry.SupportsThinking,
+			ModelID:                    id,
+			DisplayName:                displayName,
+			Provider:                   provider,
+			Tier:                       normalizeModelTier(entry.Tier),
+			SupportsThinking:           entry.SupportsThinking,
+			SupportsThoughtCirculation: cloneBoolPtr(entry.SupportsThoughtCirculation),
+			EffortLevels:               effortCopy,
 		})
 	}
 	return out
-}
-
-func pickPreferredModelID(models []AllowedModelEntry, preferred string) string {
-	for _, m := range models {
-		if m.ModelID == preferred {
-			return m.ModelID
-		}
-	}
-	if len(models) > 0 {
-		return models[0].ModelID
-	}
-	return preferred
 }
 
 func buildAntigravityModelsConfig(entries []AllowedModelEntry) map[string]any {
@@ -642,39 +913,188 @@ func buildAntigravityModelsConfig(entries []AllowedModelEntry) map[string]any {
 		return defaultAntigravityModelsConfig()
 	}
 
-	list := make([]map[string]any, 0, len(norm))
-	idSet := make(map[string]bool, len(norm))
-	for _, m := range norm {
-		idSet[m.ModelID] = true
-		list = append(list, map[string]any{
-			"modelId":          m.ModelID,
-			"displayName":      m.DisplayName,
-			"provider":         m.Provider,
-			"supportsThinking": m.SupportsThinking,
-		})
+	expanded := ExpandModelsWithEffortVariants(norm)
+	if len(expanded) == 0 {
+		return defaultAntigravityModelsConfig()
 	}
 
-	defaultModelID := pickPreferredModelID(norm, "gemini-4-hydrogen")
-	flashTier := []string{defaultModelID}
-	var proTier []string
-	for _, candidate := range []string{"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"} {
-		if idSet[candidate] {
-			proTier = append(proTier, candidate)
+	list := make([]map[string]any, 0, len(expanded))
+	idSet := make(map[string]bool, len(expanded))
+	firstVariantByBase := make(map[string]string, len(norm))
+	for _, v := range expanded {
+		idSet[v.ModelID] = true
+		if _, ok := firstVariantByBase[v.BaseModelID]; !ok {
+			firstVariantByBase[v.BaseModelID] = v.ModelID
+		}
+		item := map[string]any{
+			"modelId":          v.ModelID,
+			"displayName":      v.DisplayName,
+			"provider":         v.Provider,
+			"supportsThinking": v.SupportsThinking,
+		}
+		if v.SupportsThoughtCirculation != nil {
+			item["supportsThoughtCirculation"] = *v.SupportsThoughtCirculation
+		}
+		list = append(list, item)
+	}
+
+	// Pick each base model's representative expanded ID for tier routing & defaults.
+	repByBase := make(map[string]string, len(norm))
+	var byFlashLite, byFlash, byPro, byFrontier, untiered []string
+	var allReps []string
+	for _, m := range norm {
+		levels := ResolveModelEffortLevels(m)
+		repID := PickDefaultEffortVariant(m.ModelID, levels, m.Tier)
+		if !idSet[repID] {
+			if fallback, ok := firstVariantByBase[m.ModelID]; ok {
+				repID = fallback
+			} else {
+				continue
+			}
+		}
+		baseKey, _ := StripEffortSuffix(m.ModelID)
+		if _, exists := repByBase[m.ModelID]; !exists {
+			repByBase[m.ModelID] = repID
+		}
+		if _, exists := repByBase[baseKey]; !exists {
+			repByBase[baseKey] = repID
+		}
+		allReps = appendUniqueString(allReps, repID)
+		switch m.Tier {
+		case "flash_lite":
+			byFlashLite = appendUniqueString(byFlashLite, repID)
+		case "flash":
+			byFlash = appendUniqueString(byFlash, repID)
+		case "pro":
+			byPro = appendUniqueString(byPro, repID)
+		case "frontier":
+			byFrontier = appendUniqueString(byFrontier, repID)
+		default:
+			untiered = appendUniqueString(untiered, repID)
 		}
 	}
-	if len(proTier) == 0 {
-		proTier = []string{norm[0].ModelID}
+	if len(allReps) == 0 {
+		allReps = []string{expanded[0].ModelID}
+	}
+
+	hasTierMetadata := len(byFlashLite)+len(byFlash)+len(byPro)+len(byFrontier) > 0
+
+	var defaultModelID string
+	var flashLiteTier, flashTier, proTier []string
+
+	if hasTierMetadata {
+		if hydroRep, ok := repByBase["gemini-4-hydrogen"]; ok && idSet[hydroRep] {
+			defaultModelID = hydroRep
+		} else if len(byFlash) > 0 {
+			defaultModelID = byFlash[0]
+		} else if len(byPro) > 0 {
+			defaultModelID = byPro[0]
+		} else if len(byFlashLite) > 0 {
+			defaultModelID = byFlashLite[0]
+		} else if len(byFrontier) > 0 {
+			defaultModelID = byFrontier[0]
+		} else {
+			defaultModelID = allReps[0]
+		}
+
+		if len(byFlashLite) > 0 {
+			flashLiteTier = byFlashLite
+		} else if len(byFlash) > 0 {
+			flashLiteTier = byFlash
+		} else {
+			flashLiteTier = []string{defaultModelID}
+		}
+
+		if len(byFlash) > 0 {
+			flashTier = byFlash
+		} else if len(byFlashLite) > 0 {
+			flashTier = byFlashLite
+		} else {
+			flashTier = []string{defaultModelID}
+		}
+
+		proAndFrontier := make([]string, 0, len(byPro)+len(byFrontier)+len(untiered))
+		for _, id := range byPro {
+			proAndFrontier = appendUniqueString(proAndFrontier, id)
+		}
+		for _, id := range byFrontier {
+			proAndFrontier = appendUniqueString(proAndFrontier, id)
+		}
+		for _, id := range untiered {
+			proAndFrontier = appendUniqueString(proAndFrontier, id)
+		}
+		if len(proAndFrontier) > 0 {
+			proTier = proAndFrontier
+		} else if len(byFlash) > 0 {
+			proTier = byFlash
+		} else if len(byFlashLite) > 0 {
+			proTier = byFlashLite
+		} else {
+			proTier = []string{defaultModelID}
+		}
+	} else {
+		if hydroRep, ok := repByBase["gemini-4-hydrogen"]; ok && idSet[hydroRep] {
+			defaultModelID = hydroRep
+		} else {
+			defaultModelID = allReps[0]
+		}
+		flashLiteTier = []string{defaultModelID}
+		flashTier = []string{defaultModelID}
+
+		for _, candidate := range []string{"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"} {
+			if rep, ok := repByBase[candidate]; ok && idSet[rep] {
+				proTier = appendUniqueString(proTier, rep)
+			}
+		}
+		if len(proTier) == 0 {
+			for _, rep := range allReps {
+				if rep != defaultModelID {
+					proTier = appendUniqueString(proTier, rep)
+				}
+			}
+		}
+		if len(proTier) == 0 {
+			proTier = []string{defaultModelID}
+		}
 	}
 
 	return map[string]any{
 		"defaultModelId": defaultModelID,
 		"list":           list,
 		"tiers": map[string][]string{
-			"flashLite": flashTier,
+			"flashLite": flashLiteTier,
 			"flash":     flashTier,
 			"pro":       proTier,
 		},
 	}
+}
+
+func envModelSettingsForOptions(allowed []AllowedModelEntry) (modelsCSV, flashLiteTier, flashTier, proTier string) {
+	cfg := buildAntigravityModelsConfig(allowed)
+	rawList, _ := cfg["list"].([]map[string]any)
+	ids := make([]string, 0, len(rawList))
+	for _, item := range rawList {
+		if id, ok := item["modelId"].(string); ok && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	modelsCSV = strings.Join(ids, ",")
+	defID, _ := cfg["defaultModelId"].(string)
+	flashLiteTier = defID
+	flashTier = defID
+	proTier = defID
+	if tiers, ok := cfg["tiers"].(map[string][]string); ok {
+		if len(tiers["flashLite"]) > 0 {
+			flashLiteTier = tiers["flashLite"][0]
+		}
+		if len(tiers["flash"]) > 0 {
+			flashTier = tiers["flash"][0]
+		}
+		if len(tiers["pro"]) > 0 {
+			proTier = tiers["pro"][0]
+		}
+	}
+	return modelsCSV, flashLiteTier, flashTier, proTier
 }
 
 // SyncAllowedModels updates `models.list` (and keeps defaultModelId/tiers valid) inside
@@ -704,12 +1124,27 @@ func (m *ConfigManager) SyncAllowedModels(allowed []AllowedModelEntry) (bool, er
 
 	newModels := buildAntigravityModelsConfig(norm)
 	if existingModels, ok := cfg["models"].(map[string]any); ok && existingModels != nil {
-		// Preserve user/broker defaultModelId if it is still in the allowed set.
+		// Preserve user/broker defaultModelId if it is still in the expanded allowed set,
+		// or upgrade a legacy bare base model ID to its preferred expanded effort variant.
 		if curDef, ok := existingModels["defaultModelId"].(string); ok && curDef != "" {
-			for _, entry := range norm {
-				if entry.ModelID == curDef {
-					newModels["defaultModelId"] = curDef
-					break
+			rawList, _ := newModels["list"].([]map[string]any)
+			expandedSet := make(map[string]bool, len(rawList))
+			for _, item := range rawList {
+				if id, ok := item["modelId"].(string); ok && id != "" {
+					expandedSet[id] = true
+				}
+			}
+			if expandedSet[curDef] {
+				newModels["defaultModelId"] = curDef
+			} else {
+				for _, entry := range norm {
+					if entry.ModelID == curDef {
+						upgraded := PickDefaultEffortVariant(entry.ModelID, ResolveModelEffortLevels(entry), entry.Tier)
+						if expandedSet[upgraded] {
+							newModels["defaultModelId"] = upgraded
+						}
+						break
+					}
 				}
 			}
 		}
@@ -1075,25 +1510,14 @@ func applyWindowsUserEnvVars(opts ApplyConfigOptions) {
 		return
 	}
 	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
-	modelsCSV := "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
-	flashTier := "gemini-4-hydrogen"
-	proTier := "gemini-4-neon"
-	if norm := normalizeAllowedModels(opts.AllowedModels); len(norm) > 0 {
-		ids := make([]string, 0, len(norm))
-		for _, m := range norm {
-			ids = append(ids, m.ModelID)
-		}
-		modelsCSV = strings.Join(ids, ",")
-		flashTier = pickPreferredModelID(norm, "gemini-4-hydrogen")
-		proTier = pickPreferredModelID(norm, "gemini-4-neon")
-	}
+	modelsCSV, flashLiteTier, flashTier, proTier := envModelSettingsForOptions(opts.AllowedModels)
 	pairs := map[string]string{
 		"AGY_LLM_GATEWAY_URL":             localBaseURL,
 		"AGY_LLM_GATEWAY_API_KEY":         LocalBrokerManagedAPIKey,
 		"AGY_LLM_GATEWAY_WIRE_PROTOCOL":   "genai",
 		"AGY_LLM_GATEWAY_HEADERS":         LocalSecretHeaderName + ":" + opts.LocalSecret,
 		"AGY_LLM_GATEWAY_MODELS":          modelsCSV,
-		"AGY_LLM_GATEWAY_TIER_FLASH_LITE": flashTier,
+		"AGY_LLM_GATEWAY_TIER_FLASH_LITE": flashLiteTier,
 		"AGY_LLM_GATEWAY_TIER_FLASH":      flashTier,
 		"AGY_LLM_GATEWAY_TIER_PRO":        proTier,
 	}

@@ -16,7 +16,7 @@ export const CHANNELS: readonly Channel[] = [
   { id: 'pipe_to_shell', name: 'Command line', icon: SquareTerminal, setting: 'allowPipeToShellInstallers' },
 ];
 
-export const DEFAULT_PUBLISHER = 'gov-agy.agy-connect';
+export const DEFAULT_PUBLISHER = 'antigravity-gateway.agy-connect';
 
 export const channelById = (id: PrimaryDistributionChannel) => CHANNELS.find((c) => c.id === id) ?? CHANNELS[0];
 

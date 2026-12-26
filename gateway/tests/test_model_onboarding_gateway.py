@@ -1165,7 +1165,7 @@ class FilteredModelsListMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             ids_a = [m["id"] for m in parsed_a["data"]]
             self.assertEqual(ids_a, ["gemini-4-hydrogen", "gemini-4-neon", "pilot-alpha"])
 
-            # Team Alpha on /v1beta/models gets Google GenAI schema
+            # Team Alpha on /v1beta/models gets Google GenAI schema with Tier 3 adaptive effort expansion
             st_g, _, body_g = await _run_asgi(
                 app_alpha, path="/v1beta/models", headers={"x-goog-api-key": "sk-dev-alpha"}
             )
@@ -1173,7 +1173,24 @@ class FilteredModelsListMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             parsed_g = json.loads(body_g)
             self.assertEqual(
                 [m["name"] for m in parsed_g["models"]],
-                ["models/gemini-4-hydrogen", "models/gemini-4-neon", "models/pilot-alpha"],
+                [
+                    "models/gemini-4-hydrogen-low",
+                    "models/gemini-4-hydrogen-medium",
+                    "models/gemini-4-hydrogen-high",
+                    "models/gemini-4-hydrogen-xhigh",
+                    "models/gemini-4-neon-low",
+                    "models/gemini-4-neon-medium",
+                    "models/gemini-4-neon-high",
+                    "models/gemini-4-neon-xhigh",
+                    "models/pilot-alpha-low",
+                    "models/pilot-alpha-medium",
+                    "models/pilot-alpha-high",
+                    "models/pilot-alpha-max",
+                ],
+            )
+            self.assertEqual(
+                parsed_g["models"][0]["displayName"],
+                "Gemini 4 Hydrogen (Low)",
             )
             self.assertEqual(
                 parsed_g["models"][0]["supportedGenerationMethods"],
@@ -1230,8 +1247,10 @@ class FilteredModelsListMiddlewareTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(st, 200)
                 names = [m["name"] for m in json.loads(body)["models"]]
-                self.assertIn("models/gemini-4-hydrogen", names)
-                self.assertIn("models/pilot-alpha", names)
+                self.assertIn("models/gemini-4-hydrogen-medium", names)
+                self.assertIn("models/pilot-alpha-max", names)
+                self.assertNotIn("models/gemini-4-hydrogen", names)
+                self.assertNotIn("models/pilot-alpha", names)
                 self.assertNotIn("models/draft-model", names)
                 self.assertNotIn("models/disabled-model", names)
                 self.assertNotIn("models/failed-model", names)

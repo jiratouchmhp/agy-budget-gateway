@@ -675,6 +675,11 @@ def _normalize_url_path(path: str) -> str:
 
 
 def _extract_request_path(request: Any) -> Optional[str]:
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, Mapping):
+        orig_path = scope.get("_agy_original_path")
+        if isinstance(orig_path, str) and orig_path.strip():
+            return _normalize_url_path(orig_path)
     raw_url = getattr(request, "url", None)
     if raw_url is not None:
         path_attr = getattr(raw_url, "path", None)
@@ -686,7 +691,6 @@ def _extract_request_path(request: Any) -> Optional[str]:
     raw_path = getattr(request, "path", None)
     if isinstance(raw_path, str) and raw_path.strip():
         return _normalize_url_path(urlparse(raw_path.strip()).path)
-    scope = getattr(request, "scope", None)
     if isinstance(scope, Mapping):
         scope_path = scope.get("path")
         if isinstance(scope_path, str) and scope_path.strip():

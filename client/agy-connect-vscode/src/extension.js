@@ -24,8 +24,10 @@ const {
   STANDARD_OTEL_ENV_KEYS,
   applyGatewayConfig,
   buildOtlpEnvVars,
+  expandModelsWithEffortVariants,
   getBackupPaths,
   getBackupStatus,
+  inferProviderFromModelId,
   isConfigManagedForActiveProxy,
   isManagedByExtension,
   normalizeAllowedModels,
@@ -70,7 +72,8 @@ try {
 }
 
 const EXTENSION_VERSION = PACKAGE_VERSION;
-const SELF_EXTENSION_ID = 'gov-agy.agy-connect';
+const SELF_EXTENSION_ID = 'antigravity-gateway.agy-connect';
+const LEGACY_EXTENSION_ID = 'gov-agy.agy-connect';
 const CREDENTIALS_SECRET_KEY = 'agyConnect.credentials.v1';
 const PROFILES_SECRET_KEY = 'agyConnect.profiles.v1';
 const LOCAL_SECRET_KEY = 'agyConnect.localSecret.v1';
@@ -306,11 +309,55 @@ function loadBundledDefaults(defaultsPath = activeBundledDefaultsPath) {
   }
 }
 
+/**
+ * Reads an application-scoped security-sensitive setting from VS Code configuration,
+ * strictly ignoring any `workspaceValue` / `workspaceFolderValue` overrides injected by
+ * untrusted repositories' `.vscode/settings.json` files.
+ *
+ * Falls back to `wsCfg.get(key, fallback)` ONLY when `wsCfg.inspect` is not a function
+ * (lightweight unit-test mocks).
+ *
+ * @template T
+ * @param {any} wsCfg
+ * @param {string} key
+ * @param {T} fallback
+ * @returns {T}
+ */
+function readApplicationOnlySetting(wsCfg, key, fallback) {
+  if (wsCfg && typeof wsCfg.inspect === 'function') {
+    const inspected = wsCfg.inspect(key);
+    if (inspected && typeof inspected === 'object') {
+      if (
+        inspected.workspaceValue !== undefined ||
+        inspected.workspaceFolderValue !== undefined ||
+        inspected.workspaceLanguageValue !== undefined ||
+        inspected.workspaceFolderLanguageValue !== undefined
+      ) {
+        logMessage(
+          'WARN',
+          `[SECURITY] Ignored workspace setting override for application-scoped agyConnect.${key}. Configure it in User (Application) settings or MDM policy instead.`,
+        );
+      }
+      if (inspected.globalValue !== undefined) {
+        return inspected.globalValue;
+      }
+      if (inspected.defaultValue !== undefined) {
+        return inspected.defaultValue;
+      }
+      return fallback;
+    }
+    return fallback;
+  }
+  return wsCfg && typeof wsCfg.get === 'function' ? wsCfg.get(key, fallback) : fallback;
+}
+
 function getExtensionConfig(options = {}) {
   const cfg = vscode.workspace.getConfiguration('agyConnect');
   const bundled = loadBundledDefaults(options.defaultsPath || activeBundledDefaultsPath);
 
-  const configuredTrusted = normalizeTrustedBrokerHosts(cfg.get('trustedBrokerHosts', []));
+  const configuredTrusted = normalizeTrustedBrokerHosts(
+    readApplicationOnlySetting(cfg, 'trustedBrokerHosts', []),
+  );
   const trustedBrokerHosts =
     configuredTrusted.length > 0
       ? configuredTrusted
@@ -318,13 +365,19 @@ function getExtensionConfig(options = {}) {
         ? bundled.trustedBrokerHosts
         : [];
 
-  const configuredBrokerUrl = String(cfg.get('defaultBrokerUrl', '') || '').trim();
+  const configuredBrokerUrl = String(
+    readApplicationOnlySetting(cfg, 'defaultBrokerUrl', '') || '',
+  ).trim();
   const defaultBrokerUrl = configuredBrokerUrl || bundled.defaultBrokerUrl || '';
 
-  const configuredGatewayUrl = String(cfg.get('defaultGatewayUrl', '') || '').trim();
+  const configuredGatewayUrl = String(
+    readApplicationOnlySetting(cfg, 'defaultGatewayUrl', '') || '',
+  ).trim();
   const defaultGatewayUrl = configuredGatewayUrl || bundled.defaultGatewayUrl || '';
 
-  const configuredPortalUrl = String(cfg.get('defaultPortalUrl', '') || '').trim();
+  const configuredPortalUrl = String(
+    readApplicationOnlySetting(cfg, 'defaultPortalUrl', '') || '',
+  ).trim();
   const ctx = options.context || activeExtensionContext;
   let savedPortalUrl = '';
   if (ctx && ctx.globalState && typeof ctx.globalState.get === 'function') {
@@ -345,7 +398,7 @@ function getExtensionConfig(options = {}) {
     }
   }
 
-  const rawPort = Number(cfg.get('localPort', DEFAULT_PORT));
+  const rawPort = Number(readApplicationOnlySetting(cfg, 'localPort', DEFAULT_PORT));
   const localPort =
     Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : DEFAULT_PORT;
   const usageAlertsEnabled = cfg.get('usageAlertsEnabled', true) !== false;
@@ -358,11 +411,13 @@ function getExtensionConfig(options = {}) {
     Number.isFinite(rawRefreshSec) && rawRefreshSec > 0
       ? Math.min(3600, Math.floor(rawRefreshSec))
       : 0;
-  const enableOtlpTelemetry = cfg.get('enableOtlpTelemetry', true) !== false;
-  const exportStandardOtelEnv = cfg.get('exportStandardOtelEnv', false) === true;
+  const enableOtlpTelemetry = readApplicationOnlySetting(cfg, 'enableOtlpTelemetry', true) !== false;
+  const exportStandardOtelEnv =
+    readApplicationOnlySetting(cfg, 'exportStandardOtelEnv', false) === true;
   const sendWorkspaceAttribution = cfg.get('sendWorkspaceAttribution', true) !== false;
   const projectTag = String(cfg.get('projectTag', '') || '').trim();
-  const autoRestartAntigravity = cfg.get('autoRestartAntigravity', true) !== false;
+  const autoRestartAntigravity =
+    readApplicationOnlySetting(cfg, 'autoRestartAntigravity', true) !== false;
 
   return {
     trustedBrokerHosts,
@@ -1117,14 +1172,6 @@ async function deleteProfile(context, profileName, options = {}) {
 // Gateway-Only Allowed Models Cache (globalState, strictly non-secret)
 // ---------------------------------------------------------------------------
 
-function inferProviderFromModelId(modelId) {
-  const lower = String(modelId || '').trim().toLowerCase();
-  if (lower.startsWith('claude')) return 'anthropic';
-  if (lower.startsWith('gpt-') || /^o[134](-|$)/.test(lower)) return 'openai';
-  if (lower.startsWith('grok')) return 'xai';
-  return 'google';
-}
-
 function buildAllowedModelsFromIds(modelIds, existingCached = []) {
   if (!Array.isArray(modelIds) || modelIds.length === 0) {
     return [];
@@ -1206,7 +1253,10 @@ function getCachedAllowedModels(context, profileName = null) {
   if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
     return undefined;
   }
-  const entries = normalizeAllowedModels(rawMap[target], { includeTier: true });
+  const entries = normalizeAllowedModels(rawMap[target], {
+    includeTier: true,
+    includeEffortLevels: true,
+  });
   return entries.length > 0 ? entries : undefined;
 }
 
@@ -1220,7 +1270,10 @@ async function saveCachedAllowedModels(context, allowedModels, profileName = nul
   if (Array.isArray(allowedModels) && allowedModels.length > 0 && typeof allowedModels[0] === 'string') {
     normalizedInput = buildAllowedModelsFromIds(allowedModels, getCachedAllowedModels(ctx, target));
   }
-  const normalized = normalizeAllowedModels(normalizedInput, { includeTier: true });
+  const normalized = normalizeAllowedModels(normalizedInput, {
+    includeTier: true,
+    includeEffortLevels: true,
+  });
   if (normalized.length === 0) {
     return [];
   }
@@ -1327,7 +1380,8 @@ async function syncVerifiedModelsToConfigAndCache(
   let synced = false;
   if (!externalDaemonHealthy && targetHomeDir && isManagedByExtension({ homeDir: targetHomeDir })) {
     const configuredIds = readConfiguredModelIds({ homeDir: targetHomeDir });
-    if (!haveSameModelIdSet(configuredIds, modelIds)) {
+    const expectedExpandedIds = expandModelsWithEffortVariants(mergedModels).map((m) => m.modelId);
+    if (!haveSameModelIdSet(configuredIds, expectedExpandedIds)) {
       try {
         const syncRes = syncAllowedModelsConfig({
           homeDir: targetHomeDir,
@@ -3881,7 +3935,7 @@ async function handleConnectWithCode(context, options = {}) {
     prompt:
       'Paste a full antigravity:// or vscode:// link from your portal, or a 5-minute code (boot_...)',
     placeHolder:
-      'antigravity://gov-agy.agy-connect/enroll?code=boot_...&broker=https://...  or  boot_...',
+      'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_...&broker=https://...  or  boot_...',
     ignoreFocusOut: true,
     validateInput: (val) => {
       const trimmed = String(val || '').trim();
@@ -5158,12 +5212,51 @@ async function activate(context, options = {}) {
     context.subscriptions.push(outputChannel);
   }
 
-  // Layer 2 — Live Uninstall Detection (`vscode.extensions.onDidChange`)
+  // Layer 2 — Live Uninstall Detection (`vscode.extensions.onDidChange`) & Legacy Publisher Migration
   if (vscode.extensions && typeof vscode.extensions.getExtension === 'function') {
     try {
       extensionSelfObserved = Boolean(vscode.extensions.getExtension(SELF_EXTENSION_ID));
     } catch {
       extensionSelfObserved = false;
+    }
+    try {
+      if (vscode.extensions.getExtension(LEGACY_EXTENSION_ID)) {
+        logMessage(
+          'WARN',
+          `Legacy extension ${LEGACY_EXTENSION_ID} is installed alongside ${SELF_EXTENSION_ID}.`,
+        );
+        if (vscode.window && typeof vscode.window.showWarningMessage === 'function') {
+          Promise.resolve(
+            vscode.window.showWarningMessage(
+              'Legacy extension gov-agy.agy-connect is still installed alongside Antigravity Connect. Uninstall the legacy version to avoid duplicate sidebars.',
+              'Uninstall Legacy Extension',
+            ),
+          )
+            .then((choice) => {
+              if (
+                choice === 'Uninstall Legacy Extension' &&
+                vscode.commands &&
+                typeof vscode.commands.executeCommand === 'function'
+              ) {
+                return Promise.resolve(
+                  vscode.commands.executeCommand(
+                    'workbench.extensions.uninstallExtension',
+                    LEGACY_EXTENSION_ID,
+                  ),
+                ).catch((err) => {
+                  logMessage(
+                    'WARN',
+                    `Failed to uninstall legacy extension ${LEGACY_EXTENSION_ID}: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                });
+              }
+              return undefined;
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore inaccessible extension registry when checking legacy extension
     }
     if (typeof vscode.extensions.onDidChange === 'function') {
       context.subscriptions.push(
@@ -5362,7 +5455,7 @@ async function activate(context, options = {}) {
     );
   }
 
-  // Register URI handler for antigravity://gov-agy.agy-connect/enroll?...
+  // Register URI handler for antigravity://antigravity-gateway.agy-connect/enroll?...
   const uriHandlerDisposable = vscode.window.registerUriHandler({
     async handleUri(uri) {
       const cfg = getExtensionConfig();
@@ -5624,6 +5717,7 @@ module.exports = {
   deactivate,
   EXTENSION_VERSION,
   SELF_EXTENSION_ID,
+  LEGACY_EXTENSION_ID,
   CREDENTIALS_SECRET_KEY,
   PROFILES_SECRET_KEY,
   LOCAL_SECRET_KEY,
@@ -5633,6 +5727,7 @@ module.exports = {
   PROFILE_NAME_RE,
   CLI_TEST_COMMAND,
   loadBundledDefaults,
+  readApplicationOnlySetting,
   getExtensionConfig,
   generatePkcePair,
   deriveBrokerUrlFromPortal,

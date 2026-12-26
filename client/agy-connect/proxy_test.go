@@ -858,8 +858,14 @@ func TestLiveAllowedModelsSyncOnRefreshAndEnrollmentPreservesBackup(t *testing.T
 		return ids
 	}
 
-	if got := readModelIDs(); len(got) != 1 || got[0] != "gemini-4-hydrogen" {
-		t.Fatalf("expected initial 1 allowed model, got %v", got)
+	wantInitial := []string{
+		"gemini-4-hydrogen-low",
+		"gemini-4-hydrogen-medium",
+		"gemini-4-hydrogen-high",
+		"gemini-4-hydrogen-xhigh",
+	}
+	if got := readModelIDs(); strings.Join(got, ",") != strings.Join(wantInitial, ",") {
+		t.Fatalf("expected initial expanded allowed model variants %v, got %v", wantInitial, got)
 	}
 
 	// 2. Simulate live /token refresh returning updated allowedModels
@@ -904,9 +910,19 @@ func TestLiveAllowedModelsSyncOnRefreshAndEnrollmentPreservesBackup(t *testing.T
 		t.Fatalf("GetToken: %v", err)
 	}
 
+	wantSynced := []string{
+		"gemini-4-hydrogen-low",
+		"gemini-4-hydrogen-medium",
+		"gemini-4-hydrogen-high",
+		"gemini-4-hydrogen-xhigh",
+		"gemini-4-neon-low",
+		"gemini-4-neon-medium",
+		"gemini-4-neon-high",
+		"gemini-4-neon-xhigh",
+	}
 	gotIDs := readModelIDs()
-	if len(gotIDs) != 2 || gotIDs[0] != "gemini-4-hydrogen" || gotIDs[1] != "gemini-4-neon" {
-		t.Fatalf("expected live synced models [gemini-4-hydrogen gemini-4-neon], got %v", gotIDs)
+	if strings.Join(gotIDs, ",") != strings.Join(wantSynced, ",") {
+		t.Fatalf("expected live synced expanded models %v, got %v", wantSynced, gotIDs)
 	}
 
 	// 3. Verify pre-install backup manifest is STILL exact original pre-install config, and Revert restores it cleanly!

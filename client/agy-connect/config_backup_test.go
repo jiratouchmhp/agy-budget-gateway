@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -482,5 +483,315 @@ func TestConfigMacOSLaunchctlSetenvAndUnsetenv(t *testing.T) {
 		!hasCall("unsetenv", "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS") ||
 		!hasCall("unsetenv", "OTEL_EXPORTER_OTLP_ENDPOINT") {
 		t.Fatalf("expected launchctl unsetenv calls on Revert, got: %v", calls)
+	}
+}
+
+func TestAdaptiveEffortHelpersParity(t *testing.T) {
+	// 1. NormalizeEffortLevels distinguishes nil (Auto) vs [] (Off) and canonicalizes order.
+	if got := NormalizeEffortLevels(nil); got != nil {
+		t.Fatalf("expected nil for Auto, got %#v", got)
+	}
+	if got := NormalizeEffortLevels([]string{}); got == nil || len(got) != 0 {
+		t.Fatalf("expected non-nil empty slice for Off, got %#v", got)
+	}
+	if got := NormalizeEffortLevels([]string{"MAX", " low ", "xhigh", "low", "bogus", "High", "medium"}); !reflect.DeepEqual(got, []string{"low", "medium", "high", "xhigh", "max"}) {
+		t.Fatalf("unexpected canonical normalization: %v", got)
+	}
+
+	// 2. CleanBaseModelDisplayName strips descriptive and effort parentheticals.
+	cleanCases := []struct {
+		display string
+		id      string
+		want    string
+	}{
+		{"Gemini 4 Hydrogen (Workhorse)", "gemini-4-hydrogen", "Gemini 4 Hydrogen"},
+		{"Gemini 4 Neon (Balanced Pro)", "gemini-4-neon", "Gemini 4 Neon"},
+		{"Gemini 4 Carbon (Frontier Reasoning)", "gemini-4-carbon", "Gemini 4 Carbon"},
+		{"Gemini 3.1 Pro (Preview)", "gemini-3.1-pro", "Gemini 3.1 Pro"},
+		{"Gemini 4 Neon (Balanced Pro) (High)", "gemini-4-neon", "Gemini 4 Neon"},
+		{"Claude Opus 5.5 (Max)", "claude-opus-5-5", "Claude Opus 5.5"},
+		{"Custom Model (EU-West)", "custom-eu", "Custom Model (EU-West)"},
+		{"   ", "gemini-4-neon", "gemini-4-neon"},
+	}
+	for _, tc := range cleanCases {
+		if got := CleanBaseModelDisplayName(tc.display, tc.id); got != tc.want {
+			t.Errorf("CleanBaseModelDisplayName(%q, %q) = %q, want %q", tc.display, tc.id, got, tc.want)
+		}
+	}
+
+	// 3. ResolveModelEffortLevels mirrors packages/shared/src/modelEffort.ts rules.
+	resolveCases := []struct {
+		name  string
+		model AllowedModelEntry
+		want  []string
+	}{
+		{
+			name:  "explicit off override",
+			model: AllowedModelEntry{ModelID: "gemini-4-neon", Provider: "google", Tier: "pro", SupportsThinking: true, EffortLevels: []string{}},
+			want:  []string{},
+		},
+		{
+			name:  "explicit custom override beats flash_lite",
+			model: AllowedModelEntry{ModelID: "claude-haiku-5-5", Provider: "anthropic", Tier: "flash_lite", SupportsThinking: false, EffortLevels: []string{"high", "low", "high"}},
+			want:  []string{"low", "high"},
+		},
+		{
+			name:  "never double-expand effort-suffixed ID",
+			model: AllowedModelEntry{ModelID: "gemini-4-neon-xhigh", Provider: "google", Tier: "pro", SupportsThinking: true},
+			want:  nil,
+		},
+		{
+			name:  "non-thinking excluded",
+			model: AllowedModelEntry{ModelID: "gemini-4-neon", Provider: "google", Tier: "pro", SupportsThinking: false},
+			want:  nil,
+		},
+		{
+			name:  "flash_lite excluded",
+			model: AllowedModelEntry{ModelID: "custom-fast", Provider: "google", Tier: "flash_lite", SupportsThinking: true},
+			want:  nil,
+		},
+		{
+			name:  "utility haiku/flash-lite/mini/embed excluded",
+			model: AllowedModelEntry{ModelID: "claude-haiku-5-5", Provider: "anthropic", Tier: "flash", SupportsThinking: true},
+			want:  nil,
+		},
+		{
+			name:  "anthropic reasoning -> low/medium/high/max",
+			model: AllowedModelEntry{ModelID: "claude-opus-6", Provider: "anthropic", Tier: "frontier", SupportsThinking: true},
+			want:  []string{"low", "medium", "high", "max"},
+		},
+		{
+			name:  "google frontier non-helium/neon/hydrogen -> low/medium/high",
+			model: AllowedModelEntry{ModelID: "gemini-4-carbon", Provider: "google", Tier: "frontier", SupportsThinking: true},
+			want:  []string{"low", "medium", "high"},
+		},
+		{
+			name:  "google flash/pro/helium/neon/hydrogen -> low/medium/high/xhigh",
+			model: AllowedModelEntry{ModelID: "gemini-5-nova", Provider: "google", Tier: "pro", SupportsThinking: true},
+			want:  []string{"low", "medium", "high", "xhigh"},
+		},
+		{
+			name:  "openai/xai -> low/medium/high/xhigh",
+			model: AllowedModelEntry{ModelID: "gpt-6.2-sol", Provider: "openai", Tier: "pro", SupportsThinking: true},
+			want:  []string{"low", "medium", "high", "xhigh"},
+		},
+		{
+			name:  "generic reasoning deepseek-r1 -> low/medium/high",
+			model: AllowedModelEntry{ModelID: "deepseek-r1", Provider: "deepseek", Tier: "frontier", SupportsThinking: true},
+			want:  []string{"low", "medium", "high"},
+		},
+	}
+	for _, tc := range resolveCases {
+		got := ResolveModelEffortLevels(tc.model)
+		if len(tc.want) == 0 {
+			if len(got) != 0 {
+				t.Errorf("%s: got %v, want empty", tc.name, got)
+			}
+		} else if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// 4. PickDefaultEffortVariant matches flash->medium, pro/frontier->high, fallback->first.
+	if got := PickDefaultEffortVariant("gemini-4-hydrogen", []string{"low", "medium", "high", "xhigh"}, "flash"); got != "gemini-4-hydrogen-medium" {
+		t.Fatalf("expected gemini-4-hydrogen-medium, got %q", got)
+	}
+	if got := PickDefaultEffortVariant("gemini-4-neon", []string{"low", "medium", "high", "xhigh"}, "pro"); got != "gemini-4-neon-high" {
+		t.Fatalf("expected gemini-4-neon-high, got %q", got)
+	}
+	if got := PickDefaultEffortVariant("claude-sonnet-5-5", []string{"low", "max"}, "pro"); got != "claude-sonnet-5-5-low" {
+		t.Fatalf("expected fallback to first level claude-sonnet-5-5-low, got %q", got)
+	}
+	if got := PickDefaultEffortVariant("claude-haiku-5-5", nil, "flash_lite"); got != "claude-haiku-5-5" {
+		t.Fatalf("expected bare ID for non-effort model, got %q", got)
+	}
+}
+
+func TestExpandModelsAndBuildAntigravityConfigNoBareDuplicates(t *testing.T) {
+	trueVal := true
+	models := []AllowedModelEntry{
+		{
+			ModelID:          "gemini-4-hydrogen",
+			DisplayName:      "Gemini 4 Hydrogen (Workhorse)",
+			Provider:         "google",
+			Tier:             "flash",
+			SupportsThinking: true,
+		},
+		{
+			ModelID:          "gemini-4-neon",
+			DisplayName:      "Gemini 4 Neon (Balanced Pro)",
+			Provider:         "google",
+			Tier:             "pro",
+			SupportsThinking: true,
+		},
+		{
+			ModelID:          "gemini-4-carbon",
+			DisplayName:      "Gemini 4 Carbon (Frontier Reasoning)",
+			Provider:         "google",
+			Tier:             "frontier",
+			SupportsThinking: true,
+		},
+		{
+			ModelID:                    "claude-opus-5-5",
+			DisplayName:                "Claude Opus 5.5",
+			Provider:                   "anthropic",
+			Tier:                       "frontier",
+			SupportsThinking:           true,
+			SupportsThoughtCirculation: &trueVal,
+		},
+		{
+			ModelID:          "claude-haiku-5-5",
+			DisplayName:      "Claude Haiku 5.5",
+			Provider:         "anthropic",
+			Tier:             "flash_lite",
+			SupportsThinking: false,
+		},
+		{
+			ModelID:          "gemini-4-argon",
+			DisplayName:      "Gemini 4 Argon (Frontier Reasoning)",
+			Provider:         "google",
+			Tier:             "frontier",
+			SupportsThinking: true,
+			EffortLevels:     []string{}, // explicit Off
+		},
+	}
+
+	expanded := ExpandModelsWithEffortVariants(models)
+	gotIDs := make([]string, 0, len(expanded))
+	nameByID := make(map[string]string, len(expanded))
+	for _, v := range expanded {
+		gotIDs = append(gotIDs, v.ModelID)
+		nameByID[v.ModelID] = v.DisplayName
+	}
+
+	wantIDs := []string{
+		"gemini-4-hydrogen-low",
+		"gemini-4-hydrogen-medium",
+		"gemini-4-hydrogen-high",
+		"gemini-4-hydrogen-xhigh",
+		"gemini-4-neon-low",
+		"gemini-4-neon-medium",
+		"gemini-4-neon-high",
+		"gemini-4-neon-xhigh",
+		"gemini-4-carbon-low",
+		"gemini-4-carbon-medium",
+		"gemini-4-carbon-high",
+		"claude-opus-5-5-low",
+		"claude-opus-5-5-medium",
+		"claude-opus-5-5-high",
+		"claude-opus-5-5-max",
+		"claude-haiku-5-5",
+		"gemini-4-argon",
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("expanded IDs mismatch:\ngot:  %v\nwant: %v", gotIDs, wantIDs)
+	}
+
+	// Clean display names with zero descriptive parenthetical leaks
+	if nameByID["gemini-4-hydrogen-medium"] != "Gemini 4 Hydrogen (Medium)" {
+		t.Fatalf("unexpected hydrogen displayName: %q", nameByID["gemini-4-hydrogen-medium"])
+	}
+	if nameByID["gemini-4-neon-xhigh"] != "Gemini 4 Neon (XHigh)" {
+		t.Fatalf("unexpected neon displayName: %q", nameByID["gemini-4-neon-xhigh"])
+	}
+	if nameByID["claude-opus-5-5-max"] != "Claude Opus 5.5 (Max)" {
+		t.Fatalf("unexpected opus displayName: %q", nameByID["claude-opus-5-5-max"])
+	}
+	if nameByID["gemini-4-argon"] != "Gemini 4 Argon" {
+		t.Fatalf("unexpected flat argon displayName: %q", nameByID["gemini-4-argon"])
+	}
+
+	// Verify buildAntigravityModelsConfig produces valid expanded defaultModelId and tiers.
+	cfg := buildAntigravityModelsConfig(models)
+	rawList, ok := cfg["list"].([]map[string]any)
+	if !ok || len(rawList) != len(wantIDs) {
+		t.Fatalf("expected %d list entries, got %d", len(wantIDs), len(rawList))
+	}
+	idSet := make(map[string]bool, len(rawList))
+	for _, item := range rawList {
+		id := item["modelId"].(string)
+		idSet[id] = true
+		if id == "gemini-4-hydrogen" || id == "gemini-4-neon" || id == "gemini-4-carbon" || id == "claude-opus-5-5" {
+			t.Fatalf("unexpected bare duplicate modelId %q in models.list", id)
+		}
+	}
+
+	defID, _ := cfg["defaultModelId"].(string)
+	if defID != "gemini-4-hydrogen-medium" || !idSet[defID] {
+		t.Fatalf("expected defaultModelId gemini-4-hydrogen-medium in list, got %q", defID)
+	}
+	tiers, _ := cfg["tiers"].(map[string][]string)
+	if !reflect.DeepEqual(tiers["flashLite"], []string{"claude-haiku-5-5"}) {
+		t.Fatalf("expected flashLite tier [claude-haiku-5-5], got %v", tiers["flashLite"])
+	}
+	if !reflect.DeepEqual(tiers["flash"], []string{"gemini-4-hydrogen-medium"}) {
+		t.Fatalf("expected flash tier [gemini-4-hydrogen-medium], got %v", tiers["flash"])
+	}
+	wantPro := []string{"gemini-4-neon-high", "gemini-4-carbon-high", "claude-opus-5-5-high", "gemini-4-argon"}
+	if !reflect.DeepEqual(tiers["pro"], wantPro) {
+		t.Fatalf("expected pro tier %v, got %v", wantPro, tiers["pro"])
+	}
+	for tierName, ids := range tiers {
+		for _, id := range ids {
+			if !idSet[id] {
+				t.Fatalf("tier %s references non-existent modelId %q", tierName, id)
+			}
+		}
+	}
+
+	// Verify JSON round-trip preserves EffortLevels nil (Auto) vs [] (Off) vs custom levels.
+	payload, err := json.Marshal(models)
+	if err != nil {
+		t.Fatalf("marshal models: %v", err)
+	}
+	var decoded []AllowedModelEntry
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("unmarshal models: %v", err)
+	}
+	if decoded[0].EffortLevels != nil {
+		t.Fatalf("expected nil EffortLevels (Auto) after JSON round-trip, got %#v", decoded[0].EffortLevels)
+	}
+	if decoded[5].EffortLevels == nil || len(decoded[5].EffortLevels) != 0 {
+		t.Fatalf("expected non-nil empty EffortLevels (Off) after JSON round-trip, got %#v", decoded[5].EffortLevels)
+	}
+}
+
+func TestSyncAllowedModelsUpgradesLegacyBareDefaultToExpandedVariant(t *testing.T) {
+	home := t.TempDir()
+	mgr := &ConfigManager{
+		HomeDir:       home,
+		ShellProfiles: []string{filepath.Join(home, ".bashrc")},
+		GOOS:          "linux",
+	}
+
+	// Seed an existing config.json that had a legacy bare defaultModelId ("gemini-4-neon").
+	legacyCfg := `{
+  "gateway": { "enabled": true, "url": "http://127.0.0.1:8787" },
+  "models": { "defaultModelId": "gemini-4-neon", "list": [] }
+}
+`
+	if err := writeFileAtomic(mgr.GeminiConfigPath(), []byte(legacyCfg), 0o600, 0o700); err != nil {
+		t.Fatalf("seed legacy config: %v", err)
+	}
+
+	changed, err := mgr.SyncAllowedModels([]AllowedModelEntry{
+		{ModelID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen", Provider: "google", Tier: "flash", SupportsThinking: true},
+		{ModelID: "gemini-4-neon", DisplayName: "Gemini 4 Neon", Provider: "google", Tier: "pro", SupportsThinking: true},
+	})
+	if err != nil || !changed {
+		t.Fatalf("SyncAllowedModels failed: changed=%v err=%v", changed, err)
+	}
+
+	raw, err := os.ReadFile(mgr.GeminiConfigPath())
+	if err != nil {
+		t.Fatalf("read synced config: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("parse synced config: %v", err)
+	}
+	modelsObj := parsed["models"].(map[string]any)
+	if modelsObj["defaultModelId"] != "gemini-4-neon-high" {
+		t.Fatalf("expected legacy bare defaultModelId gemini-4-neon to upgrade to gemini-4-neon-high, got %v", modelsObj["defaultModelId"])
 	}
 }

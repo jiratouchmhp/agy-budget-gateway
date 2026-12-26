@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SignJWT, exportJWK, type JWK } from 'jose';
 import type { Redis } from 'ioredis';
 import {
+  BrokerAllowedModelEntrySchema,
   OpsCapabilitiesSchema,
   OpsSettingsSchema,
   PaginatedDevicesResponseSchema,
@@ -17,6 +19,13 @@ import {
   type PartnerHandoffResponse,
   type UserRole,
 } from '@agy/shared';
+import {
+  DEFAULT_EXTENSION_PUBLISHER_ID,
+  LEGACY_EXTENSION_PUBLISHER_ID,
+  parseClientExtensionPublisherId,
+  resolveEffectiveExtensionPublisherId,
+} from '../config.js';
+import { SqliteControlPlaneRepository } from '../db/repository.js';
 import { computeJwkThumbprint } from '../services/brokerCrypto.js';
 import type { FetchImpl } from '../services/litellmClient.js';
 import { SESSION_COOKIE_NAME, createSessionToken } from '../services/sessionAuth.js';
@@ -598,7 +607,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(parsedCaps.distDesktopInstallerEnabled).toBe(true);
     expect(parsedCaps.distMdmKitsEnabled).toBe(true);
     expect(parsedCaps.distBrowserWorkspaceEnabled).toBe(false);
-    expect(parsedCaps.extensionPublisherId).toBe('gov-agy.agy-connect');
+    expect(parsedCaps.extensionPublisherId).toBe('antigravity-gateway.agy-connect');
 
     const portalMeRes = await built.app.inject({
       method: 'GET',
@@ -614,7 +623,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(portalMe.maxDevicesPerUser).toBe(2);
     expect(portalMe.allowPipeToShellInstallers).toBe(false);
     expect(portalMe.primaryDistributionChannel).toBe('ide_extension');
-    expect(portalMe.extensionPublisherId).toBe('gov-agy.agy-connect');
+    expect(portalMe.extensionPublisherId).toBe('antigravity-gateway.agy-connect');
     expect(Array.isArray(portalMe.enrolledDevices)).toBe(true);
     expect(portalMe.enrolledDevices.length).toBeGreaterThanOrEqual(3);
 
@@ -832,7 +841,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(handoff1.pipeToShellAllowed).toBe(false);
     expect(handoff1.installCommands).toBeNull();
     expect(handoff1.deepLinks.antigravityIde).toMatch(
-      /^antigravity:\/\/gov-agy\.agy-connect\/enroll\?/,
+      /^antigravity:\/\/antigravity-gateway\.agy-connect\/enroll\?/,
     );
     expect(handoff1.deepLinks.desktopApp).toMatch(/^agy-connect:\/\/enroll\?/);
     const ideLink1 = new URL(handoff1.deepLinks.antigravityIde);
@@ -1363,7 +1372,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(defaultOps.distMdmKitsEnabled).toBe(true);
     expect(defaultOps.distBrowserWorkspaceEnabled).toBe(false);
     expect(defaultOps.primaryDistributionChannel).toBe('ide_extension');
-    expect(defaultOps.extensionPublisherId).toBe('gov-agy.agy-connect');
+    expect(defaultOps.extensionPublisherId).toBe('antigravity-gateway.agy-connect');
     expect(defaultOps.extensionMarketplaceUrl).toBeNull();
     expect(defaultOps.officialDownloadDomain).toBeNull();
     expect(defaultOps.hostedCloudIdeUrl).toBeNull();
@@ -1849,5 +1858,377 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(wrongKeyReuse.statusCode).toBe(401);
     expect(wrongKeyReuse.json().code).toBe('TOKEN_REUSE_DETECTED');
     expect(kv.get(`agy:revoked:device:${enrolled2.deviceId}`)).toBe('1');
+  });
+
+  it('defaults extension publisher to antigravity-gateway.agy-connect and auto-migrates legacy gov-agy.agy-connect while preserving custom publisher IDs', async () => {
+    expect(DEFAULT_EXTENSION_PUBLISHER_ID).toBe('antigravity-gateway.agy-connect');
+    expect(LEGACY_EXTENSION_PUBLISHER_ID).toBe('gov-agy.agy-connect');
+    expect(parseClientExtensionPublisherId(undefined)).toBe('antigravity-gateway.agy-connect');
+    expect(parseClientExtensionPublisherId('invalid publisher!')).toBe(
+      'antigravity-gateway.agy-connect',
+    );
+    expect(parseClientExtensionPublisherId('acme-ai.agy-connect')).toBe('acme-ai.agy-connect');
+    expect(
+      resolveEffectiveExtensionPublisherId('gov-agy.agy-connect', {
+        clientExtensionPublisherId: DEFAULT_EXTENSION_PUBLISHER_ID,
+      }),
+    ).toBe('antigravity-gateway.agy-connect');
+    expect(
+      resolveEffectiveExtensionPublisherId('antigravity-gateway.agy-connect', {
+        clientExtensionPublisherId: 'acme-ai.agy-connect',
+      }),
+    ).toBe('acme-ai.agy-connect');
+    expect(
+      resolveEffectiveExtensionPublisherId('acme-ai.agy-connect', {
+        clientExtensionPublisherId: DEFAULT_EXTENSION_PUBLISHER_ID,
+      }),
+    ).toBe('acme-ai.agy-connect');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pub-mig-'));
+    const dbPath = path.join(tmpDir, 'control-plane.db');
+    try {
+      // 1. Fresh DB initializes with neutral default publisher
+      const repo1 = new SqliteControlPlaneRepository(dbPath);
+      await repo1.init();
+      await repo1.upsertOpsSettings({ gatewayPublicHost: 'https://gw.mig.example' });
+      expect((await repo1.getOpsSettings()).extensionPublisherId).toBe(
+        'antigravity-gateway.agy-connect',
+      );
+      await repo1.close();
+
+      // 2. Legacy default row ('gov-agy.agy-connect') auto-migrates on next startup
+      const rawDbLegacy = new DatabaseSync(dbPath);
+      rawDbLegacy
+        .prepare("UPDATE ops_settings SET extension_publisher_id = ? WHERE id = 'default'")
+        .run('gov-agy.agy-connect');
+      rawDbLegacy.close();
+
+      const repo2 = new SqliteControlPlaneRepository(dbPath);
+      await repo2.init();
+      expect((await repo2.getOpsSettings()).extensionPublisherId).toBe(
+        'antigravity-gateway.agy-connect',
+      );
+      // Verify custom customer publisher IDs are preserved untouched across restarts
+      await repo2.upsertOpsSettings({ extensionPublisherId: 'acme-ai.agy-connect' });
+      expect((await repo2.getOpsSettings()).extensionPublisherId).toBe('acme-ai.agy-connect');
+      await repo2.close();
+
+      const repo3 = new SqliteControlPlaneRepository(dbPath);
+      await repo3.init();
+      expect((await repo3.getOpsSettings()).extensionPublisherId).toBe('acme-ai.agy-connect');
+      await repo3.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists model effortLevels (Auto null, Off [], Custom), syncs Redis effort_levels, and emits resolved effortLevels in broker allowedModels', async () => {
+    const { mockRedis, hashes } = createMockRedis();
+    built = await buildApp(
+      {
+        sqlitePath: ':memory:',
+        authMode: 'self_serve',
+        seedMode: 'demo',
+        sessionSecret: 'test-session-secret-effort-levels-1234',
+        gatewayPublicHost: 'https://gw.effort.example',
+        controlPlaneHost: 'https://portal.effort.example',
+      },
+      { redisClient: mockRedis },
+    );
+
+    const users = await built.services.repo.listUsers({ status: 'active' });
+    const adminUser = users.find((u) => u.role === 'org_admin')!;
+    const devUser = users.find((u) => u.role === 'developer')!;
+    const adminCookie = await buildSessionCookie(built, adminUser);
+    const devCookie = await buildSessionCookie(built, devUser);
+
+    // 1. Seeded models default to null (Auto) and sync empty string effort_levels to Redis
+    const neonBefore = await built.services.repo.getModel('gemini-4-neon');
+    expect(neonBefore).not.toBeNull();
+    expect(neonBefore!.effortLevels).toBeNull();
+    expect(hashes.get('agy:model:gemini-4-neon')?.effort_levels).toBe('');
+
+    // 2. POST /api/v1/models (draft) persists explicit custom effortLevels & normalizes canonical order
+    const createDraftRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      headers: { cookie: adminCookie },
+      payload: {
+        modelId: 'custom-reasoning-v1',
+        displayName: 'Custom Reasoning V1',
+        provider: 'custom_openai',
+        tier: 'pro',
+        enabled: false,
+        lifecycleStatus: 'draft',
+        inputUsdPer1m: 1.5,
+        outputUsdPer1m: 6.0,
+        effortLevels: ['high', 'low', 'medium'],
+      },
+    });
+    expect(createDraftRes.statusCode).toBe(201);
+    expect(createDraftRes.json().effortLevels).toEqual(['low', 'medium', 'high']);
+    expect(hashes.get('agy:model:custom-reasoning-v1')?.effort_levels).toBe(
+      '["low","medium","high"]',
+    );
+
+    // 3. PATCH /api/v1/models/:modelId updates effortLevels WITHOUT requiring verificationToken
+    //    a) Custom override on active model
+    const patchCustomRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/models/gemini-4-neon',
+      headers: { cookie: adminCookie },
+      payload: { effortLevels: ['xhigh', 'low'] },
+    });
+    expect(patchCustomRes.statusCode).toBe(200);
+    expect(patchCustomRes.json().effortLevels).toEqual(['low', 'xhigh']);
+    expect((await built.services.repo.getModel('gemini-4-neon'))?.effortLevels).toEqual([
+      'low',
+      'xhigh',
+    ]);
+    expect(hashes.get('agy:model:gemini-4-neon')?.effort_levels).toBe('["low","xhigh"]');
+
+    //    b) Explicit Off ([]) on an active reasoning model
+    const patchOffRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/models/gemini-4-hydrogen',
+      headers: { cookie: adminCookie },
+      payload: { effortLevels: [] },
+    });
+    expect(patchOffRes.statusCode).toBe(200);
+    expect(patchOffRes.json().effortLevels).toEqual([]);
+    expect((await built.services.repo.getModel('gemini-4-hydrogen'))?.effortLevels).toEqual([]);
+    expect(hashes.get('agy:model:gemini-4-hydrogen')?.effort_levels).toBe('[]');
+
+    //    c) Unrelated metadata PATCH preserves existing effortLevels
+    const patchDisplayOnly = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/models/gemini-4-hydrogen',
+      headers: { cookie: adminCookie },
+      payload: { displayName: 'Gemini 4 Hydrogen (Edited)' },
+    });
+    expect(patchDisplayOnly.statusCode).toBe(200);
+    expect(patchDisplayOnly.json().effortLevels).toEqual([]);
+    expect(hashes.get('agy:model:gemini-4-hydrogen')?.effort_levels).toBe('[]');
+
+    // 4. Broker allowedModels emits resolved effortLevels on /device/complete, /complete-bootstrap, and /token/refresh
+    const kp1 = generateDeviceKeyPair();
+    const pkce = makePkcePair();
+    const startRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/start',
+      payload: {
+        deviceName: 'Effort Test Laptop',
+        os: 'darwin',
+        arch: 'arm64',
+        clientVersion: '1.2.0',
+        publicJwk: kp1.publicJwk,
+        codeChallenge: pkce.codeChallenge,
+      },
+    });
+    expect(startRes.statusCode).toBe(200);
+    const started = startRes.json() as { enrollmentId: string; userCode: string };
+
+    const approveRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/approve',
+      headers: { cookie: devCookie },
+      payload: { enrollmentId: started.enrollmentId, userCode: started.userCode },
+    });
+    expect(approveRes.statusCode).toBe(200);
+
+    const pollRes = await built.app.inject({
+      method: 'GET',
+      url: `/api/v1/broker/device/poll?enrollmentId=${encodeURIComponent(started.enrollmentId)}`,
+    });
+    expect(pollRes.statusCode).toBe(200);
+    const { exchangeCode } = pollRes.json() as { exchangeCode: string };
+
+    const completeRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/complete',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: kp1,
+          method: 'POST',
+          url: 'https://portal.effort.example/api/v1/broker/device/complete',
+        }),
+      },
+      payload: {
+        enrollmentId: started.enrollmentId,
+        exchangeCode,
+        codeVerifier: pkce.codeVerifier,
+      },
+    });
+    expect(completeRes.statusCode).toBe(200);
+    const completed = completeRes.json() as {
+      deviceId: string;
+      refreshToken: string;
+      allowedModels: Array<{ modelId: string; effortLevels?: string[] | null }>;
+    };
+    for (const entry of completed.allowedModels) {
+      BrokerAllowedModelEntrySchema.parse(entry);
+    }
+    const completeById = new Map(completed.allowedModels.map((m) => [m.modelId, m.effortLevels]));
+    expect(completeById.get('gemini-4-neon')).toEqual(['low', 'xhigh']);
+    expect(completeById.get('gemini-4-hydrogen')).toEqual([]);
+    // Auto-resolved Claude reasoning model gets ['low', 'medium', 'high', 'max']
+    if (completeById.has('claude-sonnet-5-5')) {
+      expect(completeById.get('claude-sonnet-5-5')).toEqual(['low', 'medium', 'high', 'max']);
+    }
+    // Reset gemini-4-neon back to Auto (null) -> Redis returns "" and /token/refresh resolves adaptive levels
+    const resetAutoRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/models/gemini-4-neon',
+      headers: { cookie: adminCookie },
+      payload: { effortLevels: null },
+    });
+    expect(resetAutoRes.statusCode).toBe(200);
+    expect(resetAutoRes.json().effortLevels).toBeNull();
+    expect(hashes.get('agy:model:gemini-4-neon')?.effort_levels).toBe('');
+
+    const refreshRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/token/refresh',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: kp1,
+          method: 'POST',
+          url: 'https://portal.effort.example/api/v1/broker/token/refresh',
+        }),
+      },
+      payload: {
+        deviceId: completed.deviceId,
+        refreshToken: completed.refreshToken,
+      },
+    });
+    expect(refreshRes.statusCode).toBe(200);
+    const refreshed = refreshRes.json() as {
+      allowedModels: Array<{ modelId: string; effortLevels?: string[] | null }>;
+    };
+    const refreshById = new Map(refreshed.allowedModels.map((m) => [m.modelId, m.effortLevels]));
+    expect(refreshById.get('gemini-4-neon')).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(refreshById.get('gemini-4-hydrogen')).toEqual([]);
+
+    // Also verify /device/complete-bootstrap emits resolved effortLevels
+    const sbRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/self-bootstrap',
+      headers: { cookie: devCookie },
+    });
+    expect(sbRes.statusCode).toBe(200);
+    const kp2 = generateDeviceKeyPair();
+    const bootRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/complete-bootstrap',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: kp2,
+          method: 'POST',
+          url: 'https://portal.effort.example/api/v1/broker/device/complete-bootstrap',
+        }),
+      },
+      payload: {
+        bootstrapCode: sbRes.json().bootstrapCode,
+        deviceName: 'Bootstrap Laptop',
+        os: 'darwin',
+        arch: 'arm64',
+        clientVersion: '1.2.0',
+        publicJwk: kp2.publicJwk,
+      },
+    });
+    expect(bootRes.statusCode).toBe(200);
+    const bootAllowed = new Map(
+      (
+        bootRes.json().allowedModels as Array<{
+          modelId: string;
+          effortLevels?: string[] | null;
+        }>
+      ).map((m) => [m.modelId, m.effortLevels]),
+    );
+    expect(bootAllowed.get('gemini-4-neon')).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(bootAllowed.get('gemini-4-hydrogen')).toEqual([]);
+  });
+
+  it('enforces per-IP rate limits on POST /api/v1/broker/device/start (15/60s) and GET /api/v1/broker/device/poll (60/60s) with HTTP 429 and Retry-After', async () => {
+    const { mockRedis } = createMockRedis();
+    built = await buildApp(
+      {
+        sqlitePath: ':memory:',
+        authMode: 'self_serve',
+        seedMode: 'demo',
+        sessionSecret: 'test-session-secret-broker-rl-1234',
+        gatewayPublicHost: 'https://gw.rl.example',
+        controlPlaneHost: 'https://portal.rl.example',
+      },
+      { redisClient: mockRedis },
+    );
+
+    const kp = generateDeviceKeyPair();
+    const pkce = makePkcePair();
+    const startPayload = {
+      deviceName: 'Rate Limit Test Device',
+      os: 'linux',
+      arch: 'amd64',
+      clientVersion: '1.2.0',
+      publicJwk: kp.publicJwk,
+      codeChallenge: pkce.codeChallenge,
+    };
+
+    // First 15 requests from the same IP succeed; 16th returns HTTP 429 with Retry-After
+    let enrollmentId = '';
+    for (let i = 0; i < 15; i += 1) {
+      const res = await built.app.inject({
+        method: 'POST',
+        url: '/api/v1/broker/device/start',
+        headers: { 'x-forwarded-for': '198.51.100.42' },
+        payload: startPayload,
+      });
+      expect(res.statusCode).toBe(200);
+      if (i === 0) {
+        enrollmentId = res.json().enrollmentId as string;
+      }
+    }
+
+    const startBlocked = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/start',
+      headers: { 'x-forwarded-for': '198.51.100.42' },
+      payload: startPayload,
+    });
+    expect(startBlocked.statusCode).toBe(429);
+    expect(startBlocked.json().code).toBe('RATE_LIMITED');
+    expect(Number(startBlocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+    expect(startBlocked.headers['x-ratelimit-limit']).toBe('15');
+    expect(startBlocked.headers['x-ratelimit-remaining']).toBe('0');
+
+    // A different client IP is isolated and still allowed
+    const otherIpStart = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/start',
+      headers: { 'x-forwarded-for': '198.51.100.43' },
+      payload: startPayload,
+    });
+    expect(otherIpStart.statusCode).toBe(200);
+
+    // First 60 /device/poll requests from the same IP succeed; 61st returns HTTP 429 with Retry-After
+    for (let i = 0; i < 60; i += 1) {
+      const res = await built.app.inject({
+        method: 'GET',
+        url: `/api/v1/broker/device/poll?enrollmentId=${encodeURIComponent(enrollmentId)}`,
+        headers: { 'x-forwarded-for': '198.51.100.44' },
+      });
+      expect(res.statusCode).toBe(200);
+    }
+
+    const pollBlocked = await built.app.inject({
+      method: 'GET',
+      url: `/api/v1/broker/device/poll?enrollmentId=${encodeURIComponent(enrollmentId)}`,
+      headers: { 'x-forwarded-for': '198.51.100.44' },
+    });
+    expect(pollBlocked.statusCode).toBe(429);
+    expect(pollBlocked.json().code).toBe('RATE_LIMITED');
+    expect(Number(pollBlocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+    expect(pollBlocked.headers['x-ratelimit-limit']).toBe('60');
+    expect(pollBlocked.headers['x-ratelimit-remaining']).toBe('0');
   });
 });

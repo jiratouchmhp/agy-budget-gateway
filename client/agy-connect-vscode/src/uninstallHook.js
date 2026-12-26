@@ -6,7 +6,7 @@ const { clearAllSessionLeases } = require('./sessionLease');
 
 /**
  * Safely reverts Antigravity gateway configuration when VS Code / Antigravity uninstalls
- * the `gov-agy.agy-connect` extension (`vscode:uninstall` lifecycle hook).
+ * the `antigravity-gateway.agy-connect` extension (`vscode:uninstall` lifecycle hook).
  *
  * - Runs with zero external dependencies and no VS Code API dependency.
  * - Always clears any stale VS Code session leases under `~/.config/antigravity/vscode-leases`.

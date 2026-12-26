@@ -1,4 +1,5 @@
 import { DEFAULT_OPS_SETTINGS as BASE_DEFAULT_OPS_SETTINGS } from './pricing.js';
+import { DEFAULT_EXTENSION_PUBLISHER_ID } from './schemas.js';
 import type {
   DeploymentProfile,
   DisplayCurrency,
@@ -52,6 +53,7 @@ export {
   parseWifOrCloudIdentityPrincipal,
 } from './pricing.js';
 export * from './schemas.js';
+export * from './modelEffort.js';
 export * from './modelVisibility.js';
 export * from './finopsEngine.js';
 export * from './toolAnalyticsEngine.js';
@@ -99,7 +101,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   distBrowserWorkspaceEnabled: false,
   allowPipeToShellInstallers: false,
   primaryDistributionChannel: 'ide_extension',
-  extensionPublisherId: 'gov-agy.agy-connect',
+  extensionPublisherId: DEFAULT_EXTENSION_PUBLISHER_ID,
   extensionMarketplaceUrl: null,
   officialDownloadDomain: null,
   hostedCloudIdeUrl: null,

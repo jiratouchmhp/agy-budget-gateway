@@ -3654,6 +3654,12 @@ class _AdminUiLockdownASGI:
                 })
                 await send({"type": "http.response.body", "body": body})
                 return
+            if method == "POST":
+                scope, receive = await _rewrite_genai_effort_asgi_request(
+                    scope,
+                    receive,
+                    redis_client=self._redis_client,
+                )
         await self.app(scope, receive, send)
 
 
@@ -5841,6 +5847,257 @@ async def _compute_effective_allowed_for_models(
     return effective
 
 
+EFFORT_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+EFFORT_LABELS: Dict[str, str] = {
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "XHigh",
+    "max": "Max",
+}
+_EFFORT_LEVEL_SET = frozenset(EFFORT_LEVELS)
+_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh|max)$", re.IGNORECASE)
+_NON_REASONING_MODEL_RE = re.compile(
+    r"(?:^|[-_./])(flash[-_]lite|haiku|mini|nano|embed|embedding|imagen|dall-e|image|audio|tts|whisper|moderation|rerank)(?:$|[-_./])",
+    re.IGNORECASE,
+)
+_OPENAI_OR_XAI_MODEL_RE = re.compile(r"(?:^|[-_./])(gpt-|o[1-9]|grok)", re.IGNORECASE)
+_GENERIC_REASONING_MODEL_RE = re.compile(
+    r"(?:deepseek-r|qwq|thinking|reasoner|reasoning|(?:^|[-_./])r1(?:$|[-_./]))",
+    re.IGNORECASE,
+)
+_TRAILING_DESCRIPTIVE_OR_EFFORT_PAREN_RE = re.compile(
+    r"\s*\((?:low|medium|high|x-?high|max|workhorse|balanced(?:\s+pro)?|frontier(?:\s+reasoning)?|deep\s+reasoning|reasoning|thinking|fast(?:\s+worker)?|economy|preview|public\s+preview|private\s+preview|experimental|beta)\)\s*$",
+    re.IGNORECASE,
+)
+_GENAI_ACTION_PATH_RE = re.compile(
+    r"^(?P<prefix>/(?:v1beta1?|v1)/models/)(?P<model>[^/:?]+)(?P<action>:(?:streamGenerateContent|generateContent|countTokens))$",
+    re.IGNORECASE,
+)
+_MAX_GENAI_EFFORT_REWRITE_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _normalize_effort_levels(raw: Any) -> Optional[List[str]]:
+    """Normalize an explicit effort-level override (list or JSON string) in canonical order.
+
+    Returns `None` for Auto (missing/null/empty string/invalid JSON), and `[]` for explicit Off.
+    """
+    if raw is None:
+        return None
+    items: Any = raw
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in ("null", "none", "auto"):
+            return None
+        try:
+            items = json.loads(cleaned)
+        except Exception:
+            return None
+        if items is None:
+            return None
+    if not isinstance(items, (list, tuple)):
+        return None
+    valid: Set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        lvl = item.strip().lower()
+        if lvl in _EFFORT_LEVEL_SET:
+            valid.add(lvl)
+    return [lvl for lvl in EFFORT_LEVELS if lvl in valid]
+
+
+def _clean_base_model_display_name(display_name: Optional[str], model_id: str) -> str:
+    """Strip trailing descriptive or effort parentheticals so `<Base> (<Effort>)` stays crisp."""
+    fallback = str(model_id or "").strip()
+    initial = (
+        display_name.strip()
+        if isinstance(display_name, str) and display_name.strip()
+        else fallback
+    )
+    cleaned = initial
+    while _TRAILING_DESCRIPTIVE_OR_EFFORT_PAREN_RE.search(cleaned):
+        nxt = _TRAILING_DESCRIPTIVE_OR_EFFORT_PAREN_RE.sub("", cleaned).strip()
+        if not nxt or nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned or initial or fallback
+
+
+def _resolve_model_effort_levels(
+    model_id: str,
+    provider: Optional[str] = None,
+    tier: Optional[str] = None,
+    explicit_effort_levels: Any = None,
+    *,
+    supports_thinking: Optional[bool] = None,
+) -> List[str]:
+    """Zero-hardcode adaptive reasoning-effort resolver mirroring `packages/shared/src/modelEffort.ts`."""
+    normalized_explicit = _normalize_effort_levels(explicit_effort_levels)
+    if normalized_explicit is not None:
+        return normalized_explicit
+
+    mid = str(model_id or "").strip()
+    if not mid or _EFFORT_SUFFIX_RE.search(mid):
+        return []
+
+    norm_tier = (
+        re.sub(r"[\s-]+", "_", str(tier).strip().lower())
+        if isinstance(tier, str) and tier.strip()
+        else ""
+    )
+    if (
+        supports_thinking is False
+        or norm_tier == "flash_lite"
+        or _NON_REASONING_MODEL_RE.search(mid)
+    ):
+        return []
+
+    norm_provider = str(provider).strip().lower() if isinstance(provider, str) else ""
+
+    if norm_provider == "anthropic" or re.search(r"claude", mid, re.IGNORECASE):
+        return ["low", "medium", "high", "max"]
+
+    if norm_provider == "google" or re.search(r"gemini", mid, re.IGNORECASE):
+        if norm_tier == "frontier" and not re.search(r"(?:helium|neon|hydrogen)", mid, re.IGNORECASE):
+            return ["low", "medium", "high"]
+        return ["low", "medium", "high", "xhigh"]
+
+    if norm_provider in ("openai", "xai") or _OPENAI_OR_XAI_MODEL_RE.search(mid):
+        return ["low", "medium", "high", "xhigh"]
+
+    if supports_thinking is True or _GENERIC_REASONING_MODEL_RE.search(mid):
+        return ["low", "medium", "high"]
+
+    return []
+
+
+async def _rewrite_genai_effort_asgi_request(
+    scope: Mapping[str, Any],
+    receive: Any,
+    *,
+    redis_client: Any = None,
+) -> Tuple[Any, Any]:
+    """Rewrite `/v1beta/models/<base>-<effort>:streamGenerateContent` (and `:generateContent`)
+    to `<base>` and inject `thinkingConfig` into the JSON body when absent.
+
+    Preserves the original path on `scope["_agy_original_path"]` so RFC 9449 DPoP `htu`
+    verification in `custom_auth.py` validates against the exact path signed by the client.
+    """
+    raw_path = str(scope.get("path") or "")
+    match = _GENAI_ACTION_PATH_RE.match(raw_path)
+    if not match:
+        return scope, receive
+
+    import callbacks as cb_mod  # type: ignore[import-not-found]
+
+    raw_model_seg = match.group("model")
+    adaptive_target = await cb_mod._resolve_adaptive_effort_target(
+        raw_model_seg,
+        redis_client=redis_client,
+    )
+    if adaptive_target is None:
+        return scope, receive
+
+    routed_base_model, canonical_base, effort_level = adaptive_target
+    prefix = match.group("prefix")
+    action = match.group("action")
+    rewritten_path = f"{prefix}{routed_base_model}{action}"
+
+    new_scope: Dict[str, Any] = dict(scope)
+    new_scope["_agy_original_path"] = raw_path
+    new_scope["path"] = rewritten_path
+    if "raw_path" in new_scope:
+        new_scope["raw_path"] = rewritten_path.encode("utf-8")
+
+    if action.lower() not in (":generatecontent", ":streamgeneratecontent"):
+        return new_scope, receive
+
+    # Skip body rewrite if caller sent a compressed payload
+    raw_headers = list(scope.get("headers") or [])
+    for k, v in raw_headers:
+        if k.lower() == b"content-encoding":
+            enc = v.decode("latin-1", errors="ignore").strip().lower()
+            if enc and enc != "identity":
+                return new_scope, receive
+
+    chunks: List[bytes] = []
+    total_bytes = 0
+    saw_disconnect = False
+    exceeded_cap = False
+    while True:
+        msg = await receive()
+        if not isinstance(msg, Mapping):
+            break
+        msg_type = msg.get("type")
+        if msg_type == "http.disconnect":
+            saw_disconnect = True
+            break
+        if msg_type != "http.request":
+            continue
+        chunk = bytes(msg.get("body") or b"")
+        if chunk:
+            chunks.append(chunk)
+            total_bytes += len(chunk)
+        if total_bytes > _MAX_GENAI_EFFORT_REWRITE_BODY_BYTES:
+            exceeded_cap = True
+            break
+        if not msg.get("more_body", False):
+            break
+
+    if exceeded_cap:
+        buffered_head = b"".join(chunks)
+        head_delivered = False
+
+        async def _passthrough_overflow_receive() -> Dict[str, Any]:
+            nonlocal head_delivered
+            if not head_delivered:
+                head_delivered = True
+                return {"type": "http.request", "body": buffered_head, "more_body": True}
+            return await receive()
+
+        return new_scope, _passthrough_overflow_receive
+
+    raw_body = b"".join(chunks)
+    out_body = raw_body
+    if raw_body.strip():
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            injected = cb_mod._inject_effort_into_payload(
+                parsed,
+                target_model=canonical_base,
+                effort=effort_level,
+                force_genai=True,
+            )
+            if injected:
+                out_body = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
+                updated_headers = [
+                    (k, v)
+                    for k, v in raw_headers
+                    if k.lower() not in (b"content-length", b"transfer-encoding")
+                ]
+                updated_headers.append((b"content-length", str(len(out_body)).encode("ascii")))
+                new_scope["headers"] = updated_headers
+
+    body_delivered = False
+
+    async def _replay_receive() -> Dict[str, Any]:
+        nonlocal body_delivered
+        if not body_delivered:
+            body_delivered = True
+            return {"type": "http.request", "body": out_body, "more_body": False}
+        if saw_disconnect:
+            return {"type": "http.disconnect"}
+        return await receive()
+
+    return new_scope, _replay_receive
+
+
 def _get_loaded_router_model_names() -> Optional[Set[str]]:
     """Return lowercased non-probe model names loaded in LiteLLM's `llm_router.model_list`, or None if unavailable."""
     proxy_server = sys.modules.get("litellm.proxy.proxy_server")
@@ -5939,19 +6196,61 @@ async def _build_filtered_models_response(
             visible.append((model_id, cfg))
 
     if models_path in ("/v1beta/models", "/v1beta1/models"):
-        return 200, {
-            "models": [
-                {
-                    "name": f"models/{model_id}",
-                    "displayName": str(cfg.get("display_name") or model_id),
-                    "supportedGenerationMethods": [
-                        "generateContent",
-                        "streamGenerateContent",
-                    ],
-                }
-                for model_id, cfg in visible
-            ]
-        }
+        expanded_models: List[Dict[str, Any]] = []
+        seen_names: Set[str] = set()
+        for model_id, cfg in visible:
+            raw_explicit = cfg.get("effort_levels")
+            if raw_explicit is None:
+                raw_explicit = cfg.get("effort_levels_json")
+            raw_thinking = cfg.get("supports_thinking")
+            supports_thinking: Optional[bool] = None
+            if isinstance(raw_thinking, str) and raw_thinking.strip():
+                low_t = raw_thinking.strip().lower()
+                if low_t == "true":
+                    supports_thinking = True
+                elif low_t == "false":
+                    supports_thinking = False
+            levels = _resolve_model_effort_levels(
+                model_id,
+                cfg.get("provider"),
+                cfg.get("tier"),
+                raw_explicit,
+                supports_thinking=supports_thinking,
+            )
+            raw_display = cfg.get("display_name")
+            if len(levels) >= 2:
+                clean_base = _clean_base_model_display_name(raw_display, model_id)
+                for lvl in levels:
+                    variant_name = f"models/{model_id}-{lvl}"
+                    if variant_name in seen_names:
+                        continue
+                    seen_names.add(variant_name)
+                    expanded_models.append(
+                        {
+                            "name": variant_name,
+                            "displayName": f"{clean_base} ({EFFORT_LABELS[lvl]})",
+                            "supportedGenerationMethods": [
+                                "generateContent",
+                                "streamGenerateContent",
+                            ],
+                        }
+                    )
+            else:
+                single_name = f"models/{model_id}"
+                if single_name in seen_names:
+                    continue
+                seen_names.add(single_name)
+                expanded_models.append(
+                    {
+                        "name": single_name,
+                        "displayName": str(raw_display or model_id),
+                        "supportedGenerationMethods": [
+                            "generateContent",
+                            "streamGenerateContent",
+                        ],
+                    }
+                )
+        return 200, {"models": expanded_models}
 
     if models_path in ("/model/info", "/v1/model/info"):
         return 200, {

@@ -20,6 +20,8 @@ import {
   isModelVisibleToUser,
   isSafeHttpsIssuerUrl,
   resolveModelAlias,
+  resolveModelEffortLevels,
+  type BrokerAllowedModelEntry,
   type ModelCatalogEntry,
   type ModelRouteSyncStatus,
   type OpsSettings,
@@ -49,7 +51,11 @@ import {
 import { readCallerBearer } from '../services/googleOidc.js';
 import type { FetchImpl } from '../services/litellmClient.js';
 import { buildBrokerPersonalUsage } from '../services/personalUsageService.js';
-import { getAppRateLimiter, sendRateLimitedReply } from '../services/rateLimiter.js';
+import {
+  extractClientIp,
+  getAppRateLimiter,
+  sendRateLimitedReply,
+} from '../services/rateLimiter.js';
 import { assertSafePublicHttpsUrlWithDns } from '../services/ssrfGuard.js';
 import {
   buildEnrollmentDeepLinks,
@@ -403,15 +409,6 @@ function deriveRequestIpPrefix(req: FastifyRequest): string | null {
   return ip.slice(0, 48);
 }
 
-interface BrokerAllowedModelEntry {
-  modelId: string;
-  displayName: string;
-  provider: ModelCatalogEntry['provider'];
-  tier: ModelCatalogEntry['tier'];
-  supportsThinking: boolean;
-  supportsThoughtCirculation?: boolean;
-}
-
 /**
  * GW-07: Computes the user's effective allowed model catalog via strict intersection
  * across Org ∩ BU ∩ Team ∩ User policies (identical to Developer Portal `/portal/me`).
@@ -488,6 +485,7 @@ async function computeEffectiveAllowedModelsForUser(
       tier: m.tier,
       supportsThinking: m.tier !== 'flash_lite',
       ...(m.provider === 'anthropic' ? { supportsThoughtCirculation: true } : {}),
+      effortLevels: resolveModelEffortLevels(m),
     }));
 }
 
@@ -808,8 +806,21 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     return jwks;
   });
 
-  // 2. Start PKCE + DPoP Device Enrollment (public)
+  // 2. Start PKCE + DPoP Device Enrollment (public, per-IP rate-limited)
   app.post('/api/v1/broker/device/start', async (req, reply) => {
+    const rateLimiter = getAppRateLimiter(app);
+    if (rateLimiter) {
+      const clientIp = extractClientIp(req, services.config.trustedProxyHops);
+      const rl = await rateLimiter.consume(`broker-device-start-ip:${clientIp}`, 15, 60);
+      if (!rl.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          rl,
+          'Too many device enrollment start requests from this IP address. Please retry later.',
+        );
+      }
+    }
+
     const input = parseOrReply(BrokerDeviceStartInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
@@ -871,10 +882,23 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     };
   });
 
-  // 3. Poll Device Enrollment Status (public)
+  // 3. Poll Device Enrollment Status (public, per-IP rate-limited)
   app.get<{ Querystring: { enrollmentId?: string } }>(
     '/api/v1/broker/device/poll',
     async (req, reply) => {
+      const rateLimiter = getAppRateLimiter(app);
+      if (rateLimiter) {
+        const clientIp = extractClientIp(req, services.config.trustedProxyHops);
+        const rl = await rateLimiter.consume(`broker-device-poll-ip:${clientIp}`, 60, 60);
+        if (!rl.allowed) {
+          return sendRateLimitedReply(
+            reply,
+            rl,
+            'Too many device enrollment poll requests from this IP address. Please retry later.',
+          );
+        }
+      }
+
       const enrollmentId = req.query.enrollmentId?.trim() ?? '';
       if (!enrollmentId) {
         return reply.code(400).send({

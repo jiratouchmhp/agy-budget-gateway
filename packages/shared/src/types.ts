@@ -4,7 +4,10 @@
  * Enterprise Admin Console / Developer Portal (`@agy/web`).
  */
 
+import type { EffortLevel } from './modelEffort.js';
 import type { RolePermissionMatrixEntry } from './rbac.js';
+
+export type { EffortLevel } from './modelEffort.js';
 
 // ---------------------------------------------------------------------------
 // Core Enumerations & Primitives
@@ -627,6 +630,8 @@ export interface ModelCatalogEntry {
   downgradeTargetModelId: string | null;
   /** Optional ordered failover/fallback model IDs tried if this model is unavailable or throttled. */
   fallbackModelIds?: string[] | null;
+  /** Optional explicit reasoning effort levels (`null`/omitted = adaptive pattern; `[]` = disabled). */
+  effortLevels?: EffortLevel[] | null;
   /** True when the live LiteLLM Gateway actively serves this model via `/v1/models` (undefined when offline). */
   servedByGateway?: boolean;
   deploymentBackend?: ModelDeploymentBackend;
@@ -678,6 +683,8 @@ export interface CreateModelCatalogInput {
   longContextMultiplier?: number;
   downgradeTargetModelId?: string | null;
   fallbackModelIds?: string[] | null;
+  /** Optional explicit reasoning effort levels (`null`/omitted = adaptive pattern; `[]` = disabled). */
+  effortLevels?: EffortLevel[] | null;
   deploymentBackend?: ModelDeploymentBackend;
   wireProtocol?: ModelWireProtocol;
   upstreamModelId?: string | null;
@@ -739,6 +746,8 @@ export interface UpdateModelCatalogInput {
   longContextMultiplier?: number;
   downgradeTargetModelId?: string | null;
   fallbackModelIds?: string[] | null;
+  /** Optional explicit reasoning effort levels (`null`/omitted = adaptive pattern; `[]` = disabled). */
+  effortLevels?: EffortLevel[] | null;
   deploymentBackend?: ModelDeploymentBackend;
   wireProtocol?: ModelWireProtocol;
   upstreamModelId?: string | null;
@@ -4356,6 +4365,17 @@ export interface SelfBootstrapResponse {
   gatewayUrl: string;
   controlPlaneUrl: string;
   deepLinks: EnrollmentDeepLinks;
+}
+
+export interface BrokerAllowedModelEntry {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  supportsThinking: boolean;
+  supportsThoughtCirculation?: boolean;
+  /** Resolved or overridden reasoning effort levels (`[]` = disabled / single flat row). */
+  effortLevels?: EffortLevel[] | null;
 }
 
 export type BrokerBudgetAction = 'allowed' | 'downgraded' | 'blocked';

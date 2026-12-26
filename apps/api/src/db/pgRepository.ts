@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import {
+  normalizeEffortLevels,
   normalizeToolCategory,
   TOOL_CATEGORY_SPELLINGS,
   DEFAULT_BUDGET_THRESHOLDS,
@@ -44,6 +45,7 @@ import {
   type DecideAccessReviewItemInput,
   type DeploymentProfile,
   type DisplayCurrency,
+  type EffortLevel,
   type EnforcementScope,
   type EnrolledDevice,
   type EnrolledDeviceStatus,
@@ -570,6 +572,24 @@ function normalizeExtraHeadersRecord(
   return Object.keys(out).length > 0 ? out : null;
 }
 
+function parseEffortLevelsColumn(raw: unknown): EffortLevel[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    return normalizeEffortLevels(parseJson<unknown>(trimmed, null));
+  }
+  return normalizeEffortLevels(raw);
+}
+
+function serializeEffortLevelsColumn(
+  raw: readonly EffortLevel[] | null | undefined,
+): string | null {
+  if (raw === null || raw === undefined) return null;
+  const normalized = normalizeEffortLevels(raw);
+  return normalized === null ? null : JSON.stringify(normalized);
+}
+
 function mapModelRow(r: PgRow): ModelCatalogEntry {
   const rawPilotTeams = parseJson<unknown>(r.pilot_team_ids_json, []);
   const pilotTeamIds = Array.isArray(rawPilotTeams)
@@ -581,6 +601,7 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
   const fallbackModelIds = r.fallback_model_ids_json
     ? normalizeStringList(parseJson<string[] | null>(r.fallback_model_ids_json, null))
     : null;
+  const effortLevels = parseEffortLevelsColumn(r.effort_levels_json);
   const extraHeaders = r.extra_headers_json
     ? normalizeExtraHeadersRecord(
         parseJson<Record<string, string> | null>(r.extra_headers_json, null),
@@ -601,6 +622,7 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
     longContextMultiplier: toNum(r.long_context_multiplier, 1.0),
     downgradeTargetModelId: toNullStr(r.downgrade_target_model_id),
     fallbackModelIds,
+    effortLevels,
     deploymentBackend: toModelDeploymentBackend(r.deployment_backend),
     wireProtocol: toModelWireProtocol(r.wire_protocol),
     upstreamModelId: toNullStr(r.upstream_model_id),
@@ -836,7 +858,7 @@ function mapOpsRow(r: PgRow): OpsSettings {
         : toBool(r.allow_pipe_to_shell_installers),
     primaryDistributionChannel: toPrimaryDistributionChannel(r.primary_distribution_channel),
     extensionPublisherId:
-      toNullStr(r.extension_publisher_id) ?? 'gov-agy.agy-connect',
+      toNullStr(r.extension_publisher_id) ?? 'antigravity-gateway.agy-connect',
     extensionMarketplaceUrl: toNullStr(r.extension_marketplace_url),
     officialDownloadDomain: toNullStr(r.official_download_domain),
     hostedCloudIdeUrl: toNullStr(r.hosted_cloud_ide_url),
@@ -2258,6 +2280,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         long_context_multiplier    NUMERIC(6, 3) NOT NULL DEFAULT 1.0,
         downgrade_target_model_id  TEXT,
         fallback_model_ids_json    JSONB,
+        effort_levels_json         TEXT,
         deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
         wire_protocol              TEXT NOT NULL DEFAULT 'genai',
         upstream_model_id          TEXT,
@@ -2318,6 +2341,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_error TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_remediation TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS fallback_model_ids_json JSONB;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS effort_levels_json TEXT;
 
       CREATE TABLE IF NOT EXISTS ops_settings (
         id                                  TEXT PRIMARY KEY,
@@ -2369,7 +2393,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_browser_workspace_enabled BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_pipe_to_shell_installers BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS primary_distribution_channel TEXT NOT NULL DEFAULT 'ide_extension';
-      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS extension_publisher_id TEXT NOT NULL DEFAULT 'gov-agy.agy-connect';
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS extension_publisher_id TEXT NOT NULL DEFAULT 'antigravity-gateway.agy-connect';
+      ALTER TABLE ops_settings ALTER COLUMN extension_publisher_id SET DEFAULT 'antigravity-gateway.agy-connect';
+      UPDATE ops_settings SET extension_publisher_id = 'antigravity-gateway.agy-connect' WHERE extension_publisher_id = 'gov-agy.agy-connect';
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS extension_marketplace_url TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS official_download_domain TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS hosted_cloud_ide_url TEXT;
@@ -4256,13 +4282,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       new Set((input.pilotTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
     );
     const fallbackModelIds = normalizeStringList(input.fallbackModelIds);
+    const effortLevelsJson = serializeEffortLevelsColumn(input.effortLevels);
     const extraHeaders = normalizeExtraHeadersRecord(input.extraHeaders);
     await this.query(
       `INSERT INTO model_catalog (
          model_id, display_name, provider, publisher_id, tier, enabled,
          input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
          thinking_output_usd_per_1m, long_context_threshold, long_context_multiplier,
-         downgrade_target_model_id, fallback_model_ids_json,
+         downgrade_target_model_id, fallback_model_ids_json, effort_levels_json,
          deployment_backend, wire_protocol, upstream_model_id,
          vertex_project, vertex_location, vertex_endpoint_id,
          api_base, api_version, aws_region,
@@ -4278,17 +4305,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          $1, $2, $3, $4, $5, $6,
          $7, $8, $9,
          $10, $11, $12,
-         $13, $14::jsonb,
-         $15, $16, $17,
-         $18, $19, $20,
-         $21, $22, $23,
-         $24::jsonb, $25, $26, $27,
-         $28, $29,
-         $30, $31, $32,
-         $33::jsonb, $34, $35,
-         $36, $37::timestamptz,
-         $38::timestamptz, $39, $40,
-         $41, $42,
+         $13, $14::jsonb, $15,
+         $16, $17, $18,
+         $19, $20, $21,
+         $22, $23, $24,
+         $25::jsonb, $26, $27, $28,
+         $29, $30,
+         $31, $32, $33,
+         $34::jsonb, $35, $36,
+         $37, $38::timestamptz,
+         $39::timestamptz, $40, $41,
+         $42, $43,
          NOW()
        )`,
       [
@@ -4306,6 +4333,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.longContextMultiplier ?? 1.0,
         toTrimmedNull(input.downgradeTargetModelId),
         fallbackModelIds ? JSON.stringify(fallbackModelIds) : null,
+        effortLevelsJson,
         input.deploymentBackend ?? 'vertex_model_garden_maas',
         input.wireProtocol ?? defaultWireProtocolForProvider(input.provider),
         toTrimmedNull(input.upstreamModelId),
@@ -4355,6 +4383,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.fallbackModelIds !== undefined
         ? normalizeStringList(input.fallbackModelIds)
         : (existing.fallbackModelIds ?? null);
+    const nextEffortLevels =
+      input.effortLevels !== undefined
+        ? normalizeEffortLevels(input.effortLevels)
+        : (existing.effortLevels ?? null);
     const nextExtraHeaders =
       input.extraHeaders !== undefined
         ? normalizeExtraHeadersRecord(input.extraHeaders)
@@ -4369,20 +4401,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            input_usd_per_1m = $6, output_usd_per_1m = $7, cached_input_usd_per_1m = $8,
            thinking_output_usd_per_1m = $9, long_context_threshold = $10,
            long_context_multiplier = $11, downgrade_target_model_id = $12,
-           fallback_model_ids_json = $13::jsonb,
-           deployment_backend = $14, wire_protocol = $15, upstream_model_id = $16,
-           vertex_project = $17, vertex_location = $18, vertex_endpoint_id = $19,
-           api_base = $20, api_version = $21, aws_region = $22,
-           extra_headers_json = $23::jsonb, auth_header_name = $24,
-           auth_header_prefix = $25, allow_keyless_auth = $26,
-           credential_id = $27, litellm_model_id = $28,
-           lifecycle_status = $29, egress_boundary = $30, billing_reconciliation = $31,
-           pilot_team_ids_json = $32::jsonb, deprecation_notice = $33, replacement_model_id = $34,
-           compliance_approved_by = $35, compliance_approved_at = $36::timestamptz,
-           last_live_test_at = $37::timestamptz, last_live_test_status = $38,
-           last_live_test_latency_ms = $39, last_live_test_error = $40,
-           last_live_test_remediation = $41, updated_at = NOW()
-       WHERE model_id = $42`,
+           fallback_model_ids_json = $13::jsonb, effort_levels_json = $14,
+           deployment_backend = $15, wire_protocol = $16, upstream_model_id = $17,
+           vertex_project = $18, vertex_location = $19, vertex_endpoint_id = $20,
+           api_base = $21, api_version = $22, aws_region = $23,
+           extra_headers_json = $24::jsonb, auth_header_name = $25,
+           auth_header_prefix = $26, allow_keyless_auth = $27,
+           credential_id = $28, litellm_model_id = $29,
+           lifecycle_status = $30, egress_boundary = $31, billing_reconciliation = $32,
+           pilot_team_ids_json = $33::jsonb, deprecation_notice = $34, replacement_model_id = $35,
+           compliance_approved_by = $36, compliance_approved_at = $37::timestamptz,
+           last_live_test_at = $38::timestamptz, last_live_test_status = $39,
+           last_live_test_latency_ms = $40, last_live_test_error = $41,
+           last_live_test_remediation = $42, updated_at = NOW()
+       WHERE model_id = $43`,
       [
         input.displayName ?? existing.displayName,
         input.provider ?? existing.provider,
@@ -4401,6 +4433,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           ? toTrimmedNull(input.downgradeTargetModelId)
           : existing.downgradeTargetModelId,
         nextFallbackModelIds ? JSON.stringify(nextFallbackModelIds) : null,
+        serializeEffortLevelsColumn(nextEffortLevels),
         input.deploymentBackend ?? existing.deploymentBackend ?? 'vertex_model_garden_maas',
         input.wireProtocol ?? existing.wireProtocol ?? 'genai',
         input.upstreamModelId !== undefined
@@ -4733,7 +4766,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       primaryDistributionChannel:
         input.primaryDistributionChannel ?? current.primaryDistributionChannel ?? 'ide_extension',
       extensionPublisherId:
-        input.extensionPublisherId ?? current.extensionPublisherId ?? 'gov-agy.agy-connect',
+        input.extensionPublisherId ?? current.extensionPublisherId ?? 'antigravity-gateway.agy-connect',
       extensionMarketplaceUrl:
         input.extensionMarketplaceUrl !== undefined
           ? input.extensionMarketplaceUrl
@@ -4888,7 +4921,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.distBrowserWorkspaceEnabled ?? false,
         next.allowPipeToShellInstallers ?? false,
         next.primaryDistributionChannel ?? 'ide_extension',
-        next.extensionPublisherId ?? 'gov-agy.agy-connect',
+        next.extensionPublisherId ?? 'antigravity-gateway.agy-connect',
         next.extensionMarketplaceUrl ?? null,
         next.officialDownloadDomain ?? null,
         next.hostedCloudIdeUrl ?? null,

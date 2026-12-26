@@ -1,4 +1,4 @@
-# Antigravity Zero-Key Connect (`gov-agy.agy-connect`)
+# Antigravity Zero-Key Connect (`antigravity-gateway.agy-connect`)
 
 Official VS Code and Antigravity IDE extension for connecting to Antigravity Enterprise Budget Gateway and Government Citizen AI Grants without static API keys on disk. It includes live personal usage monitoring, automatic config backups, and 1-click config restore.
 
@@ -26,7 +26,7 @@ You can enroll a workstation in two ways:
 
 1. **1-click deep link from the Portal:**
    ```text
-   antigravity://gov-agy.agy-connect/enroll?code=<bootstrapCode>&broker=<https://broker-url>&gateway=<https://gateway-url>
+   antigravity://antigravity-gateway.agy-connect/enroll?code=<bootstrapCode>&broker=<https://broker-url>&gateway=<https://gateway-url>
    ```
    The extension checks the URI scheme, bootstrap code format, HTTPS URLs (rejecting embedded credentials), and `agyConnect.trustedBrokerHosts`. Before changing any files, it prompts with **Verified Trusted Host** (when the host is pinned) or an **Unverified Host** warning (with **Cancel** selected by default when `trustedBrokerHosts` is empty).
 

@@ -1678,6 +1678,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
               longContextThreshold: safeModelImport.longContextThreshold,
               longContextMultiplier: safeModelImport.longContextMultiplier,
               downgradeTargetModelId: safeModelImport.downgradeTargetModelId,
+              ...(safeModelImport.effortLevels !== undefined
+                ? { effortLevels: safeModelImport.effortLevels }
+                : {}),
               ...(safeModelImport.deploymentBackend !== undefined
                 ? { deploymentBackend: safeModelImport.deploymentBackend }
                 : {}),

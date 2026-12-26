@@ -266,7 +266,7 @@ func GetProfileMetadata(homeDir, profile string) (ProfileMetadata, bool) {
 	reg := loadProfileRegistry(homeDir)
 	meta, ok := reg.Profiles[norm]
 	if ok && len(meta.AllowedModels) > 0 {
-		meta.AllowedModels = append([]AllowedModelEntry(nil), meta.AllowedModels...)
+		meta.AllowedModels = cloneAllowedModels(meta.AllowedModels)
 	}
 	return meta, ok
 }
@@ -293,9 +293,9 @@ func RecordProfileMetadata(homeDir, profile string, creds *StoredCredentials) er
 		meta.ExportStandardOtel = creds.ExportStandardOtel
 		meta.NoAttribution = creds.NoAttribution
 		if len(creds.AllowedModels) > 0 {
-			meta.AllowedModels = append([]AllowedModelEntry(nil), creds.AllowedModels...)
+			meta.AllowedModels = cloneAllowedModels(creds.AllowedModels)
 		} else if len(prev.AllowedModels) > 0 {
-			meta.AllowedModels = append([]AllowedModelEntry(nil), prev.AllowedModels...)
+			meta.AllowedModels = cloneAllowedModels(prev.AllowedModels)
 		}
 		if creds.UpdatedAt != "" {
 			meta.UpdatedAt = creds.UpdatedAt
@@ -535,7 +535,7 @@ func (c *StoredCredentials) Clone() *StoredCredentials {
 	}
 	cp := *c
 	if len(c.AllowedModels) > 0 {
-		cp.AllowedModels = append([]AllowedModelEntry(nil), c.AllowedModels...)
+		cp.AllowedModels = cloneAllowedModels(c.AllowedModels)
 	}
 	return &cp
 }

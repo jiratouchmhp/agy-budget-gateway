@@ -318,8 +318,25 @@ EFFORT_SUFFIXES: Tuple[str, ...] = (
     "-low",
     "-medium",
     "-high",
+    "-max",
     "-thinking",
 )
+
+_ADAPTIVE_EFFORT_SUFFIXES: Tuple[str, ...] = (
+    "-xhigh",
+    "-low",
+    "-medium",
+    "-high",
+    "-max",
+)
+
+_GEMINI_THINKING_LEVEL_MAP: Dict[str, str] = {
+    "LOW": "LOW",
+    "MEDIUM": "MEDIUM",
+    "HIGH": "HIGH",
+    "XHIGH": "XHIGH",
+    "MAX": "XHIGH",
+}
 
 _GENAI_URL_MODEL_RE = re.compile(r"/models/([^/:?]+)(?::[a-zA-Z0-9_]+)?(?:\?|$)")
 _SSE_EVENT_SPLIT_RE = re.compile(r"\r?\n\r?\n")
@@ -333,6 +350,7 @@ _ZERO_TRACE_ID = "0" * 32
 _ZERO_SPAN_ID = "0" * 16
 
 THINKING_LEVEL_TO_BUDGET: Dict[str, int] = {
+    "MAX": 32768,
     "XHIGH": 32768,
     "HIGH": 16384,
     "MEDIUM": 8192,
@@ -953,6 +971,254 @@ def _extract_raw_model_slug(raw_model: Any) -> str:
                 model = model[len(prefix):]
                 changed = True
     return model
+
+
+def _extract_model_effort_suffix(raw_model: Any) -> Tuple[str, Optional[str]]:
+    """Strip provider/path/`:action` wrappers and split a trailing adaptive effort suffix.
+
+    Checks `-xhigh`, `-low`, `-medium`, `-high`, and `-max` (matching `-xhigh` before `-high`)
+    and returns `(base_slug, effort_level)` (e.g. `("gemini-5-nova", "high")`,
+    `("claude-opus-5-5", "max")`) or `(slug, None)`.
+    """
+    slug = _extract_raw_model_slug(raw_model)
+    if not slug:
+        return "", None
+    for suffix in _ADAPTIVE_EFFORT_SUFFIXES:
+        if slug.endswith(suffix):
+            base_slug = slug[: -len(suffix)]
+            if base_slug:
+                return base_slug, suffix[1:]
+    return slug, None
+
+
+def _get_router_model_name_map() -> Optional[Dict[str, str]]:
+    """Return `{lower_model_name: model_name}` from LiteLLM's `llm_router.model_list`, or None."""
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    llm_router = getattr(proxy_server, "llm_router", None) if proxy_server is not None else None
+    model_list = getattr(llm_router, "model_list", None) if llm_router is not None else None
+    if not isinstance(model_list, list) or not model_list:
+        return None
+    out: Dict[str, str] = {}
+    for entry in model_list:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("model_name") or "").strip()
+        lower = name.lower()
+        if lower and not lower.startswith("__agy_probe_") and lower not in out:
+            out[lower] = name
+    return out or None
+
+
+async def _redis_has_model_key(slug: str, *, redis_client: Any = None) -> bool:
+    """Return True if an explicit `agy:model:<slug>` hash exists in Redis (never raises)."""
+    clean = str(slug or "").strip().lower()
+    if not clean:
+        return False
+
+    if redis_client is not None:
+        try:
+            hgetall_fn = getattr(redis_client, "hgetall", None)
+            if callable(hgetall_fn):
+                raw = await hgetall_fn(f"agy:model:{clean}")
+                return isinstance(raw, Mapping) and len(raw) > 0
+            hashes_attr = getattr(redis_client, "hashes", None)
+            if isinstance(hashes_attr, Mapping):
+                val = hashes_attr.get(f"agy:model:{clean}")
+                return isinstance(val, Mapping) and len(val) > 0
+        except Exception:
+            return False
+        return False
+
+    hb = globals().get("hierarchical_budget")
+    if hb is None:
+        return False
+    now_mono = time.monotonic()
+    hit, cached_val = _bounded_cache_get(hb._model_cache, clean, now_mono)
+    if hit:
+        return cached_val is not None
+    r = getattr(hb, "_redis", None)
+    if r is None or hb._is_redis_circuit_open():
+        return False
+    try:
+        hgetall_fn = getattr(r, "hgetall", None)
+        if not callable(hgetall_fn):
+            return False
+        raw = await hgetall_fn(f"agy:model:{clean}")
+        parsed: Optional[Dict[str, str]] = (
+            {str(k): str(v) for k, v in raw.items()}
+            if isinstance(raw, Mapping) and len(raw) > 0
+            else None
+        )
+        _bounded_cache_set(hb._model_cache, clean, now_mono + hb._config_cache_ttl_sec, parsed)
+        return parsed is not None
+    except Exception:
+        return False
+
+
+async def _resolve_adaptive_effort_target(
+    raw_model: Any,
+    *,
+    redis_client: Any = None,
+) -> Optional[Tuple[str, str, str]]:
+    """Resolve an effort-suffixed model (`<base>-<effort>`) to its routed canonical base model.
+
+    Returns `(routed_model_name, canonical_base_slug, effort_level)` ONLY when:
+      1. `raw_model` ends with `-low`, `-medium`, `-high`, `-xhigh`, or `-max`,
+      2. The exact suffixed slug is NOT explicitly served as its own distinct model
+         in `llm_router.model_list` or Redis `agy:model:<slug>`, AND
+      3. The stripped base model (or its `MODEL_ALIASES` canonical base) IS served
+         in `llm_router.model_list` (or Redis when `llm_router` is unavailable).
+    """
+    if not raw_model:
+        return None
+    slug = _extract_raw_model_slug(raw_model)
+    base_slug, effort = _extract_model_effort_suffix(raw_model)
+    if not slug or not base_slug or not effort:
+        return None
+
+    canonical_base = MODEL_ALIASES.get(base_slug, base_slug)
+    raw_clean = str(raw_model).strip()
+    if "/models/" in raw_clean:
+        raw_clean = raw_clean.rsplit("/models/", 1)[-1]
+    if ":" in raw_clean:
+        raw_clean = raw_clean.split(":", 1)[0]
+    raw_lower = raw_clean.strip().lower()
+
+    provider_prefix = ""
+    if raw_lower.endswith(slug) and len(raw_lower) > len(slug):
+        provider_prefix = raw_lower[: len(raw_lower) - len(slug)]
+
+    router_map = _get_router_model_name_map()
+    if router_map is not None:
+        if slug in router_map or raw_lower in router_map:
+            return None
+        if await _redis_has_model_key(slug, redis_client=redis_client):
+            return None
+        if base_slug in router_map:
+            return router_map[base_slug], base_slug, effort
+        if provider_prefix and f"{provider_prefix}{base_slug}" in router_map:
+            return router_map[f"{provider_prefix}{base_slug}"], base_slug, effort
+        if canonical_base in router_map:
+            return router_map[canonical_base], canonical_base, effort
+        if provider_prefix and f"{provider_prefix}{canonical_base}" in router_map:
+            return router_map[f"{provider_prefix}{canonical_base}"], canonical_base, effort
+        return None
+
+    if await _redis_has_model_key(slug, redis_client=redis_client):
+        return None
+    if await _redis_has_model_key(base_slug, redis_client=redis_client):
+        return base_slug, base_slug, effort
+    if canonical_base != base_slug and await _redis_has_model_key(
+        canonical_base, redis_client=redis_client
+    ):
+        return canonical_base, canonical_base, effort
+    return None
+
+
+def _is_genai_effort_payload(
+    payload: Mapping[str, Any],
+    *,
+    call_type: str = "",
+    force_genai: bool = False,
+) -> bool:
+    """Return True when `payload` uses Google GenAI wire semantics for thinkingConfig injection."""
+    if force_genai:
+        return True
+    if isinstance(payload.get("generationConfig"), dict) or isinstance(
+        payload.get("generation_config"), dict
+    ):
+        return True
+    if isinstance(payload.get("contents"), list):
+        return True
+    proxy_req = payload.get("proxy_server_request")
+    if isinstance(proxy_req, Mapping):
+        url = str(proxy_req.get("url") or proxy_req.get("path") or "").lower()
+        if (
+            "/v1beta/models/" in url
+            or "/v1beta1/models/" in url
+            or ":generatecontent" in url
+            or ":streamgeneratecontent" in url
+        ):
+            return True
+    ct = str(call_type or "").lower()
+    return "generate_content" in ct or "google_genai" in ct
+
+
+def _has_explicit_thinking_config(thinking_cfg: Mapping[str, Any]) -> bool:
+    """Return True when the caller already specified a thinkingLevel or thinkingBudget."""
+    for key in ("thinkingLevel", "thinking_level"):
+        val = thinking_cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    for key in ("thinkingBudget", "thinking_budget"):
+        val = thinking_cfg.get(key)
+        if val is not None and not isinstance(val, bool):
+            return True
+    return False
+
+
+def _inject_effort_into_payload(
+    payload: Dict[str, Any],
+    *,
+    target_model: str,
+    effort: str,
+    call_type: str = "",
+    force_genai: bool = False,
+) -> bool:
+    """Inject reasoning effort into a GenAI or OpenAI payload ONLY if caller did not specify one.
+
+    Returns True if `payload` was modified.
+    """
+    if not isinstance(payload, dict):
+        return False
+    effort_lower = str(effort or "").strip().lower()
+    if not effort_lower:
+        return False
+    effort_upper = effort_lower.upper()
+    is_gemini = "gemini" in str(target_model or "").lower()
+
+    if _is_genai_effort_payload(payload, call_type=call_type, force_genai=force_genai):
+        if isinstance(payload.get("generationConfig"), dict):
+            gen_cfg = payload["generationConfig"]
+            tc_key_default = "thinkingConfig"
+        elif isinstance(payload.get("generation_config"), dict):
+            gen_cfg = payload["generation_config"]
+            tc_key_default = "thinking_config"
+        else:
+            gen_cfg = {}
+            payload["generationConfig"] = gen_cfg
+            tc_key_default = "thinkingConfig"
+
+        if isinstance(gen_cfg.get("thinkingConfig"), dict):
+            thinking_cfg = gen_cfg["thinkingConfig"]
+        elif isinstance(gen_cfg.get("thinking_config"), dict):
+            thinking_cfg = gen_cfg["thinking_config"]
+        else:
+            thinking_cfg = {}
+            gen_cfg[tc_key_default] = thinking_cfg
+
+        if _has_explicit_thinking_config(thinking_cfg):
+            return False
+
+        if is_gemini:
+            thinking_cfg["thinkingLevel"] = _GEMINI_THINKING_LEVEL_MAP.get(effort_upper, "HIGH")
+        else:
+            thinking_cfg["thinkingBudget"] = THINKING_LEVEL_TO_BUDGET.get(effort_upper, 4096)
+        return True
+
+    if isinstance(payload.get("messages"), list):
+        existing_re = payload.get("reasoning_effort")
+        if isinstance(existing_re, str) and existing_re.strip():
+            return False
+        if existing_re is not None and not isinstance(existing_re, str):
+            return False
+        if isinstance(payload.get("thinking"), dict) and payload["thinking"]:
+            return False
+        openai_effort = "high" if effort_lower in ("xhigh", "max") else effort_lower
+        payload["reasoning_effort"] = openai_effort
+        return True
+
+    return False
 
 
 def _model_lookup_candidates(raw_model: Any) -> List[str]:
@@ -2552,6 +2818,10 @@ def _with_unique_tool_call_ids(messages: List[Any]) -> List[Any]:
 class AntigravityCompatCallback(CustomLogger):
     """Preserves Antigravity billing headers and normalizes protojson payloads."""
 
+    def __init__(self, *, redis_client: Any = None) -> None:
+        super().__init__()
+        self._redis_client = redis_client
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: Any,
@@ -2596,6 +2866,24 @@ class AntigravityCompatCallback(CustomLogger):
             rebuilt.extend(non_text_parts)
             if rebuilt:
                 sys_inst["parts"] = rebuilt
+
+        # 2b. Universal zero-hardcode adaptive effort-suffix routing & effort injection
+        raw_model_input = data.get("model")
+        if not raw_model_input or not str(raw_model_input).strip():
+            raw_model_input = _extract_model_from_proxy_request(data)
+        adaptive_target = await _resolve_adaptive_effort_target(
+            raw_model_input,
+            redis_client=self._redis_client,
+        )
+        if adaptive_target is not None:
+            routed_base_model, canonical_base, effort_level = adaptive_target
+            data["model"] = routed_base_model
+            _inject_effort_into_payload(
+                data,
+                target_model=canonical_base,
+                effort=effort_level,
+                call_type=call_type,
+            )
 
         # 3. Normalize tool schemas & tool call IDs for strict 3P providers
         model_name = _extract_requested_model(data, default="").lower()
@@ -6301,7 +6589,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         """Read live model config hash `agy:model:<id>` with 15s TTL cache.
 
         Checks exact `agy:model:{raw.lower()}` BEFORE stripping effort suffixes (`-low`/`-medium`/
-        `-high`/`-xhigh`/`-thinking`) so dynamic models like `o3-mini-high` or
+        `-high`/`-xhigh`/`-max`/`-thinking`) so dynamic models like `o3-mini-high` or
         `claude-3-7-sonnet-thinking` never miss their Redis configuration.
         """
         candidates = _model_lookup_candidates(model_id)

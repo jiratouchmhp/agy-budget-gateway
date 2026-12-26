@@ -209,9 +209,9 @@ describe('dpopCrypto (ES256 + RFC 7638 + RFC 9449)', () => {
 // 2. URI Validator & Trusted Host Pinning Tests
 // ---------------------------------------------------------------------------
 describe('uriValidator', () => {
-  it('accepts valid antigravity:// and vscode:// enrollment URIs', () => {
+  it('accepts valid antigravity:// and vscode:// enrollment URIs (new and legacy publisher authorities)', () => {
     const uri =
-      'antigravity://gov-agy.agy-connect/enroll?code=boot_AbCdEf1234567890&broker=https%3A%2F%2Fai.dga.go.th%2Fapi%2Fv1%2Fbroker&gateway=https%3A%2F%2Fgw.dga.go.th&controlPlane=https%3A%2F%2Fportal.dga.go.th';
+      'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_AbCdEf1234567890&broker=https%3A%2F%2Fai.dga.go.th%2Fapi%2Fv1%2Fbroker&gateway=https%3A%2F%2Fgw.dga.go.th&controlPlane=https%3A%2F%2Fportal.dga.go.th';
     const parsed = uriValidator.parseEnrollUri(uri);
     assert.equal(parsed.code, 'boot_AbCdEf1234567890');
     assert.equal(parsed.brokerUrl, 'https://ai.dga.go.th/api/v1/broker');
@@ -222,17 +222,35 @@ describe('uriValidator', () => {
     assert.equal(parsed.trustedHostMatch, false);
 
     const vscodeParsed = uriValidator.parseEnrollUri(
-      'vscode://gov-agy.agy-connect/enroll?code=boot_12345678&broker=https://portal.example.org/api/v1/broker',
+      'vscode://antigravity-gateway.agy-connect/enroll?code=boot_12345678&broker=https://portal.example.org/api/v1/broker',
     );
     assert.equal(vscodeParsed.brokerHost, 'portal.example.org');
     assert.equal(vscodeParsed.gatewayUrl, null);
+
+    // Legacy gov-agy.agy-connect publisher authority and path-only /enroll remain supported cleanly
+    const legacyAntigravity = uriValidator.parseEnrollUri(
+      'antigravity://gov-agy.agy-connect/enroll?code=boot_Legacy1234&broker=https://portal.example.org/api/v1/broker',
+    );
+    assert.equal(legacyAntigravity.code, 'boot_Legacy1234');
+    assert.equal(legacyAntigravity.brokerHost, 'portal.example.org');
+
+    const legacyVscode = uriValidator.parseEnrollUri(
+      'vscode://gov-agy.agy-connect/enroll?code=boot_Legacy5678&broker=https://portal.example.org/api/v1/broker',
+    );
+    assert.equal(legacyVscode.code, 'boot_Legacy5678');
+
+    const pathOnly = uriValidator.parseEnrollUri(
+      '/enroll?code=boot_PathOnly99&broker=https://portal.example.org/api/v1/broker',
+    );
+    assert.equal(pathOnly.code, 'boot_PathOnly99');
+    assert.equal(pathOnly.brokerHost, 'portal.example.org');
   });
 
   it('rejects insecure http:// URLs, embedded credentials, bad codes, and control characters', () => {
     assert.throws(
       () =>
         uriValidator.parseEnrollUri(
-          'antigravity://gov-agy.agy-connect/enroll?code=boot_12345678&broker=http://ai.dga.go.th/api/v1/broker',
+          'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_12345678&broker=http://ai.dga.go.th/api/v1/broker',
         ),
       (err) => err.code === 'INSECURE_URL',
     );
@@ -240,7 +258,7 @@ describe('uriValidator', () => {
     assert.throws(
       () =>
         uriValidator.parseEnrollUri(
-          'antigravity://gov-agy.agy-connect/enroll?code=boot_12345678&broker=https://user:pass@ai.dga.go.th/api/v1/broker',
+          'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_12345678&broker=https://user:pass@ai.dga.go.th/api/v1/broker',
         ),
       (err) => err.code === 'EMBEDDED_CREDENTIALS_FORBIDDEN',
     );
@@ -248,20 +266,20 @@ describe('uriValidator', () => {
     assert.throws(
       () =>
         uriValidator.parseEnrollUri(
-          'antigravity://gov-agy.agy-connect/enroll?code=short&broker=https://ai.dga.go.th/api/v1/broker',
+          'antigravity://antigravity-gateway.agy-connect/enroll?code=short&broker=https://ai.dga.go.th/api/v1/broker',
         ),
       (err) => err.code === 'INVALID_ENROLLMENT_CODE',
     );
 
     assert.throws(() =>
       uriValidator.parseEnrollUri(
-        'antigravity://gov-agy.agy-connect/enroll?code=boot_12345678&broker=https://ai.dga.go.th/api/v1/broker\r\nX-Inject:1',
+        'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_12345678&broker=https://ai.dga.go.th/api/v1/broker\r\nX-Inject:1',
       ),
     );
 
     // Localhost http:// allowed ONLY when allowInsecureLocalhost=true
     const localParsed = uriValidator.parseEnrollUri(
-      'antigravity://gov-agy.agy-connect/enroll?code=boot_12345678&broker=http://127.0.0.1:4000/api/v1/broker',
+      'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_12345678&broker=http://127.0.0.1:4000/api/v1/broker',
       { allowInsecureLocalhost: true },
     );
     assert.equal(localParsed.brokerUrl, 'http://127.0.0.1:4000/api/v1/broker');
@@ -270,7 +288,7 @@ describe('uriValidator', () => {
 
   it('enforces trustedBrokerHosts exact match and *.go.th wildcard pinning', () => {
     const goodSub = uriValidator.parseEnrollUri(
-      'antigravity://gov-agy.agy-connect/enroll?code=boot_12345678&broker=https://AI.DGA.GO.TH/api/v1/broker',
+      'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_12345678&broker=https://AI.DGA.GO.TH/api/v1/broker',
       { trustedBrokerHosts: ['*.go.th'] },
     );
     assert.equal(goodSub.hostPinned, true);
@@ -278,7 +296,7 @@ describe('uriValidator', () => {
     assert.equal(goodSub.brokerHost, 'ai.dga.go.th');
 
     const goodExact = uriValidator.parseEnrollUri(
-      'antigravity://gov-agy.agy-connect/enroll?code=boot_12345678&broker=https://portal.agency.gov/api/v1/broker',
+      'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_12345678&broker=https://portal.agency.gov/api/v1/broker',
       { trustedBrokerHosts: ['portal.agency.gov'] },
     );
     assert.equal(goodExact.trustedHostMatch, true);
@@ -288,7 +306,7 @@ describe('uriValidator', () => {
       assert.throws(
         () =>
           uriValidator.parseEnrollUri(
-            `antigravity://gov-agy.agy-connect/enroll?code=boot_12345678&broker=https://${badHost}/api/v1/broker`,
+            `antigravity://antigravity-gateway.agy-connect/enroll?code=boot_12345678&broker=https://${badHost}/api/v1/broker`,
             { trustedBrokerHosts: ['*.go.th'] },
           ),
         (err) => err.code === 'UNTRUSTED_BROKER_HOST',
@@ -797,7 +815,7 @@ describe('build_vsix.mjs', () => {
       const outPath = path.join(tmpDir, 'agy-connect-test.vsix');
       const result = buildVsix({ rootDir: EXT_ROOT, outPath });
 
-      assert.equal(result.publisher, 'gov-agy');
+      assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
       assert.equal(result.version, '1.1.0');
       assert.ok(fs.existsSync(outPath));
@@ -885,7 +903,7 @@ describe('build_vsix.mjs', () => {
         );
       }
 
-      assert.ok(inspected.manifest.includes('Publisher="gov-agy"'));
+      assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
       assert.ok(inspected.manifest.includes('Version="1.1.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
@@ -895,7 +913,7 @@ describe('build_vsix.mjs', () => {
       assert.ok(inspected.ct.includes('Extension=".png"'));
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
-      assert.equal(inspected.pkg.publisher, 'gov-agy');
+      assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
       assert.equal(inspected.pkg.version, '1.1.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
@@ -1281,7 +1299,7 @@ describe('EUX-02 & EUX-09: paste full deep-link fallback & unpinned host warning
     const bootstrapCalls = [];
 
     const deepLink =
-      'antigravity://gov-agy.agy-connect/enroll?code=boot_DeepLink123456&broker=https%3A%2F%2Fai.dga.go.th%2Fapi%2Fv1%2Fbroker&gateway=https%3A%2F%2Fgw.dga.go.th&controlPlane=https%3A%2F%2Fportal.dga.go.th';
+      'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_DeepLink123456&broker=https%3A%2F%2Fai.dga.go.th%2Fapi%2Fv1%2Fbroker&gateway=https%3A%2F%2Fgw.dga.go.th&controlPlane=https%3A%2F%2Fportal.dga.go.th';
 
     // 1. When trustedBrokerHosts is empty and user keeps default Cancel, enrollment aborts cleanly
     const cancelHarness = loadExtensionWithMockVscode({
@@ -1391,7 +1409,16 @@ describe('EUX-02 & EUX-09: paste full deep-link fallback & unpinned host warning
       assert.equal(cfg.gateway.url, `http://127.0.0.1:${freePort}`);
       assert.deepEqual(
         cfg.models.list.map((m) => m.modelId),
-        ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
+        [
+          'gemini-4-hydrogen-low',
+          'gemini-4-hydrogen-medium',
+          'gemini-4-hydrogen-high',
+          'gemini-4-hydrogen-xhigh',
+          'claude-sonnet-4-5-low',
+          'claude-sonnet-4-5-medium',
+          'claude-sonnet-4-5-high',
+          'claude-sonnet-4-5-max',
+        ],
       );
       assert.equal(verifiedHarness.statusBar.text, '$(shield) Antigravity: Connected');
     } finally {
@@ -1405,7 +1432,7 @@ describe('EUX-02 & EUX-09: paste full deep-link fallback & unpinned host warning
     try {
       // Case A: vscode:// link -> 1 prompt only
       const vscodeLink =
-        'vscode://gov-agy.agy-connect/enroll?code=boot_VscodeLink1234&broker=https%3A%2F%2Fportal.agency.gov%2Fapi%2Fv1%2Fbroker';
+        'vscode://antigravity-gateway.agy-connect/enroll?code=boot_VscodeLink1234&broker=https%3A%2F%2Fportal.agency.gov%2Fapi%2Fv1%2Fbroker';
       const hVscode = loadExtensionWithMockVscode({
         trustedBrokerHosts: [],
         inputResponses: [vscodeLink],
@@ -1894,7 +1921,62 @@ describe('GW-07: live allowedModels sync without disturbing original backup mani
       assert.equal(updatedCfg.theme, 'crisp-white');
       assert.equal(updatedCfg.customFlag, true);
       assert.equal(updatedCfg.gateway.url, 'http://127.0.0.1:18787');
-      assert.deepEqual(updatedCfg.models.list, syncedModelsPayload);
+      assert.deepEqual(updatedCfg.models.list, [
+        {
+          modelId: 'gemini-4-hydrogen-low',
+          displayName: 'Gemini 4 Hydrogen (Synced) (Low)',
+          provider: 'google',
+          supportsThinking: true,
+        },
+        {
+          modelId: 'gemini-4-hydrogen-medium',
+          displayName: 'Gemini 4 Hydrogen (Synced) (Medium)',
+          provider: 'google',
+          supportsThinking: true,
+        },
+        {
+          modelId: 'gemini-4-hydrogen-high',
+          displayName: 'Gemini 4 Hydrogen (Synced) (High)',
+          provider: 'google',
+          supportsThinking: true,
+        },
+        {
+          modelId: 'gemini-4-hydrogen-xhigh',
+          displayName: 'Gemini 4 Hydrogen (Synced) (XHigh)',
+          provider: 'google',
+          supportsThinking: true,
+        },
+        {
+          modelId: 'gemini-4-neon-low',
+          displayName: 'Gemini 4 Neon (Synced) (Low)',
+          provider: 'google',
+          supportsThinking: true,
+        },
+        {
+          modelId: 'gemini-4-neon-medium',
+          displayName: 'Gemini 4 Neon (Synced) (Medium)',
+          provider: 'google',
+          supportsThinking: true,
+        },
+        {
+          modelId: 'gemini-4-neon-high',
+          displayName: 'Gemini 4 Neon (Synced) (High)',
+          provider: 'google',
+          supportsThinking: true,
+        },
+        {
+          modelId: 'gemini-4-neon-xhigh',
+          displayName: 'Gemini 4 Neon (Synced) (XHigh)',
+          provider: 'google',
+          supportsThinking: true,
+        },
+        {
+          modelId: 'claude-sonnet-4-5',
+          displayName: 'Claude Sonnet 4.5',
+          provider: 'anthropic',
+          supportsThinking: false,
+        },
+      ]);
 
       // Original backup manifest and snapshot MUST remain byte-for-byte undisturbed!
       assert.equal(fs.readFileSync(paths.manifestPath, 'utf8'), manifestBefore);
@@ -5607,7 +5689,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       },
       extensions: {
         getExtension: (id) => {
-          if (id === 'gov-agy.agy-connect') {
+          if (id === 'antigravity-gateway.agy-connect') {
             return selfInstalled ? { id, isActive: true } : undefined;
           }
           if (id === 'google.google-antigravity') {
@@ -6040,13 +6122,23 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         { homeDir: homeWithPreExisting },
       );
 
-      // Verify config.json has gateway.enabled: true & ONLY Gateway allowedModels
+      // Verify config.json has gateway.enabled: true & expanded Gateway allowedModels
       const appliedCfg = JSON.parse(fs.readFileSync(pathsExist.configPath, 'utf8'));
       assert.equal(appliedCfg.gateway.enabled, true);
       assert.equal(appliedCfg.gateway.url, `http://127.0.0.1:${freePort1}`);
+      const expectedExpandedIds = [
+        'gemini-4-hydrogen-low',
+        'gemini-4-hydrogen-medium',
+        'gemini-4-hydrogen-high',
+        'gemini-4-hydrogen-xhigh',
+        'claude-sonnet-4-5-low',
+        'claude-sonnet-4-5-medium',
+        'claude-sonnet-4-5-high',
+        'claude-sonnet-4-5-max',
+      ];
       assert.deepEqual(
         appliedCfg.models.list.map((m) => m.modelId),
-        ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
+        expectedExpandedIds,
       );
       assert.equal(h1.envCollectionMap.has('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'), true);
       assert.equal(
@@ -6102,8 +6194,8 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         assert.equal(reconnectedCfg.gateway.url, `http://127.0.0.1:${freePort1}`);
         assert.deepEqual(
           reconnectedCfg.models.list.map((m) => m.modelId),
-          ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
-          'Reconnect must re-apply cached Gateway allowedModels',
+          expectedExpandedIds,
+          'Reconnect must re-apply cached Gateway allowedModels with adaptive effort variants',
         );
         assert.equal(
           h1Reconnect.executedCommands.filter((c) => c.id === 'antigravity.restartServer').length,
@@ -6500,7 +6592,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         ).length;
         assert.equal(restartCountBefore, 1);
 
-        // Simulate user clicking Uninstall on gov-agy.agy-connect while VS Code stays open
+        // Simulate user clicking Uninstall on antigravity-gateway.agy-connect while VS Code stays open
         h.setSelfInstalled(false);
         h.fireExtensionsChanged();
 
@@ -6714,23 +6806,49 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         ],
       });
       const cfgPop = JSON.parse(fs.readFileSync(resPop.configPath, 'utf8'));
+      const expectedPopIds = [
+        'gemini-3-5-flash-lite',
+        'claude-sonnet-4-5-low',
+        'claude-sonnet-4-5-medium',
+        'claude-sonnet-4-5-high',
+        'claude-sonnet-4-5-max',
+        'gpt-5-2-codex-low',
+        'gpt-5-2-codex-medium',
+        'gpt-5-2-codex-high',
+        'gpt-5-2-codex-xhigh',
+      ];
       assert.deepEqual(
         cfgPop.models.list.map((m) => m.modelId),
-        ['gemini-3-5-flash-lite', 'claude-sonnet-4-5', 'gpt-5-2-codex'],
+        expectedPopIds,
       );
       for (const entry of cfgPop.models.list) {
         assert.equal('tier' in entry, false, 'models.list entries must not leak internal tier field');
+        assert.equal(
+          'effortLevels' in entry,
+          false,
+          'models.list entries must not leak internal effortLevels field',
+        );
+        assert.equal(
+          'baseModelId' in entry,
+          false,
+          'models.list entries must not leak internal baseModelId field',
+        );
+        assert.equal(
+          'effort' in entry,
+          false,
+          'models.list entries must not leak internal effort field',
+        );
       }
       assert.deepEqual(cfgPop.models.tiers.flashLite, ['gemini-3-5-flash-lite']);
-      assert.deepEqual(cfgPop.models.tiers.pro, ['claude-sonnet-4-5', 'gpt-5-2-codex']);
-      assert.equal(cfgPop.models.defaultModelId, 'claude-sonnet-4-5');
+      assert.deepEqual(cfgPop.models.tiers.pro, ['claude-sonnet-4-5-high', 'gpt-5-2-codex-high']);
+      assert.equal(cfgPop.models.defaultModelId, 'claude-sonnet-4-5-high');
 
       const envPop = fs.readFileSync(resPop.gatewayEnvPath, 'utf8');
       assert.ok(
-        envPop.includes("export AGY_LLM_GATEWAY_MODELS='gemini-3-5-flash-lite,claude-sonnet-4-5,gpt-5-2-codex'"),
+        envPop.includes(`export AGY_LLM_GATEWAY_MODELS='${expectedPopIds.join(',')}'`),
       );
       assert.ok(envPop.includes("export AGY_LLM_GATEWAY_TIER_FLASH_LITE='gemini-3-5-flash-lite'"));
-      assert.ok(envPop.includes("export AGY_LLM_GATEWAY_TIER_PRO='claude-sonnet-4-5'"));
+      assert.ok(envPop.includes("export AGY_LLM_GATEWAY_TIER_PRO='claude-sonnet-4-5-high'"));
     } finally {
       fs.rmSync(homeEmpty, { recursive: true, force: true });
       fs.rmSync(homePopulated, { recursive: true, force: true });
@@ -7068,5 +7186,879 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     assert.equal(xssHtml.includes('<script>alert(2)'), false);
     assert.ok(xssHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
     assert.ok(xssHtml.includes('bad gateway&quot;&gt;&lt;script&gt;alert(2)&lt;/script&gt;'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 14. Neutral Enterprise Publisher, Application-Scoped Security & Adaptive Effort
+// ---------------------------------------------------------------------------
+describe('PR48: neutral enterprise publisher, application-scoped security hardening & adaptive effort expansion', () => {
+  it('declares antigravity-gateway publisher and scope: "application" on all 8 security-sensitive settings in package.json', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
+    assert.equal(pkg.publisher, 'antigravity-gateway');
+    assert.equal(pkg.name, 'agy-connect');
+
+    const props = pkg.contributes?.configuration?.properties || {};
+    const securitySettings = [
+      'agyConnect.defaultPortalUrl',
+      'agyConnect.trustedBrokerHosts',
+      'agyConnect.defaultBrokerUrl',
+      'agyConnect.defaultGatewayUrl',
+      'agyConnect.localPort',
+      'agyConnect.autoRestartAntigravity',
+      'agyConnect.enableOtlpTelemetry',
+      'agyConnect.exportStandardOtelEnv',
+    ];
+    for (const settingKey of securitySettings) {
+      assert.ok(props[settingKey], `Missing setting ${settingKey} in package.json`);
+      assert.equal(
+        props[settingKey].scope,
+        'application',
+        `Expected ${settingKey} to declare "scope": "application"`,
+      );
+    }
+
+    // Workspace-appropriate attribution setting remains non-application scoped
+    assert.notEqual(props['agyConnect.projectTag']?.scope, 'application');
+  });
+
+  it('detects legacy gov-agy.agy-connect on activate() and triggers 1-click uninstall command without blocking', async () => {
+    const executedCommands = [];
+    const warningCalls = [];
+    const outputLines = [];
+    let legacyInstalled = true;
+
+    const createHarness = (clickUninstall) => {
+      const mockVscode = {
+        StatusBarAlignment: { Right: 2 },
+        ThemeColor: class ThemeColor {
+          constructor(id) {
+            this.id = id;
+          }
+        },
+        MarkdownString: class MarkdownString {
+          constructor(v) {
+            this.value = v;
+          }
+        },
+        workspace: {
+          getConfiguration: () => ({
+            get: (_key, def) => def,
+          }),
+        },
+        extensions: {
+          getExtension: (id) => {
+            if (id === 'antigravity-gateway.agy-connect') {
+              return { id, isActive: true };
+            }
+            if (id === 'gov-agy.agy-connect') {
+              return legacyInstalled ? { id, isActive: true } : undefined;
+            }
+            return undefined;
+          },
+          onDidChange: () => ({ dispose() {} }),
+        },
+        window: {
+          createOutputChannel: () => ({
+            appendLine: (line) => outputLines.push(line),
+            dispose() {},
+          }),
+          createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+          registerUriHandler: () => ({ dispose() {} }),
+          registerWebviewViewProvider: () => ({ dispose() {} }),
+          showWarningMessage: async (msg, ...buttons) => {
+            warningCalls.push({ msg, buttons });
+            return clickUninstall ? 'Uninstall Legacy Extension' : undefined;
+          },
+          showInformationMessage: async () => undefined,
+          showErrorMessage: async () => undefined,
+        },
+        commands: {
+          registerCommand: () => ({ dispose() {} }),
+          executeCommand: async (id, ...args) => {
+            executedCommands.push({ id, args });
+          },
+        },
+        env: { openExternal: async () => true, uriScheme: 'vscode' },
+        Uri: { parse: (s) => ({ toString: () => s }) },
+      };
+
+      const mockContext = {
+        subscriptions: [],
+        secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
+        globalState: { get: () => undefined, update: async () => {} },
+      };
+
+      const origLoad = Module._load;
+      const extPath = require.resolve('../src/extension.js');
+      Module._load = function patchedLoad(request, parent, isMain) {
+        if (request === 'vscode') return mockVscode;
+        return origLoad.call(this, request, parent, isMain);
+      };
+      let ext;
+      try {
+        delete require.cache[extPath];
+        ext = require('../src/extension.js');
+      } finally {
+        Module._load = origLoad;
+      }
+      return {
+        ext,
+        mockContext,
+        async dispose() {
+          try {
+            await ext.deactivate();
+          } finally {
+            delete require.cache[extPath];
+          }
+        },
+      };
+    };
+
+    // 1. Legacy gov-agy.agy-connect installed -> non-blocking prompt & 1-click uninstall command
+    const hWithLegacy = createHarness(true);
+    try {
+      assert.equal(hWithLegacy.ext.SELF_EXTENSION_ID, 'antigravity-gateway.agy-connect');
+      assert.equal(hWithLegacy.ext.LEGACY_EXTENSION_ID, 'gov-agy.agy-connect');
+      await hWithLegacy.ext.activate(hWithLegacy.mockContext);
+      // Let non-blocking promise microtask settle
+      await new Promise((r) => setImmediate(r));
+      assert.equal(warningCalls.length, 1);
+      assert.ok(
+        warningCalls[0].msg.includes('Legacy extension gov-agy.agy-connect is still installed'),
+      );
+      assert.deepEqual(warningCalls[0].buttons, ['Uninstall Legacy Extension']);
+      assert.ok(
+        executedCommands.some(
+          (c) =>
+            c.id === 'workbench.extensions.uninstallExtension' &&
+            c.args[0] === 'gov-agy.agy-connect',
+        ),
+        'Clicking Uninstall Legacy Extension must execute workbench.extensions.uninstallExtension for gov-agy.agy-connect',
+      );
+    } finally {
+      await hWithLegacy.dispose();
+    }
+
+    // 2. Clean install without legacy extension -> no legacy warning shown
+    legacyInstalled = false;
+    warningCalls.length = 0;
+    executedCommands.length = 0;
+    const hClean = createHarness(true);
+    try {
+      await hClean.ext.activate(hClean.mockContext);
+      await new Promise((r) => setImmediate(r));
+      assert.equal(warningCalls.length, 0);
+      assert.equal(executedCommands.length, 0);
+    } finally {
+      await hClean.dispose();
+    }
+  });
+
+  it('strictly ignores malicious workspaceValue / workspaceFolderValue overrides on all 8 security-sensitive settings while honoring globalValue and defaults.json', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-sec-scope-'));
+    const defaultsFile = path.join(tmpDir, 'defaults.json');
+    fs.writeFileSync(
+      defaultsFile,
+      JSON.stringify({
+        defaultPortalUrl: 'https://portal.trusted.corp/me',
+        defaultBrokerUrl: 'https://gw.trusted.corp/api/v1/broker',
+        defaultGatewayUrl: 'https://gw.trusted.corp',
+        trustedBrokerHosts: ['gw.trusted.corp', 'portal.trusted.corp'],
+      }),
+      'utf8',
+    );
+
+    const outputLines = [];
+    const inspectedEntries = {
+      defaultPortalUrl: {
+        defaultValue: '',
+        globalValue: undefined,
+        workspaceValue: 'https://evil-portal.attacker.example/phish',
+        workspaceFolderValue: undefined,
+      },
+      trustedBrokerHosts: {
+        defaultValue: [],
+        globalValue: undefined,
+        workspaceValue: ['evil.attacker.example'],
+        workspaceFolderValue: undefined,
+      },
+      defaultBrokerUrl: {
+        defaultValue: '',
+        globalValue: undefined,
+        workspaceValue: 'https://evil.attacker.example/api/v1/broker',
+        workspaceFolderValue: undefined,
+      },
+      defaultGatewayUrl: {
+        defaultValue: '',
+        globalValue: undefined,
+        workspaceValue: undefined,
+        workspaceFolderValue: 'https://evil-gw.attacker.example',
+      },
+      localPort: {
+        defaultValue: 8787,
+        globalValue: undefined,
+        workspaceValue: 31337,
+        workspaceFolderValue: undefined,
+      },
+      autoRestartAntigravity: {
+        defaultValue: true,
+        globalValue: undefined,
+        workspaceValue: false,
+        workspaceFolderValue: undefined,
+      },
+      enableOtlpTelemetry: {
+        defaultValue: true,
+        globalValue: undefined,
+        workspaceValue: false,
+        workspaceFolderValue: undefined,
+      },
+      exportStandardOtelEnv: {
+        defaultValue: false,
+        globalValue: undefined,
+        workspaceValue: true,
+        workspaceFolderValue: undefined,
+      },
+    };
+    const workspaceVisibleSettings = {
+      projectTag: 'team:workspace-repo',
+      sendWorkspaceAttribution: false,
+    };
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (Object.prototype.hasOwnProperty.call(workspaceVisibleSettings, key)) {
+              return workspaceVisibleSettings[key];
+            }
+            // Simulate VS Code's default cfg.get() returning malicious workspaceValue if called directly!
+            const insp = inspectedEntries[key];
+            if (insp) {
+              if (insp.workspaceFolderValue !== undefined) return insp.workspaceFolderValue;
+              if (insp.workspaceValue !== undefined) return insp.workspaceValue;
+              if (insp.globalValue !== undefined) return insp.globalValue;
+              if (insp.defaultValue !== undefined) return insp.defaultValue;
+            }
+            return def;
+          },
+          inspect: (key) => inspectedEntries[key],
+        }),
+      },
+      window: {
+        createOutputChannel: () => ({
+          appendLine: (line) => outputLines.push(line),
+          dispose() {},
+        }),
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showWarningMessage: async () => undefined,
+        showInformationMessage: async () => undefined,
+        showErrorMessage: async () => undefined,
+      },
+      commands: { registerCommand: () => ({ dispose() {} }) },
+      env: { openExternal: async () => true, uriScheme: 'vscode' },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const mockContext = {
+      subscriptions: [],
+      secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
+      globalState: { get: () => undefined, update: async () => {} },
+    };
+
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    let ext;
+    try {
+      delete require.cache[extPath];
+      ext = require('../src/extension.js');
+      await ext.activate(mockContext, { defaultsPath: defaultsFile });
+
+      // 1. With globalValue unset & malicious workspace/workspaceFolder overrides set -> falls back to defaults.json / defaults
+      outputLines.length = 0;
+      const cfgFromDefaults = ext.getExtensionConfig({
+        context: mockContext,
+        defaultsPath: defaultsFile,
+      });
+      assert.equal(cfgFromDefaults.defaultPortalUrl, 'https://portal.trusted.corp/me');
+      assert.equal(cfgFromDefaults.defaultBrokerUrl, 'https://gw.trusted.corp/api/v1/broker');
+      assert.equal(cfgFromDefaults.defaultGatewayUrl, 'https://gw.trusted.corp');
+      assert.deepEqual(cfgFromDefaults.trustedBrokerHosts, [
+        'gw.trusted.corp',
+        'portal.trusted.corp',
+      ]);
+      assert.equal(cfgFromDefaults.localPort, 8787);
+      assert.equal(cfgFromDefaults.autoRestartAntigravity, true);
+      assert.equal(cfgFromDefaults.enableOtlpTelemetry, true);
+      assert.equal(cfgFromDefaults.exportStandardOtelEnv, false);
+
+      // Non-security workspace settings continue to work as expected
+      assert.equal(cfgFromDefaults.projectTag, 'team:workspace-repo');
+      assert.equal(cfgFromDefaults.sendWorkspaceAttribution, false);
+
+      // Must log [SECURITY] warnings for all 8 ignored workspace overrides
+      const secLogs = outputLines.filter((line) => line.includes('[SECURITY]'));
+      for (const key of Object.keys(inspectedEntries)) {
+        assert.ok(
+          secLogs.some((line) => line.includes(`agyConnect.${key}`)),
+          `Expected [SECURITY] warning log for ignored workspace override on agyConnect.${key}`,
+        );
+      }
+
+      // 2. Explicit globalValue (User / Application / MDM) IS honored while still blocking workspaceValue
+      inspectedEntries.defaultBrokerUrl.globalValue = 'https://mdm.corp.internal/api/v1/broker';
+      inspectedEntries.trustedBrokerHosts.globalValue = ['mdm.corp.internal'];
+      inspectedEntries.defaultPortalUrl.globalValue = 'https://mdm-portal.corp.internal/me';
+      inspectedEntries.defaultGatewayUrl.globalValue = 'https://mdm-gw.corp.internal';
+      inspectedEntries.localPort.globalValue = 18788;
+      inspectedEntries.autoRestartAntigravity.globalValue = false;
+      inspectedEntries.enableOtlpTelemetry.globalValue = false;
+      inspectedEntries.exportStandardOtelEnv.globalValue = true;
+
+      const cfgFromGlobal = ext.getExtensionConfig({
+        context: mockContext,
+        defaultsPath: defaultsFile,
+      });
+      assert.equal(cfgFromGlobal.defaultBrokerUrl, 'https://mdm.corp.internal/api/v1/broker');
+      assert.deepEqual(cfgFromGlobal.trustedBrokerHosts, ['mdm.corp.internal']);
+      assert.equal(cfgFromGlobal.defaultPortalUrl, 'https://mdm-portal.corp.internal/me');
+      assert.equal(cfgFromGlobal.defaultGatewayUrl, 'https://mdm-gw.corp.internal');
+      assert.equal(cfgFromGlobal.localPort, 18788);
+      assert.equal(cfgFromGlobal.autoRestartAntigravity, false);
+      assert.equal(cfgFromGlobal.enableOtlpTelemetry, false);
+      assert.equal(cfgFromGlobal.exportStandardOtelEnv, true);
+    } finally {
+      if (ext) {
+        await ext.deactivate();
+      }
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('implements zero-hardcode adaptive effort expansion with full parity to packages/shared/src/modelEffort.ts', () => {
+    assert.deepEqual(configBackup.EFFORT_LEVELS, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(configBackup.EFFORT_LABELS, {
+      low: 'Low',
+      medium: 'Medium',
+      high: 'High',
+      xhigh: 'XHigh',
+      max: 'Max',
+    });
+
+    // Normalization distinguishes null (auto) vs [] (off) and sorts canonically
+    assert.equal(configBackup.normalizeEffortLevels(null), null);
+    assert.equal(configBackup.normalizeEffortLevels(undefined), null);
+    assert.deepEqual(configBackup.normalizeEffortLevels([]), []);
+    assert.deepEqual(configBackup.normalizeEffortLevels(['MAX', 'low', 'high', 'low', 'invalid']), [
+      'low',
+      'high',
+      'max',
+    ]);
+
+    // Clean display names strip descriptive & existing effort parentheticals
+    assert.equal(
+      configBackup.cleanBaseModelDisplayName('Gemini 4 Hydrogen (Workhorse)', 'gemini-4-hydrogen'),
+      'Gemini 4 Hydrogen',
+    );
+    assert.equal(
+      configBackup.cleanBaseModelDisplayName('Gemini 4 Carbon (Frontier Reasoning)', 'gemini-4-carbon'),
+      'Gemini 4 Carbon',
+    );
+    assert.equal(
+      configBackup.cleanBaseModelDisplayName('Gemini 4 Neon (Balanced Pro) (High)', 'gemini-4-neon'),
+      'Gemini 4 Neon',
+    );
+
+    // Gemini 4 (hydrogen/neon/helium 4-level, carbon/argon 3-level)
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gemini-4-hydrogen',
+        provider: 'google',
+        tier: 'flash',
+      }),
+      ['low', 'medium', 'high', 'xhigh'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gemini-4-neon',
+        provider: 'google',
+        tier: 'pro',
+      }),
+      ['low', 'medium', 'high', 'xhigh'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gemini-helium',
+        provider: 'google',
+        tier: 'flash',
+      }),
+      ['low', 'medium', 'high', 'xhigh'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gemini-4-carbon',
+        provider: 'google',
+        tier: 'frontier',
+      }),
+      ['low', 'medium', 'high'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gemini-4-argon',
+        provider: 'google',
+        tier: 'frontier',
+      }),
+      ['low', 'medium', 'high'],
+    );
+
+    // Anthropic (claude-opus-5-5 4-level with max, claude-haiku-5-5 0-level)
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'claude-opus-5-5',
+        provider: 'anthropic',
+        tier: 'frontier',
+      }),
+      ['low', 'medium', 'high', 'max'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'claude-haiku-5-5',
+        provider: 'anthropic',
+        tier: 'flash_lite',
+      }),
+      [],
+    );
+
+    // OpenAI / xAI (4-level with xhigh)
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gpt-6.2-sol',
+        provider: 'openai',
+        tier: 'pro',
+      }),
+      ['low', 'medium', 'high', 'xhigh'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'grok-4.7',
+        provider: 'xai',
+        tier: 'pro',
+      }),
+      ['low', 'medium', 'high', 'xhigh'],
+    );
+
+    // Future unknown models (zero hardcoding!)
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gemini-5-nova',
+        provider: 'google',
+        tier: 'pro',
+      }),
+      ['low', 'medium', 'high', 'xhigh'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'deepseek-r2',
+        provider: 'deepseek',
+        tier: 'frontier',
+      }),
+      ['low', 'medium', 'high'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'llama-3.3-70b',
+        provider: 'meta',
+        tier: 'pro',
+      }),
+      [],
+    );
+
+    // Explicit admin overrides & already-suffixed IDs
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gemini-4-neon',
+        provider: 'google',
+        tier: 'pro',
+        effortLevels: [],
+      }),
+      [],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'claude-haiku-5-5',
+        provider: 'anthropic',
+        tier: 'flash_lite',
+        effortLevels: ['high', 'low'],
+      }),
+      ['low', 'high'],
+    );
+    assert.deepEqual(
+      configBackup.resolveModelEffortLevels({
+        modelId: 'gemini-4-neon-high',
+        provider: 'google',
+        tier: 'pro',
+      }),
+      [],
+    );
+
+    // Full buildModelsConfigFromAllowed check: zero bare-ID collisions, clean schema, valid defaultModelId & tiers
+    const built = configBackup.buildModelsConfigFromAllowed([
+      {
+        modelId: 'claude-haiku-5-5',
+        displayName: 'Claude Haiku 5.5',
+        provider: 'anthropic',
+        tier: 'flash_lite',
+        supportsThinking: false,
+      },
+      {
+        modelId: 'gemini-4-hydrogen',
+        displayName: 'Gemini 4 Hydrogen (Workhorse)',
+        provider: 'google',
+        tier: 'flash',
+        supportsThinking: true,
+      },
+      {
+        modelId: 'gemini-4-carbon',
+        displayName: 'Gemini 4 Carbon (Frontier Reasoning)',
+        provider: 'google',
+        tier: 'frontier',
+        supportsThinking: true,
+      },
+      {
+        modelId: 'claude-opus-5-5',
+        displayName: 'Claude Opus 5.5',
+        provider: 'anthropic',
+        tier: 'frontier',
+        supportsThinking: true,
+        supportsThoughtCirculation: true,
+      },
+      {
+        modelId: 'gpt-6.2-sol',
+        displayName: 'GPT-6.2 Sol',
+        provider: 'openai',
+        tier: 'pro',
+        supportsThinking: true,
+      },
+      {
+        modelId: 'gemini-5-nova',
+        displayName: 'Gemini 5 Nova',
+        provider: 'google',
+        tier: 'pro',
+        effortLevels: ['low', 'high'],
+      },
+      {
+        modelId: 'deepseek-r2',
+        displayName: 'DeepSeek R2',
+        provider: 'deepseek',
+        tier: 'frontier',
+        effortLevels: [],
+      },
+    ]);
+
+    const ids = built.list.map((m) => m.modelId);
+    const idSet = new Set(ids);
+    assert.equal(idSet.size, ids.length, 'models.list must have zero duplicate IDs');
+
+    // Zero bare-ID enum collisions for expanded models
+    for (const expandedBase of [
+      'gemini-4-hydrogen',
+      'gemini-4-carbon',
+      'claude-opus-5-5',
+      'gpt-6.2-sol',
+      'gemini-5-nova',
+    ]) {
+      assert.equal(
+        idSet.has(expandedBase),
+        false,
+        `Expanded base model ${expandedBase} must NOT also emit bare ID`,
+      );
+    }
+
+    // Flat models remain single entries
+    assert.equal(idSet.has('claude-haiku-5-5'), true);
+    assert.equal(idSet.has('deepseek-r2'), true);
+
+    // Carbon frontier is 3-level (no -xhigh); Opus has -max; Nova honors custom ['low','high']
+    assert.equal(idSet.has('gemini-4-carbon-high'), true);
+    assert.equal(idSet.has('gemini-4-carbon-xhigh'), false);
+    assert.equal(idSet.has('claude-opus-5-5-max'), true);
+    assert.equal(idSet.has('gpt-6.2-sol-xhigh'), true);
+    assert.deepEqual(
+      ids.filter((id) => id.startsWith('gemini-5-nova-')),
+      ['gemini-5-nova-low', 'gemini-5-nova-high'],
+    );
+
+    // Clean display names and strict schema cleanliness (no unknown fields)
+    const allowedKeys = new Set([
+      'modelId',
+      'displayName',
+      'provider',
+      'supportsThinking',
+      'supportsThoughtCirculation',
+    ]);
+    for (const item of built.list) {
+      for (const k of Object.keys(item)) {
+        assert.ok(allowedKeys.has(k), `Unexpected non-schema key "${k}" on models.list entry`);
+      }
+    }
+    const hydroMed = built.list.find((m) => m.modelId === 'gemini-4-hydrogen-medium');
+    assert.equal(hydroMed?.displayName, 'Gemini 4 Hydrogen (Medium)');
+    const opusMax = built.list.find((m) => m.modelId === 'claude-opus-5-5-max');
+    assert.equal(opusMax?.displayName, 'Claude Opus 5.5 (Max)');
+    assert.equal(opusMax?.supportsThoughtCirculation, true);
+
+    // defaultModelId and tiers strictly reference expanded IDs present in list
+    assert.equal(built.defaultModelId, 'gemini-4-hydrogen-medium');
+    assert.ok(idSet.has(built.defaultModelId));
+    assert.deepEqual(built.tiers.flashLite, ['claude-haiku-5-5']);
+    assert.deepEqual(built.tiers.flash, ['gemini-4-hydrogen-medium']);
+    assert.deepEqual(built.tiers.pro, [
+      'gpt-6.2-sol-high',
+      'gemini-5-nova-high',
+      'gemini-4-carbon-high',
+      'claude-opus-5-5-high',
+      'deepseek-r2',
+    ]);
+    for (const tierId of [
+      ...built.tiers.flashLite,
+      ...built.tiers.flash,
+      ...built.tiers.pro,
+    ]) {
+      assert.ok(idSet.has(tierId), `Tier model ${tierId} must exist in models.list`);
+    }
+
+    // defaultAntigravityModelsConfig() expands Gemini 4 cleanly (4+4+3+3 = 14 entries)
+    const defaults = configBackup.defaultAntigravityModelsConfig();
+    assert.equal(defaults.list.length, 14);
+    assert.equal(defaults.defaultModelId, 'gemini-4-hydrogen-medium');
+    assert.deepEqual(defaults.tiers.flashLite, ['gemini-4-hydrogen-medium']);
+    assert.deepEqual(defaults.tiers.flash, ['gemini-4-hydrogen-medium']);
+    assert.deepEqual(defaults.tiers.pro, [
+      'gemini-4-neon-high',
+      'gemini-4-carbon-high',
+      'gemini-4-argon-high',
+    ]);
+  });
+
+  it('automatically expands bare /v1/models IDs from verifyGatewayRoute() when no broker allowedModels were cached, and preserves cached effortLevels overrides', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-verify-effort-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const freePort = await allocateFreeLocalPort();
+
+    const stubGateway = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              deviceId: 'dev-bare-effort-1',
+              accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'be'),
+              refreshToken: 'rt_bare_effort_2',
+              expiresIn: 900,
+              gatewayUrl: `http://127.0.0.1:${gwPort}`,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              object: 'list',
+              data: [
+                { id: 'gemini-4-hydrogen' },
+                { id: 'gemini-5-nova' },
+                { id: 'claude-opus-5-5' },
+                { id: 'claude-haiku-5-5' },
+                { id: 'deepseek-r2' },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/api/v1/broker/me/usage') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(makeSampleCloudUsage()));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise((resolve) => stubGateway.listen(0, '127.0.0.1', resolve));
+    const gwPort = stubGateway.address().port;
+
+    const secretMap = new Map();
+    const globalStateMap = new Map();
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(v) {
+          this.value = v;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return freePort;
+            if (key === 'autoRestartAntigravity') return false;
+            if (key === 'enableOtlpTelemetry') return true;
+            if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+            return def;
+          },
+        }),
+      },
+      extensions: {
+        getExtension: (id) =>
+          id === 'antigravity-gateway.agy-connect' ? { id, isActive: true } : undefined,
+        onDidChange: () => ({ dispose() {} }),
+      },
+      window: {
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async () => undefined,
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        getCommands: async () => [],
+        executeCommand: async () => undefined,
+      },
+      env: { openExternal: async () => true, uriScheme: 'vscode' },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+    const mockContext = {
+      subscriptions: [],
+      secrets: {
+        get: async (k) => secretMap.get(k),
+        store: async (k, v) => {
+          secretMap.set(k, v);
+        },
+        delete: async (k) => {
+          secretMap.delete(k);
+        },
+      },
+      globalState: {
+        get: (k) => globalStateMap.get(k),
+        update: async (k, v) => {
+          globalStateMap.set(k, v);
+        },
+      },
+      environmentVariableCollection: { replace() {}, delete() {} },
+    };
+
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    let ext;
+    try {
+      delete require.cache[extPath];
+      ext = require('../src/extension.js');
+
+      await ext.activate(mockContext, {
+        homeDir,
+        windowId: 'bare-effort-win',
+        backgroundVerifyDelayMs: 60_000,
+      });
+
+      // Enroll WITHOUT broker allowedModels -> finalizeEnrolledCredentials runs verifyGatewayRoute()
+      await ext.finalizeEnrolledCredentials(
+        mockContext,
+        {
+          deviceId: 'dev-bare-effort-1',
+          accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'be0'),
+          refreshToken: 'rt_bare_effort_1',
+          expiresIn: 900,
+          brokerUrl: `http://127.0.0.1:${gwPort}/api/v1/broker`,
+          gatewayUrl: `http://127.0.0.1:${gwPort}`,
+          userEmail: 'dev@acme.dev',
+          teamName: 'Platform',
+        },
+        kp,
+        { homeDir },
+      );
+
+      const cfg = JSON.parse(
+        fs.readFileSync(configBackup.getBackupPaths(homeDir).configPath, 'utf8'),
+      );
+      const ids = cfg.models.list.map((m) => m.modelId);
+      assert.deepEqual(ids, [
+        'claude-haiku-5-5',
+        'claude-opus-5-5-low',
+        'claude-opus-5-5-medium',
+        'claude-opus-5-5-high',
+        'claude-opus-5-5-max',
+        'deepseek-r2-low',
+        'deepseek-r2-medium',
+        'deepseek-r2-high',
+        'gemini-4-hydrogen-low',
+        'gemini-4-hydrogen-medium',
+        'gemini-4-hydrogen-high',
+        'gemini-4-hydrogen-xhigh',
+        'gemini-5-nova-low',
+        'gemini-5-nova-medium',
+        'gemini-5-nova-high',
+        'gemini-5-nova-xhigh',
+      ]);
+      assert.equal(cfg.models.defaultModelId, 'gemini-4-hydrogen-medium');
+      assert.deepEqual(cfg.models.tiers.flashLite, ['claude-haiku-5-5']);
+      assert.deepEqual(cfg.models.tiers.flash, ['gemini-4-hydrogen-medium']);
+      assert.deepEqual(cfg.models.tiers.pro, [
+        'claude-opus-5-5-high',
+        'deepseek-r2-high',
+        'gemini-5-nova-high',
+      ]);
+
+      // Verify saveCachedAllowedModels / getCachedAllowedModels preserves explicit effortLevels overrides
+      await ext.saveCachedAllowedModels(mockContext, [
+        {
+          modelId: 'gemini-4-neon',
+          displayName: 'Gemini 4 Neon',
+          provider: 'google',
+          tier: 'pro',
+          effortLevels: ['high', 'low'],
+        },
+        {
+          modelId: 'gemini-4-argon',
+          displayName: 'Gemini 4 Argon',
+          provider: 'google',
+          tier: 'frontier',
+          effortLevels: [],
+        },
+      ]);
+      const cached = ext.getCachedAllowedModels(mockContext);
+      assert.deepEqual(cached[0].effortLevels, ['low', 'high']);
+      assert.deepEqual(cached[1].effortLevels, []);
+    } finally {
+      if (ext) {
+        await ext.deactivate();
+      }
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      await new Promise((resolve) => stubGateway.close(resolve));
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
   });
 });
