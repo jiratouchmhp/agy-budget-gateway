@@ -2708,7 +2708,7 @@ export const OpsSettingsSchema = z.object({
   autoDowngradeEnabled: z.boolean(),
   defaultDowngradeModelId: z.string().nullable().optional().default(null),
   defaultFallbackModelIds: z.array(z.string()).max(16).optional().default([]),
-  allowPhase1StaticKeys: z.boolean().default(true),
+  allowPhase1StaticKeys: z.boolean().default(false),
   allowManagedVaultApiKeys: z.boolean().optional().default(true),
   allowPrivateVpcEndpoints: z.boolean().optional().default(false),
   allowedPrivateEndpointHosts: AllowedPrivateEndpointHostsSchema.optional().default([]),
@@ -2725,12 +2725,12 @@ export const OpsSettingsSchema = z.object({
   deploymentProfile: DeploymentProfileSchema.optional().default('enterprise'),
   zeroExposureBrokerEnabled: z.boolean().optional().default(true),
   brokerAccessTokenTtlSeconds: z.number().int().min(300).max(3600).optional().default(900),
-  brokerRefreshTokenTtlDays: z.number().int().min(1).max(90).optional().default(30),
+  brokerRefreshTokenTtlDays: z.number().int().min(1).max(90).optional().default(14),
   maxDevicesPerUser: z.number().int().min(1).max(10).optional().default(2),
   enforceAntigravityClientOnly: z.boolean().optional().default(false),
   requireCitizenIdDedup: z.boolean().optional().default(false),
   distIdeExtensionEnabled: z.boolean().optional().default(true),
-  distDesktopInstallerEnabled: z.boolean().optional().default(true),
+  distDesktopInstallerEnabled: z.boolean().optional().default(false),
   distMdmKitsEnabled: z.boolean().optional().default(true),
   distBrowserWorkspaceEnabled: z.boolean().optional().default(false),
   allowPipeToShellInstallers: z.boolean().optional().default(false),
@@ -4919,6 +4919,21 @@ export const BrokerDeviceApproveInputSchema = z
     message: 'Either enrollmentId or userCode is required',
   });
 
+export const PendingDeviceEnrollmentInfoSchema = z.object({
+  enrollmentId: z.string().min(1),
+  deviceName: z.string().min(1),
+  os: z.string().min(1),
+  arch: z.string().min(1),
+  clientVersion: z.string(),
+  requestIpPrefix: z.string().nullable(),
+  approverIpPrefix: z.string().nullable().optional(),
+  ipPrefixMismatch: z.boolean().optional(),
+  createdAt: z.string().min(1),
+  expiresAt: z.string().min(1),
+});
+
+export const PendingDeviceEnrollmentResponseSchema = PendingDeviceEnrollmentInfoSchema;
+
 export const BrokerDeviceCompleteInputSchema = z.object({
   enrollmentId: z.string().trim().min(1).max(128),
   exchangeCode: z.string().trim().min(8).max(256),
@@ -5176,7 +5191,31 @@ export const SetupManifestResponseSchema = z.object({
   gatewayUrl: z.string().min(1),
   controlPlaneUrl: z.string().min(1),
   checksumsUrl: z.string().min(1),
+  extensionVersion: z.string().trim().min(1).max(64).optional(),
+  extensionBuildHash: z.string().trim().min(1).max(128).nullable().optional(),
+  minClientVersion: z.string().trim().min(1).max(64).nullable().optional(),
+  vsixSha256: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{64}$/i, 'vsixSha256 must be a 64-character hex SHA-256 digest')
+    .nullable()
+    .optional(),
+  autoUpdateSupported: z.boolean().optional(),
   artifacts: z.array(SetupManifestArtifactSchema),
+});
+
+export const MdmBundleModeSchema = z.enum(['extension_only', 'broker', 'mtls', 'direct_paygo']);
+
+export const MdmBundleResponseSchema = z.object({
+  os: z.enum(['macos', 'windows', 'linux']),
+  mode: MdmBundleModeSchema,
+  generatedAt: z.string().min(1),
+  adminSettingsJson: z.string(),
+  installScriptFilename: z.string().min(1),
+  installScriptContent: z.string(),
+  detectOrServiceFilename: z.string().min(1).optional(),
+  detectOrServiceContent: z.string().optional(),
+  notes: z.array(z.string()),
 });
 
 // ---------------------------------------------------------------------------

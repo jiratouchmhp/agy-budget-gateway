@@ -587,7 +587,7 @@ describe('Track 4 — Identity & Access (/access/*) and Settings/Installers UX c
   it('renders expanded and compact DeviceOnboardingCard states with channel, posture, and RBAC-gated actions', () => {
     stubBrowserLocation('/access/devices');
     expect(formatPrimaryChannelLabel('ide_extension')).toBe('IDE extension');
-    expect(formatPrimaryChannelLabel('desktop_installer')).toBe('Desktop installer');
+    expect(formatPrimaryChannelLabel('desktop_installer')).toBe('IDE extension');
 
     const emptyHtml = renderToStaticMarkup(
       createElement(
@@ -605,10 +605,11 @@ describe('Track 4 — Identity & Access (/access/*) and Settings/Installers UX c
     expect(emptyHtml).toContain('access-devices-onboarding-card');
     expect(emptyHtml).toContain('IDE extension');
     expect(emptyHtml).toContain('Short-lived device tokens');
-    expect(emptyHtml).toContain('Share /me');
+    expect(emptyHtml).toContain('Share /connect');
+    expect(emptyHtml).toContain('pre-configured .vsix extension');
     expect(emptyHtml).toContain('Connect this device');
     expect(emptyHtml).toContain('Copy user setup link');
-    expect(emptyHtml).toContain('Configure installers &amp; MDM');
+    expect(emptyHtml).toContain('Configure extension &amp; MDM');
     expect(emptyHtml).toContain('href="/settings/distribution"');
 
     const compactNoInstallersHtml = renderToStaticMarkup(
@@ -617,7 +618,7 @@ describe('Track 4 — Identity & Access (/access/*) and Settings/Installers UX c
         null,
         createElement(DeviceOnboardingCard, {
           empty: false,
-          channel: 'desktop_installer',
+          channel: 'ide_extension',
           canSeeInstallers: false,
           copied: false,
           onCopySetupLink: () => {},
@@ -625,7 +626,7 @@ describe('Track 4 — Identity & Access (/access/*) and Settings/Installers UX c
       ),
     );
     expect(compactNoInstallersHtml).toContain('access-devices-onboarding-card');
-    expect(compactNoInstallersHtml).toContain('Desktop installer');
+    expect(compactNoInstallersHtml).toContain('IDE extension');
     expect(compactNoInstallersHtml).toContain('Copy user setup link');
     expect(compactNoInstallersHtml).toContain('btn-devices-onboarding-toggle');
     expect(compactNoInstallersHtml).not.toContain('btn-devices-configure-installers');

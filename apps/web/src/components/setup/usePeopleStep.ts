@@ -63,16 +63,12 @@ export function usePeopleStep({
   const [finishing, setFinishing] = useState(false);
 
   const local = isStandaloneProvider(signIn.activeProvider);
-  const citizen = signIn.deploymentProfile === 'government_citizen';
 
   function load(res: OnboardingStatusResponse) {
     const ops = res.opsSettings;
     if (!ops) return;
-    setLaptopApp(ops.primaryDistributionChannel === 'desktop_installer' ? 'desktop_installer' : 'ide_extension');
-    const profile = ops.deploymentProfile ?? res.capabilities?.deploymentProfile ?? 'enterprise';
-    if (profile === 'government_citizen') setLaptopSignIn('zero_exposure');
-    else if (ops.allowPhase1StaticKeys === false) setLaptopSignIn(res.capabilities?.mtlsEnabled ? 'mtls' : 'zero_exposure');
-    else setLaptopSignIn('phase1');
+    setLaptopApp('ide_extension');
+    setLaptopSignIn('zero_exposure');
   }
 
   const loadPeople = useCallback(async () => {
@@ -206,11 +202,16 @@ export function usePeopleStep({
         setRows([]);
       }
       await updateOpsSettings({
-        primaryDistributionChannel: laptopApp,
+        primaryDistributionChannel: 'ide_extension',
+        distIdeExtensionEnabled: true,
+        distDesktopInstallerEnabled: false,
+        distBrowserWorkspaceEnabled: false,
+        allowPipeToShellInstallers: false,
+        allowPhase1StaticKeys: false,
         deploymentProfile: signIn.deploymentProfile,
       });
       const payload: ExtendedCompleteInput = {
-        allowPhase1StaticKeys: !citizen && laptopSignIn === 'phase1',
+        allowPhase1StaticKeys: false,
         deploymentProfile: signIn.deploymentProfile,
         ...(signIn.activeProvider === 'generic_oidc' ? oidcClaims(signIn) : {}),
         ...(!local && canRetirePassword ? { retireBootstrapAdmin: retirePassword } : {}),

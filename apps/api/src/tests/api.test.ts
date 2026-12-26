@@ -740,6 +740,14 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     );
     expect(meBody.setupSnippets.curlTest).toContain('/v1beta/models/gemini-4-hydrogen:streamGenerateContent');
 
+    // Explicitly enable legacy Phase 1 static keys for this backward-compatibility test
+    const enableStaticKeysRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/ops/settings',
+      payload: { allowPhase1StaticKeys: true },
+    });
+    expect(enableStaticKeysRes.statusCode).toBe(200);
+
     // Phase 1: Issue personal 30d virtual key
     const issueRes = await app.inject({
       method: 'POST',
@@ -872,6 +880,14 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
   });
 
   it('enforces validation, atomic top-up decisions, suspension key revocation, unique default aliases, and SSRF guards', async () => {
+    // Explicitly enable legacy Phase 1 static keys for alias & suspension revocation checks
+    const enableStaticRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/ops/settings',
+      payload: { allowPhase1StaticKeys: true },
+    });
+    expect(enableStaticRes.statusCode).toBe(200);
+
     // 1. Default Phase 1 key aliases include unique suffix so same-day re-issuance never collides
     const k1Res = await app.inject({
       method: 'POST',

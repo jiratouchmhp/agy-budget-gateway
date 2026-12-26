@@ -1357,7 +1357,7 @@ export interface OpsSettings {
   zeroExposureBrokerEnabled?: boolean;
   /** Short-lived broker access token TTL in seconds (default 900, range 300–3600). */
   brokerAccessTokenTtlSeconds?: number;
-  /** Rotating device refresh token TTL in days (default 30, range 1–90). */
+  /** Rotating device refresh token TTL in days (default 14, range 1–90). */
   brokerRefreshTokenTtlDays?: number;
   /** Maximum active enrolled devices allowed per user/citizen (default 2, range 1–10). */
   maxDevicesPerUser?: number;
@@ -4365,6 +4365,23 @@ export interface PaginatedDevicesResponse {
   totalPages: number;
 }
 
+export interface PendingDeviceEnrollmentInfo {
+  enrollmentId: string;
+  deviceName: string;
+  os: string;
+  arch: string;
+  clientVersion: string;
+  requestIpPrefix: string | null;
+  /** Network prefix observed for the approving browser session (anti-phishing comparison). */
+  approverIpPrefix?: string | null;
+  /** True when the requesting workstation and approving browser come from different IP prefixes. */
+  ipPrefixMismatch?: boolean;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export type PendingDeviceEnrollmentResponse = PendingDeviceEnrollmentInfo;
+
 export type PartnerVerificationMethod = 'jwks_url' | 'public_key_pem' | 'hmac_secret';
 
 export interface PartnerFederationConfig {
@@ -4697,6 +4714,16 @@ export interface SetupManifestResponse {
   gatewayUrl: string;
   controlPlaneUrl: string;
   checksumsUrl: string;
+  /** Semantic version of the hosted Antigravity Connect IDE extension (.vsix). */
+  extensionVersion?: string;
+  /** Build/stamp hash identifying the hosted extension package for in-IDE auto-update checks. */
+  extensionBuildHash?: string | null;
+  /** Minimum supported extension/client semantic version enforced by Org Admin policy. */
+  minClientVersion?: string | null;
+  /** Hex-encoded SHA-256 digest of the stamped .vsix artifact for cryptographic update verification. */
+  vsixSha256?: string | null;
+  /** True when the hosted .vsix supports cryptographically verified in-IDE auto-updates. */
+  autoUpdateSupported?: boolean;
   artifacts: SetupManifestArtifact[];
 }
 
@@ -4808,9 +4835,11 @@ export interface PortalMeResponse {
   };
 }
 
+export type MdmBundleMode = 'extension_only' | 'broker' | 'mtls' | 'direct_paygo';
+
 export interface MdmBundleResponse {
   os: 'macos' | 'windows' | 'linux';
-  mode: 'mtls' | 'broker' | 'direct_paygo';
+  mode: MdmBundleMode;
   generatedAt: string;
   adminSettingsJson: string;
   installScriptFilename: string;

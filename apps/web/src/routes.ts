@@ -105,7 +105,7 @@ export const PAGES: Record<PageId, PageSpec> = {
       { id: 'general', label: 'General' },
       { id: 'notifications', label: 'Notifications' },
       { id: 'workstations', label: 'Workstations' },
-      { id: 'distribution', label: 'Installers' },
+      { id: 'distribution', label: 'Extension' },
       { id: 'data', label: 'Usage data' },
     ],
   },
@@ -521,6 +521,10 @@ export interface AccessContext {
   canTestModels: boolean;
   /** When true, streamlines `/models` to Model Garden MaaS only and hides Provider keys. */
   modelGardenMaasOnly?: boolean;
+  /** When true, legacy static API keys are enabled on this deployment (defaults to false). */
+  allowPhase1StaticKeys?: boolean;
+  /** Count of active legacy static API keys still needing revocation. */
+  activePhase1KeyCount?: number;
 }
 
 /** The views of a page this person may open, in menu order. A page without views returns `[]`. */
@@ -543,8 +547,12 @@ export function allowedViews(page: PageId, ctx: AccessContext): PageView[] {
       case 'access/roles':
         return c.canViewRolesMatrix;
       case 'access/devices':
-      case 'access/keys':
         return c.canManageDevicesAndKeys;
+      case 'access/keys':
+        return (
+          c.canManageDevicesAndKeys &&
+          (ctx.allowPhase1StaticKeys === true || (ctx.activePhase1KeyCount ?? 0) > 0)
+        );
       case 'access/workloads':
       case 'access/tokens':
         return isAdmin;

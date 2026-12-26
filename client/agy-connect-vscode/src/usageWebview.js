@@ -46,6 +46,16 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
+let DEFAULT_EXTENSION_VERSION = '1.2.0';
+try {
+  const pkg = require('../package.json');
+  if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+    DEFAULT_EXTENSION_VERSION = pkg.version.trim();
+  }
+} catch {
+  // Keep fallback when loaded outside standard package directory
+}
+
 /**
  * Generates or sanitizes a base64url CSP nonce.
  * @param {string} [provided]
@@ -341,6 +351,147 @@ function renderSharedPoolNotice(notice) {
       <span class="dot ${dotCls}" aria-hidden="true"></span>
       <span class="pool-notice-text">${escapeHtml(copy)}</span>
     </div>
+  `;
+}
+
+/**
+ * Formats a version string cleanly with a single leading `v`.
+ * @param {string | null | undefined} ver
+ * @returns {string}
+ */
+function formatVersionTag(ver) {
+  const cleaned = typeof ver === 'string' ? ver.trim().replace(/^[vV]/, '') : '';
+  return cleaned ? `v${cleaned}` : `v${DEFAULT_EXTENSION_VERSION}`;
+}
+
+/**
+ * Renders the top compact VSIX auto-update banner (`data-testid="vsix-update-banner"`)
+ * when an update is available, currently installing, or ready for reload.
+ * Strict nonce-only CSP: zero inline `style=` or `on*=` attributes.
+ *
+ * @param {any} updateState
+ * @returns {string}
+ */
+function renderUpdateBanner(updateState) {
+  if (!updateState || typeof updateState !== 'object') {
+    return '';
+  }
+  const status = typeof updateState.status === 'string' ? updateState.status.trim() : 'idle';
+  if (status === 'available') {
+    const mandatory = Boolean(updateState.mandatory);
+    const verTag = updateState.remoteVersion ? formatVersionTag(updateState.remoteVersion) : 'new release';
+    const bannerCls = mandatory ? 'banner banner-warn anim-rise d-0' : 'banner banner-info anim-rise d-0';
+    const dotCls = mandatory ? 'dot-err' : 'dot-accent';
+    const headline = mandatory
+      ? `Mandatory update · ${verTag}`
+      : `Update available · ${verTag}`;
+    return `
+      <div class="${bannerCls}" data-testid="vsix-update-banner" data-update-status="available"${mandatory ? ' data-update-mandatory="true"' : ''} role="${mandatory ? 'alert' : 'status'}">
+        <div class="banner-head">
+          <span class="dot ${dotCls}" aria-hidden="true"></span>
+          <span>${escapeHtml(headline)}</span>
+        </div>
+        <div class="banner-actions">
+          <button type="button" class="btn btn-primary" data-action="installUpdate">Install update</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (status === 'installing') {
+    return `
+      <div class="banner banner-info anim-rise d-0" data-testid="vsix-update-banner" data-update-status="installing" role="status">
+        <div class="banner-head">
+          <span class="spinner-dot" aria-hidden="true"></span>
+          <span>Verifying SHA-256 &amp; installing update…</span>
+        </div>
+      </div>
+    `;
+  }
+
+  if (status === 'installed_reload_required') {
+    const verTag = formatVersionTag(updateState.installedVersion || updateState.remoteVersion);
+    return `
+      <div class="banner banner-ok anim-rise d-0" data-testid="vsix-update-banner" data-update-status="installed_reload_required" role="status">
+        <div class="banner-head">
+          <span class="dot dot-ok" aria-hidden="true"></span>
+          <span>Antigravity Connect ${escapeHtml(verTag)} ready</span>
+        </div>
+        <div class="banner-actions">
+          <button type="button" class="btn btn-primary" data-action="reloadWindow">Reload Window</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return '';
+}
+
+/**
+ * Renders the Extension updates card (Connection tab) or compact footer (Disconnected view).
+ * Strict nonce-only CSP: zero inline `style=` or `on*=` attributes.
+ *
+ * @param {any} updateState
+ * @param {{ compact?: boolean }} [opts={}]
+ * @returns {string}
+ */
+function renderExtensionUpdatesCard(updateState, { compact = false } = {}) {
+  const st = updateState && typeof updateState === 'object' ? updateState : {};
+  const status = typeof st.status === 'string' ? st.status.trim() : 'idle';
+  const currentVerTag = formatVersionTag(st.currentVersion || DEFAULT_EXTENSION_VERSION);
+  const isPinned = Boolean(st.hostPinned || st.requirePinnedHost);
+  const rawMode = typeof st.autoUpdateMode === 'string' ? st.autoUpdateMode.trim().toLowerCase() : 'auto';
+  const autoUpdateMode = ['auto', 'notify', 'off'].includes(rawMode) ? rawMode : 'auto';
+  const pinLabel = isPinned ? 'Host-pinned ✓' : 'Unpinned';
+  const summaryLine = `${currentVerTag} · ${pinLabel} · Auto-update (${autoUpdateMode})`;
+
+  let statusPillText = 'Up to date';
+  let statusPillCls = 'pill';
+  if (status === 'checking') {
+    statusPillText = 'Checking…';
+    statusPillCls = 'pill pill-accent';
+  } else if (status === 'installing') {
+    statusPillText = 'Installing…';
+    statusPillCls = 'pill pill-accent';
+  } else if (status === 'installed_reload_required') {
+    statusPillText = 'Reload required';
+    statusPillCls = 'pill pill-saved';
+  } else if (status === 'available') {
+    statusPillText = st.mandatory ? 'Mandatory update' : 'Update available';
+    statusPillCls = st.mandatory ? 'pill pill-warn' : 'pill pill-accent';
+  } else if (status === 'error') {
+    statusPillText = 'Check failed';
+    statusPillCls = 'pill pill-warn';
+  }
+
+  const errorLine =
+    status === 'error' && typeof st.error === 'string' && st.error.trim()
+      ? `<div class="update-error muted">${escapeHtml(st.error.trim())}</div>`
+      : '';
+
+  const extraActionBtn =
+    status === 'available'
+      ? '<button type="button" class="btn btn-primary" data-action="installUpdate">Install update</button>'
+      : status === 'installed_reload_required'
+        ? '<button type="button" class="btn btn-primary" data-action="reloadWindow">Reload Window</button>'
+        : '';
+
+  const cardCls = compact ? 'card update-footer-card' : 'card';
+  const testId = compact ? 'extension-updates-footer' : 'extension-updates-card';
+
+  return `
+    <section class="${cardCls}" aria-label="Extension updates" data-testid="${testId}">
+      <div class="section-head">
+        <span>Extension updates</span>
+        <span class="${statusPillCls}">${escapeHtml(statusPillText)}</span>
+      </div>
+      <div class="update-meta-line mono">${escapeHtml(summaryLine)}</div>
+      ${errorLine}
+      <div class="update-actions">
+        ${extraActionBtn}
+        <button type="button" class="btn" data-action="checkForUpdates">Check for updates</button>
+      </div>
+    </section>
   `;
 }
 
@@ -983,6 +1134,9 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       : '';
   const pendingSignIn =
     state.pendingSignIn && typeof state.pendingSignIn === 'object' ? state.pendingSignIn : null;
+  const updateState =
+    state.updateState && typeof state.updateState === 'object' ? state.updateState : null;
+  const updateBannerHtml = renderUpdateBanner(updateState);
   const displayPort =
     typeof state.port === 'number' && Number.isInteger(state.port) && state.port > 0
       ? state.port
@@ -1303,6 +1457,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     .dot-ok { background: var(--agy-green); }
     .dot-warn { background: var(--agy-amber); }
     .dot-err { background: var(--agy-red); }
+    .dot-accent { background: var(--agy-accent-2); }
     .dot-muted { background: var(--agy-muted); opacity: 0.55; }
     .dot-live {
       background: var(--agy-green);
@@ -1372,6 +1527,12 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       color: var(--agy-green-fg);
       font-weight: 600;
     }
+    .pill-warn {
+      border-color: rgba(217, 119, 6, 0.34);
+      background: rgba(217, 119, 6, 0.11);
+      color: var(--agy-amber-fg);
+      font-weight: 600;
+    }
     .pill-effort {
       padding: 0 5px;
       height: 15px;
@@ -1434,6 +1595,35 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     .banner-warn {
       border-color: rgba(217, 119, 6, 0.34);
       background: rgba(217, 119, 6, 0.08);
+    }
+    .banner-info {
+      border-color: rgba(21, 93, 252, 0.34);
+      background: rgba(21, 93, 252, 0.09);
+    }
+    .banner-ok {
+      border-color: rgba(22, 163, 74, 0.34);
+      background: rgba(22, 163, 74, 0.09);
+    }
+    .update-meta-line {
+      font-size: 10.5px;
+      color: var(--agy-muted);
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .update-error {
+      font-size: 10.5px;
+      line-height: 1.38;
+      word-break: break-word;
+    }
+    .update-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .update-footer-card {
+      margin-top: 2px;
+      padding: 9px 11px;
+      gap: 7px;
     }
     .banner-head {
       display: flex;
@@ -2696,6 +2886,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     const expiryText = formatPendingExpiry(pendingSignIn.expiresAt, nowMs);
     bodyHtml = `
       <div class="${rootAnimCls}">
+        ${updateBannerHtml}
         <div class="empty-state anim-rise d-0">
           ${renderSceneGraphic('pending', { uidPrefix: 'sc-pend' })}
           <div class="brand-lockup">
@@ -2724,8 +2915,10 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     const hostPillHtml = preconfiguredHost
       ? `<span class="pill pill-accent host-pill" title="Pre-configured for ${escapedPreconfiguredHost}"><span class="host-pill-icon" aria-hidden="true">${renderUiIconSvg('shield', 11)}</span><span class="host-pill-text">Pre-configured for ${escapedPreconfiguredHost}</span></span>`
       : '';
+    const disconnectedUpdateFooterHtml = renderExtensionUpdatesCard(updateState, { compact: true });
     bodyHtml = `
       <div class="${rootAnimCls}">
+        ${updateBannerHtml}
         <div class="empty-state anim-rise d-0">
           ${renderSceneGraphic('disconnected', { uidPrefix: 'sc-disc' })}
           <div class="brand-lockup">
@@ -2748,6 +2941,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
             <button type="button" class="btn-link" data-action="openPortal">Open web portal</button>
           </div>
         </div>
+        ${disconnectedUpdateFooterHtml}
       </div>
     `;
   } else {
@@ -3437,6 +3631,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
           </div>
         </header>
 
+        ${updateBannerHtml}
         ${authBannerHtml}
         ${cloudErrorBannerHtml}
         ${routingAttentionBannerHtml}
@@ -3581,6 +3776,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
             </div>
             <div>${devicesHtml}</div>
           </section>
+
+          ${renderExtensionUpdatesCard(updateState, { compact: false })}
 
           <div class="diag-strip">
             <button type="button" class="btn" data-action="copyCliCmd">${renderUiIconSvg('copy', 13)}Copy CLI command</button>
@@ -3803,6 +4000,8 @@ module.exports = {
   formatBudgetTileTitle,
   resolveSharedPoolNotice,
   formatSharedPoolNoticeText,
+  renderUpdateBanner,
+  renderExtensionUpdatesCard,
   renderDailyBurnChart,
   buildModelCatalogMap,
   mergeRecentCalls,

@@ -72,6 +72,7 @@ import {
 import { dispatchTopUpWebhookNotification } from './topups.js';
 
 const DEVICE_ENROLLMENT_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_APPROVAL_USER_CODE_ATTEMPTS = 5;
 const SELF_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const REFRESH_TOKEN_GRACE_WINDOW_MS = 60 * 1000; // 60s same-device DPoP retry grace (EUX-04)
 const WIF_OIDC_FETCH_TIMEOUT_MS = 8_000;
@@ -750,7 +751,7 @@ async function enrollDeviceAndMintTokens(params: {
 
   const refreshToken = `rt_${generateOpaqueToken(36)}`;
   const refreshTokenHash = services.brokerCrypto.hashOpaqueToken(refreshToken);
-  const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 30));
+  const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 14));
   const refreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
 
   const device = await services.repo.createEnrolledDevice({
@@ -780,6 +781,27 @@ async function enrollDeviceAndMintTokens(params: {
     computeEffectiveAllowedModelsForUser(services, user),
   ]);
 
+  await recordAdminAudit(services, req, {
+    action: 'device.enrolled',
+    targetType: 'enrolled_device',
+    targetId: device.deviceId,
+    buId: user.buId,
+    actorEmail: user.email,
+    actorRole: user.role,
+    authSource: 'broker_dpop',
+    summary: `Enrolled device '${device.deviceName}' (${device.os}/${device.arch}, v${device.clientVersion}) for '${user.email}'`,
+    after: {
+      deviceId: device.deviceId,
+      userId: user.userId,
+      userEmail: user.email,
+      deviceName: device.deviceName,
+      os: device.os,
+      arch: device.arch,
+      clientVersion: device.clientVersion,
+      jwkThumbprintPrefix: params.jwkThumbprint.slice(0, 12),
+    },
+  });
+
   const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
   return {
     deviceId: device.deviceId,
@@ -798,6 +820,46 @@ async function enrollDeviceAndMintTokens(params: {
 }
 
 export function registerBrokerRoutes(app: FastifyInstance, services: AppServices): void {
+  const wrongUserCodeAttempts = new Map<string, { count: number; expiresAt: number }>();
+
+  const incrementWrongUserCodeAttempts = async (
+    enrollmentId: string,
+    expiresAtIso: string,
+  ): Promise<number> => {
+    const nowMs = Date.now();
+    const parsedExp = Date.parse(expiresAtIso);
+    const expiresAtMs = Number.isFinite(parsedExp)
+      ? Math.max(nowMs + 30_000, parsedExp)
+      : nowMs + DEVICE_ENROLLMENT_TTL_MS;
+    const ttlSeconds = Math.max(30, Math.ceil((expiresAtMs - nowMs) / 1000));
+
+    const redisCount = await services.budgetEngine.incrementEnrollmentApprovalFailuresInRedis(
+      enrollmentId,
+      ttlSeconds,
+    );
+    if (redisCount !== null) {
+      wrongUserCodeAttempts.set(enrollmentId, { count: redisCount, expiresAt: expiresAtMs });
+      return redisCount;
+    }
+
+    if (wrongUserCodeAttempts.size > 1000) {
+      for (const [k, entry] of wrongUserCodeAttempts.entries()) {
+        if (entry.expiresAt <= nowMs) {
+          wrongUserCodeAttempts.delete(k);
+        }
+      }
+    }
+    const existing = wrongUserCodeAttempts.get(enrollmentId);
+    const nextCount =
+      existing && existing.expiresAt > nowMs ? existing.count + 1 : 1;
+    wrongUserCodeAttempts.set(enrollmentId, { count: nextCount, expiresAt: expiresAtMs });
+    return nextCount;
+  };
+
+  const clearWrongUserCodeAttempts = async (enrollmentId: string): Promise<void> => {
+    wrongUserCodeAttempts.delete(enrollmentId);
+    await services.budgetEngine.clearEnrollmentApprovalFailuresInRedis(enrollmentId);
+  };
   // 1. Public ES256 JWKS endpoint for Gateway & verifiers
   app.get('/api/v1/broker/.well-known/jwks.json', async (_req, reply) => {
     const jwks = services.brokerCrypto.getPublicJwks();
@@ -969,13 +1031,21 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         });
       }
 
+      const requestIpPrefix = enrollment.requestIpPrefix ?? null;
+      const approverIpPrefix = deriveRequestIpPrefix(req);
+      const ipPrefixMismatch = Boolean(
+        requestIpPrefix && approverIpPrefix && requestIpPrefix !== approverIpPrefix,
+      );
+
       return {
         enrollmentId: enrollment.enrollmentId,
         deviceName: enrollment.deviceName,
         os: enrollment.os,
         arch: enrollment.arch,
         clientVersion: enrollment.clientVersion,
-        requestIpPrefix: enrollment.requestIpPrefix ?? null,
+        requestIpPrefix,
+        approverIpPrefix,
+        ipPrefixMismatch,
         createdAt: enrollment.createdAt,
         expiresAt: enrollment.expiresAt,
       };
@@ -983,8 +1053,22 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
   );
 
   // 4. Approve Device Enrollment from Authenticated Browser Session / OIDC / IAP (NEVER unauthenticated)
-  // ACC-03 / SEC-04: Strictly requires matching userCode from workstation terminal to stop phishing!
+  // ACC-03 / SEC-04: Strictly requires matching userCode from workstation terminal,
+  // per-IP + per-user rate limits (10 req / 60s), and 5-attempt brute-force lockout!
   app.post('/api/v1/broker/device/approve', async (req, reply) => {
+    const rateLimiter = getAppRateLimiter(app);
+    if (rateLimiter) {
+      const clientIp = extractClientIp(req, services.config.trustedProxyHops);
+      const ipRl = await rateLimiter.consume(`broker-device-approve-ip:${clientIp}`, 10, 60);
+      if (!ipRl.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          ipRl,
+          'Too many device approval attempts from this IP address. Please retry later.',
+        );
+      }
+    }
+
     const input = parseOrReply(BrokerDeviceApproveInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
@@ -1010,6 +1094,21 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const validated = await validateActiveUserAndCohort(freshUser, services, reply);
     if (!validated) return;
 
+    if (rateLimiter) {
+      const userRl = await rateLimiter.consume(
+        `broker-device-approve-user:${validated.user.userId}`,
+        10,
+        60,
+      );
+      if (!userRl.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          userRl,
+          'Too many device approval attempts for this account. Please retry later.',
+        );
+      }
+    }
+
     const rawUserCode = input.userCode?.trim() ?? '';
     if (!rawUserCode) {
       return reply.code(400).send({
@@ -1030,7 +1129,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         code: 'ENROLLMENT_NOT_FOUND',
       });
     }
-    if (Date.parse(enrollment.expiresAt) <= Date.now()) {
+    if (Date.parse(enrollment.expiresAt) <= Date.now() || enrollment.status === 'expired') {
       return reply.code(410).send({
         error: 'Device enrollment request has expired',
         code: 'ENROLLMENT_EXPIRED',
@@ -1048,6 +1147,41 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       !expectedCode ||
       !services.brokerCrypto.timingSafeEqual(normalizedProvidedCode, expectedCode)
     ) {
+      const failedAttempts = await incrementWrongUserCodeAttempts(
+        enrollment.enrollmentId,
+        enrollment.expiresAt,
+      );
+      if (failedAttempts >= MAX_APPROVAL_USER_CODE_ATTEMPTS) {
+        await services.repo.expireBrokerEnrollment(enrollment.enrollmentId);
+        await clearWrongUserCodeAttempts(enrollment.enrollmentId);
+        if (!getAuthenticatedUser(req)) {
+          setAuthenticatedUser(req, validated.user, 'oidc');
+        }
+        await recordAdminAudit(services, req, {
+          action: 'device.approval_locked',
+          targetType: 'broker_enrollment',
+          targetId: enrollment.enrollmentId,
+          buId: validated.user.buId,
+          actorEmail: validated.user.email,
+          actorRole: validated.user.role,
+          summary: `Locked device enrollment '${enrollment.deviceName}' (${enrollment.os}/${enrollment.arch}) after ${failedAttempts} incorrect verification code attempts`,
+          after: {
+            enrollmentId: enrollment.enrollmentId,
+            deviceName: enrollment.deviceName,
+            os: enrollment.os,
+            arch: enrollment.arch,
+            failedAttempts,
+            requestIpPrefix: enrollment.requestIpPrefix ?? null,
+            approverIpPrefix: deriveRequestIpPrefix(req),
+            status: 'expired',
+          },
+        });
+        return reply.code(410).send({
+          error:
+            'Too many incorrect verification codes. This sign-in request has been locked — start a new sign-in from your editor.',
+          code: 'ENROLLMENT_LOCKED',
+        });
+      }
       return reply.code(403).send({
         error: 'Provided verification userCode does not match this device enrollment request',
         code: 'USER_CODE_MISMATCH',
@@ -1065,6 +1199,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         code: 'ENROLLMENT_CONFLICT',
       });
     }
+    await clearWrongUserCodeAttempts(enrollment.enrollmentId);
 
     return {
       approved: true,
@@ -1512,7 +1647,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
 
     const newRefreshToken = `rt_${generateOpaqueToken(36)}`;
     const newRefreshTokenHash = services.brokerCrypto.hashOpaqueToken(newRefreshToken);
-    const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 30));
+    const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 14));
     const newRefreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
 
     let rotated = await services.repo.rotateDeviceRefreshToken(device.deviceId, {
@@ -1811,6 +1946,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       action: 'device.revoked',
       targetType: 'enrolled_device',
       targetId: device.deviceId,
+      buId: device.buId ?? null,
       summary: `Revoked enrolled device '${device.deviceName}' (${device.os}/${device.arch}) for '${device.userEmail}' via ${dpopHeader ? 'DPoP client' : 'authenticated session'} (${reason})`,
       before: {
         status: device.status,
@@ -2308,9 +2444,10 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     await services.budgetEngine.revokeDeviceInRedis(device.deviceId);
 
     await recordAdminAudit(services, req, {
-      action: 'device.revoke',
+      action: 'device.revoked',
       targetType: 'enrolled_device',
       targetId: device.deviceId,
+      buId: device.buId ?? null,
       summary: `Revoked enrolled device '${device.deviceName}' (${device.os}/${device.arch}) for '${device.userEmail}' (${reason})`,
       before: {
         status: device.status,

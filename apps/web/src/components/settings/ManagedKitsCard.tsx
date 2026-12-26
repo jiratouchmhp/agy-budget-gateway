@@ -1,19 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { MdmBundleResponse, WorkstationOs } from '@agy/shared';
-import { Download, Laptop, LaptopMinimalCheck, Monitor, Terminal, type LucideIcon } from 'lucide-react';
+import { Download, Laptop, LaptopMinimalCheck, Monitor, ShieldCheck, Terminal, type LucideIcon } from 'lucide-react';
 import { getMdmBundle } from '../../api/client';
 import { useSession } from '../../session';
 import { useToast } from '../ToastProvider';
+import { Chip } from '../ui/Chip';
 import { SearchableSelect } from '../ui/SearchableSelect';
 import { CopyButton, Field, SettingsCard, SwitchRow } from './SettingsCard';
 import { downloadTextFile } from './SettingsShared';
 import { useSettings, useSettingsCard } from './settingsStore';
 
-type SignInMode = 'broker' | 'mtls' | 'direct_paygo';
-
 const SYSTEMS: ReadonlyArray<{ os: WorkstationOs; name: string; tool: string; icon: LucideIcon }> = [
   { os: 'macos', name: 'macOS', tool: 'Jamf Pro', icon: Laptop },
-  { os: 'windows', name: 'Windows', tool: 'Intune', icon: Monitor },
+  { os: 'windows', name: 'Windows', tool: 'Microsoft Intune', icon: Monitor },
   { os: 'linux', name: 'Linux', tool: 'Ansible', icon: Terminal },
 ];
 
@@ -23,16 +22,18 @@ function downloadKit(kit: MdmBundleResponse, timers: number[]) {
     [kit.installScriptFilename, kit.installScriptContent],
     [`admin_settings.${kit.os}.${kit.mode}.json`, kit.adminSettingsJson, 'application/json;charset=utf-8'],
   ];
-  if (kit.detectOrServiceFilename && kit.detectOrServiceContent) files.push([kit.detectOrServiceFilename, kit.detectOrServiceContent]);
+  if (kit.detectOrServiceFilename && kit.detectOrServiceContent) {
+    files.push([kit.detectOrServiceFilename, kit.detectOrServiceContent]);
+  }
   files.forEach((file, i) => {
     timers.push(window.setTimeout(() => downloadTextFile(...file), i * 150));
   });
 }
 
-/** Installers for laptops that a company manages: the switch, the options, a preview and the downloads. */
+/** Extension-only IT Fleet Rollout kits for Jamf Pro, Microsoft Intune, and Ansible. */
 export function ManagedKitsCard() {
   const { settings } = useSettings();
-  const { capabilities, tree, role, buId } = useSession();
+  const { tree, role, buId } = useSession();
   const { pushToast } = useToast();
   const card = useSettingsCard('managed', { on: settings.distMdmKitsEnabled ?? true });
   const { on } = card.value;
@@ -45,9 +46,7 @@ export function ManagedKitsCard() {
     };
   }, []);
 
-  const [mode, setMode] = useState<SignInMode>(capabilities.mtlsEnabled ? 'mtls' : 'broker');
   const [scope, setScope] = useState('');
-  const [project, setProject] = useState(capabilities.gcpProjectId ?? '');
   const [busy, setBusy] = useState<WorkstationOs | 'preview' | null>(null);
   const [kit, setKit] = useState<MdmBundleResponse | null>(null);
 
@@ -58,7 +57,12 @@ export function ManagedKitsCard() {
         .filter((unit) => role !== 'bu_admin' || !buId || unit.buId === buId)
         .flatMap((unit) => [
           { value: `unit:${unit.buId}`, label: unit.name, buId: unit.buId, teamId: undefined as string | undefined },
-          ...unit.teams.map((t) => ({ value: `team:${t.teamId}`, label: `${unit.name}: ${t.name}`, buId: unit.buId, teamId: t.teamId as string | undefined })),
+          ...unit.teams.map((t) => ({
+            value: `team:${t.teamId}`,
+            label: `${unit.name}: ${t.name}`,
+            buId: unit.buId,
+            teamId: t.teamId as string | undefined,
+          })),
         ]),
     [tree, role, buId],
   );
@@ -69,19 +73,18 @@ export function ManagedKitsCard() {
     try {
       const chosen = scopes.find((s) => s.value === scope);
       const next = await getMdmBundle(os, {
-        mode,
+        mode: 'extension_only',
         buId: chosen?.buId,
         teamId: chosen?.teamId,
-        ...(mode === 'direct_paygo' && project.trim() ? { gcpProjectId: project.trim() } : {}),
       });
       setKit(next);
       if (what === 'preview') return;
       downloadKit(next, timersRef.current);
-      pushToast({ variant: 'success', title: `${name} bundle downloaded` });
+      pushToast({ variant: 'success', title: `${name} extension-only MDM kit downloaded` });
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: `Could not generate ${name} bundle`,
+        title: `Could not generate ${name} kit`,
         description: err instanceof Error ? err.message : 'Please try again.',
       });
     } finally {
@@ -89,11 +92,6 @@ export function ManagedKitsCard() {
     }
   }
 
-  // The preview belongs to the options it was made with.
-  const choose = <T,>(set: (value: T) => void) => (value: T) => {
-    set(value);
-    setKit(null);
-  };
   const shown = SYSTEMS.find((s) => s.os === kit?.os);
 
   return (
@@ -104,62 +102,48 @@ export function ManagedKitsCard() {
         icon={LaptopMinimalCheck}
         tone={on ? 'blue' : 'plain'}
         testId="turnkey-mdm-kits-card"
-        title="Managed devices"
-        info="Bundles for Jamf Pro, Intune, and Ansible. Deploy these bundles via MDM for zero-touch workstation setup. Choose an authentication mode and model scope, then download the bundle for each OS."
-        onSave={() => void card.submit(() => ({ distMdmKitsEnabled: on }), 'Managed device settings saved')}
+        title="IT Fleet Rollout (Extension-Only MDM)"
+        finding="Silently push the pre-configured Antigravity Connect extension and host-pinning policy across managed laptops — no extra background daemon required."
+        info="Each kit downloads the verified .vsix package, checks its live SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked trusted-host JSON policy."
+        onSave={() => void card.submit(() => ({ distMdmKitsEnabled: on }), 'IT fleet rollout settings saved')}
       >
         <SwitchRow
           id="toggle-dist-mdm-kits"
           label="Enabled"
-          name="Enable managed fleet kits"
+          name="Enable extension-only MDM fleet kits"
           canEdit={card.canEdit}
           checked={on}
           onChange={(next) => card.set({ on: next })}
         />
         {on ? (
           <div className="space-y-4 border-t border-line pt-4" data-testid="mdm-kit-downloads">
-            <div className="grid gap-4 sm:grid-cols-3">
-              <Field label="Sign-in" htmlFor="mdm-kit-mode">
-                <select
-                  id="mdm-kit-mode"
-                  data-testid="mdm-kit-mode"
-                  value={mode}
-                  onChange={(e) => choose(setMode)(e.target.value as SignInMode)}
-                  className="ledger-input"
-                >
-                  <option value="broker">Short-lived token</option>
-                  <option value="mtls">{capabilities.mtlsEnabled ? 'Device certificate' : 'Device certificate (not active)'}</option>
-                  <option value="direct_paygo">Direct Vertex AI (user identity)</option>
-                </select>
-              </Field>
-              <Field label="Model access scope" htmlFor="mdm-kit-scope">
-                <SearchableSelect
-                  id="mdm-kit-scope"
-                  testId="mdm-kit-scope"
-                  ariaLabel="Model access scope"
-                  value={scope}
-                  onChange={choose(setScope)}
-                  options={[
-                    { value: '', label: role === 'bu_admin' ? 'My business unit' : 'Entire organization' },
-                    ...scopes.map((s) => ({ value: s.value, label: s.label })),
-                  ]}
-                  placeholder={role === 'bu_admin' ? 'My business unit' : 'Entire organization'}
-                  searchPlaceholder="Search business units or teams…"
-                />
-              </Field>
-              {mode === 'direct_paygo' ? (
-                <Field label="Google Cloud project ID" htmlFor="mdm-kit-gcp-project">
-                  <input
-                    id="mdm-kit-gcp-project"
-                    data-testid="mdm-kit-gcp-project"
-                    type="text"
-                    placeholder="my-project-id"
-                    value={project}
-                    onChange={(e) => choose(setProject)(e.target.value)}
-                    className="ledger-input font-code"
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div className="w-full max-w-sm">
+                <Field label="Model access scope" htmlFor="mdm-kit-scope">
+                  <SearchableSelect
+                    id="mdm-kit-scope"
+                    testId="mdm-kit-scope"
+                    ariaLabel="Model access scope"
+                    value={scope}
+                    onChange={(next) => {
+                      setScope(next);
+                      setKit(null);
+                    }}
+                    options={[
+                      { value: '', label: role === 'bu_admin' ? 'My business unit' : 'Entire organization' },
+                      ...scopes.map((s) => ({ value: s.value, label: s.label })),
+                    ]}
+                    placeholder={role === 'bu_admin' ? 'My business unit' : 'Entire organization'}
+                    searchPlaceholder="Search business units or teams…"
                   />
                 </Field>
-              ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pb-1">
+                <Chip tone="good" icon={ShieldCheck}>
+                  Extension-only · Zero daemon
+                </Chip>
+                <Chip tone="plain">.vsix + SHA-256 + pinned-host JSON</Chip>
+              </div>
             </div>
 
             <div className="grid gap-2.5 sm:grid-cols-3">
@@ -169,16 +153,20 @@ export function ManagedKitsCard() {
                   type="button"
                   id={`btn-download-mdm-kit-${os}`}
                   data-testid={`btn-download-mdm-kit-${os}`}
-                  aria-label={`Download ${name} bundle`}
+                  aria-label={`Download ${name} ${tool} extension-only kit`}
                   aria-busy={busy === os || undefined}
                   disabled={busy !== null}
                   onClick={() => void build(os, os)}
-                  className="group flex items-center gap-3 rounded-xl border border-line bg-card p-3 text-left transition-[background-color,border-color,box-shadow] enabled:hover:border-line-strong enabled:hover:bg-well disabled:opacity-60"
+                  className="group flex items-center gap-3 rounded-xl border border-line bg-card p-3.5 text-left transition-[background-color,border-color,box-shadow] enabled:hover:border-line-strong enabled:hover:bg-well disabled:opacity-60"
                 >
                   <Icon className="size-5 shrink-0 text-muted" strokeWidth={1.5} aria-hidden="true" />
                   <span className="min-w-0 flex-1">
-                    <b className="block text-small font-semibold text-ink">{name}</b>
-                    <span className="block text-caption text-muted">{busy === os ? 'Preparing…' : tool}</span>
+                    <b className="block text-small font-semibold text-ink">
+                      {name} · {tool}
+                    </b>
+                    <span className="block text-caption text-muted">
+                      {busy === os ? 'Preparing kit…' : 'Verified .vsix + pinned-host JSON'}
+                    </span>
                   </span>
                   <Download className="size-4 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
                 </button>
@@ -194,14 +182,16 @@ export function ManagedKitsCard() {
               onClick={() => void build(kit?.os ?? 'macos', 'preview')}
               className="ledger-btn-secondary ledger-btn-sm"
             >
-              Preview settings
+              Preview managed policy JSON
             </button>
 
             {kit && shown ? (
               <div data-testid="mdm-kit-preview" className="anim-fade space-y-3 rounded-xl bg-paper p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-small font-semibold text-ink">Settings for {shown.name}</p>
-                  <CopyButton text={kit.adminSettingsJson} label="Copy config" />
+                  <p className="text-small font-semibold text-ink">
+                    Managed policy JSON for {shown.name} ({shown.tool})
+                  </p>
+                  <CopyButton text={kit.adminSettingsJson} label="Copy policy JSON" />
                 </div>
                 <pre
                   data-testid="mdm-json-preview"
@@ -215,7 +205,9 @@ export function ManagedKitsCard() {
           </div>
         ) : (
           <p data-testid="mdm-kits-disabled-notice" className="text-small text-mid">
-            {card.canEdit ? 'Enable this option to download managed device bundles.' : 'Disabled by an organization admin.'}
+            {card.canEdit
+              ? 'Enable this option to download extension-only MDM rollout kits.'
+              : 'Disabled by an organization admin.'}
           </p>
         )}
       </SettingsCard>

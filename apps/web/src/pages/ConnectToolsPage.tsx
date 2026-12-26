@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Gauge } from 'lucide-react';
 import type { PrimaryDistributionChannel } from '@agy/shared';
 import { ConnectLaptopCard } from '../components/me/connect/ConnectLaptopCard';
-import { LegacyKeysCard } from '../components/me/connect/LegacyKeysCard';
 import {
   normalizeEditorChoice,
   readLaptopConnection,
@@ -73,7 +72,7 @@ export function stripTransientConnectSearch(search: string): string {
   return next ? `?${next}` : '';
 }
 
-/** Dedicated IDE/CLI onboarding, installers, enrolled devices, and optional legacy keys. */
+/** Dedicated IDE extension onboarding and enrolled devices (zero static API keys). */
 export function ConnectToolsPage() {
   const { route, setParams } = useRoute();
   const { capabilities, role, refresh } = useSession();
@@ -155,10 +154,6 @@ export function ConnectToolsPage() {
     };
   }, [appliedConnectNonce]);
 
-  const profile = manifest?.deploymentProfile ?? me?.deploymentProfile ?? capabilities.deploymentProfile ?? 'enterprise';
-  const keysAllowed =
-    (me?.allowPhase1StaticKeys ?? capabilities.allowPhase1StaticKeys ?? true) && profile !== 'government_citizen';
-
   let body;
   if (me) {
     const { user } = me;
@@ -197,17 +192,6 @@ export function ConnectToolsPage() {
               onChanged={() => void load(true, user.userId)}
             />
           ) : null}
-          {keysAllowed ? (
-            <LegacyKeysCard
-              {...shared}
-              user={user}
-              models={me.effectiveAllowedModels ?? []}
-              keys={data.keys}
-              onKeysChanged={data.refreshKeys}
-              connection={connection}
-              isDemo={capabilities.seedMode === 'demo'}
-            />
-          ) : null}
         </Grid>
       </div>
     );
@@ -215,7 +199,7 @@ export function ConnectToolsPage() {
     body = (
       <EnrollCard
         teams={data.teams}
-        keysAllowed={keysAllowed}
+        keysAllowed={false}
         copy={copy}
         format={format}
         onEnrolled={async (userId) => {

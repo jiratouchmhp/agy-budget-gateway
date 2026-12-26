@@ -433,9 +433,15 @@ describe('role access rules, views, and start pages', () => {
     expect(allowedViews('access', ctx('team_manager')).map((v) => v.id)).toEqual([
       'roles',
       'devices',
-      'keys',
     ]);
+    expect(
+      allowedViews('access', { ...ctx('team_manager'), allowPhase1StaticKeys: true }).map((v) => v.id),
+    ).toEqual(['roles', 'devices', 'keys']);
+    expect(
+      allowedViews('access', { ...ctx('team_manager'), activePhase1KeyCount: 2 }).map((v) => v.id),
+    ).toEqual(['roles', 'devices', 'keys']);
     expect(allowedViews('access', ctx('finops_viewer')).map((v) => v.id)).toEqual(['roles']);
+    expect(PAGES.settings.views.find((v) => v.id === 'distribution')?.label).toBe('Extension');
 
     expect(allowedViews('audit', ctx('security_auditor')).map((v) => v.id)).toEqual([
       'security',

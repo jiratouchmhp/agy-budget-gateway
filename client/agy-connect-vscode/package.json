@@ -1,7 +1,7 @@
 {
   "name": "agy-connect",
   "publisher": "antigravity-gateway",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "displayName": "Antigravity Connect",
   "icon": "assets/icon.png",
   "description": "Connect Antigravity IDE, VS Code, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
@@ -89,6 +89,10 @@
       {
         "command": "agyConnect.restartAntigravity",
         "title": "Antigravity Connect: Restart Antigravity Agent Server"
+      },
+      {
+        "command": "agyConnect.checkForUpdates",
+        "title": "Antigravity Connect: Check for Extension Updates"
       }
     ],
     "configuration": {
@@ -178,6 +182,23 @@
           "scope": "application",
           "default": true,
           "description": "Automatically restart the Google Antigravity Agent Server when connecting, disconnecting, or restoring native models so gateway routing switches without reloading VS Code."
+        },
+        "agyConnect.requirePinnedHost": {
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "Strictly block enrollment and sign-in against any host not matching agyConnect.trustedBrokerHosts (stamped true in enterprise pre-configured builds)."
+        },
+        "agyConnect.autoUpdate": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "auto",
+            "notify",
+            "off"
+          ],
+          "default": "auto",
+          "description": "Automatically check for, SHA-256 verify, and install newer Antigravity Connect extension releases from your pinned organization server."
         }
       }
     }

@@ -980,7 +980,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         maxDevicesPerUser: opsSettings.maxDevicesPerUser ?? 2,
         enrolledDevices: enrolledDevicesPage.items,
         distIdeExtensionEnabled: opsSettings.distIdeExtensionEnabled ?? true,
-        distDesktopInstallerEnabled: opsSettings.distDesktopInstallerEnabled ?? true,
+        distDesktopInstallerEnabled: opsSettings.distDesktopInstallerEnabled ?? false,
         distMdmKitsEnabled: opsSettings.distMdmKitsEnabled ?? true,
         distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
         allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,

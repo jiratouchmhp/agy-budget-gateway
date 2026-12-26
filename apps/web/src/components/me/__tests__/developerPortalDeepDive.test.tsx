@@ -740,7 +740,8 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
     );
 
     expect(waitingHtml).toContain('portal-ide-editor-selector');
-    expect(waitingHtml).toContain('Pre-configured for ai-portal.acme.com');
+    expect(waitingHtml).toContain('Host-pinned for ai-portal.acme.com');
+    expect(waitingHtml).toContain('Auto-updates in IDE');
     expect(waitingHtml).toContain('Package ready · 48 KB');
     expect(waitingHtml).toContain('Extensions → ⋯ → Install from VSIX…');
     expect(waitingHtml).toContain('code --install-extension ~/Downloads/agy-connect.vsix');
@@ -755,6 +756,7 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
     expect(waitingHtml).toContain('Google Antigravity Agent Server');
     expect(waitingHtml).toContain('approved Gateway models');
     expect(waitingHtml).toContain('portal-step3-auto-restore');
+    expect(waitingHtml).toContain('portal-step3-integrated-terminal-note');
     expect(waitingHtml).toContain('disconnect, disable, or uninstall the extension');
     expect(waitingHtml).toContain('restores your default native models');
     expect(waitingHtml).not.toContain('config.json');
@@ -794,7 +796,8 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
         format: TH_FMT,
       }),
     );
-    expect(ideThHtml).toContain('ตั้งค่าล่วงหน้าสำหรับ ai-portal.acme.com');
+    expect(ideThHtml).toContain('ล็อกโฮสต์สำหรับ ai-portal.acme.com');
+    expect(ideThHtml).toContain('อัปเดตอัตโนมัติใน IDE');
     expect(ideThHtml).toContain('เชื่อมต่อใน VS Code');
     expect(ideThHtml).toContain('เริ่มใช้งานเครื่องมือ AI และตรวจสอบการเชื่อมต่อ');
     expect(ideThHtml).toContain('Google Antigravity Agent Server');
@@ -804,7 +807,7 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
     expect(ideThHtml).not.toContain('config.json');
     expect(ideThHtml).toContain('รอการเชื่อมต่อจากโปรแกรมแก้ไขโค้ดของคุณ…');
     expect(ideThHtml).toContain('ตรวจสอบการเชื่อมต่อ');
-    expect(ideThHtml).not.toContain('Pre-configured for');
+    expect(ideThHtml).not.toContain('Host-pinned for');
     expect(ideThHtml).not.toContain('Check connection');
 
     const desktopThHtml = renderToStaticMarkup(
@@ -845,8 +848,9 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
       ),
     );
     expect(expandedHtml).toContain('id="portal-zero-exposure-connect"');
-    expect(expandedHtml).toContain('portal-channel-panel-desktop_installer');
-    expect(expandedHtml).toContain('portal-desktop-step3');
+    expect(expandedHtml).toContain('portal-channel-panel-ide_extension');
+    expect(expandedHtml).not.toContain('portal-connect-channel-tabs');
+    expect(expandedHtml).not.toContain('portal-channel-panel-desktop_installer');
 
     const portalSource = readFileSync(
       resolve(import.meta.dirname, '../../../pages/DeveloperPortalPage.tsx'),
@@ -864,7 +868,7 @@ describe('Track 2 Developer Portal 3-step connect & tool-launch flow (EN + TH)',
     expect(connectSource).toContain('ConnectLaptopCard');
     expect(connectSource).toContain('expandNonce={appliedConnect?.nonce ?? 1}');
     expect(connectSource).toContain('MyDevicesCard');
-    expect(connectSource).toContain('LegacyKeysCard');
+    expect(connectSource).not.toContain('LegacyKeysCard');
   });
 });
 

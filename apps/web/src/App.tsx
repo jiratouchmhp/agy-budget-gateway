@@ -253,6 +253,8 @@ function Console() {
       canTestModels:
         capabilities?.liveGatewayConnected === true || capabilities?.enableGatewaySimulator !== false,
       modelGardenMaasOnly: capabilities?.modelGardenMaasOnly !== false,
+      allowPhase1StaticKeys: capabilities?.allowPhase1StaticKeys === true,
+      activePhase1KeyCount: capabilities?.activePhase1KeyCount ?? 0,
     }),
     [
       unenrolled,
@@ -260,6 +262,8 @@ function Console() {
       capabilities?.liveGatewayConnected,
       capabilities?.enableGatewaySimulator,
       capabilities?.modelGardenMaasOnly,
+      capabilities?.allowPhase1StaticKeys,
+      capabilities?.activePhase1KeyCount,
     ],
   );
   const can = getRoleCapabilities(access.role);

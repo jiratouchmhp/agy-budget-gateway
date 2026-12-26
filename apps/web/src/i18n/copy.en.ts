@@ -136,7 +136,7 @@ export const EN_COPY = {
     viewMyUsageBtn: 'My usage',
     connectToolsBtn: 'Connect tools',
     noDeviceBannerText: 'No editor connected yet.',
-    noDeviceBannerHint: 'Install the extension or CLI to start routing requests.',
+    noDeviceBannerHint: 'Install the pre-configured extension to start routing requests.',
     adminPreviewLabel: 'Viewing as',
     adminPreviewAria: 'Preview usage page as another user',
     adminPreviewSearchPlaceholder: 'Search by name or email…',
@@ -243,6 +243,8 @@ export const EN_COPY = {
     fileMissing: 'Not uploaded yet.',
     vsixReadyTag: 'Package ready',
     preconfiguredForHost: 'Pre-configured for {host}',
+    hostPinnedForHost: 'Host-pinned for {host}',
+    autoUpdatesInIde: 'Auto-updates in IDE',
     ideEditorAria: 'Choose your editor',
     ideEditorLabel: 'Editor',
     ideEditorAntigravity: 'Antigravity IDE',
@@ -293,7 +295,9 @@ export const EN_COPY = {
       'When connected in VS Code, the extension automatically restarts the Google Antigravity Agent Server so only your organization’s approved Gateway models are used. Antigravity IDE chat and new integrated terminals route automatically.',
     step3AutoRestoreNote:
       'If you disconnect, disable, or uninstall the extension, your editor automatically restores your default native models — no manual cleanup required.',
-    step3InTerminalTitle: 'In any terminal (agy CLI)',
+    step3InTerminalTitle: 'In integrated terminal (agy CLI)',
+    step3IntegratedTerminalNote:
+      'Integrated terminal agy CLI routes automatically once signed in — no separate CLI installer needed.',
     step3StatusConnected: 'Connected · {device}',
     step3StatusConnectedFallback: 'Connected',
     step3StatusDeviceCountOne: '1 active device',
@@ -339,11 +343,13 @@ export const EN_COPY = {
     shellDevOnlyNote:
       'Enabled for internal testing. Use the IDE extension or desktop installer for daily work.',
     shellInstallLabel: 'Install and connect',
-    monitorUsageTitle: 'Editor and CLI',
-    monitorUsageHint: 'Status bar and CLI commands',
+    monitorUsageTitle: 'Monitor usage in your editor',
+    monitorUsageHint: 'Status bar and sidebar',
     monitorIdeTitle: 'IDE status bar and sidebar',
     monitorIdeBody:
       'The extension shows spend, remaining budget, and threshold notices (70 / 85 / 90 / 100%) in the bottom bar and Activity Bar using your existing device sign-in.',
+    monitorTerminalNote:
+      'Integrated terminals opened inside your editor inherit the same budget connection automatically.',
     monitorCliTitle: 'Terminal commands',
     monitorCmdUsage: 'Interactive terminal summary',
     monitorCmdOnce: 'One-line snapshot',
@@ -607,6 +613,9 @@ export const EN_COPY = {
     phishingWarningTitle: 'Confirm you started this sign-in',
     phishingWarningBody:
       'Only approve if you recognize the device name, operating system, and network below, and the 8-character code matches your own screen. Never approve a link sent by someone else.',
+    ipMismatchTitle: 'Network mismatch detected',
+    ipMismatchBody:
+      'Network mismatch: this request came from {requestIp} while your browser is on {approverIp}. Only approve if you started this sign-in on your own laptop.',
     signedInAs: 'Signed in as',
     deviceDetailsTitle: 'Device requesting access',
     loadingDeviceDetails: 'Loading device details…',
@@ -636,6 +645,8 @@ export const EN_COPY = {
         'Your program access period has ended. Ask your coordinator to renew it.',
       ENROLLMENT_EXPIRED:
         'This sign-in request expired after 10 minutes. Start sign-in again from your device.',
+      ENROLLMENT_LOCKED:
+        'This sign-in request was locked after 5 wrong code attempts. Start a fresh sign-in from your editor.',
       ENROLLMENT_ALREADY_PROCESSED: 'This device request has already been handled.',
       ENROLLMENT_NOT_FOUND:
         'No pending device request was found. Verify the code or restart sign-in on your device.',

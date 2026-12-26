@@ -11,6 +11,7 @@ const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
 
 export const REQUIRED_SRC_FILES = [
   'antigravityBridge.js',
+  'autoUpdater.js',
   'configBackup.js',
   'dpopCrypto.js',
   'extension.js',

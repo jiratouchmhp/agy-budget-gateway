@@ -33,40 +33,26 @@ const CONNECT_IDE_ROUTE: RouteInput = {
   params: { connect: 'ide' },
 };
 
-export function formatPrimaryChannelLabel(channel: PrimaryDistributionChannel | undefined): string {
-  switch (channel) {
-    case 'desktop_installer':
-      return 'Desktop installer';
-    case 'browser_workspace':
-      return 'Browser workspace';
-    case 'pipe_to_shell':
-      return 'Command line';
-    case 'ide_extension':
-    default:
-      return 'IDE extension';
-  }
+export function formatPrimaryChannelLabel(_channel?: PrimaryDistributionChannel): string {
+  return 'IDE extension';
 }
 
-function OnboardingSteps({ channel }: { channel: PrimaryDistributionChannel | undefined }) {
-  const downloadLabel =
-    channel === 'desktop_installer'
-      ? 'Users download the desktop installer and sign in'
-      : 'Users download the pre-configured extension and sign in';
+function OnboardingSteps() {
   const steps = [
     {
       step: '1',
-      title: 'Share /me',
-      detail: 'Send team members the My usage link so they sign in with their account.',
+      title: 'Share /connect',
+      detail: 'Send team members the Connect tools link so they sign in with their account.',
     },
     {
       step: '2',
-      title: downloadLabel,
-      detail: 'Portal URLs and trusted hosts are included automatically with zero manual setup.',
+      title: 'Users install the pre-configured .vsix extension',
+      detail: 'Host pinning, portal URLs, and automatic in-IDE updates are built in with zero manual setup.',
     },
     {
       step: '3',
       title: 'Devices appear here automatically',
-      detail: 'View operating system, client version, last activity, and revoke access anytime.',
+      detail: 'View operating system, extension version, last activity, and revoke access anytime.',
     },
   ];
   return (
@@ -127,7 +113,7 @@ export function DeviceOnboardingCard({
           </div>
         }
       >
-        <OnboardingSteps channel={channel} />
+        <OnboardingSteps />
         <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-line pt-3.5">
           <Link
             to={CONNECT_IDE_ROUTE}
@@ -153,7 +139,7 @@ export function DeviceOnboardingCard({
               className="ledger-btn-secondary"
             >
               <SlidersHorizontal className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Configure installers &amp; MDM
+              Configure extension &amp; MDM
             </Link>
           ) : null}
         </div>
@@ -188,7 +174,7 @@ export function DeviceOnboardingCard({
               data-testid="btn-devices-configure-installers"
               className="ledger-btn-secondary ledger-btn-sm"
             >
-              Configure installers
+              Configure extension
             </Link>
           ) : null}
           <button
@@ -209,7 +195,7 @@ export function DeviceOnboardingCard({
       </div>
       {expanded ? (
         <div className="anim-fade space-y-3 border-t border-line bg-paper/50 px-[18px] py-3.5">
-          <OnboardingSteps channel={channel} />
+          <OnboardingSteps />
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to={CONNECT_IDE_ROUTE}
@@ -476,7 +462,7 @@ export function AccessDevicesView() {
               detail={
                 filtered
                   ? undefined
-                  : 'Devices appear here automatically once users download the client and sign in from My usage.'
+                  : 'Devices appear here automatically once users install the pre-configured .vsix extension and sign in from Connect tools.'
               }
               action={
                 filtered ? (
@@ -498,7 +484,7 @@ export function AccessDevicesView() {
                         data-testid="btn-devices-empty-installers"
                         className="ledger-btn-secondary"
                       >
-                        Configure installers
+                        Configure extension
                       </Link>
                     ) : null}
                   </>

@@ -785,7 +785,7 @@ function mapOpsRow(r: PgRow): OpsSettings {
     defaultFallbackModelIds: parseJson<string[]>(r.default_fallback_model_ids_json, []),
     allowPhase1StaticKeys:
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
-        ? true
+        ? false
         : toBool(r.allow_phase1_static_keys),
     allowManagedVaultApiKeys:
       r.allow_managed_vault_api_keys === undefined || r.allow_managed_vault_api_keys === null
@@ -840,8 +840,8 @@ function mapOpsRow(r: PgRow): OpsSettings {
         : Math.round(toNum(r.broker_access_token_ttl_seconds, 900)),
     brokerRefreshTokenTtlDays:
       r.broker_refresh_token_ttl_days === undefined || r.broker_refresh_token_ttl_days === null
-        ? 30
-        : Math.round(toNum(r.broker_refresh_token_ttl_days, 30)),
+        ? 14
+        : Math.round(toNum(r.broker_refresh_token_ttl_days, 14)),
     maxDevicesPerUser:
       r.max_devices_per_user === undefined || r.max_devices_per_user === null
         ? 2
@@ -860,7 +860,7 @@ function mapOpsRow(r: PgRow): OpsSettings {
         : toBool(r.dist_ide_extension_enabled),
     distDesktopInstallerEnabled:
       r.dist_desktop_installer_enabled === undefined || r.dist_desktop_installer_enabled === null
-        ? true
+        ? false
         : toBool(r.dist_desktop_installer_enabled),
     distMdmKitsEnabled:
       r.dist_mdm_kits_enabled === undefined || r.dist_mdm_kits_enabled === null
@@ -2386,7 +2386,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         control_plane_host                  TEXT NOT NULL,
         prompt_audit_retention_days         INT NOT NULL DEFAULT 90,
         auto_downgrade_enabled              BOOLEAN NOT NULL DEFAULT TRUE,
-        allow_phase1_static_keys            BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_phase1_static_keys            BOOLEAN NOT NULL DEFAULT FALSE,
         allow_managed_vault_api_keys        BOOLEAN NOT NULL DEFAULT TRUE,
         allow_private_vpc_endpoints         BOOLEAN NOT NULL DEFAULT FALSE,
         allowed_private_endpoint_hosts_json JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -2399,7 +2399,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_billing_export_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_direct_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_audit_table TEXT;
-      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_phase1_static_keys BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_phase1_static_keys BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_managed_vault_api_keys BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_private_vpc_endpoints BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allowed_private_endpoint_hosts_json JSONB NOT NULL DEFAULT '[]'::jsonb;
@@ -2413,12 +2413,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS deployment_profile TEXT NOT NULL DEFAULT 'enterprise';
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS zero_exposure_broker_enabled BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS broker_access_token_ttl_seconds INT NOT NULL DEFAULT 900;
-      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS broker_refresh_token_ttl_days INT NOT NULL DEFAULT 30;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS broker_refresh_token_ttl_days INT NOT NULL DEFAULT 14;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS max_devices_per_user INT NOT NULL DEFAULT 2;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS enforce_antigravity_client_only BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS require_citizen_id_dedup BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_ide_extension_enabled BOOLEAN NOT NULL DEFAULT TRUE;
-      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_desktop_installer_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_desktop_installer_enabled BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_mdm_kits_enabled BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_browser_workspace_enabled BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_pipe_to_shell_installers BOOLEAN NOT NULL DEFAULT FALSE;
@@ -4866,7 +4866,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       brokerAccessTokenTtlSeconds:
         input.brokerAccessTokenTtlSeconds ?? current.brokerAccessTokenTtlSeconds ?? 900,
       brokerRefreshTokenTtlDays:
-        input.brokerRefreshTokenTtlDays ?? current.brokerRefreshTokenTtlDays ?? 30,
+        input.brokerRefreshTokenTtlDays ?? current.brokerRefreshTokenTtlDays ?? 14,
       maxDevicesPerUser:
         input.maxDevicesPerUser ?? current.maxDevicesPerUser ?? 2,
       enforceAntigravityClientOnly:
@@ -4876,7 +4876,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       distIdeExtensionEnabled:
         input.distIdeExtensionEnabled ?? current.distIdeExtensionEnabled ?? true,
       distDesktopInstallerEnabled:
-        input.distDesktopInstallerEnabled ?? current.distDesktopInstallerEnabled ?? true,
+        input.distDesktopInstallerEnabled ?? current.distDesktopInstallerEnabled ?? false,
       distMdmKitsEnabled:
         input.distMdmKitsEnabled ?? current.distMdmKitsEnabled ?? true,
       distBrowserWorkspaceEnabled:
@@ -5035,12 +5035,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.deploymentProfile ?? 'enterprise',
         next.zeroExposureBrokerEnabled ?? true,
         next.brokerAccessTokenTtlSeconds ?? 900,
-        next.brokerRefreshTokenTtlDays ?? 30,
+        next.brokerRefreshTokenTtlDays ?? 14,
         next.maxDevicesPerUser ?? 2,
         next.enforceAntigravityClientOnly ?? false,
         next.requireCitizenIdDedup ?? false,
         next.distIdeExtensionEnabled ?? true,
-        next.distDesktopInstallerEnabled ?? true,
+        next.distDesktopInstallerEnabled ?? false,
         next.distMdmKitsEnabled ?? true,
         next.distBrowserWorkspaceEnabled ?? false,
         next.allowPipeToShellInstallers ?? false,
@@ -9512,6 +9512,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        WHERE enrollment_id = $2 AND status = 'approved' AND consumed_at IS NULL AND expires_at > $1::timestamptz
        RETURNING *`,
       [consumedAt, enrollmentId],
+    );
+    return res.rows[0] ? mapBrokerEnrollmentRow(res.rows[0]) : null;
+  }
+
+  public async expireBrokerEnrollment(
+    enrollmentId: string,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const nowIso = new Date().toISOString();
+    const res = await this.query(
+      `UPDATE broker_enrollments
+       SET status = 'expired', expires_at = $1::timestamptz
+       WHERE enrollment_id = $2 AND status = 'pending'
+       RETURNING *`,
+      [nowIso, enrollmentId],
     );
     return res.rows[0] ? mapBrokerEnrollmentRow(res.rows[0]) : null;
   }

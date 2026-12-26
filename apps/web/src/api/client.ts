@@ -94,6 +94,7 @@ import type {
   IssueKeyInput,
   IssueKeyResponse,
   IssuedKey,
+  MdmBundleMode,
   MdmBundleResponse,
   MdmConfigProfile,
   MfaEnrollResponse,
@@ -130,6 +131,7 @@ import type {
   PartnerHandoffResponse,
   PartnerLiveTestResponse,
   PartnerTestConnectionInput,
+  PendingDeviceEnrollmentResponse,
   PortalMeResponse,
   PortalScopeSummary,
   PortalWhoAmIResponse,
@@ -227,11 +229,13 @@ export type {
   EnabledSsoSourceSummary,
   EnrollmentDeepLinks,
   IdpRoleManagementMode,
+  MdmBundleMode,
   MfaEnrollResponse,
   MfaVerifyResponse,
   PartnerHandoffDownloads,
   PartnerHandoffInstallCommands,
   PartnerHandoffResponse,
+  PendingDeviceEnrollmentResponse,
   PortalMeResponse,
   PortalScopeSummary,
   PrimaryDistributionChannel,
@@ -3247,17 +3251,6 @@ export async function revokeBrokerDevice(
   );
 }
 
-export interface PendingDeviceEnrollmentResponse {
-  enrollmentId: string;
-  deviceName: string;
-  os: string;
-  arch: string;
-  clientVersion: string;
-  requestIpPrefix: string | null;
-  createdAt: string;
-  expiresAt: string;
-}
-
 export async function getPendingDeviceEnrollment(
   enrollmentId: string,
 ): Promise<PendingDeviceEnrollmentResponse> {
@@ -3288,7 +3281,7 @@ export async function approveBrokerDevice(
 }
 
 export interface MdmBundleParams {
-  mode?: 'mtls' | 'broker' | 'direct_paygo';
+  mode?: MdmBundleMode;
   buId?: string;
   teamId?: string;
   gcpProjectId?: string;

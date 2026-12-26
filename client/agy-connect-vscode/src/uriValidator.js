@@ -176,6 +176,61 @@ function validateEndpointUrl(rawUrl, fieldName, options = {}) {
 }
 
 /**
+ * Validates an external URL (verificationUrl, gatewayUrl, controlPlaneUrl, manifestUrl,
+ * downloadUrl, etc.) AND enforces `trustedBrokerHosts` / `requirePinnedHost` pinning.
+ *
+ * @param {string} rawUrl
+ * @param {string} fieldName
+ * @param {{
+ *   trustedBrokerHosts?: string[],
+ *   requirePinnedHost?: boolean,
+ *   allowInsecureLocalhost?: boolean
+ * }} [options={}]
+ * @returns {{ url: string, hostname: string, hostPinned: boolean, trustedHostMatch: boolean }}
+ */
+function validateTrustedExternalUrl(rawUrl, fieldName, options = {}) {
+  const {
+    trustedBrokerHosts = [],
+    requirePinnedHost = false,
+    allowInsecureLocalhost = false,
+  } = options;
+
+  const validated = validateEndpointUrl(rawUrl, fieldName, { allowInsecureLocalhost });
+  const cleanedTrustedHosts = normalizeTrustedBrokerHosts(trustedBrokerHosts);
+  const hostPinned = cleanedTrustedHosts.length > 0;
+
+  if (requirePinnedHost === true && !hostPinned) {
+    throw new UriValidationError(
+      `${fieldName} blocked: agyConnect.requirePinnedHost is enabled, but agyConnect.trustedBrokerHosts is empty`,
+      'PINNED_HOST_REQUIRED',
+    );
+  }
+
+  if (hostPinned && !isTrustedHost(validated.hostname, cleanedTrustedHosts)) {
+    let errorCode = 'UNTRUSTED_HOST';
+    if (fieldName === 'verificationUrl') {
+      errorCode = 'UNTRUSTED_VERIFICATION_HOST';
+    } else if (fieldName === 'gateway' || fieldName === 'gatewayUrl') {
+      errorCode = 'UNTRUSTED_GATEWAY_HOST';
+    } else if (fieldName === 'controlPlane' || fieldName === 'controlPlaneUrl') {
+      errorCode = 'UNTRUSTED_CONTROL_PLANE_HOST';
+    } else if (fieldName === 'broker' || fieldName === 'brokerUrl') {
+      errorCode = 'UNTRUSTED_BROKER_HOST';
+    }
+    throw new UriValidationError(
+      `${fieldName} host "${validated.hostname}" is not in agyConnect.trustedBrokerHosts`,
+      errorCode,
+    );
+  }
+
+  return {
+    ...validated,
+    hostPinned,
+    trustedHostMatch: hostPinned,
+  };
+}
+
+/**
  * Parses and strictly validates an Antigravity / VS Code deep-link enrollment URI:
  *   antigravity://antigravity-gateway.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...
  *   vscode://antigravity-gateway.agy-connect/enroll?...
@@ -183,7 +238,7 @@ function validateEndpointUrl(rawUrl, fieldName, options = {}) {
  *   /enroll?code=...&broker=...
  *
  * @param {string | { scheme?: string, authority?: string, path?: string, query?: string, toString?: (skipEncoding?: boolean) => string }} rawUri
- * @param {{ trustedBrokerHosts?: string[], allowInsecureLocalhost?: boolean }} [options={}]
+ * @param {{ trustedBrokerHosts?: string[], requirePinnedHost?: boolean, allowInsecureLocalhost?: boolean }} [options={}]
  * @returns {{
  *   code: string,
  *   brokerUrl: string,
@@ -195,7 +250,11 @@ function validateEndpointUrl(rawUrl, fieldName, options = {}) {
  * }}
  */
 function parseEnrollUri(rawUri, options = {}) {
-  const { trustedBrokerHosts = [], allowInsecureLocalhost = false } = options;
+  const {
+    trustedBrokerHosts = [],
+    requirePinnedHost = false,
+    allowInsecureLocalhost = false,
+  } = options;
 
   let pathname = '';
   let searchParams;
@@ -288,18 +347,28 @@ function parseEnrollUri(rawUri, options = {}) {
   const broker = validateEndpointUrl(rawBroker, 'broker', { allowInsecureLocalhost });
 
   const rawGateway = searchParams.get('gateway') || searchParams.get('gatewayUrl') || '';
-  const gatewayUrl = rawGateway.trim()
-    ? validateEndpointUrl(rawGateway, 'gateway', { allowInsecureLocalhost }).url
+  const gateway = rawGateway.trim()
+    ? validateEndpointUrl(rawGateway, 'gateway', { allowInsecureLocalhost })
     : null;
+  const gatewayUrl = gateway ? gateway.url : null;
 
   const rawControlPlane =
     searchParams.get('controlPlane') || searchParams.get('controlPlaneUrl') || '';
-  const controlPlaneUrl = rawControlPlane.trim()
-    ? validateEndpointUrl(rawControlPlane, 'controlPlane', { allowInsecureLocalhost }).url
+  const controlPlane = rawControlPlane.trim()
+    ? validateEndpointUrl(rawControlPlane, 'controlPlane', { allowInsecureLocalhost })
     : null;
+  const controlPlaneUrl = controlPlane ? controlPlane.url : null;
 
   const cleanedTrustedHosts = normalizeTrustedBrokerHosts(trustedBrokerHosts);
   const hostPinned = cleanedTrustedHosts.length > 0;
+
+  if (requirePinnedHost === true && !hostPinned) {
+    throw new UriValidationError(
+      'Enrollment URI blocked: agyConnect.requirePinnedHost is enabled, but agyConnect.trustedBrokerHosts is empty',
+      'PINNED_HOST_REQUIRED',
+    );
+  }
+
   const trustedHostMatch = hostPinned
     ? isTrustedHost(broker.hostname, cleanedTrustedHosts)
     : false;
@@ -308,6 +377,20 @@ function parseEnrollUri(rawUri, options = {}) {
     throw new UriValidationError(
       `Broker host "${broker.hostname}" is not in agyConnect.trustedBrokerHosts`,
       'UNTRUSTED_BROKER_HOST',
+    );
+  }
+
+  if (hostPinned && gateway && !isTrustedHost(gateway.hostname, cleanedTrustedHosts)) {
+    throw new UriValidationError(
+      `Gateway host "${gateway.hostname}" is not in agyConnect.trustedBrokerHosts`,
+      'UNTRUSTED_GATEWAY_HOST',
+    );
+  }
+
+  if (hostPinned && controlPlane && !isTrustedHost(controlPlane.hostname, cleanedTrustedHosts)) {
+    throw new UriValidationError(
+      `Control plane host "${controlPlane.hostname}" is not in agyConnect.trustedBrokerHosts`,
+      'UNTRUSTED_CONTROL_PLANE_HOST',
     );
   }
 
@@ -332,5 +415,6 @@ module.exports = {
   isDeepLinkEnrollInput,
   isTrustedHost,
   validateEndpointUrl,
+  validateTrustedExternalUrl,
   parseEnrollUri,
 };

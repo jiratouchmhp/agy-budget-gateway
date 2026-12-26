@@ -144,7 +144,7 @@ export interface AppConfig {
   logLevel: string;
 }
 
-export const DEFAULT_CLIENT_LATEST_VERSION = '1.1.0';
+export const DEFAULT_CLIENT_LATEST_VERSION = '1.2.0';
 export const CLIENT_LATEST_VERSION =
   (process.env.AGY_CONNECT_VERSION?.trim() || DEFAULT_CLIENT_LATEST_VERSION).replace(/^v/i, '');
 export const DEFAULT_EXTENSION_PUBLISHER_ID = 'antigravity-gateway.agy-connect';
@@ -626,10 +626,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     corsAllowedOrigins: parseCsvList(env.CORS_ALLOWED_ORIGINS),
     enableGatewaySimulator: parseBool(env.ENABLE_GATEWAY_SIMULATOR, nodeEnv !== 'production'),
     mtlsEnabled: parseBool(env.MTLS_ENABLED ?? env.MTLS_TRUST_PROXY_HEADERS, false),
-    allowPhase1StaticKeysDefault: parseBool(
-      env.ALLOW_PHASE1_STATIC_KEYS,
-      !parseBool(env.MTLS_ENABLED ?? env.MTLS_TRUST_PROXY_HEADERS, false),
-    ),
+    allowPhase1StaticKeysDefault: parseBool(env.ALLOW_PHASE1_STATIC_KEYS, false),
     estReservationMicroUsd: parseNumber(env.BUDGET_EST_RESERVATION_MICRO_USD, 250_000),
     webDistDir: env.WEB_DIST_DIR?.trim() || path.join(repoRoot, 'apps', 'web', 'dist'),
     luaScriptPath: env.REDIS_LUA_PATH?.trim() || path.join(repoRoot, 'gateway', 'redis_budget.lua'),

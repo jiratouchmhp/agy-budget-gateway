@@ -124,7 +124,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
     pushToast({
       variant: 'success',
       title: 'ThaID preset applied',
-      description: 'National digital ID settings applied and static keys disabled.',
+      description: 'National digital ID settings applied for extension-only sign-in.',
     });
   }
 

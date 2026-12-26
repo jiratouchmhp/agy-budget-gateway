@@ -1267,6 +1267,14 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
         expect(typeof healthBody.slo24h.totalRequests).toBe('number');
 
         // 4. Org-wide Active Keys inventory (RBAC-scoped) + single-key revocation + audit log
+        // Explicitly enable legacy static keys to test key inventory & revocation governance
+        const enableKeysRes = await app.inject({
+          method: 'PATCH',
+          url: '/api/v1/ops/settings',
+          headers: adminHeaders,
+          payload: { allowPhase1StaticKeys: true },
+        });
+        expect(enableKeysRes.statusCode).toBe(200);
         const issueRes = await app.inject({
           method: 'POST',
           url: '/api/v1/portal/keys/issue',

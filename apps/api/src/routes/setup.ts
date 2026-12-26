@@ -10,6 +10,7 @@ import {
   isModelVisibleToUser,
   pickCheapestEconomyModel,
   resolveModelAlias,
+  type MdmBundleMode,
   type MdmBundleResponse,
   type ModelCatalogEntry,
   type ModelRouteSyncStatus,
@@ -25,7 +26,7 @@ import {
   clearStampedVsixCache,
   getCachedStampedVsix,
   type StampedVsixResult,
-  type VsixRuntimeDefaults,
+  type VsixRuntimeDefaultsInput,
 } from '../services/vsixStamper.js';
 import {
   getAuthenticatedUser,
@@ -101,7 +102,7 @@ export function resolveVsixRuntimeDefaults(
   opsSettings: Parameters<typeof resolvePublicEndpoints>[0],
   config: Parameters<typeof resolvePublicEndpoints>[1],
   isRelay: boolean,
-): VsixRuntimeDefaults | null {
+): (VsixRuntimeDefaultsInput & { requirePinnedHost: boolean }) | null {
   const endpoints = resolvePublicEndpoints(opsSettings, config, isRelay);
   const broker = parseStampableEndpointUrl(endpoints.brokerPublicUrl);
   const controlPlane = parseStampableEndpointUrl(endpoints.controlPlaneHost);
@@ -109,9 +110,16 @@ export function resolveVsixRuntimeDefaults(
     return null;
   }
   const gateway = parseStampableEndpointUrl(endpoints.gatewayPublicHost);
+  const setupEndpoint = parseStampableEndpointUrl(endpoints.setupBaseUrl);
   const trustedBrokerHosts = [broker.hostname];
   if (controlPlane.hostname !== broker.hostname) {
     trustedBrokerHosts.push(controlPlane.hostname);
+  }
+  if (gateway && !trustedBrokerHosts.includes(gateway.hostname)) {
+    trustedBrokerHosts.push(gateway.hostname);
+  }
+  if (setupEndpoint && !trustedBrokerHosts.includes(setupEndpoint.hostname)) {
+    trustedBrokerHosts.push(setupEndpoint.hostname);
   }
   return {
     defaultPortalUrl: `${controlPlane.url}/me`,
@@ -119,6 +127,7 @@ export function resolveVsixRuntimeDefaults(
     defaultGatewayUrl: gateway ? gateway.url : '',
     trustedBrokerHosts,
     preconfiguredHost: controlPlane.hostname,
+    requirePinnedHost: trustedBrokerHosts.length > 0,
   };
 }
 
@@ -1491,6 +1500,371 @@ echo "OK: ${targetPath} present (${params.mode})"
   };
 }
 
+function renderExtensionOnlyMdmBundle(
+  os: WorkstationOs,
+  params: {
+    adminSettingsJson: string;
+    setupBaseUrl: string;
+    vsixSha256: string | null;
+    extensionPublisherId: string;
+    extensionVersion: string;
+  },
+): Omit<MdmBundleResponse, 'generatedAt'> {
+  const adminJsonB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
+  const safeExpectedSha =
+    params.vsixSha256 && /^[a-f0-9]{64}$/i.test(params.vsixSha256)
+      ? params.vsixSha256.toLowerCase()
+      : '';
+  const safePublisherId = params.extensionPublisherId.replace(/[^a-zA-Z0-9._-]/g, '');
+  const safeVersion = params.extensionVersion.replace(/[^a-zA-Z0-9._+-]/g, '') || '1.2.0';
+
+  if (os === 'macos') {
+    const policyPath = '/Library/Application Support/Antigravity/managed_extension_settings.json';
+    const installScriptContent = `#!/usr/bin/env bash
+# Jamf Pro Postinstall Script — Antigravity Connect IDE Extension (extension_only, macOS)
+# Bash 3.2 portable. Verifies live stamped SHA-256, installs .vsix into installed editors,
+# and writes minimal pinned-host managed policy JSON (zero extra background daemon).
+set -euo pipefail
+
+SETUP_BASE_URL='${params.setupBaseUrl}'
+EXPECTED_SHA='${safeExpectedSha}'
+POLICY_DIR="/Library/Application Support/Antigravity"
+POLICY_FILE="${policyPath}"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "\${TMP_DIR}"' EXIT
+
+VSIX_PATH="\${TMP_DIR}/agy-connect.vsix"
+echo "==> Downloading pre-configured agy-connect.vsix (v${safeVersion})..."
+curl -fsSL "\${SETUP_BASE_URL}/extension.vsix" -o "\${VSIX_PATH}"
+
+if [ -z "\${EXPECTED_SHA}" ]; then
+  curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+  EXPECTED_SHA="$(awk -v f="agy-connect.vsix" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+fi
+if [ -z "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 checksum for agy-connect.vsix is unavailable (failing closed)" >&2
+  exit 1
+fi
+
+ACTUAL_SHA="$(shasum -a 256 "\${VSIX_PATH}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
+if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 verification failed for agy-connect.vsix" >&2
+  echo "  Expected: \${EXPECTED_SHA}" >&2
+  echo "  Actual:   \${ACTUAL_SHA}" >&2
+  exit 1
+fi
+echo "[OK] Verified SHA-256 (\${ACTUAL_SHA})"
+
+mkdir -p "\${POLICY_DIR}"
+printf '%s' '${adminJsonB64}' | base64 -D > "\${TMP_DIR}/managed_extension_settings.json"
+install -o root -g wheel -m 0644 "\${TMP_DIR}/managed_extension_settings.json" "\${POLICY_FILE}"
+
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+INSTALLED_COUNT=0
+
+run_install_ext() {
+  local cli_bin="$1"
+  if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ] && [ "$(id -u)" = "0" ]; then
+    su - "\${CONSOLE_USER}" -c "'$cli_bin' --install-extension '\${VSIX_PATH}' --force" && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+  else
+    "\${cli_bin}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+  fi
+}
+
+chmod 0644 "\${VSIX_PATH}"
+for candidate in \\
+  "$(command -v antigravity 2>/dev/null || true)" \\
+  "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity" \\
+  "$(command -v code 2>/dev/null || true)" \\
+  "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"; do
+  if [ -n "\${candidate}" ] && [ -x "\${candidate}" ]; then
+    echo "==> Installing extension via \${candidate}..."
+    run_install_ext "\${candidate}"
+  fi
+done
+
+# Merge pinned host policy into the active console user's editor settings.json without overwriting user preferences
+if [ -n "\${CONSOLE_USER}" ] && [ "\${CONSOLE_USER}" != "root" ] && [ "\${CONSOLE_USER}" != "loginwindow" ]; then
+  USER_HOME="$(dscl . -read "/Users/\${CONSOLE_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+  if [ -n "\${USER_HOME}" ] && [ -d "\${USER_HOME}" ] && command -v python3 >/dev/null 2>&1; then
+    for rel_dir in "Library/Application Support/Antigravity/User" "Library/Application Support/Code/User"; do
+      SETTINGS_DIR="\${USER_HOME}/\${rel_dir}"
+      if [ -d "\$(dirname "\${SETTINGS_DIR}")" ]; then
+        mkdir -p "\${SETTINGS_DIR}"
+        python3 - "\${POLICY_FILE}" "\${SETTINGS_DIR}/settings.json" <<'PYEOF'
+import json, os, sys
+policy_path, target_path = sys.argv[1], sys.argv[2]
+with open(policy_path, "r", encoding="utf-8") as fh:
+    policy = json.load(fh)
+existing = {}
+if os.path.exists(target_path):
+    try:
+        with open(target_path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            existing = loaded
+    except Exception:
+        existing = {}
+existing.update(policy)
+with open(target_path, "w", encoding="utf-8") as fh:
+    json.dump(existing, fh, indent=2)
+    fh.write("\\n")
+PYEOF
+        chown "\${CONSOLE_USER}" "\${SETTINGS_DIR}/settings.json" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+fi
+
+echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated: \${INSTALLED_COUNT})"
+`;
+
+    const detectScript = `#!/usr/bin/env bash
+# Jamf Extension Attribute / Compliance Check — Antigravity Connect Extension (extension_only)
+set -euo pipefail
+POLICY_FILE="${policyPath}"
+if [ -f "\${POLICY_FILE}" ] && grep -q '"agyConnect.requirePinnedHost": true' "\${POLICY_FILE}"; then
+  echo "<result>Installed:extension_only:${safePublisherId}</result>"
+else
+  echo "<result>Missing</result>"
+fi
+`;
+
+    return {
+      os: 'macos',
+      mode: 'extension_only',
+      adminSettingsJson: params.adminSettingsJson,
+      installScriptFilename: 'jamf_install_antigravity_extension.sh',
+      installScriptContent,
+      detectOrServiceFilename: 'jamf_detect_antigravity_extension.sh',
+      detectOrServiceContent: detectScript,
+      notes: [
+        'Extension-only fleet push: installs the pre-configured Antigravity Connect (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or OS installer notarization.',
+        'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `shasum -a 256` before calling `--install-extension` (failing closed on mismatch).',
+        'Writes minimal host-pinning JSON (`agyConnect.requirePinnedHost: true`, `agyConnect.autoUpdate: "auto"`) so future updates apply automatically inside the IDE.',
+      ],
+    };
+  }
+
+  if (os === 'windows') {
+    const policyPath = 'C:\\ProgramData\\Antigravity\\managed_extension_settings.json';
+    const installScriptContent = `# Microsoft Intune Win32 Install Script — Antigravity Connect IDE Extension (extension_only, Windows)
+# Verifies live stamped SHA-256, installs .vsix via antigravity/code CLI, and writes pinned-host policy JSON (zero extra daemon).
+$ErrorActionPreference = 'Stop'
+
+$SetupBaseUrl = '${params.setupBaseUrl}'
+$ExpectedHash = '${safeExpectedSha}'
+$PolicyDir    = 'C:\\ProgramData\\Antigravity'
+$PolicyFile   = '${policyPath}'
+$TempDir      = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-ext-mdm-" + [System.Guid]::NewGuid().ToString('N'))
+
+New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+try {
+    $VsixPath = Join-Path $TempDir 'agy-connect.vsix'
+    Write-Host "==> Downloading pre-configured agy-connect.vsix (v${safeVersion})..."
+    Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/extension.vsix" -OutFile $VsixPath
+
+    if ([string]::IsNullOrWhiteSpace($ExpectedHash)) {
+        $TempSums = Join-Path $TempDir 'checksums.txt'
+        Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/checksums.txt" -OutFile $TempSums
+        foreach ($line in (Get-Content -LiteralPath $TempSums)) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^([0-9a-fA-F]{64})\\s+\\*?(.+)$' -and $Matches[2].Trim() -eq 'agy-connect.vsix') {
+                $ExpectedHash = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedHash)) {
+        throw 'SHA-256 checksum for agy-connect.vsix is unavailable (failing closed)'
+    }
+
+    $ActualHash = (Get-FileHash -LiteralPath $VsixPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualHash -ne $ExpectedHash) {
+        throw "SHA-256 verification failed for agy-connect.vsix (expected $ExpectedHash, got $ActualHash)"
+    }
+    Write-Host "[OK] Verified SHA-256 ($ActualHash)"
+
+    New-Item -ItemType Directory -Path $PolicyDir -Force | Out-Null
+    $JsonBytes = [System.Convert]::FromBase64String('${adminJsonB64}')
+    [System.IO.File]::WriteAllBytes($PolicyFile, $JsonBytes)
+    & icacls $PolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+
+    $PolicyObj = ([System.Text.Encoding]::UTF8.GetString($JsonBytes)) | ConvertFrom-Json
+    $EditorBins = @()
+    foreach ($cmdName in @('antigravity', 'code')) {
+        $found = Get-Command $cmdName -ErrorAction SilentlyContinue
+        if ($found -and $found.Source) {
+            $EditorBins += $found.Source
+        }
+    }
+    foreach ($fallback in @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\\Antigravity\\bin\\antigravity.cmd'),
+        (Join-Path $env:ProgramFiles 'Antigravity\\bin\\antigravity.cmd'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\\Microsoft VS Code\\bin\\code.cmd'),
+        (Join-Path $env:ProgramFiles 'Microsoft VS Code\\bin\\code.cmd')
+    )) {
+        if ((Test-Path -LiteralPath $fallback) -and ($EditorBins -notcontains $fallback)) {
+            $EditorBins += $fallback
+        }
+    }
+
+    $InstalledCount = 0
+    foreach ($bin in ($EditorBins | Select-Object -Unique)) {
+        Write-Host "==> Installing extension via $bin..."
+        try {
+            & $bin --install-extension $VsixPath --force
+            if ($LASTEXITCODE -eq 0) { $InstalledCount += 1 }
+        } catch {
+            Write-Warning "Failed installing extension via $bin ($($_.Exception.Message))"
+        }
+    }
+
+    # Merge pinned host policy into installed Antigravity / VS Code User settings.json
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    foreach ($appFolder in @('Antigravity', 'Code')) {
+        $AppRoot = Join-Path $env:APPDATA $appFolder
+        if (Test-Path -LiteralPath $AppRoot) {
+            $UserDir = Join-Path $AppRoot 'User'
+            New-Item -ItemType Directory -Path $UserDir -Force | Out-Null
+            $SettingsPath = Join-Path $UserDir 'settings.json'
+            $Merged = [ordered]@{}
+            if (Test-Path -LiteralPath $SettingsPath) {
+                try {
+                    $existing = (Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8) | ConvertFrom-Json
+                    if ($null -ne $existing) {
+                        foreach ($p in $existing.PSObject.Properties) { $Merged[$p.Name] = $p.Value }
+                    }
+                } catch { }
+            }
+            foreach ($p in $PolicyObj.PSObject.Properties) { $Merged[$p.Name] = $p.Value }
+            [System.IO.File]::WriteAllText($SettingsPath, (($Merged | ConvertTo-Json -Depth 10) + "\`n"), $Utf8NoBom)
+        }
+    }
+
+    Write-Host "[OK] Deployed pinned extension policy to $PolicyFile (editors updated: $InstalledCount)"
+}
+finally {
+    Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+`;
+
+    const detectScript = `# Microsoft Intune Win32 Detection Script — Antigravity Connect Extension (extension_only)
+$ErrorActionPreference = 'Stop'
+$PolicyFile = '${policyPath}'
+try {
+    if (-not (Test-Path -LiteralPath $PolicyFile)) { exit 1 }
+    $policy = (Get-Content -LiteralPath $PolicyFile -Raw -Encoding UTF8) | ConvertFrom-Json
+    if ($null -eq $policy) { exit 1 }
+    if ($policy.'agyConnect.requirePinnedHost' -ne $true) { exit 1 }
+    if ($null -eq $policy.'agyConnect.trustedBrokerHosts' -or $policy.'agyConnect.trustedBrokerHosts'.Count -lt 1) { exit 1 }
+    Write-Output "Detected: $PolicyFile (mode=extension_only, extension=${safePublisherId})"
+    exit 0
+} catch {
+    exit 1
+}
+`;
+
+    return {
+      os: 'windows',
+      mode: 'extension_only',
+      adminSettingsJson: params.adminSettingsJson,
+      installScriptFilename: 'intune_install_antigravity_extension.ps1',
+      installScriptContent,
+      detectOrServiceFilename: 'intune_detect_antigravity_extension.ps1',
+      detectOrServiceContent: detectScript,
+      notes: [
+        'Extension-only Intune deployment: installs the pre-configured Antigravity Connect (.vsix) directly into Antigravity IDE / VS Code with zero extra daemon or background service.',
+        'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `Get-FileHash -Algorithm SHA256` before calling `--install-extension` (failing closed on mismatch).',
+        'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with strict NTFS ACLs (SYSTEM:F, Administrators:F, Users:R) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "auto"`.',
+      ],
+    };
+  }
+
+  // Linux (Ansible / Bash)
+  const policyPath = '/etc/antigravity/managed_extension_settings.json';
+  const installScriptContent = `#!/usr/bin/env bash
+# Linux Ansible / Fleet Install Script — Antigravity Connect IDE Extension (extension_only)
+# Bash 3.2 portable. Verifies live stamped SHA-256, installs .vsix into installed editors,
+# and writes minimal pinned-host managed policy JSON (zero extra background daemon).
+set -euo pipefail
+
+SETUP_BASE_URL='${params.setupBaseUrl}'
+EXPECTED_SHA='${safeExpectedSha}'
+POLICY_DIR="/etc/antigravity"
+POLICY_FILE="${policyPath}"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "\${TMP_DIR}"' EXIT
+
+VSIX_PATH="\${TMP_DIR}/agy-connect.vsix"
+echo "==> Downloading pre-configured agy-connect.vsix (v${safeVersion})..."
+curl -fsSL "\${SETUP_BASE_URL}/extension.vsix" -o "\${VSIX_PATH}"
+
+if [ -z "\${EXPECTED_SHA}" ]; then
+  curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+  EXPECTED_SHA="$(awk -v f="agy-connect.vsix" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+fi
+if [ -z "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 checksum for agy-connect.vsix is unavailable (failing closed)" >&2
+  exit 1
+fi
+
+ACTUAL_SHA="$(sha256sum "\${VSIX_PATH}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
+if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 verification failed for agy-connect.vsix" >&2
+  echo "  Expected: \${EXPECTED_SHA}" >&2
+  echo "  Actual:   \${ACTUAL_SHA}" >&2
+  exit 1
+fi
+echo "[OK] Verified SHA-256 (\${ACTUAL_SHA})"
+
+mkdir -p "\${POLICY_DIR}"
+printf '%s' '${adminJsonB64}' | base64 -d > "\${TMP_DIR}/managed_extension_settings.json"
+install -o root -g root -m 0644 "\${TMP_DIR}/managed_extension_settings.json" "\${POLICY_FILE}"
+
+TARGET_USER="\${SUDO_USER:-}"
+INSTALLED_COUNT=0
+chmod 0644 "\${VSIX_PATH}"
+
+for cli_name in antigravity code; do
+  if command -v "\${cli_name}" >/dev/null 2>&1; then
+    CLI_BIN="$(command -v "\${cli_name}")"
+    echo "==> Installing extension via \${CLI_BIN}..."
+    if [ -n "\${TARGET_USER}" ] && [ "\${TARGET_USER}" != "root" ] && [ "$(id -u)" = "0" ]; then
+      su - "\${TARGET_USER}" -c "'\${CLI_BIN}' --install-extension '\${VSIX_PATH}' --force" && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+    else
+      "\${CLI_BIN}" --install-extension "\${VSIX_PATH}" --force && INSTALLED_COUNT=$((INSTALLED_COUNT + 1)) || true
+    fi
+  fi
+done
+
+echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated: \${INSTALLED_COUNT})"
+`;
+
+  const verifyScript = `#!/usr/bin/env bash
+# Linux Compliance Verification Script — Antigravity Connect Extension (extension_only)
+set -euo pipefail
+test -f "${policyPath}"
+grep -q '"agyConnect.requirePinnedHost": true' "${policyPath}"
+echo "OK: ${policyPath} present (mode=extension_only, extension=${safePublisherId})"
+`;
+
+  return {
+    os: 'linux',
+    mode: 'extension_only',
+    adminSettingsJson: params.adminSettingsJson,
+    installScriptFilename: 'install_antigravity_extension_linux.sh',
+    installScriptContent,
+    detectOrServiceFilename: 'verify_antigravity_extension_linux.sh',
+    detectOrServiceContent: verifyScript,
+    notes: [
+      'Extension-only Ansible/Bash rollout: installs the pre-configured Antigravity Connect (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or system service.',
+      'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `sha256sum` before calling `--install-extension` (failing closed on mismatch).',
+      'Deploys /etc/antigravity/managed_extension_settings.json (root:root 0644) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "auto"`.',
+    ],
+  };
+}
+
 export function registerSetupRoutes(app: FastifyInstance, services: AppServices): void {
   // 1. Hosted macOS / Linux 1-line installer (hard server-side kill switch + Bash 3.2 portable + strict ?code= guard)
   app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.sh', async (req, reply) => {
@@ -1704,7 +2078,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
       channels: {
         ideExtension: opsSettings.distIdeExtensionEnabled ?? true,
-        desktopInstaller: opsSettings.distDesktopInstallerEnabled ?? true,
+        desktopInstaller: opsSettings.distDesktopInstallerEnabled ?? false,
         mdmKits: opsSettings.distMdmKitsEnabled ?? true,
         browserWorkspace: opsSettings.distBrowserWorkspaceEnabled ?? false,
         pipeToShell: opsSettings.allowPipeToShellInstallers ?? false,
@@ -1720,6 +2094,13 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       gatewayUrl: endpoints.gatewayPublicHost,
       controlPlaneUrl: endpoints.controlPlaneHost,
       checksumsUrl: `${endpoints.setupBaseUrl}/checksums.txt`,
+      extensionVersion: vsixAvailable
+        ? (vsixResolved.result.extensionVersion ?? '1.2.0')
+        : '1.2.0',
+      extensionBuildHash: vsixAvailable ? (vsixResolved.result.extensionBuildHash ?? null) : null,
+      minClientVersion: opsSettings.minClientVersion ?? null,
+      vsixSha256: vsixAvailable ? vsixResolved.result.sha256 : null,
+      autoUpdateSupported: true,
       artifacts,
     };
 
@@ -1935,15 +2316,21 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     }
     const os: WorkstationOs = parsedOs.data;
 
-    const rawMode = (req.query.mode ?? 'mtls').trim().toLowerCase();
-    if (rawMode !== 'mtls' && rawMode !== 'broker' && rawMode !== 'direct_paygo') {
+    const rawMode = (req.query.mode ?? 'extension_only').trim().toLowerCase();
+    if (
+      rawMode !== 'extension_only' &&
+      rawMode !== 'mtls' &&
+      rawMode !== 'broker' &&
+      rawMode !== 'direct_paygo'
+    ) {
       return reply.code(400).send({
-        error: "Mode must be 'mtls', 'broker', or 'direct_paygo'",
+        error: "Mode must be 'extension_only', 'broker', 'mtls', or 'direct_paygo'",
         code: 'INVALID_MODE',
       });
     }
-    const mode: 'mtls' | 'broker' | 'direct_paygo' = rawMode;
+    const mode: MdmBundleMode = rawMode;
 
+    const isRelay = isRelayRequest(req);
     const [opsSettings, models, orgs, servedSet] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.listModels(),
@@ -1994,6 +2381,79 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
     const resolvedOrgId = scopedTeam?.orgId ?? scopedBu?.orgId ?? orgs[0]?.orgId ?? '';
+
+    if (mode === 'extension_only') {
+      const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelay);
+      let safeControlPlaneUrl: string;
+      let safeBrokerUrl: string;
+      let safeGatewayUrl: string;
+      let safeSetupBaseUrl: string;
+      try {
+        safeControlPlaneUrl = sanitizeSafeUrl(endpoints.controlPlaneHost);
+        safeBrokerUrl = sanitizeSafeUrl(endpoints.brokerPublicUrl);
+        safeGatewayUrl = sanitizeSafeUrl(endpoints.gatewayPublicHost);
+        safeSetupBaseUrl = sanitizeSafeUrl(endpoints.setupBaseUrl);
+      } catch (err) {
+        return reply.code(500).send({
+          error: `Configured host URL failed safety validation: ${err instanceof Error ? err.message : String(err)}`,
+          code: 'INVALID_HOST_URL',
+        });
+      }
+
+      const trustedBrokerHosts: string[] = [];
+      for (const candidateUrl of [
+        safeBrokerUrl,
+        safeControlPlaneUrl,
+        safeGatewayUrl,
+        safeSetupBaseUrl,
+      ]) {
+        const host = new URL(candidateUrl).hostname.toLowerCase().replace(/\.$/, '');
+        if (host && !trustedBrokerHosts.includes(host)) {
+          trustedBrokerHosts.push(host);
+        }
+      }
+
+      const managedExtensionSettings = {
+        'agyConnect.defaultPortalUrl': `${safeControlPlaneUrl}/me`,
+        'agyConnect.defaultBrokerUrl': safeBrokerUrl,
+        'agyConnect.defaultGatewayUrl': safeGatewayUrl,
+        'agyConnect.trustedBrokerHosts': trustedBrokerHosts,
+        'agyConnect.requirePinnedHost': true,
+        'agyConnect.autoUpdate': 'auto',
+      };
+      const adminSettingsJson = `${JSON.stringify(managedExtensionSettings, null, 2)}\n`;
+
+      const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+      const vsixResolved = await resolveVsixArtifactForRequest(
+        downloadsDir,
+        opsSettings,
+        services.config,
+        isRelay,
+      );
+      const vsixSha256 = vsixResolved.status === 'ok' ? vsixResolved.result.sha256 : null;
+      const extensionVersion =
+        vsixResolved.status === 'ok'
+          ? (vsixResolved.result.extensionVersion ?? '1.2.0')
+          : '1.2.0';
+      const extensionPublisherId = resolveEffectiveExtensionPublisherId(
+        opsSettings.extensionPublisherId,
+        services.config,
+      );
+
+      const bundleCore = renderExtensionOnlyMdmBundle(os, {
+        adminSettingsJson,
+        setupBaseUrl: safeSetupBaseUrl,
+        vsixSha256,
+        extensionPublisherId,
+        extensionVersion,
+      });
+
+      const response: MdmBundleResponse = {
+        ...bundleCore,
+        generatedAt: new Date().toISOString(),
+      };
+      return response;
+    }
 
     let adminSettingsObj: Record<string, unknown>;
     if (mode === 'direct_paygo') {

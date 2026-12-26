@@ -296,7 +296,7 @@ describe('Route split (/me vs /connect) and sticky Models scope', () => {
     expect(connectPageSrc).toContain('data-testid="connect-tools-page"');
     expect(connectPageSrc).toContain('ConnectLaptopCard');
     expect(connectPageSrc).toContain('MyDevicesCard');
-    expect(connectPageSrc).toContain('LegacyKeysCard');
+    expect(connectPageSrc).not.toContain('LegacyKeysCard');
     expect(connectPageSrc).toContain('btn-connect-to-my-usage');
     expect(connectPageSrc).not.toContain('MyRunningTotalCard');
     expect(connectPageSrc).not.toContain('MyOutlook');

@@ -18,7 +18,14 @@ const {
   normalizeTrustedBrokerHosts,
   parseEnrollUri,
   validateEndpointUrl,
+  validateTrustedExternalUrl,
 } = require('./uriValidator');
+const {
+  DEFAULT_CHECK_INTERVAL_MS,
+  DEFAULT_INITIAL_DELAY_MS,
+  compareSemver,
+  createAutoUpdater,
+} = require('./autoUpdater');
 const {
   MANAGED_OTEL_ENV_KEYS,
   STANDARD_OTEL_ENV_KEYS,
@@ -63,7 +70,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.1.0';
+let PACKAGE_VERSION = '1.2.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -87,7 +94,8 @@ const PROFILE_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 const INITIAL_USAGE_POLL_DELAY_MS = 1500;
 const EXTERNAL_DAEMON_POLL_MAX_MS = 30 * 1000;
 const LIVE_SPEED_RECENCY_MS = 30 * 1000;
-const UPDATE_CHECK_DELAY_MS = 2000;
+const UPDATE_CHECK_DELAY_MS = DEFAULT_INITIAL_DELAY_MS;
+const UPDATE_CHECK_INTERVAL_MS = DEFAULT_CHECK_INTERVAL_MS;
 const UPDATE_CHECK_TIMEOUT_MS = 8000;
 const UPSTREAM_ALERT_COOLDOWN_MS = 60 * 1000;
 const DEVICE_POLL_INTERVAL_MS = 2500;
@@ -139,6 +147,8 @@ let activeLocalSecret = null;
 let lastRenderedRepoSlug = null;
 let updateCheckDoneThisSession = false;
 let updateCheckTimer = null;
+let activeAutoUpdater = null;
+let reloadPromptShownVersion = null;
 let lastUpstreamAlertByKey = new Map();
 let activeBundledDefaultsPath = DEFAULT_BUNDLED_DEFAULTS_PATH;
 let activePendingSignIn = null;
@@ -209,24 +219,41 @@ function sanitizePersistedCredentials(raw) {
 
 /**
  * Builds the host verification modal specification for enrollment confirmation (`EUX-09`):
- * - When `trustedBrokerHosts` is non-empty and does not match -> blocked.
+ * - When `requirePinnedHost === true` and `trustedBrokerHosts` is empty -> blocked (`PINNED_HOST_REQUIRED`, zero click-through).
+ * - When `trustedBrokerHosts` is non-empty and does not match -> blocked (`UNTRUSTED_BROKER_HOST`).
  * - When `trustedBrokerHosts` matches -> labeled "Verified Trusted Host" (info modal).
- * - When `trustedBrokerHosts` is empty -> labeled "Unverified Host" (warning modal with
- *   Cancel first as the default safe option).
+ * - When `trustedBrokerHosts` is empty and `requirePinnedHost` is false -> labeled "Unverified Host"
+ *   (warning modal with Cancel first as the default safe option).
  *
  * @param {string} brokerHost
  * @param {string[]} [trustedBrokerHosts=[]]
+ * @param {{ requirePinnedHost?: boolean }} [options={}]
  */
-function buildEnrollmentConfirmation(brokerHost, trustedBrokerHosts = []) {
+function buildEnrollmentConfirmation(brokerHost, trustedBrokerHosts = [], options = {}) {
   const cleanedTrusted = normalizeTrustedBrokerHosts(trustedBrokerHosts);
+  const requirePinnedHost = Boolean(options && options.requirePinnedHost);
   const hostPinned = cleanedTrusted.length > 0;
   const hostVerified = hostPinned && isTrustedHost(brokerHost, cleanedTrusted);
+
+  if (requirePinnedHost && !hostPinned) {
+    return {
+      blocked: true,
+      code: 'PINNED_HOST_REQUIRED',
+      hostPinned: false,
+      hostVerified: false,
+      requirePinnedHost: true,
+      error:
+        'Blocked enrollment [PINNED_HOST_REQUIRED]: agyConnect.requirePinnedHost is enabled, but agyConnect.trustedBrokerHosts is empty.',
+    };
+  }
 
   if (hostPinned && !hostVerified) {
     return {
       blocked: true,
+      code: 'UNTRUSTED_BROKER_HOST',
       hostPinned: true,
       hostVerified: false,
+      requirePinnedHost,
       error: `Blocked untrusted broker host "${brokerHost}" (not in agyConnect.trustedBrokerHosts).`,
     };
   }
@@ -236,6 +263,7 @@ function buildEnrollmentConfirmation(brokerHost, trustedBrokerHosts = []) {
       blocked: false,
       hostPinned: true,
       hostVerified: true,
+      requirePinnedHost,
       severity: 'info',
       label: 'Verified Trusted Host',
       message: `Verified Trusted Host: Connect Antigravity to '${brokerHost}'? Your current ~/.gemini/config/config.json will be backed up automatically.`,
@@ -251,6 +279,7 @@ function buildEnrollmentConfirmation(brokerHost, trustedBrokerHosts = []) {
     blocked: false,
     hostPinned: false,
     hostVerified: false,
+    requirePinnedHost: false,
     severity: 'warning',
     label: 'Unverified Host',
     message: `Unverified Host: Connect Antigravity to unverified host '${brokerHost}'? Only continue if this is your organization's official domain. Your current ~/.gemini/config/config.json will be backed up automatically.`,
@@ -304,6 +333,12 @@ function loadBundledDefaults(defaultsPath = activeBundledDefaultsPath) {
     }
     if (typeof parsed.preconfiguredHost === 'string' && parsed.preconfiguredHost.trim()) {
       out.preconfiguredHost = parsed.preconfiguredHost.trim().toLowerCase();
+    }
+    if (parsed.requirePinnedHost === true) {
+      out.requirePinnedHost = true;
+    }
+    if (typeof parsed.extensionBuildHash === 'string' && parsed.extensionBuildHash.trim()) {
+      out.extensionBuildHash = parsed.extensionBuildHash.trim();
     }
     return out;
   } catch {
@@ -420,6 +455,15 @@ function getExtensionConfig(options = {}) {
   const projectTag = String(cfg.get('projectTag', '') || '').trim();
   const autoRestartAntigravity =
     readApplicationOnlySetting(cfg, 'autoRestartAntigravity', true) !== false;
+  const configuredRequirePinnedHost =
+    readApplicationOnlySetting(cfg, 'requirePinnedHost', false) === true;
+  // Enterprise stamped defaults.json `requirePinnedHost: true` can NEVER be weakened by user or workspace settings.
+  const requirePinnedHost = bundled.requirePinnedHost === true || configuredRequirePinnedHost;
+  const rawAutoUpdate = String(readApplicationOnlySetting(cfg, 'autoUpdate', 'auto') || 'auto')
+    .trim()
+    .toLowerCase();
+  const autoUpdate = ['auto', 'notify', 'off'].includes(rawAutoUpdate) ? rawAutoUpdate : 'auto';
+  const extensionBuildHash = bundled.extensionBuildHash || null;
 
   return {
     trustedBrokerHosts,
@@ -436,6 +480,9 @@ function getExtensionConfig(options = {}) {
     sendWorkspaceAttribution,
     projectTag,
     autoRestartAntigravity,
+    requirePinnedHost,
+    autoUpdate,
+    extensionBuildHash,
   };
 }
 
@@ -1474,11 +1521,8 @@ async function runVerifyGatewayRoute(
   if (activeProxy && activeProxy.isRunning) {
     result = await activeProxy.verifyGatewayRoute();
   } else if (externalDaemonHealthy && activePort) {
-    let secret = activeLocalSecret || readConfiguredLocalSecret({ homeDir: targetHomeDir });
-    if (!secret && context && context.secrets && typeof context.secrets.get === 'function') {
-      secret = await context.secrets.get(LOCAL_SECRET_KEY);
-    }
-    result = await fetchExternalDaemonVerifyRoute(activePort, secret || '');
+    const secret = activeLocalSecret || readConfiguredLocalSecret({ homeDir: targetHomeDir }) || '';
+    result = await fetchExternalDaemonVerifyRoute(activePort, secret);
   } else {
     result = { ok: false, error: 'Antigravity Connect is not connected to a running proxy.' };
   }
@@ -1756,73 +1800,8 @@ async function handleLiveUninstallDetected(context) {
 }
 
 // ---------------------------------------------------------------------------
-// SemVer Comparison & Non-Intrusive Session Update Check
+// SemVer Comparison, Legacy Session Update Check & Verified VSIX Auto-Updater
 // ---------------------------------------------------------------------------
-
-function parseSemver(raw) {
-  const cleaned = String(raw || '').trim();
-  if (!cleaned) return null;
-  const noV = cleaned.startsWith('v') || cleaned.startsWith('V') ? cleaned.slice(1) : cleaned;
-  const noBuild = noV.split('+')[0];
-  const dashIdx = noBuild.indexOf('-');
-  const coreStr = dashIdx >= 0 ? noBuild.slice(0, dashIdx) : noBuild;
-  const preStr = dashIdx >= 0 ? noBuild.slice(dashIdx + 1).trim() : '';
-  const parts = coreStr.split('.');
-  if (parts.length < 1 || parts.length > 3) return null;
-  const nums = [0, 0, 0];
-  for (let i = 0; i < parts.length; i += 1) {
-    if (!/^\d+$/.test(parts[i])) return null;
-    nums[i] = Number.parseInt(parts[i], 10);
-  }
-  return {
-    major: nums[0],
-    minor: nums[1],
-    patch: nums[2],
-    prerelease: preStr ? preStr.split('.') : [],
-  };
-}
-
-/**
- * Compares two SemVer 2.0.0 strings. Returns -1 if a < b, 0 if a === b, +1 if a > b.
- * @param {string} a
- * @param {string} b
- * @returns {-1 | 0 | 1}
- */
-function compareSemver(a, b) {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) {
-    const na = String(a || '').trim().replace(/^[vV]/, '');
-    const nb = String(b || '').trim().replace(/^[vV]/, '');
-    return na < nb ? -1 : na > nb ? 1 : 0;
-  }
-  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
-  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
-  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
-
-  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
-  if (pa.prerelease.length === 0) return 1;
-  if (pb.prerelease.length === 0) return -1;
-
-  const maxLen = Math.max(pa.prerelease.length, pb.prerelease.length);
-  for (let i = 0; i < maxLen; i += 1) {
-    if (i >= pa.prerelease.length) return -1;
-    if (i >= pb.prerelease.length) return 1;
-    const ia = pa.prerelease[i];
-    const ib = pb.prerelease[i];
-    if (ia === ib) continue;
-    const aNum = /^\d+$/.test(ia);
-    const bNum = /^\d+$/.test(ib);
-    if (aNum && bNum) {
-      const diff = Number.parseInt(ia, 10) - Number.parseInt(ib, 10);
-      return diff < 0 ? -1 : 1;
-    }
-    if (aNum && !bNum) return -1;
-    if (!aNum && bNum) return 1;
-    return ia < ib ? -1 : 1;
-  }
-  return 0;
-}
 
 /**
  * Evaluates current extension version against a `/agy-broker/setup/manifest` response.
@@ -1892,7 +1871,187 @@ function resolveManifestUrl(creds = null, cfg = null) {
     if (defBroker.endsWith('/api/v1/broker')) return `${defBroker.slice(0, -'/broker'.length)}/setup/manifest`;
     return `${defBroker}/setup/manifest`;
   }
+  const defPortal = cfg && typeof cfg.defaultPortalUrl === 'string' ? cfg.defaultPortalUrl.trim() : '';
+  if (defPortal) {
+    try {
+      return `${new URL(defPortal).origin}/api/v1/setup/manifest`;
+    } catch {
+      // Ignore malformed portal URL
+    }
+  }
   return null;
+}
+
+function getAutoUpdateState(context = activeExtensionContext) {
+  if (activeAutoUpdater && typeof activeAutoUpdater.getState === 'function') {
+    return activeAutoUpdater.getState();
+  }
+  const cfg = getExtensionConfig({ context });
+  return {
+    status: 'idle',
+    currentVersion: EXTENSION_VERSION,
+    currentBuildHash: cfg.extensionBuildHash || null,
+    remoteVersion: null,
+    remoteBuildHash: null,
+    installedVersion: null,
+    installedBuildHash: null,
+    minClientVersion: null,
+    mandatory: false,
+    reason: 'up_to_date',
+    checkedAt: null,
+    error: null,
+    errorCode: null,
+    downloadUrl: null,
+    expectedSha256: null,
+    autoUpdateMode: cfg.autoUpdate,
+    hostPinned: cfg.trustedBrokerHosts.length > 0,
+    requirePinnedHost: cfg.requirePinnedHost,
+  };
+}
+
+function notifyUpdateInstalledReloadRequired(info) {
+  if (!info || !info.version) return;
+  const dedupeKey = `${info.version}:${info.buildHash || ''}`;
+  if (reloadPromptShownVersion === dedupeKey) {
+    return;
+  }
+  reloadPromptShownVersion = dedupeKey;
+
+  if (!vscode.window || typeof vscode.window.showInformationMessage !== 'function') {
+    return;
+  }
+  Promise.resolve(
+    vscode.window.showInformationMessage(
+      `Antigravity Connect v${info.version} installed. Reload window to activate.`,
+      'Reload Now',
+      'Later',
+    ),
+  )
+    .then((choice) => {
+      if (
+        choice === 'Reload Now' &&
+        vscode.commands &&
+        typeof vscode.commands.executeCommand === 'function'
+      ) {
+        return vscode.commands.executeCommand('workbench.action.reloadWindow');
+      }
+      return undefined;
+    })
+    .catch(() => {});
+}
+
+function createExtensionAutoUpdater(context, options = {}) {
+  return createAutoUpdater({
+    currentVersion: EXTENSION_VERSION,
+    getConfig: () => {
+      const cfg = getExtensionConfig({ context });
+      const creds = activeCreds || options.startupCreds || null;
+      const manifestUrl = options.manifestUrl || resolveManifestUrl(creds, cfg);
+      return {
+        manifestUrl,
+        brokerUrl: (creds && creds.brokerUrl) || cfg.defaultBrokerUrl || null,
+        gatewayUrl: (creds && creds.gatewayUrl) || cfg.defaultGatewayUrl || null,
+        trustedBrokerHosts: cfg.trustedBrokerHosts,
+        requirePinnedHost: cfg.requirePinnedHost,
+        allowInsecureLocalhost: Boolean(options.allowInsecureLocalhost),
+        autoUpdateMode: cfg.autoUpdate,
+        currentVersion: EXTENSION_VERSION,
+        currentBuildHash: cfg.extensionBuildHash || null,
+      };
+    },
+    fetchManifest: options.fetchManifest,
+    downloadVsix: options.downloadVsix,
+    installExtensionFn:
+      typeof options.installExtensionFn === 'function'
+        ? options.installExtensionFn
+        : async (vsixPath) => {
+            if (!vscode.commands || typeof vscode.commands.executeCommand !== 'function') {
+              throw new Error('VS Code command API unavailable');
+            }
+            const fileUri =
+              vscode.Uri && typeof vscode.Uri.file === 'function'
+                ? vscode.Uri.file(vsixPath)
+                : vscode.Uri.parse(`file://${vsixPath}`);
+            await vscode.commands.executeCommand(
+              'workbench.extensions.installExtension',
+              fileUri,
+            );
+          },
+    onStateChange: () => {
+      refreshUsageUi();
+    },
+    onInstalled: (info) => {
+      refreshUsageUi();
+      notifyUpdateInstalledReloadRequired(info);
+    },
+    logger: {
+      info: (msg) => logMessage('INFO', msg),
+      warn: (msg) => logMessage('WARN', msg),
+      error: (msg) => logMessage('ERROR', msg),
+    },
+  });
+}
+
+async function handleInstallPendingUpdate(context, options = {}) {
+  if (!activeAutoUpdater) {
+    activeAutoUpdater = createExtensionAutoUpdater(context, options);
+  }
+  const res = await activeAutoUpdater.installPendingUpdate();
+  refreshUsageUi();
+  if (!res.ok && options.silent !== true) {
+    vscode.window.showWarningMessage(
+      `Antigravity Connect update failed: ${res.error || 'Could not verify or install update.'}`,
+    );
+  }
+  return res;
+}
+
+async function handleCheckForUpdates(context, options = {}) {
+  if (!activeAutoUpdater) {
+    activeAutoUpdater = createExtensionAutoUpdater(context, options);
+  }
+  const interactive = options.interactive !== false;
+  const res = await activeAutoUpdater.checkForUpdates({
+    installIfAuto: Boolean(options.installIfAuto),
+    background: Boolean(options.background),
+  });
+  refreshUsageUi();
+
+  if (!interactive) {
+    return res;
+  }
+
+  if (res.skipped && res.reason === 'no_manifest_url') {
+    vscode.window.showInformationMessage(
+      'Antigravity Connect: Sign in or configure your server URL first to check for updates.',
+    );
+    return res;
+  }
+
+  const st = res.state || activeAutoUpdater.getState();
+  if (st.status === 'up_to_date') {
+    vscode.window.showInformationMessage(
+      `Antigravity Connect v${EXTENSION_VERSION} is up to date.`,
+    );
+  } else if (st.status === 'available') {
+    const verLabel = st.remoteVersion ? `v${st.remoteVersion}` : 'a newer release';
+    const msg = st.mandatory
+      ? `Antigravity Connect ${verLabel} is required by your organization policy (current: v${EXTENSION_VERSION}).`
+      : `Antigravity Connect ${verLabel} is available (current: v${EXTENSION_VERSION}).`;
+    const promptFn = st.mandatory
+      ? vscode.window.showWarningMessage
+      : vscode.window.showInformationMessage;
+    const choice = await promptFn(msg, 'Install Update', 'Later');
+    if (choice === 'Install Update') {
+      await handleInstallPendingUpdate(context, options);
+    }
+  } else if (st.status === 'error') {
+    vscode.window.showWarningMessage(
+      `Antigravity Connect update check failed: ${st.error || 'Unable to reach update manifest.'}`,
+    );
+  }
+
+  return res;
 }
 
 function getJsonBuiltin(targetUrl, extraHeaders = {}, timeoutMs = UPDATE_CHECK_TIMEOUT_MS) {
@@ -2573,12 +2732,7 @@ async function pollExternalDaemonOnce(
   homeDir,
   { refresh = false, animate = false } = {},
 ) {
-  // Prefer ~/.gemini/config/config.json first so CLI/MDM-enrolled daemons work even if
-  // SecretStorage holds a stale secret from an older in-process VSIX session.
-  let localSecret = readConfiguredLocalSecret({ homeDir });
-  if (!localSecret && context && context.secrets && typeof context.secrets.get === 'function') {
-    localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
-  }
+  const localSecret = readConfiguredLocalSecret({ homeDir }) || activeLocalSecret;
   if (!localSecret) {
     return null;
   }
@@ -2799,10 +2953,7 @@ async function ensureLoopbackProxyRunning(
       stopSiblingProxyWatcher();
     }
 
-    let reusedSecret = readConfiguredLocalSecret({ homeDir });
-    if (!reusedSecret && context && context.secrets && typeof context.secrets.get === 'function') {
-      reusedSecret = await context.secrets.get(LOCAL_SECRET_KEY);
-    }
+    const reusedSecret = readConfiguredLocalSecret({ homeDir });
     activeLocalSecret = reusedSecret || null;
     if (reusedSecret) {
       syncOtlpTelemetryEnvironment(context, {
@@ -2883,16 +3034,13 @@ async function ensureLoopbackProxyRunning(
 
   await stopActiveProxy();
 
-  let localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
-  if (!localSecret && !portConflict) {
-    localSecret = readConfiguredLocalSecret({ homeDir });
+  // Security Gap 6: Generate a fresh ephemeral 256-bit CSPRNG localSecret in RAM on every
+  // proxy start. Never persist localSecret in VS Code SecretStorage.
+  const localSecret = crypto.randomBytes(32).toString('hex');
+  if (context && context.secrets && typeof context.secrets.delete === 'function') {
+    await Promise.resolve(context.secrets.delete(LOCAL_SECRET_KEY)).catch(() => {});
   }
-  let needsConfigUpdate = portConflict || Boolean(options.forceConfigUpdate);
-  if (!localSecret) {
-    localSecret = generateLocalSecret(32);
-    await context.secrets.store(LOCAL_SECRET_KEY, localSecret);
-    needsConfigUpdate = true;
-  }
+  let needsConfigUpdate = true;
 
   const initialExpiresAt =
     initialToken && initialExpiresInSec > 0 ? Date.now() + initialExpiresInSec * 1000 : null;
@@ -2907,6 +3055,8 @@ async function ensureLoopbackProxyRunning(
       publicJwk: creds.publicJwk,
       brokerUrl: creds.brokerUrl,
       gatewayUrl: creds.gatewayUrl,
+      trustedBrokerHosts: cfg.trustedBrokerHosts,
+      requirePinnedHost: cfg.requirePinnedHost,
       portalUrl: creds.controlPlaneUrl || null,
       refreshToken: creds.refreshToken,
       accessToken: initialToken,
@@ -2954,6 +3104,11 @@ async function ensureLoopbackProxyRunning(
             (createdProxy && createdProxy.port) || activePort,
             lastAuthError,
           );
+        }
+        if (activeAutoUpdater && typeof activeAutoUpdater.checkForUpdates === 'function') {
+          activeAutoUpdater
+            .checkForUpdates({ installIfAuto: false, background: false })
+            .catch(() => {});
         }
         vscode.window.showWarningMessage(
           info.upgradeHint ||
@@ -3362,27 +3517,61 @@ async function finalizeEnrolledCredentials(
     homeDir = null,
     profileName = null,
     defaultsPath = null,
+    allowInsecureLocalhost = false,
   },
 ) {
   const cfg = getExtensionConfig({ context, defaultsPath });
   const targetHomeDir = homeDir || activeHomeDir || os.homedir();
 
-  const finalBrokerUrl = String(enrolled.brokerUrl || brokerUrl).trim().replace(/\/+$/, '');
-  const finalGatewayUrl = String(
+  const rawBrokerUrl = String(enrolled.brokerUrl || brokerUrl || '').trim().replace(/\/+$/, '');
+  const isLoopbackBroker = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+    rawBrokerUrl,
+  );
+  const allowLocalHttp = Boolean(allowInsecureLocalhost) || isLoopbackBroker;
+
+  const validatedBroker = validateTrustedExternalUrl(rawBrokerUrl, 'brokerUrl', {
+    trustedBrokerHosts: cfg.trustedBrokerHosts,
+    requirePinnedHost: cfg.requirePinnedHost,
+    allowInsecureLocalhost: allowLocalHttp,
+  });
+  const finalBrokerUrl = validatedBroker.url;
+
+  // Security Gap 1: Always prefer the canonical broker-returned `enrolled.gatewayUrl`
+  // over any untrusted deep-link query param, and validate it against trustedBrokerHosts.
+  const rawGatewayUrl = String(
     enrolled.gatewayUrl || gatewayUrl || cfg.defaultGatewayUrl || '',
   )
     .trim()
     .replace(/\/+$/, '');
-  if (!finalGatewayUrl) {
+  if (!rawGatewayUrl) {
     throw new Error(
       'Broker enrollment succeeded, but no gatewayUrl was returned or configured in agyConnect.defaultGatewayUrl',
     );
   }
+  const validatedGateway = validateTrustedExternalUrl(rawGatewayUrl, 'gatewayUrl', {
+    trustedBrokerHosts: cfg.trustedBrokerHosts,
+    requirePinnedHost: cfg.requirePinnedHost,
+    allowInsecureLocalhost: allowLocalHttp,
+  });
+  const finalGatewayUrl = validatedGateway.url;
 
-  const finalControlPlaneUrl =
+  const rawControlPlaneUrl =
     String(enrolled.controlPlaneUrl || enrolled.portalUrl || controlPlaneUrl || '')
       .trim()
       .replace(/\/+$/, '') || null;
+  let finalControlPlaneUrl = null;
+  if (rawControlPlaneUrl) {
+    const validatedControlPlane = validateTrustedExternalUrl(
+      rawControlPlaneUrl,
+      'controlPlaneUrl',
+      {
+        trustedBrokerHosts: cfg.trustedBrokerHosts,
+        requirePinnedHost: cfg.requirePinnedHost,
+        allowInsecureLocalhost: allowLocalHttp,
+      },
+    );
+    finalControlPlaneUrl = validatedControlPlane.url;
+  }
 
   const creds = await saveStoredCredentials(
     context,
@@ -3400,12 +3589,6 @@ async function finalizeEnrolledCredentials(
     },
     profileName || null,
   );
-
-  let localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
-  if (!localSecret) {
-    localSecret = generateLocalSecret(32);
-    await context.secrets.store(LOCAL_SECRET_KEY, localSecret);
-  }
 
   const enrolledAllowedModels =
     Array.isArray(enrolled.allowedModels) && enrolled.allowedModels.length > 0
@@ -3435,26 +3618,29 @@ async function finalizeEnrolledCredentials(
   );
 
   if (started.externalDaemon) {
-    applyGatewayConfig({
-      homeDir: targetHomeDir,
-      port: started.port,
-      localSecret,
-      gatewayUrl: creds.gatewayUrl,
-      otlpEndpoint: enrolled.otlpEndpoint || null,
-      enableOtlpTelemetry: cfg.enableOtlpTelemetry,
-      exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-      allowedModels: effectiveAllowedModels,
-      omitDefaultModelsWhenEmpty: true,
-    });
-    syncOtlpTelemetryEnvironment(context, {
-      homeDir: targetHomeDir,
-      port: started.port,
-      localSecret,
-      enableOtlpTelemetry: cfg.enableOtlpTelemetry,
-      exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-      allowedModels: effectiveAllowedModels,
-      externalDaemon: true,
-    });
+    const extSecret = activeLocalSecret || readConfiguredLocalSecret({ homeDir: targetHomeDir });
+    if (extSecret) {
+      applyGatewayConfig({
+        homeDir: targetHomeDir,
+        port: started.port,
+        localSecret: extSecret,
+        gatewayUrl: creds.gatewayUrl,
+        otlpEndpoint: enrolled.otlpEndpoint || null,
+        enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+        exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+        allowedModels: effectiveAllowedModels,
+        omitDefaultModelsWhenEmpty: true,
+      });
+      syncOtlpTelemetryEnvironment(context, {
+        homeDir: targetHomeDir,
+        port: started.port,
+        localSecret: extSecret,
+        enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+        exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+        allowedModels: effectiveAllowedModels,
+        externalDaemon: true,
+      });
+    }
   }
 
   // Automatically sync Antigravity routing so `google.google-antigravity` switches into Gateway mode immediately.
@@ -3518,6 +3704,12 @@ async function handleSignInFromExtension(context, options = {}) {
   const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
   const allowInsecureLocalhost = Boolean(options.allowInsecureLocalhost);
   const cleanedTrusted = normalizeTrustedBrokerHosts(cfg.trustedBrokerHosts);
+  if (cfg.requirePinnedHost && cleanedTrusted.length === 0) {
+    vscode.window.showErrorMessage(
+      'Blocked sign-in [PINNED_HOST_REQUIRED]: agyConnect.requirePinnedHost is enabled, but agyConnect.trustedBrokerHosts is empty.',
+    );
+    return false;
+  }
   const postJson = typeof options.postJson === 'function' ? options.postJson : postJsonBuiltin;
   const getJson = typeof options.getJson === 'function' ? options.getJson : getJsonBuiltin;
   const pollIntervalMs =
@@ -3591,19 +3783,15 @@ async function handleSignInFromExtension(context, options = {}) {
 
   let validatedBroker;
   try {
-    validatedBroker = validateEndpointUrl(rawBrokerCandidate, 'broker', {
+    validatedBroker = validateTrustedExternalUrl(rawBrokerCandidate, 'broker', {
+      trustedBrokerHosts: cleanedTrusted,
+      requirePinnedHost: cfg.requirePinnedHost,
       allowInsecureLocalhost,
     });
   } catch (err) {
+    const errCode = err && typeof err.code === 'string' ? ` [${err.code}]` : '';
     vscode.window.showErrorMessage(
-      `Invalid Broker URL: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return false;
-  }
-
-  if (cleanedTrusted.length > 0 && !isTrustedHost(validatedBroker.hostname, cleanedTrusted)) {
-    vscode.window.showErrorMessage(
-      `Blocked untrusted broker host "${validatedBroker.hostname}" (not in agyConnect.trustedBrokerHosts).`,
+      `Invalid or untrusted Broker URL${errCode}: ${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
   }
@@ -3694,9 +3882,16 @@ async function handleSignInFromExtension(context, options = {}) {
       throw new Error('Broker /device/start returned empty enrollmentId or verificationUrl');
     }
 
-    const validatedVerification = validateEndpointUrl(rawVerificationUrl, 'verificationUrl', {
-      allowInsecureLocalhost,
-    });
+    // Security Gap 2: Pin verificationUrl against trustedBrokerHosts BEFORE opening external browser.
+    const validatedVerification = validateTrustedExternalUrl(
+      rawVerificationUrl,
+      'verificationUrl',
+      {
+        trustedBrokerHosts: cleanedTrusted,
+        requirePinnedHost: cfg.requirePinnedHost,
+        allowInsecureLocalhost,
+      },
+    );
     if (!controlPlaneUrl) {
       controlPlaneUrl = new URL(validatedVerification.url).origin;
     }
@@ -3859,6 +4054,7 @@ async function handleSignInFromExtension(context, options = {}) {
       homeDir: options.homeDir || null,
       profileName: options.profileName || null,
       defaultsPath: options.defaultsPath || null,
+      allowInsecureLocalhost,
     });
     return true;
   } catch (err) {
@@ -3924,10 +4120,44 @@ async function performEnrollment(
 ) {
   const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
   const homeDir = options.homeDir || activeHomeDir || os.homedir();
+  const allowLocalHttp =
+    Boolean(options.allowInsecureLocalhost) ||
+    /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(String(brokerUrl || ''));
 
-  const confirmSpec = buildEnrollmentConfirmation(brokerHost, cfg.trustedBrokerHosts);
+  const confirmSpec = buildEnrollmentConfirmation(brokerHost, cfg.trustedBrokerHosts, {
+    requirePinnedHost: cfg.requirePinnedHost,
+  });
   if (confirmSpec.blocked) {
     vscode.window.showErrorMessage(confirmSpec.error);
+    return false;
+  }
+
+  // Enforce pinning on brokerUrl, gatewayUrl, and controlPlaneUrl before contacting the broker.
+  try {
+    validateTrustedExternalUrl(brokerUrl, 'brokerUrl', {
+      trustedBrokerHosts: cfg.trustedBrokerHosts,
+      requirePinnedHost: cfg.requirePinnedHost,
+      allowInsecureLocalhost: allowLocalHttp,
+    });
+    if (gatewayUrl) {
+      validateTrustedExternalUrl(gatewayUrl, 'gatewayUrl', {
+        trustedBrokerHosts: cfg.trustedBrokerHosts,
+        requirePinnedHost: cfg.requirePinnedHost,
+        allowInsecureLocalhost: allowLocalHttp,
+      });
+    }
+    if (controlPlaneUrl) {
+      validateTrustedExternalUrl(controlPlaneUrl, 'controlPlaneUrl', {
+        trustedBrokerHosts: cfg.trustedBrokerHosts,
+        requirePinnedHost: cfg.requirePinnedHost,
+        allowInsecureLocalhost: allowLocalHttp,
+      });
+    }
+  } catch (err) {
+    const errCode = err && typeof err.code === 'string' ? ` [${err.code}]` : '';
+    vscode.window.showErrorMessage(
+      `Antigravity Connect rejected enrollment endpoints${errCode}: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return false;
   }
 
@@ -3987,6 +4217,12 @@ async function performEnrollment(
 async function handleConnectWithCode(context, options = {}) {
   const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
   const cleanedTrusted = normalizeTrustedBrokerHosts(cfg.trustedBrokerHosts);
+  if (cfg.requirePinnedHost && cleanedTrusted.length === 0) {
+    vscode.window.showErrorMessage(
+      'Blocked enrollment [PINNED_HOST_REQUIRED]: agyConnect.requirePinnedHost is enabled, but agyConnect.trustedBrokerHosts is empty.',
+    );
+    return false;
+  }
 
   const rawInput = await vscode.window.showInputBox({
     title: 'Antigravity Connect: Connect with Link or Code',
@@ -4004,6 +4240,7 @@ async function handleConnectWithCode(context, options = {}) {
         try {
           parseEnrollUri(trimmed, {
             trustedBrokerHosts: cleanedTrusted,
+            requirePinnedHost: cfg.requirePinnedHost,
             allowInsecureLocalhost: false,
           });
           return null;
@@ -4027,6 +4264,7 @@ async function handleConnectWithCode(context, options = {}) {
     try {
       parsed = parseEnrollUri(trimmedInput, {
         trustedBrokerHosts: cleanedTrusted,
+        requirePinnedHost: cfg.requirePinnedHost,
         allowInsecureLocalhost: false,
       });
     } catch (err) {
@@ -4492,18 +4730,43 @@ async function refreshBrokerTokenDirect({
       break;
     }
 
+    let credsMutated = false;
     if (
       typeof resp.json.refreshToken === 'string' &&
       resp.json.refreshToken.trim() &&
       resp.json.refreshToken !== creds.refreshToken
     ) {
       creds.refreshToken = resp.json.refreshToken.trim();
-      if (context && context.secrets) {
+      credsMutated = true;
+    }
+    if (typeof resp.json.gatewayUrl === 'string' && resp.json.gatewayUrl.trim()) {
+      const cleanedGw = resp.json.gatewayUrl.trim().replace(/\/+$/, '');
+      if (cleanedGw !== creds.gatewayUrl) {
+        const cfgNow = getExtensionConfig({ context });
+        const allowLocalHttp = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+          brokerBase,
+        );
         try {
-          await saveStoredCredentials(context, creds);
-        } catch {
-          // Best-effort persistence
+          const validatedGw = validateTrustedExternalUrl(cleanedGw, 'gatewayUrl', {
+            trustedBrokerHosts: cfgNow.trustedBrokerHosts,
+            requirePinnedHost: cfgNow.requirePinnedHost,
+            allowInsecureLocalhost: allowLocalHttp,
+          });
+          creds.gatewayUrl = validatedGw.url;
+          credsMutated = true;
+        } catch (gwErr) {
+          logMessage(
+            'WARN',
+            `[SECURITY] Ignored untrusted gatewayUrl from /token refresh: ${gwErr instanceof Error ? gwErr.message : String(gwErr)}`,
+          );
         }
+      }
+    }
+    if (credsMutated && context && context.secrets) {
+      try {
+        await saveStoredCredentials(context, creds);
+      } catch {
+        // Best-effort persistence
       }
     }
     return String(resp.json.accessToken);
@@ -4792,10 +5055,7 @@ async function handleRequestTopUp(context, options = {}) {
   };
 
   const homeDirForDaemon = (options && options.homeDir) || activeHomeDir || os.homedir();
-  let daemonSecret = readConfiguredLocalSecret({ homeDir: homeDirForDaemon });
-  if (!daemonSecret && context && context.secrets && typeof context.secrets.get === 'function') {
-    daemonSecret = await context.secrets.get(LOCAL_SECRET_KEY);
-  }
+  const daemonSecret = readConfiguredLocalSecret({ homeDir: homeDirForDaemon }) || activeLocalSecret;
   const hasExternalDaemonTopUp = Boolean(externalDaemonHealthy && activePort && daemonSecret);
   const hasActiveDpopSession = Boolean(
     hasExternalDaemonTopUp ||
@@ -5390,6 +5650,7 @@ async function activate(context, options = {}) {
               expiresAt: activePendingSignIn.expiresAt,
             }
           : null,
+        updateState: getAutoUpdateState(context),
       };
     },
     onAction: async (msg) => {
@@ -5406,6 +5667,10 @@ async function activate(context, options = {}) {
         await handleRestartAntigravity(context);
       } else if (msg.type === 'installAntigravity') {
         await handleInstallAntigravity();
+      } else if (msg.type === 'checkForUpdates') {
+        await handleCheckForUpdates(context, { interactive: false });
+      } else if (msg.type === 'installUpdate') {
+        await handleInstallPendingUpdate(context);
       } else if (msg.type === 'reloadWindow') {
         if (vscode.commands && typeof vscode.commands.executeCommand === 'function') {
           await vscode.commands.executeCommand('workbench.action.reloadWindow');
@@ -5436,7 +5701,22 @@ async function activate(context, options = {}) {
       } else if (msg.type === 'reopenVerificationUrl') {
         const url = activePendingSignIn ? activePendingSignIn.verificationUrl : '';
         if (url && vscode.env && typeof vscode.env.openExternal === 'function') {
-          await vscode.env.openExternal(vscode.Uri.parse(url));
+          const cfgNow = getExtensionConfig({ context });
+          const allowLocalHttp = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+            url,
+          );
+          try {
+            const validated = validateTrustedExternalUrl(url, 'verificationUrl', {
+              trustedBrokerHosts: cfgNow.trustedBrokerHosts,
+              requirePinnedHost: cfgNow.requirePinnedHost,
+              allowInsecureLocalhost: allowLocalHttp,
+            });
+            await vscode.env.openExternal(vscode.Uri.parse(validated.url));
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Blocked verification URL: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         }
       } else if (msg.type === 'cancelSignIn') {
         if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
@@ -5487,6 +5767,16 @@ async function activate(context, options = {}) {
             externalDaemon: externalDaemonHealthy,
           });
         }
+        if (activeAutoUpdater) {
+          if (cfg.autoUpdate === 'off') {
+            activeAutoUpdater.stop();
+          } else if (resolveManifestUrl(activeCreds, cfg)) {
+            activeAutoUpdater.start({
+              initialDelayMs: UPDATE_CHECK_DELAY_MS,
+              intervalMs: UPDATE_CHECK_INTERVAL_MS,
+            });
+          }
+        }
         refreshUsageUi();
       }),
     );
@@ -5527,6 +5817,7 @@ async function activate(context, options = {}) {
       try {
         parsed = parseEnrollUri(uri, {
           trustedBrokerHosts: cfg.trustedBrokerHosts,
+          requirePinnedHost: cfg.requirePinnedHost,
           allowInsecureLocalhost: false,
         });
       } catch (err) {
@@ -5581,6 +5872,9 @@ async function activate(context, options = {}) {
     vscode.commands.registerCommand('agyConnect.installAntigravity', () =>
       handleInstallAntigravity(),
     ),
+    vscode.commands.registerCommand('agyConnect.checkForUpdates', () =>
+      handleCheckForUpdates(context, { interactive: true }),
+    ),
   );
 
   // On startup:
@@ -5595,13 +5889,7 @@ async function activate(context, options = {}) {
     startupCreds = existingCreds;
     if (existingCreds) {
       const cfgAtStartup = getExtensionConfig({ context });
-      let storedSecretAtStartup = '';
-      if (context && context.secrets && typeof context.secrets.get === 'function') {
-        storedSecretAtStartup = (await context.secrets.get(LOCAL_SECRET_KEY)) || '';
-      }
-      if (!storedSecretAtStartup) {
-        storedSecretAtStartup = readConfiguredLocalSecret({ homeDir: startupHomeDir }) || '';
-      }
+      const storedSecretAtStartup = readConfiguredLocalSecret({ homeDir: startupHomeDir }) || '';
       const wasAlreadyConfigured = isConfigManagedForActiveProxy({
         homeDir: startupHomeDir,
         port: cfgAtStartup.localPort,
@@ -5674,19 +5962,31 @@ async function activate(context, options = {}) {
     );
   }
 
-  // Non-intrusive background update check (once per session against /agy-broker/setup/manifest).
-  const manifestUrlCandidate = resolveManifestUrl(startupCreds, getExtensionConfig());
-  if (manifestUrlCandidate && !updateCheckDoneThisSession) {
-    if (updateCheckTimer) {
-      clearTimeout(updateCheckTimer);
-    }
-    updateCheckTimer = setTimeout(() => {
-      updateCheckTimer = null;
-      checkForUpdatesOnce(context, { creds: activeCreds || startupCreds }).catch(() => {});
-    }, UPDATE_CHECK_DELAY_MS);
-    if (typeof updateCheckTimer.unref === 'function') {
-      updateCheckTimer.unref();
-    }
+  // Verified in-IDE .vsix auto-updater (10s after activation + every 6h; cleaned up on deactivate).
+  if (activeAutoUpdater) {
+    activeAutoUpdater.dispose();
+  }
+  reloadPromptShownVersion = null;
+  activeAutoUpdater = createExtensionAutoUpdater(context, {
+    startupCreds,
+    allowInsecureLocalhost: Boolean(options.allowInsecureLocalhost),
+    fetchManifest: options.fetchManifest,
+    downloadVsix: options.downloadVsix,
+    installExtensionFn: options.installExtensionFn,
+  });
+  const startupCfg = getExtensionConfig({ context });
+  const manifestUrlCandidate = resolveManifestUrl(activeCreds || startupCreds, startupCfg);
+  if (manifestUrlCandidate && startupCfg.autoUpdate !== 'off') {
+    activeAutoUpdater.start({
+      initialDelayMs:
+        typeof options.updateCheckDelayMs === 'number'
+          ? options.updateCheckDelayMs
+          : UPDATE_CHECK_DELAY_MS,
+      intervalMs:
+        typeof options.updateCheckIntervalMs === 'number'
+          ? options.updateCheckIntervalMs
+          : UPDATE_CHECK_INTERVAL_MS,
+    });
   }
 }
 
@@ -5703,6 +6003,11 @@ async function deactivate() {
     clearTimeout(updateCheckTimer);
     updateCheckTimer = null;
   }
+  if (activeAutoUpdater) {
+    activeAutoUpdater.dispose();
+    activeAutoUpdater = null;
+  }
+  reloadPromptShownVersion = null;
   updateCheckDoneThisSession = false;
 
   // Layer 1 — Synchronous Lease-Protected Auto-Restore BEFORE awaiting proxy shutdown.
@@ -5803,8 +6108,13 @@ module.exports = {
   handleOpenTestTerminal,
   handleCopyTestCommand,
   getActivePendingSignIn: () => activePendingSignIn,
+  getActiveLocalSecret: () => activeLocalSecret,
+  getAutoUpdateState,
   getRoutingState: () => ({ ...routingState, modelIds: [...routingState.modelIds] }),
   getActiveWindowId: () => activeWindowId,
+  createExtensionAutoUpdater,
+  handleCheckForUpdates,
+  handleInstallPendingUpdate,
   getCachedAllowedModels,
   saveCachedAllowedModels,
   clearCachedAllowedModels,

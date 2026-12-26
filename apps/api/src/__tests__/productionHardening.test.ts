@@ -2397,6 +2397,9 @@ describe('Production Hardening', () => {
         // Bootstrap admin preserved even though not in the 2 synced groups
         expect(bootAdmin?.status).toBe('active');
 
+        // Explicitly enable legacy static keys to verify IdP offboarding revokes active virtual keys
+        await services.repo.upsertOpsSettings({ allowPhase1StaticKeys: true });
+
         // Issue a Phase 1 virtual key for Carol, suspend Bob to verify reactivation on next sync
         const carolKeyRes = await app.inject({
           method: 'POST',
@@ -2578,6 +2581,9 @@ describe('Production Hardening', () => {
           idpProvider: 'entra_id',
           idpSubject: 'entra-oid-2',
         });
+        // Explicitly enable legacy static keys to verify Entra sync offboarding revokes active keys
+        await services.repo.upsertOpsSettings({ allowPhase1StaticKeys: true });
+
         const keyRes = await app.inject({
           method: 'POST',
           url: '/api/v1/portal/keys/issue',

@@ -7,6 +7,7 @@ const CENTRAL_DIR_HEADER_SIG = 0x02014b50;
 const EOCD_SIG = 0x06054b50;
 
 const VSIX_DEFAULTS_ENTRY_NAME = 'extension/defaults.json';
+const VSIX_PACKAGE_JSON_ENTRY_NAME = 'extension/package.json';
 const FIXED_STAMP_MTIME = new Date('2026-01-01T00:00:00Z');
 const MAX_STAMPED_VSIX_CACHE_ENTRIES = 8;
 
@@ -16,7 +17,17 @@ export interface VsixRuntimeDefaults {
   defaultGatewayUrl: string;
   trustedBrokerHosts: string[];
   preconfiguredHost: string;
+  requirePinnedHost: boolean;
+  extensionBuildHash: string;
 }
+
+export type VsixRuntimeDefaultsInput = Omit<
+  VsixRuntimeDefaults,
+  'requirePinnedHost' | 'extensionBuildHash'
+> & {
+  requirePinnedHost?: boolean;
+  extensionBuildHash?: string;
+};
 
 export interface ParsedZipEntry {
   name: string;
@@ -44,6 +55,9 @@ export interface StampedVsixPayload {
   buffer: Buffer;
   sha256: string;
   sizeBytes: number;
+  baseVsixSha256: string;
+  extensionBuildHash: string;
+  extensionVersion: string | null;
 }
 
 export interface StampedVsixResult extends StampedVsixPayload {
@@ -347,18 +361,31 @@ function serializeZipEntries(entries: ParsedZipEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDirBuf, eocd]);
 }
 
-/**
- * Replaces `entryName` in `baseZipBuf` if already present (deduplicating any prior copies),
- * or appends it at the end, rebuilding local headers, central directory, and EOCD cleanly.
- */
-export function upsertZipEntry(
-  baseZipBuf: Buffer,
+function extractExtensionVersionFromEntries(entries: ParsedZipEntry[]): string | null {
+  const pkgEntry = entries.find(
+    (entry) =>
+      entry.name.replace(/\\/g, '/').replace(/^\/+/, '') === VSIX_PACKAGE_JSON_ENTRY_NAME,
+  );
+  if (!pkgEntry) return null;
+  try {
+    const raw = readZipEntryBuffer(pkgEntry).toString('utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed?.version === 'string' && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function upsertZipEntryInParsed(
+  existingEntries: ParsedZipEntry[],
   entryName: string,
   contentBuf: Buffer,
   mtime: Date = FIXED_STAMP_MTIME,
 ): Buffer {
   const normalizedName = normalizeZipEntryName(entryName);
-  const existingEntries = parseZipEntries(baseZipBuf);
   const replacement = buildEntryFromBuffer(normalizedName, contentBuf, mtime);
 
   const nextEntries: ParsedZipEntry[] = [];
@@ -381,28 +408,66 @@ export function upsertZipEntry(
 }
 
 /**
+ * Replaces `entryName` in `baseZipBuf` if already present (deduplicating any prior copies),
+ * or appends it at the end, rebuilding local headers, central directory, and EOCD cleanly.
+ */
+export function upsertZipEntry(
+  baseZipBuf: Buffer,
+  entryName: string,
+  contentBuf: Buffer,
+  mtime: Date = FIXED_STAMP_MTIME,
+): Buffer {
+  const existingEntries = parseZipEntries(baseZipBuf);
+  return upsertZipEntryInParsed(existingEntries, entryName, contentBuf, mtime);
+}
+
+/**
  * Stamps `extension/defaults.json` into a base `.vsix` PKZIP buffer with deterministic JSON
  * formatting and fixed mtime (`2026-01-01T00:00:00Z`) so SHA-256 is 100% deterministic.
+ * Always enforces `requirePinnedHost: true` when `trustedBrokerHosts` is non-empty and
+ * records `extensionBuildHash` (first 16 hex chars of the unstamped base VSIX SHA-256)
+ * so in-IDE auto-updates detect same-version rebuilds without looping.
  */
 export function stampVsixWithDefaults(
   baseVsixBuf: Buffer,
-  defaults: VsixRuntimeDefaults,
+  defaults: VsixRuntimeDefaultsInput,
 ): StampedVsixPayload {
+  const existingEntries = parseZipEntries(baseVsixBuf);
+  const extensionVersion = extractExtensionVersionFromEntries(existingEntries);
+  const baseVsixSha256 = sha256Hex(baseVsixBuf);
+  const trustedBrokerHosts = Array.isArray(defaults.trustedBrokerHosts)
+    ? defaults.trustedBrokerHosts.map((h) => String(h).trim()).filter(Boolean)
+    : [];
+  const requirePinnedHost =
+    trustedBrokerHosts.length > 0 ? true : Boolean(defaults.requirePinnedHost);
+  const extensionBuildHash =
+    typeof defaults.extensionBuildHash === 'string' && defaults.extensionBuildHash.trim().length > 0
+      ? defaults.extensionBuildHash.trim()
+      : baseVsixSha256.slice(0, 16);
+
   const normalizedDefaults: VsixRuntimeDefaults = {
     defaultPortalUrl: String(defaults.defaultPortalUrl ?? '').trim(),
     defaultBrokerUrl: String(defaults.defaultBrokerUrl ?? '').trim(),
     defaultGatewayUrl: String(defaults.defaultGatewayUrl ?? '').trim(),
-    trustedBrokerHosts: Array.isArray(defaults.trustedBrokerHosts)
-      ? defaults.trustedBrokerHosts.map((h) => String(h).trim()).filter(Boolean)
-      : [],
+    trustedBrokerHosts,
     preconfiguredHost: String(defaults.preconfiguredHost ?? '').trim(),
+    requirePinnedHost,
+    extensionBuildHash,
   };
   const jsonBuf = Buffer.from(`${JSON.stringify(normalizedDefaults, null, 2)}\n`, 'utf8');
-  const stampedBuf = upsertZipEntry(baseVsixBuf, VSIX_DEFAULTS_ENTRY_NAME, jsonBuf, FIXED_STAMP_MTIME);
+  const stampedBuf = upsertZipEntryInParsed(
+    existingEntries,
+    VSIX_DEFAULTS_ENTRY_NAME,
+    jsonBuf,
+    FIXED_STAMP_MTIME,
+  );
   return {
     buffer: stampedBuf,
     sha256: sha256Hex(stampedBuf),
     sizeBytes: stampedBuf.length,
+    baseVsixSha256,
+    extensionBuildHash,
+    extensionVersion,
   };
 }
 
@@ -420,7 +485,7 @@ export function clearStampedVsixCache(): void {
 export async function getCachedStampedVsix(
   vsixPath: string,
   stat: fs.Stats,
-  defaults: VsixRuntimeDefaults | null,
+  defaults: VsixRuntimeDefaultsInput | null,
 ): Promise<StampedVsixResult> {
   const cacheKey = `${vsixPath}\0${stat.mtimeMs}\0${stat.size}\0${JSON.stringify(defaults)}`;
   const existing = stampedVsixCache.get(cacheKey);
@@ -432,6 +497,8 @@ export async function getCachedStampedVsix(
   }
 
   const baseBuf = await fs.promises.readFile(vsixPath);
+  const baseVsixSha256 = sha256Hex(baseBuf);
+  const defaultBuildHash = baseVsixSha256.slice(0, 16);
   let computed: StampedVsixResult;
   if (defaults) {
     try {
@@ -445,17 +512,29 @@ export async function getCachedStampedVsix(
       // Graceful fallback when an on-disk fixture is not a valid PKZIP archive.
       computed = {
         buffer: baseBuf,
-        sha256: sha256Hex(baseBuf),
+        sha256: baseVsixSha256,
         sizeBytes: baseBuf.length,
+        baseVsixSha256,
+        extensionBuildHash: defaultBuildHash,
+        extensionVersion: null,
         stamped: false,
         preconfiguredHost: null,
       };
     }
   } else {
+    let extensionVersion: string | null = null;
+    try {
+      extensionVersion = extractExtensionVersionFromEntries(parseZipEntries(baseBuf));
+    } catch {
+      extensionVersion = null;
+    }
     computed = {
       buffer: baseBuf,
-      sha256: sha256Hex(baseBuf),
+      sha256: baseVsixSha256,
       sizeBytes: baseBuf.length,
+      baseVsixSha256,
+      extensionBuildHash: defaultBuildHash,
+      extensionVersion,
       stamped: false,
       preconfiguredHost: null,
     };

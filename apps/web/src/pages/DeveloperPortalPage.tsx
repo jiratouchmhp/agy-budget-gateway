@@ -99,7 +99,7 @@ export function DeveloperPortalPage() {
   }, [redirectIntent, connectParam, editorParam, fromParam, navigate]);
 
   const data = usePortalData(period);
-  const { portalMe: me, usage, manifest, load } = data;
+  const { portalMe: me, usage, load } = data;
   const [topUp, setTopUp] = useState<TopUpDrawerTarget | null>(null);
 
   const timeZone = usage?.timezone || me?.user.policy?.resetTimezone || 'UTC';
@@ -130,9 +130,6 @@ export function DeveloperPortalPage() {
     if (asked.fromHash) window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
   }, [me, canRequestTopUp, action, scope, setParams]);
 
-  const profile = manifest?.deploymentProfile ?? me?.deploymentProfile ?? capabilities.deploymentProfile ?? 'enterprise';
-  const keysAllowed =
-    (me?.allowPhase1StaticKeys ?? capabilities.allowPhase1StaticKeys ?? true) && profile !== 'government_citizen';
   const budget = me ? limitingBudget(me) : 'user';
 
   let body;
@@ -144,7 +141,7 @@ export function DeveloperPortalPage() {
     body = (
       <EnrollCard
         teams={data.teams}
-        keysAllowed={keysAllowed}
+        keysAllowed={false}
         copy={copy}
         format={format}
         onEnrolled={async (userId) => {

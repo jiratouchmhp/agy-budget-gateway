@@ -16,6 +16,7 @@ const EXT_ROOT = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 
 const antigravityBridge = require('../src/antigravityBridge.js');
+const autoUpdater = require('../src/autoUpdater.js');
 const dpopCrypto = require('../src/dpopCrypto.js');
 const uriValidator = require('../src/uriValidator.js');
 const configBackup = require('../src/configBackup.js');
@@ -26,7 +27,7 @@ const uninstallHook = require('../src/uninstallHook.js');
 const usageTracker = require('../src/usageTracker.js');
 const usageWebview = require('../src/usageWebview.js');
 const workspaceAttribution = require('../src/workspaceAttribution.js');
-import { buildVsix } from '../scripts/build_vsix.mjs';
+import { buildVsix, createZipBuffer } from '../scripts/build_vsix.mjs';
 
 /**
  * Helper to mint a synthetic `agy_bt_<jwt>` broker token for local stub tests.
@@ -468,7 +469,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.1.0',
+            '1.2.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -818,7 +819,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.1.0');
+      assert.equal(result.version, '1.2.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -883,6 +884,7 @@ describe('build_vsix.mjs', () => {
         'extension/package.json',
         'extension/README.md',
         'extension/src/antigravityBridge.js',
+        'extension/src/autoUpdater.js',
         'extension/src/configBackup.js',
         'extension/src/dpopCrypto.js',
         'extension/src/extension.js',
@@ -907,7 +909,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.1.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.2.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -916,7 +918,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.1.0');
+      assert.equal(inspected.pkg.version, '1.2.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -1553,8 +1555,13 @@ describe('EUX-07: loopback proxy deviceId ownership check & ephemeral port fallb
         assert.notEqual(started.port, occupiedPort);
         assert.ok(started.port > 0);
 
-        const ourSecret = await hConflict.mockContext.secrets.get(hConflict.ext.LOCAL_SECRET_KEY);
-        assert.ok(ourSecret && ourSecret.length >= 16);
+        // Ephemeral per-session localSecret is held in RAM & 0600 config.json, never SecretStorage
+        assert.equal(
+          await hConflict.mockContext.secrets.get(hConflict.ext.LOCAL_SECRET_KEY),
+          undefined,
+        );
+        const ourSecret = hConflict.ext.getActiveLocalSecret();
+        assert.ok(ourSecret && /^[a-f0-9]{64}$/.test(ourSecret));
         assert.notEqual(ourSecret, 'other-daemon-secret-must-not-be-reused');
 
         const updatedCfg = JSON.parse(
@@ -1800,7 +1807,9 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
       );
       assert.equal(harness.statusBar.text, '$(shield) Antigravity: Connected');
 
-      const localSecret = await harness.mockContext.secrets.get(harness.ext.LOCAL_SECRET_KEY);
+      assert.equal(await harness.mockContext.secrets.get(harness.ext.LOCAL_SECRET_KEY), undefined);
+      const localSecret = harness.ext.getActiveLocalSecret();
+      assert.ok(localSecret && /^[a-f0-9]{64}$/.test(localSecret));
       const res = await rawHttpRequest({
         port: started.port,
         method: 'GET',
@@ -4797,7 +4806,9 @@ describe('PR40 Track 1: OTLP gateway.env, environmentVariableCollection, revert 
         { homeDir },
       );
 
-      const localSecret = secretMap.get(ext.LOCAL_SECRET_KEY);
+      assert.equal(secretMap.get(ext.LOCAL_SECRET_KEY), undefined);
+      const localSecret = ext.getActiveLocalSecret();
+      assert.ok(localSecret && /^[a-f0-9]{64}$/.test(localSecret));
       const expectedEndpoint = `http://127.0.0.1:${started.port}/agy-otel`;
       const expectedHeaders = `X-AGY-Local-Secret=${localSecret}`;
 
@@ -4843,9 +4854,11 @@ describe('PR40 Track 1: OTLP gateway.env, environmentVariableCollection, revert 
       await ext.handleRevert(mockContext, { homeDir, skipConfirm: true });
       assert.equal(envCollectionMap.size, 0);
       assert.equal(fs.existsSync(paths.gatewayEnvPath), false);
-
-      await ext.deactivate();
     } finally {
+      const extCached = require.cache[require.resolve('../src/extension.js')];
+      if (extCached && extCached.exports && typeof extCached.exports.deactivate === 'function') {
+        await extCached.exports.deactivate().catch(() => {});
+      }
       Module._load = origLoad;
       delete require.cache[require.resolve('../src/extension.js')];
       fs.rmSync(homeDir, { recursive: true, force: true });
@@ -8905,6 +8918,1086 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
       state: 'downgraded',
       downgradeModelName: 'Gemini 4 Hydrogen',
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
+// ---------------------------------------------------------------------------
+describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
+  it('declares version 1.2.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
+    assert.equal(pkg.version, '1.2.0');
+
+    const commands = pkg.contributes?.commands || [];
+    assert.ok(
+      commands.some(
+        (c) =>
+          c.command === 'agyConnect.checkForUpdates' &&
+          c.title === 'Antigravity Connect: Check for Extension Updates',
+      ),
+      'package.json must register agyConnect.checkForUpdates command',
+    );
+
+    const props = pkg.contributes?.configuration?.properties || {};
+    const allTenAppScopedSettings = [
+      'agyConnect.defaultPortalUrl',
+      'agyConnect.trustedBrokerHosts',
+      'agyConnect.defaultBrokerUrl',
+      'agyConnect.defaultGatewayUrl',
+      'agyConnect.localPort',
+      'agyConnect.enableOtlpTelemetry',
+      'agyConnect.exportStandardOtelEnv',
+      'agyConnect.autoRestartAntigravity',
+      'agyConnect.requirePinnedHost',
+      'agyConnect.autoUpdate',
+    ];
+    for (const key of allTenAppScopedSettings) {
+      assert.ok(props[key], `Missing setting ${key}`);
+      assert.equal(props[key].scope, 'application', `${key} must be application-scoped`);
+    }
+    assert.equal(props['agyConnect.requirePinnedHost'].type, 'boolean');
+    assert.equal(props['agyConnect.requirePinnedHost'].default, false);
+    assert.equal(props['agyConnect.autoUpdate'].default, 'auto');
+    assert.deepEqual(props['agyConnect.autoUpdate'].enum, ['auto', 'notify', 'off']);
+
+    // Verify bundled defaults.json requirePinnedHost: true cannot be weakened by user or workspace settings
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-pinned-lock-'));
+    const defaultsPath = path.join(tmpDir, 'defaults.json');
+    fs.writeFileSync(
+      defaultsPath,
+      JSON.stringify({
+        defaultPortalUrl: 'https://portal.acme.example/me',
+        defaultBrokerUrl: 'https://gw.acme.example/agy-broker',
+        trustedBrokerHosts: ['gw.acme.example', 'portal.acme.example'],
+        requirePinnedHost: true,
+        extensionBuildHash: 'build_abc123',
+      }),
+    );
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: {
+        getConfiguration: () => ({
+          inspect: (k) => {
+            if (k === 'requirePinnedHost') {
+              return { defaultValue: false, globalValue: false, workspaceValue: false };
+            }
+            if (k === 'autoUpdate') {
+              return { defaultValue: 'auto', globalValue: 'notify', workspaceValue: 'off' };
+            }
+            return { defaultValue: undefined };
+          },
+          get: (_k, def) => def,
+        }),
+      },
+      window: {
+        createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+      },
+    };
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    try {
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+      const cfg = ext.getExtensionConfig({ defaultsPath });
+      assert.equal(
+        cfg.requirePinnedHost,
+        true,
+        'Bundled defaults.json requirePinnedHost: true must never be weakened to false',
+      );
+      assert.equal(
+        cfg.autoUpdate,
+        'notify',
+        'Workspace autoUpdate override must be ignored in favor of User/Application globalValue',
+      );
+      assert.equal(cfg.extensionBuildHash, 'build_abc123');
+      assert.deepEqual(cfg.trustedBrokerHosts, ['gw.acme.example', 'portal.acme.example']);
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Gap 1: enforces trustedBrokerHosts on broker, gateway, and controlPlane in parseEnrollUri and exports validateTrustedExternalUrl', () => {
+    const trusted = ['*.acme.example'];
+
+    // All three hosts trusted -> accepted
+    const ok = uriValidator.parseEnrollUri(
+      'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_ValidCode12345&broker=https://broker.acme.example/api/v1/broker&gateway=https://gw.acme.example&controlPlane=https://portal.acme.example',
+      { trustedBrokerHosts: trusted, requirePinnedHost: true },
+    );
+    assert.equal(ok.brokerUrl, 'https://broker.acme.example/api/v1/broker');
+    assert.equal(ok.gatewayUrl, 'https://gw.acme.example');
+    assert.equal(ok.controlPlaneUrl, 'https://portal.acme.example');
+
+    // Untrusted gateway query param -> UNTRUSTED_GATEWAY_HOST
+    assert.throws(
+      () =>
+        uriValidator.parseEnrollUri(
+          'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_ValidCode12345&broker=https://broker.acme.example/api/v1/broker&gateway=https://attacker.evil.example',
+          { trustedBrokerHosts: trusted },
+        ),
+      (err) => err.code === 'UNTRUSTED_GATEWAY_HOST',
+    );
+
+    // Untrusted controlPlane query param -> UNTRUSTED_CONTROL_PLANE_HOST
+    assert.throws(
+      () =>
+        uriValidator.parseEnrollUri(
+          'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_ValidCode12345&broker=https://broker.acme.example/api/v1/broker&controlPlane=https://phish.evil.example',
+          { trustedBrokerHosts: trusted },
+        ),
+      (err) => err.code === 'UNTRUSTED_CONTROL_PLANE_HOST',
+    );
+
+    // requirePinnedHost with empty trustedBrokerHosts -> PINNED_HOST_REQUIRED
+    assert.throws(
+      () =>
+        uriValidator.parseEnrollUri(
+          'antigravity://antigravity-gateway.agy-connect/enroll?code=boot_ValidCode12345&broker=https://broker.acme.example/api/v1/broker',
+          { trustedBrokerHosts: [], requirePinnedHost: true },
+        ),
+      (err) => err.code === 'PINNED_HOST_REQUIRED',
+    );
+
+    // validateTrustedExternalUrl checks verificationUrl, generic hosts, and requirePinnedHost
+    const validExt = uriValidator.validateTrustedExternalUrl(
+      'https://portal.acme.example/device?id=123',
+      'verificationUrl',
+      { trustedBrokerHosts: trusted, requirePinnedHost: true },
+    );
+    assert.equal(validExt.hostname, 'portal.acme.example');
+    assert.equal(validExt.hostPinned, true);
+
+    assert.throws(
+      () =>
+        uriValidator.validateTrustedExternalUrl(
+          'https://evil.example/approve',
+          'verificationUrl',
+          { trustedBrokerHosts: trusted },
+        ),
+      (err) => err.code === 'UNTRUSTED_VERIFICATION_HOST',
+    );
+
+    assert.throws(
+      () =>
+        uriValidator.validateTrustedExternalUrl('https://evil.example/manifest', 'manifestUrl', {
+          trustedBrokerHosts: trusted,
+        }),
+      (err) => err.code === 'UNTRUSTED_HOST',
+    );
+
+    assert.throws(
+      () =>
+        uriValidator.validateTrustedExternalUrl('https://portal.acme.example/manifest', 'manifestUrl', {
+          trustedBrokerHosts: [],
+          requirePinnedHost: true,
+        }),
+      (err) => err.code === 'PINNED_HOST_REQUIRED',
+    );
+  });
+
+  it('Gap 1 (canonical gateway), Gap 2 (pinned verificationUrl), Gap 4 (requirePinnedHost), and Gap 6 (ephemeral localSecret)', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-sec-gaps-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const freePort = await allocateFreeLocalPort();
+
+    let nextRefreshGatewayUrl = null;
+    const stubSrv = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              deviceId: 'dev-sec-gap-1',
+              accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'sg'),
+              refreshToken: 'rt_sec_gap_2',
+              expiresIn: 900,
+              gatewayUrl: nextRefreshGatewayUrl || `http://127.0.0.1:${stubPort}`,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'gemini-4-hydrogen' }] }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise((resolve) => stubSrv.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubSrv.address().port;
+
+    let trustedHostsSetting = [];
+    let requirePinnedSetting = true;
+    const openedUrls = [];
+    const errorMessages = [];
+    const secretMap = new Map();
+    const globalStateMap = new Map();
+    // Pre-seed a legacy LOCAL_SECRET_KEY to verify Gap 6 purges it on proxy start!
+    secretMap.set('agyConnect.localSecret.v1', 'legacy-persisted-secret-must-be-purged');
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(v) {
+          this.value = v;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return freePort;
+            if (key === 'trustedBrokerHosts') return trustedHostsSetting;
+            if (key === 'requirePinnedHost') return requirePinnedSetting;
+            if (key === 'autoRestartAntigravity') return false;
+            if (key === 'autoUpdate') return 'off';
+            return def;
+          },
+        }),
+      },
+      extensions: {
+        getExtension: () => undefined,
+        onDidChange: () => ({ dispose() {} }),
+      },
+      window: {
+        createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async (msg) => {
+          errorMessages.push(msg);
+          return undefined;
+        },
+        showInputBox: async () => undefined,
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        getCommands: async () => [],
+        executeCommand: async () => undefined,
+      },
+      env: {
+        uriScheme: 'vscode',
+        openExternal: async (uri) => {
+          openedUrls.push(uri.toString());
+          return true;
+        },
+      },
+      Uri: {
+        parse: (s) => ({ toString: () => s }),
+        file: (p) => ({ fsPath: p, toString: () => `file://${p}` }),
+      },
+    };
+    const mockContext = {
+      subscriptions: [],
+      secrets: {
+        get: async (k) => secretMap.get(k),
+        store: async (k, v) => {
+          secretMap.set(k, v);
+        },
+        delete: async (k) => {
+          secretMap.delete(k);
+        },
+      },
+      globalState: {
+        get: (k) => globalStateMap.get(k),
+        update: async (k, v) => {
+          globalStateMap.set(k, v);
+        },
+      },
+      environmentVariableCollection: { replace() {}, delete() {} },
+    };
+
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    let ext;
+    try {
+      delete require.cache[extPath];
+      ext = require('../src/extension.js');
+      await ext.activate(mockContext, { homeDir, backgroundVerifyDelayMs: 60_000 });
+
+      // Gap 4: buildEnrollmentConfirmation blocks with zero click-through when requirePinnedHost=true & trusted list empty
+      const blockedEmpty = ext.buildEnrollmentConfirmation('portal.acme.example', [], {
+        requirePinnedHost: true,
+      });
+      assert.equal(blockedEmpty.blocked, true);
+      assert.equal(blockedEmpty.code, 'PINNED_HOST_REQUIRED');
+
+      const blockedSignIn = await ext.handleSignInFromExtension(mockContext, {
+        brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+        allowInsecureLocalhost: true,
+      });
+      assert.equal(blockedSignIn, false);
+      assert.ok(errorMessages.some((m) => m.includes('PINNED_HOST_REQUIRED')));
+      assert.equal(openedUrls.length, 0);
+
+      // Gap 2: Unpinned verificationUrl returned by /device/start MUST be blocked BEFORE openExternal()!
+      trustedHostsSetting = ['127.0.0.1'];
+      errorMessages.length = 0;
+      const phishSignIn = await ext.handleSignInFromExtension(mockContext, {
+        brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+        allowInsecureLocalhost: true,
+        postJson: async () => ({
+          statusCode: 200,
+          bodyText: '{}',
+          json: {
+            enrollmentId: 'enr-phish-1',
+            userCode: 'PHSH-9999',
+            verificationUrl: 'https://phishing.evil.example/device?code=PHSH-9999',
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+        }),
+      });
+      assert.equal(phishSignIn, false);
+      assert.equal(openedUrls.length, 0, 'openExternal must NEVER be called for untrusted verificationUrl');
+      assert.ok(errorMessages.some((m) => m.includes('phishing.evil.example')));
+
+      // Gap 1: finalizeEnrolledCredentials prefers canonical broker-returned gatewayUrl over deep-link param
+      // AND rejects untrusted broker-returned gatewayUrl!
+      await assert.rejects(
+        () =>
+          ext.finalizeEnrolledCredentials(
+            mockContext,
+            {
+              deviceId: 'dev-sec-gap-1',
+              refreshToken: 'rt_1',
+              brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+              gatewayUrl: 'https://rogue-gw.evil.example',
+              userEmail: 'dev@acme.example',
+            },
+            {
+              privateJwk: kp.privateJwk,
+              publicJwk: kp.publicJwk,
+              brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+              gatewayUrl: `http://127.0.0.1:${stubPort}`,
+              homeDir,
+              allowInsecureLocalhost: true,
+            },
+          ),
+        (err) => err.code === 'UNTRUSTED_GATEWAY_HOST',
+      );
+
+      // Gap 6: Ephemeral per-session 256-bit localSecret generated in RAM, purged from SecretStorage,
+      // rotated on every proxy restart, and wiped on deactivate()!
+      const enrolledRes = await ext.finalizeEnrolledCredentials(
+        mockContext,
+        {
+          deviceId: 'dev-sec-gap-1',
+          refreshToken: 'rt_1',
+          brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+          gatewayUrl: `http://127.0.0.1:${stubPort}`,
+          userEmail: 'dev@acme.example',
+        },
+        {
+          privateJwk: kp.privateJwk,
+          publicJwk: kp.publicJwk,
+          brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+          gatewayUrl: 'https://untrusted-deeplink.evil.example', // ignored in favor of enrolled.gatewayUrl!
+          homeDir,
+          allowInsecureLocalhost: true,
+        },
+      );
+      assert.equal(enrolledRes.creds.gatewayUrl, `http://127.0.0.1:${stubPort}`);
+      const secret1 = ext.getActiveLocalSecret();
+      assert.ok(secret1 && /^[a-f0-9]{64}$/.test(secret1), 'Expected 256-bit hex ephemeral localSecret');
+      assert.equal(
+        secretMap.has(ext.LOCAL_SECRET_KEY),
+        false,
+        'localSecret must NEVER remain in SecretStorage',
+      );
+      assert.equal(configBackup.readConfiguredLocalSecret({ homeDir }), secret1);
+
+      // Verify Gap 1 on /token refresh: LoopbackProxy refuses untrusted gatewayUrl returned by /token
+      nextRefreshGatewayUrl = 'https://evil-redirect.example';
+      const modelsResp = await rawHttpRequest({
+        port: enrolledRes.started.port,
+        method: 'GET',
+        path: '/v1/models',
+        headers: { 'X-AGY-Local-Secret': secret1 },
+      });
+      assert.equal(modelsResp.statusCode, 200);
+      const healthAfterRefresh = await rawHttpRequest({
+        port: enrolledRes.started.port,
+        method: 'GET',
+        path: '/_agy_connect/health',
+      });
+      assert.equal(
+        healthAfterRefresh.json.gatewayUrl,
+        `http://127.0.0.1:${stubPort}`,
+        'LoopbackProxy must refuse switching gatewayUrl to an untrusted host on /token refresh',
+      );
+      const persistedCreds = await ext.loadProfileStore(mockContext);
+      assert.equal(
+        persistedCreds.profiles.default.gatewayUrl,
+        `http://127.0.0.1:${stubPort}`,
+      );
+
+      // Next proxy start generates a brand-new ephemeral secret!
+      await ext.ensureLoopbackProxyRunning(mockContext, enrolledRes.creds, null, 0, { homeDir });
+      const secret2 = ext.getActiveLocalSecret();
+      assert.ok(secret2 && /^[a-f0-9]{64}$/.test(secret2));
+      assert.notEqual(secret2, secret1, 'Each proxy start must mint a fresh ephemeral localSecret');
+      assert.equal(secretMap.has(ext.LOCAL_SECRET_KEY), false);
+
+      // deactivate() wipes activeLocalSecret in RAM
+      await ext.deactivate();
+      assert.equal(ext.getActiveLocalSecret(), null);
+    } finally {
+      if (ext) await ext.deactivate().catch(() => {});
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      await new Promise((resolve) => stubSrv.close(resolve));
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('autoUpdater.js: verifies SemVer, shouldOfferUpdate, pure-Node PKZIP parsing, SHA-256 timingSafeEqual, publisher identity, and anti-pinning-downgrade checks', () => {
+    // compareSemver
+    assert.equal(autoUpdater.compareSemver('1.2.0', 'v1.2.0'), 0);
+    assert.equal(autoUpdater.compareSemver('1.2.0-rc.1', '1.2.0'), -1);
+    assert.equal(autoUpdater.compareSemver('1.2.1', '1.2.0'), 1);
+
+    // shouldOfferUpdate
+    const newerVer = autoUpdater.shouldOfferUpdate({
+      currentVersion: '1.2.0',
+      currentBuildHash: 'hash_a',
+      remoteVersion: '1.2.1',
+      remoteBuildHash: 'hash_b',
+      minClientVersion: '1.0.0',
+    });
+    assert.equal(newerVer.available, true);
+    assert.equal(newerVer.mandatory, false);
+    assert.equal(newerVer.reason, 'newer_version');
+
+    const mandatoryVer = autoUpdater.shouldOfferUpdate({
+      currentVersion: '1.2.0',
+      remoteVersion: '1.3.0',
+      minClientVersion: '1.2.5',
+    });
+    assert.equal(mandatoryVer.available, true);
+    assert.equal(mandatoryVer.mandatory, true);
+    assert.equal(mandatoryVer.reason, 'below_min_client_version');
+
+    const sameVerNewBuild = autoUpdater.shouldOfferUpdate({
+      currentVersion: '1.2.0',
+      currentBuildHash: 'hash_old',
+      remoteVersion: '1.2.0',
+      remoteBuildHash: 'hash_new',
+    });
+    assert.equal(sameVerNewBuild.available, true);
+    assert.equal(sameVerNewBuild.mandatory, false);
+    assert.equal(sameVerNewBuild.reason, 'newer_build_hash');
+
+    const upToDate = autoUpdater.shouldOfferUpdate({
+      currentVersion: '1.2.0',
+      currentBuildHash: 'hash_same',
+      remoteVersion: '1.2.0',
+      remoteBuildHash: 'hash_same',
+      minClientVersion: '1.2.0',
+    });
+    assert.equal(upToDate.available, false);
+    assert.equal(upToDate.reason, 'up_to_date');
+
+    // Helper to build a synthetic PKZIP .vsix buffer
+    const makeTestVsix = (pkgObj, defaultsObj = null) => {
+      const entries = [
+        {
+          name: 'extension/package.json',
+          data: Buffer.from(JSON.stringify(pkgObj, null, 2), 'utf8'),
+        },
+      ];
+      if (defaultsObj !== null) {
+        entries.push({
+          name: 'extension/defaults.json',
+          data: Buffer.from(JSON.stringify(defaultsObj, null, 2), 'utf8'),
+        });
+      }
+      const buf = createZipBuffer(entries);
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      return { buf, sha256 };
+    };
+
+    // 1. Valid pinned .vsix passes integrity verification
+    const good = makeTestVsix(
+      { publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.2.1' },
+      {
+        requirePinnedHost: true,
+        trustedBrokerHosts: ['portal.acme.example'],
+        extensionBuildHash: 'sha_build_121',
+      },
+    );
+    const verified = autoUpdater.verifyVsixPackageIntegrity(good.buf, {
+      expectedSha256: good.sha256,
+      requiredTrustedHosts: ['portal.acme.example'],
+      requirePinnedHost: true,
+    });
+    assert.equal(verified.sha256, good.sha256);
+    assert.equal(verified.version, '1.2.1');
+    assert.equal(verified.buildHash, 'sha_build_121');
+
+    // 2. Checksum mismatch -> CHECKSUM_MISMATCH
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(good.buf, {
+          expectedSha256: '0'.repeat(64),
+          requiredTrustedHosts: ['portal.acme.example'],
+          requirePinnedHost: true,
+        }),
+      (err) => err.code === 'CHECKSUM_MISMATCH',
+    );
+
+    // 3. Publisher / name mismatch -> PACKAGE_IDENTITY_MISMATCH
+    const badIdentity = makeTestVsix(
+      { publisher: 'evil-publisher', name: 'agy-connect', version: '1.2.1' },
+      { requirePinnedHost: true, trustedBrokerHosts: ['portal.acme.example'] },
+    );
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(badIdentity.buf, {
+          expectedSha256: badIdentity.sha256,
+          requiredTrustedHosts: ['portal.acme.example'],
+          requirePinnedHost: true,
+        }),
+      (err) => err.code === 'PACKAGE_IDENTITY_MISMATCH',
+    );
+
+    // 4. Stripped requirePinnedHost -> PACKAGE_PINNING_DOWNGRADE
+    const strippedPin = makeTestVsix(
+      { publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.2.1' },
+      { requirePinnedHost: false, trustedBrokerHosts: ['portal.acme.example'] },
+    );
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(strippedPin.buf, {
+          expectedSha256: strippedPin.sha256,
+          requiredTrustedHosts: ['portal.acme.example'],
+          requirePinnedHost: true,
+        }),
+      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
+    );
+
+    // 5. Injected untrusted host in defaults.json -> PACKAGE_PINNING_DOWNGRADE
+    const injectedHost = makeTestVsix(
+      { publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.2.1' },
+      {
+        requirePinnedHost: true,
+        trustedBrokerHosts: ['portal.acme.example', 'attacker.evil.example'],
+      },
+    );
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(injectedHost.buf, {
+          expectedSha256: injectedHost.sha256,
+          requiredTrustedHosts: ['portal.acme.example'],
+          requirePinnedHost: true,
+        }),
+      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
+    );
+
+    // 6. Missing defaults.json under pinned policy -> PACKAGE_PINNING_DOWNGRADE
+    const missingDefaults = makeTestVsix(
+      { publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.2.1' },
+      null,
+    );
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(missingDefaults.buf, {
+          expectedSha256: missingDefaults.sha256,
+          requiredTrustedHosts: ['portal.acme.example'],
+          requirePinnedHost: true,
+        }),
+      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
+    );
+  });
+
+  it('autoUpdater.js end-to-end: downloads, SHA-256 verifies, installs in 0o700 temp dir, cleans up temp dir, refuses untrusted redirects, and wires 426 onUpgradeRequired + webview actions', async () => {
+    const vsixBuf = createZipBuffer([
+      {
+        name: 'extension/package.json',
+        data: Buffer.from(
+          JSON.stringify({
+            publisher: 'antigravity-gateway',
+            name: 'agy-connect',
+            version: '1.2.1',
+          }),
+          'utf8',
+        ),
+      },
+      {
+        name: 'extension/defaults.json',
+        data: Buffer.from(
+          JSON.stringify({
+            requirePinnedHost: true,
+            trustedBrokerHosts: ['127.0.0.1'],
+            extensionBuildHash: 'build_121_verified',
+          }),
+          'utf8',
+        ),
+      },
+    ]);
+    const vsixSha256 = crypto.createHash('sha256').update(vsixBuf).digest('hex');
+
+    let redirectToEvil = false;
+    let manifestPayload = null;
+    const srv = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      if (reqUrl.pathname === '/api/v1/setup/manifest' || reqUrl.pathname === '/agy-broker/setup/manifest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify(
+            manifestPayload || {
+              extensionVersion: '1.2.1',
+              extensionBuildHash: 'build_121_verified',
+              minClientVersion: '1.2.0',
+              vsixSha256,
+              artifacts: [
+                {
+                  id: 'extension-vsix',
+                  kind: 'vsix',
+                  available: true,
+                  sha256: vsixSha256,
+                  downloadUrl: `http://127.0.0.1:${srvPort}/api/v1/setup/extension.vsix`,
+                },
+              ],
+            },
+          ),
+        );
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/broker/token') {
+        res.writeHead(426, {
+          'Content-Type': 'application/json',
+          'X-AGY-Min-Client-Version': '1.2.1',
+        });
+        res.end(
+          JSON.stringify({
+            code: 'CLIENT_VERSION_UNSUPPORTED',
+            error: 'Upgrade to v1.2.1 required',
+            minClientVersion: '1.2.1',
+          }),
+        );
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/setup/extension.vsix') {
+        if (redirectToEvil) {
+          res.writeHead(302, { Location: 'https://evil-cdn.example/malicious.vsix' });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/vsix' });
+        res.end(vsixBuf);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const srvPort = srv.address().port;
+
+    try {
+      // 1. Auto-install mode downloads, verifies, writes to 0o700 temp dir, installs, cleans up, transitions to installed_reload_required
+      const installedCalls = [];
+      const observedStates = [];
+      const installedNotifications = [];
+
+      const updater = autoUpdater.createAutoUpdater({
+        currentVersion: '1.2.0',
+        currentBuildHash: 'build_120',
+        brokerUrl: `http://127.0.0.1:${srvPort}/api/v1/broker`,
+        trustedBrokerHosts: ['127.0.0.1'],
+        requirePinnedHost: true,
+        allowInsecureLocalhost: true,
+        autoUpdateMode: 'auto',
+        installExtensionFn: async (tmpPath, verified) => {
+          assert.equal(fs.existsSync(tmpPath), true, 'Temp .vsix must exist during installExtensionFn');
+          if (process.platform !== 'win32') {
+            const dirMode = fs.statSync(path.dirname(tmpPath)).mode & 0o777;
+            assert.equal(dirMode, 0o700, 'Temp update directory must have 0o700 permissions');
+          }
+          installedCalls.push({ tmpPath, version: verified.version, sha256: verified.sha256 });
+        },
+        onStateChange: (st) => observedStates.push(st.status),
+        onInstalled: (info) => installedNotifications.push(info),
+      });
+
+      const res = await updater.checkForUpdates({ installIfAuto: true });
+      assert.equal(res.ok, true);
+      assert.equal(updater.getState().status, 'installed_reload_required');
+      assert.equal(updater.getState().installedVersion, '1.2.1');
+      assert.equal(installedCalls.length, 1);
+      assert.equal(
+        fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
+        false,
+        'Temp update directory MUST be cleaned up in finally after install',
+      );
+      assert.equal(installedNotifications.length, 1);
+      assert.equal(installedNotifications[0].version, '1.2.1');
+      assert.ok(observedStates.includes('checking'));
+      assert.ok(observedStates.includes('installing'));
+      assert.ok(observedStates.includes('installed_reload_required'));
+      updater.dispose();
+
+      // 2. Untrusted HTTP redirect during .vsix download is strictly blocked (UNTRUSTED_REDIRECT)
+      redirectToEvil = true;
+      const redirectUpdater = autoUpdater.createAutoUpdater({
+        currentVersion: '1.2.0',
+        brokerUrl: `http://127.0.0.1:${srvPort}/api/v1/broker`,
+        trustedBrokerHosts: ['127.0.0.1'],
+        requirePinnedHost: true,
+        allowInsecureLocalhost: true,
+        autoUpdateMode: 'auto',
+        installExtensionFn: async () => {
+          throw new Error('installExtensionFn must not run on untrusted redirect');
+        },
+      });
+      const redirRes = await redirectUpdater.checkForUpdates({ installIfAuto: true });
+      assert.equal(redirRes.ok, false);
+      assert.equal(redirectUpdater.getState().status, 'error');
+      assert.equal(redirectUpdater.getState().errorCode, 'UNTRUSTED_REDIRECT');
+      redirectUpdater.dispose();
+
+      // 3. Extension integration: checkForUpdates, installUpdate, reloadWindow webview actions + Reload Now toast
+      redirectToEvil = false;
+      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-autoupd-ext-'));
+      const executedCommands = [];
+      const infoToasts = [];
+      let registeredProvider = null;
+      let capturedMsgHandler = null;
+      const webviewHtmlHistory = [];
+
+      let proxyLocalPort = await allocateFreeLocalPort();
+      const mockVscode = {
+        StatusBarAlignment: { Right: 2 },
+        ThemeColor: class ThemeColor {
+          constructor(id) {
+            this.id = id;
+          }
+        },
+        MarkdownString: class MarkdownString {
+          constructor(v) {
+            this.value = v;
+          }
+        },
+        workspace: {
+          getConfiguration: () => ({
+            get: (key, def) => {
+              if (key === 'localPort') return proxyLocalPort;
+              if (key === 'defaultBrokerUrl') return `http://127.0.0.1:${srvPort}/api/v1/broker`;
+              if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+              if (key === 'requirePinnedHost') return true;
+              if (key === 'autoUpdate') return 'notify';
+              return def;
+            },
+          }),
+        },
+        extensions: {
+          getExtension: () => undefined,
+          onDidChange: () => ({ dispose() {} }),
+        },
+        window: {
+          createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+          createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+          registerUriHandler: () => ({ dispose() {} }),
+          registerWebviewViewProvider: (_id, prov) => {
+            registeredProvider = prov;
+            return { dispose() {} };
+          },
+          showInformationMessage: async (msg, ...buttons) => {
+            infoToasts.push({ msg, buttons });
+            return buttons.includes('Reload Now') ? 'Reload Now' : undefined;
+          },
+          showWarningMessage: async () => undefined,
+          showErrorMessage: async () => undefined,
+        },
+        commands: {
+          registerCommand: () => ({ dispose() {} }),
+          executeCommand: async (id, ...args) => {
+            executedCommands.push({ id, args });
+          },
+        },
+        env: { uriScheme: 'vscode', openExternal: async () => true },
+        Uri: {
+          parse: (s) => ({ toString: () => s }),
+          file: (p) => ({ fsPath: p, toString: () => `file://${p}` }),
+        },
+      };
+      const mockContext = {
+        subscriptions: [],
+        secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
+        globalState: { get: () => undefined, update: async () => {} },
+        environmentVariableCollection: { replace() {}, delete() {} },
+      };
+
+      const origLoad = Module._load;
+      const extPath = require.resolve('../src/extension.js');
+      Module._load = function patchedLoad(request, parent, isMain) {
+        if (request === 'vscode') return mockVscode;
+        return origLoad.call(this, request, parent, isMain);
+      };
+      let ext;
+      try {
+        delete require.cache[extPath];
+        ext = require('../src/extension.js');
+        await ext.activate(mockContext, {
+          homeDir,
+          allowInsecureLocalhost: true,
+          updateCheckDelayMs: 60_000,
+          updateCheckIntervalMs: 60_000,
+        });
+
+        assert.ok(registeredProvider, 'Usage webview provider must be registered');
+        registeredProvider.resolveWebviewView({
+          webview: {
+            options: {},
+            set html(val) {
+              webviewHtmlHistory.push(val);
+            },
+            onDidReceiveMessage: (fn) => {
+              capturedMsgHandler = fn;
+            },
+          },
+          onDidDispose: () => {},
+        });
+
+        // Trigger webview checkForUpdates -> surfaces Update available banner
+        await capturedMsgHandler({ type: 'checkForUpdates' });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(ext.getAutoUpdateState().status, 'available');
+        assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.1'));
+
+        // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
+        await capturedMsgHandler({ type: 'installUpdate' });
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(ext.getAutoUpdateState().status, 'installed_reload_required');
+        assert.ok(
+          executedCommands.some((c) => c.id === 'workbench.extensions.installExtension'),
+          'Expected workbench.extensions.installExtension command execution',
+        );
+        assert.ok(
+          infoToasts.some(
+            (t) =>
+              t.msg.includes('Antigravity Connect v1.2.1 installed. Reload window to activate.') &&
+              t.buttons.includes('Reload Now') &&
+              t.buttons.includes('Later'),
+          ),
+        );
+        assert.ok(
+          executedCommands.some((c) => c.id === 'workbench.action.reloadWindow'),
+          'Clicking Reload Now must invoke workbench.action.reloadWindow',
+        );
+
+        // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
+        manifestPayload = {
+          extensionVersion: '1.2.1',
+          extensionBuildHash: 'build_121_verified',
+          minClientVersion: '1.2.1',
+          vsixSha256,
+          artifacts: [
+            {
+              id: 'extension-vsix',
+              kind: 'vsix',
+              available: true,
+              sha256: vsixSha256,
+              downloadUrl: `http://127.0.0.1:${srvPort}/api/v1/setup/extension.vsix`,
+            },
+          ],
+        };
+        await ext.deactivate();
+        proxyLocalPort = await allocateFreeLocalPort();
+        const kp426 = dpopCrypto.generateDeviceKeypair();
+        await ext.activate(mockContext, {
+          homeDir,
+          allowInsecureLocalhost: true,
+          updateCheckDelayMs: 60_000,
+          updateCheckIntervalMs: 60_000,
+        });
+        const started426 = await ext.ensureLoopbackProxyRunning(
+          mockContext,
+          {
+            deviceId: 'dev-426-autoupd',
+            privateJwk: kp426.privateJwk,
+            publicJwk: kp426.publicJwk,
+            refreshToken: 'rt_426',
+            brokerUrl: `http://127.0.0.1:${srvPort}/api/v1/broker`,
+            gatewayUrl: `http://127.0.0.1:${srvPort}`,
+            userEmail: 'dev@acme.example',
+            teamName: 'Platform',
+          },
+          null,
+          0,
+          { homeDir },
+        );
+        const secret426 = ext.getActiveLocalSecret();
+        const res426 = await rawHttpRequest({
+          port: started426.port,
+          method: 'GET',
+          path: '/v1/models',
+          headers: { 'X-AGY-Local-Secret': secret426 },
+        });
+        assert.equal(res426.statusCode, 426);
+        // Wait briefly for onUpgradeRequired async checkForUpdates to complete
+        for (let i = 0; i < 30 && ext.getAutoUpdateState().status !== 'available'; i += 1) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.equal(ext.getAutoUpdateState().status, 'available');
+        assert.equal(ext.getAutoUpdateState().mandatory, true);
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.1');
+      } finally {
+        if (ext) await ext.deactivate().catch(() => {});
+        Module._load = origLoad;
+        delete require.cache[extPath];
+        fs.rmSync(homeDir, { recursive: true, force: true });
+      }
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  it('usageWebview renders VSIX update banners (available, mandatory, installing, ready) and Extension updates card/footer with strict nonce-only CSP', () => {
+    const assertStrictCsp = (html, nonce) => {
+      assert.ok(
+        html.includes(
+          `content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';"`,
+        ),
+      );
+      assert.equal(/\sstyle\s*=/i.test(html), false, 'Zero inline style= attributes allowed');
+      assert.equal(/<[a-z][^>]*\son[a-z]+\s*=/i.test(html), false, 'Zero inline on*= handlers allowed');
+    };
+
+    // 1. Disconnected view: optional update banner + compact Extension updates footer
+    const n1 = 'UpdBannerNonce01';
+    const disconnHtml = usageWebview.renderUsageWebviewHtml(null, {
+      nonce: n1,
+      state: {
+        connected: false,
+        updateState: {
+          status: 'available',
+          currentVersion: '1.2.0',
+          remoteVersion: '1.2.1',
+          mandatory: false,
+          hostPinned: true,
+          requirePinnedHost: true,
+          autoUpdateMode: 'auto',
+        },
+      },
+    });
+    assertStrictCsp(disconnHtml, n1);
+    assert.ok(disconnHtml.includes('data-testid="vsix-update-banner"'));
+    assert.ok(disconnHtml.includes('Update available · v1.2.1'));
+    assert.ok(disconnHtml.includes('data-action="installUpdate"'));
+    assert.ok(disconnHtml.includes('data-testid="extension-updates-footer"'));
+    assert.ok(disconnHtml.includes('v1.2.0 · Host-pinned ✓ · Auto-update (auto)'));
+    assert.ok(disconnHtml.includes('data-action="checkForUpdates"'));
+
+    // 2. Connected view: mandatory update banner + Connection tab Extension updates card
+    const n2 = 'UpdBannerNonce02';
+    const mandatoryHtml = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: makeSampleCloudUsage(), localSession: {} },
+      {
+        nonce: n2,
+        state: {
+          connected: true,
+          tab: 'connection',
+          updateState: {
+            status: 'available',
+            currentVersion: '1.2.0',
+            remoteVersion: '1.3.0',
+            mandatory: true,
+            hostPinned: true,
+            autoUpdateMode: 'notify',
+          },
+        },
+      },
+    );
+    assertStrictCsp(mandatoryHtml, n2);
+    assert.ok(mandatoryHtml.includes('data-testid="vsix-update-banner"'));
+    assert.ok(mandatoryHtml.includes('Mandatory update · v1.3.0'));
+    assert.ok(mandatoryHtml.includes('banner-warn'));
+    assert.ok(mandatoryHtml.includes('data-testid="extension-updates-card"'));
+    assert.ok(mandatoryHtml.includes('v1.2.0 · Host-pinned ✓ · Auto-update (notify)'));
+
+    // 3. Installing banner
+    const n3 = 'UpdBannerNonce03';
+    const installingHtml = usageWebview.renderUsageWebviewHtml(null, {
+      nonce: n3,
+      state: {
+        connected: false,
+        updateState: {
+          status: 'installing',
+          currentVersion: '1.2.0',
+          remoteVersion: '1.2.1',
+          hostPinned: true,
+          autoUpdateMode: 'auto',
+        },
+      },
+    });
+    assertStrictCsp(installingHtml, n3);
+    assert.ok(installingHtml.includes('Verifying SHA-256 &amp; installing update…'));
+
+    // 4. Installed reload required banner + XSS escaping on version/error
+    const n4 = 'UpdBannerNonce04';
+    const readyHtml = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: makeSampleCloudUsage(), localSession: {} },
+      {
+        nonce: n4,
+        state: {
+          connected: true,
+          updateState: {
+            status: 'installed_reload_required',
+            currentVersion: '1.2.0',
+            installedVersion: '1.2.1',
+            hostPinned: true,
+            autoUpdateMode: 'auto',
+          },
+        },
+      },
+    );
+    assertStrictCsp(readyHtml, n4);
+    assert.ok(readyHtml.includes('Antigravity Connect v1.2.1 ready'));
+    assert.ok(readyHtml.includes('data-action="reloadWindow"'));
+    assert.ok(readyHtml.includes('Reload Window'));
+
+    // 5. XSS escaping on error & remoteVersion
+    const n5 = 'UpdBannerNonce05';
+    const xssHtml = usageWebview.renderUsageWebviewHtml(null, {
+      nonce: n5,
+      state: {
+        connected: false,
+        updateState: {
+          status: 'error',
+          currentVersion: '1.2.0',
+          error: '<img src=x onerror="alert(1)">',
+          hostPinned: false,
+          autoUpdateMode: 'off',
+        },
+      },
+    });
+    assertStrictCsp(xssHtml, n5);
+    assert.equal(xssHtml.includes('<img src=x'), false);
+    assert.ok(xssHtml.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;'));
   });
 });
 

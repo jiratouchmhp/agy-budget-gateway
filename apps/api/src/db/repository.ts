@@ -1535,6 +1535,9 @@ export interface ControlPlaneRepository {
     enrollmentId: string,
     consumedAt?: string,
   ): Promise<BrokerEnrollmentRecord | null>;
+  expireBrokerEnrollment(
+    enrollmentId: string,
+  ): Promise<BrokerEnrollmentRecord | null>;
 
   // Partner Federation Configs & Assertion Replay Guard
   listPartnerConfigs(): Promise<PartnerFederationConfig[]>;
@@ -1745,9 +1748,17 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     ...DEFAULT_OPS_SETTINGS,
     defaultDowngradeModelId: DEFAULT_OPS_SETTINGS.defaultDowngradeModelId ?? null,
     defaultFallbackModelIds: [...(DEFAULT_OPS_SETTINGS.defaultFallbackModelIds ?? [])],
+    allowPhase1StaticKeys: DEFAULT_OPS_SETTINGS.allowPhase1StaticKeys ?? false,
     allowManagedVaultApiKeys: DEFAULT_OPS_SETTINGS.allowManagedVaultApiKeys ?? true,
     allowPrivateVpcEndpoints: DEFAULT_OPS_SETTINGS.allowPrivateVpcEndpoints ?? false,
     allowedPrivateEndpointHosts: [...(DEFAULT_OPS_SETTINGS.allowedPrivateEndpointHosts ?? [])],
+    brokerRefreshTokenTtlDays: DEFAULT_OPS_SETTINGS.brokerRefreshTokenTtlDays ?? 14,
+    distIdeExtensionEnabled: DEFAULT_OPS_SETTINGS.distIdeExtensionEnabled ?? true,
+    distDesktopInstallerEnabled: DEFAULT_OPS_SETTINGS.distDesktopInstallerEnabled ?? false,
+    distBrowserWorkspaceEnabled: DEFAULT_OPS_SETTINGS.distBrowserWorkspaceEnabled ?? false,
+    allowPipeToShellInstallers: DEFAULT_OPS_SETTINGS.allowPipeToShellInstallers ?? false,
+    primaryDistributionChannel:
+      DEFAULT_OPS_SETTINGS.primaryDistributionChannel ?? 'ide_extension',
     alertEmailRecipients: [...DEFAULT_OPS_SETTINGS.alertEmailRecipients],
     updatedAt: nowIso,
   };
@@ -2264,7 +2275,7 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     defaultFallbackModelIds: parseJson<string[]>(r.default_fallback_model_ids_json, []),
     allowPhase1StaticKeys:
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
-        ? true
+        ? false
         : toBool(r.allow_phase1_static_keys),
     allowManagedVaultApiKeys:
       r.allow_managed_vault_api_keys === undefined || r.allow_managed_vault_api_keys === null
@@ -2319,8 +2330,8 @@ function mapOpsRow(r: SqlRow): OpsSettings {
         : Math.round(toNum(r.broker_access_token_ttl_seconds, 900)),
     brokerRefreshTokenTtlDays:
       r.broker_refresh_token_ttl_days === undefined || r.broker_refresh_token_ttl_days === null
-        ? 30
-        : Math.round(toNum(r.broker_refresh_token_ttl_days, 30)),
+        ? 14
+        : Math.round(toNum(r.broker_refresh_token_ttl_days, 14)),
     maxDevicesPerUser:
       r.max_devices_per_user === undefined || r.max_devices_per_user === null
         ? 2
@@ -2339,7 +2350,7 @@ function mapOpsRow(r: SqlRow): OpsSettings {
         : toBool(r.dist_ide_extension_enabled),
     distDesktopInstallerEnabled:
       r.dist_desktop_installer_enabled === undefined || r.dist_desktop_installer_enabled === null
-        ? true
+        ? false
         : toBool(r.dist_desktop_installer_enabled),
     distMdmKitsEnabled:
       r.dist_mdm_kits_enabled === undefined || r.dist_mdm_kits_enabled === null
@@ -3466,7 +3477,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         auto_downgrade_enabled              INTEGER NOT NULL DEFAULT 1,
         default_downgrade_model_id          TEXT,
         default_fallback_model_ids_json     TEXT NOT NULL DEFAULT '[]',
-        allow_phase1_static_keys            INTEGER NOT NULL DEFAULT 1,
+        allow_phase1_static_keys            INTEGER NOT NULL DEFAULT 0,
         allow_managed_vault_api_keys        INTEGER NOT NULL DEFAULT 1,
         allow_private_vpc_endpoints         INTEGER NOT NULL DEFAULT 0,
         allowed_private_endpoint_hosts_json TEXT NOT NULL DEFAULT '[]',
@@ -3476,12 +3487,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         deployment_profile              TEXT NOT NULL DEFAULT 'enterprise',
         zero_exposure_broker_enabled    INTEGER NOT NULL DEFAULT 1,
         broker_access_token_ttl_seconds INTEGER NOT NULL DEFAULT 900,
-        broker_refresh_token_ttl_days   INTEGER NOT NULL DEFAULT 30,
+        broker_refresh_token_ttl_days   INTEGER NOT NULL DEFAULT 14,
         max_devices_per_user            INTEGER NOT NULL DEFAULT 2,
         enforce_antigravity_client_only INTEGER NOT NULL DEFAULT 0,
         require_citizen_id_dedup        INTEGER NOT NULL DEFAULT 0,
         dist_ide_extension_enabled      INTEGER NOT NULL DEFAULT 1,
-        dist_desktop_installer_enabled  INTEGER NOT NULL DEFAULT 1,
+        dist_desktop_installer_enabled  INTEGER NOT NULL DEFAULT 0,
         dist_mdm_kits_enabled           INTEGER NOT NULL DEFAULT 1,
         dist_browser_workspace_enabled  INTEGER NOT NULL DEFAULT 0,
         allow_pipe_to_shell_installers  INTEGER NOT NULL DEFAULT 0,
@@ -4026,7 +4037,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!opsCols.some((c) => toStr(c.name) === 'allow_phase1_static_keys')) {
       this.db.exec(
-        'ALTER TABLE ops_settings ADD COLUMN allow_phase1_static_keys INTEGER NOT NULL DEFAULT 1;',
+        'ALTER TABLE ops_settings ADD COLUMN allow_phase1_static_keys INTEGER NOT NULL DEFAULT 0;',
       );
     }
     if (!opsCols.some((c) => toStr(c.name) === 'allow_managed_vault_api_keys')) {
@@ -4096,7 +4107,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!opsCols.some((c) => toStr(c.name) === 'broker_refresh_token_ttl_days')) {
       this.db.exec(
-        'ALTER TABLE ops_settings ADD COLUMN broker_refresh_token_ttl_days INTEGER NOT NULL DEFAULT 30;',
+        'ALTER TABLE ops_settings ADD COLUMN broker_refresh_token_ttl_days INTEGER NOT NULL DEFAULT 14;',
       );
     }
     if (!opsCols.some((c) => toStr(c.name) === 'max_devices_per_user')) {
@@ -4121,7 +4132,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!opsCols.some((c) => toStr(c.name) === 'dist_desktop_installer_enabled')) {
       this.db.exec(
-        'ALTER TABLE ops_settings ADD COLUMN dist_desktop_installer_enabled INTEGER NOT NULL DEFAULT 1;',
+        'ALTER TABLE ops_settings ADD COLUMN dist_desktop_installer_enabled INTEGER NOT NULL DEFAULT 0;',
       );
     }
     if (!opsCols.some((c) => toStr(c.name) === 'dist_mdm_kits_enabled')) {
@@ -6599,7 +6610,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       brokerAccessTokenTtlSeconds:
         input.brokerAccessTokenTtlSeconds ?? current.brokerAccessTokenTtlSeconds ?? 900,
       brokerRefreshTokenTtlDays:
-        input.brokerRefreshTokenTtlDays ?? current.brokerRefreshTokenTtlDays ?? 30,
+        input.brokerRefreshTokenTtlDays ?? current.brokerRefreshTokenTtlDays ?? 14,
       maxDevicesPerUser:
         input.maxDevicesPerUser ?? current.maxDevicesPerUser ?? 2,
       enforceAntigravityClientOnly:
@@ -6609,7 +6620,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       distIdeExtensionEnabled:
         input.distIdeExtensionEnabled ?? current.distIdeExtensionEnabled ?? true,
       distDesktopInstallerEnabled:
-        input.distDesktopInstallerEnabled ?? current.distDesktopInstallerEnabled ?? true,
+        input.distDesktopInstallerEnabled ?? current.distDesktopInstallerEnabled ?? false,
       distMdmKitsEnabled:
         input.distMdmKitsEnabled ?? current.distMdmKitsEnabled ?? true,
       distBrowserWorkspaceEnabled:
@@ -6772,12 +6783,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.deploymentProfile ?? 'enterprise',
         (next.zeroExposureBrokerEnabled ?? true) ? 1 : 0,
         next.brokerAccessTokenTtlSeconds ?? 900,
-        next.brokerRefreshTokenTtlDays ?? 30,
+        next.brokerRefreshTokenTtlDays ?? 14,
         next.maxDevicesPerUser ?? 2,
         (next.enforceAntigravityClientOnly ?? false) ? 1 : 0,
         (next.requireCitizenIdDedup ?? false) ? 1 : 0,
         (next.distIdeExtensionEnabled ?? true) ? 1 : 0,
-        (next.distDesktopInstallerEnabled ?? true) ? 1 : 0,
+        (next.distDesktopInstallerEnabled ?? false) ? 1 : 0,
         (next.distMdmKitsEnabled ?? true) ? 1 : 0,
         (next.distBrowserWorkspaceEnabled ?? false) ? 1 : 0,
         (next.allowPipeToShellInstallers ?? false) ? 1 : 0,
@@ -11463,6 +11474,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          WHERE enrollment_id = ? AND status = 'approved' AND consumed_at IS NULL AND expires_at > ?`,
       )
       .run(consumedAt, enrollmentId, consumedAt);
+    if (Number(result.changes) === 0) return null;
+    return this.getBrokerEnrollment(enrollmentId);
+  }
+
+  public async expireBrokerEnrollment(
+    enrollmentId: string,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const nowIso = new Date().toISOString();
+    const result = this.conn()
+      .prepare(
+        `UPDATE broker_enrollments
+         SET status = 'expired', expires_at = ?
+         WHERE enrollment_id = ? AND status = 'pending'`,
+      )
+      .run(nowIso, enrollmentId);
     if (Number(result.changes) === 0) return null;
     return this.getBrokerEnrollment(enrollmentId);
   }

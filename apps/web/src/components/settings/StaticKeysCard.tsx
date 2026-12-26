@@ -1,39 +1,45 @@
 import { useState } from 'react';
 import { describeStaticKeys } from '@agy/shared';
-import { KeyRound } from 'lucide-react';
+import { KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { revokePhase1Keys } from '../../api/client';
 import { useSession } from '../../session';
 import { pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
-import { ConfirmDialog, Field, OnOff, SettingsCard, SwitchRow } from './SettingsCard';
-import { Invalid, useSettings, useSettingsCard } from './settingsStore';
+import { Card } from '../ui/Card';
+import { Chip } from '../ui/Chip';
+import { ConfirmDialog } from './SettingsCard';
+import { useSettings } from './settingsStore';
 
-const isClose = (text: string) => text.trim().toUpperCase() === 'CLOSE';
-
-/** Long-lived personal keys: whether new ones are allowed, how many are in use, and turning all of them off. */
+/**
+ * Legacy static API keys policy card.
+ * Re-enabling static keys is intentionally removed: disabled environments show a green
+ * security badge, while upgraded legacy environments show a single revoke-and-disable control.
+ */
 export function StaticKeysCard() {
-  const { settings, reload } = useSettings();
+  const { settings, canEdit, reload } = useSettings();
   const { capabilities, refresh } = useSession();
   const { pushToast } = useToast();
-  const allowed = settings.allowPhase1StaticKeys ?? true;
+  const allowed = settings.allowPhase1StaticKeys === true;
   const active = capabilities.activePhase1KeyCount ?? 0;
-  // Without device certificates, closing static keys could lock people out, so it is asked twice.
-  const mustConfirm = capabilities.mtlsEnabled === false;
-  const card = useSettingsCard('static-keys', { allowed, typed: '' });
-  const closing = allowed && !card.value.allowed;
+  const retiredCleanly = !allowed && active === 0;
 
-  const [asking, setAsking] = useState<'allow' | 'revoke' | null>(null);
-  const [typed, setTyped] = useState('');
+  const [askingRevoke, setAskingRevoke] = useState(false);
   const [revoking, setRevoking] = useState(false);
 
-  async function revokeAll() {
+  async function revokeAllAndDisable() {
     setRevoking(true);
     try {
       const { revokedCount } = await revokePhase1Keys({ disablePhase1: true });
-      setAsking(null);
-      card.cancel();
+      setAskingRevoke(false);
       await Promise.all([reload(), refresh()]);
-      pushToast({ variant: 'success', title: 'Static keys disabled', description: `Revoked ${pluralize(revokedCount, 'key')}.` });
+      pushToast({
+        variant: 'success',
+        title: 'Static keys permanently disabled',
+        description:
+          revokedCount > 0
+            ? `Revoked ${pluralize(revokedCount, 'legacy key')} and locked static key issuance off.`
+            : 'Static key issuance is now permanently disabled.',
+      });
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -45,126 +51,101 @@ export function StaticKeysCard() {
     }
   }
 
-  return (
-    <SettingsCard
-      state={card}
-      icon={KeyRound}
-      tone={allowed || active > 0 ? 'warn' : 'good'}
-      testId="ops-workstation-auth-policy"
-      title="Static keys"
-      finding={describeStaticKeys(allowed, active)}
-      info="Long-lived personal keys are intended for early pilots only. When disabled, no new static keys can be created and the gateway rejects existing ones. Short-lived tokens and device certificates continue working."
-      onSave={() =>
-        void card.submit(() => {
-          if (closing && mustConfirm && !isClose(card.value.typed)) throw new Invalid('Type CLOSE to confirm.');
-          return { allowPhase1StaticKeys: card.value.allowed };
-        }, card.value.allowed ? 'Static keys allowed' : 'Static keys disabled')
-      }
-    >
-      <div className="divide-y divide-line [&>*]:py-1.5 [&>*:first-child]:pt-0">
-        <SwitchRow
-          id="ops-allow-phase1-toggle"
-          label="Allow static keys"
-          name="Allow legacy static keys"
-          canEdit={card.canEdit}
-          checked={card.value.allowed}
-          onChange={(next) => (next && !allowed ? setAsking('allow') : card.set({ allowed: next, typed: '' }))}
-        />
-        <div className="flex min-h-8 items-center justify-between gap-3 text-small text-ink">
-          Device certificates
-          <OnOff on={capabilities.mtlsEnabled ?? false} />
-        </div>
-        {card.canEdit ? null : (
-          <div className="flex min-h-8 items-center justify-between gap-3 text-small text-ink">
-            Active keys
-            <b className="font-mono-tabular text-body font-semibold">{active.toLocaleString('en-US')}</b>
+  if (retiredCleanly) {
+    return (
+      <Card
+        span={4}
+        icon={ShieldCheck}
+        tone="good"
+        testId="ops-workstation-auth-policy"
+        title="Zero static API keys"
+        finding="Disabled; no static keys active."
+        info="Long-lived static API keys are permanently disabled. All workstations authenticate with short-lived, device-bound tokens through the extension."
+        action={
+          <Chip tone="good" icon={ShieldCheck}>
+            Retired
+          </Chip>
+        }
+      >
+        <div data-testid="static-keys-zero-badge" className="flex flex-1 flex-col gap-3">
+          <p className="rounded-xl border border-status-healthy-border bg-good-soft px-3.5 py-3 text-small text-ink">
+            Legacy static keys are disabled. All workstations authenticate with short-lived device-bound tokens through the extension.
+          </p>
+          <div className="mt-auto flex items-center justify-between border-t border-line pt-2.5 text-small text-mid">
+            <span>Active static keys</span>
+            <b className="font-mono-tabular font-semibold text-good">0</b>
           </div>
-        )}
+        </div>
+      </Card>
+    );
+  }
+
+  return (
+    <Card
+      span={4}
+      icon={ShieldAlert}
+      tone="bad"
+      testId="ops-workstation-auth-policy"
+      title="Legacy static keys active"
+      finding={describeStaticKeys(allowed, active)}
+      info="Long-lived static keys increase credential leak risk. Revoke all active keys and permanently disable static key issuance so every laptop uses short-lived extension tokens."
+      action={<Chip tone="bad">Action needed</Chip>}
+    >
+      <div data-testid="ops-phase1-danger-zone" className="flex flex-1 flex-col gap-3">
+        <div
+          role="alert"
+          className="rounded-xl border border-status-blocked-border bg-bad-soft px-3.5 py-3 text-small text-ink"
+        >
+          <p className="font-semibold text-bad">Legacy static keys weaken workstation security</p>
+          <p className="mt-1 text-mid">
+            {active > 0
+              ? `${pluralize(active, 'active static key')} found. Revoke all keys and permanently disable static key issuance.`
+              : 'Static key issuance is still enabled from a previous configuration. Disable it permanently below.'}
+          </p>
+        </div>
+
+        <div className="flex items-center justify-between text-small text-mid">
+          <span>Active static keys</span>
+          <b className="font-mono-tabular font-semibold text-ink">{active.toLocaleString('en-US')}</b>
+        </div>
+
+        {canEdit ? (
+          <div className="mt-auto pt-1">
+            <button
+              type="button"
+              id="btn-revoke-phase1-keys"
+              data-testid="btn-revoke-phase1-keys"
+              disabled={revoking}
+              aria-busy={revoking || undefined}
+              onClick={() => setAskingRevoke(true)}
+              className="ledger-btn-danger w-full"
+            >
+              <KeyRound className="size-4" strokeWidth={1.75} aria-hidden="true" />
+              Revoke all &amp; disable permanently
+            </button>
+          </div>
+        ) : null}
       </div>
 
-      {closing && mustConfirm && card.canEdit ? (
-        <div role="alert" data-testid="ops-phase1-mtls-gate" className="anim-fade space-y-2.5 rounded-xl bg-warn-soft p-3 text-small text-warn">
-          <p>Device certificates are disabled. Confirm all users can connect with short-lived tokens, then type CLOSE.</p>
-          <input
-            id="ops-phase1-close-confirm"
-            type="text"
-            aria-label="Type CLOSE to turn off static keys"
-            placeholder="CLOSE"
-            value={card.value.typed}
-            onChange={(e) => card.set({ typed: e.target.value })}
-            className="ledger-input font-code"
-          />
-        </div>
-      ) : null}
-
-      {card.canEdit ? (
-        <div data-testid="ops-phase1-danger-zone" className="mt-auto flex items-center justify-between gap-3">
-          <span className="text-small text-mid">
-            <b className="font-mono-tabular font-semibold text-ink">{active.toLocaleString('en-US')}</b> in use
-          </span>
-          <button
-            type="button"
-            id="btn-revoke-phase1-keys"
-            data-testid="btn-revoke-phase1-keys"
-            disabled={revoking || (!card.value.allowed && active === 0)}
-            onClick={() => {
-              setTyped('');
-              setAsking('revoke');
-            }}
-            className="ledger-btn-danger ledger-btn-sm"
-          >
-            Revoke all
-          </button>
-        </div>
-      ) : null}
-
-      {asking === 'allow' ? (
+      {askingRevoke ? (
         <ConfirmDialog
-          title="Allow static keys?"
-          icon={KeyRound}
-          testId="impact-confirmation-dialog"
-          confirmId="btn-impact-confirm-proceed"
-          confirm="Allow static keys"
-          onConfirm={() => {
-            card.set({ allowed: true, typed: '' });
-            setAsking(null);
-          }}
-          onClose={() => setAsking(null)}
-        >
-          <p>Users will be able to create long-lived static keys in My usage. Keep disabled when short-lived tokens or device certificates are active.</p>
-        </ConfirmDialog>
-      ) : null}
-
-      {asking === 'revoke' ? (
-        <ConfirmDialog
-          title="Revoke all static keys?"
+          title="Revoke all static keys and disable permanently?"
           icon={KeyRound}
           danger
           busy={revoking}
-          blocked={mustConfirm && !isClose(typed)}
           confirmId="btn-confirm-revoke-phase1"
-          confirm="Revoke all"
-          onConfirm={() => void revokeAll()}
-          onClose={() => setAsking(null)}
+          confirm="Revoke all & disable"
+          onConfirm={() => void revokeAllAndDisable()}
+          onClose={() => setAskingRevoke(false)}
         >
           <p>
-            {pluralize(active, 'key')} will stop working immediately, and new static keys will be disabled. Short-lived tokens and device
-            certificates continue working.
+            {active > 0
+              ? `${pluralize(active, 'active static key')} will stop working immediately, and static key issuance will be permanently disabled.`
+              : 'Static key issuance will be permanently disabled.'}{' '}
+            Short-lived extension tokens and device certificates continue working uninterrupted.
           </p>
-          {mustConfirm ? (
-            <Field label="Device certificates are off. Type CLOSE to continue." htmlFor="revoke-dialog-close-input">
-              <input
-                id="revoke-dialog-close-input"
-                type="text"
-                placeholder="CLOSE"
-                value={typed}
-                onChange={(e) => setTyped(e.target.value)}
-                className="ledger-input font-code"
-              />
-            </Field>
-          ) : null}
         </ConfirmDialog>
       ) : null}
-    </SettingsCard>
+    </Card>
   );
 }

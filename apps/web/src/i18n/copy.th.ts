@@ -138,7 +138,7 @@ export const TH_COPY: PortalCopy = {
     viewMyUsageBtn: 'การใช้งานของฉัน',
     connectToolsBtn: 'เชื่อมต่อเครื่องมือ',
     noDeviceBannerText: 'ยังไม่ได้เชื่อมต่อโปรแกรมแก้ไขโค้ด',
-    noDeviceBannerHint: 'ติดตั้งส่วนขยายหรือ CLI เพื่อเริ่มใช้งานผ่านเกตเวย์',
+    noDeviceBannerHint: 'ติดตั้งส่วนขยายที่ตั้งค่าล่วงหน้าเพื่อเริ่มใช้งานผ่านเกตเวย์',
     adminPreviewLabel: 'กำลังดูในนามของ',
     adminPreviewAria: 'เลือกดูหน้าการใช้งานของผู้ใช้อื่น',
     adminPreviewSearchPlaceholder: 'ค้นหาด้วยชื่อหรืออีเมล…',
@@ -246,6 +246,8 @@ export const TH_COPY: PortalCopy = {
     fileMissing: 'ยังไม่ได้อัปโหลดไฟล์นี้',
     vsixReadyTag: 'ไฟล์พร้อมใช้',
     preconfiguredForHost: 'ตั้งค่าล่วงหน้าสำหรับ {host}',
+    hostPinnedForHost: 'ล็อกโฮสต์สำหรับ {host}',
+    autoUpdatesInIde: 'อัปเดตอัตโนมัติใน IDE',
     ideEditorAria: 'เลือกโปรแกรมแก้ไขโค้ด',
     ideEditorLabel: 'โปรแกรมแก้ไขโค้ด',
     ideEditorAntigravity: 'Antigravity IDE',
@@ -296,7 +298,9 @@ export const TH_COPY: PortalCopy = {
       'เมื่อเชื่อมต่อใน VS Code ส่วนขยายจะรีสตาร์ต Google Antigravity Agent Server ให้อัตโนมัติ เพื่อให้ใช้งานเฉพาะโมเดลจากเกตเวย์ที่หน่วยงานอนุมัติเท่านั้น แชตใน Antigravity IDE และเทอร์มินัลใหม่ในโปรแกรมจะเชื่อมต่อให้อัตโนมัติ',
     step3AutoRestoreNote:
       'หากคุณยกเลิกการเชื่อมต่อ ปิดใช้งาน หรือถอนการติดตั้งส่วนขยาย โปรแกรมแก้ไขโค้ดจะคืนค่าโมเดลเริ่มต้นเดิมให้อัตโนมัติ โดยไม่ต้องแก้ไขการตั้งค่าเอง',
-    step3InTerminalTitle: 'ในเทอร์มินัลทั่วไป (agy CLI)',
+    step3InTerminalTitle: 'ในเทอร์มินัลภายในโปรแกรม (agy CLI)',
+    step3IntegratedTerminalNote:
+      'เทอร์มินัลในโปรแกรมแก้ไขโค้ด (agy CLI) จะเชื่อมต่อผ่านเกตเวย์อัตโนมัติทันทีหลังเข้าสู่ระบบ ไม่ต้องติดตั้ง CLI แยก',
     step3StatusConnected: 'เชื่อมต่อแล้ว · {device}',
     step3StatusConnectedFallback: 'เชื่อมต่อแล้ว',
     step3StatusDeviceCountOne: 'ใช้งานอยู่ 1 อุปกรณ์',
@@ -342,11 +346,13 @@ export const TH_COPY: PortalCopy = {
     shellDevOnlyNote:
       'เปิดไว้สำหรับการทดสอบภายใน สำหรับการใช้งานประจำวันแนะนำส่วนขยาย IDE หรือตัวติดตั้งเดสก์ท็อป',
     shellInstallLabel: 'ติดตั้งและเชื่อมต่อ',
-    monitorUsageTitle: 'ตัวแก้ไขโค้ดและ CLI',
-    monitorUsageHint: 'แถบสถานะและคำสั่ง CLI',
+    monitorUsageTitle: 'ติดตามการใช้งานในโปรแกรมแก้ไขโค้ด',
+    monitorUsageHint: 'แถบสถานะและแผงด้านข้าง',
     monitorIdeTitle: 'แถบสถานะและแผงด้านข้างใน IDE',
     monitorIdeBody:
       'ส่วนขยายจะแสดงยอดใช้จ่าย วงเงินคงเหลือ และการแจ้งเตือนที่ 70 / 85 / 90 / 100% ที่แถบด้านล่างและ Activity Bar โดยใช้การเชื่อมต่อเดิมของอุปกรณ์',
+    monitorTerminalNote:
+      'เทอร์มินัลที่เปิดภายในโปรแกรมแก้ไขโค้ดจะใช้การเชื่อมต่อและติดตามงบประมาณเดียวกันโดยอัตโนมัติ',
     monitorCliTitle: 'คำสั่งเทอร์มินัล',
     monitorCmdUsage: 'หน้าสรุปการใช้งานแบบโต้ตอบ',
     monitorCmdOnce: 'สรุปยอดแบบรวดเร็วในบรรทัดเดียว',
@@ -607,6 +613,9 @@ export const TH_COPY: PortalCopy = {
     phishingWarningTitle: 'ยืนยันว่าคุณเป็นผู้เริ่มการเชื่อมต่อนี้เอง',
     phishingWarningBody:
       'อนุมัติเฉพาะเมื่อชื่ออุปกรณ์ ระบบปฏิบัติการ และเครือข่ายด้านล่างตรงกับอุปกรณ์ของคุณ และรหัส 8 ตัวอักษรตรงกับที่แสดงบนหน้าจอของคุณเท่านั้น ห้ามอนุมัติลิงก์ที่ผู้อื่นส่งมาให้',
+    ipMismatchTitle: 'ตรวจพบเครือข่ายไม่ตรงกัน',
+    ipMismatchBody:
+      'เครือข่ายไม่ตรงกัน: คำขอนี้มาจาก {requestIp} ขณะที่เบราว์เซอร์ของคุณอยู่ที่ {approverIp} อนุมัติเฉพาะเมื่อคุณเริ่มการเข้าสู่ระบบนี้จากเครื่องของคุณเองเท่านั้น',
     signedInAs: 'เข้าสู่ระบบในนาม',
     deviceDetailsTitle: 'อุปกรณ์ที่กำลังขอสิทธิ์เข้าถึง',
     loadingDeviceDetails: 'กำลังโหลดข้อมูลอุปกรณ์…',
@@ -635,6 +644,8 @@ export const TH_COPY: PortalCopy = {
       COHORT_EXPIRED: 'สิทธิ์การเข้าใช้งานโครงการของคุณสิ้นสุดลงแล้ว กรุณาติดต่อผู้ประสานงานเพื่อต่ออายุ',
       ENROLLMENT_EXPIRED:
         'คำขอเชื่อมต่อนี้หมดอายุแล้ว (จำกัดเวลา 10 นาที) กรุณาเริ่มเข้าสู่ระบบใหม่จากอุปกรณ์ของคุณ',
+      ENROLLMENT_LOCKED:
+        'คำขอเชื่อมต่อนี้ถูกล็อกหลังจากกรอกรหัสผิดครบ 5 ครั้ง กรุณาเริ่มเข้าสู่ระบบใหม่จากโปรแกรมแก้ไขโค้ดของคุณ',
       ENROLLMENT_ALREADY_PROCESSED: 'คำขอเชื่อมต่ออุปกรณ์นี้ได้รับการดำเนินการไปแล้ว',
       ENROLLMENT_NOT_FOUND:
         'ไม่พบคำขอเชื่อมต่อที่รอดำเนินการ กรุณาตรวจสอบรหัสหรือเริ่มเข้าสู่ระบบใหม่จากอุปกรณ์ของคุณ',

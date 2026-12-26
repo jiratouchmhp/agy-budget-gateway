@@ -380,7 +380,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   promptAuditRetentionDays: 90,
   autoDowngradeEnabled: true,
   defaultDowngradeModelId: null,
-  allowPhase1StaticKeys: true,
+  allowPhase1StaticKeys: false,
   allowManagedVaultApiKeys: true,
   allowPrivateVpcEndpoints: false,
   allowedPrivateEndpointHosts: [],

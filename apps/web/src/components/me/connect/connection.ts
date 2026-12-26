@@ -23,6 +23,11 @@ export interface LaptopConnection {
   cloudIdeUrl: string;
   marketplaceUrl: string;
   checksumsUrl: string;
+  extensionVersion?: string | null;
+  extensionBuildHash?: string | null;
+  minClientVersion?: string | null;
+  vsixSha256?: string | null;
+  autoUpdateSupported?: boolean;
   artifacts: SetupManifestArtifact[];
   /** The recommended way comes first. */
   channels: PrimaryDistributionChannel[];
@@ -47,7 +52,7 @@ export function readLaptopConnection(
   const on: Record<PrimaryDistributionChannel, boolean> = {
     ide_extension: manifest?.channels.ideExtension ?? me.distIdeExtensionEnabled ?? capabilities.distIdeExtensionEnabled ?? true,
     desktop_installer:
-      manifest?.channels.desktopInstaller ?? me.distDesktopInstallerEnabled ?? capabilities.distDesktopInstallerEnabled ?? true,
+      manifest?.channels.desktopInstaller ?? me.distDesktopInstallerEnabled ?? capabilities.distDesktopInstallerEnabled ?? false,
     browser_workspace:
       Boolean(cloudIdeUrl) &&
       (manifest?.channels.browserWorkspace ??
@@ -58,6 +63,8 @@ export function readLaptopConnection(
       manifest?.channels.pipeToShell ?? me.allowPipeToShellInstallers ?? capabilities.allowPipeToShellInstallers ?? false,
   };
   const order: PrimaryDistributionChannel[] = ['ide_extension', 'desktop_installer', 'browser_workspace', 'pipe_to_shell'];
+  const artifacts = manifest?.artifacts ?? [];
+  const vsixArtifact = artifacts.find((a) => a.kind === 'vsix' || a.id === 'extension-vsix') ?? null;
   return {
     gatewayUrl: manifest?.gatewayUrl ?? me.gatewayPublicHost ?? 'https://gateway.example.com',
     controlPlaneUrl,
@@ -67,7 +74,12 @@ export function readLaptopConnection(
     cloudIdeUrl,
     marketplaceUrl: (manifest?.extensionMarketplaceUrl ?? me.extensionMarketplaceUrl ?? capabilities.extensionMarketplaceUrl ?? '').trim(),
     checksumsUrl: manifest?.checksumsUrl ?? `${setupUrl}/checksums.txt`,
-    artifacts: manifest?.artifacts ?? [],
+    extensionVersion: manifest?.extensionVersion ?? null,
+    extensionBuildHash: manifest?.extensionBuildHash ?? null,
+    minClientVersion: manifest?.minClientVersion ?? null,
+    vsixSha256: manifest?.vsixSha256 ?? vsixArtifact?.sha256 ?? null,
+    autoUpdateSupported: manifest?.autoUpdateSupported ?? Boolean(vsixArtifact?.available),
+    artifacts,
     channels: order.filter((c) => on[c]).sort((a, b) => Number(b === primaryChannel) - Number(a === primaryChannel)),
     primaryChannel,
   };

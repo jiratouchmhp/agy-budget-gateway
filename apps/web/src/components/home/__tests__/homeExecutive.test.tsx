@@ -626,37 +626,11 @@ describe('SetupCard checklist and Track 3 onboarding alignment', () => {
     expect(idePlan.snippet).not.toMatch(/^#/m);
     expect(idePlan.snippet).toContain(portal);
     expect(idePlan.snippet).toContain('agy-connect.vsix');
-
-    const desktopPlan = buildWorkstationRolloutPlan({
-      app: 'desktop_installer',
-      signIn: 'zero_exposure',
-      os: 'macos',
-      gateway,
-      broker,
-      portal,
-      sampleModelId: 'gemini-2.5-flash',
-    });
-    expect(desktopPlan.steps).toHaveLength(3);
-    expect(desktopPlan.snippet).not.toMatch(/^#/m);
-    expect(desktopPlan.snippet).toContain(`agy-connect login --broker-url "${broker}" --gateway-url "${gateway}"`);
-    expect(desktopPlan.snippet).toContain('agy-connect doctor');
-
-    for (const signIn of ['mtls', 'phase1'] as const) {
-      for (const os of ['macos', 'linux', 'windows'] as const) {
-        const plan = buildWorkstationRolloutPlan({
-          app: 'ide_extension',
-          signIn,
-          os,
-          gateway,
-          broker,
-          portal,
-          sampleModelId: 'gemini-2.5-flash',
-        });
-        expect(plan.snippet).not.toContain('setup_laptop_unix.sh');
-        expect(plan.snippet).not.toContain('setup_laptop_windows.ps1');
-        expect(plan.snippet).toContain('agy models && agy --model gemini-2.5-flash -p "Hello"');
-      }
-    }
+    expect(idePlan.snippet).toContain('auto-updating');
+    expect(idePlan.snippet).not.toContain('setup_laptop_unix.sh');
+    expect(idePlan.snippet).not.toContain('setup_laptop_windows.ps1');
+    expect(idePlan.snippet).not.toContain('PASTE_PERSONAL_KEY');
+    expect(idePlan.snippet).not.toContain('desktop installer');
   });
 
   it('computes AI models readiness and keeps shareLink pointing to /me on SetupStepActivate', () => {

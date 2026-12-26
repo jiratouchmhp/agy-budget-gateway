@@ -1119,6 +1119,9 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
         });
         expect(carolPortalBefore.statusCode).toBe(200);
 
+        // Explicitly enable legacy static keys to verify offboarding revokes both static keys and DPoP devices
+        await built.services.repo.upsertOpsSettings({ allowPhase1StaticKeys: true });
+
         const carolKeyRes = await built.app.inject({
           method: 'POST',
           url: '/api/v1/portal/keys/issue',

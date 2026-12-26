@@ -1814,6 +1814,46 @@ export class BudgetEngine {
     return true;
   }
 
+  /**
+   * Increments the failed userCode verification counter for an enrollment in Redis when connected.
+   * Returns the incremented count, or `null` when Redis is absent/unavailable so callers can
+   * cleanly fall back to a local in-memory Map.
+   */
+  public async incrementEnrollmentApprovalFailuresInRedis(
+    enrollmentId: string,
+    ttlSeconds = 600,
+  ): Promise<number | null> {
+    const trimmed = enrollmentId.trim();
+    if (!trimmed || !this.redis) return null;
+    const ttl = Math.max(30, Math.floor(ttlSeconds));
+    const key = `agy:broker:approve_fail:${trimmed}`;
+    try {
+      if (typeof this.redis.incr !== 'function') return null;
+      const count = Number(await this.redis.incr(key));
+      if (count === 1 && typeof this.redis.expire === 'function') {
+        await this.redis.expire(key, ttl);
+      }
+      return Number.isFinite(count) ? count : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Clears the failed userCode verification counter for an enrollment in Redis (if connected).
+   */
+  public async clearEnrollmentApprovalFailuresInRedis(enrollmentId: string): Promise<void> {
+    const trimmed = enrollmentId.trim();
+    if (!trimmed || !this.redis) return;
+    try {
+      if (typeof this.redis.del === 'function') {
+        await this.redis.del(`agy:broker:approve_fail:${trimmed}`);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
   private static serializeUserIdentityForRedis(
     user: User,
     policy?: BudgetPolicy | null,

@@ -78,18 +78,25 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
       defaultGatewayUrl: 'https://gw.acme-ai.cloud',
       trustedBrokerHosts: ['gw.acme-ai.cloud', 'portal.acme-ai.cloud'],
       preconfiguredHost: 'portal.acme-ai.cloud',
+      requirePinnedHost: true,
+      extensionBuildHash: crypto.createHash('sha256').update(base.buffer).digest('hex').slice(0, 16),
     };
 
     const stamped1 = stampVsixWithDefaults(base.buffer, defaults);
     const stamped2 = stampVsixWithDefaults(base.buffer, defaults);
 
-    // 100% deterministic bytes & SHA-256
+    // 100% deterministic bytes & SHA-256 + build metadata
     expect(stamped1.sha256).toBe(stamped2.sha256);
     expect(stamped1.sizeBytes).toBe(stamped1.buffer.length);
     expect(stamped1.buffer.equals(stamped2.buffer)).toBe(true);
     expect(stamped1.sha256).toBe(
       crypto.createHash('sha256').update(stamped1.buffer).digest('hex'),
     );
+    expect(stamped1.baseVsixSha256).toBe(
+      crypto.createHash('sha256').update(base.buffer).digest('hex'),
+    );
+    expect(stamped1.extensionBuildHash).toBe(stamped1.baseVsixSha256.slice(0, 16));
+    expect(stamped1.extensionVersion).toBe('1.2.0');
 
     // Our pure-Node PKZIP parser reads every original entry intact + extension/defaults.json
     const stampedEntries = parseZipEntries(stamped1.buffer);
@@ -138,14 +145,14 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
     tempDirs.push(tmpDir);
 
     const base = await buildRealBaseVsix(path.join(tmpDir, 'base.vsix'));
-    const firstDefaults: VsixRuntimeDefaults = {
+    const firstDefaults = {
       defaultPortalUrl: 'https://alpha.corp.internal/me',
       defaultBrokerUrl: 'https://alpha.corp.internal/api/v1/broker',
       defaultGatewayUrl: 'https://gw-alpha.corp.internal',
       trustedBrokerHosts: ['alpha.corp.internal'],
       preconfiguredHost: 'alpha.corp.internal',
     };
-    const secondDefaults: VsixRuntimeDefaults = {
+    const secondDefaults = {
       defaultPortalUrl: 'https://beta.corp.internal/me',
       defaultBrokerUrl: 'https://gw-beta.corp.internal/agy-broker',
       defaultGatewayUrl: 'https://gw-beta.corp.internal',
@@ -159,9 +166,11 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
     const entries = parseZipEntries(restamped.buffer);
     const defaultsEntries = entries.filter((e) => e.name === 'extension/defaults.json');
     expect(defaultsEntries).toHaveLength(1);
-    expect(JSON.parse(readZipEntryBuffer(defaultsEntries[0]!).toString('utf8'))).toEqual(
-      secondDefaults,
-    );
+    expect(JSON.parse(readZipEntryBuffer(defaultsEntries[0]!).toString('utf8'))).toEqual({
+      ...secondDefaults,
+      requirePinnedHost: true,
+      extensionBuildHash: restamped.extensionBuildHash,
+    });
 
     // Direct upsertZipEntry replacement preserves entry count
     const replacedAgain = upsertZipEntry(
@@ -233,6 +242,7 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
       defaultGatewayUrl: 'http://127.0.0.1:4000',
       trustedBrokerHosts: ['127.0.0.1'],
       preconfiguredHost: '127.0.0.1',
+      requirePinnedHost: true,
     });
 
     const relayDefaults = resolveVsixRuntimeDefaults(
@@ -250,6 +260,7 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
       defaultGatewayUrl: 'https://gateway.acme.dev',
       trustedBrokerHosts: ['gateway.acme.dev', 'portal.acme.dev'],
       preconfiguredHost: 'portal.acme.dev',
+      requirePinnedHost: true,
     });
   });
 
@@ -310,10 +321,16 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
       defaultGatewayUrl: 'https://gw.platform.acme.dev',
       trustedBrokerHosts: ['gw.platform.acme.dev', 'portal.platform.acme.dev'],
       preconfiguredHost: 'portal.platform.acme.dev',
+      requirePinnedHost: true,
+      extensionBuildHash: unstampedSha.slice(0, 16),
     });
 
-    // Verify /api/v1/setup/manifest reports the EXACT same sha256 and sizeBytes
+    // Verify /api/v1/setup/manifest reports the EXACT same sha256, buildHash, version, and sizeBytes
     const manifestJson = manifestRes.json();
+    expect(manifestJson.extensionVersion).toBe('1.2.0');
+    expect(manifestJson.extensionBuildHash).toBe(unstampedSha.slice(0, 16));
+    expect(manifestJson.vsixSha256).toBe(downloadedSha);
+    expect(manifestJson.autoUpdateSupported).toBe(true);
     const vsixArt = manifestJson.artifacts.find(
       (a: { id: string }) => a.id === 'extension-vsix',
     );

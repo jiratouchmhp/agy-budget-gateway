@@ -124,7 +124,7 @@ export function MyDevicesCard({
 
   return (
     <Card
-      span={6}
+      span={12}
       wide
       icon={Laptop}
       title={td.title}

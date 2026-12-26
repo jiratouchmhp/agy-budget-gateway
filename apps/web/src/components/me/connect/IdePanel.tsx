@@ -9,6 +9,8 @@ import {
   ExternalLink,
   Link2,
   RefreshCw,
+  ShieldCheck,
+  Terminal,
   Undo2,
 } from 'lucide-react';
 import type { EnrolledDevice } from '@agy/shared';
@@ -97,6 +99,10 @@ export function IdePanel({
   const { marketplaceUrl, artifacts, setupUrl, checksumsUrl } = connection;
   const vsix = artifacts.find((a) => a.kind === 'vsix' || a.id === 'extension-vsix') ?? null;
   const preconfiguredHost = resolveVsixPreconfiguredHost(vsix, connection);
+  const rawVersion = connection.extensionVersion?.trim() || null;
+  const formattedVersion = rawVersion ? (rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`) : null;
+  const autoUpdatesOn = connection.autoUpdateSupported !== false && Boolean(connection.autoUpdateSupported || vsix?.available);
+  const checksumSha256 = connection.vsixSha256 || vsix?.sha256 || null;
   const made = link.made?.target === 'ide' ? link.made.data : null;
 
   const [editor, setEditor] = useState<IdeEditorChoice>(() => requestedEditor ?? readStoredEditorChoice());
@@ -146,13 +152,11 @@ export function IdePanel({
       : fill(tp.step3StatusDeviceCountMany, { n: activeDevices });
 
   const step1Note =
-    vsix?.available || preconfiguredHost ? (
+    vsix?.available || formattedVersion ? (
       <span className="inline-flex flex-wrap items-center gap-2">
-        {preconfiguredHost ? (
-          <Chip tone="good" icon={CheckCircle2} className="max-w-full">
-            <span data-testid="portal-vsix-preconfigured-chip">
-              {fill(tp.preconfiguredForHost, { host: preconfiguredHost })}
-            </span>
+        {formattedVersion ? (
+          <Chip tone="blue" className="font-mono-tabular">
+            <span data-testid="portal-vsix-version-tag">{formattedVersion}</span>
           </Chip>
         ) : null}
         {vsix?.available ? (
@@ -199,6 +203,22 @@ export function IdePanel({
 
       <div className="grid grid-cols-1 gap-x-8 gap-y-6 lg:grid-cols-2">
         <Step number={1} title={tp.step1InstallExtension} note={step1Note}>
+          {preconfiguredHost || autoUpdatesOn ? (
+            <div data-testid="portal-vsix-security-chips" className="flex flex-wrap items-center gap-2">
+              {preconfiguredHost ? (
+                <Chip tone="good" icon={ShieldCheck} className="max-w-full">
+                  <span data-testid="portal-vsix-preconfigured-chip">
+                    {fill(tp.hostPinnedForHost, { host: preconfiguredHost })}
+                  </span>
+                </Chip>
+              ) : null}
+              {autoUpdatesOn ? (
+                <Chip tone="good" icon={RefreshCw} className="max-w-full">
+                  <span data-testid="portal-vsix-autoupdate-chip">{tp.autoUpdatesInIde}</span>
+                </Chip>
+              ) : null}
+            </div>
+          ) : null}
           <p className="text-small text-mid">{marketplaceUrl ? tp.ideMarketplaceDesc : tp.ideOfflineDesc}</p>
           <div className="flex flex-wrap gap-2">
             {marketplaceUrl ? (
@@ -245,12 +265,12 @@ export function IdePanel({
             copyTestId="btn-copy-vsix-cli-install"
           />
 
-          {vsix?.sha256 ? (
+          {checksumSha256 ? (
             <div className="flex flex-wrap items-center gap-x-3 text-caption text-muted">
-              <span title={vsix.sha256} className="font-mono-tabular">
-                SHA-256: {vsix.sha256.slice(0, 16)}…
+              <span title={checksumSha256} className="font-mono-tabular">
+                SHA-256: {checksumSha256.slice(0, 16)}…
               </span>
-              <CopyButton quiet value={vsix.sha256} copy={copy} label={tp.copySha256} />
+              <CopyButton quiet value={checksumSha256} copy={copy} label={tp.copySha256} />
               <a href={checksumsUrl} target="_blank" rel="noopener noreferrer" className={linkClass}>
                 checksums.txt
               </a>
@@ -364,7 +384,7 @@ export function IdePanel({
                   <span>{tp.step3AutoRestoreNote}</span>
                 </p>
               </div>
-              <div data-testid="portal-step3-cli-guide" className="min-w-0">
+              <div data-testid="portal-step3-cli-guide" className="min-w-0 space-y-2">
                 <Command
                   title={tp.step3InTerminalTitle}
                   value={IDE_CLI_QUICKSTART}
@@ -372,6 +392,13 @@ export function IdePanel({
                   testId="portal-step3-cli-quickstart"
                   copyTestId="btn-copy-step3-cli-quickstart"
                 />
+                <p
+                  data-testid="portal-step3-integrated-terminal-note"
+                  className="flex items-start gap-1.5 text-caption text-muted"
+                >
+                  <Terminal className="mt-0.5 size-3.5 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                  <span>{tp.step3IntegratedTerminalNote}</span>
+                </p>
               </div>
             </div>
 

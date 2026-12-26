@@ -614,7 +614,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(parsedCaps.allowPipeToShellInstallers).toBe(false);
     expect(parsedCaps.primaryDistributionChannel).toBe('ide_extension');
     expect(parsedCaps.distIdeExtensionEnabled).toBe(true);
-    expect(parsedCaps.distDesktopInstallerEnabled).toBe(true);
+    expect(parsedCaps.distDesktopInstallerEnabled).toBe(false);
     expect(parsedCaps.distMdmKitsEnabled).toBe(true);
     expect(parsedCaps.distBrowserWorkspaceEnabled).toBe(false);
     expect(parsedCaps.extensionPublisherId).toBe('antigravity-gateway.agy-connect');
@@ -670,7 +670,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     });
     expect(adminDeleteRes.statusCode).toBe(200);
     expect(kv.get(`agy:revoked:device:${devC.deviceId}`)).toBe('1');
-    const audits = await built.services.repo.listAdminAuditEvents({ action: 'device.revoke' });
+    const audits = await built.services.repo.listAdminAuditEvents({ action: 'device.revoked' });
     expect(audits.events.some((e) => e.targetId === devC.deviceId)).toBe(true);
   });
 
@@ -1377,8 +1377,10 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(defaultOpsRes.statusCode).toBe(200);
     const defaultOps = OpsSettingsSchema.parse(defaultOpsRes.json());
     expect(defaultOps.allowPipeToShellInstallers).toBe(false);
+    expect(defaultOps.allowPhase1StaticKeys).toBe(false);
+    expect(defaultOps.brokerRefreshTokenTtlDays).toBe(14);
     expect(defaultOps.distIdeExtensionEnabled).toBe(true);
-    expect(defaultOps.distDesktopInstallerEnabled).toBe(true);
+    expect(defaultOps.distDesktopInstallerEnabled).toBe(false);
     expect(defaultOps.distMdmKitsEnabled).toBe(true);
     expect(defaultOps.distBrowserWorkspaceEnabled).toBe(false);
     expect(defaultOps.primaryDistributionChannel).toBe('ide_extension');
@@ -1442,7 +1444,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(manifest.primaryDistributionChannel).toBe('ide_extension');
     expect(manifest.channels).toEqual({
       ideExtension: true,
-      desktopInstaller: true,
+      desktopInstaller: false,
       mdmKits: true,
       browserWorkspace: false,
       pipeToShell: false,

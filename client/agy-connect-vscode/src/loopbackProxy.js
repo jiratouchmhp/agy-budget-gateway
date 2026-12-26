@@ -14,8 +14,12 @@ const {
   isOtlpPath,
 } = require('./usageTracker');
 const { createOutboundRequest } = require('./netTransport');
+const {
+  normalizeTrustedBrokerHosts,
+  validateTrustedExternalUrl,
+} = require('./uriValidator');
 
-let PACKAGE_VERSION = '1.1.0';
+let PACKAGE_VERSION = '1.2.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -943,6 +947,12 @@ class LoopbackProxy {
     this._publicJwk = options.publicJwk;
     this._brokerUrl = String(options.brokerUrl).trim().replace(/\/+$/, '');
     this._gatewayUrl = String(options.gatewayUrl).trim().replace(/\/+$/, '');
+    this._trustedBrokerHosts = normalizeTrustedBrokerHosts(options.trustedBrokerHosts);
+    this._requirePinnedHost = Boolean(options.requirePinnedHost);
+    this._allowInsecureLocalhost =
+      options.allowInsecureLocalhost !== undefined
+        ? Boolean(options.allowInsecureLocalhost)
+        : /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(this._brokerUrl);
     this._portalUrl = resolvePortalUrl(options.portalUrl || options.controlPlaneUrl, this._brokerUrl);
     this._refreshToken = String(options.refreshToken || '');
     this._userEmail = String(options.userEmail || '');
@@ -1564,8 +1574,25 @@ class LoopbackProxy {
       if (typeof data.gatewayUrl === 'string' && data.gatewayUrl.trim()) {
         const cleanedGw = data.gatewayUrl.trim().replace(/\/+$/, '');
         if (cleanedGw !== this._gatewayUrl) {
-          this._gatewayUrl = cleanedGw;
-          rotated = true;
+          let gatewayAllowed = true;
+          try {
+            validateTrustedExternalUrl(cleanedGw, 'gatewayUrl', {
+              trustedBrokerHosts: this._trustedBrokerHosts,
+              requirePinnedHost: this._requirePinnedHost,
+              allowInsecureLocalhost: this._allowInsecureLocalhost,
+            });
+          } catch (gwErr) {
+            gatewayAllowed = false;
+            if (this._logger && typeof this._logger.warn === 'function') {
+              this._logger.warn(
+                `[SECURITY] Ignored untrusted gatewayUrl returned by /token refresh (${cleanedGw}): ${gwErr instanceof Error ? gwErr.message : String(gwErr)}`,
+              );
+            }
+          }
+          if (gatewayAllowed) {
+            this._gatewayUrl = cleanedGw;
+            rotated = true;
+          }
         }
       }
       if (typeof data.portalUrl === 'string' && data.portalUrl.trim()) {

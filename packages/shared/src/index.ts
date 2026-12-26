@@ -62,6 +62,7 @@ export * from './toolAnalyticsEngine.js';
 export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   defaultDowngradeModelId: string | null;
   defaultFallbackModelIds: string[];
+  allowPhase1StaticKeys: boolean;
   allowManagedVaultApiKeys: boolean;
   allowPrivateVpcEndpoints: boolean;
   allowedPrivateEndpointHosts: string[];
@@ -88,18 +89,19 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   ...BASE_DEFAULT_OPS_SETTINGS,
   defaultDowngradeModelId: null,
   defaultFallbackModelIds: [],
+  allowPhase1StaticKeys: false,
   allowManagedVaultApiKeys: true,
   allowPrivateVpcEndpoints: false,
   allowedPrivateEndpointHosts: [],
   deploymentProfile: 'enterprise',
   zeroExposureBrokerEnabled: true,
   brokerAccessTokenTtlSeconds: 900,
-  brokerRefreshTokenTtlDays: 30,
+  brokerRefreshTokenTtlDays: 14,
   maxDevicesPerUser: 2,
   enforceAntigravityClientOnly: false,
   requireCitizenIdDedup: false,
   distIdeExtensionEnabled: true,
-  distDesktopInstallerEnabled: true,
+  distDesktopInstallerEnabled: false,
   distMdmKitsEnabled: true,
   distBrowserWorkspaceEnabled: false,
   allowPipeToShellInstallers: false,

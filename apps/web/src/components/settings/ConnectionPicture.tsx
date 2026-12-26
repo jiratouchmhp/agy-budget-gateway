@@ -57,8 +57,10 @@ export function ConnectionPicture({
             <span
               aria-hidden="true"
               className={cn(
-                'absolute inset-x-0 top-1/2 hidden -translate-y-1/2 border-t-2 transition-colors duration-300 sm:block',
-                way.on ? 'anim-grow-x border-solid border-[var(--viz-1)]' : 'border-dashed border-line-strong',
+                'absolute inset-x-0 top-1/2 hidden -translate-y-1/2 transition-colors duration-300 sm:block',
+                way.on
+                  ? 'h-0.5 rounded-full bg-[var(--viz-1)]'
+                  : 'border-t-2 border-dashed border-line-strong',
               )}
             />
             <span

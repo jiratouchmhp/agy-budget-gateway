@@ -10,6 +10,7 @@ import {
 } from '../api/client';
 import {
   PortalLocaleToggle,
+  fill,
   usePortalLocale,
   type PortalCopy,
 } from '../i18n/portalCopy';
@@ -26,6 +27,8 @@ import { FactList, Skeleton } from './ui/Page';
 interface DeviceApprovalCardProps {
   initialEnrollmentId?: string | null;
   initialUserCode?: string | null;
+  /** Optional preloaded pending metadata (used by server-side/unit rendering tests). */
+  initialPendingMeta?: PendingDeviceEnrollmentResponse | null;
   userEmail: string;
   userDisplayName?: string | null;
   deploymentProfile?: DeploymentProfile;
@@ -40,7 +43,7 @@ function formatUserCodeInput(raw: string): string {
   return cleaned;
 }
 
-function mapApprovalErrorMessage(err: unknown, copy: PortalCopy['deviceApproval']): string {
+export function mapApprovalErrorMessage(err: unknown, copy: PortalCopy['deviceApproval']): string {
   if (err instanceof ApiError) {
     switch (err.code) {
       case 'USER_CODE_REQUIRED':
@@ -51,6 +54,8 @@ function mapApprovalErrorMessage(err: unknown, copy: PortalCopy['deviceApproval'
         return copy.errors.COHORT_EXPIRED;
       case 'ENROLLMENT_EXPIRED':
         return copy.errors.ENROLLMENT_EXPIRED;
+      case 'ENROLLMENT_LOCKED':
+        return copy.errors.ENROLLMENT_LOCKED;
       case 'ENROLLMENT_ALREADY_PROCESSED':
       case 'ENROLLMENT_CONFLICT':
         return copy.errors.ENROLLMENT_ALREADY_PROCESSED;
@@ -72,6 +77,7 @@ function mapApprovalErrorMessage(err: unknown, copy: PortalCopy['deviceApproval'
 export function DeviceApprovalCard({
   initialEnrollmentId = null,
   initialUserCode = null,
+  initialPendingMeta = null,
   userEmail,
   userDisplayName = null,
   deploymentProfile = 'enterprise',
@@ -89,8 +95,8 @@ export function DeviceApprovalCard({
   const [userCode, setUserCode] = useState(
     !hasEnrollmentId && initialUserCode ? formatUserCodeInput(initialUserCode) : '',
   );
-  const [pendingMeta, setPendingMeta] = useState<PendingDeviceEnrollmentResponse | null>(null);
-  const [loadingPending, setLoadingPending] = useState(hasEnrollmentId);
+  const [pendingMeta, setPendingMeta] = useState<PendingDeviceEnrollmentResponse | null>(initialPendingMeta);
+  const [loadingPending, setLoadingPending] = useState(hasEnrollmentId && !initialPendingMeta);
   const [pendingErrorRaw, setPendingErrorRaw] = useState<unknown>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,7 +104,13 @@ export function DeviceApprovalCard({
 
   useEffect(() => {
     if (!hasEnrollmentId) {
-      setPendingMeta(null);
+      setPendingMeta(initialPendingMeta);
+      setLoadingPending(false);
+      setPendingErrorRaw(null);
+      return;
+    }
+    if (initialPendingMeta) {
+      setPendingMeta(initialPendingMeta);
       setLoadingPending(false);
       setPendingErrorRaw(null);
       return;
@@ -279,6 +291,25 @@ export function DeviceApprovalCard({
                         ]}
                       />
                     ) : null}
+                  </div>
+                ) : null}
+
+                {pendingMeta?.ipPrefixMismatch ? (
+                  <div
+                    role="alert"
+                    data-testid="device-approval-ip-mismatch"
+                    className="flex items-start gap-3 rounded-xl border border-status-blocked-border bg-bad-soft px-3.5 py-3 text-small"
+                  >
+                    <ShieldAlert className="mt-0.5 size-4 shrink-0 text-bad" strokeWidth={2} aria-hidden="true" />
+                    <div className="space-y-0.5">
+                      <p className="font-semibold text-bad">{t.ipMismatchTitle}</p>
+                      <p className="text-ink">
+                        {fill(t.ipMismatchBody, {
+                          requestIp: pendingMeta.requestIpPrefix ?? t.ipUnavailable,
+                          approverIp: pendingMeta.approverIpPrefix ?? t.ipUnavailable,
+                        })}
+                      </p>
+                    </div>
                   </div>
                 ) : null}
 

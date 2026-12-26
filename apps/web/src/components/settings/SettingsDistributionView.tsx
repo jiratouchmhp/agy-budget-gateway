@@ -1,35 +1,31 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState } from 'react';
 import {
   EXTENSION_PUBLISHER_ID_REGEX,
-  describeInstallChoices,
-  type DeploymentProfile,
   type OpsSettings,
-  type PrimaryDistributionChannel,
   type SetupManifestArtifact,
   type SetupManifestResponse,
 } from '@agy/shared';
 import {
+  AlertTriangle,
   ArrowUpRight,
-  Building2,
+  CheckCircle2,
   Download,
-  IdCard,
+  Puzzle,
+  RefreshCw,
   ShieldCheck,
-  SlidersHorizontal,
-  SquareTerminal,
-  Star,
-  type LucideIcon,
 } from 'lucide-react';
 import { getSetupManifest } from '../../api/client';
 import { Link } from '../../router';
 import { type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
-import { Grid } from '../ui/Card';
+import { useToast } from '../ToastProvider';
+import { Card, Grid } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { ManagedKitsCard } from './ManagedKitsCard';
-import { ChoiceTiles, Code, ConfirmDialog, CopyButton, Field, SettingsCard, SwitchRow, type Fact } from './SettingsCard';
-import { CHANNELS, DEFAULT_PUBLISHER, channelById, firstChannel, firstWithout, isChannelOn } from './installChannels';
-import { Invalid, httpsAddress, useSettings, useSettingsCard, type SettingsPatch } from './settingsStore';
+import { Code, CopyButton, Field, SettingsCard } from './SettingsCard';
+import { DEFAULT_PUBLISHER } from './installChannels';
+import { Invalid, httpsAddress, useSettings, useSettingsCard } from './settingsStore';
 
 const CONNECT_IDE_ROUTE: RouteInput = {
   page: 'connect',
@@ -70,74 +66,296 @@ function isExternalDownloadUrl(url: string): boolean {
   }
 }
 
-/** The files this server can hand out itself. */
-function Files({ files }: { files: readonly SetupManifestArtifact[] }) {
-  return (
-    <ul className="divide-y divide-line">
-      {files.map((f) => {
-        const external = isExternalDownloadUrl(f.downloadUrl);
-        return (
-          <li key={f.id} className="flex items-center gap-3 py-2 first:pt-0 last:pb-0">
-            <a
-              href={f.downloadUrl}
-              {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : { download: true })}
-              className="flex min-w-0 items-center gap-2 text-small font-medium text-plot hover:underline"
-            >
-              <Download className="size-3.5 shrink-0" aria-hidden="true" />
-              <span className="break-all">{f.filename}</span>
-            </a>
-            <span className="ml-auto shrink-0 font-mono-tabular text-caption text-muted">{formatSize(f.sizeBytes)}</span>
-          </li>
-        );
-      })}
-    </ul>
-  );
+function formatVersionTag(version: string | null | undefined): string | null {
+  const trimmed = version?.trim();
+  if (!trimmed) return null;
+  return trimmed.startsWith('v') ? trimmed : `v${trimmed}`;
 }
 
-/** Which way people see first, as a choice between the ones that are on. */
-function OpensFirstCard() {
+export interface SecurityPostureCheck {
+  id: string;
+  label: string;
+  detail: string;
+  ok: boolean;
+  statusLabel: string;
+}
+
+/** Evaluates the 6 extension-only workstation security posture controls. */
+export function evaluateWorkstationPosture(
+  settings: OpsSettings,
+  manifest: SetupManifestResponse | null,
+): {
+  checks: SecurityPostureCheck[];
+  passedCount: number;
+  needsHardening: boolean;
+} {
+  const readyVsix = (manifest?.artifacts ?? []).find((a) => a.available && a.kind === 'vsix');
+  const preconfiguredHost = resolvePreconfiguredHost(manifest?.controlPlaneUrl);
+  const extensionOnly =
+    settings.distIdeExtensionEnabled !== false &&
+    settings.distDesktopInstallerEnabled !== true &&
+    settings.distBrowserWorkspaceEnabled !== true;
+  const zeroStaticKeys = settings.allowPhase1StaticKeys !== true;
+  const hostPinningLocked = Boolean(preconfiguredHost || readyVsix?.available);
+  const autoUpdatesOn = manifest?.autoUpdateSupported ?? Boolean(readyVsix?.available);
+  const pipeToShellBlocked = settings.allowPipeToShellInstallers !== true;
+  const accessMins = Math.max(1, Math.round((settings.brokerAccessTokenTtlSeconds ?? 900) / 60));
+  const refreshDays = settings.brokerRefreshTokenTtlDays ?? 14;
+  const shortLivedTokens = settings.zeroExposureBrokerEnabled !== false && refreshDays <= 14;
+
+  const checks: SecurityPostureCheck[] = [
+    {
+      id: 'extension-only',
+      label: 'Extension-only onboarding',
+      detail: extensionOnly
+        ? 'Single IDE extension path active'
+        : 'Legacy desktop or browser channels still enabled',
+      ok: extensionOnly,
+      statusLabel: extensionOnly ? 'Active' : 'Action needed',
+    },
+    {
+      id: 'zero-static-keys',
+      label: 'Zero static API keys',
+      detail: zeroStaticKeys
+        ? 'Disabled for all developer workstations'
+        : 'Legacy static API keys are still enabled',
+      ok: zeroStaticKeys,
+      statusLabel: zeroStaticKeys ? 'Locked' : 'Action needed',
+    },
+    {
+      id: 'host-pinning',
+      label: 'Host pinning locked',
+      detail: preconfiguredHost
+        ? `Pinned to ${preconfiguredHost} inside stamped .vsix`
+        : readyVsix?.available
+          ? 'Stamped .vsix enforces pinned trusted hosts'
+          : 'Waiting for stamped .vsix package',
+      ok: hostPinningLocked,
+      statusLabel: hostPinningLocked ? 'Locked' : 'Pending',
+    },
+    {
+      id: 'in-ide-auto-updates',
+      label: 'In-IDE auto-updates',
+      detail: autoUpdatesOn
+        ? 'Verified via SHA-256 digest & publisher check'
+        : 'Hosted .vsix manifest unavailable',
+      ok: autoUpdatesOn,
+      statusLabel: autoUpdatesOn ? 'Verified' : 'Unavailable',
+    },
+    {
+      id: 'pipe-to-shell-blocked',
+      label: 'Pipe-to-shell blocked',
+      detail: pipeToShellBlocked
+        ? 'Terminal script endpoints return HTTP 403'
+        : 'Shell script installer channel is enabled',
+      ok: pipeToShellBlocked,
+      statusLabel: pipeToShellBlocked ? 'Blocked' : 'Action needed',
+    },
+    {
+      id: 'short-lived-tokens',
+      label: 'Short-lived device-bound tokens',
+      detail: `${accessMins}m access · ${refreshDays}d rotating refresh`,
+      ok: shortLivedTokens,
+      statusLabel: shortLivedTokens ? 'Hardened' : 'Review',
+    },
+  ];
+
+  const needsHardening =
+    settings.allowPhase1StaticKeys === true ||
+    settings.distDesktopInstallerEnabled === true ||
+    settings.distBrowserWorkspaceEnabled === true ||
+    settings.allowPipeToShellInstallers === true ||
+    settings.distIdeExtensionEnabled === false ||
+    (settings.primaryDistributionChannel ?? 'ide_extension') !== 'ide_extension' ||
+    settings.zeroExposureBrokerEnabled === false ||
+    refreshDays > 14;
+
+  return {
+    checks,
+    passedCount: checks.filter((c) => c.ok).length,
+    needsHardening,
+  };
+}
+
+/** Card 1: Antigravity Connect Extension (.vsix) distribution, stamping, and minimum version policy. */
+function ExtensionPackageCard({
+  manifest,
+  extension,
+  preconfiguredHost,
+}: {
+  manifest: SetupManifestResponse | null;
+  extension: SetupManifestArtifact | undefined;
+  preconfiguredHost: string | null;
+}) {
   const { settings } = useSettings();
-  const first = firstChannel(settings);
-  const card = useSettingsCard('opens-first', { first: first as string });
-  const on = CHANNELS.filter((c) => isChannelOn(settings, c.id)).length;
+  const { capabilities } = useSession();
+  const publisher =
+    settings.extensionPublisherId && settings.extensionPublisherId !== DEFAULT_PUBLISHER
+      ? settings.extensionPublisherId
+      : (capabilities.extensionPublisherId ?? settings.extensionPublisherId ?? DEFAULT_PUBLISHER);
+
+  const card = useSettingsCard('ide_extension', {
+    publisher,
+    listing: settings.extensionMarketplaceUrl ?? '',
+    minVersion: settings.minClientVersion ?? '',
+  });
+
+  const versionTag = formatVersionTag(manifest?.extensionVersion);
+  const buildHash = manifest?.extensionBuildHash?.trim() || null;
+  const sha256 = manifest?.vsixSha256 ?? extension?.sha256 ?? null;
+  const autoUpdatesOn = manifest?.autoUpdateSupported ?? Boolean(extension?.available);
+  const externalDownload = extension ? isExternalDownloadUrl(extension.downloadUrl) : false;
+
   return (
     <SettingsCard
       state={card}
-      span={8}
+      span={7}
       wide
-      icon={Star}
-      title="Default install channel"
-      finding={describeInstallChoices(on)}
-      info="The install method selected by default when users open Connect a device in My usage. Only enabled channels can be selected."
-      facts={card.canEdit ? undefined : [{ label: 'Default channel', value: channelById(first).name }]}
+      icon={Puzzle}
+      tone="blue"
+      testId="dist-card-ide-extension"
+      title="Antigravity Connect Extension (.vsix)"
+      finding={
+        preconfiguredHost
+          ? `Pre-configured for **${preconfiguredHost}** with automatic in-IDE updates.`
+          : 'Single pre-configured IDE extension with built-in host pinning and automatic updates.'
+      }
+      info="Developers install this pre-configured extension once in Antigravity IDE or VS Code. Portal URLs, trusted host pinning, and SHA-256 verified auto-updates are built in."
+      facts={[
+        { label: 'Publisher ID', value: <Code>{publisher}</Code> },
+        {
+          label: 'Private Marketplace URL',
+          value: settings.extensionMarketplaceUrl ? <Code>{settings.extensionMarketplaceUrl}</Code> : 'Not configured',
+        },
+        {
+          label: 'Minimum extension version',
+          value: settings.minClientVersion ? <Code>{settings.minClientVersion}</Code> : 'Any version',
+        },
+      ]}
+      form={
+        <>
+          <Field label="Publisher ID" htmlFor="ops-ext-publisher-id">
+            <input
+              id="ops-ext-publisher-id"
+              data-testid="ops-ext-publisher-id"
+              type="text"
+              value={card.value.publisher}
+              onChange={(e) => card.set({ publisher: e.target.value })}
+              className="ledger-input font-code"
+            />
+          </Field>
+          <Field
+            label="Private Marketplace URL (optional)"
+            htmlFor="ops-ext-marketplace-url"
+            hint="Optional internal Open VSX or private marketplace listing."
+          >
+            <input
+              id="ops-ext-marketplace-url"
+              data-testid="ops-ext-marketplace-url"
+              type="url"
+              placeholder="https://open-vsx.org/extension/…"
+              value={card.value.listing}
+              onChange={(e) => card.set({ listing: e.target.value })}
+              className="ledger-input font-code"
+            />
+          </Field>
+          <Field
+            label="Minimum extension version (optional)"
+            htmlFor="ops-ext-min-client-version"
+            hint="Older versions receive HTTP 426 and prompt developers to update inside the IDE."
+          >
+            <input
+              id="ops-ext-min-client-version"
+              data-testid="ops-ext-min-client-version"
+              type="text"
+              maxLength={64}
+              placeholder={manifest?.extensionVersion ? `e.g., ${manifest.extensionVersion}` : 'e.g., 1.2.0'}
+              value={card.value.minVersion}
+              onChange={(e) => card.set({ minVersion: e.target.value })}
+              className="ledger-input font-code"
+            />
+          </Field>
+        </>
+      }
       onSave={() =>
         void card.submit(() => {
-          const id = card.value.first as PrimaryDistributionChannel;
-          if (!isChannelOn(settings, id)) throw new Invalid(`${channelById(id).name} is disabled. Select an enabled channel.`);
-          return { primaryDistributionChannel: id };
-        }, `${channelById(card.value.first as PrimaryDistributionChannel).name} set as default install channel`)
+          const extensionPublisherId = card.value.publisher.trim() || DEFAULT_PUBLISHER;
+          if (!EXTENSION_PUBLISHER_ID_REGEX.test(extensionPublisherId)) {
+            throw new Invalid(`Enter the publisher ID as publisher.extension (e.g., ${DEFAULT_PUBLISHER}).`);
+          }
+          return {
+            distIdeExtensionEnabled: true,
+            primaryDistributionChannel: 'ide_extension',
+            extensionPublisherId,
+            extensionMarketplaceUrl: httpsAddress(card.value.listing),
+            minClientVersion: card.value.minVersion.trim() || null,
+          };
+        }, 'Extension settings saved')
       }
     >
-      {card.canEdit ? (
-        <ChoiceTiles
-          label="Default install channel in My usage"
-          testId="primary-distribution-channel-selector"
-          className="sm:grid-cols-2 xl:grid-cols-4"
-          value={card.value.first as PrimaryDistributionChannel}
-          onChange={(id) => card.set({ first: id })}
-          options={CHANNELS.map((c) => ({
-            id: c.id,
-            testId: `primary-channel-${c.id}`,
-            icon: c.icon,
-            label: c.name,
-            hint: isChannelOn(settings, c.id) ? 'On' : 'Off',
-            disabled: !isChannelOn(settings, c.id),
-          }))}
-        />
-      ) : null}
+      <div className="space-y-3 rounded-xl border border-line bg-paper p-3.5">
+        <div className="flex flex-wrap items-center gap-2">
+          {versionTag ? (
+            <Chip tone="blue" className="font-mono-tabular">
+              <span data-testid="dist-extension-version">{versionTag}</span>
+            </Chip>
+          ) : null}
+          {buildHash ? (
+            <Chip tone="plain" title={`Build hash: ${buildHash}`} className="font-mono-tabular">
+              <span data-testid="dist-extension-build-hash">Build {buildHash.slice(0, 10)}</span>
+            </Chip>
+          ) : null}
+          <Chip tone="good" icon={ShieldCheck}>
+            <span data-testid="dist-extension-host-pinned-badge">Host-pinned &amp; verified</span>
+          </Chip>
+          <Chip tone={autoUpdatesOn ? 'good' : 'plain'} icon={RefreshCw}>
+            <span data-testid="dist-extension-autoupdate-chip">
+              In-IDE auto-updates: {autoUpdatesOn ? 'On' : 'Off'}
+            </span>
+          </Chip>
+        </div>
+
+        {preconfiguredHost ? (
+          <p data-testid="ide-extension-preconfigured-chip" className="text-caption text-mid">
+            Pre-configured for {preconfiguredHost} — downloads include portal URLs and locked trusted hosts.
+          </p>
+        ) : null}
+
+        {extension ? (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line pt-2.5">
+            <a
+              href={extension.downloadUrl}
+              {...(externalDownload ? { target: '_blank', rel: 'noopener noreferrer' } : { download: true })}
+              data-testid="btn-settings-download-vsix"
+              className="flex min-w-0 items-center gap-2 text-small font-semibold text-plot hover:underline"
+            >
+              <Download className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              <span className="break-all">{extension.filename}</span>
+              {extension.sizeBytes ? (
+                <span className="font-mono-tabular text-caption font-normal text-muted">
+                  ({formatSize(extension.sizeBytes)})
+                </span>
+              ) : null}
+            </a>
+            {sha256 ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span title={sha256} className="font-mono-tabular text-caption text-muted">
+                  SHA-256: {sha256.slice(0, 14)}…
+                </span>
+                <CopyButton text={sha256} label="Copy SHA-256" copied="Checksum copied" />
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <p className="border-t border-line pt-2.5 text-caption text-warn">
+            Stamped .vsix package is not ready on this server yet.
+          </p>
+        )}
+      </div>
+
       <div className="order-1 mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
         <span className="text-caption text-mid">
-          Verify what developers see when connecting their editor from My usage.
+          Verify what developers see when connecting their editor on Connect tools.
         </span>
         <Link
           to={CONNECT_IDE_ROUTE}
@@ -152,210 +370,132 @@ function OpensFirstCard() {
   );
 }
 
-const PRESETS: ReadonlyArray<{ id: DeploymentProfile; name: string; button: string; icon: LucideIcon; managed: boolean }> = [
-  { id: 'enterprise', name: 'Enterprise', button: 'btn-preset-enterprise', icon: Building2, managed: true },
-  { id: 'government_citizen', name: 'Citizen-safe', button: 'btn-preset-citizen-safe', icon: IdCard, managed: false },
-];
+/** Card 2: 6-check Workstation Security Posture with 1-click hardening action. */
+function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | null }) {
+  const { settings, canEdit, save } = useSettings();
+  const { pushToast } = useToast();
+  const [enforcing, setEnforcing] = useState(false);
 
-/** Everything a preset sets, with the words for each change. */
-function presetChanges(settings: OpsSettings, preset: (typeof PRESETS)[number]) {
-  const profile = PRESETS.find((p) => p.id === (settings.deploymentProfile ?? 'enterprise')) ?? PRESETS[0];
-  const onOff = (label: string, now: boolean, next: boolean) => ({ label, now: now ? 'On' : 'Off', next: next ? 'On' : 'Off' });
-  return [
-    { label: 'Profile', now: profile.name, next: preset.name },
-    onOff('IDE extension', isChannelOn(settings, 'ide_extension'), true),
-    onOff('Desktop installer', isChannelOn(settings, 'desktop_installer'), true),
-    onOff('Managed devices', settings.distMdmKitsEnabled ?? true, preset.managed),
-    onOff('Command line', isChannelOn(settings, 'pipe_to_shell'), false),
-    { label: 'Default install channel', now: channelById(firstChannel(settings)).name, next: 'IDE extension' },
-  ].filter((c) => c.now !== c.next);
-}
+  const { checks, passedCount, needsHardening } = evaluateWorkstationPosture(settings, manifest);
+  const pct = Math.round((100 * passedCount) / checks.length);
 
-/** Sets all installers at once, after listing what will change. */
-function PresetCard() {
-  const { settings } = useSettings();
-  const card = useSettingsCard('preset', { preset: '' });
-  const now = PRESETS.find((p) => p.id === (settings.deploymentProfile ?? 'enterprise')) ?? PRESETS[0];
-  const chosen = PRESETS.find((p) => p.id === card.value.preset);
-  const changes = chosen ? presetChanges(settings, chosen) : [];
+  async function enforceHardenedPosture() {
+    if (!canEdit || enforcing) return;
+    setEnforcing(true);
+    try {
+      await save({
+        allowPhase1StaticKeys: false,
+        distIdeExtensionEnabled: true,
+        distDesktopInstallerEnabled: false,
+        distBrowserWorkspaceEnabled: false,
+        allowPipeToShellInstallers: false,
+        primaryDistributionChannel: 'ide_extension',
+        zeroExposureBrokerEnabled: true,
+        brokerRefreshTokenTtlDays: 14,
+      });
+      pushToast({
+        variant: 'success',
+        title: 'Hardened posture enforced',
+        description: 'Extension-only onboarding, zero static keys, and 14-day rotating refresh tokens are active.',
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Could not enforce hardened posture',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setEnforcing(false);
+    }
+  }
+
   return (
-    <SettingsCard
-      state={card}
-      icon={SlidersHorizontal}
-      title="Distribution preset"
-      finding={`Profile: **${now.name}**`}
-      info="Updates all install channels at once. Enterprise enables managed device bundles; Citizen-safe disables them. Both disable the command-line installer while preserving browser workspace settings."
-      saveLabel="Apply preset"
-      onSave={() =>
-        void card.submit(() => {
-          if (!chosen) throw new Invalid('Choose a preset.');
-          return {
-            deploymentProfile: chosen.id,
-            distIdeExtensionEnabled: true,
-            distDesktopInstallerEnabled: true,
-            distMdmKitsEnabled: chosen.managed,
-            allowPipeToShellInstallers: false,
-            primaryDistributionChannel: 'ide_extension',
-          };
-        }, `${chosen?.name ?? ''} preset applied`)
+    <Card
+      span={5}
+      wide
+      icon={ShieldCheck}
+      tone={needsHardening ? 'warn' : 'good'}
+      testId="dist-card-security-posture"
+      title="Workstation Security Posture"
+      finding={`**${passedCount} of ${checks.length}** controls hardened`}
+      info="Tracks extension-only onboarding, zero static keys, host pinning, verified auto-updates, blocked shell scripts, and short-lived device tokens."
+      action={
+        <Chip tone={needsHardening ? 'warn' : 'good'}>
+          {needsHardening ? 'Review needed' : 'Hardened'}
+        </Chip>
       }
     >
-      <div className="grid grid-cols-2 gap-2.5">
-        {PRESETS.map(({ icon: Icon, ...p }) => (
-          <button
-            key={p.id}
-            type="button"
-            id={p.button}
-            data-testid={p.button}
-            aria-pressed={chosen?.id === p.id}
-            onClick={() => card.set({ preset: p.id })}
+      <div className="flex flex-1 flex-col gap-3.5">
+        <div aria-hidden="true" className="h-1.5 w-full overflow-hidden rounded-full bg-well">
+          <div
+            style={{ width: `${pct}%` }}
             className={cn(
-              'flex min-h-10 items-center gap-2 rounded-xl border p-3 text-left text-small font-semibold text-ink transition-colors',
-              chosen?.id === p.id ? 'border-plot bg-accent-subtle' : 'border-line hover:border-line-strong hover:bg-well',
+              'h-full rounded-full transition-[width] duration-300',
+              needsHardening ? 'bg-[var(--warn-fill)]' : 'bg-[var(--good-fill)]',
             )}
-          >
-            <Icon className="size-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
-            {p.name}
-          </button>
-        ))}
-      </div>
-      {chosen ? (
-        changes.length === 0 ? (
-          <p className="text-small text-mid">Current settings already match this preset.</p>
-        ) : (
-          <ul aria-label="What will change" className="anim-fade divide-y divide-line text-small">
-            {changes.map((c) => (
-              <li key={c.label} className="flex justify-between gap-3 py-1.5">
-                <span className="text-mid">{c.label}</span>
-                <span className="text-right text-muted">
-                  {c.now} → <b className="font-semibold text-ink">{c.next}</b>
-                </span>
+          />
+        </div>
+
+        <ul className="divide-y divide-line" data-testid="security-posture-checks">
+          {checks.map((item) => {
+            const Icon = item.ok ? CheckCircle2 : AlertTriangle;
+            return (
+              <li
+                key={item.id}
+                data-testid={`posture-check-${item.id}`}
+                className="flex items-start justify-between gap-2.5 py-2 first:pt-0 last:pb-0"
+              >
+                <div className="flex min-w-0 items-start gap-2">
+                  <Icon
+                    className={cn('mt-0.5 size-4 shrink-0', item.ok ? 'text-good' : 'text-warn')}
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-small font-medium text-ink">{item.label}</p>
+                    <p className="text-caption text-muted">{item.detail}</p>
+                  </div>
+                </div>
+                <Chip tone={item.ok ? 'good' : 'warn'} className="shrink-0">
+                  {item.statusLabel}
+                </Chip>
               </li>
-            ))}
-          </ul>
-        )
-      ) : null}
-    </SettingsCard>
+            );
+          })}
+        </ul>
+
+        {needsHardening && canEdit ? (
+          <div className="mt-auto border-t border-line pt-3">
+            <button
+              type="button"
+              id="btn-enforce-hardened-posture"
+              data-testid="btn-enforce-hardened-posture"
+              disabled={enforcing}
+              aria-busy={enforcing || undefined}
+              onClick={() => void enforceHardenedPosture()}
+              className="ledger-btn-primary w-full"
+            >
+              <ShieldCheck className="size-4" strokeWidth={1.75} aria-hidden="true" />
+              {enforcing ? 'Applying hardened posture…' : 'Enforce hardened posture'}
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </Card>
   );
 }
 
-type TextFields = Record<string, string>;
-
-/** One way to install: its switch, its settings, and its files. */
-function ChannelCard({
-  channel: id,
-  testId,
-  switchId,
-  switchName,
-  info,
-  finding,
-  texts,
-  facts,
-  form,
-  patch,
-  askFirst,
-  children,
+export function SettingsDistributionView({
+  initialManifest = null,
 }: {
-  channel: PrimaryDistributionChannel;
-  testId: string;
-  switchId: string;
-  switchName: string;
-  info: string;
-  finding?: string;
-  /** Saved text fields. */
-  texts?: TextFields;
-  facts?: readonly Fact[];
-  form?: (value: TextFields, set: (patch: TextFields) => void) => ReactNode;
-  patch?: (value: TextFields) => SettingsPatch;
-  /** Called instead of turning it on at once. */
-  askFirst?: (turnOn: () => void) => void;
-  children?: ReactNode;
+  /** Optional preloaded setup manifest (used by tests). */
+  initialManifest?: SetupManifestResponse | null;
 }) {
   const { settings } = useSettings();
-  const channel = channelById(id);
-  const saved = isChannelOn(settings, id);
-  const card = useSettingsCard<{ on: boolean } & Record<string, string | boolean>>(id, { on: saved, ...texts });
-  const { on, ...value } = card.value;
-  const first = firstChannel(settings);
-  const nextFirst = firstWithout(settings, id);
-  const set = (fields: TextFields) => card.set(fields as Partial<typeof card.value>);
-  return (
-    <SettingsCard
-      state={card}
-      icon={channel.icon}
-      tone={on ? 'blue' : 'plain'}
-      testId={testId}
-      title={channel.name}
-      finding={finding}
-      info={info}
-      facts={on ? facts : undefined}
-      form={on && form ? form(value as TextFields, set) : undefined}
-      onSave={() =>
-        void card.submit(
-          () => ({
-            [channel.setting]: on,
-            ...(on ? patch?.(value as TextFields) : {}),
-            ...(!on && first === id ? { primaryDistributionChannel: nextFirst } : {}),
-          }),
-          `${channel.name} saved`,
-        )
-      }
-    >
-      <SwitchRow
-        id={switchId}
-        label="Enabled"
-        name={switchName}
-        canEdit={card.canEdit}
-        checked={on}
-        onChange={(next) => (next && !saved && askFirst ? askFirst(() => card.set({ on: true })) : card.set({ on: next }))}
-      />
-      {saved && !on && first === id ? (
-        <p className="rounded-lg bg-warn-soft px-3 py-2 text-small text-warn">
-          {nextFirst === id ? 'No other install channels are enabled; users will have no install option.' : `${channelById(nextFirst).name} will become the default install channel instead.`}
-        </p>
-      ) : null}
-      {on ? children : null}
-    </SettingsCard>
-  );
-}
+  const [manifest, setManifest] = useState<SetupManifestResponse | null>(initialManifest);
 
-function UrlField({
-  id,
-  label,
-  value,
-  onChange,
-  placeholder,
-  hint,
-}: {
-  id: string;
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  placeholder: string;
-  hint?: string;
-}) {
-  return (
-    <Field label={label} htmlFor={id} hint={hint}>
-      <input
-        id={id}
-        data-testid={id}
-        type="url"
-        placeholder={placeholder}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="ledger-input font-code"
-      />
-    </Field>
-  );
-}
-
-export function SettingsDistributionView() {
-  const { settings, canEdit } = useSettings();
-  const { capabilities } = useSession();
-  const [manifest, setManifest] = useState<SetupManifestResponse | null>(null);
-  const [turnOnShell, setTurnOnShell] = useState<(() => void) | null>(null);
-  // The list of files depends on the saved settings.
   useEffect(() => {
+    if (initialManifest) return;
     let active = true;
     getSetupManifest()
       .then((m) => active && setManifest(m))
@@ -363,171 +503,23 @@ export function SettingsDistributionView() {
     return () => {
       active = false;
     };
-  }, [settings.updatedAt]);
+  }, [settings.updatedAt, initialManifest]);
 
   const ready = (manifest?.artifacts ?? []).filter((a) => a.available);
   const extension = ready.find((a) => a.kind === 'vsix');
-  const installers = ready.filter((a) => a.kind === 'installer');
   const preconfiguredHost = resolvePreconfiguredHost(manifest?.controlPlaneUrl);
-  const publisher =
-    settings.extensionPublisherId && settings.extensionPublisherId !== DEFAULT_PUBLISHER
-      ? settings.extensionPublisherId
-      : (capabilities.extensionPublisherId ?? settings.extensionPublisherId ?? DEFAULT_PUBLISHER);
 
   return (
     <div data-testid="gateway-distribution-channels-section">
       <Grid>
-        <OpensFirstCard />
-        {canEdit ? <PresetCard /> : null}
-
-        <ChannelCard
-          channel="ide_extension"
-          testId="dist-card-ide-extension"
-          switchId="toggle-dist-ide-extension"
-          switchName="Enable IDE extension"
-          info="Installed inside Antigravity. Users install from Open VSX or directly from the package hosted on this server."
-          texts={{ publisher, listing: settings.extensionMarketplaceUrl ?? '' }}
-          facts={[
-            { label: 'Publisher ID', value: <Code>{publisher}</Code> },
-            { label: 'Open VSX listing URL', value: settings.extensionMarketplaceUrl ? <Code>{settings.extensionMarketplaceUrl}</Code> : 'Not configured' },
-          ]}
-          form={(v, set) => (
-            <>
-              <Field label="Publisher ID" htmlFor="ops-ext-publisher-id">
-                <input
-                  id="ops-ext-publisher-id"
-                  data-testid="ops-ext-publisher-id"
-                  type="text"
-                  value={v.publisher}
-                  onChange={(e) => set({ publisher: e.target.value })}
-                  className="ledger-input font-code"
-                />
-              </Field>
-              <UrlField
-                id="ops-ext-marketplace-url"
-                label="Open VSX listing URL (optional)"
-                placeholder="https://open-vsx.org/extension/…"
-                value={v.listing}
-                onChange={(listing) => set({ listing })}
-              />
-            </>
-          )}
-          patch={(v) => {
-            const extensionPublisherId = v.publisher.trim() || DEFAULT_PUBLISHER;
-            if (!EXTENSION_PUBLISHER_ID_REGEX.test(extensionPublisherId))
-              throw new Invalid(`Enter the publisher ID as publisher.extension (e.g., ${DEFAULT_PUBLISHER}).`);
-            return { extensionPublisherId, extensionMarketplaceUrl: httpsAddress(v.listing) };
-          }}
-        >
-          {extension ? (
-            <div className="order-1 space-y-2.5 border-t border-line pt-3">
-              {preconfiguredHost ? (
-                <div data-testid="ide-extension-preconfigured-chip" className="space-y-1">
-                  <Chip tone="good" icon={ShieldCheck} title={`Pre-configured for ${preconfiguredHost}`}>
-                    Pre-configured for {preconfiguredHost}
-                  </Chip>
-                  <p className="text-caption text-mid">
-                    Downloads automatically include this portal&apos;s URLs and trusted host allowlist.
-                  </p>
-                </div>
-              ) : null}
-              <Files files={[extension]} />
-              {extension.sha256 ? <CopyButton text={extension.sha256} label="Copy SHA-256" copied="Checksum copied" /> : null}
-            </div>
-          ) : null}
-        </ChannelCard>
-
-        <ChannelCard
-          channel="desktop_installer"
-          testId="dist-card-desktop-installer"
-          switchId="toggle-dist-desktop-installer"
-          switchName="Enable desktop installer"
-          finding={installers.length > 0 ? `**${installers.length}** ready` : 'No packages uploaded'}
-          info="Installers for macOS, Windows, and Linux. No terminal setup required. Configure a custom download domain or release URL (such as GitHub Releases) if packages are hosted externally."
-          texts={{ domain: settings.officialDownloadDomain ?? '' }}
-          facts={[{ label: 'Download URL', value: settings.officialDownloadDomain ? <Code>{settings.officialDownloadDomain}</Code> : 'This server' }]}
-          form={(v, set) => (
-            <UrlField
-              id="ops-official-download-domain"
-              label="Download URL (optional)"
-              placeholder="https://downloads.example.com or https://github.com/org/repo/releases/download/<version>"
-              hint="Accepts a custom download domain or a static release URL (such as GitHub Releases)."
-              value={v.domain}
-              onChange={(domain) => set({ domain })}
-            />
-          )}
-          patch={(v) => ({ officialDownloadDomain: httpsAddress(v.domain) })}
-        >
-          {installers.length > 0 ? (
-            <div className="order-1 border-t border-line pt-3">
-              <Files files={installers} />
-            </div>
-          ) : null}
-        </ChannelCard>
-
-        {/* Two short cards share a column on a wide page and a row on a medium one. */}
-        <div data-span="4" data-wide="" className="grid gap-[18px] [--span:4] @min-[681px]:grid-cols-2 @min-[1041px]:grid-cols-1">
-          <ChannelCard
-            channel="browser_workspace"
-            testId="dist-card-browser-workspace"
-            switchId="toggle-dist-browser-workspace"
-            switchName="Enable browser workspace"
-            info="Zero local installation. Users open a hosted workspace directly in the browser. Enter the URL of your hosted workspace service."
-            texts={{ address: settings.hostedCloudIdeUrl ?? '' }}
-            facts={[{ label: 'Workspace URL', value: settings.hostedCloudIdeUrl ? <Code>{settings.hostedCloudIdeUrl}</Code> : 'Not configured' }]}
-            form={(v, set) => (
-              <UrlField
-                id="ops-hosted-cloud-ide-url"
-                label="Workspace URL"
-                placeholder="https://workstations.example.com"
-                value={v.address}
-                onChange={(address) => set({ address })}
-              />
-            )}
-            patch={(v) => ({ hostedCloudIdeUrl: httpsAddress(v.address) })}
-          />
-
-          <ChannelCard
-            channel="pipe_to_shell"
-            testId="dist-card-pipe-to-shell"
-            switchId="toggle-dist-pipe-to-shell"
-            switchName="Enable command-line install script"
-            finding="Restricted (labs only)"
-            info="Displays a shell command to paste into a terminal. Keep disabled for general staff to prevent copy-paste terminal social-engineering attacks."
-            askFirst={(turnOn) => setTurnOnShell(() => turnOn)}
-          >
-            <ShellWarning />
-          </ChannelCard>
-        </div>
-
+        <ExtensionPackageCard
+          manifest={manifest}
+          extension={extension}
+          preconfiguredHost={preconfiguredHost}
+        />
+        <SecurityPostureCard manifest={manifest} />
         <ManagedKitsCard />
       </Grid>
-
-      {turnOnShell ? (
-        <ConfirmDialog
-          title="Enable command-line installer?"
-          icon={SquareTerminal}
-          danger
-          testId="impact-confirmation-dialog"
-          confirmId="btn-impact-confirm-proceed"
-          confirm="Enable for labs"
-          onConfirm={() => {
-            turnOnShell();
-            setTurnOnShell(null);
-          }}
-          onClose={() => setTurnOnShell(null)}
-        >
-          <p>My usage will display a shell command for terminal installation. Keep disabled for general staff and public users.</p>
-        </ConfirmDialog>
-      ) : null}
     </div>
-  );
-}
-
-function ShellWarning() {
-  return (
-    <p data-testid="pipe-to-shell-clickfix-warning">
-      <Chip tone="warn">Do not share with general staff</Chip>
-    </p>
   );
 }

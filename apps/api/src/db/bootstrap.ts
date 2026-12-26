@@ -330,6 +330,12 @@ export async function bootstrapProductionData(
           promptAuditRetentionDays: config.deployedPromptAuditRetentionDays,
           autoDowngradeEnabled: true,
           allowPhase1StaticKeys: config.allowPhase1StaticKeysDefault,
+          distIdeExtensionEnabled: true,
+          distDesktopInstallerEnabled: false,
+          distBrowserWorkspaceEnabled: false,
+          allowPipeToShellInstallers: false,
+          primaryDistributionChannel: 'ide_extension',
+          brokerRefreshTokenTtlDays: 14,
           bqBillingExportTable: config.bqBillingExportTable || null,
           updatedBy: 'system-bootstrap',
         });
