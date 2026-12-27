@@ -17,6 +17,7 @@ import {
   UserRound,
   Wallet,
   X,
+  Zap,
   type LucideIcon,
 } from 'lucide-react';
 import { getPaginatedUsers } from '../../api/client';
@@ -44,6 +45,7 @@ import { Sparkline, formatMoney, formatPercentWhole } from '../viz';
 import {
   describeParentCap,
   formatCapMoney,
+  personalCapPercent,
   usedPercent,
   type DirectoryPerson,
   type FlatTeam,
@@ -164,8 +166,8 @@ function CapHealthSummaryCard({
     : activeCount === 0
       ? 'No active users in this scope.'
       : pressured > 0
-        ? `**${pressured.toLocaleString('en-US')}** of **${activeCount.toLocaleString('en-US')}** active users are near, downgraded, or at their monthly cap.`
-        : `All **${activeCount.toLocaleString('en-US')}** active users are comfortably within cap.`;
+        ? `**${pressured.toLocaleString('en-US')}** of **${activeCount.toLocaleString('en-US')}** active users are near, downgraded, or at their daily allowance or pool cap.`
+        : `All **${activeCount.toLocaleString('en-US')}** active users are comfortably within their daily allowance.`;
 
   return (
     <Card
@@ -173,9 +175,9 @@ function CapHealthSummaryCard({
       wide
       icon={Wallet}
       tone={pressured > 0 ? 'warn' : 'good'}
-      title="Personal cap health"
+      title="Daily allowance health"
       finding={finding}
-      info="Live cap posture across all active users in the selected scope. Click any cap status chip below to filter the table."
+      info="Live daily allowance and pool cap posture across all active users in the selected scope. Click any cap status chip below to filter the table."
       testId="budget-user-caps-health"
     >
       {loading && !facets ? (
@@ -483,21 +485,33 @@ export function BudgetUserCapsView({
     );
   };
 
+  const boostModeForPerson = useCallback(
+    (person: DirectoryPerson): 'emergency' | 'request' | null => {
+      const isSelfNonOrgAdmin = Boolean(!isOrgAdmin && userId && person.userId === userId);
+      const isHigherAdminForBu = isBuAdmin && person.role === 'org_admin';
+      if (isHigherAdminForBu) return null;
+      if (isTeamManager && (person.role === 'org_admin' || person.role === 'bu_admin')) return null;
+      if (can.canIssueEmergencyTopUp && !isSelfNonOrgAdmin) return 'emergency';
+      if (role === 'team_manager' || (isBuAdmin && isSelfNonOrgAdmin)) return 'request';
+      return null;
+    },
+    [can.canIssueEmergencyTopUp, isOrgAdmin, isBuAdmin, isTeamManager, role, userId],
+  );
+
   const buildRowMenu = (person: DirectoryPerson): MenuItem[] => {
     const items: MenuItem[] = [];
-    const isSelfNonOrgAdmin = Boolean(!isOrgAdmin && userId && person.userId === userId);
-    const isHigherAdminForBu = isBuAdmin && person.role === 'org_admin';
-    if (can.canIssueEmergencyTopUp && !isSelfNonOrgAdmin && !isHigherAdminForBu) {
+    const boostMode = boostModeForPerson(person);
+    if (boostMode === 'emergency') {
       items.push({
         id: 'topup',
-        label: 'Grant budget top-up',
+        label: 'Boost daily allowance',
         icon: CirclePlus,
         onSelect: () => onTopUp(person, 'emergency'),
       });
-    } else if (role === 'team_manager' || (isBuAdmin && isSelfNonOrgAdmin)) {
+    } else if (boostMode === 'request') {
       items.push({
         id: 'request-topup',
-        label: 'Request budget top-up',
+        label: 'Request daily boost',
         icon: CirclePlus,
         onSelect: () => onTopUp(person, 'request'),
       });
@@ -775,14 +789,14 @@ export function BudgetUserCapsView({
                     sorted={sort === 'spend_desc' ? 'desc' : null}
                     onSort={() => setSort('spend_desc')}
                   >
-                    Spend
+                    Spent this month
                   </Th>
                   <Th
-                    className="w-[18%] min-w-[152px]"
+                    className="w-[20%] min-w-[168px]"
                     sorted={sort === 'utilization_desc' ? 'desc' : null}
                     onSort={() => setSort('utilization_desc')}
                   >
-                    Personal cap
+                    Daily allowance
                   </Th>
                   <Th className={NOT_PHONE}>Budget status</Th>
                   <Th className="pr-3.5!">
@@ -795,7 +809,11 @@ export function BudgetUserCapsView({
                   const selected = selectedMap.has(person.userId);
                   const blockedReason = selectionBlockedReason(person);
                   const editable = canEditPersonCap(person);
+                  const boostMode = boostModeForPerson(person);
                   const uncapped = Boolean(person.monthlyUncapped || person.policy.monthlyUncapped);
+                  const hasDailyCap =
+                    person.dailyLimitUsd !== null && person.dailyLimitUsd !== undefined;
+                  const meterPct = personalCapPercent(person);
                   const statusKey = resolvePersonBudgetStatus(
                     person.effectiveStatus ?? person.status,
                     person.status,
@@ -890,17 +908,23 @@ export function BudgetUserCapsView({
 
                       <td>
                         <div className="mb-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-muted">
-                          <span className="whitespace-nowrap">
-                            <span className={NARROW_ONLY}>{spendEl} · </span>
-                            {uncapped
-                              ? 'Uncapped'
-                              : `${formatPercentWhole(usedPercent(person))} of ${formatCapMoney(person.effectiveLimitUsd)}`}
-                          </span>
-                          {person.dailyLimitUsd !== null && person.dailyLimitUsd !== undefined ? (
-                            <span className="whitespace-nowrap font-mono-tabular">
-                              {formatCapMoney(person.dailyLimitUsd)}/d
+                          {hasDailyCap ? (
+                            <span
+                              className="whitespace-nowrap font-mono-tabular"
+                              title={`Today: ${formatMoney(person.dailySpendUsd)} of ${formatCapMoney(person.dailyLimitUsd)} daily allowance`}
+                            >
+                              <strong className="font-semibold text-ink">
+                                {formatMoney(person.dailySpendUsd)}
+                              </strong>{' '}
+                              / {formatCapMoney(person.dailyLimitUsd)}/d
                             </span>
-                          ) : null}
+                          ) : !uncapped && person.effectiveLimitUsd > 0 ? (
+                            <span className="whitespace-nowrap font-mono-tabular">
+                              {formatPercentWhole(usedPercent(person))} of {formatCapMoney(person.effectiveLimitUsd)}/mo
+                            </span>
+                          ) : (
+                            <span className="whitespace-nowrap">No daily cap</span>
+                          )}
                           <span
                             data-testid={`budget-user-allowance-${person.userId}`}
                             title={
@@ -917,15 +941,30 @@ export function BudgetUserCapsView({
                           >
                             {person.policy.allowanceSource === 'custom' ? 'Custom' : 'Default'}
                           </span>
+                          {person.activeTopupUsd > 0 ? (
+                            <span className="whitespace-nowrap font-mono-tabular font-medium text-positive">
+                              +{formatCapMoney(person.activeTopupUsd)}/d
+                            </span>
+                          ) : null}
                         </div>
                         <CapMeter
-                          usedPct={uncapped ? null : usedPercent(person)}
+                          usedPct={meterPct}
                           thresholds={{
                             warn: person.policy.alertPct1,
                             cheaper: person.policy.downgradePct,
                           }}
                           label={person.displayName}
                         />
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 text-caption text-muted">
+                          <span className={cn('font-mono-tabular', NARROW_ONLY)}>
+                            Month: {spendEl}
+                          </span>
+                          {!uncapped && person.effectiveLimitUsd > 0 && hasDailyCap ? (
+                            <span className="font-mono-tabular">
+                              Monthly ceiling {formatCapMoney(person.effectiveLimitUsd)}
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
 
                       <td className={NOT_PHONE}>
@@ -943,6 +982,23 @@ export function BudgetUserCapsView({
 
                       <td className="pr-3.5! text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-1">
+                          {statusKey !== 'healthy' && boostMode ? (
+                            <button
+                              type="button"
+                              data-testid={`btn-boost-user-${person.userId}`}
+                              aria-label={`Boost today for ${person.displayName}`}
+                              onClick={() => onTopUp(person, boostMode)}
+                              className={cn(
+                                'ledger-btn-sm',
+                                statusKey === 'blocked' || statusKey === 'downgraded'
+                                  ? 'ledger-btn-primary'
+                                  : 'ledger-btn-secondary',
+                              )}
+                            >
+                              <Zap className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                              Boost today
+                            </button>
+                          ) : null}
                           {editable ? (
                             <button
                               type="button"

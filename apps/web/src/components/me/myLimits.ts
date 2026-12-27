@@ -7,6 +7,7 @@ import {
   type SharedPoolNotice,
 } from '@agy/shared';
 import type { PortalMeResponse } from '../../api/client';
+import type { PortalLocale } from '../../i18n/portalCopy';
 
 export interface MyGauge extends MyLimit {
   /** Only personal limits are shown on My usage. */
@@ -17,11 +18,20 @@ export interface MyGauge extends MyLimit {
 
 const STATE: Record<BudgetStatus, MyLimitState> = { healthy: 'ok', alert: 'near', downgraded: 'cheaper', blocked: 'stopped' };
 
-/** Personal limits only: today and this month. Team and business unit dollar budgets are never exposed here. */
+/** Personal limits only: today (primary daily allowance) and optional monthly ceiling (null when monthlyUncapped). */
 export function readMyLimits({ user }: PortalMeResponse): MyGauge[] {
   const cheaper = user.policy?.downgradePct ?? 90;
-  const dayPct = user.dailyUtilizationPct ?? 0;
+  const hardStop = user.policy?.hardStopPct ?? 100;
+  const alertPct = user.policy?.alertPct1 ?? 70;
   const day = user.dailyLimitUsd ?? null;
+  const dayPct =
+    day === null
+      ? 0
+      : day <= 0
+        ? 100
+        : Math.max(user.dailyUtilizationPct ?? 0, (100 * user.dailySpendUsd) / day);
+  const monthlyUncapped = Boolean(user.monthlyUncapped ?? user.policy?.monthlyUncapped) || user.effectiveLimitUsd <= 0;
+
   return [
     {
       id: 'day',
@@ -31,11 +41,11 @@ export function readMyLimits({ user }: PortalMeResponse): MyGauge[] {
       state:
         day === null
           ? 'ok'
-          : dayPct >= (user.policy?.hardStopPct ?? 100)
+          : day <= 0 || dayPct >= hardStop
             ? 'stopped'
             : dayPct >= cheaper
               ? 'cheaper'
-              : dayPct >= (user.policy?.alertPct1 ?? 70)
+              : dayPct >= alertPct
                 ? 'near'
                 : 'ok',
       cheaperPct: cheaper,
@@ -43,12 +53,46 @@ export function readMyLimits({ user }: PortalMeResponse): MyGauge[] {
     {
       id: 'month',
       usedUsd: user.monthlySpendUsd,
-      capUsd: (user.monthlyUncapped ?? user.policy?.monthlyUncapped) ? null : user.effectiveLimitUsd,
-      usedPct: user.utilizationPct,
-      state: STATE[user.status] ?? 'ok',
+      capUsd: monthlyUncapped ? null : user.effectiveLimitUsd,
+      usedPct: monthlyUncapped ? 0 : user.utilizationPct,
+      state: monthlyUncapped ? 'ok' : (STATE[user.status] ?? 'ok'),
       cheaperPct: cheaper,
     },
   ];
+}
+
+/** Computes a crisp countdown string until the next midnight reset in `timeZone` (e.g. `13h 36m`). */
+export function formatMidnightCountdown(
+  timeZone: string,
+  locale: PortalLocale,
+  now: Date = new Date(),
+): string | null {
+  try {
+    const safeTz = (timeZone && timeZone.trim()) || 'UTC';
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: safeTz,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const hour = Number(parts.find((p) => p.type === 'hour')?.value);
+    const minute = Number(parts.find((p) => p.type === 'minute')?.value);
+    if (!Number.isFinite(hour) || !Number.isFinite(minute)) return null;
+    const elapsedMins = (hour % 24) * 60 + minute;
+    const leftMins = Math.max(1, 24 * 60 - elapsedMins);
+    const h = Math.floor(leftMins / 60);
+    const m = leftMins % 60;
+    if (locale === 'th') {
+      if (h > 0 && m > 0) return `${h} ชม. ${m} นาที`;
+      if (h > 0) return `${h} ชม.`;
+      return `${m} นาที`;
+    }
+    if (h > 0 && m > 0) return `${h}h ${m}m`;
+    if (h > 0) return `${h}h`;
+    return `${m}m`;
+  } catch {
+    return null;
+  }
 }
 
 /**

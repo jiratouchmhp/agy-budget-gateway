@@ -25,7 +25,7 @@
 --   ARGV[15] = optional request_id (UUID) for per-request reservation
 --   ARGV[16] = optional reservation_ttl_seconds (default 3600 to match 60m SSE timeout)
 --   ARGV[17] = optional est_tokens (integer) for O(1) per-minute TPM enforcement
---   ARGV[18] = optional default_user_max_parallel (integer, default 6; 0 disables default)
+--   ARGV[18] = optional default_user_max_parallel (integer, default 12; 0 disables default)
 --
 -- Fail-Closed Bootstrap Guard:
 --   CHECK_AND_RESERVE requires `agy:bootstrap:policies_ready == "1"` AND existing
@@ -35,7 +35,7 @@
 --
 -- Optional per-scope rate limit fields in policy hash `agy:policy:<scope>:<id>`:
 --   - max_parallel_requests (positive int): O(1) HLEN check on `<inflight_key>:inflight_req`
---     (defaults to 6 on `user_monthly` when unset/empty; set "0" to explicitly disable)
+--     (defaults to 12 on `user_monthly` when unset/empty; set "0" to explicitly disable)
 --   - rpm_limit (positive int): O(1) minute bucket `agy:rl:rpm:<scope>:<id>:<min>` (EXPIRE 120)
 --   - tpm_limit (positive int): O(1) minute bucket `agy:rl:tpm:<scope>:<id>:<min>` (EXPIRE 120)
 --   Counters are incremented ONLY after all 5 scopes pass both rate-limit and budget checks.
@@ -229,7 +229,7 @@ if mode == "CHECK_AND_RESERVE" then
   est_tokens = math.floor(est_tokens)
   local default_user_parallel = tonumber(ARGV[18])
   if default_user_parallel == nil then
-    default_user_parallel = 6
+    default_user_parallel = 12
   end
 
   local minute_bucket = math.floor(now_sec / 60)

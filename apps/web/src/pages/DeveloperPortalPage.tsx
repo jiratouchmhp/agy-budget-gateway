@@ -18,10 +18,15 @@ import {
   resolvePortalPeriod,
 } from '../components/me/portalPeriod';
 import { RecentRequestsCard, modelNames } from '../components/me/RecentRequestsCard';
-import { limitingBudget, myTopUpTarget, topUpFromAddress } from '../components/me/topUpTargets';
+import {
+  limitingBudget,
+  myTopUpTarget,
+  topUpFromAddress,
+  type DailyAwareTopUpDrawerTarget,
+} from '../components/me/topUpTargets';
 import { usePortalData } from '../components/me/usePortalData';
 import { useToast } from '../components/ToastProvider';
-import { TopUpDrawer, type TopUpDrawerTarget } from '../components/TopUpDrawer';
+import { TopUpDrawer } from '../components/TopUpDrawer';
 import { Grid } from '../components/ui/Card';
 import { EmptyArt } from '../components/ui/EmptyArt';
 import { LoadError, Skeleton } from '../components/ui/Page';
@@ -42,7 +47,16 @@ export { parseConnectLaunchIntent, stripTransientConnectSearch, type ConnectLaun
 /** My usage: pure personal spend, budgets, models, tokens, efficiency, and recent requests. In English and Thai. */
 export function DeveloperPortalPage() {
   const { route, navigate, setParams } = useRoute();
-  const { capabilities, role, userId: sessionUserId, buId: sessionBuId, refresh } = useSession();
+  const {
+    capabilities,
+    role,
+    userId: sessionUserId,
+    buId: sessionBuId,
+    teamId: sessionTeamId,
+    email: sessionEmail,
+    tree,
+    refresh,
+  } = useSession();
   const { pushToast } = useToast();
   const { locale, setLocale, copy } = usePortalLocale();
   const tp = copy.portal;
@@ -100,7 +114,7 @@ export function DeveloperPortalPage() {
 
   const data = usePortalData(period);
   const { portalMe: me, usage, load } = data;
-  const [topUp, setTopUp] = useState<TopUpDrawerTarget | null>(null);
+  const [topUp, setTopUp] = useState<DailyAwareTopUpDrawerTarget | null>(null);
 
   const timeZone = usage?.timezone || me?.user.policy?.resetTimezone || 'UTC';
   const format = useMemo(() => makeMyFormat(locale, timeZone), [locale, timeZone]);
@@ -118,6 +132,7 @@ export function DeveloperPortalPage() {
   );
 
   const canRequestTopUp = role !== 'finops_viewer' && role !== 'security_auditor';
+  const isOrgAdmin = role === 'org_admin';
 
   // Links from the command line, the editor extension and "over budget" answers open the request form.
   const { action, scope } = route.params;
@@ -125,10 +140,10 @@ export function DeveloperPortalPage() {
     if (!me) return;
     const asked = topUpFromAddress({ action, scope }, window.location.hash);
     if (!asked) return;
-    if (canRequestTopUp) setTopUp(myTopUpTarget(me, asked.kind));
+    if (canRequestTopUp) setTopUp(myTopUpTarget(me, asked.kind, { isOrgAdmin }));
     if (action || scope) setParams({ action: undefined, scope: undefined });
     if (asked.fromHash) window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
-  }, [me, canRequestTopUp, action, scope, setParams]);
+  }, [me, canRequestTopUp, isOrgAdmin, action, scope, setParams]);
 
   const budget = me ? limitingBudget(me) : 'user';
 
@@ -176,6 +191,14 @@ export function DeveloperPortalPage() {
     const requests = me.recentRequests ?? [];
     const shared = { copy, format };
     const activePeriodRange = me.periodRange ?? period.portalRange;
+    const burnDays = coaching?.dailyBurn14d ?? [];
+    const priorActiveBurn = burnDays.slice(0, -1).filter((d) => d.spendUsd > 0);
+    const activeBurn = burnDays.filter((d) => d.spendUsd > 0 || d.requests > 0);
+    const burnBasis = priorActiveBurn.length > 0 ? priorActiveBurn : activeBurn;
+    const dailyAvgUsd =
+      burnBasis.length > 0
+        ? burnBasis.reduce((sum, d) => sum + d.spendUsd, 0) / burnBasis.length
+        : null;
 
     return (
       <div key={user.userId} className="space-y-[18px]">
@@ -200,15 +223,24 @@ export function DeveloperPortalPage() {
           </div>
         ) : null}
         <MyOutlook {...shared} me={me} limits={limits} sharedPoolNotice={sharedPoolNotice} reset={reset} />
-        <MyGauges {...shared} limits={limits} allowanceMeta={allowanceMeta} reset={reset} />
+        <MyGauges
+          {...shared}
+          limits={limits}
+          allowanceMeta={allowanceMeta}
+          reset={reset}
+          activeTopupUsd={user.activeTopupUsd ?? 0}
+          dailyAvgUsd={dailyAvgUsd}
+          cacheSavingsUsd={usage?.summary.cacheSavingsUsd ?? null}
+          cacheHitRatePct={coaching?.personalCacheHitRatePct ?? null}
+          sharedPoolNotice={sharedPoolNotice}
+        />
         <Grid>
           <MyDaysCard
             {...shared}
-            days={coaching?.dailyBurn14d ?? []}
+            days={burnDays}
             dailyLimitUsd={user.dailyLimitUsd ?? null}
             todaySpendUsd={user.dailySpendUsd}
             downgradePct={user.policy?.downgradePct ?? 90}
-            safeDailyPaceUsd={allowanceMeta.safeDailyPaceUsd}
           />
           <MyRunningTotalCard
             {...shared}
@@ -216,6 +248,8 @@ export function DeveloperPortalPage() {
             periodRange={activePeriodRange}
             periodLabel={period.label}
             policy={user.policy}
+            dailyLimitUsd={user.dailyLimitUsd ?? null}
+            downgradePct={user.policy?.downgradePct ?? 90}
           />
           <MyModelsCard {...shared} models={coaching?.topModels ?? []} allowed={me.effectiveAllowedModels ?? []} />
           <MyTokensCard {...shared} usage={usage} error={data.usageError} onRetry={data.retryUsage} coaching={coaching} policy={user.policy} />
@@ -279,7 +313,7 @@ export function DeveloperPortalPage() {
                   type="button"
                   id="portal-request-topup-btn"
                   data-testid="portal-request-topup-btn"
-                  onClick={() => setTopUp(myTopUpTarget(me, budget))}
+                  onClick={() => setTopUp(myTopUpTarget(me, budget, { isOrgAdmin }))}
                   className="ledger-btn-primary"
                 >
                   <HandCoins className="size-4" strokeWidth={1.75} aria-hidden="true" />
@@ -295,6 +329,9 @@ export function DeveloperPortalPage() {
           userRole={role}
           currentUserId={sessionUserId}
           currentBuId={sessionBuId}
+          currentTeamId={sessionTeamId}
+          currentEmail={sessionEmail}
+          tree={tree}
           locale={locale}
           onClose={() => setTopUp(null)}
           onCompleted={() => void load(true, me?.user.userId)}

@@ -138,7 +138,7 @@ RESERVATION_CEILING_MICRO_USD = 500_000  # Legacy reference constant; determinis
 DEFAULT_OMITTED_MAX_OUTPUT_TOKENS = 8192
 MAX_RESERVATION_OUTPUT_TOKENS = 32768
 MIN_DYNAMIC_OUTPUT_CAP_TOKENS = 256
-DEFAULT_USER_MAX_PARALLEL_REQUESTS = 6
+DEFAULT_USER_MAX_PARALLEL_REQUESTS = 12
 _CLIENT_BLOCKED_INTERNAL_METADATA_KEYS = frozenset({
     "applied_guardrails",
     "model_group",
@@ -147,6 +147,49 @@ _CLIENT_BLOCKED_INTERNAL_METADATA_KEYS = frozenset({
     "max_retries",
     "agy_secret_ref",
 })
+_PRECALL_SANITIZED_METADATA_KEY = "_gateway_precall_sanitized"
+_PRECALL_SANITIZED_TOKEN = secrets.token_urlsafe(24)
+_ACTIVE_CONTEXT_TTL_SEC = 7200.0
+_ACTIVE_CONTEXT_MAX_ENTRIES = 16384
+
+
+def _block_category_for_error_code(error_code: str) -> str:
+    """Map a gateway rejection error code to a stable X-AGY-Block-Category enum value."""
+    code = str(error_code or "").strip().upper()
+    if code in ("BUDGET_EXCEEDED", "REQUEST_COST_LIMIT_EXCEEDED"):
+        return "budget"
+    if code.startswith("RATE_LIMIT_") or code == "REQUEST_TOKEN_LIMIT_EXCEEDED":
+        return "rate_limit"
+    if code.startswith("MODEL_ARMOR_"):
+        return "guardrail"
+    if code.startswith("MODEL_"):
+        return "model_policy"
+    if code.startswith("TOOL_") or code.startswith("MCP_"):
+        return "tool_policy"
+    return "system"
+
+
+def _build_rejection_headers(
+    error_code: str,
+    triggered_scope: str,
+    *,
+    request_id: str = "",
+    trace_id: str = "",
+    extra: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Build standard X-AGY-* rejection headers for all 4xx/5xx gateway policy rejections."""
+    headers: Dict[str, str] = {
+        "X-AGY-Error-Code": str(error_code),
+        "X-AGY-Triggered-Scope": str(triggered_scope),
+        "X-AGY-Block-Category": _block_category_for_error_code(error_code),
+    }
+    if request_id:
+        headers["X-AGY-Request-Id"] = str(request_id)
+    if trace_id:
+        headers["X-AGY-Trace-Id"] = str(trace_id)
+    if extra:
+        headers.update(extra)
+    return headers
 MODEL_ARMOR_SYS_CACHE_TTL_SEC = 300  # 5-minute Redis verdict cache for systemInstruction
 MODEL_ARMOR_MAX_CONCURRENCY = 4
 MODEL_ARMOR_SSE_WINDOW_CHARS = int(os.getenv("MODEL_ARMOR_SSE_WINDOW_CHARS", "1024"))
@@ -840,6 +883,7 @@ async def _resolve_and_inject_external_secret_key(
         raise HTTPException(
             status_code=403,
             detail=f"Invalid external provider secret reference: {exc}",
+            headers=_build_rejection_headers("INVALID_SECRET_REF", "secret_resolution"),
         ) from exc
     except Exception as exc:
         logger.error(
@@ -849,6 +893,7 @@ async def _resolve_and_inject_external_secret_key(
         raise HTTPException(
             status_code=502,
             detail="Failed to resolve external provider credential from Secret Manager.",
+            headers=_build_rejection_headers("SECRET_RESOLUTION_FAILED", "secret_resolution"),
         ) from exc
 
     data["api_key"] = secret_val
@@ -900,7 +945,12 @@ def _usage_obj_to_dict(raw: Any) -> Optional[Dict[str, Any]]:
     return extracted or None
 
 
-def _merge_stream_usage(request_data: Dict[str, Any], frame: Any) -> None:
+def _merge_stream_usage(
+    request_data: Dict[str, Any],
+    frame: Any,
+    *,
+    ctx: Optional["_RequestState"] = None,
+) -> None:
     """Capture and merge stream usage across GenAI, OpenAI, and Anthropic SSE/object frames."""
     if frame is None:
         return
@@ -918,7 +968,12 @@ def _merge_stream_usage(request_data: Dict[str, Any], frame: Any) -> None:
                 usage_meta = candidate
     if not usage_meta:
         return
-    raw_existing = _lookup_metadata_key(request_data, "_agy_stream_usage")
+    live_ctx = ctx if isinstance(ctx, _RequestState) else _resolve_global_trusted_ctx(request_data)
+    raw_existing = (
+        live_ctx.get("_stream_usage")
+        if live_ctx is not None and isinstance(live_ctx.get("_stream_usage"), _InternalUsageDict)
+        else _lookup_metadata_key(request_data, "_agy_stream_usage")
+    )
     existing = (
         _usage_obj_to_dict(raw_existing)
         if isinstance(raw_existing, _InternalUsageDict)
@@ -941,7 +996,10 @@ def _merge_stream_usage(request_data: Dict[str, Any], frame: Any) -> None:
                 merged[k] = v
     else:
         merged = dict(usage_meta)
-    _sync_metadata_key(request_data, "_agy_stream_usage", _InternalUsageDict(merged))
+    internal_usage = _InternalUsageDict(merged)
+    if live_ctx is not None:
+        live_ctx["_stream_usage"] = internal_usage
+    _sync_metadata_key(request_data, "_agy_stream_usage", internal_usage)
 
 
 def _parse_cohort_expiry_epoch(raw: Any) -> Optional[float]:
@@ -1339,12 +1397,18 @@ def _ensure_metadata_dict(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _sync_metadata_key(data: Dict[str, Any], key: str, value: Any) -> Dict[str, Any]:
-    """Store key on data['metadata'] and mirror onto data['litellm_metadata'] when present."""
+    """Store key on data['metadata'] and mirror onto litellm_metadata / litellm_params metadata when present."""
     md = _ensure_metadata_dict(data)
     md[key] = value
     litellm_md = data.get("litellm_metadata")
     if isinstance(litellm_md, dict):
         litellm_md[key] = value
+    lp = data.get("litellm_params")
+    if isinstance(lp, dict):
+        for lp_md_key in ("metadata", "litellm_metadata"):
+            lp_md = lp.get(lp_md_key)
+            if isinstance(lp_md, dict):
+                lp_md[key] = value
     return md
 
 
@@ -1353,7 +1417,42 @@ class _RequestState(dict):
 
     LiteLLM also reports failed sign-ins, with the raw JSON the caller sent. JSON never decodes to
     this type, so callers cannot pass off an entry of their own as ours.
+
+    The process-local `_agy_ctx_token` is kept off the JSON-serialized dict items so serializing
+    `ctx` alone never leaks the 256-bit secret token, while `ctx["_agy_ctx_token"]` /
+    `ctx.get("_agy_ctx_token")` work seamlessly in-process and `metadata["_agy_ctx_token"]`
+    preserves the token across LiteLLM metadata dict copies.
     """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._agy_ctx_token: Optional[str] = None
+        if super().__contains__("_agy_ctx_token"):
+            val = super().pop("_agy_ctx_token")
+            if isinstance(val, str) and val:
+                self._agy_ctx_token = val
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if key == "_agy_ctx_token":
+            self._agy_ctx_token = str(value) if value is not None else None
+            return
+        super().__setitem__(key, value)
+
+    def __getitem__(self, key: Any) -> Any:
+        if key == "_agy_ctx_token" and not super().__contains__(key):
+            if self._agy_ctx_token is not None:
+                return self._agy_ctx_token
+        return super().__getitem__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key == "_agy_ctx_token" and not super().__contains__(key):
+            return self._agy_ctx_token if self._agy_ctx_token is not None else default
+        return super().get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        if key == "_agy_ctx_token" and self._agy_ctx_token is not None:
+            return True
+        return super().__contains__(key)
 
 
 class _InternalUsageDict(dict):
@@ -1370,32 +1469,155 @@ class _InternalModelArmorState(dict):
     """
 
 
+class _InternalCtxToken(str):
+    """Non-JSON-deserializable str marker for process-local 256-bit `_agy_ctx_token`."""
+
+
+class _InternalTraceCtx(tuple):
+    """Non-JSON-deserializable tuple marker for Gateway-captured `_agy_trace_ctx`."""
+
+
+class _InternalMcpServersDict(dict):
+    """Non-JSON-deserializable dict marker for Gateway-captured `_agy_declared_mcp_servers`."""
+
+
+class _InternalToolCallsList(list):
+    """Non-JSON-deserializable list marker for Gateway-captured tool call summaries."""
+
+
+class _InternalFlag(int):
+    """Non-JSON-deserializable truthy int marker for Gateway-internal boolean flags."""
+
+
+class _InternalSanitizedMarker(str):
+    """Non-JSON-deserializable str marker proving entry client-metadata stripping already ran."""
+
+
+def _is_trusted_sanitized_marker(value: Any) -> bool:
+    if isinstance(value, _InternalSanitizedMarker):
+        return True
+    if isinstance(value, str) and value and secrets.compare_digest(value, _PRECALL_SANITIZED_TOKEN):
+        return True
+    return False
+
+
+def _resolve_global_trusted_ctx(
+    container: Any,
+    *,
+    pop_on_final: bool = False,
+) -> Optional[_RequestState]:
+    """Resolve the live in-memory `_RequestState` via the singleton budget callback's token registry."""
+    budget_cb = globals().get("hierarchical_budget")
+    if budget_cb is not None:
+        resolver = getattr(budget_cb, "_resolve_trusted_ctx", None)
+        if callable(resolver):
+            resolved = resolver(container, pop_on_final=pop_on_final)
+            if resolved is not None:
+                return resolved
+    raw_ctx = _lookup_metadata_key(container, "_agy_ctx")
+    return raw_ctx if isinstance(raw_ctx, _RequestState) else None
+
+
+def _resolve_trusted_ma_state(
+    container: Any,
+    *,
+    ctx: Optional[_RequestState] = None,
+) -> Optional[_InternalModelArmorState]:
+    """Resolve trusted `_InternalModelArmorState` from live `_RequestState` first, else metadata."""
+    live_ctx = ctx if isinstance(ctx, _RequestState) else _resolve_global_trusted_ctx(container)
+    if live_ctx is not None:
+        ctx_ma = live_ctx.get("_model_armor")
+        if isinstance(ctx_ma, _InternalModelArmorState):
+            return ctx_ma
+    raw_ma = _lookup_metadata_key(container, "_agy_model_armor")
+    return raw_ma if isinstance(raw_ma, _InternalModelArmorState) else None
+
+
+def _resolve_trusted_stream_usage(
+    container: Any,
+    *,
+    ctx: Optional[_RequestState] = None,
+) -> Optional[_InternalUsageDict]:
+    """Resolve trusted `_InternalUsageDict` stream usage from live `_RequestState` first, else metadata."""
+    live_ctx = ctx if isinstance(ctx, _RequestState) else _resolve_global_trusted_ctx(container)
+    if live_ctx is not None:
+        ctx_su = live_ctx.get("_stream_usage")
+        if isinstance(ctx_su, _InternalUsageDict):
+            return ctx_su
+    raw_su = _lookup_metadata_key(container, "_agy_stream_usage")
+    return raw_su if isinstance(raw_su, _InternalUsageDict) else None
+
+
+def _resolve_trusted_sync_usage(
+    container: Any,
+    *,
+    ctx: Optional[_RequestState] = None,
+) -> Optional[_InternalUsageDict]:
+    """Resolve trusted `_InternalUsageDict` sync usage from live `_RequestState` first, else metadata."""
+    live_ctx = ctx if isinstance(ctx, _RequestState) else _resolve_global_trusted_ctx(container)
+    if live_ctx is not None:
+        ctx_su = live_ctx.get("_sync_usage")
+        if isinstance(ctx_su, _InternalUsageDict):
+            return ctx_su
+    raw_su = _lookup_metadata_key(container, "_agy_sync_usage")
+    return raw_su if isinstance(raw_su, _InternalUsageDict) else None
+
+
 def _strip_client_internal_metadata(data: Any) -> bool:
     """Recursively strip untrusted client-supplied `_agy_*` and LiteLLM internal metadata keys.
 
-    Strips all keys starting with `_agy_` (unless already holding a trusted non-JSON-deserializable
-    internal marker instance created by our own hooks: `_RequestState`, `_InternalUsageDict`, or
-    `_InternalModelArmorState`) AND internal LiteLLM keys (`applied_guardrails`, `model_group`,
-    `attempted_fallbacks`, `attempted_retries`, `max_retries`, `agy_secret_ref`) across
-    `data["metadata"]`, `data["litellm_metadata"]`, and `data["litellm_params"]["metadata"]`.
+    Runs once per request at entry and stamps a process-local `_gateway_precall_sanitized` marker
+    so sequential callbacks (`antigravity_compat` -> `hierarchical_budget` -> `native_model_armor`)
+    never strip trusted gateway keys or LiteLLM's internal `model_group` on legitimate requests.
     """
     if not isinstance(data, dict):
         return False
+    if _is_trusted_sanitized_marker(_lookup_metadata_key(data, _PRECALL_SANITIZED_METADATA_KEY)):
+        return False
     stripped = _strip_untrusted_client_secret_ref(data)
     visited: Set[int] = set()
+    budget_cb = globals().get("hierarchical_budget")
+    active_contexts = (
+        getattr(budget_cb, "_active_contexts", None)
+        if budget_cb is not None
+        else None
+    )
 
     def _is_trusted_internal_value(key: str, value: Any) -> bool:
         if key == "_agy_ctx" and isinstance(value, _RequestState):
             return True
+        if key == "_agy_ctx_token":
+            if isinstance(value, _InternalCtxToken):
+                return True
+            if isinstance(value, str) and isinstance(active_contexts, dict) and value in active_contexts:
+                return True
         if key in ("_agy_stream_usage", "_agy_sync_usage") and isinstance(value, _InternalUsageDict):
             return True
         if key == "_agy_model_armor" and isinstance(value, _InternalModelArmorState):
+            return True
+        if key == "_agy_trace_ctx" and isinstance(value, _InternalTraceCtx):
+            return True
+        if key == "_agy_declared_mcp_servers" and isinstance(value, _InternalMcpServersDict):
+            return True
+        if key in ("_agy_stream_tool_calls", "_agy_sync_tool_calls") and isinstance(value, _InternalToolCallsList):
+            return True
+        if key == "_agy_ma_503_handled" and isinstance(value, _InternalFlag):
             return True
         return False
 
     def _walk_strip(obj: Any) -> None:
         nonlocal stripped
-        if isinstance(obj, (_RequestState, _InternalUsageDict, _InternalModelArmorState)):
+        if isinstance(
+            obj,
+            (
+                _RequestState,
+                _InternalUsageDict,
+                _InternalModelArmorState,
+                _InternalTraceCtx,
+                _InternalMcpServersDict,
+                _InternalToolCallsList,
+            ),
+        ):
             return
         obj_id = id(obj)
         if obj_id in visited:
@@ -1405,6 +1627,11 @@ def _strip_client_internal_metadata(data: Any) -> bool:
             for key in list(obj.keys()):
                 val = obj.get(key)
                 key_str = str(key)
+                if key_str == _PRECALL_SANITIZED_METADATA_KEY:
+                    if not _is_trusted_sanitized_marker(val):
+                        obj.pop(key, None)
+                        stripped = True
+                    continue
                 if key_str.startswith("_agy_"):
                     if not _is_trusted_internal_value(key_str, val):
                         obj.pop(key, None)
@@ -1435,6 +1662,11 @@ def _strip_client_internal_metadata(data: Any) -> bool:
 
     if stripped:
         logger.warning("Stripped untrusted client-supplied internal metadata from pre-call request")
+    _sync_metadata_key(
+        data,
+        _PRECALL_SANITIZED_METADATA_KEY,
+        _InternalSanitizedMarker(_PRECALL_SANITIZED_TOKEN),
+    )
     return stripped
 
 
@@ -1592,7 +1824,7 @@ def _extract_trace_context(data: Any) -> Tuple[str, str]:
         trace_id = uuid.uuid4().hex
 
     if isinstance(data, dict):
-        _sync_metadata_key(data, "_agy_trace_ctx", (trace_id, span_id))
+        _sync_metadata_key(data, "_agy_trace_ctx", _InternalTraceCtx((trace_id, span_id)))
     return trace_id, span_id
 
 
@@ -3252,6 +3484,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             raise HTTPException(
                                 status_code=503,
                                 detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
+                                headers=_build_rejection_headers(
+                                    "MODEL_ARMOR_UNAVAILABLE",
+                                    "model_armor_policy",
+                                    extra={"Retry-After": "5"},
+                                ),
                             ) from exc
                         ops = self._ops_cache[1] if self._ops_cache is not None else {}
         else:
@@ -3268,6 +3505,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         raise HTTPException(
                             status_code=503,
                             detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
+                            headers=_build_rejection_headers(
+                                "MODEL_ARMOR_UNAVAILABLE",
+                                "model_armor_policy",
+                                extra={"Retry-After": "5"},
+                            ),
                         )
                 ops = await budget_cb._get_ops_settings()
                 if (
@@ -3279,6 +3521,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     raise HTTPException(
                         status_code=503,
                         detail="Enterprise Model Armor policy store temporarily unavailable (fail-closed).",
+                        headers=_build_rejection_headers(
+                            "MODEL_ARMOR_UNAVAILABLE",
+                            "model_armor_policy",
+                            extra={"Retry-After": "5"},
+                        ),
                     )
                 if ops:
                     self._record_live_ops_state(ops)
@@ -3631,6 +3878,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 raise HTTPException(
                     status_code=503,
                     detail="Enterprise Model Armor guardrail temporarily unavailable (fail-closed).",
+                    headers=_build_rejection_headers(
+                        "MODEL_ARMOR_UNAVAILABLE",
+                        f"model_armor_{stage}",
+                        extra={"Retry-After": "5"},
+                    ),
                 ) from exc
             return "PASS", text, []
 
@@ -3651,15 +3903,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         """
         if not isinstance(data, dict):
             return
-        if _lookup_metadata_key(data, "_agy_ma_503_handled"):
-            return
-        _sync_metadata_key(data, "_agy_ma_503_handled", True)
-
         budget_cb = globals().get("hierarchical_budget")
-        raw_ctx = _lookup_metadata_key(data, "_agy_ctx")
-        ctx = raw_ctx if isinstance(raw_ctx, _RequestState) else None
-        raw_ma_state = _lookup_metadata_key(data, "_agy_model_armor")
-        ma_state = raw_ma_state if isinstance(raw_ma_state, _InternalModelArmorState) else None
+        ctx = _resolve_global_trusted_ctx(data)
+        if (ctx is not None and ctx.get("_ma_503_handled")) or _lookup_metadata_key(
+            data, "_agy_ma_503_handled"
+        ):
+            return
+        if ctx is not None:
+            ctx["_ma_503_handled"] = True
+        _sync_metadata_key(data, "_agy_ma_503_handled", _InternalFlag(1))
+
+        ma_state = _resolve_trusted_ma_state(data, ctx=ctx)
         model_armor_ms: Optional[int] = None
         if ma_state is not None:
             total_ma = float(ma_state.get("prompt_ms") or 0.0) + float(
@@ -3693,8 +3947,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ctx["_finops_emitted"] = True
 
             if stage == "response":
-                raw_su = _lookup_metadata_key(data, "_agy_stream_usage")
-                stream_usage = raw_su if isinstance(raw_su, _InternalUsageDict) else None
+                stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
                 usage_info = HierarchicalBudgetCallback._extract_usage_details(
                     response_obj, stream_usage=stream_usage
                 )
@@ -3856,11 +4109,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
     @staticmethod
     def _ensure_ma_state(data: Dict[str, Any]) -> Dict[str, Any]:
-        existing = _lookup_metadata_key(data, "_agy_model_armor")
+        ctx = _resolve_global_trusted_ctx(data)
+        existing = _resolve_trusted_ma_state(data, ctx=ctx)
         if isinstance(existing, _InternalModelArmorState):
             existing.setdefault("prompt_ms", 0.0)
             existing.setdefault("response_ms", 0.0)
             existing.setdefault("scanned_count", 0)
+            if ctx is not None:
+                ctx["_model_armor"] = existing
+            _sync_metadata_key(data, "_agy_model_armor", existing)
             return existing
         state: Dict[str, Any] = _InternalModelArmorState({
             "verdict": "SKIPPED",
@@ -3874,6 +4131,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "response_ms": 0.0,
             "scanned_count": 0,
         })
+        if ctx is not None:
+            ctx["_model_armor"] = state
         _sync_metadata_key(data, "_agy_model_armor", state)
         return state
 
@@ -3900,10 +4159,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         consumed token cost is settled in Redis and recorded in `inference_usage_events`.
         """
         budget_cb = globals().get("hierarchical_budget")
-        raw_ctx = _lookup_metadata_key(data, "_agy_ctx")
-        ctx = raw_ctx if isinstance(raw_ctx, _RequestState) else None
-        raw_ma_state = _lookup_metadata_key(data, "_agy_model_armor")
-        ma_state = raw_ma_state if isinstance(raw_ma_state, _InternalModelArmorState) else None
+        ctx = _resolve_global_trusted_ctx(data)
+        ma_state = _resolve_trusted_ma_state(data, ctx=ctx)
         model_armor_ms: Optional[int] = None
         if ma_state is not None:
             total_ma = float(ma_state.get("prompt_ms") or 0.0) + float(
@@ -3934,8 +4191,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ctx["_finops_emitted"] = True
 
             if stage == "response":
-                raw_su = _lookup_metadata_key(data, "_agy_stream_usage")
-                stream_usage = raw_su if isinstance(raw_su, _InternalUsageDict) else None
+                stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
                 usage_info = HierarchicalBudgetCallback._extract_usage_details(
                     response_obj, stream_usage=stream_usage
                 )
@@ -4004,8 +4260,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             budget_check_ms = None
             ttft_ms = None
             if stage == "response":
-                raw_su = _lookup_metadata_key(data, "_agy_stream_usage")
-                stream_usage = raw_su if isinstance(raw_su, _InternalUsageDict) else None
+                stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
                 usage_info = HierarchicalBudgetCallback._extract_usage_details(
                     response_obj, stream_usage=stream_usage
                 )
@@ -4497,9 +4752,22 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         matched_filters=list(ma_state["matched_filters"]),
                         sanitized_prompt=sanitized_prompt,
                     )
+                    ma_extra_hdrs: Dict[str, str] = {"X-AGY-Model-Armor-Verdict": "BLOCKED"}
+                    if ma_state["matched_filters"]:
+                        ma_extra_hdrs["X-AGY-Model-Armor-Findings"] = ",".join(
+                            str(f) for f in ma_state["matched_filters"]
+                        )
+                    ctx_ma = _resolve_global_trusted_ctx(data)
                     raise HTTPException(
                         status_code=400,
                         detail="Request blocked by Enterprise Model Armor policy.",
+                        headers=_build_rejection_headers(
+                            "MODEL_ARMOR_PROMPT_BLOCKED",
+                            "model_armor_prompt",
+                            request_id=str((ctx_ma or {}).get("request_id") or ""),
+                            trace_id=str((ctx_ma or {}).get("trace_id") or ""),
+                            extra=ma_extra_hdrs,
+                        ),
                     )
             except HTTPException as exc:
                 if exc.status_code == 503:
@@ -4582,9 +4850,22 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ma_state["verdict"] = "BLOCKED"
             ma_state["response_verdict"] = "BLOCKED"
             if not observe_only:
+                resp_extra: Dict[str, str] = {"X-AGY-Model-Armor-Verdict": "BLOCKED"}
+                if ma_state.get("matched_filters"):
+                    resp_extra["X-AGY-Model-Armor-Findings"] = ",".join(
+                        str(f) for f in ma_state["matched_filters"]
+                    )
+                ctx_ma = _resolve_global_trusted_ctx(request_data)
                 raise HTTPException(
                     status_code=400,
                     detail="MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.",
+                    headers=_build_rejection_headers(
+                        "MODEL_ARMOR_RESPONSE_BLOCKED",
+                        "model_armor_response",
+                        request_id=str((ctx_ma or {}).get("request_id") or ""),
+                        trace_id=str((ctx_ma or {}).get("trace_id") or ""),
+                        extra=resp_extra,
+                    ),
                 )
             return False, "[OBSERVED_POLICY_VIOLATION]"
         if verdict == "MASKED":
@@ -5038,7 +5319,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         request_headers: Optional[Dict[str, str]] = None,
         **kwargs: Any,
     ) -> Dict[str, str]:
-        ma_state = _lookup_metadata_key(data, "_agy_model_armor")
+        ma_state = _resolve_trusted_ma_state(data)
         if not isinstance(ma_state, _InternalModelArmorState):
             return {}
         headers: Dict[str, str] = {
@@ -5369,9 +5650,22 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ma_state["verdict"] = "BLOCKED"
             ma_state["response_verdict"] = "BLOCKED"
             if not observe_only:
+                sse_extra: Dict[str, str] = {"X-AGY-Model-Armor-Verdict": "BLOCKED"}
+                if ma_state.get("matched_filters"):
+                    sse_extra["X-AGY-Model-Armor-Findings"] = ",".join(
+                        str(f) for f in ma_state["matched_filters"]
+                    )
+                ctx_ma = _resolve_global_trusted_ctx(request_data)
                 raise HTTPException(
                     status_code=400,
                     detail="MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.",
+                    headers=_build_rejection_headers(
+                        "MODEL_ARMOR_RESPONSE_BLOCKED",
+                        "model_armor_response",
+                        request_id=str((ctx_ma or {}).get("request_id") or ""),
+                        trace_id=str((ctx_ma or {}).get("trace_id") or ""),
+                        extra=sse_extra,
+                    ),
                 )
             if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
                 overlap_state["tail"] = scan_text[-self._sse_overlap_chars:]
@@ -6098,6 +6392,14 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._ops_cache: Optional[Tuple[float, Dict[str, str]]] = None
         self._policies_ready_cache: Optional[Tuple[float, bool]] = None
         self._bg_tasks: Set[asyncio.Task[Any]] = set()
+        # Process-local trusted `_RequestState` registry keyed by 256-bit secret token.
+        # Survives LiteLLM dict-copying of `metadata` into plain dicts while rejecting forged client dicts.
+        self._active_contexts: Dict[str, Tuple[float, _RequestState]] = {}
+        self._active_context_ttl_sec: float = _ACTIVE_CONTEXT_TTL_SEC
+        self._active_context_max_entries: int = _ACTIVE_CONTEXT_MAX_ENTRIES
+        self._stream_settle_watchdog_delay_sec: float = float(
+            os.getenv("STREAM_SETTLE_WATCHDOG_DELAY_SEC", "3.0")
+        )
         self._webhook_client: Any = None
         self._webhook_lock = asyncio.Lock()
         # GW-07: Lightweight 5s Redis connection circuit breaker
@@ -6112,6 +6414,181 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._force_async_telemetry: bool = False
         # GW-08: Settlement retry jitter base delay (seconds)
         self._settle_retry_base_delay_sec: float = 0.05
+
+    def _register_trusted_ctx(self, ctx: _RequestState, data: Dict[str, Any]) -> str:
+        """Register a live `_RequestState` under a 256-bit process-local token and sync metadata."""
+        now_mono = time.monotonic()
+        cutoff = now_mono - self._active_context_ttl_sec
+        if self._active_contexts:
+            expired_tokens = [
+                k for k, (ts, _) in self._active_contexts.items() if ts < cutoff
+            ]
+            for expired_tok in expired_tokens:
+                self._active_contexts.pop(expired_tok, None)
+            while len(self._active_contexts) >= self._active_context_max_entries:
+                try:
+                    oldest_tok = next(iter(self._active_contexts))
+                except StopIteration:
+                    break
+                self._active_contexts.pop(oldest_tok, None)
+        tok = _InternalCtxToken(secrets.token_urlsafe(32))
+        tok_str = str(tok)
+        ctx["_agy_ctx_token"] = tok_str
+        self._active_contexts[tok_str] = (now_mono, ctx)
+        _sync_metadata_key(data, "_agy_ctx", ctx)
+        _sync_metadata_key(data, "_agy_ctx_token", tok)
+        return tok_str
+
+    def _pop_trusted_ctx(self, ctx: Optional[_RequestState]) -> None:
+        """Remove a finalized `_RequestState` from the process-local active context registry."""
+        if ctx is None:
+            return
+        tok = ctx.get("_agy_ctx_token")
+        if isinstance(tok, str) and tok:
+            self._active_contexts.pop(tok, None)
+
+    def _resolve_trusted_ctx(
+        self,
+        container: Any,
+        *,
+        pop_on_final: bool = False,
+    ) -> Optional[_RequestState]:
+        """Resolve the exact live in-memory `_RequestState` for a request container.
+
+        1. Look up the 256-bit process-local `_agy_ctx_token` (in metadata or inside a copied
+           plain-dict `_agy_ctx`) against `self._active_contexts`.
+        2. Fallback to direct `_RequestState` instances (e.g. unit tests constructing `_RequestState`).
+        3. Otherwise return None, rejecting client-forged plain dicts.
+        """
+        raw_ctx = _lookup_metadata_key(container, "_agy_ctx")
+        tok = _lookup_metadata_key(container, "_agy_ctx_token")
+        if not (isinstance(tok, str) and tok) and isinstance(raw_ctx, dict):
+            tok = raw_ctx.get("_agy_ctx_token")
+        if isinstance(tok, str) and tok:
+            entry = self._active_contexts.get(tok)
+            if entry is not None:
+                if pop_on_final:
+                    self._active_contexts.pop(tok, None)
+                return entry[1]
+        if isinstance(raw_ctx, _RequestState):
+            return raw_ctx
+        return None
+
+    def _schedule_stream_settle_watchdog(
+        self,
+        ctx: _RequestState,
+        req_data: Dict[str, Any],
+        *,
+        delay_sec: Optional[float] = None,
+    ) -> None:
+        """Belt-and-suspenders guard: settle a completed stream if LiteLLM skips async_log_success_event."""
+        if ctx.get("_settled") or ctx.get("fail_open"):
+            return
+        existing_task = getattr(ctx, "_settle_watchdog_task", None)
+        if existing_task is not None and not existing_task.done():
+            return
+        eff_delay = (
+            float(delay_sec)
+            if delay_sec is not None
+            else max(0.0, float(self._stream_settle_watchdog_delay_sec))
+        )
+
+        async def _watchdog() -> None:
+            try:
+                if eff_delay > 0:
+                    await asyncio.sleep(eff_delay)
+            except asyncio.CancelledError:
+                return
+            if ctx.get("_settled"):
+                return
+            try:
+                served_model = str(
+                    ctx.get("served_model")
+                    or ctx.get("requested_model")
+                    or "unknown"
+                )
+                pricing_ovr = None
+                for cand in _model_lookup_candidates(served_model):
+                    cached_m = self._model_cache.get(cand)
+                    if cached_m is not None and cached_m[1] is not None:
+                        pricing_ovr = cached_m[1]
+                        break
+                stream_usage = _resolve_trusted_stream_usage(req_data, ctx=ctx)
+                usage_info = self._extract_usage_details(None, stream_usage=stream_usage)
+                in_t = usage_info["input_tokens"]
+                out_t = usage_info["output_tokens"]
+                cache_t = usage_info["cached_tokens"]
+                think_t = usage_info["thinking_tokens"]
+                cache_create_t = usage_info["cache_creation_tokens"]
+                usage_fmt = usage_info["usage_format"]
+                if in_t or out_t or cache_t or think_t or cache_create_t:
+                    cost_micro = self._compute_cost_micro_usd(
+                        served_model,
+                        in_t,
+                        out_t,
+                        cache_t,
+                        think_t,
+                        pricing_override=pricing_ovr,
+                        usage_format=usage_fmt,
+                        cache_creation_tokens=cache_create_t,
+                    )
+                    total_tokens_for_tpm = (
+                        in_t
+                        + out_t
+                        + think_t
+                        + (cache_t if usage_fmt == "anthropic" else 0)
+                        + cache_create_t
+                    )
+                else:
+                    total_out_chars = max(
+                        int(ctx.get("streamed_output_chars") or 0),
+                        int(ctx.get("response_output_chars") or 0),
+                    )
+                    total_think_chars = int(ctx.get("streamed_thinking_chars") or 0)
+                    est_in = int(ctx.get("prompt_est_input_tokens") or 0)
+                    est_out = (total_out_chars + 3) // 4 if total_out_chars > 0 else 0
+                    est_think = (total_think_chars + 3) // 4 if total_think_chars > 0 else 0
+                    char_est_cost = self._compute_cost_micro_usd(
+                        served_model,
+                        est_in,
+                        est_out,
+                        0,
+                        est_think,
+                        pricing_override=pricing_ovr,
+                        usage_format="genai",
+                    )
+                    reserved_micro = int(ctx.get("reserved_micro_usd") or 0)
+                    cost_micro = max(char_est_cost, reserved_micro)
+                    total_tokens_for_tpm = est_in + est_out + est_think
+                ctx["_actual_tokens_for_tpm"] = total_tokens_for_tpm
+                settled = await self._settle_once(ctx, cost_micro)
+                if settled:
+                    logger.warning(
+                        "Stream settlement watchdog settled request %s after %.1fs "
+                        "(async_log_success_event not received; cost_micro=%d)",
+                        ctx.get("request_id"),
+                        eff_delay,
+                        cost_micro,
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning(
+                    "Stream settlement watchdog failed for request %s: %s",
+                    ctx.get("request_id"),
+                    exc,
+                )
+            finally:
+                if ctx.get("_settled"):
+                    self._pop_trusted_ctx(ctx)
+
+        try:
+            task = asyncio.create_task(_watchdog())
+        except RuntimeError:
+            return
+        setattr(ctx, "_settle_watchdog_task", task)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     def _is_redis_circuit_open(self) -> bool:
         """Return True while the 5-second Redis connection circuit breaker is open."""
@@ -6351,6 +6828,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     with contextlib.suppress(Exception):
                         t.result()
             self._bg_tasks.clear()
+        self._active_contexts.clear()
 
         wh_client = self._webhook_client
         self._webhook_client = None
@@ -7519,7 +7997,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         programming_language = _extract_programming_language(data)
         declared_mcp_servers = dict(req_tool_meta.get("declared_mcp_servers") or {})
         if declared_mcp_servers:
-            _sync_metadata_key(data, "_agy_declared_mcp_servers", declared_mcp_servers)
+            _sync_metadata_key(
+                data,
+                "_agy_declared_mcp_servers",
+                _InternalMcpServersDict(declared_mcp_servers),
+            )
         return _RequestState({
             "fail_open": True,
             "request_id": request_id,
@@ -8981,8 +9463,11 @@ class HierarchicalBudgetCallback(CustomLogger):
             headers["X-AGY-User-Daily-Pct"] = f"{float(daily_pct):.1f}"
 
     @staticmethod
-    def _extract_model_armor_ms(container: Any) -> Optional[int]:
-        ma_state = _lookup_metadata_key(container, "_agy_model_armor")
+    def _extract_model_armor_ms(
+        container: Any,
+        ctx: Optional[_RequestState] = None,
+    ) -> Optional[int]:
+        ma_state = _resolve_trusted_ma_state(container, ctx=ctx)
         if not isinstance(ma_state, _InternalModelArmorState):
             return None
         total = float(ma_state.get("prompt_ms") or 0.0) + float(
@@ -9002,8 +9487,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         _strip_client_internal_metadata(data)
 
         # Prevent accidental double-reservation if LiteLLM re-invokes pre_call on the same request
-        existing_ctx = _lookup_metadata_key(data, "_agy_ctx")
-        if isinstance(existing_ctx, _RequestState):
+        existing_ctx = self._resolve_trusted_ctx(data)
+        if existing_ctx is not None:
             return data
 
         # Auto-inject `stream_options: {"include_usage": True}` on OpenAI-compatible streaming calls
@@ -9056,11 +9541,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             raise HTTPException(
                 status_code=403,
                 detail="ENDPOINT_NOT_ALLOWED: Direct provider passthrough endpoints are blocked by enterprise gateway policy.",
-                headers={
-                    "X-AGY-Error-Code": "ENDPOINT_NOT_ALLOWED",
-                    "X-AGY-Request-Id": request_id,
-                    "X-AGY-Trace-Id": trace_id,
-                },
+                headers=_build_rejection_headers(
+                    "ENDPOINT_NOT_ALLOWED",
+                    "request_validation",
+                    request_id=request_id,
+                    trace_id=trace_id,
+                ),
             )
 
         if not requested_model:
@@ -9088,6 +9574,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             raise HTTPException(
                 status_code=400,
                 detail="MODEL_REQUIRED: Request must specify a target model.",
+                headers=_build_rejection_headers(
+                    "MODEL_REQUIRED",
+                    "request_validation",
+                    request_id=request_id,
+                    trace_id=trace_id,
+                ),
             )
 
         with _otel_span(
@@ -9146,6 +9638,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                     raise HTTPException(
                         status_code=503,
                         detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
+                        headers=_build_rejection_headers(
+                            "REDIS_UNAVAILABLE",
+                            "redis_budget",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            extra={"Retry-After": "5"},
+                        ),
                     )
                 cached_model_cfg = None
                 for cand in _model_lookup_candidates(raw_requested_model or requested_model):
@@ -9172,7 +9671,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     model_cfg=cached_model_cfg,
                     attribution=attribution,
                 )
-                _sync_metadata_key(data, "_agy_ctx", fail_open_ctx)
+                self._register_trusted_ctx(fail_open_ctx, data)
                 self._set_request_fallbacks(data, call_type, [])
                 return data
 
@@ -9216,6 +9715,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                         detail=(
                             "Phase 1 static API keys (Testing / POC Only) are disabled by organization policy. "
                             "Use corporate mTLS workstation certificates managed by IT."
+                        ),
+                        headers=_build_rejection_headers(
+                            "PHASE1_STATIC_KEYS_DISABLED",
+                            "auth_policy",
+                            request_id=request_id,
+                            trace_id=trace_id,
                         ),
                     )
 
@@ -9268,6 +9773,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                     raise HTTPException(
                         status_code=403,
                         detail="USER_INACTIVE: Your account access has been revoked or suspended.",
+                        headers=_build_rejection_headers(
+                            "USER_INACTIVE",
+                            "auth_policy",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
                     )
                 if vk_user_rec is None and not self._is_redis_circuit_open():
                     # Redis is reachable, yet `agy:user_id:<uid>` is absent -> fail closed!
@@ -9310,10 +9821,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                         raise HTTPException(
                             status_code=vk_err_status,
                             detail=vk_err_detail,
-                            headers={
-                                "X-AGY-Error-Code": vk_err_code,
-                                **({"Retry-After": "5"} if vk_err_status == 503 else {}),
-                            },
+                            headers=_build_rejection_headers(
+                                vk_err_code,
+                                "auth_policy",
+                                request_id=request_id,
+                                trace_id=trace_id,
+                                extra={"Retry-After": "5"} if vk_err_status == 503 else None,
+                            ),
                         )
                 if isinstance(vk_user_rec, dict):
                     vk_status = str(
@@ -9352,6 +9866,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                         raise HTTPException(
                             status_code=403,
                             detail=f"USER_INACTIVE: User account status is '{vk_status}'.",
+                            headers=_build_rejection_headers(
+                                "USER_INACTIVE",
+                                "auth_policy",
+                                request_id=request_id,
+                                trace_id=trace_id,
+                            ),
                         )
                     vk_cohort_exp = vk_user_rec.get("cohort_expires_at")
                     if vk_cohort_exp is not None and str(vk_cohort_exp).strip() != "":
@@ -9387,6 +9907,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                             raise HTTPException(
                                 status_code=403,
                                 detail="COHORT_EXPIRED: Your cohort access period has expired.",
+                                headers=_build_rejection_headers(
+                                    "COHORT_EXPIRED",
+                                    "auth_policy",
+                                    request_id=request_id,
+                                    trace_id=trace_id,
+                                ),
                             )
                     # Override stale virtual-key hierarchy from live `agy:user_id:<uid>` record
                     live_org = str(vk_user_rec.get("org_id") or "").strip()
@@ -9436,6 +9962,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 detail=(
                                     f"TEAM_MEMBERSHIP_REQUIRED: User is not an authorized member "
                                     f"of team '{req_team_override}'."
+                                ),
+                                headers=_build_rejection_headers(
+                                    "TEAM_MEMBERSHIP_REQUIRED",
+                                    "auth_policy",
+                                    request_id=request_id,
+                                    trace_id=trace_id,
                                 ),
                             )
                         hierarchy["team_id"] = req_team_override
@@ -9500,6 +10032,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                             f"MODEL_NOT_REGISTERED: Model '{requested_model}' is not registered "
                             f"in the enterprise model catalog."
                         ),
+                        headers=_build_rejection_headers(
+                            "MODEL_NOT_REGISTERED",
+                            "model_catalog",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
                     )
             if (
                 model_cfg is not None
@@ -9535,6 +10073,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                 raise HTTPException(
                     status_code=403,
                     detail=f"Model '{requested_model}' is disabled by enterprise policy",
+                    headers=_build_rejection_headers(
+                        "MODEL_DISABLED",
+                        "model_catalog",
+                        request_id=request_id,
+                        trace_id=trace_id,
+                    ),
                 )
 
             if (
@@ -9574,6 +10118,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"MODEL_DRAFT_NOT_ACTIVE: Model '{requested_model}' is in draft status "
                         f"and cannot serve traffic until verified and activated."
                     ),
+                    headers=_build_rejection_headers(
+                        "MODEL_DRAFT_NOT_ACTIVE",
+                        "model_catalog",
+                        request_id=request_id,
+                        trace_id=trace_id,
+                    ),
                 )
 
             pilot_team_ids = self._parse_pilot_team_ids(model_cfg)
@@ -9610,6 +10160,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                     detail=(
                         f"MODEL_PILOT_RESTRICTED: Model '{requested_model}' is restricted to "
                         f"designated pilot teams and not enabled for team '{hierarchy['team_id']}'."
+                    ),
+                    headers=_build_rejection_headers(
+                        "MODEL_PILOT_RESTRICTED",
+                        "model_pilot",
+                        request_id=request_id,
+                        trace_id=trace_id,
                     ),
                 )
 
@@ -9653,6 +10209,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                     detail=(
                         f"Model '{requested_model}' is not permitted by your "
                         "organization/BU/team model allowlist."
+                    ),
+                    headers=_build_rejection_headers(
+                        "MODEL_NOT_ALLOWED_FOR_SCOPE",
+                        "model_allowlist",
+                        request_id=request_id,
+                        trace_id=trace_id,
                     ),
                 )
 
@@ -9716,12 +10278,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 f"MCP_SERVER_BLOCKED: MCP server '{mcp_norm}' "
                                 f"(declared tool '{decl_name}') is {reason_detail}."
                             ),
-                            headers={
-                                "X-AGY-Error-Code": "MCP_SERVER_BLOCKED",
-                                "X-AGY-Triggered-Scope": "mcp_governance",
-                                "X-AGY-Request-Id": request_id,
-                                "X-AGY-Trace-Id": trace_id,
-                            },
+                            headers=_build_rejection_headers(
+                                "MCP_SERVER_BLOCKED",
+                                "mcp_governance",
+                                request_id=request_id,
+                                trace_id=trace_id,
+                            ),
                         )
 
                 matched_tool_rule = self._matches_blocked_tool_pattern(decl_name, blocked_tools)
@@ -9760,12 +10322,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                             f"TOOL_BLOCKED: Declared tool '{decl_name}' is blocked by "
                             f"enterprise governance policy (matched '{matched_tool_rule}')."
                         ),
-                        headers={
-                            "X-AGY-Error-Code": "TOOL_BLOCKED",
-                            "X-AGY-Triggered-Scope": "tool_governance",
-                            "X-AGY-Request-Id": request_id,
-                            "X-AGY-Trace-Id": trace_id,
-                        },
+                        headers=_build_rejection_headers(
+                            "TOOL_BLOCKED",
+                            "tool_governance",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
                     )
 
             if (
@@ -9809,12 +10371,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"(~{tool_schema_est_tokens} est. tokens) exceeds policy ceiling of "
                         f"{max_tool_schema_est_tokens} tokens."
                     ),
-                    headers={
-                        "X-AGY-Error-Code": "TOOL_SCHEMA_LIMIT_EXCEEDED",
-                        "X-AGY-Triggered-Scope": "tool_governance",
-                        "X-AGY-Request-Id": request_id,
-                        "X-AGY-Trace-Id": trace_id,
-                    },
+                    headers=_build_rejection_headers(
+                        "TOOL_SCHEMA_LIMIT_EXCEEDED",
+                        "tool_governance",
+                        request_id=request_id,
+                        trace_id=trace_id,
+                    ),
                 )
 
             if "fail_closed_on_redis_error" in ops_cfg:
@@ -9885,12 +10447,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"(~{prompt_est_input_tokens} tokens) exceeds per-request cap of "
                         f"{max_input_tokens_per_request} tokens."
                     ),
-                    headers={
-                        "X-AGY-Error-Code": "REQUEST_TOKEN_LIMIT_EXCEEDED",
-                        "X-AGY-Triggered-Scope": "request_limits",
-                        "X-AGY-Request-Id": request_id,
-                        "X-AGY-Trace-Id": trace_id,
-                    },
+                    headers=_build_rejection_headers(
+                        "REQUEST_TOKEN_LIMIT_EXCEEDED",
+                        "request_limits",
+                        request_id=request_id,
+                        trace_id=trace_id,
+                    ),
                 )
 
             if max_cost_usd_per_request is not None:
@@ -9933,12 +10495,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                             f"(${effective_est_cost_micro / MICRO_USD:.4f}) exceeds per-request "
                             f"cap of ${max_cost_usd_per_request:.4f}."
                         ),
-                        headers={
-                            "X-AGY-Error-Code": "REQUEST_COST_LIMIT_EXCEEDED",
-                            "X-AGY-Triggered-Scope": "request_limits",
-                            "X-AGY-Request-Id": request_id,
-                            "X-AGY-Trace-Id": trace_id,
-                        },
+                        headers=_build_rejection_headers(
+                            "REQUEST_COST_LIMIT_EXCEEDED",
+                            "request_limits",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
                     )
 
             est_tokens = self._estimate_request_tokens_for_tpm(data, prompt_est_input_tokens)
@@ -10029,6 +10591,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                     raise HTTPException(
                         status_code=503,
                         detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
+                        headers=_build_rejection_headers(
+                            "REDIS_UNAVAILABLE",
+                            "redis_budget",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                            extra={"Retry-After": "5"},
+                        ),
                     ) from exc
                 fail_open_ctx = self._build_fail_open_ctx(
                     data=data,
@@ -10047,7 +10616,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     model_cfg=model_cfg,
                     attribution=attribution,
                 )
-                _sync_metadata_key(data, "_agy_ctx", fail_open_ctx)
+                self._register_trusted_ctx(fail_open_ctx, data)
                 self._set_request_fallbacks(data, call_type, [])
                 return data
 
@@ -10107,13 +10676,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"POLICIES_NOT_READY: Enterprise AI budget policies are not ready in Redis "
                         f"(scope='{triggered_scope or 'redis_bootstrap'}'). Retry after {retry_after_pr}s."
                     ),
-                    headers={
-                        "Retry-After": str(retry_after_pr),
-                        "X-AGY-Error-Code": "POLICIES_NOT_READY",
-                        "X-AGY-Triggered-Scope": triggered_scope or "redis_bootstrap",
-                        "X-AGY-Request-Id": request_id,
-                        "X-AGY-Trace-Id": trace_id,
-                    },
+                    headers=_build_rejection_headers(
+                        "POLICIES_NOT_READY",
+                        triggered_scope or "redis_bootstrap",
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        extra={"Retry-After": str(retry_after_pr)},
+                    ),
                 )
 
             # Evaluate rate limits strictly BEFORE shadow budget mode conversion so RPM/TPM/concurrency
@@ -10165,18 +10734,20 @@ class HierarchicalBudgetCallback(CustomLogger):
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
                 )
-                rl_headers: Dict[str, str] = {
-                    "Retry-After": str(retry_after_rl),
-                    "X-AGY-Rate-Limit-Scope": triggered_scope,
-                    "X-AGY-Rate-Limit-Reason": rate_limit_reason,
-                    "X-AGY-Error-Code": rate_limit_reason,
-                    "X-AGY-Requested-Model": requested_model,
-                    "X-AGY-Served-Model": requested_model,
-                    "X-AGY-Budget-Action": "blocked",
-                    "X-AGY-Triggered-Scope": triggered_scope,
-                    "X-AGY-Request-Id": request_id,
-                    "X-AGY-Trace-Id": trace_id,
-                }
+                rl_headers: Dict[str, str] = _build_rejection_headers(
+                    rate_limit_reason,
+                    triggered_scope,
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    extra={
+                        "Retry-After": str(retry_after_rl),
+                        "X-AGY-Rate-Limit-Scope": triggered_scope,
+                        "X-AGY-Rate-Limit-Reason": rate_limit_reason,
+                        "X-AGY-Requested-Model": requested_model,
+                        "X-AGY-Served-Model": requested_model,
+                        "X-AGY-Budget-Action": "blocked",
+                    },
+                )
                 self._append_user_budget_headers(rl_headers, user_snapshot)
                 rl_human = {
                     "RATE_LIMIT_RPM": "Requests-per-minute (RPM) limit exceeded",
@@ -10275,15 +10846,18 @@ class HierarchicalBudgetCallback(CustomLogger):
                     triggered_scope, now_utc, org_tz, billing_cycle_start_day
                 )
                 topup_url = self._portal_topup_url(triggered_scope)
-                block_headers: Dict[str, str] = {
-                    "Retry-After": str(retry_after_sec),
-                    "X-AGY-Requested-Model": requested_model,
-                    "X-AGY-Served-Model": requested_model,
-                    "X-AGY-Budget-Action": "blocked",
-                    "X-AGY-Triggered-Scope": triggered_scope,
-                    "X-AGY-Request-Id": request_id,
-                    "X-AGY-Trace-Id": trace_id,
-                }
+                block_headers: Dict[str, str] = _build_rejection_headers(
+                    "BUDGET_EXCEEDED",
+                    triggered_scope,
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    extra={
+                        "Retry-After": str(retry_after_sec),
+                        "X-AGY-Requested-Model": requested_model,
+                        "X-AGY-Served-Model": requested_model,
+                        "X-AGY-Budget-Action": "blocked",
+                    },
+                )
                 block_ctx: Dict[str, Any] = dict(user_snapshot)
                 if (
                     triggered_scope == "user_monthly"
@@ -10481,7 +11055,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         programming_language = _extract_programming_language(data)
         declared_mcp_servers = dict(req_tool_meta.get("declared_mcp_servers") or {})
         if declared_mcp_servers:
-            _sync_metadata_key(data, "_agy_declared_mcp_servers", declared_mcp_servers)
+            _sync_metadata_key(
+                data,
+                "_agy_declared_mcp_servers",
+                _InternalMcpServersDict(declared_mcp_servers),
+            )
         ctx = _RequestState({
             "request_id": request_id,
             "trace_id": trace_id,
@@ -10543,7 +11121,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "_settled": False,
             "_finops_emitted": False,
         })
-        _sync_metadata_key(data, "_agy_ctx", ctx)
+        self._register_trusted_ctx(ctx, data)
         return data
 
     async def async_post_call_success_hook(
@@ -10555,6 +11133,7 @@ class HierarchicalBudgetCallback(CustomLogger):
     ) -> Any:
         """Capture pre-redaction usage & proposed tool calls before `turn_off_message_logging` strips them."""
         if isinstance(data, dict) and response is not None and response != "redacted-by-litellm":
+            raw_ctx = self._resolve_trusted_ctx(data)
             usage_details = self._extract_usage_details(response)
             if (
                 usage_details["input_tokens"]
@@ -10563,9 +11142,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                 or usage_details["thinking_tokens"]
                 or usage_details["cache_creation_tokens"]
             ):
-                _sync_metadata_key(data, "_agy_sync_usage", _InternalUsageDict(usage_details))
-            raw_ctx = _lookup_metadata_key(data, "_agy_ctx")
-            if isinstance(raw_ctx, _RequestState):
+                internal_sync_usage = _InternalUsageDict(usage_details)
+                if raw_ctx is not None:
+                    raw_ctx["_sync_usage"] = internal_sync_usage
+                _sync_metadata_key(data, "_agy_sync_usage", internal_sync_usage)
+            if raw_ctx is not None:
                 out_c, think_c = self._count_frame_chars_breakdown(response)
                 if out_c > 0:
                     raw_ctx["response_output_chars"] = max(
@@ -10577,7 +11158,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     )
             proposed_tools = _extract_response_tool_calls(response)
             if proposed_tools:
-                _sync_metadata_key(data, "_agy_sync_tool_calls", proposed_tools)
+                internal_sync_tools = _InternalToolCallsList(proposed_tools)
+                if raw_ctx is not None:
+                    raw_ctx["_sync_tool_calls"] = internal_sync_tools
+                _sync_metadata_key(data, "_agy_sync_tool_calls", internal_sync_tools)
         return response
 
     @staticmethod
@@ -10743,8 +11327,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         completed_normally = False
         caught_exc: Optional[BaseException] = None
         req_data = request_data if isinstance(request_data, dict) else {}
-        raw_ctx = _lookup_metadata_key(req_data, "_agy_ctx")
-        ctx = raw_ctx if isinstance(raw_ctx, _RequestState) else None
+        ctx = self._resolve_trusted_ctx(req_data)
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         sse_buffer = ""
         saw_bytes = False
@@ -10778,7 +11361,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             except json.JSONDecodeError:
                 return
             _record_frame_chars(parsed)
-            _merge_stream_usage(req_data, parsed)
+            _merge_stream_usage(req_data, parsed, ctx=ctx)
             _scan_sse_payload_for_tools(parsed, genai_stream_tools, openai_stream_tools, req_data)
 
         try:
@@ -10804,7 +11387,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             _flush_sse_event(ev)
                 else:
                     _record_frame_chars(chunk)
-                    _merge_stream_usage(req_data, chunk)
+                    _merge_stream_usage(req_data, chunk, ctx=ctx)
                     _scan_sse_payload_for_tools(chunk, genai_stream_tools, openai_stream_tools, req_data)
                 yield chunk
             if saw_bytes:
@@ -10824,7 +11407,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                         {k: v for k, v in item.items() if not k.startswith("_")}
                     )
             if merged_stream_tools:
-                _sync_metadata_key(req_data, "_agy_stream_tool_calls", merged_stream_tools)
+                internal_stream_tools = _InternalToolCallsList(merged_stream_tools)
+                if ctx is not None:
+                    ctx["_stream_tool_calls"] = internal_stream_tools
+                _sync_metadata_key(req_data, "_agy_stream_tool_calls", internal_stream_tools)
             if ctx is not None:
                 ctx["streamed_output_chars"] = streamed_output_chars
                 ctx["streamed_thinking_chars"] = streamed_thinking_chars
@@ -10834,9 +11420,11 @@ class HierarchicalBudgetCallback(CustomLogger):
             caught_exc = exc
             raise
         finally:
-            if not completed_normally:
-                raw_ctx_now = _lookup_metadata_key(request_data, "_agy_ctx")
-                ctx_now = raw_ctx_now if isinstance(raw_ctx_now, _RequestState) else None
+            if completed_normally:
+                if ctx is not None and not ctx.get("_settled"):
+                    self._schedule_stream_settle_watchdog(ctx, req_data)
+            else:
+                ctx_now = self._resolve_trusted_ctx(request_data) or ctx
                 if ctx_now is not None and ctx_now:
                     is_client_disconnect = caught_exc is None or isinstance(
                         caught_exc, (GeneratorExit, asyncio.CancelledError)
@@ -10859,8 +11447,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         or ctx_now.get("requested_model")
                         or "unknown"
                     )
-                    raw_su = _lookup_metadata_key(req_data, "_agy_stream_usage")
-                    stream_usage = raw_su if isinstance(raw_su, _InternalUsageDict) else None
+                    stream_usage = _resolve_trusted_stream_usage(req_data, ctx=ctx_now)
                     usage_info = self._extract_usage_details(
                         None, stream_usage=stream_usage
                     )
@@ -10932,10 +11519,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                             pass
                     if is_client_disconnect and not ctx_now.get("_finops_emitted"):
                         ctx_now["_finops_emitted"] = True
+                        self._pop_trusted_ctx(ctx_now)
                         latency_ms = max(
                             int(time.time() * 1000) - int(ctx_now.get("started_at_ms") or 0), 0
                         )
-                        ma_ms = self._extract_model_armor_ms(request_data)
+                        ma_ms = self._extract_model_armor_ms(request_data, ctx=ctx_now)
                         dc_declared_count = int(ctx_now.get("declared_tool_count") or 0)
                         dc_schema_tokens = int(ctx_now.get("tool_schema_est_tokens") or 0)
                         dc_tool_results = list(ctx_now.get("request_tool_results") or [])
@@ -11017,8 +11605,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         request_headers: Optional[Dict[str, str]] = None,
         **kwargs: Any,
     ) -> Dict[str, str]:
-        ctx = _lookup_metadata_key(data, "_agy_ctx")
-        if not isinstance(ctx, _RequestState) or not ctx:
+        ctx = self._resolve_trusted_ctx(data)
+        if not ctx:
             return {}
         if response is not None and response != "redacted-by-litellm":
             actual_served, _ = await self._resolve_actual_served_model(
@@ -11066,8 +11654,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         **kwargs: Any,
     ) -> Optional[HTTPException]:
         """Called once when a request has failed for good, after every retry and fallback."""
-        ctx = _lookup_metadata_key(request_data, "_agy_ctx")
-        if isinstance(ctx, _RequestState):
+        ctx = self._resolve_trusted_ctx(request_data, pop_on_final=True)
+        if ctx is not None:
             await self._finish_failed_request(ctx, request_data, original_exception)
         return None
 
@@ -11293,6 +11881,13 @@ class HierarchicalBudgetCallback(CustomLogger):
         if ctx.get("_settled"):
             return False
         ctx["_settled"] = True
+        watchdog = getattr(ctx, "_settle_watchdog_task", None)
+        if watchdog is not None and not watchdog.done():
+            try:
+                if watchdog is not asyncio.current_task():
+                    watchdog.cancel()
+            except RuntimeError:
+                pass
         if ctx.get("fail_open"):
             return False
         max_retries = 2
@@ -11772,16 +12367,18 @@ class HierarchicalBudgetCallback(CustomLogger):
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         kwargs = kwargs if isinstance(kwargs, dict) else {}
-        ctx = _lookup_metadata_key(kwargs, "_agy_ctx")
-        if not isinstance(ctx, _RequestState) or not ctx:
+        ctx = self._resolve_trusted_ctx(kwargs, pop_on_final=True)
+        if not ctx:
             return
 
-        raw_stream_usage = _lookup_metadata_key(kwargs, "_agy_stream_usage")
-        stream_usage = raw_stream_usage if isinstance(raw_stream_usage, _InternalUsageDict) else None
-        stream_tool_calls = _lookup_metadata_key(kwargs, "_agy_stream_tool_calls")
-        raw_sync_usage = _lookup_metadata_key(kwargs, "_agy_sync_usage")
-        sync_usage = raw_sync_usage if isinstance(raw_sync_usage, _InternalUsageDict) else None
-        sync_tool_calls = _lookup_metadata_key(kwargs, "_agy_sync_tool_calls")
+        stream_usage = _resolve_trusted_stream_usage(kwargs, ctx=ctx)
+        stream_tool_calls = ctx.get("_stream_tool_calls") or _lookup_metadata_key(
+            kwargs, "_agy_stream_tool_calls"
+        )
+        sync_usage = _resolve_trusted_sync_usage(kwargs, ctx=ctx)
+        sync_tool_calls = ctx.get("_sync_tool_calls") or _lookup_metadata_key(
+            kwargs, "_agy_sync_tool_calls"
+        )
         usage_details = self._extract_usage_details(response_obj, stream_usage=stream_usage)
         if (
             not (
@@ -11917,7 +12514,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         shadow_decision = ctx.get("shadow_decision")
         budget_check_ms = ctx.get("budget_check_ms")
         ttft_ms = ctx.get("ttft_ms")
-        model_armor_ms = self._extract_model_armor_ms(kwargs)
+        model_armor_ms = self._extract_model_armor_ms(kwargs, ctx=ctx)
         client_ip_hash = ctx.get("client_ip_hash") or _extract_client_ip_hash(kwargs)
         loop = asyncio.get_running_loop()
 
@@ -11985,8 +12582,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 logger.warning("BigQuery gateway_wire tool telemetry insert failed: %s", exc)
 
         # Sink 3: Plane B — SDP-sanitized SOC Prompt Audit record (NEVER store unredacted raw prompts/responses)
-        raw_ma_state = _lookup_metadata_key(kwargs, "_agy_model_armor")
-        ma_state = raw_ma_state if isinstance(raw_ma_state, _InternalModelArmorState) else None
+        ma_state = _resolve_trusted_ma_state(kwargs, ctx=ctx)
         detected_findings: List[str] = []
         if ma_state is not None:
             verdict = str(ma_state.get("verdict") or "SKIPPED")
@@ -12076,11 +12672,12 @@ class HierarchicalBudgetCallback(CustomLogger):
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
         kwargs = kwargs if isinstance(kwargs, dict) else {}
-        ctx = _lookup_metadata_key(kwargs, "_agy_ctx")
-        if not isinstance(ctx, _RequestState) or not ctx:
+        ctx = self._resolve_trusted_ctx(kwargs, pop_on_final=False)
+        if not ctx:
             return
         if self._may_still_be_answered(ctx, kwargs):
             return
+        self._pop_trusted_ctx(ctx)
         exc = kwargs.get("exception") or kwargs.get("original_exception")
         await self._finish_failed_request(ctx, kwargs, exc, response_obj)
 
@@ -12092,6 +12689,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         response_obj: Any = None,
     ) -> None:
         """Release the reservation and record the failure. Runs once per request."""
+        if isinstance(ctx, _RequestState):
+            self._pop_trusted_ctx(ctx)
         await self._settle_once(ctx, actual_micro_usd=0)
 
         if ctx.get("_finops_emitted"):
@@ -12111,7 +12710,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         auth_method = str(ctx.get("auth_method") or "virtual_key")
         budget_check_ms = ctx.get("budget_check_ms")
         ttft_ms = ctx.get("ttft_ms")
-        model_armor_ms = self._extract_model_armor_ms(kwargs)
+        model_armor_ms = self._extract_model_armor_ms(kwargs, ctx=ctx)
         fallback_models = ctx.get("fallback_models") or None
         message = "Gateway upstream request failed"
         if fallback_models and ttft_ms is not None:

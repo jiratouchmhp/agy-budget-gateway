@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { TopUpTargetPeriod } from '@agy/shared';
 import { Dialog } from '../ui/Dialog';
 import { formatMoney } from '../viz';
 
@@ -17,6 +18,7 @@ export function AnotherAmountDialog({
   name,
   askedUsd,
   maxUsd,
+  targetPeriod = 'monthly',
   note,
   busy,
   onClose,
@@ -26,6 +28,7 @@ export function AnotherAmountDialog({
   askedUsd: number | null;
   /** Most this person may approve. */
   maxUsd: number | null;
+  targetPeriod?: TopUpTargetPeriod | null;
   note: string;
   busy: boolean;
   onClose: () => void;
@@ -34,6 +37,8 @@ export function AnotherAmountDialog({
   const [amount, setAmount] = useState(askedUsd === null ? '' : String(askedUsd));
   const [text, setText] = useState(note);
   const [problem, setProblem] = useState<string | null>(null);
+  const isDaily = targetPeriod === 'daily';
+  const suffix = isDaily ? '/day' : '';
 
   function submit() {
     const usd = Number(amount);
@@ -63,11 +68,15 @@ export function AnotherAmountDialog({
     >
       <div className="space-y-4 pt-1">
         <p className="text-body text-mid">
-          {name} requested <b className="font-semibold text-ink">{askedUsd === null ? 'a budget top-up' : formatMoney(askedUsd)}</b>.
+          {name} requested{' '}
+          <b className="font-semibold text-ink">
+            {askedUsd === null ? 'a budget top-up' : `+${formatMoney(askedUsd)}${suffix}`}
+          </b>
+          .
         </p>
         <div>
           <label htmlFor="inbox-custom-amount" className="ledger-label">
-            Amount in US dollars
+            {isDaily ? 'Daily allowance boost (USD/day)' : 'Amount in US dollars'}
           </label>
           <input
             id="inbox-custom-amount"
@@ -99,7 +108,17 @@ export function AnotherAmountDialog({
   );
 }
 
-export function DeclineDialog({ note, busy, onClose, onSubmit }: { note: string; busy: boolean; onClose: () => void; onSubmit: (reason: string) => void }) {
+export function DeclineDialog({
+  note,
+  busy,
+  onClose,
+  onSubmit,
+}: {
+  note: string;
+  busy: boolean;
+  onClose: () => void;
+  onSubmit: (reason: string) => void;
+}) {
   const [reason, setReason] = useState(note);
   const [problem, setProblem] = useState<string | null>(null);
 

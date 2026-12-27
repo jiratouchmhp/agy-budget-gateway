@@ -2255,6 +2255,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    const targetPeriod = input.targetPeriod ?? (scopeType === 'user' ? 'daily' : 'monthly');
+
     // Policy-driven Auto-Approve parity with POST /api/v1/topups
     const opsSettings = await services.repo.getOpsSettings();
     const autoApproveMaxUsd = opsSettings.topupAutoApproveMaxUsd ?? 0;
@@ -2301,6 +2303,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
             scopeId,
             requestedUsd: input.requestedUsd,
             durationDays: input.durationDays,
+            targetPeriod,
             justification: input.justification,
             status: 'approved',
             approverEmail: 'policy:auto_approve',
@@ -2370,6 +2373,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       scopeId,
       requestedUsd: input.requestedUsd,
       durationDays: input.durationDays,
+      targetPeriod,
       justification: input.justification,
       status: 'pending',
     });

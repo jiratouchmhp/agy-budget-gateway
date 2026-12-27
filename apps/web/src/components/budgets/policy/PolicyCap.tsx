@@ -10,13 +10,15 @@ function formatAllowancePair(
   monthlyUncapped: boolean,
 ): string {
   const dayText = dailyUsd === null ? 'No daily cap' : `${formatCapMoney(dailyUsd)}/d`;
-  const monthText = monthlyUncapped ? 'Uncapped' : `${formatCapMoney(monthlyUsd)}/mo`;
-  return `${dayText} · ${monthText}`;
+  if (monthlyUncapped || monthlyUsd <= 0) {
+    return dayText;
+  }
+  return `${dayText} · ${formatCapMoney(monthlyUsd)}/mo`;
 }
 
 /**
- * For Org / BU / Team: Monthly pool ceiling (finance guardrail) + cascading per-developer defaults.
- * For User: Follow inherited default vs Custom override + 1-click Reset to default.
+ * For Org / BU / Team: Monthly pool ceiling (finance guardrail) + cascading per-developer daily defaults.
+ * For User: Daily allowance first (Follow default vs Custom override) + optional collapsed monthly ceiling.
  */
 export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTarget }) {
   const {
@@ -52,7 +54,7 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
     return (
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-body font-semibold text-ink">Personal allowance</h3>
+          <h3 className="text-body font-semibold text-ink">Personal daily allowance</h3>
           {!isInherited ? (
             <button
               type="button"
@@ -91,74 +93,102 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
             className="rounded-xl border border-accent-border bg-accent-subtle px-3.5 py-2.5 text-small text-ink"
           >
             Automatically inherits <strong className="font-mono-tabular font-semibold">{inheritedLabel}</strong> from{' '}
-            <strong className="font-semibold">{inheritedAllowance.inheritedFromName}</strong>. Switch to Custom override to set individual caps.
+            <strong className="font-semibold">{inheritedAllowance.inheritedFromName}</strong>. Switch to Custom override to set an individual daily allowance.
           </p>
         ) : null}
 
-        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
-          <div>
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <label htmlFor="policy-monthly-limit" className="text-caption font-medium text-mid">
-                Monthly cap (USD)
-              </label>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
-                <input
-                  id="policy-monthly-uncapped"
-                  type="checkbox"
-                  disabled={isInherited}
-                  checked={monthlyUncapped}
-                  onChange={(e) => setMonthlyUncapped(e.target.checked)}
-                  className="rounded border-line accent-plot"
-                />
-                Uncapped
-              </label>
-            </div>
-            <input
-              id="policy-monthly-limit"
-              data-testid="policy-monthly-limit"
-              type="number"
-              step="0.01"
-              min="0"
-              required={!monthlyUncapped && !isInherited}
-              disabled={monthlyUncapped || isInherited}
-              value={monthlyUncapped ? '' : monthlyUsdLimit}
-              placeholder={monthlyUncapped ? 'Uncapped at this level' : '0.00'}
-              onChange={(e) => setMonthlyUsdLimit(e.target.value)}
-              className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
-            />
-            <p className="ledger-hint">
-              {monthlyUncapped
-                ? 'No monthly personal limit. Parent caps still apply.'
-                : 'Set to $0 to pause all new requests immediately.'}
-            </p>
-            {exceedsParent ? (
-              <p className="mt-1.5 text-small text-status-alert">
-                Above the parent cap of{' '}
-                {formatDisplayCurrency(target.parentLimitUsd ?? 0, { decimals: 0 })}. Requests
-                still stop at the parent cap.
-              </p>
-            ) : null}
-          </div>
-
-          <div>
-            <label htmlFor="policy-daily-limit" className="ledger-label">
-              Daily cap (USD)
-            </label>
-            <input
-              id="policy-daily-limit"
-              data-testid="policy-daily-limit"
-              type="number"
-              step="0.01"
-              min="0"
-              disabled={isInherited}
-              placeholder="No daily cap"
-              value={dailyUsdLimit}
-              onChange={(e) => setDailyUsdLimit(e.target.value)}
-              className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
-            />
-            <p className="ledger-hint">Protects against runaway agent loops.</p>
-          </div>
+        <div>
+          <label htmlFor="policy-daily-limit" className="ledger-label">
+            Daily allowance (USD)
+          </label>
+          <input
+            id="policy-daily-limit"
+            data-testid="policy-daily-limit"
+            type="number"
+            step="0.01"
+            min="0"
+            disabled={isInherited}
+            placeholder="25"
+            value={dailyUsdLimit}
+            onChange={(e) => setDailyUsdLimit(e.target.value)}
+            className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
+          />
+          <p className="ledger-hint">
+            Resets every midnight. Set to $0 to pause new requests immediately, or leave blank for no daily limit.
+          </p>
         </div>
+
+        <details
+          open={!monthlyUncapped}
+          data-testid="policy-optional-monthly-ceiling"
+          className="rounded-xl border border-line bg-paper/50 px-3.5 py-2.5"
+        >
+          <summary className="cursor-pointer select-none text-small font-medium text-mid hover:text-ink">
+            Optional monthly personal ceiling
+            {!monthlyUncapped && monthlyUsdLimit ? (
+              <span className="ml-2 font-mono-tabular text-caption text-plot">
+                (${monthlyUsdLimit}/mo)
+              </span>
+            ) : (
+              <span className="ml-2 text-caption text-muted">(Off by default)</span>
+            )}
+          </summary>
+
+          <div className="mt-3 space-y-3">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-small text-ink">
+              <input
+                id="policy-monthly-uncapped"
+                type="checkbox"
+                disabled={isInherited}
+                checked={!monthlyUncapped}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  setMonthlyUncapped(!enabled);
+                  if (enabled && (!monthlyUsdLimit.trim() || monthlyUsdLimit === '0')) {
+                    setMonthlyUsdLimit('200');
+                  }
+                }}
+                className="rounded border-line accent-plot"
+              />
+              Set a separate monthly personal ceiling
+            </label>
+
+            {!monthlyUncapped ? (
+              <div>
+                <label htmlFor="policy-monthly-limit" className="ledger-label">
+                  Monthly personal ceiling (USD)
+                </label>
+                <input
+                  id="policy-monthly-limit"
+                  data-testid="policy-monthly-limit"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required={!monthlyUncapped && !isInherited}
+                  disabled={monthlyUncapped || isInherited}
+                  value={monthlyUsdLimit}
+                  placeholder="200"
+                  onChange={(e) => setMonthlyUsdLimit(e.target.value)}
+                  className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
+                />
+                <p className="ledger-hint">
+                  Applies in addition to the daily allowance and parent team/unit monthly pools.
+                </p>
+                {exceedsParent ? (
+                  <p className="mt-1.5 text-small text-status-alert">
+                    Above the parent pool of{' '}
+                    {formatDisplayCurrency(target.parentLimitUsd ?? 0, { decimals: 0 })}. Requests
+                    still stop at the parent pool.
+                  </p>
+                ) : null}
+              </div>
+            ) : (
+              <p className="text-caption text-muted">
+                No personal monthly cap. This developer is governed by their daily allowance and shared team/unit monthly pools.
+              </p>
+            )}
+          </div>
+        </details>
       </section>
     );
   }
@@ -209,7 +239,7 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
             />
             <p className="ledger-hint">
               {monthlyUncapped
-                ? 'No shared pool cap at this level. Per-developer allowances still apply.'
+                ? 'No shared pool cap at this level. Per-developer daily allowances still apply.'
                 : 'Set to $0 to pause all new requests in this scope immediately.'}
             </p>
             {exceedsParent ? (
@@ -223,10 +253,10 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
 
           <p className="pt-5 text-small text-mid">
             {target.scopeType === 'org'
-              ? 'Optional finance guardrail across every business unit.'
+              ? 'Shared monthly budget pool across every business unit.'
               : target.scopeType === 'bu'
-                ? 'Optional finance guardrail shared by every team in this business unit.'
-                : 'Optional finance guardrail shared by everyone in this team.'}
+                ? 'Shared monthly budget pool across every team in this business unit.'
+                : 'Shared monthly budget pool across everyone in this team.'}
           </p>
         </div>
       </section>
@@ -242,7 +272,7 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
           <p className="mt-0.5 text-caption text-muted">
             {target.scopeType === 'org'
               ? 'Applied automatically to inheriting developers across the company on save.'
-              : `Overrides the parent default for developers in this ${scopeNoun} who follow defaults.`}
+              : `Overrides the parent daily allowance for developers in this ${scopeNoun} who follow defaults.`}
           </p>
         </div>
 
@@ -276,7 +306,7 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
             <strong className="font-semibold text-ink">{inheritedAllowance.inheritedFromName}</strong>.
           </p>
         ) : (
-          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+          <div className="space-y-3.5">
             <div>
               <label htmlFor="policy-member-daily-limit" className="ledger-label">
                 Daily allowance (USD)
@@ -287,56 +317,74 @@ export function PolicyCap({ form, target }: { form: PolicyForm; target: PolicyTa
                 type="number"
                 step="0.01"
                 min="0"
-                placeholder="No daily cap"
+                placeholder="25"
                 value={memberDailyUsdLimit}
                 onChange={(e) => setMemberDailyUsdLimit(e.target.value)}
                 className="ledger-input font-mono-tabular"
               />
               <p className="ledger-hint">
                 {target.scopeType === 'org'
-                  ? 'Per-developer daily guardrail across the company.'
-                  : 'Leave blank to inherit parent daily allowance.'}
+                  ? 'Per-developer daily allowance across the company (resets at midnight).'
+                  : 'Daily allowance per developer in this scope. Leave blank to inherit.'}
               </p>
             </div>
 
-            <div>
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <label
-                  htmlFor="policy-member-monthly-limit"
-                  className="text-caption font-medium text-mid"
-                >
-                  Monthly allowance (USD)
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
+            <details
+              open={!memberMonthlyUncapped}
+              data-testid="policy-member-optional-monthly"
+              className="rounded-xl border border-line bg-paper/50 px-3.5 py-2.5"
+            >
+              <summary className="cursor-pointer select-none text-small font-medium text-mid hover:text-ink">
+                Optional monthly personal ceiling
+                {!memberMonthlyUncapped && memberMonthlyUsdLimit ? (
+                  <span className="ml-2 font-mono-tabular text-caption text-plot">
+                    (${memberMonthlyUsdLimit}/mo)
+                  </span>
+                ) : (
+                  <span className="ml-2 text-caption text-muted">(Off by default)</span>
+                )}
+              </summary>
+              <div className="mt-3 space-y-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-small text-ink">
                   <input
                     id="policy-member-monthly-uncapped"
                     data-testid="policy-member-monthly-uncapped"
                     type="checkbox"
-                    checked={memberMonthlyUncapped}
-                    onChange={(e) => setMemberMonthlyUncapped(e.target.checked)}
+                    checked={!memberMonthlyUncapped}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setMemberMonthlyUncapped(!enabled);
+                      if (enabled && (!memberMonthlyUsdLimit.trim() || memberMonthlyUsdLimit === '0')) {
+                        setMemberMonthlyUsdLimit('200');
+                      }
+                    }}
                     className="rounded border-line accent-plot"
                   />
-                  Uncapped
+                  Set a separate monthly personal ceiling
                 </label>
+                {!memberMonthlyUncapped ? (
+                  <div>
+                    <label
+                      htmlFor="policy-member-monthly-limit"
+                      className="ledger-label"
+                    >
+                      Monthly personal ceiling (USD)
+                    </label>
+                    <input
+                      id="policy-member-monthly-limit"
+                      data-testid="policy-member-monthly-limit"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="200"
+                      value={memberMonthlyUsdLimit}
+                      onChange={(e) => setMemberMonthlyUsdLimit(e.target.value)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
+                ) : null}
               </div>
-              <input
-                id="policy-member-monthly-limit"
-                data-testid="policy-member-monthly-limit"
-                type="number"
-                step="0.01"
-                min="0"
-                disabled={memberMonthlyUncapped}
-                placeholder={memberMonthlyUncapped ? 'Uncapped' : '200'}
-                value={memberMonthlyUncapped ? '' : memberMonthlyUsdLimit}
-                onChange={(e) => setMemberMonthlyUsdLimit(e.target.value)}
-                className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
-              />
-              <p className="ledger-hint">
-                {target.scopeType === 'org'
-                  ? 'Synced to all inheriting developers automatically.'
-                  : 'Leave blank to inherit parent monthly allowance.'}
-              </p>
-            </div>
+            </details>
           </div>
         )}
       </section>

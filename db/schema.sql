@@ -219,6 +219,10 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     max_input_tokens_per_request  INT,          -- Optional max input tokens per single request
     max_cost_usd_per_request      NUMERIC(12, 4), -- Optional max estimated USD cost per single request
     enforcement_mode              TEXT NOT NULL DEFAULT 'enforce' CHECK (enforcement_mode IN ('enforce', 'shadow')),
+    default_member_daily_usd_limit    NUMERIC(12, 4),
+    default_member_monthly_usd_limit  NUMERIC(12, 4),
+    default_member_monthly_uncapped   BOOLEAN,
+    allowance_source                  TEXT NOT NULL DEFAULT 'inherited',
     updated_by                    TEXT,
     updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (scope_type, scope_id)
@@ -300,8 +304,12 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     control_plane_host           TEXT NOT NULL,
     prompt_audit_retention_days     INT NOT NULL DEFAULT 90,
     auto_downgrade_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
+    default_downgrade_model_id      TEXT,
+    default_fallback_model_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     allow_phase1_static_keys        BOOLEAN NOT NULL DEFAULT TRUE,
     allow_managed_vault_api_keys    BOOLEAN NOT NULL DEFAULT TRUE,
+    allow_private_vpc_endpoints     BOOLEAN NOT NULL DEFAULT FALSE,
+    allowed_private_endpoint_hosts_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     default_user_monthly_usd_limit  NUMERIC(12, 4) NOT NULL DEFAULT 100,
     default_user_daily_usd_limit    NUMERIC(12, 4) DEFAULT 25,
     seat_benchmark_usd_per_user     NUMERIC(12, 4) NOT NULL DEFAULT 30,
@@ -334,6 +342,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     topup_auto_approve_max_usd      NUMERIC(12, 4),
     topup_bu_admin_threshold_usd    NUMERIC(12, 4),
     topup_org_admin_threshold_usd   NUMERIC(12, 4),
+    allow_org_admin_self_approval   BOOLEAN NOT NULL DEFAULT TRUE,
     min_client_version              TEXT,
     billing_cycle_start_day         INT NOT NULL DEFAULT 1 CHECK (billing_cycle_start_day BETWEEN 1 AND 28),
     updated_by                      TEXT,
@@ -458,7 +467,9 @@ CREATE TABLE IF NOT EXISTS topup_requests (
     scope_type          TEXT NOT NULL CHECK (scope_type IN ('user', 'team', 'bu')),
     scope_id            TEXT NOT NULL,
     requested_usd       NUMERIC(12, 4) NOT NULL CHECK (requested_usd > 0),
+    approved_usd        NUMERIC(14, 4),
     duration_days       INT NOT NULL DEFAULT 7 CHECK (duration_days BETWEEN 1 AND 31),
+    target_period       TEXT NOT NULL DEFAULT 'daily',
     justification       TEXT NOT NULL,
     status              TEXT NOT NULL DEFAULT 'pending'
                         CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),

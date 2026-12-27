@@ -4,7 +4,7 @@
  * Similar records are grouped, so one busy day does not bury the list. For example, forty prompts from one person
  * with a masked API key are one item. History stays in the audit log; the Inbox only shows what is still open.
  */
-import type { ScopeType } from './types.js';
+import type { ScopeType, TopUpTargetPeriod, UserRole } from './types.js';
 
 export type InboxKind = 'request' | 'budget' | 'spend' | 'security' | 'access';
 
@@ -48,6 +48,14 @@ export interface InboxItem {
   /** Address inside the console with the full story. */
   openPath: string;
   openLabel: string;
+  /** True when the signed-in requester may withdraw this pending request directly. */
+  canWithdraw?: boolean;
+  /** True when an org_admin is permitted to approve their own pending request (audited). */
+  selfAdminOverride?: boolean;
+  /** Whether a request targets a personal daily allowance or a monthly pool/ceiling. */
+  targetPeriod?: TopUpTargetPeriod | null;
+  /** Role of the user who submitted a request item, for badges & escalation context. */
+  requesterRole?: UserRole | null;
 }
 
 /**
@@ -102,6 +110,9 @@ export interface InboxRecord {
 export type InboxPicture =
   | {
       type: 'budget';
+      /** Whether this meter represents today's daily allowance or a monthly pool/ceiling. */
+      period?: 'daily' | 'monthly';
+      periodLabel?: string;
       spentUsd: number;
       capUsd: number;
       /** The cap if the request is approved. Null when nothing is asked for. */
@@ -137,6 +148,11 @@ export interface InboxItemDetail {
   /** Largest amount this person may approve, or null when there is no limit. */
   maxApproveUsd: number | null;
   picture: InboxPicture | null;
+  /** Mirrored actionable request metadata for reading-pane header bars. */
+  canWithdraw?: boolean;
+  selfAdminOverride?: boolean;
+  targetPeriod?: TopUpTargetPeriod | null;
+  requesterRole?: UserRole | null;
 }
 
 export interface InboxActionInput {

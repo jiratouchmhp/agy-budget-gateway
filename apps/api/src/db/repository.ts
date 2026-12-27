@@ -106,6 +106,7 @@ import {
   type ToolExecutionStatus,
   type ToolTelemetrySource,
   type ToolUsageEvent,
+  type TopUpTargetPeriod,
   type TraceSpan,
   type UpdateBUInput,
   type UpdateIdpConfigInput,
@@ -274,6 +275,7 @@ export interface CreateTopUpRecordInput {
   scopeId: string;
   requestedUsd: number;
   durationDays: number;
+  targetPeriod?: TopUpTargetPeriod;
   justification: string;
   status?: TopUpStatus;
   approverEmail?: string | null;
@@ -1848,6 +1850,7 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     allowPipeToShellInstallers: DEFAULT_OPS_SETTINGS.allowPipeToShellInstallers ?? false,
     primaryDistributionChannel:
       DEFAULT_OPS_SETTINGS.primaryDistributionChannel ?? 'ide_extension',
+    allowOrgAdminSelfApproval: DEFAULT_OPS_SETTINGS.allowOrgAdminSelfApproval ?? true,
     alertEmailRecipients: [...DEFAULT_OPS_SETTINGS.alertEmailRecipients],
     updatedAt: nowIso,
   };
@@ -2500,6 +2503,10 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.topup_org_admin_threshold_usd === null || r.topup_org_admin_threshold_usd === undefined
         ? null
         : toNum(r.topup_org_admin_threshold_usd),
+    allowOrgAdminSelfApproval:
+      r.allow_org_admin_self_approval === undefined || r.allow_org_admin_self_approval === null
+        ? true
+        : toBool(r.allow_org_admin_self_approval),
     minClientVersion: toNullStr(r.min_client_version),
     billingCycleStartDay: Math.min(28, Math.max(1, Math.round(toNum(r.billing_cycle_start_day, 1)))),
     updatedBy: toNullStr(r.updated_by),
@@ -3644,6 +3651,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         topup_auto_approve_max_usd      REAL,
         topup_bu_admin_threshold_usd    REAL,
         topup_org_admin_threshold_usd   REAL,
+        allow_org_admin_self_approval   INTEGER NOT NULL DEFAULT 1,
         min_client_version              TEXT,
         billing_cycle_start_day         INTEGER NOT NULL DEFAULT 1,
         updated_by                      TEXT,
@@ -3761,6 +3769,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         scope_id           TEXT NOT NULL,
         requested_usd      REAL NOT NULL,
         duration_days      INTEGER NOT NULL DEFAULT 7,
+        target_period      TEXT NOT NULL DEFAULT 'daily',
         justification      TEXT NOT NULL,
         status             TEXT NOT NULL DEFAULT 'pending',
         approver_email     TEXT,
@@ -4360,6 +4369,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         "ALTER TABLE ops_settings ADD COLUMN default_fallback_model_ids_json TEXT NOT NULL DEFAULT '[]';",
       );
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'allow_org_admin_self_approval')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN allow_org_admin_self_approval INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
     const saCols = this.db.prepare('PRAGMA table_info(service_accounts)').all() as SqlRow[];
     if (!saCols.some((c) => toStr(c.name) === 'wif_audience')) {
       this.db.exec('ALTER TABLE service_accounts ADD COLUMN wif_audience TEXT;');
@@ -4520,6 +4534,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const topupCols = this.db.prepare('PRAGMA table_info(topup_requests)').all() as SqlRow[];
     if (!topupCols.some((c) => toStr(c.name) === 'approved_usd')) {
       this.db.exec('ALTER TABLE topup_requests ADD COLUMN approved_usd REAL;');
+    }
+    if (!topupCols.some((c) => toStr(c.name) === 'target_period')) {
+      this.db.exec("ALTER TABLE topup_requests ADD COLUMN target_period TEXT NOT NULL DEFAULT 'daily';");
     }
     const finopsCols = this.db.prepare('PRAGMA table_info(finops_events)').all() as SqlRow[];
     const finopsColNames = new Set(finopsCols.map((c) => toStr(c.name)));
@@ -7849,6 +7866,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.topupOrgAdminThresholdUsd !== undefined
           ? input.topupOrgAdminThresholdUsd
           : (current.topupOrgAdminThresholdUsd ?? null),
+      allowOrgAdminSelfApproval:
+        input.allowOrgAdminSelfApproval !== undefined
+          ? input.allowOrgAdminSelfApproval
+          : (current.allowOrgAdminSelfApproval ?? true),
       minClientVersion:
         input.minClientVersion !== undefined
           ? toTrimmedNull(input.minClientVersion)
@@ -7881,8 +7902,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
+           allow_org_admin_self_approval,
            min_client_version, billing_cycle_start_day, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -7933,6 +7955,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            topup_auto_approve_max_usd = excluded.topup_auto_approve_max_usd,
            topup_bu_admin_threshold_usd = excluded.topup_bu_admin_threshold_usd,
            topup_org_admin_threshold_usd = excluded.topup_org_admin_threshold_usd,
+           allow_org_admin_self_approval = excluded.allow_org_admin_self_approval,
            min_client_version = excluded.min_client_version,
            billing_cycle_start_day = excluded.billing_cycle_start_day,
            updated_by = excluded.updated_by,
@@ -7988,6 +8011,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.topupAutoApproveMaxUsd ?? null,
         next.topupBuAdminThresholdUsd ?? null,
         next.topupOrgAdminThresholdUsd ?? null,
+        (next.allowOrgAdminSelfApproval ?? true) ? 1 : 0,
         next.minClientVersion ?? null,
         next.billingCycleStartDay ?? 1,
         next.updatedBy ?? null,
@@ -8103,6 +8127,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const scopeType = toStr(r.scope_type) as TopUpScopeType;
     const scopeId = toStr(r.scope_id);
     const scopeName = await this.resolveScopeName(scopeType, scopeId);
+    const rawTargetPeriod = toNullStr(r.target_period);
+    const targetPeriod: TopUpTargetPeriod =
+      rawTargetPeriod === 'daily' || rawTargetPeriod === 'monthly'
+        ? rawTargetPeriod
+        : scopeType === 'user'
+          ? 'daily'
+          : 'monthly';
     return {
       requestId: toStr(r.request_id),
       requesterUserId: toStr(r.requester_user_id),
@@ -8115,6 +8146,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       approvedUsd:
         r.approved_usd === null || r.approved_usd === undefined ? null : toNum(r.approved_usd),
       durationDays: toNum(r.duration_days, 7),
+      targetPeriod,
       justification: toStr(r.justification),
       status: (() => {
         const rawStatus = toStr(r.status) as TopUpStatus;
@@ -8196,13 +8228,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest> {
     const requestId = input.requestId ?? crypto.randomUUID();
     const createdAt = input.createdAt ?? new Date().toISOString();
+    const targetPeriod: TopUpTargetPeriod =
+      input.targetPeriod ?? (input.scopeType === 'user' ? 'daily' : 'monthly');
     this.conn()
       .prepare(
         `INSERT INTO topup_requests (
            request_id, requester_user_id, scope_type, scope_id, requested_usd,
-           duration_days, justification, status, approver_email, decision_note,
+           duration_days, target_period, justification, status, approver_email, decision_note,
            decided_at, expires_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         requestId,
@@ -8211,6 +8245,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.scopeId,
         input.requestedUsd,
         input.durationDays,
+        targetPeriod,
         input.justification,
         input.status ?? 'pending',
         input.approverEmail ?? null,

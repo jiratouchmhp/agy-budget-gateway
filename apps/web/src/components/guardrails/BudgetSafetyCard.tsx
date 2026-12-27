@@ -5,7 +5,7 @@ import {
   type OpsSettings,
   type OrgNode,
 } from '@agy/shared';
-import { ArrowRight, ArrowRightLeft, Lock, OctagonX, Route, Wallet } from 'lucide-react';
+import { ArrowRight, ArrowRightLeft, Layers, Lock, OctagonX, Route, Wallet } from 'lucide-react';
 import { upsertBudgetPolicy } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
@@ -26,10 +26,14 @@ const MODES = [
 export interface BudgetSafetyDraft {
   mode: BudgetEnforcementMode;
   failClosed: boolean;
+  /** Optional org-level default max concurrent requests per user (null uses gateway default 12). */
+  maxParallelRequests?: number | null;
   /** Optional legacy fields accepted by programmatic callers; editable UI lives in Models -> Routing & fallbacks. */
   cheaper?: boolean;
   target?: string;
 }
+
+const DEFAULT_MAX_PARALLEL = 12;
 
 /**
  * Executes the live save sequence for `BudgetSafetyCard`:
@@ -69,7 +73,11 @@ export async function commitBudgetSafetySave(params: {
     settingsUpdated = true;
   }
 
-  if (org && draft.mode !== savedMode) {
+  const savedParallel = org?.policy.maxParallelRequests ?? null;
+  const parallelChanged =
+    draft.maxParallelRequests !== undefined && draft.maxParallelRequests !== savedParallel;
+
+  if (org && (draft.mode !== savedMode || parallelChanged)) {
     const p = org.policy;
     await upsertBudgetPolicy('org', org.orgId, {
       monthlyUsdLimit: p.monthlyUsdLimit,
@@ -83,7 +91,8 @@ export async function commitBudgetSafetySave(params: {
       resetTimezone: p.resetTimezone,
       tpmLimit: p.tpmLimit,
       rpmLimit: p.rpmLimit,
-      maxParallelRequests: p.maxParallelRequests,
+      maxParallelRequests:
+        draft.maxParallelRequests !== undefined ? draft.maxParallelRequests : p.maxParallelRequests,
       allowedModelIds: p.allowedModelIds,
       allowedMcpServers: p.allowedMcpServers,
       blockedMcpServers: p.blockedMcpServers,
@@ -118,13 +127,31 @@ export function BudgetSafetyCard({
   const { saving, run } = useSave(onStale);
   const savedMode: BudgetEnforcementMode = org?.policy.enforcementMode === 'shadow' ? 'shadow' : 'enforce';
   const savedTarget = settings.defaultDowngradeModelId ?? '';
-  const { draft, dirty, set, discard } = useDraft<{ mode: BudgetEnforcementMode; failClosed: boolean }>(
+  const savedParallelText =
+    typeof org?.policy.maxParallelRequests === 'number' && org.policy.maxParallelRequests > 0
+      ? String(org.policy.maxParallelRequests)
+      : '';
+  const { draft, dirty, set, discard } = useDraft<{
+    mode: BudgetEnforcementMode;
+    failClosed: boolean;
+    maxParallelText: string;
+  }>(
     {
       mode: savedMode,
       failClosed: settings.failClosedOnRedisError,
+      maxParallelText: savedParallelText,
     },
     canEdit,
   );
+  const parsedParallel = useMemo(() => {
+    const trimmed = draft.maxParallelText.trim();
+    if (trimmed === '') return { valid: true as const, value: null as number | null };
+    const n = Math.round(Number(trimmed));
+    if (!Number.isFinite(n) || n < 1 || n > 1000) {
+      return { valid: false as const, value: null as number | null };
+    }
+    return { valid: true as const, value: n };
+  }, [draft.maxParallelText]);
   const modelNameById = useMemo(() => new Map(models.map((m) => [m.modelId, m.displayName])), [models]);
   const globalFailoverChain = useMemo(
     () => (settings.defaultFallbackModelIds ?? []).filter(Boolean),
@@ -156,10 +183,17 @@ export function BudgetSafetyCard({
 
   const save = () =>
     void run(async () => {
+      if (!parsedParallel.valid) {
+        throw new Error('Max parallel requests per user must be between 1 and 1,000, or blank for the default (12).');
+      }
       await commitBudgetSafetySave({
         settings,
         org,
-        draft,
+        draft: {
+          mode: draft.mode,
+          failClosed: draft.failClosed,
+          maxParallelRequests: parsedParallel.value,
+        },
         savedMode,
         savedTarget,
         onSaved,
@@ -215,6 +249,38 @@ export function BudgetSafetyCard({
             'On'
           ) : (
             'Off'
+          )
+        }
+      />
+
+      <SettingRow
+        icon={Layers}
+        title="Max parallel requests per user"
+        detail={
+          parsedParallel.value !== null
+            ? `${parsedParallel.value} simultaneous`
+            : `Default (${DEFAULT_MAX_PARALLEL})`
+        }
+        info="Limits how many model requests one person can run at the same time before brief rate-limiting kicks in. Default is 12."
+        control={
+          canEdit ? (
+            <input
+              id="budget-safety-max-parallel"
+              data-testid="budget-safety-max-parallel"
+              aria-label="Max parallel requests per user"
+              type="number"
+              min="1"
+              max="1000"
+              step="1"
+              placeholder={String(DEFAULT_MAX_PARALLEL)}
+              value={draft.maxParallelText}
+              onChange={(e) => set({ maxParallelText: e.target.value })}
+              className="ledger-input w-[96px] font-mono-tabular"
+            />
+          ) : (
+            <span className="font-mono-tabular text-small text-ink">
+              {org?.policy.maxParallelRequests ?? DEFAULT_MAX_PARALLEL}
+            </span>
           )
         }
       />

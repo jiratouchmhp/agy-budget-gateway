@@ -155,7 +155,7 @@ exit "${FAKE_EXIT_CODE:-0}"
 		"67% cache",
 		"$0.0084",
 		"74 tok/s",
-		"MTD $2.28/$200 (1.1%)",
+		"Today $0.42/$25 (1.7%)",
 		"agy-connect usage",
 	} {
 		if !strings.Contains(stderrStr, want) {
@@ -235,8 +235,8 @@ exit "${FAKE_EXIT_CODE:-0}"
 	if err != nil {
 		t.Fatalf("runWrap zero-delta: %v", err)
 	}
-	if !strings.Contains(stderrBuf.String(), "[agy] MTD $2.27/$200 (1.1%) · Run 'agy-connect usage'") {
-		t.Fatalf("expected compact MTD fallback footer on zero delta, got %q", stderrBuf.String())
+	if !strings.Contains(stderrBuf.String(), "[agy] Today $0.42/$25 (1.7%) · Run 'agy-connect usage'") {
+		t.Fatalf("expected compact Today fallback footer on zero delta, got %q", stderrBuf.String())
 	}
 
 	// 5. Local proxy stopped -> prints non-blocking note and still executes agy cleanly.
@@ -499,5 +499,58 @@ printf 'PARENT_KEEP=%s\n' "$PARENT_KEEP"
 	}
 	if resNoAttr["REPO_SLUG"] != "" || strings.Contains(resNoAttr["OTLP_HDRS"], "X-AGY-Repo") {
 		t.Fatalf("expected no attribution injected when NoAttribution=true, got %+v", resNoAttr)
+	}
+}
+
+func TestWrapFooterShowsDailyQuotaAndRealBlockReason(t *testing.T) {
+	cloud := sampleBrokerPersonalUsage()
+	cloud.Limits.Daily.SpendUsd = 0
+	cloud.Limits.Daily.LimitUsd = floatPtr(25)
+	cloud.Limits.Daily.UtilizationPct = 0
+	cloud.Limits.Monthly.Uncapped = true
+	cloud.Limits.Monthly.LimitUsd = nil
+
+	pre := &LocalUsageResponse{
+		OK:           true,
+		Source:       "cloud+local",
+		Cloud:        cloud,
+		LocalSession: LocalSessionUsage{RequestCount: 0},
+	}
+	post := &LocalUsageResponse{
+		OK:     true,
+		Source: "cloud+local",
+		Cloud:  cloud,
+		LocalSession: LocalSessionUsage{
+			RequestCount:         1,
+			LastModel:            "gemini-4-neon",
+			LastBudgetAction:     "rate_limited",
+			LastErrorCode:        "RATE_LIMIT_CONCURRENCY",
+			LastBlockCategory:    "rate_limit",
+			LastBlockReasonLabel: "Too many parallel calls (retry in 5s)",
+			RecentCalls: []LocalCallRecord{
+				{
+					RequestID:        "req-rl-wrap",
+					Timestamp:        "2026-12-18T10:00:00Z",
+					RequestedModel:   "gemini-4-neon",
+					ServedModel:      "gemini-4-neon",
+					BudgetAction:     "blocked",
+					ErrorCode:        "RATE_LIMIT_CONCURRENCY",
+					BlockCategory:    "rate_limit",
+					BlockReasonLabel: "Too many parallel calls (retry in 5s)",
+					StatusCode:       429,
+				},
+			},
+		},
+	}
+
+	footer := formatWrapFooter(pre, post, false)
+	if !strings.Contains(footer, "Too many parallel calls (retry in 5s)") {
+		t.Fatalf("expected wrap footer to show real block reason, got %q", footer)
+	}
+	if !strings.Contains(footer, "Today $0.00/$25") {
+		t.Fatalf("expected wrap footer to show Today $0.00/$25, got %q", footer)
+	}
+	if strings.Contains(footer, "BLOCKED") {
+		t.Fatalf("wrap footer must not show bare BLOCKED when real reason is known: %q", footer)
 	}
 }

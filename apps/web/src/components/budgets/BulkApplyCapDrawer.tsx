@@ -48,9 +48,9 @@ export function BulkApplyCapDrawer({
   const [targetType, setTargetType] = useState<BulkTargetType>('users_in_team');
   const [parentId, setParentId] = useState('');
   const [resetToInherited, setResetToInherited] = useState(false);
-  const [monthlyUsd, setMonthlyUsd] = useState('200');
-  const [monthlyUncapped, setMonthlyUncapped] = useState(false);
-  const [dailyCapMode, setDailyCapMode] = useState<BulkApplyDailyCapMode>('keep');
+  const [monthlyUsd, setMonthlyUsd] = useState('');
+  const [monthlyUncapped, setMonthlyUncapped] = useState(true);
+  const [dailyCapMode, setDailyCapMode] = useState<BulkApplyDailyCapMode>('set');
   const [dailyUsd, setDailyUsd] = useState('25');
   const [preview, setPreview] = useState<BulkApplyCapResponse | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -62,9 +62,9 @@ export function BulkApplyCapDrawer({
     setError(null);
     setPreview(null);
     setResetToInherited(initialResetToInherited);
-    setDailyCapMode('keep');
-    setMonthlyUncapped(false);
-    setMonthlyUsd('200');
+    setDailyCapMode('set');
+    setMonthlyUncapped(true);
+    setMonthlyUsd('');
     setDailyUsd('25');
 
     if (selectedUsers.length > 0) {
@@ -209,12 +209,16 @@ export function BulkApplyCapDrawer({
         variant: 'success',
         title: resetToInherited
           ? `Reset ${pluralize(res.updatedCount, 'person', 'people')} to inherited defaults`
-          : `Updated caps for ${pluralize(res.updatedCount, 'person', 'people')}`,
+          : `Updated allowances for ${pluralize(res.updatedCount, 'person', 'people')}`,
         description: resetToInherited
-          ? `Synced ${targetLabel} back to their company, unit, or team defaults.`
-          : monthlyUncapped
-            ? `Removed individual monthly caps across ${targetLabel}.`
-            : `Set monthly cap to ${formatDisplayCurrency(validated.monthlyNum, { decimals: 0 })} across ${targetLabel}.`,
+          ? `Synced ${targetLabel} back to their company, unit, or team daily defaults.`
+          : dailyCapMode === 'set' && validated.dailyNum !== null && validated.dailyNum !== undefined
+            ? `Set daily allowance to ${formatDisplayCurrency(validated.dailyNum, { decimals: 0 })}/day across ${targetLabel}.`
+            : dailyCapMode === 'remove'
+              ? `Removed daily caps across ${targetLabel}.`
+              : monthlyUncapped
+                ? `Removed optional monthly personal ceilings across ${targetLabel}.`
+                : `Set monthly personal ceiling to ${formatDisplayCurrency(validated.monthlyNum, { decimals: 0 })} across ${targetLabel}.`,
       });
       onApplied();
       onClose();
@@ -232,7 +236,7 @@ export function BulkApplyCapDrawer({
       open={open}
       onClose={onClose}
       title="Bulk edit user caps"
-      subtitle="Update or reset monthly and daily caps across multiple users. Preview affected accounts before applying."
+      subtitle="Update or reset daily allowances across multiple users. Preview affected accounts before applying."
       testId="bulk-apply-drawer"
       footer={
         <>
@@ -426,9 +430,9 @@ export function BulkApplyCapDrawer({
                   : 'border-line bg-card text-ink hover:bg-surface-hover',
               )}
             >
-              <p className="text-small font-semibold text-ink">Set custom caps</p>
+              <p className="text-small font-semibold text-ink">Set custom daily allowance</p>
               <p className="mt-0.5 text-caption text-mid">
-                Apply explicit monthly and daily caps as individual overrides.
+                Apply an individual daily allowance override to selected users.
               </p>
             </button>
             <button
@@ -460,64 +464,29 @@ export function BulkApplyCapDrawer({
             data-testid="bulk-reset-inherited-note"
             className="rounded-xl border border-line bg-paper/70 px-3.5 py-2.5 text-small text-mid"
           >
-            Each selected user will switch back to <strong className="font-semibold text-ink">Default</strong> inheritance and receive their team, unit, or company daily and monthly allowance automatically.
+            Each selected user will switch back to <strong className="font-semibold text-ink">Default</strong> inheritance and receive their team, unit, or company daily allowance automatically.
           </p>
         ) : (
           <>
-            <div>
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <label htmlFor="bulk-monthly" className="text-caption font-medium text-mid">
-                  Monthly cap (USD)
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
-                  <input
-                    type="checkbox"
-                    checked={monthlyUncapped}
-                    onChange={(e) => {
-                      setMonthlyUncapped(e.target.checked);
-                      setPreview(null);
-                    }}
-                    className="rounded border-line accent-plot"
-                  />
-                  Uncapped
-                </label>
-              </div>
-              <input
-                id="bulk-monthly"
-                type="number"
-                min="0"
-                step="1"
-                required={!monthlyUncapped}
-                disabled={monthlyUncapped}
-                value={monthlyUncapped ? '' : monthlyUsd}
-                placeholder={monthlyUncapped ? 'Use team and business unit caps only' : '200'}
-                onChange={(e) => {
-                  setMonthlyUsd(e.target.value);
-                  setPreview(null);
-                }}
-                className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
-              />
-            </div>
-
-            <div className="space-y-2.5 border-t border-line pt-4">
-              <span className="ledger-label">Daily cap</span>
+            <div className="space-y-2.5">
+              <span className="ledger-label">Daily allowance</span>
               <div
                 role="radiogroup"
-                aria-label="Daily cap action"
+                aria-label="Daily allowance action"
                 data-testid="bulk-daily-cap-mode"
                 className="grid grid-cols-1 gap-2 sm:grid-cols-3"
               >
                 {(
                   [
                     {
-                      id: 'keep' as BulkApplyDailyCapMode,
-                      label: 'Keep current',
-                      hint: 'Leave each person’s daily cap as is',
+                      id: 'set' as BulkApplyDailyCapMode,
+                      label: 'Set daily allowance',
+                      hint: 'Apply one daily limit to everyone',
                     },
                     {
-                      id: 'set' as BulkApplyDailyCapMode,
-                      label: 'Set daily cap',
-                      hint: 'Apply one daily limit to everyone',
+                      id: 'keep' as BulkApplyDailyCapMode,
+                      label: 'Keep current',
+                      hint: 'Leave each person’s daily limit as is',
                     },
                     {
                       id: 'remove' as BulkApplyDailyCapMode,
@@ -556,7 +525,7 @@ export function BulkApplyCapDrawer({
               {dailyCapMode === 'set' ? (
                 <div className="pt-1">
                   <label htmlFor="bulk-daily" className="ledger-label">
-                    Daily cap (USD)
+                    Daily allowance (USD)
                   </label>
                   <input
                     id="bulk-daily"
@@ -573,9 +542,64 @@ export function BulkApplyCapDrawer({
                     }}
                     className="ledger-input font-mono-tabular"
                   />
+                  <p className="ledger-hint">Resets at midnight. Set to $0 to pause new requests.</p>
                 </div>
               ) : null}
             </div>
+
+            <details
+              open={!monthlyUncapped}
+              data-testid="bulk-optional-monthly"
+              className="rounded-xl border border-line bg-paper/50 px-3.5 py-2.5"
+            >
+              <summary className="cursor-pointer select-none text-small font-medium text-mid hover:text-ink">
+                Optional monthly personal ceiling
+                {!monthlyUncapped && monthlyUsd ? (
+                  <span className="ml-2 font-mono-tabular text-caption text-plot">
+                    (${monthlyUsd}/mo)
+                  </span>
+                ) : (
+                  <span className="ml-2 text-caption text-muted">(Off by default)</span>
+                )}
+              </summary>
+              <div className="mt-3 space-y-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-small text-ink">
+                  <input
+                    type="checkbox"
+                    checked={!monthlyUncapped}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setMonthlyUncapped(!enabled);
+                      if (enabled && !monthlyUsd.trim()) setMonthlyUsd('200');
+                      setPreview(null);
+                    }}
+                    className="rounded border-line accent-plot"
+                  />
+                  Set a separate monthly personal ceiling
+                </label>
+                {!monthlyUncapped ? (
+                  <div>
+                    <label htmlFor="bulk-monthly" className="ledger-label">
+                      Monthly personal ceiling (USD)
+                    </label>
+                    <input
+                      id="bulk-monthly"
+                      type="number"
+                      min="0"
+                      step="1"
+                      required
+                      value={monthlyUsd}
+                      placeholder="200"
+                      onChange={(e) => {
+                        setMonthlyUsd(e.target.value);
+                        setPreview(null);
+                      }}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
+                ) : null}
+              </div>
+            </details>
           </>
         )}
 
@@ -610,25 +634,28 @@ export function BulkApplyCapDrawer({
                       {su.displayName}
                     </span>
                     <span className="font-mono-tabular text-mid">
-                      {su.currentMonthlyUncapped
-                        ? 'Uncapped'
-                        : formatDisplayCurrency(su.currentMonthlyUsdLimit, { decimals: 0 })}{' '}
-                      →{' '}
-                      <strong className="font-semibold text-ink">
-                        {!resetToInherited && monthlyUncapped
-                          ? 'Uncapped'
-                          : formatDisplayCurrency(su.nextMonthlyUsdLimit, { decimals: 0 })}
-                      </strong>
-                      {' · Daily: '}
+                      Daily:{' '}
                       {su.currentDailyUsdLimit === null
                         ? 'None'
-                        : formatDisplayCurrency(su.currentDailyUsdLimit, { decimals: 0 })}{' '}
+                        : `${formatDisplayCurrency(su.currentDailyUsdLimit, { decimals: 0 })}/d`}{' '}
                       →{' '}
                       <strong className="font-semibold text-ink">
                         {su.nextDailyUsdLimit === null
                           ? 'None'
-                          : formatDisplayCurrency(su.nextDailyUsdLimit, { decimals: 0 })}
+                          : `${formatDisplayCurrency(su.nextDailyUsdLimit, { decimals: 0 })}/d`}
                       </strong>
+                      {!resetToInherited && !monthlyUncapped ? (
+                        <>
+                          {' · Monthly: '}
+                          {su.currentMonthlyUncapped
+                            ? 'None'
+                            : formatDisplayCurrency(su.currentMonthlyUsdLimit, { decimals: 0 })}{' '}
+                          →{' '}
+                          <strong className="font-semibold text-ink">
+                            {formatDisplayCurrency(su.nextMonthlyUsdLimit, { decimals: 0 })}
+                          </strong>
+                        </>
+                      ) : null}
                     </span>
                   </li>
                 ))}

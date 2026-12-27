@@ -450,7 +450,7 @@ if mode == "CHECK_AND_RESERVE" then
   est_tokens = math.floor(est_tokens)
   local default_user_parallel = tonumber(ARGV[18])
   if default_user_parallel == nil then
-    default_user_parallel = 6
+    default_user_parallel = 12
   end
 
   local minute_bucket = math.floor(now_sec / 60)
@@ -853,14 +853,10 @@ return 0
  *   and merges live Redis spend written by LiteLLM `callbacks.py` into Control Plane readouts.
  * - Local Dev / Test mode: serialized atomic in-process inflight reservations + SQLite ledger.
  */
-const DAILY_TOPUP_MAX_WINDOW_MS = 86_400_000;
-
-type TopUpGrantWithGrantedAt = TopUpGrant & { grantedAt?: string };
-
 /**
- * Computes active top-up grants applicable to `user_daily`, capping each grant's daily boost
- * window at 24 hours from when it was granted so multi-day (e.g. 30-day) monthly grants
- * cannot multiply a user's daily cap across 31 days (especially when `monthlyUncapped = true`).
+ * Computes active top-up grants applicable to `user_daily`, honoring each grant's full
+ * approved `durationDays` (`expiresAt`) so multi-day personal daily boosts (e.g. +$25/day
+ * for 3 or 7 days) apply consistently every day until `expiresAt` in both Redis and UI.
  */
 export function computeDailyActiveTopup(
   policy: BudgetPolicy,
@@ -870,9 +866,7 @@ export function computeDailyActiveTopup(
   maxExpiresEpoch: number;
   grants: Array<{ amount_micro_usd: number; expires_epoch: number }>;
 } {
-  const updatedMs = policy.updatedAt ? Date.parse(policy.updatedAt) : Number.NaN;
-  const fallbackGrantedMs = Number.isFinite(updatedMs) ? updatedMs : nowMs;
-  const rawGrants = (policy.activeTopupGrants ?? []) as TopUpGrantWithGrantedAt[];
+  const rawGrants = policy.activeTopupGrants ?? [];
 
   if (rawGrants.length > 0) {
     const dailyGrants: Array<{ amount_micro_usd: number; expires_epoch: number }> = [];
@@ -882,11 +876,7 @@ export function computeDailyActiveTopup(
       if (!g || g.amountUsd <= 0) continue;
       const grantExpMs = Date.parse(g.expiresAt);
       if (!Number.isFinite(grantExpMs) || grantExpMs <= nowMs) continue;
-      const grantedMsRaw = g.grantedAt ? Date.parse(g.grantedAt) : Number.NaN;
-      const grantedMs = Number.isFinite(grantedMsRaw) ? grantedMsRaw : fallbackGrantedMs;
-      const effectiveDailyExpMs = Math.min(grantExpMs, grantedMs + DAILY_TOPUP_MAX_WINDOW_MS);
-      if (effectiveDailyExpMs <= nowMs) continue;
-      const expSec = Math.floor(effectiveDailyExpMs / 1000);
+      const expSec = Math.floor(grantExpMs / 1000);
       dailyGrants.push({
         amount_micro_usd: usdToMicroUsd(g.amountUsd),
         expires_epoch: expSec,
@@ -909,11 +899,7 @@ export function computeDailyActiveTopup(
   if (!Number.isFinite(legacyExpMs) || legacyExpMs <= nowMs) {
     return { sumUsd: 0, maxExpiresEpoch: 0, grants: [] };
   }
-  const effectiveDailyExpMs = Math.min(legacyExpMs, fallbackGrantedMs + DAILY_TOPUP_MAX_WINDOW_MS);
-  if (effectiveDailyExpMs <= nowMs) {
-    return { sumUsd: 0, maxExpiresEpoch: 0, grants: [] };
-  }
-  const expSec = Math.floor(effectiveDailyExpMs / 1000);
+  const expSec = Math.floor(legacyExpMs / 1000);
   return {
     sumUsd: legacySum,
     maxExpiresEpoch: expSec,

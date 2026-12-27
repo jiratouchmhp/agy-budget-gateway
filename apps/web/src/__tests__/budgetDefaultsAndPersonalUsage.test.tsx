@@ -402,7 +402,7 @@ describe('Developer Portal (/me) personal-only gauges, day-by-day hero, and non-
     expect(readSharedPoolNotice(me)).toBeNull();
   });
 
-  it('MyGauges renders 2 personal gauges with inheritance badge, daily reset, and safe daily pace (EN & TH)', () => {
+  it('MyGauges renders daily allowance gauge and informational month-to-date card with inheritance badge and reset (EN & TH)', () => {
     const me = makePortalMe();
     const limits = readMyLimits(me);
     const meta = resolvePersonalAllowanceMeta(me, 'UTC', 1);
@@ -419,9 +419,9 @@ describe('Developer Portal (/me) personal-only gauges, day-by-day hero, and non-
     expect(htmlEn).toContain('Company default');
     expect(htmlEn).toContain('$13 left');
     expect(htmlEn).toContain('Resets at midnight (UTC)');
+    expect(htmlEn).toContain('$75');
     expect(htmlEn).toContain('$125 left');
-    expect(htmlEn).toContain('~$12.50/day pace for 10 days left');
-    expect(htmlEn).toContain('Resets Jan 1');
+    expect(htmlEn).not.toContain('~$12.50/day pace for 10 days left');
 
     const htmlTh = renderToStaticMarkup(
       createElement(MyGauges, {
@@ -434,7 +434,7 @@ describe('Developer Portal (/me) personal-only gauges, day-by-day hero, and non-
     );
     expect(htmlTh).toContain('ค่าเริ่มต้นทีม');
     expect(htmlTh).toContain('รีเซ็ตเที่ยงคืน (Asia/Bangkok)');
-    expect(htmlTh).toContain('เฉลี่ยไม่เกิน $12.50/วัน (เหลือ 10 วัน)');
+    expect(htmlTh).toContain('$75');
   });
 
   it('MyOutlook suppresses shared-pool banner when healthy and shows non-dollar amber/red banner when constrained', () => {
@@ -534,8 +534,10 @@ describe('Developer Portal (/me) personal-only gauges, day-by-day hero, and non-
     expect(html).toContain('data-span="12"');
     expect(html).toContain('portal-days-stats');
     expect(html).toContain('$12 / $25');
+    expect(html).toContain('$13');
+    expect(html).toContain('$12.27');
     expect(html).toContain('13 of 14');
-    expect(html).toContain('$12.50/day');
+    expect(html).not.toContain('Safe daily pace');
 
     const chartOpts = buildMyDaysChartOptions({
       days,
@@ -547,7 +549,7 @@ describe('Developer Portal (/me) personal-only gauges, day-by-day hero, and non-
     const svgDrawing = buildColumnChartDrawing(chartOpts, 720, 216);
     const svgHtml = renderToStaticMarkup(createElement('svg', { width: 720, height: 216 }, svgDrawing.svg));
     expect(svgHtml).toContain('column-chart-reference-line');
-    expect(svgHtml).toContain('Daily cap $25');
+    expect(svgHtml).toContain('Daily allowance $25');
     expect(svgHtml).toContain('fill="var(--warn-fill)"');
     expect(svgHtml).toContain('fill="var(--bad-fill)"');
   });

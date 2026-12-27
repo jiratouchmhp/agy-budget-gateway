@@ -19,6 +19,7 @@ import {
   isLocalAuthMode,
   isStandaloneIdpProvider,
 } from '../config.js';
+import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.js';
 import {
   extractClientIp,
   getAppRateLimiter,
@@ -351,14 +352,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     });
     await services.repo.setUserPasswordHash(createdUser.userId, passwordHash);
 
-    const opsSettings = await services.repo.getOpsSettings();
-    const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
-      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
-      dailyUsdLimit: opsSettings.defaultUserDailyUsdLimit ?? 25,
-      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: 'self-serve-register',
-    });
-    await services.budgetEngine.syncPolicyToRedis(policy);
+    await applyInheritedAllowanceForUser(services, createdUser, 'self-serve-register');
     await services.budgetEngine.syncUserIdentityToRedis(createdUser);
 
     const token = await createSessionToken(createdUser, services.sessionSecret, {

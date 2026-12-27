@@ -9,12 +9,12 @@ import { Gauge, UserPlus } from 'lucide-react';
 import { getPaginatedUsers } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
-import { usedPercent, type DirectoryPerson } from '../budgets/budgetsUtils';
+import { formatCapMoney, personalCapPercent, type DirectoryPerson } from '../budgets/budgetsUtils';
 import { capColor } from '../ui/Bars';
 import { Card } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
-import { DonutChart, formatPercentWhole } from '../viz';
+import { DonutChart, formatMoney, formatPercentWhole } from '../viz';
 
 const STATUS_WORDS = { healthy: 'On track', alert: 'Near limit', downgraded: 'Downgraded', blocked: 'Limit reached' } as const;
 
@@ -46,30 +46,43 @@ export interface PeopleScope {
 
 function CapRing({ person, onSelect }: { person: DirectoryPerson; onSelect: (person: DirectoryPerson) => void }) {
   const status = resolvePersonBudgetStatus(person.effectiveStatus ?? person.status, person.status);
-  const uncapped = Boolean(person.monthlyUncapped || person.policy.monthlyUncapped);
-  const pct = uncapped ? 0 : usedPercent(person);
-  const color = capColor(pct, { warn: person.policy.alertPct1, cheaper: person.policy.downgradePct });
+  const hasDailyCap = person.dailyLimitUsd !== null && person.dailyLimitUsd !== undefined;
+  const pct = personalCapPercent(person);
+  const effectivePct = pct ?? 0;
+  const color = capColor(effectivePct, { warn: person.policy.alertPct1, cheaper: person.policy.downgradePct });
   return (
     <button
       type="button"
       data-testid={`people-ring-${person.userId}`}
-      title={person.email}
+      title={
+        hasDailyCap
+          ? `${person.email} · ${formatMoney(person.dailySpendUsd)} / ${formatCapMoney(person.dailyLimitUsd)} today`
+          : person.email
+      }
       onClick={() => onSelect(person)}
       className="group min-w-0 rounded-xl px-1 py-2 text-center transition-colors hover:bg-row-hover"
     >
       <span className="pointer-events-none mx-auto block w-[78px] transition-transform duration-200 group-hover:scale-105">
         <DonutChart
-          label={`${person.displayName}, share of cap used`}
+          label={`${person.displayName}, share of daily allowance used`}
           height={78}
           thickness={7}
           total={100}
           format={formatPercentWhole}
-          parts={[{ id: 'used', label: 'Used', value: Math.min(100, pct), color }]}
-          centre={<b className="text-body font-semibold text-ink">{uncapped ? 'Uncapped' : pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`}</b>}
+          parts={[{ id: 'used', label: 'Used', value: Math.min(100, effectivePct), color }]}
+          centre={
+            <b className="text-body font-semibold text-ink">
+              {pct === null ? 'No cap' : effectivePct > 0 && effectivePct < 1 ? '<1%' : `${Math.round(effectivePct)}%`}
+            </b>
+          }
         />
       </span>
       <span className="mt-2 block truncate text-small font-semibold text-ink">{person.displayName}</span>
-      <span className="block text-caption text-muted">{STATUS_WORDS[status]}</span>
+      <span className="block truncate font-mono-tabular text-caption text-muted">
+        {hasDailyCap
+          ? `${formatMoney(person.dailySpendUsd)} / ${formatCapMoney(person.dailyLimitUsd)} today`
+          : STATUS_WORDS[status]}
+      </span>
     </button>
   );
 }
@@ -113,9 +126,10 @@ export function NeedsALookCard({ scope, version, onSelect, onSeeAll, connectLink
   const look = data ? data.facets.alert + data.facets.downgraded + data.facets.blocked : 0;
   const shown = data
     ? data.items.filter((p) => {
+        const hasDaily = p.dailyLimitUsd !== null && p.dailyLimitUsd !== undefined;
         const uncapped = Boolean(p.monthlyUncapped || p.policy.monthlyUncapped);
         const st = resolvePersonBudgetStatus(p.effectiveStatus ?? p.status, p.status);
-        return !uncapped || st !== 'healthy';
+        return hasDaily || !uncapped || st !== 'healthy';
       })
     : [];
   const gridCols =
@@ -132,9 +146,9 @@ export function NeedsALookCard({ scope, version, onSelect, onSeeAll, connectLink
       wide
       icon={Gauge}
       tone={look > 0 ? 'warn' : 'good'}
-      title="Users near limit"
+      title="Users near daily limit"
       finding={data ? describePeopleNeedingALook(data.facets) : null}
-      info="Active users who have used the most of their personal cap this month. Select one to edit their cap."
+      info="Active users closest to their daily allowance today. Select a person to edit their allowance."
       testId="people-needs-look"
       action={
         look > 4 ? (

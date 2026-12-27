@@ -759,6 +759,12 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       ? ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer']
       : ['org_admin'];
   }
+  // Live budget cap & active block monitor
+  if (pathname === '/api/v1/budgets/cap-status') {
+    return m === 'GET' || m === 'HEAD'
+      ? ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer']
+      : ['org_admin'];
+  }
   // Unified Model Routing & Failover Rules
   if (pathname === '/api/v1/models/routing-rules') {
     return m === 'GET' || m === 'HEAD'

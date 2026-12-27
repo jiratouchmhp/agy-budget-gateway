@@ -469,7 +469,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.2.1',
+            '1.2.2',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -819,7 +819,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.2.1');
+      assert.equal(result.version, '1.2.2');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -909,7 +909,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.2.1"'));
+      assert.ok(inspected.manifest.includes('Version="1.2.2"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -918,7 +918,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.2.1');
+      assert.equal(inspected.pkg.version, '1.2.2');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -2955,7 +2955,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         },
       };
 
-      // Detailed + active tok/s within 30s
+      // Detailed + active tok/s within 30s (Daily-first headline!)
       const detailed = ext.formatStatusBarPresentation({
         state: 'connected',
         creds,
@@ -2964,10 +2964,11 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'detailed',
         nowMs,
       });
-      assert.equal(detailed.text, '$(pulse) AGY $2.27/$200 (1.1%) · 72 tok/s');
+      assert.equal(detailed.text, '$(pulse) AGY $0.42/$25 (1.7%) · 72 tok/s');
       assert.equal(detailed.backgroundColorId, null);
       assert.equal(detailed.command, 'agyConnect.openUsageMonitor');
       assert.ok(detailed.tooltipMarkdown.includes('**Daily:**'));
+      assert.ok(detailed.tooltipMarkdown.includes('Resets in'));
       assert.ok(detailed.tooltipMarkdown.includes('**Monthly:**'));
       assert.equal(
         detailed.tooltipMarkdown.includes('**Team Pool:**'),
@@ -3012,7 +3013,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'detailed',
         nowMs,
       });
-      assert.equal(detailedQuiet.text, '$(pulse) AGY $2.27/$200 (1.1%)');
+      assert.equal(detailedQuiet.text, '$(pulse) AGY $0.42/$25 (1.7%)');
 
       // Compact & Minimal formats
       const compact = ext.formatStatusBarPresentation({
@@ -3023,7 +3024,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'compact',
         nowMs,
       });
-      assert.equal(compact.text, '$(pulse) AGY $2.27 (1.1%)');
+      assert.equal(compact.text, '$(pulse) AGY $0.42 (1.7%)');
 
       const minimal = ext.formatStatusBarPresentation({
         state: 'connected',
@@ -3033,12 +3034,12 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'minimal',
         nowMs,
       });
-      assert.equal(minimal.text, '$(pulse) AGY 1.1%');
+      assert.equal(minimal.text, '$(pulse) AGY 1.7%');
 
-      // >= 85% warning background
+      // >= 85% warning background (daily cap)
       const warnCloud = makeSampleCloudUsage();
-      warnCloud.limits.monthly.spendUsd = 176;
-      warnCloud.limits.monthly.utilizationPct = 88.0;
+      warnCloud.limits.daily.spendUsd = 22.0;
+      warnCloud.limits.daily.utilizationPct = 88.0;
       const warnPres = ext.formatStatusBarPresentation({
         state: 'connected',
         creds,
@@ -3047,14 +3048,14 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'detailed',
         nowMs,
       });
-      assert.equal(warnPres.text, '$(warning) AGY $176.00/$200 (88.0%)');
+      assert.equal(warnPres.text, '$(warning) AGY $22.00/$25 (88%)');
       assert.equal(warnPres.backgroundColorId, 'statusBarItem.warningBackground');
 
-      // 100% blocked error background
+      // 100% blocked error background (daily cap reached)
       const blockCloud = makeSampleCloudUsage();
-      blockCloud.limits.monthly.spendUsd = 200;
-      blockCloud.limits.monthly.utilizationPct = 100;
-      blockCloud.limits.monthly.status = 'blocked';
+      blockCloud.limits.daily.spendUsd = 25;
+      blockCloud.limits.daily.utilizationPct = 100;
+      blockCloud.limits.daily.status = 'blocked';
       const blockPres = ext.formatStatusBarPresentation({
         state: 'connected',
         creds,
@@ -3068,7 +3069,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'detailed',
         nowMs,
       });
-      assert.equal(blockPres.text, '$(error) AGY $200.00/$200 (100%)');
+      assert.equal(blockPres.text, '$(error) AGY $25.00/$25 (100%)');
       assert.equal(blockPres.backgroundColorId, 'statusBarItem.errorBackground');
 
       // Disconnected & Re-enroll click commands
@@ -3292,7 +3293,10 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
       // Refresh reads from standalone Go daemon via /_agy_connect/usage?refresh=1
       await registeredCommands.get('agyConnect.refreshUsage')();
       assert.equal(daemonUsageHits, 1);
-      assert.ok(statusBar.text.startsWith('$(warning) AGY $184.00/$200 (92.0%)'));
+      assert.ok(
+        statusBar.text.startsWith('$(warning) AGY $0.42/$25 (1.7%)'),
+        `Expected daily-first warning status bar, got ${statusBar.text}`,
+      );
       assert.equal(statusBar.backgroundColor.id, 'statusBarItem.warningBackground');
       assert.equal(warnings.length, 1, 'Expected 90% threshold alert toast on first crossing');
       assert.deepEqual(warnings[0].items, ['Open Usage Monitor', 'Request Top-Up']);
@@ -3537,6 +3541,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         scopeType: 'team',
         requestedUsd: 50,
         durationDays: 14,
+        targetPeriod: 'monthly',
         justification: 'Quarterly model evaluation benchmark',
       });
 
@@ -3579,6 +3584,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         scopeType: 'user',
         requestedUsd: 25,
         durationDays: 7,
+        targetPeriod: 'daily',
         justification: 'Sprint release integration testing burst',
       });
       assert.equal(errorMessages.length, 0);
@@ -4413,6 +4419,7 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
         scopeType: 'bu',
         requestedUsd: 75,
         durationDays: 14,
+        targetPeriod: 'monthly',
         justification: 'Urgent production benchmark run',
       });
 
@@ -8616,19 +8623,20 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
     assert.ok(html.includes('dn-thinking'));
     assert.ok(html.includes('@keyframes agy-dn-kf-0'));
 
-    // 2-column Personal Allowance radial gauges ONLY (Today + This month; zero Team/BU dollar caps)
+    // Daily-first Personal Allowance: Today radial gauge + compact informational "This month" pill (no monthly ring when uncapped)
     assert.ok(html.includes('budget-grid'));
     const gaugeTileMatches = html.match(/class="gauge-tile /g) || [];
-    assert.equal(gaugeTileMatches.length, 2, 'Must render only Today and This month personal gauges');
+    assert.equal(gaugeTileMatches.length, 1, 'Must render only Today gauge when monthly is uncapped');
     assert.ok(html.includes('<span class="gauge-title">Today</span>'));
-    assert.ok(html.includes('<span class="gauge-title">This month</span>'));
+    assert.ok(html.includes('data-mtd-info="true"'));
+    assert.ok(html.includes('This month:'));
+    assert.ok(html.includes('No personal monthly cap'));
     assert.equal(html.includes('<span class="gauge-title">Team</span>'), false);
     assert.equal(html.includes('<span class="gauge-title">Org unit</span>'), false);
     assert.equal(html.includes('$420.50'), false);
     assert.equal(html.includes('$2K'), false);
     assert.ok(html.includes('gauge-arc-danger'));
-    assert.ok(html.includes('gauge-arc-uncapped'));
-    assert.ok(html.includes('>∞<'));
+    assert.equal(html.includes('>∞<'), false, 'Uncapped monthly must not render a competing ∞ quota ring');
     assert.ok(html.includes('Resets in 19h 0m'));
     assert.ok(html.includes('19h left'));
 
@@ -8925,9 +8933,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.2.1, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.2.2, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.2.1');
+    assert.equal(pkg.version, '1.2.2');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -9540,7 +9548,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.2.2',
+            version: '1.2.3',
           }),
           'utf8',
         ),
@@ -9551,7 +9559,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             requirePinnedHost: true,
             trustedBrokerHosts: ['127.0.0.1'],
-            extensionBuildHash: 'build_122_verified',
+            extensionBuildHash: 'build_123_verified',
           }),
           'utf8',
         ),
@@ -9568,9 +9576,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.2.2',
-              extensionBuildHash: 'build_122_verified',
-              minClientVersion: '1.2.1',
+              extensionVersion: '1.2.3',
+              extensionBuildHash: 'build_123_verified',
+              minClientVersion: '1.2.2',
               vsixSha256,
               artifacts: [
                 {
@@ -9589,13 +9597,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.2.2',
+          'X-AGY-Min-Client-Version': '1.2.3',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.2.2 required',
-            minClientVersion: '1.2.2',
+            error: 'Upgrade to v1.2.3 required',
+            minClientVersion: '1.2.3',
           }),
         );
         return;
@@ -9645,7 +9653,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.2.2');
+      assert.equal(updater.getState().installedVersion, '1.2.3');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -9653,7 +9661,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.2.2');
+      assert.equal(installedNotifications[0].version, '1.2.3');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -9786,7 +9794,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.2'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.3'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
@@ -9799,7 +9807,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('Antigravity Connect v1.2.2 installed. Reload window to activate.') &&
+              t.msg.includes('Antigravity Connect v1.2.3 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -9811,9 +9819,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.2.2',
-          extensionBuildHash: 'build_122_verified',
-          minClientVersion: '1.2.2',
+          extensionVersion: '1.2.3',
+          extensionBuildHash: 'build_123_verified',
+          minClientVersion: '1.2.3',
           vsixSha256,
           artifacts: [
             {
@@ -9864,7 +9872,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.2');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.3');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
@@ -10812,6 +10820,423 @@ describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-
       await new Promise((resolve) => stubBroker.close(resolve));
       fs.rmSync(homeDir, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 18. Phase 5 (v1.2.2): Daily-First Quota, Honest Block Reasons & Sticky Red Bar Fix
+// ---------------------------------------------------------------------------
+describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & honest block display', () => {
+  it('renders daily-first status bar ($0.00/$25, $4.20/$25 (17%)), falls back to monthly only when daily unavailable & monthly capped, and drops inflated stale local headers after fresher /me/usage sync', () => {
+    const origLoad = Module._load;
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
+      window: {},
+      commands: {},
+      env: {},
+      Uri: { parse: (s) => s },
+    };
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+
+      const nowMs = Date.parse('2026-12-18T10:00:00.000Z');
+      const creds = { deviceId: 'dev-p5', userEmail: 'dev@acme.example', teamName: 'Core' };
+
+      // 1. $0.00/$25 daily allowance with uncapped monthly -> clean "AGY $0.00/$25" + informational MTD in tooltip
+      const zeroDailyCloud = makeSampleCloudUsage();
+      zeroDailyCloud.limits.daily.spendUsd = 0;
+      zeroDailyCloud.limits.daily.limitUsd = 25;
+      zeroDailyCloud.limits.daily.utilizationPct = 0;
+      zeroDailyCloud.limits.daily.remainingPct = 100;
+      zeroDailyCloud.limits.monthly.spendUsd = 1.35;
+      zeroDailyCloud.limits.monthly.uncapped = true;
+      zeroDailyCloud.limits.monthly.limitUsd = null;
+      zeroDailyCloud.syncedAt = '2026-12-18T10:00:00.000Z';
+
+      const zeroPres = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: {
+          ok: true,
+          source: 'cloud+local',
+          cloud: zeroDailyCloud,
+          lastCloudSyncAt: '2026-12-18T10:00:00.000Z',
+          localSession: {
+            // Stale inflated header ($3.38) from earlier call MUST NOT override fresher cloud ($1.35)!
+            lastHeaderAt: '2026-12-18T09:59:50.000Z',
+            lastHeaderSpendUsd: 3.38,
+            lastHeaderDailySpendUsd: 2.03,
+            lastHeaderDailyLimitUsd: 25,
+          },
+        },
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(zeroPres.text, '$(pulse) AGY $0.00/$25');
+      assert.equal(zeroPres.backgroundColorId, null);
+      assert.ok(zeroPres.tooltipMarkdown.includes('$1.35 (no personal monthly cap)'));
+      assert.equal(zeroPres.tooltipMarkdown.includes('$3.38'), false, 'Stale header spend must not pin over fresher cloud sync');
+      assert.ok(zeroPres.tooltipMarkdown.includes('Resets in 14h 0m'));
+
+      // 2. $4.20/$25 (17%) daily allowance
+      const activeDailyCloud = makeSampleCloudUsage();
+      activeDailyCloud.limits.daily.spendUsd = 4.2;
+      activeDailyCloud.limits.daily.limitUsd = 25;
+      activeDailyCloud.limits.daily.utilizationPct = 16.8;
+      activeDailyCloud.limits.monthly.uncapped = true;
+      activeDailyCloud.limits.monthly.limitUsd = null;
+      const activePres = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: { ok: true, source: 'cloud+local', cloud: activeDailyCloud, localSession: {} },
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(activePres.text, '$(pulse) AGY $4.20/$25 (17%)');
+
+      // 3. Live X-AGY-User-Daily-Spend-Usd & X-AGY-User-Daily-Limit-Usd overlay when newer than cloud sync
+      const liveDailyHdrPres = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: {
+          ok: true,
+          source: 'cloud+local',
+          cloud: zeroDailyCloud,
+          lastCloudSyncAt: '2026-12-18T09:59:00.000Z',
+          localSession: {
+            lastHeaderAt: '2026-12-18T09:59:55.000Z',
+            lastHeaderDailySpendUsd: 4.2,
+            lastHeaderDailyLimitUsd: 25,
+            lastHeaderDailyPct: 16.8,
+          },
+        },
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(liveDailyHdrPres.text, '$(pulse) AGY $4.20/$25 (17%)');
+
+      // 4. Fallback to monthly quota ONLY when daily is unavailable AND monthly is explicitly capped
+      const monthlyFallbackCloud = makeSampleCloudUsage();
+      delete monthlyFallbackCloud.limits.daily;
+      monthlyFallbackCloud.limits.monthly.uncapped = false;
+      monthlyFallbackCloud.limits.monthly.spendUsd = 2.27;
+      monthlyFallbackCloud.limits.monthly.limitUsd = 200;
+      monthlyFallbackCloud.limits.monthly.utilizationPct = 1.1;
+      const monthlyFallbackPres = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: { ok: true, source: 'cloud+local', cloud: monthlyFallbackCloud, localSession: {} },
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(monthlyFallbackPres.text, '$(pulse) AGY $2.27/$200 (1.1%)');
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+    }
+  });
+
+  it('parses rejection headers, shows amber auto-clearing warning for transient 429 concurrency limits (never red / never 100% ThresholdAlert), and clears sticky blocked on fresher healthy /me/usage sync', async () => {
+    const parsed = usageTracker.parseBudgetHeaders({
+      'x-agy-budget-action': 'blocked',
+      'x-agy-error-code': 'RATE_LIMIT_CONCURRENCY',
+      'x-agy-block-category': 'rate_limit',
+      'x-agy-triggered-scope': 'user_monthly',
+      'retry-after': '5',
+      'x-agy-user-daily-spend-usd': '4.2000',
+      'x-agy-user-daily-limit-usd': '25.00',
+      'x-agy-user-daily-pct': '16.8',
+    });
+    assert.equal(parsed.errorCode, 'RATE_LIMIT_CONCURRENCY');
+    assert.equal(parsed.blockCategory, 'rate_limit');
+    assert.equal(parsed.triggeredScope, 'user_monthly');
+    assert.equal(parsed.retryAfterSec, 5);
+    assert.equal(parsed.userDailySpendUsd, 4.2);
+    assert.equal(parsed.userDailyLimitUsd, 25);
+    assert.equal(parsed.userDailyUncapped, false);
+
+    // Track a transient 429 concurrency limit in createUsageTracker with short auto-clear TTL
+    let fakeNowMs = Date.parse('2026-12-18T10:00:00.000Z');
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const healthyCloud = makeSampleCloudUsage();
+    healthyCloud.limits.daily.spendUsd = 0;
+    healthyCloud.limits.daily.status = 'healthy';
+    healthyCloud.limits.monthly.uncapped = true;
+    healthyCloud.limits.monthly.limitUsd = null;
+    healthyCloud.limits.monthly.status = 'healthy';
+    healthyCloud.syncedAt = '2026-12-18T10:00:05.000Z';
+
+    const tracker = usageTracker.createUsageTracker({
+      getAccessToken: async () => 'agy_bt_phase5_tok',
+      getAuthContext: () => ({
+        brokerUrl: 'https://broker.acme.example/agy-broker',
+        privateJwk: kp.privateJwk,
+        publicJwk: kp.publicJwk,
+      }),
+      fetchJson: async () => ({ statusCode: 200, json: healthyCloud }),
+      nowFn: () => fakeNowMs,
+      debounceMs: 60_000,
+      rateLimitTtlMs: 40,
+    });
+
+    const rlTap = tracker.createStreamTap({
+      requestedModel: 'gemini-4-neon',
+      startedAtMs: fakeNowMs,
+      statusCode: 429,
+      responseHeaders: {
+        'x-agy-budget-action': 'blocked',
+        'x-agy-error-code': 'RATE_LIMIT_CONCURRENCY',
+        'x-agy-block-category': 'rate_limit',
+        'x-agy-triggered-scope': 'user_monthly',
+        'retry-after': '5',
+        'x-agy-user-spend-usd': '3.3800',
+        'x-agy-user-limit-usd': '200.00',
+        'x-agy-user-pct': '1.7',
+        'x-agy-user-daily-spend-usd': '0.0000',
+        'x-agy-user-daily-limit-usd': '25.00',
+        'x-agy-user-daily-pct': '0.0',
+      },
+    });
+    const rlRecord = rlTap.onEnd();
+    assert.equal(rlRecord.errorCode, 'RATE_LIMIT_CONCURRENCY');
+    assert.equal(rlRecord.blockCategory, 'rate_limit');
+    assert.ok(rlRecord.blockReasonLabel.includes('Too many parallel calls'));
+
+    const rlSnap = tracker.getSnapshot();
+    assert.equal(rlSnap.localSession.lastBudgetAction, 'rate_limited');
+    assert.equal(rlSnap.localSession.lastBlockCategory, 'rate_limit');
+    assert.equal(rlSnap.localSession.lastRetryAfterSec, 5);
+
+    // ThresholdAlertEvaluator MUST NOT force utilizationPct = 100 on user_monthly for transient 429!
+    const evaluator = new usageTracker.ThresholdAlertEvaluator({ nowFn: () => fakeNowMs });
+    assert.equal(
+      evaluator.evaluate(rlSnap),
+      null,
+      'Transient 429 concurrency limit must never fire a 100% budget alert',
+    );
+
+    // Status bar shows temporary AMBER warning during 15s window and auto-clears after 15s
+    const origLoad = Module._load;
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
+      window: {},
+      commands: {},
+      env: {},
+      Uri: { parse: (s) => s },
+    };
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+      const creds = { deviceId: 'dev-rl', userEmail: 'dev@acme.example' };
+
+      const duringRl = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: rlSnap,
+        nowMs: fakeNowMs + 3_000,
+      });
+      assert.equal(duringRl.text, '$(warning) AGY Rate limited · retry 5s');
+      assert.equal(duringRl.backgroundColorId, 'statusBarItem.warningBackground');
+
+      // After 15s elapses, status bar auto-clears back to healthy daily allowance!
+      const after15s = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: rlSnap,
+        nowMs: fakeNowMs + 16_000,
+      });
+      assert.equal(after15s.text, '$(pulse) AGY $0.00/$25');
+      assert.equal(after15s.backgroundColorId, null);
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+    }
+
+    // Live timer in usageTracker also auto-clears rate_limited state
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(tracker.getSnapshot().localSession.lastBudgetAction, 'allowed');
+
+    // Now test sticky `blocked` from genuine BUDGET_EXCEEDED clearing on a newer healthy /me/usage sync!
+    const budgetTap = tracker.createStreamTap({
+      requestedModel: 'gemini-4-neon',
+      startedAtMs: fakeNowMs,
+      statusCode: 429,
+      responseHeaders: {
+        'x-agy-budget-action': 'blocked',
+        'x-agy-error-code': 'BUDGET_EXCEEDED',
+        'x-agy-block-category': 'budget',
+        'x-agy-triggered-scope': 'user_daily',
+      },
+    });
+    budgetTap.onEnd();
+    assert.equal(tracker.getSnapshot().localSession.lastBudgetAction, 'blocked');
+
+    // Advance clock by 5s and sync healthy cloud -> sticky blocked MUST clear!
+    fakeNowMs += 5_000;
+    const syncedSnap = await tracker.refreshCloud({ force: true });
+    assert.equal(syncedSnap.localSession.lastBudgetAction, 'allowed');
+    assert.equal(syncedSnap.localSession.lastErrorCode, null);
+    tracker.stop();
+  });
+
+  it('hides monthly quota ring when uncapped: true, preserves block metadata through sanitizeCloudUsageResponse + mergeRecentCalls, and displays crisp human block reasons in Latest activity & Activity drawer', () => {
+    const rawCloud = makeSampleCloudUsage();
+    rawCloud.limits.daily.spendUsd = 0;
+    rawCloud.limits.daily.limitUsd = 25;
+    rawCloud.limits.daily.utilizationPct = 0;
+    rawCloud.limits.daily.remainingPct = 100;
+    rawCloud.limits.monthly.spendUsd = 1.35;
+    rawCloud.limits.monthly.uncapped = true;
+    rawCloud.limits.monthly.limitUsd = null;
+    rawCloud.recentRequests = [
+      {
+        requestId: 'blk-daily',
+        timestamp: '2026-12-18T09:59:00.000Z',
+        requestedModel: 'gemini-4-neon',
+        servedModel: 'gemini-4-neon',
+        servedDisplayName: 'Gemini 4 Neon',
+        provider: 'google',
+        budgetAction: 'blocked',
+        errorCode: 'BUDGET_EXCEEDED',
+        triggeredScope: 'user_daily',
+        httpStatus: 429,
+        blockCategory: 'budget',
+        blockReasonLabel: 'Daily allowance reached',
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        costUsd: 0,
+        latencyMs: 12,
+        tokensPerSec: 0,
+      },
+      {
+        requestId: 'blk-concurrency',
+        timestamp: '2026-12-18T09:58:00.000Z',
+        requestedModel: 'claude-opus-5-6',
+        servedModel: 'claude-opus-5-6',
+        servedDisplayName: 'Claude Opus 5.6',
+        provider: 'anthropic',
+        budgetAction: 'blocked',
+        errorCode: 'RATE_LIMIT_CONCURRENCY',
+        triggeredScope: 'user_monthly',
+        httpStatus: 429,
+        blockCategory: 'rate_limit',
+        blockReasonLabel: 'Too many parallel calls (retry in 5s)',
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        costUsd: 0,
+        latencyMs: 9,
+        tokensPerSec: 0,
+      },
+      {
+        requestId: 'blk-armor',
+        timestamp: '2026-12-18T09:57:00.000Z',
+        requestedModel: 'gemini-4-neon',
+        servedModel: 'gemini-4-neon',
+        budgetAction: 'blocked',
+        errorCode: 'MODEL_ARMOR_PROMPT_BLOCKED',
+        triggeredScope: 'model_armor',
+        httpStatus: 400,
+        blockCategory: 'guardrail',
+        blockReasonLabel: 'Blocked by Model Armor',
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        costUsd: 0,
+        latencyMs: 18,
+        tokensPerSec: 0,
+      },
+      {
+        requestId: 'blk-model',
+        timestamp: '2026-12-18T09:56:00.000Z',
+        requestedModel: 'gpt-6-2-sol',
+        servedModel: 'gpt-6-2-sol',
+        budgetAction: 'blocked',
+        errorCode: 'MODEL_NOT_ALLOWED',
+        triggeredScope: 'model_policy',
+        httpStatus: 403,
+        blockCategory: 'model_policy',
+        blockReasonLabel: 'Model not allowed',
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        costUsd: 0,
+        latencyMs: 5,
+        tokensPerSec: 0,
+      },
+    ];
+
+    const sanitized = usageTracker.sanitizeCloudUsageResponse(rawCloud);
+    assert.equal(sanitized.recentRequests.length, 4);
+    assert.equal(sanitized.recentRequests[0].errorCode, 'BUDGET_EXCEEDED');
+    assert.equal(sanitized.recentRequests[0].triggeredScope, 'user_daily');
+    assert.equal(sanitized.recentRequests[0].blockCategory, 'budget');
+    assert.equal(sanitized.recentRequests[0].blockReasonLabel, 'Daily allowance reached');
+    assert.equal(sanitized.recentRequests[1].errorCode, 'RATE_LIMIT_CONCURRENCY');
+    assert.equal(sanitized.recentRequests[1].blockCategory, 'rate_limit');
+
+    const snap = { ok: true, source: 'cloud+local', cloud: sanitized, localSession: {} };
+    const merged = usageWebview.mergeRecentCalls(snap, 10);
+    assert.equal(merged[0].errorCode, 'BUDGET_EXCEEDED');
+    assert.equal(merged[0].triggeredScope, 'user_daily');
+    assert.equal(merged[0].blockCategory, 'budget');
+    assert.equal(merged[0].blockReasonLabel, 'Daily allowance reached');
+    assert.equal(merged[1].blockCategory, 'rate_limit');
+    assert.equal(merged[2].errorCode, 'MODEL_ARMOR_PROMPT_BLOCKED');
+    assert.equal(merged[3].errorCode, 'MODEL_NOT_ALLOWED');
+
+    const html = usageWebview.renderUsageWebviewHtml(snap, {
+      nonce: 'Phase5WebviewNonce',
+      state: { connected: true, period: 'today', nowMs: Date.parse('2026-12-18T10:00:00.000Z') },
+    });
+
+    // Strict nonce-only CSP
+    assert.equal(/\sstyle\s*=/i.test(html), false);
+    assert.equal(/\son[a-z]+\s*=/i.test(html), false);
+
+    // Personal allowance: 1 Daily gauge card + informational MTD strip (NO monthly quota ring!)
+    const gaugeCount = (html.match(/class="gauge-tile /g) || []).length;
+    assert.equal(gaugeCount, 1);
+    assert.ok(html.includes('Personal allowance'));
+    assert.ok(html.includes('$0.00 / $25'));
+    assert.ok(html.includes('This month:'));
+    assert.ok(html.includes('$1.35'));
+    assert.ok(html.includes('No personal monthly cap'));
+    assert.equal(html.includes('$1.35 / $200'), false);
+
+    // Crisp human block reason badges & details instead of bare "Blocked · 0 · 0% cache · $0.00"
+    assert.ok(html.includes('Daily cap reached'));
+    assert.ok(html.includes('Too many parallel calls'));
+    assert.ok(html.includes('badge-ratelimit'));
+    assert.ok(html.includes('Model Armor'));
+    assert.ok(html.includes('Model not allowed'));
+    assert.ok(html.includes('RATE_LIMIT_CONCURRENCY'));
+    assert.equal(html.includes('0 · 0% cache · $0.00'), false, 'Blocked rows must show real reason instead of bare zero-token metadata');
   });
 });
 

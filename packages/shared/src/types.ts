@@ -5,11 +5,22 @@
  */
 
 import type {
+  BlockCategory,
+  FormatBlockReasonInput,
+  FormattedBlockReason,
+} from './blockReason.js';
+import type {
   AllowanceSource,
   EffectiveAllowanceSource,
 } from './memberAllowance.js';
 import type { EffortLevel } from './modelEffort.js';
 import type { RolePermissionMatrixEntry } from './rbac.js';
+
+export type {
+  BlockCategory,
+  FormatBlockReasonInput,
+  FormattedBlockReason,
+} from './blockReason.js';
 
 export type {
   AllowanceSource,
@@ -130,6 +141,8 @@ export type EnforcementScope =
   | 'org_monthly';
 
 export type TopUpScopeType = 'user' | 'team' | 'bu';
+
+export type TopUpTargetPeriod = 'daily' | 'monthly';
 
 export type BudgetStatus = 'healthy' | 'alert' | 'downgraded' | 'blocked';
 
@@ -1516,6 +1529,8 @@ export interface OpsSettings {
   topupBuAdminThresholdUsd?: number | null;
   /** Optional USD threshold above which top-up requests escalate to an Org Admin. */
   topupOrgAdminThresholdUsd?: number | null;
+  /** When true (default), org_admin users may approve their own pending top-up requests (recorded with explicit audit metadata). */
+  allowOrgAdminSelfApproval?: boolean;
   /** Optional minimum required Antigravity / agy-connect client semver (null = disabled). */
   minClientVersion?: string | null;
   /** Custom fiscal billing cycle start day of month (1..28, default 1). */
@@ -1574,6 +1589,7 @@ export interface UpdateOpsSettingsInput {
   topupAutoApproveMaxUsd?: number | null;
   topupBuAdminThresholdUsd?: number | null;
   topupOrgAdminThresholdUsd?: number | null;
+  allowOrgAdminSelfApproval?: boolean;
   minClientVersion?: string | null;
   billingCycleStartDay?: number;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
@@ -1597,6 +1613,8 @@ export interface TopUpRequest {
   /** The amount granted, when the approver chose another amount than the one asked for. */
   approvedUsd?: number | null;
   durationDays: number;
+  /** Whether a personal top-up boosts daily allowance ('daily') or a monthly pool/ceiling ('monthly'). */
+  targetPeriod?: TopUpTargetPeriod;
   justification: string;
   status: TopUpStatus;
   approverEmail: string | null;
@@ -1605,6 +1623,10 @@ export interface TopUpRequest {
   expiresAt: string | null;
   /** Server-evaluated authorization flag indicating whether the signed-in actor can decide this request. */
   canDecide?: boolean;
+  /** True when the signed-in requester may withdraw this pending request directly. */
+  canWithdraw?: boolean;
+  /** True when an org_admin is deciding their own request under the audited admin self-approval policy. */
+  selfAdminOverride?: boolean;
   /** Live spend & cap context of the target scope when viewing pending approvals. */
   scopeMonthlySpendUsd?: number;
   scopeEffectiveLimitUsd?: number;
@@ -1618,6 +1640,7 @@ export interface CreateTopUpInput {
   scopeId: string;
   requestedUsd: number;
   durationDays?: number;
+  targetPeriod?: TopUpTargetPeriod;
   justification: string;
 }
 
@@ -1634,6 +1657,7 @@ export interface EmergencyTopUpInput {
   scopeId: string;
   amountUsd: number;
   durationDays?: number;
+  targetPeriod?: TopUpTargetPeriod;
   reason?: string;
   operatorEmail?: string;
 }
@@ -2991,6 +3015,7 @@ export interface BootstrapBusinessUnitSpec {
 
 export interface BootstrapDefaultUserPolicy {
   monthlyUsdLimit: number;
+  monthlyUncapped?: boolean;
   dailyUsdLimit: number | null;
   alertPct1: number;
   alertPct2: number;
@@ -3004,6 +3029,7 @@ export interface BootstrapInitialAdmin {
   teamId?: string;
   role?: UserRole;
   monthlyUsdLimit?: number;
+  monthlyUncapped?: boolean;
   dailyUsdLimit?: number | null;
 }
 
@@ -4762,6 +4788,11 @@ export interface BrokerRecentRequestItem {
   requestedDisplayName?: string;
   provider?: ModelProvider;
   budgetAction: BrokerBudgetAction;
+  errorCode?: string | null;
+  triggeredScope?: string | null;
+  httpStatus?: number | null;
+  blockCategory?: BlockCategory | null;
+  blockReasonLabel?: string | null;
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
@@ -4780,6 +4811,7 @@ export interface BrokerTopUpRequestInput {
   scopeId?: string;
   requestedUsd: number;
   durationDays?: number;
+  targetPeriod?: TopUpTargetPeriod;
   justification: string;
 }
 
@@ -6057,4 +6089,73 @@ export interface ToolDeepDiveDiagnosticsResponse {
   languageUsage: LanguageUsageRow[];
   terminationReasons: TerminationReasonRow[];
   modelToolMatrix: ModelToolMatrixCell[];
+}
+
+// ---------------------------------------------------------------------------
+// Live Cap-Status Monitor (`GET /api/v1/budgets/cap-status`)
+// ---------------------------------------------------------------------------
+
+export interface LiveCapUserEntry {
+  userId: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  buId: string;
+  buName: string;
+  teamId: string;
+  teamName: string;
+  status: BudgetStatus;
+  effectiveStatus: BudgetStatus;
+  limitingScope: EnforcementScope | null;
+  dailySpendUsd: number;
+  dailyInflightUsd: number;
+  dailyLimitUsd: number | null;
+  dailyUtilizationPct: number | null;
+  monthlySpendUsd: number;
+  monthlyLimitUsd: number;
+  monthlyUncapped: boolean;
+  monthlyUtilizationPct: number;
+  activeTopupUsd: number;
+  topupExpiresAt: string | null;
+  lastBlockAt: string | null;
+  lastBlockErrorCode: string | null;
+  lastBlockScope: string | null;
+  lastBlockCategory: BlockCategory | null;
+  lastBlockReason: string | null;
+  pendingRequestId: string | null;
+  pendingRequestedUsd: number | null;
+}
+
+export interface LiveCapPoolEntry {
+  scopeType: 'org' | 'bu' | 'team';
+  scopeId: string;
+  scopeName: string;
+  parentName: string | null;
+  status: BudgetStatus;
+  monthlySpendUsd: number;
+  inflightUsd: number;
+  effectiveLimitUsd: number;
+  monthlyUncapped: boolean;
+  utilizationPct: number;
+  activeTopupUsd: number;
+  topupExpiresAt: string | null;
+  affectedUserCount: number;
+  pendingRequestId: string | null;
+  pendingRequestedUsd: number | null;
+}
+
+export interface LiveCapStatusCounts {
+  blockedUsers: number;
+  downgradedUsers: number;
+  nearCapUsers: number;
+  constrainedPools: number;
+  pendingRequests: number;
+  totalActiveUsers: number;
+}
+
+export interface LiveCapStatusResponse {
+  updatedAt: string;
+  counts: LiveCapStatusCounts;
+  users: LiveCapUserEntry[];
+  pools: LiveCapPoolEntry[];
 }

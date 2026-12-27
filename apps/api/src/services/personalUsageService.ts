@@ -9,6 +9,7 @@ import {
   computeThroughputRates,
   computeUsageCost,
   computeUtilizationPct,
+  formatBlockReason,
   getBillingMonthBounds,
   getDefaultModelPricing,
   microUsdToUsd,
@@ -41,6 +42,7 @@ import {
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 import {
+  computeDailyActiveTopup,
   getDateKeyInTz,
   getMonthKey,
   getPeriodKeys,
@@ -573,6 +575,22 @@ function mapRecentRequest(
     ev.provider,
   );
 
+  const budgetAction = normalizeBrokerBudgetAction(ev.budgetAction);
+  const errorCode = ev.errorCode?.trim() || null;
+  const triggeredScope = ev.triggeredScope?.trim() || null;
+  const httpStatus =
+    typeof ev.httpStatus === 'number' && Number.isFinite(ev.httpStatus) ? ev.httpStatus : 200;
+  const isBlockedOrFailed =
+    budgetAction === 'blocked' || Boolean(errorCode) || httpStatus >= 400;
+  const formattedBlock = isBlockedOrFailed
+    ? formatBlockReason({
+        errorCode,
+        triggeredScope,
+        httpStatus,
+        budgetAction: ev.budgetAction,
+      })
+    : null;
+
   return {
     requestId: ev.requestId,
     timestamp: ev.eventTs,
@@ -581,7 +599,12 @@ function mapRecentRequest(
     servedDisplayName: servedMeta.displayName,
     requestedDisplayName: requestedMeta.displayName,
     provider: servedMeta.provider,
-    budgetAction: normalizeBrokerBudgetAction(ev.budgetAction),
+    budgetAction,
+    errorCode,
+    triggeredScope,
+    httpStatus,
+    blockCategory: formattedBlock?.category ?? null,
+    blockReasonLabel: formattedBlock?.label ?? null,
     inputTokens,
     cachedInputTokens,
     outputTokens,
@@ -648,7 +671,7 @@ function buildDailyLimitScope(params: {
   now: Date;
 }): BrokerUsageLimitScope {
   const { policy, spendUsd, resetAtIso, now } = params;
-  const activeTopupUsd = computeActiveTopupUsd(policy, now);
+  const activeTopupUsd = computeDailyActiveTopup(policy, now.getTime()).sumUsd;
   const hasDailyCap =
     policy.dailyUsdLimit !== null &&
     policy.dailyUsdLimit !== undefined &&

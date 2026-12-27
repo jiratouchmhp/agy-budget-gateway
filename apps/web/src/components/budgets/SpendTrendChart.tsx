@@ -16,7 +16,15 @@ export interface SpendTrend {
 const HEIGHT = 116;
 
 /** Spend per day of one budget, small enough for the top of a drawer. */
-export function SpendTrendChart({ trend, name }: { trend: SpendTrend; name: string }) {
+export function SpendTrendChart({
+  trend,
+  name,
+  dailyLimitUsd = null,
+}: {
+  trend: SpendTrend;
+  name: string;
+  dailyLimitUsd?: number | null;
+}) {
   const { x, titles, weekends } = useMemo(
     () => ({
       x: trend.days.map((d) => String(Number(d.slice(8)))),
@@ -28,6 +36,8 @@ export function SpendTrendChart({ trend, name }: { trend: SpendTrend; name: stri
   if (!trend.values.some((v) => v > 0)) {
     return <p className="grid place-items-center rounded-xl bg-well/60 py-6 text-small text-muted">No spend recorded this month</p>;
   }
+  const hasDailyRef =
+    typeof dailyLimitUsd === 'number' && Number.isFinite(dailyLimitUsd) && dailyLimitUsd > 0;
   return (
     <ColumnChart
       label={`${name}, spend per day this month`}
@@ -35,13 +45,32 @@ export function SpendTrendChart({ trend, name }: { trend: SpendTrend; name: stri
       x={x}
       titles={titles}
       mutedIndexes={weekends}
+      referenceLine={
+        hasDailyRef
+          ? {
+              value: dailyLimitUsd!,
+              label: `Daily ${formatCapMoney(dailyLimitUsd)}`,
+              color: 'var(--hot-fill)',
+            }
+          : undefined
+      }
       series={[{ id: 'spend', label: 'Spend', values: trend.values, color: 'var(--viz-1)' }]}
     />
   );
 }
 
 /** The same chart for a person, loaded when their drawer opens. */
-export function PersonSpendChart({ userId, name, version = 0 }: { userId: string; name: string; version?: number }) {
+export function PersonSpendChart({
+  userId,
+  name,
+  version = 0,
+  dailyLimitUsd = null,
+}: {
+  userId: string;
+  name: string;
+  version?: number;
+  dailyLimitUsd?: number | null;
+}) {
   const [trend, setTrend] = useState<SpendTrend | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tries, setTries] = useState(0);
@@ -59,7 +88,7 @@ export function PersonSpendChart({ userId, name, version = 0 }: { userId: string
 
   if (error) return <LoadError what="Spend by day" detail={error} onRetry={() => setTries((n) => n + 1)} />;
   if (!trend) return <Skeleton className="h-[116px] w-full" />;
-  return <SpendTrendChart trend={trend} name={name} />;
+  return <SpendTrendChart trend={trend} name={name} dailyLimitUsd={dailyLimitUsd} />;
 }
 
 /** What was spent of a cap, with the day-by-day chart under it. Opens every drawer about one person. */

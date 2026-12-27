@@ -459,15 +459,34 @@ async function queryUsersWithMultiIdp(
   const getPolicy = (scopeType: ScopeType, scopeId: string): BudgetPolicy =>
     policyByKey.get(`${scopeType}:${scopeId}`) ?? makeFallbackPolicy(scopeType, scopeId);
 
+  // Merge live Redis daily/monthly spend & inflight BEFORE facet counting and budgetStatus filtering
+  // so `GET /api/v1/users?budgetStatus=blocked|downgraded|alert|healthy` reflects live blocks immediately.
+  const liveRedisSnap = await services.budgetEngine.getLiveRedisSpendSnapshot(
+    {
+      orgIds: orgs.map((o) => o.orgId),
+      buIds: bus.map((b) => b.buId),
+      teamIds: teams.map((t) => t.teamId),
+      userIds: users.map((u) => u.userId),
+    },
+    now,
+  );
+
   const orgMetricsById = new Map<string, ScopeBudgetMetrics>();
   for (const o of orgs) {
     orgMetricsById.set(
       o.orgId,
       buildMetrics({
         policy: getPolicy('org', o.orgId),
-        agg: mergeScopeAggregate(rollup.monthlyByOrg.get(o.orgId), bqRollup.monthlyByOrg.get(o.orgId), 0),
+        agg: mergeScopeAggregate(
+          rollup.monthlyByOrg.get(o.orgId),
+          bqRollup.monthlyByOrg.get(o.orgId),
+          liveRedisSnap.monthlyByOrg.get(o.orgId) ?? 0,
+        ),
         dailyMicroUsd: 0,
-        inflightMicroUsd: localInflightMicroUsd('org_monthly', o.orgId),
+        inflightMicroUsd: Math.max(
+          localInflightMicroUsd('org_monthly', o.orgId),
+          liveRedisSnap.inflightMonthlyByOrg.get(o.orgId) ?? 0,
+        ),
         now,
       }),
     );
@@ -478,9 +497,16 @@ async function queryUsersWithMultiIdp(
       b.buId,
       buildMetrics({
         policy: getPolicy('bu', b.buId),
-        agg: mergeScopeAggregate(rollup.monthlyByBu.get(b.buId), bqRollup.monthlyByBu.get(b.buId), 0),
+        agg: mergeScopeAggregate(
+          rollup.monthlyByBu.get(b.buId),
+          bqRollup.monthlyByBu.get(b.buId),
+          liveRedisSnap.monthlyByBu.get(b.buId) ?? 0,
+        ),
         dailyMicroUsd: 0,
-        inflightMicroUsd: localInflightMicroUsd('bu_monthly', b.buId),
+        inflightMicroUsd: Math.max(
+          localInflightMicroUsd('bu_monthly', b.buId),
+          liveRedisSnap.inflightMonthlyByBu.get(b.buId) ?? 0,
+        ),
         now,
       }),
     );
@@ -491,9 +517,16 @@ async function queryUsersWithMultiIdp(
       t.teamId,
       buildMetrics({
         policy: getPolicy('team', t.teamId),
-        agg: mergeScopeAggregate(rollup.monthlyByTeam.get(t.teamId), bqRollup.monthlyByTeam.get(t.teamId), 0),
+        agg: mergeScopeAggregate(
+          rollup.monthlyByTeam.get(t.teamId),
+          bqRollup.monthlyByTeam.get(t.teamId),
+          liveRedisSnap.monthlyByTeam.get(t.teamId) ?? 0,
+        ),
         dailyMicroUsd: 0,
-        inflightMicroUsd: localInflightMicroUsd('team_monthly', t.teamId),
+        inflightMicroUsd: Math.max(
+          localInflightMicroUsd('team_monthly', t.teamId),
+          liveRedisSnap.inflightMonthlyByTeam.get(t.teamId) ?? 0,
+        ),
         now,
       }),
     );
@@ -522,20 +555,30 @@ async function queryUsersWithMultiIdp(
     buName: string;
     teamName: string;
     metrics: ScopeBudgetMetrics;
+    effectiveStatus: BudgetStatus;
+    limitingScope: EnforcementScope | null;
   }> = [];
 
   for (const u of users) {
     const metrics = buildMetrics({
       policy: getPolicy('user', u.userId),
-      agg: mergeScopeAggregate(rollup.monthlyByUser.get(u.userId), bqRollup.monthlyByUser.get(u.userId), 0),
+      agg: mergeScopeAggregate(
+        rollup.monthlyByUser.get(u.userId),
+        bqRollup.monthlyByUser.get(u.userId),
+        liveRedisSnap.monthlyByUser.get(u.userId) ?? 0,
+      ),
       dailyMicroUsd: Math.max(
         rollup.dailyByUser.get(u.userId) ?? 0,
         bqRollup.dailyByUser.get(u.userId) ?? 0,
+        liveRedisSnap.dailyByUser.get(u.userId) ?? 0,
       ),
-      inflightMicroUsd: localInflightMicroUsd('user_monthly', u.userId),
+      inflightMicroUsd: Math.max(
+        localInflightMicroUsd('user_monthly', u.userId),
+        liveRedisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+      ),
       now,
     });
-    const { effectiveStatus } = computeEffectiveUserStatus({
+    const { effectiveStatus, limitingScope } = computeEffectiveUserStatus({
       userMetrics: metrics,
       teamMetrics: teamMetricsById.get(u.teamId),
       buMetrics: buMetricsById.get(u.buId),
@@ -560,7 +603,7 @@ async function queryUsersWithMultiIdp(
       if (!hay.includes(qLower)) continue;
     }
 
-    candidates.push({ user: u, buName, teamName, metrics });
+    candidates.push({ user: u, buName, teamName, metrics, effectiveStatus, limitingScope });
   }
 
   candidates.sort((a, b) => compareDirectoryUserRows(a, b, query.sortBy));
@@ -572,24 +615,8 @@ async function queryUsersWithMultiIdp(
   const pageSlice = candidates.slice(startIdx, startIdx + query.pageSize);
 
   const sliceIds = pageSlice.map((c) => c.user.userId);
-  const [redisSnap, activeKeyCountByUser, sliceIdentities, sliceMembershipsByUser] =
+  const [activeKeyCountByUser, sliceIdentities, sliceMembershipsByUser] =
     await Promise.all([
-      sliceIds.length > 0
-        ? services.budgetEngine.getLiveRedisSpendSnapshot(
-            { orgIds: [], buIds: [], teamIds: [], userIds: sliceIds },
-            now,
-          )
-        : Promise.resolve({
-            monthlyByOrg: new Map<string, number>(),
-            monthlyByBu: new Map<string, number>(),
-            monthlyByTeam: new Map<string, number>(),
-            monthlyByUser: new Map<string, number>(),
-            dailyByUser: new Map<string, number>(),
-            inflightMonthlyByOrg: new Map<string, number>(),
-            inflightMonthlyByBu: new Map<string, number>(),
-            inflightMonthlyByTeam: new Map<string, number>(),
-            inflightMonthlyByUser: new Map<string, number>(),
-          }),
       sliceIds.length > 0
         ? services.repo.countActiveKeysByUser({ userIds: sliceIds })
         : Promise.resolve(new Map<string, number>()),
@@ -607,30 +634,6 @@ async function queryUsersWithMultiIdp(
 
   const items = pageSlice.map((entry) => {
     const u = entry.user;
-    const hydratedMetrics = buildMetrics({
-      policy: entry.metrics.policy,
-      agg: mergeScopeAggregate(
-        rollup.monthlyByUser.get(u.userId),
-        bqRollup.monthlyByUser.get(u.userId),
-        redisSnap.monthlyByUser.get(u.userId) ?? 0,
-      ),
-      dailyMicroUsd: Math.max(
-        rollup.dailyByUser.get(u.userId) ?? 0,
-        bqRollup.dailyByUser.get(u.userId) ?? 0,
-        redisSnap.dailyByUser.get(u.userId) ?? 0,
-      ),
-      inflightMicroUsd: Math.max(
-        localInflightMicroUsd('user_monthly', u.userId),
-        redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
-      ),
-      now,
-    });
-    const hydratedEffective = computeEffectiveUserStatus({
-      userMetrics: hydratedMetrics,
-      teamMetrics: teamMetricsById.get(u.teamId),
-      buMetrics: buMetricsById.get(u.buId),
-      orgMetrics: orgMetricsById.get(u.orgId),
-    });
     const { status: userStatus, ...userRest } = u;
     const userMemberships = sliceMembershipsByUser.get(u.userId) ?? [];
     const secondaryTeamIds = userMemberships
@@ -638,16 +641,16 @@ async function queryUsersWithMultiIdp(
       .map((m) => m.teamId);
     return {
       ...userRest,
-      ...hydratedMetrics,
+      ...entry.metrics,
       ...buildUserMultiIdpFields(u, pageIndex),
       userStatus,
       memberships: userMemberships,
       secondaryTeamIds,
       activeKeyCount: activeKeyCountByUser.get(u.userId) ?? 0,
-      status: resolvePersonBudgetStatus(hydratedEffective.effectiveStatus, hydratedMetrics.status),
+      status: resolvePersonBudgetStatus(entry.effectiveStatus, entry.metrics.status),
       // These two include the caps above the person, so a screen can add "Team at 72%".
-      limitingScope: hydratedEffective.limitingScope,
-      effectiveStatus: hydratedEffective.effectiveStatus,
+      limitingScope: entry.limitingScope,
+      effectiveStatus: entry.effectiveStatus,
       buName: entry.buName,
       teamName: entry.teamName,
     };

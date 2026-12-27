@@ -11,7 +11,7 @@ Validates every Pillar 1 Gateway hardening control across:
    reasoning_effort / max_output_tokens reservation sizing, 8192 omitted default,
    32768 explicit ceiling, deterministic prompt input cost floor (with long-context
    multiplier), tight-budget proportional outgoing `max_tokens`/`maxOutputTokens`
-   capping (min 256), default `max_parallel_requests = 6` in Lua, and SETTLE TPM
+   capping (min 256), default `max_parallel_requests = 12` in Lua, and SETTLE TPM
    delta reconciliation.
 4. Strict inference route allowlist in `_AdminUiLockdownASGI` (HTTP 403
    `ENDPOINT_NOT_ALLOWED` on `/vertex_ai/*`, `/v1/batches*`, `/v1/images/*`,
@@ -716,7 +716,7 @@ class TestBurstOverrunAndTpmReconciliation(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(out_small["max_tokens"], 100)
 
-    def test_lua_enforces_default_max_parallel_6_and_reconciles_tpm_delta_on_settle(self) -> None:
+    def test_lua_enforces_default_max_parallel_12_and_reconciles_tpm_delta_on_settle(self) -> None:
         vm = self._new_vm()
         lua_src = callbacks._augment_budget_lua_with_user_snapshot(
             (GATEWAY_DIR / "redis_budget.lua").read_text(encoding="utf-8")
@@ -727,36 +727,36 @@ class TestBurstOverrunAndTpmReconciliation(unittest.IsolatedAsyncioTestCase):
 
         vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:org:o-1"] = {"limit_micro_usd": "500000000"}
-        # NOTE: max_parallel_requests is UNSET -> must default to 6!
+        # NOTE: max_parallel_requests is UNSET -> must default to 12!
         vm.hashes["agy:policy:user:u-1"] = {
             "limit_micro_usd": "100000000",
-            "tpm_limit": "20000",
+            "tpm_limit": "26000",
         }
 
-        # 1..6 concurrent requests succeed
-        for i in range(1, 7):
+        # 1..12 concurrent requests succeed
+        for i in range(1, 13):
             res = vm.eval_script(
                 lua_src,
                 check_keys,
                 ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, f"p-{i}", "3600", "1000"],
             )
-            self.assertEqual(res[0], "ALLOW", f"Expected request {i} to pass default max_parallel=6")
+            self.assertEqual(res[0], "ALLOW", f"Expected request {i} to pass default max_parallel=12")
 
-        # 7th simultaneous request MUST be blocked with RATE_LIMIT_CONCURRENCY!
-        r7 = vm.eval_script(
+        # 13th simultaneous request MUST be blocked with RATE_LIMIT_CONCURRENCY!
+        r13 = vm.eval_script(
             lua_src,
             check_keys,
-            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "p-7", "3600", "1000"],
+            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "p-13", "3600", "1000"],
         )
-        self.assertEqual(r7[0], "BLOCK")
-        self.assertEqual(r7[1], "user_monthly")
-        self.assertEqual(r7[5], "RATE_LIMIT_CONCURRENCY")
+        self.assertEqual(r13[0], "BLOCK")
+        self.assertEqual(r13[1], "user_monthly")
+        self.assertEqual(r13[5], "RATE_LIMIT_CONCURRENCY")
 
-        # TPM bucket currently has 6 * 1000 = 6000 estimated tokens
+        # TPM bucket currently has 12 * 1000 = 12000 estimated tokens
         tpm_key = f"agy:rl:tpm:user:u-1:{minute_bucket}"
-        self.assertEqual(vm.kv[tpm_key], "6000")
+        self.assertEqual(vm.kv[tpm_key], "12000")
 
-        # Settle p-1 with positive TPM delta of +12000 (actual 13000 - estimated 1000) -> 18000!
+        # Settle p-1 with positive TPM delta of +12000 (actual 13000 - estimated 1000) -> 24000!
         s1 = vm.eval_script(
             lua_src,
             settle_keys,
@@ -776,13 +776,13 @@ class TestBurstOverrunAndTpmReconciliation(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(s1[0], "OK")
-        self.assertEqual(vm.kv[tpm_key], "18000")
+        self.assertEqual(vm.kv[tpm_key], "24000")
 
-        # Next request estimating 3000 tokens -> 18000 + 3000 > 20000 -> BLOCK RATE_LIMIT_TPM!
+        # Next request estimating 3000 tokens -> 24000 + 3000 > 26000 -> BLOCK RATE_LIMIT_TPM!
         r_tpm = vm.eval_script(
             lua_src,
             check_keys,
-            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "p-8", "3600", "3000"],
+            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "p-14", "3600", "3000"],
         )
         self.assertEqual(r_tpm[0], "BLOCK")
         self.assertEqual(r_tpm[5], "RATE_LIMIT_TPM")

@@ -418,11 +418,15 @@ export function explainCannotDecide(
   reason: TopUpCanDecideReason | null,
   request: TopUpRequest,
   opsSettings: OpsSettings,
+  authUser?: User,
 ): string | null {
   switch (reason) {
     case null:
       return null;
     case 'self_requester':
+      if (authUser?.role === 'org_admin' && opsSettings.allowOrgAdminSelfApproval === false) {
+        return 'Strict two-admin approval is enabled, so another organization administrator must approve your request.';
+      }
       return 'Requesters cannot approve their own budget requests.';
     case 'own_envelope':
       if (request.scopeType === 'user') {

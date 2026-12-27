@@ -221,12 +221,12 @@ function buildSingleBudgetInboxItem(
   const openPath = isAuditor
     ? '/audit/alerts'
     : group.scopeType === 'user'
-      ? `/people?q=${encodeURIComponent(user?.email || group.scopeName)}`
+      ? `/budgets/users?q=${encodeURIComponent(user?.email || group.scopeName)}`
       : '/budgets';
   const openLabel = isAuditor
     ? 'Open alerts'
     : group.scopeType === 'user'
-      ? 'Open person'
+      ? 'Open in User caps'
       : 'Open budgets';
 
   const actions: InboxAction[] = canAcknowledgeBudgetAlerts(authUser)

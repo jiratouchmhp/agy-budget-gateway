@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SignJWT, exportJWK, generateKeyPair } from 'jose';
+import { SignJWT, exportJWK, generateKeyPair, type JWK } from 'jose';
 import type { IdpSourceConfig, PortalMeResponse, ServiceAccount, User } from '@agy/shared';
 import { buildApp, isRouteAllowedByPatScopes, type BuiltApp } from '../server.js';
 import { loadConfig } from '../config.js';
@@ -136,8 +136,8 @@ async function enrollDpopDeviceForUser(built: BuiltApp, user: User, deviceName =
 }
 
 async function createDpopProof(params: {
-  privateKey: CryptoKey;
-  pubJwk: Record<string, unknown>;
+  privateKey: Parameters<SignJWT['sign']>[0];
+  pubJwk: JWK;
   method: string;
   url: string;
   accessToken: string;

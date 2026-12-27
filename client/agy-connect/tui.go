@@ -431,42 +431,66 @@ func readKeysLoop(r io.Reader, out chan<- tuiKeyEvent) {
 // formatPromptString renders an ultra-compact 1-line shell prompt segment.
 // Returns "" if snap is nil so shell prompts never display noise or break.
 func formatPromptString(snap *LocalUsageResponse) string {
+	return formatPromptStringAt(snap, time.Now().UTC())
+}
+
+func formatPromptStringAt(snap *LocalUsageResponse, now time.Time) string {
 	if snap == nil {
 		return ""
 	}
 
-	// Determine effective budget status, spend, cap, pct, and cache hit %.
-	spend, limit, pct, maxPct, capped, hasSpend, action, sharedConstrained := resolveHeadlineBudgetDetail(snap)
+	info := resolveHeadlineBudgetInfo(snap, now)
 	cachePct, hasCache := resolveHeadlineCachePct(snap)
 
-	switch strings.ToLower(strings.TrimSpace(action)) {
+	switch strings.ToLower(strings.TrimSpace(info.action)) {
 	case "blocked":
-		if !sharedConstrained && maxPct > 0 {
-			return fmt.Sprintf("AGY %.0f%% BLOCKED", maxPct)
+		if !info.sharedConstrained && info.maxPct > 0 {
+			return fmt.Sprintf("AGY %.0f%% BLOCKED", info.maxPct)
 		}
-		if sharedConstrained {
+		if info.sharedConstrained {
 			return "AGY BLOCKED"
 		}
 		return "AGY 100% BLOCKED"
+	case "rate_limited":
+		if info.retryAfterSec > 0 {
+			return fmt.Sprintf("AGY RATE LIMITED (%ds)", info.retryAfterSec)
+		}
+		return "AGY RATE LIMITED"
 	case "downgraded":
-		if !sharedConstrained && maxPct > 0 {
-			return fmt.Sprintf("AGY %.0f%% DOWNGRADED", maxPct)
+		if !info.sharedConstrained && info.maxPct > 0 {
+			return fmt.Sprintf("AGY %.0f%% DOWNGRADED", info.maxPct)
 		}
 		return "AGY DOWNGRADED"
 	}
 
-	if hasSpend {
+	if info.hasSpend {
 		var base string
-		if capped {
-			if maxPct >= 100 {
-				return fmt.Sprintf("AGY %.0f%% BLOCKED", maxPct)
+		if info.isDaily {
+			if info.capped {
+				if info.maxPct >= 100 {
+					return fmt.Sprintf("AGY %.0f%% BLOCKED", info.maxPct)
+				}
+				if info.maxPct >= 90 {
+					return fmt.Sprintf("AGY %.0f%% DOWNGRADED", info.maxPct)
+				}
+				if info.spend == 0 && info.pct == 0 {
+					base = fmt.Sprintf("AGY %s/%s today", formatCompactUSD(info.spend), formatCompactCapUSD(info.limit))
+				} else {
+					base = fmt.Sprintf("AGY %s/%s (%s) today", formatCompactUSD(info.spend), formatCompactCapUSD(info.limit), formatCompactPct(info.pct))
+				}
+			} else {
+				base = fmt.Sprintf("AGY %s today", formatCompactUSD(info.spend))
 			}
-			if maxPct >= 90 {
-				return fmt.Sprintf("AGY %.0f%% DOWNGRADED", maxPct)
+		} else if info.capped {
+			if info.maxPct >= 100 {
+				return fmt.Sprintf("AGY %.0f%% BLOCKED", info.maxPct)
 			}
-			base = fmt.Sprintf("AGY %s/%s %.1f%%", formatCompactUSD(spend), formatCompactCapUSD(limit), pct)
+			if info.maxPct >= 90 {
+				return fmt.Sprintf("AGY %.0f%% DOWNGRADED", info.maxPct)
+			}
+			base = fmt.Sprintf("AGY %s/%s %.1f%%", formatCompactUSD(info.spend), formatCompactCapUSD(info.limit), info.pct)
 		} else {
-			base = fmt.Sprintf("AGY %s uncapped", formatCompactUSD(spend))
+			base = fmt.Sprintf("AGY %s uncapped", formatCompactUSD(info.spend))
 		}
 		if hasCache {
 			return fmt.Sprintf("%s · %.0f%% cache", base, cachePct)
@@ -485,116 +509,289 @@ func formatPromptString(snap *LocalUsageResponse) string {
 	return "AGY ready"
 }
 
+type headlineBudgetInfo struct {
+	spend             float64
+	limit             float64
+	pct               float64
+	maxPct            float64
+	capped            bool
+	hasSpend          bool
+	isDaily           bool
+	action            string
+	sharedConstrained bool
+	retryAfterSec     int
+}
+
+func isCloudFresherThanLocalHeaders(snap *LocalUsageResponse) bool {
+	if snap == nil || snap.Cloud == nil {
+		return false
+	}
+	var cloudTS time.Time
+	hasCloudTS := false
+	if snap.LastCloudSyncAt != nil && strings.TrimSpace(*snap.LastCloudSyncAt) != "" {
+		if t, err := parseISO8601(*snap.LastCloudSyncAt); err == nil {
+			cloudTS = t
+			hasCloudTS = true
+		}
+	}
+	if !hasCloudTS && strings.TrimSpace(snap.Cloud.SyncedAt) != "" {
+		if t, err := parseISO8601(snap.Cloud.SyncedAt); err == nil {
+			cloudTS = t
+			hasCloudTS = true
+		}
+	}
+	if !hasCloudTS {
+		return false
+	}
+
+	rawLocal := ""
+	if snap.LocalSession.LastHeaderAt != nil && strings.TrimSpace(*snap.LocalSession.LastHeaderAt) != "" {
+		rawLocal = *snap.LocalSession.LastHeaderAt
+	} else if snap.LocalSession.LastCallAt != nil && strings.TrimSpace(*snap.LocalSession.LastCallAt) != "" {
+		rawLocal = *snap.LocalSession.LastCallAt
+	}
+	if rawLocal == "" {
+		return snap.LastCloudSyncAt != nil
+	}
+	localTS, err := parseISO8601(rawLocal)
+	if err != nil {
+		return false
+	}
+	return cloudTS.After(localTS)
+}
+
+func isCloudFresherThanLastCall(snap *LocalUsageResponse) bool {
+	if snap == nil || snap.Cloud == nil {
+		return false
+	}
+	var cloudTS time.Time
+	hasCloudTS := false
+	if snap.LastCloudSyncAt != nil && strings.TrimSpace(*snap.LastCloudSyncAt) != "" {
+		if t, err := parseISO8601(*snap.LastCloudSyncAt); err == nil {
+			cloudTS = t
+			hasCloudTS = true
+		}
+	}
+	if !hasCloudTS && strings.TrimSpace(snap.Cloud.SyncedAt) != "" {
+		if t, err := parseISO8601(snap.Cloud.SyncedAt); err == nil {
+			cloudTS = t
+			hasCloudTS = true
+		}
+	}
+	if !hasCloudTS {
+		return false
+	}
+	if snap.LocalSession.LastCallAt == nil || strings.TrimSpace(*snap.LocalSession.LastCallAt) == "" {
+		return snap.LastCloudSyncAt != nil
+	}
+	callTS, err := parseISO8601(*snap.LocalSession.LastCallAt)
+	if err != nil {
+		return false
+	}
+	return cloudTS.After(callTS)
+}
+
 func resolveHeadlineBudget(snap *LocalUsageResponse) (spend, limit, pct float64, capped, hasSpend bool, action string) {
-	spend, limit, pct, _, capped, hasSpend, action, _ = resolveHeadlineBudgetDetail(snap)
-	return spend, limit, pct, capped, hasSpend, action
+	info := resolveHeadlineBudgetInfo(snap, time.Now().UTC())
+	return info.spend, info.limit, info.pct, info.capped, info.hasSpend, info.action
 }
 
 func resolveHeadlineBudgetDetail(snap *LocalUsageResponse) (spend, limit, pct, maxPct float64, capped, hasSpend bool, action string, sharedConstrained bool) {
+	info := resolveHeadlineBudgetInfo(snap, time.Now().UTC())
+	return info.spend, info.limit, info.pct, info.maxPct, info.capped, info.hasSpend, info.action, info.sharedConstrained
+}
+
+func resolveHeadlineBudgetInfo(snap *LocalUsageResponse, now time.Time) headlineBudgetInfo {
+	var info headlineBudgetInfo
 	if snap == nil {
-		return
+		return info
 	}
-	rawAction := strings.ToLower(strings.TrimSpace(snap.LocalSession.LastBudgetAction))
-	if rawAction == "blocked" || rawAction == "downgraded" {
-		action = rawAction
-	}
-
-	// Check personal cloud monthly limit first.
-	if snap.Cloud != nil && snap.Cloud.Limits.Monthly != nil {
-		m := snap.Cloud.Limits.Monthly
-		spend = m.SpendUsd
-		hasSpend = true
-		if lim, ok := m.EffectiveLimit(); ok {
-			limit = lim
-			capped = true
-			pct = m.UtilizationPct
-			if pct == 0 && lim > 0 && spend > 0 {
-				pct = (spend / lim) * 100
-			}
-			if pct > maxPct {
-				maxPct = pct
-			}
-		}
-		if strings.EqualFold(m.Status, "blocked") || (capped && m.HardStopPct > 0 && pct >= m.HardStopPct) {
-			action = "blocked"
-		} else if action != "blocked" && (strings.EqualFold(m.Status, "downgraded") || (capped && m.DowngradePct > 0 && pct >= m.DowngradePct)) {
-			action = "downgraded"
-		}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 
-	// Overlay fresher live X-AGY-User-* headers if local proxy saw a higher/newer spend.
 	ls := snap.LocalSession
-	if ls.LastHeaderSpendUsd != nil && (!hasSpend || *ls.LastHeaderSpendUsd >= spend) {
-		spend = *ls.LastHeaderSpendUsd
-		hasSpend = true
-		if ls.LastHeaderLimitUsd != nil && *ls.LastHeaderLimitUsd > 0 {
-			limit = *ls.LastHeaderLimitUsd
-			capped = true
-			if ls.LastHeaderPct != nil {
-				pct = *ls.LastHeaderPct
-			} else {
-				pct = (spend / limit) * 100
-			}
-			if pct > maxPct {
-				maxPct = pct
-			}
-		} else if !capped {
-			capped = false
-			if ls.LastHeaderPct != nil {
-				pct = *ls.LastHeaderPct
-				if pct > maxPct {
-					maxPct = pct
-				}
-			}
-		}
-	}
+	cloudFresherHdr := isCloudFresherThanLocalHeaders(snap)
+	cloudFresherCall := isCloudFresherThanLastCall(snap)
 
-	// Check personal daily limit (cloud + fresher live daily header) for maxPct and status.
-	dailyPct := 0.0
+	// 1. Resolve personal DAILY allowance (primary quota).
+	var dailySpend, dailyLimit, dailyPct float64
+	var hasDaily, dailyCapped, dailyBlocked, dailyDowngraded bool
+
 	if snap.Cloud != nil && snap.Cloud.Limits.Daily != nil {
 		d := snap.Cloud.Limits.Daily
+		dailySpend = d.SpendUsd
+		hasDaily = true
 		if lim, ok := d.EffectiveLimit(); ok {
+			dailyLimit = lim
+			dailyCapped = true
 			dailyPct = d.UtilizationPct
-			if dailyPct == 0 && lim > 0 && d.SpendUsd > 0 {
-				dailyPct = (d.SpendUsd / lim) * 100
+			if dailyPct == 0 && lim > 0 && dailySpend > 0 {
+				dailyPct = (dailySpend / lim) * 100
 			}
-			if dailyPct > maxPct {
-				maxPct = dailyPct
-			}
+		} else if !d.Uncapped && d.LimitUsd != nil && *d.LimitUsd <= 0 {
+			// Explicit $0 daily freeze
+			dailyCapped = true
+			dailyPct = 100
+			dailyBlocked = true
 		}
-		if strings.EqualFold(d.Status, "blocked") || (dailyPct > 0 && d.HardStopPct > 0 && dailyPct >= d.HardStopPct) {
-			action = "blocked"
-		} else if action != "blocked" && (strings.EqualFold(d.Status, "downgraded") || (dailyPct > 0 && d.DowngradePct > 0 && dailyPct >= d.DowngradePct)) {
-			action = "downgraded"
-		}
-	}
-	if ls.LastHeaderDailyPct != nil && *ls.LastHeaderDailyPct > dailyPct {
-		dailyPct = *ls.LastHeaderDailyPct
-		if dailyPct > maxPct {
-			maxPct = dailyPct
-		}
-		if dailyPct >= 100 {
-			action = "blocked"
-		} else if action != "blocked" && dailyPct >= 90 {
-			action = "downgraded"
+		if strings.EqualFold(d.Status, "blocked") || (dailyCapped && d.HardStopPct > 0 && dailyPct >= d.HardStopPct) {
+			dailyBlocked = true
+		} else if strings.EqualFold(d.Status, "downgraded") || (dailyCapped && d.DowngradePct > 0 && dailyPct >= d.DowngradePct) {
+			dailyDowngraded = true
 		}
 	}
 
-	// Also surface DOWNGRADED / BLOCKED badge when a shared pool guardrail is actively constraining
-	// without exposing any shared-pool dollar totals or percentages.
+	if !cloudFresherHdr && ls.LastHeaderDailySpendUsd != nil {
+		dailySpend = *ls.LastHeaderDailySpendUsd
+		hasDaily = true
+		if !ls.LastHeaderDailyUncapped {
+			if ls.LastHeaderDailyLimitUsd != nil && *ls.LastHeaderDailyLimitUsd > 0 {
+				dailyLimit = *ls.LastHeaderDailyLimitUsd
+				dailyCapped = true
+			}
+			if ls.LastHeaderDailyPct != nil {
+				dailyPct = *ls.LastHeaderDailyPct
+				if !dailyCapped && dailyPct > 0 && dailySpend > 0 {
+					dailyLimit = math.Round((dailySpend/dailyPct)*100*100) / 100
+					dailyCapped = true
+				}
+			} else if dailyCapped && dailyLimit > 0 {
+				dailyPct = (dailySpend / dailyLimit) * 100
+			}
+		}
+		if dailyCapped && dailyPct >= 100 {
+			dailyBlocked = true
+		} else if dailyCapped && dailyPct >= 90 {
+			dailyDowngraded = true
+		}
+	}
+
+	// 2. Resolve personal MONTHLY spend & optional ceiling (fallback only if daily unavailable & monthly capped).
+	var monthlySpend, monthlyLimit, monthlyPct float64
+	var hasMonthly, monthlyCapped, monthlyBlocked, monthlyDowngraded bool
+
+	if snap.Cloud != nil && snap.Cloud.Limits.Monthly != nil {
+		m := snap.Cloud.Limits.Monthly
+		monthlySpend = m.SpendUsd
+		hasMonthly = true
+		if lim, ok := m.EffectiveLimit(); ok {
+			monthlyLimit = lim
+			monthlyCapped = true
+			monthlyPct = m.UtilizationPct
+			if monthlyPct == 0 && lim > 0 && monthlySpend > 0 {
+				monthlyPct = (monthlySpend / lim) * 100
+			}
+		}
+		if !m.Uncapped && (strings.EqualFold(m.Status, "blocked") || (monthlyCapped && m.HardStopPct > 0 && monthlyPct >= m.HardStopPct)) {
+			monthlyBlocked = true
+		} else if !m.Uncapped && (strings.EqualFold(m.Status, "downgraded") || (monthlyCapped && m.DowngradePct > 0 && monthlyPct >= m.DowngradePct)) {
+			monthlyDowngraded = true
+		}
+	}
+
+	if !cloudFresherHdr && ls.LastHeaderSpendUsd != nil {
+		monthlySpend = *ls.LastHeaderSpendUsd
+		hasMonthly = true
+		cloudMonthlyUncapped := snap.Cloud != nil && snap.Cloud.Limits.Monthly != nil && snap.Cloud.Limits.Monthly.Uncapped
+		if !cloudMonthlyUncapped && ls.LastHeaderLimitUsd != nil && *ls.LastHeaderLimitUsd > 0 {
+			monthlyLimit = *ls.LastHeaderLimitUsd
+			monthlyCapped = true
+			if ls.LastHeaderPct != nil {
+				monthlyPct = *ls.LastHeaderPct
+			} else {
+				monthlyPct = (monthlySpend / monthlyLimit) * 100
+			}
+			if monthlyPct >= 100 {
+				monthlyBlocked = true
+			} else if monthlyPct >= 90 {
+				monthlyDowngraded = true
+			}
+		}
+	}
+
+	// 3. Choose Daily-first headline; fall back to monthly only when daily is unavailable (or uncapped)
+	//    and monthly is explicitly capped (!monthly.Uncapped).
+	useDaily := dailyCapped || (!monthlyCapped && hasDaily)
+	if useDaily {
+		info.spend = dailySpend
+		info.limit = dailyLimit
+		info.pct = dailyPct
+		info.capped = dailyCapped
+		info.hasSpend = hasDaily
+		info.isDaily = true
+	} else if hasMonthly {
+		info.spend = monthlySpend
+		info.limit = monthlyLimit
+		info.pct = monthlyPct
+		info.capped = monthlyCapped
+		info.hasSpend = true
+		info.isDaily = false
+	}
+
+	if dailyCapped && dailyPct > info.maxPct {
+		info.maxPct = dailyPct
+	}
+	if monthlyCapped && monthlyPct > info.maxPct {
+		info.maxPct = monthlyPct
+	}
+
+	// 4. Determine effective action: distinguish transient rate_limit from genuine budget block,
+	//    and ignore sticky local blocked action once a fresher healthy cloud sync arrives.
+	rawAction := strings.ToLower(strings.TrimSpace(ls.LastBudgetAction))
+	localIsRateLimit := isRateLimitBlock(ls.LastErrorCode, ls.LastBlockCategory, rawAction)
+	localIsNonBudgetPolicy := !localIsRateLimit && (rawAction == "policy_blocked" ||
+		(ls.LastBlockCategory != "" && ls.LastBlockCategory != "budget"))
+
+	transientRateLimitActive := false
+	if localIsRateLimit && !cloudFresherCall {
+		rlRaw := ""
+		if ls.LastRateLimitedAt != nil && strings.TrimSpace(*ls.LastRateLimitedAt) != "" {
+			rlRaw = *ls.LastRateLimitedAt
+		} else if ls.LastCallAt != nil && strings.TrimSpace(*ls.LastCallAt) != "" {
+			rlRaw = *ls.LastCallAt
+		}
+		if rlRaw == "" {
+			transientRateLimitActive = true
+		} else if rlTS, err := parseISO8601(rlRaw); err == nil {
+			if now.Sub(rlTS) < transientRateLimitTTL {
+				transientRateLimitActive = true
+			}
+		}
+	}
+
+	sharedBlocked := false
+	sharedDowngraded := false
 	if snap.Cloud != nil {
 		if notice := resolveSharedPoolNotice(snap.Cloud); notice != nil {
-			if notice.State == "blocked" && action != "blocked" {
-				action = "blocked"
-				sharedConstrained = true
-			} else if notice.State == "downgraded" && action == "" {
-				action = "downgraded"
-				sharedConstrained = true
+			if notice.State == "blocked" {
+				sharedBlocked = true
+			} else if notice.State == "downgraded" {
+				sharedDowngraded = true
 			}
 		}
 	}
 
-	return spend, limit, pct, maxPct, capped, hasSpend, action, sharedConstrained
+	cloudHealthy := snap.Cloud != nil && !dailyBlocked && !monthlyBlocked && !sharedBlocked && cloudFresherCall
+	localBudgetBlocked := rawAction == "blocked" && !localIsRateLimit && !localIsNonBudgetPolicy && !cloudHealthy
+
+	switch {
+	case dailyBlocked || monthlyBlocked || localBudgetBlocked:
+		info.action = "blocked"
+	case sharedBlocked:
+		info.action = "blocked"
+		info.sharedConstrained = true
+	case transientRateLimitActive:
+		info.action = "rate_limited"
+		info.retryAfterSec = ls.LastRetryAfterSec
+	case dailyDowngraded || monthlyDowngraded || (rawAction == "downgraded" && !cloudFresherHdr):
+		info.action = "downgraded"
+	case sharedDowngraded:
+		info.action = "downgraded"
+		info.sharedConstrained = true
+	}
+
+	return info
 }
 
 func resolveHeadlineCachePct(snap *LocalUsageResponse) (float64, bool) {
@@ -674,6 +871,7 @@ func resolveMergedLimits(snap *LocalUsageResponse) []BrokerUsageLimitScope {
 		return nil
 	}
 	var out []BrokerUsageLimitScope
+	cloudFresherHdr := isCloudFresherThanLocalHeaders(snap)
 	if snap.Cloud != nil {
 		for _, ptr := range []*BrokerUsageLimitScope{
 			snap.Cloud.Limits.Daily,
@@ -683,19 +881,28 @@ func resolveMergedLimits(snap *LocalUsageResponse) []BrokerUsageLimitScope {
 				continue
 			}
 			cp := *ptr
-			// Overlay fresher live header values onto personal monthly/daily if higher.
-			if cp.Scope == "user_monthly" && snap.LocalSession.LastHeaderSpendUsd != nil && *snap.LocalSession.LastHeaderSpendUsd > cp.SpendUsd {
-				cp.SpendUsd = *snap.LocalSession.LastHeaderSpendUsd
-				if snap.LocalSession.LastHeaderPct != nil {
-					cp.UtilizationPct = *snap.LocalSession.LastHeaderPct
-					cp.RemainingPct = math.Max(0, 100-cp.UtilizationPct)
+			// Only overlay live headers when they are fresher than the last /me/usage sync.
+			if !cloudFresherHdr {
+				if cp.Scope == "user_daily" && snap.LocalSession.LastHeaderDailySpendUsd != nil {
+					cp.SpendUsd = *snap.LocalSession.LastHeaderDailySpendUsd
+					if snap.LocalSession.LastHeaderDailyLimitUsd != nil && *snap.LocalSession.LastHeaderDailyLimitUsd > 0 {
+						cp.LimitUsd = cloneFloatPtr(snap.LocalSession.LastHeaderDailyLimitUsd)
+						cp.Uncapped = false
+					}
+					if snap.LocalSession.LastHeaderDailyPct != nil {
+						cp.UtilizationPct = *snap.LocalSession.LastHeaderDailyPct
+						cp.RemainingPct = math.Max(0, 100-cp.UtilizationPct)
+					} else if lim, ok := cp.EffectiveLimit(); ok && lim > 0 {
+						cp.UtilizationPct = (cp.SpendUsd / lim) * 100
+						cp.RemainingPct = math.Max(0, 100-cp.UtilizationPct)
+					}
 				}
-			}
-			if cp.Scope == "user_daily" && snap.LocalSession.LastHeaderDailySpendUsd != nil && *snap.LocalSession.LastHeaderDailySpendUsd > cp.SpendUsd {
-				cp.SpendUsd = *snap.LocalSession.LastHeaderDailySpendUsd
-				if snap.LocalSession.LastHeaderDailyPct != nil {
-					cp.UtilizationPct = *snap.LocalSession.LastHeaderDailyPct
-					cp.RemainingPct = math.Max(0, 100-cp.UtilizationPct)
+				if cp.Scope == "user_monthly" && snap.LocalSession.LastHeaderSpendUsd != nil {
+					cp.SpendUsd = *snap.LocalSession.LastHeaderSpendUsd
+					if !cp.Uncapped && snap.LocalSession.LastHeaderPct != nil {
+						cp.UtilizationPct = *snap.LocalSession.LastHeaderPct
+						cp.RemainingPct = math.Max(0, 100-cp.UtilizationPct)
+					}
 				}
 			}
 			out = append(out, cp)
@@ -707,11 +914,22 @@ func resolveMergedLimits(snap *LocalUsageResponse) []BrokerUsageLimitScope {
 			if ls.LastHeaderDailyPct != nil {
 				pct = *ls.LastHeaderDailyPct
 			}
+			var dailyLimitPtr *float64
+			if ls.LastHeaderDailyLimitUsd != nil && *ls.LastHeaderDailyLimitUsd > 0 {
+				dailyLimitPtr = cloneFloatPtr(ls.LastHeaderDailyLimitUsd)
+				if pct == 0 {
+					pct = (*ls.LastHeaderDailySpendUsd / *dailyLimitPtr) * 100
+				}
+			} else if pct > 0 && *ls.LastHeaderDailySpendUsd > 0 {
+				inferred := math.Round((*ls.LastHeaderDailySpendUsd/pct)*100*100) / 100
+				dailyLimitPtr = &inferred
+			}
 			out = append(out, BrokerUsageLimitScope{
 				Scope:          "user_daily",
-				Label:          "Daily Personal",
+				Label:          "Daily Allowance",
 				SpendUsd:       *ls.LastHeaderDailySpendUsd,
-				Uncapped:       ls.LastHeaderDailyPct == nil,
+				LimitUsd:       dailyLimitPtr,
+				Uncapped:       ls.LastHeaderDailyUncapped || dailyLimitPtr == nil,
 				UtilizationPct: pct,
 				RemainingPct:   math.Max(0, 100-pct),
 				Status:         inferScopeStatus(pct, ls.LastBudgetAction),
@@ -762,6 +980,11 @@ type mergedRequestRow struct {
 	RequestedModel    string
 	ServedModel       string
 	BudgetAction      string
+	ErrorCode         string
+	TriggeredScope    string
+	BlockCategory     string
+	BlockReasonLabel  string
+	StatusCode        int
 	InputTokens       int64
 	CachedInputTokens int64
 	OutputTokens      int64
@@ -776,26 +999,28 @@ func resolveMergedRecentRequests(snap *LocalUsageResponse, maxRows int) []merged
 	if snap == nil || maxRows <= 0 {
 		return nil
 	}
-	seen := make(map[string]struct{})
+	seenIdx := make(map[string]int)
 	rows := make([]mergedRequestRow, 0, maxRows*2)
 
 	for _, c := range snap.LocalSession.RecentCalls {
-		key := c.RequestID
-		if key == "" {
-			key = c.TraceID
-		}
-		if key != "" {
-			seen[key] = struct{}{}
-		}
 		tot := c.TotalTokens
 		if tot == 0 {
 			tot = c.InputTokens + c.CachedInputTokens + c.OutputTokens + c.ThinkingTokens
 		}
-		rows = append(rows, mergedRequestRow{
+		statusCode := c.StatusCode
+		if statusCode == 0 {
+			statusCode = c.HTTPStatus
+		}
+		row := mergedRequestRow{
 			Timestamp:         c.Timestamp,
 			RequestedModel:    c.RequestedModel,
 			ServedModel:       c.ServedModel,
 			BudgetAction:      c.BudgetAction,
+			ErrorCode:         c.ErrorCode,
+			TriggeredScope:    c.TriggeredScope,
+			BlockCategory:     c.BlockCategory,
+			BlockReasonLabel:  c.BlockReasonLabel,
+			StatusCode:        statusCode,
 			InputTokens:       c.InputTokens,
 			CachedInputTokens: c.CachedInputTokens,
 			OutputTokens:      c.OutputTokens,
@@ -803,30 +1028,61 @@ func resolveMergedRecentRequests(snap *LocalUsageResponse, maxRows int) []merged
 			TotalTokens:       tot,
 			CostUsd:           c.EstimatedCostUsd,
 			TokensPerSec:      c.TokensPerSec,
-			Key:               key,
-		})
+			Key:               c.RequestID,
+		}
+		idx := len(rows)
+		rows = append(rows, row)
+		if c.RequestID != "" {
+			seenIdx[c.RequestID] = idx
+		}
+		if c.TraceID != "" {
+			seenIdx[c.TraceID] = idx
+		}
 	}
 
 	if snap.Cloud != nil {
 		for _, r := range snap.Cloud.RecentRequests {
+			dupIdx := -1
 			if r.RequestID != "" {
-				if _, dup := seen[r.RequestID]; dup {
-					continue
+				if idx, ok := seenIdx[r.RequestID]; ok {
+					dupIdx = idx
 				}
-				seen[r.RequestID] = struct{}{}
 			}
-			if r.TraceID != "" {
-				if _, dup := seen[r.TraceID]; dup {
-					continue
+			if dupIdx < 0 && r.TraceID != "" {
+				if idx, ok := seenIdx[r.TraceID]; ok {
+					dupIdx = idx
 				}
-				seen[r.TraceID] = struct{}{}
 			}
+			if dupIdx >= 0 {
+				if rows[dupIdx].ErrorCode == "" && r.ErrorCode != "" {
+					rows[dupIdx].ErrorCode = r.ErrorCode
+				}
+				if rows[dupIdx].TriggeredScope == "" && r.TriggeredScope != "" {
+					rows[dupIdx].TriggeredScope = r.TriggeredScope
+				}
+				if rows[dupIdx].BlockCategory == "" && r.BlockCategory != "" {
+					rows[dupIdx].BlockCategory = r.BlockCategory
+				}
+				if rows[dupIdx].BlockReasonLabel == "" && r.BlockReasonLabel != "" {
+					rows[dupIdx].BlockReasonLabel = r.BlockReasonLabel
+				}
+				if rows[dupIdx].StatusCode == 0 && r.HTTPStatus > 0 {
+					rows[dupIdx].StatusCode = r.HTTPStatus
+				}
+				continue
+			}
+
 			tot := r.InputTokens + r.CachedInputTokens + r.OutputTokens + r.ThinkingTokens
-			rows = append(rows, mergedRequestRow{
+			row := mergedRequestRow{
 				Timestamp:         r.Timestamp,
 				RequestedModel:    r.RequestedModel,
 				ServedModel:       r.ServedModel,
 				BudgetAction:      r.BudgetAction,
+				ErrorCode:         r.ErrorCode,
+				TriggeredScope:    r.TriggeredScope,
+				BlockCategory:     r.BlockCategory,
+				BlockReasonLabel:  r.BlockReasonLabel,
+				StatusCode:        r.HTTPStatus,
 				InputTokens:       r.InputTokens,
 				CachedInputTokens: r.CachedInputTokens,
 				OutputTokens:      r.OutputTokens,
@@ -835,7 +1091,15 @@ func resolveMergedRecentRequests(snap *LocalUsageResponse, maxRows int) []merged
 				CostUsd:           r.CostUsd,
 				TokensPerSec:      r.TokensPerSec,
 				Key:               r.RequestID,
-			})
+			}
+			idx := len(rows)
+			rows = append(rows, row)
+			if r.RequestID != "" {
+				seenIdx[r.RequestID] = idx
+			}
+			if r.TraceID != "" {
+				seenIdx[r.TraceID] = idx
+			}
 		}
 	}
 
@@ -846,6 +1110,29 @@ func resolveMergedRecentRequests(snap *LocalUsageResponse, maxRows int) []merged
 		rows = rows[:maxRows]
 	}
 	return rows
+}
+
+func resolveRowBlockDisplay(r mergedRequestRow) (isRejected bool, category, fullReason, shortReason string) {
+	act := strings.ToLower(strings.TrimSpace(r.BudgetAction))
+	isRejected = act == "blocked" || act == "rate_limited" || act == "policy_blocked" ||
+		r.ErrorCode != "" || r.StatusCode >= 400
+	if !isRejected {
+		return false, "", "", ""
+	}
+	cat, lbl, shortLbl := formatBlockReason(r.ErrorCode, r.BlockCategory, r.TriggeredScope, r.StatusCode, act, 0)
+	if strings.TrimSpace(r.BlockCategory) != "" {
+		cat = normalizeBlockCategory(r.BlockCategory)
+		if cat == "" {
+			cat = "system"
+		}
+	}
+	if strings.TrimSpace(r.BlockReasonLabel) != "" {
+		lbl = strings.TrimSpace(r.BlockReasonLabel)
+	}
+	if shortLbl == "" || shortLbl == "Blocked" {
+		shortLbl = lbl
+	}
+	return true, cat, lbl, shortLbl
 }
 
 // renderDashboardFrame produces the full-screen ANSI dashboard frame inspired by token-monitor's cli-agent.png.
@@ -1406,6 +1693,48 @@ func renderRecentRequestsBox(snap *LocalUsageResponse, width, maxRows int, p ans
 				modelDisp = shortModelName(modelDisp)
 			}
 
+			isBlocked, blockCat, fullReason, _ := resolveRowBlockDisplay(r)
+			if isBlocked {
+				badgeColor := p.red()
+				badgePrefix := "✕ "
+				if blockCat == "rate_limit" {
+					badgeColor = p.amber()
+					badgePrefix = "▲ "
+				}
+				if innerW >= 82 {
+					timeStr := formatHHMMSS(r.Timestamp)
+					if timeStr == "" {
+						timeStr = "--:--:--"
+					}
+					reasonMax := innerW - 8 - 2 - 26 - 2
+					if reasonMax < 12 {
+						reasonMax = 12
+					}
+					line := fmt.Sprintf("%s  %s  %s",
+						p.wrap(p.muted(), padRightVisible(timeStr, 8)),
+						padRightVisible(truncateVisible(modelDisp, 26), 26),
+						p.wrap(badgeColor, truncateVisible(badgePrefix+fullReason, reasonMax)),
+					)
+					lines = append(lines, truncateVisible(line, innerW))
+				} else {
+					timeStr := formatHHMM(r.Timestamp)
+					if timeStr == "" {
+						timeStr = "--:--"
+					}
+					reasonMax := innerW - 5 - 1 - 18 - 1
+					if reasonMax < 10 {
+						reasonMax = 10
+					}
+					line := fmt.Sprintf("%s %s %s",
+						p.wrap(p.muted(), padRightVisible(timeStr, 5)),
+						padRightVisible(truncateVisible(modelDisp, 18), 18),
+						p.wrap(badgeColor, truncateVisible(badgePrefix+fullReason, reasonMax)),
+					)
+					lines = append(lines, truncateVisible(line, innerW))
+				}
+				continue
+			}
+
 			cacheStr := "  -"
 			if r.InputTokens+r.CachedInputTokens > 0 {
 				pct := float64(r.CachedInputTokens) / float64(r.InputTokens+r.CachedInputTokens) * 100
@@ -1494,6 +1823,11 @@ func renderLimitsBox(snap *LocalUsageResponse, width int, now time.Time, p ansiP
 				left := p.wrap(dotColor, "■") + " " + padRightVisible(truncateVisible(label, 8), 8) + " " + bar
 				right := p.wrap(dotColor, fmt.Sprintf("%3.0f%% left", remPct)) + " " + p.wrap(p.muted(), padRightVisible(countdown, 7))
 				lines = append(lines, joinLeftRight(left, right, innerW))
+			} else if sc.Scope == "user_monthly" {
+				// Hide personal monthly progress bar when uncapped; render plain informational text.
+				left := p.wrap(p.muted(), "This month: ") + p.wrap(p.bright(), formatCompactUSD(sc.SpendUsd))
+				right := p.wrap(p.muted(), "no personal cap")
+				lines = append(lines, joinLeftRight(left, right, innerW))
 			} else {
 				bar := p.wrap(p.border(), strings.Repeat("─", barW))
 				left := p.wrap(p.emerald(), "■") + " " + padRightVisible(truncateVisible(label, 8), 8) + " " + bar
@@ -1547,14 +1881,32 @@ func renderActivityBox(snap *LocalUsageResponse, width, targetRows int, p ansiPa
 				ts = "--:--:--"
 			}
 			icon := p.wrap(p.cyan(), "↑")
-			if strings.EqualFold(c.BudgetAction, "downgraded") {
-				icon = p.wrap(p.amber(), "▲")
-			} else if strings.EqualFold(c.BudgetAction, "blocked") {
-				icon = p.wrap(p.red(), "✕")
-			}
-			msg := fmt.Sprintf("%s +%s tok", shortModelName(c.ServedModel), formatCompactTokens(c.TotalTokens))
-			if c.TokensPerSec > 0 {
-				msg += fmt.Sprintf(" (%.0f/s)", c.TokensPerSec)
+			actLower := strings.ToLower(strings.TrimSpace(c.BudgetAction))
+			isCallRejected := actLower == "blocked" || actLower == "rate_limited" || actLower == "policy_blocked" ||
+				c.ErrorCode != "" || c.StatusCode >= 400
+			var msg string
+			if isCallRejected {
+				cat, lbl, _ := formatBlockReason(c.ErrorCode, c.BlockCategory, c.TriggeredScope, c.StatusCode, actLower, c.RetryAfterSec)
+				if c.BlockCategory != "" {
+					cat = c.BlockCategory
+				}
+				if c.BlockReasonLabel != "" {
+					lbl = c.BlockReasonLabel
+				}
+				if cat == "rate_limit" {
+					icon = p.wrap(p.amber(), "▲")
+				} else {
+					icon = p.wrap(p.red(), "✕")
+				}
+				msg = fmt.Sprintf("%s · %s", shortModelName(c.ServedModel), lbl)
+			} else {
+				if actLower == "downgraded" {
+					icon = p.wrap(p.amber(), "▲")
+				}
+				msg = fmt.Sprintf("%s +%s tok", shortModelName(c.ServedModel), formatCompactTokens(c.TotalTokens))
+				if c.TokensPerSec > 0 {
+					msg += fmt.Sprintf(" (%.0f/s)", c.TokensPerSec)
+				}
 			}
 			lines = append(lines, truncateVisible(p.wrap(p.muted(), ts)+" "+icon+" "+msg, innerW))
 		}
@@ -1681,6 +2033,11 @@ func renderOnceReport(snap *LocalUsageResponse, state tuiRenderState) string {
 					p.wrap(c, strings.ToUpper(sc.Status)),
 					resetSuffix,
 				)
+			} else if sc.Scope == "user_monthly" {
+				// Hide personal monthly progress bar when uncapped; show plain informational MTD spend.
+				fmt.Fprintf(&b, "  This month: %s (no personal monthly cap)\n",
+					formatCompactUSD(sc.SpendUsd),
+				)
 			} else {
 				fmt.Fprintf(&b, "  %-16s %s  %7s (uncapped)\n",
 					truncateVisible(label, 16),
@@ -1731,6 +2088,22 @@ func renderOnceReport(snap *LocalUsageResponse, state tuiRenderState) string {
 			modelDisp := r.ServedModel
 			if r.RequestedModel != "" && r.ServedModel != "" && r.RequestedModel != r.ServedModel {
 				modelDisp = r.RequestedModel + " -> " + r.ServedModel
+			}
+			isBlocked, blockCat, fullReason, _ := resolveRowBlockDisplay(r)
+			if isBlocked {
+				tag := "BLOCKED"
+				tagColor := p.red()
+				if blockCat == "rate_limit" {
+					tag = "RATE LIMITED"
+					tagColor = p.amber()
+				}
+				fmt.Fprintf(&b, "  %s  %-26s  %s (%s)\n",
+					formatHHMMSS(r.Timestamp),
+					truncateVisible(modelDisp, 26),
+					p.wrap(tagColor, tag),
+					fullReason,
+				)
+				continue
 			}
 			cachePct := "-"
 			if r.InputTokens+r.CachedInputTokens > 0 {
@@ -2085,6 +2458,16 @@ func formatCompactCapUSD(v float64) string {
 		return fmt.Sprintf("$%.0f", math.Round(v))
 	}
 	return fmt.Sprintf("$%.2f", v)
+}
+
+func formatCompactPct(pct float64) string {
+	if pct <= 0 {
+		return "0%"
+	}
+	if pct >= 10 {
+		return fmt.Sprintf("%.0f%%", pct)
+	}
+	return fmt.Sprintf("%.1f%%", pct)
 }
 
 func formatHHMMSS(iso string) string {

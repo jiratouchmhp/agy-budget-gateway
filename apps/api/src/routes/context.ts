@@ -41,6 +41,7 @@ import type { BigQueryTelemetryService } from '../services/bigqueryTelemetry.js'
 import type { BrokerCryptoService } from '../services/brokerCrypto.js';
 import type { CloudTraceClient } from '../services/cloudTraceClient.js';
 import {
+  computeDailyActiveTopup,
   getPeriodKeys,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
@@ -1007,18 +1008,25 @@ export function buildMetrics(params: {
   const activeTopupUsd = computeActiveTopupUsd(params.policy, params.now);
   const effectiveLimitUsd = computeEffectiveLimitUsd(params.policy, params.now);
   const dailySpendUsd = microUsdToUsd(params.dailyMicroUsd);
-  const dailyLimitUsd =
-    params.policy.dailyUsdLimit !== null && params.policy.dailyUsdLimit > 0
-      ? Number((params.policy.dailyUsdLimit + activeTopupUsd).toFixed(6))
-      : params.policy.dailyUsdLimit;
+  const hasDailyLimit =
+    params.policy.dailyUsdLimit !== null &&
+    params.policy.dailyUsdLimit !== undefined &&
+    Number.isFinite(params.policy.dailyUsdLimit) &&
+    params.policy.dailyUsdLimit >= 0;
+  const dailyActiveTopupUsd = hasDailyLimit
+    ? computeDailyActiveTopup(params.policy, params.now.getTime()).sumUsd
+    : 0;
+  const dailyLimitUsd = hasDailyLimit
+    ? Number((params.policy.dailyUsdLimit! + dailyActiveTopupUsd).toFixed(6))
+    : null;
   const utilizationPct = computeUtilizationPct(
     monthlySpendUsd,
     effectiveLimitUsd,
     monthlyUncapped,
   );
   const dailyUtilizationPct =
-    dailyLimitUsd !== null && dailyLimitUsd > 0
-      ? computeUtilizationPct(dailySpendUsd, dailyLimitUsd)
+    dailyLimitUsd !== null
+      ? computeUtilizationPct(dailySpendUsd, dailyLimitUsd, false)
       : null;
 
   return {

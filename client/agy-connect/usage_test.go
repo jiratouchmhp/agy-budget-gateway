@@ -625,13 +625,20 @@ func TestPromptOnceAndDashboardRendering(t *testing.T) {
 		},
 	}
 
-	// 1. --prompt formatting across states: capped, uncapped, downgraded, blocked, nil.
-	if got := formatPromptString(snap); got != "AGY $2.27/$200 1.1% · 70% cache" {
-		t.Fatalf("unexpected capped prompt: %q", got)
+	// 1. --prompt formatting across states: daily-first capped, uncapped, downgraded, blocked, nil.
+	if got := formatPromptString(snap); got != "AGY $0.42/$25 (1.7%) today · 70% cache" {
+		t.Fatalf("unexpected daily-first capped prompt: %q", got)
 	}
 
 	uncappedSnap := *snap
 	uncappedCloud := *sample
+	uncappedCloud.Limits.Daily = &BrokerUsageLimitScope{
+		Scope:    "user_daily",
+		Label:    "Daily Personal",
+		SpendUsd: 0.42,
+		Uncapped: true,
+		Status:   "healthy",
+	}
 	uncappedCloud.Limits.Monthly = &BrokerUsageLimitScope{
 		Scope:    "user_monthly",
 		Label:    "Monthly Personal",
@@ -640,24 +647,26 @@ func TestPromptOnceAndDashboardRendering(t *testing.T) {
 		Status:   "healthy",
 	}
 	uncappedSnap.Cloud = &uncappedCloud
-	if got := formatPromptString(&uncappedSnap); got != "AGY $2.27 uncapped · 70% cache" {
+	if got := formatPromptString(&uncappedSnap); got != "AGY $0.42 today · 70% cache" {
 		t.Fatalf("unexpected uncapped prompt: %q", got)
 	}
 
 	downgradedSnap := *snap
+	downgradedSnap.LastCloudSyncAt = nil
 	downgradedSnap.LocalSession.LastBudgetAction = "downgraded"
-	downgradedSnap.LocalSession.LastHeaderSpendUsd = floatPtr(184.0)
-	downgradedSnap.LocalSession.LastHeaderLimitUsd = floatPtr(200.0)
-	downgradedSnap.LocalSession.LastHeaderPct = floatPtr(92.0)
+	downgradedSnap.LocalSession.LastHeaderDailySpendUsd = floatPtr(23.0)
+	downgradedSnap.LocalSession.LastHeaderDailyLimitUsd = floatPtr(25.0)
+	downgradedSnap.LocalSession.LastHeaderDailyPct = floatPtr(92.0)
 	if got := formatPromptString(&downgradedSnap); got != "AGY 92% DOWNGRADED" {
 		t.Fatalf("unexpected downgraded prompt: %q", got)
 	}
 
 	blockedSnap := *snap
+	blockedSnap.LastCloudSyncAt = nil
 	blockedSnap.LocalSession.LastBudgetAction = "blocked"
-	blockedSnap.LocalSession.LastHeaderSpendUsd = floatPtr(200.0)
-	blockedSnap.LocalSession.LastHeaderLimitUsd = floatPtr(200.0)
-	blockedSnap.LocalSession.LastHeaderPct = floatPtr(100.0)
+	blockedSnap.LocalSession.LastHeaderDailySpendUsd = floatPtr(25.0)
+	blockedSnap.LocalSession.LastHeaderDailyLimitUsd = floatPtr(25.0)
+	blockedSnap.LocalSession.LastHeaderDailyPct = floatPtr(100.0)
 	if got := formatPromptString(&blockedSnap); got != "AGY 100% BLOCKED" {
 		t.Fatalf("unexpected blocked prompt: %q", got)
 	}
@@ -1101,5 +1110,207 @@ func TestTopUpCommandPayloadDPoPAndFormatting(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "COHORT_FROZEN") || !strings.Contains(err.Error(), "Cohort budget is frozen") {
 		t.Fatalf("expected structured 403 COHORT_FROZEN error, got: %v", err)
+	}
+}
+
+func TestPhase5DailyFirstUncappedMonthlyAndHonestBlockDisplay(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+
+	// 1. Zero-spend daily allowance + uncapped monthly -> "AGY $0.00/$25 today" + plain MTD text without progress bar
+	cloud := sampleBrokerPersonalUsage()
+	cloud.Limits.Daily.SpendUsd = 0
+	cloud.Limits.Daily.LimitUsd = floatPtr(25)
+	cloud.Limits.Daily.UtilizationPct = 0
+	cloud.Limits.Daily.RemainingPct = 100
+	cloud.Limits.Monthly.SpendUsd = 1.35
+	cloud.Limits.Monthly.Uncapped = true
+	cloud.Limits.Monthly.LimitUsd = nil
+	cloud.Limits.Monthly.UtilizationPct = 0
+	cloud.SyncedAt = fixedNow.Format(time.RFC3339)
+	cloud.RecentRequests = []BrokerRecentRequest{
+		{
+			RequestID:        "req-blk-concurrency",
+			Timestamp:        "2026-12-18T09:59:00Z",
+			RequestedModel:   "gemini-4-neon",
+			ServedModel:      "gemini-4-neon",
+			BudgetAction:     "blocked",
+			ErrorCode:        "RATE_LIMIT_CONCURRENCY",
+			TriggeredScope:   "user_monthly",
+			HTTPStatus:       429,
+			BlockCategory:    "rate_limit",
+			BlockReasonLabel: "Too many parallel calls (retry in 5s)",
+		},
+		{
+			RequestID:        "req-blk-armor",
+			Timestamp:        "2026-12-18T09:58:00Z",
+			RequestedModel:   "claude-opus-5-6",
+			ServedModel:      "claude-opus-5-6",
+			BudgetAction:     "blocked",
+			ErrorCode:        "MODEL_ARMOR_PROMPT_BLOCKED",
+			TriggeredScope:   "model_armor",
+			HTTPStatus:       400,
+			BlockCategory:    "guardrail",
+			BlockReasonLabel: "Blocked by Model Armor",
+		},
+	}
+
+	syncTS := fixedNow.Format(time.RFC3339)
+	staleHdrTS := fixedNow.Add(-10 * time.Second).Format(time.RFC3339)
+	snap := &LocalUsageResponse{
+		OK:              true,
+		Source:          "cloud+local",
+		Cloud:           cloud,
+		LastCloudSyncAt: &syncTS,
+		LocalSession: LocalSessionUsage{
+			StartedAt:               "2026-12-18T09:00:00Z",
+			LastHeaderAt:            &staleHdrTS,
+			LastCallAt:              &staleHdrTS,
+			LastBudgetAction:        "blocked", // stale local block superseded by fresher healthy cloud sync
+			LastHeaderSpendUsd:      floatPtr(3.38),
+			LastHeaderDailySpendUsd: floatPtr(2.03),
+		},
+	}
+
+	// Prompt shows clean daily headline (ignoring stale $3.38/$2.03 headers & stale blocked action)
+	if got := formatPromptStringAt(snap, fixedNow); got != "AGY $0.00/$25 today · 70% cache" {
+		t.Fatalf("expected daily-first zero-spend prompt ignoring stale headers, got %q", got)
+	}
+
+	// --once report shows Daily allowance bar + plain informational "This month: $1.35" (no monthly bar) + real block reasons
+	onceOut := renderOnceReport(snap, tuiRenderState{Width: 88, Period: periodToday, NoColor: true, Now: fixedNow})
+	for _, want := range []string{
+		"Daily Personal",
+		"This month: $1.35 (no personal monthly cap)",
+		"RATE LIMITED (Too many parallel calls (retry in 5s))",
+		"BLOCKED (Blocked by Model Armor)",
+	} {
+		if !strings.Contains(onceOut, want) {
+			t.Errorf("--once report missing %q:\n%s", want, onceOut)
+		}
+	}
+	if strings.Contains(onceOut, "Monthly Personal") || strings.Contains(onceOut, "$3.38") {
+		t.Errorf("--once report should hide uncapped Monthly Personal progress bar and drop stale $3.38:\n%s", onceOut)
+	}
+
+	// TUI renderLimitsBox hides personal Monthly progress bar when uncapped and renders informational MTD
+	limitsLines := strings.Join(renderLimitsBox(snap, 48, fixedNow, ansiPalette{enabled: false}), "\n")
+	if !strings.Contains(limitsLines, "Daily") || !strings.Contains(limitsLines, "This month: $1.35") {
+		t.Errorf("renderLimitsBox missing Daily or plain This month text:\n%s", limitsLines)
+	}
+	if strings.Contains(limitsLines, "Monthly") || strings.Contains(limitsLines, "uncapped") {
+		t.Errorf("renderLimitsBox must hide Monthly bar when uncapped:\n%s", limitsLines)
+	}
+
+	// TUI renderRecentRequestsBox shows real block reasons instead of bare BLOCK
+	recentLines := strings.Join(renderRecentRequestsBox(snap, 100, 4, ansiPalette{enabled: false}), "\n")
+	if !strings.Contains(recentLines, "Too many parallel calls") || !strings.Contains(recentLines, "Blocked by Model Armor") {
+		t.Errorf("renderRecentRequestsBox missing real block reasons:\n%s", recentLines)
+	}
+
+	// 2. Proxy parses X-AGY-Error-Code / X-AGY-Block-Category / X-AGY-Triggered-Scope / Retry-After
+	//    and transient rate limit auto-clears after 15s (never 100% BLOCKED), while sticky blocked clears on fresh cloud sync.
+	priv, err := GenerateP256KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateP256KeyPair: %v", err)
+	}
+	pkcs8, _ := EncodePrivateKeyPKCS8Base64(priv)
+	clock := &testClock{now: fixedNow}
+	healthyCloud := sampleBrokerPersonalUsage()
+	healthyCloud.Limits.Daily.Status = "healthy"
+	healthyCloud.Limits.Monthly.Uncapped = true
+	healthyCloud.Limits.Monthly.LimitUsd = nil
+
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/agy-broker/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(TokenRefreshResponse{
+				DeviceID:     "dev-p5-go",
+				AccessToken:  makeFakeBrokerJWT(clock.Now().Add(15*time.Minute), 1),
+				RefreshToken: "rt-p5-1",
+				ExpiresIn:    900,
+				GatewayURL:   "https://gw.example.com",
+			})
+		case "/agy-broker/me/usage":
+			cp := *healthyCloud
+			cp.SyncedAt = clock.Now().Format(time.RFC3339)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&cp)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer brokerSrv.Close()
+
+	creds := &StoredCredentials{
+		DevicePrivateKeyPKCS8: pkcs8,
+		DeviceID:              "dev-p5-go",
+		RefreshToken:          "rt-p5-0",
+		BrokerURL:             brokerSrv.URL + "/agy-broker",
+		GatewayURL:            "https://gw.example.com",
+		LocalSecret:           "sec-p5",
+		Port:                  8787,
+	}
+	tm, err := NewTokenManager(NewMemorySecretStore(creds), creds, brokerSrv.Client())
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	tm.nowFn = clock.Now
+	tracker := NewUsageTracker(tm, brokerSrv.Client())
+	tracker.nowFn = clock.Now
+
+	// Transient 429 RATE_LIMIT_CONCURRENCY
+	rlObs := tracker.BeginCall("v1beta/models/gemini-4-neon:streamGenerateContent", clock.Now(), http.StatusTooManyRequests, http.Header{
+		"X-Agy-Budget-Action":        []string{"blocked"},
+		"X-Agy-Error-Code":           []string{"RATE_LIMIT_CONCURRENCY"},
+		"X-Agy-Block-Category":       []string{"rate_limit"},
+		"X-Agy-Triggered-Scope":      []string{"user_monthly"},
+		"Retry-After":                []string{"5"},
+		"X-Agy-User-Daily-Spend-Usd": []string{"4.2000"},
+		"X-Agy-User-Daily-Limit-Usd": []string{"25.00"},
+		"X-Agy-User-Daily-Pct":       []string{"16.8"},
+	})
+	rlObs.Finish()
+
+	rlSnap := tracker.Snapshot()
+	if rlSnap.LocalSession.LastBudgetAction != "rate_limited" || rlSnap.LocalSession.LastRetryAfterSec != 5 {
+		t.Fatalf("expected rate_limited with retryAfter=5, got action=%q retry=%d", rlSnap.LocalSession.LastBudgetAction, rlSnap.LocalSession.LastRetryAfterSec)
+	}
+	if rlSnap.LocalSession.LastHeaderDailyLimitUsd == nil || *rlSnap.LocalSession.LastHeaderDailyLimitUsd != 25 {
+		t.Fatalf("expected LastHeaderDailyLimitUsd=25, got %v", rlSnap.LocalSession.LastHeaderDailyLimitUsd)
+	}
+	if len(rlSnap.LocalSession.RecentCalls) != 1 || rlSnap.LocalSession.RecentCalls[0].ErrorCode != "RATE_LIMIT_CONCURRENCY" ||
+		rlSnap.LocalSession.RecentCalls[0].BlockCategory != "rate_limit" ||
+		!strings.Contains(rlSnap.LocalSession.RecentCalls[0].BlockReasonLabel, "Too many parallel calls") {
+		t.Fatalf("unexpected recent call block metadata: %+v", rlSnap.LocalSession.RecentCalls)
+	}
+	// Within 15s -> RATE LIMITED (5s), NOT BLOCKED!
+	if got := formatPromptStringAt(&rlSnap, clock.Now().Add(3*time.Second)); got != "AGY RATE LIMITED (5s)" {
+		t.Fatalf("expected AGY RATE LIMITED (5s), got %q", got)
+	}
+	// After 15s -> auto-clears back to daily spend headline!
+	if got := formatPromptStringAt(&rlSnap, clock.Now().Add(16*time.Second)); got != "AGY $4.20/$25 (17%) today" {
+		t.Fatalf("expected auto-cleared daily prompt after 15s, got %q", got)
+	}
+
+	// Genuine BUDGET_EXCEEDED -> RefreshNow at T+5s with healthy cloud MUST clear sticky LastBudgetAction!
+	blkObs := tracker.BeginCall("v1beta/models/gemini-4-neon:generateContent", clock.Now(), http.StatusTooManyRequests, http.Header{
+		"X-Agy-Budget-Action":   []string{"blocked"},
+		"X-Agy-Error-Code":      []string{"BUDGET_EXCEEDED"},
+		"X-Agy-Block-Category":  []string{"budget"},
+		"X-Agy-Triggered-Scope": []string{"user_daily"},
+	})
+	blkObs.Finish()
+	if tracker.Snapshot().LocalSession.LastBudgetAction != "blocked" {
+		t.Fatalf("expected blocked after BUDGET_EXCEEDED")
+	}
+
+	clock.Advance(5 * time.Second)
+	if err := tracker.RefreshNow(context.Background()); err != nil {
+		t.Fatalf("RefreshNow failed: %v", err)
+	}
+	afterSync := tracker.Snapshot()
+	if afterSync.LocalSession.LastBudgetAction != "allowed" || afterSync.LocalSession.LastErrorCode != "" {
+		t.Fatalf("expected sticky LastBudgetAction cleared on healthy cloud sync, got action=%q err=%q", afterSync.LocalSession.LastBudgetAction, afterSync.LocalSession.LastErrorCode)
 	}
 }

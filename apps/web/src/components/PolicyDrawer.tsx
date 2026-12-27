@@ -29,8 +29,14 @@ interface PolicyDrawerProps {
 }
 
 /** What the cap being edited would mean for new requests. */
-function outcomeOf({ monthlyUncapped, projectedStatus }: PolicyForm): { tone: Tone; label: string } {
-  if (monthlyUncapped) return { tone: 'plain', label: 'Uncapped' };
+function outcomeOf(
+  { monthlyUncapped, previewDailyLimit, projectedStatus }: PolicyForm,
+  isUser: boolean,
+): { tone: Tone; label: string } {
+  if (isUser && previewDailyLimit === null && monthlyUncapped) {
+    return { tone: 'plain', label: 'No personal cap' };
+  }
+  if (!isUser && monthlyUncapped) return { tone: 'plain', label: 'Uncapped' };
   if (projectedStatus === 'blocked') return { tone: 'bad', label: 'Hard stop active' };
   if (projectedStatus === 'downgraded') return { tone: 'hot', label: 'Downgrade active' };
   if (projectedStatus === 'alert') return { tone: 'warn', label: 'Near limit' };
@@ -38,22 +44,62 @@ function outcomeOf({ monthlyUncapped, projectedStatus }: PolicyForm): { tone: To
 }
 
 function CapPicture({ form, target }: { form: PolicyForm; target: PolicyTarget }) {
-  const { monthlyUncapped, previewEffectiveLimit, previewPct } = form;
-  const outcome = outcomeOf(form);
+  const { monthlyUncapped, previewEffectiveLimit, previewPct, previewDailyLimit, previewDailyPct } = form;
+  const isUser = target.scopeType === 'user';
+  const showDailyLead = isUser && (previewDailyLimit !== null || monthlyUncapped);
+  const outcome = outcomeOf(form, isUser);
   const likely = target.trend?.projectedEndUsd;
+  const todaySpend = target.dailySpendUsd ?? 0;
+
   return (
     <section data-testid="policy-cap-picture" aria-label="Current cap status" className="rounded-2xl border border-line bg-paper/60 p-4">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-        <p>
-          <span className="font-mono-tabular text-title font-semibold text-ink">{formatMoney(target.monthlySpendUsd)}</span>
-          <span className="ml-1.5 text-small text-muted">{monthlyUncapped ? 'this month' : `of ${formatCapMoney(previewEffectiveLimit)}`}</span>
-        </p>
+        {showDailyLead ? (
+          <div>
+            <p>
+              <span className="font-mono-tabular text-title font-semibold text-ink">{formatMoney(todaySpend)}</span>
+              <span className="ml-1.5 text-small text-muted">
+                {previewDailyLimit !== null ? `of ${formatCapMoney(previewDailyLimit)} today` : 'today · no daily cap'}
+              </span>
+            </p>
+            <p className="mt-0.5 text-caption text-muted">
+              Spent this month: <span className="font-mono-tabular font-medium text-mid">{formatMoney(target.monthlySpendUsd)}</span>
+              {!monthlyUncapped && previewEffectiveLimit > 0 ? (
+                <span className="font-mono-tabular"> · Monthly ceiling {formatCapMoney(previewEffectiveLimit)}</span>
+              ) : null}
+            </p>
+          </div>
+        ) : (
+          <p>
+            <span className="font-mono-tabular text-title font-semibold text-ink">{formatMoney(target.monthlySpendUsd)}</span>
+            <span className="ml-1.5 text-small text-muted">{monthlyUncapped ? 'this month' : `of ${formatCapMoney(previewEffectiveLimit)}`}</span>
+          </p>
+        )}
         <Chip tone={outcome.tone}>{outcome.label}</Chip>
       </div>
-      {target.activeTopupUsd > 0 && !monthlyUncapped ? (
-        <p className="mt-1 text-caption text-positive">Includes {formatCapMoney(target.activeTopupUsd)} temporary top-up</p>
+      {target.activeTopupUsd > 0 && (showDailyLead ? previewDailyLimit !== null : !monthlyUncapped) ? (
+        <p className="mt-1 text-caption text-positive">
+          Includes +{formatCapMoney(target.activeTopupUsd)}{showDailyLead ? '/day temporary boost' : ' temporary top-up'}
+        </p>
       ) : null}
-      {monthlyUncapped ? (
+      {showDailyLead ? (
+        previewDailyLimit === null ? (
+          <div className="hatch-soft mt-4 mb-5 h-9 rounded-xl" />
+        ) : previewDailyLimit > 0 ? (
+          <CapLimitsBar
+            limits={{
+              firstAlert: Number(form.alertPct1) || 0,
+              secondAlert: Number(form.alertPct2) || 0,
+              cheaper: Number(form.downgradePct) || 0,
+              stop: Number(form.hardStopPct) || 100,
+            }}
+            usedPct={previewDailyPct ?? 0}
+            usedUsd={todaySpend}
+          />
+        ) : (
+          <div className="mt-4 mb-5 h-9 rounded-xl bg-bad-soft" />
+        )
+      ) : monthlyUncapped ? (
         <div className="hatch-soft mt-4 mb-5 h-9 rounded-xl" />
       ) : previewEffectiveLimit > 0 ? (
         <CapLimitsBar
@@ -69,8 +115,12 @@ function CapPicture({ form, target }: { form: PolicyForm; target: PolicyTarget }
       ) : (
         <div className="mt-4 mb-5 h-9 rounded-xl bg-bad-soft" />
       )}
-      {target.trend ? <SpendTrendChart trend={target.trend} name={target.scopeName} /> : target.scopeType === 'user' ? <PersonSpendChart userId={target.scopeId} name={target.scopeName} /> : null}
-      {likely !== null && likely !== undefined && likely > 0 ? (
+      {target.trend ? (
+        <SpendTrendChart trend={target.trend} name={target.scopeName} />
+      ) : isUser ? (
+        <PersonSpendChart userId={target.scopeId} name={target.scopeName} dailyLimitUsd={previewDailyLimit} />
+      ) : null}
+      {!isUser && likely !== null && likely !== undefined && likely > 0 ? (
         <p className="mt-2 text-small text-mid">
           Projected <b className="font-semibold text-ink">{formatMoney(likely)}</b> by month-end
         </p>

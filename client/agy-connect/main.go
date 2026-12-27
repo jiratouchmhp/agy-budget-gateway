@@ -24,7 +24,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.2.1"
+var Version = "1.2.2"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:

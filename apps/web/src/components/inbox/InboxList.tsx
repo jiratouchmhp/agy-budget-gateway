@@ -1,12 +1,19 @@
 import { useRef, type KeyboardEvent } from 'react';
 import type { InboxItem } from '@agy/shared';
 import { cn } from '../../utils/cn';
-import { ItemMark } from './kinds';
+import { Chip } from '../ui/Chip';
+import { EmptyArt } from '../ui/EmptyArt';
+import { SearchBox } from '../ui/SearchBox';
+import type { Tone } from '../ui/tones';
+import { formatMoney } from '../viz';
+import { CategoryTile } from './kinds';
 
 export interface InboxListProps {
   items: readonly InboxItem[];
   selectedId: string | null;
   onSelect: (id: string) => void;
+  searchQuery: string;
+  onSearchChange: (next: string) => void;
   page: number;
   totalPages: number;
   total: number;
@@ -27,16 +34,60 @@ export function formatCompactAge(iso: string): string {
   return `${days} d`;
 }
 
+function getRowTitle(item: InboxItem): string {
+  if (item.kind === 'request' && item.scopeName) {
+    return item.scopeName;
+  }
+  return item.title;
+}
+
+function getAmountPill(item: InboxItem): string | null {
+  if (item.kind !== 'request' || item.amountUsd === null) return null;
+  const isDaily = item.targetPeriod === 'daily' || (item.scopeType === 'user' && item.targetPeriod !== 'monthly');
+  if (isDaily) return `+${formatMoney(item.amountUsd)}/day`;
+  return `+${formatMoney(item.amountUsd)} pool`;
+}
+
+function getStatusChip(item: InboxItem): { label: string; tone: Tone } | null {
+  if (item.kind === 'request') {
+    const canApprove = item.actions.includes('approve');
+    if (item.selfAdminOverride && canApprove) {
+      return { label: 'Own request · Can approve', tone: 'blue' };
+    }
+    if (canApprove) {
+      return { label: 'Ready to approve', tone: 'good' };
+    }
+    if (item.canWithdraw) {
+      return { label: 'Own request', tone: 'plain' };
+    }
+    const lowerNote = (item.note ?? '').toLowerCase();
+    if (lowerNote.includes('organization admin') || lowerNote.includes('org admin')) {
+      return { label: 'Org admin needed', tone: 'warn' };
+    }
+    if (lowerNote.includes('business unit')) {
+      return { label: 'Unit admin needed', tone: 'warn' };
+    }
+    return { label: 'View only', tone: 'plain' };
+  }
+  if (item.urgent) {
+    return { label: 'Urgent', tone: 'bad' };
+  }
+  return null;
+}
+
 export function InboxList({
   items,
   selectedId,
   onSelect,
+  searchQuery,
+  onSearchChange,
   page,
   totalPages,
   total,
   onPageChange,
 }: InboxListProps) {
   const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const isSearching = searchQuery.trim().length > 0;
 
   function handleKeyDown(e: KeyboardEvent<HTMLButtonElement>, idx: number) {
     if (e.key === 'ArrowDown') {
@@ -62,70 +113,134 @@ export function InboxList({
   }
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col">
-      <ul aria-label="Pending items">
-        {items.map((item, idx) => {
-          const isSelected = item.id === selectedId;
-          const age = formatCompactAge(item.openedAt);
-          return (
-            <li key={item.id} className="border-line not-last:border-b">
-              <button
-                ref={(el) => {
-                  btnRefs.current[idx] = el;
-                }}
-                type="button"
-                aria-current={isSelected ? 'true' : undefined}
-                data-testid={`inbox-item-${item.id}`}
-                onClick={() => onSelect(item.id)}
-                onKeyDown={(e) => handleKeyDown(e, idx)}
-                className={cn(
-                  'my-1 flex w-full items-center gap-3 rounded-xl px-2 py-2.5 text-left transition-colors focus-visible:-outline-offset-2',
-                  isSelected ? 'bg-accent-subtle' : 'hover:bg-row-hover',
-                )}
-              >
-                <ItemMark item={item} />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-body font-semibold text-ink">{item.title}</span>
-                  <span className="block text-small text-mid">{item.detail}</span>
-                </span>
-                <span className="flex shrink-0 flex-col items-end text-caption text-muted">
-                  {age ? <span className="font-mono-tabular whitespace-nowrap">{age}</span> : null}
-                  {item.urgent ? (
-                    <span className="flex items-center gap-1.5 font-medium text-bad">
-                      <span aria-hidden="true" className="size-[7px] rounded-full bg-bad-fill" />
-                      Urgent
-                    </span>
-                  ) : null}
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="shrink-0 border-b border-line px-2 pt-1.5 pb-2.5">
+        <SearchBox
+          value={searchQuery}
+          onChange={onSearchChange}
+          label="Search pending inbox items"
+          placeholder="Search people, teams, or alerts…"
+          testId="inbox-queue-search"
+          className="w-full sm:w-full"
+        />
+      </div>
 
-      {totalPages > 1 ? (
-        <div className="mt-auto flex items-center justify-between gap-3 border-t border-line px-2 pt-3 pb-2">
-          <p className="text-small text-muted font-mono-tabular">
-            {page} / {totalPages} · {total.toLocaleString('en-US')}
+      <div className="min-h-0 flex-1 overflow-y-auto px-0.5 py-1">
+        {items.length === 0 ? (
+          <EmptyArt
+            size="sm"
+            scene={isSearching ? 'search' : 'done'}
+            title={isSearching ? 'No matching items' : 'No remaining items in this filter'}
+            detail={isSearching ? 'Try a different name, team, or alert keyword.' : undefined}
+            action={
+              isSearching ? (
+                <button
+                  type="button"
+                  onClick={() => onSearchChange('')}
+                  className="ledger-btn-secondary ledger-btn-sm"
+                >
+                  Clear search
+                </button>
+              ) : undefined
+            }
+          />
+        ) : (
+          <ul aria-label="Pending items" className="divide-y divide-line">
+            {items.map((item, idx) => {
+              const isSelected = item.id === selectedId;
+              const age = formatCompactAge(item.openedAt);
+              const rowTitle = getRowTitle(item);
+              const amountPill = getAmountPill(item);
+              const statusChip = getStatusChip(item);
+              return (
+                <li key={item.id} className="py-1">
+                  <button
+                    ref={(el) => {
+                      btnRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    aria-current={isSelected ? 'true' : undefined}
+                    data-testid={`inbox-item-${item.id}`}
+                    onClick={() => onSelect(item.id)}
+                    onKeyDown={(e) => handleKeyDown(e, idx)}
+                    className={cn(
+                      'flex w-full items-start gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors focus-visible:-outline-offset-2',
+                      isSelected
+                        ? 'bg-accent-subtle ring-1 ring-inset ring-accent-border'
+                        : 'hover:bg-row-hover',
+                    )}
+                  >
+                    <div className="pt-0.5">
+                      <CategoryTile item={item} size="sm" />
+                    </div>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-baseline justify-between gap-2">
+                        <span title={item.title} className="truncate text-body font-semibold text-ink">
+                          {rowTitle}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5 text-caption text-muted">
+                          {item.urgent && item.kind === 'request' ? (
+                            <span
+                              aria-label="Urgent"
+                              title="Limit reached"
+                              className="size-2 rounded-full bg-bad-fill"
+                            />
+                          ) : null}
+                          {age ? <span className="font-mono-tabular whitespace-nowrap">{age}</span> : null}
+                        </span>
+                      </span>
+                      <span className="mt-0.5 block truncate text-small text-mid">{item.detail}</span>
+                      {amountPill || statusChip || item.count > 1 ? (
+                        <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {amountPill ? (
+                            <span className="inline-flex h-[22px] items-center rounded-md border border-line bg-card px-1.5 font-mono-tabular text-caption font-semibold text-ink">
+                              {amountPill}
+                            </span>
+                          ) : null}
+                          {statusChip ? <Chip tone={statusChip.tone}>{statusChip.label}</Chip> : null}
+                          {item.count > 1 ? (
+                            <span className="font-mono-tabular text-caption text-muted">
+                              {item.count.toLocaleString('en-US')} events
+                            </span>
+                          ) : null}
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {totalPages > 1 || isSearching ? (
+        <div className="shrink-0 flex items-center justify-between gap-3 border-t border-line px-2 pt-2.5 pb-1.5">
+          <p className="font-mono-tabular text-caption text-muted">
+            {isSearching
+              ? `${items.length.toLocaleString('en-US')} match${items.length === 1 ? '' : 'es'}`
+              : `Page ${page} / ${totalPages} · ${total.toLocaleString('en-US')} open`}
           </p>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={page <= 1}
-              onClick={() => onPageChange(page - 1)}
-              className="ledger-btn-secondary ledger-btn-sm"
-            >
-              Previous
-            </button>
-            <button
-              type="button"
-              disabled={page >= totalPages}
-              onClick={() => onPageChange(page + 1)}
-              className="ledger-btn-secondary ledger-btn-sm"
-            >
-              Next
-            </button>
-          </div>
+          {!isSearching && totalPages > 1 ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => onPageChange(page - 1)}
+                className="ledger-btn-secondary ledger-btn-sm"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={page >= totalPages}
+                onClick={() => onPageChange(page + 1)}
+                className="ledger-btn-secondary ledger-btn-sm"
+              >
+                Next
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>

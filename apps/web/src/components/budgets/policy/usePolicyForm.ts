@@ -27,6 +27,7 @@ export interface PolicyTarget {
   scopeName: string;
   policy: BudgetPolicy;
   monthlySpendUsd: number;
+  dailySpendUsd?: number;
   activeTopupUsd: number;
   parentLimitUsd?: number | null;
   /** Spend per day this month, when the page has already loaded it. */
@@ -62,10 +63,22 @@ export function usePolicyForm({
 }) {
   const { pushToast } = useToast();
   const session = useContext(SessionContext);
-  const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('0');
-  const [monthlyUncapped, setMonthlyUncapped] = useState(false);
-  const [dailyUsdLimit, setDailyUsdLimit] = useState('');
-  const [allowanceSource, setAllowanceSource] = useState<AllowanceSource>('inherited');
+  const [monthlyUsdLimit, setMonthlyUsdLimit] = useState(() =>
+    target ? String(target.policy.monthlyUsdLimit) : '0',
+  );
+  const [monthlyUncapped, setMonthlyUncapped] = useState(() =>
+    target ? Boolean(target.policy.monthlyUncapped) : false,
+  );
+  const [dailyUsdLimit, setDailyUsdLimit] = useState(() =>
+    target?.scopeType === 'user' &&
+    target.policy.dailyUsdLimit !== null &&
+    target.policy.dailyUsdLimit !== undefined
+      ? String(target.policy.dailyUsdLimit)
+      : '',
+  );
+  const [allowanceSource, setAllowanceSource] = useState<AllowanceSource>(() =>
+    target?.policy.allowanceSource === 'custom' ? 'custom' : 'inherited',
+  );
   const [memberDefaultMode, setMemberDefaultMode] = useState<'inherit' | 'custom'>('inherit');
   const [memberDailyUsdLimit, setMemberDailyUsdLimit] = useState('');
   const [memberMonthlyUsdLimit, setMemberMonthlyUsdLimit] = useState('');
@@ -169,6 +182,10 @@ export function usePolicyForm({
       target.policy.defaultMemberMonthlyUncapped === true;
 
     if (target.scopeType === 'org') {
+      const orgMemberUncapped =
+        target.policy.defaultMemberMonthlyUncapped === true ||
+        (target.policy.defaultMemberMonthlyUncapped !== false &&
+          inheritedAllowance.inheritedMonthlyUncapped);
       setMemberDefaultMode('custom');
       setMemberDailyUsdLimit(
         target.policy.defaultMemberDailyUsdLimit !== null &&
@@ -178,14 +195,22 @@ export function usePolicyForm({
             ? String(inheritedAllowance.inheritedDailyUsdLimit)
             : '',
       );
-      setMemberMonthlyUncapped(Boolean(target.policy.defaultMemberMonthlyUncapped));
+      setMemberMonthlyUncapped(orgMemberUncapped);
       setMemberMonthlyUsdLimit(
-        target.policy.defaultMemberMonthlyUsdLimit !== null &&
-          target.policy.defaultMemberMonthlyUsdLimit !== undefined
-          ? String(target.policy.defaultMemberMonthlyUsdLimit)
-          : String(inheritedAllowance.inheritedMonthlyUsdLimit),
+        orgMemberUncapped
+          ? ''
+          : target.policy.defaultMemberMonthlyUsdLimit !== null &&
+              target.policy.defaultMemberMonthlyUsdLimit !== undefined
+            ? String(target.policy.defaultMemberMonthlyUsdLimit)
+            : String(inheritedAllowance.inheritedMonthlyUsdLimit),
       );
     } else if (target.scopeType === 'bu' || target.scopeType === 'team') {
+      const scopeMemberUncapped = hasCustomMemberDefaults
+        ? target.policy.defaultMemberMonthlyUncapped !== false &&
+          (target.policy.defaultMemberMonthlyUsdLimit === null ||
+            target.policy.defaultMemberMonthlyUsdLimit === undefined ||
+            target.policy.defaultMemberMonthlyUsdLimit <= 0)
+        : inheritedAllowance.inheritedMonthlyUncapped;
       setMemberDefaultMode(hasCustomMemberDefaults ? 'custom' : 'inherit');
       setMemberDailyUsdLimit(
         target.policy.defaultMemberDailyUsdLimit !== null &&
@@ -195,22 +220,20 @@ export function usePolicyForm({
             ? String(inheritedAllowance.inheritedDailyUsdLimit)
             : '',
       );
-      setMemberMonthlyUncapped(
-        hasCustomMemberDefaults
-          ? Boolean(target.policy.defaultMemberMonthlyUncapped)
-          : inheritedAllowance.inheritedMonthlyUncapped,
-      );
+      setMemberMonthlyUncapped(scopeMemberUncapped);
       setMemberMonthlyUsdLimit(
-        target.policy.defaultMemberMonthlyUsdLimit !== null &&
-          target.policy.defaultMemberMonthlyUsdLimit !== undefined
-          ? String(target.policy.defaultMemberMonthlyUsdLimit)
-          : String(inheritedAllowance.inheritedMonthlyUsdLimit),
+        scopeMemberUncapped
+          ? ''
+          : target.policy.defaultMemberMonthlyUsdLimit !== null &&
+              target.policy.defaultMemberMonthlyUsdLimit !== undefined
+            ? String(target.policy.defaultMemberMonthlyUsdLimit)
+            : String(inheritedAllowance.inheritedMonthlyUsdLimit),
       );
     } else {
       setMemberDefaultMode('inherit');
       setMemberDailyUsdLimit('');
       setMemberMonthlyUsdLimit('');
-      setMemberMonthlyUncapped(false);
+      setMemberMonthlyUncapped(true);
     }
 
     setAlertPct1(String(target.policy.alertPct1));
@@ -387,16 +410,34 @@ export function usePolicyForm({
       ? Number((((target?.monthlySpendUsd ?? 0) / previewEffectiveLimit) * 100).toFixed(3))
       : 100;
 
+  const parsedDailyRaw = dailyUsdLimit.trim() === '' ? null : Number(dailyUsdLimit);
+  const previewDailyLimit =
+    target?.scopeType === 'user' && parsedDailyRaw !== null && Number.isFinite(parsedDailyRaw)
+      ? Math.max(0, parsedDailyRaw) + (target.activeTopupUsd ?? 0)
+      : null;
+  const previewDailyPct =
+    previewDailyLimit === null
+      ? null
+      : previewDailyLimit === 0
+        ? 100
+        : Number((((target?.dailySpendUsd ?? 0) / previewDailyLimit) * 100).toFixed(3));
+
   const projectedStatus: BudgetStatus = useMemo(() => {
-    if (monthlyUncapped) return 'healthy';
     const hs = Number(hardStopPct) || 100;
     const dg = Number(downgradePct) || 90;
     const a1 = Number(alertPct1) || 70;
-    if (previewEffectiveLimit === 0 || previewPct >= hs) return 'blocked';
-    if (previewPct >= dg) return 'downgraded';
-    if (previewPct >= a1) return 'alert';
-    return 'healthy';
-  }, [monthlyUncapped, previewEffectiveLimit, previewPct, alertPct1, downgradePct, hardStopPct]);
+    const statusFor = (limit: number | null, pct: number | null): BudgetStatus => {
+      if (limit === null || pct === null) return 'healthy';
+      if (limit === 0 || pct >= hs) return 'blocked';
+      if (pct >= dg) return 'downgraded';
+      if (pct >= a1) return 'alert';
+      return 'healthy';
+    };
+    const rank: Record<BudgetStatus, number> = { healthy: 0, alert: 1, downgraded: 2, blocked: 3 };
+    const dailySt = statusFor(previewDailyLimit, previewDailyPct);
+    const monthlySt = monthlyUncapped ? 'healthy' : statusFor(previewEffectiveLimit, previewPct);
+    return rank[dailySt] >= rank[monthlySt] ? dailySt : monthlySt;
+  }, [monthlyUncapped, previewEffectiveLimit, previewPct, previewDailyLimit, previewDailyPct, alertPct1, downgradePct, hardStopPct]);
 
   const exceedsParent =
     !monthlyUncapped &&
@@ -637,14 +678,20 @@ export function usePolicyForm({
         variant: 'success',
         title: `Saved cap for ${target.scopeName}`,
         description: `${
-          effectiveMonthlyUncapped
-            ? 'Uncapped at this level'
-            : mLimit === 0
-              ? `Paused at ${formatDisplayCurrency(0, { decimals: 0 })}`
-              : `Monthly cap ${formatDisplayCurrency(mLimit, { decimals: 0 })}`
-        }${dLimit !== null ? ` · Daily cap ${formatDisplayCurrency(dLimit, { decimals: 0 })}` : ''}${
-          enforcementMode === 'shadow' ? ' · Monitor only' : ''
-        }. Takes effect immediately.`,
+          target.scopeType === 'user' && effectiveMonthlyUncapped
+            ? dLimit === null
+              ? 'No daily cap set'
+              : dLimit === 0
+                ? `Paused at ${formatDisplayCurrency(0, { decimals: 0 })}/day`
+                : `Daily allowance ${formatDisplayCurrency(dLimit, { decimals: 0 })}/day`
+            : `${
+                effectiveMonthlyUncapped
+                  ? 'Uncapped at this level'
+                  : mLimit === 0
+                    ? `Paused at ${formatDisplayCurrency(0, { decimals: 0 })}`
+                    : `Monthly cap ${formatDisplayCurrency(mLimit, { decimals: 0 })}`
+              }${dLimit !== null ? ` · Daily cap ${formatDisplayCurrency(dLimit, { decimals: 0 })}` : ''}`
+        }${enforcementMode === 'shadow' ? ' · Monitor only' : ''}. Takes effect immediately.`,
       });
       onSaved();
       onClose();
@@ -726,6 +773,8 @@ export function usePolicyForm({
     effectiveAllowedModelIds,
     previewEffectiveLimit,
     previewPct,
+    previewDailyLimit,
+    previewDailyPct,
     projectedStatus,
     exceedsParent,
     moreLimitsCount,

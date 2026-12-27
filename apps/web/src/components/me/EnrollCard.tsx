@@ -37,8 +37,10 @@ export function EnrollCard({
       await onEnrolled(user.userId);
       const caps = policy
         ? [
-            policy.monthlyUncapped ? copy.common.uncapped : fill(tp.capPerMonth, { amount: format.money(policy.monthlyUsdLimit) }),
             ...(policy.dailyUsdLimit == null ? [] : [fill(tp.capPerDay, { amount: format.money(policy.dailyUsdLimit) })]),
+            ...(!policy.monthlyUncapped && policy.monthlyUsdLimit > 0
+              ? [fill(tp.capPerMonth, { amount: format.money(policy.monthlyUsdLimit) })]
+              : []),
           ]
         : [];
       pushToast({

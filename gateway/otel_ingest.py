@@ -3624,6 +3624,8 @@ _ALLOWED_MASTER_ONLY_PATHS = frozenset({
     "/model/new",
     "/model/update",
     "/model/delete",
+    "/team/list",
+    "/user/daily/activity/aggregated",
 })
 _ALLOWED_V1_GENAI_MODEL_ACTION_RE = re.compile(
     r"^/v1/models/[^/:?]+:(?:streamgeneratecontent|generatecontent|counttokens)$",
@@ -3706,7 +3708,11 @@ async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
                         }
                     },
                     status_code=403,
-                    headers={"X-AGY-Error-Code": "ENDPOINT_NOT_ALLOWED"},
+                    headers={
+                        "X-AGY-Error-Code": "ENDPOINT_NOT_ALLOWED",
+                        "X-AGY-Triggered-Scope": "request_validation",
+                        "X-AGY-Block-Category": "system",
+                    },
                 )
             raise HTTPException(
                 status_code=403,
@@ -3789,6 +3795,8 @@ class _AdminUiLockdownASGI:
                         (b"content-length", str(len(body)).encode("ascii")),
                         (b"cache-control", b"no-store"),
                         (b"x-agy-error-code", b"ENDPOINT_NOT_ALLOWED"),
+                        (b"x-agy-triggered-scope", b"request_validation"),
+                        (b"x-agy-block-category", b"system"),
                     ],
                 })
                 await send({"type": "http.response.body", "body": body})

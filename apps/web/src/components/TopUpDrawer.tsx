@@ -1,23 +1,36 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { User, Users, Building2, type LucideIcon } from 'lucide-react';
-import type { TopUpScopeType, UserRole } from '@agy/shared';
-import { applyEmergencyTopUp, createTopUp, getPortalMe } from '../api/client';
+import { Building2, ShieldCheck, User, Users, type LucideIcon } from 'lucide-react';
+import type {
+  HierarchyTreeResponse,
+  PaginatedUsersResponse,
+  ScopeType,
+  TopUpScopeType,
+  TopUpTargetPeriod,
+  UserRole,
+} from '@agy/shared';
+import { getPaginatedUsers, getPortalMe } from '../api/client';
+import { applyInstantTopUp, createTopUpRequest } from '../api/topups';
 import { PORTAL_COPY, fill, type PortalLocale } from '../i18n/portalCopy';
 import { cn } from '../utils/cn';
-import { formatDisplayCurrency, formatUsdSubtitle } from '../utils/format';
+import { formatDisplayCurrency, formatUsdSubtitle, pluralize } from '../utils/format';
+import { AsyncScopePicker, type ScopeSelection } from './AsyncScopePicker';
 import { myTopUpScopes } from './me/topUpTargets';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { useToast } from './ToastProvider';
 import { BudgetPreview } from './topup/BudgetPreview';
-import { requestScope, type TopUpDrawerTarget, type TopUpScopeOption } from './topup/types';
+import { requestScope, type TopUpBudget, type TopUpDrawerTarget, type TopUpScopeOption } from './topup/types';
 import { whyNoTopUp } from './topup/whyNot';
+import { Callout } from './ui/Callout';
 import { formatMoney } from './viz';
 
 export type { TopUpDrawerTarget, TopUpScopeOption } from './topup/types';
 
-const FIRST_AMOUNT: Record<TopUpScopeType, string> = { user: '100', team: '500', bu: '1500' };
-const AMOUNTS = ['50', '100', '250', '500'];
-const DAYS = ['1', '3', '7', '14', '30'];
+const FIRST_AMOUNT: Record<ScopeType, string> = { user: '25', team: '500', bu: '1000', org: '2500' };
+const USER_DAILY_PRESETS = ['10', '25', '50', '100'];
+const POOL_MONTHLY_PRESETS = ['250', '500', '1000', '2500'];
+const USER_DAILY_DAYS = ['1', '3', '7', '14'];
+const POOL_MONTHLY_DAYS = ['1', '3', '7', '14', '30'];
+
 const SCOPES: Array<{ id: TopUpScopeType; icon: LucideIcon; word: 'scopeUser' | 'scopeTeam' | 'scopeBu' }> = [
   { id: 'user', icon: User, word: 'scopeUser' },
   { id: 'team', icon: Users, word: 'scopeTeam' },
@@ -29,69 +42,433 @@ interface TopUpDrawerProps {
   userRole?: UserRole | null;
   currentUserId?: string | null;
   currentBuId?: string | null;
+  currentTeamId?: string | null;
+  currentEmail?: string | null;
+  tree?: HierarchyTreeResponse | null;
   /** The console is in English. My usage passes the language chosen there. */
   locale?: PortalLocale;
   onClose: () => void;
   onCompleted: () => void;
 }
 
-/** Gives extra budget for a while, or asks an approver for it. */
-export function TopUpDrawer({ target, userRole = null, currentUserId = null, currentBuId = null, locale = 'en', onClose, onCompleted }: TopUpDrawerProps) {
+function resolveBudgetFromTree(
+  tree: HierarchyTreeResponse | null | undefined,
+  scopeType: ScopeType,
+  scopeId: string,
+): TopUpBudget | null {
+  if (!tree || !scopeId || scopeType === 'user') return null;
+  for (const org of tree.organizations) {
+    if (scopeType === 'org' && org.orgId === scopeId) {
+      return {
+        monthlySpendUsd: org.monthlySpendUsd,
+        effectiveLimitUsd: org.effectiveLimitUsd,
+        monthlyUncapped: Boolean(org.policy?.monthlyUncapped),
+        activeTopupUsd: org.activeTopupUsd,
+        status: org.status,
+        targetPeriod: 'monthly',
+      };
+    }
+    for (const bu of org.businessUnits) {
+      if (scopeType === 'bu' && bu.buId === scopeId) {
+        return {
+          monthlySpendUsd: bu.monthlySpendUsd,
+          effectiveLimitUsd: bu.effectiveLimitUsd,
+          monthlyUncapped: Boolean(bu.policy?.monthlyUncapped),
+          activeTopupUsd: bu.activeTopupUsd,
+          status: bu.status,
+          targetPeriod: 'monthly',
+        };
+      }
+      if (scopeType === 'team') {
+        for (const tm of bu.teams) {
+          if (tm.teamId === scopeId) {
+            return {
+              monthlySpendUsd: tm.monthlySpendUsd,
+              effectiveLimitUsd: tm.effectiveLimitUsd,
+              monthlyUncapped: Boolean(tm.policy?.monthlyUncapped),
+              activeTopupUsd: tm.activeTopupUsd,
+              status: tm.status,
+              targetPeriod: 'monthly',
+            };
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function userNodeToBudget(u: PaginatedUsersResponse['items'][number]): TopUpBudget {
+  return {
+    dailySpendUsd: u.dailySpendUsd,
+    dailyLimitUsd: u.dailyLimitUsd ?? u.policy?.dailyUsdLimit ?? null,
+    monthlySpendUsd: u.monthlySpendUsd,
+    effectiveLimitUsd: u.effectiveLimitUsd,
+    monthlyUncapped: Boolean(u.monthlyUncapped ?? u.policy?.monthlyUncapped),
+    activeTopupUsd: u.activeTopupUsd,
+    status: u.effectiveStatus ?? u.status,
+    targetPeriod: 'daily',
+  };
+}
+
+/** Gives extra budget right away, or requests an approval. Unified across Inbox, Budgets, and My usage. */
+export function TopUpDrawer({
+  target,
+  userRole = null,
+  currentUserId = null,
+  currentBuId = null,
+  currentTeamId = null,
+  currentEmail = null,
+  tree = null,
+  locale = 'en',
+  onClose,
+  onCompleted,
+}: TopUpDrawerProps) {
   const { pushToast } = useToast();
   const copy = PORTAL_COPY[locale];
   const t = copy.topUp;
-  const money = (usd: number) => (locale === 'th' ? formatMoney(usd).replace(/^under /, 'ไม่ถึง ') : formatMoney(usd));
-  const daysText = (n: number) => (n === 1 ? t.dayOne : fill(t.dayMany, { n }));
+  const isTh = locale === 'th';
+  const money = (usd: number) => (isTh ? formatMoney(usd).replace(/^under /, 'ไม่ถึง ') : formatMoney(usd));
+  const daysText = (n: number, isDaily: boolean) => {
+    if (n === 1) {
+      return isDaily ? (isTh ? '1 วัน (วันนี้)' : '1 day (Today)') : t.dayOne;
+    }
+    return fill(t.dayMany, { n });
+  };
 
   const [scopeType, setScopeType] = useState<TopUpScopeType>('user');
   const [fetched, setFetched] = useState<TopUpScopeOption[]>([]);
-  const [amount, setAmount] = useState('100');
+  const [hydratedUserBudget, setHydratedUserBudget] = useState<TopUpBudget | null>(null);
+  const [pickerSelection, setPickerSelection] = useState<ScopeSelection | null>(null);
+  const [buEmergencyTab, setBuEmergencyTab] = useState<'team' | 'user'>('team');
+  const [buEmergencyQuery, setBuEmergencyQuery] = useState('');
+  const [buEmergencyUsers, setBuEmergencyUsers] = useState<PaginatedUsersResponse['items']>([]);
+  const [buEmergencyLoadingUsers, setBuEmergencyLoadingUsers] = useState(false);
+
+  const [amount, setAmount] = useState('25');
   const [amountTouched, setAmountTouched] = useState(false);
   const [days, setDays] = useState('7');
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const isBuAdmin = userRole === 'bu_admin';
+  const isTeamManager = userRole === 'team_manager';
+  const usePicker = Boolean(target?.allowScopePicker);
+  const useBuEmergencyPicker = usePicker && target?.mode === 'emergency' && isBuAdmin;
+
+  // Reset form whenever the drawer opens on a new target.
   useEffect(() => {
     if (!target) return;
-    const first = requestScope(target.scopeType);
-    setScopeType(first);
-    setAmount(FIRST_AMOUNT[first]);
+    const firstScope = target.scopeType;
+    setScopeType(requestScope(firstScope));
+    setAmount(FIRST_AMOUNT[firstScope]);
     setAmountTouched(false);
     setDays('7');
     setReason('');
     setError(null);
     setFetched([]);
-    if (target.mode !== 'request' || target.availableScopes?.length) return;
+    setHydratedUserBudget(null);
+    setBuEmergencyTab(firstScope === 'user' ? 'user' : 'team');
+    setBuEmergencyQuery('');
+    if (target.allowScopePicker) {
+      setPickerSelection({
+        scopeType: target.scopeType,
+        scopeId: target.scopeId,
+        label: target.scopeName || 'Select target…',
+      });
+    } else {
+      setPickerSelection(null);
+    }
+  }, [target]);
+
+  // Hydrate personal scopes & live daily allowance stats when opening from My usage or without daily metrics.
+  useEffect(() => {
+    if (!target || target.allowScopePicker) return;
     let active = true;
-    // Without this answer the drawer still works for the budget it was opened on.
-    getPortalMe(target.requesterUserId)
-      .then((me) => active && setFetched(myTopUpScopes(me)))
-      .catch(() => null);
+
+    const existingUserScope = target.availableScopes?.find((o) => o.scopeType === 'user');
+    const missingSelfDaily =
+      target.mode === 'request' &&
+      ((target.scopeType === 'user' && (target.dailySpendUsd === undefined || target.dailyLimitUsd === undefined)) ||
+        (existingUserScope &&
+          (existingUserScope.dailySpendUsd === undefined || existingUserScope.dailyLimitUsd === undefined)) ||
+        !target.availableScopes?.length);
+
+    if (missingSelfDaily) {
+      getPortalMe(target.requesterUserId)
+        .then((me) => {
+          if (!active) return;
+          const baseScopes = myTopUpScopes(me).map((s) =>
+            s.scopeType === 'user'
+              ? {
+                  ...s,
+                  dailySpendUsd: me.user.dailySpendUsd,
+                  dailyLimitUsd: me.user.dailyLimitUsd ?? me.user.policy?.dailyUsdLimit ?? null,
+                  targetPeriod: 'daily' as TopUpTargetPeriod,
+                }
+              : { ...s, targetPeriod: 'monthly' as TopUpTargetPeriod },
+          );
+          setFetched(baseScopes);
+          setHydratedUserBudget({
+            dailySpendUsd: me.user.dailySpendUsd,
+            dailyLimitUsd: me.user.dailyLimitUsd ?? me.user.policy?.dailyUsdLimit ?? null,
+            monthlySpendUsd: me.user.monthlySpendUsd,
+            effectiveLimitUsd: me.user.effectiveLimitUsd,
+            monthlyUncapped: Boolean(me.user.monthlyUncapped ?? me.user.policy?.monthlyUncapped),
+            activeTopupUsd: me.user.activeTopupUsd ?? 0,
+            status: me.user.effectiveStatus ?? me.user.status,
+            targetPeriod: 'daily',
+          });
+        })
+        .catch(() => null);
+      return () => {
+        active = false;
+      };
+    }
+
+    if (
+      target.mode === 'emergency' &&
+      target.scopeType === 'user' &&
+      target.scopeId &&
+      (target.dailySpendUsd === undefined || target.dailyLimitUsd === undefined)
+    ) {
+      getPaginatedUsers({ q: target.scopeName, page: 1, pageSize: 15 })
+        .then((res) => {
+          if (!active) return;
+          const match = res.items.find((u) => u.userId === target.scopeId);
+          if (match) setHydratedUserBudget(userNodeToBudget(match));
+        })
+        .catch(() => null);
+    }
+
     return () => {
       active = false;
     };
   }, [target]);
 
+  // BU-scoped teams list for BU admin emergency picker (Segregation of Duties).
+  const buEmergencyTeams = useMemo(() => {
+    if (!useBuEmergencyPicker) return [];
+    const out: Array<{ teamId: string; name: string; buName: string; userCount: number }> = [];
+    for (const org of tree?.organizations ?? []) {
+      for (const bu of org.businessUnits) {
+        if (currentBuId && bu.buId !== currentBuId) continue;
+        for (const tm of bu.teams) {
+          out.push({ teamId: tm.teamId, name: tm.name, buName: bu.name, userCount: tm.userCount });
+        }
+      }
+    }
+    const q = buEmergencyQuery.trim().toLowerCase();
+    return q
+      ? out.filter(
+          (tm) =>
+            tm.name.toLowerCase().includes(q) ||
+            tm.buName.toLowerCase().includes(q) ||
+            tm.teamId.toLowerCase().includes(q),
+        )
+      : out;
+  }, [useBuEmergencyPicker, tree, currentBuId, buEmergencyQuery]);
+
+  // Async server-backed directory search for BU admin emergency user grants (excludes self & org_admin).
+  useEffect(() => {
+    if (!useBuEmergencyPicker || buEmergencyTab !== 'user') return;
+    let active = true;
+    setBuEmergencyLoadingUsers(true);
+    const timer = window.setTimeout(() => {
+      getPaginatedUsers({
+        q: buEmergencyQuery.trim() || undefined,
+        buId: currentBuId || undefined,
+        userStatus: 'active',
+        sortBy: 'spend_desc',
+        page: 1,
+        pageSize: 20,
+      })
+        .then((res) => {
+          if (!active) return;
+          setBuEmergencyUsers(
+            res.items.filter(
+              (u) =>
+                u.userId !== currentUserId &&
+                (!currentEmail || u.email.trim().toLowerCase() !== currentEmail.trim().toLowerCase()) &&
+                u.role !== 'org_admin',
+            ),
+          );
+        })
+        .catch(() => {
+          if (active) setBuEmergencyUsers([]);
+        })
+        .finally(() => {
+          if (active) setBuEmergencyLoadingUsers(false);
+        });
+    }, 180);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [useBuEmergencyPicker, buEmergencyTab, buEmergencyQuery, currentBuId, currentUserId, currentEmail]);
+
+  // Build scope options when opened from `/me` (not using full scope picker).
   const options = useMemo<TopUpScopeOption[]>(() => {
-    if (target?.mode !== 'request') return [];
-    const known = target.availableScopes?.length ? target.availableScopes : fetched;
+    if (!target || target.mode !== 'request' || target.allowScopePicker) return [];
+    const base = target.availableScopes?.length ? target.availableScopes : fetched;
+    const enriched = base.map((o) => {
+      if (o.scopeType !== 'user') return o;
+      const fromFetched = fetched.find((f) => f.scopeType === 'user');
+      return {
+        ...o,
+        dailySpendUsd: o.dailySpendUsd ?? fromFetched?.dailySpendUsd ?? hydratedUserBudget?.dailySpendUsd,
+        dailyLimitUsd:
+          o.dailyLimitUsd !== undefined
+            ? o.dailyLimitUsd
+            : fromFetched?.dailyLimitUsd !== undefined
+              ? fromFetched.dailyLimitUsd
+              : hydratedUserBudget?.dailyLimitUsd,
+        targetPeriod: 'daily' as TopUpTargetPeriod,
+      };
+    });
     const own = requestScope(target.scopeType);
-    const all = known.some((o) => o.scopeType === own) ? known : [...known, { ...target, scopeType: own }];
+    const all = enriched.some((o) => o.scopeType === own)
+      ? enriched
+      : [
+          ...enriched,
+          {
+            ...target,
+            ...(own === 'user' && hydratedUserBudget ? hydratedUserBudget : {}),
+            scopeType: own,
+          },
+        ];
     return SCOPES.flatMap(({ id }) => all.find((o) => o.scopeType === id) ?? []);
-  }, [target, fetched]);
+  }, [target, fetched, hydratedUserBudget]);
 
   const isRequest = target?.mode === 'request';
-  const chosen = isRequest ? (options.find((o) => o.scopeType === scopeType) ?? options[0]) : null;
-  const budget = chosen ? { ...target, ...chosen } : target;
-  const why = whyNoTopUp(target, { role: userRole, userId: currentUserId, buId: currentBuId }, t);
+  const chosenOption =
+    isRequest && !usePicker ? (options.find((o) => o.scopeType === scopeType) ?? options[0] ?? null) : null;
+
+  const activeScopeType: ScopeType = usePicker
+    ? (pickerSelection?.scopeType ?? target?.scopeType ?? 'team')
+    : chosenOption
+      ? chosenOption.scopeType
+      : (target?.scopeType ?? 'user');
+  const activeScopeId = usePicker
+    ? (pickerSelection?.scopeId ?? '')
+    : chosenOption
+      ? chosenOption.scopeId
+      : (target?.scopeId ?? '');
+  const activeScopeName = usePicker
+    ? (pickerSelection?.label ?? '')
+    : chosenOption
+      ? chosenOption.scopeName
+      : (target?.scopeName ?? '');
+  const activeTargetUserRole = usePicker ? pickerSelection?.user?.role : target?.targetUserRole;
+
+  const effectiveTargetPeriod: TopUpTargetPeriod =
+    activeScopeType === 'user' ? 'daily' : 'monthly';
+  const isDaily = effectiveTargetPeriod === 'daily';
+
+  const previewBudget = useMemo<TopUpBudget | null>(() => {
+    if (!target) return null;
+    if (usePicker) {
+      if (!activeScopeId) return null;
+      if (activeScopeType === 'user') {
+        if (pickerSelection?.user) return userNodeToBudget(pickerSelection.user);
+        if (hydratedUserBudget) return hydratedUserBudget;
+        return { targetPeriod: 'daily' };
+      }
+      return resolveBudgetFromTree(tree, activeScopeType, activeScopeId) ?? { targetPeriod: 'monthly' };
+    }
+    const base: TopUpBudget = chosenOption ? { ...target, ...chosenOption } : { ...target };
+    if (activeScopeType === 'user' && hydratedUserBudget) {
+      return {
+        ...base,
+        dailySpendUsd: base.dailySpendUsd ?? hydratedUserBudget.dailySpendUsd,
+        dailyLimitUsd: base.dailyLimitUsd !== undefined ? base.dailyLimitUsd : hydratedUserBudget.dailyLimitUsd,
+        activeTopupUsd: base.activeTopupUsd ?? hydratedUserBudget.activeTopupUsd,
+        status: base.status ?? hydratedUserBudget.status,
+        targetPeriod: 'daily',
+      };
+    }
+    return { ...base, targetPeriod: effectiveTargetPeriod };
+  }, [target, usePicker, activeScopeId, activeScopeType, pickerSelection, hydratedUserBudget, tree, chosenOption, effectiveTargetPeriod]);
+
+  // Hydrate daily user stats if picker starts on a prefilled user without full UserNode.
+  useEffect(() => {
+    if (!usePicker || activeScopeType !== 'user' || !activeScopeId || pickerSelection?.user) return;
+    let active = true;
+    if (currentUserId && activeScopeId === currentUserId) {
+      getPortalMe(currentUserId)
+        .then((me) => {
+          if (!active) return;
+          setHydratedUserBudget({
+            dailySpendUsd: me.user.dailySpendUsd,
+            dailyLimitUsd: me.user.dailyLimitUsd ?? me.user.policy?.dailyUsdLimit ?? null,
+            monthlySpendUsd: me.user.monthlySpendUsd,
+            effectiveLimitUsd: me.user.effectiveLimitUsd,
+            monthlyUncapped: Boolean(me.user.monthlyUncapped ?? me.user.policy?.monthlyUncapped),
+            activeTopupUsd: me.user.activeTopupUsd ?? 0,
+            status: me.user.effectiveStatus ?? me.user.status,
+            targetPeriod: 'daily',
+          });
+        })
+        .catch(() => null);
+    }
+    return () => {
+      active = false;
+    };
+  }, [usePicker, activeScopeType, activeScopeId, pickerSelection?.user, currentUserId]);
+
+  const effectiveTargetForRules: TopUpDrawerTarget | null = target
+    ? {
+        ...target,
+        scopeType: activeScopeType,
+        scopeId: activeScopeId,
+        scopeName: activeScopeName,
+        targetUserRole: activeTargetUserRole,
+      }
+    : null;
+
+  const why = whyNoTopUp(
+    effectiveTargetForRules,
+    { role: userRole, userId: currentUserId, buId: currentBuId },
+    t,
+  );
+
+  // Org admins opening a personal request for themselves can apply immediately so they never trap themselves in an approval queue.
+  const isOrgAdminSelfRequest =
+    userRole === 'org_admin' &&
+    isRequest &&
+    activeScopeType === 'user' &&
+    Boolean(activeScopeId) &&
+    (!currentUserId || activeScopeId === currentUserId || target?.requesterUserId === activeScopeId);
+
+  const presets = isDaily ? USER_DAILY_PRESETS : POOL_MONTHLY_PRESETS;
+  const dayOptions = isDaily ? USER_DAILY_DAYS : POOL_MONTHLY_DAYS;
   const parsed = Number(amount);
   const extraUsd = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   const parsedDays = Math.round(Number(days));
 
+  function updateForScope(nextScope: ScopeType, prevScope: ScopeType) {
+    const crossedPeriod = (prevScope === 'user') !== (nextScope === 'user');
+    if (!amountTouched || crossedPeriod) {
+      setAmount(FIRST_AMOUNT[nextScope]);
+      if (crossedPeriod) setAmountTouched(false);
+    }
+    if (nextScope === 'user' && !USER_DAILY_DAYS.includes(days)) {
+      setDays('7');
+    }
+  }
+
   function pickScope(next: TopUpScopeType) {
+    const prev = scopeType;
     setScopeType(next);
-    if (!amountTouched) setAmount(FIRST_AMOUNT[next]);
+    updateForScope(next, prev);
+  }
+
+  function handlePickerChange(next: ScopeSelection) {
+    const prev = activeScopeType;
+    setPickerSelection(next);
+    setHydratedUserBudget(next.user ? userNodeToBudget(next.user) : null);
+    updateForScope(next.scopeType, prev);
   }
 
   function pickAmount(next: string) {
@@ -99,35 +476,70 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
     setAmountTouched(true);
   }
 
-  async function submit(e: FormEvent) {
-    e.preventDefault();
+  async function executeSubmit(action: 'request' | 'instant') {
     if (!target) return;
-    if (why) return setError(why);
-    if (extraUsd <= 0) return setError(t.errAmount);
-    if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 31) return setError(t.errDays);
+    if (!activeScopeId) {
+      setError('Select a target person, team, or business unit first.');
+      return;
+    }
+    if (why) {
+      setError(why);
+      return;
+    }
+    if (extraUsd <= 0) {
+      setError(t.errAmount);
+      return;
+    }
+    if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 31) {
+      setError(t.errDays);
+      return;
+    }
+    const trimmedReason = reason.trim();
+    if (action === 'request' && trimmedReason.length < 5) {
+      setError('Enter a brief reason (at least 5 characters).');
+      return;
+    }
+
     setError(null);
     setSaving(true);
-    const said = { amount: money(extraUsd), days: daysText(parsedDays), name: target.scopeName };
+    const amountLabel = isDaily ? `${money(extraUsd)}/day` : money(extraUsd);
+    const said = {
+      amount: amountLabel,
+      days: daysText(parsedDays, isDaily),
+      name: activeScopeName || target.scopeName,
+    };
+
     try {
-      if (chosen) {
-        await createTopUp({
-          requesterUserId: target.requesterUserId,
-          scopeType: chosen.scopeType,
-          scopeId: chosen.scopeId,
-          requestedUsd: extraUsd,
-          durationDays: parsedDays,
-          justification: reason.trim(),
-        });
-        pushToast({ variant: 'success', title: t.sentTitle, description: fill(t.sentDetail, said) });
-      } else {
-        await applyEmergencyTopUp({
-          scopeType: target.scopeType,
-          scopeId: target.scopeId,
+      if (action === 'instant') {
+        await applyInstantTopUp({
+          scopeType: activeScopeType,
+          scopeId: activeScopeId,
           amountUsd: extraUsd,
           durationDays: parsedDays,
-          reason: reason.trim() || t.gaveReason,
+          targetPeriod: effectiveTargetPeriod,
+          reason: trimmedReason || (isOrgAdminSelfRequest ? 'Org admin daily allowance boost' : t.gaveReason),
         });
-        pushToast({ variant: 'success', title: fill(t.gaveTitle, said), description: fill(t.gaveDetail, said) });
+        pushToast({
+          variant: 'success',
+          title: fill(t.gaveTitle, said),
+          description: fill(t.gaveDetail, said),
+        });
+      } else {
+        const reqScopeType: TopUpScopeType = requestScope(activeScopeType);
+        await createTopUpRequest({
+          requesterUserId: target.requesterUserId,
+          scopeType: reqScopeType,
+          scopeId: activeScopeId,
+          requestedUsd: extraUsd,
+          durationDays: parsedDays,
+          targetPeriod: effectiveTargetPeriod,
+          justification: trimmedReason,
+        });
+        pushToast({
+          variant: 'success',
+          title: t.sentTitle,
+          description: fill(t.sentDetail, said),
+        });
       }
       onCompleted();
       onClose();
@@ -138,55 +550,280 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
     }
   }
 
+  function handleFormSubmit(e: FormEvent) {
+    e.preventDefault();
+    const defaultAction: 'request' | 'instant' =
+      !isRequest || isOrgAdminSelfRequest ? 'instant' : 'request';
+    void executeSubmit(defaultAction);
+  }
+
+  const drawerTitle = usePicker
+    ? isRequest
+      ? 'Request budget top-up'
+      : 'Grant budget top-up'
+    : isRequest
+      ? isDaily
+        ? isTh
+          ? 'ขอเพิ่มวงเงินรายวัน'
+          : 'Boost daily allowance'
+        : t.requestTitle
+      : fill(t.emergencyTitle, { name: activeScopeName || target?.scopeName || '' });
+
+  const drawerSubtitle = usePicker
+    ? isRequest
+      ? 'Boosts a person’s daily allowance or a shared monthly pool once approved.'
+      : 'Applies immediately and lifts any active spending cap block.'
+    : isRequest
+      ? isOrgAdminSelfRequest
+        ? 'Apply immediately as an org admin, or submit to Inbox for review.'
+        : t.requestSubtitle
+      : t.emergencySubtitle;
+
+  const amountLabelText = isDaily
+    ? isTh
+      ? 'เพิ่มวงเงินรายวัน (USD/วัน)'
+      : 'Daily allowance boost (USD/day)'
+    : isTh
+      ? 'เพิ่มงบประมาณรายเดือน (USD)'
+      : 'Monthly pool boost (USD)';
+
+  const primaryAmountDisplay = isDaily ? `${money(extraUsd)}/day` : money(extraUsd);
+
   return (
     <SlideOverDrawer
       open={target !== null}
       onClose={onClose}
-      title={isRequest ? t.requestTitle : fill(t.emergencyTitle, { name: target?.scopeName ?? '' })}
-      subtitle={isRequest ? t.requestSubtitle : t.emergencySubtitle}
+      title={drawerTitle}
+      subtitle={drawerSubtitle}
       testId="topup-drawer"
       footer={
         <>
-          <button type="button" id="topup-drawer-cancel" onClick={onClose} className="ledger-btn-secondary" disabled={saving}>
+          <button
+            type="button"
+            id="topup-drawer-cancel"
+            onClick={onClose}
+            className="ledger-btn-secondary"
+            disabled={saving}
+          >
             {copy.common.cancel}
           </button>
           {userRole !== 'finops_viewer' && userRole !== 'security_auditor' ? (
-            <button
-              type="submit"
-              form="topup-drawer-form"
-              id="topup-drawer-submit"
-              data-testid="topup-drawer-submit"
-              className="ledger-btn-primary"
-              aria-busy={saving || undefined}
-              disabled={saving || Boolean(why)}
-            >
-              {saving ? t.saving : fill(isRequest ? t.askButton : t.giveButton, { amount: money(extraUsd) })}
-            </button>
+            isOrgAdminSelfRequest ? (
+              <>
+                <button
+                  type="button"
+                  data-testid="topup-drawer-submit-request"
+                  disabled={saving || Boolean(why)}
+                  onClick={() => void executeSubmit('request')}
+                  className="ledger-btn-secondary"
+                >
+                  Submit as request
+                </button>
+                <button
+                  type="submit"
+                  form="topup-drawer-form"
+                  id="topup-drawer-submit"
+                  data-testid="topup-drawer-submit"
+                  className="ledger-btn-primary"
+                  aria-busy={saving || undefined}
+                  disabled={saving || Boolean(why)}
+                >
+                  {saving ? null : <ShieldCheck className="size-3.5" aria-hidden="true" />}
+                  {saving ? t.saving : 'Apply immediately (Org admin)'}
+                </button>
+              </>
+            ) : (
+              <button
+                type="submit"
+                form="topup-drawer-form"
+                id="topup-drawer-submit"
+                data-testid="topup-drawer-submit"
+                className="ledger-btn-primary"
+                aria-busy={saving || undefined}
+                disabled={saving || Boolean(why)}
+              >
+                {saving
+                  ? t.saving
+                  : fill(isRequest ? t.askButton : t.giveButton, { amount: primaryAmountDisplay })}
+              </button>
+            )
           ) : null}
         </>
       }
     >
-      {target && budget ? (
-        <form id="topup-drawer-form" onSubmit={(e) => void submit(e)} className="space-y-5">
+      {target ? (
+        <form id="topup-drawer-form" onSubmit={handleFormSubmit} className="space-y-5">
           {why ? (
-            <p role="alert" data-testid="topup-drawer-sod-block" className="rounded-xl border border-status-alert-border bg-warn-soft px-3.5 py-2.5 text-small text-warn">
+            <p
+              role="alert"
+              data-testid="topup-drawer-sod-block"
+              className="rounded-xl border border-status-alert-border bg-warn-soft px-3.5 py-2.5 text-small text-warn"
+            >
               {why}
             </p>
           ) : null}
           {error ? (
-            <p role="alert" data-testid="topup-drawer-error" className="rounded-xl border border-status-blocked-border bg-bad-soft px-3.5 py-2.5 text-small text-bad">
+            <p
+              role="alert"
+              data-testid="topup-drawer-error"
+              className="rounded-xl border border-status-blocked-border bg-bad-soft px-3.5 py-2.5 text-small text-bad"
+            >
               {error}
             </p>
           ) : null}
 
-          {options.length > 0 ? (
+          {isOrgAdminSelfRequest ? (
+            <Callout tone="info" testId="topup-org-admin-self-callout">
+              <p className="text-small text-mid">
+                As an org admin, applying immediately lifts your daily allowance right away and logs an audit entry.
+              </p>
+            </Callout>
+          ) : null}
+
+          {usePicker ? (
+            <section data-testid="topup-unified-scope-picker">
+              <span className="ledger-label">Target person, team, or business unit</span>
+              {useBuEmergencyPicker ? (
+                <div
+                  data-testid="bu-admin-emergency-target-picker"
+                  className="space-y-2.5 rounded-xl border border-line bg-paper p-3"
+                >
+                  <div className="grid grid-cols-2 gap-1 rounded-lg bg-well p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBuEmergencyTab('team');
+                        setBuEmergencyQuery('');
+                      }}
+                      className={cn(
+                        'rounded-md py-1.5 text-small font-medium transition-colors',
+                        buEmergencyTab === 'team' ? 'bg-card text-ink' : 'text-mid hover:text-ink',
+                      )}
+                    >
+                      Team in your unit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBuEmergencyTab('user');
+                        setBuEmergencyQuery('');
+                      }}
+                      className={cn(
+                        'rounded-md py-1.5 text-small font-medium transition-colors',
+                        buEmergencyTab === 'user' ? 'bg-card text-ink' : 'text-mid hover:text-ink',
+                      )}
+                    >
+                      Person in your unit
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    aria-label="Filter budget top-up targets"
+                    value={buEmergencyQuery}
+                    onChange={(e) => setBuEmergencyQuery(e.target.value)}
+                    placeholder={buEmergencyTab === 'user' ? 'Search people in your unit…' : 'Filter teams…'}
+                    className="ledger-input"
+                  />
+                  <div className="max-h-48 overflow-y-auto rounded-lg border border-line bg-card p-1">
+                    {buEmergencyTab === 'team' ? (
+                      buEmergencyTeams.length === 0 ? (
+                        <p className="px-2.5 py-4 text-center text-small text-muted">No teams found in your unit.</p>
+                      ) : (
+                        <ul className="space-y-0.5">
+                          {buEmergencyTeams.map((tm) => (
+                            <li key={tm.teamId}>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handlePickerChange({ scopeType: 'team', scopeId: tm.teamId, label: tm.name })
+                                }
+                                className={cn(
+                                  'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-small',
+                                  activeScopeType === 'team' && activeScopeId === tm.teamId
+                                    ? 'bg-accent-subtle font-medium text-ink'
+                                    : 'hover:bg-well',
+                                )}
+                              >
+                                <span className="truncate">{tm.name}</span>
+                                <span className="shrink-0 font-mono-tabular text-caption text-muted">
+                                  {pluralize(tm.userCount, 'person', 'people')}
+                                </span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )
+                    ) : buEmergencyLoadingUsers ? (
+                      <p className="px-2.5 py-4 text-center text-small text-muted">Searching…</p>
+                    ) : buEmergencyUsers.length === 0 ? (
+                      <p className="px-2.5 py-4 text-center text-small text-muted">No eligible people found.</p>
+                    ) : (
+                      <ul className="space-y-0.5">
+                        {buEmergencyUsers.map((u) => (
+                          <li key={u.userId}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handlePickerChange({
+                                  scopeType: 'user',
+                                  scopeId: u.userId,
+                                  label: u.displayName,
+                                  user: u,
+                                })
+                              }
+                              className={cn(
+                                'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-small',
+                                activeScopeType === 'user' && activeScopeId === u.userId
+                                  ? 'bg-accent-subtle font-medium text-ink'
+                                  : 'hover:bg-well',
+                              )}
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-medium text-ink">{u.displayName}</p>
+                                <p className="truncate text-caption text-muted">
+                                  {u.email} · {u.teamName}
+                                </p>
+                              </div>
+                              <span className="shrink-0 font-mono-tabular text-caption text-mid">
+                                {formatDisplayCurrency(u.dailySpendUsd)} today
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <AsyncScopePicker
+                  tree={tree}
+                  value={
+                    pickerSelection ?? {
+                      scopeType: activeScopeType,
+                      scopeId: activeScopeId,
+                      label: activeScopeName || 'Select target…',
+                    }
+                  }
+                  allowedScopeTypes={
+                    !isRequest
+                      ? (['user', 'team', 'bu', 'org'] as ScopeType[])
+                      : isTeamManager
+                        ? (['user', 'team'] as ScopeType[])
+                        : (['user', 'team', 'bu'] as ScopeType[])
+                  }
+                  userTeamId={isTeamManager ? currentTeamId : null}
+                  onChange={handlePickerChange}
+                />
+              )}
+            </section>
+          ) : options.length > 0 ? (
             <section data-testid="topup-scope-selector">
               <span className="ledger-label">{t.whichBudget}</span>
               <div role="radiogroup" aria-label={t.whichBudget} className="grid grid-cols-3 gap-2">
                 {SCOPES.map(({ id, icon: Icon, word }) => {
                   const option = options.find((o) => o.scopeType === id);
                   if (!option) return null;
-                  const on = chosen?.scopeType === id;
+                  const on = chosenOption?.scopeType === id;
                   return (
                     <button
                       key={id}
@@ -198,7 +835,9 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
                       onClick={() => pickScope(id)}
                       className={cn(
                         'min-w-0 rounded-xl border px-3 py-2.5 text-left transition-colors',
-                        on ? 'border-plot bg-accent-subtle shadow-[inset_0_0_0_1px_var(--plot)]' : 'border-line bg-card hover:border-line-strong hover:bg-row-hover',
+                        on
+                          ? 'border-plot bg-accent-subtle shadow-[inset_0_0_0_1px_var(--plot)]'
+                          : 'border-line bg-card hover:border-line-strong hover:bg-row-hover',
                       )}
                     >
                       <span className="flex items-center gap-1.5 text-small font-semibold text-ink">
@@ -215,11 +854,22 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
             </section>
           ) : null}
 
-          <BudgetPreview name={budget.scopeName ?? target.scopeName} budget={budget} extraUsd={extraUsd} copy={copy} money={money} />
+          {previewBudget && activeScopeId ? (
+            <BudgetPreview
+              name={activeScopeName || target.scopeName}
+              scopeType={activeScopeType}
+              targetPeriod={effectiveTargetPeriod}
+              budget={previewBudget}
+              extraUsd={extraUsd}
+              copy={copy}
+              locale={locale}
+              money={money}
+            />
+          ) : null}
 
           <div>
             <label htmlFor="topup-amount-usd" className="ledger-label">
-              {t.amount}
+              {amountLabelText}
             </label>
             <div className="flex flex-wrap items-center gap-2">
               <input
@@ -231,9 +881,9 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
                 required
                 value={amount}
                 onChange={(e) => pickAmount(e.target.value)}
-                className="ledger-input w-32 flex-1 font-mono-tabular"
+                className="ledger-input w-28 flex-1 font-mono-tabular"
               />
-              {AMOUNTS.map((preset) => (
+              {presets.map((preset) => (
                 <button
                   key={preset}
                   type="button"
@@ -242,10 +892,13 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
                   onClick={() => pickAmount(preset)}
                   className={cn(
                     'min-h-10 rounded-lg border px-2.5 font-mono-tabular text-small font-medium transition-colors sm:min-h-9',
-                    amount === preset ? 'border-plot bg-accent-subtle text-plot' : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
+                    amount === preset
+                      ? 'border-plot bg-accent-subtle text-plot'
+                      : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
                   )}
                 >
                   +{formatDisplayCurrency(Number(preset), { decimals: 0 })}
+                  {isDaily ? '/d' : ''}
                 </button>
               ))}
             </div>
@@ -255,26 +908,32 @@ export function TopUpDrawer({ target, userRole = null, currentUserId = null, cur
             <label htmlFor="topup-duration-days" className="ledger-label">
               {t.expiresAfter}
             </label>
-            <select id="topup-duration-days" value={days} onChange={(e) => setDays(e.target.value)} className="ledger-input">
-              {DAYS.map((d) => (
+            <select
+              id="topup-duration-days"
+              data-testid="topup-duration-select"
+              value={days}
+              onChange={(e) => setDays(e.target.value)}
+              className="ledger-input"
+            >
+              {dayOptions.map((d) => (
                 <option key={d} value={d}>
-                  {daysText(Number(d))}
+                  {daysText(Number(d), isDaily)}
                 </option>
               ))}
             </select>
-            <p className="ledger-hint">{fill(t.endsNote, { days: daysText(parsedDays) })}</p>
+            <p className="ledger-hint">{fill(t.endsNote, { days: daysText(parsedDays, isDaily) })}</p>
           </div>
 
           <div>
             <label htmlFor="topup-reason" className="ledger-label">
-              {t.reason}
+              {isOrgAdminSelfRequest ? `${t.reason} (optional for immediate boost)` : t.reason}
             </label>
             <textarea
               id="topup-reason"
               data-testid="topup-reason-input"
               rows={3}
-              required
-              minLength={5}
+              required={!isOrgAdminSelfRequest}
+              minLength={isOrgAdminSelfRequest ? undefined : 5}
               placeholder={isRequest ? t.reasonRequestHint : t.reasonEmergencyHint}
               value={reason}
               onChange={(e) => setReason(e.target.value)}

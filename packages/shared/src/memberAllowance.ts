@@ -51,6 +51,13 @@ export const MEMBER_ALLOWANCE_PRESETS: readonly MemberAllowancePreset[] = [
 
 export const DEFAULT_MEMBER_DAILY_USD_LIMIT = 25;
 export const DEFAULT_MEMBER_MONTHLY_USD_LIMIT = 200;
+export const DEFAULT_MEMBER_MONTHLY_UNCAPPED = true;
+
+export const DEFAULT_DEVELOPER_ALLOWANCE = {
+  dailyUsdLimit: DEFAULT_MEMBER_DAILY_USD_LIMIT,
+  monthlyUsdLimit: 0,
+  monthlyUncapped: DEFAULT_MEMBER_MONTHLY_UNCAPPED,
+} as const;
 
 export interface MemberAllowancePolicyLike {
   scopeId?: string | null;
@@ -206,8 +213,10 @@ export function resolveEffectiveMemberAllowance(
     inheritedMonthlyUncapped = false;
     monthlySource = 'org';
   } else {
-    inheritedMonthlyUsdLimit = DEFAULT_MEMBER_MONTHLY_USD_LIMIT;
-    inheritedMonthlyUncapped = false;
+    inheritedMonthlyUsdLimit = DEFAULT_MEMBER_MONTHLY_UNCAPPED
+      ? 0
+      : DEFAULT_MEMBER_MONTHLY_USD_LIMIT;
+    inheritedMonthlyUncapped = DEFAULT_MEMBER_MONTHLY_UNCAPPED;
     monthlySource = 'org';
   }
 

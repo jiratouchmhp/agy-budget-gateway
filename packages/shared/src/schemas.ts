@@ -144,6 +144,17 @@ export const EnforcementScopeSchema = z.enum([
 
 export const TopUpScopeTypeSchema = z.enum(['user', 'team', 'bu']);
 
+export const TopUpTargetPeriodSchema = z.enum(['daily', 'monthly']);
+
+export const BlockCategorySchema = z.enum([
+  'budget',
+  'rate_limit',
+  'guardrail',
+  'model_policy',
+  'tool_policy',
+  'system',
+]);
+
 export const BudgetStatusSchema = z.enum(['healthy', 'alert', 'downgraded', 'blocked']);
 
 export const BudgetDecisionSchema = z.enum(['ALLOW', 'DOWNGRADE', 'BLOCK']);
@@ -2899,6 +2910,7 @@ export const OpsSettingsSchema = z.object({
   topupAutoApproveMaxUsd: z.number().min(0).max(500_000).nullable().optional().default(null),
   topupBuAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional().default(null),
   topupOrgAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional().default(null),
+  allowOrgAdminSelfApproval: z.boolean().optional().default(true),
   minClientVersion: z.string().nullable().optional().default(null),
   billingCycleStartDay: z.number().int().min(1).max(28).optional().default(1),
   updatedBy: z.string().nullable().optional(),
@@ -2958,6 +2970,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
   topupAutoApproveMaxUsd: z.number().min(0).max(500_000).nullable().optional(),
   topupBuAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional(),
   topupOrgAdminThresholdUsd: z.number().min(0).max(500_000).nullable().optional(),
+  allowOrgAdminSelfApproval: z.boolean().optional(),
   minClientVersion: z
     .union([z.literal(''), z.null(), z.string().trim().max(64)])
     .transform((val) => (val === '' ? null : val))
@@ -3006,13 +3019,18 @@ export const TopUpRequestSchema = z.object({
   scopeId: z.string().min(1),
   scopeName: z.string(),
   requestedUsd: z.number().positive(),
+  approvedUsd: z.number().positive().nullable().optional(),
   durationDays: z.number().int().min(1).max(31),
+  targetPeriod: TopUpTargetPeriodSchema.optional(),
   justification: z.string(),
   status: TopUpStatusSchema,
   approverEmail: z.string().nullable(),
   decisionNote: z.string().nullable(),
   decidedAt: z.string().nullable(),
   expiresAt: z.string().nullable(),
+  canDecide: z.boolean().optional(),
+  canWithdraw: z.boolean().optional(),
+  selfAdminOverride: z.boolean().optional(),
   createdAt: z.string(),
 });
 
@@ -3022,6 +3040,7 @@ export const CreateTopUpInputSchema = z.object({
   scopeId: z.string().trim().min(1),
   requestedUsd: z.number().positive().max(100_000),
   durationDays: z.number().int().min(1).max(31).default(7),
+  targetPeriod: TopUpTargetPeriodSchema.optional(),
   justification: z.string().trim().min(5).max(500),
 });
 
@@ -3042,6 +3061,7 @@ export const EmergencyTopUpInputSchema = z.object({
   scopeId: z.string().trim().min(1),
   amountUsd: z.number().positive().max(500_000),
   durationDays: z.number().int().min(1).max(31).default(7),
+  targetPeriod: TopUpTargetPeriodSchema.optional(),
   reason: z.string().trim().min(3).max(500).default('Emergency Ops budget top-up'),
   operatorEmail: z.string().trim().email().optional(),
 });
@@ -4306,7 +4326,8 @@ export const BootstrapBusinessUnitSpecSchema = z.object({
 
 export const BootstrapDefaultUserPolicySchema = z
   .object({
-    monthlyUsdLimit: z.number().min(0).max(500_000).default(100),
+    monthlyUsdLimit: z.number().min(0).max(500_000).default(0),
+    monthlyUncapped: z.boolean().optional(),
     dailyUsdLimit: z.number().min(0).max(100_000).nullable().default(25),
     alertPct1: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.alertPct1),
     alertPct2: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.alertPct2),
@@ -4323,6 +4344,7 @@ export const BootstrapInitialAdminSchema = z.object({
   teamId: SlugIdSchema.optional(),
   role: UserRoleSchema.default('org_admin'),
   monthlyUsdLimit: z.number().min(0).max(500_000).optional(),
+  monthlyUncapped: z.boolean().optional(),
   dailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
 });
 
@@ -4373,7 +4395,8 @@ export const BootstrapConfigSchema = z.object({
   }),
   businessUnits: z.array(BootstrapBusinessUnitSpecSchema).min(1),
   defaultUserPolicy: BootstrapDefaultUserPolicySchema.default({
-    monthlyUsdLimit: 100,
+    monthlyUsdLimit: 0,
+    monthlyUncapped: true,
     dailyUsdLimit: 25,
     alertPct1: 70,
     alertPct2: 85,
@@ -5155,6 +5178,7 @@ export const BrokerTopUpRequestSchema = z.object({
   scopeId: z.string().trim().min(1).max(128).optional(),
   requestedUsd: z.number().positive().max(100_000),
   durationDays: z.number().int().min(1).max(31).default(7),
+  targetPeriod: TopUpTargetPeriodSchema.optional(),
   justification: z.string().trim().min(5).max(500),
 });
 
@@ -5883,4 +5907,73 @@ export const ListAccessReviewItemsQuerySchema = z.object({
     .optional(),
   search: z.string().trim().max(128).optional(),
   q: z.string().trim().max(128).optional(),
+});
+
+// ---------------------------------------------------------------------------
+// Live Cap-Status Monitor Schemas (`GET /api/v1/budgets/cap-status`)
+// ---------------------------------------------------------------------------
+
+export const LiveCapUserEntrySchema = z.object({
+  userId: z.string().min(1),
+  email: z.string(),
+  displayName: z.string(),
+  role: UserRoleSchema,
+  buId: z.string(),
+  buName: z.string(),
+  teamId: z.string(),
+  teamName: z.string(),
+  status: BudgetStatusSchema,
+  effectiveStatus: BudgetStatusSchema,
+  limitingScope: EnforcementScopeSchema.nullable(),
+  dailySpendUsd: z.number().min(0),
+  dailyInflightUsd: z.number().min(0),
+  dailyLimitUsd: z.number().min(0).nullable(),
+  dailyUtilizationPct: z.number().min(0).nullable(),
+  monthlySpendUsd: z.number().min(0),
+  monthlyLimitUsd: z.number().min(0),
+  monthlyUncapped: z.boolean(),
+  monthlyUtilizationPct: z.number().min(0),
+  activeTopupUsd: z.number().min(0),
+  topupExpiresAt: z.string().nullable(),
+  lastBlockAt: z.string().nullable(),
+  lastBlockErrorCode: z.string().nullable(),
+  lastBlockScope: z.string().nullable(),
+  lastBlockCategory: BlockCategorySchema.nullable(),
+  lastBlockReason: z.string().nullable(),
+  pendingRequestId: z.string().nullable(),
+  pendingRequestedUsd: z.number().positive().nullable(),
+});
+
+export const LiveCapPoolEntrySchema = z.object({
+  scopeType: z.enum(['org', 'bu', 'team']),
+  scopeId: z.string().min(1),
+  scopeName: z.string(),
+  parentName: z.string().nullable(),
+  status: BudgetStatusSchema,
+  monthlySpendUsd: z.number().min(0),
+  inflightUsd: z.number().min(0),
+  effectiveLimitUsd: z.number().min(0),
+  monthlyUncapped: z.boolean(),
+  utilizationPct: z.number().min(0),
+  activeTopupUsd: z.number().min(0),
+  topupExpiresAt: z.string().nullable(),
+  affectedUserCount: z.number().int().min(0),
+  pendingRequestId: z.string().nullable(),
+  pendingRequestedUsd: z.number().positive().nullable(),
+});
+
+export const LiveCapStatusCountsSchema = z.object({
+  blockedUsers: z.number().int().min(0),
+  downgradedUsers: z.number().int().min(0),
+  nearCapUsers: z.number().int().min(0),
+  constrainedPools: z.number().int().min(0),
+  pendingRequests: z.number().int().min(0),
+  totalActiveUsers: z.number().int().min(0),
+});
+
+export const LiveCapStatusResponseSchema = z.object({
+  updatedAt: z.string(),
+  counts: LiveCapStatusCountsSchema,
+  users: z.array(LiveCapUserEntrySchema),
+  pools: z.array(LiveCapPoolEntrySchema),
 });

@@ -158,9 +158,10 @@ function PolicyPills({ kind, node }: { kind: BudgetKind; node: BudgetNode }) {
     ? (() => {
         const parts: string[] = [];
         if (memberDaily !== null) parts.push(`${formatCapMoney(memberDaily)}/d`);
-        if (memberUncapped) parts.push('Uncapped');
-        else if (memberMonthly !== null) parts.push(`${formatCapMoney(memberMonthly)}/mo`);
-        return `Dev: ${parts.join(' · ')}`;
+        if (!memberUncapped && memberMonthly !== null && memberMonthly > 0) {
+          parts.push(`${formatCapMoney(memberMonthly)}/mo`);
+        }
+        return parts.length > 0 ? `Dev: ${parts.join(' · ')}` : null;
       })()
     : null;
 

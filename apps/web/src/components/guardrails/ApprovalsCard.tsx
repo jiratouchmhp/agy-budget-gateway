@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react';
-import { Building2, HandCoins, Landmark, UsersRound, Zap, type LucideIcon } from 'lucide-react';
+import { Building2, HandCoins, Landmark, ShieldCheck, UsersRound, Zap, type LucideIcon } from 'lucide-react';
+import { ToggleSwitch } from '../settings/SettingsShared';
 import { useToast } from '../ToastProvider';
 import { Card } from '../ui/Card';
 import { IconTile } from '../ui/Chip';
 import type { Tone } from '../ui/tones';
 import { formatDisplayCurrency } from '../../utils/format';
-import { SaveBar } from './SettingRow';
+import { SaveBar, SettingRow } from './SettingRow';
 import { saveSettings, useDraft, useSave, type GuardrailCardProps } from './useGuardrailSettings';
 
 const asText = (n: number | null | undefined) => (n === null || n === undefined ? '' : String(n));
@@ -22,6 +23,7 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
       auto: asText(settings.topupAutoApproveMaxUsd),
       unit: asText(settings.topupBuAdminThresholdUsd),
       org: asText(settings.topupOrgAdminThresholdUsd),
+      allowOrgAdminSelfApproval: settings.allowOrgAdminSelfApproval ?? true,
     },
     canEdit,
   );
@@ -39,7 +41,12 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
     }
     void run(async () => {
       onSaved(
-        await saveSettings(settings, { topupAutoApproveMaxUsd: auto, topupBuAdminThresholdUsd: unit, topupOrgAdminThresholdUsd: org }),
+        await saveSettings(settings, {
+          topupAutoApproveMaxUsd: auto,
+          topupBuAdminThresholdUsd: unit,
+          topupOrgAdminThresholdUsd: org,
+          allowOrgAdminSelfApproval: draft.allowOrgAdminSelfApproval,
+        }),
       );
       return { title: 'Approval rules saved' };
     }, 'Could not save approval rules');
@@ -96,6 +103,35 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
           {amount('ops-topup-org-threshold', 'Organization admin threshold (USD)', draft.org, 'org')}
         </Step>
       </ol>
+
+      <div className="mt-3 border-t border-line pt-2">
+        <SettingRow
+          icon={ShieldCheck}
+          title="Allow org admins to approve own budget requests"
+          detail={draft.allowOrgAdminSelfApproval ? 'Allowed (audited)' : '2-admin sign-off'}
+          info="Self-approvals are recorded in the audit log. Turn this off to require a second organization admin to approve own requests."
+          control={
+            canEdit ? (
+              <ToggleSwitch
+                id="ops-allow-org-admin-self-approval"
+                testId="ops-allow-org-admin-self-approval"
+                label="Allow org admins to approve own budget requests"
+                checked={draft.allowOrgAdminSelfApproval}
+                onChange={(allowOrgAdminSelfApproval) => set({ allowOrgAdminSelfApproval })}
+              />
+            ) : (settings.allowOrgAdminSelfApproval ?? true) ? (
+              'On'
+            ) : (
+              'Off'
+            )
+          }
+        >
+          <p className="text-caption text-muted">
+            Self-approvals are recorded in the audit log; turning this off enforces two-admin sign-off.
+          </p>
+        </SettingRow>
+      </div>
+
       <SaveBar dirty={canEdit && dirty} saving={saving} label="Save approval rules" onSave={save} onDiscard={discard} />
     </Card>
   );

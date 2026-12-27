@@ -6140,6 +6140,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         topupAutoApproveMaxUsd: before.topupAutoApproveMaxUsd ?? null,
         topupBuAdminThresholdUsd: before.topupBuAdminThresholdUsd ?? null,
         topupOrgAdminThresholdUsd: before.topupOrgAdminThresholdUsd ?? null,
+        allowOrgAdminSelfApproval: before.allowOrgAdminSelfApproval ?? true,
         minClientVersion: before.minClientVersion ?? null,
       },
       after: {
@@ -6181,6 +6182,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         topupAutoApproveMaxUsd: updated.topupAutoApproveMaxUsd ?? null,
         topupBuAdminThresholdUsd: updated.topupBuAdminThresholdUsd ?? null,
         topupOrgAdminThresholdUsd: updated.topupOrgAdminThresholdUsd ?? null,
+        allowOrgAdminSelfApproval: updated.allowOrgAdminSelfApproval ?? true,
         minClientVersion: updated.minClientVersion ?? null,
       },
     });

@@ -1,3 +1,4 @@
+import { formatBlockReason, type BlockCategory } from '../blockReason.js';
 import { countOf, wholePercent, type Finding } from './format.js';
 
 /** My usage speaks English and Thai, so its findings do too. */
@@ -84,26 +85,132 @@ export function describeMyTokens(
     : `Output accounts for **${tokens}% of tokens** but **${cost}% of spend**.`;
 }
 
+export interface MyRequestSummaryItem {
+  budgetAction?: string | null;
+  blockCategory?: BlockCategory | null;
+  errorCode?: string | null;
+  triggeredScope?: string | null;
+  httpStatus?: number | null;
+  requestedModel?: string | null;
+  servedModel?: string | null;
+}
+
+export interface MyRequestOutcomeCounts {
+  total: number;
+  /** Budget cap stops (daily allowance or shared monthly pool). */
+  stopped: number;
+  /** Model Armor / content guardrail blocks. */
+  blocked: number;
+  /** Transient concurrency / RPM / TPM rate limits. */
+  rateLimited?: number;
+  /** Model allowlist or tool policy blocks. */
+  policyBlocked?: number;
+  /** Gateway or upstream system failures. */
+  failed: number;
+  /** Auto-downgraded requests routed to an economy fallback model. */
+  cheaper: number;
+  /**
+   * Optional raw recent request entries. When supplied, every non-allowed call is
+   * classified via `formatBlockReason` so rate limits, Model Armor, and model/tool
+   * policy blocks are never mislabeled as hitting a budget cap.
+   */
+  requests?: ReadonlyArray<MyRequestSummaryItem>;
+}
+
+/** Counts recent personal requests by true root-cause category. */
+export function countMyRequestOutcomes(
+  requests: ReadonlyArray<MyRequestSummaryItem>,
+): Required<Omit<MyRequestOutcomeCounts, 'requests'>> {
+  let stopped = 0;
+  let blocked = 0;
+  let rateLimited = 0;
+  let policyBlocked = 0;
+  let failed = 0;
+  let cheaper = 0;
+
+  for (const req of requests) {
+    const action = (req.budgetAction ?? '').trim().toLowerCase();
+    const status =
+      typeof req.httpStatus === 'number' && Number.isFinite(req.httpStatus)
+        ? req.httpStatus
+        : null;
+    const hasErrorCode = Boolean(req.errorCode && req.errorCode.trim().length > 0);
+    const isRejected =
+      action === 'blocked' ||
+      action === 'block' ||
+      action === 'failed' ||
+      action === 'error' ||
+      hasErrorCode ||
+      (status !== null && status >= 400);
+
+    if (isRejected) {
+      const category: BlockCategory =
+        req.blockCategory ??
+        formatBlockReason({
+          errorCode: req.errorCode,
+          triggeredScope: req.triggeredScope,
+          httpStatus: status,
+          budgetAction: req.budgetAction,
+        }).category;
+      if (category === 'budget') stopped += 1;
+      else if (category === 'guardrail') blocked += 1;
+      else if (category === 'rate_limit') rateLimited += 1;
+      else if (category === 'model_policy' || category === 'tool_policy') policyBlocked += 1;
+      else failed += 1;
+      continue;
+    }
+
+    if (
+      action === 'downgraded' ||
+      action === 'downgrade' ||
+      (req.servedModel && req.requestedModel && req.servedModel !== req.requestedModel)
+    ) {
+      cheaper += 1;
+    }
+  }
+
+  return {
+    total: requests.length,
+    stopped,
+    blocked,
+    rateLimited,
+    policyBlocked,
+    failed,
+    cheaper,
+  };
+}
+
 /** What happened to the latest requests, highest-impact outcome first. */
 export function describeMyRequests(
-  r: { total: number; stopped: number; blocked: number; failed: number; cheaper: number },
+  r: MyRequestOutcomeCounts,
   language: MyLanguage,
 ): Finding {
-  if (r.total === 0) return null;
+  const counts = r.requests ? countMyRequestOutcomes(r.requests) : {
+    total: r.total,
+    stopped: r.stopped,
+    blocked: r.blocked,
+    rateLimited: r.rateLimited ?? 0,
+    policyBlocked: r.policyBlocked ?? 0,
+    failed: r.failed,
+    cheaper: r.cheaper,
+  };
+  if (counts.total === 0) return null;
   const th = language === 'th';
   const of = (n: number, en: string, thai: string) =>
     th
-      ? `**${n} จาก ${r.total}** คำขอล่าสุด${thai}`
-      : r.total === 1
+      ? `**${n} จาก ${counts.total}** คำขอล่าสุด${thai}`
+      : counts.total === 1
         ? `Your latest request ${en.replace('were ', 'was ')}.`
-        : `**${n} of your last ${r.total}** requests ${n === 1 ? en.replace('were ', 'was ') : en}.`;
-  if (r.stopped > 0) return of(r.stopped, 'were blocked by a budget cap', 'ถูกระงับเนื่องจากครบวงเงินงบประมาณ');
-  if (r.blocked > 0) return of(r.blocked, 'were blocked by Model Armor', 'ถูกบล็อกโดย Model Armor');
-  if (r.failed > 0) return of(r.failed, 'failed', 'เกิดข้อผิดพลาด');
-  if (r.cheaper > 0) return of(r.cheaper, 'were routed to a fallback model', 'ถูกสลับไปยังโมเดลสำรอง');
+        : `**${n} of your last ${counts.total}** requests ${n === 1 ? en.replace('were ', 'was ') : en}.`;
+  if (counts.stopped > 0) return of(counts.stopped, 'were blocked by a budget cap', 'ถูกระงับเนื่องจากครบวงเงินงบประมาณ');
+  if (counts.blocked > 0) return of(counts.blocked, 'were blocked by Model Armor', 'ถูกบล็อกโดย Model Armor');
+  if (counts.rateLimited > 0) return of(counts.rateLimited, 'hit a rate or concurrency limit', 'ติดข้อจำกัดอัตราหรือจำนวนคำขอพร้อมกัน');
+  if (counts.policyBlocked > 0) return of(counts.policyBlocked, 'were blocked by a model or tool policy', 'ถูกบล็อกโดยนโยบายโมเดลหรือเครื่องมือ');
+  if (counts.failed > 0) return of(counts.failed, 'failed', 'เกิดข้อผิดพลาด');
+  if (counts.cheaper > 0) return of(counts.cheaper, 'were routed to a fallback model', 'ถูกสลับไปยังโมเดลสำรอง');
   return th
-    ? `ตอบกลับสำเร็จทั้ง **${r.total}** คำขอล่าสุด`
-    : r.total === 1
+    ? `ตอบกลับสำเร็จทั้ง **${counts.total}** คำขอล่าสุด`
+    : counts.total === 1
       ? 'Your latest request completed successfully.'
-      : `All **${r.total}** recent requests completed successfully.`;
+      : `All **${counts.total}** recent requests completed successfully.`;
 }

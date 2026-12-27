@@ -483,7 +483,7 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                   <Th>Team</Th>
                   {trends === null ? null : <Th>Trend</Th>}
                   <Th align="right">Spend</Th>
-                  <Th>{rolling || month ? 'Monthly limit (this month)' : 'Monthly limit'}</Th>
+                  <Th>Daily allowance &amp; status</Th>
                   <Th>Top model</Th>
                   <Th align="right" className="max-[1379px]:hidden">
                     Requests
@@ -536,13 +536,22 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                       </span>
                     </td>
                     <td>
-                      <CapCell
-                        name={row.displayName}
-                        usedPct={row.utilizationPct || (row.effectiveLimitUsd > 0 ? (100 * row.mtdSpendUsd) / row.effectiveLimitUsd : 0)}
-                        capUsd={row.monthlyUncapped || row.effectiveLimitUsd <= 0 ? null : row.effectiveLimitUsd}
-                        limits={LIMITS}
-                        status={<BudgetChip row={row} />}
-                      />
+                      {row.monthlyUncapped || row.effectiveLimitUsd <= 0 ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <BudgetChip row={row} />
+                          {row.status === 'healthy' ? (
+                            <span className="text-small text-muted">Daily allowance · on track</span>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <CapCell
+                          name={row.displayName}
+                          usedPct={row.utilizationPct || (row.effectiveLimitUsd > 0 ? (100 * row.mtdSpendUsd) / row.effectiveLimitUsd : 0)}
+                          capUsd={row.effectiveLimitUsd}
+                          limits={LIMITS}
+                          status={<BudgetChip row={row} />}
+                        />
+                      )}
                     </td>
                     <td>
                       {row.topModelName ? (

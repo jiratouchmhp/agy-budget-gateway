@@ -53,26 +53,35 @@ export function MyOutlook({
   const tp = copy.portal;
   const { user, team, bu, coaching } = me;
   const notice = sharedPoolNotice !== undefined ? sharedPoolNotice : readSharedPoolNotice(me);
-  const found = describeMyLimits(limits);
-  const fullest = found?.fullest;
+  const day = limits.find((l) => l.id === 'day');
   const month = limits.find((l) => l.id === 'month');
+  const dailyOnly = month?.capUsd == null;
+  const activeLimits = dailyOnly && day ? [day] : limits;
+  const found = describeMyLimits(activeLimits);
+  const fullest = found?.fullest;
 
   const requests = (coaching?.dailyBurn14d ?? []).reduce((sum, d) => sum + d.requests, 0);
   const monthEnd = coaching?.projectedEomUsd ?? 0;
   const countText = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? tp.dayTooltipRequest : tp.dayTooltipRequests}`;
   const monthRequests = (coaching?.topModels ?? []).reduce((sum, m) => sum + m.requests, 0);
   const pace: string[] = [];
-  if (user.monthlySpendUsd >= FORECAST_FROM_USD && monthEnd > 0) {
-    pace.push(
-      month?.capUsd == null
-        ? fill(tp.outlookPaceNoCap, { end: format.money(monthEnd) })
-        : fill(tp.outlookPace, { end: format.money(monthEnd), cap: format.money(month.capUsd) }),
-    );
-  } else if (monthRequests > 0) pace.push(fill(tp.outlookFewRequests, { n: countText(monthRequests) }));
-  else if (requests === 0) pace.push(tp.outlookNoRequests);
-  if (coaching?.projectedCrossingDate) {
-    const lead = coaching.projectedCrossingKind === 'hard_stop' ? tp.reachesCapAround : tp.cheaperModelsAround;
-    pace.push(`${lead} **${format.day(coaching.projectedCrossingDate)}**${format.locale === 'th' ? '' : '.'}`);
+  if (dailyOnly) {
+    pace.push(fill(tp.resetsDailyNote, { tz: reset.timeZone }) + '.');
+    if (monthRequests > 0) pace.push(fill(tp.outlookFewRequests, { n: countText(monthRequests) }));
+    else if (requests === 0) pace.push(tp.outlookNoRequests);
+  } else {
+    if (user.monthlySpendUsd >= FORECAST_FROM_USD && monthEnd > 0) {
+      pace.push(
+        month?.capUsd == null
+          ? fill(tp.outlookPaceNoCap, { end: format.money(monthEnd) })
+          : fill(tp.outlookPace, { end: format.money(monthEnd), cap: format.money(month.capUsd) }),
+      );
+    } else if (monthRequests > 0) pace.push(fill(tp.outlookFewRequests, { n: countText(monthRequests) }));
+    else if (requests === 0) pace.push(tp.outlookNoRequests);
+    if (coaching?.projectedCrossingDate) {
+      const lead = coaching.projectedCrossingKind === 'hard_stop' ? tp.reachesCapAround : tp.cheaperModelsAround;
+      pace.push(`${lead} **${format.day(coaching.projectedCrossingDate)}**${format.locale === 'th' ? '' : '.'}`);
+    }
   }
 
   let view: { icon: LucideIcon; tone: Tone; title: string; detail: string };
@@ -89,7 +98,7 @@ export function MyOutlook({
     const left = format.money(Math.max(0, (fullest.capUsd ?? 0) - fullest.usedUsd));
     view = { icon: TriangleAlert, tone: 'warn', title: fill(tp.outlookNearTitle, { limit: name }), detail: [fill(tp.outlookNearDetail, { left }), ...pace].join(' ') };
   } else if (found) {
-    const text = found.tightest.id === 'day' ? tp.outlookTodayTitle : tp.outlookMonthTitle;
+    const text = found.tightest.id === 'day' || dailyOnly ? tp.outlookTodayTitle : tp.outlookMonthTitle;
     view = { icon: Gauge, tone: 'blue', title: fill(text, { left: format.money(found.leftUsd) }), detail: pace.join(' ') };
   } else {
     view = { icon: Gauge, tone: 'blue', title: fill(tp.outlookNoCapTitle, { used: format.money(user.monthlySpendUsd) }), detail: pace.join(' ') };
@@ -148,9 +157,11 @@ export function MyOutlook({
             </span>
           </Chip>
         ) : null}
-        <Chip icon={CalendarClock}>
+        <Chip icon={dailyOnly ? Clock3 : CalendarClock}>
           <span data-testid="portal-reset-date">
-            {tp.resetsLabel} {reset.dateLabel} ({reset.timeZone})
+            {dailyOnly
+              ? fill(tp.resetsDailyNote, { tz: reset.timeZone })
+              : `${tp.resetsLabel} ${reset.dateLabel} (${reset.timeZone})`}
           </span>
         </Chip>
         {extraUsd > 0 ? (

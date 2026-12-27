@@ -661,6 +661,7 @@ func formatWrapFooter(pre, post *LocalUsageResponse, useColor bool) string {
 		model := shortModelName(post.LocalSession.LastModel)
 		tps := post.LocalSession.LiveTokensPerSec
 		action := strings.ToLower(strings.TrimSpace(post.LocalSession.LastBudgetAction))
+		var latestCall *LocalCallRecord
 
 		// Prefer exact aggregation of the new call records when present in the ring buffer.
 		take := int(deltaReqs)
@@ -681,14 +682,15 @@ func formatWrapFooter(pre, post *LocalUsageResponse, useColor bool) string {
 			deltaIn = sumIn
 			deltaCached = sumCached
 			deltaCost = sumCost
-			if post.LocalSession.RecentCalls[0].ServedModel != "" {
-				model = shortModelName(post.LocalSession.RecentCalls[0].ServedModel)
+			latestCall = &post.LocalSession.RecentCalls[0]
+			if latestCall.ServedModel != "" {
+				model = shortModelName(latestCall.ServedModel)
 			}
-			if post.LocalSession.RecentCalls[0].TokensPerSec > 0 {
-				tps = post.LocalSession.RecentCalls[0].TokensPerSec
+			if latestCall.TokensPerSec > 0 {
+				tps = latestCall.TokensPerSec
 			}
-			if post.LocalSession.RecentCalls[0].BudgetAction != "" {
-				action = strings.ToLower(strings.TrimSpace(post.LocalSession.RecentCalls[0].BudgetAction))
+			if latestCall.BudgetAction != "" {
+				action = strings.ToLower(strings.TrimSpace(latestCall.BudgetAction))
 			}
 		}
 
@@ -696,8 +698,40 @@ func formatWrapFooter(pre, post *LocalUsageResponse, useColor bool) string {
 		if model != "" && model != "-" {
 			parts = append(parts, model)
 		}
-		if action == "downgraded" || action == "blocked" {
-			parts = append(parts, strings.ToUpper(action))
+		isRejectedCall := action == "blocked" || action == "rate_limited" || action == "policy_blocked" ||
+			(latestCall != nil && (latestCall.ErrorCode != "" || latestCall.StatusCode >= 400))
+		if isRejectedCall {
+			reason := ""
+			if latestCall != nil {
+				if strings.TrimSpace(latestCall.BlockReasonLabel) != "" {
+					reason = strings.TrimSpace(latestCall.BlockReasonLabel)
+				} else {
+					_, lbl, _ := formatBlockReason(
+						latestCall.ErrorCode,
+						latestCall.BlockCategory,
+						latestCall.TriggeredScope,
+						latestCall.StatusCode,
+						action,
+						latestCall.RetryAfterSec,
+					)
+					reason = lbl
+				}
+			} else if strings.TrimSpace(post.LocalSession.LastBlockReasonLabel) != "" {
+				reason = strings.TrimSpace(post.LocalSession.LastBlockReasonLabel)
+			} else {
+				_, lbl, _ := formatBlockReason(
+					post.LocalSession.LastErrorCode,
+					post.LocalSession.LastBlockCategory,
+					post.LocalSession.LastTriggeredScope,
+					0,
+					action,
+					post.LocalSession.LastRetryAfterSec,
+				)
+				reason = lbl
+			}
+			parts = append(parts, reason)
+		} else if action == "downgraded" {
+			parts = append(parts, "DOWNGRADED")
 		}
 		if deltaTotal > 0 {
 			tokPart := fmt.Sprintf("%s tok", formatCompactTokens(deltaTotal))
@@ -733,14 +767,23 @@ func formatWrapFooter(pre, post *LocalUsageResponse, useColor bool) string {
 }
 
 func formatCompactMTDSegment(snap *LocalUsageResponse) string {
-	spend, limit, pct, capped, hasSpend, _ := resolveHeadlineBudget(snap)
-	if !hasSpend {
+	info := resolveHeadlineBudgetInfo(snap, time.Now().UTC())
+	if !info.hasSpend {
 		return ""
 	}
-	if capped {
-		return fmt.Sprintf("MTD %s/%s (%.1f%%)", formatCompactUSD(spend), formatCompactCapUSD(limit), pct)
+	if info.isDaily {
+		if info.capped {
+			if info.spend == 0 && info.pct == 0 {
+				return fmt.Sprintf("Today %s/%s", formatCompactUSD(info.spend), formatCompactCapUSD(info.limit))
+			}
+			return fmt.Sprintf("Today %s/%s (%s)", formatCompactUSD(info.spend), formatCompactCapUSD(info.limit), formatCompactPct(info.pct))
+		}
+		return fmt.Sprintf("Today %s", formatCompactUSD(info.spend))
 	}
-	return fmt.Sprintf("MTD %s (uncapped)", formatCompactUSD(spend))
+	if info.capped {
+		return fmt.Sprintf("MTD %s/%s (%.1f%%)", formatCompactUSD(info.spend), formatCompactCapUSD(info.limit), info.pct)
+	}
+	return fmt.Sprintf("MTD %s (uncapped)", formatCompactUSD(info.spend))
 }
 
 // cmdShellInit prints copy-ready, opt-in shell wrapper & optional prompt snippets.

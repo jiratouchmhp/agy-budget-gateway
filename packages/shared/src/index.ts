@@ -8,6 +8,7 @@ import type {
 } from './types.js';
 
 export * from './types.js';
+export * from './blockReason.js';
 export * from './memberAllowance.js';
 export * from './rbac.js';
 export * from './currency.js';
@@ -87,6 +88,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   hostedCloudIdeUrl: string | null;
   displayCurrency: DisplayCurrency;
   exchangeRateToUsd: number;
+  allowOrgAdminSelfApproval: boolean;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   defaultDowngradeModelId: null,
@@ -114,4 +116,5 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   hostedCloudIdeUrl: null,
   displayCurrency: 'USD',
   exchangeRateToUsd: 1,
+  allowOrgAdminSelfApproval: true,
 };

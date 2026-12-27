@@ -1366,6 +1366,7 @@ describe('5. All 7 Security & RBAC Parity Fixes', () => {
     const mockTraceClient = new CloudTraceClient();
     const w3cTraceId = '0123456789abcdef0123456789abcdef';
     vi.spyOn(mockTraceClient, 'getTrace').mockResolvedValue({
+      projectId: 'demo-trace-proj',
       traceId: w3cTraceId,
       totalDurationMs: 42,
       spans: [

@@ -18,6 +18,7 @@ import { colorFor } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
 import { ColumnChart, type ColumnChartDrawOptions } from '../viz/ColumnChart';
+import { getPortalDeepDiveCopy } from './deepDiveCopy';
 import type { MyFormat } from './format';
 
 interface Words {
@@ -76,7 +77,6 @@ export function MyDaysCard({
   dailyLimitUsd = null,
   todaySpendUsd,
   downgradePct = 90,
-  safeDailyPaceUsd = null,
   copy,
   format,
 }: Words & {
@@ -84,9 +84,11 @@ export function MyDaysCard({
   dailyLimitUsd?: number | null;
   todaySpendUsd?: number;
   downgradePct?: number;
+  /** Deprecated optional prop kept for backward compatibility; no longer displayed as a monthly-derived pace. */
   safeDailyPaceUsd?: number | null;
 }) {
   const tp = copy.portal;
+  const gc = getPortalDeepDiveCopy(format.locale).gauges;
   const used = days.some((d) => d.requests > 0 || d.spendUsd > 0);
   const dailyCap =
     typeof dailyLimitUsd === 'number' && Number.isFinite(dailyLimitUsd) && dailyLimitUsd > 0
@@ -104,6 +106,8 @@ export function MyDaysCard({
     avgBasis.length > 0 ? avgBasis.reduce((sum, d) => sum + d.spendUsd, 0) / avgBasis.length : 0;
   const withinLimitCount =
     dailyCap !== null ? days.filter((d) => d.spendUsd <= dailyCap).length : activeDays.length;
+  const leftTodayUsd = dailyCap !== null ? Math.max(0, dailyCap - todaySpent) : null;
+  const peakDayUsd = days.length > 0 ? Math.max(...days.map((d) => d.spendUsd), 0) : 0;
 
   const stats = [
     {
@@ -121,6 +125,18 @@ export function MyDaysCard({
             : 'text-ink',
     },
     {
+      id: 'left',
+      label: dailyCap !== null ? gc.leftTodayLabel : gc.peakDayLabel,
+      value:
+        leftTodayUsd !== null
+          ? format.money(leftTodayUsd)
+          : format.money(peakDayUsd),
+      tone:
+        leftTodayUsd !== null && leftTodayUsd <= 0
+          ? 'text-bad'
+          : 'text-ink',
+    },
+    {
       id: 'avg',
       label: tp.daysStatDailyAvg,
       value: format.money(dailyAvgUsd),
@@ -134,15 +150,6 @@ export function MyDaysCard({
           ? fill(tp.daysWithinLimitValue, { within: withinLimitCount, total: days.length })
           : fill(tp.daysActiveValue, { active: activeDays.length, total: days.length }),
       tone: dailyCap !== null && withinLimitCount < days.length ? 'text-warn' : 'text-ink',
-    },
-    {
-      id: 'pace',
-      label: tp.daysStatSafePace,
-      value:
-        safeDailyPaceUsd !== null && Number.isFinite(safeDailyPaceUsd)
-          ? fill(tp.daysSafePaceValue, { pace: format.money(safeDailyPaceUsd) })
-          : copy.common.uncapped,
-      tone: 'text-ink',
     },
   ];
 

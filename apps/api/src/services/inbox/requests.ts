@@ -12,13 +12,13 @@ import {
   type InboxItemDetail,
   type InboxPicture,
   type ScopeType,
-  type Team,
   type TopUpRequest,
+  type TopUpTargetPeriod,
   type User,
 } from '@agy/shared';
 import type { AppServices } from '../../routes/context.js';
 import { evaluateTopUpCanDecide } from '../../routes/topups.js';
-import { getLocalMidnightIsoInTz } from '../budgetEngine.js';
+import { computeDailyActiveTopup, getLocalMidnightIsoInTz } from '../budgetEngine.js';
 import {
   canSeeRequests,
   DAY_MS,
@@ -37,6 +37,7 @@ interface RequestStatusSnapshot {
   policy: BudgetPolicy | null;
   spendUsd: number;
   dailySpendUsd: number;
+  dailyLimitUsd: number | null;
   effLimitUsd: number;
   utilPct: number;
   dailyUtilPct: number | null;
@@ -93,12 +94,21 @@ async function computeRequestStatusSnapshots(
       const utilPct = policy
         ? computeUtilizationPct(spend.monthlyUsd, effLimitUsd, monthlyUncapped)
         : 0;
-      const dailyLimit =
-        target.scopeType === 'user' && policy?.dailyUsdLimit && policy.dailyUsdLimit > 0
-          ? policy.dailyUsdLimit
-          : null;
+      const hasDailyLimit =
+        target.scopeType === 'user' &&
+        policy?.dailyUsdLimit !== null &&
+        policy?.dailyUsdLimit !== undefined &&
+        Number.isFinite(policy.dailyUsdLimit) &&
+        policy.dailyUsdLimit >= 0;
+      const dailyActiveTopupUsd =
+        hasDailyLimit && policy
+          ? computeDailyActiveTopup(policy, ctx.now.getTime()).sumUsd
+          : 0;
+      const dailyLimitUsd = hasDailyLimit
+        ? Number((policy!.dailyUsdLimit! + dailyActiveTopupUsd).toFixed(4))
+        : null;
       const dailyUtilPct =
-        dailyLimit !== null ? computeUtilizationPct(spend.dailyUsd, dailyLimit, false) : null;
+        dailyLimitUsd !== null ? computeUtilizationPct(spend.dailyUsd, dailyLimitUsd, false) : null;
       const hardStopPct = policy?.hardStopPct ?? 100;
       const dailyBlocked = dailyUtilPct !== null && dailyUtilPct >= hardStopPct;
       const status = policy
@@ -109,6 +119,7 @@ async function computeRequestStatusSnapshots(
         policy,
         spendUsd: spend.monthlyUsd,
         dailySpendUsd: spend.dailyUsd,
+        dailyLimitUsd,
         effLimitUsd,
         utilPct,
         dailyUtilPct,
@@ -119,6 +130,15 @@ async function computeRequestStatusSnapshots(
   );
 
   return result;
+}
+
+function isUserDailyRequest(
+  req: Pick<TopUpRequest, 'scopeType' | 'targetPeriod'>,
+  snap: RequestStatusSnapshot | undefined,
+): boolean {
+  if (req.scopeType !== 'user') return false;
+  const period: TopUpTargetPeriod = req.targetPeriod ?? 'daily';
+  return period === 'daily' || !snap?.policy || Boolean(snap.policy.monthlyUncapped);
 }
 
 function buildRequestItem(
@@ -134,17 +154,32 @@ function buildRequestItem(
     teamBuById: ctx.teamBuById,
   });
 
+  const requester = ctx.userById.get(req.requesterUserId);
   const targetName = resolveScopeDisplayName(ctx, req.scopeType, req.scopeId, req.scopeName);
   const amountStr = fmtMoney(ctx.opsSettings, req.requestedUsd);
-  const title = `${targetName} requested ${amountStr}`;
+  const targetPeriod: TopUpTargetPeriod =
+    req.targetPeriod ?? (req.scopeType === 'user' ? 'daily' : 'monthly');
+  const isUserDaily = isUserDailyRequest(req, snap);
+  const title = isUserDaily
+    ? `${targetName} requested +${amountStr}/day`
+    : `${targetName} requested ${amountStr}`;
 
   const utilRounded = Math.round(snap?.utilPct ?? 0);
+  const dailyUtilRounded = Math.round(snap?.dailyUtilPct ?? 0);
   const isBlocked = snap?.status === 'blocked' || Boolean(snap?.dailyBlocked);
   const isDowngraded = snap?.status === 'downgraded';
 
   let detail: string;
-  if (snap?.dailyBlocked && snap.status !== 'blocked') {
-    detail = 'Daily limit reached';
+  if (isUserDaily && snap?.dailyLimitUsd !== null && snap?.dailyLimitUsd !== undefined) {
+    if (snap.dailyBlocked) {
+      detail = `Daily allowance reached (${fmtMoney(ctx.opsSettings, snap.dailySpendUsd)} of ${fmtMoney(ctx.opsSettings, snap.dailyLimitUsd)} today)`;
+    } else if (isDowngraded) {
+      detail = `Fallback model active at ${dailyUtilRounded}% of daily allowance`;
+    } else {
+      detail = `Today: ${fmtMoney(ctx.opsSettings, snap.dailySpendUsd)} of ${fmtMoney(ctx.opsSettings, snap.dailyLimitUsd)}/day`;
+    }
+  } else if (snap?.dailyBlocked && snap.status !== 'blocked') {
+    detail = 'Daily allowance reached';
   } else if (isBlocked) {
     detail = `Limit reached at ${Math.max(100, utilRounded)}%`;
   } else if (isDowngraded) {
@@ -162,14 +197,20 @@ function buildRequestItem(
   const actions: InboxAction[] = evalRes.allowed
     ? ['approve', 'decline', 'open']
     : ['open'];
-  const note = evalRes.allowed ? null : explainCannotDecide(evalRes.reason, req, ctx.opsSettings);
+  const note = evalRes.allowed
+    ? null
+    : explainCannotDecide(evalRes.reason, req, ctx.opsSettings, authUser);
+  const canWithdraw = Boolean(
+    authUser && req.status === 'pending' && req.requesterUserId === authUser.userId,
+  );
+  const selfAdminOverride = Boolean(evalRes.selfAdminOverride);
 
   const targetUser = req.scopeType === 'user' ? ctx.userById.get(req.scopeId) : undefined;
   const openPath =
     req.scopeType === 'user'
-      ? `/people?q=${encodeURIComponent(targetUser?.email || targetName)}`
+      ? `/budgets/users?q=${encodeURIComponent(targetUser?.email || targetName)}`
       : '/budgets';
-  const openLabel = req.scopeType === 'user' ? 'Open person' : 'Open budgets';
+  const openLabel = req.scopeType === 'user' ? 'Open in User caps' : 'Open budgets';
 
   return {
     item: {
@@ -188,6 +229,10 @@ function buildRequestItem(
       note,
       openPath,
       openLabel,
+      canWithdraw,
+      selfAdminOverride,
+      targetPeriod,
+      requesterRole: requester?.role ?? null,
     },
     maxApproveUsd: evalRes.maxApproveUsd,
   };
@@ -264,7 +309,10 @@ export async function getRequestItemDetail(
   const targetName = resolveScopeDisplayName(ctx, req.scopeType, req.scopeId, req.scopeName);
   const amountStr = fmtMoney(ctx.opsSettings, req.requestedUsd);
   const dayWord = req.durationDays === 1 ? 'day' : 'days';
-  const headline = `${targetName} requested ${amountStr} for ${req.durationDays} ${dayWord}`;
+  const isUserDaily = isUserDailyRequest(req, snap);
+  const headline = isUserDaily
+    ? `${targetName} requested +${amountStr}/day for ${req.durationDays} ${dayWord}`
+    : `${targetName} requested ${amountStr} for ${req.durationDays} ${dayWord}`;
 
   const facts: InboxFact[] = [];
   const requester = ctx.userById.get(req.requesterUserId);
@@ -277,34 +325,63 @@ export async function getRequestItemDetail(
     });
   }
   const spendUsd = snap?.spendUsd ?? 0;
+  const dailySpendUsd = snap?.dailySpendUsd ?? 0;
+  const dailyLimitUsd = snap?.dailyLimitUsd ?? null;
   const effLimitUsd = snap?.effLimitUsd ?? 0;
   const uncapped = !snap?.policy || Boolean(snap.policy.monthlyUncapped);
-  facts.push({
-    label: 'Spent this month',
-    value: uncapped
-      ? `${fmtMoney(ctx.opsSettings, spendUsd)} (uncapped)`
-      : `${fmtMoney(ctx.opsSettings, spendUsd)} of ${fmtMoney(ctx.opsSettings, effLimitUsd)} (${Math.round(snap?.utilPct ?? 0)}%)`,
-  });
+
+  if (isUserDaily) {
+    facts.push({
+      label: 'Today',
+      value:
+        dailyLimitUsd !== null
+          ? `${fmtMoney(ctx.opsSettings, dailySpendUsd)} of ${fmtMoney(ctx.opsSettings, dailyLimitUsd)}/day (${Math.round(snap?.dailyUtilPct ?? 0)}%)`
+          : fmtMoney(ctx.opsSettings, dailySpendUsd),
+    });
+    facts.push({
+      label: 'Spent this month',
+      value: fmtMoney(ctx.opsSettings, spendUsd),
+    });
+  } else {
+    facts.push({
+      label: 'Spent this month',
+      value: uncapped
+        ? `${fmtMoney(ctx.opsSettings, spendUsd)} (uncapped)`
+        : `${fmtMoney(ctx.opsSettings, spendUsd)} of ${fmtMoney(ctx.opsSettings, effLimitUsd)} (${Math.round(snap?.utilPct ?? 0)}%)`,
+    });
+  }
 
   // Compute "If you approve" effects: limit change, parent headroom, and model access after approval
   const untilDate = formatDayMonth(
     new Date(ctx.now.getTime() + req.durationDays * DAY_MS).toISOString(),
     ctx.timeZone,
   );
-  const capLabel =
-    req.scopeType === 'user'
-      ? `Personal limit until ${untilDate}`
-      : req.scopeType === 'team'
-        ? `Team limit until ${untilDate}`
-        : `Business unit limit until ${untilDate}`;
-
-  const effects: InboxEffect[] = [
-    {
-      label: capLabel,
-      before: uncapped ? 'Uncapped' : fmtMoney(ctx.opsSettings, effLimitUsd),
-      after: uncapped ? 'Uncapped' : fmtMoney(ctx.opsSettings, effLimitUsd + req.requestedUsd),
-    },
-  ];
+  const effects: InboxEffect[] = isUserDaily
+    ? [
+        {
+          label: `Daily allowance if approved (until ${untilDate})`,
+          before:
+            dailyLimitUsd !== null
+              ? `${fmtMoney(ctx.opsSettings, dailyLimitUsd)}/day`
+              : 'No daily cap',
+          after:
+            dailyLimitUsd !== null
+              ? `${fmtMoney(ctx.opsSettings, dailyLimitUsd + req.requestedUsd)}/day`
+              : `+${fmtMoney(ctx.opsSettings, req.requestedUsd)}/day`,
+        },
+      ]
+    : [
+        {
+          label:
+            req.scopeType === 'user'
+              ? `Personal limit until ${untilDate}`
+              : req.scopeType === 'team'
+                ? `Team limit until ${untilDate}`
+                : `Business unit limit until ${untilDate}`,
+          before: uncapped ? 'Uncapped' : fmtMoney(ctx.opsSettings, effLimitUsd),
+          after: uncapped ? 'Uncapped' : fmtMoney(ctx.opsSettings, effLimitUsd + req.requestedUsd),
+        },
+      ];
 
   // Check parent budget room (user -> team & unit, team -> unit, bu -> org)
   const parentChain: Array<{ scopeType: ScopeType; scopeId: string; name: string }> = [];
@@ -374,17 +451,25 @@ export async function getRequestItemDetail(
   }
 
   // Model access after approval
-  const newCap = effLimitUsd + req.requestedUsd;
-  const newUtil = uncapped ? 0 : computeUtilizationPct(spendUsd, newCap, false);
+  const newDailyCap =
+    dailyLimitUsd !== null ? Number((dailyLimitUsd + req.requestedUsd).toFixed(4)) : null;
+  const newMonthlyCap = Number((effLimitUsd + req.requestedUsd).toFixed(4));
+  const activeSpentUsd = isUserDaily ? dailySpendUsd : spendUsd;
+  const activeCapBeforeUsd = isUserDaily ? (dailyLimitUsd ?? 0) : effLimitUsd;
+  const activeCapAfterUsd = isUserDaily ? (newDailyCap ?? 0) : newMonthlyCap;
+  const activeIsUncapped = isUserDaily ? dailyLimitUsd === null : uncapped;
+  const newUtil = activeIsUncapped
+    ? 0
+    : computeUtilizationPct(activeSpentUsd, activeCapAfterUsd, false);
   const hardStopPct = snap?.policy?.hardStopPct ?? 100;
   const downgradePct = snap?.policy?.downgradePct ?? 90;
 
   let resumesText: string;
   if (blockedParentName) {
     resumesText = `Remains paused until ${blockedParentName} budget is increased`;
-  } else if (!uncapped && newUtil >= hardStopPct) {
+  } else if (!activeIsUncapped && newUtil >= hardStopPct) {
     resumesText = 'Remains paused at limit — this amount does not cover current spend';
-  } else if (!uncapped && newUtil >= downgradePct && ctx.opsSettings.autoDowngradeEnabled) {
+  } else if (!activeIsUncapped && newUtil >= downgradePct && ctx.opsSettings.autoDowngradeEnabled) {
     resumesText = 'Fallback model until spend is below the threshold';
   } else if (downgradedParentName && ctx.opsSettings.autoDowngradeEnabled) {
     resumesText = `Fallback model while ${downgradedParentName} is near its limit`;
@@ -415,14 +500,20 @@ export async function getRequestItemDetail(
     effectsTitle: 'If you approve',
     records: [],
     maxApproveUsd,
+    canWithdraw: item.canWithdraw,
+    selfAdminOverride: item.selfAdminOverride,
+    targetPeriod: item.targetPeriod,
+    requesterRole: item.requesterRole,
     picture:
-      uncapped || newCap <= 0
+      activeIsUncapped || activeCapAfterUsd <= 0
         ? null
         : {
             type: 'budget',
-            spentUsd: spendUsd,
-            capUsd: effLimitUsd,
-            capAfterUsd: newCap,
+            period: isUserDaily ? 'daily' : 'monthly',
+            periodLabel: isUserDaily ? 'Today' : 'This month',
+            spentUsd: activeSpentUsd,
+            capUsd: activeCapBeforeUsd,
+            capAfterUsd: activeCapAfterUsd,
             likelyEndUsd: null,
             warnPct: snap?.policy?.alertPct1 ?? 70,
             cheaperPct: downgradePct,

@@ -21,7 +21,8 @@ import { canOpenPage } from '../routes';
 import { useSession } from '../session';
 import { cn } from '../utils/cn';
 
-const PAGE_SIZE = 8;
+const PAGE_SIZE = 15;
+const SEARCH_FETCH_SIZE = 100;
 
 function visibleKindsForRole(role: UserRole | null, counts: InboxCounts | null): InboxKind[] {
   let base: InboxKind[];
@@ -78,6 +79,7 @@ export function InboxPage() {
   const urlItemId = route.params.item ?? null;
 
   const [page, setPage] = useState(1);
+  const [searchQuery, setSearchQuery] = useState('');
   const [list, setList] = useState<InboxResponse | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
@@ -88,12 +90,14 @@ export function InboxPage() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailReloadKey, setDetailReloadKey] = useState(0);
 
-  // Reset to page 1 when switching kind filter
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+
+  // Reset to page 1 when switching category filter or search text
   useEffect(() => {
     setPage(1);
-  }, [activeKind]);
+  }, [activeKind, normalizedSearch]);
 
-  // Load inbox list once per (kind, page)
+  // Load inbox list once per (kind, page, search mode)
   useEffect(() => {
     const ctrl = new AbortController();
     setListLoading(true);
@@ -101,15 +105,17 @@ export function InboxPage() {
     getInbox(
       {
         kind: activeKind ?? undefined,
-        page,
-        pageSize: PAGE_SIZE,
+        page: normalizedSearch ? 1 : page,
+        pageSize: normalizedSearch ? SEARCH_FETCH_SIZE : PAGE_SIZE,
       },
       ctrl.signal,
     )
       .then((res) => {
         setList(res);
         // The last item of the last page was closed: go back to the page that is now the last one.
-        if (res.items.length === 0 && res.page > res.totalPages) setPage(res.totalPages);
+        if (!normalizedSearch && res.items.length === 0 && res.page > res.totalPages) {
+          setPage(res.totalPages);
+        }
       })
       .catch((err) => {
         if (ctrl.signal.aborted) return;
@@ -119,17 +125,28 @@ export function InboxPage() {
         if (!ctrl.signal.aborted) setListLoading(false);
       });
     return () => ctrl.abort();
-  }, [activeKind, page, listReloadKey]);
+  }, [activeKind, page, normalizedSearch, listReloadKey]);
 
-  const items = useMemo(
-    () =>
-      (list?.items ?? []).filter(
-        (it) => !modelGardenMaasOnly || !it.id.startsWith('access:credential:'),
-      ),
-    [list?.items, modelGardenMaasOnly],
-  );
+  const items = useMemo(() => {
+    const base = (list?.items ?? []).filter(
+      (it) => !modelGardenMaasOnly || !it.id.startsWith('access:credential:'),
+    );
+    if (!normalizedSearch) return base;
+    return base.filter((it) => {
+      const haystack = [
+        it.title,
+        it.detail,
+        it.scopeName ?? '',
+        it.note ?? '',
+        KIND_LABELS[it.kind],
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(normalizedSearch);
+    });
+  }, [list?.items, modelGardenMaasOnly, normalizedSearch]);
 
-  // Desktop defaults to showing the first item in the reading pane without mutating the URL.
+  // Desktop defaults to showing the first visible item in the reading pane without mutating the URL.
   // Mobile shows the list first when no `?item=` is in the URL.
   const selectedId: string | null = useMemo(() => {
     if (urlItemId) return urlItemId;
@@ -204,7 +221,9 @@ export function InboxPage() {
   const visibleKinds = useMemo(() => visibleKindsForRole(role, list?.counts ?? null), [role, list?.counts]);
   const unavailable = (list?.unavailable ?? []).map((k) => KIND_LABELS[k]);
   const showMobileDetail = !isDesktop && Boolean(urlItemId);
-  const updated = list ? new Date(list.generatedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : null;
+  const updated = list
+    ? new Date(list.generatedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+    : null;
 
   const body = () => {
     if (!list) {
@@ -228,16 +247,22 @@ export function InboxPage() {
         </Columns>
       );
     }
-    if (items.length === 0 && !urlItemId && !listLoading) {
+    if (items.length === 0 && !normalizedSearch && !urlItemId && !listLoading) {
       const elsewhere = activeKind !== null && list.counts.all > 0;
       return (
         <Columns>
-          {elsewhere ? <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} /> : null}
+          {elsewhere ? (
+            <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} />
+          ) : null}
           <Card label="No pending items" className="lg:col-span-12">
             <EmptyArt
               scene="done"
-              title={elsewhere ? `No open ${KIND_LABELS[activeKind].toLowerCase()} items` : 'No pending items'}
-              detail={elsewhere ? undefined : 'Budget requests, limit alerts, spend anomalies, security findings, and access tasks appear here.'}
+              title={elsewhere ? `No open ${KIND_LABELS[activeKind].toLowerCase()}` : 'No pending items'}
+              detail={
+                elsewhere
+                  ? undefined
+                  : 'Budget requests, cap alerts, spend spikes, security findings, and access tasks appear here.'
+              }
               action={
                 elsewhere ? (
                   <Link to={{ page: 'inbox' }} className={`${linkClass} text-body`}>
@@ -252,33 +277,31 @@ export function InboxPage() {
     }
     return (
       <Columns>
-        {showMobileDetail ? null : <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} />}
-        <Card flush label="Pending items" className={cn('px-2 py-1.5 lg:col-span-5', showMobileDetail && 'hidden')}>
-          {items.length > 0 ? (
-            <InboxList
-              items={items}
-              selectedId={selectedId}
-              onSelect={handleSelectItem}
-              page={list.page}
-              totalPages={list.totalPages}
-              total={list.total}
-              onPageChange={setPage}
-            />
-          ) : (
-            <EmptyArt
-              size="sm"
-              scene="done"
-              title="No remaining items in this filter"
-              action={
-                <Link to={{ page: 'inbox' }} className={`${linkClass} text-body`}>
-                  Show all
-                </Link>
-              }
-            />
+        {showMobileDetail ? null : (
+          <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} />
+        )}
+        <Card
+          flush
+          label="Pending items"
+          className={cn(
+            'overflow-hidden px-2 py-1.5 lg:sticky lg:top-[76px] lg:col-span-5 lg:flex lg:max-h-[calc(100vh-96px)] lg:flex-col [&>div]:min-h-0',
+            showMobileDetail && 'hidden',
           )}
+        >
+          <InboxList
+            items={items}
+            selectedId={selectedId}
+            onSelect={handleSelectItem}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            page={list.page}
+            totalPages={normalizedSearch ? 1 : list.totalPages}
+            total={normalizedSearch ? items.length : list.total}
+            onPageChange={setPage}
+          />
         </Card>
         {selectedId && (isDesktop || showMobileDetail) ? (
-          <Card label="Selected item" className="lg:sticky lg:top-[76px] lg:col-span-7 lg:min-h-[440px]">
+          <Card label="Selected item" className="lg:col-span-7 lg:min-h-[440px]">
             <InboxDetailPane
               detail={detail}
               loading={detailLoading}

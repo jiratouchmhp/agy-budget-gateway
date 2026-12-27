@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { Layers } from 'lucide-react';
-import { describeCapsRunningOut, describeLargestShare, type HomeSummaryResponse, type PaginatedUsersResponse, type SeriesResponse } from '@agy/shared';
+import { describeCapsRunningOut, describeLargestShare, type BudgetStatus, type HomeSummaryResponse, type PaginatedUsersResponse, type SeriesResponse } from '@agy/shared';
 import { useSession } from '../../session';
 import { Card } from '../ui/Card';
 import { Legend } from '../ui/Bars';
@@ -21,6 +21,8 @@ interface Row {
   name: string;
   usd: number;
   capUsd: number | null;
+  dailyLimitUsd?: number | null;
+  status?: BudgetStatus;
   stopsOn: string | null;
   unitId: string;
 }
@@ -45,7 +47,9 @@ function rowsOf(home: HomeSummaryResponse, series: SeriesResponse | null, people
       id: p.userId,
       name: p.displayName,
       usd: p.monthlySpendUsd,
-      capUsd: p.monthlyUncapped ? null : p.effectiveLimitUsd,
+      capUsd: p.monthlyUncapped || p.policy.monthlyUncapped ? null : p.effectiveLimitUsd,
+      dailyLimitUsd: p.dailyLimitUsd ?? p.policy.dailyUsdLimit ?? null,
+      status: p.effectiveStatus ?? p.status,
       stopsOn: null,
       unitId: home.scope.scopeId,
     }));
@@ -86,13 +90,20 @@ export function TeamsCard({
     const past = home.isPastMonth;
     const tile = (r: Row): Tile => {
       const used = usedPct(r);
-      const full = !past && used !== null && used >= 100;
+      const blockedByDaily = isTeam && !past && r.status === 'blocked';
+      const full = (!past && used !== null && used >= 100) || blockedByDaily;
       return {
         id: r.id,
         label: r.name,
         value: r.usd,
-        capPct: used,
-        note: full ? 'Limit reached' : r.stopsOn && !past ? `Exhausts ${shortDay(r.stopsOn)}` : undefined,
+        capPct: isTeam && r.capUsd === null ? null : used,
+        note: blockedByDaily
+          ? 'Daily cap reached'
+          : full
+            ? 'Limit reached'
+            : r.stopsOn && !past
+              ? `Exhausts ${shortDay(r.stopsOn)}`
+              : undefined,
         alert: full || (Boolean(r.stopsOn) && !past),
         to: isTeam
           ? { page: 'costs', params: { scopeType: 'user', scopeId: r.id } }
@@ -175,19 +186,31 @@ export function TeamsCard({
     const table: VizTable = {
       columns: [
         { label: isTeam ? 'User' : 'Team' },
-        { label: 'Spent', align: 'right' },
-        ...(isTeam && past ? [] : [{ label: 'Limit', align: 'right' as const }, { label: 'Used', align: 'right' as const }]),
+        { label: 'Spent this month', align: 'right' },
+        ...(isTeam
+          ? past
+            ? []
+            : [{ label: 'Daily allowance', align: 'right' as const }]
+          : [{ label: 'Monthly pool', align: 'right' as const }, { label: 'Used', align: 'right' as const }]),
         ...(isTeam || past ? [] : [{ label: 'Projected limit date', align: 'right' as const }]),
       ],
       rows: [
         ...rows.map((r) => [
           r.name,
           formatMoney(r.usd),
-          ...(isTeam && past ? [] : [r.capUsd ? formatMoney(r.capUsd) : 'Uncapped', r.capUsd ? `${Math.round(usedPct(r) ?? 0)}%` : '']),
+          ...(isTeam
+            ? past
+              ? []
+              : [r.dailyLimitUsd !== null && r.dailyLimitUsd !== undefined ? `${formatMoney(r.dailyLimitUsd)}/day` : 'No daily cap']
+            : [r.capUsd ? formatMoney(r.capUsd) : 'Uncapped', r.capUsd ? `${Math.round(usedPct(r) ?? 0)}%` : '']),
           ...(isTeam || past ? [] : [r.stopsOn ? shortDay(r.stopsOn) : '']),
         ]),
         ...(everyone > rows.length
-          ? [['Other users', formatMoney(Math.max(0, total - rows.reduce((n, r) => n + r.usd, 0))), '', '']]
+          ? [
+              isTeam
+                ? ['Other users', formatMoney(Math.max(0, total - rows.reduce((n, r) => n + r.usd, 0))), ...(past ? [] : [''])]
+                : ['Other users', formatMoney(Math.max(0, total - rows.reduce((n, r) => n + r.usd, 0))), '', ''],
+            ]
           : []),
       ],
     };
@@ -216,7 +239,11 @@ export function TeamsCard({
       icon={Layers}
       title={isTeam ? 'Spend by user' : 'Spend by team'}
       finding={source.data ? finding : null}
-      info={`Tile area reflects spend. Each bar tracks monthly budget utilization and turns red when a limit is reached or projected to be exceeded. Select a tile to inspect that ${isTeam ? 'user’s costs' : 'team'}.`}
+      info={
+        isTeam
+          ? 'Tile area reflects spend this month. Select a tile to inspect that user’s costs.'
+          : 'Tile area reflects spend. Each bar tracks monthly budget pool utilization and turns red when a limit is reached or projected to be exceeded. Select a tile to inspect that team.'
+      }
       testId="home-teams-card"
     >
       {source.error && !source.data ? (

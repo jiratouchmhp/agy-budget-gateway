@@ -103,6 +103,7 @@ import {
   type ToolExecutionStatus,
   type ToolTelemetrySource,
   type ToolUsageEvent,
+  type TopUpTargetPeriod,
   type TraceSpan,
   type UpdateBUInput,
   type UpdateIdpConfigInput,
@@ -929,6 +930,10 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.topup_org_admin_threshold_usd === null || r.topup_org_admin_threshold_usd === undefined
         ? null
         : toNum(r.topup_org_admin_threshold_usd),
+    allowOrgAdminSelfApproval:
+      r.allow_org_admin_self_approval === undefined || r.allow_org_admin_self_approval === null
+        ? true
+        : toBool(r.allow_org_admin_self_approval),
     minClientVersion: toNullStr(r.min_client_version),
     billingCycleStartDay: Math.min(28, Math.max(1, Math.round(toNum(r.billing_cycle_start_day, 1)))),
     updatedBy: toNullStr(r.updated_by),
@@ -2503,6 +2508,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS billing_cycle_start_day INT NOT NULL DEFAULT 1;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_downgrade_model_id TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_fallback_model_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_org_admin_self_approval BOOLEAN NOT NULL DEFAULT TRUE;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -2644,6 +2650,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS decision_note TEXT;
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS approved_usd NUMERIC(14, 4);
+      ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS target_period TEXT NOT NULL DEFAULT 'daily';
 
       CREATE TABLE IF NOT EXISTS finops_events (
         event_id             TEXT PRIMARY KEY,
@@ -6016,6 +6023,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.topupOrgAdminThresholdUsd !== undefined
           ? input.topupOrgAdminThresholdUsd
           : (current.topupOrgAdminThresholdUsd ?? null),
+      allowOrgAdminSelfApproval:
+        input.allowOrgAdminSelfApproval !== undefined
+          ? input.allowOrgAdminSelfApproval
+          : (current.allowOrgAdminSelfApproval ?? true),
       minClientVersion:
         input.minClientVersion !== undefined
           ? toTrimmedNull(input.minClientVersion)
@@ -6046,8 +6057,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -6100,6 +6111,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          billing_cycle_start_day = EXCLUDED.billing_cycle_start_day,
          default_downgrade_model_id = EXCLUDED.default_downgrade_model_id,
          default_fallback_model_ids_json = EXCLUDED.default_fallback_model_ids_json,
+         allow_org_admin_self_approval = EXCLUDED.allow_org_admin_self_approval,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -6155,6 +6167,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.billingCycleStartDay ?? 1,
         next.defaultDowngradeModelId ?? null,
         JSON.stringify(next.defaultFallbackModelIds ?? []),
+        next.allowOrgAdminSelfApproval ?? true,
         next.updatedBy ?? null,
       ],
     );
@@ -6253,6 +6266,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const scopeType = String(r.scope_type) as TopUpScopeType;
     const scopeId = String(r.scope_id);
     const scopeName = await this.resolveScopeName(scopeType, scopeId);
+    const rawTargetPeriod = toNullStr(r.target_period);
+    const targetPeriod: TopUpTargetPeriod =
+      rawTargetPeriod === 'daily' || rawTargetPeriod === 'monthly'
+        ? rawTargetPeriod
+        : scopeType === 'user'
+          ? 'daily'
+          : 'monthly';
     return {
       requestId: String(r.request_id),
       requesterUserId: String(r.requester_user_id),
@@ -6265,6 +6285,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       approvedUsd:
         r.approved_usd === null || r.approved_usd === undefined ? null : toNum(r.approved_usd),
       durationDays: toNum(r.duration_days, 7),
+      targetPeriod,
       justification: String(r.justification),
       status: (() => {
         const rawStatus = String(r.status) as TopUpStatus;
@@ -6353,14 +6374,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest> {
     const requestId = input.requestId ?? crypto.randomUUID();
+    const targetPeriod: TopUpTargetPeriod =
+      input.targetPeriod ?? (input.scopeType === 'user' ? 'daily' : 'monthly');
     await this.query(
       `INSERT INTO topup_requests (
          request_id, requester_user_id, scope_type, scope_id, requested_usd,
-         duration_days, justification, status, approver_email, decision_note,
+         duration_days, target_period, justification, status, approver_email, decision_note,
          decided_at, expires_at, created_at
        ) VALUES (
-         $1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10,
-         $11::timestamptz, $12::timestamptz, COALESCE($13::timestamptz, NOW())
+         $1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+         $12::timestamptz, $13::timestamptz, COALESCE($14::timestamptz, NOW())
        )`,
       [
         requestId,
@@ -6369,6 +6392,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.scopeId,
         input.requestedUsd,
         input.durationDays,
+        targetPeriod,
         input.justification,
         input.status ?? 'pending',
         input.approverEmail ?? null,

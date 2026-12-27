@@ -398,6 +398,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   bqAgyVertexAuditTable: null,
   displayCurrency: 'USD',
   exchangeRateToUsd: 1,
+  allowOrgAdminSelfApproval: true,
   updatedBy: 'system-seed',
 };
 

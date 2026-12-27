@@ -73,18 +73,18 @@ describe('memberAllowance constants, presets & downgrade sentinel', () => {
 });
 
 describe('resolveEffectiveMemberAllowance cascading inheritance', () => {
-  it('falls back cleanly to $25/day and $200/month when no policies or opsSettings exist', () => {
+  it('falls back cleanly to daily-only ($25/day, monthly uncapped) when no policies or opsSettings exist', () => {
     const res = resolveEffectiveMemberAllowance();
     assert.deepEqual(res, {
       dailyUsdLimit: 25,
-      monthlyUsdLimit: 200,
-      monthlyUncapped: false,
+      monthlyUsdLimit: 0,
+      monthlyUncapped: true,
       source: 'org',
       sourceScopeId: null,
       sourceScopeName: 'Company default',
       inheritedDailyUsdLimit: 25,
-      inheritedMonthlyUsdLimit: 200,
-      inheritedMonthlyUncapped: false,
+      inheritedMonthlyUsdLimit: 0,
+      inheritedMonthlyUncapped: true,
       inheritedFrom: 'org',
       inheritedFromName: 'Company default',
     });

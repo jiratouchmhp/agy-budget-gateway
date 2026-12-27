@@ -1,28 +1,32 @@
 import { useMemo } from 'react';
 import type { TopUpRequest, UserRole } from '@agy/shared';
-import { Building2, Users } from 'lucide-react';
+import { Building2, Check, Undo2, Users, X } from 'lucide-react';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { formatDisplayCurrency } from '../../utils/format';
 import { TopUpStatusTag } from '../StatusTag';
 import { formatHumanDateTime } from '../finops/finopsFormat';
-import { IconTile } from '../ui/Chip';
+import { Chip, IconTile } from '../ui/Chip';
 import { Face } from '../ui/Face';
 import { Table, Th } from '../ui/Table';
 import { nameFromEmail, splitScopeName } from './auditUtils';
 
-/** Budget requests with their answer. Waiting ones can be decided or withdrawn, active ones revoked. */
+/** Budget requests with inline Approve, Decline, Withdraw, Revoke, and Inbox detail links. */
 export function RequestsTable({
   rows,
   timeZone,
   userRoleById,
   rolesLoading = false,
+  onApprove,
+  onDecline,
   onCancelOrRevoke,
 }: {
   rows: readonly TopUpRequest[];
   timeZone: string;
   userRoleById?: ReadonlyMap<string, UserRole>;
   rolesLoading?: boolean;
+  onApprove: (request: TopUpRequest) => void;
+  onDecline: (request: TopUpRequest) => void;
   onCancelOrRevoke: (request: TopUpRequest) => void;
 }) {
   const { role, can, userId, email, tree } = useSession();
@@ -51,7 +55,7 @@ export function RequestsTable({
   }, [tree, userRoleById]);
 
   return (
-    <Table label="Budget requests" minWidth={860} bare>
+    <Table label="Budget requests" minWidth={920} bare>
       <thead>
         <tr>
           <Th>Scope</Th>
@@ -65,8 +69,9 @@ export function RequestsTable({
         {rows.map((req) => {
           const isActive = req.status === 'approved' && (!req.expiresAt || Date.parse(req.expiresAt) > Date.now());
           const isOwn =
-            (userId && req.requesterUserId === userId) ||
-            (email && req.requesterEmail.trim().toLowerCase() === email.trim().toLowerCase());
+            Boolean(req.canWithdraw) ||
+            (userId !== null && req.requesterUserId === userId) ||
+            (email !== null && req.requesterEmail.trim().toLowerCase() === email.trim().toLowerCase());
           const targetRole = req.scopeType === 'user' ? resolvedRoleById.get(req.scopeId) : undefined;
           const isHigherRoleTarget =
             req.scopeType === 'user' &&
@@ -74,12 +79,25 @@ export function RequestsTable({
               (isBuAdmin && targetRole === 'org_admin'));
           const waitingForRoleCheck =
             rolesLoading && req.scopeType === 'user' && (isTeamManager || isBuAdmin);
-          const canCancel =
+
+          const canDecide =
             req.status === 'pending' &&
             !isReadOnly &&
-            (isOwn ||
-              isOrgAdmin ||
-              (isBuAdmin && req.scopeType !== 'bu' && !isHigherRoleTarget && !waitingForRoleCheck));
+            (req.canDecide === true
+              ? true
+              : req.canDecide === false
+                ? false
+                : !isOwn &&
+                  !(isTeamManager && (req.scopeType === 'team' || req.scopeType === 'bu')) &&
+                  !(isBuAdmin && req.scopeType === 'bu'));
+
+          const canWithdrawOwn = req.status === 'pending' && !isReadOnly && isOwn;
+          const canAdminCancel =
+            req.status === 'pending' &&
+            !isReadOnly &&
+            !canWithdrawOwn &&
+            (isOrgAdmin || (isBuAdmin && req.scopeType !== 'bu' && !isHigherRoleTarget && !waitingForRoleCheck));
+
           const canRevoke =
             isActive &&
             !isReadOnly &&
@@ -91,24 +109,35 @@ export function RequestsTable({
                 : isTeamManager
                   ? req.scopeType === 'user' && !isHigherRoleTarget && can.canApproveTopUps
                   : false);
-          const canReview =
-            !isOwn &&
-            !(isTeamManager && (req.scopeType === 'team' || req.scopeType === 'bu')) &&
-            !(isBuAdmin && req.scopeType === 'bu') &&
-            req.canDecide !== false;
+
           const { name } = splitScopeName(req.scopeName);
           const granted = req.approvedUsd ?? req.requestedUsd;
+          const isDaily =
+            req.targetPeriod === 'daily' || (req.scopeType === 'user' && req.targetPeriod !== 'monthly');
+          const unitSuffix = isDaily ? '/day' : '';
           const isForSelf = req.scopeType === 'user' && req.scopeId === req.requesterUserId;
           const asked = formatHumanDateTime(req.createdAt, timeZone);
+
           return (
             <tr key={req.requestId} data-testid={`topup-row-${req.requestId}`}>
               <td>
                 <div className="flex items-center gap-3">
-                  {req.scopeType === 'user' ? <Face name={name} size={34} /> : <IconTile icon={req.scopeType === 'team' ? Users : Building2} />}
+                  {req.scopeType === 'user' ? (
+                    <Face name={name} size={34} />
+                  ) : (
+                    <IconTile icon={req.scopeType === 'team' ? Users : Building2} />
+                  )}
                   <div className="min-w-0">
-                    <p className="font-semibold text-ink" title={req.scopeName}>
-                      {name}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="font-semibold text-ink" title={req.scopeName}>
+                        {name}
+                      </p>
+                      {req.status === 'pending' && req.selfAdminOverride ? (
+                        <Chip tone="blue">Own request</Chip>
+                      ) : req.status === 'pending' && isOwn && !canDecide ? (
+                        <Chip tone="plain">Own request</Chip>
+                      ) : null}
+                    </div>
                     <p className="text-caption text-muted" title={req.requesterEmail}>
                       {isForSelf ? `Requested ${asked}` : `${req.requesterName} requested ${asked}`}
                     </p>
@@ -116,12 +145,18 @@ export function RequestsTable({
                 </div>
               </td>
               <td className="text-right font-mono-tabular whitespace-nowrap">
-                <p className="font-semibold text-ink">+{formatDisplayCurrency(granted)}</p>
+                <p className="font-semibold text-ink">
+                  +{formatDisplayCurrency(granted)}
+                  {unitSuffix}
+                </p>
                 <p className="text-caption text-muted">
                   for {req.durationDays} {req.durationDays === 1 ? 'day' : 'days'}
                 </p>
                 {granted !== req.requestedUsd ? (
-                  <p className="text-caption text-muted">requested {formatDisplayCurrency(req.requestedUsd)}</p>
+                  <p className="text-caption text-muted">
+                    requested {formatDisplayCurrency(req.requestedUsd)}
+                    {unitSuffix}
+                  </p>
                 ) : null}
               </td>
               <td className="min-w-[200px] text-small">
@@ -132,25 +167,55 @@ export function RequestsTable({
                 <div className="flex items-center gap-1.5">
                   <TopUpStatusTag status={req.status} />
                   {req.expiresAt ? (
-                    <span className="font-mono-tabular text-caption text-mid">until {formatHumanDateTime(req.expiresAt, timeZone)}</span>
+                    <span className="font-mono-tabular text-caption text-mid">
+                      until {formatHumanDateTime(req.expiresAt, timeZone)}
+                    </span>
                   ) : null}
                 </div>
                 {req.decidedAt ? (
                   <p className="mt-0.5 text-caption text-muted" title={req.approverEmail ?? undefined}>
-                    {req.approverEmail ? nameFromEmail(req.approverEmail) : 'Admin'}, {formatHumanDateTime(req.decidedAt, timeZone)}
+                    {req.approverEmail ? nameFromEmail(req.approverEmail) : 'Admin'},{' '}
+                    {formatHumanDateTime(req.decidedAt, timeZone)}
                   </p>
                 ) : null}
               </td>
               <td className="text-right whitespace-nowrap">
                 {req.status === 'pending' && !isReadOnly ? (
-                  <div className="inline-flex items-center gap-2">
-                    <Link
-                      to={{ page: 'inbox', params: { kind: 'request', item: `request:${req.requestId}` } }}
-                      className={canReview ? 'ledger-btn-secondary ledger-btn-sm text-plot max-sm:min-h-10' : 'ledger-btn-secondary ledger-btn-sm max-sm:min-h-10'}
-                    >
-                      {canReview ? 'Review' : 'View'}
-                    </Link>
-                    {canCancel ? (
+                  <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                    {canDecide ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid={`topup-approve-${req.requestId}`}
+                          title={req.selfAdminOverride ? 'Approve as org admin (recorded in audit log)' : undefined}
+                          onClick={() => onApprove(req)}
+                          className="ledger-btn-primary ledger-btn-sm max-sm:min-h-10"
+                        >
+                          <Check className="size-3.5" aria-hidden="true" />
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`topup-decline-${req.requestId}`}
+                          onClick={() => onDecline(req)}
+                          className="ledger-btn-secondary ledger-btn-sm max-sm:min-h-10"
+                        >
+                          <X className="size-3.5" aria-hidden="true" />
+                          Decline
+                        </button>
+                      </>
+                    ) : null}
+                    {canWithdrawOwn ? (
+                      <button
+                        type="button"
+                        data-testid={`topup-withdraw-${req.requestId}`}
+                        onClick={() => onCancelOrRevoke(req)}
+                        className="ledger-btn-secondary ledger-btn-sm max-sm:min-h-10"
+                      >
+                        <Undo2 className="size-3.5" aria-hidden="true" />
+                        Withdraw
+                      </button>
+                    ) : canAdminCancel ? (
                       <button
                         type="button"
                         data-testid={`topup-cancel-${req.requestId}`}
@@ -160,6 +225,13 @@ export function RequestsTable({
                         Cancel
                       </button>
                     ) : null}
+                    <Link
+                      to={{ page: 'inbox', params: { kind: 'request', item: `request:${req.requestId}` } }}
+                      data-testid={`topup-details-${req.requestId}`}
+                      className="ledger-btn-secondary ledger-btn-sm text-plot max-sm:min-h-10"
+                    >
+                      Details
+                    </Link>
                   </div>
                 ) : canRevoke ? (
                   <button

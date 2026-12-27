@@ -1,20 +1,38 @@
+import type { TopUpTargetPeriod } from '@agy/shared';
 import type { PortalMeResponse } from '../../api/client';
 import type { TopUpDrawerTarget, TopUpScopeOption } from '../topup/types';
 import { readSharedPoolNotice } from './myLimits';
 
+export interface DailyAwareTopUpScopeOption extends TopUpScopeOption {
+  dailySpendUsd?: number;
+  dailyLimitUsd?: number | null;
+  targetPeriod?: TopUpTargetPeriod;
+}
+
+export interface DailyAwareTopUpDrawerTarget extends TopUpDrawerTarget {
+  dailySpendUsd?: number;
+  dailyLimitUsd?: number | null;
+  targetPeriod?: TopUpTargetPeriod;
+  isOrgAdmin?: boolean;
+  availableScopes?: DailyAwareTopUpScopeOption[];
+}
+
 /**
  * Budgets a person can request more budget for.
- * Under normal conditions, only their personal budget is exposed so Team/BU pools stay private.
+ * Under normal conditions, only their personal daily allowance is exposed so Team/BU pools stay private.
  * Only when a Team or BU shared pool actively constrains them is that scope included (with
  * dollar figures omitted whenever the server redacted them).
  */
-export function myTopUpScopes(me: PortalMeResponse): TopUpScopeOption[] {
+export function myTopUpScopes(me: PortalMeResponse): DailyAwareTopUpScopeOption[] {
   const { user, team, bu } = me;
-  const scopes: TopUpScopeOption[] = [
+  const scopes: DailyAwareTopUpScopeOption[] = [
     {
       scopeType: 'user',
       scopeId: user.userId,
       scopeName: user.displayName || user.email,
+      dailySpendUsd: user.dailySpendUsd,
+      dailyLimitUsd: user.dailyLimitUsd ?? null,
+      targetPeriod: 'daily',
       monthlySpendUsd: user.monthlySpendUsd,
       effectiveLimitUsd: user.effectiveLimitUsd,
       monthlyUncapped: Boolean(user.monthlyUncapped ?? user.policy?.monthlyUncapped),
@@ -33,6 +51,7 @@ export function myTopUpScopes(me: PortalMeResponse): TopUpScopeOption[] {
       scopeType: 'team',
       scopeId: team.teamId,
       scopeName: team.name,
+      targetPeriod: 'monthly',
       ...(team.redacted
         ? {}
         : {
@@ -47,6 +66,7 @@ export function myTopUpScopes(me: PortalMeResponse): TopUpScopeOption[] {
       scopeType: 'bu',
       scopeId: bu.buId,
       scopeName: bu.name,
+      targetPeriod: 'monthly',
       ...(bu.redacted
         ? {}
         : {
@@ -61,17 +81,41 @@ export function myTopUpScopes(me: PortalMeResponse): TopUpScopeOption[] {
   return scopes;
 }
 
-/** Opens the drawer on one of those budgets. */
-export function myTopUpTarget(me: PortalMeResponse, kind: TopUpScopeOption['scopeType']): TopUpDrawerTarget {
+/** Opens the drawer on one of those budgets, passing daily allowance fields and org-admin capability. */
+export function myTopUpTarget(
+  me: PortalMeResponse,
+  kind: TopUpScopeOption['scopeType'],
+  options?: { isOrgAdmin?: boolean },
+): DailyAwareTopUpDrawerTarget {
   const scopes = myTopUpScopes(me);
-  const { scopeType, scopeId, scopeName } = scopes.find((s) => s.scopeType === kind) ?? scopes[0];
-  return { mode: 'request', scopeType, scopeId, scopeName, requesterUserId: me.user.userId, availableScopes: scopes };
+  const chosen = scopes.find((s) => s.scopeType === kind) ?? scopes[0];
+  return {
+    mode: 'request',
+    scopeType: chosen.scopeType,
+    scopeId: chosen.scopeId,
+    scopeName: chosen.scopeName,
+    dailySpendUsd: chosen.dailySpendUsd,
+    dailyLimitUsd: chosen.dailyLimitUsd,
+    targetPeriod: chosen.targetPeriod ?? (chosen.scopeType === 'user' ? 'daily' : 'monthly'),
+    monthlySpendUsd: chosen.monthlySpendUsd,
+    effectiveLimitUsd: chosen.effectiveLimitUsd,
+    monthlyUncapped: chosen.monthlyUncapped,
+    activeTopupUsd: chosen.activeTopupUsd,
+    status: chosen.status,
+    isOrgAdmin: options?.isOrgAdmin ?? me.user.role === 'org_admin',
+    requesterUserId: me.user.userId,
+    availableScopes: scopes,
+  };
 }
 
 /** The budget that holds this person back, so the button asks for the right one. */
 export function limitingBudget(me: PortalMeResponse): TopUpScopeOption['scopeType'] {
   const { user } = me;
-  if (user.status === 'blocked' || user.status === 'downgraded') return 'user';
+  const dailyConstrained =
+    user.dailyLimitUsd !== null &&
+    user.dailyLimitUsd !== undefined &&
+    (user.dailyLimitUsd <= 0 || (user.dailyUtilizationPct ?? 0) >= (user.policy?.downgradePct ?? 90));
+  if (dailyConstrained || user.status === 'blocked' || user.status === 'downgraded') return 'user';
   const notice = readSharedPoolNotice(me);
   if (notice?.scope === 'team') return 'team';
   if (notice?.scope === 'bu' || notice?.scope === 'org') return 'bu';

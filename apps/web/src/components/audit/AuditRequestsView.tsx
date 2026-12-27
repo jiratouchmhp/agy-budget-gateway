@@ -7,20 +7,24 @@ import {
   type TopupsByDaySeries,
   type UserRole,
 } from '@agy/shared';
-import { ChartColumn, CircleCheckBig, Clock, Download, Wallet } from 'lucide-react';
+import { ChartColumn, CircleCheckBig, Clock, Download, ShieldCheck, Wallet } from 'lucide-react';
 import {
+  ApiError,
   buildTopUpsExportCsvUrl,
-  cancelOrRevokeTopUp,
   getPaginatedUsers,
   getTopUpsPage,
 } from '../../api/client';
 import { getSeries } from '../../api/series';
+import { decideTopUpRequest, withdrawTopUpRequest } from '../../api/topups';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { formatDisplayCurrency } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
+import { TopUpDrawer, type TopUpDrawerTarget } from '../TopUpDrawer';
+import { DeclineDialog } from '../inbox/DecisionDialogs';
 import { BarList, Legend } from '../ui/Bars';
+import { Callout } from '../ui/Callout';
 import { Card, Grid } from '../ui/Card';
 import { Dialog } from '../ui/Dialog';
 import { DonutList } from '../ui/DonutList';
@@ -31,7 +35,6 @@ import { SearchBox } from '../ui/SearchBox';
 import { useLoad } from '../ui/useLoad';
 import { ColumnChart } from '../viz';
 import { AuditTopRow, DateRangeInputs, FilterRow, FilterSelect, RefreshButton, UnitFilter } from './AuditControls';
-import { BudgetRequestDrawer } from './BudgetRequestDrawer';
 import { DayChartCard } from './DayChartCard';
 import { RequestsTable } from './RequestsTable';
 import { TimelineSkeleton } from './Timeline';
@@ -114,8 +117,14 @@ export function describeServerVolumeFinding(
   return `**${formatDisplayCurrency(totalApproved)}** approved of **${formatDisplayCurrency(totalRequested)}** requested (${pct}%).`;
 }
 
+function formatRequestDelta(req: TopUpRequest): string {
+  const usd = req.approvedUsd ?? req.requestedUsd;
+  const isDaily = req.targetPeriod === 'daily' || (req.scopeType === 'user' && req.targetPeriod !== 'monthly');
+  return `+${formatDisplayCurrency(usd)}${isDaily ? '/day' : ''}`;
+}
+
 export function AuditRequestsView() {
-  const { access, role, can, buId, teamId, tree, reloadTree, refreshInbox } = useSession();
+  const { access, role, can, userId, email, buId, teamId, tree, reloadTree, refreshInbox } = useSession();
   const { pushToast } = useToast();
   const filters = useAuditFilters('all');
   const { q, range, day, unitId, timeZone, fromDate, toDate, setFromDate, setToDate, clearDates } = filters;
@@ -143,7 +152,6 @@ export function AuditRequestsView() {
     [range, fromDate, toDate, unitId],
   );
 
-  // Server-aggregated daily counts, dollar volumes, status distribution & decision latency (zero 200-row truncation).
   const seriesLoad = useLoad(
     canViewSeries && filters.ready
       ? `topups-series:${JSON.stringify([seriesParams, timeZone])}`
@@ -190,10 +198,16 @@ export function AuditRequestsView() {
     [status, q, day, effectiveBounds.from, effectiveBounds.to],
   );
 
+  const [approveTarget, setApproveTarget] = useState<TopUpRequest | null>(null);
+  const [approveNote, setApproveNote] = useState('');
+  const [declineTarget, setDeclineTarget] = useState<TopUpRequest | null>(null);
+  const [deciding, setDeciding] = useState(false);
+
   const [confirmTarget, setConfirmTarget] = useState<TopUpRequest | null>(null);
   const [revokeReason, setRevokeReason] = useState('');
   const [revoking, setRevoking] = useState(false);
-  const [drawerMode, setDrawerMode] = useState<'request' | 'emergency' | null>(null);
+  const [topUpDrawerTarget, setTopUpDrawerTarget] = useState<TopUpDrawerTarget | null>(null);
+
   const [higherRoleByUserId, setHigherRoleByUserId] = useState<ReadonlyMap<string, UserRole>>(
     () => new Map(),
   );
@@ -254,21 +268,132 @@ export function AuditRequestsView() {
     paged.reload();
   }
 
+  function openUnifiedDrawer(mode: 'request' | 'emergency') {
+    const isBuAdmin = role === 'bu_admin';
+    const isTeamManager = role === 'team_manager';
+    const units = (tree?.organizations?.[0]?.businessUnits ?? []).filter(
+      (b) => !isBuAdmin || !buId || b.buId === buId,
+    );
+    const firstTeam =
+      isTeamManager && teamId
+        ? units.flatMap((b) => b.teams).find((t) => t.teamId === teamId)
+        : units[0]?.teams[0];
+
+    setTopUpDrawerTarget({
+      mode,
+      allowScopePicker: true,
+      scopeType: firstTeam ? 'team' : 'user',
+      scopeId: firstTeam ? firstTeam.teamId : '',
+      scopeName: firstTeam ? firstTeam.name : 'Select person or team…',
+      requesterUserId: userId ?? undefined,
+    });
+  }
+
+  async function handleConfirmApprove() {
+    if (!approveTarget || deciding) return;
+    const req = approveTarget;
+    setDeciding(true);
+    try {
+      await decideTopUpRequest(req.requestId, {
+        decision: 'approved',
+        decisionNote: approveNote.trim() || undefined,
+      });
+      setApproveTarget(null);
+      setApproveNote('');
+      pushToast({
+        variant: 'success',
+        title: `Approved ${formatRequestDelta(req)} for ${req.scopeName}`,
+        description: req.selfAdminOverride
+          ? 'Recorded in the audit log as an org admin self-approval.'
+          : 'The updated limit is now active.',
+      });
+      reload();
+      refreshInbox();
+      void reloadTree();
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.status === 404)) {
+        setApproveTarget(null);
+        pushToast({
+          variant: 'info',
+          title: 'Already resolved',
+          description: 'Another administrator already acted on this request. The list has been refreshed.',
+        });
+        reload();
+        refreshInbox();
+      } else {
+        pushToast({
+          variant: 'error',
+          title: 'Approval failed',
+          description: err instanceof Error ? err.message : 'Try again in a moment.',
+        });
+      }
+    } finally {
+      setDeciding(false);
+    }
+  }
+
+  async function handleConfirmDecline(reason: string) {
+    if (!declineTarget || deciding) return;
+    const req = declineTarget;
+    setDeciding(true);
+    try {
+      await decideTopUpRequest(req.requestId, {
+        decision: 'rejected',
+        decisionNote: reason,
+      });
+      setDeclineTarget(null);
+      pushToast({
+        variant: 'success',
+        title: `Declined the request for ${req.scopeName}`,
+      });
+      reload();
+      refreshInbox();
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.status === 404)) {
+        setDeclineTarget(null);
+        pushToast({
+          variant: 'info',
+          title: 'Already resolved',
+          description: 'Another administrator already acted on this request. The list has been refreshed.',
+        });
+        reload();
+        refreshInbox();
+      } else {
+        pushToast({
+          variant: 'error',
+          title: 'Unable to decline request',
+          description: err instanceof Error ? err.message : 'Try again in a moment.',
+        });
+      }
+    } finally {
+      setDeciding(false);
+    }
+  }
+
   async function handleConfirmCancelOrRevoke() {
     if (!confirmTarget) return;
     const req = confirmTarget;
     const isRevoke = req.status === 'approved';
+    const isOwnPending =
+      req.status === 'pending' &&
+      (Boolean(req.canWithdraw) ||
+        (userId !== null && req.requesterUserId === userId) ||
+        (email !== null && req.requesterEmail.trim().toLowerCase() === email.trim().toLowerCase()));
     setRevoking(true);
     try {
-      await cancelOrRevokeTopUp(req.requestId, revokeReason.trim() || undefined);
+      await withdrawTopUpRequest(req.requestId, revokeReason.trim() || undefined);
       setConfirmTarget(null);
       setRevokeReason('');
       pushToast({
         variant: isRevoke ? 'info' : 'success',
         title: isRevoke
-          ? `Revoked ${formatDisplayCurrency(req.approvedUsd ?? req.requestedUsd)} grant for ${req.scopeName}`
-          : `Canceled request for ${req.scopeName}`,
-        description: isRevoke ? 'The temporary budget top-up was removed immediately.' : 'The pending request was withdrawn.',
+          ? `Revoked ${formatRequestDelta(req)} grant for ${req.scopeName}`
+          : isOwnPending
+            ? `Withdrew request for ${req.scopeName}`
+            : `Canceled request for ${req.scopeName}`,
+        description: isRevoke
+          ? 'The temporary budget top-up was removed immediately.'
+          : 'The pending request was removed from the queue.',
       });
       reload();
       refreshInbox();
@@ -276,7 +401,7 @@ export function AuditRequestsView() {
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: isRevoke ? 'Could not revoke grant' : 'Could not cancel request',
+        title: isRevoke ? 'Could not revoke grant' : isOwnPending ? 'Could not withdraw request' : 'Could not cancel request',
         description: err instanceof Error ? err.message : 'Try again in a moment.',
       });
     } finally {
@@ -326,7 +451,13 @@ export function AuditRequestsView() {
   const chartError =
     seriesLoad.error ?? (seriesLoad.data && !topupsSeries ? 'The budget requests summary could not be read.' : null);
   const selectedDayIdx = day ? days.indexOf(day) : -1;
-  const grantUsd = confirmTarget ? (confirmTarget.approvedUsd ?? confirmTarget.requestedUsd) : 0;
+  const confirmIsOwnPending = Boolean(
+    confirmTarget &&
+      confirmTarget.status === 'pending' &&
+      (Boolean(confirmTarget.canWithdraw) ||
+        (userId !== null && confirmTarget.requesterUserId === userId) ||
+        (email !== null && confirmTarget.requesterEmail.trim().toLowerCase() === email.trim().toLowerCase())),
+  );
 
   const metricToggle = (
     <Segmented
@@ -362,12 +493,22 @@ export function AuditRequestsView() {
           </a>
           <RefreshButton loading={list.loading || seriesLoad.loading} onClick={reload} />
           {canRequest ? (
-            <button type="button" data-testid="btn-new-topup-request" onClick={() => setDrawerMode('request')} className="ledger-btn-secondary">
+            <button
+              type="button"
+              data-testid="btn-new-topup-request"
+              onClick={() => openUnifiedDrawer('request')}
+              className="ledger-btn-secondary"
+            >
               Request top-up
             </button>
           ) : null}
           {canIssueEmergency ? (
-            <button type="button" data-testid="btn-emergency-topup" onClick={() => setDrawerMode('emergency')} className="ledger-btn-primary">
+            <button
+              type="button"
+              data-testid="btn-emergency-topup"
+              onClick={() => openUnifiedDrawer('emergency')}
+              className="ledger-btn-primary"
+            >
               Grant top-up
             </button>
           ) : null}
@@ -562,7 +703,11 @@ export function AuditRequestsView() {
               detail={isEmpty ? 'Budget top-up requests and their approval decisions appear here.' : undefined}
               action={
                 isEmpty && canRequest ? (
-                  <button type="button" onClick={() => setDrawerMode('request')} className="ledger-btn-secondary">
+                  <button
+                    type="button"
+                    onClick={() => openUnifiedDrawer('request')}
+                    className="ledger-btn-secondary"
+                  >
                     Request budget top-up
                   </button>
                 ) : undefined
@@ -574,6 +719,11 @@ export function AuditRequestsView() {
               timeZone={timeZone}
               userRoleById={higherRoleByUserId}
               rolesLoading={higherRolesLoading}
+              onApprove={(req) => {
+                setApproveNote('');
+                setApproveTarget(req);
+              }}
+              onDecline={(req) => setDeclineTarget(req)}
               onCancelOrRevoke={(req) => {
                 setRevokeReason('');
                 setConfirmTarget(req);
@@ -598,12 +748,88 @@ export function AuditRequestsView() {
         </Card>
       </Grid>
 
+      {approveTarget ? (
+        <Dialog
+          title={
+            approveTarget.selfAdminOverride
+              ? `Approve ${formatRequestDelta(approveTarget)} as org admin?`
+              : `Approve ${formatRequestDelta(approveTarget)} for ${approveTarget.scopeName}?`
+          }
+          busy={deciding}
+          onClose={() => setApproveTarget(null)}
+          testId="confirm-topup-approve-dialog"
+          footer={
+            <>
+              <button type="button" disabled={deciding} onClick={() => setApproveTarget(null)} className="ledger-btn-secondary">
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid={`topup-confirm-approve-${approveTarget.requestId}`}
+                disabled={deciding}
+                aria-busy={deciding}
+                onClick={() => void handleConfirmApprove()}
+                className="ledger-btn-primary"
+              >
+                {deciding ? null : approveTarget.selfAdminOverride ? (
+                  <ShieldCheck className="size-3.5" aria-hidden="true" />
+                ) : null}
+                {deciding
+                  ? 'Approving…'
+                  : approveTarget.selfAdminOverride
+                    ? 'Approve as org admin'
+                    : `Approve ${formatRequestDelta(approveTarget)}`}
+              </button>
+            </>
+          }
+        >
+          <div className="space-y-4">
+            <p className="text-body text-mid">
+              Adds <b className="font-semibold text-ink">{formatRequestDelta(approveTarget)}</b> to{' '}
+              <b className="font-semibold text-ink">{approveTarget.scopeName}</b> for{' '}
+              {approveTarget.durationDays} {approveTarget.durationDays === 1 ? 'day' : 'days'}.
+            </p>
+            {approveTarget.selfAdminOverride ? (
+              <Callout tone="info">
+                <p className="text-small text-mid">
+                  Recorded in the audit log as an org admin self-approval.
+                </p>
+              </Callout>
+            ) : null}
+            <div>
+              <label htmlFor="approve-request-note" className="ledger-label">
+                Note for the audit log (optional)
+              </label>
+              <input
+                id="approve-request-note"
+                type="text"
+                value={approveNote}
+                onChange={(e) => setApproveNote(e.target.value)}
+                placeholder="Optional note"
+                className="ledger-input"
+              />
+            </div>
+          </div>
+        </Dialog>
+      ) : null}
+
+      {declineTarget ? (
+        <DeclineDialog
+          note=""
+          busy={deciding}
+          onClose={() => setDeclineTarget(null)}
+          onSubmit={(reason) => void handleConfirmDecline(reason)}
+        />
+      ) : null}
+
       {confirmTarget ? (
         <Dialog
           title={
             confirmTarget.status === 'approved'
-              ? `Revoke ${formatDisplayCurrency(grantUsd)} grant?`
-              : `Cancel request for ${confirmTarget.scopeName}?`
+              ? `Revoke ${formatRequestDelta(confirmTarget)} grant?`
+              : confirmIsOwnPending
+                ? `Withdraw request for ${confirmTarget.scopeName}?`
+                : `Cancel request for ${confirmTarget.scopeName}?`
           }
           busy={revoking}
           onClose={() => setConfirmTarget(null)}
@@ -618,13 +844,21 @@ export function AuditRequestsView() {
                 data-testid={
                   confirmTarget.status === 'approved'
                     ? `topup-confirm-revoke-${confirmTarget.requestId}`
-                    : `topup-confirm-cancel-${confirmTarget.requestId}`
+                    : confirmIsOwnPending
+                      ? `topup-confirm-withdraw-${confirmTarget.requestId}`
+                      : `topup-confirm-cancel-${confirmTarget.requestId}`
                 }
                 disabled={revoking}
                 onClick={() => void handleConfirmCancelOrRevoke()}
                 className="ledger-btn-danger"
               >
-                {revoking ? 'Saving…' : confirmTarget.status === 'approved' ? 'Revoke grant' : 'Cancel request'}
+                {revoking
+                  ? 'Saving…'
+                  : confirmTarget.status === 'approved'
+                    ? 'Revoke grant'
+                    : confirmIsOwnPending
+                      ? 'Withdraw request'
+                      : 'Cancel request'}
               </button>
             </>
           }
@@ -632,7 +866,7 @@ export function AuditRequestsView() {
           <div className="space-y-4">
             <p className="text-body text-mid">
               {confirmTarget.status === 'approved'
-                ? `This removes the temporary ${formatDisplayCurrency(grantUsd)} budget top-up for ${confirmTarget.scopeName} immediately.`
+                ? `This removes the temporary ${formatRequestDelta(confirmTarget)} budget top-up for ${confirmTarget.scopeName} immediately.`
                 : `This withdraws the pending request for ${confirmTarget.scopeName}.`}
             </p>
             <div>
@@ -652,16 +886,22 @@ export function AuditRequestsView() {
         </Dialog>
       ) : null}
 
-      {drawerMode ? (
-        <BudgetRequestDrawer
-          mode={drawerMode}
-          onClose={() => setDrawerMode(null)}
-          onSaved={() => {
-            setDrawerMode(null);
-            reload();
-          }}
-        />
-      ) : null}
+      <TopUpDrawer
+        target={topUpDrawerTarget}
+        userRole={role}
+        currentUserId={userId}
+        currentBuId={buId}
+        currentTeamId={teamId}
+        currentEmail={email}
+        tree={tree}
+        onClose={() => setTopUpDrawerTarget(null)}
+        onCompleted={() => {
+          setTopUpDrawerTarget(null);
+          reload();
+          refreshInbox();
+          void reloadTree();
+        }}
+      />
     </div>
   );
 }

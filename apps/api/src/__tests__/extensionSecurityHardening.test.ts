@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { SignJWT, exportJWK, generateKeyPair, type JWK, type KeyLike } from 'jose';
+import { SignJWT, exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MdmBundleResponseSchema,
@@ -37,7 +37,7 @@ function makePkcePair(): { codeVerifier: string; codeChallenge: string } {
 }
 
 async function generateDeviceKeyPair(): Promise<{
-  privateKey: KeyLike;
+  privateKey: Parameters<SignJWT['sign']>[0];
   publicJwk: JWK;
 }> {
   const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
@@ -54,7 +54,7 @@ async function generateDeviceKeyPair(): Promise<{
 }
 
 async function buildDpopProof(params: {
-  privateKey: KeyLike;
+  privateKey: Parameters<SignJWT['sign']>[0];
   publicJwk: JWK;
   method: string;
   url: string;
@@ -518,7 +518,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
     });
     expect(directStamped.baseVsixSha256).toBe(baseSha256);
     expect(directStamped.extensionBuildHash).toBe(expectedBuildHash);
-    expect(directStamped.extensionVersion).toBe('1.2.1');
+    expect(directStamped.extensionVersion).toBe('1.2.2');
 
     const directEntries = parseZipEntries(directStamped.buffer);
     const directDefaults = JSON.parse(
@@ -540,7 +540,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
     expect(cachedRes.stamped).toBe(true);
     expect(cachedRes.baseVsixSha256).toBe(baseSha256);
     expect(cachedRes.extensionBuildHash).toBe(expectedBuildHash);
-    expect(cachedRes.extensionVersion).toBe('1.2.1');
+    expect(cachedRes.extensionVersion).toBe('1.2.2');
 
     // Live API checks for /setup/manifest and /ops/mdm-bundle/:os
     built = await buildApp({
@@ -564,7 +564,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
 
     const liveStampedSha = crypto.createHash('sha256').update(vsixRes.rawPayload).digest('hex');
     const manifest = SetupManifestResponseSchema.parse(manifestRes.json());
-    expect(manifest.extensionVersion).toBe('1.2.1');
+    expect(manifest.extensionVersion).toBe('1.2.2');
     expect(manifest.extensionBuildHash).toBe(expectedBuildHash);
     expect(manifest.minClientVersion).toBe('1.1.5');
     expect(manifest.vsixSha256).toBe(liveStampedSha);
@@ -597,7 +597,7 @@ describe('Worker 2A: Control Plane API Security Hardening, VSIX Build Hash, Exte
       requirePinnedHost: true,
     });
     expect(verifiedPkg.sha256).toBe(liveStampedSha);
-    expect(verifiedPkg.version).toBe('1.2.1');
+    expect(verifiedPkg.version).toBe('1.2.2');
     expect(verifiedPkg.buildHash).toBe(expectedBuildHash);
 
     // Omitting ?mode defaults cleanly to extension_only

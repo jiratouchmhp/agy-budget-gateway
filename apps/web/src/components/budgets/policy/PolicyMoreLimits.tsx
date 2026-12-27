@@ -42,7 +42,7 @@ export function PolicyMoreLimits({
                     } else {
                       setTpmLimit('500000');
                       setRpmLimit('60');
-                      setMaxParallelRequests('5');
+                      setMaxParallelRequests('12');
                     }
                   }}
                   className="ledger-btn-secondary ledger-btn-sm"
@@ -100,7 +100,7 @@ export function PolicyMoreLimits({
               </div>
               <div>
                 <label htmlFor="policy-parallel-limit" className="ledger-label">
-                  Concurrent requests
+                  Max parallel requests
                 </label>
                 <input
                   id="policy-parallel-limit"
@@ -108,7 +108,7 @@ export function PolicyMoreLimits({
                   type="number"
                   min="1"
                   step="1"
-                  placeholder="No limit"
+                  placeholder={target.scopeType === 'user' ? 'Default (12)' : 'No limit'}
                   value={maxParallelRequests}
                   onChange={(e) => setMaxParallelRequests(e.target.value)}
                   className="ledger-input font-mono-tabular"

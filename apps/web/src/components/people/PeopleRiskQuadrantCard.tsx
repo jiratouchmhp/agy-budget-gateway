@@ -1,6 +1,11 @@
 import { useMemo } from 'react';
 import { ShieldAlert } from 'lucide-react';
-import { formatCapMoney, usedPercent, type DirectoryPerson } from '../budgets/budgetsUtils';
+import {
+  formatCapMoney,
+  personalDailyPercent,
+  usedPercent,
+  type DirectoryPerson,
+} from '../budgets/budgetsUtils';
 import { Card } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import {
@@ -34,8 +39,9 @@ function pointTone(
 }
 
 /**
- * Spend vs Cap-Utilization Risk Quadrant plotting Monthly Spend ($) vs Cap Utilization (%)
- * for visible/top capped people. Click any bubble to inspect or edit their cap policy.
+ * Daily Spend vs Allowance Utilization Risk Quadrant plotting Today's Spend ($) vs Daily Allowance Used (%)
+ * for visible capped people (including daily-only users with `monthlyUncapped: true`).
+ * Click any bubble to inspect or edit their cap policy.
  */
 export function PeopleRiskQuadrantCard({
   people,
@@ -44,33 +50,52 @@ export function PeopleRiskQuadrantCard({
   people: readonly DirectoryPerson[];
   onSelectPerson: (person: DirectoryPerson) => void;
 }) {
-  const { points, xThreshold, yThreshold, capRiskCount, cappedCount } = useMemo(() => {
-    const capped = people.filter(
-      (p) => !p.monthlyUncapped && !p.policy.monthlyUncapped && p.effectiveLimitUsd > 0,
-    );
-    const spends = capped.map((p) => p.monthlySpendUsd);
+  const { points, xThreshold, yThreshold, capRiskCount, cappedCount, usingDailyAxes } = useMemo(() => {
+    const capped = people.filter((p) => {
+      const hasDaily = p.dailyLimitUsd !== null && p.dailyLimitUsd !== undefined;
+      const hasMonthly = !p.monthlyUncapped && !p.policy.monthlyUncapped && p.effectiveLimitUsd > 0;
+      return hasDaily || hasMonthly;
+    });
+
+    const anyDaily = capped.some((p) => p.dailyLimitUsd !== null && p.dailyLimitUsd !== undefined);
+    const spends = capped.map((p) => (anyDaily ? p.dailySpendUsd : p.monthlySpendUsd));
     const medianSpend = medianOf(spends);
-    const xThr = Math.max(5, Number((medianSpend > 0 ? medianSpend : 25).toFixed(2)));
+    const xThr = Math.max(anyDaily ? 5 : 10, Number((medianSpend > 0 ? medianSpend : anyDaily ? 10 : 25).toFixed(2)));
     const yThr = 70;
 
     let riskCount = 0;
     const pts: QuadrantScatterPoint[] = capped.map((p) => {
-      const pct = usedPercent(p);
+      const dailyPct = personalDailyPercent(p);
+      const useDaily = dailyPct !== null;
+      const spend = useDaily ? p.dailySpendUsd : p.monthlySpendUsd;
+      const pct = useDaily ? dailyPct : usedPercent(p);
+      const size = useDaily ? Math.max(1, p.dailyLimitUsd ?? 25) : p.effectiveLimitUsd;
       const warnPct = p.policy.alertPct1 || yThr;
       const downPct = p.policy.downgradePct || 90;
       if (pct >= warnPct) riskCount += 1;
+
+      const meta: Array<{ label: string; value: string }> = [
+        { label: 'Team', value: p.teamName },
+        ...(useDaily
+          ? [
+              { label: 'Daily allowance', value: `${formatCapMoney(p.dailyLimitUsd)}/day` },
+              { label: 'Spent this month', value: formatMoney(p.monthlySpendUsd) },
+            ]
+          : [{ label: 'Monthly cap', value: formatCapMoney(p.effectiveLimitUsd) }]),
+        ...(!p.monthlyUncapped && !p.policy.monthlyUncapped && p.effectiveLimitUsd > 0 && useDaily
+          ? [{ label: 'Monthly ceiling', value: formatCapMoney(p.effectiveLimitUsd) }]
+          : []),
+        { label: 'Requests', value: formatCount(p.requestCount) },
+      ];
+
       return {
         id: p.userId,
         label: p.displayName,
-        x: p.monthlySpendUsd,
+        x: spend,
         y: Number(pct.toFixed(1)),
-        size: p.effectiveLimitUsd,
-        tone: pointTone(p.monthlySpendUsd, pct, xThr, warnPct, downPct),
-        meta: [
-          { label: 'Team', value: p.teamName },
-          { label: 'Monthly cap', value: formatCapMoney(p.effectiveLimitUsd) },
-          { label: 'Requests', value: formatCount(p.requestCount) },
-        ],
+        size,
+        tone: pointTone(spend, pct, xThr, warnPct, downPct),
+        meta,
       };
     });
 
@@ -80,6 +105,7 @@ export function PeopleRiskQuadrantCard({
       yThreshold: yThr,
       capRiskCount: riskCount,
       cappedCount: capped.length,
+      usingDailyAxes: anyDaily,
     };
   }, [people]);
 
@@ -89,8 +115,8 @@ export function PeopleRiskQuadrantCard({
     cappedCount === 0
       ? null
       : capRiskCount > 0
-        ? `**${capRiskCount.toLocaleString('en-US')}** of ${cappedCount.toLocaleString('en-US')} capped ${cappedCount === 1 ? 'user' : 'users'} in this view ${capRiskCount === 1 ? 'is' : 'are'} near or above the warning threshold.`
-        : `All **${cappedCount.toLocaleString('en-US')}** capped ${cappedCount === 1 ? 'user' : 'users'} in this view are within healthy cap headroom.`;
+        ? `**${capRiskCount.toLocaleString('en-US')}** of ${cappedCount.toLocaleString('en-US')} ${cappedCount === 1 ? 'user' : 'users'} in this view ${capRiskCount === 1 ? 'is' : 'are'} near or above the warning threshold today.`
+        : `All **${cappedCount.toLocaleString('en-US')}** ${cappedCount === 1 ? 'user' : 'users'} in this view have healthy daily allowance headroom.`;
 
   return (
     <Card
@@ -98,9 +124,13 @@ export function PeopleRiskQuadrantCard({
       wide
       icon={ShieldAlert}
       tone={capRiskCount > 0 ? 'warn' : 'good'}
-      title="Spend vs. cap utilization"
+      title={usingDailyAxes ? 'Today’s spend vs. daily allowance' : 'Spend vs. cap utilization'}
       finding={finding}
-      info="Plots monthly spend against share of personal cap used for visible capped users. Bubble size reflects the monthly cap. Select any user to open their budget policy."
+      info={
+        usingDailyAxes
+          ? 'Plots today’s spend against share of daily allowance used for visible users. Bubble size reflects each user’s daily allowance. Select any user to edit their cap.'
+          : 'Plots monthly spend against share of personal cap used for visible capped users. Select any user to open their budget policy.'
+      }
       testId="people-risk-quadrant-card"
     >
       {points.length === 0 ? (
@@ -108,22 +138,26 @@ export function PeopleRiskQuadrantCard({
           size="sm"
           scene="chart"
           title="No capped users in this view"
-          detail="Users with a monthly personal cap appear here so you can spot cap pressure early."
+          detail="Users with a daily allowance appear here so you can spot cap pressure early."
         />
       ) : (
         <QuadrantScatterChart
-          label="Monthly spend versus personal cap utilization"
+          label={
+            usingDailyAxes
+              ? 'Today’s spend versus daily allowance used'
+              : 'Monthly spend versus personal cap utilization'
+          }
           height={292}
           points={points}
-          xLabel="Monthly spend"
-          yLabel="Cap used"
+          xLabel={usingDailyAxes ? 'Today’s spend' : 'Monthly spend'}
+          yLabel={usingDailyAxes ? 'Daily allowance used' : 'Cap used'}
           xFormat={formatMoney}
           yFormat={formatPercentWhole}
-          sizeLabel="Monthly cap"
+          sizeLabel={usingDailyAxes ? 'Daily allowance' : 'Monthly cap'}
           sizeFormat={formatCapMoney}
           xThreshold={xThreshold}
           yThreshold={yThreshold}
-          quadrantLabels={['Tight cap', 'At risk', 'Underutilized', 'High spend, within cap']}
+          quadrantLabels={['Tight cap', 'At risk', 'Low usage', 'Active, within cap']}
           onSelect={(userId) => {
             const match = byUserId.get(userId);
             if (match) onSelectPerson(match);

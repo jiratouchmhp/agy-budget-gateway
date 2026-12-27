@@ -16,7 +16,23 @@ const MAX_RECENT_CALLS = 50;
 const MAX_HEAD_BYTES = 4 * 1024; // 4 KiB head capture (Anthropic message_start)
 const MAX_TAIL_BYTES = 64 * 1024; // 64 KiB rolling tail capture (GenAI/OpenAI/Anthropic end usage)
 const STALE_AFTER_MS = 10 * 60 * 1000; // 10 minutes
+const TRANSIENT_RATE_LIMIT_TTL_MS = 15 * 1000; // 15 seconds auto-clear for transient 429 rate limits
 const ALERT_THRESHOLDS = Object.freeze([70, 85, 90, 100]);
+const VALID_BLOCK_CATEGORIES = new Set([
+  'budget',
+  'rate_limit',
+  'guardrail',
+  'model_policy',
+  'tool_policy',
+  'system',
+]);
+const KNOWN_BUDGET_SCOPES = new Set([
+  'user_daily',
+  'user_monthly',
+  'team_monthly',
+  'bu_monthly',
+  'org_monthly',
+]);
 
 // Conservative fallback pricing per 1M tokens when gateway spend-delta header is unavailable
 const FALLBACK_PRICING_PER_1M = Object.freeze({
@@ -154,8 +170,352 @@ function getHeaderValue(headers, name) {
   return null;
 }
 
+function parseRetryAfterSeconds(rawValue, nowMs = Date.now()) {
+  if (rawValue === null || rawValue === undefined) return null;
+  if (typeof rawValue === 'number' && Number.isFinite(rawValue) && rawValue > 0) {
+    return Math.max(1, Math.ceil(rawValue));
+  }
+  const str = String(rawValue).trim();
+  if (!str) return null;
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    const num = Number.parseFloat(str);
+    return Number.isFinite(num) && num > 0 ? Math.max(1, Math.ceil(num)) : null;
+  }
+  const dateMs = Date.parse(str);
+  if (Number.isFinite(dateMs) && dateMs > nowMs) {
+    return Math.max(1, Math.ceil((dateMs - nowMs) / 1000));
+  }
+  return null;
+}
+
+function budgetScopeBlockLabel(scope) {
+  switch (String(scope || '').trim().toLowerCase()) {
+    case 'user_daily':
+      return 'Daily cap reached';
+    case 'team_monthly':
+      return 'Team pool reached';
+    case 'bu_monthly':
+      return 'BU pool reached';
+    case 'org_monthly':
+      return 'Org pool reached';
+    case 'user_monthly':
+      return 'Monthly cap reached';
+    default:
+      return 'Budget cap reached';
+  }
+}
+
 /**
- * Parses Gateway Live Budget Response Headers (`X-AGY-*`).
+ * Classifies a gateway rejection or error event into a semantic category and crisp
+ * human-readable label (parity with `packages/shared/src/blockReason.ts`).
+ *
+ * @param {{
+ *   errorCode?: string | null,
+ *   blockCategory?: string | null,
+ *   triggeredScope?: string | null,
+ *   httpStatus?: number | null,
+ *   budgetAction?: string | null,
+ *   retryAfterSec?: number | null
+ * }} [input={}]
+ * @returns {{ category: 'budget' | 'rate_limit' | 'guardrail' | 'model_policy' | 'tool_policy' | 'system', label: string, shortLabel: string }}
+ */
+function formatBlockReason(input = {}) {
+  const code = String(input.errorCode || '').trim().toUpperCase();
+  const explicitCat = String(input.blockCategory || '').trim().toLowerCase();
+  const scope = String(input.triggeredScope || '').trim().toLowerCase();
+  const action = String(input.budgetAction || '').trim().toLowerCase();
+  const status =
+    typeof input.httpStatus === 'number' && Number.isFinite(input.httpStatus)
+      ? input.httpStatus
+      : null;
+  const retrySec =
+    typeof input.retryAfterSec === 'number' && Number.isFinite(input.retryAfterSec) && input.retryAfterSec > 0
+      ? Math.max(1, Math.ceil(input.retryAfterSec))
+      : null;
+
+  if (code) {
+    if (
+      code === 'RATE_LIMIT_CONCURRENCY' ||
+      code === 'MAX_PARALLEL_REQUESTS' ||
+      code.includes('CONCURRENCY')
+    ) {
+      return {
+        category: 'rate_limit',
+        shortLabel: 'Too many parallel calls',
+        label: retrySec
+          ? `Too many parallel calls (retry in ${retrySec}s)`
+          : 'Too many parallel calls',
+      };
+    }
+
+    if (
+      code === 'RATE_LIMIT_RPM' ||
+      code === 'RATE_LIMIT_TPM' ||
+      code.startsWith('RATE_LIMIT_') ||
+      code === 'REQUEST_TOKEN_LIMIT_EXCEEDED'
+    ) {
+      return {
+        category: 'rate_limit',
+        shortLabel: 'Rate limit reached',
+        label: retrySec
+          ? `Rate limit reached (retry in ${retrySec}s)`
+          : 'Rate limit reached (retry shortly)',
+      };
+    }
+
+    if (
+      code.startsWith('MODEL_ARMOR') ||
+      code.includes('PROMPT_INJECTION') ||
+      code === 'PROMPT_BLOCKED' ||
+      code === 'CONTENT_BLOCKED'
+    ) {
+      return {
+        category: 'guardrail',
+        shortLabel: 'Model Armor',
+        label: 'Blocked by Model Armor',
+      };
+    }
+
+    if (
+      code === 'MODEL_DISABLED' ||
+      code === 'MODEL_NOT_REGISTERED' ||
+      code === 'MODEL_NOT_ALLOWED_FOR_SCOPE' ||
+      code === 'MODEL_NOT_ALLOWED' ||
+      code === 'MODEL_DEPRECATED'
+    ) {
+      return {
+        category: 'model_policy',
+        shortLabel: 'Model not allowed',
+        label: 'Model not allowed',
+      };
+    }
+
+    if (
+      code === 'MCP_SERVER_BLOCKED' ||
+      code === 'TOOL_BLOCKED' ||
+      code === 'TOOL_SCHEMA_LIMIT_EXCEEDED' ||
+      code.startsWith('MCP_') ||
+      code.startsWith('TOOL_')
+    ) {
+      return {
+        category: 'tool_policy',
+        shortLabel: 'Tool blocked',
+        label: 'Tool blocked by policy',
+      };
+    }
+
+    if (
+      code === 'POLICIES_NOT_READY' ||
+      code === 'REDIS_UNAVAILABLE' ||
+      code === 'BUDGET_STORE_UNAVAILABLE'
+    ) {
+      return {
+        category: 'system',
+        shortLabel: 'Gateway syncing',
+        label: 'Gateway syncing policies',
+      };
+    }
+
+    if (code === 'BUDGET_EXCEEDED' || code.startsWith('BUDGET_')) {
+      const lbl = budgetScopeBlockLabel(scope);
+      return {
+        category: 'budget',
+        shortLabel: lbl,
+        label: lbl,
+      };
+    }
+
+    if (code === 'REQUEST_COST_LIMIT_EXCEEDED') {
+      return {
+        category: 'budget',
+        shortLabel: 'Request cost limit',
+        label: 'Single-request cost limit reached',
+      };
+    }
+
+    if (code === 'MAX_INPUT_TOKENS_EXCEEDED') {
+      return {
+        category: 'budget',
+        shortLabel: 'Token limit reached',
+        label: 'Request token limit reached',
+      };
+    }
+  }
+
+  if (VALID_BLOCK_CATEGORIES.has(explicitCat)) {
+    if (explicitCat === 'rate_limit') {
+      return {
+        category: 'rate_limit',
+        shortLabel: 'Rate limit reached',
+        label: retrySec
+          ? `Rate limit reached (retry in ${retrySec}s)`
+          : 'Rate limit reached (retry shortly)',
+      };
+    }
+    if (explicitCat === 'guardrail') {
+      return {
+        category: 'guardrail',
+        shortLabel: 'Model Armor',
+        label: 'Blocked by Model Armor',
+      };
+    }
+    if (explicitCat === 'model_policy') {
+      return {
+        category: 'model_policy',
+        shortLabel: 'Model not allowed',
+        label: 'Model not allowed',
+      };
+    }
+    if (explicitCat === 'tool_policy') {
+      return {
+        category: 'tool_policy',
+        shortLabel: 'Tool blocked',
+        label: 'Tool blocked by policy',
+      };
+    }
+    if (explicitCat === 'budget') {
+      const lbl = budgetScopeBlockLabel(scope);
+      return {
+        category: 'budget',
+        shortLabel: lbl,
+        label: lbl,
+      };
+    }
+    return {
+      category: 'system',
+      shortLabel: 'Gateway error',
+      label: 'Gateway error',
+    };
+  }
+
+  if (action === 'rate_limited') {
+    return {
+      category: 'rate_limit',
+      shortLabel: 'Rate limit reached',
+      label: retrySec
+        ? `Rate limit reached (retry in ${retrySec}s)`
+        : 'Rate limit reached (retry shortly)',
+    };
+  }
+
+  if (action === 'policy_blocked') {
+    if (status === 400) {
+      return {
+        category: 'guardrail',
+        shortLabel: 'Model Armor',
+        label: 'Blocked by Model Armor',
+      };
+    }
+    return {
+      category: 'model_policy',
+      shortLabel: 'Model not allowed',
+      label: 'Model not allowed',
+    };
+  }
+
+  if (action === 'block' || action === 'blocked') {
+    if (KNOWN_BUDGET_SCOPES.has(scope)) {
+      const lbl = budgetScopeBlockLabel(scope);
+      return { category: 'budget', shortLabel: lbl, label: lbl };
+    }
+    if (status === 400) {
+      return {
+        category: 'guardrail',
+        shortLabel: 'Model Armor',
+        label: 'Blocked by Model Armor',
+      };
+    }
+    if (status === 403) {
+      return {
+        category: 'model_policy',
+        shortLabel: 'Model not allowed',
+        label: 'Model not allowed',
+      };
+    }
+    if (status === 503) {
+      return {
+        category: 'system',
+        shortLabel: 'Gateway syncing',
+        label: 'Gateway syncing policies',
+      };
+    }
+    if (status === 429) {
+      const lbl = budgetScopeBlockLabel(scope);
+      return { category: 'budget', shortLabel: lbl, label: lbl };
+    }
+  }
+
+  if (status === 429) {
+    if (KNOWN_BUDGET_SCOPES.has(scope)) {
+      const lbl = budgetScopeBlockLabel(scope);
+      return { category: 'budget', shortLabel: lbl, label: lbl };
+    }
+    return {
+      category: 'rate_limit',
+      shortLabel: 'Rate limit reached',
+      label: retrySec
+        ? `Rate limit reached (retry in ${retrySec}s)`
+        : 'Rate limit reached (retry shortly)',
+    };
+  }
+  if (status === 403) {
+    return {
+      category: 'model_policy',
+      shortLabel: 'Model not allowed',
+      label: 'Model not allowed',
+    };
+  }
+  if (status === 400) {
+    return {
+      category: 'guardrail',
+      shortLabel: 'Model Armor',
+      label: 'Blocked by Model Armor',
+    };
+  }
+  if (status === 503) {
+    return {
+      category: 'system',
+      shortLabel: 'Gateway syncing',
+      label: 'Gateway syncing policies',
+    };
+  }
+  if (status !== null && status >= 500) {
+    return {
+      category: 'system',
+      shortLabel: 'Gateway error',
+      label: 'Gateway error',
+    };
+  }
+
+  return {
+    category: 'system',
+    shortLabel: 'Blocked',
+    label: 'Request blocked by gateway',
+  };
+}
+
+function isRateLimitBlock(input = {}) {
+  const cat = String(input.blockCategory || '').trim().toLowerCase();
+  const action = String(input.budgetAction || '').trim().toLowerCase();
+  const code = String(input.errorCode || '').trim().toUpperCase();
+  if (cat === 'rate_limit' || action === 'rate_limited') return true;
+  if (
+    code &&
+    (code === 'RATE_LIMIT_CONCURRENCY' ||
+      code === 'RATE_LIMIT_RPM' ||
+      code === 'RATE_LIMIT_TPM' ||
+      code === 'MAX_PARALLEL_REQUESTS' ||
+      code === 'REQUEST_TOKEN_LIMIT_EXCEEDED' ||
+      code.startsWith('RATE_LIMIT_') ||
+      code.includes('CONCURRENCY'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parses Gateway Live Budget Response Headers (`X-AGY-*` & `Retry-After`).
  * @param {Record<string, any> | null | undefined} headers
  */
 function parseBudgetHeaders(headers) {
@@ -166,6 +526,14 @@ function parseBudgetHeaders(headers) {
   const triggeredScope = getHeaderValue(headers, 'x-agy-triggered-scope');
   const requestId = getHeaderValue(headers, 'x-agy-request-id');
   const traceId = getHeaderValue(headers, 'x-agy-trace-id');
+  const errorCode =
+    getHeaderValue(headers, 'x-agy-error-code') ||
+    getHeaderValue(headers, 'x-agy-rate-limit-reason');
+  const rawBlockCategory = getHeaderValue(headers, 'x-agy-block-category');
+  const normBlockCategory = rawBlockCategory ? rawBlockCategory.toLowerCase() : null;
+  const blockCategory =
+    normBlockCategory && VALID_BLOCK_CATEGORIES.has(normBlockCategory) ? normBlockCategory : null;
+  const retryAfterSec = parseRetryAfterSeconds(getHeaderValue(headers, 'retry-after'));
 
   const userSpendUsd = toFiniteNonNegativeNumber(getHeaderValue(headers, 'x-agy-user-spend-usd'));
   const rawLimit = getHeaderValue(headers, 'x-agy-user-limit-usd');
@@ -175,6 +543,9 @@ function parseBudgetHeaders(headers) {
   const userDailySpendUsd = toFiniteNonNegativeNumber(
     getHeaderValue(headers, 'x-agy-user-daily-spend-usd'),
   );
+  const rawDailyLimit = getHeaderValue(headers, 'x-agy-user-daily-limit-usd');
+  const userDailyUncapped = Boolean(rawDailyLimit && rawDailyLimit.toLowerCase() === 'uncapped');
+  const userDailyLimitUsd = userDailyUncapped ? null : toFiniteNonNegativeNumber(rawDailyLimit);
   const userDailyPct = toFiniteNonNegativeNumber(getHeaderValue(headers, 'x-agy-user-daily-pct'));
 
   return {
@@ -184,11 +555,16 @@ function parseBudgetHeaders(headers) {
     triggeredScope,
     requestId,
     traceId,
+    errorCode,
+    blockCategory,
+    retryAfterSec,
     userSpendUsd,
     userLimitUsd,
     userUncapped,
     userPct,
     userDailySpendUsd,
+    userDailyLimitUsd,
+    userDailyUncapped,
     userDailyPct,
   };
 }
@@ -234,7 +610,10 @@ function isInferenceRequest(method, cleanPath, responseHeaders = {}) {
   if (
     getHeaderValue(responseHeaders, 'x-agy-budget-action') ||
     getHeaderValue(responseHeaders, 'x-agy-served-model') ||
-    getHeaderValue(responseHeaders, 'x-agy-user-spend-usd')
+    getHeaderValue(responseHeaders, 'x-agy-user-spend-usd') ||
+    getHeaderValue(responseHeaders, 'x-agy-user-daily-spend-usd') ||
+    getHeaderValue(responseHeaders, 'x-agy-error-code') ||
+    getHeaderValue(responseHeaders, 'x-agy-block-category')
   ) {
     return true;
   }
@@ -795,7 +1174,34 @@ function sanitizeCloudUsageResponse(raw) {
       timestamp: String((r && r.timestamp) || ''),
       requestedModel: String((r && r.requestedModel) || ''),
       servedModel: String((r && r.servedModel) || ''),
+      ...(r && typeof r.servedDisplayName === 'string' && r.servedDisplayName.trim()
+        ? { servedDisplayName: r.servedDisplayName.trim() }
+        : {}),
+      ...(r && typeof r.requestedDisplayName === 'string' && r.requestedDisplayName.trim()
+        ? { requestedDisplayName: r.requestedDisplayName.trim() }
+        : {}),
+      ...(r && typeof r.provider === 'string' && r.provider.trim()
+        ? { provider: r.provider.trim() }
+        : {}),
       budgetAction: String((r && r.budgetAction) || 'allowed'),
+      errorCode:
+        r && typeof r.errorCode === 'string' && r.errorCode.trim() ? r.errorCode.trim() : null,
+      triggeredScope:
+        r && typeof r.triggeredScope === 'string' && r.triggeredScope.trim()
+          ? r.triggeredScope.trim()
+          : null,
+      httpStatus:
+        r && typeof r.httpStatus === 'number' && Number.isFinite(r.httpStatus)
+          ? Math.floor(r.httpStatus)
+          : null,
+      blockCategory:
+        r && typeof r.blockCategory === 'string' && r.blockCategory.trim()
+          ? r.blockCategory.trim().toLowerCase()
+          : null,
+      blockReasonLabel:
+        r && typeof r.blockReasonLabel === 'string' && r.blockReasonLabel.trim()
+          ? r.blockReasonLabel.trim()
+          : null,
       inputTokens: toFiniteInt(r && r.inputTokens),
       cachedInputTokens: toFiniteInt(r && r.cachedInputTokens),
       outputTokens: toFiniteInt(r && r.outputTokens),
@@ -881,10 +1287,28 @@ class ThresholdAlertEvaluator {
         ? snapshot.localSession
         : null;
 
+    const cloudSyncedMs = (() => {
+      const a = snapshot.lastCloudSyncAt ? Date.parse(snapshot.lastCloudSyncAt) : NaN;
+      if (Number.isFinite(a)) return a;
+      const b = snapshot.cloud && snapshot.cloud.syncedAt ? Date.parse(snapshot.cloud.syncedAt) : NaN;
+      return Number.isFinite(b) ? b : null;
+    })();
+    const localHeaderMs = (() => {
+      const rawTs = local ? local.lastHeaderAt || local.lastCallAt : null;
+      const ms = rawTs ? Date.parse(rawTs) : NaN;
+      return Number.isFinite(ms) ? ms : null;
+    })();
+    const cloudFresherThanLocalHeaders = Boolean(
+      cloudLimits &&
+        cloudSyncedMs !== null &&
+        ((localHeaderMs !== null && cloudSyncedMs > localHeaderMs) ||
+          (localHeaderMs === null && Boolean(snapshot.lastCloudSyncAt))),
+    );
+
     if (cloudLimits) {
       const specs = [
-        { key: 'monthly', defaultScope: 'user_monthly', defaultLabel: 'Monthly Personal', cycleKey: monthKey, priority: 4 },
-        { key: 'daily', defaultScope: 'user_daily', defaultLabel: 'Daily Personal', cycleKey: dayKey, priority: 3 },
+        { key: 'daily', defaultScope: 'user_daily', defaultLabel: 'Daily Allowance', cycleKey: dayKey, priority: 4 },
+        { key: 'monthly', defaultScope: 'user_monthly', defaultLabel: 'Monthly Personal', cycleKey: monthKey, priority: 3 },
       ];
       for (const spec of specs) {
         const lim = cloudLimits[spec.key];
@@ -905,13 +1329,57 @@ class ThresholdAlertEvaluator {
       }
     }
 
-    // Live gateway header override / fallback for user_monthly and user_daily so crossings
-    // alert immediately after an LLM call without waiting for a cloud poll.
-    if (local) {
+    // Live gateway header override / fallback for user_daily and user_monthly so crossings
+    // alert immediately after an LLM call without waiting for a cloud poll — skipped when
+    // a fresher `/me/usage` cloud sync has superseded local headers.
+    if (local && !cloudFresherThanLocalHeaders) {
+      const hdrDailyPct = toFiniteNonNegativeNumber(local.lastHeaderDailyPct);
+      const hdrDailySpend = toFiniteNonNegativeNumber(local.lastHeaderDailySpendUsd);
+      const hdrDailyLimit = toFiniteNonNegativeNumber(local.lastHeaderDailyLimitUsd);
+      if (hdrDailyPct !== null || (hdrDailyLimit !== null && hdrDailyLimit > 0 && hdrDailySpend !== null)) {
+        const effectiveDailyPct =
+          hdrDailyPct !== null
+            ? hdrDailyPct
+            : hdrDailyLimit && hdrDailySpend !== null
+              ? (hdrDailySpend / hdrDailyLimit) * 100
+              : 0;
+        const existingDaily = candidates.find((c) => c.scope === 'user_daily');
+        if (existingDaily) {
+          if (hdrDailyLimit !== null && hdrDailyLimit > existingDaily.limitUsd) {
+            existingDaily.limitUsd = hdrDailyLimit;
+            existingDaily.utilizationPct = effectiveDailyPct;
+            if (hdrDailySpend !== null) existingDaily.spendUsd = hdrDailySpend;
+          } else if (effectiveDailyPct > existingDaily.utilizationPct) {
+            existingDaily.utilizationPct = effectiveDailyPct;
+            if (hdrDailySpend !== null) existingDaily.spendUsd = hdrDailySpend;
+          }
+          existingDaily.remainingPct = Math.max(0, roundNumber(100 - existingDaily.utilizationPct, 1));
+        } else if (
+          (hdrDailyLimit !== null && hdrDailyLimit > 0) ||
+          (hdrDailySpend !== null && effectiveDailyPct > 0)
+        ) {
+          const derivedLimit =
+            hdrDailyLimit !== null && hdrDailyLimit > 0
+              ? hdrDailyLimit
+              : roundNumber((hdrDailySpend / effectiveDailyPct) * 100, 2) || 1;
+          candidates.push({
+            scope: 'user_daily',
+            label: 'Daily Allowance',
+            cycleKey: dayKey,
+            limitUsd: derivedLimit,
+            spendUsd: hdrDailySpend || 0,
+            utilizationPct: effectiveDailyPct,
+            remainingPct: Math.max(0, roundNumber(100 - effectiveDailyPct, 1)),
+            priority: 4,
+          });
+        }
+      }
+
       const hdrPct = toFiniteNonNegativeNumber(local.lastHeaderPct);
       const hdrLimit = toFiniteNonNegativeNumber(local.lastHeaderLimitUsd);
       const hdrSpend = toFiniteNonNegativeNumber(local.lastHeaderSpendUsd);
-      if (hdrPct !== null && hdrLimit !== null && hdrLimit > 0) {
+      const cloudMonthlyUncapped = Boolean(cloudLimits && cloudLimits.monthly && cloudLimits.monthly.uncapped);
+      if (!cloudMonthlyUncapped && hdrPct !== null && hdrLimit !== null && hdrLimit > 0) {
         const existingMonthly = candidates.find((c) => c.scope === 'user_monthly');
         if (existingMonthly) {
           if (hdrLimit > existingMonthly.limitUsd) {
@@ -932,41 +1400,40 @@ class ThresholdAlertEvaluator {
             spendUsd: hdrSpend || 0,
             utilizationPct: hdrPct,
             remainingPct: Math.max(0, roundNumber(100 - hdrPct, 1)),
-            priority: 4,
-          });
-        }
-      }
-
-      const hdrDailyPct = toFiniteNonNegativeNumber(local.lastHeaderDailyPct);
-      const hdrDailySpend = toFiniteNonNegativeNumber(local.lastHeaderDailySpendUsd);
-      if (hdrDailyPct !== null) {
-        const existingDaily = candidates.find((c) => c.scope === 'user_daily');
-        if (existingDaily) {
-          if (hdrDailyPct > existingDaily.utilizationPct) {
-            existingDaily.utilizationPct = hdrDailyPct;
-            if (hdrDailySpend !== null) existingDaily.spendUsd = hdrDailySpend;
-            existingDaily.remainingPct = Math.max(0, roundNumber(100 - existingDaily.utilizationPct, 1));
-          }
-        } else if (hdrDailySpend !== null && hdrDailyPct > 0) {
-          candidates.push({
-            scope: 'user_daily',
-            label: 'Daily Personal',
-            cycleKey: dayKey,
-            limitUsd: roundNumber((hdrDailySpend / hdrDailyPct) * 100, 2) || 1,
-            spendUsd: hdrDailySpend,
-            utilizationPct: hdrDailyPct,
-            remainingPct: Math.max(0, roundNumber(100 - hdrDailyPct, 1)),
             priority: 3,
           });
         }
       }
 
-      if (local.lastBudgetAction === 'blocked' && candidates.length > 0) {
-        // Ensure a hard-stop 429 block surfaces as a 100% crossing on the primary scope.
-        const top = candidates[0];
-        if (top.utilizationPct < 100) {
-          top.utilizationPct = 100;
-          top.remainingPct = 0;
+      // Only escalate a local `blocked` action to 100% when it was an actual budget exhaustion
+      // (NEVER on transient 429 rate/concurrency limits or Model Armor / model policy blocks),
+      // and ONLY on the specific triggered personal scope.
+      const isTransientOrNonBudget =
+        isRateLimitBlock({
+          errorCode: local.lastErrorCode,
+          blockCategory: local.lastBlockCategory,
+          budgetAction: local.lastBudgetAction,
+        }) ||
+        (local.lastBlockCategory && local.lastBlockCategory !== 'budget') ||
+        (local.lastErrorCode &&
+          formatBlockReason({
+            errorCode: local.lastErrorCode,
+            blockCategory: local.lastBlockCategory,
+            triggeredScope: local.lastTriggeredScope,
+            budgetAction: local.lastBudgetAction,
+          }).category !== 'budget');
+
+      if (local.lastBudgetAction === 'blocked' && !isTransientOrNonBudget && candidates.length > 0) {
+        const scopeHint = String(local.lastTriggeredScope || '').trim().toLowerCase();
+        let target = null;
+        if (scopeHint) {
+          target = candidates.find((c) => c.scope === scopeHint) || null;
+        } else {
+          target = candidates.find((c) => c.scope === 'user_daily') || candidates[0];
+        }
+        if (target && target.utilizationPct < 100) {
+          target.utilizationPct = 100;
+          target.remainingPct = 0;
         }
       }
     }
@@ -1073,6 +1540,12 @@ function createUsageTracker(options) {
     typeof options.debounceMs === 'number' && Number.isFinite(options.debounceMs) && options.debounceMs >= 0
       ? options.debounceMs
       : DEBOUNCE_REFRESH_MS;
+  const rateLimitTtlMs =
+    typeof options.rateLimitTtlMs === 'number' &&
+    Number.isFinite(options.rateLimitTtlMs) &&
+    options.rateLimitTtlMs > 0
+      ? options.rateLimitTtlMs
+      : TRANSIENT_RATE_LIMIT_TTL_MS;
   let overrideIntervalMs =
     typeof options.overrideIntervalMs === 'number' && Number.isFinite(options.overrideIntervalMs)
       ? options.overrideIntervalMs
@@ -1097,10 +1570,19 @@ function createUsageTracker(options) {
     liveTokensPerSec: 0,
     lastModel: null,
     lastBudgetAction: null,
+    lastErrorCode: null,
+    lastBlockCategory: null,
+    lastTriggeredScope: null,
+    lastBlockReasonLabel: null,
+    lastRetryAfterSec: null,
+    lastRateLimitedAt: null,
+    lastHeaderAt: null,
     lastHeaderSpendUsd: null,
     lastHeaderLimitUsd: null,
     lastHeaderPct: null,
     lastHeaderDailySpendUsd: null,
+    lastHeaderDailyLimitUsd: null,
+    lastHeaderDailyUncapped: false,
     lastHeaderDailyPct: null,
     lastCallAt: null,
     otlpEventsSent: 0,
@@ -1115,9 +1597,49 @@ function createUsageTracker(options) {
   let pollingActive = false;
   let pollTimer = null;
   let debounceTimer = null;
+  let rateLimitClearTimer = null;
   let stopped = false;
 
   const alertEvaluator = new ThresholdAlertEvaluator({ nowFn });
+
+  function clearRateLimitTimer() {
+    if (rateLimitClearTimer) {
+      clearTimeout(rateLimitClearTimer);
+      rateLimitClearTimer = null;
+    }
+  }
+
+  function clearTransientBlockState(nextBudgetAction = null) {
+    clearRateLimitTimer();
+    if (nextBudgetAction !== null) {
+      localSession.lastBudgetAction = nextBudgetAction;
+    }
+    localSession.lastErrorCode = null;
+    localSession.lastBlockCategory = null;
+    localSession.lastTriggeredScope = null;
+    localSession.lastBlockReasonLabel = null;
+    localSession.lastRetryAfterSec = null;
+    localSession.lastRateLimitedAt = null;
+  }
+
+  function scheduleRateLimitAutoClear(expectedRateLimitedAt) {
+    clearRateLimitTimer();
+    if (stopped) return;
+    rateLimitClearTimer = setTimeout(() => {
+      rateLimitClearTimer = null;
+      if (stopped) return;
+      if (
+        localSession.lastBudgetAction === 'rate_limited' &&
+        localSession.lastRateLimitedAt === expectedRateLimitedAt
+      ) {
+        clearTransientBlockState('allowed');
+        emitUpdate();
+      }
+    }, rateLimitTtlMs);
+    if (typeof rateLimitClearTimer.unref === 'function') {
+      rateLimitClearTimer.unref();
+    }
+  }
 
   function getSnapshot() {
     const nowMs = nowFn();
@@ -1145,10 +1667,19 @@ function createUsageTracker(options) {
         liveTokensPerSec: localSession.liveTokensPerSec,
         lastModel: localSession.lastModel,
         lastBudgetAction: localSession.lastBudgetAction,
+        lastErrorCode: localSession.lastErrorCode,
+        lastBlockCategory: localSession.lastBlockCategory,
+        lastTriggeredScope: localSession.lastTriggeredScope,
+        lastBlockReasonLabel: localSession.lastBlockReasonLabel,
+        lastRetryAfterSec: localSession.lastRetryAfterSec,
+        lastRateLimitedAt: localSession.lastRateLimitedAt,
+        lastHeaderAt: localSession.lastHeaderAt,
         lastHeaderSpendUsd: localSession.lastHeaderSpendUsd,
         lastHeaderLimitUsd: localSession.lastHeaderLimitUsd,
         lastHeaderPct: localSession.lastHeaderPct,
         lastHeaderDailySpendUsd: localSession.lastHeaderDailySpendUsd,
+        lastHeaderDailyLimitUsd: localSession.lastHeaderDailyLimitUsd,
+        lastHeaderDailyUncapped: localSession.lastHeaderDailyUncapped,
         lastHeaderDailyPct: localSession.lastHeaderDailyPct,
         lastCallAt: localSession.lastCallAt,
         otlpEventsSent: localSession.otlpEventsSent,
@@ -1185,6 +1716,7 @@ function createUsageTracker(options) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
+    clearRateLimitTimer();
   }
 
   function scheduleNextPoll(delayOverrideMs = null) {
@@ -1317,6 +1849,55 @@ function createUsageTracker(options) {
         cloudData = sanitized;
         lastCloudSyncAtMs = nowFn();
         lastCloudError = null;
+
+        // Clear sticky local blocked / rate_limited state whenever a newer /me/usage sync
+        // confirms daily allowance, optional monthly ceiling, and shared pools are not blocked.
+        const cloudDaily = sanitized.limits && sanitized.limits.daily ? sanitized.limits.daily : null;
+        const cloudMonthly =
+          sanitized.limits && sanitized.limits.monthly ? sanitized.limits.monthly : null;
+        const dailyBlocked = Boolean(
+          cloudDaily &&
+            !cloudDaily.uncapped &&
+            (cloudDaily.status === 'blocked' || cloudDaily.limitUsd === 0),
+        );
+        const monthlyBlocked = Boolean(
+          cloudMonthly && !cloudMonthly.uncapped && cloudMonthly.status === 'blocked',
+        );
+        const sharedBlocked = Boolean(
+          (sanitized.sharedPoolNotice && sanitized.sharedPoolNotice.state === 'blocked') ||
+            (sanitized.limits &&
+              sanitized.limits.teamMonthly &&
+              sanitized.limits.teamMonthly.status === 'blocked') ||
+            (sanitized.limits &&
+              sanitized.limits.buMonthly &&
+              sanitized.limits.buMonthly.status === 'blocked'),
+        );
+        const cloudConfirmsNotBlocked = !dailyBlocked && !monthlyBlocked && !sharedBlocked;
+
+        if (cloudConfirmsNotBlocked) {
+          const parsedSyncedAtMs = sanitized.syncedAt ? Date.parse(sanitized.syncedAt) : NaN;
+          const effectiveCloudMs = Number.isFinite(parsedSyncedAtMs)
+            ? Math.max(lastCloudSyncAtMs, parsedSyncedAtMs)
+            : lastCloudSyncAtMs;
+          const localCallMs = localSession.lastCallAt ? Date.parse(localSession.lastCallAt) : NaN;
+          const isNewerThanLastCall =
+            !Number.isFinite(localCallMs) || effectiveCloudMs > localCallMs;
+          const cloudDowngraded = Boolean(
+            (cloudDaily && !cloudDaily.uncapped && cloudDaily.status === 'downgraded') ||
+              (cloudMonthly && !cloudMonthly.uncapped && cloudMonthly.status === 'downgraded') ||
+              (sanitized.sharedPoolNotice && sanitized.sharedPoolNotice.state === 'downgraded'),
+          );
+          const nextHealthyAction = cloudDowngraded ? 'downgraded' : 'allowed';
+
+          if (
+            localSession.lastBudgetAction === 'rate_limited' ||
+            localSession.lastBudgetAction === 'policy_blocked'
+          ) {
+            clearTransientBlockState(nextHealthyAction);
+          } else if (localSession.lastBudgetAction === 'blocked' && isNewerThanLastCall) {
+            clearTransientBlockState(nextHealthyAction);
+          }
+        }
       } catch (err) {
         lastCloudError = sanitizeErrorText(err instanceof Error ? err.message : String(err));
       } finally {
@@ -1441,9 +2022,45 @@ function createUsageTracker(options) {
         parsedHeaders.requestedModel || requestedModel || usage.model || 'unknown';
       const effectiveServedModel =
         parsedHeaders.servedModel || usage.model || effectiveRequestedModel;
-      const effectiveBudgetAction =
+      const rawBudgetAction =
         parsedHeaders.budgetAction ||
         (statusCode === 429 ? 'blocked' : isError ? 'error' : 'allowed');
+
+      const isRejectedCall = Boolean(
+        rawBudgetAction === 'blocked' ||
+          rawBudgetAction === 'rate_limited' ||
+          rawBudgetAction === 'policy_blocked' ||
+          statusCode >= 400 ||
+          parsedHeaders.errorCode,
+      );
+      const blockReason = isRejectedCall
+        ? formatBlockReason({
+            errorCode: parsedHeaders.errorCode,
+            blockCategory: parsedHeaders.blockCategory,
+            triggeredScope: parsedHeaders.triggeredScope,
+            httpStatus: statusCode,
+            budgetAction: rawBudgetAction,
+            retryAfterSec: parsedHeaders.retryAfterSec,
+          })
+        : null;
+
+      // Record action preserves 'blocked' for activity feed filters while localSession distinguishes
+      // transient rate limits & non-budget policy rejections from real USD budget hard-stops.
+      const recordBudgetAction = isRejectedCall
+        ? rawBudgetAction === 'error'
+          ? 'error'
+          : 'blocked'
+        : rawBudgetAction;
+      let sessionBudgetAction = rawBudgetAction;
+      if (isRejectedCall && blockReason) {
+        if (blockReason.category === 'rate_limit') {
+          sessionBudgetAction = 'rate_limited';
+        } else if (blockReason.category === 'budget') {
+          sessionBudgetAction = 'blocked';
+        } else {
+          sessionBudgetAction = 'policy_blocked';
+        }
+      }
 
       const tokensPerSec =
         usage.outputTokens > 0
@@ -1470,7 +2087,21 @@ function createUsageTracker(options) {
         callCostUsd = estimateLocalCostUsd(effectiveServedModel, usage);
       }
 
+      const timestampIso = new Date(finishedAtMs).toISOString();
+
       // Update live header fields on localSession
+      const hasAnyUserHeader =
+        parsedHeaders.userSpendUsd !== null ||
+        parsedHeaders.userUncapped ||
+        parsedHeaders.userLimitUsd !== null ||
+        parsedHeaders.userPct !== null ||
+        parsedHeaders.userDailySpendUsd !== null ||
+        parsedHeaders.userDailyUncapped ||
+        parsedHeaders.userDailyLimitUsd !== null ||
+        parsedHeaders.userDailyPct !== null;
+      if (hasAnyUserHeader) {
+        localSession.lastHeaderAt = timestampIso;
+      }
       if (parsedHeaders.userSpendUsd !== null) {
         localSession.lastHeaderSpendUsd = parsedHeaders.userSpendUsd;
       }
@@ -1485,11 +2116,17 @@ function createUsageTracker(options) {
       if (parsedHeaders.userDailySpendUsd !== null) {
         localSession.lastHeaderDailySpendUsd = parsedHeaders.userDailySpendUsd;
       }
+      if (parsedHeaders.userDailyUncapped) {
+        localSession.lastHeaderDailyUncapped = true;
+        localSession.lastHeaderDailyLimitUsd = null;
+      } else if (parsedHeaders.userDailyLimitUsd !== null) {
+        localSession.lastHeaderDailyUncapped = false;
+        localSession.lastHeaderDailyLimitUsd = parsedHeaders.userDailyLimitUsd;
+      }
       if (parsedHeaders.userDailyPct !== null) {
         localSession.lastHeaderDailyPct = parsedHeaders.userDailyPct;
       }
 
-      const timestampIso = new Date(finishedAtMs).toISOString();
       localSession.requestCount += 1;
       localSession.inputTokens += usage.inputTokens;
       localSession.cachedInputTokens += usage.cachedInputTokens;
@@ -1501,8 +2138,38 @@ function createUsageTracker(options) {
         localSession.liveTokensPerSec = tokensPerSec;
       }
       localSession.lastModel = effectiveServedModel;
-      localSession.lastBudgetAction = effectiveBudgetAction;
       localSession.lastCallAt = timestampIso;
+
+      if (sessionBudgetAction === 'rate_limited' && blockReason) {
+        localSession.lastBudgetAction = 'rate_limited';
+        localSession.lastErrorCode = parsedHeaders.errorCode || null;
+        localSession.lastBlockCategory = 'rate_limit';
+        localSession.lastTriggeredScope = parsedHeaders.triggeredScope || null;
+        localSession.lastBlockReasonLabel = blockReason.label;
+        localSession.lastRetryAfterSec = parsedHeaders.retryAfterSec;
+        localSession.lastRateLimitedAt = timestampIso;
+        scheduleRateLimitAutoClear(timestampIso);
+      } else if (sessionBudgetAction === 'blocked' && blockReason) {
+        clearRateLimitTimer();
+        localSession.lastBudgetAction = 'blocked';
+        localSession.lastErrorCode = parsedHeaders.errorCode || null;
+        localSession.lastBlockCategory = 'budget';
+        localSession.lastTriggeredScope = parsedHeaders.triggeredScope || null;
+        localSession.lastBlockReasonLabel = blockReason.label;
+        localSession.lastRetryAfterSec = parsedHeaders.retryAfterSec;
+        localSession.lastRateLimitedAt = null;
+      } else if (sessionBudgetAction === 'policy_blocked' && blockReason) {
+        clearRateLimitTimer();
+        localSession.lastBudgetAction = 'policy_blocked';
+        localSession.lastErrorCode = parsedHeaders.errorCode || null;
+        localSession.lastBlockCategory = blockReason.category;
+        localSession.lastTriggeredScope = parsedHeaders.triggeredScope || null;
+        localSession.lastBlockReasonLabel = blockReason.label;
+        localSession.lastRetryAfterSec = parsedHeaders.retryAfterSec;
+        localSession.lastRateLimitedAt = null;
+      } else {
+        clearTransientBlockState(sessionBudgetAction);
+      }
 
       // Strictly metadata-only call record (ZERO prompt/response content, ZERO tokens/secrets).
       // Emits canonical `costUsd`/`statusCode` alongside Go-compatible `estimatedCostUsd`/`httpStatus`.
@@ -1511,8 +2178,12 @@ function createUsageTracker(options) {
         timestamp: timestampIso,
         requestedModel: effectiveRequestedModel,
         servedModel: effectiveServedModel,
-        budgetAction: effectiveBudgetAction,
+        budgetAction: recordBudgetAction,
         triggeredScope: parsedHeaders.triggeredScope,
+        errorCode: parsedHeaders.errorCode || null,
+        blockCategory: blockReason ? blockReason.category : null,
+        blockReasonLabel: blockReason ? blockReason.label : null,
+        retryAfterSec: parsedHeaders.retryAfterSec,
         statusCode,
         httpStatus: statusCode,
         inputTokens: usage.inputTokens,
@@ -1635,9 +2306,13 @@ module.exports = {
   DEBOUNCE_REFRESH_MS,
   MAX_RECENT_CALLS,
   MAX_TAIL_BYTES,
+  TRANSIENT_RATE_LIMIT_TTL_MS,
   ALERT_THRESHOLDS,
   getJsonBuiltin,
   extractRequestedModelFromPath,
+  parseRetryAfterSeconds,
+  formatBlockReason,
+  isRateLimitBlock,
   parseBudgetHeaders,
   isOtlpPath,
   isInferenceRequest,

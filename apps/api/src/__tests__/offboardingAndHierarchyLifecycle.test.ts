@@ -349,19 +349,19 @@ describe('Enterprise Anti-Fraud, Offboarding Lifecycle, Safe Hierarchy Deletion 
   }
 
   // -------------------------------------------------------------------------
-  // 1. Version alignment (v1.2.1) + Redis bootstrap sentinel & revocation replay
+  // 1. Version alignment (v1.2.2) + Redis bootstrap sentinel & revocation replay
   // -------------------------------------------------------------------------
-  it('sets DEFAULT_CLIENT_LATEST_VERSION=1.2.1, writes agy:bootstrap:policies_ready=1, replays revoked users on Redis reconnect, and serializes cache_creation & long_context_output pricing', async () => {
-    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.2.1');
+  it('sets DEFAULT_CLIENT_LATEST_VERSION=1.2.2, writes agy:bootstrap:policies_ready=1, replays revoked users on Redis reconnect, and serializes cache_creation & long_context_output pricing', async () => {
+    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.2.2');
     const { built: appCtx, redis, createUserWithPolicy } = await buildFixture();
 
-    // Manifest defaults to 1.2.1
+    // Manifest defaults to 1.2.2
     const manifestRes = await appCtx.app.inject({
       method: 'GET',
       url: '/api/v1/setup/manifest',
     });
     expect(manifestRes.statusCode).toBe(200);
-    expect(manifestRes.json().extensionVersion).toBe('1.2.1');
+    expect(manifestRes.json().extensionVersion).toBe('1.2.2');
 
     // Bootstrap sentinel is set in Redis
     expect(redis.kv.get('agy:bootstrap:policies_ready')).toBe('1');
@@ -1407,34 +1407,36 @@ describe('Enterprise Anti-Fraud, Offboarding Lifecycle, Safe Hierarchy Deletion 
       .spyOn(appCtx.services.litellmClient, 'invalidateGatewayCache')
       .mockResolvedValue({ ok: true });
 
-    // (a) 30-day top-up on monthlyUncapped user MUST cap user_daily top-up expiry to <= 24h!
+    // (a) Multi-day top-up on monthlyUncapped user honors the full approved durationDays on user_daily!
     const uncappedUser = await createUserWithPolicy({
       email: 'uncapped@acme.example',
       displayName: 'Uncapped User',
       dailyUsdLimit: 10,
       monthlyUncapped: true,
     });
-    const thirtyDaysIso = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    const sevenDaysIso = new Date(Date.now() + 7 * 86_400_000).toISOString();
     const credited = (await appCtx.services.repo.applyTopUpToPolicy(
       'user',
       uncappedUser.userId,
       20,
-      thirtyDaysIso,
+      sevenDaysIso,
       'admin@acme.example',
-      'req-30d',
+      'req-7d',
     ))!;
     await appCtx.services.budgetEngine.syncPolicyToRedis(credited);
 
     const nowSec = Math.floor(Date.now() / 1000);
     const monthlyHash = redis.hashes.get(`agy:policy:user:${uncappedUser.userId}`)!;
     const dailyHash = redis.hashes.get(`agy:policy:user_daily:${uncappedUser.userId}`)!;
-    expect(Number(monthlyHash.topup_expires_epoch)).toBeGreaterThan(nowSec + 25 * 86_400);
+    expect(Number(monthlyHash.topup_expires_epoch)).toBeGreaterThan(nowSec + 6 * 86_400);
     expect(Number(dailyHash.topup_micro_usd)).toBe(20_000_000);
-    expect(Number(dailyHash.topup_expires_epoch)).toBeLessThanOrEqual(nowSec + 86_405);
+    expect(Number(dailyHash.topup_expires_epoch)).toBeGreaterThan(nowSec + 6 * 86_400);
 
-    // 25 hours later, computeDailyActiveTopup returns $0 while monthly grant remains active!
+    // 25 hours later (and 6 days later), computeDailyActiveTopup remains active; after 7 days it expires!
     const after25h = computeDailyActiveTopup(credited, Date.now() + 25 * 3600 * 1000);
-    expect(after25h.sumUsd).toBe(0);
+    expect(after25h.sumUsd).toBe(20);
+    const after8d = computeDailyActiveTopup(credited, Date.now() + 8 * 86_400 * 1000);
+    expect(after8d.sumUsd).toBe(0);
 
     // (b) Auto-approve expiry is capped at end of current billing month
     const dec28 = new Date('2026-12-28T12:00:00.000Z');

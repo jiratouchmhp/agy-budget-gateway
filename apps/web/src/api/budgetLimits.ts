@@ -1,6 +1,8 @@
 import type {
   BudgetLimitsResponse,
   DeveloperAllowanceDefaultsResponse,
+  LiveCapStatusResponse,
+  ScopeType,
   UpdateBudgetLimitsInput,
   UpdateBudgetLimitsResponse,
   UpdateDeveloperAllowanceDefaultsInput,
@@ -32,5 +34,30 @@ export function updateDeveloperAllowanceDefaults(
   return requestJson<UpdateDeveloperAllowanceDefaultsResponse>('/api/v1/budgets/developer-defaults', {
     method: 'PUT',
     body: JSON.stringify(input),
+  });
+}
+
+export interface LiveCapStatusQuery {
+  scopeType?: ScopeType;
+  scopeId?: string;
+  includeHealthy?: boolean;
+  limit?: number;
+}
+
+/** Live constrained users, pools, recent gateway block reasons, and pending approval counts. */
+export function getLiveCapStatus(
+  query: LiveCapStatusQuery = {},
+  signal?: AbortSignal,
+): Promise<LiveCapStatusResponse> {
+  const params = new URLSearchParams();
+  if (query.scopeType) params.set('scopeType', query.scopeType);
+  if (query.scopeId) params.set('scopeId', query.scopeId);
+  if (query.includeHealthy) params.set('includeHealthy', 'true');
+  if (typeof query.limit === 'number' && Number.isFinite(query.limit)) {
+    params.set('limit', String(query.limit));
+  }
+  const qs = params.toString();
+  return requestJson<LiveCapStatusResponse>(`/api/v1/budgets/cap-status${qs ? `?${qs}` : ''}`, {
+    signal,
   });
 }

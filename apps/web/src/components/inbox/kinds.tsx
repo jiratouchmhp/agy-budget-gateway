@@ -6,26 +6,32 @@ import { colorFor } from '../ui/colors';
 import { Face } from '../ui/Face';
 import type { Tone } from '../ui/tones';
 
-export const KIND_LABELS = Object.fromEntries(INBOX_KINDS.map((k) => [k.id, k.label])) as Record<InboxKind, string>;
+export const KIND_LABELS: Record<InboxKind, string> = {
+  request: 'Budget requests',
+  budget: 'Cap alerts',
+  spend: 'Spend spikes',
+  security: 'Security',
+  access: 'Access',
+};
 
 /** One part for each kind that has something waiting, most first. */
 export const kindParts = (counts: InboxCounts) =>
   INBOX_KINDS.filter((k) => counts[k.id] > 0)
     .map((k) => ({
       id: k.id,
-      label: k.label,
+      label: KIND_LABELS[k.id],
       value: counts[k.id],
       display: counts[k.id].toLocaleString('en-US'),
       color: colorFor('kind', k.id),
     }))
     .sort((a, b) => b.value - a.value);
 
-function iconOf(item: InboxItem): [icon: LucideIcon, tone: Tone] {
+export function iconOf(item: InboxItem): [icon: LucideIcon, tone: Tone] {
   switch (item.kind) {
     case 'request':
-      return [Wallet, 'blue'];
+      return [Wallet, item.urgent ? 'hot' : 'blue'];
     case 'budget':
-      return [Gauge, item.urgent ? 'hot' : 'warn'];
+      return [Gauge, item.urgent ? 'bad' : 'warn'];
     case 'spend':
       return [TrendingUp, 'hot'];
     case 'security':
@@ -33,6 +39,12 @@ function iconOf(item: InboxItem): [icon: LucideIcon, tone: Tone] {
     case 'access':
       return [KeyRound, 'plain'];
   }
+}
+
+/** Always shows the category icon tile for fast visual scanning inside the queue. */
+export function CategoryTile({ item, size = 'sm' }: { item: InboxItem; size?: 'sm' | 'md' }) {
+  const [icon, tone] = iconOf(item);
+  return <IconTile icon={icon} tone={tone} size={size} className={size === 'sm' ? 'size-8 rounded-[9px]' : undefined} />;
 }
 
 /** The person who asks, or an icon for what happened. */

@@ -396,7 +396,7 @@ export const SEGREGATION_OF_DUTIES_RULES: Array<{
     id: 'no_self_approval_or_emergency_topup',
     title: 'No self-approval or self-granted budget top-ups',
     description:
-      'Users cannot approve their own budget top-up requests, and business unit admins cannot grant emergency budget top-ups to their own business unit or personal account.',
+      'Business unit admins and team managers cannot approve their own budget top-up requests or their own managed budget envelopes, and business unit admins cannot grant emergency budget top-ups to their own business unit or personal account. Organization admins may approve their own requests (audited) unless strict two-admin sign-off is enabled in Budgets policies.',
   },
   {
     id: 'last_org_admin_protection',

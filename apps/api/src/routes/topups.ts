@@ -213,7 +213,10 @@ export type TopUpCanDecideReason =
 
 export interface TopUpCanDecideContext {
   authUser?: User;
-  opsSettings: Pick<OpsSettings, 'topupBuAdminThresholdUsd' | 'topupOrgAdminThresholdUsd'>;
+  opsSettings: Pick<
+    OpsSettings,
+    'topupBuAdminThresholdUsd' | 'topupOrgAdminThresholdUsd' | 'allowOrgAdminSelfApproval'
+  >;
   userById?: ReadonlyMap<string, Pick<User, 'userId' | 'buId' | 'teamId'>> | null;
   teamBuById?: ReadonlyMap<string, string> | null;
 }
@@ -266,11 +269,14 @@ export interface TopUpCanDecideEvaluation {
   reason: TopUpCanDecideReason | null;
   /** Largest amount this person may approve, or null when there is no limit. */
   maxApproveUsd: number | null;
+  /** True when an org_admin is permitted to approve their own request via audited admin override. */
+  selfAdminOverride?: boolean;
 }
 
 /**
  * Single shared approval eligibility helper used by both `/api/v1/topups` and `/api/v1/inbox`.
- * Enforces Segregation of Duties (no self-approval, no own-envelope approval), scope boundaries,
+ * Enforces Segregation of Duties (strictly for `bu_admin` and `team_manager`; audited self-approval
+ * allowed for `org_admin` unless `allowOrgAdminSelfApproval === false`), scope boundaries,
  * and tiered dollar approval ceilings.
  */
 export function evaluateTopUpCanDecide(
@@ -287,19 +293,36 @@ export function evaluateTopUpCanDecide(
   const maxApproveUsd = authUser ? getTopUpLimitUsd(authUser.role, opsSettings) : null;
 
   if (request.status !== 'pending') {
-    return { allowed: false, reason: 'not_pending', maxApproveUsd };
+    return { allowed: false, reason: 'not_pending', maxApproveUsd, selfAdminOverride: false };
   }
   if (!authUser) {
-    return { allowed: true, reason: null, maxApproveUsd: null }; // dev_open
+    return { allowed: true, reason: null, maxApproveUsd: null, selfAdminOverride: false }; // dev_open
   }
-  if (authUser.userId === request.requesterUserId) {
-    return { allowed: false, reason: 'self_requester', maxApproveUsd };
-  }
+  const isSelfRequester = authUser.userId === request.requesterUserId;
   if (authUser.role === 'org_admin') {
-    return { allowed: true, reason: null, maxApproveUsd: null };
+    if (isSelfRequester) {
+      if (opsSettings.allowOrgAdminSelfApproval !== false) {
+        return {
+          allowed: true,
+          reason: null,
+          maxApproveUsd: null,
+          selfAdminOverride: true,
+        };
+      }
+      return {
+        allowed: false,
+        reason: 'self_requester',
+        maxApproveUsd: null,
+        selfAdminOverride: false,
+      };
+    }
+    return { allowed: true, reason: null, maxApproveUsd: null, selfAdminOverride: false };
+  }
+  if (isSelfRequester) {
+    return { allowed: false, reason: 'self_requester', maxApproveUsd, selfAdminOverride: false };
   }
   if (authUser.role !== 'bu_admin' && authUser.role !== 'team_manager') {
-    return { allowed: false, reason: 'role_cannot_decide', maxApproveUsd: null };
+    return { allowed: false, reason: 'role_cannot_decide', maxApproveUsd: null, selfAdminOverride: false };
   }
   if (orgAdminThreshold > 0 && request.requestedUsd > orgAdminThreshold) {
     return { allowed: false, reason: 'exceeds_org_admin_threshold', maxApproveUsd };
@@ -627,9 +650,15 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
     const pageSlice = rawSlice.map((t) => {
       const ctx = contextByKey.get(`${t.scopeType}:${t.scopeId}`);
+      const evalRes = evaluateTopUpCanDecide(t, canDecideCtx);
+      const canWithdraw = Boolean(
+        t.status === 'pending' && authUser && t.requesterUserId === authUser.userId,
+      );
       return {
         ...t,
-        canDecide: computeCanDecide(t),
+        canDecide: evalRes.allowed,
+        canWithdraw,
+        ...(evalRes.selfAdminOverride ? { selfAdminOverride: true } : {}),
         ...(ctx
           ? {
               scopeMonthlySpendUsd: ctx.spendUsd,
@@ -846,6 +875,8 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
+    const targetPeriod = input.targetPeriod ?? (input.scopeType === 'user' ? 'daily' : 'monthly');
+
     // Policy-driven Auto-Approve: when topupAutoApproveMaxUsd > 0, user-scope request <= cap,
     // and the target `(scopeType, scopeId)` has not already auto-approved in the current billing month.
     // Serialized per target inside `withTransaction` so concurrent requests cannot double-approve.
@@ -895,6 +926,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             scopeId: input.scopeId,
             requestedUsd: input.requestedUsd,
             durationDays: input.durationDays,
+            targetPeriod,
             justification: input.justification,
             status: 'approved',
             approverEmail: 'policy:auto_approve',
@@ -965,6 +997,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       scopeId: input.scopeId,
       requestedUsd: input.requestedUsd,
       durationDays: input.durationDays,
+      targetPeriod,
       justification: input.justification,
       status: 'pending',
     });
@@ -992,6 +1025,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
     const authUser = getAuthenticatedUser(req);
     const opsSettings = await services.repo.getOpsSettings();
+    let selfAdminOverride = false;
     if (authUser) {
       const targetReq = await services.repo.getTopUpRequest(req.params.id);
       if (!targetReq) {
@@ -1046,9 +1080,13 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         }
       }
 
-      // Segregation of Duties (BUD-01 / SEC-05): prohibit self-approval & own-envelope approval
+      // Segregation of Duties (BUD-01 / SEC-05):
+      // - bu_admin & team_manager: always prohibited from self-approval & own-envelope approval.
+      // - org_admin: allowed to approve own request (audited) unless allowOrgAdminSelfApproval === false.
       if (input.decision === 'approved') {
         const isSelfRequester = authUser.userId === targetReq.requesterUserId;
+        const isOrgAdminSelfAllowed =
+          authUser.role === 'org_admin' && opsSettings.allowOrgAdminSelfApproval !== false;
         const isManagerOwnEnvelope =
           authUser.role === 'team_manager' &&
           ((targetReq.scopeType === 'team' && targetReq.scopeId === authUser.teamId) ||
@@ -1057,10 +1095,14 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           authUser.role === 'bu_admin' &&
           ((targetReq.scopeType === 'bu' && targetReq.scopeId === authUser.buId) ||
             (targetReq.scopeType === 'user' && targetReq.scopeId === authUser.userId));
-        if (isSelfRequester || isManagerOwnEnvelope || isBuAdminOwnEnvelope) {
+        if (isSelfRequester && isOrgAdminSelfAllowed) {
+          selfAdminOverride = true;
+        } else if (isSelfRequester || isManagerOwnEnvelope || isBuAdminOwnEnvelope) {
           return reply.code(403).send({
             error:
-              'Segregation of duties violation: you cannot approve your own top-up request or your own managed budget envelope.',
+              authUser.role === 'org_admin'
+                ? 'Segregation of duties policy requires a second organization administrator to approve your own top-up request.'
+                : 'Segregation of duties violation: you cannot approve your own top-up request or your own managed budget envelope.',
             code: 'SELF_APPROVAL_FORBIDDEN',
           });
         }
@@ -1184,15 +1226,19 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const { approvedUsd = null, requestedUsd } = txResult.topup;
     const decidedUsd = approvedUsd ?? requestedUsd;
     await recordAdminAudit(services, req, {
-      action: `topup.${input.decision}`,
+      action: selfAdminOverride ? 'topup.self_approve_admin' : `topup.${input.decision}`,
       targetType: txResult.topup.scopeType,
       targetId: txResult.topup.scopeId,
-      summary: `${input.decision === 'approved' ? 'Approved' : 'Rejected'} $${decidedUsd} top-up${approvedUsd !== null ? ` instead of the $${requestedUsd} asked for` : ''} (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`,
+      summary: selfAdminOverride
+        ? `Org admin self-approved $${decidedUsd} top-up${approvedUsd !== null ? ` instead of the $${requestedUsd} asked for` : ''} (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`
+        : `${input.decision === 'approved' ? 'Approved' : 'Rejected'} $${decidedUsd} top-up${approvedUsd !== null ? ` instead of the $${requestedUsd} asked for` : ''} (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`,
       after: {
         requestId: txResult.topup.requestId,
         decision: input.decision,
         requestedUsd,
         ...(approvedUsd !== null ? { approvedUsd } : {}),
+        ...(selfAdminOverride ? { selfAdminOverride: true } : {}),
+        targetPeriod: txResult.topup.targetPeriod,
         expiresAt: txResult.topup.expiresAt,
         decisionNote: txResult.topup.decisionNote,
       },
@@ -1316,6 +1362,9 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
     }
 
+    const emergencyTargetPeriod =
+      input.targetPeriod ?? (input.scopeType === 'user' ? 'daily' : 'monthly');
+
     // Create the audit topup_requests row FIRST inside withTransaction so the exact
     // `auditRecord.requestId` is stored as the policy grantId and revoking works reliably.
     const { updatedPolicy, auditRecord } = await services.repo.withTransaction(async () => {
@@ -1327,6 +1376,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           scopeId: input.scopeId,
           requestedUsd: input.amountUsd,
           durationDays: input.durationDays,
+          targetPeriod: emergencyTargetPeriod,
           justification: `[OPS EMERGENCY TOP-UP] ${input.reason}`,
           status: 'approved',
           approverEmail: operatorEmail,

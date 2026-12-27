@@ -2,6 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react';
 import {
   ArrowDownRight,
   ArrowRight,
+  Ban,
   Check,
   ChevronRight,
   CircleSlash,
@@ -18,8 +19,10 @@ import {
 } from 'lucide-react';
 import {
   describeMyRequests,
+  formatBlockReason,
   formatClientSurfaceLabel,
   normalizeClientSurface,
+  type BlockCategory,
   type PersonalRecentRequestItem,
   type UserRole,
 } from '@agy/shared';
@@ -48,12 +51,77 @@ export type RequestOutcomeFilter = 'all' | 'answered' | 'downgraded' | 'stopped'
 export type RequestItem = PersonalRecentRequestItem & {
   httpStatus?: number | null;
   errorCode?: string | null;
+  triggeredScope?: string | null;
+  blockCategory?: BlockCategory | null;
+  blockReasonLabel?: string | null;
   modelArmorVerdict?: string | null;
 };
 
 export interface ClassifiedRequest {
   req: RequestItem;
   result: RequestOutcome;
+}
+
+export interface RequestOutcomeDisplay {
+  label: string;
+  tone: Tone;
+  icon: LucideIcon;
+  category?: BlockCategory;
+}
+
+/** Resolves the honest, exact badge label, tone, and icon for any request row or detail view. */
+export function resolveRequestOutcomeDisplay(
+  req: RequestItem,
+  result: RequestOutcome,
+  tp: PortalCopy['portal'],
+): RequestOutcomeDisplay {
+  if (result === 'answered') {
+    return { label: tp.resultAnswered, ...LOOK.answered };
+  }
+  if (result === 'cheaper') {
+    return { label: tp.resultCheaperModel, ...LOOK.cheaper };
+  }
+
+  const hasExactSignal = Boolean(
+    req.blockReasonLabel ||
+      req.blockCategory ||
+      (req.errorCode && req.errorCode.trim()) ||
+      (req.triggeredScope && req.triggeredScope.trim()) ||
+      (typeof req.httpStatus === 'number' && req.httpStatus >= 400),
+  );
+
+  if (hasExactSignal) {
+    const computed = formatBlockReason({
+      errorCode: req.errorCode,
+      triggeredScope: req.triggeredScope,
+      httpStatus: req.httpStatus,
+      budgetAction: req.budgetAction,
+    });
+    const category = req.blockCategory ?? computed.category;
+    const label = req.blockReasonLabel?.trim() || computed.label;
+    if (category === 'rate_limit') {
+      return { label, tone: 'warn', icon: Timer, category };
+    }
+    if (category === 'guardrail') {
+      return { label, tone: 'bad', icon: ShieldX, category };
+    }
+    if (category === 'model_policy' || category === 'tool_policy') {
+      return { label, tone: 'warn', icon: Ban, category };
+    }
+    if (category === 'system') {
+      return { label, tone: 'plain', icon: TriangleAlert, category };
+    }
+    return { label, tone: 'bad', icon: CircleSlash, category };
+  }
+
+  const fallbackLabels: Record<RequestOutcome, string> = {
+    answered: tp.resultAnswered,
+    cheaper: tp.resultCheaperModel,
+    stopped: tp.resultStoppedAtCap,
+    blocked: tp.resultBlockedArmor,
+    failed: tp.resultFailed,
+  };
+  return { label: fallbackLabels[result], ...LOOK[result] };
 }
 
 const LOOK: Record<RequestOutcome, { icon: LucideIcon; tone: Tone; color: string }> = {
@@ -86,16 +154,33 @@ export function classifyRequestOutcome(req: RequestItem): RequestOutcome {
   const action = String(req.budgetAction ?? '').toLowerCase();
   const status = req.httpStatus ?? null;
   if (
+    req.blockCategory === 'guardrail' ||
     (req.modelArmorVerdict ?? '').toUpperCase() === 'BLOCKED' ||
     status === 400 ||
     /MODEL_ARMOR|PROMPT_BLOCKED|CONTENT_BLOCKED/.test(error)
   ) {
     return 'blocked';
   }
-  if ((status !== null && status >= 500) || action === 'failed' || action === 'error' || /FAILED|UPSTREAM_ERROR/.test(error)) {
+  if (
+    req.blockCategory === 'system' ||
+    (status !== null && status >= 500) ||
+    action === 'failed' ||
+    action === 'error' ||
+    /FAILED|UPSTREAM_ERROR/.test(error)
+  ) {
     return 'failed';
   }
-  if (action === 'blocked' || status === 429) return 'stopped';
+  if (
+    req.blockCategory === 'budget' ||
+    req.blockCategory === 'rate_limit' ||
+    req.blockCategory === 'model_policy' ||
+    req.blockCategory === 'tool_policy' ||
+    action === 'blocked' ||
+    status === 429 ||
+    status === 403
+  ) {
+    return 'stopped';
+  }
   if (action === 'downgraded' || (req.servedModel && req.requestedModel && req.servedModel !== req.requestedModel)) {
     return 'cheaper';
   }
@@ -199,14 +284,8 @@ export function RequestDetailContent({
   const tp = copy.portal;
   const dc = getPortalDeepDiveCopy(format.locale).requests;
   const { req, result } = item;
-  const labels: Record<RequestOutcome, string> = {
-    answered: tp.resultAnswered,
-    cheaper: tp.resultCheaperModel,
-    stopped: tp.resultStoppedAtCap,
-    blocked: tp.resultBlockedArmor,
-    failed: tp.resultFailed,
-  };
-  const { icon: outcomeIcon, tone } = LOOK[result];
+  const display = resolveRequestOutcomeDisplay(req, result, tp);
+  const { icon: outcomeIcon, tone, label: outcomeLabel } = display;
   const served = modelName(req.servedModel || req.requestedModel, names);
   const asked = modelName(req.requestedModel, names);
   const wasDowngraded = result === 'cheaper' && Boolean(req.requestedModel) && asked !== served;
@@ -265,7 +344,7 @@ export function RequestDetailContent({
     : null;
 
   const facts: Array<{ label: string; value: ReactNode }> = [
-    { label: dc.resultLabel, value: labels[result] },
+    { label: dc.resultLabel, value: outcomeLabel },
     { label: dc.requestedLabel, value: asked },
     ...(wasDowngraded ? [{ label: dc.servedLabel, value: served }] : []),
     { label: dc.surfaceLabel, value: surfaceLabel },
@@ -330,7 +409,7 @@ export function RequestDetailContent({
           <p className="text-caption text-muted">{surfaceLabel}</p>
         </div>
         <Chip tone={tone} icon={outcomeIcon}>
-          {labels[result]}
+          {outcomeLabel}
         </Chip>
       </div>
 
@@ -532,6 +611,7 @@ export function RecentRequestsCard({
           blocked: count('blocked'),
           failed: count('failed'),
           cheaper: count('cheaper'),
+          requests: latest.map((x) => x.req),
         },
         format.locale,
       )}
@@ -679,7 +759,7 @@ export function RecentRequestsCard({
                   const { req, result } = item;
                   const served = modelName(req.servedModel || req.requestedModel, names);
                   const asked = modelName(req.requestedModel, names);
-                  const { icon, tone } = LOOK[result];
+                  const display = resolveRequestOutcomeDisplay(req, result, tp);
                   const isSelected = selected?.req === req;
                   return (
                     <tr
@@ -715,8 +795,8 @@ export function RecentRequestsCard({
                         </div>
                       </td>
                       <td className="whitespace-nowrap">
-                        <Chip tone={tone} icon={icon}>
-                          {labels[result]}
+                        <Chip tone={display.tone} icon={display.icon}>
+                          {display.label}
                         </Chip>
                       </td>
                       <td className="text-right font-mono-tabular text-small text-ink">

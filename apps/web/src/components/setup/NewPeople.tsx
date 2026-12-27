@@ -101,19 +101,27 @@ function PersonForm({
         <TeamSelect id={id('team')} label="Team" value={row.teamId} onChange={(teamId) => change({ teamId })} teams={teams} />
         <RoleSelect id={id('role')} value={row.role} onChange={(role) => change({ role })} />
         <TextField
-          id={id('monthly')}
-          label="Monthly cap (USD)"
-          money
-          value={row.monthlyUsdLimit}
-          onChange={(monthlyUsdLimit) => change({ monthlyUsdLimit })}
-        />
-        <TextField
           id={id('daily')}
-          label="Daily cap (USD)"
+          label="Daily allowance (USD)"
           money
+          placeholder="25"
           value={row.dailyUsdLimit}
           onChange={(dailyUsdLimit) => change({ dailyUsdLimit })}
         />
+        <details className="sm:col-span-2 xl:col-span-3 rounded-lg border border-line bg-paper/50 px-3 py-2">
+          <summary className="cursor-pointer select-none text-caption font-medium text-mid hover:text-ink">
+            Optional monthly personal ceiling
+          </summary>
+          <div className="mt-2.5 max-w-xs">
+            <TextField
+              id={id('monthly')}
+              label="Monthly personal ceiling (USD)"
+              money
+              value={row.monthlyUsdLimit}
+              onChange={(monthlyUsdLimit) => change({ monthlyUsdLimit })}
+            />
+          </div>
+        </details>
         {withPassword ? (
           <TextField
             id={id('password')}

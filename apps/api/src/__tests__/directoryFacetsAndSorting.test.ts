@@ -310,9 +310,9 @@ describe('Directory Facets, New Sort Orders, RBAC Scope Clamping & Inherited Use
     expect(roleBody.facets.suspended).toBe(1);
     expect(roleBody.facets.offboarded).toBe(2);
     expect(roleBody.facets.conflictCount).toBe(2);
-    // bootstrap orgAdmin + devCustomConflict + finViewer all have allowanceSource='custom'
-    expect((await repo.getBudgetPolicy('user', orgAdmin.userId))?.allowanceSource).toBe('custom');
-    expect(roleBody.facets.customCapCount).toBe(3);
+    // bootstrap orgAdmin inherits the daily-only starter default; devCustomConflict + finViewer have allowanceSource='custom'
+    expect((await repo.getBudgetPolicy('user', orgAdmin.userId))?.allowanceSource).toBe('inherited');
+    expect(roleBody.facets.customCapCount).toBe(2);
     expect(roleBody.facets.mfaEnrolledCount).toBe(3);
     expect(roleBody.facets.byRole).toEqual({
       org_admin: 1,
@@ -357,7 +357,7 @@ describe('Directory Facets, New Sort Orders, RBAC Scope Clamping & Inherited Use
     expect(filteredBody.total).toBe(2);
     expect(filteredBody.facets.total).toBe(9);
     expect(filteredBody.facets.conflictCount).toBe(2);
-    expect(filteredBody.facets.customCapCount).toBe(3);
+    expect(filteredBody.facets.customCapCount).toBe(2);
     expect(filteredBody.facets.byBu?.length).toBe(2);
 
     // 3. offboarded_desc ordering: offboarded/suspended first ordered by offboarded_at DESC NULLS LAST, then display_name ASC
@@ -416,8 +416,8 @@ describe('Directory Facets, New Sort Orders, RBAC Scope Clamping & Inherited Use
     expect(buAdminBody.facets.suspended).toBe(1);
     expect(buAdminBody.facets.offboarded).toBe(1);
     expect(buAdminBody.facets.conflictCount).toBe(1);
-    // Engineering BU has orgAdmin (bootstrap custom) + devCustomConflict
-    expect(buAdminBody.facets.customCapCount).toBe(2);
+    // Engineering BU has devCustomConflict (orgAdmin inherits the daily-only starter default)
+    expect(buAdminBody.facets.customCapCount).toBe(1);
     expect(buAdminBody.facets.mfaEnrolledCount).toBe(2);
     expect(buAdminBody.facets.byBu).toEqual([
       { buId: buEng.buId, buName: 'Engineering', activeCount: 4, totalCount: 6 },

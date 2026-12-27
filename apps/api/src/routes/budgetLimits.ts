@@ -1,18 +1,30 @@
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import {
   UpdateBudgetLimitsSchema,
   UpdateDeveloperAllowanceDefaultsSchema,
+  formatBlockReason,
+  microUsdToUsd,
   resolveEffectiveMemberAllowance,
   type BudgetLimitCounts,
   type BudgetLimitRule,
   type BudgetLimitsResponse,
   type BudgetPolicy,
+  type BudgetStatus,
   type DeveloperAllowanceDefaultsResponse,
   type DeveloperAllowanceOverrideScope,
+  type EnforcementScope,
+  type FinOpsEvent,
+  type LiveCapPoolEntry,
+  type LiveCapStatusResponse,
+  type LiveCapUserEntry,
+  type ScopeBudgetMetrics,
+  type TopUpRequest,
   type UpdateBudgetLimitsResponse,
   type UpdateDeveloperAllowanceDefaultsResponse,
   type User,
 } from '@agy/shared';
+import type { ScopeAggregate } from '../db/repository.js';
 import {
   getPeriodKeys,
   normalizeBillingCycleStartDay,
@@ -25,11 +37,13 @@ import {
 } from '../services/memberAllowanceSync.js';
 import {
   buildMetrics,
+  computeEffectiveUserStatus,
   getAuthenticatedUser,
   makeFallbackPolicy,
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
+  resolveReportScope,
   type AppServices,
 } from './context.js';
 
@@ -471,6 +485,510 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
       preservedCustomCount: syncResult.preservedCustomCount,
       preservedLowerOverrideCount: syncResult.preservedLowerOverrideCount,
       sampleUsers: syncResult.sampleUsers,
+    };
+    return response;
+  });
+
+  const CapStatusQuerySchema = z.object({
+    scopeType: z.enum(['org', 'bu', 'team', 'user']).optional(),
+    scopeId: z.string().trim().min(1).max(128).optional(),
+    includeHealthy: z
+      .union([z.boolean(), z.string()])
+      .transform((v) => v === true || v === 'true' || v === '1')
+      .optional()
+      .default(false),
+    limit: z.coerce.number().int().min(1).max(500).optional().default(100),
+  });
+
+  const STATUS_SEVERITY_RANK: Record<BudgetStatus, number> = {
+    blocked: 3,
+    downgraded: 2,
+    alert: 1,
+    healthy: 0,
+  };
+
+  function mergeScopeAgg(
+    sqlAgg: ScopeAggregate | undefined,
+    bqAgg: ScopeAggregate | undefined,
+    redisMicro: number,
+  ): ScopeAggregate | undefined {
+    const spendMicroUsd = Math.max(
+      sqlAgg?.spendMicroUsd ?? 0,
+      bqAgg?.spendMicroUsd ?? 0,
+      redisMicro,
+    );
+    const requestCount = Math.max(sqlAgg?.requestCount ?? 0, bqAgg?.requestCount ?? 0);
+    const downgradedCount = Math.max(sqlAgg?.downgradedCount ?? 0, bqAgg?.downgradedCount ?? 0);
+    const blockedCount = Math.max(sqlAgg?.blockedCount ?? 0, bqAgg?.blockedCount ?? 0);
+    if (
+      !sqlAgg &&
+      !bqAgg &&
+      spendMicroUsd <= 0 &&
+      requestCount <= 0 &&
+      downgradedCount <= 0 &&
+      blockedCount <= 0
+    ) {
+      return undefined;
+    }
+    return { spendMicroUsd, requestCount, downgradedCount, blockedCount };
+  }
+
+  // Live budget cap & active block monitor merging Redis daily/inflight counters,
+  // SQL/BigQuery rollups, last-24h blocked events, and pending top-up requests.
+  app.get('/api/v1/budgets/cap-status', async (req, reply) => {
+    const query = parseOrReply(CapStatusQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+
+    const authUser = getAuthenticatedUser(req);
+    const now = new Date();
+    const [orgs, bus, teams, allActiveUsers, policies, opsSettings] = await Promise.all([
+      services.repo.listOrganizations(),
+      services.repo.listBusinessUnits(),
+      services.repo.listTeams(),
+      services.repo.listUsers({ status: 'active' }),
+      services.repo.listBudgetPolicies(),
+      services.repo.getOpsSettings(),
+    ]);
+
+    const teamBuById = new Map(teams.map((t) => [t.teamId, t.buId]));
+    const userById = new Map(allActiveUsers.map((u) => [u.userId, u]));
+    const scopeRes = resolveReportScope(
+      { scopeType: query.scopeType, scopeId: query.scopeId },
+      authUser,
+      {
+        teamBuId: (teamId) => teamBuById.get(teamId),
+        person: (userId) => {
+          const u = userById.get(userId);
+          return u ? { teamId: u.teamId, buId: u.buId } : undefined;
+        },
+        defaultScopeId: (st) => {
+          if (st === 'bu') return authUser?.buId || bus[0]?.buId || '';
+          if (st === 'team') return authUser?.teamId || teams[0]?.teamId || '';
+          if (st === 'user') return authUser?.userId || allActiveUsers[0]?.userId || '';
+          return orgs[0]?.orgId || '';
+        },
+      },
+      { widerThanTeam: 'narrow' },
+    );
+    if (!scopeRes.allowed) {
+      return reply.code(403).send({ error: scopeRes.error, code: scopeRes.code });
+    }
+
+    const visibleUsers = allActiveUsers.filter((u) => {
+      if (scopeRes.scopeType === 'user') return u.userId === scopeRes.scopeId;
+      if (scopeRes.scopeType === 'team') return u.teamId === scopeRes.scopeId;
+      if (scopeRes.scopeType === 'bu') return u.buId === scopeRes.scopeId;
+      return !scopeRes.scopeId || u.orgId === scopeRes.scopeId;
+    });
+
+    const visibleTeams = teams.filter((t) => {
+      if (scopeRes.scopeType === 'user') {
+        const u = userById.get(scopeRes.scopeId);
+        return Boolean(u && t.teamId === u.teamId);
+      }
+      if (scopeRes.scopeType === 'team') return t.teamId === scopeRes.scopeId;
+      if (scopeRes.scopeType === 'bu') return t.buId === scopeRes.scopeId;
+      return !scopeRes.scopeId || t.orgId === scopeRes.scopeId;
+    });
+
+    const visibleBus = bus.filter((b) => {
+      if (scopeRes.scopeType === 'team' || scopeRes.scopeType === 'user') return false;
+      if (scopeRes.scopeType === 'bu') return b.buId === scopeRes.scopeId;
+      return !scopeRes.scopeId || b.orgId === scopeRes.scopeId;
+    });
+
+    const visibleOrgs = orgs.filter((o) => {
+      if (scopeRes.scopeType !== 'org') return false;
+      return !scopeRes.scopeId || o.orgId === scopeRes.scopeId;
+    });
+
+    const ancestorOrgIds = Array.from(
+      new Set([
+        ...visibleOrgs.map((o) => o.orgId),
+        ...visibleBus.map((b) => b.orgId),
+        ...visibleTeams.map((t) => t.orgId),
+        ...visibleUsers.map((u) => u.orgId),
+      ]),
+    );
+    const ancestorBuIds = Array.from(
+      new Set([
+        ...visibleBus.map((b) => b.buId),
+        ...visibleTeams.map((t) => t.buId),
+        ...visibleUsers.map((u) => u.buId),
+      ]),
+    );
+    const ancestorTeamIds = Array.from(
+      new Set([...visibleTeams.map((t) => t.teamId), ...visibleUsers.map((u) => u.teamId)]),
+    );
+    const visibleUserIds = visibleUsers.map((u) => u.userId);
+
+    const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+    const since24hIso = new Date(now.getTime() - 24 * 3_600_000).toISOString();
+
+    const finopsBlockFilter = {
+      sinceIso: since24hIso,
+      budgetAction: 'BLOCK' as const,
+      limit: 500,
+      ...(scopeRes.scopeType === 'bu' ? { buId: scopeRes.scopeId } : {}),
+      ...(scopeRes.scopeType === 'team' ? { teamId: scopeRes.scopeId } : {}),
+      ...(scopeRes.scopeType === 'user' ? { userId: scopeRes.scopeId } : {}),
+    };
+
+    const [sqlRollup, bqRollup, redisSnap, sqlBlocksRes, bqBlocksRes, pendingTopupsRaw] =
+      await Promise.all([
+        services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+        services.bqTelemetry.isFinOpsEnabled
+          ? services.bqTelemetry
+              .getScopeSpendSummary({ monthStartIso, dayStartIso })
+              .catch(() => null)
+          : Promise.resolve(null),
+        services.budgetEngine.getLiveRedisSpendSnapshot(
+          {
+            orgIds: ancestorOrgIds,
+            buIds: ancestorBuIds,
+            teamIds: ancestorTeamIds,
+            userIds: visibleUserIds,
+          },
+          now,
+        ),
+        services.repo.listFinOpsEvents(finopsBlockFilter).catch(() => ({ events: [], total: 0 })),
+        services.bqTelemetry.isFinOpsEnabled
+          ? services.bqTelemetry
+              .listFinOpsEvents(finopsBlockFilter)
+              .catch(() => ({ events: [], total: 0 }))
+          : Promise.resolve({ events: [] as FinOpsEvent[], total: 0 }),
+        services.repo.listTopUpRequests({ status: 'pending', limit: 500 }).catch(() => [] as TopUpRequest[]),
+      ]);
+
+    const localInflightMicroUsd = (scope: EnforcementScope, scopeId: string): number =>
+      services.budgetEngine.getLocalInflightMicroUsd(
+        scope,
+        scopeId,
+        now,
+        billingCycleStartDay,
+        timeZone,
+      );
+
+    const orgById = new Map(orgs.map((o) => [o.orgId, o]));
+    const buById = new Map(bus.map((b) => [b.buId, b]));
+    const teamById = new Map(teams.map((t) => [t.teamId, t]));
+    const policyByKey = new Map(policies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
+    const getPolicy = (scopeType: 'org' | 'bu' | 'team' | 'user', scopeId: string): BudgetPolicy =>
+      policyByKey.get(`${scopeType}:${scopeId}`) ?? makeFallbackPolicy(scopeType, scopeId);
+
+    const orgMetricsById = new Map<string, ScopeBudgetMetrics>();
+    for (const orgId of ancestorOrgIds) {
+      orgMetricsById.set(
+        orgId,
+        buildMetrics({
+          policy: getPolicy('org', orgId),
+          agg: mergeScopeAgg(
+            sqlRollup.monthlyByOrg.get(orgId),
+            bqRollup?.monthlyByOrg.get(orgId),
+            redisSnap.monthlyByOrg.get(orgId) ?? 0,
+          ),
+          dailyMicroUsd: 0,
+          inflightMicroUsd: Math.max(
+            localInflightMicroUsd('org_monthly', orgId),
+            redisSnap.inflightMonthlyByOrg.get(orgId) ?? 0,
+          ),
+          now,
+        }),
+      );
+    }
+
+    const buMetricsById = new Map<string, ScopeBudgetMetrics>();
+    for (const buId of ancestorBuIds) {
+      buMetricsById.set(
+        buId,
+        buildMetrics({
+          policy: getPolicy('bu', buId),
+          agg: mergeScopeAgg(
+            sqlRollup.monthlyByBu.get(buId),
+            bqRollup?.monthlyByBu.get(buId),
+            redisSnap.monthlyByBu.get(buId) ?? 0,
+          ),
+          dailyMicroUsd: 0,
+          inflightMicroUsd: Math.max(
+            localInflightMicroUsd('bu_monthly', buId),
+            redisSnap.inflightMonthlyByBu.get(buId) ?? 0,
+          ),
+          now,
+        }),
+      );
+    }
+
+    const teamMetricsById = new Map<string, ScopeBudgetMetrics>();
+    for (const teamId of ancestorTeamIds) {
+      teamMetricsById.set(
+        teamId,
+        buildMetrics({
+          policy: getPolicy('team', teamId),
+          agg: mergeScopeAgg(
+            sqlRollup.monthlyByTeam.get(teamId),
+            bqRollup?.monthlyByTeam.get(teamId),
+            redisSnap.monthlyByTeam.get(teamId) ?? 0,
+          ),
+          dailyMicroUsd: 0,
+          inflightMicroUsd: Math.max(
+            localInflightMicroUsd('team_monthly', teamId),
+            redisSnap.inflightMonthlyByTeam.get(teamId) ?? 0,
+          ),
+          now,
+        }),
+      );
+    }
+
+    // Latest blocked event per user in the last 24h (merged across SQL + BigQuery)
+    const lastBlockByUser = new Map<string, FinOpsEvent>();
+    for (const ev of [...sqlBlocksRes.events, ...bqBlocksRes.events]) {
+      if (!ev.userId) continue;
+      const prev = lastBlockByUser.get(ev.userId);
+      if (!prev || Date.parse(ev.eventTs) > Date.parse(prev.eventTs)) {
+        lastBlockByUser.set(ev.userId, ev);
+      }
+    }
+
+    // Scope-filtered pending top-up requests indexed by scopeType:scopeId
+    const visibleUserIdSet = new Set(visibleUserIds);
+    const visibleTeamIdSet = new Set(visibleTeams.map((t) => t.teamId));
+    const visibleBuIdSet = new Set(visibleBus.map((b) => b.buId));
+    const visiblePendingRequests = pendingTopupsRaw.filter((r) => {
+      if (r.scopeType === 'user') return visibleUserIdSet.has(r.scopeId);
+      if (r.scopeType === 'team') return visibleTeamIdSet.has(r.scopeId);
+      if (r.scopeType === 'bu') return visibleBuIdSet.has(r.scopeId);
+      return false;
+    });
+    const pendingByScopeKey = new Map<string, TopUpRequest>();
+    for (const r of visiblePendingRequests) {
+      const k = `${r.scopeType}:${r.scopeId}`;
+      const existing = pendingByScopeKey.get(k);
+      if (!existing || Date.parse(r.createdAt) > Date.parse(existing.createdAt)) {
+        pendingByScopeKey.set(k, r);
+      }
+    }
+
+    // Count active users under each pool
+    const userCountByOrg = new Map<string, number>();
+    const userCountByBu = new Map<string, number>();
+    const userCountByTeam = new Map<string, number>();
+    for (const u of visibleUsers) {
+      userCountByOrg.set(u.orgId, (userCountByOrg.get(u.orgId) ?? 0) + 1);
+      userCountByBu.set(u.buId, (userCountByBu.get(u.buId) ?? 0) + 1);
+      userCountByTeam.set(u.teamId, (userCountByTeam.get(u.teamId) ?? 0) + 1);
+    }
+
+    const pools: LiveCapPoolEntry[] = [];
+    const pushPoolIfConstrained = (
+      scopeType: 'org' | 'bu' | 'team',
+      scopeId: string,
+      scopeName: string,
+      parentName: string | null,
+      metrics: ScopeBudgetMetrics | undefined,
+      affectedUserCount: number,
+    ) => {
+      if (!metrics) return;
+      if (!query.includeHealthy && metrics.status === 'healthy') return;
+      const pending = pendingByScopeKey.get(`${scopeType}:${scopeId}`);
+      pools.push({
+        scopeType,
+        scopeId,
+        scopeName,
+        parentName,
+        status: metrics.status,
+        monthlySpendUsd: metrics.monthlySpendUsd,
+        inflightUsd: metrics.inflightUsd,
+        effectiveLimitUsd: metrics.effectiveLimitUsd,
+        monthlyUncapped: Boolean(metrics.monthlyUncapped),
+        utilizationPct: metrics.utilizationPct,
+        activeTopupUsd: metrics.activeTopupUsd,
+        topupExpiresAt: metrics.topupExpiresAt,
+        affectedUserCount,
+        pendingRequestId: pending?.requestId ?? null,
+        pendingRequestedUsd: pending?.requestedUsd ?? null,
+      });
+    };
+
+    for (const o of visibleOrgs) {
+      pushPoolIfConstrained(
+        'org',
+        o.orgId,
+        o.name,
+        null,
+        orgMetricsById.get(o.orgId),
+        userCountByOrg.get(o.orgId) ?? 0,
+      );
+    }
+    for (const b of visibleBus) {
+      pushPoolIfConstrained(
+        'bu',
+        b.buId,
+        b.name,
+        orgById.get(b.orgId)?.name ?? null,
+        buMetricsById.get(b.buId),
+        userCountByBu.get(b.buId) ?? 0,
+      );
+    }
+    for (const t of visibleTeams) {
+      pushPoolIfConstrained(
+        'team',
+        t.teamId,
+        t.name,
+        buById.get(t.buId)?.name ?? null,
+        teamMetricsById.get(t.teamId),
+        userCountByTeam.get(t.teamId) ?? 0,
+      );
+    }
+
+    pools.sort((a, b) => {
+      const sev = STATUS_SEVERITY_RANK[b.status] - STATUS_SEVERITY_RANK[a.status];
+      if (sev !== 0) return sev;
+      if (b.utilizationPct !== a.utilizationPct) return b.utilizationPct - a.utilizationPct;
+      if (b.monthlySpendUsd !== a.monthlySpendUsd) return b.monthlySpendUsd - a.monthlySpendUsd;
+      return a.scopeName.localeCompare(b.scopeName);
+    });
+
+    let blockedUsers = 0;
+    let downgradedUsers = 0;
+    let nearCapUsers = 0;
+    const users: LiveCapUserEntry[] = [];
+
+    for (const u of visibleUsers) {
+      const settledDailyMicro = Math.max(
+        sqlRollup.dailyByUser.get(u.userId) ?? 0,
+        bqRollup?.dailyByUser.get(u.userId) ?? 0,
+        redisSnap.dailyByUser.get(u.userId) ?? 0,
+      );
+      const dailyInflightMicro = Math.max(
+        localInflightMicroUsd('user_daily', u.userId),
+        redisSnap.inflightDailyByUser.get(u.userId) ?? 0,
+      );
+      const effectiveDailyMicro = settledDailyMicro + dailyInflightMicro;
+      const metrics = buildMetrics({
+        policy: getPolicy('user', u.userId),
+        agg: mergeScopeAgg(
+          sqlRollup.monthlyByUser.get(u.userId),
+          bqRollup?.monthlyByUser.get(u.userId),
+          redisSnap.monthlyByUser.get(u.userId) ?? 0,
+        ),
+        dailyMicroUsd: effectiveDailyMicro,
+        inflightMicroUsd: Math.max(
+          localInflightMicroUsd('user_monthly', u.userId),
+          redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+        ),
+        now,
+      });
+
+      const { effectiveStatus, limitingScope } = computeEffectiveUserStatus({
+        userMetrics: metrics,
+        teamMetrics: teamMetricsById.get(u.teamId),
+        buMetrics: buMetricsById.get(u.buId),
+        orgMetrics: orgMetricsById.get(u.orgId),
+      });
+
+      if (effectiveStatus === 'blocked') blockedUsers += 1;
+      else if (effectiveStatus === 'downgraded') downgradedUsers += 1;
+      else if (effectiveStatus === 'alert') nearCapUsers += 1;
+
+      const lastBlock = lastBlockByUser.get(u.userId);
+      if (!query.includeHealthy && effectiveStatus === 'healthy' && !lastBlock) {
+        continue;
+      }
+
+      let lastBlockCategory: LiveCapUserEntry['lastBlockCategory'] = null;
+      let lastBlockReason: string | null = null;
+      let lastBlockErrorCode: string | null = null;
+      let lastBlockScope: string | null = null;
+      let lastBlockAt: string | null = null;
+
+      if (lastBlock) {
+        lastBlockAt = lastBlock.eventTs;
+        lastBlockErrorCode = lastBlock.errorCode?.trim() || null;
+        lastBlockScope = lastBlock.triggeredScope?.trim() || null;
+        const formatted = formatBlockReason({
+          errorCode: lastBlockErrorCode,
+          triggeredScope: lastBlockScope,
+          httpStatus: lastBlock.httpStatus,
+          budgetAction: lastBlock.budgetAction,
+        });
+        lastBlockCategory = formatted.category;
+        lastBlockReason = formatted.label;
+      } else if (effectiveStatus === 'blocked' && limitingScope) {
+        const formatted = formatBlockReason({
+          errorCode: 'BUDGET_EXCEEDED',
+          triggeredScope: limitingScope,
+          httpStatus: 429,
+          budgetAction: 'BLOCK',
+        });
+        lastBlockScope = limitingScope;
+        lastBlockCategory = formatted.category;
+        lastBlockReason = formatted.label;
+      }
+
+      const pending = pendingByScopeKey.get(`user:${u.userId}`);
+      users.push({
+        userId: u.userId,
+        email: u.email,
+        displayName: u.displayName,
+        role: u.role,
+        buId: u.buId,
+        buName: buById.get(u.buId)?.name ?? u.buId,
+        teamId: u.teamId,
+        teamName: teamById.get(u.teamId)?.name ?? u.teamId,
+        status: metrics.status,
+        effectiveStatus,
+        limitingScope,
+        dailySpendUsd: microUsdToUsd(settledDailyMicro),
+        dailyInflightUsd: microUsdToUsd(dailyInflightMicro),
+        dailyLimitUsd: metrics.dailyLimitUsd,
+        dailyUtilizationPct: metrics.dailyUtilizationPct,
+        monthlySpendUsd: metrics.monthlySpendUsd,
+        monthlyLimitUsd: metrics.effectiveLimitUsd,
+        monthlyUncapped: Boolean(metrics.monthlyUncapped),
+        monthlyUtilizationPct: metrics.utilizationPct,
+        activeTopupUsd: metrics.activeTopupUsd,
+        topupExpiresAt: metrics.topupExpiresAt,
+        lastBlockAt,
+        lastBlockErrorCode,
+        lastBlockScope,
+        lastBlockCategory,
+        lastBlockReason,
+        pendingRequestId: pending?.requestId ?? null,
+        pendingRequestedUsd: pending?.requestedUsd ?? null,
+      });
+    }
+
+    users.sort((a, b) => {
+      const sev =
+        STATUS_SEVERITY_RANK[b.effectiveStatus] - STATUS_SEVERITY_RANK[a.effectiveStatus];
+      if (sev !== 0) return sev;
+      const aDaily = a.dailyUtilizationPct ?? -1;
+      const bDaily = b.dailyUtilizationPct ?? -1;
+      if (bDaily !== aDaily) return bDaily - aDaily;
+      if (b.monthlyUtilizationPct !== a.monthlyUtilizationPct) {
+        return b.monthlyUtilizationPct - a.monthlyUtilizationPct;
+      }
+      const aBlockMs = a.lastBlockAt ? Date.parse(a.lastBlockAt) : 0;
+      const bBlockMs = b.lastBlockAt ? Date.parse(b.lastBlockAt) : 0;
+      if (bBlockMs !== aBlockMs) return bBlockMs - aBlockMs;
+      if (b.dailySpendUsd !== a.dailySpendUsd) return b.dailySpendUsd - a.dailySpendUsd;
+      return a.displayName.localeCompare(b.displayName);
+    });
+
+    const response: LiveCapStatusResponse = {
+      updatedAt: now.toISOString(),
+      counts: {
+        blockedUsers,
+        downgradedUsers,
+        nearCapUsers,
+        constrainedPools: pools.filter((p) => p.status !== 'healthy').length,
+        pendingRequests: visiblePendingRequests.length,
+        totalActiveUsers: visibleUsers.length,
+      },
+      users: users.slice(0, query.limit),
+      pools,
     };
     return response;
   });

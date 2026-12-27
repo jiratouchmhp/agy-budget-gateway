@@ -2,6 +2,9 @@
 
 const crypto = require('node:crypto');
 const {
+  formatBlockReason,
+} = require('./usageTracker');
+const {
   escapeHtml,
   formatModelDisplay,
   formatToolCategoryLabel,
@@ -46,7 +49,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.2.1';
+let DEFAULT_EXTENSION_VERSION = '1.2.2';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -622,18 +625,46 @@ function mergeRecentCalls(snapshot, limit = 12) {
       ? snapshot.cloud.recentRequests
       : [];
 
-  const seenReqIds = new Set();
-  const seenTraceIds = new Set();
+  const seenByReqId = new Map();
+  const seenByTraceId = new Map();
   const merged = [];
+
+  const backfillCallFields = (existing, raw) => {
+    if (!existing || !raw || typeof raw !== 'object') return;
+    if (!existing.errorCode && typeof raw.errorCode === 'string' && raw.errorCode.trim()) {
+      existing.errorCode = raw.errorCode.trim();
+    }
+    if (!existing.triggeredScope && typeof raw.triggeredScope === 'string' && raw.triggeredScope.trim()) {
+      existing.triggeredScope = raw.triggeredScope.trim();
+    }
+    if (!existing.blockCategory && typeof raw.blockCategory === 'string' && raw.blockCategory.trim()) {
+      existing.blockCategory = raw.blockCategory.trim().toLowerCase();
+    }
+    if (!existing.blockReasonLabel && typeof raw.blockReasonLabel === 'string' && raw.blockReasonLabel.trim()) {
+      existing.blockReasonLabel = raw.blockReasonLabel.trim();
+    }
+    if (
+      existing.retryAfterSec === null &&
+      typeof raw.retryAfterSec === 'number' &&
+      Number.isFinite(raw.retryAfterSec) &&
+      raw.retryAfterSec > 0
+    ) {
+      existing.retryAfterSec = Math.ceil(raw.retryAfterSec);
+    }
+  };
 
   const addCall = (raw, source) => {
     if (!raw || typeof raw !== 'object') return;
     const reqId = typeof raw.requestId === 'string' && raw.requestId.trim() ? raw.requestId.trim() : '';
     const traceId = typeof raw.traceId === 'string' && raw.traceId.trim() ? raw.traceId.trim() : '';
-    if (reqId && seenReqIds.has(reqId)) return;
-    if (traceId && seenTraceIds.has(traceId)) return;
-    if (reqId) seenReqIds.add(reqId);
-    if (traceId) seenTraceIds.add(traceId);
+    if (reqId && seenByReqId.has(reqId)) {
+      backfillCallFields(seenByReqId.get(reqId), raw);
+      return;
+    }
+    if (traceId && seenByTraceId.has(traceId)) {
+      backfillCallFields(seenByTraceId.get(traceId), raw);
+      return;
+    }
 
     const inputTokens = Math.max(0, Math.round(toSafeNumber(raw.inputTokens, 0)));
     const cachedInputTokens = Math.max(0, Math.round(toSafeNumber(raw.cachedInputTokens, 0)));
@@ -651,7 +682,7 @@ function mergeRecentCalls(snapshot, limit = 12) {
     const resolvedStatusCode =
       raw.statusCode !== undefined && raw.statusCode !== null ? raw.statusCode : raw.httpStatus;
 
-    merged.push({
+    const entry = {
       requestId: reqId || `${source}-${merged.length}`,
       timestamp: String(raw.timestamp || ''),
       tsMs: Number.isFinite(Date.parse(raw.timestamp)) ? Date.parse(raw.timestamp) : 0,
@@ -668,6 +699,26 @@ function mergeRecentCalls(snapshot, limit = 12) {
       provider:
         typeof raw.provider === 'string' && raw.provider.trim() ? raw.provider.trim() : null,
       budgetAction: String(raw.budgetAction || 'allowed').toLowerCase(),
+      errorCode:
+        typeof raw.errorCode === 'string' && raw.errorCode.trim() ? raw.errorCode.trim() : null,
+      triggeredScope:
+        typeof raw.triggeredScope === 'string' && raw.triggeredScope.trim()
+          ? raw.triggeredScope.trim()
+          : null,
+      blockCategory:
+        typeof raw.blockCategory === 'string' && raw.blockCategory.trim()
+          ? raw.blockCategory.trim().toLowerCase()
+          : null,
+      blockReasonLabel:
+        typeof raw.blockReasonLabel === 'string' && raw.blockReasonLabel.trim()
+          ? raw.blockReasonLabel.trim()
+          : null,
+      retryAfterSec:
+        typeof raw.retryAfterSec === 'number' &&
+        Number.isFinite(raw.retryAfterSec) &&
+        raw.retryAfterSec > 0
+          ? Math.ceil(raw.retryAfterSec)
+          : null,
       statusCode: Math.max(0, Math.round(toSafeNumber(resolvedStatusCode, 200))),
       inputTokens,
       cachedInputTokens,
@@ -679,7 +730,11 @@ function mergeRecentCalls(snapshot, limit = 12) {
       latencyMs: Math.max(0, Math.round(toSafeNumber(raw.latencyMs, 0))),
       tokensPerSec: Math.max(0, toSafeNumber(raw.tokensPerSec, 0)),
       source,
-    });
+    };
+
+    if (reqId) seenByReqId.set(reqId, entry);
+    if (traceId) seenByTraceId.set(traceId, entry);
+    merged.push(entry);
   };
 
   for (const r of cloudCalls) addCall(r, 'cloud');
@@ -1876,6 +1931,42 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       text-overflow: ellipsis;
     }
 
+    /* Compact Informational Month-to-Date Spend Strip (when no personal monthly cap) */
+    .mtd-info-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--agy-border);
+      background: var(--agy-surface-2);
+      font-size: 10.5px;
+      min-width: 0;
+    }
+    .mtd-info-left {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+    .mtd-info-label {
+      font-weight: 600;
+      color: var(--agy-fg);
+      white-space: nowrap;
+    }
+    .mtd-info-sub {
+      font-size: 9.5px;
+      white-space: nowrap;
+    }
+    .mtd-info-val {
+      font-weight: 600;
+      color: var(--agy-fg);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
     /* Quiet Non-Dollar Shared Guardrail Notice */
     .pool-notice {
       display: flex;
@@ -2324,14 +2415,54 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       padding: 1px 6px;
       border-radius: 999px;
       flex-shrink: 0;
+      max-width: 148px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .badge-downgrade {
+      background: rgba(217, 119, 6, 0.16);
+      color: var(--agy-amber-fg);
+    }
+    .badge-ratelimit {
       background: rgba(217, 119, 6, 0.16);
       color: var(--agy-amber-fg);
     }
     .badge-block {
       background: rgba(220, 38, 38, 0.16);
       color: var(--agy-red-fg);
+    }
+    .badge-system {
+      background: rgba(148, 163, 184, 0.18);
+      color: var(--agy-muted);
+    }
+    .call-reason {
+      font-size: 10px;
+      color: var(--agy-red-fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .call-reason-warn {
+      color: var(--agy-amber-fg);
+    }
+    .call-reason-muted {
+      color: var(--agy-muted);
+    }
+    .drawer-reason {
+      font-size: 10px;
+      line-height: 1.35;
+      padding: 5px 7px;
+      border-radius: 6px;
+      border: 1px solid rgba(220, 38, 38, 0.28);
+      background: rgba(220, 38, 38, 0.08);
+      color: var(--agy-red-fg);
+      word-break: break-word;
+    }
+    .drawer-reason-warn {
+      border-color: rgba(217, 119, 6, 0.30);
+      background: rgba(217, 119, 6, 0.08);
+      color: var(--agy-amber-fg);
     }
 
     .see-all-btn {
@@ -3237,11 +3368,29 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
 
     const donutHtml = renderTokenDonutSvg(metrics, addDonutSegmentClass);
 
-    // Personal Allowances Only (2-column grid: Today + This month — never Team/BU dollar gauges)
+    // Daily-First Personal Allowance: render Today's Daily Allowance gauge card +
+    // compact informational Month-to-date pill ("No personal monthly cap") unless an
+    // explicit personal monthly ceiling (uncapped === false) is configured.
     const limitObjs = [];
+    let mtdInfoSpendUsd = null;
     if (cloud && cloud.limits) {
-      for (const k of ['daily', 'monthly']) {
-        if (cloud.limits[k]) limitObjs.push(cloud.limits[k]);
+      const dailyLim = cloud.limits.daily || null;
+      const monthlyLim = cloud.limits.monthly || null;
+      if (dailyLim) {
+        limitObjs.push(dailyLim);
+      }
+      const hasExplicitMonthlyCap = Boolean(
+        monthlyLim &&
+          !monthlyLim.uncapped &&
+          monthlyLim.limitUsd !== null &&
+          monthlyLim.limitUsd !== undefined,
+      );
+      if (hasExplicitMonthlyCap) {
+        limitObjs.push(monthlyLim);
+      } else if (monthlyLim && typeof monthlyLim.spendUsd === 'number') {
+        mtdInfoSpendUsd = Math.max(0, monthlyLim.spendUsd);
+      } else if (cloud.windows && cloud.windows.month && typeof cloud.windows.month.spendUsd === 'number') {
+        mtdInfoSpendUsd = Math.max(0, cloud.windows.month.spendUsd);
       }
     } else if (
       local &&
@@ -3250,53 +3399,85 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     ) {
       if (typeof local.lastHeaderDailySpendUsd === 'number') {
         const dPct = typeof local.lastHeaderDailyPct === 'number' ? local.lastHeaderDailyPct : 0;
+        const explicitDailyLimit =
+          typeof local.lastHeaderDailyLimitUsd === 'number' && local.lastHeaderDailyLimitUsd > 0
+            ? local.lastHeaderDailyLimitUsd
+            : null;
+        const derivedDailyLimit =
+          explicitDailyLimit !== null
+            ? explicitDailyLimit
+            : dPct > 0
+              ? (local.lastHeaderDailySpendUsd / dPct) * 100
+              : null;
+        const effectiveDailyPct =
+          dPct > 0
+            ? dPct
+            : derivedDailyLimit && derivedDailyLimit > 0
+              ? (local.lastHeaderDailySpendUsd / derivedDailyLimit) * 100
+              : 0;
         limitObjs.push({
           scope: 'user_daily',
           label: 'Today',
           spendUsd: local.lastHeaderDailySpendUsd,
-          limitUsd: dPct > 0 ? (local.lastHeaderDailySpendUsd / dPct) * 100 : null,
-          uncapped: !(dPct > 0),
-          utilizationPct: dPct,
-          remainingPct: Math.max(0, 100 - dPct),
+          limitUsd: derivedDailyLimit,
+          uncapped: Boolean(local.lastHeaderDailyUncapped) || derivedDailyLimit === null,
+          utilizationPct: effectiveDailyPct,
+          remainingPct: Math.max(0, 100 - effectiveDailyPct),
           status:
-            dPct >= 100
+            effectiveDailyPct >= 100
               ? 'blocked'
-              : dPct >= 90
+              : effectiveDailyPct >= 90
                 ? 'downgraded'
-                : dPct >= 70
+                : effectiveDailyPct >= 70
                   ? 'warning'
                   : 'healthy',
         });
       }
       if (typeof local.lastHeaderSpendUsd === 'number') {
         const mPct = typeof local.lastHeaderPct === 'number' ? local.lastHeaderPct : 0;
-        const uncapped = local.lastHeaderLimitUsd === null;
-        limitObjs.push({
-          scope: 'user_monthly',
-          label: 'This month',
-          spendUsd: local.lastHeaderSpendUsd,
-          limitUsd: local.lastHeaderLimitUsd,
-          uncapped,
-          utilizationPct: mPct,
-          remainingPct: Math.max(0, 100 - mPct),
-          status:
-            mPct >= 100
-              ? 'blocked'
-              : mPct >= 90
-                ? 'downgraded'
-                : mPct >= 70
-                  ? 'warning'
-                  : 'healthy',
-        });
+        const uncapped = local.lastHeaderLimitUsd === null || !(local.lastHeaderLimitUsd > 0);
+        if (!uncapped) {
+          limitObjs.push({
+            scope: 'user_monthly',
+            label: 'This month',
+            spendUsd: local.lastHeaderSpendUsd,
+            limitUsd: local.lastHeaderLimitUsd,
+            uncapped: false,
+            utilizationPct: mPct,
+            remainingPct: Math.max(0, 100 - mPct),
+            status:
+              mPct >= 100
+                ? 'blocked'
+                : mPct >= 90
+                  ? 'downgraded'
+                  : mPct >= 70
+                    ? 'warning'
+                    : 'healthy',
+          });
+        } else {
+          mtdInfoSpendUsd = Math.max(0, local.lastHeaderSpendUsd);
+        }
       }
     }
+
+    const mtdInfoStripHtml =
+      mtdInfoSpendUsd !== null
+        ? `<div class="mtd-info-pill" data-mtd-info="true">
+            <div class="mtd-info-left">
+              <span class="mtd-info-label">This month:</span>
+              <span class="mtd-info-val mono">${escapeHtml(formatMoney(mtdInfoSpendUsd, currency))}</span>
+            </div>
+            <span class="mtd-info-sub muted">No personal monthly cap</span>
+          </div>`
+        : '';
 
     const budgetTilesHtml =
       limitObjs.length > 0
         ? `<div class="budget-grid${limitObjs.length === 1 ? ' single-col' : ''}">${limitObjs
             .map((lim, idx) => renderBudgetGaugeTile(lim, currency, nowMs, addGaugeRingClass, idx))
-            .join('')}</div>`
-        : '<div class="empty-hint">Personal allowances appear after your first sync.</div>';
+            .join('')}</div>${mtdInfoStripHtml}`
+        : mtdInfoStripHtml ||
+          '<div class="empty-hint">Personal allowance appears after your first sync.</div>';
 
     const sharedPoolNotice = resolveSharedPoolNotice(cloud);
     const sharedPoolNoticeHtml = renderSharedPoolNotice(sharedPoolNotice);
@@ -3327,8 +3508,14 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
 
     // Merged Recent Calls (up to 12)
     const recentCalls = mergeRecentCalls(snapshot, 12);
+    const isRejectedCall = (c) =>
+      c.budgetAction === 'blocked' ||
+      c.budgetAction === 'rate_limited' ||
+      c.budgetAction === 'policy_blocked' ||
+      Boolean(c.errorCode) ||
+      c.statusCode >= 400;
     const downgradedCount = recentCalls.filter((c) => c.budgetAction === 'downgraded').length;
-    const blockedCount = recentCalls.filter((c) => c.budgetAction === 'blocked').length;
+    const blockedCount = recentCalls.filter(isRejectedCall).length;
 
     // TAB 1: OVERVIEW — Models used, Top tools, Latest 4 calls
     const topModels = cloud && Array.isArray(cloud.topModels) ? cloud.topModels.slice(0, 6) : [];
@@ -3405,7 +3592,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
             .join('')
         : '<div class="empty-hint">No tool calls recorded yet.</div>';
 
-    // Helper for formatting a call's display model name & status marker
+    // Helper for formatting a call's display model name, honest block reason & status marker
     const formatCallRowData = (c) => {
       const servedDisp = formatModelDisplay(c.servedModel, {
         displayName: c.servedDisplayName,
@@ -3426,13 +3613,64 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       const effortHtml = servedDisp.effortLabel
         ? `<span class="pill-effort">${escapeHtml(servedDisp.effortLabel)}</span>`
         : '';
+
+      const rejected = isRejectedCall(c);
       let statusIndicatorHtml = '<span class="dot dot-ok" title="Allowed"></span>';
-      if (c.budgetAction === 'blocked') {
-        statusIndicatorHtml = '<span class="badge badge-block">Blocked</span>';
+      let blockInfo = null;
+      let metaHtml = `<div class="call-meta mono">${escapeHtml(`${formatTokensCompact(c.totalTokens)} · ${c.cachePct}% cache · ${formatMoney(c.costUsd, currency)}`)}</div>`;
+      let drawerReasonHtml = '';
+      let filterAction = c.budgetAction;
+
+      if (rejected) {
+        filterAction = 'blocked';
+        const formatted = formatBlockReason({
+          errorCode: c.errorCode,
+          blockCategory: c.blockCategory,
+          triggeredScope: c.triggeredScope,
+          httpStatus: c.statusCode,
+          budgetAction: c.budgetAction,
+          retryAfterSec: c.retryAfterSec,
+        });
+        const category = c.blockCategory || formatted.category;
+        const fullReason = c.blockReasonLabel || formatted.label;
+        const badgeLabel =
+          formatted.shortLabel && formatted.shortLabel !== 'Blocked'
+            ? formatted.shortLabel
+            : fullReason;
+        const badgeCls =
+          category === 'rate_limit'
+            ? 'badge badge-ratelimit'
+            : category === 'system'
+              ? 'badge badge-system'
+              : 'badge badge-block';
+        statusIndicatorHtml = `<span class="${badgeCls}" title="${escapeHtml(fullReason)}">${escapeHtml(badgeLabel)}</span>`;
+        blockInfo = { category, fullReason, badgeLabel };
+
+        const reasonCls =
+          category === 'rate_limit'
+            ? 'call-reason call-reason-warn'
+            : category === 'system'
+              ? 'call-reason call-reason-muted'
+              : 'call-reason';
+        const detailParts = [fullReason];
+        if (c.totalTokens > 0) {
+          detailParts.push(`${formatTokensCompact(c.totalTokens)} tok`);
+        }
+        if (c.costUsd > 0) {
+          detailParts.push(formatMoney(c.costUsd, currency));
+        }
+        metaHtml = `<div class="${reasonCls}" title="${escapeHtml(fullReason)}">${escapeHtml(detailParts.join(' · '))}</div>`;
+
+        const drawerCls =
+          category === 'rate_limit' ? 'drawer-reason drawer-reason-warn' : 'drawer-reason';
+        const codeSuffix = c.errorCode
+          ? ` <span class="mono muted">(${escapeHtml(c.errorCode)})</span>`
+          : '';
+        drawerReasonHtml = `<div class="${drawerCls}">${escapeHtml(fullReason)}${codeSuffix}</div>`;
       } else if (c.budgetAction === 'downgraded') {
         statusIndicatorHtml = '<span class="badge badge-downgrade">Downgraded</span>';
       }
-      const metaText = `${formatTokensCompact(c.totalTokens)} · ${c.cachePct}% cache · ${formatMoney(c.costUsd, currency)}`;
+
       const relTime = formatRelativeTime(c.timestamp, nowMs);
       return {
         servedDisp,
@@ -3440,7 +3678,10 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         swappedNoteHtml,
         effortHtml,
         statusIndicatorHtml,
-        metaText,
+        metaHtml,
+        drawerReasonHtml,
+        filterAction,
+        blockInfo,
         relTime,
       };
     };
@@ -3468,7 +3709,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
                         </div>
                       </div>
                       ${row.swappedNoteHtml}
-                      <div class="call-meta mono">${escapeHtml(row.metaText)}</div>
+                      ${row.metaHtml}
                     </div>
                   </div>
                 `;
@@ -3502,7 +3743,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
                 const latencyStr = c.latencyMs > 0 ? `${c.latencyMs}ms` : '—';
                 const speedStr = c.tokensPerSec > 0 ? `${Math.round(c.tokensPerSec)} tok/s` : '—';
                 return `
-                  <div class="call-card" data-call-action="${escapeHtml(c.budgetAction)}">
+                  <div class="call-card" data-call-action="${escapeHtml(row.filterAction)}">
                     <button type="button" class="call-summary" data-call-toggle aria-expanded="false">
                       <div class="call-icon-slot">${renderModelIconBadge(c.servedModel, row.servedDisp.provider, 14)}</div>
                       <div class="call-text">
@@ -3518,10 +3759,11 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
                           </div>
                         </div>
                         ${row.swappedNoteHtml}
-                        <div class="call-meta mono">${escapeHtml(row.metaText)}</div>
+                        ${row.metaHtml}
                       </div>
                     </button>
                     <div class="call-drawer is-hidden">
+                      ${row.drawerReasonHtml}
                       <div class="mini-anatomy-bar" aria-label="Call token split">
                         <div class="seg-cached ${wCache}" title="Cached"></div>
                         <div class="seg-input ${wIn}" title="Input"></div>
@@ -3705,9 +3947,9 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
           </div>
         </section>
 
-        <section class="card budget-card anim-rise d-1" aria-label="Personal allowances and daily spend">
+        <section class="card budget-card anim-rise d-1" aria-label="Personal allowance and daily spend">
           <div class="section-head">
-            <span>Personal allowances</span>
+            <span>Personal allowance</span>
             <span class="pill mono">${escapeHtml(currency.code || 'USD')}</span>
           </div>
           ${budgetTilesHtml}

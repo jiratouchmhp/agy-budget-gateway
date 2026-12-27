@@ -7,6 +7,7 @@ import {
   type User,
 } from '@agy/shared';
 import { readCallerBearer } from '../services/googleOidc.js';
+import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.js';
 import {
   evaluateCrossSourceOffboarding,
   isEmailDomainAllowedForSource,
@@ -309,17 +310,7 @@ async function ensureUserDefaultPolicyAndRedisSync(
 ): Promise<void> {
   const existingPolicy = await services.repo.getBudgetPolicy('user', user.userId);
   if (!existingPolicy) {
-    const opsSettings = await services.repo.getOpsSettings();
-    const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
-      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
-      dailyUsdLimit:
-        opsSettings.defaultUserDailyUsdLimit !== undefined
-          ? opsSettings.defaultUserDailyUsdLimit
-          : 25,
-      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: `scim:${source.sourceId}`,
-    });
-    await services.budgetEngine.syncPolicyToRedis(policy);
+    await applyInheritedAllowanceForUser(services, user, `scim:${source.sourceId}`);
   } else {
     await services.budgetEngine.syncPolicyToRedis(existingPolicy);
   }

@@ -1,7 +1,7 @@
 {
   "name": "agy-connect",
   "publisher": "antigravity-gateway",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "displayName": "Antigravity Connect",
   "icon": "assets/icon.png",
   "description": "Connect Antigravity IDE, VS Code, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
@@ -146,7 +146,7 @@
             "minimal"
           ],
           "default": "detailed",
-          "description": "Status bar usage display density: 'detailed' ($2.27/$200 (1.1%) · 72 tok/s), 'compact' ($2.27 (1.1%)), or 'minimal' (1.1%)."
+          "description": "Status bar usage display density: 'detailed' ($4.20/$25 (17%) · 72 tok/s), 'compact' ($4.20 (17%)), or 'minimal' (17%)."
         },
         "agyConnect.usageRefreshSeconds": {
           "type": "number",

@@ -33,6 +33,39 @@ export function usedPercent(n: { monthlySpendUsd: number; effectiveLimitUsd: num
   return n.effectiveLimitUsd > 0 ? (100 * n.monthlySpendUsd) / n.effectiveLimitUsd : n.utilizationPct;
 }
 
+/** Share of a person's daily allowance used today (treats $0 daily limit as 100% paused). */
+export function personalDailyPercent(n: {
+  dailySpendUsd: number;
+  dailyLimitUsd: number | null;
+  dailyUtilizationPct: number | null;
+}): number | null {
+  if (n.dailyLimitUsd === null || n.dailyLimitUsd === undefined) return null;
+  if (n.dailyLimitUsd <= 0) return 100;
+  const computed = (100 * n.dailySpendUsd) / n.dailyLimitUsd;
+  return Math.max(computed, n.dailyUtilizationPct ?? 0);
+}
+
+/**
+ * Primary personal utilization percent: prefers Today's spend vs Daily allowance,
+ * falling back to an explicit optional monthly personal ceiling only when no daily cap is set.
+ */
+export function personalCapPercent(n: {
+  dailySpendUsd: number;
+  dailyLimitUsd: number | null;
+  dailyUtilizationPct: number | null;
+  monthlySpendUsd: number;
+  effectiveLimitUsd: number;
+  monthlyUncapped?: boolean;
+  utilizationPct: number;
+  policy?: { monthlyUncapped?: boolean };
+}): number | null {
+  const dailyPct = personalDailyPercent(n);
+  if (dailyPct !== null) return dailyPct;
+  const uncapped = Boolean(n.monthlyUncapped || n.policy?.monthlyUncapped);
+  if (uncapped || n.effectiveLimitUsd <= 0) return null;
+  return usedPercent(n);
+}
+
 export function formatLeftMoney(
   spendUsd: number,
   limitUsd: number,

@@ -8,8 +8,28 @@ const day = (date: string) =>
 
 /** Facts the drawing already shows. The rest is listed under it. */
 const DRAWN: Record<InboxPicture['type'], readonly string[]> = {
-  budget: ['Monthly cap', 'Monthly limit', 'Spent this month', 'Likely at month end', 'Projected month end', 'Projected month-end'],
-  people: ['People affected', 'Users affected', 'Stopped at the cap', 'Limit reached', 'Moved to a cheaper model', 'Fallback model active', 'Downgraded', 'Past early warning', 'Near limit'],
+  budget: [
+    'Today',
+    'Daily allowance',
+    'Daily cap',
+    'Monthly cap',
+    'Monthly limit',
+    'Spent this month',
+    'Likely at month end',
+    'Projected month end',
+    'Projected month-end',
+  ],
+  people: [
+    'People affected',
+    'Users affected',
+    'Stopped at the cap',
+    'Limit reached',
+    'Moved to a cheaper model',
+    'Fallback model active',
+    'Downgraded',
+    'Past early warning',
+    'Near limit',
+  ],
   spike: ['Observed', 'Usual baseline', 'Daily baseline', 'Hourly threshold', 'Baseline', 'Difference'],
   findings: ['Occurrences (last 7 days)'],
   progress: ['Progress', 'Remaining'],
@@ -20,19 +40,29 @@ export function factsLeftToTell(detail: InboxItemDetail) {
   return detail.facts.filter((f) => !drawn.includes(f.label) && f.value !== detail.item.detail);
 }
 
+export function isDailyBudgetDetail(detail: InboxItemDetail): boolean {
+  if (detail.picture?.type === 'budget' && detail.picture.period) {
+    return detail.picture.period === 'daily';
+  }
+  const period = detail.targetPeriod ?? detail.item.targetPeriod;
+  if (period === 'daily') return true;
+  if (period === 'monthly') return false;
+  return detail.item.scopeType === 'user' && detail.picture?.type === 'budget';
+}
+
 function Titled({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <figure className="min-w-0">
-      <figcaption className="mb-1.5 text-small text-mid">{title}</figcaption>
+      <figcaption className="mb-1.5 text-small font-medium text-mid">{title}</figcaption>
       {children}
     </figure>
   );
 }
 
-function Drawing({ picture }: { picture: InboxPicture }) {
+function Drawing({ picture, isDaily }: { picture: InboxPicture; isDaily: boolean }) {
   switch (picture.type) {
     case 'budget':
-      return <BudgetGauge picture={picture} />;
+      return <BudgetGauge picture={picture} isDaily={isDaily} />;
     case 'people': {
       const parts = [
         { id: 'stopped', label: 'Limit reached', value: picture.stopped, color: 'var(--bad-fill)' },
@@ -55,8 +85,20 @@ function Drawing({ picture }: { picture: InboxPicture }) {
           <BarList
             label="Observed spend vs. baseline"
             items={[
-              { id: 'now', label: picture.perHour ? 'Observed hour' : 'Observed day', value: picture.observedUsd, display: formatMoney(picture.observedUsd), color: 'var(--hot-fill)' },
-              { id: 'usual', label: 'Baseline', value: picture.usualUsd, display: formatMoney(picture.usualUsd), color: 'var(--viz-0)' },
+              {
+                id: 'now',
+                label: picture.perHour ? 'Observed hour' : 'Observed day',
+                value: picture.observedUsd,
+                display: formatMoney(picture.observedUsd),
+                color: 'var(--hot-fill)',
+              },
+              {
+                id: 'usual',
+                label: 'Baseline',
+                value: picture.usualUsd,
+                display: formatMoney(picture.usualUsd),
+                color: 'var(--viz-0)',
+              },
             ]}
           />
         </Titled>
@@ -70,7 +112,15 @@ function Drawing({ picture }: { picture: InboxPicture }) {
       ];
       return (
         <Titled title="Flagged prompts (last 7 days)">
-          <ColumnChart label="Flagged prompts by day" x={picture.days.map((d) => day(d.date))} series={series} stacked track format={formatCount} height={164} />
+          <ColumnChart
+            label="Flagged prompts by day"
+            x={picture.days.map((d) => day(d.date))}
+            series={series}
+            stacked
+            track
+            format={formatCount}
+            height={164}
+          />
           <Legend className="mt-2" items={series} />
         </Titled>
       );
@@ -98,26 +148,45 @@ function Drawing({ picture }: { picture: InboxPicture }) {
   }
 }
 
-/** The drawing for this kind of item, its last 14 days, and the budget above it. */
+/** The drawing for this kind of item, its last 14 days (with daily cap line for daily allowances), and the parent pool. */
 export function ItemPicture({ detail }: { detail: InboxItemDetail }) {
   const { picture, daily } = detail;
-  const spent = daily.some((d) => d.usd > 0);
-  if (!picture && !spent) return null;
+  const isDaily = isDailyBudgetDetail(detail);
+  const dailyCapUsd = isDaily && picture?.type === 'budget' && picture.capUsd > 0 ? picture.capUsd : null;
+  const hasDailySpend = daily.some((d) => d.usd > 0);
+  const showDailyChart = daily.length > 0 && (hasDailySpend || dailyCapUsd !== null);
+
+  if (!picture && !showDailyChart) return null;
+
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-12 lg:max-xl:grid-cols-1">
         {picture ? (
-          <div className={spent ? 'min-w-0 sm:col-span-5 lg:max-xl:col-span-1' : 'min-w-0 sm:col-span-12 lg:max-xl:col-span-1'}>
-            <Drawing picture={picture} />
+          <div className={showDailyChart ? 'min-w-0 sm:col-span-5 lg:max-xl:col-span-1' : 'min-w-0 sm:col-span-12 lg:max-xl:col-span-1'}>
+            <Drawing picture={picture} isDaily={isDaily} />
           </div>
         ) : null}
-        {spent ? (
+        {showDailyChart ? (
           <div className={picture ? 'min-w-0 sm:col-span-7 lg:max-xl:col-span-1' : 'min-w-0 sm:col-span-12 lg:max-xl:col-span-1'}>
-            <Titled title="Last 14 days">
+            <Titled title={isDaily ? 'Daily burn (last 14 days)' : detail.dailyTitle ?? 'Last 14 days'}>
               <ColumnChart
-                label="Daily spend, last 14 days"
+                label={isDaily ? 'Daily spend against daily allowance, last 14 days' : 'Daily spend, last 14 days'}
                 x={daily.map((d) => day(d.date))}
-                series={[{ id: 'spend', label: 'Spend', values: daily.map((d) => d.usd), color: 'var(--viz-1)' }]}
+                series={[{ id: 'spend', label: 'Daily spend', values: daily.map((d) => d.usd), color: 'var(--viz-1)' }]}
+                referenceLine={
+                  dailyCapUsd !== null
+                    ? {
+                        value: dailyCapUsd,
+                        label: `Daily cap ${formatMoney(dailyCapUsd)}/d`,
+                        color: 'var(--hot-fill)',
+                      }
+                    : undefined
+                }
+                barColor={
+                  dailyCapUsd !== null
+                    ? (_idx, val) => (val >= dailyCapUsd ? 'var(--bad-fill)' : 'var(--viz-1)')
+                    : undefined
+                }
                 height={188}
               />
             </Titled>

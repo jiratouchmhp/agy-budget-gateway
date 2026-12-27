@@ -1,12 +1,15 @@
-import type { BudgetStatus, ScopeType, TopUpScopeType, UserRole } from '@agy/shared';
+import type { BudgetStatus, ScopeType, TopUpScopeType, TopUpTargetPeriod, UserRole } from '@agy/shared';
 
 /** What is known about a budget before extra is added to it. */
 export interface TopUpBudget {
   monthlySpendUsd?: number;
   effectiveLimitUsd?: number;
   monthlyUncapped?: boolean;
+  dailySpendUsd?: number;
+  dailyLimitUsd?: number | null;
   activeTopupUsd?: number;
   status?: BudgetStatus;
+  targetPeriod?: TopUpTargetPeriod;
 }
 
 export interface TopUpScopeOption extends TopUpBudget {
@@ -21,6 +24,8 @@ export interface TopUpDrawerTarget extends TopUpBudget {
   scopeType: ScopeType;
   scopeId: string;
   scopeName: string;
+  /** When true, renders the unified target picker inside TopUpDrawer (used from Top-up requests). */
+  allowScopePicker?: boolean;
   targetUserRole?: UserRole;
   requesterUserId?: string;
   availableScopes?: TopUpScopeOption[];

@@ -1473,7 +1473,9 @@ describe('PR #41 Stage 3 — Enriched Portal, Broker, Ops Health SLO & Internal 
     // Enroll a DPoP device for Alice and mint an ES256 broker access token
     const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
     const pubJwk = await exportJWK(publicKey);
-    const thumbprint = await env.services.brokerCrypto.computeJwkThumbprint(pubJwk);
+    const thumbprint = await env.services.brokerCrypto.computeJwkThumbprint(
+      pubJwk as Parameters<typeof env.services.brokerCrypto.computeJwkThumbprint>[0],
+    );
     const device = await env.repo.createEnrolledDevice({
       userId: env.alice.userId,
       deviceName: 'Alice MacBook',
@@ -1742,10 +1744,14 @@ describe('PR #41 Stage 3 — SQLite / PostgreSQL Schema-Index Parity & BigQuery 
         return [];
       },
       listModels: async () => [],
-      listOrganizations: async () => [{ orgId: 'o1', name: 'Org', costCenter: null, createdAt: NOW_ISO }],
-      listBusinessUnits: async () => [{ buId: 'b1', orgId: 'o1', name: 'BU1', costCenter: 'CC1', createdAt: NOW_ISO }],
+      listOrganizations: async () => [
+        { orgId: 'o1', name: 'Org', costCenter: null, active: true, createdAt: NOW_ISO, updatedAt: NOW_ISO },
+      ],
+      listBusinessUnits: async () => [
+        { buId: 'b1', orgId: 'o1', name: 'BU1', costCenter: 'CC1', buAdminEmail: null, active: true, createdAt: NOW_ISO, updatedAt: NOW_ISO },
+      ],
       listTeams: async () => [
-        { teamId: 't1', buId: 'b1', orgId: 'o1', name: 'Team1', managerEmail: 'm@example.com', litellmTeamId: null, active: true, expiresAt: null, createdAt: NOW_ISO },
+        { teamId: 't1', buId: 'b1', orgId: 'o1', name: 'Team1', managerEmail: 'm@example.com', litellmTeamId: null, active: true, expiresAt: null, createdAt: NOW_ISO, updatedAt: NOW_ISO },
       ],
       listBudgetPolicies: async () => [],
     };

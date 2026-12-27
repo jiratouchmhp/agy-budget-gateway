@@ -174,7 +174,7 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
     expect(mcpQuery!.sql).toContain('AS top_tools_arr');
     expect(mcpQuery!.sql).toContain('UNNEST(top_tools_arr)');
     expect(mcpQuery!.sql).not.toMatch(/UNNEST\s*\(\s*APPROX_TOP_COUNT/i);
-    expect(rollup.mcpServers[0]).toMatchObject({
+    expect(rollup!.mcpServers[0]).toMatchObject({
       mcpServer: 'github-mcp',
       topTools: ['search_code', 'get_pr'],
       invocations: 15,
@@ -344,7 +344,7 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
         service: 'litellm-gateway',
         startOffsetMs: 0,
         durationMs: 42,
-        status: 'OK',
+        status: 'ok',
         attributes: { 'http.status_code': 200 },
       },
     ]);
@@ -725,7 +725,7 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
     );
     const regSpy = vi
       .spyOn(built.services.litellmClient, 'registerModel')
-      .mockResolvedValueOnce({ litellmModelId: 're-registered-neon-id', modelName: 'gemini-4-neon' });
+      .mockResolvedValueOnce({ litellmModelId: 're-registered-neon-id', synced: true });
 
     const patchRes = await built.app.inject({
       method: 'PATCH',
@@ -1144,7 +1144,6 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
         scopeType: 'team',
         scopeId: SEED_TEAM_IDS.webChannels,
         requestedUsd: 500,
-        approvedUsd: 300,
         durationDays: 7,
         justification: `Web Channels burst ${i}`,
         status: 'approved',

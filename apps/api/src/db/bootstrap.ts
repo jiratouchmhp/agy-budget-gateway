@@ -58,7 +58,8 @@ export const DEFAULT_STARTER_BOOTSTRAP_CONFIG: BootstrapConfig = {
     },
   ],
   defaultUserPolicy: {
-    monthlyUsdLimit: 100,
+    monthlyUsdLimit: 0,
+    monthlyUncapped: true,
     dailyUsdLimit: 25,
     alertPct1: 70,
     alertPct2: 85,
@@ -431,6 +432,8 @@ export async function bootstrapProductionData(
         hardStopPct: starter.defaultUserPolicy.hardStopPct,
       };
 
+      const starterMonthlyUncapped = starter.defaultUserPolicy.monthlyUncapped !== false;
+
       if (await repo.isEmpty()) {
         await repo.createOrganization({
           orgId: starter.organization.orgId,
@@ -441,8 +444,10 @@ export async function bootstrapProductionData(
           monthlyUsdLimit: starter.organization.monthlyUsdLimit,
           dailyUsdLimit: null,
           defaultMemberDailyUsdLimit: starter.defaultUserPolicy.dailyUsdLimit ?? 25,
-          defaultMemberMonthlyUsdLimit: starter.defaultUserPolicy.monthlyUsdLimit ?? 100,
-          defaultMemberMonthlyUncapped: false,
+          defaultMemberMonthlyUsdLimit: starterMonthlyUncapped
+            ? 0
+            : starter.defaultUserPolicy.monthlyUsdLimit,
+          defaultMemberMonthlyUncapped: starterMonthlyUncapped,
           ...thresholds,
           downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
           updatedBy: 'system-bootstrap',
@@ -501,6 +506,7 @@ export async function bootstrapProductionData(
           teamId?: string;
           role: UserRole;
           monthlyUsdLimit: number;
+          monthlyUncapped: boolean;
           dailyUsdLimit: number | null;
         }
       >();
@@ -508,12 +514,21 @@ export async function bootstrapProductionData(
       for (const spec of starter.initialAdmins) {
         const email = spec.email.trim().toLowerCase();
         if (!email) continue;
+        const adminUncapped =
+          spec.monthlyUncapped !== undefined
+            ? spec.monthlyUncapped
+            : spec.monthlyUsdLimit !== undefined
+              ? false
+              : starterMonthlyUncapped;
         adminSpecs.set(email, {
           email,
           displayName: spec.displayName,
           teamId: spec.teamId,
           role: spec.role ?? 'org_admin',
-          monthlyUsdLimit: spec.monthlyUsdLimit ?? 200,
+          monthlyUsdLimit: adminUncapped
+            ? 0
+            : (spec.monthlyUsdLimit ?? starter.defaultUserPolicy.monthlyUsdLimit ?? 0),
+          monthlyUncapped: adminUncapped,
           dailyUsdLimit:
             spec.dailyUsdLimit !== undefined
               ? spec.dailyUsdLimit
@@ -529,7 +544,10 @@ export async function bootstrapProductionData(
               ? { displayName: 'Platform Admin' }
               : {}),
             role: 'org_admin',
-            monthlyUsdLimit: 200,
+            monthlyUsdLimit: starterMonthlyUncapped
+              ? 0
+              : (starter.defaultUserPolicy.monthlyUsdLimit ?? 0),
+            monthlyUncapped: starterMonthlyUncapped,
             dailyUsdLimit: starter.defaultUserPolicy.dailyUsdLimit ?? 25,
           });
         }
@@ -586,7 +604,9 @@ export async function bootstrapProductionData(
             Boolean(config.bootstrapAdminPassword.trim());
 
           const adminMatchesStarterDefault =
-            admin.monthlyUsdLimit === (starter.defaultUserPolicy.monthlyUsdLimit ?? 100) &&
+            admin.monthlyUncapped === starterMonthlyUncapped &&
+            (admin.monthlyUncapped ||
+              admin.monthlyUsdLimit === (starter.defaultUserPolicy.monthlyUsdLimit ?? 0)) &&
             (admin.dailyUsdLimit ?? null) === (starter.defaultUserPolicy.dailyUsdLimit ?? 25);
           const adminAllowanceSource = adminMatchesStarterDefault ? 'inherited' : 'custom';
 
@@ -605,6 +625,7 @@ export async function bootstrapProductionData(
             });
             await repo.upsertBudgetPolicy('user', user.userId, {
               monthlyUsdLimit: admin.monthlyUsdLimit,
+              monthlyUncapped: admin.monthlyUncapped,
               dailyUsdLimit: admin.dailyUsdLimit,
               allowanceSource: adminAllowanceSource,
               ...thresholds,
@@ -614,6 +635,7 @@ export async function bootstrapProductionData(
           } else if (!(await repo.getBudgetPolicy('user', user.userId))) {
             await repo.upsertBudgetPolicy('user', user.userId, {
               monthlyUsdLimit: admin.monthlyUsdLimit,
+              monthlyUncapped: admin.monthlyUncapped,
               dailyUsdLimit: admin.dailyUsdLimit,
               allowanceSource: adminAllowanceSource,
               ...thresholds,

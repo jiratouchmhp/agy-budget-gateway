@@ -28,6 +28,32 @@ export interface PortalDeepDiveCopy {
     findingOnTrack: string;
     findingUncapped: string;
     findingPeriodTotal: string;
+    dailyTitle: string;
+    dailyInfo: string;
+    dailyChartLabel: string;
+    dailyAllowanceStat: string;
+    dailyAvgStat: string;
+    peakDayStat: string;
+    dailyAllowanceLine: string;
+    dailyFindingWithin: string;
+    dailyFindingOver: string;
+    dailyFindingNoCap: string;
+  };
+  gauges: {
+    todayTitle: string;
+    monthInfoTitle: string;
+    infoOnlyBadge: string;
+    dailyBoostBadge: string;
+    resetsInPrefix: string;
+    dailyAvgLabel: string;
+    cacheSavingsLabel: string;
+    cacheHitLabel: string;
+    dailyOnlyNote: string;
+    monthlyCeilingLabel: string;
+    sharedPoolFallbackChip: string;
+    sharedPoolBlockedChip: string;
+    leftTodayLabel: string;
+    peakDayLabel: string;
   };
   efficiency: {
     title: string;
@@ -141,6 +167,32 @@ const EN_DEEP_DIVE: PortalDeepDiveCopy = {
     findingOnTrack: 'Spent **{spent}** of **{cap}** so far; on pace for **{end}** by month-end.',
     findingUncapped: 'Spent **{spent}** so far this month; on pace for **{end}** by month-end.',
     findingPeriodTotal: 'Cumulative spend of **{spent}** across **{period}**.',
+    dailyTitle: 'Daily spend vs. daily allowance',
+    dailyInfo: 'Tracks daily spend across the selected period against your daily allowance. Bars turn amber near your fallback threshold and red at your daily allowance.',
+    dailyChartLabel: 'Daily spend against daily allowance',
+    dailyAllowanceStat: 'Daily allowance',
+    dailyAvgStat: 'Daily average',
+    peakDayStat: 'Peak day',
+    dailyAllowanceLine: 'Daily allowance {cap}',
+    dailyFindingWithin: 'Spent **{spent}** across **{period}** — all active days stayed within your **{cap}/day** allowance.',
+    dailyFindingOver: 'Spent **{spent}** across **{period}** — **{over}** reached your **{cap}/day** allowance.',
+    dailyFindingNoCap: 'Spent **{spent}** across **{period}** (daily average **{avg}**).',
+  },
+  gauges: {
+    todayTitle: 'Today’s allowance',
+    monthInfoTitle: 'Spent this month',
+    infoOnlyBadge: 'Info only',
+    dailyBoostBadge: '+{amount}/d boost',
+    resetsInPrefix: 'Resets in {countdown} ({tz})',
+    dailyAvgLabel: 'Daily average',
+    cacheSavingsLabel: 'Cache savings',
+    cacheHitLabel: 'Cache hit rate',
+    dailyOnlyNote: 'Personal allowance resets daily — no separate monthly personal cap.',
+    monthlyCeilingLabel: 'Optional monthly ceiling',
+    sharedPoolFallbackChip: '{scope} pool in fallback',
+    sharedPoolBlockedChip: '{scope} pool reached',
+    leftTodayLabel: 'Left today',
+    peakDayLabel: 'Peak day',
   },
   efficiency: {
     title: 'Cache efficiency and work attribution',
@@ -254,6 +306,32 @@ const TH_DEEP_DIVE: PortalDeepDiveCopy = {
     findingOnTrack: 'ใช้ไปแล้ว **{spent}** จาก **{cap}** แนวโน้มสิ้นเดือนอยู่ที่ **{end}**',
     findingUncapped: 'ใช้ไปแล้ว **{spent}** ในเดือนนี้ แนวโน้มสิ้นเดือนอยู่ที่ **{end}**',
     findingPeriodTotal: 'ค่าใช้จ่ายสะสม **{spent}** ในช่วง **{period}**',
+    dailyTitle: 'ค่าใช้จ่ายรายวันเทียบวงเงินรายวัน',
+    dailyInfo: 'ติดตามค่าใช้จ่ายรายวันในช่วงเวลาที่เลือกเทียบกับวงเงินรายวันของคุณ แท่งกราฟจะเปลี่ยนเป็นสีส้มเมื่อใกล้เกณฑ์สลับโมเดลและสีแดงเมื่อครบวงเงิน',
+    dailyChartLabel: 'ค่าใช้จ่ายรายวันเทียบกับวงเงินรายวัน',
+    dailyAllowanceStat: 'วงเงินรายวัน',
+    dailyAvgStat: 'เฉลี่ยต่อวัน',
+    peakDayStat: 'วันสูงสุด',
+    dailyAllowanceLine: 'วงเงินรายวัน {cap}',
+    dailyFindingWithin: 'ใช้จ่ายรวม **{spent}** ในช่วง **{period}** — ทุกวันที่ใช้งานอยู่ในวงเงิน **{cap}/วัน**',
+    dailyFindingOver: 'ใช้จ่ายรวม **{spent}** ในช่วง **{period}** — มี **{over}** ที่แตะวงเงิน **{cap}/วัน**',
+    dailyFindingNoCap: 'ใช้จ่ายรวม **{spent}** ในช่วง **{period}** (เฉลี่ย **{avg}**/วัน)',
+  },
+  gauges: {
+    todayTitle: 'วงเงินวันนี้',
+    monthInfoTitle: 'ใช้จ่ายเดือนนี้',
+    infoOnlyBadge: 'ข้อมูลเท่านั้น',
+    dailyBoostBadge: 'เพิ่ม +{amount}/วัน',
+    resetsInPrefix: 'รีเซ็ตในอีก {countdown} ({tz})',
+    dailyAvgLabel: 'เฉลี่ยต่อวัน',
+    cacheSavingsLabel: 'ประหยัดจากแคช',
+    cacheHitLabel: 'อัตราใช้แคช',
+    dailyOnlyNote: 'วงเงินส่วนตัวรีเซ็ตทุกวัน — ไม่มีวงเงินส่วนตัวรายเดือนแยกต่างหาก',
+    monthlyCeilingLabel: 'เพดานรายเดือนเสริม',
+    sharedPoolFallbackChip: 'งบ{scope}สลับโมเดลสำรอง',
+    sharedPoolBlockedChip: 'งบ{scope}ครบวงเงินแล้ว',
+    leftTodayLabel: 'เหลือวันนี้',
+    peakDayLabel: 'วันสูงสุด',
   },
   efficiency: {
     title: 'ประสิทธิภาพแคชและแหล่งที่มาของงาน',

@@ -59,18 +59,23 @@ const {
 } = require('./loopbackProxy');
 const { createOutboundRequest } = require('./netTransport');
 const {
+  TRANSIENT_RATE_LIMIT_TTL_MS,
   ThresholdAlertEvaluator,
   computeAdaptivePollIntervalMs,
+  formatBlockReason,
+  isRateLimitBlock,
+  parseRetryAfterSeconds,
 } = require('./usageTracker');
 const {
   createUsageViewProvider,
+  formatResetCountdown,
   formatSharedPoolNoticeText,
   formatTokensCompact,
   openUsagePanel,
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.2.1';
+let PACKAGE_VERSION = '1.2.2';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -2423,7 +2428,8 @@ function formatCapShort(usd) {
 
 function formatPctShort(pct) {
   if (typeof pct !== 'number' || !Number.isFinite(pct)) return '';
-  return pct >= 100 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+  if (pct <= 0) return '0%';
+  return pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
 }
 
 /**
@@ -2557,28 +2563,114 @@ function formatStatusBarPresentation({
       };
     }
 
-    // Resolve authoritative + live header monthly spend & cap
-    const hdrSpend = local && typeof local.lastHeaderSpendUsd === 'number' ? local.lastHeaderSpendUsd : null;
-    const hdrLimit = local && typeof local.lastHeaderLimitUsd === 'number' ? local.lastHeaderLimitUsd : null;
-    const hdrPct = local && typeof local.lastHeaderPct === 'number' ? local.lastHeaderPct : null;
-    const hdrDailyPct =
-      local && typeof local.lastHeaderDailyPct === 'number' ? local.lastHeaderDailyPct : null;
+    // Determine freshness of authoritative cloud sync vs live local response headers so a
+    // fresher `/me/usage` sync supersedes any stale higher `local.lastHeaderSpendUsd` (e.g.
+    // after leaked inflight reservations settle) and clears stale `blocked` flags.
+    const cloudSyncedMs = (() => {
+      const a = snapshot && snapshot.lastCloudSyncAt ? Date.parse(snapshot.lastCloudSyncAt) : NaN;
+      if (Number.isFinite(a)) return a;
+      const b = cloud && cloud.syncedAt ? Date.parse(cloud.syncedAt) : NaN;
+      return Number.isFinite(b) ? b : null;
+    })();
+    const localCallMs =
+      local && local.lastCallAt && Number.isFinite(Date.parse(local.lastCallAt))
+        ? Date.parse(local.lastCallAt)
+        : null;
+    const localHeaderMs = (() => {
+      const rawTs = local ? local.lastHeaderAt || local.lastCallAt : null;
+      const parsed = rawTs ? Date.parse(rawTs) : NaN;
+      return Number.isFinite(parsed) ? parsed : null;
+    })();
+    const cloudIsFresherThanHeaders = Boolean(
+      cloud &&
+        cloudSyncedMs !== null &&
+        ((localHeaderMs !== null && cloudSyncedMs > localHeaderMs) ||
+          (localHeaderMs === null && Boolean(snapshot && snapshot.lastCloudSyncAt))),
+    );
 
-    const cloudSpend =
-      cloudMonthly && typeof cloudMonthly.spendUsd === 'number' ? cloudMonthly.spendUsd : null;
-    const spendUsd =
-      hdrSpend !== null && (cloudSpend === null || hdrSpend >= cloudSpend)
+    // Resolve Today's Daily Allowance (primary personal quota)
+    const hdrDailySpend =
+      !cloudIsFresherThanHeaders && local && typeof local.lastHeaderDailySpendUsd === 'number'
+        ? local.lastHeaderDailySpendUsd
+        : null;
+    const hdrDailyLimit =
+      !cloudIsFresherThanHeaders && local && typeof local.lastHeaderDailyLimitUsd === 'number'
+        ? local.lastHeaderDailyLimitUsd
+        : null;
+    const hdrDailyPct =
+      !cloudIsFresherThanHeaders && local && typeof local.lastHeaderDailyPct === 'number'
+        ? local.lastHeaderDailyPct
+        : null;
+    const cloudDailySpend =
+      cloudDaily && typeof cloudDaily.spendUsd === 'number' ? cloudDaily.spendUsd : null;
+
+    const dailySpendUsd =
+      hdrDailySpend !== null
+        ? hdrDailySpend
+        : cloudDailySpend !== null
+          ? cloudDailySpend
+          : null;
+    const dailyUncapped = cloudDaily
+      ? Boolean(cloudDaily.uncapped)
+      : local && local.lastHeaderDailyUncapped
+        ? true
+        : hdrDailyLimit !== null && hdrDailyLimit > 0
+          ? false
+          : !(hdrDailyPct !== null && hdrDailyPct > 0 && dailySpendUsd !== null && dailySpendUsd > 0);
+    const dailyLimitUsd = dailyUncapped
+      ? null
+      : hdrDailyLimit !== null && hdrDailyLimit > 0
+        ? hdrDailyLimit
+        : cloudDaily && typeof cloudDaily.limitUsd === 'number'
+          ? cloudDaily.limitUsd
+          : hdrDailyPct !== null && hdrDailyPct > 0 && dailySpendUsd !== null && dailySpendUsd > 0
+            ? Math.round((dailySpendUsd / hdrDailyPct) * 100 * 100) / 100
+            : null;
+
+    let dailyPct = null;
+    if (!dailyUncapped) {
+      if (hdrDailyPct !== null) {
+        dailyPct = hdrDailyPct;
+      } else if (cloudDaily && typeof cloudDaily.utilizationPct === 'number') {
+        dailyPct = cloudDaily.utilizationPct;
+      } else if (dailyLimitUsd !== null && dailyLimitUsd > 0 && dailySpendUsd !== null) {
+        dailyPct = (dailySpendUsd / dailyLimitUsd) * 100;
+      } else if (dailyLimitUsd === 0) {
+        dailyPct = 100;
+      }
+    }
+
+    // Resolve Month-to-date spend & optional personal monthly ceiling (fallback / informational)
+    const hdrSpend =
+      !cloudIsFresherThanHeaders && local && typeof local.lastHeaderSpendUsd === 'number'
+        ? local.lastHeaderSpendUsd
+        : null;
+    const hdrLimit =
+      !cloudIsFresherThanHeaders && local && typeof local.lastHeaderLimitUsd === 'number'
+        ? local.lastHeaderLimitUsd
+        : null;
+    const hdrPct =
+      !cloudIsFresherThanHeaders && local && typeof local.lastHeaderPct === 'number'
+        ? local.lastHeaderPct
+        : null;
+    const cloudMonthlySpend =
+      cloudMonthly && typeof cloudMonthly.spendUsd === 'number'
+        ? cloudMonthly.spendUsd
+        : cloud && cloud.windows && cloud.windows.month && typeof cloud.windows.month.spendUsd === 'number'
+          ? cloud.windows.month.spendUsd
+          : null;
+    const monthlySpendUsd =
+      hdrSpend !== null
         ? hdrSpend
-        : cloudSpend !== null
-          ? cloudSpend
+        : cloudMonthlySpend !== null
+          ? cloudMonthlySpend
           : local && typeof local.estimatedSpendUsd === 'number'
             ? local.estimatedSpendUsd
             : 0;
-
-    const uncapped = cloudMonthly
+    const monthlyUncapped = cloudMonthly
       ? Boolean(cloudMonthly.uncapped)
       : hdrLimit === null;
-    const limitUsd = uncapped
+    const monthlyLimitUsd = monthlyUncapped
       ? null
       : hdrLimit !== null && hdrLimit > 0
         ? hdrLimit
@@ -2586,44 +2678,120 @@ function formatStatusBarPresentation({
           ? cloudMonthly.limitUsd
           : null;
 
-    let pct = null;
-    if (!uncapped) {
-      if (
-        hdrPct !== null &&
-        (!cloudMonthly || hdrPct >= (cloudMonthly.utilizationPct || 0))
-      ) {
-        pct = hdrPct;
+    let monthlyPct = null;
+    if (!monthlyUncapped) {
+      if (hdrPct !== null) {
+        monthlyPct = hdrPct;
       } else if (cloudMonthly && typeof cloudMonthly.utilizationPct === 'number') {
-        pct = cloudMonthly.utilizationPct;
-      } else if (limitUsd !== null && limitUsd > 0) {
-        pct = (spendUsd / limitUsd) * 100;
+        monthlyPct = cloudMonthly.utilizationPct;
+      } else if (monthlyLimitUsd !== null && monthlyLimitUsd > 0) {
+        monthlyPct = (monthlySpendUsd / monthlyLimitUsd) * 100;
       }
     }
 
-    const dailyPct = Math.max(
-      cloudDaily && !cloudDaily.uncapped && typeof cloudDaily.utilizationPct === 'number'
-        ? cloudDaily.utilizationPct
-        : 0,
-      hdrDailyPct || 0,
+    // Daily-first headline selection: only fall back to monthly quota if daily is unavailable
+    // (or uncapped) AND monthly is explicitly capped (!monthlyUncapped).
+    const hasCappedDaily = Boolean(
+      !dailyUncapped &&
+        dailySpendUsd !== null &&
+        dailyLimitUsd !== null &&
+        (dailyLimitUsd > 0 || (cloudDaily && cloudDaily.limitUsd === 0)),
     );
-    const maxPct = Math.max(pct || 0, dailyPct);
+    const hasCappedMonthly = Boolean(
+      !monthlyUncapped && monthlyLimitUsd !== null && monthlyLimitUsd > 0,
+    );
+    const useDailyHeadline = hasCappedDaily || (!hasCappedMonthly && dailySpendUsd !== null);
 
+    // Detect active transient rate limit (amber warning that auto-clears after 15s or on cloud sync)
+    const localAction = local && typeof local.lastBudgetAction === 'string'
+      ? local.lastBudgetAction.trim().toLowerCase()
+      : '';
+    const localIsRateLimit = Boolean(
+      local &&
+        isRateLimitBlock({
+          errorCode: local.lastErrorCode,
+          blockCategory: local.lastBlockCategory,
+          budgetAction: localAction,
+        }),
+    );
+    const rateLimitedAtMs = (() => {
+      if (!localIsRateLimit || !local) return null;
+      const raw = local.lastRateLimitedAt || local.lastCallAt;
+      const parsed = raw ? Date.parse(raw) : NaN;
+      return Number.isFinite(parsed) ? parsed : null;
+    })();
+    const cloudNewerThanRateLimit = Boolean(
+      cloud &&
+        cloudSyncedMs !== null &&
+        (rateLimitedAtMs === null
+          ? Boolean(snapshot && snapshot.lastCloudSyncAt)
+          : cloudSyncedMs > rateLimitedAtMs),
+    );
+    const rateLimitAgeMs =
+      rateLimitedAtMs !== null ? Math.max(0, nowMs - rateLimitedAtMs) : null;
+    const isTransientRateLimitActive = Boolean(
+      localIsRateLimit &&
+        !cloudNewerThanRateLimit &&
+        (rateLimitAgeMs === null || rateLimitAgeMs < TRANSIENT_RATE_LIMIT_TTL_MS),
+    );
+    const localIsNonBudgetPolicy = Boolean(
+      local &&
+        !localIsRateLimit &&
+        (localAction === 'policy_blocked' ||
+          (local.lastBlockCategory && local.lastBlockCategory !== 'budget') ||
+          (local.lastErrorCode &&
+            formatBlockReason({
+              errorCode: local.lastErrorCode,
+              blockCategory: local.lastBlockCategory,
+              triggeredScope: local.lastTriggeredScope,
+              budgetAction: localAction,
+            }).category !== 'budget')),
+    );
+
+    const dailyBlocked = Boolean(
+      (cloudDaily &&
+        !cloudDaily.uncapped &&
+        (cloudDaily.status === 'blocked' || cloudDaily.limitUsd === 0)) ||
+        (!dailyUncapped && dailyPct !== null && dailyPct >= 100),
+    );
+    const monthlyBlocked = Boolean(
+      (cloudMonthly && !cloudMonthly.uncapped && cloudMonthly.status === 'blocked') ||
+        (!monthlyUncapped && monthlyPct !== null && monthlyPct >= 100),
+    );
+    const sharedBlocked = Boolean(sharedPoolNotice && sharedPoolNotice.state === 'blocked');
+    const cloudConfirmsNotBlocked = Boolean(
+      cloud &&
+        !dailyBlocked &&
+        !monthlyBlocked &&
+        !sharedBlocked &&
+        cloudSyncedMs !== null &&
+        (localCallMs === null
+          ? Boolean(snapshot && snapshot.lastCloudSyncAt)
+          : cloudSyncedMs > localCallMs),
+    );
+    const localBudgetBlocked = Boolean(
+      localAction === 'blocked' &&
+        !localIsRateLimit &&
+        !localIsNonBudgetPolicy &&
+        !cloudConfirmsNotBlocked,
+    );
+
+    const maxPct = Math.max(
+      !dailyUncapped && dailyPct !== null ? dailyPct : 0,
+      !monthlyUncapped && monthlyPct !== null ? monthlyPct : 0,
+    );
     const isBlocked = Boolean(
-      (local && local.lastBudgetAction === 'blocked') ||
-        maxPct >= 100 ||
-        (cloudMonthly && cloudMonthly.status === 'blocked') ||
-        (cloudDaily && cloudDaily.status === 'blocked') ||
-        (sharedPoolNotice && sharedPoolNotice.state === 'blocked'),
+      dailyBlocked || monthlyBlocked || sharedBlocked || localBudgetBlocked,
     );
     const isDowngraded = Boolean(
       !isBlocked &&
-        ((local && local.lastBudgetAction === 'downgraded') ||
+        ((localAction === 'downgraded' && !cloudIsFresherThanHeaders) ||
           maxPct >= 90 ||
-          (cloudMonthly && cloudMonthly.status === 'downgraded') ||
-          (cloudDaily && cloudDaily.status === 'downgraded') ||
+          (cloudDaily && !cloudDaily.uncapped && cloudDaily.status === 'downgraded') ||
+          (cloudMonthly && !cloudMonthly.uncapped && cloudMonthly.status === 'downgraded') ||
           (sharedPoolNotice && sharedPoolNotice.state === 'downgraded')),
     );
-    const isWarning = !isBlocked && (isDowngraded || maxPct >= 85);
+    const isWarning = !isBlocked && (isTransientRateLimitActive || isDowngraded || maxPct >= 85);
 
     const icon = isBlocked ? '$(error)' : isWarning ? '$(warning)' : '$(pulse)';
     const backgroundColorId = isBlocked
@@ -2641,26 +2809,52 @@ function formatStatusBarPresentation({
       }
     }
 
+    const activeSpendUsd = useDailyHeadline ? dailySpendUsd || 0 : monthlySpendUsd;
+    const activeLimitUsd = useDailyHeadline ? dailyLimitUsd : monthlyLimitUsd;
+    const activePct = useDailyHeadline ? dailyPct : monthlyPct;
+
     let text;
-    if (format === 'minimal') {
+    if (isTransientRateLimitActive && !isBlocked) {
+      const retrySec =
+        local &&
+        typeof local.lastRetryAfterSec === 'number' &&
+        Number.isFinite(local.lastRetryAfterSec) &&
+        local.lastRetryAfterSec > 0
+          ? Math.ceil(local.lastRetryAfterSec)
+          : null;
+      text = retrySec
+        ? `$(warning) AGY Rate limited · retry ${retrySec}s`
+        : '$(warning) AGY Rate limited · retry shortly';
+    } else if (format === 'minimal') {
       text =
-        pct !== null
-          ? `${icon} AGY ${formatPctShort(pct)}`
-          : `${icon} AGY $${spendUsd.toFixed(2)}`;
+        activePct !== null
+          ? `${icon} AGY ${formatPctShort(activePct)}`
+          : `${icon} AGY $${activeSpendUsd.toFixed(2)}`;
     } else if (format === 'compact') {
       text =
-        pct !== null
-          ? `${icon} AGY $${spendUsd.toFixed(2)} (${formatPctShort(pct)})${tokSuffix}`
-          : `${icon} AGY $${spendUsd.toFixed(2)}${tokSuffix}`;
-    } else if (limitUsd !== null && limitUsd > 0 && pct !== null) {
-      text = `${icon} AGY $${spendUsd.toFixed(2)}/${formatCapShort(limitUsd)} (${formatPctShort(pct)})${tokSuffix}`;
-    } else if (spendUsd > 0 || cloudMonthly) {
-      text = `${icon} AGY $${spendUsd.toFixed(2)} MTD${tokSuffix}`;
+        activePct !== null
+          ? activePct > 0
+            ? `${icon} AGY $${activeSpendUsd.toFixed(2)} (${formatPctShort(activePct)})${tokSuffix}`
+            : activeLimitUsd !== null
+              ? `${icon} AGY $${activeSpendUsd.toFixed(2)}/${formatCapShort(activeLimitUsd)}${tokSuffix}`
+              : `${icon} AGY $${activeSpendUsd.toFixed(2)}${tokSuffix}`
+          : `${icon} AGY $${activeSpendUsd.toFixed(2)}${tokSuffix}`;
+    } else if (activeLimitUsd !== null && activePct !== null) {
+      const pctSuffix =
+        activeSpendUsd === 0 && activePct === 0 && activeLimitUsd > 0
+          ? ''
+          : ` (${formatPctShort(activePct)})`;
+      text = `${icon} AGY $${activeSpendUsd.toFixed(2)}/${formatCapShort(activeLimitUsd)}${pctSuffix}${tokSuffix}`;
+    } else if (useDailyHeadline && dailySpendUsd !== null) {
+      text = `${icon} AGY $${dailySpendUsd.toFixed(2)} today${tokSuffix}`;
+    } else if (monthlySpendUsd > 0 || cloudMonthly) {
+      text = `${icon} AGY $${monthlySpendUsd.toFixed(2)} MTD${tokSuffix}`;
     } else {
       text = `${icon} AGY ${formatTokensCompact((local && local.totalTokens) || 0)} tok${tokSuffix}`;
     }
 
-    // Build rich Markdown tooltip with Daily/Monthly/Team progress bars & cache hit %
+    // Build rich Markdown tooltip: Today's daily allowance + reset countdown, informational MTD,
+    // constrained shared pool status (non-dollar), and cache hit rate.
     const profileSuffix =
       profileName && profileName !== DEFAULT_PROFILE_NAME ? ` · profile: \`${profileName}\`` : '';
     const mdLines = [
@@ -2668,26 +2862,34 @@ function formatStatusBarPresentation({
       `${creds.userEmail || 'Developer'}${creds.teamName ? ` · ${creds.teamName}` : ''}${profileSuffix}`,
       '',
     ];
-    if (cloudDaily) {
-      const dStr = cloudDaily.uncapped
-        ? `$${Number(cloudDaily.spendUsd || 0).toFixed(2)} (uncapped)`
-        : `$${Number(cloudDaily.spendUsd || 0).toFixed(2)} / ${formatCapShort(cloudDaily.limitUsd)} \`${renderAsciiBar(cloudDaily.utilizationPct)}\` ${formatPctShort(cloudDaily.utilizationPct)}`;
-      mdLines.push(`- **Daily:** ${dStr}`);
-    } else if (local && typeof local.lastHeaderDailySpendUsd === 'number') {
-      const dp = typeof local.lastHeaderDailyPct === 'number' ? ` \`${renderAsciiBar(local.lastHeaderDailyPct)}\` ${formatPctShort(local.lastHeaderDailyPct)}` : '';
-      mdLines.push(`- **Daily:** $${local.lastHeaderDailySpendUsd.toFixed(2)}${dp}`);
+    if (isTransientRateLimitActive && !isBlocked) {
+      const rlReason =
+        (local && local.lastBlockReasonLabel) ||
+        formatBlockReason({
+          errorCode: local && local.lastErrorCode,
+          blockCategory: 'rate_limit',
+          retryAfterSec: local && local.lastRetryAfterSec,
+        }).label;
+      mdLines.push(`- **Status:** ${rlReason} (auto-clears in 15s)`);
     }
-    if (cloudMonthly) {
-      const mStr = cloudMonthly.uncapped
-        ? `$${spendUsd.toFixed(2)} (uncapped)`
-        : `$${spendUsd.toFixed(2)} / ${formatCapShort(limitUsd)} \`${renderAsciiBar(pct || 0)}\` ${formatPctShort(pct || 0)}`;
-      mdLines.push(`- **Monthly:** ${mStr}`);
-    } else if (hdrSpend !== null) {
-      const mStr =
-        limitUsd !== null && pct !== null
-          ? `$${spendUsd.toFixed(2)} / ${formatCapShort(limitUsd)} \`${renderAsciiBar(pct)}\` ${formatPctShort(pct)}`
-          : `$${spendUsd.toFixed(2)}`;
-      mdLines.push(`- **Monthly:** ${mStr}`);
+    if (cloudDaily || dailySpendUsd !== null) {
+      const resetText =
+        cloudDaily && cloudDaily.resetAtIso
+          ? formatResetCountdown(cloudDaily.resetAtIso, nowMs)
+          : '';
+      const resetSuffix = resetText ? ` · ${resetText}` : '';
+      const dStr =
+        !dailyUncapped && dailyLimitUsd !== null && dailyPct !== null
+          ? `$${(dailySpendUsd || 0).toFixed(2)} / ${formatCapShort(dailyLimitUsd)} \`${renderAsciiBar(dailyPct)}\` ${formatPctShort(dailyPct)}${resetSuffix}`
+          : `$${(dailySpendUsd || 0).toFixed(2)} (uncapped)${resetSuffix}`;
+      mdLines.push(`- **Daily:** ${dStr}`);
+    }
+    if (hasCappedMonthly && monthlyPct !== null) {
+      mdLines.push(
+        `- **Monthly:** $${monthlySpendUsd.toFixed(2)} / ${formatCapShort(monthlyLimitUsd)} \`${renderAsciiBar(monthlyPct)}\` ${formatPctShort(monthlyPct)}`,
+      );
+    } else if (cloudMonthly || hdrSpend !== null || (cloud && cloud.windows && cloud.windows.month)) {
+      mdLines.push(`- **This month:** $${monthlySpendUsd.toFixed(2)} (no personal monthly cap)`);
     }
     if (sharedPoolNotice) {
       const noticeText = formatSharedPoolNoticeText(sharedPoolNotice);
@@ -2806,21 +3008,43 @@ function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
   if (!alert || (alert.statusCode !== 429 && alert.statusCode !== 403)) {
     return null;
   }
-  const dedupKey = `${alert.statusCode}:${alert.triggeredScope || ''}:${alert.requestedModel || ''}`;
+  const dedupKey = `${alert.statusCode}:${alert.errorCode || ''}:${alert.triggeredScope || ''}:${alert.requestedModel || ''}`;
   const lastFired = lastUpstreamAlertByKey.get(dedupKey) || 0;
   if (nowMs - lastFired < UPSTREAM_ALERT_COOLDOWN_MS) {
     return null;
   }
   lastUpstreamAlertByKey.set(dedupKey, nowMs);
 
+  const retryAfterSec = parseRetryAfterSeconds(alert.retryAfter, nowMs);
+  const blockInfo = formatBlockReason({
+    errorCode: alert.errorCode,
+    blockCategory: alert.blockCategory,
+    triggeredScope: alert.triggeredScope,
+    httpStatus: alert.statusCode,
+    budgetAction: alert.budgetAction,
+    retryAfterSec,
+  });
   const modelLabel = alert.requestedModel ? ` for ${alert.requestedModel}` : '';
-  const scopeLabel = alert.triggeredScope ? ` (${alert.triggeredScope} cap)` : '';
-  const message =
-    alert.statusCode === 429
-      ? `Antigravity request was rate-limited or reached its budget ceiling${scopeLabel}${modelLabel}.`
-      : `Antigravity access denied (HTTP 403)${modelLabel}. Check your allowed models or request additional budget.`;
-  const buttons =
-    alert.statusCode === 429 ? ['Request Top-Up', 'View Models'] : ['View Models', 'Request Top-Up'];
+  const scopeLabel = alert.triggeredScope ? ` (${alert.triggeredScope})` : '';
+
+  let message;
+  let buttons;
+  if (
+    isRateLimitBlock({
+      errorCode: alert.errorCode,
+      blockCategory: alert.blockCategory,
+      budgetAction: alert.budgetAction,
+    })
+  ) {
+    message = `Antigravity request hit a transient rate limit: ${blockInfo.label}${modelLabel}.`;
+    buttons = ['Open Usage Monitor'];
+  } else if (alert.statusCode === 429) {
+    message = `Antigravity request reached its budget limit: ${blockInfo.label}${scopeLabel}${modelLabel}.`;
+    buttons = ['Request Top-Up', 'View Models'];
+  } else {
+    message = `Antigravity access denied (HTTP 403): ${blockInfo.label}${modelLabel}. Check your allowed models or request additional budget.`;
+    buttons = ['View Models', 'Request Top-Up'];
+  }
 
   const openModelsPage = async () => {
     const cfg = getExtensionConfig();
@@ -2861,6 +3085,9 @@ function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
 
   Promise.resolve(vscode.window.showWarningMessage(message, ...buttons))
     .then((choice) => {
+      if (choice === 'Open Usage Monitor') {
+        return handleOpenUsageMonitor(context);
+      }
       if (choice === 'Request Top-Up') {
         return handleRequestTopUp(context, { scope: alert.triggeredScope || null });
       }
@@ -5147,6 +5374,7 @@ async function submitBrokerTopUp({
   justification,
   scopeType = 'user',
   durationDays = 7,
+  targetPeriod = null,
   proxy = null,
   localDaemonPort = null,
   localSecret = null,
@@ -5177,10 +5405,19 @@ async function submitBrokerTopUp({
     throw new Error('Top-up durationDays must be an integer between 1 and 31');
   }
 
+  const rawTargetPeriod = String(targetPeriod || '').trim().toLowerCase();
+  const resolvedTargetPeriod =
+    rawTargetPeriod === 'daily' || rawTargetPeriod === 'monthly'
+      ? rawTargetPeriod
+      : normalizedScope === 'user'
+        ? 'daily'
+        : 'monthly';
+
   const payload = {
     scopeType: normalizedScope,
     requestedUsd: Math.round(amount * 100) / 100,
     durationDays: parsedDays,
+    targetPeriod: resolvedTargetPeriod,
     justification: cleanedReason,
   };
 
@@ -5373,18 +5610,18 @@ async function handleRequestTopUp(context, options = {}) {
   const defaultScope = normalizeTopUpScopeType(requestedScope);
   const allScopeChoices = [
     {
-      label: '$(account) Personal Budget (user)',
-      description: 'Temporary cap increase for your personal monthly/daily limit',
+      label: '$(account) Daily allowance boost (personal)',
+      description: 'Boost your personal daily allowance (e.g. +$25/day for 1 or 7 days)',
       scopeType: 'user',
     },
     {
-      label: '$(organization) Team Pool (team)',
+      label: '$(organization) Team Monthly Pool (team)',
       description: 'Temporary cap increase for your team monthly pool',
       scopeType: 'team',
     },
     {
-      label: '$(briefcase) Business Unit Pool (bu)',
-      description: 'Temporary cap increase for your business unit pool',
+      label: '$(briefcase) Business Unit Monthly Pool (bu)',
+      description: 'Temporary cap increase for your business unit monthly pool',
       scopeType: 'bu',
     },
   ];
@@ -5393,18 +5630,24 @@ async function handleRequestTopUp(context, options = {}) {
   );
   const pickedScope = await vscode.window.showQuickPick(allScopeChoices, {
     title: 'Request Budget Top-Up (1/4): Scope',
-    placeHolder: `Select target budget scope (default: ${defaultScope})`,
+    placeHolder: `Select target budget scope (default: ${defaultScope === 'user' ? 'personal daily allowance' : defaultScope})`,
   });
   if (!pickedScope) {
     return false;
   }
   const scopeType = normalizeTopUpScopeType(pickedScope.scopeType || defaultScope);
+  const targetPeriod = scopeType === 'user' ? 'daily' : 'monthly';
+  const isPersonalDaily = scopeType === 'user';
 
-  // Step 2/4: Amount (USD)
+  // Step 2/4: Amount (USD/day for personal daily allowance boost, USD for monthly pools)
   const rawAmount = await vscode.window.showInputBox({
-    title: 'Request Budget Top-Up (2/4): Amount (USD)',
-    prompt: 'Enter the additional budget amount in USD (e.g. 25)',
-    placeHolder: '25',
+    title: isPersonalDaily
+      ? 'Request Daily Allowance Boost (2/4): Amount (USD/day)'
+      : 'Request Budget Top-Up (2/4): Amount (USD)',
+    prompt: isPersonalDaily
+      ? 'Enter additional daily allowance in USD/day (e.g. 25 for +$25/day)'
+      : 'Enter the additional monthly pool budget in USD (e.g. 250)',
+    placeHolder: isPersonalDaily ? '25' : '250',
     ignoreFocusOut: true,
     validateInput: (val) => {
       const trimmed = String(val || '').trim().replace(/^\$/, '');
@@ -5422,17 +5665,30 @@ async function handleRequestTopUp(context, options = {}) {
   const requestedUsd = Number(String(rawAmount).trim().replace(/^\$/, ''));
 
   // Step 3/4: Duration (1-31 days)
-  const durationChoices = [
-    { label: '$(calendar) 7 days', description: 'Recommended default temporary grant', durationDays: 7 },
-    { label: '$(calendar) 1 day', description: 'Short burst (24 hours)', durationDays: 1 },
-    { label: '$(calendar) 3 days', description: 'Sprint crunch / incident burst', durationDays: 3 },
-    { label: '$(calendar) 14 days', description: 'Two-week sprint cycle', durationDays: 14 },
-    { label: '$(calendar) 31 days', description: 'Full billing cycle (maximum)', durationDays: 31 },
-    { label: '$(edit) Custom duration (1-31 days)...', description: 'Enter an exact number of days', durationDays: null },
-  ];
+  const durationChoices = isPersonalDaily
+    ? [
+        { label: '$(calendar) 1 day', description: "Boost today's daily allowance (24 hours)", durationDays: 1 },
+        { label: '$(calendar) 7 days', description: 'Boost daily allowance for 1 week', durationDays: 7 },
+        { label: '$(calendar) 3 days', description: 'Sprint crunch / incident burst', durationDays: 3 },
+        { label: '$(calendar) 14 days', description: 'Two-week sprint cycle', durationDays: 14 },
+        { label: '$(calendar) 31 days', description: 'Full billing cycle (maximum)', durationDays: 31 },
+        { label: '$(edit) Custom duration (1-31 days)...', description: 'Enter an exact number of days', durationDays: null },
+      ]
+    : [
+        { label: '$(calendar) 7 days', description: 'Recommended default temporary grant', durationDays: 7 },
+        { label: '$(calendar) 1 day', description: 'Short burst (24 hours)', durationDays: 1 },
+        { label: '$(calendar) 3 days', description: 'Sprint crunch / incident burst', durationDays: 3 },
+        { label: '$(calendar) 14 days', description: 'Two-week sprint cycle', durationDays: 14 },
+        { label: '$(calendar) 31 days', description: 'Full billing cycle (maximum)', durationDays: 31 },
+        { label: '$(edit) Custom duration (1-31 days)...', description: 'Enter an exact number of days', durationDays: null },
+      ];
   const pickedDuration = await vscode.window.showQuickPick(durationChoices, {
-    title: 'Request Budget Top-Up (3/4): Duration',
-    placeHolder: 'Select temporary grant duration (1-31 days)',
+    title: isPersonalDaily
+      ? 'Request Daily Allowance Boost (3/4): Duration'
+      : 'Request Budget Top-Up (3/4): Duration',
+    placeHolder: isPersonalDaily
+      ? 'How many days should the daily allowance boost apply? (1-31 days)'
+      : 'Select temporary grant duration (1-31 days)',
   });
   if (!pickedDuration) {
     return false;
@@ -5440,10 +5696,12 @@ async function handleRequestTopUp(context, options = {}) {
   let durationDays = pickedDuration.durationDays;
   if (durationDays === null) {
     const rawDays = await vscode.window.showInputBox({
-      title: 'Request Budget Top-Up (3/4): Custom Duration (Days)',
-      prompt: 'Enter number of days for the temporary top-up (integer between 1 and 31)',
-      value: '7',
-      placeHolder: '7',
+      title: isPersonalDaily
+        ? 'Request Daily Allowance Boost (3/4): Custom Duration (Days)'
+        : 'Request Budget Top-Up (3/4): Custom Duration (Days)',
+      prompt: 'Enter number of days for the temporary boost (integer between 1 and 31)',
+      value: isPersonalDaily ? '1' : '7',
+      placeHolder: isPersonalDaily ? '1' : '7',
       ignoreFocusOut: true,
       validateInput: (val) => {
         const trimmed = String(val || '').trim();
@@ -5461,8 +5719,12 @@ async function handleRequestTopUp(context, options = {}) {
 
   // Step 4/4: Justification
   const rawReason = await vscode.window.showInputBox({
-    title: 'Request Budget Top-Up (4/4): Justification',
-    prompt: 'Explain why this temporary budget increase is needed (5-500 characters)',
+    title: isPersonalDaily
+      ? 'Request Daily Allowance Boost (4/4): Justification'
+      : 'Request Budget Top-Up (4/4): Justification',
+    prompt: isPersonalDaily
+      ? 'Explain why this daily allowance boost is needed (5-500 characters)'
+      : 'Explain why this temporary budget increase is needed (5-500 characters)',
     placeHolder: 'Sprint release regression testing and large refactoring pass',
     ignoreFocusOut: true,
     validateInput: (val) => {
@@ -5487,6 +5749,7 @@ async function handleRequestTopUp(context, options = {}) {
       justification: String(rawReason).trim(),
       scopeType,
       durationDays,
+      targetPeriod,
       proxy: activeProxy,
       localDaemonPort: externalDaemonHealthy ? activePort : null,
       localSecret: externalDaemonHealthy ? daemonSecret : null,
@@ -5494,8 +5757,11 @@ async function handleRequestTopUp(context, options = {}) {
     });
     const reqId = created.requestId || 'submitted';
     const statusLabel = created.status ? ` (${created.status})` : '';
+    const amountDesc = isPersonalDaily
+      ? `+$${requestedUsd.toFixed(2)}/day (${durationDays}d daily allowance boost)`
+      : `+$${requestedUsd.toFixed(2)} (${scopeType}, ${durationDays}d)`;
     vscode.window.showInformationMessage(
-      `Antigravity Connect: Top-up request submitted for +$${requestedUsd.toFixed(2)} (${scopeType}, ${durationDays}d) — Request ID: ${reqId}${statusLabel}.`,
+      `Antigravity Connect: Top-up request submitted for ${amountDesc} — Request ID: ${reqId}${statusLabel}.`,
     );
     return { ok: true, mode: 'in_ide', topup: created };
   } catch (err) {

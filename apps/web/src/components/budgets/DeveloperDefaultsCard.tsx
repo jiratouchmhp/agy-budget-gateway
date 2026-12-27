@@ -64,15 +64,13 @@ export function buildAllowanceCoverageParts(
   ];
 }
 
-/** Concise label for a BU/Team developer default override pill, e.g. `Platform SRE: $50/d · $400/mo`. */
+/** Concise label for a BU/Team developer default override pill, e.g. `Platform SRE: $50/d`. */
 export function formatScopeOverrideSummary(scope: DeveloperAllowanceOverrideScope): string {
   const parts: string[] = [];
   if (scope.dailyUsdLimit !== null && Number.isFinite(scope.dailyUsdLimit)) {
     parts.push(`${formatCapMoney(scope.dailyUsdLimit)}/d`);
   }
-  if (scope.monthlyUncapped) {
-    parts.push('Uncapped');
-  } else if (scope.monthlyUsdLimit !== null && Number.isFinite(scope.monthlyUsdLimit)) {
+  if (!scope.monthlyUncapped && scope.monthlyUsdLimit !== null && Number.isFinite(scope.monthlyUsdLimit) && scope.monthlyUsdLimit > 0) {
     parts.push(`${formatCapMoney(scope.monthlyUsdLimit)}/mo`);
   }
   return parts.length > 0 ? `${scope.scopeName}: ${parts.join(' · ')}` : scope.scopeName;
@@ -117,9 +115,9 @@ export function DeveloperDefaultsCard({
 
   // Dialog editor state
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [dailyInput, setDailyInput] = useState('');
-  const [monthlyInput, setMonthlyInput] = useState('200');
-  const [monthlyUncapped, setMonthlyUncapped] = useState(false);
+  const [dailyInput, setDailyInput] = useState('25');
+  const [monthlyInput, setMonthlyInput] = useState('');
+  const [monthlyUncapped, setMonthlyUncapped] = useState(true);
   const [resetCustomOverrides, setResetCustomOverrides] = useState(false);
   const [preview, setPreview] = useState<UpdateDeveloperAllowanceDefaultsResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -214,12 +212,13 @@ export function DeveloperDefaultsCard({
     setResetCustomOverrides(false);
     if (preset) {
       setDailyInput(String(preset.dailyUsdLimit));
-      setMonthlyInput(String(preset.monthlyUsdLimit));
-      setMonthlyUncapped(false);
+      setMonthlyInput('');
+      setMonthlyUncapped(true);
     } else {
       setDailyInput(data.dailyUsdLimit === null ? '' : String(data.dailyUsdLimit));
-      setMonthlyInput(String(data.monthlyUsdLimit));
-      setMonthlyUncapped(Boolean(data.monthlyUncapped));
+      const isUncapped = Boolean(data.monthlyUncapped) || data.monthlyUsdLimit <= 0;
+      setMonthlyUncapped(isUncapped);
+      setMonthlyInput(isUncapped ? '' : String(data.monthlyUsdLimit));
     }
     setDialogOpen(true);
   }
@@ -252,11 +251,9 @@ export function DeveloperDefaultsCard({
   }
 
   const activePresetId = useMemo(() => {
-    if (!data || data.monthlyUncapped || data.dailyUsdLimit === null) return null;
+    if (!data || data.dailyUsdLimit === null) return null;
     return (
-      MEMBER_ALLOWANCE_PRESETS.find(
-        (p) => p.dailyUsdLimit === data.dailyUsdLimit && p.monthlyUsdLimit === data.monthlyUsdLimit,
-      )?.id ?? null
+      MEMBER_ALLOWANCE_PRESETS.find((p) => p.dailyUsdLimit === data.dailyUsdLimit)?.id ?? null
     );
   }, [data]);
 
@@ -266,9 +263,11 @@ export function DeveloperDefaultsCard({
     data?.dailyUsdLimit !== null && data?.dailyUsdLimit !== undefined
       ? `${formatCapMoney(data.dailyUsdLimit)} / day`
       : 'No daily cap';
-  const monthlyDisplay = data?.monthlyUncapped
-    ? 'Uncapped monthly'
-    : `${formatCapMoney(data?.monthlyUsdLimit ?? 200)} / month`;
+  const hasExplicitMonthlyCeiling =
+    Boolean(data) && !data!.monthlyUncapped && data!.monthlyUsdLimit > 0;
+  const monthlyDisplay = hasExplicitMonthlyCeiling
+    ? `${formatCapMoney(data!.monthlyUsdLimit)} / month`
+    : null;
 
   return (
     <>
@@ -279,10 +278,10 @@ export function DeveloperDefaultsCard({
         title="Default developer allowance"
         finding={
           data
-            ? `**${data.inheritingCompanyCount} of ${data.totalActiveUsers}** active developers follow the company default automatically.`
+            ? `**${data.inheritingCompanyCount} of ${data.totalActiveUsers}** active developers follow the company daily allowance automatically.`
             : undefined
         }
-        info="Set one standard daily and monthly allowance for developers across the company. Business units and teams can set their own defaults, and rare individual overrides stay intact."
+        info="People get a daily allowance that resets at midnight. Business units and teams share monthly budget pools below. Units and teams can override the developer daily default, and custom individual overrides stay intact."
         testId="developer-defaults-card"
         action={
           canEdit && data ? (
@@ -309,21 +308,27 @@ export function DeveloperDefaultsCard({
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <p className="text-caption font-medium text-muted">Company default per developer</p>
+                <p className="text-caption font-medium text-muted">
+                  Company default per developer · resets at midnight
+                </p>
                 <p
                   data-testid="developer-defaults-headline"
                   className="mt-0.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-1 font-mono-tabular text-title font-semibold tracking-[-0.025em] text-secondary-ink"
                 >
                   <span>{dailyDisplay}</span>
-                  <span aria-hidden="true" className="text-muted">·</span>
-                  <span>{monthlyDisplay}</span>
+                  {monthlyDisplay ? (
+                    <>
+                      <span aria-hidden="true" className="text-muted">·</span>
+                      <span className="text-lead font-medium text-mid">{monthlyDisplay} ceiling</span>
+                    </>
+                  ) : null}
                 </p>
               </div>
 
               {canEdit ? (
                 <div
                   role="group"
-                  aria-label="Developer allowance presets"
+                  aria-label="Developer daily allowance presets"
                   data-testid="developer-defaults-presets"
                   className="flex flex-wrap items-center gap-1.5"
                 >
@@ -346,7 +351,7 @@ export function DeveloperDefaultsCard({
                       >
                         <span>{preset.label}</span>
                         <span className="font-mono-tabular text-caption opacity-85">
-                          {formatCapMoney(preset.dailyUsdLimit)}/d · {formatCapMoney(preset.monthlyUsdLimit)}/mo
+                          {formatCapMoney(preset.dailyUsdLimit)}/d
                         </span>
                       </button>
                     );
@@ -471,69 +476,90 @@ export function DeveloperDefaultsCard({
                   type="button"
                   onClick={() => {
                     setDailyInput(String(preset.dailyUsdLimit));
-                    setMonthlyInput(String(preset.monthlyUsdLimit));
-                    setMonthlyUncapped(false);
+                    setMonthlyInput('');
+                    setMonthlyUncapped(true);
                   }}
                   className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-line bg-well px-2.5 text-caption font-medium text-ink transition-colors hover:border-line-strong hover:bg-card"
                 >
                   {preset.label}
                   <span className="font-mono-tabular text-muted">
-                    {formatCapMoney(preset.dailyUsdLimit)}/d · {formatCapMoney(preset.monthlyUsdLimit)}/mo
+                    {formatCapMoney(preset.dailyUsdLimit)}/d
                   </span>
                 </button>
               ))}
             </div>
 
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-              <div>
-                <label htmlFor="dev-default-daily-input" className="ledger-label">
-                  Daily allowance (USD)
-                </label>
-                <input
-                  id="dev-default-daily-input"
-                  data-testid="dev-default-daily-input"
-                  type="number"
-                  min="0"
-                  step="1"
-                  placeholder="No daily cap"
-                  value={dailyInput}
-                  onChange={(e) => setDailyInput(e.target.value)}
-                  className="ledger-input font-mono-tabular"
-                />
-                <p className="ledger-hint">Leave blank for no daily cap.</p>
-              </div>
-
-              <div>
-                <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <label htmlFor="dev-default-monthly-input" className="text-caption font-medium text-mid">
-                    Monthly allowance (USD)
-                  </label>
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-caption font-medium text-mid">
-                    <input
-                      id="dev-default-monthly-uncapped"
-                      data-testid="dev-default-monthly-uncapped"
-                      type="checkbox"
-                      checked={monthlyUncapped}
-                      onChange={(e) => setMonthlyUncapped(e.target.checked)}
-                      className="rounded border-line accent-plot"
-                    />
-                    Uncapped
-                  </label>
-                </div>
-                <input
-                  id="dev-default-monthly-input"
-                  data-testid="dev-default-monthly-input"
-                  type="number"
-                  min="0"
-                  step="1"
-                  disabled={monthlyUncapped}
-                  placeholder={monthlyUncapped ? 'Uncapped' : '200'}
-                  value={monthlyUncapped ? '' : monthlyInput}
-                  onChange={(e) => setMonthlyInput(e.target.value)}
-                  className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
-                />
-              </div>
+            <div>
+              <label htmlFor="dev-default-daily-input" className="ledger-label">
+                Daily allowance (USD)
+              </label>
+              <input
+                id="dev-default-daily-input"
+                data-testid="dev-default-daily-input"
+                type="number"
+                min="0"
+                step="1"
+                placeholder="25"
+                value={dailyInput}
+                onChange={(e) => setDailyInput(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Resets every midnight. Business units and teams control shared monthly budget pools.
+              </p>
             </div>
+
+            <details
+              open={!monthlyUncapped}
+              data-testid="dev-default-optional-monthly"
+              className="rounded-xl border border-line bg-paper/50 px-3.5 py-2.5"
+            >
+              <summary className="cursor-pointer select-none text-small font-medium text-mid hover:text-ink">
+                Optional monthly personal ceiling
+                {!monthlyUncapped && monthlyInput ? (
+                  <span className="ml-2 font-mono-tabular text-caption text-plot">
+                    (${monthlyInput}/mo)
+                  </span>
+                ) : (
+                  <span className="ml-2 text-caption text-muted">(Off by default)</span>
+                )}
+              </summary>
+              <div className="mt-3 space-y-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-small text-ink">
+                  <input
+                    id="dev-default-monthly-uncapped"
+                    data-testid="dev-default-monthly-uncapped"
+                    type="checkbox"
+                    checked={!monthlyUncapped}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      setMonthlyUncapped(!enabled);
+                      if (enabled && !monthlyInput.trim()) setMonthlyInput('200');
+                    }}
+                    className="rounded border-line accent-plot"
+                  />
+                  Enforce a separate monthly personal ceiling
+                </label>
+                {!monthlyUncapped ? (
+                  <div>
+                    <label htmlFor="dev-default-monthly-input" className="ledger-label">
+                      Monthly personal ceiling (USD)
+                    </label>
+                    <input
+                      id="dev-default-monthly-input"
+                      data-testid="dev-default-monthly-input"
+                      type="number"
+                      min="0"
+                      step="1"
+                      placeholder="200"
+                      value={monthlyInput}
+                      onChange={(e) => setMonthlyInput(e.target.value)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
+                ) : null}
+              </div>
+            </details>
 
             <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-line bg-paper/70 px-3 py-2.5 text-small text-ink">
               <input
@@ -577,11 +603,15 @@ export function DeveloperDefaultsCard({
                             <strong className="font-semibold text-ink">
                               {su.nextDailyUsd === null ? 'No daily' : `${formatCapMoney(su.nextDailyUsd)}/d`}
                             </strong>
-                            {' · '}
-                            {formatCapMoney(su.currentMonthlyUsd)} →{' '}
-                            <strong className="font-semibold text-ink">
-                              {monthlyUncapped ? 'Uncapped' : formatCapMoney(su.nextMonthlyUsd)}
-                            </strong>
+                            {!monthlyUncapped ? (
+                              <>
+                                {' · '}
+                                {formatCapMoney(su.currentMonthlyUsd)} →{' '}
+                                <strong className="font-semibold text-ink">
+                                  {formatCapMoney(su.nextMonthlyUsd)}/mo
+                                </strong>
+                              </>
+                            ) : null}
                           </span>
                         </li>
                       ))}

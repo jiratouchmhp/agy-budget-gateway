@@ -1,8 +1,18 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { describeFirstCap, type BudgetRunwayRow, type ModelCatalogEntry, type ScopeType, type UserRole } from '@agy/shared';
+import {
+  describeFirstCap,
+  type BudgetRunwayRow,
+  type LiveCapPoolEntry,
+  type LiveCapUserEntry,
+  type ModelCatalogEntry,
+  type ScopeType,
+  type TopUpTargetPeriod,
+  type UserRole,
+} from '@agy/shared';
 import { Archive, ArrowRight, Building2, CircleCheck, OctagonX, TriangleAlert, Users, Wallet, type LucideIcon } from 'lucide-react';
 import { getModels, getOpsSettings, getPaginatedUsers } from '../api/client';
 import { AuditRequestsView } from '../components/audit/AuditRequestsView';
+import { ActiveCapsMonitorCard } from '../components/budgets/ActiveCapsMonitorCard';
 import { scopeKey, toCap, useBudgetForecasts, type BudgetNode } from '../components/budgets/budgetForecast';
 import { BudgetMapCard, type BudgetRoot } from '../components/budgets/BudgetMapCard';
 import { BudgetPoliciesView } from '../components/budgets/BudgetPoliciesView';
@@ -44,8 +54,15 @@ interface BulkModalState {
   resetToInherited?: boolean;
 }
 
+interface BudgetTopUpTarget extends TopUpDrawerTarget {
+  dailySpendUsd?: number;
+  dailyLimitUsd?: number | null;
+  targetPeriod?: TopUpTargetPeriod;
+  isOrgAdmin?: boolean;
+}
+
 export function BudgetsPage() {
-  const { route, setParams } = useRoute();
+  const { route, navigate, setParams } = useRoute();
   const { access, role, can, userId, email, buId, teamId, tree, treeError, reloadTree, refreshInbox } = useSession();
   const isOrgAdmin = role === 'org_admin';
   const isBuAdmin = role === 'bu_admin';
@@ -97,7 +114,7 @@ export function BudgetsPage() {
   });
 
   const [policyTarget, setPolicyTarget] = useState<PolicyTarget | null>(null);
-  const [topUpTarget, setTopUpTarget] = useState<TopUpDrawerTarget | null>(null);
+  const [topUpTarget, setTopUpTarget] = useState<BudgetTopUpTarget | null>(null);
   const [bulkState, setBulkState] = useState<BulkModalState>({ open: false, selectedUsers: [] });
   const [moveOpen, setMoveOpen] = useState(false);
   const [loadingRunwayScopeId, setLoadingRunwayScopeId] = useState<string | null>(null);
@@ -157,6 +174,7 @@ export function BudgetsPage() {
       teamId: string;
       policy: BudgetNode['policy'];
       monthlySpendUsd: number;
+      dailySpendUsd?: number;
       activeTopupUsd: number;
     }) => {
       loadPolicyDetails();
@@ -167,6 +185,7 @@ export function BudgetsPage() {
         scopeName: person.displayName,
         policy: person.policy,
         monthlySpendUsd: person.monthlySpendUsd,
+        dailySpendUsd: person.dailySpendUsd ?? 0,
         activeTopupUsd: person.activeTopupUsd,
         parentLimitUsd: parentTeam?.policy.monthlyUncapped ? null : (parentTeam?.effectiveLimitUsd ?? null),
         buId: person.buId,
@@ -175,6 +194,59 @@ export function BudgetsPage() {
       });
     },
     [loadPolicyDetails, org, units, teams],
+  );
+
+  const handleEditLiveCapUser = useCallback(
+    async (entry: LiveCapUserEntry) => {
+      const treeUser = units
+        .flatMap((u) => u.teams)
+        .flatMap((t) => t.users)
+        .find((u) => u.userId === entry.userId);
+      if (treeUser) {
+        openPersonPolicy(treeUser);
+        return;
+      }
+      try {
+        const res = await getPaginatedUsers({
+          q: entry.email,
+          teamId: entry.teamId,
+          page: 1,
+          pageSize: 10,
+        });
+        const matched = res.items.find((u) => u.userId === entry.userId);
+        if (matched) {
+          openPersonPolicy(matched);
+          return;
+        }
+      } catch {
+        // Fall through to navigating directly to User caps filtered by email.
+      }
+      navigate({ page: 'budgets', view: 'users', params: { q: entry.email } });
+    },
+    [units, openPersonPolicy, navigate],
+  );
+
+  const handleEditLiveCapPool = useCallback(
+    (pool: LiveCapPoolEntry) => {
+      if (pool.scopeType === 'org' && org) {
+        editCap('org', org.orgId, org, null);
+        return;
+      }
+      if (pool.scopeType === 'bu') {
+        const bu = units.find((u) => u.buId === pool.scopeId);
+        if (bu) editCap('bu', bu.buId, bu, org && !org.policy.monthlyUncapped ? org.effectiveLimitUsd : null);
+        return;
+      }
+      if (pool.scopeType === 'team') {
+        const bu = units.find((u) => u.teams.some((t) => t.teamId === pool.scopeId));
+        const tm = bu?.teams.find((t) => t.teamId === pool.scopeId);
+        if (bu && tm) {
+          editCap('team', tm.teamId, tm, bu.policy.monthlyUncapped ? null : bu.effectiveLimitUsd, bu.buId);
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [org, units, forecasts],
   );
 
   const capped = (nodes: readonly BudgetNode[]) => nodes.filter((n) => n.active && !n.policy.monthlyUncapped && n.effectiveLimitUsd > 0).length;
@@ -457,11 +529,15 @@ export function BudgetsPage() {
               scopeName: person.displayName,
               targetUserRole: person.role,
               requesterUserId: userId ?? undefined,
+              dailySpendUsd: person.dailySpendUsd,
+              dailyLimitUsd: person.dailyLimitUsd,
+              targetPeriod: 'daily',
+              isOrgAdmin,
               monthlySpendUsd: person.monthlySpendUsd,
               effectiveLimitUsd: person.effectiveLimitUsd,
               monthlyUncapped: Boolean(person.monthlyUncapped || person.policy.monthlyUncapped),
               activeTopupUsd: person.activeTopupUsd,
-              status: person.status,
+              status: person.effectiveStatus ?? person.status,
             });
           }}
           onBulkCaps={({ selectedUsers, unitId, teamId: tId, resetToInherited }) =>
@@ -503,6 +579,61 @@ export function BudgetsPage() {
           )}
 
           <Grid>
+            <ActiveCapsMonitorCard
+              scopeType={runwayRootScope?.scopeType}
+              scopeId={runwayRootScope?.scopeId}
+              version={version}
+              canEditMemberCaps={can.canEditMemberCaps}
+              canManageOrgAndBus={canManageOrgAndBus}
+              canManageTeamInBu={(scopeId) => {
+                const tm = teams.find((t) => t.teamId === scopeId);
+                return tm ? canManageTeamInBu(tm.buId) : false;
+              }}
+              canIssueEmergencyTopUp={can.canIssueEmergencyTopUp}
+              isOrgAdmin={isOrgAdmin}
+              isBuAdmin={isBuAdmin}
+              isTeamManager={isTeamManager}
+              currentUserId={userId}
+              onBoostUser={(entry, mode) => {
+                setTopUpTarget({
+                  mode,
+                  scopeType: 'user',
+                  scopeId: entry.userId,
+                  scopeName: entry.displayName,
+                  targetUserRole: entry.role,
+                  requesterUserId: userId ?? undefined,
+                  dailySpendUsd: entry.dailySpendUsd + entry.dailyInflightUsd,
+                  dailyLimitUsd: entry.dailyLimitUsd,
+                  targetPeriod: 'daily',
+                  isOrgAdmin,
+                  monthlySpendUsd: entry.monthlySpendUsd,
+                  effectiveLimitUsd: entry.monthlyLimitUsd,
+                  monthlyUncapped: entry.monthlyUncapped,
+                  activeTopupUsd: entry.activeTopupUsd,
+                  status: entry.effectiveStatus,
+                });
+              }}
+              onEditUserCap={(entry) => void handleEditLiveCapUser(entry)}
+              onBoostPool={(pool, mode) => {
+                setTopUpTarget({
+                  mode,
+                  scopeType: pool.scopeType,
+                  scopeId: pool.scopeId,
+                  scopeName: pool.scopeName,
+                  requesterUserId: userId ?? undefined,
+                  targetPeriod: 'monthly',
+                  isOrgAdmin,
+                  monthlySpendUsd: pool.monthlySpendUsd,
+                  effectiveLimitUsd: pool.effectiveLimitUsd,
+                  monthlyUncapped: pool.monthlyUncapped,
+                  activeTopupUsd: pool.activeTopupUsd,
+                  status: pool.status,
+                });
+              }}
+              onEditPoolCap={handleEditLiveCapPool}
+              onReviewRequests={() => navigate({ page: 'budgets', view: 'requests' })}
+            />
+
             <DeveloperDefaultsCard
               canEdit={isOrgAdmin}
               version={version}
@@ -646,7 +777,17 @@ export function BudgetsPage() {
       )}
 
       <PolicyDrawer target={policyTarget} models={models} orgTimezone={orgTimezone} operatorEmail={email} onClose={() => setPolicyTarget(null)} onSaved={afterChange} />
-      <TopUpDrawer target={topUpTarget} userRole={role} currentUserId={userId} currentBuId={buId} onClose={() => setTopUpTarget(null)} onCompleted={afterChange} />
+      <TopUpDrawer
+        target={topUpTarget}
+        userRole={role}
+        currentUserId={userId}
+        currentBuId={buId}
+        currentTeamId={teamId}
+        currentEmail={email}
+        tree={tree}
+        onClose={() => setTopUpTarget(null)}
+        onCompleted={afterChange}
+      />
       <BulkApplyCapDrawer
         open={bulkState.open}
         onClose={() => setBulkState((prev) => ({ ...prev, open: false }))}

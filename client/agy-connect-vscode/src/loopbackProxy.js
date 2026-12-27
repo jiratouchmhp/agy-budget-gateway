@@ -19,7 +19,7 @@ const {
   validateTrustedExternalUrl,
 } = require('./uriValidator');
 
-let PACKAGE_VERSION = '1.2.1';
+let PACKAGE_VERSION = '1.2.2';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -2069,6 +2069,9 @@ class LoopbackProxy {
                   budgetAction:
                     hdrGet('x-agy-budget-action') || (statusCode === 429 ? 'blocked' : 'denied'),
                   triggeredScope: hdrGet('x-agy-triggered-scope'),
+                  errorCode: hdrGet('x-agy-error-code') || hdrGet('x-agy-rate-limit-reason'),
+                  blockCategory: hdrGet('x-agy-block-category'),
+                  retryAfter: hdrGet('retry-after'),
                   portalUrl: this._portalUrl,
                 });
               } catch {
@@ -2237,6 +2240,13 @@ class LoopbackProxy {
     const amount = Number(payload && payload.requestedUsd);
     const scopeType = String((payload && payload.scopeType) || 'user').trim().toLowerCase();
     const durationDays = Math.floor(Number((payload && payload.durationDays) || 7));
+    const rawTargetPeriod = String((payload && payload.targetPeriod) || '').trim().toLowerCase();
+    const targetPeriod =
+      rawTargetPeriod === 'daily' || rawTargetPeriod === 'monthly'
+        ? rawTargetPeriod
+        : scopeType === 'user'
+          ? 'daily'
+          : 'monthly';
     const justification = String((payload && payload.justification) || '').trim();
 
     if (!Number.isFinite(amount) || amount <= 0 || amount > 100000) {
@@ -2261,6 +2271,7 @@ class LoopbackProxy {
       scopeType,
       requestedUsd: Math.round(amount * 100) / 100,
       durationDays,
+      targetPeriod,
       justification,
     };
 

@@ -29,6 +29,7 @@ const (
 	defaultMinPollInterval     = 30 * time.Second
 	defaultPostCallDebounce    = 2 * time.Second
 	defaultCloudStaleThreshold = 10 * time.Minute
+	transientRateLimitTTL      = 15 * time.Second
 )
 
 // Exact wire contract DTOs matching Control Plane GET /api/v1/broker/me/usage
@@ -139,6 +140,11 @@ type BrokerRecentRequest struct {
 	RequestedModel    string  `json:"requestedModel"`
 	ServedModel       string  `json:"servedModel"`
 	BudgetAction      string  `json:"budgetAction"`
+	ErrorCode         string  `json:"errorCode,omitempty"`
+	TriggeredScope    string  `json:"triggeredScope,omitempty"`
+	HTTPStatus        int     `json:"httpStatus,omitempty"`
+	BlockCategory     string  `json:"blockCategory,omitempty"`
+	BlockReasonLabel  string  `json:"blockReasonLabel,omitempty"`
 	InputTokens       int64   `json:"inputTokens"`
 	CachedInputTokens int64   `json:"cachedInputTokens"`
 	OutputTokens      int64   `json:"outputTokens"`
@@ -257,6 +263,10 @@ type LocalCallRecord struct {
 	ServedModel       string  `json:"servedModel"`
 	BudgetAction      string  `json:"budgetAction"`
 	TriggeredScope    string  `json:"triggeredScope,omitempty"`
+	ErrorCode         string  `json:"errorCode,omitempty"`
+	BlockCategory     string  `json:"blockCategory,omitempty"`
+	BlockReasonLabel  string  `json:"blockReasonLabel,omitempty"`
+	RetryAfterSec     int     `json:"retryAfterSec,omitempty"`
 	StatusCode        int     `json:"statusCode"`
 	HTTPStatus        int     `json:"httpStatus"`
 	InputTokens       int64   `json:"inputTokens"`
@@ -306,10 +316,19 @@ type LocalSessionUsage struct {
 	LiveTokensPerSec        float64           `json:"liveTokensPerSec"`
 	LastModel               string            `json:"lastModel"`
 	LastBudgetAction        string            `json:"lastBudgetAction"`
+	LastErrorCode           string            `json:"lastErrorCode,omitempty"`
+	LastBlockCategory       string            `json:"lastBlockCategory,omitempty"`
+	LastTriggeredScope      string            `json:"lastTriggeredScope,omitempty"`
+	LastBlockReasonLabel    string            `json:"lastBlockReasonLabel,omitempty"`
+	LastRetryAfterSec       int               `json:"lastRetryAfterSec,omitempty"`
+	LastRateLimitedAt       *string           `json:"lastRateLimitedAt,omitempty"`
+	LastHeaderAt            *string           `json:"lastHeaderAt,omitempty"`
 	LastHeaderSpendUsd      *float64          `json:"lastHeaderSpendUsd"`
 	LastHeaderLimitUsd      *float64          `json:"lastHeaderLimitUsd"`
 	LastHeaderPct           *float64          `json:"lastHeaderPct"`
 	LastHeaderDailySpendUsd *float64          `json:"lastHeaderDailySpendUsd"`
+	LastHeaderDailyLimitUsd *float64          `json:"lastHeaderDailyLimitUsd,omitempty"`
+	LastHeaderDailyUncapped bool              `json:"lastHeaderDailyUncapped,omitempty"`
 	LastHeaderDailyPct      *float64          `json:"lastHeaderDailyPct"`
 	LastCallAt              *string           `json:"lastCallAt"`
 	OtlpForwardedCount      int64             `json:"otlpForwardedCount"`
@@ -627,9 +646,42 @@ func (u *UsageTracker) RefreshNow(ctx context.Context) error {
 
 	u.mu.Lock()
 	if err == nil && resp != nil {
+		syncTime := u.now()
 		u.cloud = resp
-		u.lastSyncTime = u.now()
+		u.lastSyncTime = syncTime
 		u.lastCloudErr = ""
+
+		// Clear sticky local blocked / rate_limited / policy_blocked state when a fresh
+		// cloud sync confirms daily allowance, optional monthly cap, and shared pools are not blocked.
+		if cloudConfirmsNotBlocked(resp) {
+			curAction := strings.ToLower(strings.TrimSpace(u.session.LastBudgetAction))
+			isNewerThanCall := true
+			if u.session.LastCallAt != nil && strings.TrimSpace(*u.session.LastCallAt) != "" {
+				if callTS, parseErr := parseISO8601(*u.session.LastCallAt); parseErr == nil {
+					effCloudTS := syncTime
+					if resp.SyncedAt != "" {
+						if respTS, rErr := parseISO8601(resp.SyncedAt); rErr == nil && respTS.After(effCloudTS) {
+							effCloudTS = respTS
+						}
+					}
+					isNewerThanCall = effCloudTS.After(callTS)
+				}
+			}
+			nextHealthy := "allowed"
+			if cloudConfirmsDowngraded(resp) {
+				nextHealthy = "downgraded"
+			}
+			if curAction == "rate_limited" || curAction == "policy_blocked" ||
+				(curAction == "blocked" && isNewerThanCall) {
+				u.session.LastBudgetAction = nextHealthy
+				u.session.LastErrorCode = ""
+				u.session.LastBlockCategory = ""
+				u.session.LastTriggeredScope = ""
+				u.session.LastBlockReasonLabel = ""
+				u.session.LastRetryAfterSec = 0
+				u.session.LastRateLimitedAt = nil
+			}
+		}
 	} else if err != nil {
 		u.lastCloudErr = err.Error()
 	}
@@ -729,7 +781,10 @@ func (u *UsageTracker) Snapshot() LocalUsageResponse {
 	sessionCopy.LastHeaderLimitUsd = cloneFloatPtr(u.session.LastHeaderLimitUsd)
 	sessionCopy.LastHeaderPct = cloneFloatPtr(u.session.LastHeaderPct)
 	sessionCopy.LastHeaderDailySpendUsd = cloneFloatPtr(u.session.LastHeaderDailySpendUsd)
+	sessionCopy.LastHeaderDailyLimitUsd = cloneFloatPtr(u.session.LastHeaderDailyLimitUsd)
 	sessionCopy.LastHeaderDailyPct = cloneFloatPtr(u.session.LastHeaderDailyPct)
+	sessionCopy.LastHeaderAt = cloneStringPtr(u.session.LastHeaderAt)
+	sessionCopy.LastRateLimitedAt = cloneStringPtr(u.session.LastRateLimitedAt)
 	sessionCopy.LastCallAt = cloneStringPtr(u.session.LastCallAt)
 	sessionCopy.LastOtlpSuccessAt = cloneStringPtr(u.session.LastOtlpSuccessAt)
 
@@ -846,7 +901,10 @@ func isTrackableInferenceCall(method, cleanPath string, respHeaders http.Header)
 	if respHeaders != nil {
 		if strings.TrimSpace(respHeaders.Get("X-AGY-Budget-Action")) != "" ||
 			strings.TrimSpace(respHeaders.Get("X-AGY-Served-Model")) != "" ||
-			strings.TrimSpace(respHeaders.Get("X-AGY-User-Spend-Usd")) != "" {
+			strings.TrimSpace(respHeaders.Get("X-AGY-User-Spend-Usd")) != "" ||
+			strings.TrimSpace(respHeaders.Get("X-AGY-User-Daily-Spend-Usd")) != "" ||
+			strings.TrimSpace(respHeaders.Get("X-AGY-Error-Code")) != "" ||
+			strings.TrimSpace(respHeaders.Get("X-AGY-Block-Category")) != "" {
 			return true
 		}
 	}
@@ -875,6 +933,9 @@ type StreamUsageObserver struct {
 	servedModel    string
 	budgetAction   string
 	triggeredScope string
+	errorCode      string
+	blockCategory  string
+	retryAfterSec  int
 	requestID      string
 	traceID        string
 
@@ -883,6 +944,8 @@ type StreamUsageObserver struct {
 	hdrUncapped      bool
 	hdrPct           *float64
 	hdrDailySpendUsd *float64
+	hdrDailyLimitUsd *float64
+	hdrDailyUncapped bool
 	hdrDailyPct      *float64
 
 	tailBuf     []byte
@@ -923,6 +986,12 @@ func (u *UsageTracker) BeginCall(
 		obs.servedModel = strings.TrimSpace(respHeaders.Get("X-AGY-Served-Model"))
 		obs.budgetAction = strings.ToLower(strings.TrimSpace(respHeaders.Get("X-AGY-Budget-Action")))
 		obs.triggeredScope = strings.TrimSpace(respHeaders.Get("X-AGY-Triggered-Scope"))
+		obs.errorCode = strings.TrimSpace(respHeaders.Get("X-AGY-Error-Code"))
+		if obs.errorCode == "" {
+			obs.errorCode = strings.TrimSpace(respHeaders.Get("X-AGY-Rate-Limit-Reason"))
+		}
+		obs.blockCategory = normalizeBlockCategory(respHeaders.Get("X-AGY-Block-Category"))
+		obs.retryAfterSec = parseRetryAfterSec(respHeaders.Get("Retry-After"), u.now())
 		obs.requestID = strings.TrimSpace(respHeaders.Get("X-AGY-Request-Id"))
 		obs.traceID = strings.TrimSpace(respHeaders.Get("X-AGY-Trace-Id"))
 
@@ -940,6 +1009,12 @@ func (u *UsageTracker) BeginCall(
 		}
 		if v, ok := parseOptionalFloat(respHeaders.Get("X-AGY-User-Daily-Spend-Usd")); ok {
 			obs.hdrDailySpendUsd = floatPtr(v)
+		}
+		rawDailyLimit := strings.TrimSpace(respHeaders.Get("X-AGY-User-Daily-Limit-Usd"))
+		if strings.EqualFold(rawDailyLimit, "uncapped") {
+			obs.hdrDailyUncapped = true
+		} else if v, ok := parseOptionalFloat(rawDailyLimit); ok {
+			obs.hdrDailyLimitUsd = floatPtr(v)
 		}
 		if v, ok := parseOptionalFloat(respHeaders.Get("X-AGY-User-Daily-Pct")); ok {
 			obs.hdrDailyPct = floatPtr(v)
@@ -1090,13 +1165,46 @@ func (o *StreamUsageObserver) Finish() {
 		reqID = fmt.Sprintf("local-%d-%d", finishedAt.Unix(), seq)
 	}
 
+	rawAction := strings.ToLower(strings.TrimSpace(o.budgetAction))
+	isRejected := rawAction == "blocked" || rawAction == "rate_limited" || rawAction == "policy_blocked" ||
+		o.httpStatus >= 400 || o.errorCode != ""
+	var blockCat, blockLabel string
+	recordAction := rawAction
+	sessionAction := rawAction
+	if isRejected {
+		blockCat, blockLabel, _ = formatBlockReason(
+			o.errorCode,
+			o.blockCategory,
+			o.triggeredScope,
+			o.httpStatus,
+			rawAction,
+			o.retryAfterSec,
+		)
+		if recordAction == "" || recordAction == "rate_limited" || recordAction == "policy_blocked" {
+			recordAction = "blocked"
+		}
+		switch blockCat {
+		case "rate_limit":
+			sessionAction = "rate_limited"
+		case "budget":
+			sessionAction = "blocked"
+		default:
+			sessionAction = "policy_blocked"
+		}
+	}
+
+	tsISO := finishedAt.UTC().Format(time.RFC3339)
 	rec := LocalCallRecord{
 		RequestID:         reqID,
-		Timestamp:         finishedAt.UTC().Format(time.RFC3339),
+		Timestamp:         tsISO,
 		RequestedModel:    reqModel,
 		ServedModel:       model,
-		BudgetAction:      o.budgetAction,
+		BudgetAction:      recordAction,
 		TriggeredScope:    o.triggeredScope,
+		ErrorCode:         o.errorCode,
+		BlockCategory:     blockCat,
+		BlockReasonLabel:  blockLabel,
+		RetryAfterSec:     o.retryAfterSec,
 		StatusCode:        o.httpStatus,
 		HTTPStatus:        o.httpStatus,
 		InputTokens:       usage.InputTokens,
@@ -1126,8 +1234,51 @@ func (o *StreamUsageObserver) Finish() {
 	if rec.ServedModel != "" {
 		u.session.LastModel = rec.ServedModel
 	}
-	if rec.BudgetAction != "" {
-		u.session.LastBudgetAction = rec.BudgetAction
+
+	switch sessionAction {
+	case "rate_limited":
+		u.session.LastBudgetAction = "rate_limited"
+		u.session.LastErrorCode = o.errorCode
+		u.session.LastBlockCategory = "rate_limit"
+		u.session.LastTriggeredScope = o.triggeredScope
+		u.session.LastBlockReasonLabel = blockLabel
+		u.session.LastRetryAfterSec = o.retryAfterSec
+		rlTS := tsISO
+		u.session.LastRateLimitedAt = &rlTS
+	case "blocked":
+		u.session.LastBudgetAction = "blocked"
+		u.session.LastErrorCode = o.errorCode
+		u.session.LastBlockCategory = "budget"
+		u.session.LastTriggeredScope = o.triggeredScope
+		u.session.LastBlockReasonLabel = blockLabel
+		u.session.LastRetryAfterSec = o.retryAfterSec
+		u.session.LastRateLimitedAt = nil
+	case "policy_blocked":
+		u.session.LastBudgetAction = "policy_blocked"
+		u.session.LastErrorCode = o.errorCode
+		u.session.LastBlockCategory = blockCat
+		u.session.LastTriggeredScope = o.triggeredScope
+		u.session.LastBlockReasonLabel = blockLabel
+		u.session.LastRetryAfterSec = o.retryAfterSec
+		u.session.LastRateLimitedAt = nil
+	default:
+		if sessionAction != "" {
+			u.session.LastBudgetAction = sessionAction
+		}
+		u.session.LastErrorCode = ""
+		u.session.LastBlockCategory = ""
+		u.session.LastTriggeredScope = ""
+		u.session.LastBlockReasonLabel = ""
+		u.session.LastRetryAfterSec = 0
+		u.session.LastRateLimitedAt = nil
+	}
+
+	hasAnyUserHeader := o.hdrSpendUsd != nil || o.hdrUncapped || o.hdrLimitUsd != nil ||
+		o.hdrPct != nil || o.hdrDailySpendUsd != nil || o.hdrDailyUncapped ||
+		o.hdrDailyLimitUsd != nil || o.hdrDailyPct != nil
+	if hasAnyUserHeader {
+		hdrTS := tsISO
+		u.session.LastHeaderAt = &hdrTS
 	}
 	if o.hdrSpendUsd != nil {
 		u.session.LastHeaderSpendUsd = cloneFloatPtr(o.hdrSpendUsd)
@@ -1142,6 +1293,13 @@ func (o *StreamUsageObserver) Finish() {
 	}
 	if o.hdrDailySpendUsd != nil {
 		u.session.LastHeaderDailySpendUsd = cloneFloatPtr(o.hdrDailySpendUsd)
+	}
+	if o.hdrDailyUncapped {
+		u.session.LastHeaderDailyUncapped = true
+		u.session.LastHeaderDailyLimitUsd = nil
+	} else if o.hdrDailyLimitUsd != nil {
+		u.session.LastHeaderDailyUncapped = false
+		u.session.LastHeaderDailyLimitUsd = cloneFloatPtr(o.hdrDailyLimitUsd)
 	}
 	if o.hdrDailyPct != nil {
 		u.session.LastHeaderDailyPct = cloneFloatPtr(o.hdrDailyPct)
@@ -1546,6 +1704,232 @@ func parseOptionalFloat(raw string) (float64, bool) {
 	return v, true
 }
 
+func parseISO8601(raw string) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, errors.New("empty timestamp")
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, trimmed)
+}
+
+func parseRetryAfterSec(raw string, now time.Time) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+		return int(math.Ceil(f))
+	}
+	if dt, err := http.ParseTime(trimmed); err == nil && dt.After(now) {
+		secs := int(math.Ceil(dt.Sub(now).Seconds()))
+		if secs > 0 {
+			return secs
+		}
+	}
+	return 0
+}
+
+func normalizeBlockCategory(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "budget", "rate_limit", "guardrail", "model_policy", "tool_policy", "system":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+func isKnownBudgetScope(scope string) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "user_daily", "user_monthly", "team_monthly", "bu_monthly", "org_monthly":
+		return true
+	default:
+		return false
+	}
+}
+
+func budgetScopeBlockLabel(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "user_daily":
+		return "Daily cap reached"
+	case "team_monthly":
+		return "Team pool reached"
+	case "bu_monthly":
+		return "BU pool reached"
+	case "org_monthly":
+		return "Org pool reached"
+	case "user_monthly":
+		return "Monthly cap reached"
+	default:
+		return "Budget cap reached"
+	}
+}
+
+func isRateLimitBlock(errorCode, blockCategory, budgetAction string) bool {
+	if strings.EqualFold(strings.TrimSpace(blockCategory), "rate_limit") ||
+		strings.EqualFold(strings.TrimSpace(budgetAction), "rate_limited") {
+		return true
+	}
+	code := strings.ToUpper(strings.TrimSpace(errorCode))
+	if code == "" {
+		return false
+	}
+	return code == "RATE_LIMIT_CONCURRENCY" ||
+		code == "RATE_LIMIT_RPM" ||
+		code == "RATE_LIMIT_TPM" ||
+		code == "MAX_PARALLEL_REQUESTS" ||
+		code == "REQUEST_TOKEN_LIMIT_EXCEEDED" ||
+		strings.HasPrefix(code, "RATE_LIMIT_") ||
+		strings.Contains(code, "CONCURRENCY")
+}
+
+// formatBlockReason classifies a gateway rejection into a canonical category, full human
+// reason label, and concise short label (parity with packages/shared/src/blockReason.ts).
+func formatBlockReason(errorCode, blockCategory, triggeredScope string, httpStatus int, budgetAction string, retryAfterSec int) (category, label, shortLabel string) {
+	code := strings.ToUpper(strings.TrimSpace(errorCode))
+	explicitCat := normalizeBlockCategory(blockCategory)
+	scope := strings.ToLower(strings.TrimSpace(triggeredScope))
+	action := strings.ToLower(strings.TrimSpace(budgetAction))
+
+	if code != "" {
+		switch {
+		case code == "RATE_LIMIT_CONCURRENCY" || code == "MAX_PARALLEL_REQUESTS" || strings.Contains(code, "CONCURRENCY"):
+			if retryAfterSec > 0 {
+				return "rate_limit", fmt.Sprintf("Too many parallel calls (retry in %ds)", retryAfterSec), "Too many parallel calls"
+			}
+			return "rate_limit", "Too many parallel calls", "Too many parallel calls"
+		case code == "RATE_LIMIT_RPM" || code == "RATE_LIMIT_TPM" || strings.HasPrefix(code, "RATE_LIMIT_") || code == "REQUEST_TOKEN_LIMIT_EXCEEDED":
+			if retryAfterSec > 0 {
+				return "rate_limit", fmt.Sprintf("Rate limit reached (retry in %ds)", retryAfterSec), "Rate limit reached"
+			}
+			return "rate_limit", "Rate limit reached (retry shortly)", "Rate limit reached"
+		case strings.HasPrefix(code, "MODEL_ARMOR") || strings.Contains(code, "PROMPT_INJECTION") || code == "PROMPT_BLOCKED" || code == "CONTENT_BLOCKED":
+			return "guardrail", "Blocked by Model Armor", "Model Armor"
+		case code == "MODEL_DISABLED" || code == "MODEL_NOT_REGISTERED" || code == "MODEL_NOT_ALLOWED_FOR_SCOPE" || code == "MODEL_NOT_ALLOWED" || code == "MODEL_DEPRECATED":
+			return "model_policy", "Model not allowed", "Model not allowed"
+		case code == "MCP_SERVER_BLOCKED" || code == "TOOL_BLOCKED" || code == "TOOL_SCHEMA_LIMIT_EXCEEDED" || strings.HasPrefix(code, "MCP_") || strings.HasPrefix(code, "TOOL_"):
+			return "tool_policy", "Tool blocked by policy", "Tool blocked"
+		case code == "POLICIES_NOT_READY" || code == "REDIS_UNAVAILABLE" || code == "BUDGET_STORE_UNAVAILABLE":
+			return "system", "Gateway syncing policies", "Gateway syncing"
+		case code == "BUDGET_EXCEEDED" || strings.HasPrefix(code, "BUDGET_"):
+			lbl := budgetScopeBlockLabel(scope)
+			return "budget", lbl, lbl
+		case code == "REQUEST_COST_LIMIT_EXCEEDED":
+			return "budget", "Single-request cost limit reached", "Request cost limit"
+		case code == "MAX_INPUT_TOKENS_EXCEEDED":
+			return "budget", "Request token limit reached", "Token limit reached"
+		}
+	}
+
+	if explicitCat != "" {
+		switch explicitCat {
+		case "rate_limit":
+			if retryAfterSec > 0 {
+				return "rate_limit", fmt.Sprintf("Rate limit reached (retry in %ds)", retryAfterSec), "Rate limit reached"
+			}
+			return "rate_limit", "Rate limit reached (retry shortly)", "Rate limit reached"
+		case "guardrail":
+			return "guardrail", "Blocked by Model Armor", "Model Armor"
+		case "model_policy":
+			return "model_policy", "Model not allowed", "Model not allowed"
+		case "tool_policy":
+			return "tool_policy", "Tool blocked by policy", "Tool blocked"
+		case "budget":
+			lbl := budgetScopeBlockLabel(scope)
+			return "budget", lbl, lbl
+		default:
+			return "system", "Gateway error", "Gateway error"
+		}
+	}
+
+	if action == "rate_limited" {
+		if retryAfterSec > 0 {
+			return "rate_limit", fmt.Sprintf("Rate limit reached (retry in %ds)", retryAfterSec), "Rate limit reached"
+		}
+		return "rate_limit", "Rate limit reached (retry shortly)", "Rate limit reached"
+	}
+	if action == "policy_blocked" {
+		if httpStatus == http.StatusBadRequest {
+			return "guardrail", "Blocked by Model Armor", "Model Armor"
+		}
+		return "model_policy", "Model not allowed", "Model not allowed"
+	}
+	if action == "block" || action == "blocked" {
+		if isKnownBudgetScope(scope) {
+			lbl := budgetScopeBlockLabel(scope)
+			return "budget", lbl, lbl
+		}
+		switch httpStatus {
+		case http.StatusBadRequest:
+			return "guardrail", "Blocked by Model Armor", "Model Armor"
+		case http.StatusForbidden:
+			return "model_policy", "Model not allowed", "Model not allowed"
+		case http.StatusServiceUnavailable:
+			return "system", "Gateway syncing policies", "Gateway syncing"
+		case http.StatusTooManyRequests:
+			lbl := budgetScopeBlockLabel(scope)
+			return "budget", lbl, lbl
+		}
+	}
+
+	switch {
+	case httpStatus == http.StatusTooManyRequests:
+		if isKnownBudgetScope(scope) {
+			lbl := budgetScopeBlockLabel(scope)
+			return "budget", lbl, lbl
+		}
+		return "rate_limit", "Rate limit reached (retry shortly)", "Rate limit reached"
+	case httpStatus == http.StatusForbidden:
+		return "model_policy", "Model not allowed", "Model not allowed"
+	case httpStatus == http.StatusBadRequest:
+		return "guardrail", "Blocked by Model Armor", "Model Armor"
+	case httpStatus == http.StatusServiceUnavailable:
+		return "system", "Gateway syncing policies", "Gateway syncing"
+	case httpStatus >= 500:
+		return "system", "Gateway error", "Gateway error"
+	default:
+		return "system", "Request blocked by gateway", "Blocked"
+	}
+}
+
+func cloudConfirmsNotBlocked(cloud *BrokerPersonalUsageResponse) bool {
+	if cloud == nil {
+		return false
+	}
+	if d := cloud.Limits.Daily; d != nil && !d.Uncapped {
+		if strings.EqualFold(d.Status, "blocked") || (d.LimitUsd != nil && *d.LimitUsd <= 0) {
+			return false
+		}
+	}
+	if m := cloud.Limits.Monthly; m != nil && !m.Uncapped {
+		if strings.EqualFold(m.Status, "blocked") {
+			return false
+		}
+	}
+	if notice := resolveSharedPoolNotice(cloud); notice != nil && notice.State == "blocked" {
+		return false
+	}
+	return true
+}
+
+func cloudConfirmsDowngraded(cloud *BrokerPersonalUsageResponse) bool {
+	if cloud == nil {
+		return false
+	}
+	if d := cloud.Limits.Daily; d != nil && !d.Uncapped && strings.EqualFold(d.Status, "downgraded") {
+		return true
+	}
+	if m := cloud.Limits.Monthly; m != nil && !m.Uncapped && strings.EqualFold(m.Status, "downgraded") {
+		return true
+	}
+	if notice := resolveSharedPoolNotice(cloud); notice != nil && notice.State == "downgraded" {
+		return true
+	}
+	return false
+}
+
 func floatPtr(v float64) *float64 {
 	c := v
 	return &c
@@ -1761,6 +2145,7 @@ type BrokerTopUpCreateRequest struct {
 	ScopeType     string  `json:"scopeType"`
 	RequestedUsd  float64 `json:"requestedUsd"`
 	DurationDays  int     `json:"durationDays"`
+	TargetPeriod  string  `json:"targetPeriod,omitempty"`
 	Justification string  `json:"justification"`
 }
 
@@ -1910,10 +2295,20 @@ func SubmitBrokerTopUp(
 		return nil, err
 	}
 
+	targetPeriod := strings.ToLower(strings.TrimSpace(payload.TargetPeriod))
+	if targetPeriod != "daily" && targetPeriod != "monthly" {
+		if scope == "user" {
+			targetPeriod = "daily"
+		} else {
+			targetPeriod = "monthly"
+		}
+	}
+
 	wirePayload := BrokerTopUpCreateRequest{
 		ScopeType:     scope,
 		RequestedUsd:  math.Round(payload.RequestedUsd*100) / 100,
 		DurationDays:  days,
+		TargetPeriod:  targetPeriod,
 		Justification: reason,
 	}
 	encodedBody, err := json.Marshal(wirePayload)
