@@ -1117,17 +1117,16 @@ export async function evaluateCaseCandidatesBlind(
 // 2. Run-Level Executive Verdict Synthesizer (`synthesizeExecutiveVerdict`)
 // ---------------------------------------------------------------------------
 
-const VERDICT_SYSTEM_PROMPT = `You are a Principal Engineering Leader & FinOps Advisor writing a crisp, data-backed executive routing recommendation from coding model evaluation metrics.
+const VERDICT_SYSTEM_PROMPT = `You are a Principal Staff Engineer & FinOps Advisor writing a crisp, human executive routing recommendation from coding model evaluation metrics.
 
 Rules:
-1. Write plain, practical engineering prose (2-4 concise sentences in "summary"). Avoid hype or filler.
+1. Write "summary" as ONE concise, plain human sentence (maximum 22 words) stating the recommendation and key cost/quality advantage. No multi-sentence essays, no em-dash paragraphs, no repeating every metric, and no hype or filler.
 2. NEVER contradict or change the exact numerical winners or savings percentage supplied in the locked baseline verdict.
-3. Explain the practical trade-off between the recommended default tier and escalation tier using exact numbers (Pass@1 %, Hallucination %, Cost/Solved Task, p95 latency, tool error rate).
-4. Add up to 3 concrete "additionalCaveats" ONLY if backed by numbers in the table (e.g., high retry cost, elevated tool error rate, narrow CI overlap, Model Armor blocks).
-5. Return STRICT JSON ONLY:
+3. Add at most 2 crisp "additionalCaveats" (maximum 14 words each) ONLY when materially important and backed by numbers in the table (e.g., tie/ceiling effect, tool errors, or cache-rate gap). Leave [] if nothing material is missing.
+4. Return STRICT JSON ONLY:
 {
-  "summary": "concise 2-4 sentence executive routing guidance",
-  "additionalCaveats": ["optional concise caveats"]
+  "summary": "1 concise human sentence (max 22 words) stating the recommendation and key cost/quality advantage",
+  "additionalCaveats": ["at most 2 crisp caveats (max 14 words each), only if materially important"]
 }`;
 
 /**
@@ -1243,11 +1242,14 @@ export async function synthesizeExecutiveVerdict(
 
   const seenCaveats = new Set(baseline.caveats.map((c) => c.trim().toLowerCase()));
   const mergedCaveats = [...baseline.caveats];
+  let addedCaveats = 0;
   for (const extra of structured.data.additionalCaveats) {
+    if (addedCaveats >= 2) break;
     const norm = extra.trim().toLowerCase();
     if (!norm || seenCaveats.has(norm)) continue;
     seenCaveats.add(norm);
     mergedCaveats.push(extra.trim());
+    addedCaveats += 1;
     if (mergedCaveats.length >= 20) break;
   }
 

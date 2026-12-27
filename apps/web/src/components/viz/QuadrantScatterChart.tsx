@@ -3,7 +3,7 @@ import { SERIES_COLORS } from '../ui/colors';
 import type { VizTable } from './NumbersTable';
 import { VizFrame, type VizBaseProps, type VizDrawing } from './VizFrame';
 import { Note, YAxis, delay, gutter, stagger, yOf } from './parts';
-import { clamp, labelTicks, maxOf, minOf, niceScale, overlaps, safe, type Rect } from './scale';
+import { clamp, labelTicks, maxOf, minOf, niceScale, overlaps, safe, type Rect, type Scale } from './scale';
 import { count, fit, money, placeLabels, textWidth, type Format } from './text';
 
 export type QuadrantTone = 'cobalt' | 'good' | 'warn' | 'hot' | 'bad' | 'neutral';
@@ -35,6 +35,14 @@ export interface QuadrantScatterChartProps extends VizBaseProps {
   xThreshold?: number;
   /** Explicit Y crosshair threshold (defaults to median of point Y values). */
   yThreshold?: number;
+  /** Strict lower bound for the X axis (no tick drops below `xMin`). */
+  xMin?: number;
+  /** Strict upper bound for the X axis (no tick exceeds `xMax`). */
+  xMax?: number;
+  /** Strict lower bound for the Y axis (no tick drops below `yMin`). */
+  yMin?: number;
+  /** Strict upper bound for the Y axis (no tick exceeds `yMax`). */
+  yMax?: number;
   /** Corner labels: `[topLeft, topRight, bottomLeft, bottomRight]`. */
   quadrantLabels?: readonly [topLeft: string, topRight: string, bottomLeft: string, bottomRight: string];
   /** Makes every scatter bubble clickable. */
@@ -95,6 +103,210 @@ function computeScatterLeader(
   return { x1, y1, x2, y2 };
 }
 
+function cleanTickNumber(v: number): number {
+  const n = Number(v.toPrecision(12));
+  return Object.is(n, -0) ? 0 : n;
+}
+
+/**
+ * Builds a nice axis scale that strictly respects optional `[minBound, maxBound]`
+ * limits (e.g. `0..100` for percentages) so ticks never exceed `maxBound` or drop
+ * below `minBound`, while cleanly handling flat/identical data and tight clusters.
+ */
+export function buildBoundedScatterScale(
+  dataLo: number,
+  dataHi: number,
+  options: {
+    count: number;
+    tight: boolean;
+    pad: number;
+    clampTightLowToZero?: boolean;
+    minBound?: number;
+    maxBound?: number;
+  },
+): Scale {
+  const loBound =
+    options.minBound !== undefined && Number.isFinite(options.minBound)
+      ? options.minBound
+      : undefined;
+  const hiBound =
+    options.maxBound !== undefined && Number.isFinite(options.maxBound)
+      ? options.maxBound
+      : undefined;
+
+  // Unbounded: preserve exact existing QuadrantScatterChart behavior
+  if (loBound === undefined && hiBound === undefined) {
+    if (options.tight) {
+      const lo = options.clampTightLowToZero ? Math.max(0, dataLo - options.pad) : dataLo - options.pad;
+      return niceScale(lo, dataHi + options.pad, {
+        tight: true,
+        count: options.count,
+      });
+    }
+    return niceScale(
+      Math.min(0, dataLo),
+      dataHi +
+        (dataHi === dataLo
+          ? Math.max(Math.abs(dataHi) * 0.5, dataHi > 0 ? dataHi * 0.25 : 1)
+          : options.pad * 0.4),
+      { count: options.count },
+    );
+  }
+
+  const minB =
+    loBound !== undefined && hiBound !== undefined ? Math.min(loBound, hiBound) : loBound;
+  const maxB =
+    loBound !== undefined && hiBound !== undefined ? Math.max(loBound, hiBound) : hiBound;
+
+  if (minB !== undefined && maxB !== undefined && maxB - minB < 1e-12) {
+    return { min: minB, max: maxB, step: 1, ticks: [minB] };
+  }
+
+  let clampedLo = dataLo;
+  let clampedHi = dataHi;
+  if (minB !== undefined) {
+    clampedLo = Math.max(minB, clampedLo);
+    clampedHi = Math.max(minB, clampedHi);
+  }
+  if (maxB !== undefined) {
+    clampedLo = Math.min(maxB, clampedLo);
+    clampedHi = Math.min(maxB, clampedHi);
+  }
+
+  let targetLo: number;
+  let targetHi: number;
+  const dataSpan = clampedHi - clampedLo;
+
+  if (dataSpan < 1e-12) {
+    // All points share the same value (e.g. all at y = 100 on [0, 100]): build a clean window
+    // ending right at maxB (e.g. [80, 85, 90, 95, 100]) or starting at minB (e.g. [0..20]).
+    const boundSpan =
+      minB !== undefined && maxB !== undefined
+        ? maxB - minB
+        : Math.max(Math.abs(clampedHi) * 0.4, 10);
+    const windowSize = boundSpan * 0.2;
+    if (maxB !== undefined && clampedHi >= maxB - boundSpan * 0.05) {
+      targetHi = maxB;
+      targetLo = minB !== undefined ? Math.max(minB, maxB - windowSize) : maxB - windowSize;
+    } else if (minB !== undefined && clampedLo <= minB + boundSpan * 0.05) {
+      targetLo = minB;
+      targetHi = maxB !== undefined ? Math.min(maxB, minB + windowSize) : minB + windowSize;
+    } else {
+      targetLo = clampedLo - windowSize / 2;
+      targetHi = clampedHi + windowSize / 2;
+      if (minB !== undefined) targetLo = Math.max(minB, targetLo);
+      if (maxB !== undefined) targetHi = Math.min(maxB, targetHi);
+    }
+  } else if (options.tight) {
+    const boundSpan = minB !== undefined && maxB !== undefined ? maxB - minB : undefined;
+    const tightPad = Math.max(
+      dataSpan * 0.18,
+      boundSpan !== undefined ? boundSpan * 0.02 : Math.abs(clampedHi) * 0.04,
+    );
+    targetLo = clampedLo - tightPad;
+    targetHi = clampedHi + tightPad;
+    if (minB !== undefined) targetLo = Math.max(minB, targetLo);
+    if (maxB !== undefined) targetHi = Math.min(maxB, targetHi);
+  } else {
+    targetLo = minB !== undefined ? minB : Math.min(0, clampedLo);
+    targetHi = clampedHi + options.pad * 0.4;
+    if (maxB !== undefined) targetHi = Math.min(maxB, targetHi);
+    if (targetHi - targetLo < 1e-12) {
+      targetHi = maxB ?? targetLo + 1;
+    }
+  }
+
+  const EPS = 1e-9;
+  const candidate = niceScale(targetLo, targetHi, {
+    tight: true,
+    count: options.count,
+  });
+
+  if (
+    (minB === undefined || candidate.min >= minB - EPS) &&
+    (maxB === undefined || candidate.max <= maxB + EPS)
+  ) {
+    return candidate;
+  }
+
+  // Candidate overshot maxB or undershot minB: search clean step sizes strictly within [minB, maxB].
+  const rawSpan = Math.max(targetHi - targetLo, clampedHi - clampedLo, 1e-9);
+  const basePower = 10 ** Math.floor(Math.log10(rawSpan / Math.max(2, options.count)) + EPS);
+  const stepCandidates = [0.2, 0.25, 0.3, 0.5, 1, 1.5, 2, 2.5, 3, 5, 10]
+    .map((mult) => cleanTickNumber(basePower * mult))
+    .filter((s) => s > 0);
+  const uniqueSteps = [...new Set(stepCandidates)].sort((a, b) => a - b);
+
+  const tryStep = (step: number): { scale: Scale; zeroAnchored: boolean } | null => {
+    const anchor =
+      maxB !== undefined && Math.abs(maxB / step - Math.round(maxB / step)) > 1e-6
+        ? maxB
+        : minB !== undefined && Math.abs(minB / step - Math.round(minB / step)) > 1e-6
+          ? minB
+          : 0;
+
+    let firstIdx = Math.floor((targetLo - anchor) / step + EPS);
+    let lastIdx = Math.ceil((targetHi - anchor) / step - EPS);
+
+    if (minB !== undefined) {
+      const minIdx = Math.ceil((minB - anchor) / step - EPS);
+      if (firstIdx < minIdx) firstIdx = minIdx;
+    }
+    if (maxB !== undefined) {
+      const maxIdx = Math.floor((maxB - anchor) / step + EPS);
+      if (lastIdx > maxIdx) lastIdx = maxIdx;
+    }
+
+    if (lastIdx <= firstIdx) return null;
+    const scaleMin = cleanTickNumber(anchor + firstIdx * step);
+    const scaleMax = cleanTickNumber(anchor + lastIdx * step);
+    if (scaleMin > clampedLo + EPS || scaleMax < clampedHi - EPS) return null;
+    if (minB !== undefined && scaleMin < minB - EPS) return null;
+    if (maxB !== undefined && scaleMax > maxB + EPS) return null;
+
+    const tickCount = lastIdx - firstIdx + 1;
+    if (tickCount < 2 || tickCount > 8) return null;
+
+    const ticks = Array.from({ length: tickCount }, (_, i) =>
+      cleanTickNumber(anchor + (firstIdx + i) * step),
+    );
+    return {
+      scale: { min: ticks[0], max: ticks[ticks.length - 1], step, ticks },
+      zeroAnchored: anchor === 0,
+    };
+  };
+
+  let best: Scale | null = null;
+  let bestScore = Infinity;
+  for (const step of uniqueSteps) {
+    const attempt = tryStep(step);
+    if (!attempt) continue;
+    const score =
+      Math.abs(attempt.scale.ticks.length - (options.count + 1)) +
+      (attempt.zeroAnchored ? 0 : 0.5);
+    if (score < bestScore) {
+      bestScore = score;
+      best = attempt.scale;
+    }
+  }
+  if (best) return best;
+
+  const finalLo =
+    minB !== undefined ? Math.max(minB, Math.min(targetLo, clampedLo)) : Math.min(targetLo, clampedLo);
+  const finalHi =
+    maxB !== undefined ? Math.min(maxB, Math.max(targetHi, clampedHi)) : Math.max(targetHi, clampedHi);
+  const steps = Math.max(2, options.count);
+  const step = cleanTickNumber((finalHi - finalLo) / steps);
+  const ticks = Array.from({ length: steps + 1 }, (_, i) =>
+    i === 0
+      ? cleanTickNumber(finalLo)
+      : i === steps
+        ? cleanTickNumber(finalHi)
+        : cleanTickNumber(finalLo + i * step),
+  );
+  return { min: ticks[0], max: ticks[ticks.length - 1], step, ticks };
+}
+
 /** Pure geometry builder for QuadrantScatterChart (exported for unit tests). */
 export function buildQuadrantScatterDrawing(
   width: number,
@@ -109,6 +321,10 @@ export function buildQuadrantScatterDrawing(
     sizeFormat = money,
     xThreshold,
     yThreshold,
+    xMin,
+    xMax,
+    yMin,
+    yMax,
     quadrantLabels,
     onSelect,
     selectedId,
@@ -123,6 +339,10 @@ export function buildQuadrantScatterDrawing(
     | 'sizeFormat'
     | 'xThreshold'
     | 'yThreshold'
+    | 'xMin'
+    | 'xMax'
+    | 'yMin'
+    | 'yMax'
     | 'quadrantLabels'
     | 'onSelect'
     | 'selectedId'
@@ -148,30 +368,31 @@ export function buildQuadrantScatterDrawing(
   const lowY = Math.min(minOf(ys, Infinity), crossY);
   const highY = Math.max(maxOf(ys, -Infinity), crossY);
 
-  const closeX = points.length > 1 && lowX > 0 && lowX > highX * 0.35;
+  const closeX = points.length > 1 && lowX > (xMin ?? 0) && lowX > highX * 0.35;
   const xSpan = highX - lowX;
   const padX = Math.max(
     xSpan * 0.14,
     Math.abs(highX) * 0.08,
     highX > 0 ? highX * 0.05 : 0.001,
   );
-  const xScale = closeX
-    ? niceScale(Math.max(0, lowX - padX), highX + padX, { tight: true, count: width < 420 ? 3 : 5 })
-    : niceScale(
-        Math.min(0, lowX),
-        highX + (highX === lowX ? Math.max(Math.abs(highX) * 0.5, highX > 0 ? highX * 0.25 : 1) : padX * 0.4),
-        {
-          count: width < 420 ? 3 : 5,
-        },
-      );
+  const xScale = buildBoundedScatterScale(lowX, highX, {
+    count: width < 420 ? 3 : 5,
+    tight: closeX,
+    pad: padX,
+    clampTightLowToZero: true,
+    minBound: xMin,
+    maxBound: xMax,
+  });
 
-  const closeY = points.length > 1 && lowY > 0 && lowY > highY * 0.35;
+  const closeY = points.length > 1 && lowY > (yMin ?? 0) && lowY > highY * 0.35;
   const padY = Math.max((highY - lowY) * 0.14, Math.abs(highY) * 0.04, 1);
-  const yScale = closeY
-    ? niceScale(lowY - padY, highY + padY, { tight: true, count: height < 200 ? 3 : 4 })
-    : niceScale(Math.min(0, lowY), highY + (highY === lowY ? Math.max(1, highY * 0.5) : padY * 0.4), {
-        count: height < 200 ? 3 : 4,
-      });
+  const yScale = buildBoundedScatterScale(lowY, highY, {
+    count: height < 200 ? 3 : 4,
+    tight: closeY,
+    pad: padY,
+    minBound: yMin,
+    maxBound: yMax,
+  });
 
   const yTicks = labelTicks(yScale, yFormat);
   const left = gutter(yTicks);
@@ -180,15 +401,29 @@ export function buildQuadrantScatterDrawing(
 
   const spanX = xScale.max - xScale.min || 1;
 
-  // Keep bubbles near edges from colliding with axis ticks
+  // Keep bubbles near edges (including y = yMax such as 100%) clear of axis ticks and top quadrant labels
   const padPx = Math.min(maxR + 4, (right - left) * 0.08);
+  const actualMaxR = points.length > 0 ? maxOf(points.map((_, i) => radius(i)), minR) : minR;
+  const quadrantTopClearance = quadrantLabels ? 16 : 6;
+  const topPadPx = Math.min(
+    Math.max(12, Math.ceil(actualMaxR) + quadrantTopClearance),
+    Math.max(12, (bottom - TOP) * 0.24),
+  );
   const plotLeft = left + padPx;
   const plotRight = Math.max(plotLeft + 40, right - padPx);
-  const plotTop = TOP + 8;
+  const plotTop = TOP + topPadPx;
   const plotFloor = Math.max(plotTop + 40, bottom - padPx);
 
-  const xOf = (v: number) => plotLeft + ((plotRight - plotLeft) * (safe(v) - xScale.min)) / spanX;
-  const y = yOf(yScale, plotTop, plotFloor);
+  const hasXBound =
+    (xMin !== undefined && Number.isFinite(xMin)) || (xMax !== undefined && Number.isFinite(xMax));
+  const hasYBound =
+    (yMin !== undefined && Number.isFinite(yMin)) || (yMax !== undefined && Number.isFinite(yMax));
+  const xOf = (v: number) => {
+    const px = plotLeft + ((plotRight - plotLeft) * (safe(v) - xScale.min)) / spanX;
+    return hasXBound ? clamp(px, plotLeft, plotRight) : px;
+  };
+  const rawY = yOf(yScale, plotTop, plotFloor);
+  const y = (v: number) => (hasYBound ? clamp(rawY(v), plotTop, plotFloor) : rawY(v));
 
   const spots = points.map((p, i) => ({
     x: xOf(p.x),
@@ -279,6 +514,11 @@ export function buildQuadrantScatterDrawing(
       { x: s.x + s.r + 22, y: s.y + s.r + 22, wantsLeader: true },
       { x: s.x - s.r - 22 - w, y: s.y - s.r - 12, wantsLeader: true },
       { x: s.x - s.r - 22 - w, y: s.y + s.r + 22, wantsLeader: true },
+      // Staggered vertical tiers when multiple points share identical y near the top edge
+      { x: centeredX, y: s.y + s.r + 32, wantsLeader: true },
+      { x: clamp(s.x + 8, left + 2, maxX), y: s.y + s.r + 32, wantsLeader: true },
+      { x: clamp(s.x - w - 8, left + 2, maxX), y: s.y + s.r + 32, wantsLeader: true },
+      { x: centeredX, y: s.y + s.r + 48, wantsLeader: true },
     ];
     const chosen = candidates.find((c) => clear({ x: c.x, y: c.y - 12, w, h: 15 }, i));
     if (!chosen) continue;
@@ -476,6 +716,10 @@ export function QuadrantScatterChart({
   sizeFormat = money,
   xThreshold,
   yThreshold,
+  xMin,
+  xMax,
+  yMin,
+  yMax,
   quadrantLabels,
   onSelect,
   selectedId,
@@ -521,6 +765,10 @@ export function QuadrantScatterChart({
           sizeFormat,
           xThreshold,
           yThreshold,
+          xMin,
+          xMax,
+          yMin,
+          yMax,
           quadrantLabels,
           onSelect,
           selectedId,

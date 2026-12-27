@@ -65,7 +65,16 @@ import {
   estimateEvalRunCostUsd,
 } from '../components/models/EvalRunLauncherDrawer';
 import { EvalTrialAuditDrawer } from '../components/models/EvalTrialAuditDrawer';
-import { ModelEvaluationsView } from '../components/models/ModelEvaluationsView';
+import {
+  ModelEvaluationsView,
+  buildQualityScorecardGroups,
+  computeMonthlyImpactEstimate,
+  distillVerdictSentence,
+  getDefaultComparisonTab,
+  getDefaultMatrixMode,
+  getDefaultScatterMetric,
+  pickTrialForModelInspect,
+} from '../components/models/ModelEvaluationsView';
 import {
   ModelRoutingView,
   applyEvalRoutingHandoffDraft,
@@ -102,7 +111,7 @@ afterEach(() => {
 const noop = () => {};
 const noopAsync = async () => {};
 
-function stubWindow(pathname = '/models/evaluations', search = '') {
+function stubWindow(pathname = '/models/evaluations', search = '', reducedMotion = false) {
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     writable: true,
@@ -112,8 +121,8 @@ function stubWindow(pathname = '/models/evaluations', search = '') {
       addEventListener: noop,
       removeEventListener: noop,
       scrollTo: noop,
-      matchMedia: () => ({
-        matches: false,
+      matchMedia: (query?: string) => ({
+        matches: reducedMotion && query === '(prefers-reduced-motion: reduce)',
         addEventListener: noop,
         removeEventListener: noop,
       }),
@@ -165,8 +174,9 @@ function renderApp(
   role: UserRole = 'org_admin',
   pathname = '/models/evaluations',
   search = '',
+  reducedMotion = false,
 ): string {
-  stubWindow(pathname, search);
+  stubWindow(pathname, search, reducedMotion);
   return renderToStaticMarkup(
     createElement(
       RouterProvider,
@@ -853,7 +863,8 @@ describe('Models → Evaluations UI, Drawers, Settings & Handoffs', () => {
     expect(html).toContain('data-testid="btn-eval-budget-settings"');
   });
 
-  it('renders complete chart-first comparison dashboard with Executive Verdict, Hero KPIs, Charts, Matrix, and Leaderboard', () => {
+  it('renders Decision Hero Card, smart defaults, built-in Monthly Cost Impact, Task-by-Task Matrix, and clean Model Comparison on mixed runs', () => {
+    const detail = makeSampleRunDetail();
     const html = renderApp(
       createElement(ModelEvaluationsView, {
         initialOverview: makeOverview(true),
@@ -862,27 +873,93 @@ describe('Models → Evaluations UI, Drawers, Settings & Handoffs', () => {
       'org_admin',
     );
 
-    expect(html).toContain('data-testid="eval-executive-verdict"');
-    expect(html).toContain('Expert Coding Agent verdict');
-    expect(html).toContain('Best value default: Gemini 4 Hydrogen');
+    // 1. Decision Hero Card (replaces verbose verdict banner + 4-KPI strip)
+    expect(html).toContain('data-testid="eval-decision-hero"');
+    expect(html).toContain('Recommended coding model');
+    expect(html).toContain('Gemini 4 Hydrogen');
+    expect(html).toContain('Blind expert audit');
+    expect(html).toContain('data-testid="hero-proof-cost"');
+    expect(html).toContain('data-testid="hero-proof-reliability"');
+    expect(html).toContain('data-testid="hero-proof-speed"');
     expect(html).toContain('data-testid="btn-handoff-routing"');
-    expect(html).toContain('data-testid="btn-handoff-planner"');
-    expect(html).toContain('data-testid="eval-hero-kpis"');
-    expect(html).toContain('Lowest cost / solved task');
-    expect(html).toContain('Lowest hallucination rate');
-    expect(html).toContain('Highest Pass@1');
-    expect(html).toContain('Fastest p95 task time');
+    expect(html).toContain('Set as fallback target');
+    // Zero cross-menu Simulate in Scenario planner button!
+    expect(html).not.toContain('data-testid="btn-handoff-planner"');
+    expect(html).not.toContain('Simulate in Scenario planner');
+    expect(html).not.toContain('data-testid="eval-hero-kpis"');
+
+    // Method notes collapsed by default (caveat hidden until toggled)
+    expect(html).toContain('data-testid="btn-toggle-method-notes"');
+    expect(html).not.toContain('data-testid="eval-method-notes-panel"');
+    const expandedNotesHtml = renderApp(
+      createElement(ModelEvaluationsView, {
+        initialOverview: makeOverview(true),
+        initialModels: makeCatalogModels(),
+        initialMethodNotesOpen: true,
+      }),
+      'org_admin',
+    );
+    expect(expandedNotesHtml).toContain('data-testid="eval-method-notes-panel"');
+    expect(expandedNotesHtml).toContain('budget-downgraded trial');
+
+    // 2. Smart defaults on mixed pass/hallucination run
+    expect(getDefaultScatterMetric(detail.leaderboard)).toBe('pass_rate');
+    expect(getDefaultComparisonTab(detail.leaderboard)).toBe('hallucinations');
+    expect(getDefaultMatrixMode(detail.leaderboard)).toBe('score');
     expect(html).toContain('data-testid="eval-scatter-card"');
+    expect(html).toContain('data-testid="eval-scatter-metric-toggle"');
     expect(html).toContain('Cost vs. coding quality');
     expect(html).toContain('data-testid="eval-secondary-charts-card"');
-    expect(html).toContain('data-testid="eval-matrix-card"');
-    expect(html).toContain('data-testid="eval-causes-card"');
-    expect(html).toContain('data-testid="eval-leaderboard-table"');
-    expect(html).toContain('1 downgraded');
-    expect(html).toContain('data-testid="btn-row-route-gemini-4-hydrogen"');
-    expect(html).toContain('data-testid="btn-row-simulate-gemini-4-hydrogen"');
+    expect(html).toContain('Hallucinations (2)');
+    expect(html).toContain('data-testid="eval-chart-hallucinations"');
 
-    // Read-only finops_viewer hides Routing apply & Eval spend cap popover button
+    // 3. Built-in Monthly Cost Impact & Expert Quality Scorecard (with Findings toggle)
+    expect(html).toContain('data-testid="eval-impact-calculator"');
+    expect(html).toContain('data-testid="eval-impact-vol-500"');
+    expect(html).toContain('data-testid="eval-impact-vol-2000"');
+    expect(html).toContain('data-testid="eval-impact-vol-10000"');
+    expect(html).toContain('data-testid="eval-quality-scorecard"');
+    expect(html).toContain('Findings (2)');
+    expect(html).toContain('data-testid="eval-scorecard-findings"');
+
+    const qualityScorecardHtml = renderApp(
+      createElement(ModelEvaluationsView, {
+        initialOverview: makeOverview(true),
+        initialModels: makeCatalogModels(),
+        initialScorecardTab: 'quality',
+      }),
+      'org_admin',
+    );
+    expect(qualityScorecardHtml).toContain('data-testid="eval-scorecard-dimensions"');
+    expect(qualityScorecardHtml).toContain('Correctness');
+    expect(qualityScorecardHtml).toContain('Groundedness');
+    expect(qualityScorecardHtml).toContain('Code quality');
+    expect(qualityScorecardHtml).toContain('Security');
+
+    // 4. Interactive Task-by-Task results matrix (Cost / Speed / Score)
+    expect(html).toContain('data-testid="eval-matrix-card"');
+    expect(html).toContain('data-testid="eval-matrix-mode-toggle"');
+    expect(html).toContain('API Bug Fix — Cursor Pagination');
+    expect(html).toContain('data-testid="eval-matrix-cell-case-1-gemini-4-hydrogen"');
+    expect(html).toContain('2 hal');
+
+    // 5. Clean Model comparison table: zero per-row Simulate/Route clutter, single Inspect button
+    expect(html).toContain('data-testid="eval-leaderboard-table"');
+    expect(html).toContain('Recommended');
+    expect(html).toContain('1 downgraded');
+    expect(html).toContain('2/2 solved');
+    expect(html).toContain('0 findings');
+    expect(html).toContain('95% Wilson CI:');
+    expect(html).toContain('data-testid="btn-row-inspect-gemini-4-hydrogen"');
+    expect(html).toContain('data-testid="btn-row-inspect-gemini-4-carbon"');
+    expect(html).not.toContain('data-testid="btn-row-route-gemini-4-hydrogen"');
+    expect(html).not.toContain('data-testid="btn-row-simulate-gemini-4-hydrogen"');
+
+    // Inspect helper prioritizes failing/hallucinating trials first
+    expect(pickTrialForModelInspect(detail.trials, 'gemini-4-carbon')?.trialId).toBe('tr-2');
+    expect(pickTrialForModelInspect(detail.trials, 'gemini-4-hydrogen')?.trialId).toBe('tr-1');
+
+    // Read-only finops_viewer hides Set as fallback target CTA & Eval spend cap popover button
     const viewerHtml = renderApp(
       createElement(ModelEvaluationsView, {
         initialOverview: makeOverview(true),
@@ -890,9 +967,231 @@ describe('Models → Evaluations UI, Drawers, Settings & Handoffs', () => {
       }),
       'finops_viewer',
     );
-    expect(viewerHtml).toContain('data-testid="btn-handoff-planner"');
     expect(viewerHtml).not.toContain('data-testid="btn-handoff-routing"');
+    expect(viewerHtml).not.toContain('data-testid="btn-handoff-planner"');
     expect(viewerHtml).not.toContain('data-testid="btn-eval-budget-settings"');
+  });
+
+  it('defaults to Cost tab, Quality scatter, Cost matrix, 4-tile Groundedness Scorecard, and dynamic Monthly Cost Impact on 100%-passing 0-hallucination runs', () => {
+    const base = makeSampleRunDetail();
+    const cleanRun: EvalRunDetail = {
+      ...base,
+      runId: 'run-clean-100',
+      verdict: {
+        summary:
+          'Gemini 4 Hydrogen solves 100% of tasks at $0.053/task, 56% cheaper than Gemini 4 Neon. All evaluated models passed with zero hallucinations. Expand the suite before rollout.',
+        bestValueModelId: 'gemini-4-hydrogen',
+        lowestHallucinationModelId: 'gemini-4-hydrogen',
+        fastestPassingModelId: 'gemini-4-hydrogen',
+        recommendedDefaultModelId: 'gemini-4-hydrogen',
+        recommendedEscalationModelId: 'gemini-4-neon',
+        estimatedSavingsPct: 56,
+        caveats: ['Based on 2 tasks per model — add more tasks for tighter confidence.'],
+        generatedBy: 'expert_agent',
+      },
+      trials: [
+        {
+          ...base.trials[0],
+          trialId: 'tr-clean-h1',
+          caseId: 'case-1',
+          modelId: 'gemini-4-hydrogen',
+          costUsd: 0.053,
+          latencyMs: 21700,
+          compositeScore: 98,
+        },
+        {
+          ...base.trials[0],
+          trialId: 'tr-clean-h2',
+          caseId: 'case-2',
+          modelId: 'gemini-4-hydrogen',
+          costUsd: 0.053,
+          latencyMs: 25800,
+          compositeScore: 96,
+        },
+        {
+          ...base.trials[0],
+          trialId: 'tr-clean-n1',
+          caseId: 'case-1',
+          modelId: 'gemini-4-neon',
+          servedModel: 'gemini-4-neon',
+          costUsd: 0.121,
+          latencyMs: 39000,
+          compositeScore: 99,
+        },
+        {
+          ...base.trials[0],
+          trialId: 'tr-clean-n2',
+          caseId: 'case-2',
+          modelId: 'gemini-4-neon',
+          servedModel: 'gemini-4-neon',
+          costUsd: 0.121,
+          latencyMs: 42200,
+          compositeScore: 99,
+        },
+      ],
+      leaderboard: [
+        {
+          ...base.leaderboard[0],
+          modelId: 'gemini-4-hydrogen',
+          displayName: 'Gemini 4 Hydrogen',
+          costPerSolvedTaskUsd: 0.053,
+          avgCostPerTaskUsd: 0.053,
+          costTo90PctConfidenceUsd: 0.053,
+          p50LatencyMs: 21700,
+          p95LatencyMs: 25800,
+          p99LatencyMs: 26000,
+          avgCompositeScore: 97,
+          avgJudgeScore: 97,
+        },
+        {
+          ...base.leaderboard[0],
+          modelId: 'gemini-4-neon',
+          displayName: 'Gemini 4 Neon',
+          tier: 'pro',
+          costPerSolvedTaskUsd: 0.121,
+          avgCostPerTaskUsd: 0.121,
+          costTo90PctConfidenceUsd: 0.121,
+          p50LatencyMs: 39000,
+          p95LatencyMs: 42200,
+          p99LatencyMs: 43000,
+          avgCompositeScore: 99,
+          avgJudgeScore: 99,
+        },
+      ],
+    };
+    const cleanOverview: EvalOverviewApiResponse = {
+      ...makeOverview(true),
+      recentRuns: [cleanRun],
+      latestRunDetail: cleanRun,
+    };
+
+    // Distill verbose multi-sentence verdict to 1 clean sentence without breaking on decimals
+    const distilled = distillVerdictSentence(cleanRun.verdict!.summary);
+    expect(distilled.wasTrimmed).toBe(true);
+    expect(distilled.short).toBe(
+      'Gemini 4 Hydrogen solves 100% of tasks at $0.053/task, 56% cheaper than Gemini 4 Neon.',
+    );
+
+    // Smart defaults on 100%-tied / 0-hallucination run
+    expect(getDefaultScatterMetric(cleanRun.leaderboard)).toBe('quality');
+    expect(getDefaultComparisonTab(cleanRun.leaderboard)).toBe('cost');
+    expect(getDefaultMatrixMode(cleanRun.leaderboard)).toBe('cost');
+
+    const defaultHtml = renderApp(
+      createElement(ModelEvaluationsView, {
+        initialOverview: cleanOverview,
+        initialModels: makeCatalogModels(),
+      }),
+      'org_admin',
+    );
+    expect(defaultHtml).toContain('56% cheaper / solved task');
+    expect(defaultHtml).toContain('0% hallucinations');
+    expect(defaultHtml).toContain('39% faster');
+    // Defaults to Cost chart (NOT blank Hallucinations chart)
+    expect(defaultHtml).toContain('data-testid="eval-chart-true-cost"');
+    expect(defaultHtml).not.toContain('data-testid="eval-chart-hallucinations"');
+    // Expert Quality Scorecard renders 4 dimensions cleanly when 0 findings
+    expect(defaultHtml).toContain('data-testid="eval-scorecard-dimensions"');
+    expect(defaultHtml).not.toContain('data-testid="eval-scorecard-findings"');
+    // Task-by-task matrix defaults to Cost mode ($0.053 vs $0.121)
+    expect(defaultHtml).toContain('$0.053');
+    expect(defaultHtml).toContain('$0.121');
+
+    // Hallucinations tab shows 4-tile Verified Groundedness Scorecard when 0 findings
+    const halTabHtml = renderApp(
+      createElement(ModelEvaluationsView, {
+        initialOverview: cleanOverview,
+        initialModels: makeCatalogModels(),
+        initialComparisonTab: 'hallucinations',
+      }),
+      'org_admin',
+    );
+    expect(halTabHtml).toContain('data-testid="eval-groundedness-scorecard"');
+    expect(halTabHtml).toContain('Fabricated packages');
+    expect(halTabHtml).toContain('Invented APIs');
+    expect(halTabHtml).toContain('Bad file paths');
+    expect(halTabHtml).toContain('Contract errors');
+    expect(halTabHtml).toContain('verified clean across compiler, import, and workspace checks');
+
+    // Task-by-task matrix switches cleanly across Cost, Speed, and Score
+    const speedMatrixHtml = renderApp(
+      createElement(ModelEvaluationsView, {
+        initialOverview: cleanOverview,
+        initialModels: makeCatalogModels(),
+        initialMatrixMode: 'speed',
+      }),
+      'org_admin',
+    );
+    expect(speedMatrixHtml).toContain('21.70s');
+    expect(speedMatrixHtml).toContain('42.20s');
+
+    const scoreMatrixHtml = renderApp(
+      createElement(ModelEvaluationsView, {
+        initialOverview: cleanOverview,
+        initialModels: makeCatalogModels(),
+        initialMatrixMode: 'score',
+      }),
+      'org_admin',
+    );
+    expect(scoreMatrixHtml).toContain('>98<');
+    expect(scoreMatrixHtml).toContain('>99<');
+
+    // Monthly cost impact calculator scales accurately across 500, 2,000, and 10,000 tasks/mo
+    const impact500 = computeMonthlyImpactEstimate(500, cleanRun.leaderboard[1], cleanRun.leaderboard[0]);
+    const impact2000 = computeMonthlyImpactEstimate(2000, cleanRun.leaderboard[1], cleanRun.leaderboard[0]);
+    const impact10000 = computeMonthlyImpactEstimate(10000, cleanRun.leaderboard[1], cleanRun.leaderboard[0]);
+    expect(Math.round(impact500!.monthlySavingsUsd)).toBe(34);
+    expect(Math.round(impact2000!.monthlySavingsUsd)).toBe(136);
+    expect(Math.round(impact2000!.annualSavingsUsd)).toBe(1632);
+    expect(impact2000!.savingsPct).toBe(56);
+    expect(Math.round(impact10000!.monthlySavingsUsd)).toBe(680);
+    expect(Math.round(impact10000!.annualSavingsUsd)).toBe(8160);
+
+    const html500 = renderApp(
+      createElement(ModelEvaluationsView, {
+        initialOverview: cleanOverview,
+        initialModels: makeCatalogModels(),
+        initialImpactVolume: 500,
+      }),
+      'org_admin',
+      '/models/evaluations',
+      '',
+      true,
+    );
+    expect(html500).toContain('$60.50/mo');
+    expect(html500).toContain('$26.50/mo');
+    expect(html500).toContain('$34/mo');
+    expect(html500).toContain('$408/yr');
+
+    const html10000 = renderApp(
+      createElement(ModelEvaluationsView, {
+        initialOverview: cleanOverview,
+        initialModels: makeCatalogModels(),
+        initialImpactVolume: 10000,
+      }),
+      'org_admin',
+      '/models/evaluations',
+      '',
+      true,
+    );
+    expect(html10000).toContain('$1,210/mo');
+    expect(html10000).toContain('$530/mo');
+    expect(html10000).toContain('$680/mo');
+    expect(html10000).toContain('$8,160/yr');
+
+    // Quality scorecard computes 4 expert rubric dimensions per model cleanly
+    const scorecard = buildQualityScorecardGroups(
+      cleanRun.leaderboard,
+      cleanRun.trials,
+      'gemini-4-hydrogen',
+    );
+    expect(scorecard.mode).toBe('expert');
+    expect(scorecard.groups.map((g) => g.label)).toEqual([
+      'Correctness',
+      'Groundedness',
+      'Code quality',
+      'Security',
+    ]);
   });
 
   it('renders EvalRunLauncherDrawer Step 1 (Logs + Starter Kit) and Step 2 (Models, Judge & Spend Cap)', () => {
@@ -1152,6 +1451,7 @@ describe('Models → Evaluations UI, Drawers, Settings & Handoffs', () => {
     expect(html).toContain('Pre-seeded from model evaluation');
     expect(html).toContain('Gemini 4 Neon');
     expect(html).toContain('evaluated mid-tier winner');
+    expect(html).toContain('Daily limit per user');
   });
 
   it('renders Default eval budget and Max eval budget cap inputs inside ApprovalsCard', () => {

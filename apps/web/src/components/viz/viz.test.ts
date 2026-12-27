@@ -1,7 +1,10 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { formatModelRate, setActiveDisplayCurrency } from '../../utils/format';
+import { buildBoundedScatterScale, buildQuadrantScatterDrawing } from './QuadrantScatterChart';
 import { heatLevel, labelTicks, niceScale, roundAbove, roundBelow, smoothPath, squarify, total } from './scale';
-import { axisFor, count, fit, money, moneyTick, shortMoney, spacedLabels, textWidth, wrap } from './text';
+import { axisFor, count, fit, money, moneyTick, percent, shortMoney, spacedLabels, textWidth, wrap } from './text';
 
 afterEach(() => setActiveDisplayCurrency('USD'));
 
@@ -126,5 +129,102 @@ describe('shapes', () => {
     expect(roundBelow(310)).toBe(300);
     expect(roundAbove(9.4)).toBe(10);
     expect(roundAbove(0.012)).toBe(0.015);
+  });
+});
+
+function extractPercentTicks(svgMarkup: string): number[] {
+  const matches = [...svgMarkup.matchAll(/text-anchor="end"[^>]*>(\d+)%<\/text>/g)];
+  return matches.map((m) => Number(m[1]));
+}
+
+describe('QuadrantScatterChart bounded axes', () => {
+  it('strictly caps Y ticks at <= 100% when all points tie at y = 100', () => {
+    const drawing = buildQuadrantScatterDrawing(680, 320, {
+      points: [
+        { id: 'hydrogen', label: 'Gemini 4 Hydrogen', x: 0.053, y: 100, size: 0.11 },
+        { id: 'helium', label: 'Gemini Helium', x: 0.072, y: 100, size: 0.14 },
+        { id: 'neon', label: 'Gemini 4 Neon', x: 0.121, y: 100, size: 0.24 },
+      ],
+      xLabel: 'Cost per solved task',
+      yLabel: 'Pass@1',
+      xFormat: (v) => `$${v.toFixed(3)}`,
+      yFormat: percent,
+      xMin: 0,
+      yMin: 0,
+      yMax: 100,
+    });
+
+    const svg = renderToStaticMarkup(createElement('svg', null, drawing.svg));
+    const yTicks = extractPercentTicks(svg);
+    expect(yTicks.length).toBeGreaterThanOrEqual(3);
+    expect(Math.max(...yTicks)).toBe(100);
+    expect(Math.min(...yTicks)).toBeGreaterThanOrEqual(0);
+    expect(svg).not.toMatch(/10[1-9]%/);
+    expect(svg).not.toMatch(/NaN|Infinity/);
+
+    // Bubbles at y = 100 must have top-edge headroom above TOP (30px) so they never clip
+    for (let k = 0; k < drawing.count; k += 1) {
+      expect(drawing.point(k).y).toBeGreaterThanOrEqual(30);
+    }
+  });
+
+  it('strictly caps Y ticks at <= 100% and spreads clustered 95/97/99 points cleanly', () => {
+    const drawing = buildQuadrantScatterDrawing(680, 320, {
+      points: [
+        { id: 'm1', label: 'Gemini 4 Hydrogen', x: 0.053, y: 95, size: 0.11 },
+        { id: 'm2', label: 'Gemini Helium', x: 0.072, y: 97, size: 0.14 },
+        { id: 'm3', label: 'Gemini 4 Neon', x: 0.121, y: 99, size: 0.24 },
+      ],
+      xLabel: 'Cost per solved task',
+      yLabel: 'Quality score',
+      xFormat: (v) => `$${v.toFixed(3)}`,
+      yFormat: percent,
+      xMin: 0,
+      yMin: 0,
+      yMax: 100,
+    });
+
+    const svg = renderToStaticMarkup(createElement('svg', null, drawing.svg));
+    const yTicks = extractPercentTicks(svg);
+    expect(yTicks.length).toBeGreaterThanOrEqual(3);
+    expect(Math.max(...yTicks)).toBeLessThanOrEqual(100);
+    expect(Math.min(...yTicks)).toBeGreaterThanOrEqual(0);
+    expect(svg).not.toMatch(/10[1-9]%/);
+    expect(svg).not.toMatch(/NaN|Infinity/);
+
+    // Points at 95, 97, 99 must be spread vertically (higher score = smaller SVG y)
+    const y95 = drawing.point(0).y;
+    const y97 = drawing.point(1).y;
+    const y99 = drawing.point(2).y;
+    expect(y95 - y97).toBeGreaterThan(20);
+    expect(y97 - y99).toBeGreaterThan(20);
+  });
+
+  it('clamps non-100 upper and lower bounds strictly on both X and Y scales', () => {
+    const yScale = buildBoundedScatterScale(5, 88, {
+      count: 4,
+      tight: false,
+      pad: 8,
+      minBound: 0,
+      maxBound: 90,
+    });
+    expect(yScale.min).toBeGreaterThanOrEqual(0);
+    expect(yScale.max).toBeLessThanOrEqual(90);
+    expect(yScale.ticks.every((t) => t >= 0 && t <= 90)).toBe(true);
+    expect(yScale.min).toBeLessThanOrEqual(5);
+    expect(yScale.max).toBeGreaterThanOrEqual(88);
+
+    const xScale = buildBoundedScatterScale(0.01, 0.11, {
+      count: 5,
+      tight: false,
+      pad: 0.015,
+      minBound: 0,
+      maxBound: 0.12,
+    });
+    expect(xScale.min).toBeGreaterThanOrEqual(0);
+    expect(xScale.max).toBeLessThanOrEqual(0.12);
+    expect(xScale.ticks.every((t) => t >= 0 && t <= 0.12)).toBe(true);
+    expect(xScale.min).toBeLessThanOrEqual(0.01);
+    expect(xScale.max).toBeGreaterThanOrEqual(0.11);
   });
 });

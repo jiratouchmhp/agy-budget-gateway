@@ -460,7 +460,7 @@ export function SavingsPlannerView({
                     onChange={(e) => set({ capOn: e.target.checked })}
                     className="size-4 rounded accent-[var(--plot-fill)]"
                   />
-                  Monthly limit per user
+                  Daily limit per user
                 </label>
               }
               color={COLORS.cap}
@@ -543,7 +543,7 @@ export function SavingsPlannerView({
           />
           <div className="mt-auto flex flex-wrap items-center justify-end gap-2 pt-4">
             {!can.canEditMemberCaps ? (
-              <p className="mr-auto text-small text-muted">An administrator can apply monthly limits.</p>
+              <p className="mr-auto text-small text-muted">An administrator can apply daily limits.</p>
             ) : !plan.capOn ? (
               <p className="mr-auto text-small text-muted">Enable per-user limit to apply.</p>
             ) : null}
@@ -555,7 +555,7 @@ export function SavingsPlannerView({
                 type="button"
                 data-testid="btn-whatif-apply-policy"
                 disabled={!plan.capOn}
-                title={plan.capOn ? undefined : 'Enable Monthly limit per user first'}
+                title={plan.capOn ? undefined : 'Enable Daily limit per user first'}
                 onClick={() => setApplying(true)}
                 className="ledger-btn-primary"
               >

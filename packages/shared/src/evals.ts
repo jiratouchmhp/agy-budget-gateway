@@ -877,17 +877,17 @@ export function buildDeterministicEvalVerdict(
   for (const row of leaderboard) {
     if (row.downgradedTrialsCount > 0) {
       caveats.push(
-        `${row.displayName} had ${row.downgradedTrialsCount} budget-downgraded trial${row.downgradedTrialsCount === 1 ? '' : 's'} excluded from primary metrics.`,
+        `Excluded ${row.downgradedTrialsCount} downgraded ${row.downgradedTrialsCount === 1 ? 'trial' : 'trials'} for ${row.displayName}.`,
       );
     }
     if (row.errorTrialsCount > 0) {
       caveats.push(
-        `${row.displayName} had ${row.errorTrialsCount} gateway or runtime error trial${row.errorTrialsCount === 1 ? '' : 's'} excluded from primary metrics.`,
+        `Excluded ${row.errorTrialsCount} error ${row.errorTrialsCount === 1 ? 'trial' : 'trials'} for ${row.displayName}.`,
       );
     }
     if (row.modelArmorBlockedCount > 0) {
       caveats.push(
-        `${row.displayName} had ${row.modelArmorBlockedCount} trial${row.modelArmorBlockedCount === 1 ? '' : 's'} blocked by Model Armor.`,
+        `Model Armor blocked ${row.modelArmorBlockedCount} ${row.modelArmorBlockedCount === 1 ? 'trial' : 'trials'} on ${row.displayName}.`,
       );
     }
   }
@@ -896,7 +896,7 @@ export function buildDeterministicEvalVerdict(
   if (eligible.length === 0) {
     return {
       summary:
-        'No clean evaluation trials completed yet. Inspect gateway errors, Model Armor blocks, or budget downgrades before changing routing rules.',
+        'No clean trials completed yet; review errors, blocks, or downgrades before changing routing.',
       bestValueModelId: null,
       lowestHallucinationModelId: null,
       fastestPassingModelId: null,
@@ -911,11 +911,11 @@ export function buildDeterministicEvalVerdict(
   const maxClean = Math.max(...eligible.map((r) => r.cleanTrialsCount));
   if (maxClean < 5) {
     caveats.push(
-      `Small sample size (${maxClean} clean ${maxClean === 1 ? 'task' : 'tasks'} per model); treat confidence intervals as directional until expanded.`,
+      `Based on ${maxClean} ${maxClean === 1 ? 'task' : 'tasks'} per model — add more tasks for tighter confidence.`,
     );
   }
   if (eligible.every((r) => r.avgJudgeScore === null)) {
-    caveats.push('Scored with deterministic compiler, test, and import/path verifiers ($0 judge mode).');
+    caveats.push('Scored by automated build, test, and import checks only ($0 judge).');
   }
 
   const passing = eligible.filter((r) => r.passedCount > 0);
@@ -1030,15 +1030,17 @@ export function buildDeterministicEvalVerdict(
 
   let summary: string;
   if (passing.length === 0) {
-    summary = `No model solved a task cleanly across ${eligible.length} evaluated ${eligible.length === 1 ? 'model' : 'models'}. ${escalationRow.displayName} scored highest overall (${escalationRow.avgCompositeScore.toFixed(1)}/100); review trial diffs and harness tests before changing routing.`;
+    summary = `No model passed a task cleanly; ${escalationRow.displayName} scored highest at ${escalationRow.avgCompositeScore.toFixed(1)}/100, so inspect failures first.`;
   } else if (defaultRow.modelId === escalationRow.modelId) {
-    summary = `${defaultRow.displayName} leads both quality and value at ${Math.round(defaultRow.passRate * 100)}% Pass@1, ${Math.round(defaultRow.hallucinationRate * 100)}% hallucination rate, and ${fmtUsdShort(defaultRow.costPerSolvedTaskUsd)} per solved task.`;
+    summary = `${defaultRow.displayName} leads value at ${fmtUsdShort(defaultRow.costPerSolvedTaskUsd)} per solved task (${Math.round(defaultRow.passRate * 100)}% pass, ${Math.round(defaultRow.hallucinationRate * 100)}% hallucinations).`;
   } else {
-    const savingsText =
-      estimatedSavingsPct !== null && estimatedSavingsPct > 0
-        ? ` (~${estimatedSavingsPct}% lower cost per solved task)`
-        : '';
-    summary = `Use ${defaultRow.displayName} as default (${Math.round(defaultRow.passRate * 100)}% Pass@1, ${Math.round(defaultRow.hallucinationRate * 100)}% hallucination, ${fmtUsdShort(defaultRow.costPerSolvedTaskUsd)}/solved task${savingsText}) and escalate harder tasks to ${escalationRow.displayName} (${Math.round(escalationRow.passRate * 100)}% Pass@1, ${escalationRow.avgCompositeScore.toFixed(1)}/100 score).`;
+    const savingsLabel =
+      estimatedSavingsPct !== null && estimatedSavingsPct >= 1
+        ? `, ${Math.round(estimatedSavingsPct)}% cheaper`
+        : estimatedSavingsPct !== null && estimatedSavingsPct > 0
+          ? `, ${estimatedSavingsPct}% cheaper`
+          : '';
+    summary = `Use ${defaultRow.displayName} as default (${fmtUsdShort(defaultRow.costPerSolvedTaskUsd)}/task${savingsLabel}) and escalate hard tasks to ${escalationRow.displayName}.`;
   }
 
   return {

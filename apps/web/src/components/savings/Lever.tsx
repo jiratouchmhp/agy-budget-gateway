@@ -59,7 +59,7 @@ export function Lever({
           ) : null}
           <input
             id={id}
-            aria-label={typeof label === 'string' ? undefined : 'Monthly limit per user'}
+            aria-label={typeof label === 'string' ? undefined : 'Daily limit per user'}
             aria-valuetext={display}
             type="range"
             min={min}

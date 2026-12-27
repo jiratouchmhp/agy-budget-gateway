@@ -569,6 +569,50 @@ describe('computeModelEvalLeaderboard & buildDeterministicEvalVerdict accuracy',
     assert.equal(verdict.estimatedSavingsPct, 80);
     assert.ok(/Gemini 4 Hydrogen/.test(verdict.summary));
     assert.ok(/Gemini 4 Neon/.test(verdict.summary));
+    assert.ok(/80% cheaper/.test(verdict.summary));
+    // Concise 1-sentence human summary (<= 22 words) and short caveats (<= 14 words each)
+    assert.ok(verdict.summary.trim().split(/\s+/).length <= 22, `summary too long: ${verdict.summary}`);
+    for (const c of verdict.caveats) {
+      assert.ok(c.trim().split(/\s+/).length <= 14, `caveat too long: ${c}`);
+    }
+  });
+
+  it('writes a single crisp sentence and short caveats for single-tier winners and small samples', () => {
+    const trials: EvalTrial[] = [
+      makeTrial({
+        trialId: 'h-1',
+        caseId: 'case-1',
+        modelId: 'gemini-4-hydrogen',
+        status: 'passed',
+        costUsd: 0.05,
+        deterministicScore: 100,
+        judgeScore: null,
+        compositeScore: 100,
+      }),
+      makeTrial({
+        trialId: 'h-2',
+        caseId: 'case-2',
+        modelId: 'gemini-4-hydrogen',
+        status: 'passed',
+        costUsd: 0.056,
+        deterministicScore: 100,
+        judgeScore: null,
+        compositeScore: 100,
+      }),
+    ];
+
+    const leaderboard = computeModelEvalLeaderboard(trials, modelsMeta);
+    const verdict = buildDeterministicEvalVerdict(leaderboard);
+
+    assert.equal(verdict.recommendedDefaultModelId, 'gemini-4-hydrogen');
+    assert.equal(verdict.recommendedEscalationModelId, 'gemini-4-hydrogen');
+    assert.equal(verdict.bestValueModelId, 'gemini-4-hydrogen');
+    assert.ok(/Gemini 4 Hydrogen leads value at \$0\.053 per solved task \(100% pass, 0% hallucinations\)\./.test(verdict.summary));
+    assert.ok(verdict.summary.trim().split(/\s+/).length <= 22, `summary too long: ${verdict.summary}`);
+    assert.ok(verdict.caveats.some((c) => c.includes('Based on 2 tasks per model')));
+    for (const c of verdict.caveats) {
+      assert.ok(c.trim().split(/\s+/).length <= 14, `caveat too long: ${c}`);
+    }
   });
 
   it('handles zero clean trials gracefully in deterministic verdict', () => {
@@ -577,6 +621,7 @@ describe('computeModelEvalLeaderboard & buildDeterministicEvalVerdict accuracy',
     assert.equal(emptyVerdict.recommendedEscalationModelId, null);
     assert.equal(emptyVerdict.estimatedSavingsPct, null);
     assert.equal(emptyVerdict.generatedBy, 'deterministic');
+    assert.ok(emptyVerdict.summary.trim().split(/\s+/).length <= 22);
   });
 });
 
