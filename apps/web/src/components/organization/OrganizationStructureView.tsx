@@ -15,7 +15,6 @@ import {
   Pencil,
   Plus,
   Trash2,
-  UserPlus,
   Users,
 } from 'lucide-react';
 import { getPaginatedUsers } from '../../api/client';
@@ -23,16 +22,13 @@ import { Link } from '../../router';
 import { cn } from '../../utils/cn';
 import { formatShortDate, pluralize } from '../../utils/format';
 import type { AssignMembersTarget } from '../AssignMembersDrawer';
-import type { EntityDrawerState } from '../CreateEntityDrawer';
 import type { ScopeDeleteTarget } from '../ScopeDeleteModal';
-import { CapMeter } from '../ui/Bars';
 import { Chip, IconTile } from '../ui/Chip';
 import { colorFor, useColorVersion } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Face } from '../ui/Face';
 import { SearchBox } from '../ui/SearchBox';
-import { formatMoney } from '../viz';
-import { formatCapMoney, usedPercent } from './budgetsUtils';
+import type { OrganizationEntityDrawerState } from './OrganizationEntityDrawer';
 
 interface TeamMemberPreview {
   userId: string;
@@ -50,6 +46,12 @@ interface TeamMembersState {
   loading?: boolean;
 }
 
+export interface OrganizationFocusTarget {
+  buId: string;
+  teamId?: string;
+  nonce: number;
+}
+
 export interface OrganizationStructureViewProps {
   tree: HierarchyTreeResponse;
   role: UserRole | null;
@@ -57,12 +59,18 @@ export interface OrganizationStructureViewProps {
   currentTeamId: string | null;
   canManageOrgAndBus: boolean;
   canManageTeams: boolean;
-  canManageUsers: boolean;
   showArchived: boolean;
   archivedCount: number;
   version: number;
+  /** External jump target triggered by clicking a bar in the headcount chart. */
+  focusTarget?: OrganizationFocusTarget | null;
+  /** Optional callback reporting secondary counts per BU and team when previews load. */
+  onSecondaryCountsChange?: (
+    byBu: ReadonlyMap<string, number>,
+    byTeam: ReadonlyMap<string, number>,
+  ) => void;
   onToggleShowArchived: () => void;
-  onOpenEntityDrawer: (state: EntityDrawerState) => void;
+  onOpenEntityDrawer: (state: OrganizationEntityDrawerState) => void;
   onOpenDeleteModal: (target: ScopeDeleteTarget) => void;
   onOpenAssignMembers: (target: AssignMembersTarget) => void;
 }
@@ -70,26 +78,13 @@ export interface OrganizationStructureViewProps {
 const MAX_AUTO_DIRECTORY_FETCH = 100;
 const MAX_VISIBLE_CHIPS = 5;
 
-export function formatBuDefaultAllowance(bu: BusinessUnitNode): string {
-  const daily = bu.policy.defaultMemberDailyUsdLimit;
-  const monthly = bu.policy.defaultMemberMonthlyUsdLimit;
-  const uncapped = bu.policy.defaultMemberMonthlyUncapped;
-
-  const parts: string[] = [];
-  if (typeof daily === 'number' && Number.isFinite(daily)) {
-    parts.push(`${formatCapMoney(daily)}/day`);
-  }
-  if (uncapped) {
-    parts.push('uncapped monthly');
-  } else if (typeof monthly === 'number' && Number.isFinite(monthly)) {
-    parts.push(`${formatCapMoney(monthly)}/mo`);
-  }
-  return parts.length > 0 ? parts.join(' · ') : 'Inherits organization default';
-}
-
 const matchesQuery = (text: string | null | undefined, q: string) =>
   (text ?? '').toLowerCase().includes(q);
 
+/**
+ * Pure organization hierarchy view: organizations, business units, teams, cost centers,
+ * owners/managers, expiration dates, and primary/secondary member assignment.
+ */
 export function OrganizationStructureView({
   tree,
   role,
@@ -97,10 +92,11 @@ export function OrganizationStructureView({
   currentTeamId,
   canManageOrgAndBus,
   canManageTeams,
-  canManageUsers,
   showArchived,
   archivedCount,
   version,
+  focusTarget = null,
+  onSecondaryCountsChange,
   onToggleShowArchived,
   onOpenEntityDrawer,
   onOpenDeleteModal,
@@ -113,6 +109,7 @@ export function OrganizationStructureView({
 
   const [query, setQuery] = useState('');
   const [openBus, setOpenBus] = useState<Set<string>>(() => new Set());
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
   const [membersByTeam, setMembersByTeam] = useState<Record<string, TeamMembersState>>({});
 
@@ -156,13 +153,39 @@ export function OrganizationStructureView({
     setOpenBus(new Set(allBuIds));
   }, [allBuIds, initialized]);
 
+  // Expand and smoothly scroll to a BU or team card when clicked from the headcount chart.
+  useEffect(() => {
+    if (!focusTarget) return;
+    setOpenBus((prev) => {
+      if (prev.has(focusTarget.buId)) return prev;
+      const next = new Set(prev);
+      next.add(focusTarget.buId);
+      return next;
+    });
+    const elementId = focusTarget.teamId
+      ? `org-team-row-${focusTarget.teamId}`
+      : `org-bu-card-${focusTarget.buId}`;
+    setHighlightedId(focusTarget.teamId ?? focusTarget.buId);
+
+    const frame = window.requestAnimationFrame(() => {
+      document.getElementById(elementId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    const timer = window.setTimeout(() => setHighlightedId(null), 1800);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [focusTarget]);
+
   // For orgs up to 100 users, one bounded call populates primary + secondary preview chips for every team.
-  // For large 1,000+ user orgs, admins can preview any team on demand with a bounded 6-person fetch.
-  const canAutoLoadPreviews = tree.totals.totalUsers > 0 && tree.totals.totalUsers <= MAX_AUTO_DIRECTORY_FETCH;
+  // For large 1,000+ user orgs, admins can preview any team on demand with a bounded 8-person fetch.
+  const canAutoLoadPreviews =
+    tree.totals.totalUsers > 0 && tree.totals.totalUsers <= MAX_AUTO_DIRECTORY_FETCH;
 
   useEffect(() => {
     if (!canAutoLoadPreviews) {
       setMembersByTeam({});
+      onSecondaryCountsChange?.(new Map(), new Map());
       return;
     }
     let cancelled = false;
@@ -209,6 +232,21 @@ export function OrganizationStructureView({
           }
         }
         setMembersByTeam(grouped);
+
+        if (onSecondaryCountsChange) {
+          const byTeam = new Map<string, number>();
+          const byBu = new Map<string, number>();
+          for (const [tid, st] of Object.entries(grouped)) {
+            if (st.secondaryCount > 0) byTeam.set(tid, st.secondaryCount);
+          }
+          for (const org of tree.organizations) {
+            for (const bu of org.businessUnits) {
+              const secSum = bu.teams.reduce((n, tm) => n + (byTeam.get(tm.teamId) ?? 0), 0);
+              if (secSum > 0) byBu.set(bu.buId, secSum);
+            }
+          }
+          onSecondaryCountsChange(byBu, byTeam);
+        }
       })
       .catch(() => {
         // Non-fatal: structure view still displays exact primary counts from tree
@@ -217,7 +255,7 @@ export function OrganizationStructureView({
     return () => {
       cancelled = true;
     };
-  }, [canAutoLoadPreviews, version]);
+  }, [canAutoLoadPreviews, version, tree.organizations, onSecondaryCountsChange]);
 
   const loadTeamPreview = useCallback(async (teamId: string) => {
     setMembersByTeam((prev) => ({
@@ -337,7 +375,7 @@ export function OrganizationStructureView({
         <SearchBox
           value={query}
           onChange={setQuery}
-          label="Search business units, teams, cost centers, or owners"
+          label="Search business units, teams, cost centers, or managers"
           placeholder="Search units, teams, or cost centers"
           testId="org-structure-search"
           className="w-full sm:w-80"
@@ -392,6 +430,8 @@ export function OrganizationStructureView({
         const archivedBusInOrg = org.businessUnits.length - activeBusInOrg.length;
         const totalTeamsInOrg = org.businessUnits.reduce((n, b) => n + b.teams.length, 0);
         const archivedTeamsInOrg = totalTeamsInOrg - allActiveTeamsInOrg.length;
+        const unitsWithCostCenter = activeBusInOrg.filter((b) => Boolean(b.costCenter?.trim())).length;
+        const teamsWithManager = allActiveTeamsInOrg.filter((t) => Boolean(t.managerEmail?.trim())).length;
 
         const isOnlyActiveOrg =
           tree.organizations.length <= 1 || (org.active && activeOrgsCount <= 1);
@@ -405,14 +445,6 @@ export function OrganizationStructureView({
 
         const defaultBuForAdd =
           (isBuAdmin && currentBuId) || activeBusInOrg[0]?.buId || org.businessUnits[0]?.buId;
-        const defaultTeamForAdd =
-          allActiveTeamsInOrg.find((t) => t.buId === defaultBuForAdd)?.teamId ??
-          allActiveTeamsInOrg[0]?.teamId;
-
-        const totalBuPool = activeBusInOrg.reduce(
-          (sum, b) => sum + (b.policy.monthlyUncapped ? 0 : Math.max(0, b.effectiveLimitUsd)),
-          0,
-        );
 
         return (
           <div key={org.orgId} className="space-y-3" data-testid={`org-structure-group-${org.orgId}`}>
@@ -437,8 +469,8 @@ export function OrganizationStructureView({
                       {!org.active ? <Chip tone="plain">Archived</Chip> : null}
                     </div>
                     <p className="mt-0.5 text-small text-muted">
-                      Top-level organization · Billing hierarchy anchor for business units, teams,
-                      and people
+                      Top-level organization · Anchor for business units, teams, cost centers, and
+                      directory ownership
                     </p>
                   </div>
                 </div>
@@ -480,27 +512,15 @@ export function OrganizationStructureView({
                 ) : null}
               </div>
 
-              {/* 4-column metric strip */}
+              {/* Structure-only metric strip */}
               <div className="grid grid-cols-2 gap-3 border-t border-line bg-paper/50 px-5 py-3.5 lg:grid-cols-4">
-                <div className="rounded-xl border border-line bg-card px-3.5 py-2.5">
-                  <p className="text-caption text-muted">Monthly cap</p>
-                  <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-ink">
-                    {org.policy.monthlyUncapped ? 'Uncapped' : formatCapMoney(org.effectiveLimitUsd)}
-                  </p>
-                  <p className="mt-0.5 text-caption text-mid">
-                    {formatMoney(org.monthlySpendUsd)} used this month
-                  </p>
-                </div>
-
                 <div className="rounded-xl border border-line bg-card px-3.5 py-2.5">
                   <p className="text-caption text-muted">Business units</p>
                   <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-ink">
                     {activeBusInOrg.length.toLocaleString('en-US')}
                   </p>
                   <p className="mt-0.5 text-caption text-mid">
-                    {archivedBusInOrg > 0
-                      ? `${archivedBusInOrg} archived`
-                      : 'Active cost centers'}
+                    {archivedBusInOrg > 0 ? `${archivedBusInOrg} archived` : 'Active units'}
                   </p>
                 </div>
 
@@ -525,41 +545,21 @@ export function OrganizationStructureView({
                       : 'Primary org members'}
                   </p>
                 </div>
+
+                <div className="rounded-xl border border-line bg-card px-3.5 py-2.5">
+                  <p className="text-caption text-muted">Governance metadata</p>
+                  <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-ink">
+                    {activeBusInOrg.length > 0
+                      ? `${unitsWithCostCenter}/${activeBusInOrg.length}`
+                      : '—'}
+                  </p>
+                  <p className="mt-0.5 text-caption text-mid">
+                    Cost centers · {teamsWithManager}/{allActiveTeamsInOrg.length} managers
+                  </p>
+                </div>
               </div>
 
-              {/* Proportional cobalt budget distribution across Business Units */}
-              {activeBusInOrg.length > 0 && totalBuPool > 0 ? (
-                <div className="border-t border-line px-5 py-3">
-                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-caption text-muted">
-                    <span>Business unit pool distribution</span>
-                    <span className="font-mono-tabular">
-                      {formatCapMoney(totalBuPool)} allocated across{' '}
-                      {pluralize(activeBusInOrg.length, 'business unit')}
-                    </span>
-                  </div>
-                  <div className="flex h-2 w-full overflow-hidden rounded-full bg-well">
-                    {activeBusInOrg.map((b) => {
-                      const share = b.policy.monthlyUncapped
-                        ? 0
-                        : (Math.max(0, b.effectiveLimitUsd) / totalBuPool) * 100;
-                      if (share <= 0) return null;
-                      return (
-                        <div
-                          key={b.buId}
-                          title={`${b.name}: ${formatCapMoney(b.effectiveLimitUsd)} (${share.toFixed(0)}%)`}
-                          style={{
-                            width: `${share}%`,
-                            backgroundColor: colorFor('unit', b.buId),
-                          }}
-                          className="h-full border-r border-card last:border-r-0 transition-[width] duration-300"
-                        />
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Quick actions bar */}
+              {/* Quick actions bar (structure actions + cross-links) */}
               <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-5 py-3">
                 <div className="flex flex-wrap items-center gap-2">
                   {canManageOrgAndBus ? (
@@ -590,34 +590,26 @@ export function OrganizationStructureView({
                       Add team
                     </button>
                   ) : null}
-                  {canManageUsers && allActiveTeamsInOrg.length > 0 ? (
-                    <button
-                      type="button"
-                      data-testid="structure-add-person-btn"
-                      onClick={() =>
-                        onOpenEntityDrawer({
-                          kind: 'user',
-                          defaultOrgId: org.orgId,
-                          defaultBuId: defaultBuForAdd,
-                          defaultTeamId: defaultTeamForAdd,
-                        })
-                      }
-                      className="ledger-btn-secondary ledger-btn-sm"
-                    >
-                      <UserPlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      Add person
-                    </button>
-                  ) : null}
                 </div>
 
-                <Link
-                  to={{ page: 'people' }}
-                  data-testid={`org-view-people-${org.orgId}`}
-                  className="inline-flex items-center gap-1 text-small font-medium text-plot hover:underline"
-                >
-                  View in People
-                  <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                </Link>
+                <div className="flex flex-wrap items-center gap-4">
+                  <Link
+                    to={{ page: 'budgets' }}
+                    data-testid={`org-view-budget-${org.orgId}`}
+                    className="inline-flex items-center gap-1 text-small font-medium text-mid transition-colors hover:text-ink hover:underline"
+                  >
+                    View budget
+                    <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  </Link>
+                  <Link
+                    to={{ page: 'people' }}
+                    data-testid={`org-view-people-${org.orgId}`}
+                    className="inline-flex items-center gap-1 text-small font-medium text-plot hover:underline"
+                  >
+                    View in People
+                    <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  </Link>
+                </div>
               </div>
             </section>
 
@@ -635,8 +627,8 @@ export function OrganizationStructureView({
                     }
                     detail={
                       qLower
-                        ? 'Try another name, cost center, or owner email.'
-                        : 'Add a business unit to organize teams and set shared monthly caps.'
+                        ? 'Try another name, cost center, or manager email.'
+                        : 'Add a business unit to organize teams, cost centers, and unit owners.'
                     }
                     action={
                       qLower ? (
@@ -673,12 +665,22 @@ export function OrganizationStructureView({
                   const scopedActiveTeamsForDelete = isBuAdmin
                     ? activeBuTeams.map((t) => ({ ...t, buName: bu.name }))
                     : allActiveTeamsInOrg;
+                  const buSecondaryCount = bu.teams.reduce(
+                    (sum, tm) => sum + (membersByTeam[tm.teamId]?.secondaryCount ?? 0),
+                    0,
+                  );
 
                   return (
                     <section
                       key={bu.buId}
+                      id={`org-bu-card-${bu.buId}`}
                       data-testid={`bu-card-${bu.buId}`}
-                      className="overflow-hidden rounded-2xl border border-line bg-card shadow-[var(--elevation-card)]"
+                      className={cn(
+                        'overflow-hidden rounded-2xl border bg-card shadow-[var(--elevation-card)] transition-colors duration-300',
+                        highlightedId === bu.buId
+                          ? 'border-plot ring-2 ring-plot/20'
+                          : 'border-line',
+                      )}
                     >
                       {/* BU Header */}
                       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
@@ -717,48 +719,46 @@ export function OrganizationStructureView({
                                 <span className="rounded-md border border-line bg-paper px-2 py-0.5 font-mono-tabular text-caption text-mid">
                                   {bu.costCenter}
                                 </span>
-                              ) : null}
+                              ) : (
+                                <Chip tone="warn">No cost center</Chip>
+                              )}
                               {!bu.active ? <Chip tone="plain">Archived</Chip> : null}
                             </div>
 
-                            <div className="mt-1 space-y-0.5 text-caption text-muted">
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                                <span className="truncate">
-                                  {bu.buAdminEmail ? `Admin: ${bu.buAdminEmail}` : 'No unit admin'}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span className="font-mono-tabular">
-                                  {pluralize(activeBuTeams.length, 'team')}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span className="font-mono-tabular">
-                                  {pluralize(bu.userCount, 'person', 'people')}
-                                </span>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                                <span>
-                                  Pool:{' '}
-                                  <strong className="font-mono-tabular font-medium text-ink">
-                                    {bu.policy.monthlyUncapped
-                                      ? 'Uncapped'
-                                      : formatCapMoney(bu.effectiveLimitUsd)}
-                                  </strong>{' '}
-                                  ({formatMoney(bu.monthlySpendUsd)} used)
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span>
-                                  Default allowance:{' '}
-                                  <strong className="font-medium text-mid">
-                                    {formatBuDefaultAllowance(bu)}
-                                  </strong>
-                                </span>
-                              </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted">
+                              <span className="truncate">
+                                {bu.buAdminEmail ? `Admin: ${bu.buAdminEmail}` : 'No unit admin'}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-tabular">
+                                {pluralize(activeBuTeams.length, 'team')}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="inline-flex items-center gap-1.5 font-mono-tabular">
+                                <strong className="font-medium text-ink">
+                                  {pluralize(bu.userCount, 'primary person', 'primary people')}
+                                </strong>
+                                {buSecondaryCount > 0 ? (
+                                  <span className="rounded-full bg-accent-subtle px-2 py-0.5 font-medium text-plot">
+                                    +{buSecondaryCount} secondary
+                                  </span>
+                                ) : null}
+                              </span>
                             </div>
                           </div>
                         </div>
 
-                        {/* Direct visible BU actions (never buried only in overflow menu) */}
+                        {/* Direct visible BU actions */}
                         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          <Link
+                            to={{ page: 'budgets' }}
+                            data-testid={`bu-view-budget-${bu.buId}`}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-caption font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                          >
+                            View budget
+                            <ArrowRight className="size-3" strokeWidth={2} aria-hidden="true" />
+                          </Link>
+
                           <Link
                             to={{ page: 'people', params: { scopeType: 'bu', scopeId: bu.buId } }}
                             data-testid={`bu-view-people-${bu.buId}`}
@@ -868,15 +868,16 @@ export function OrganizationStructureView({
                               const teamDeleteTooltip = teamDeleteDisabled
                                 ? 'Cannot delete the only active team in this scope'
                                 : `Delete ${tm.name}`;
-                              const teamUsedPct = tm.policy.monthlyUncapped
-                                ? null
-                                : usedPercent(tm);
 
                               return (
                                 <div
                                   key={tm.teamId}
+                                  id={`org-team-row-${tm.teamId}`}
                                   data-testid={`team-row-${tm.teamId}`}
-                                  className="px-4 py-3.5 pl-6 transition-colors hover:bg-card/80 sm:pl-11"
+                                  className={cn(
+                                    'px-4 py-3.5 pl-6 transition-colors hover:bg-card/80 sm:pl-11',
+                                    highlightedId === tm.teamId && 'bg-accent-subtle/40',
+                                  )}
                                 >
                                   <div className="flex flex-wrap items-center justify-between gap-3">
                                     <div className="min-w-0 flex-1">
@@ -891,7 +892,11 @@ export function OrganizationStructureView({
                                         <span className="truncate text-body font-medium text-ink">
                                           {tm.name}
                                         </span>
-                                        {!tm.active ? <Chip tone="plain">Archived</Chip> : null}
+                                        {tm.active ? (
+                                          <Chip tone="good">Active</Chip>
+                                        ) : (
+                                          <Chip tone="plain">Archived</Chip>
+                                        )}
                                         {tm.expiresAt ? (
                                           <Chip tone="warn">
                                             Expires {formatShortDate(tm.expiresAt)}
@@ -899,49 +904,24 @@ export function OrganizationStructureView({
                                         ) : null}
                                       </div>
 
-                                      <div className="mt-1 space-y-0.5 text-caption text-muted">
-                                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                                          <span className="truncate">
-                                            Manager: {tm.managerEmail || 'Unassigned'}
-                                          </span>
-                                          <span aria-hidden="true">·</span>
-                                          <span className="inline-flex items-center gap-1.5 font-mono-tabular">
-                                            <strong className="font-medium text-ink">
-                                              {pluralize(tm.userCount, 'primary member')}
-                                            </strong>
-                                            {secondaryCount > 0 ? (
-                                              <span
-                                                data-testid={`team-secondary-count-${tm.teamId}`}
-                                                className="rounded-full bg-accent-subtle px-2 py-0.5 font-medium text-plot"
-                                              >
-                                                +{secondaryCount} secondary
-                                              </span>
-                                            ) : null}
-                                          </span>
-                                        </div>
-                                        <div className="flex flex-wrap items-center gap-2">
-                                          <span>
-                                            Pool:{' '}
-                                            <strong className="font-mono-tabular font-medium text-ink">
-                                              {tm.policy.monthlyUncapped
-                                                ? 'Uncapped'
-                                                : formatCapMoney(tm.effectiveLimitUsd)}
-                                            </strong>{' '}
-                                            ({formatMoney(tm.monthlySpendUsd)} used)
-                                          </span>
-                                          {teamUsedPct !== null ? (
-                                            <span className="hidden w-16 sm:inline-block">
-                                              <CapMeter
-                                                usedPct={teamUsedPct}
-                                                thresholds={{
-                                                  warn: tm.policy.alertPct1,
-                                                  cheaper: tm.policy.downgradePct,
-                                                }}
-                                                label={tm.name}
-                                              />
+                                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted">
+                                        <span className="truncate">
+                                          Manager: {tm.managerEmail || 'Unassigned'}
+                                        </span>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="inline-flex items-center gap-1.5 font-mono-tabular">
+                                          <strong className="font-medium text-ink">
+                                            {pluralize(tm.userCount, 'primary member')}
+                                          </strong>
+                                          {secondaryCount > 0 ? (
+                                            <span
+                                              data-testid={`team-secondary-count-${tm.teamId}`}
+                                              className="rounded-full bg-accent-subtle px-2 py-0.5 font-medium text-plot"
+                                            >
+                                              +{secondaryCount} secondary
                                             </span>
                                           ) : null}
-                                        </div>
+                                        </span>
                                       </div>
                                     </div>
 
@@ -1021,7 +1001,7 @@ export function OrganizationStructureView({
                                     </div>
                                   </div>
 
-                                  {/* Compact member preview chips & View in People link */}
+                                  {/* Compact member preview chips & cross-links */}
                                   <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pl-4">
                                     <div className="flex flex-wrap items-center gap-1.5">
                                       {previewMembers.length > 0 ? (
@@ -1076,21 +1056,35 @@ export function OrganizationStructureView({
                                       )}
                                     </div>
 
-                                    <Link
-                                      to={{
-                                        page: 'people',
-                                        params: { scopeType: 'team', scopeId: tm.teamId },
-                                      }}
-                                      data-testid={`team-view-people-${tm.teamId}`}
-                                      className="inline-flex items-center gap-1 text-caption font-medium text-plot hover:underline"
-                                    >
-                                      View in People
-                                      <ArrowRight
-                                        className="size-3"
-                                        strokeWidth={2}
-                                        aria-hidden="true"
-                                      />
-                                    </Link>
+                                    <div className="flex items-center gap-3.5">
+                                      <Link
+                                        to={{ page: 'budgets' }}
+                                        data-testid={`team-view-budget-${tm.teamId}`}
+                                        className="inline-flex items-center gap-1 text-caption font-medium text-mid transition-colors hover:text-ink hover:underline"
+                                      >
+                                        View budget
+                                        <ArrowRight
+                                          className="size-3"
+                                          strokeWidth={2}
+                                          aria-hidden="true"
+                                        />
+                                      </Link>
+                                      <Link
+                                        to={{
+                                          page: 'people',
+                                          params: { scopeType: 'team', scopeId: tm.teamId },
+                                        }}
+                                        data-testid={`team-view-people-${tm.teamId}`}
+                                        className="inline-flex items-center gap-1 text-caption font-medium text-plot hover:underline"
+                                      >
+                                        View in People
+                                        <ArrowRight
+                                          className="size-3"
+                                          strokeWidth={2}
+                                          aria-hidden="true"
+                                        />
+                                      </Link>
+                                    </div>
                                   </div>
                                 </div>
                               );

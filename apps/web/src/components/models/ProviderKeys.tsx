@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   describeProviderKeys,
   type ModelCatalogEntry,
+  type OpsSettings,
   type ProviderCredential,
   type ProviderCredentialTestResponse,
 } from '@agy/shared';
@@ -10,10 +11,13 @@ import {
   ApiError,
   deleteProviderCredential,
   getModels,
+  getOpsSettings,
   getProviderCredentials,
   testProviderCredential,
 } from '../../api/client';
+import { useSession } from '../../session';
 import { formatLatency, formatProviderLabel, pluralize } from '../../utils/format';
+import { KeyPolicyCard } from '../guardrails/SmallCards';
 import { useToast } from '../ToastProvider';
 import { Legend, SplitBar } from '../ui/Bars';
 import { Card, Grid } from '../ui/Card';
@@ -44,8 +48,14 @@ export function ProviderKeys({
   onAddOpenChange: (open: boolean) => void;
 }) {
   const { pushToast } = useToast();
+  const { can, capabilities, role } = useSession();
+  const canEditKeyPolicy =
+    can.canManageSettingsAndGuardrails || (!role && capabilities.authMode === 'dev_open');
+  const canViewKeyPolicy =
+    canEditKeyPolicy || can.canViewSettingsReadOnly;
   const [keys, setKeys] = useState<ProviderCredential[] | null>(null);
   const [vaultAllowed, setVaultAllowed] = useState(vaultAllowedAtStart ?? false);
+  const [opsSettings, setOpsSettings] = useState<OpsSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [models, setModels] = useState<ModelCatalogEntry[] | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -56,20 +66,33 @@ export function ProviderKeys({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const loadOpsSettings = useCallback(async () => {
+    if (!canViewKeyPolicy) return;
+    try {
+      const next = await getOpsSettings();
+      setOpsSettings(next);
+      setVaultAllowed(next.allowManagedVaultApiKeys ?? true);
+    } catch {
+      // Optional policy card; credential list still renders cleanly.
+    }
+  }, [canViewKeyPolicy]);
+
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [res, modelList] = await Promise.all([
+      const [res, modelList, ops] = await Promise.all([
         getProviderCredentials(),
         getModels().catch(() => null),
+        canViewKeyPolicy ? getOpsSettings().catch(() => null) : Promise.resolve(null),
       ]);
       setKeys(res.credentials.filter((c) => c.storageMode !== 'gcp_adc_keyless'));
       setVaultAllowed(res.allowManagedVaultApiKeys);
       if (modelList !== null) setModels(modelList);
+      if (ops !== null) setOpsSettings(ops);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Please try again.');
     }
-  }, []);
+  }, [canViewKeyPolicy]);
 
   useEffect(() => {
     void load();
@@ -181,7 +204,7 @@ export function ProviderKeys({
           info={`Keys are never shown after saving. ${
             vaultAllowed
               ? 'They may be kept in Google Cloud Secret Manager or in the encrypted vault.'
-              : 'Guardrails allows only references to Google Cloud Secret Manager.'
+              : 'Provider key policy allows only references to Google Cloud Secret Manager.'
           }`}
           testId="provider-keys-summary"
         >
@@ -296,6 +319,20 @@ export function ProviderKeys({
               }
             />
           </Card>
+        ) : null}
+
+        {opsSettings ? (
+          <KeyPolicyCard
+            settings={opsSettings}
+            canEdit={canEditKeyPolicy}
+            onSaved={(next) => {
+              setOpsSettings(next);
+              setVaultAllowed(next.allowManagedVaultApiKeys ?? true);
+            }}
+            onStale={loadOpsSettings}
+            hideManageLink
+            span={12}
+          />
         ) : null}
       </Grid>
 

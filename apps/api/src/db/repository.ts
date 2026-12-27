@@ -779,6 +779,26 @@ export interface UserMfaState {
   recoveryCodeHashes: string[];
 }
 
+export interface UserDirectoryFacetSummaryFilter {
+  orgId?: string;
+  buId?: string;
+  teamId?: string;
+  includeSecondaryTeamMembers?: boolean;
+}
+
+export interface UserDirectoryFacetSummary {
+  total: number;
+  active: number;
+  suspended: number;
+  offboarded: number;
+  conflictCount: number;
+  customCapCount: number;
+  mfaEnrolledCount: number;
+  byRole: Record<string, number>;
+  byProvider: Record<string, number>;
+  byBu: Array<{ buId: string; buName: string; activeCount: number; totalCount: number }>;
+}
+
 export interface UnlinkedLocalUsersAndDevicesSummary {
   unlinkedLocalUsersCount: number;
   unlinkedLocalUsersSample: UnlinkedLocalUserSample[];
@@ -995,8 +1015,12 @@ export interface ControlPlaneRepository {
     buId?: string;
     teamId?: string;
     status?: UserStatus;
+    sortBy?: 'name_asc' | 'role_asc' | 'offboarded_desc';
     limit?: number;
   }): Promise<User[]>;
+  getUserDirectoryFacetSummary(
+    filter?: UserDirectoryFacetSummaryFilter,
+  ): Promise<UserDirectoryFacetSummary>;
   countUsersByTeamAndStatus(filter?: {
     orgId?: string;
     buId?: string;
@@ -5646,6 +5670,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     buId?: string;
     teamId?: string;
     status?: UserStatus;
+    sortBy?: 'name_asc' | 'role_asc' | 'offboarded_desc';
     limit?: number;
   }): Promise<User[]> {
     const clauses: string[] = [];
@@ -5667,14 +5692,156 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.status);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orderBy =
+      filter?.sortBy === 'role_asc'
+        ? `ORDER BY CASE role
+             WHEN 'org_admin' THEN 0
+             WHEN 'bu_admin' THEN 1
+             WHEN 'team_manager' THEN 2
+             WHEN 'finops_viewer' THEN 3
+             WHEN 'security_auditor' THEN 4
+             WHEN 'developer' THEN 5
+             ELSE 99
+           END ASC, display_name ASC`
+        : filter?.sortBy === 'offboarded_desc'
+          ? `ORDER BY CASE WHEN status = 'active' THEN 1 ELSE 0 END ASC,
+                      CASE WHEN offboarded_at IS NULL THEN 1 ELSE 0 END ASC,
+                      offboarded_at DESC,
+                      display_name ASC`
+          : 'ORDER BY display_name ASC';
     const limitSql =
       typeof filter?.limit === 'number' && filter.limit > 0
         ? ` LIMIT ${Math.floor(filter.limit)}`
         : '';
     const rows = this.conn()
-      .prepare(`SELECT * FROM users ${where} ORDER BY display_name ASC${limitSql}`)
+      .prepare(`SELECT * FROM users ${where} ${orderBy}${limitSql}`)
       .all(...params) as SqlRow[];
     return rows.map(mapUserRow);
+  }
+
+  public async getUserDirectoryFacetSummary(
+    filter?: UserDirectoryFacetSummaryFilter,
+  ): Promise<UserDirectoryFacetSummary> {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.orgId) {
+      clauses.push('u.org_id = ?');
+      params.push(filter.orgId);
+    }
+    if (filter?.teamId && filter.includeSecondaryTeamMembers) {
+      if (filter.buId) {
+        clauses.push(
+          `((u.bu_id = ? AND u.team_id = ?) OR EXISTS (
+             SELECT 1 FROM user_team_memberships m
+             WHERE m.user_id = u.user_id AND m.team_id = ? AND m.membership_type = 'secondary'
+           ))`,
+        );
+        params.push(filter.buId, filter.teamId, filter.teamId);
+      } else {
+        clauses.push(
+          `(u.team_id = ? OR EXISTS (
+             SELECT 1 FROM user_team_memberships m
+             WHERE m.user_id = u.user_id AND m.team_id = ? AND m.membership_type = 'secondary'
+           ))`,
+        );
+        params.push(filter.teamId, filter.teamId);
+      }
+    } else {
+      if (filter?.buId) {
+        clauses.push('u.bu_id = ?');
+        params.push(filter.buId);
+      }
+      if (filter?.teamId) {
+        clauses.push('u.team_id = ?');
+        params.push(filter.teamId);
+      }
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const db = this.conn();
+
+    const totalsRow = db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_cnt,
+           COALESCE(SUM(CASE WHEN u.status = 'active' THEN 1 ELSE 0 END), 0) AS active_cnt,
+           COALESCE(SUM(CASE WHEN u.status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended_cnt,
+           COALESCE(SUM(CASE WHEN u.status = 'offboarded' THEN 1 ELSE 0 END), 0) AS offboarded_cnt,
+           COALESCE(SUM(CASE WHEN u.identity_conflict = 1 THEN 1 ELSE 0 END), 0) AS conflict_cnt,
+           COALESCE(SUM(CASE WHEN u.mfa_enabled = 1 THEN 1 ELSE 0 END), 0) AS mfa_enrolled_cnt,
+           COALESCE(SUM(CASE WHEN bp.allowance_source = 'custom' THEN 1 ELSE 0 END), 0) AS custom_cap_cnt
+         FROM users u
+         LEFT JOIN budget_policies bp
+           ON bp.scope_type = 'user' AND bp.scope_id = u.user_id
+         ${where}`,
+      )
+      .get(...params) as SqlRow | undefined;
+
+    const roleRows = db
+      .prepare(
+        `SELECT u.role AS role, COUNT(*) AS cnt
+         FROM users u
+         ${where}
+         GROUP BY u.role`,
+      )
+      .all(...params) as SqlRow[];
+
+    const providerRows = db
+      .prepare(
+        `SELECT COALESCE(NULLIF(TRIM(u.idp_provider), ''), 'local') AS provider, COUNT(*) AS cnt
+         FROM users u
+         ${where}
+         GROUP BY COALESCE(NULLIF(TRIM(u.idp_provider), ''), 'local')`,
+      )
+      .all(...params) as SqlRow[];
+
+    const buRows = db
+      .prepare(
+        `SELECT
+           u.bu_id AS bu_id,
+           COALESCE(b.name, u.bu_id) AS bu_name,
+           COALESCE(SUM(CASE WHEN u.status = 'active' THEN 1 ELSE 0 END), 0) AS active_cnt,
+           COUNT(*) AS total_cnt
+         FROM users u
+         LEFT JOIN business_units b ON b.bu_id = u.bu_id
+         ${where}
+         GROUP BY u.bu_id, COALESCE(b.name, u.bu_id)
+         ORDER BY active_cnt DESC, total_cnt DESC, bu_name ASC`,
+      )
+      .all(...params) as SqlRow[];
+
+    const byRole: Record<string, number> = {};
+    for (const r of roleRows) {
+      const role = toStr(r.role).trim();
+      const cnt = Math.round(toNum(r.cnt, 0));
+      if (role && cnt > 0) byRole[role] = cnt;
+    }
+
+    const byProvider: Record<string, number> = {};
+    for (const r of providerRows) {
+      const provider = toStr(r.provider, 'local').trim() || 'local';
+      const cnt = Math.round(toNum(r.cnt, 0));
+      if (cnt > 0) byProvider[provider] = cnt;
+    }
+
+    const byBu = buRows.map((r) => ({
+      buId: toStr(r.bu_id),
+      buName: toStr(r.bu_name) || toStr(r.bu_id),
+      activeCount: Math.round(toNum(r.active_cnt, 0)),
+      totalCount: Math.round(toNum(r.total_cnt, 0)),
+    }));
+
+    return {
+      total: Math.round(toNum(totalsRow?.total_cnt, 0)),
+      active: Math.round(toNum(totalsRow?.active_cnt, 0)),
+      suspended: Math.round(toNum(totalsRow?.suspended_cnt, 0)),
+      offboarded: Math.round(toNum(totalsRow?.offboarded_cnt, 0)),
+      conflictCount: Math.round(toNum(totalsRow?.conflict_cnt, 0)),
+      customCapCount: Math.round(toNum(totalsRow?.custom_cap_cnt, 0)),
+      mfaEnrolledCount: Math.round(toNum(totalsRow?.mfa_enrolled_cnt, 0)),
+      byRole,
+      byProvider,
+      byBu,
+    };
   }
 
   public async countUsersByTeamAndStatus(filter?: {

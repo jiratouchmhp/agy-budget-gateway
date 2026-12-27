@@ -11,6 +11,7 @@ import {
   defaultView,
   normalizeRoute,
   parseRoute,
+  resolveActiveView,
   resolveAllowedRoute,
   routeHref,
   sameRoute,
@@ -214,10 +215,10 @@ describe('translateOldAddress legacy URL compatibility', () => {
       ['?dashTab=efficiency', '/savings'],
       ['?dashTab=simulator', '/savings/plan'],
 
-      // Budgets, People, Approvals (including apps/api/src/routes/topups.ts)
-      ['?mode=admin&tab=budgets&sub=structure', '/budgets'],
+      // Budgets, Organization, People, Approvals (including apps/api/src/routes/topups.ts)
+      ['?mode=admin&tab=budgets&sub=structure', '/organization'],
       ['?tab=budgets&status=blocked', '/budgets?status=blocked'],
-      ['?tab=hierarchy', '/budgets'],
+      ['?tab=hierarchy', '/organization'],
       ['?tab=budgets&sub=people&status=blocked', '/people?status=blocked'],
       ['?tab=budgets&sub=people&role=bu_admin&q=alice', '/people?status=&role=bu_admin&q=alice'.replace('status=&', '')],
       ['?tab=people&q=jordan', '/people?q=jordan'],
@@ -229,25 +230,25 @@ describe('translateOldAddress legacy URL compatibility', () => {
       ['?tab=gateway&sub=models&view=catalog', '/models'],
       ['?tab=gateway&sub=models&view=vault', '/models/credentials'],
       ['?tab=models&view=vault', '/models/credentials'],
-      ['?tab=gateway&sub=console', '/models/test'],
-      ['?tab=simulator', '/models/test'],
-      ['?tab=console', '/models/test'],
+      ['?tab=gateway&sub=console', '/guardrails/simulator'],
+      ['?tab=simulator', '/guardrails/simulator'],
+      ['?tab=console', '/guardrails/simulator'],
       ['?tab=gateway&sub=health', '/health'],
       ['?tab=health', '/health'],
       ['?tab=gateway&sub=ops', '/guardrails'],
       ['?tab=gateway&sub=ops&view=guardrails', '/guardrails'],
       ['?tab=gateway&sub=ops&view=workstation', '/settings/workstations'],
-      ['?tab=gateway&sub=ops&view=distribution', '/settings/distribution'],
+      ['?tab=gateway&sub=ops&view=distribution', '/settings/workstations'],
       ['?tab=gateway&sub=ops&view=telemetry', '/settings/notifications'],
       ['?tab=gateway&sub=ops&settingsTab=workstation', '/settings/workstations'],
-      ['?tab=gateway&sub=ops&settingsTab=distribution', '/settings/distribution'],
+      ['?tab=gateway&sub=ops&settingsTab=distribution', '/settings/workstations'],
       ['?tab=gateway&sub=ops&settingsTab=telemetry', '/settings/notifications'],
       ['?tab=ops', '/guardrails'],
       ['?tab=ops&view=telemetry', '/settings/notifications'],
       ['?tab=settings&settingsTab=workstation', '/settings/workstations'],
       ['?tab=settings&sub=general', '/settings'],
       ['?tab=settings&sub=data', '/settings/data'],
-      ['?settingsTab=distribution', '/settings/distribution'],
+      ['?settingsTab=distribution', '/settings/workstations'],
 
       // Identity, Access, Keys, Workloads, Tokens, Reviews, Audit (including alertDispatcher.ts)
       ['?tab=access', '/access'],
@@ -344,88 +345,234 @@ describe('role access rules, views, and start pages', () => {
     expect(routeHref(startRoute(ctx(null), 0))).toBe('/me');
   });
 
-  it('enforces page access per role', () => {
+  it('defines the canonical 5-group MENU structure and aligned page views', () => {
+    expect(MENU).toEqual([
+      { label: null, pages: ['home', 'inbox'] },
+      { label: 'FinOps', pages: ['costs', 'savings', 'adoption', 'chargeback'] },
+      { label: 'Governance', pages: ['budgets', 'models', 'guardrails'] },
+      { label: 'Organization', pages: ['organization', 'people'] },
+      { label: 'Admin', pages: ['access', 'audit', 'health', 'settings'] },
+    ]);
+
+    expect(PAGES.organization).toEqual({ label: 'Units & teams', views: [] });
+    expect(PAGES.people).toEqual({ label: 'People', views: [] });
+    expect(PAGES.health).toEqual({ label: 'System health', views: [] });
+    expect(PAGES.costs.views).toEqual([
+      { id: 'overview', label: 'Overview' },
+      { id: 'people', label: 'By person' },
+      { id: 'deep-dive', label: 'Sessions & attribution' },
+      { id: 'requests', label: 'Requests' },
+      { id: 'tools', label: 'Tool & MCP logs' },
+    ]);
+    expect(PAGES.savings.views).toEqual([
+      { id: 'opportunities', label: 'Opportunities' },
+      { id: 'plan', label: 'Scenario planner' },
+    ]);
+    expect(PAGES.adoption.views).toEqual([
+      { id: 'people', label: 'Engagement & ROI' },
+      { id: 'tools', label: 'Tools & agents' },
+    ]);
+    expect(PAGES.chargeback.views).toEqual([
+      { id: 'close', label: 'Monthly close' },
+      { id: 'contracts', label: 'Contracts & commitments' },
+      { id: 'history', label: 'History & digests' },
+    ]);
+    expect(PAGES.budgets.views).toEqual([
+      { id: 'allocations', label: 'Pools & allowances' },
+      { id: 'users', label: 'User caps' },
+      { id: 'policies', label: 'Policies & thresholds' },
+      { id: 'requests', label: 'Top-up requests' },
+    ]);
+    expect(PAGES.models.views).toEqual([
+      { id: 'catalog', label: 'Catalog' },
+      { id: 'garden', label: 'Model Garden MaaS' },
+      { id: 'routing', label: 'Routing & fallbacks' },
+      { id: 'analytics', label: 'Performance & usage' },
+      { id: 'credentials', label: 'Provider keys' },
+    ]);
+    expect(PAGES.guardrails.views).toEqual([
+      { id: 'protection', label: 'Prompt protection' },
+      { id: 'tools', label: 'Tools & rate limits' },
+      { id: 'simulator', label: 'Policy simulator' },
+    ]);
+    expect(PAGES.audit.views).toEqual([
+      { id: 'security', label: 'Security findings' },
+      { id: 'changes', label: 'Admin changes' },
+      { id: 'alerts', label: 'Alerts history' },
+    ]);
+    expect(PAGES.settings.views).toEqual([
+      { id: 'general', label: 'General' },
+      { id: 'notifications', label: 'Notifications' },
+      { id: 'workstations', label: 'Workstations & extension' },
+      { id: 'data', label: 'Usage data' },
+    ]);
+  });
+
+  it('enforces page access across all 6 roles', () => {
     // Org admin sees every page
     for (const page of ALL_PAGES) {
       expect(canOpenPage(page, ctx('org_admin'))).toBe(true);
     }
 
-    // Developer sees /me and /connect
+    // BU admin sees every page
+    for (const page of ALL_PAGES) {
+      expect(canOpenPage(page, ctx('bu_admin'))).toBe(true);
+    }
+
+    // Developer sees only /me and /connect
     for (const page of ALL_PAGES) {
       expect(canOpenPage(page, ctx('developer'))).toBe(page === 'me' || page === 'connect');
     }
 
-    // Security auditor cannot open FinOps optimization/budgets/people/models/guardrails/settings
+    // Security auditor cannot open FinOps optimization/budgets/organization/people/models/settings
     for (const blocked of [
       'savings',
       'adoption',
       'chargeback',
       'budgets',
+      'organization',
       'people',
       'models',
-      'guardrails',
       'settings',
     ] as PageId[]) {
       expect(canOpenPage(blocked, ctx('security_auditor'))).toBe(false);
     }
-    for (const allowed of ['inbox', 'audit', 'health', 'access', 'costs', 'me', 'connect'] as PageId[]) {
-      expect(canOpenPage(allowed, ctx('security_auditor'))).toBe(true);
+    // Security auditor CAN open guardrails (Prompt protection + Policy simulator), audit, access, costs, health, inbox, home, me, connect
+    for (const allowed of [
+      'home',
+      'inbox',
+      'costs',
+      'guardrails',
+      'access',
+      'audit',
+      'health',
+      'me',
+      'connect',
+    ] as PageId[]) {
+      expect(canOpenPage(allowed, ctx('security_auditor', true))).toBe(true);
     }
+    expect(canOpenPage('guardrails', ctx('security_auditor', false))).toBe(true);
 
-    // Team manager & FinOps viewer cannot open guardrails or settings
-    expect(canOpenPage('guardrails', ctx('team_manager'))).toBe(false);
+    // Team manager: organization allowed, guardrails allowed ONLY when simulator is available; settings & health blocked
+    expect(canOpenPage('organization', ctx('team_manager'))).toBe(true);
+    expect(canOpenPage('people', ctx('team_manager'))).toBe(true);
+    expect(canOpenPage('budgets', ctx('team_manager'))).toBe(true);
+    expect(canOpenPage('guardrails', ctx('team_manager', true))).toBe(true);
+    expect(canOpenPage('guardrails', ctx('team_manager', false))).toBe(false);
     expect(canOpenPage('settings', ctx('team_manager'))).toBe(false);
     expect(canOpenPage('health', ctx('team_manager'))).toBe(false);
-    expect(canOpenPage('guardrails', ctx('finops_viewer'))).toBe(false);
+
+    // FinOps viewer: organization, budgets, people, health allowed; guardrails & settings blocked
+    expect(canOpenPage('organization', ctx('finops_viewer'))).toBe(true);
+    expect(canOpenPage('people', ctx('finops_viewer'))).toBe(true);
+    expect(canOpenPage('budgets', ctx('finops_viewer'))).toBe(true);
+    expect(canOpenPage('guardrails', ctx('finops_viewer', true))).toBe(false);
+    expect(canOpenPage('guardrails', ctx('finops_viewer', false))).toBe(false);
     expect(canOpenPage('settings', ctx('finops_viewer'))).toBe(false);
     expect(canOpenPage('health', ctx('finops_viewer'))).toBe(true);
-    expect(canOpenPage('guardrails', ctx('bu_admin'))).toBe(true);
-    expect(canOpenPage('settings', ctx('bu_admin'))).toBe(true);
   });
 
-  it('filters page views accurately by role and model-testing availability', () => {
+  it('filters page views accurately across all 6 roles and deployment flags', () => {
+    // Budgets
+    expect(allowedViews('budgets', ctx('org_admin')).map((v) => v.id)).toEqual([
+      'allocations',
+      'users',
+      'policies',
+      'requests',
+    ]);
+    expect(allowedViews('budgets', ctx('bu_admin')).map((v) => v.id)).toEqual([
+      'allocations',
+      'users',
+      'policies',
+      'requests',
+    ]);
+    expect(allowedViews('budgets', ctx('team_manager')).map((v) => v.id)).toEqual([
+      'allocations',
+      'users',
+      'requests',
+    ]);
+    expect(allowedViews('budgets', ctx('finops_viewer')).map((v) => v.id)).toEqual([
+      'allocations',
+      'users',
+      'requests',
+    ]);
+
+    // Models
     expect(allowedViews('models', ctx('org_admin', true)).map((v) => v.id)).toEqual([
       'catalog',
-      'routing',
       'garden',
+      'routing',
+      'analytics',
       'credentials',
-      'test',
     ]);
     expect(
       allowedViews('models', { role: 'org_admin', canTestModels: true, modelGardenMaasOnly: true }).map((v) => v.id),
-    ).toEqual(['catalog', 'routing', 'garden', 'test']);
-    expect(allowedViews('models', ctx('org_admin', false)).map((v) => v.id)).toEqual([
-      'catalog',
-      'routing',
-      'garden',
-      'credentials',
-    ]);
+    ).toEqual(['catalog', 'garden', 'routing', 'analytics']);
     expect(allowedViews('models', ctx('bu_admin', true)).map((v) => v.id)).toEqual([
       'catalog',
-      'routing',
       'garden',
-      'test',
+      'routing',
+      'analytics',
     ]);
     expect(allowedViews('models', ctx('team_manager', true)).map((v) => v.id)).toEqual([
       'catalog',
       'routing',
-      'test',
-    ]);
-    expect(allowedViews('models', ctx('team_manager', false)).map((v) => v.id)).toEqual([
-      'catalog',
-      'routing',
+      'analytics',
     ]);
     expect(allowedViews('models', ctx('finops_viewer', true)).map((v) => v.id)).toEqual([
       'catalog',
       'routing',
+      'analytics',
     ]);
-    expect(routeHref({ page: 'models', view: 'routing' })).toBe('/models/routing');
-    expect(parseRoute('/models/routing', '')).toEqual({
+    expect(routeHref({ page: 'models', view: 'analytics' })).toBe('/models/analytics');
+    expect(parseRoute('/models/analytics', '')).toEqual({
       page: 'models',
-      view: 'routing',
+      view: 'analytics',
       params: {},
     });
 
+    // Guardrails
+    expect(allowedViews('guardrails', ctx('org_admin', true)).map((v) => v.id)).toEqual([
+      'protection',
+      'tools',
+      'simulator',
+    ]);
+    expect(allowedViews('guardrails', ctx('org_admin', false)).map((v) => v.id)).toEqual([
+      'protection',
+      'tools',
+    ]);
+    expect(allowedViews('guardrails', ctx('bu_admin', true)).map((v) => v.id)).toEqual([
+      'protection',
+      'tools',
+      'simulator',
+    ]);
+    expect(allowedViews('guardrails', ctx('bu_admin', false)).map((v) => v.id)).toEqual([
+      'protection',
+      'tools',
+    ]);
+    expect(allowedViews('guardrails', ctx('security_auditor', true)).map((v) => v.id)).toEqual([
+      'protection',
+      'simulator',
+    ]);
+    expect(allowedViews('guardrails', ctx('security_auditor', false)).map((v) => v.id)).toEqual([
+      'protection',
+    ]);
+    expect(allowedViews('guardrails', ctx('team_manager', true)).map((v) => v.id)).toEqual([
+      'simulator',
+    ]);
+    expect(allowedViews('guardrails', ctx('team_manager', false)).map((v) => v.id)).toEqual([]);
+    expect(allowedViews('guardrails', ctx('finops_viewer', true)).map((v) => v.id)).toEqual([]);
+    expect(allowedViews('guardrails', ctx('developer', true)).map((v) => v.id)).toEqual([]);
+
+    // Access
+    expect(allowedViews('access', ctx('org_admin')).map((v) => v.id)).toEqual([
+      'sources',
+      'roles',
+      'devices',
+      'workloads',
+      'tokens',
+      'reviews',
+    ]);
     expect(allowedViews('access', ctx('security_auditor')).map((v) => v.id)).toEqual([
       'roles',
       'reviews',
@@ -441,43 +588,60 @@ describe('role access rules, views, and start pages', () => {
       allowedViews('access', { ...ctx('team_manager'), activePhase1KeyCount: 2 }).map((v) => v.id),
     ).toEqual(['roles', 'devices', 'keys']);
     expect(allowedViews('access', ctx('finops_viewer')).map((v) => v.id)).toEqual(['roles']);
-    expect(PAGES.settings.views.find((v) => v.id === 'distribution')?.label).toBe('Extension');
 
+    // Audit (3 compliance tabs; Top-up requests lives in Budgets)
+    expect(allowedViews('audit', ctx('org_admin')).map((v) => v.id)).toEqual([
+      'security',
+      'changes',
+      'alerts',
+    ]);
+    expect(allowedViews('audit', ctx('bu_admin')).map((v) => v.id)).toEqual([
+      'security',
+      'changes',
+      'alerts',
+    ]);
     expect(allowedViews('audit', ctx('security_auditor')).map((v) => v.id)).toEqual([
       'security',
-      'alerts',
       'changes',
-    ]);
-    expect(allowedViews('audit', ctx('team_manager')).map((v) => v.id)).toEqual([
       'alerts',
-      'requests',
     ]);
-    expect(allowedViews('audit', ctx('finops_viewer')).map((v) => v.id)).toEqual([
-      'alerts',
-      'requests',
-    ]);
+    expect(allowedViews('audit', ctx('team_manager')).map((v) => v.id)).toEqual(['alerts']);
+    expect(allowedViews('audit', ctx('finops_viewer')).map((v) => v.id)).toEqual(['alerts']);
 
-    expect(allowedViews('budgets', ctx('org_admin')).map((v) => v.id)).toEqual([
-      'allocations',
-      'structure',
+    // Chargeback & Settings
+    expect(allowedViews('chargeback', ctx('org_admin')).map((v) => v.id)).toEqual([
+      'close',
+      'contracts',
+      'history',
     ]);
-    expect(routeHref({ page: 'budgets', view: 'allocations' })).toBe('/budgets');
-    expect(routeHref({ page: 'budgets', view: 'structure' })).toBe('/budgets/structure');
-    expect(parseRoute('/budgets/structure', '')).toEqual({
-      page: 'budgets',
-      view: 'structure',
-      params: {},
-    });
+    expect(allowedViews('settings', ctx('org_admin')).map((v) => v.id)).toEqual([
+      'general',
+      'notifications',
+      'workstations',
+      'data',
+    ]);
+    expect(PAGES.settings.views.find((v) => v.id === 'workstations')?.label).toBe(
+      'Workstations & extension',
+    );
   });
 
-  it('resolves disallowed routes to the nearest allowed view or start page', () => {
+  it('resolves disallowed routes and active views to the nearest allowed view or start page', () => {
     // Disallowed page falls back to role start page
     expect(
       routeHref(resolveAllowedRoute(normalizeRoute({ page: 'settings' }), ctx('developer'))),
     ).toBe('/me');
     expect(
+      routeHref(resolveAllowedRoute(normalizeRoute({ page: 'organization' }), ctx('security_auditor'))),
+    ).toBe('/inbox?kind=security');
+    expect(
       routeHref(resolveAllowedRoute(normalizeRoute({ page: 'budgets' }), ctx('security_auditor'))),
     ).toBe('/inbox?kind=security');
+    expect(
+      routeHref(resolveAllowedRoute(normalizeRoute({ page: 'guardrails' }), ctx('finops_viewer'))),
+    ).toBe('/home');
+    expect(
+      routeHref(resolveAllowedRoute(normalizeRoute({ page: 'guardrails' }), ctx('team_manager', false), 3)),
+    ).toBe('/inbox');
     expect(
       routeHref(resolveAllowedRoute(normalizeRoute({ page: 'settings' }), ctx('team_manager'), 3)),
     ).toBe('/inbox');
@@ -496,6 +660,38 @@ describe('role access rules, views, and start pages', () => {
     ).toBe('/models');
     expect(
       routeHref(
+        resolveAllowedRoute(
+          normalizeRoute({ page: 'budgets', view: 'policies' }),
+          ctx('team_manager'),
+        ),
+      ),
+    ).toBe('/budgets');
+    expect(
+      routeHref(
+        resolveAllowedRoute(
+          normalizeRoute({ page: 'guardrails', view: 'protection' }),
+          ctx('team_manager', true),
+        ),
+      ),
+    ).toBe('/guardrails/simulator');
+    expect(
+      routeHref(
+        resolveAllowedRoute(
+          normalizeRoute({ page: 'guardrails', view: 'tools' }),
+          ctx('security_auditor', true),
+        ),
+      ),
+    ).toBe('/guardrails');
+    expect(
+      routeHref(
+        resolveAllowedRoute(
+          normalizeRoute({ page: 'guardrails', view: 'simulator' }),
+          ctx('security_auditor', true),
+        ),
+      ),
+    ).toBe('/guardrails/simulator');
+    expect(
+      routeHref(
         resolveAllowedRoute(normalizeRoute({ page: 'access', view: 'tokens' }), ctx('team_manager')),
       ),
     ).toBe('/access/roles');
@@ -504,6 +700,20 @@ describe('role access rules, views, and start pages', () => {
         resolveAllowedRoute(normalizeRoute({ page: 'audit', view: 'security' }), ctx('finops_viewer')),
       ),
     ).toBe('/audit/alerts');
+
+    // resolveActiveView intersects route view with allowed views before redirect runs
+    expect(
+      resolveActiveView(
+        normalizeRoute({ page: 'guardrails' }),
+        allowedViews('guardrails', ctx('team_manager', true)),
+      ),
+    ).toBe('simulator');
+    expect(
+      resolveActiveView(
+        normalizeRoute({ page: 'audit' }),
+        allowedViews('audit', ctx('finops_viewer')),
+      ),
+    ).toBe('alerts');
   });
 
   it('ensures every role can open its own startRoute and MENU only lists valid pages', () => {

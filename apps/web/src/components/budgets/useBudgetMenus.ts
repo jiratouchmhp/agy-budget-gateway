@@ -1,43 +1,26 @@
 import { useMemo } from 'react';
 import type { BusinessUnitNode, OrgNode, TeamNode } from '@agy/shared';
-import { ChartNoAxesColumn, CirclePlus, Pencil, Trash2, UserPlus, Users, type LucideIcon } from 'lucide-react';
+import { ChartNoAxesColumn, CirclePlus, Users, type LucideIcon } from 'lucide-react';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
-import type { AssignMembersTarget } from '../AssignMembersDrawer';
-import type { EntityDrawerState } from '../CreateEntityDrawer';
-import type { ScopeDeleteTarget } from '../ScopeDeleteModal';
 import type { TopUpDrawerTarget } from '../TopUpDrawer';
 import type { MenuItem } from '../ui/Menu';
-import type { FlatTeam } from './budgetsUtils';
 
 const ICONS: Array<[ending: string, icon: LucideIcon]> = [
-  ['costs', ChartNoAxesColumn],
-  ['people', Users],
   ['topup', CirclePlus],
-  ['edit', Pencil],
-  ['assign', UserPlus],
-  ['delete', Trash2],
+  ['costs', ChartNoAxesColumn],
+  ['users', Users],
 ];
 const withIcons = (items: MenuItem[]): MenuItem[] =>
   items.map((item) => ({ ...item, icon: ICONS.find(([ending]) => item.id.endsWith(ending))?.[1] }));
 
-/** What the signed-in person may do with the organization, a unit and a team, as row menus. */
+/** Budget-only row menus for the organization, each business unit, and each team. */
 export function useBudgetMenus({
   primaryOrg,
-  activeBusinessUnits,
-  activeTeamsInScope,
-  setEntityDrawer,
   setTopUpTarget,
-  setDeleteTarget,
-  setAssignTarget,
 }: {
   primaryOrg: OrgNode | null;
-  activeBusinessUnits: BusinessUnitNode[];
-  activeTeamsInScope: FlatTeam[];
-  setEntityDrawer: (state: EntityDrawerState) => void;
   setTopUpTarget: (target: TopUpDrawerTarget) => void;
-  setDeleteTarget: (target: ScopeDeleteTarget) => void;
-  setAssignTarget: (target: AssignMembersTarget) => void;
 }) {
   const { navigate } = useRoute();
   const { role, can, userId, buId: currentBuId, teamId: userTeamId } = useSession();
@@ -55,22 +38,7 @@ export function useBudgetMenus({
 
   const orgMenuItems = useMemo<MenuItem[]>(() => {
     if (!primaryOrg) return [];
-    const items: MenuItem[] = [
-      {
-        id: 'org-costs',
-        label: 'View costs',
-        onSelect: () =>
-          navigate({
-            page: 'costs',
-            params: { scopeType: 'org', scopeId: primaryOrg.orgId },
-          }),
-      },
-      {
-        id: 'org-people',
-        label: 'View people',
-        onSelect: () => navigate({ page: 'people' }),
-      },
-    ];
+    const items: MenuItem[] = [];
     if (isOrgAdmin && can.canIssueEmergencyTopUp) {
       items.push({
         id: 'org-topup',
@@ -89,32 +57,27 @@ export function useBudgetMenus({
           }),
       });
     }
-    if (canManageOrgAndBus) {
-      items.push({
-        id: 'org-edit',
-        label: 'Edit details',
-        onSelect: () => setEntityDrawer({ kind: 'edit-org', org: primaryOrg }),
-      });
-    }
+    items.push(
+      {
+        id: 'org-costs',
+        label: 'View costs',
+        onSelect: () =>
+          navigate({
+            page: 'costs',
+            params: { scopeType: 'org', scopeId: primaryOrg.orgId },
+          }),
+      },
+      {
+        id: 'org-users',
+        label: 'View user caps',
+        onSelect: () => navigate({ page: 'budgets', view: 'users' }),
+      },
+    );
     return withIcons(items);
-  }, [primaryOrg, navigate, isOrgAdmin, can.canIssueEmergencyTopUp, canManageOrgAndBus, setTopUpTarget, setEntityDrawer]);
+  }, [primaryOrg, navigate, isOrgAdmin, can.canIssueEmergencyTopUp, setTopUpTarget]);
 
   function buildUnitMenuItems(bu: BusinessUnitNode): MenuItem[] {
     const items: MenuItem[] = [];
-    if (!isTeamManager) {
-      items.push({
-        id: 'bu-costs',
-        label: 'View costs',
-        onSelect: () =>
-          navigate({ page: 'costs', params: { scopeType: 'bu', scopeId: bu.buId } }),
-      });
-    }
-    items.push({
-      id: 'bu-people',
-      label: 'View people',
-      onSelect: () =>
-        navigate({ page: 'people', params: { scopeType: 'bu', scopeId: bu.buId } }),
-    });
     if (isOrgAdmin && can.canIssueEmergencyTopUp) {
       items.push({
         id: 'bu-topup',
@@ -132,47 +95,44 @@ export function useBudgetMenus({
             status: bu.status,
           }),
       });
-    }
-    if (canManageOrgAndBus) {
+    } else if (isBuAdmin && (!currentBuId || bu.buId === currentBuId)) {
       items.push({
-        id: 'bu-edit',
-        label: 'Edit details',
-        onSelect: () => setEntityDrawer({ kind: 'edit-bu', bu }),
-      });
-      const cannotDelete = bu.active && activeBusinessUnits.length <= 1;
-      items.push({
-        id: 'bu-delete',
-        label: 'Delete business unit',
-        hint: cannotDelete ? 'Cannot delete the only active business unit' : undefined,
-        disabled: cannotDelete,
-        danger: true,
+        id: 'bu-request-topup',
+        label: 'Request budget top-up',
         onSelect: () =>
-          setDeleteTarget({
-            kind: 'bu',
-            bu,
-            alternateBus: activeBusinessUnits.filter((alt) => alt.buId !== bu.buId),
+          setTopUpTarget({
+            mode: 'request',
+            scopeType: 'bu',
+            scopeId: bu.buId,
+            scopeName: bu.name,
+            requesterUserId: userId ?? undefined,
+            monthlySpendUsd: bu.monthlySpendUsd,
+            effectiveLimitUsd: bu.effectiveLimitUsd,
+            monthlyUncapped: bu.policy.monthlyUncapped,
+            activeTopupUsd: bu.activeTopupUsd,
+            status: bu.status,
           }),
       });
     }
-    return withIcons(items);
-  }
-
-  function buildTeamMenuItems(tm: TeamNode, bu: BusinessUnitNode): MenuItem[] {
-    const items: MenuItem[] = [];
-    if (canInspectTeamUsage(tm)) {
+    if (!isTeamManager) {
       items.push({
-        id: 'team-costs',
+        id: 'bu-costs',
         label: 'View costs',
         onSelect: () =>
-          navigate({ page: 'costs', params: { scopeType: 'team', scopeId: tm.teamId } }),
+          navigate({ page: 'costs', params: { scopeType: 'bu', scopeId: bu.buId } }),
       });
     }
     items.push({
-      id: 'team-people',
-      label: 'View people',
+      id: 'bu-users',
+      label: 'View user caps',
       onSelect: () =>
-        navigate({ page: 'people', params: { scopeType: 'team', scopeId: tm.teamId } }),
+        navigate({ page: 'budgets', view: 'users', params: { scopeType: 'bu', scopeId: bu.buId } }),
     });
+    return withIcons(items);
+  }
+
+  function buildTeamMenuItems(tm: TeamNode): MenuItem[] {
+    const items: MenuItem[] = [];
     if (canManageTeamInBu(tm.buId) && can.canIssueEmergencyTopUp) {
       items.push({
         id: 'team-topup',
@@ -209,40 +169,20 @@ export function useBudgetMenus({
           }),
       });
     }
-    if (canManageTeamInBu(tm.buId)) {
+    if (canInspectTeamUsage(tm)) {
       items.push({
-        id: 'team-edit',
-        label: 'Edit details',
-        onSelect: () => setEntityDrawer({ kind: 'edit-team', team: tm }),
-      });
-      items.push({
-        id: 'team-assign',
-        label: 'Assign members',
-        hint: !tm.active ? 'Restore team before adding members' : undefined,
-        disabled: !tm.active,
-        onSelect: () => setAssignTarget({ team: tm, buName: bu.name }),
-      });
-      const cannotDelete = tm.active && activeTeamsInScope.length <= 1;
-      items.push({
-        id: 'team-delete',
-        label: 'Delete team',
-        hint: cannotDelete ? 'Cannot delete the only active team' : undefined,
-        disabled: cannotDelete,
-        danger: true,
+        id: 'team-costs',
+        label: 'View costs',
         onSelect: () =>
-          setDeleteTarget({
-            kind: 'team',
-            team: tm,
-            alternateTeams: activeTeamsInScope
-              .filter((alt) => alt.teamId !== tm.teamId)
-              .map((alt) => ({
-                teamId: alt.teamId,
-                name: alt.name,
-                buName: alt.buName,
-              })),
-          }),
+          navigate({ page: 'costs', params: { scopeType: 'team', scopeId: tm.teamId } }),
       });
     }
+    items.push({
+      id: 'team-users',
+      label: 'View user caps',
+      onSelect: () =>
+        navigate({ page: 'budgets', view: 'users', params: { scopeType: 'team', scopeId: tm.teamId } }),
+    });
     return withIcons(items);
   }
 

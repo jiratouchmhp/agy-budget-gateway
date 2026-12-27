@@ -594,7 +594,7 @@ export function ModelRoutingView({
           action={
             <div className="flex items-center gap-2">
               <Link
-                to={{ page: 'guardrails' }}
+                to={{ page: 'budgets', view: 'policies' }}
                 data-testid="routing-threshold-link"
                 className="inline-flex h-[24px] items-center rounded-full bg-accent-subtle px-2.5 text-caption font-semibold text-plot transition-colors hover:bg-blue-1"
               >

@@ -416,7 +416,7 @@ describe('Unified 4-layer scope UX (Org -> Unit -> Team -> 1 Person)', () => {
     expect(orgHtml).toBe('');
   });
 
-  it('renders AsyncScopePicker level tag and clickable person names in PeopleTable', () => {
+  it('renders AsyncScopePicker level tag and directory edit trigger for person names in PeopleTable', () => {
     const pickerHtml = renderToStaticMarkup(
       createElement(AsyncScopePicker, {
         tree: SAMPLE_TREE,
@@ -433,6 +433,7 @@ describe('Unified 4-layer scope UX (Org -> Unit -> Team -> 1 Person)', () => {
       userId: 'user-maya',
       email: 'maya@acme.com',
       displayName: 'Maya Chen',
+      idpProvider: 'entra_id',
       orgId: 'org-acme',
       buId: 'bu-platform',
       buName: 'Platform Engineering',
@@ -456,15 +457,15 @@ describe('Unified 4-layer scope UX (Org -> Unit -> Team -> 1 Person)', () => {
         null,
         createElement(PeopleTable, {
           people: [person],
-          version: 1,
-          capUsageByScopeId: new Map(),
-          sort: 'spend_desc',
+          sort: 'name_asc',
           onSort: () => {},
-          actions: () => ({ items: [] }),
+          actions: () => ({ items: [], onEdit: () => {} }),
         }),
       ),
     );
-    expect(tableHtml).toContain('data-testid="people-inspect-link-user-maya"');
-    expect(tableHtml).toContain('href="/costs?scopeType=user&amp;scopeId=user-maya"');
+    expect(tableHtml).toContain('data-testid="people-name-btn-user-maya"');
+    expect(tableHtml).toContain('data-testid="btn-edit-user-user-maya"');
+    expect(tableHtml).toContain('>Edit<');
+    expect(tableHtml).not.toContain('href="/costs?scopeType=user');
   });
 });

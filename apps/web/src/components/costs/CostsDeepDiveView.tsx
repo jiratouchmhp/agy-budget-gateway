@@ -4,16 +4,24 @@ import type {
   DeepDiveAttributionResponse,
   DeepDiveGovernanceResponse,
   DeepDiveSessionsResponse,
+  FinOpsAnomaly,
   ModelCatalogEntry,
+  RunawayBurstEvent,
 } from '@agy/shared';
+import { getFinOpsEfficiency, listFinOpsAnomalies } from '../../api/client';
 import {
   getDeepDiveAttribution,
   getDeepDiveGovernance,
   getDeepDiveSessions,
 } from '../../api/deepDive';
 import { useRoute } from '../../router';
+import { useRequest } from '../finops/useRequest';
+import { AnomalySpendTimelineCard } from '../savings/AnomalySpendTimelineCard';
+import { BurstsCard } from '../savings/BurstsCard';
+import { UnusualSpendCard } from '../savings/UnusualSpendCard';
 import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
-import { Grid } from '../ui/Card';
+import { Card, Grid } from '../ui/Card';
+import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
 import {
   DeepDiveAttributionSection,
@@ -75,6 +83,16 @@ export function CostsDeepDiveView({
   const [attrSortBy, setAttrSortBy] = useState<AttributionSortBy>('totalUsd');
   const [attrPage, setAttrPage] = useState(1);
   const [attrPageSize, setAttrPageSize] = useState(15);
+
+  // Section 5: Anomalies & spend bursts highlight state
+  const [highlightedAnomaly, setHighlightedAnomaly] = useState<{
+    anomaly: FinOpsAnomaly;
+    signal: number;
+  } | null>(null);
+  const [highlightedBurst, setHighlightedBurst] = useState<{
+    key: string;
+    signal: number;
+  } | null>(null);
 
   // Debounce local searches so typing never storms the API
   useEffect(() => {
@@ -283,6 +301,22 @@ export function CostsDeepDiveView({
   );
   const promptSeries = useSeries(['prompt_lengths'], scope, period, undefined, seriesFilters);
 
+  // 5. Anomalies & spend bursts (daily spend spike timeline, hourly bursts, spend anomalies)
+  const efficiencyQuery = useMemo(
+    () => ({
+      scopeType,
+      scopeId,
+      ...periodQueryParams({ range, month, from, to, isCustomRange, label: period.label }),
+    }),
+    [scopeType, scopeId, range, month, from, to, isCustomRange, period.label],
+  );
+  const efficiency = useRequest(JSON.stringify(efficiencyQuery), (signal) =>
+    getFinOpsEfficiency(efficiencyQuery, { signal }),
+  );
+  const anomalies = useRequest(`${scopeType}:${scopeId}`, (signal) =>
+    listFinOpsAnomalies({ scopeType, scopeId, status: 'all', limit: 100 }, { signal }),
+  );
+
   const openTrace = useCallback(
     (traceId: string) => setParams({ item: traceId }, { replace: false }),
     [setParams],
@@ -414,7 +448,7 @@ export function CostsDeepDiveView({
           onSelectWorkflow={toggleWorkflow}
         />
 
-        {/* Sections 3 & 4: Long-Context Cliff + Model Downgrade & Policy Root-Cause */}
+        {/* Sections 3 & 4: Long-Context Cliff + Model Downgrade & Error Root-Cause */}
         <DeepDiveGovernanceSection
           governance={govData}
           governanceLoading={govLoading}
@@ -427,6 +461,57 @@ export function CostsDeepDiveView({
           onFilterRepo={toggleRepo}
         />
       </Grid>
+
+      {/* Section 5: Anomalies & spend bursts (moved off Savings -> Opportunities) */}
+      <section aria-labelledby="deep-dive-anomalies-heading" className="space-y-3 pt-1" data-testid="costs-deep-dive-anomalies-section">
+        <h2 id="deep-dive-anomalies-heading" className="text-lead font-semibold text-secondary-ink">
+          Anomalies and spend bursts
+        </h2>
+        <Grid>
+          {efficiency.data ? (
+            <>
+              <AnomalySpendTimelineCard
+                efficiency={efficiency.data}
+                anomalies={anomalies.data?.anomalies ?? []}
+                onSelectAnomaly={(anomaly) =>
+                  setHighlightedAnomaly((prev) => ({ anomaly, signal: (prev?.signal ?? 0) + 1 }))
+                }
+                onSelectBurst={(burst: RunawayBurstEvent) =>
+                  setHighlightedBurst((prev) => ({
+                    key: `${burst.userId}-${burst.hourIso}`,
+                    signal: (prev?.signal ?? 0) + 1,
+                  }))
+                }
+              />
+              <BurstsCard
+                efficiency={efficiency.data}
+                highlightedBurstKey={highlightedBurst?.key ?? null}
+                highlightSignal={highlightedBurst?.signal ?? 0}
+              />
+              <UnusualSpendCard
+                efficiency={efficiency.data}
+                span={efficiency.data.runawayBursts.length === 0 ? 6 : 12}
+                highlightedAnomalyId={highlightedAnomaly?.anomaly.anomalyId ?? null}
+                highlightedAnomalyStatus={highlightedAnomaly?.anomaly.status ?? null}
+                highlightSignal={highlightedAnomaly?.signal ?? 0}
+                onAnomaliesChanged={anomalies.reload}
+              />
+            </>
+          ) : efficiency.error ? (
+            <Card span={12} title="Anomalies and spend bursts">
+              <LoadError
+                what="Anomalies and spend bursts"
+                detail={efficiency.error}
+                onRetry={efficiency.reload}
+              />
+            </Card>
+          ) : (
+            <Card span={12} label="Loading anomalies and spend bursts">
+              <Skeleton className="h-[260px] w-full" />
+            </Card>
+          )}
+        </Grid>
+      </section>
 
       <TraceWaterfallDrawer traceId={selectedTraceId} onClose={closeTrace} />
     </div>

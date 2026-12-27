@@ -3,16 +3,16 @@ import type { UserRole } from '@agy/shared';
 import { formatRoleLabel, pluralize } from '../../utils/format';
 import { ROLE_OPTIONS } from './peopleFilters';
 
-/** What can be done with everyone selected. */
+/** Bulk directory & lifecycle actions for selected people (team moves, roles, restore, suspend, offboard). */
 export function PeopleBulkBar({
   count,
   inactiveCount,
   busy,
   isOrgAdmin,
-  canBulkApplyCaps,
+  canBulkApplyCaps: _canBulkApplyCaps,
   canManageUsers,
   units,
-  onSetCap,
+  onSetCap: _onSetCap,
   onAssign,
   onStatus,
   onRestore,
@@ -23,11 +23,13 @@ export function PeopleBulkBar({
   inactiveCount?: number;
   busy: boolean;
   isOrgAdmin: boolean;
-  canBulkApplyCaps: boolean;
+  /** @deprecated Budget cap bulk editing now lives in Budgets → User caps. */
+  canBulkApplyCaps?: boolean;
   canManageUsers: boolean;
   /** Units with the teams people can move to. */
   units: ReadonlyArray<{ buId: string; name: string; teams: ReadonlyArray<{ teamId: string; name: string }> }>;
-  onSetCap: () => void;
+  /** @deprecated Budget cap bulk editing now lives in Budgets → User caps. */
+  onSetCap?: () => void;
   onAssign: (change: { targetTeamId: string } | { targetRole: UserRole }, done: string) => Promise<void>;
   onStatus: (status: 'suspended' | 'offboarded') => void;
   onRestore?: () => void;
@@ -45,18 +47,6 @@ export function PeopleBulkBar({
         <span className="font-mono-tabular text-small font-semibold text-ink">
           {pluralize(count, 'person', 'people')} selected
         </span>
-
-        {canBulkApplyCaps ? (
-          <button
-            type="button"
-            data-testid="bulk-set-cap-btn"
-            disabled={busy}
-            onClick={onSetCap}
-            className="ledger-btn-secondary ledger-btn-sm"
-          >
-            Set cap
-          </button>
-        ) : null}
 
         {canManageUsers ? (
           <>
@@ -84,9 +74,7 @@ export function PeopleBulkBar({
                 type="button"
                 data-testid="bulk-move-team-btn"
                 disabled={!bulkMoveTeamId || busy}
-                onClick={() =>
-                  void onAssign({ targetTeamId: bulkMoveTeamId }, 'Updated team')
-                }
+                onClick={() => void onAssign({ targetTeamId: bulkMoveTeamId }, 'Updated team')}
                 className="ledger-btn-secondary ledger-btn-sm"
               >
                 Move

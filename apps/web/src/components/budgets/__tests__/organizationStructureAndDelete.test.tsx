@@ -45,11 +45,8 @@ vi.mock('../../SlideOverDrawer', () => ({
 
 import { AssignMembersDrawer } from '../../AssignMembersDrawer';
 import { CreateEntityDrawer } from '../../CreateEntityDrawer';
+import { OrganizationStructureView } from '../../organization/OrganizationStructureView';
 import { doesScopeRequireReassignment, ScopeDeleteModal } from '../../ScopeDeleteModal';
-import {
-  formatBuDefaultAllowance,
-  OrganizationStructureView,
-} from '../OrganizationStructureView';
 
 function makePolicy(overrides: Partial<BudgetPolicy> = {}): BudgetPolicy {
   return {
@@ -257,32 +254,10 @@ describe('doesScopeRequireReassignment (409 BU_NOT_EMPTY / TEAM_NOT_EMPTY guard)
   });
 });
 
-describe('formatBuDefaultAllowance', () => {
-  it('formats daily/monthly defaults and falls back when inherited', () => {
-    const buWithBoth = makeBu('bu-1', 'Platform', [], {
-      defaultMemberDailyUsdLimit: 25,
-      defaultMemberMonthlyUsdLimit: 300,
-    });
-    expect(formatBuDefaultAllowance(buWithBoth)).toBe('$25/day · $300/mo');
-
-    const buUncapped = makeBu('bu-2', 'Research', [], {
-      defaultMemberDailyUsdLimit: 50,
-      defaultMemberMonthlyUncapped: true,
-    });
-    expect(formatBuDefaultAllowance(buUncapped)).toBe('$50/day · uncapped monthly');
-
-    const buInherited = makeBu('bu-3', 'Ops', []);
-    expect(formatBuDefaultAllowance(buInherited)).toBe('Inherits organization default');
-  });
-});
-
-describe('OrganizationStructureView', () => {
+describe('OrganizationStructureView (under Organization)', () => {
   const tm1 = makeTeam('tm-1', 'bu-1', 'Payments Core', 6);
   const tm2 = makeTeam('tm-2', 'bu-2', 'AI Research', 4);
-  const bu1 = makeBu('bu-1', 'Platform', [tm1], {
-    defaultMemberDailyUsdLimit: 25,
-    defaultMemberMonthlyUsdLimit: 300,
-  });
+  const bu1 = makeBu('bu-1', 'Platform', [tm1]);
   const bu2 = makeBu('bu-2', 'Applied AI', [tm2]);
   const org1 = makeOrg('org-1', 'Acme Engineering', [bu1, bu2]);
 
@@ -302,7 +277,7 @@ describe('OrganizationStructureView', () => {
     },
   };
 
-  it('renders org card, expandable BU cards, direct action buttons, and single-org delete tooltip', () => {
+  it('renders org card, expandable BU cards, direct structure actions, single-org delete tooltip, and zero budget/Add person clutter', () => {
     const html = renderToStaticMarkup(
       createElement(OrganizationStructureView, {
         tree,
@@ -311,7 +286,6 @@ describe('OrganizationStructureView', () => {
         currentTeamId: null,
         canManageOrgAndBus: true,
         canManageTeams: true,
-        canManageUsers: true,
         showArchived: false,
         archivedCount: 0,
         version: 1,
@@ -326,16 +300,17 @@ describe('OrganizationStructureView', () => {
     expect(html).toContain('Edit organization');
     expect(html).toContain('Add business unit');
     expect(html).toContain('Add team');
-    expect(html).toContain('Add person');
+    expect(html).not.toContain('Add person');
+    expect(html).not.toContain('Monthly cap');
+    expect(html).not.toContain('Pool:');
     expect(html).toContain('Add organization');
     expect(html).toContain('At least one active organization is required');
     expect(html).toContain('Platform');
     expect(html).toContain('CC-BU-1');
     expect(html).toContain('bu-1-admin@example.com');
-    expect(html).toContain('$25/day · $300/mo');
     expect(html).toContain('Applied AI');
-    expect(html).toContain('Inherits organization default');
     expect(html).toContain('View in People');
+    expect(html).toContain('View budget');
     expect(html).toContain('data-testid="bu-edit-btn-bu-1"');
     expect(html).toContain('data-testid="bu-delete-btn-bu-1"');
     expect(html).toContain('data-testid="bu-add-team-btn-bu-1"');
@@ -355,7 +330,6 @@ describe('OrganizationStructureView', () => {
         currentTeamId: null,
         canManageOrgAndBus: true,
         canManageTeams: true,
-        canManageUsers: true,
         showArchived: false,
         archivedCount: 0,
         version: 1,

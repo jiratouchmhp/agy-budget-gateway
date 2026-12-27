@@ -48,10 +48,10 @@ export function BudgetCard({
         <EmptyArt
           size="sm"
           title="No cost centers yet"
-          detail="Assign cost center codes to business units in Budgets to allocate monthly spend."
+          detail="Assign cost center codes to business units in Units & teams to allocate monthly spend."
           action={
-            <Link to={{ page: 'budgets' }} className="ledger-btn-secondary ledger-btn-sm">
-              Open Budgets
+            <Link to={{ page: 'organization' }} className="ledger-btn-secondary ledger-btn-sm">
+              Add cost center codes
             </Link>
           }
         />

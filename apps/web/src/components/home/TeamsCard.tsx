@@ -66,11 +66,13 @@ export function TeamsCard({
   home,
   series,
   people,
+  span = 7,
 }: {
   home: HomeSummaryResponse;
   series: Loaded<SeriesResponse>;
   /** Only for a team in the current month. */
   people: Loaded<PaginatedUsersResponse> | null;
+  span?: 7 | 12;
 }) {
   const { tree } = useSession();
   const colorVersion = useColorVersion();
@@ -209,7 +211,7 @@ export function TeamsCard({
 
   return (
     <Card
-      span={7}
+      span={span}
       wide
       icon={Layers}
       title={isTeam ? 'Spend by user' : 'Spend by team'}

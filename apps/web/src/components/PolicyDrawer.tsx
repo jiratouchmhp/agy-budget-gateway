@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { ModelCatalogEntry } from '@agy/shared';
 import { formatScopeLabel } from '../utils/format';
 import { formatCapMoney } from './budgets/budgetsUtils';
@@ -10,10 +11,13 @@ import { usePolicyForm, type PolicyForm, type PolicyTarget } from './budgets/pol
 import { PersonSpendChart, SpendTrendChart } from './budgets/SpendTrendChart';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { Chip } from './ui/Chip';
+import { Segmented } from './ui/KpiTabs';
 import type { Tone } from './ui/tones';
 import { formatMoney } from './viz';
 
 export type { PolicyTarget };
+
+type PolicyDrawerTab = 'budget' | 'models';
 
 interface PolicyDrawerProps {
   target: PolicyTarget | null;
@@ -79,6 +83,13 @@ function CapPicture({ form, target }: { form: PolicyForm; target: PolicyTarget }
 export function PolicyDrawer({ target, models, orgTimezone = 'UTC', onClose, onSaved }: PolicyDrawerProps) {
   const form = usePolicyForm({ target, models, orgTimezone, onClose, onSaved });
   const { formError, saving, handleSubmit } = form;
+  const [tab, setTab] = useState<PolicyDrawerTab>('budget');
+
+  useEffect(() => {
+    setTab('budget');
+  }, [target?.scopeType, target?.scopeId]);
+
+  const modelsLimitsBadge = form.moreLimitsCount + (form.restrictModels ? 1 : 0);
 
   return (
     <SlideOverDrawer
@@ -100,17 +111,44 @@ export function PolicyDrawer({ target, models, orgTimezone = 'UTC', onClose, onS
       }
     >
       {target ? (
-        <form id="policy-editor-form" onSubmit={handleSubmit} className="space-y-6">
-          <CapPicture form={form} target={target} />
+        <form id="policy-editor-form" onSubmit={handleSubmit} className="space-y-5">
+          <div className="flex items-center justify-between gap-2">
+            <Segmented
+              label="Policy editor section"
+              testId="policy-drawer-tabs"
+              value={tab}
+              onChange={setTab}
+              options={[
+                { id: 'budget', label: 'Budget & thresholds', testId: 'policy-tab-budget' },
+                {
+                  id: 'models',
+                  label: 'Models & limits',
+                  count: modelsLimitsBadge > 0 ? modelsLimitsBadge : undefined,
+                  testId: 'policy-tab-models',
+                },
+              ]}
+            />
+          </div>
+
           {formError ? (
             <div role="alert" className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-small text-status-blocked">
               {formError}
             </div>
           ) : null}
-          <PolicyCap form={form} target={target} />
-          <PolicyThresholds form={form} />
-          <PolicyModels form={form} />
-          <PolicyMoreLimits form={form} target={target} />
+
+          {tab === 'budget' ? (
+            <div className="anim-fade space-y-6" data-testid="policy-tab-panel-budget">
+              <CapPicture form={form} target={target} />
+              <PolicyCap form={form} target={target} />
+              <PolicyThresholds form={form} />
+            </div>
+          ) : (
+            <div className="anim-fade space-y-6" data-testid="policy-tab-panel-models">
+              <PolicyModels form={form} />
+              <PolicyMoreLimits form={form} target={target} defaultOpen />
+            </div>
+          )}
+
           <p className="border-t border-line pt-3 text-small text-muted">Totals reset at 00:00 {orgTimezone}. Change this in Settings.</p>
         </form>
       ) : null}

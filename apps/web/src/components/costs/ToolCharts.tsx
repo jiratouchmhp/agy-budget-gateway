@@ -1,42 +1,42 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bot,
   FileText,
   Globe,
-  Hourglass,
   ListTodo,
   Plug,
   SearchCode,
   SquareTerminal,
-  TriangleAlert,
   Webhook,
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
-import {
-  describeSlowTools,
-  describeToolFailureCount,
-  describeToolMix,
-  type ToolCategory,
-  type ToolDeepDiveDiagnosticsResponse,
+import type {
+  ToolCategory,
+  ToolDeepDiveDiagnosticsResponse,
+  ToolRetryLoopRow,
+  ToolUsageEvent,
 } from '@agy/shared';
-import { getToolUsageAnalytics, type ExtendedToolUsageAnalyticsResponse } from '../../api/client';
-import { getToolDeepDiveDiagnostics } from '../../api/deepDive';
+import {
+  getToolLogsPage,
+  getToolUsageAnalytics,
+  type ExtendedToolUsageAnalyticsResponse,
+} from '../../api/client';
+import { getDeepDiveSessions, getToolDeepDiveDiagnostics } from '../../api/deepDive';
 import { useSession } from '../../session';
-import { formatLatency } from '../../utils/format';
 import { TelemetryCoverageCard } from '../adoption/TelemetryCoverageCard';
-import { McpReliabilityQuadrantCard, ToolErrorParetoCard } from '../adoption/ToolDiagnosticsCards';
-import { toolColor } from '../adoption/toolKinds';
-import { BarList, SplitBar } from '../ui/Bars';
+import {
+  McpReliabilityQuadrantCard,
+  ModelToolMatrixCard,
+  SchemaBloatCard,
+  ToolErrorParetoCard,
+  ToolRetryLoopsCard,
+  TurnTerminationCard,
+} from '../adoption/ToolDiagnosticsCards';
 import { Card } from '../ui/Card';
-import { IconTile } from '../ui/Chip';
-import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
-import { TrendChart, ColumnChart, formatCount, formatPercentWhole } from '../viz';
-import { formatShare, periodQueryParams } from './costsUtils';
-import { ShareList } from './parts';
-import { endsToday, groupDays } from './periods';
+import { periodQueryParams } from './costsUtils';
 
 const ICONS: Partial<Record<ToolCategory, LucideIcon>> = {
   filesystem: FileText,
@@ -50,33 +50,39 @@ const ICONS: Partial<Record<ToolCategory, LucideIcon>> = {
 };
 export const toolIcon = (category: ToolCategory): LucideIcon => ICONS[category] ?? Wrench;
 
-const SLOWEST = 5;
+const shortConversation = (id: string) => (id.length <= 16 ? id : `${id.slice(0, 8)}…${id.slice(-6)}`);
 
-/** Which tools agents use, how often they fail, which are slow, plus MCP reliability & telemetry coverage. */
+/**
+ * Canonical engineering & tool diagnostics suite for Costs -> Tool & MCP logs:
+ * telemetry coverage, MCP reliability vs latency, tool error Pareto, schema bloat,
+ * consecutive retry loops, agent turn completions, and model-by-tool matrix.
+ */
 export function ToolCharts({
   scope,
   period,
   wait,
-  category,
-  onCategory,
+  recentEvents,
   onSearchServer,
+  onOpenTrace,
 }: {
   scope: SelectedScope;
   period: SelectedPeriod;
   wait: boolean;
-  category: string;
-  onCategory: (category: string) => void;
+  recentEvents?: readonly ToolUsageEvent[];
   onSearchServer?: (server: string) => void;
+  onOpenTrace?: (traceId: string) => void;
 }) {
   const { can, role } = useSession();
   const canDeepDive = can.canViewOrgAndFinops && role !== 'developer';
 
-  const [data, setData] = useState<ExtendedToolUsageAnalyticsResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
-
+  const [toolUsage, setToolUsage] = useState<ExtendedToolUsageAnalyticsResponse | null>(null);
   const [diagnostics, setDiagnostics] = useState<ToolDeepDiveDiagnosticsResponse | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  const [inspectingKey, setInspectingKey] = useState<string | null>(null);
+  const [inspectNotice, setInspectNotice] = useState<string | null>(null);
 
   const { scopeType, scopeId } = scope;
   const { range, month, from, to, isCustomRange } = period;
@@ -86,28 +92,33 @@ export function ToolCharts({
   );
 
   useEffect(() => {
-    if (wait) return;
+    if (wait || !canDeepDive) {
+      setToolUsage(null);
+      return;
+    }
     const controller = new AbortController();
-    setError(null);
-    setData(null);
     getToolUsageAnalytics(
-      { scopeType, scopeId, range: month ? undefined : range, month: month ?? undefined, sortBy: 'latency_desc', pageSize: SLOWEST },
+      { scopeType, scopeId, ...periodParams, sortBy: 'invocations_desc', pageSize: 12 },
       { signal: controller.signal },
     )
-      .then((res) => !controller.signal.aborted && setData(res))
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Please try again.');
+      .then((res) => {
+        if (!controller.signal.aborted) setToolUsage(res);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setToolUsage(null);
       });
     return () => controller.abort();
-  }, [wait, scopeType, scopeId, range, month, attempt]);
+  }, [wait, canDeepDive, scopeType, scopeId, periodParams, attempt]);
 
   useEffect(() => {
     if (wait || !canDeepDive) {
       setDiagnostics(null);
+      setDiagError(null);
       return;
     }
     const controller = new AbortController();
     setDiagLoading(true);
+    setDiagError(null);
     getToolDeepDiveDiagnostics(
       { scopeType, scopeId, ...periodParams },
       { signal: controller.signal },
@@ -115,8 +126,11 @@ export function ToolCharts({
       .then((res) => {
         if (!controller.signal.aborted) setDiagnostics(res);
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setDiagnostics(null);
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setDiagnostics(null);
+          setDiagError(err instanceof Error ? err.message : 'Unable to load tool diagnostics.');
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setDiagLoading(false);
@@ -124,131 +138,115 @@ export function ToolCharts({
     return () => controller.abort();
   }, [wait, canDeepDive, scopeType, scopeId, periodParams, attempt]);
 
-  const mix = (data?.categoryMix ?? [])
-    .filter((c) => c.invocations > 0)
-    .sort((a, b) => b.invocations - a.invocations)
-    .map((c) => ({
-      id: c.category,
-      label: c.label,
-      value: c.invocations,
-      color: toolColor(c.category),
-      display: formatCount(c.invocations),
-      right: formatShare(c.sharePct),
-      mark: <IconTile icon={toolIcon(c.category)} size="sm" />,
-    }));
-  const trend = data?.dailyTrend ?? [];
-  const groups = useMemo(() => groupDays(trend.map((d) => d.date)), [trend]);
-  const calls = groups.add(trend.map((d) => d.totalInvocations));
-  const failures = groups.add(trend.map((d) => d.errorCount));
-  const rates = calls.map((n, i) => (n > 0 ? (100 * failures[i]) / n : null));
-  const all = data?.summary.totalInvocations ?? 0;
-  const failed = data?.summary.errorCount ?? 0;
-  const slow = (data?.topTools ?? [])
-    .filter((t) => (t.p95DurationMs ?? 0) > 0)
-    .map((t) => ({ name: t.toolName, server: t.mcpServer, ms: t.p95DurationMs!, typical: t.p50DurationMs, category: t.category }));
-  slow.sort((a, b) => b.ms - a.ms);
+  const handleInspectLoop = useCallback(
+    async (row: ToolRetryLoopRow) => {
+      const key = `${row.conversationId}:${row.toolName}`;
+      setInspectingKey(key);
+      setInspectNotice(null);
+      try {
+        if (can.canViewFinopsAndToolAudit) {
+          const logs = await getToolLogsPage({
+            userId: row.userId,
+            search: row.toolName,
+            from: row.firstTs,
+            to: row.lastTs,
+            page: 1,
+            pageSize: 10,
+          });
+          const withTrace = logs.items.find((ev) => Boolean(ev.traceId));
+          if (withTrace?.traceId) {
+            onOpenTrace?.(withTrace.traceId);
+            return;
+          }
+        }
+        if (can.canViewOrgAndFinops && row.userId) {
+          const sessions = await getDeepDiveSessions({
+            scopeType: 'user',
+            scopeId: row.userId,
+            search: row.conversationId,
+            page: 1,
+            pageSize: 5,
+          });
+          const matched =
+            sessions.items.find((s) => s.conversationId === row.conversationId && s.sampleTraceId) ??
+            sessions.items.find((s) => Boolean(s.sampleTraceId));
+          if (matched?.sampleTraceId) {
+            onOpenTrace?.(matched.sampleTraceId);
+            return;
+          }
+        }
+        setInspectNotice(
+          `No recorded request trace was found for ${row.toolName} in conversation ${shortConversation(row.conversationId)}.`,
+        );
+      } catch {
+        setInspectNotice(
+          `Unable to load request trace for ${row.toolName} right now. Try again in a moment.`,
+        );
+      } finally {
+        setInspectingKey(null);
+      }
+    },
+    [can.canViewFinopsAndToolAudit, can.canViewOrgAndFinops, onOpenTrace],
+  );
 
-  const placeholder = (title: string) =>
-    error ? (
-      <LoadError what={title} detail={error} onRetry={() => setAttempt((n) => n + 1)} />
-    ) : !data ? (
-      <Skeleton className="h-[230px] w-full" />
-    ) : all === 0 ? (
-      <EmptyArt size="sm" title="No tool calls in this period" />
-    ) : null;
+  if (!canDeepDive) return null;
 
-  const numbers = {
-    columns: [groups.weekly ? 'Week' : 'Day', 'Tool calls', 'Failed', 'Share'],
-    rows: groups.titles.map((t, i) => [t, formatCount(calls[i]), formatCount(failures[i]), rates[i] === null ? 'None' : formatShare(rates[i]!)]),
-  };
+  if (diagError && !diagnostics) {
+    return (
+      <Card span={12} title="Tool and MCP diagnostics">
+        <LoadError
+          what="Tool diagnostics"
+          detail={diagError}
+          onRetry={() => setAttempt((n) => n + 1)}
+        />
+      </Card>
+    );
+  }
+
+  if (!diagnostics) {
+    if (!diagLoading && wait) return null;
+    return (
+      <>
+        <Card span={12} label="Loading editor telemetry coverage">
+          <Skeleton className="h-[118px] w-full" />
+        </Card>
+        <Card span={7} label="Loading MCP server quadrant">
+          <Skeleton className="h-[300px] w-full" />
+        </Card>
+        <Card span={5} label="Loading tool failure causes">
+          <Skeleton className="h-[300px] w-full" />
+        </Card>
+      </>
+    );
+  }
 
   return (
     <>
-      {diagnostics ? (
-        <TelemetryCoverageCard
-          coverage={diagnostics.coverage}
-          loading={diagLoading}
-          compact
-          testId="costs-tools-telemetry-coverage"
-        />
-      ) : null}
-
-      <Card span={4} icon={Wrench} title="Tool mix" finding={describeToolMix(mix)} testId="costs-tools-mix">
-        {placeholder('Tool mix') ?? (
-          <>
-            <SplitBar label="Tool calls by kind" parts={mix} />
-            <ShareList rows={mix} picked={category} onPick={onCategory} className="mt-2 grid flex-1 auto-rows-fr" />
-          </>
-        )}
-      </Card>
-      <Card span={4} icon={TriangleAlert} tone={all > 0 && failed / all >= 0.1 ? 'warn' : 'blue'} title="Failed tool calls" finding={data ? describeToolFailureCount(failed, all) : null} testId="costs-tools-failures">
-        {placeholder('Failed tool calls') ??
-          (rates.filter((r) => r !== null).length < 5 ? (
-            <ColumnChart
-              label="Share of tool calls that failed, by day"
-              height={186}
-              format={formatPercentWhole}
-              track={rates.length > 7}
-              x={groups.labels}
-              titles={groups.titles}
-              series={[{ id: 'failed', label: 'Failed', color: 'var(--bad-fill)', values: rates.map((r) => r ?? 0) }]}
-              table={numbers}
-            />
-          ) : (
-            <TrendChart
-              label="Share of tool calls that failed, by day"
-              height={186}
-              format={formatPercentWhole}
-              x={groups.labels}
-              series={[{ id: 'failed', label: 'Failed', color: 'var(--bad-fill)', values: rates }]}
-              todayIsPartial={endsToday(period) && !groups.weekly}
-              table={numbers}
-            />
-          ))}
-      </Card>
-      <Card
-        span={4}
-        wide
-        icon={Hourglass}
-        title="Slowest tools"
-        finding={describeSlowTools(slow.map((t) => ({ label: t.name, ms: t.ms })))}
-        info="Shows slowest 5% duration (primary) and typical duration (secondary) for each tool."
-        testId="costs-tools-slowest"
-      >
-        {placeholder('Slowest tools') ??
-          (slow.length === 0 ? (
-            <EmptyArt size="sm" title="No duration metrics recorded yet" />
-          ) : (
-            <>
-              <p className="mb-1 flex justify-end gap-2 text-caption text-muted">
-                <span>Slowest 5%</span>
-                {slow.some((t) => t.typical !== null) ? <span className="min-w-9 text-right">Typical</span> : null}
-              </p>
-              <BarList
-                label="Slowest tools"
-                items={slow.map((t) => ({
-                  id: `${t.server ?? ''}/${t.name}`,
-                  label: t.server ? `${t.name} (${t.server})` : t.name,
-                  value: t.ms,
-                  display: formatLatency(t.ms),
-                  right: t.typical === null ? undefined : formatLatency(t.typical),
-                  icon: toolIcon(t.category),
-                }))}
-              />
-            </>
-          ))}
-      </Card>
-
-      {diagnostics && (diagnostics.mcpQuadrant.length > 0 || diagnostics.toolErrorCodes.length > 0) ? (
-        <>
-          <McpReliabilityQuadrantCard
-            points={diagnostics.mcpQuadrant}
-            span={7}
-            onSelectServer={onSearchServer}
-          />
-          <ToolErrorParetoCard rows={diagnostics.toolErrorCodes} span={5} />
-        </>
-      ) : null}
+      <TelemetryCoverageCard
+        coverage={diagnostics.coverage}
+        loading={diagLoading}
+        testId="costs-tools-telemetry-coverage"
+      />
+      <McpReliabilityQuadrantCard
+        points={diagnostics.mcpQuadrant}
+        span={7}
+        onSelectServer={onSearchServer}
+      />
+      <ToolErrorParetoCard rows={diagnostics.toolErrorCodes} span={5} />
+      <SchemaBloatCard
+        schemaBloat={diagnostics.schemaBloat}
+        mcpQuadrant={diagnostics.mcpQuadrant}
+        topTools={toolUsage?.topTools}
+        recentEvents={recentEvents}
+      />
+      <ToolRetryLoopsCard
+        rows={diagnostics.retryLoops}
+        inspectingConversationId={inspectingKey}
+        inspectNotice={inspectNotice}
+        onInspectLoop={handleInspectLoop}
+      />
+      <TurnTerminationCard rows={diagnostics.terminationReasons} span={12} />
+      <ModelToolMatrixCard cells={diagnostics.modelToolMatrix} span={12} />
     </>
   );
 }

@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import {
   describeActiveDays,
   describeConcentration,
-  describeAdoptionOutcomes,
   describeSpread,
   normalWeekday,
   weekendIndexes,
@@ -10,12 +9,12 @@ import {
   type FinOpsEfficiencyResponse,
   type SeriesResponse,
 } from '@agy/shared';
-import { ChartNoAxesColumn, CircleCheck, DollarSign, Target, Users } from 'lucide-react';
+import { ArrowRight, ChartNoAxesColumn, Target, Users } from 'lucide-react';
 import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
-import { Link } from '../../router';
+import { Link, useRoute } from '../../router';
 import { canOpenPage } from '../../routes';
 import { useSession } from '../../session';
-import { formatShortDate, formatTokens, pluralize } from '../../utils/format';
+import { formatShortDate, pluralize } from '../../utils/format';
 import { getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Figure, KeyList, Loaded } from '../finops/parts';
 import type { Request } from '../finops/useRequest';
@@ -26,7 +25,7 @@ import { Face } from '../ui/Face';
 import { Segmented } from '../ui/KpiTabs';
 import { Skeleton } from '../ui/Page';
 import { usePeriod } from '../ui/ScopeBar';
-import { ColumnChart, DonutChart, RingsChart, formatCount, formatMoney, formatPercentWhole } from '../viz';
+import { ColumnChart, RingsChart, formatCount, formatMoney, formatPercentWhole } from '../viz';
 import type { ActiveWindow } from './activeWindow';
 import { CohortRetentionCard } from './CohortRetentionCard';
 import { DepthCard, type DepthFilter } from './DepthCard';
@@ -247,88 +246,7 @@ function ConcentrationCard({ data, efficiency, spread, span }: { span: 5 | 6; da
   );
 }
 
-function OutcomeCard({ data, span, wide }: { data: Usage; span: 5 | 6; wide?: boolean }) {
-  const o = data.aiCoeOutcomes;
-  const ended = o ? o.completedRequests + o.erroredRequests : 0;
-  return (
-    <Card
-      span={span}
-      wide={wide}
-      icon={CircleCheck}
-      tone="good"
-      title="Outcomes"
-      finding={o ? describeAdoptionOutcomes(o.completedRequests, o.erroredRequests) : null}
-      info="Completed requests returned a model response. Unsuccessful requests failed or were blocked by a budget cap or guardrail."
-    >
-      {!o || ended === 0 ? (
-        <EmptyArt size="sm" title="No requests in this period" detail="Shows request completion rate and average cost per completed request." />
-      ) : (
-        <div className="flex flex-1 flex-wrap items-center gap-x-6 gap-y-4">
-          <div className="w-[150px] shrink-0 max-sm:mx-auto">
-            <DonutChart
-              label="Request outcomes"
-              height={150}
-              format={formatCount}
-              parts={[
-                { id: 'done', label: 'Completed', value: o.completedRequests, color: 'var(--good-fill)' },
-                { id: 'ended', label: 'Blocked or failed', value: o.erroredRequests, color: 'var(--hot-fill)' },
-              ]}
-              centre={
-                <>
-                  <span className="text-title font-semibold">{formatPercentWhole((100 * o.completedRequests) / ended)}</span>
-                  <span className="text-caption text-muted">completed</span>
-                </>
-              }
-            />
-          </div>
-          <KeyList
-            className="min-w-[200px] flex-1"
-            rows={[
-              { id: 'done', color: 'var(--good-fill)', label: 'Completed', note: `${formatMoney(o.costPerCompletedRequestUsd)} per request`, value: num(o.completedRequests) },
-              {
-                id: 'ended',
-                color: 'var(--hot-fill)',
-                label: 'Blocked or failed',
-                note: o.errorLoopWasteUsd > 0 ? `${formatMoney(o.errorLoopWasteUsd)} retry waste` : formatMoney(0),
-                value: num(o.erroredRequests),
-              },
-              { id: 'tokens', label: 'Tokens per request', value: formatTokens(data.summary.avgTokensPerRequest) },
-            ]}
-          />
-        </div>
-      )}
-    </Card>
-  );
-}
-
-/** One person: their spend by day instead of how use has spread. */
-function PersonSpendCard({ data }: { data: Usage }) {
-  const { summary, dailySeries } = data;
-  return (
-    <Card
-      span={7}
-      wide
-      icon={DollarSign}
-      title="Spend by day"
-      finding={summary.requestCount > 0 ? `**${formatMoney(summary.totalUsd)}** across ${pluralize(summary.requestCount, 'request')} and ${formatTokens(summary.totalTokens)} tokens.` : null}
-    >
-      {summary.requestCount === 0 ? (
-        <EmptyArt title="No activity in this period" detail="Select another period or check back later." />
-      ) : (
-        <ColumnChart
-          label="Spend by day"
-          height={230}
-          x={dailySeries.map((d) => formatShortDate(d.date))}
-          series={[{ id: 'spend', label: 'Spend', values: dailySeries.map((d) => d.totalUsd), color: 'var(--viz-1)' }]}
-          mutedIndexes={weekendIndexes(dailySeries.map((d) => d.date))}
-          table={{ columns: ['Day', 'Spend', 'Requests'], rows: dailySeries.map((d) => [formatShortDate(d.date), formatMoney(d.totalUsd), d.requestCount]) }}
-        />
-      )}
-    </Card>
-  );
-}
-
-/** Who uses it, how much, and what comes out of it. */
+/** Engagement, cohort retention, usage depth, and pay-as-you-go ROI. */
 export function PeopleView({
   data,
   efficiency,
@@ -355,7 +273,8 @@ export function PeopleView({
   onSeatPriceChange?: (next: number | null) => void;
   table: ScopeTableState;
 }) {
-  const { tree } = useSession();
+  const { route } = useRoute();
+  const { access, tree } = useSession();
   const [depthFilter, setDepthFilter] = useState<DepthFilter | null>(null);
 
   // Clear depth filter when switching scope so stale spend-band filters never hide a new scope.
@@ -369,12 +288,56 @@ export function PeopleView({
   const children = data.scope.scopeType === 'org' ? units.length : (units.find((u) => u.buId === data.scope.scopeId)?.teams.length ?? 0);
   const long = data.childScopeType === 'user' || children > 5;
   if (data.scope.scopeType === 'user') {
+    const periodParams = {
+      month: route.params.month,
+      range: route.params.range,
+      from: route.params.from,
+      to: route.params.to,
+    };
+    const userCostsRoute = {
+      page: 'costs' as const,
+      view: 'overview',
+      params: {
+        ...periodParams,
+        scopeType: 'user',
+        scopeId: data.scope.scopeId,
+      },
+    };
+    const orgAdoptionRoute = {
+      page: 'adoption' as const,
+      view: 'people',
+      params: periodParams,
+    };
     return (
       <div data-testid="adoption-people-view">
         <Grid>
-          <PersonSpendCard data={data} />
-          <OutcomeCard data={data} span={5} />
-          <ScopeTableCard data={data} table={table} span={12} />
+          <Card
+            span={12}
+            icon={Users}
+            title={`Individual activity for ${data.scope.scopeName}`}
+            finding="Engagement and ROI metrics compare adoption across teams and business units."
+            testId="adoption-user-scope-callout"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <p className="max-w-[64ch] text-small text-mid">
+                View this user&apos;s daily spend, model breakdown, sessions, and request outcomes in Costs, or switch back to organization-level adoption metrics.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                {canOpenPage('costs', access) ? (
+                  <Link to={userCostsRoute} className="ledger-btn-primary">
+                    Open user costs
+                    <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  </Link>
+                ) : null}
+                <Link to={orgAdoptionRoute} className="ledger-btn-secondary">
+                  View organization adoption
+                </Link>
+              </div>
+            </div>
+          </Card>
+          {(data.byChildScope ?? []).length > 0 ? (
+            <ScopeTableCard data={data} table={table} span={12} />
+          ) : null}
         </Grid>
       </div>
     );
@@ -395,10 +358,9 @@ export function PeopleView({
         {long ? (
           <>
             <ConcentrationCard data={data} efficiency={efficiency} spread={spread} span={6} />
-            <OutcomeCard data={data} span={6} wide />
             <DepthCard
               data={data}
-              span={12}
+              span={6}
               depthFilter={depthFilter}
               onSelectFilter={setDepthFilter}
             />
@@ -428,11 +390,10 @@ export function PeopleView({
             />
             <DepthCard
               data={data}
-              span={6}
+              span={12}
               depthFilter={depthFilter}
               onSelectFilter={setDepthFilter}
             />
-            <OutcomeCard data={data} span={6} />
             <SeatPriceCard
               data={data}
               cohorts={cohorts}

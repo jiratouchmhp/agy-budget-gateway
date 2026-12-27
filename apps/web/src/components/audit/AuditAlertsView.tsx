@@ -179,7 +179,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
   const canAckBudgetAlerts =
     !access.role || access.role === 'org_admin' || access.role === 'bu_admin' || access.role === 'team_manager';
   const canManageAnomalies =
-    !access.role || access.role === 'org_admin' || access.role === 'bu_admin' || access.role === 'security_auditor';
+    !access.role || access.role === 'org_admin' || access.role === 'bu_admin';
   const canRunSweep = !access.role || access.role === 'org_admin';
 
   const [alertPageSize, setAlertPageSize] = useState(25);
@@ -545,7 +545,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
               title="Thresholds triggered"
               testId="audit-alerts-thresholds-card"
               finding={chartModel?.limitsFinding ?? null}
-              info="Budget thresholds crossed when alerts fired. Requests switch to fallback models or are blocked according to your guardrail policy."
+              info="Budget thresholds crossed when alerts fired. Requests switch to fallback models or are blocked according to your budget policy."
             >
               {chartError ? (
                 <LoadError what="Alert thresholds" detail={chartError} onRetry={seriesLoad.reload} />
@@ -672,7 +672,7 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
                 ? `**${countOf(displayedAlertTotal, 'alert', 'alerts')}**${hasAnyFilter ? ' match' : ', newest first'}.`
                 : null
             }
-            info="Triggered when a user, team, business unit, or organization crosses a threshold configured in Guardrails."
+            info="Triggered when a user, team, business unit, or organization crosses a threshold configured in Budgets → Policies & thresholds."
           >
             <AlertList
               load={pagedAlertLoad}

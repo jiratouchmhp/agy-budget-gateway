@@ -22,6 +22,7 @@ export interface BulkApplyCapDrawerProps {
   defaultUnitId?: string;
   defaultTeamId?: string;
   selectedUsers?: readonly DirectoryPerson[];
+  initialResetToInherited?: boolean;
 }
 
 type BulkTargetType = 'org_wide' | 'selected_users' | 'users_in_team' | 'users_in_bu';
@@ -38,6 +39,7 @@ export function BulkApplyCapDrawer({
   defaultUnitId,
   defaultTeamId,
   selectedUsers = [],
+  initialResetToInherited = false,
 }: BulkApplyCapDrawerProps) {
   const { pushToast } = useToast();
   const session = useContext(SessionContext);
@@ -59,7 +61,7 @@ export function BulkApplyCapDrawer({
     if (!open) return;
     setError(null);
     setPreview(null);
-    setResetToInherited(false);
+    setResetToInherited(initialResetToInherited);
     setDailyCapMode('keep');
     setMonthlyUncapped(false);
     setMonthlyUsd('200');
@@ -90,7 +92,7 @@ export function BulkApplyCapDrawer({
       setTargetType('users_in_team');
       setParentId('');
     }
-  }, [open, selectedUsers.length, isOrgAdmin, isTeamManager, userTeamId, defaultTeamId, defaultUnitId, manageableTeams, manageableUnits]);
+  }, [open, selectedUsers.length, initialResetToInherited, isOrgAdmin, isTeamManager, userTeamId, defaultTeamId, defaultUnitId, manageableTeams, manageableUnits]);
 
   const targetLabel = useMemo(() => {
     if (targetType === 'org_wide') {

@@ -82,11 +82,17 @@ export function DailyActivityCard({ data, period }: { data: ExtendedTokenUsageAn
 }
 
 /** What the gateway counted beside what Google Cloud billed. Only when the billing export is connected. */
-export function BillingMatchCard({ data }: { data: ExtendedTokenUsageAnalyticsResponse }) {
+export function BillingMatchCard({
+  data,
+  testId = 'costs-billing-match',
+}: {
+  data: ExtendedTokenUsageAnalyticsResponse;
+  testId?: string;
+}) {
   const rows = data.reconciliation?.rows ?? [];
   if (!data.reconciliation || rows.length === 0) return null;
   return (
-    <Card span={12} icon={Landmark} title="Cloud Billing reconciliation" info="The last 7 days. Google Cloud can take a day or two to export its charges." action={<ReconciliationStatusTag status={data.reconciliation.status} />} testId="costs-billing-match">
+    <Card span={12} icon={Landmark} title="Cloud Billing reconciliation" info="The last 7 days. Google Cloud can take a day or two to export its charges." action={<ReconciliationStatusTag status={data.reconciliation.status} />} testId={testId}>
       <div className="grid items-start gap-6 lg:grid-cols-2">
         <ColumnChart
           label="Gateway estimate vs. Cloud Billing"

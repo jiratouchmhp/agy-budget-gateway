@@ -1,8 +1,9 @@
 import { useState } from 'react';
+import { Link } from '../../router';
+import { canOpenPage } from '../../routes';
 import { useSession } from '../../session';
 import { TopUpDrawer, type TopUpDrawerTarget } from '../TopUpDrawer';
 import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
-import { Link } from '../../router';
 import { Grid } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
@@ -12,9 +13,10 @@ import { ResultCard, wasStopped } from './test/ResultCard';
 import { TestHistory } from './test/TestHistory';
 import { useModelTest, type TestOutcome } from './test/useModelTest';
 
-/** Sends one request to a model and shows the answer, the cost, the speed and the budgets that were checked. */
+/** Simulates a request against prompt protection, budget thresholds, and routing policies. */
 export function ModelTest() {
-  const { role, userId, buId } = useSession();
+  const { access, can, role, userId, buId } = useSession();
+  const isAuditor = role === 'security_auditor';
   const test = useModelTest();
   const [trace, setTrace] = useState<TestOutcome | null>(null);
   const [topUp, setTopUp] = useState<TopUpDrawerTarget | null>(null);
@@ -29,17 +31,19 @@ export function ModelTest() {
     );
   }
   if (test.error && test.models.length === 0) {
-    return <LoadError what="Model test" detail={test.error} onRetry={() => void test.reload()} />;
+    return <LoadError what="Policy simulator" detail={test.error} onRetry={() => void test.reload()} />;
   }
   if (!test.loading && test.models.length === 0) {
     return (
       <EmptyArt
-        title="No active models to test"
-        detail="Verify and enable at least one model in the catalog before testing requests here."
+        title="No active models to simulate"
+        detail="Verify and enable at least one model in the catalog before running policy simulations here."
         action={
-          <Link to={{ page: 'models' }} className="ledger-btn-secondary">
-            Open model catalog
-          </Link>
+          canOpenPage('models', access) ? (
+            <Link to={{ page: 'models' }} className="ledger-btn-secondary">
+              Open model catalog
+            </Link>
+          ) : undefined
         }
       />
     );
@@ -48,11 +52,13 @@ export function ModelTest() {
     return (
       <EmptyArt
         title="No eligible user selected"
-        detail="Select an active user with a budget policy to run a test request."
+        detail="Select an active user with a budget policy to run a policy simulation."
         action={
-          <Link to={{ page: 'people' }} className="ledger-btn-secondary">
-            Open People
-          </Link>
+          canOpenPage('people', access) ? (
+            <Link to={{ page: 'people' }} className="ledger-btn-secondary">
+              Open People
+            </Link>
+          ) : undefined
         }
       />
     );
@@ -61,21 +67,26 @@ export function ModelTest() {
   return (
     <div data-testid="simulator-page">
       <Grid>
-        <RequestCard test={test} person={test.person} />
+        <RequestCard test={test} person={test.person} isAuditor={isAuditor} />
         <ResultCard test={test} person={test.person} onTrace={setTrace} onGrant={setTopUp} />
-        <BudgetGauges person={test.person} triggered={test.outcome && (wasStopped(test.outcome) || test.outcome.wasDowngraded) ? test.outcome.triggeredScope : null} />
+        <BudgetGauges
+          person={test.person}
+          triggered={test.outcome && (wasStopped(test.outcome) || test.outcome.wasDowngraded) ? test.outcome.triggeredScope : null}
+        />
         <TestHistory test={test} onTrace={setTrace} />
       </Grid>
 
       <TraceWaterfallDrawer traceId={trace?.traceId ?? null} preloadedSpans={trace?.spans} onClose={() => setTrace(null)} />
-      <TopUpDrawer
-        target={topUp}
-        userRole={role}
-        currentUserId={userId}
-        currentBuId={buId}
-        onClose={() => setTopUp(null)}
-        onCompleted={() => void test.refreshPerson()}
-      />
+      {can.canIssueEmergencyTopUp && !isAuditor ? (
+        <TopUpDrawer
+          target={topUp}
+          userRole={role}
+          currentUserId={userId}
+          currentBuId={buId}
+          onClose={() => setTopUp(null)}
+          onCompleted={() => void test.refreshPerson()}
+        />
+      ) : null}
     </div>
   );
 }

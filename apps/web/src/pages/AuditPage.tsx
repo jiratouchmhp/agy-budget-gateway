@@ -3,7 +3,6 @@ import type { ModelCatalogEntry } from '@agy/shared';
 import { getModels } from '../api/client';
 import { AuditAlertsView } from '../components/audit/AuditAlertsView';
 import { AuditChangesView } from '../components/audit/AuditChangesView';
-import { AuditRequestsView } from '../components/audit/AuditRequestsView';
 import { AuditSecurityView } from '../components/audit/AuditSecurityView';
 import { ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
@@ -46,8 +45,6 @@ export function AuditPage() {
 
       {view === 'alerts' ? (
         <AuditAlertsView models={models} />
-      ) : view === 'requests' ? (
-        <AuditRequestsView />
       ) : view === 'changes' ? (
         <AuditChangesView />
       ) : view === 'security' ? (

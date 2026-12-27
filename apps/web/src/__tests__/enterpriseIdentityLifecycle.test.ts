@@ -24,7 +24,7 @@ import {
   resolveSourceAdminSsoVerification,
   stripSsoTestQueryParams,
 } from '../components/access/signInData';
-import { resolvePreconfiguredHost } from '../components/settings/SettingsDistributionView';
+import { resolvePreconfiguredHost } from '../components/settings/SettingsWorkstationsView';
 import { RouterProvider } from '../router';
 import { SessionContext, type Session } from '../session';
 import {
@@ -610,7 +610,7 @@ describe('Track 4 — Identity & Access (/access/*) and Settings/Installers UX c
     expect(emptyHtml).toContain('Connect this device');
     expect(emptyHtml).toContain('Copy user setup link');
     expect(emptyHtml).toContain('Configure extension &amp; MDM');
-    expect(emptyHtml).toContain('href="/settings/distribution"');
+    expect(emptyHtml).toContain('href="/settings/workstations"');
 
     const compactNoInstallersHtml = renderToStaticMarkup(
       createElement(
@@ -655,7 +655,7 @@ describe('Track 4 — Identity & Access (/access/*) and Settings/Installers UX c
     expect(keysSource).toContain('Workstation auth settings');
   });
 
-  it('resolves non-placeholder pre-configured hosts and exposes preview user setup in SettingsDistributionView', () => {
+  it('resolves non-placeholder pre-configured hosts and exposes preview user setup in SettingsWorkstationsView', () => {
     expect(resolvePreconfiguredHost('https://ai-portal.corp.internal')).toBe('ai-portal.corp.internal');
     expect(resolvePreconfiguredHost('https://ai-portal.corp.internal:8443/path')).toBe(
       'ai-portal.corp.internal:8443',
@@ -667,12 +667,12 @@ describe('Track 4 — Identity & Access (/access/*) and Settings/Installers UX c
     expect(resolvePreconfiguredHost('')).toBeNull();
     expect(resolvePreconfiguredHost(null)).toBeNull();
 
-    const distSource = readFileSync(
-      resolve(import.meta.dirname, '../components/settings/SettingsDistributionView.tsx'),
+    const wsSource = readFileSync(
+      resolve(import.meta.dirname, '../components/settings/SettingsWorkstationsView.tsx'),
       'utf8',
     );
-    expect(distSource).toContain('Pre-configured for {preconfiguredHost}');
-    expect(distSource).toContain('Preview user setup');
-    expect(distSource).toContain('btn-distribution-preview-user-setup');
+    expect(wsSource).toContain('Pre-configured for {preconfiguredHost}');
+    expect(wsSource).toContain('Preview user setup');
+    expect(wsSource).toContain('btn-distribution-preview-user-setup');
   });
 });

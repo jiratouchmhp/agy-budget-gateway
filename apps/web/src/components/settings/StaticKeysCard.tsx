@@ -15,7 +15,7 @@ import { useSettings } from './settingsStore';
  * Re-enabling static keys is intentionally removed: disabled environments show a green
  * security badge, while upgraded legacy environments show a single revoke-and-disable control.
  */
-export function StaticKeysCard() {
+export function StaticKeysCard({ span = 6 }: { span?: 4 | 6 }) {
   const { settings, canEdit, reload } = useSettings();
   const { capabilities, refresh } = useSession();
   const { pushToast } = useToast();
@@ -54,7 +54,7 @@ export function StaticKeysCard() {
   if (retiredCleanly) {
     return (
       <Card
-        span={4}
+        span={span}
         icon={ShieldCheck}
         tone="good"
         testId="ops-workstation-auth-policy"
@@ -83,7 +83,7 @@ export function StaticKeysCard() {
 
   return (
     <Card
-      span={4}
+      span={span}
       icon={ShieldAlert}
       tone="bad"
       testId="ops-workstation-auth-policy"

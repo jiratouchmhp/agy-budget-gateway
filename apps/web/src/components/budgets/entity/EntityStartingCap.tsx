@@ -1,51 +1,45 @@
 import type { EntityDrawerState, EntityForm } from './useEntityForm';
 
-/** The first monthly cap, and a daily one for a person. */
+/** Starting pool cap for organizations, units, and teams; new people inherit team or company defaults. */
 export function EntityStartingCap({ form, state }: { form: EntityForm; state: NonNullable<EntityDrawerState> }) {
-  const { monthlyUsdLimit, setMonthlyUsdLimit, dailyUsdLimit, setDailyUsdLimit, isEditMode } = form;
-  return (
-    <>
-      {!isEditMode ? (
-        <section className="space-y-3 border-t border-line pt-4">
-          <h3 className="text-body font-semibold text-ink">Starting budget cap</h3>
-          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="entity-monthly-limit" className="ledger-label">
-                Monthly cap (USD)
-              </label>
-              <input
-                id="entity-monthly-limit"
-                data-testid="entity-monthly-limit-input"
-                type="number"
-                step="1"
-                min="0"
-                value={monthlyUsdLimit}
-                onChange={(e) => setMonthlyUsdLimit(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-              <p className="ledger-hint">Can be adjusted any time.</p>
-            </div>
+  const { monthlyUsdLimit, setMonthlyUsdLimit, isEditMode } = form;
+  if (isEditMode) return null;
 
-            {state.kind === 'user' ? (
-              <div>
-                <label htmlFor="entity-daily-limit" className="ledger-label">
-                  Daily cap (USD)
-                </label>
-                <input
-                  id="entity-daily-limit"
-                  type="number"
-                  step="1"
-                  min="0"
-                  value={dailyUsdLimit}
-                  onChange={(e) => setDailyUsdLimit(e.target.value)}
-                  className="ledger-input font-mono-tabular"
-                />
-                <p className="ledger-hint">Protects against runaway agent loops.</p>
-              </div>
-            ) : null}
-          </div>
-        </section>
-      ) : null}
-    </>
+  if (state.kind === 'user') {
+    return (
+      <section
+        data-testid="entity-inherited-allowance-note"
+        className="rounded-xl border border-line bg-paper px-3.5 py-3 text-small text-mid"
+      >
+        <p className="font-medium text-ink">Default allowance</p>
+        <p className="mt-0.5 text-caption text-muted">
+          Follows team or company default allowance — customize in Budgets.
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="space-y-3 border-t border-line pt-4">
+      <h3 className="text-body font-semibold text-ink">Starting budget cap</h3>
+      <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+        <div>
+          <label htmlFor="entity-monthly-limit" className="ledger-label">
+            Monthly cap (USD)
+          </label>
+          <input
+            id="entity-monthly-limit"
+            data-testid="entity-monthly-limit-input"
+            type="number"
+            step="1"
+            min="0"
+            value={monthlyUsdLimit}
+            onChange={(e) => setMonthlyUsdLimit(e.target.value)}
+            className="ledger-input font-mono-tabular"
+          />
+          <p className="ledger-hint">Can be adjusted any time in Budgets.</p>
+        </div>
+      </div>
+    </section>
   );
 }

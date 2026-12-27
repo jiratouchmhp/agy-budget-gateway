@@ -121,7 +121,14 @@ function parsePrivateHosts(raw: string): string[] {
 }
 
 /** Where keys of vendors outside Google Cloud may be kept, and private VPC endpoint policy. */
-export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: GuardrailCardProps) {
+export function KeyPolicyCard({
+  settings,
+  canEdit,
+  onSaved,
+  onStale,
+  hideManageLink = false,
+  span = 6,
+}: GuardrailCardProps & { hideManageLink?: boolean; span?: 6 | 12 }) {
   const { can, capabilities, refresh } = useSession();
   const modelGardenMaasOnly = capabilities.modelGardenMaasOnly !== false;
   const { saving, run } = useSave(onStale);
@@ -165,13 +172,13 @@ export function KeyPolicyCard({ settings, canEdit, onSaved, onStale }: Guardrail
 
   return (
     <Card
-      span={6}
+      span={span}
       icon={KeyRound}
       title="Provider keys & custom endpoints"
       info="Controls external provider key storage and private VPC custom model endpoints. Cloud metadata and loopback hosts remain blocked unconditionally."
       testId="ops-external-vault-policy-card"
       action={
-        can.canManageModelsAndVault ? (
+        !hideManageLink && can.canManageModelsAndVault ? (
           <Link to={{ page: 'models', view: 'credentials' }} className={linkClass}>
             Manage keys
           </Link>

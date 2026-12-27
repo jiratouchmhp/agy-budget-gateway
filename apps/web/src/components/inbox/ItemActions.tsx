@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check } from 'lucide-react';
 import type { InboxItemDetail } from '@agy/shared';
-import { ApiError, decideTopUp } from '../../api/client';
+import { ApiError, decideTopUp, updateFinOpsAnomalyStatus } from '../../api/client';
 import { closeInboxItem } from '../../api/inbox';
 import { Link } from '../../router';
 import { parseRoute, type RouteInput } from '../../routes';
@@ -21,6 +21,7 @@ const FAILED = {
   decline: 'Unable to decline request',
   acknowledge: 'Unable to acknowledge item',
   resolve: 'Unable to resolve item',
+  dismiss: 'Unable to dismiss spend anomaly',
 };
 
 /** The note for the audit log and the buttons this person may use. One set for every kind of item. */
@@ -35,6 +36,7 @@ export function ItemActions({ detail, onCompleted }: { detail: InboxItemDetail; 
   const canApprove = isRequest && item.actions.includes('approve');
   const canDecline = isRequest && item.actions.includes('decline');
   const close = item.actions.includes('acknowledge') ? 'acknowledge' : item.actions.includes('resolve') ? 'resolve' : null;
+  const canDismissFalsePositive = item.kind === 'spend' && close === 'resolve';
   const canAct = canApprove || close !== null;
   const openRoute = parseOpenPath(item.openPath);
   const name = item.scopeName ?? 'this request';
@@ -87,6 +89,12 @@ export function ItemActions({ detail, onCompleted }: { detail: InboxItemDetail; 
         ? { title: 'Already resolved', description: 'Another reviewer already closed this item.', info: true }
         : { title: `${action === 'acknowledge' ? 'Acknowledged' : 'Resolved'}: ${item.title}` };
     });
+  const anomalyId = item.id.replace(/^spend:/, '');
+  const dismissFalsePositive = () =>
+    run('dismiss', async () => {
+      await updateFinOpsAnomalyStatus(anomalyId, 'false_positive');
+      return { title: `Dismissed as false positive: ${item.title}` };
+    });
 
   return (
     <div className="mt-auto space-y-3 border-t border-line pt-4">
@@ -123,10 +131,24 @@ export function ItemActions({ detail, onCompleted }: { detail: InboxItemDetail; 
             ) : null}
           </>
         ) : close ? (
-          <button type="button" disabled={busy} aria-busy={busy} onClick={() => void closeItem(close)} className="ledger-btn-primary">
-            {busy ? null : <Check className="size-3.5" aria-hidden="true" />}
-            {close === 'acknowledge' ? 'Acknowledge' : 'Resolve'}
-          </button>
+          <>
+            <button type="button" disabled={busy} aria-busy={busy} onClick={() => void closeItem(close)} className="ledger-btn-primary">
+              {busy ? null : <Check className="size-3.5" aria-hidden="true" />}
+              {close === 'acknowledge' ? 'Acknowledge' : 'Resolve'}
+            </button>
+            {canDismissFalsePositive ? (
+              <button
+                type="button"
+                data-testid="inbox-dismiss-false-positive"
+                disabled={busy}
+                aria-busy={busy}
+                onClick={() => void dismissFalsePositive()}
+                className="ledger-btn-secondary"
+              >
+                Dismiss as false positive
+              </button>
+            ) : null}
+          </>
         ) : null}
         <Link to={openRoute} className={canAct ? `${linkClass} px-1.5 text-small` : 'ledger-btn-primary'}>
           {item.openLabel}

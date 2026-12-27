@@ -153,7 +153,7 @@ export function AccountMenu({
   const { capabilities, whoAmI, role, localAuthEnabled } = useSession();
   const { route } = useRouter();
   const { locale, copy } = usePortalLocale();
-  const th = route?.page === 'me' && locale === 'th';
+  const th = (route?.page === 'me' || route?.page === 'connect') && locale === 'th';
   const [open, setOpen] = useState(false);
   const [dialog, setDialog] = useState<'password' | 'two-step' | null>(null);
   const [twoStepOn, setTwoStepOn] = useState(Boolean(whoAmI.user?.mfaEnabled));

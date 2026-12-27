@@ -24,7 +24,15 @@ const FIRST = 7;
 const FEW = 4;
 
 /** Prices side by side, cheapest first. */
-export function PriceCard({ models, usage }: { models: readonly ModelCatalogEntry[]; usage: UsageByModel | null }) {
+export function PriceCard({
+  models,
+  usage,
+  span = 5,
+}: {
+  models: readonly ModelCatalogEntry[];
+  usage: UsageByModel | null;
+  span?: 5 | 7 | 12;
+}) {
   const [kind, setKind] = useState<RateId>('output');
   const [all, setAll] = useState(false);
   const { rate, label } = RATES.find((r) => r.id === kind)!;
@@ -47,7 +55,7 @@ export function PriceCard({ models, usage }: { models: readonly ModelCatalogEntr
 
   return (
     <Card
-      span={5}
+      span={span}
       icon={CircleDollarSign}
       title="Model token pricing"
       finding={describeCatalogPrices(
@@ -91,6 +99,7 @@ export function SpendCard({
   canOpenTest,
   periodLabel,
   scopeLabel,
+  span = 7,
 }: {
   models: readonly ModelCatalogEntry[];
   usage: UsageByModel | null;
@@ -99,6 +108,7 @@ export function SpendCard({
   canOpenTest: boolean;
   periodLabel?: string;
   scopeLabel?: string;
+  span?: 7 | 12;
 }) {
   const points = useMemo(() => {
     const byId = new Map(models.map((m) => [m.modelId, m]));
@@ -113,7 +123,7 @@ export function SpendCard({
 
   return (
     <Card
-      span={7}
+      span={span}
       icon={Target}
       title="Spend and requests"
       finding={usage && !error ? describeCatalogSpend(points) : null}
@@ -134,8 +144,8 @@ export function SpendCard({
           detail="Each model appears here after its first request."
           action={
             canOpenTest ? (
-              <Link to={{ page: 'models', view: 'test' }} className="ledger-btn-secondary">
-                Model test
+              <Link to={{ page: 'guardrails', view: 'simulator' }} className="ledger-btn-secondary">
+                Policy simulator
               </Link>
             ) : null
           }

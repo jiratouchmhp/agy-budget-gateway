@@ -3,7 +3,6 @@ import {
   getFinOpsEfficiency,
   getUsageAnalytics,
   listCommitments,
-  listFinOpsAnomalies,
 } from '../api/client';
 import { SavingsOpportunitiesView } from '../components/savings/SavingsOpportunitiesView';
 import { SavingsPlannerView } from '../components/savings/SavingsPlannerView';
@@ -46,14 +45,6 @@ export function SavingsPage() {
   const lengths = useRequest(opportunities ? key : null, (signal) =>
     getSeries(['prompt_lengths'], query, signal),
   );
-  const anomalies = useRequest(
-    opportunities && scope ? `${scope.scopeType}:${scope.scopeId}` : null,
-    (signal) =>
-      listFinOpsAnomalies(
-        { scopeType: scope!.scopeType, scopeId: scope!.scopeId, status: 'all', limit: 100 },
-        { signal },
-      ),
-  );
   const commitments = useRequest(
     !opportunities && scope && canReadCommitments ? 'active-commitments' : null,
     (signal) => listCommitments({ status: 'active' }, { signal }),
@@ -82,7 +73,6 @@ export function SavingsPage() {
               efficiency={data}
               usage={usage}
               lengths={lengths}
-              anomalies={anomalies}
             />
           )}
         </div>

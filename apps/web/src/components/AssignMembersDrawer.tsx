@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { PaginatedUsersResponse, TeamNode, UserRole } from '@agy/shared';
+import type { PaginatedUsersResponse, TeamNode } from '@agy/shared';
 import { Search, X } from 'lucide-react';
 import { addUserMembership, bulkAssignUsers, getPaginatedUsers } from '../api/client';
 import { cn } from '../utils/cn';
@@ -17,7 +17,7 @@ export interface AssignMembersTarget {
 
 interface AssignMembersDrawerProps {
   target: AssignMembersTarget | null;
-  isOrgAdmin: boolean;
+  isOrgAdmin?: boolean;
   isBuAdmin?: boolean;
   currentBuId?: string | null;
   onClose: () => void;
@@ -29,7 +29,7 @@ type AssignMode = 'primary' | 'secondary';
 
 export function AssignMembersDrawer({
   target,
-  isOrgAdmin,
+  isOrgAdmin: _isOrgAdmin,
   isBuAdmin = false,
   currentBuId = null,
   onClose,
@@ -48,7 +48,6 @@ export function AssignMembersDrawer({
   const [selectedUsers, setSelectedUsers] = useState<Map<string, DirectoryUser>>(
     () => new Map(),
   );
-  const [selectedRole, setSelectedRole] = useState<UserRole | ''>('');
   const [saving, setSaving] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -62,7 +61,6 @@ export function AssignMembersDrawer({
     setTotalMatches(0);
     setFetchError(null);
     setSelectedUsers(new Map());
-    setSelectedRole('');
     setSaving(false);
     setSubmitError(null);
   }, [target]);
@@ -188,7 +186,6 @@ export function AssignMembersDrawer({
       const res = await bulkAssignUsers({
         userIds: Array.from(selectedUsers.keys()),
         targetTeamId: target.team.teamId,
-        ...(selectedRole ? { targetRole: selectedRole } : {}),
       });
       if (res.skippedCount > 0 && res.updatedCount === 0) {
         setSubmitError(
@@ -202,9 +199,7 @@ export function AssignMembersDrawer({
         description:
           res.skippedCount > 0
             ? `${pluralize(res.skippedCount, 'person', 'people')} skipped (${res.skippedReasons[0]?.reason ?? 'restricted'}).`
-            : selectedRole
-              ? `Role updated to ${formatRoleLabel(selectedRole)}. New team cap applies right away.`
-              : 'Primary team membership and budget cap updated right away.',
+            : 'Primary team membership updated right away.',
       });
       onAssigned();
       onClose();
@@ -295,17 +290,16 @@ export function AssignMembersDrawer({
             {mode === 'primary' ? (
               <p className="text-body text-mid">
                 Selected people move their primary home team to{' '}
-                <strong className="font-semibold text-ink">{target.team.name}</strong> and count
-                toward its monthly budget and allowance defaults right away.
+                <strong className="font-semibold text-ink">{target.team.name}</strong> right away.
+                Role changes can be managed in People.
               </p>
             ) : (
               <p
                 data-testid="assign-mode-secondary-hint"
                 className="rounded-xl border border-line bg-paper px-3.5 py-2.5 text-small text-mid"
               >
-                Selected people keep their primary home team and personal daily/monthly caps, while
-                gaining pilot model access and team visibility inside{' '}
-                <strong className="font-semibold text-ink">{target.team.name}</strong>.
+                Selected people keep their primary home team while gaining secondary team access
+                inside <strong className="font-semibold text-ink">{target.team.name}</strong>.
               </p>
             )}
           </div>
@@ -384,30 +378,6 @@ export function AssignMembersDrawer({
                   </span>
                 ) : null}
               </div>
-            </div>
-          ) : null}
-
-          {mode === 'primary' ? (
-            <div>
-              <label htmlFor="assign-members-role" className="ledger-label">
-                Also change role (optional)
-              </label>
-              <select
-                id="assign-members-role"
-                data-testid="assign-members-role-select"
-                value={selectedRole}
-                onChange={(e) => setSelectedRole(e.target.value as UserRole | '')}
-                disabled={saving}
-                className="ledger-input"
-              >
-                <option value="">Keep current role</option>
-                <option value="developer">Developer</option>
-                <option value="team_manager">Team manager</option>
-                <option value="finops_viewer">FinOps viewer</option>
-                <option value="security_auditor">Security auditor</option>
-                <option value="bu_admin">Unit admin</option>
-                {isOrgAdmin ? <option value="org_admin">Organization admin</option> : null}
-              </select>
             </div>
           ) : null}
 

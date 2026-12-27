@@ -1644,6 +1644,7 @@ export const CreateUserInputSchema = z.object({
   identityConflictDetail: z.string().trim().max(500).nullable().optional(),
   monthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   dailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
+  allowanceSource: AllowanceSourceSchema.optional(),
   password: z.string().min(10).max(128).optional(),
   mustChangePassword: z.boolean().optional(),
 });
@@ -2032,7 +2033,14 @@ export const PaginatedUsersQuerySchema = z.object({
   minSpendUsd: OptionalSpendBoundSchema,
   maxSpendUsd: OptionalSpendBoundSchema,
   sortBy: z
-    .enum(['spend_desc', 'utilization_desc', 'requests_desc', 'name_asc'])
+    .enum([
+      'spend_desc',
+      'utilization_desc',
+      'requests_desc',
+      'name_asc',
+      'role_asc',
+      'offboarded_desc',
+    ])
     .default('spend_desc'),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),

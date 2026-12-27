@@ -8,7 +8,6 @@ import {
   AlertOctagon,
   ArrowRightLeft,
   Layers,
-  ShieldAlert,
   TrendingUp,
 } from 'lucide-react';
 import { formatScopeLabel } from '../../utils/format';
@@ -27,7 +26,6 @@ import {
   formatCount,
   formatMoney,
   formatMoneyShort,
-  type ColumnSeries,
   type MatrixAxisItem,
   type MatrixCell,
 } from '../viz';
@@ -46,19 +44,6 @@ const TIER_ORDER: ReadonlyArray<{
   { id: '100k_200k', shortLabel: '100k–200k' },
   { id: '200k_272k', shortLabel: '200k–272k' },
   { id: 'gt_272k', shortLabel: '>272k' },
-];
-
-const BUDGET_ACTION_META: ReadonlyArray<{
-  action: string;
-  label: string;
-  color: string;
-  enforced: boolean;
-}> = [
-  { action: 'ALLOW', label: 'Allowed', color: 'var(--viz-1)', enforced: false },
-  { action: 'DOWNGRADE', label: 'Downgraded', color: 'var(--hot-fill)', enforced: true },
-  { action: 'BLOCK', label: 'Blocked', color: 'var(--bad-fill)', enforced: true },
-  { action: 'SHADOW_DOWNGRADE', label: 'Monitor-only downgrade', color: 'var(--warn-fill)', enforced: true },
-  { action: 'SHADOW_BLOCK', label: 'Monitor-only block', color: 'var(--viz-3)', enforced: true },
 ];
 
 function formatErrorCauseLabel(errorCode: string, httpStatus: number | null): string {
@@ -121,7 +106,6 @@ export function DeepDiveGovernanceSection({
   const [cliffMetric, setCliffMetric] = useState<'requests' | 'spend'>('requests');
   const [offenderTab, setOffenderTab] = useState<'people' | 'repos' | 'sessions'>('people');
   const [matrixMetric, setMatrixMetric] = useState<'count' | 'saved'>('count');
-  const [scopeActionMode, setScopeActionMode] = useState<'all' | 'interventions'>('all');
 
   // --- Section 3: Long-Context Cliff (4 tiers) ---
   const tiers = useMemo(() => {
@@ -271,50 +255,6 @@ export function DeepDiveGovernanceSection({
 
     return { rows, cols, cells };
   }, [governance?.downgradeTransitions, modelNames, matrixMetric]);
-
-  // --- Section 4B: Triggered Scope × Budget Action Stacked ColumnChart ---
-  const scopeActionChart = useMemo(() => {
-    const raw = governance?.scopeActions ?? [];
-    if (raw.length === 0) return null;
-
-    const scopesMap = new Map<string, Map<string, number>>();
-    let hasInterventions = false;
-    for (const r of raw) {
-      const actionKey = String(r.budgetAction).toUpperCase();
-      if (actionKey !== 'ALLOW' && r.requestCount > 0) hasInterventions = true;
-      const scopeKey = r.triggeredScope || 'none';
-      if (!scopesMap.has(scopeKey)) scopesMap.set(scopeKey, new Map());
-      const bucket = scopesMap.get(scopeKey)!;
-      bucket.set(actionKey, (bucket.get(actionKey) ?? 0) + r.requestCount);
-    }
-
-    const activeActions = BUDGET_ACTION_META.filter((m) =>
-      scopeActionMode === 'interventions' ? m.enforced : true,
-    );
-
-    const scopeKeys = [...scopesMap.entries()]
-      .filter(([, actionMap]) =>
-        activeActions.some((a) => (actionMap.get(a.action) ?? 0) > 0),
-      )
-      .sort((a, b) => {
-        const sumA = activeActions.reduce((s, m) => s + (a[1].get(m.action) ?? 0), 0);
-        const sumB = activeActions.reduce((s, m) => s + (b[1].get(m.action) ?? 0), 0);
-        return sumB - sumA;
-      })
-      .map(([k]) => k);
-
-    const labels = scopeKeys.map((k) => (k === 'none' ? 'Within limit' : formatScopeLabel(k)));
-    const series: ColumnSeries[] = activeActions
-      .map((m) => ({
-        id: m.action,
-        label: m.label,
-        color: m.color,
-        values: scopeKeys.map((k) => scopesMap.get(k)?.get(m.action) ?? 0),
-      }))
-      .filter((s) => s.values.some((v) => v > 0));
-
-    return { labels, series, hasInterventions };
-  }, [governance?.scopeActions, scopeActionMode]);
 
   const offenders = governance?.longContextOffenders ?? [];
   const errorPareto = (governance?.errorCodePareto ?? []).slice(0, 10);
@@ -739,79 +679,9 @@ export function DeepDiveGovernanceSection({
         )}
       </Card>
 
-      {/* Section 4B: Triggered Scope x Budget Action */}
+      {/* Section 4B: Error Code Pareto BarList */}
       <Card
-        span={7}
-        wide
-        icon={ShieldAlert}
-        title="Policy actions by triggered scope"
-        finding={
-          governance && governance.summary.totalRequests > 0
-            ? `**${formatCount(governance.summary.downgradeCount)} downgraded** and **${formatCount(governance.summary.blockCount)} blocked** across **${formatCount(governance.summary.totalRequests)} evaluated requests**.`
-            : null
-        }
-        info="Budget enforcement actions grouped by the budget level that triggered them, including monitor-only evaluations."
-        action={
-          scopeActionChart?.hasInterventions ? (
-            <Segmented
-              label="Policy actions filter"
-              testId="costs-deep-dive-scope-actions-mode"
-              value={scopeActionMode}
-              onChange={setScopeActionMode}
-              options={[
-                { id: 'all', label: 'All actions' },
-                { id: 'interventions', label: 'Interventions only' },
-              ]}
-            />
-          ) : undefined
-        }
-        testId="costs-deep-dive-scope-actions-card"
-      >
-        {governanceError ? (
-          <LoadError what="Policy actions by scope" detail={governanceError} onRetry={onRetryGovernance} />
-        ) : governanceLoading && !governance ? (
-          <Skeleton className="h-[240px] w-full" />
-        ) : !scopeActionChart || scopeActionChart.series.length === 0 ? (
-          <EmptyArt
-            size="sm"
-            title={
-              scopeActionMode === 'interventions'
-                ? 'No downgrades or blocks in this period'
-                : 'No policy decisions recorded yet'
-            }
-          />
-        ) : (
-          <ColumnChart
-            label="Budget actions by triggered scope"
-            testId="costs-deep-dive-scope-actions-chart"
-            height={236}
-            stacked
-            format={formatCount}
-            x={scopeActionChart.labels}
-            series={scopeActionChart.series}
-            header={
-              <Legend
-                items={scopeActionChart.series.map((s) => ({
-                  label: s.label,
-                  color: s.color,
-                  display: formatCount(s.values.reduce((a, b) => a + b, 0)),
-                }))}
-              />
-            }
-            table={{
-              columns: ['Scope', ...scopeActionChart.series.map((s) => s.label)],
-              rows: scopeActionChart.labels.map((lbl, i) => [
-                lbl,
-                ...scopeActionChart.series.map((s) => formatCount(s.values[i])),
-              ]),
-            }}
-          />
-        )}
-      </Card>
-
-      {/* Section 4C: Error Code Pareto BarList */}
-      <Card
-        span={5}
+        span={12}
         wide
         icon={AlertOctagon}
         tone={errorPareto.length > 0 ? 'bad' : 'blue'}

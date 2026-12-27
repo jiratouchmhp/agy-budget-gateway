@@ -1,6 +1,5 @@
 import { useCallback, useMemo } from 'react';
 import { SettingsDataView } from '../components/settings/SettingsDataView';
-import { SettingsDistributionView } from '../components/settings/SettingsDistributionView';
 import { SettingsGeneralView } from '../components/settings/SettingsGeneralView';
 import { SettingsNotificationsView } from '../components/settings/SettingsNotificationsView';
 import { ReadOnlyNotice } from '../components/settings/SettingsShared';
@@ -38,7 +37,7 @@ export function SettingsPage() {
       {canEdit ? null : (
         <ReadOnlyNotice
           message={
-            view === 'distribution'
+            view === 'workstations'
               ? 'Read-only view. You can inspect these settings and download managed device bundles for your business unit.'
               : 'Read-only view. Organization admins can change these settings.'
           }
@@ -51,8 +50,6 @@ export function SettingsPage() {
             <SettingsNotificationsView />
           ) : view === 'workstations' ? (
             <SettingsWorkstationsView />
-          ) : view === 'distribution' ? (
-            <SettingsDistributionView />
           ) : view === 'data' ? (
             <SettingsDataView />
           ) : (

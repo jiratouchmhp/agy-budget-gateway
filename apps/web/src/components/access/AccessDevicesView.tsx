@@ -134,7 +134,7 @@ export function DeviceOnboardingCard({
           </button>
           {canSeeInstallers ? (
             <Link
-              to={{ page: 'settings', view: 'distribution' }}
+              to={{ page: 'settings', view: 'workstations' }}
               data-testid="btn-devices-configure-installers"
               className="ledger-btn-secondary"
             >
@@ -170,7 +170,7 @@ export function DeviceOnboardingCard({
           </button>
           {canSeeInstallers ? (
             <Link
-              to={{ page: 'settings', view: 'distribution' }}
+              to={{ page: 'settings', view: 'workstations' }}
               data-testid="btn-devices-configure-installers"
               className="ledger-btn-secondary ledger-btn-sm"
             >
@@ -381,7 +381,7 @@ export function AccessDevicesView() {
   };
   const nothingYet = !filtered && data?.total === 0;
   const canSeeInstallers =
-    canOpenPage('settings', access) && allowedViews('settings', access).some((v) => v.id === 'distribution');
+    canOpenPage('settings', access) && allowedViews('settings', access).some((v) => v.id === 'workstations');
 
   return (
     <div data-testid="access-devices-view">
@@ -480,7 +480,7 @@ export function AccessDevicesView() {
                     </Link>
                     {canSeeInstallers ? (
                       <Link
-                        to={{ page: 'settings', view: 'distribution' }}
+                        to={{ page: 'settings', view: 'workstations' }}
                         data-testid="btn-devices-empty-installers"
                         className="ledger-btn-secondary"
                       >

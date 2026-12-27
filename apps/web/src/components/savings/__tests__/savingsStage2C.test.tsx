@@ -11,6 +11,8 @@ import { setActiveDisplayCurrency } from '../../../utils/format';
 import { AnomalySpendTimelineCard } from '../AnomalySpendTimelineCard';
 import { CommitmentBreakevenPanel } from '../CommitmentBreakevenPanel';
 import { EfficiencyTrendCard } from '../EfficiencyTrendCard';
+import { RecommendationCards, visibleRecommendations } from '../RecommendationCards';
+import { SavingsOpportunitiesView } from '../SavingsOpportunitiesView';
 import { SavingsPlannerView } from '../SavingsPlannerView';
 import { ScenarioCompareCard } from '../ScenarioCompareCard';
 import { SensitivityMatrixCard } from '../SensitivityMatrixCard';
@@ -283,12 +285,22 @@ const SAMPLE_COMMITMENTS: EnrichedCommitmentPool[] = [
 function withRouterAndSession(
   node: React.ReactElement,
   role: Session['role'] = 'org_admin',
+  accessOverrides: Partial<Session['access']> = {},
 ): string {
   const fakeSession = {
     role,
+    access: {
+      role,
+      canTestModels: true,
+      allowPhase1StaticKeys: false,
+      activePhase1KeyCount: 0,
+      ...accessOverrides,
+    },
+    tree: null,
     can: {
       canEditMemberCaps: role === 'org_admin' || role === 'bu_admin' || role === 'team_manager',
       canViewFinopsAndToolAudit: true,
+      canManageDevicesAndKeys: role === 'org_admin' || role === 'bu_admin',
     },
   } as unknown as Session;
   const hadWindow = 'window' in globalThis;
@@ -299,6 +311,7 @@ function withRouterAndSession(
     addEventListener: () => {},
     removeEventListener: () => {},
     scrollTo: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
   };
   try {
     return renderToStaticMarkup(
@@ -504,6 +517,7 @@ describe('Stage 2C: Planner Scenario Compare, 2D Sensitivity Matrix & Commitment
     expect(fullPlannerHtml).toContain('data-testid="savings-scenario-compare"');
     expect(fullPlannerHtml).toContain('data-testid="savings-sensitivity-matrix"');
     expect(fullPlannerHtml).toContain('data-testid="savings-commitment-breakeven"');
+    expect(fullPlannerHtml).toContain('Apply simulated user cap');
 
     // RBAC defense-in-depth: team_manager & security_auditor cannot view commitment pools (avoids 403)
     const commitmentsProp = {
@@ -544,6 +558,98 @@ describe('Stage 2C: Planner Scenario Compare, 2D Sensitivity Matrix & Commitment
       'finops_viewer',
     );
     expect(finopsHtml).toContain('data-testid="savings-commitment-breakeven"');
+  });
+
+  it('keeps SavingsOpportunitiesView focused on proactive savings and routes recommendation CTAs canonically', () => {
+    const recs: FinOpsEfficiencyResponse['recommendations'] = [
+      {
+        id: 'rec-long-ctx',
+        category: 'long_context',
+        severity: 'high',
+        scopeType: 'org',
+        scopeId: 'org-1',
+        scopeName: 'Acme Corp',
+        title: 'Trim long prompts',
+        detail: 'Reduce prompts over 100k tokens.',
+        estimatedMonthlySavingsUsd: 240,
+        actionLabel: 'Inspect long prompts',
+        actionTarget: 'audit_logs',
+      },
+      {
+        id: 'rec-rightsize',
+        category: 'budget_rightsize',
+        severity: 'medium',
+        scopeType: 'bu',
+        scopeId: 'bu-1',
+        scopeName: 'Platform',
+        title: 'Underutilized budget',
+        detail: 'Reallocate unused pool.',
+        estimatedMonthlySavingsUsd: null,
+        actionLabel: 'Rebalance budget',
+        actionTarget: 'policy_drawer',
+      },
+      {
+        id: 'rec-runaway-1',
+        category: 'model_routing',
+        severity: 'high',
+        scopeType: 'org',
+        scopeId: 'org-1',
+        scopeName: 'Acme Corp',
+        title: 'Runaway spend',
+        detail: 'Configure budget guardrails.',
+        estimatedMonthlySavingsUsd: null,
+        actionLabel: 'Configure limits',
+        actionTarget: 'policy_drawer',
+      },
+      {
+        id: 'rec-idle-keys',
+        category: 'idle_keys',
+        severity: 'info',
+        scopeType: 'org',
+        scopeId: 'org-1',
+        scopeName: 'Acme Corp',
+        title: 'Unused static keys',
+        detail: 'Revoke idle keys.',
+        estimatedMonthlySavingsUsd: null,
+        actionLabel: 'Review keys',
+        actionTarget: 'active_keys',
+      },
+    ];
+    const effWithRecs: FinOpsEfficiencyResponse = {
+      ...SAMPLE_EFFICIENCY,
+      recommendations: recs,
+    };
+
+    expect(
+      visibleRecommendations(recs, { role: 'org_admin', canTestModels: true, allowPhase1StaticKeys: false, activePhase1KeyCount: 0 }).map((r) => r.id),
+    ).toEqual(['rec-long-ctx', 'rec-rightsize', 'rec-runaway-1']);
+    expect(
+      visibleRecommendations(recs, { role: 'org_admin', canTestModels: true, allowPhase1StaticKeys: false, activePhase1KeyCount: 2 }).map((r) => r.id),
+    ).toEqual(['rec-long-ctx', 'rec-rightsize', 'rec-runaway-1', 'rec-idle-keys']);
+
+    const emptyLengths = { data: null, loading: false, error: null, reload: () => {} };
+    const recsHtml = withRouterAndSession(
+      createElement(RecommendationCards, {
+        efficiency: effWithRecs,
+        lengths: emptyLengths,
+      }),
+    );
+    expect(recsHtml).toContain('href="/costs/deep-dive"');
+    expect(recsHtml).toContain('href="/budgets"');
+    expect(recsHtml).toContain('href="/budgets/policies"');
+    expect(recsHtml).not.toContain('Remove unused keys');
+
+    const oppsHtml = withRouterAndSession(
+      createElement(SavingsOpportunitiesView, {
+        efficiency: effWithRecs,
+        usage: { data: null, loading: false, error: null, reload: () => {} },
+        lengths: emptyLengths,
+      }),
+    );
+    expect(oppsHtml).toContain('savings-opportunities-view');
+    expect(oppsHtml).not.toContain('savings-anomaly-timeline');
+    expect(oppsHtml).not.toContain('savings-burst-watch-section');
+    expect(oppsHtml).not.toContain('savings-anomalies-section');
   });
 });
 

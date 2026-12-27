@@ -126,7 +126,7 @@ function DrawerBody({
     canOpenTest && model.enabled && lifecycle !== 'draft' && model.lastLiveTestStatus !== 'failed' ? (
       <Link
         key="test"
-        to={{ page: 'models', view: 'test', params: { q: model.modelId } }}
+        to={{ page: 'guardrails', view: 'simulator', params: { item: model.modelId } }}
         data-testid="drawer-test-model-link"
         className="ledger-btn-secondary"
       >

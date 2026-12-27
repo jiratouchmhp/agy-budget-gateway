@@ -234,8 +234,8 @@ function EventsCard() {
       finding={`First alert at **${alert1}%**`}
       info="Default organization budget thresholds. Business units, teams, and users with custom overrides follow their own thresholds. Every alert also appears in the Inbox."
       action={
-        <Link to={{ page: 'guardrails' }} className={linkClass}>
-          Guardrails
+        <Link to={{ page: 'budgets', view: 'policies' }} className={linkClass}>
+          Budget policies
         </Link>
       }
     >

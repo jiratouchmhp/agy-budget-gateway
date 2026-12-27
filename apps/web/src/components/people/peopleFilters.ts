@@ -1,11 +1,11 @@
-import type { UserRole } from '@agy/shared';
+import type { IdpProvider, PaginatedUsersQuery, UserRole } from '@agy/shared';
 import type { PaginatedUsersParams } from '../../api/client';
 import type { RouteParams } from '../../routes';
-import { getActiveDisplayCurrency } from '../../utils/format';
+import { formatIdpProviderLabel, getActiveDisplayCurrency } from '../../utils/format';
 import { formatMoney } from '../viz';
 
-export type PeopleStatusFilter = 'all' | 'active' | 'near_cap' | 'cheaper_model' | 'stopped' | 'suspended' | 'offboarded' | 'conflict';
-export type PeopleSort = NonNullable<PaginatedUsersParams['sortBy']>;
+export type PeopleStatusFilter = 'all' | 'active' | 'suspended' | 'offboarded' | 'conflict';
+export type PeopleSort = NonNullable<PaginatedUsersQuery['sortBy']>;
 
 export const ROLE_OPTIONS: ReadonlyArray<{ id: UserRole; label: string }> = [
   { id: 'org_admin', label: 'Organization admin' },
@@ -18,23 +18,46 @@ export const ROLE_OPTIONS: ReadonlyArray<{ id: UserRole; label: string }> = [
 
 export const STATUS_OPTIONS: ReadonlyArray<{ id: Exclude<PeopleStatusFilter, 'all'>; label: string }> = [
   { id: 'active', label: 'Active' },
-  { id: 'near_cap', label: 'Near limit' },
-  { id: 'cheaper_model', label: 'Downgraded' },
-  { id: 'stopped', label: 'Limit reached' },
   { id: 'suspended', label: 'Suspended' },
   { id: 'offboarded', label: 'Offboarded' },
   { id: 'conflict', label: 'Sign-in conflict' },
 ];
 
 export const SORT_OPTIONS: ReadonlyArray<{ id: PeopleSort; label: string }> = [
-  { id: 'spend_desc', label: 'Highest spend' },
-  { id: 'utilization_desc', label: 'Highest utilization' },
-  { id: 'requests_desc', label: 'Most requests' },
   { id: 'name_asc', label: 'Name (A–Z)' },
+  { id: 'role_asc', label: 'Role' },
+  { id: 'offboarded_desc', label: 'Recently offboarded' },
 ];
 
+const KNOWN_IDP_PROVIDERS = new Set<IdpProvider>([
+  'gcp_cloud_identity',
+  'entra_id',
+  'saml_sso',
+  'generic_oidc',
+  'standalone_local',
+  'self_serve',
+]);
+
+/** Maps a raw provider facet key (including backend `'local'` fallback) to an `IdpProvider` when applicable. */
+export function normalizeProviderFilter(raw: string | null | undefined): IdpProvider | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  const unwrapped = trimmed.startsWith('provider:') ? trimmed.slice('provider:'.length) : trimmed;
+  if (unwrapped === 'local') return 'standalone_local';
+  return KNOWN_IDP_PROVIDERS.has(unwrapped as IdpProvider) ? (unwrapped as IdpProvider) : null;
+}
+
+/** Human-readable label for a directory sign-in provider key (including `'local'`). */
+export function formatDirectoryProviderLabel(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed === 'local') return 'Local accounts';
+  return formatIdpProviderLabel(trimmed);
+}
+
 /** Names used by links from earlier releases. */
-const OLD_STATUS: Record<string, PeopleStatusFilter> = { alert: 'near_cap', downgraded: 'cheaper_model', blocked: 'stopped', left: 'offboarded' };
+const OLD_STATUS: Record<string, PeopleStatusFilter> = {
+  left: 'offboarded',
+};
 
 function parseStatus(raw = ''): PeopleStatusFilter {
   const id = raw.trim().toLowerCase();
@@ -80,46 +103,46 @@ export function spendPresets(medianUsd: number, activeCount: number): SpendRange
 export interface PeopleFilters {
   q: string;
   role: UserRole | '';
+  source: string;
   status: PeopleStatusFilter;
   sort: PeopleSort;
-  spend: SpendRange | null;
-  dormant: boolean;
 }
 
 export function parsePeopleFilters(params: RouteParams): PeopleFilters {
-  const isDormant = (params.spend ?? '').trim().toLowerCase() === 'dormant';
   return {
     q: params.q ?? '',
     role: ROLE_OPTIONS.find((o) => o.id === params.role)?.id ?? '',
+    source: (params.source ?? '').trim(),
     status: parseStatus(params.status),
-    sort: SORT_OPTIONS.find((o) => o.id === params.action)?.id ?? 'spend_desc',
-    spend: isDormant ? null : parseSpendRange(params.spend),
-    dormant: isDormant,
+    sort: SORT_OPTIONS.find((o) => o.id === params.action)?.id ?? 'name_asc',
   };
 }
 
-const STATUS_QUERY: Record<PeopleStatusFilter, Pick<PaginatedUsersParams, 'userStatus' | 'budgetStatus' | 'hasConflict'>> = {
+const STATUS_QUERY: Record<PeopleStatusFilter, Pick<PaginatedUsersParams, 'userStatus' | 'hasConflict'>> = {
   all: {},
   active: { userStatus: 'active' },
-  near_cap: { userStatus: 'active', budgetStatus: 'alert' },
-  cheaper_model: { userStatus: 'active', budgetStatus: 'downgraded' },
-  stopped: { userStatus: 'active', budgetStatus: 'blocked' },
   suspended: { userStatus: 'suspended' },
   offboarded: { userStatus: 'offboarded' },
   conflict: { hasConflict: true },
 };
 
-/** The filters as the server knows them, without the page. */
-export function toPeopleQuery(filters: PeopleFilters, scope: { buId?: string; teamId?: string }): PaginatedUsersParams {
+/** The directory filters as the server knows them, without the page. */
+export function toPeopleQuery(
+  filters: PeopleFilters,
+  scope: { buId?: string; teamId?: string },
+): PaginatedUsersParams {
+  const sourceVal = filters.source.trim();
+  const provider = sourceVal ? normalizeProviderFilter(sourceVal) : null;
   return {
     q: filters.q || undefined,
     ...scope,
     role: filters.role || undefined,
+    ...(sourceVal
+      ? provider
+        ? { idpProvider: provider }
+        : { sourceId: sourceVal.startsWith('source:') ? sourceVal.slice('source:'.length) : sourceVal }
+      : {}),
     ...STATUS_QUERY[filters.status],
-    // Dormant ($0) uses [0, 0.0000005) since server maxSpendUsd is exclusive (>=).
-    // Someone without spend is on none of the dots, so an open start still means "some spend".
-    minSpendUsd: filters.dormant ? 0 : filters.spend ? (filters.spend.fromUsd ?? 0.0000001) : undefined,
-    maxSpendUsd: filters.dormant ? 0.0000005 : (filters.spend?.toUsd ?? undefined),
-    sortBy: filters.sort,
+    sortBy: filters.sort as PaginatedUsersParams['sortBy'],
   };
 }

@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  AuthPostureReadinessResponse,
-  IdpConfig,
-  IdpGroupMapping,
-  IdpLiveTestResponse,
-  IdpSourceConfig,
-  IdpStatusSummary,
-  PartnerFederationConfig,
+import {
+  countOf,
+  type AuthPostureReadinessResponse,
+  type IdpConfig,
+  type IdpGroupMapping,
+  type IdpLiveTestResponse,
+  type IdpSourceConfig,
+  type IdpStatusSummary,
+  type PartnerFederationConfig,
 } from '@agy/shared';
-import { CircleAlert, CircleCheck, Globe, Trash2, TriangleAlert, X } from 'lucide-react';
+import { ArrowRight, CircleAlert, CircleCheck, Globe, Trash2, TriangleAlert, UserCheck, X } from 'lucide-react';
 import {
   deleteIdpSource,
   getAuthPostureReadiness,
@@ -24,19 +25,20 @@ import {
   updateIdpSource,
 } from '../../api/client';
 import { Link } from '../../router';
+import { canOpenPage } from '../../routes';
 import { useSession } from '../../session';
 import { pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
 import { IdpSetupWizard } from '../identity/IdpSetupWizard';
 import { PartnerFederationTab } from '../identity/PartnerFederationTab';
-import { Grid } from '../ui/Card';
+import { Card, Grid } from '../ui/Card';
+import { Chip, IconTile } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
 import { LoadError, Skeleton } from '../ui/Page';
 import { AccessSourceDrawer, SCIM_UNREACHABLE_TEXT } from './AccessSourceDrawer';
 import { AuthPostureCard } from './AuthPostureCard';
 import { GroupRulesCard } from './GroupRulesCard';
 import { SignInPath } from './SignInPath';
-import { SignInPeopleCard } from './SignInPeopleCard';
 import { SourcesCard } from './SourcesCard';
 import { SyncPreviewDrawer } from './SyncPreviewDrawer';
 import { SyncRulesCard } from './SyncRulesCard';
@@ -63,7 +65,7 @@ export function AccessSignInView({
   ssoTestBanner?: SsoTestBannerResult | null;
   onDismissSsoTestBanner?: () => void;
 }) {
-  const { can, capabilities, tree, refresh: refreshSession, localAuthEnabled } = useSession();
+  const { access, can, capabilities, tree, refresh: refreshSession, localAuthEnabled } = useSession();
   const { pushToast } = useToast();
   const summary = useAccessSummary();
 
@@ -588,14 +590,49 @@ export function AccessSignInView({
             setSourceDrawerOpen(true);
           }}
         />
-        <SignInPeopleCard
-          sources={sources}
-          mappings={mappings}
-          allTeamsFlat={allTeamsFlat}
-          conflictCount={conflictCount}
-          canManageIdentity={canManageIdentity}
-          onRefreshAll={refreshAll}
-        />
+        <Card
+          span={12}
+          flush
+          label="User sign-in status and conflicts"
+          testId="signin-people-callout"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
+            <div className="flex min-w-0 flex-1 items-start gap-3">
+              <IconTile icon={UserCheck} tone={conflictCount > 0 ? 'warn' : 'blue'} size="sm" />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-body font-semibold text-secondary-ink">
+                    User sign-in status &amp; conflicts
+                  </h2>
+                  {conflictCount > 0 ? (
+                    <Chip tone="warn">{pluralize(conflictCount, 'conflict')}</Chip>
+                  ) : (
+                    <Chip tone="good">No conflicts</Chip>
+                  )}
+                </div>
+                <p className="mt-0.5 text-small text-mid">
+                  {conflictCount > 0
+                    ? `${pluralize(conflictCount, 'account')} ${conflictCount === 1 ? 'needs' : 'need'} identity reconciliation across providers. Resolve linked sign-in sources and conflicts in People.`
+                    : `${countOf(status.directorySync.activeUsersCount, 'active user', 'active users')} synced across ${pluralize(sources.filter((s) => s.enabled).length, 'active provider')}. Manage user accounts, linked sign-in sources, and offboarding in People.`}
+                </p>
+              </div>
+            </div>
+            {canOpenPage('people', access) ? (
+              <Link
+                to={{ page: 'people', params: conflictCount > 0 ? { status: 'conflict' } : undefined }}
+                data-testid="btn-signin-open-people"
+                className={
+                  conflictCount > 0
+                    ? 'ledger-btn-primary ledger-btn-sm shrink-0'
+                    : 'ledger-btn-secondary ledger-btn-sm shrink-0'
+                }
+              >
+                {conflictCount > 0 ? 'Resolve in People' : 'Open People directory'}
+                <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              </Link>
+            ) : null}
+          </div>
+        </Card>
         <FoldCard
           testId="disclosure-partner-federation"
           icon={Globe}

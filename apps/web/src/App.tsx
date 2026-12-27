@@ -58,6 +58,9 @@ const SavingsPage = lazy(() => import('./pages/SavingsPage').then((m) => ({ defa
 const AdoptionPage = lazy(() => import('./pages/AdoptionPage').then((m) => ({ default: m.AdoptionPage })));
 const ChargebackPage = lazy(() => import('./pages/ChargebackPage').then((m) => ({ default: m.ChargebackPage })));
 const BudgetsPage = lazy(() => import('./pages/BudgetsPage').then((m) => ({ default: m.BudgetsPage })));
+const OrganizationPage = lazy(() =>
+  import('./pages/OrganizationPage').then((m) => ({ default: m.OrganizationPage })),
+);
 const PeoplePage = lazy(() => import('./pages/PeoplePage').then((m) => ({ default: m.PeoplePage })));
 const ModelsPage = lazy(() => import('./pages/ModelsPage').then((m) => ({ default: m.ModelsPage })));
 const GuardrailsPage = lazy(() => import('./pages/GuardrailsPage').then((m) => ({ default: m.GuardrailsPage })));
@@ -111,6 +114,8 @@ function PageOutlet({ page }: { page: Route['page'] }) {
       return <ChargebackPage />;
     case 'budgets':
       return <BudgetsPage />;
+    case 'organization':
+      return <OrganizationPage />;
     case 'people':
       return <PeoplePage />;
     case 'models':

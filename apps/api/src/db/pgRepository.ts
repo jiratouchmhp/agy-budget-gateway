@@ -199,6 +199,8 @@ import {
   type UpsertUserMembershipInput,
   type UsageAnalyticsBucketRow,
   type UsageAnalyticsFilter,
+  type UserDirectoryFacetSummary,
+  type UserDirectoryFacetSummaryFilter,
   type UserMfaState,
 } from './repository.js';
 import {
@@ -3918,6 +3920,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     buId?: string;
     teamId?: string;
     status?: UserStatus;
+    sortBy?: 'name_asc' | 'role_asc' | 'offboarded_desc';
     limit?: number;
   }): Promise<User[]> {
     const clauses: string[] = [];
@@ -3939,15 +3942,158 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`status = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orderBy =
+      filter?.sortBy === 'role_asc'
+        ? `ORDER BY CASE role
+             WHEN 'org_admin' THEN 0
+             WHEN 'bu_admin' THEN 1
+             WHEN 'team_manager' THEN 2
+             WHEN 'finops_viewer' THEN 3
+             WHEN 'security_auditor' THEN 4
+             WHEN 'developer' THEN 5
+             ELSE 99
+           END ASC, display_name ASC`
+        : filter?.sortBy === 'offboarded_desc'
+          ? `ORDER BY CASE WHEN status = 'active' THEN 1 ELSE 0 END ASC,
+                      offboarded_at DESC NULLS LAST,
+                      display_name ASC`
+          : 'ORDER BY display_name ASC';
     const limitSql =
       typeof filter?.limit === 'number' && filter.limit > 0
         ? ` LIMIT ${Math.floor(filter.limit)}`
         : '';
     const res = await this.query(
-      `SELECT * FROM users ${where} ORDER BY display_name ASC${limitSql}`,
+      `SELECT * FROM users ${where} ${orderBy}${limitSql}`,
       params,
     );
     return res.rows.map(mapUserRow);
+  }
+
+  public async getUserDirectoryFacetSummary(
+    filter?: UserDirectoryFacetSummaryFilter,
+  ): Promise<UserDirectoryFacetSummary> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.orgId) {
+      params.push(filter.orgId);
+      clauses.push(`u.org_id = $${params.length}`);
+    }
+    if (filter?.teamId && filter.includeSecondaryTeamMembers) {
+      if (filter.buId) {
+        params.push(filter.buId);
+        const buParam = `$${params.length}`;
+        params.push(filter.teamId);
+        const teamParam = `$${params.length}`;
+        clauses.push(
+          `((u.bu_id = ${buParam} AND u.team_id = ${teamParam}) OR EXISTS (
+             SELECT 1 FROM user_team_memberships m
+             WHERE m.user_id = u.user_id AND m.team_id = ${teamParam} AND m.membership_type = 'secondary'
+           ))`,
+        );
+      } else {
+        params.push(filter.teamId);
+        const teamParam = `$${params.length}`;
+        clauses.push(
+          `(u.team_id = ${teamParam} OR EXISTS (
+             SELECT 1 FROM user_team_memberships m
+             WHERE m.user_id = u.user_id AND m.team_id = ${teamParam} AND m.membership_type = 'secondary'
+           ))`,
+        );
+      }
+    } else {
+      if (filter?.buId) {
+        params.push(filter.buId);
+        clauses.push(`u.bu_id = $${params.length}`);
+      }
+      if (filter?.teamId) {
+        params.push(filter.teamId);
+        clauses.push(`u.team_id = $${params.length}`);
+      }
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+
+    const [totalsRes, roleRes, providerRes, buRes] = await Promise.all([
+      this.query(
+        `SELECT
+           COUNT(*)::int AS total_cnt,
+           COALESCE(SUM(CASE WHEN u.status = 'active' THEN 1 ELSE 0 END), 0)::int AS active_cnt,
+           COALESCE(SUM(CASE WHEN u.status = 'suspended' THEN 1 ELSE 0 END), 0)::int AS suspended_cnt,
+           COALESCE(SUM(CASE WHEN u.status = 'offboarded' THEN 1 ELSE 0 END), 0)::int AS offboarded_cnt,
+           COALESCE(SUM(CASE WHEN u.identity_conflict = TRUE THEN 1 ELSE 0 END), 0)::int AS conflict_cnt,
+           COALESCE(SUM(CASE WHEN u.mfa_enabled = TRUE THEN 1 ELSE 0 END), 0)::int AS mfa_enrolled_cnt,
+           COALESCE(SUM(CASE WHEN bp.allowance_source = 'custom' THEN 1 ELSE 0 END), 0)::int AS custom_cap_cnt
+         FROM users u
+         LEFT JOIN budget_policies bp
+           ON bp.scope_type = 'user' AND bp.scope_id = u.user_id::text
+         ${where}`,
+        params,
+      ),
+      this.query(
+        `SELECT u.role AS role, COUNT(*)::int AS cnt
+         FROM users u
+         ${where}
+         GROUP BY u.role`,
+        params,
+      ),
+      this.query(
+        `SELECT COALESCE(NULLIF(TRIM(u.idp_provider), ''), 'local') AS provider, COUNT(*)::int AS cnt
+         FROM users u
+         ${where}
+         GROUP BY COALESCE(NULLIF(TRIM(u.idp_provider), ''), 'local')`,
+        params,
+      ),
+      this.query(
+        `SELECT
+           u.bu_id AS bu_id,
+           COALESCE(b.name, u.bu_id) AS bu_name,
+           COALESCE(SUM(CASE WHEN u.status = 'active' THEN 1 ELSE 0 END), 0)::int AS active_cnt,
+           COUNT(*)::int AS total_cnt
+         FROM users u
+         LEFT JOIN business_units b ON b.bu_id = u.bu_id
+         ${where}
+         GROUP BY u.bu_id, COALESCE(b.name, u.bu_id)
+         ORDER BY active_cnt DESC, total_cnt DESC, bu_name ASC`,
+        params,
+      ),
+    ]);
+
+    const totalsRow = totalsRes.rows[0];
+    const byRole: Record<string, number> = {};
+    for (const r of roleRes.rows) {
+      const role = String(r.role ?? '').trim();
+      const cnt = Math.round(toNum(r.cnt, 0));
+      if (role && cnt > 0) byRole[role] = cnt;
+    }
+
+    const byProvider: Record<string, number> = {};
+    for (const r of providerRes.rows) {
+      const provider = String(r.provider ?? 'local').trim() || 'local';
+      const cnt = Math.round(toNum(r.cnt, 0));
+      if (cnt > 0) byProvider[provider] = cnt;
+    }
+
+    const byBu = buRes.rows.map((r) => {
+      const buId = String(r.bu_id ?? '');
+      return {
+        buId,
+        buName: String(r.bu_name ?? '').trim() || buId,
+        activeCount: Math.round(toNum(r.active_cnt, 0)),
+        totalCount: Math.round(toNum(r.total_cnt, 0)),
+      };
+    });
+
+    return {
+      total: Math.round(toNum(totalsRow?.total_cnt, 0)),
+      active: Math.round(toNum(totalsRow?.active_cnt, 0)),
+      suspended: Math.round(toNum(totalsRow?.suspended_cnt, 0)),
+      offboarded: Math.round(toNum(totalsRow?.offboarded_cnt, 0)),
+      conflictCount: Math.round(toNum(totalsRow?.conflict_cnt, 0)),
+      customCapCount: Math.round(toNum(totalsRow?.custom_cap_cnt, 0)),
+      mfaEnrolledCount: Math.round(toNum(totalsRow?.mfa_enrolled_cnt, 0)),
+      byRole,
+      byProvider,
+      byBu,
+    };
   }
 
   public async countUsersByTeamAndStatus(filter?: {

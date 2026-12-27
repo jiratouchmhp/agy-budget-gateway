@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FinOpsAnomaly, FinOpsAnomalyStatus, FinOpsEfficiencyResponse } from '@agy/shared';
-import { Activity, RefreshCw } from 'lucide-react';
+import { Activity, ArrowRight, RefreshCw } from 'lucide-react';
 import { listFinOpsAnomalies, updateFinOpsAnomalyStatus } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
@@ -78,7 +78,7 @@ export function UnusualSpendCard({
   const { role, refreshInbox } = useSession();
   const { pushToast } = useToast();
   const { scopeType, scopeId } = efficiency.scope;
-  const canDecide = role === null || role === 'org_admin' || role === 'bu_admin' || role === 'security_auditor';
+  const canDecide = role === null || role === 'org_admin' || role === 'bu_admin';
   const canRunSweep = role === null || role === 'org_admin';
 
   const [filter, setFilter] = useState<'open' | 'all'>('open');
@@ -190,8 +190,9 @@ export function UnusualSpendCard({
       info="Hourly or daily spend spikes significantly above baseline. Evaluated hourly."
       action={
         <span className="flex flex-wrap items-center gap-2.5">
-          <Link to={{ page: 'inbox', params: { kind: 'spend' } }} className={linkClass}>
-            Inbox
+          <Link to={{ page: 'inbox', params: { kind: 'spend' } }} className={`${linkClass} sm:inline-flex! items-center gap-1 whitespace-nowrap`}>
+            Open in Inbox
+            <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
           </Link>
           <Segmented
             label="Filter spend anomalies"

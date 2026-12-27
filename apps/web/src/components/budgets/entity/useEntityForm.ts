@@ -137,6 +137,7 @@ export function useEntityForm({
   actorRole,
   capabilities,
   isOrgAdmin,
+  omitBudgetCaps = false,
   onClose,
   onSaved,
 }: {
@@ -145,6 +146,8 @@ export function useEntityForm({
   actorRole: UserRole | null;
   capabilities: OpsCapabilities | null;
   isOrgAdmin?: boolean;
+  /** When true, omits starting dollar caps so creation stays strictly structural or inherits allowance defaults. */
+  omitBudgetCaps?: boolean;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -300,7 +303,7 @@ export function useEntityForm({
       setName('');
       setCostCenter('');
       setEntityStatus('active');
-      setMonthlyUsdLimit('25000');
+      setMonthlyUsdLimit(omitBudgetCaps ? '' : '25000');
     } else if (state.kind === 'edit-org') {
       setOrgId(state.org.orgId);
       setName(state.org.name);
@@ -311,7 +314,7 @@ export function useEntityForm({
       setName('');
       setEmail('');
       setEntityStatus('active');
-      setMonthlyUsdLimit('5000');
+      setMonthlyUsdLimit(omitBudgetCaps ? '' : '5000');
     } else if (state.kind === 'edit-bu') {
       setOrgId(state.bu.orgId);
       setBuId(state.bu.buId);
@@ -331,7 +334,7 @@ export function useEntityForm({
       setName('');
       setEmail('');
       setEntityStatus('active');
-      setMonthlyUsdLimit('1500');
+      setMonthlyUsdLimit(omitBudgetCaps ? '' : '1500');
     } else if (state.kind === 'edit-team') {
       setOrgId(state.team.orgId);
       setBuId(state.team.buId);
@@ -359,8 +362,8 @@ export function useEntityForm({
       setRole('developer');
       setStatus('active');
       setIdpProvider(resolveDefaultUserIdpProvider(capabilities, localAuthEnabled));
-      setMonthlyUsdLimit('250');
-      setDailyUsdLimit('35');
+      setMonthlyUsdLimit('');
+      setDailyUsdLimit('');
     } else if (state.kind === 'edit-user') {
       setOrgId(state.user.orgId);
       setBuId(state.user.buId);
@@ -374,7 +377,7 @@ export function useEntityForm({
       setUserMfaEnabled(Boolean(state.user.mfaEnabled));
       setSecondaryMemberships(buildInitialSecondaryMemberships(state.user, organizations));
     }
-  }, [state, organizations, capabilities, localAuthEnabled]);
+  }, [state, organizations, capabilities, localAuthEnabled, omitBudgetCaps]);
 
   useEffect(() => {
     if (!state || (state.kind !== 'user' && state.kind !== 'edit-user')) return;
@@ -396,12 +399,16 @@ export function useEntityForm({
           orgId: slugId.trim() || undefined,
           name: name.trim(),
           costCenter: costCenter.trim() || null,
-          monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
+          ...(!omitBudgetCaps && monthlyUsdLimit.trim() !== ''
+            ? { monthlyUsdLimit: Number(monthlyUsdLimit) }
+            : {}),
         });
         pushToast({
           variant: 'success',
           title: `Added organization "${name.trim()}"`,
-          description: 'Its monthly budget cap is now active.',
+          description: omitBudgetCaps
+            ? 'Ready for business units and teams. Adjust caps anytime in Budgets.'
+            : 'Its monthly budget cap is now active.',
         });
       } else if (state.kind === 'edit-org') {
         await updateOrganization(state.org.orgId, {
@@ -419,12 +426,16 @@ export function useEntityForm({
           name: name.trim(),
           costCenter: costCenter.trim() || null,
           buAdminEmail: email.trim() || null,
-          monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
+          ...(!omitBudgetCaps && monthlyUsdLimit.trim() !== ''
+            ? { monthlyUsdLimit: Number(monthlyUsdLimit) }
+            : {}),
         });
         pushToast({
           variant: 'success',
           title: `Added business unit "${name.trim()}"`,
-          description: 'Its monthly budget cap is now active.',
+          description: omitBudgetCaps
+            ? 'Ready for teams. Set pool limits anytime in Budgets.'
+            : 'Its monthly budget cap is now active.',
         });
       } else if (state.kind === 'edit-bu') {
         await updateBusinessUnit(state.bu.buId, {
@@ -444,13 +455,17 @@ export function useEntityForm({
           teamId: slugId.trim() || undefined,
           name: name.trim(),
           managerEmail: email.trim(),
-          monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
+          ...(!omitBudgetCaps && monthlyUsdLimit.trim() !== ''
+            ? { monthlyUsdLimit: Number(monthlyUsdLimit) }
+            : {}),
           expiresAt: expiresAtDate.trim() ? `${expiresAtDate.trim()}T23:59:59Z` : null,
         });
         pushToast({
           variant: 'success',
           title: `Added team "${name.trim()}"`,
-          description: 'Its monthly budget cap is now active.',
+          description: omitBudgetCaps
+            ? 'Ready to assign members. Set pool limits anytime in Budgets.'
+            : 'Its monthly budget cap is now active.',
         });
       } else if (state.kind === 'edit-team') {
         await updateTeam(state.team.teamId, {
@@ -476,6 +491,9 @@ export function useEntityForm({
           setSaving(false);
           return;
         }
+        const hasCustomMonthly = !omitBudgetCaps && monthlyUsdLimit.trim() !== '';
+        const hasCustomDaily = !omitBudgetCaps && dailyUsdLimit.trim() !== '';
+        const hasCustomCap = hasCustomMonthly || hasCustomDaily;
         await createUser({
           orgId,
           buId,
@@ -488,16 +506,25 @@ export function useEntityForm({
           ...(allowInitialPassword && trimmedPassword
             ? { password: trimmedPassword, mustChangePassword: initialMustChangePassword }
             : {}),
-          monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
-          dailyUsdLimit: dailyUsdLimit.trim() !== '' ? Number(dailyUsdLimit) : null,
+          ...(hasCustomCap
+            ? {
+                allowanceSource: 'custom',
+                ...(hasCustomMonthly ? { monthlyUsdLimit: Number(monthlyUsdLimit) } : {}),
+                ...(hasCustomDaily ? { dailyUsdLimit: Number(dailyUsdLimit) } : {}),
+              }
+            : { allowanceSource: 'inherited' }),
         });
         pushToast({
           variant: 'success',
           title: `Added ${name.trim()}`,
           description:
             allowInitialPassword && trimmedPassword
-              ? 'Account, password, and budget caps are now active.'
-              : 'Account and budget caps are now active.',
+              ? hasCustomCap
+                ? 'Account, password, and custom allowance are now active.'
+                : 'Account and password are active. Follows team or company default allowance.'
+              : hasCustomCap
+                ? 'Account and custom allowance are now active.'
+                : 'Account is active and follows team or company default allowance.',
         });
       } else if (state.kind === 'edit-user') {
         await updateUser(state.user.userId, {

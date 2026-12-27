@@ -154,7 +154,7 @@ export function BurstsCard({
                           View trace
                         </button>
                       ) : null}
-                      <Link to={{ page: 'budgets' }} className={linkClass}>
+                      <Link to={{ page: 'budgets', view: 'users', params: { q: b.userEmail } }} className={linkClass}>
                         Review limit
                       </Link>
                     </span>

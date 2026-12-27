@@ -18,7 +18,7 @@ export function UnitsAndTeams({ budgets }: { budgets: BudgetStep }) {
         size="sm"
         scene="list"
         title="No business units yet"
-        detail="The organization cap still applies. Add business units and teams later under Budgets."
+        detail="The organization cap still applies. Add business units and teams later under Units & teams."
       />
     );
   }

@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { OpsCapabilities, PartnerFederationConfig, PartnerVerificationMethod } from '@agy/shared';
-import { Code, Globe, Pencil, Plus, Trash2 } from 'lucide-react';
-import { deletePartnerConfig } from '../../api/client';
+import { Code, Globe, Pencil, Plus, Trash2, UserCheck } from 'lucide-react';
+import { deletePartnerConfig, getOpsSettings, updateOpsSettings } from '../../api/client';
 import { formatDisplayCurrency, pluralize } from '../../utils/format';
+import { ToggleSwitch } from '../settings/SettingsShared';
 import { useToast } from '../ToastProvider';
 import { Chip, IconTile } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
@@ -17,6 +18,8 @@ export interface PartnerFederationTabProps {
   defaultTeamId?: string | null;
   canManagePartners: boolean;
   capabilities?: OpsCapabilities | null;
+  /** Optional initial value for unit tests; synced from ops settings on mount. */
+  initialRequireCitizenIdDedup?: boolean;
   onRefresh: () => Promise<void>;
 }
 
@@ -33,6 +36,7 @@ export function PartnerFederationTab({
   defaultTeamId = null,
   canManagePartners,
   capabilities = null,
+  initialRequireCitizenIdDedup,
   onRefresh,
 }: PartnerFederationTabProps) {
   const { pushToast } = useToast();
@@ -40,7 +44,60 @@ export function PartnerFederationTab({
   const [codeFor, setCodeFor] = useState<PartnerFederationConfig | null>(null);
   const [toDelete, setToDelete] = useState<PartnerFederationConfig | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [citizenDedup, setCitizenDedup] = useState<boolean>(Boolean(initialRequireCitizenIdDedup));
+  const [settingsUpdatedAt, setSettingsUpdatedAt] = useState<string | undefined>(undefined);
+  const [loadingDedup, setLoadingDedup] = useState(initialRequireCitizenIdDedup === undefined);
+  const [savingDedup, setSavingDedup] = useState(false);
   const baseUrl = (capabilities?.setupBaseUrl?.replace(/\/api\/v1\/setup\/?$/, '') || window.location.origin).replace(/\/+$/, '');
+
+  useEffect(() => {
+    if (initialRequireCitizenIdDedup !== undefined) return;
+    let active = true;
+    getOpsSettings()
+      .then((ops) => {
+        if (!active) return;
+        setCitizenDedup(Boolean(ops.requireCitizenIdDedup));
+        setSettingsUpdatedAt(ops.updatedAt);
+      })
+      .catch(() => {
+        // Keep fallback state if ops settings are not readable for this role.
+      })
+      .finally(() => {
+        if (active) setLoadingDedup(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [initialRequireCitizenIdDedup]);
+
+  async function handleToggleCitizenDedup(next: boolean) {
+    if (!canManagePartners || savingDedup) return;
+    setSavingDedup(true);
+    try {
+      const updated = await updateOpsSettings({
+        requireCitizenIdDedup: next,
+        expectedUpdatedAt: settingsUpdatedAt,
+      });
+      setCitizenDedup(Boolean(updated.requireCitizenIdDedup));
+      setSettingsUpdatedAt(updated.updatedAt);
+      pushToast({
+        variant: 'success',
+        title: next ? 'One grant per person enabled' : 'One grant per person disabled',
+        description: next
+          ? 'Verified national ID claims are now deduplicated across sign-in emails.'
+          : 'Sign-in accounts are no longer deduplicated by national ID claim.',
+      });
+      await onRefresh();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Could not update deduplication setting',
+        description: err instanceof Error ? err.message : 'Try again in a moment.',
+      });
+    } finally {
+      setSavingDedup(false);
+    }
+  }
 
   async function remove() {
     if (!toDelete) return;
@@ -65,7 +122,35 @@ export function PartnerFederationTab({
   ) : null;
 
   return (
-    <div data-testid="partner-federation-section">
+    <div data-testid="partner-federation-section" className="space-y-4">
+      <div
+        data-testid="partner-citizen-dedup-card"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-4 py-3"
+      >
+        <div className="flex min-w-0 flex-1 items-start gap-3">
+          <IconTile icon={UserCheck} tone={citizenDedup ? 'blue' : 'plain'} size="sm" />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-small font-semibold text-secondary-ink">One grant per person</p>
+              <Chip tone={citizenDedup ? 'good' : 'plain'}>{citizenDedup ? 'On' : 'Off'}</Chip>
+            </div>
+            <p className="mt-0.5 text-caption text-mid">
+              Deduplicate verified national ID claims at sign-in so users cannot claim multiple grants with different email addresses.
+            </p>
+          </div>
+        </div>
+        {canManagePartners ? (
+          <ToggleSwitch
+            id="toggle-require-citizen-dedup"
+            testId="toggle-require-citizen-dedup"
+            label="One grant per person"
+            checked={citizenDedup}
+            disabled={savingDedup || loadingDedup}
+            onChange={(next) => void handleToggleCitizenDedup(next)}
+          />
+        ) : null}
+      </div>
+
       {partners.length === 0 ? (
         <EmptyArt
           size="sm"

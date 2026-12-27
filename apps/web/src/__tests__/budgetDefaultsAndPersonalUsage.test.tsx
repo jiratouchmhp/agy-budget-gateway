@@ -31,6 +31,7 @@ import {
   type BusinessUnitNode,
   type DeveloperAllowanceDefaultsResponse,
   type OrgNode,
+  type PaginatedUsersResponse,
   type PortalMeResponse,
   type TeamNode,
   type UpdateDeveloperAllowanceDefaultsResponse,
@@ -40,6 +41,7 @@ import {
   updateDeveloperAllowanceDefaults,
 } from '../api/budgetLimits';
 import { BudgetTable, type UnitRow } from '../components/budgets/BudgetTable';
+import { BudgetUserCapsView } from '../components/budgets/BudgetUserCapsView';
 import { BulkApplyCapDrawer } from '../components/budgets/BulkApplyCapDrawer';
 import {
   DeveloperDefaultsCard,
@@ -602,7 +604,7 @@ describe('Company-wide cascading developer defaults (Budgets, People, Settings)'
     ],
   };
 
-  it('DeveloperDefaultsCard renders headline, SplitBar, presets, People link, and scope overrides', () => {
+  it('DeveloperDefaultsCard renders headline, SplitBar, presets, User caps link, and scope overrides', () => {
     expect(buildAllowanceCoverageParts(sampleDefaults).map((p) => p.value)).toEqual([38, 8, 4]);
     expect(formatScopeOverrideSummary(sampleDefaults.scopeOverrides[0])).toBe(
       'Platform SRE: $50/d · $400/mo',
@@ -632,7 +634,8 @@ describe('Company-wide cascading developer defaults (Budgets, People, Settings)'
     expect(adminHtml).toContain('$25 / day');
     expect(adminHtml).toContain('$200 / month');
     expect(adminHtml).toContain('data-viz="split-bar"');
-    expect(adminHtml).toContain('View in People');
+    expect(adminHtml).toContain('View user caps');
+    expect(adminHtml).toContain('href="/budgets/users"');
     expect(adminHtml).toContain('Conservative');
     expect(adminHtml).toContain('Standard');
     expect(adminHtml).toContain('Power');
@@ -724,7 +727,7 @@ describe('Company-wide cascading developer defaults (Budgets, People, Settings)'
     expect(userHtml).toContain('Reset to default');
   });
 
-  it('BudgetTable shows Dev member-default pill on BU/Team rows and PeopleTable shows Default vs Custom badges', () => {
+  it('BudgetTable shows Dev member-default pill on BU/Team rows, BudgetUserCapsView shows Default vs Custom badges, and PeopleTable stays directory-only', () => {
     const tmPolicy = makePolicy({
       scopeType: 'team',
       scopeId: 'tm-sre',
@@ -872,20 +875,56 @@ describe('Company-wide cascading developer defaults (Budgets, People, Settings)'
       wrapProviders(
         createElement(PeopleTable, {
           people,
-          version: 0,
-          capUsageByScopeId: new Map(),
-          sort: 'spend_desc',
+          sort: 'name_asc',
           onSort: () => {},
-          actions: () => ({ items: [] }),
+          actions: () => ({ items: [], onEdit: () => {} }),
         }),
       ),
     );
-    expect(peopleHtml).toContain('people-allowance-badge-usr-alice');
-    expect(peopleHtml).toContain('>Default<');
-    expect(peopleHtml).toContain('people-allowance-badge-usr-bob');
-    expect(peopleHtml).toContain('>Custom<');
-    expect(peopleHtml).toContain('$25/d');
-    expect(peopleHtml).toContain('$60/d');
+    expect(peopleHtml).not.toContain('people-allowance-badge-usr-alice');
+    expect(peopleHtml).not.toContain('Edit cap');
+    expect(peopleHtml).toContain('btn-edit-user-usr-alice');
+
+    const initialCapsData: PaginatedUsersResponse = {
+      billingMonth: '2026-12',
+      generatedAt: '2026-12-27T05:00:00Z',
+      items: people,
+      total: 2,
+      page: 1,
+      pageSize: 25,
+      totalPages: 1,
+      facets: {
+        total: 2,
+        active: 2,
+        suspended: 0,
+        offboarded: 0,
+        healthy: 2,
+        alert: 0,
+        downgraded: 0,
+        blocked: 0,
+        customCapCount: 1,
+      },
+    };
+    const userCapsHtml = renderToStaticMarkup(
+      wrapProviders(
+        createElement(BudgetUserCapsView, {
+          units: [bu],
+          teams: [{ ...tm, buName: bu.name }],
+          version: 0,
+          initialData: initialCapsData,
+          onEditCap: () => {},
+          onTopUp: () => {},
+          onBulkCaps: () => {},
+        }),
+      ),
+    );
+    expect(userCapsHtml).toContain('budget-user-allowance-usr-alice');
+    expect(userCapsHtml).toContain('>Default<');
+    expect(userCapsHtml).toContain('budget-user-allowance-usr-bob');
+    expect(userCapsHtml).toContain('>Custom<');
+    expect(userCapsHtml).toContain('$25/d');
+    expect(userCapsHtml).toContain('$60/d');
+    expect(userCapsHtml).toContain('btn-edit-user-cap-usr-alice');
   });
 
   it('BulkApplyCapDrawer includes company-wide target for org_admin and reset-to-inherited mode', () => {
@@ -927,7 +966,7 @@ describe('Company-wide cascading developer defaults (Budgets, People, Settings)'
     expect(managerHtml).toContain('Reset to inherited default');
   });
 
-  it('SettingsGeneralView links Default budget directly to Budgets', () => {
+  it('SettingsGeneralView stays focused on org settings without duplicating Default budget from Budgets', () => {
     const settingsStore = {
       owner: 'usr-admin',
       settings: {
@@ -968,10 +1007,11 @@ describe('Company-wide cascading developer defaults (Budgets, People, Settings)'
         ),
       ),
     );
-    expect(html).toContain('settings-default-budget-card');
-    expect(html).toContain('settings-manage-defaults-link');
-    expect(html).toContain('Manage on Budgets →');
-    expect(html).toContain('$25');
-    expect(html).toContain('$200');
+    expect(html).toContain('Time and billing');
+    expect(html).toContain('Currency');
+    expect(html).toContain('Savings goal');
+    expect(html).toContain('Service URLs');
+    expect(html).not.toContain('settings-default-budget-card');
+    expect(html).not.toContain('Default budget');
   });
 });

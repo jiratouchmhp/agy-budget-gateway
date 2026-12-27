@@ -580,7 +580,7 @@ describe('ModelRoutingView rendering', () => {
     expect(html).toContain('data-testid="routing-downgrade-card"');
     expect(html).toContain('data-testid="routing-auto-downgrade-toggle"');
     expect(html).toContain('At 90% cap');
-    expect(html).toContain('href="/guardrails"');
+    expect(html).toContain('href="/budgets/policies"');
     expect(html).toContain('data-testid="routing-downgrade-flow"');
     expect(html).toContain('Frontier / Pro model');
     expect(html).toContain('data-testid="btn-auto-pick-flash"');
@@ -641,7 +641,7 @@ describe('BudgetSafetyCard global downgrade fix & routing link', () => {
   const models = makeCatalogModels();
   const org = makeOrgNode();
 
-  it('binds directly to settings.defaultDowngradeModelId, shows global failover summary, and links to /models/routing', () => {
+  it('shows read-only auto-downgrade target, global failover summary, and links to /models/routing', () => {
     const settings = makeOpsSettings({
       defaultDowngradeModelId: 'gemini-4-hydrogen',
       defaultFallbackModelIds: ['gemini-4-neon', 'gemini-4-hydrogen-lite'],
@@ -656,18 +656,19 @@ describe('BudgetSafetyCard global downgrade fix & routing link', () => {
         models,
       }),
       'org_admin',
-      '/guardrails',
+      '/budgets/policies',
     );
 
     expect(html).toContain('data-testid="budget-safety-card"');
-    expect(html).toContain('data-testid="guardrails-downgrade-target"');
-    expect(html).toContain('value="gemini-4-hydrogen" selected=""');
+    expect(html).toContain('data-testid="budget-safety-downgrade-summary"');
+    expect(html).toContain('Gemini 4 Hydrogen');
+    expect(html).not.toContain('data-testid="guardrails-downgrade-target"');
     expect(html).toContain('data-testid="budget-safety-failover-summary"');
     expect(html).toContain('Gemini 4 Neon');
     expect(html).toContain('Gemini 4 Hydrogen Lite');
     expect(html).toContain('data-testid="budget-safety-manage-routing-link"');
     expect(html).toContain('href="/models/routing"');
-    expect(html).toContain('Manage routing &amp; fallbacks →');
+    expect(html).toContain('Manage in Models → Routing &amp; fallbacks');
   });
 
   it('saves defaultDowngradeModelId via updateOpsSettings without touching org.policy.downgradeMap', async () => {

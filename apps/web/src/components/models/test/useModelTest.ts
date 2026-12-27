@@ -52,7 +52,11 @@ export function useModelTest() {
   const { pushToast } = useToast();
 
   const isLiveGateway = capabilities.liveGatewayConnected === true;
-  const queryModelId = route.params.q?.trim() ?? '';
+  const queryModelId = route.params.item?.trim() || route.params.q?.trim() || '';
+  const initialPreset =
+    role === 'security_auditor'
+      ? (TEST_PRESETS.find((p) => p.id === 'prompt-protection') ?? TEST_PRESETS[0])
+      : TEST_PRESETS[0];
 
   const [catalogModels, setCatalogModels] = useState<ModelCatalogEntry[]>([]);
   const [selfUser, setSelfUser] = useState<UserNode | null>(null);
@@ -61,11 +65,11 @@ export function useModelTest() {
   const [error, setError] = useState<string | null>(null);
 
   const [selectedModelId, setSelectedModelId] = useState(queryModelId);
-  const [prompt, setPrompt] = useState(TEST_PRESETS[0].prompt);
-  const [inputTokens, setInputTokens] = useState(TEST_PRESETS[0].inputTokens);
-  const [cachedTokens, setCachedTokens] = useState(TEST_PRESETS[0].cachedTokens);
-  const [outputTokens, setOutputTokens] = useState(TEST_PRESETS[0].outputTokens);
-  const [thinkingTokens, setThinkingTokens] = useState(TEST_PRESETS[0].thinkingTokens);
+  const [prompt, setPrompt] = useState(initialPreset.prompt);
+  const [inputTokens, setInputTokens] = useState(initialPreset.inputTokens);
+  const [cachedTokens, setCachedTokens] = useState(initialPreset.cachedTokens);
+  const [outputTokens, setOutputTokens] = useState(initialPreset.outputTokens);
+  const [thinkingTokens, setThinkingTokens] = useState(initialPreset.thinkingTokens);
 
   const [running, setRunning] = useState(false);
   const [burstStep, setBurstStep] = useState<string | null>(null);
@@ -240,7 +244,7 @@ export function useModelTest() {
           : (models.find((m) => m.tier === 'pro' || m.tier === 'frontier') ?? models[0]);
       if (target) {
         setSelectedModelId(target.modelId);
-        setParams({ q: target.modelId });
+        setParams({ item: target.modelId, q: undefined });
       }
     }
   }
@@ -374,7 +378,7 @@ export function useModelTest() {
 
   const selectModel = (modelId: string) => {
     setSelectedModelId(modelId);
-    setParams({ q: modelId });
+    setParams({ item: modelId, q: undefined });
   };
   const isSelf = currentCtx
     ? selfUser

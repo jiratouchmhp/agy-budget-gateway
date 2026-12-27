@@ -324,7 +324,7 @@ const PhoneStatus = (props: Parameters<typeof DaysLeftStatus>[0]) => (
 function PeopleLink({ count, params }: { count: number; params?: RouteParams }) {
   return (
     <Link
-      to={{ page: 'people', params }}
+      to={{ page: 'budgets', view: 'users', params }}
       className="relative rounded text-muted underline-offset-2 hover:text-plot hover:underline max-sm:before:absolute max-sm:before:-inset-y-3.5 max-sm:before:inset-x-0 max-sm:before:content-['']"
     >
       {pluralize(count, 'person', 'people')}

@@ -15,9 +15,10 @@ export type PageId =
   | 'adoption'
   | 'chargeback'
   | 'budgets'
-  | 'people'
   | 'models'
   | 'guardrails'
+  | 'organization'
+  | 'people'
   | 'access'
   | 'audit'
   | 'health'
@@ -43,10 +44,10 @@ export const PAGES: Record<PageId, PageSpec> = {
     label: 'Costs',
     views: [
       { id: 'overview', label: 'Overview' },
-      { id: 'people', label: 'People' },
+      { id: 'people', label: 'By person' },
+      { id: 'deep-dive', label: 'Sessions & attribution' },
       { id: 'requests', label: 'Requests' },
-      { id: 'tools', label: 'Tool calls' },
-      { id: 'deep-dive', label: 'Diagnostics' },
+      { id: 'tools', label: 'Tool & MCP logs' },
     ],
   },
   savings: {
@@ -59,30 +60,47 @@ export const PAGES: Record<PageId, PageSpec> = {
   adoption: {
     label: 'Adoption and value',
     views: [
-      { id: 'people', label: 'People' },
-      { id: 'tools', label: 'Tools and agents' },
+      { id: 'people', label: 'Engagement & ROI' },
+      { id: 'tools', label: 'Tools & agents' },
     ],
   },
-  chargeback: { label: 'Chargeback', views: [] },
+  chargeback: {
+    label: 'Chargeback',
+    views: [
+      { id: 'close', label: 'Monthly close' },
+      { id: 'contracts', label: 'Contracts & commitments' },
+      { id: 'history', label: 'History & digests' },
+    ],
+  },
   budgets: {
     label: 'Budgets',
     views: [
-      { id: 'allocations', label: 'Allocations & caps' },
-      { id: 'structure', label: 'Organization structure' },
+      { id: 'allocations', label: 'Pools & allowances' },
+      { id: 'users', label: 'User caps' },
+      { id: 'policies', label: 'Policies & thresholds' },
+      { id: 'requests', label: 'Top-up requests' },
     ],
   },
-  people: { label: 'People', views: [] },
   models: {
     label: 'Models',
     views: [
       { id: 'catalog', label: 'Catalog' },
-      { id: 'routing', label: 'Routing & fallbacks' },
       { id: 'garden', label: 'Model Garden MaaS' },
+      { id: 'routing', label: 'Routing & fallbacks' },
+      { id: 'analytics', label: 'Performance & usage' },
       { id: 'credentials', label: 'Provider keys' },
-      { id: 'test', label: 'Model test' },
     ],
   },
-  guardrails: { label: 'Guardrails', views: [] },
+  guardrails: {
+    label: 'Guardrails',
+    views: [
+      { id: 'protection', label: 'Prompt protection' },
+      { id: 'tools', label: 'Tools & rate limits' },
+      { id: 'simulator', label: 'Policy simulator' },
+    ],
+  },
+  organization: { label: 'Units & teams', views: [] },
+  people: { label: 'People', views: [] },
   access: {
     label: 'Identity and access',
     views: [
@@ -99,9 +117,8 @@ export const PAGES: Record<PageId, PageSpec> = {
     label: 'Audit log',
     views: [
       { id: 'security', label: 'Security findings' },
-      { id: 'alerts', label: 'Alerts' },
-      { id: 'requests', label: 'Budget requests' },
       { id: 'changes', label: 'Admin changes' },
+      { id: 'alerts', label: 'Alerts history' },
     ],
   },
   health: { label: 'System health', views: [] },
@@ -110,8 +127,7 @@ export const PAGES: Record<PageId, PageSpec> = {
     views: [
       { id: 'general', label: 'General' },
       { id: 'notifications', label: 'Notifications' },
-      { id: 'workstations', label: 'Workstations' },
-      { id: 'distribution', label: 'Extension' },
+      { id: 'workstations', label: 'Workstations & extension' },
       { id: 'data', label: 'Usage data' },
     ],
   },
@@ -127,7 +143,8 @@ export interface MenuGroup {
 export const MENU: readonly MenuGroup[] = [
   { label: null, pages: ['home', 'inbox'] },
   { label: 'FinOps', pages: ['costs', 'savings', 'adoption', 'chargeback'] },
-  { label: 'Governance', pages: ['budgets', 'people', 'models', 'guardrails'] },
+  { label: 'Governance', pages: ['budgets', 'models', 'guardrails'] },
+  { label: 'Organization', pages: ['organization', 'people'] },
   { label: 'Admin', pages: ['access', 'audit', 'health', 'settings'] },
 ];
 
@@ -419,10 +436,14 @@ export function translateOldAddress(search: string, hash = ''): Route | null {
     case 'analytics':
       return translateDashboard();
     case 'budgets':
-    case 'hierarchy':
+      if (sub === 'structure') return to('organization');
       if (sub === 'people') return to('people', null, people);
       if (sub === 'approvals') return to('inbox', null, { kind: 'request' });
       return to('budgets', null, pickParamsCI(byLower, ['status']));
+    case 'hierarchy':
+      if (sub === 'people') return to('people', null, people);
+      if (sub === 'approvals') return to('inbox', null, { kind: 'request' });
+      return to('organization');
     case 'people':
       return to('people', null, people);
     case 'topups':
@@ -430,14 +451,14 @@ export function translateOldAddress(search: string, hash = ''): Route | null {
       return to('inbox', null, { kind: 'request' });
     case 'gateway':
     case 'models':
-      if (sub === 'console') return to('models', 'test');
+      if (sub === 'console') return to('guardrails', 'simulator');
       if (sub === 'health') return to('health');
       if (sub === 'ops') return oldSettingsAddress(settingsTab || viewParam);
       if (viewParam === 'garden') return to('models', 'garden');
       return to('models', viewParam === 'vault' ? 'credentials' : null);
     case 'simulator':
     case 'console':
-      return to('models', 'test');
+      return to('guardrails', 'simulator');
     case 'health':
       return to('health');
     case 'ops':
@@ -482,9 +503,8 @@ function oldSettingsAddress(tab: string): Route {
       return normalizeRoute({ page: 'settings', view: 'general' });
     case 'workstation':
     case 'workstations':
-      return normalizeRoute({ page: 'settings', view: 'workstations' });
     case 'distribution':
-      return normalizeRoute({ page: 'settings', view: 'distribution' });
+      return normalizeRoute({ page: 'settings', view: 'workstations' });
     case 'telemetry':
     case 'notifications':
       return normalizeRoute({ page: 'settings', view: 'notifications' });
@@ -537,17 +557,26 @@ export interface AccessContext {
 export function allowedViews(page: PageId, ctx: AccessContext): PageView[] {
   const c = getRoleCapabilities(ctx.role);
   const isAdmin = ctx.role === 'org_admin' || ctx.role === 'bu_admin';
+  const auditor = ctx.role === 'security_auditor';
   const allow = (view: string): boolean => {
     switch (`${page}/${view}`) {
       case 'costs/requests':
       case 'costs/tools':
         return c.canViewFinopsAndToolAudit;
+      case 'budgets/policies':
+        return c.canManageSettingsAndGuardrails || c.canViewSettingsReadOnly;
+      case 'budgets/requests':
+        return !auditor;
       case 'models/garden':
         return isAdmin;
       case 'models/credentials':
         return c.canManageModelsAndVault && ctx.modelGardenMaasOnly !== true;
-      case 'models/test':
-        return c.canUseGatewaySimulator && ctx.canTestModels;
+      case 'guardrails/protection':
+        return c.canManageSettingsAndGuardrails || c.canViewSettingsReadOnly || auditor;
+      case 'guardrails/tools':
+        return c.canManageSettingsAndGuardrails || c.canViewSettingsReadOnly;
+      case 'guardrails/simulator':
+        return (c.canUseGatewaySimulator || auditor) && ctx.canTestModels;
       case 'access/sources':
         return c.canManageIdentityAndSync || c.canViewIdentityReadOnly;
       case 'access/roles':
@@ -563,13 +592,13 @@ export function allowedViews(page: PageId, ctx: AccessContext): PageView[] {
       case 'access/tokens':
         return isAdmin;
       case 'access/reviews':
-        return isAdmin || ctx.role === 'security_auditor';
+        return isAdmin || auditor;
       case 'audit/security':
         return c.canViewSocPromptAudit;
-      case 'audit/requests':
-        return ctx.role !== 'security_auditor';
       case 'audit/changes':
         return c.canViewAdminAudit;
+      case 'audit/alerts':
+        return true;
       default:
         return true;
     }
@@ -587,10 +616,12 @@ export function canOpenPage(page: PageId, ctx: AccessContext): boolean {
     case 'adoption':
     case 'chargeback':
     case 'budgets':
+    case 'organization':
     case 'people':
     case 'models':
       return !auditor;
     case 'guardrails':
+      return allowedViews('guardrails', ctx).length > 0;
     case 'settings':
       return c.canManageSettingsAndGuardrails || c.canViewSettingsReadOnly;
     case 'health':

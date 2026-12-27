@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChargebackReportResponse, Focus12Record, HierarchyTreeResponse, SeriesResponse } from '@agy/shared';
-import { ArrowLeftRight, ChevronRight, Download, ReceiptText } from 'lucide-react';
+import { ArrowRight, ChevronRight, Download, ReceiptText } from 'lucide-react';
 import { getSeries } from '../../api/series';
 import { Link } from '../../router';
 import { cn } from '../../utils/cn';
@@ -212,7 +212,7 @@ export function StatementCard({
   report,
   finished,
   mayAdjust,
-  onRebalance,
+  canRebalance = false,
   downloadHref,
   series,
   tree,
@@ -223,8 +223,8 @@ export function StatementCard({
   report: ChargebackReportResponse;
   finished: boolean;
   mayAdjust: boolean;
-  /** Left out when there is nothing to move, or no right to. */
-  onRebalance?: () => void;
+  /** When true, surfaces a direct link to rebalance budgets in `/budgets`. */
+  canRebalance?: boolean;
   downloadHref?: string;
   series?: SeriesResponse | null;
   tree?: HierarchyTreeResponse | null;
@@ -356,11 +356,11 @@ export function StatementCard({
       info={`Billing dates use ${report.timezone}. Top-ups reflect approved temporary increases this month. Select a row to inspect teams and models.`}
       action={
         <span className="flex flex-wrap items-center gap-2">
-          {onRebalance ? (
-            <button type="button" data-testid="btn-open-rebalance-modal" onClick={onRebalance} className="ledger-btn-secondary ledger-btn-sm">
-              <ArrowLeftRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Rebalance budget
-            </button>
+          {canRebalance ? (
+            <Link to={{ page: 'budgets' }} data-testid="link-rebalance-in-budgets" className="ledger-btn-secondary ledger-btn-sm">
+              Rebalance in Budgets
+              <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </Link>
           ) : null}
           {downloadHref && rows.length > 0 ? (
             <a href={downloadHref} download className="ledger-btn-secondary ledger-btn-sm">
@@ -373,7 +373,17 @@ export function StatementCard({
       testId="cost-center-bva-table"
     >
       {rows.length === 0 ? (
-        <EmptyArt size="sm" scene="list" title="No cost centers yet" detail="Add cost center codes in Budgets." />
+        <EmptyArt
+          size="sm"
+          scene="list"
+          title="No cost centers yet"
+          detail="Add cost center codes to business units in Units & teams."
+          action={
+            <Link to={{ page: 'organization' }} className="ledger-btn-secondary ledger-btn-sm">
+              Add cost center codes
+            </Link>
+          }
+        />
       ) : (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-line px-4 py-3">
@@ -545,7 +555,7 @@ export function StatementCard({
                         <td>{status(r, spent)}</td>
                         {mayAdjust ? (
                           <td className="text-right" onClick={(e) => e.stopPropagation()}>
-                            <Link to={{ page: 'budgets' }} className={linkClass}>
+                            <Link to={{ page: 'organization' }} className={linkClass}>
                               Manage
                             </Link>
                           </td>
@@ -605,7 +615,9 @@ export function StatementCard({
                                     })}
                                     {teams.length > 8 ? (
                                       <li className="px-3 py-2 text-caption text-muted">
-                                        +{teams.length - 8} more teams in Budgets
+                                        <Link to={{ page: 'organization' }} className={linkClass}>
+                                          +{teams.length - 8} more teams in Units &amp; teams
+                                        </Link>
                                       </li>
                                     ) : null}
                                   </ul>

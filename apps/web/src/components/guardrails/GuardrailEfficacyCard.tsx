@@ -16,6 +16,8 @@ import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
 import { ColumnChart, formatCount } from '../viz';
 
+export type GuardrailEfficacyMode = 'all' | 'budget' | 'safety';
+
 export interface ScopeActionMatrix {
   scopes: string[];
   labels: string[];
@@ -187,21 +189,51 @@ export function describeGuardrailEfficacy(
   return `${parts.join('; ')}.`;
 }
 
+function describeBudgetEfficacy(gov: DeepDiveGovernanceResponse): string {
+  const { downgradeCount, blockCount, estimatedDowngradeSavingsUsd } = gov.summary;
+  const interventions = downgradeCount + blockCount;
+  if (interventions === 0) {
+    return 'No budget downgrades or hard stops were triggered in the last 30 days.';
+  }
+  if (downgradeCount > 0) {
+    const share = Math.round((downgradeCount / interventions) * 100);
+    const saved =
+      estimatedDowngradeSavingsUsd > 0
+        ? `, saving **${formatDisplayCurrency(estimatedDowngradeSavingsUsd)}**`
+        : '';
+    return `**${downgradeCount.toLocaleString('en-US')}** downgrades (${share}% of cap interventions) kept users working without a hard stop${saved}.`;
+  }
+  return `**${blockCount.toLocaleString('en-US')}** requests were blocked at configured budget caps in the last 30 days.`;
+}
+
+function describeSafetyEfficacy(armor: ModelArmorEfficacySummary, protectionOff: boolean): string {
+  if (protectionOff) return 'Prompt protection is disabled; prompts are not screened before reaching models.';
+  if (armor.totalChecked === 0) return 'No screened prompts recorded in the last 30 days.';
+  const caught = armor.maskedCount + armor.blockedCount;
+  if (caught === 0) {
+    return `All **${formatCount(armor.totalChecked)}** screened prompts passed with zero blocks or masked items.`;
+  }
+  return `**${formatCount(caught)}** of **${formatCount(armor.totalChecked)}** prompts flagged (**${formatCount(armor.maskedCount)}** masked, **${formatCount(armor.blockedCount)}** blocked).`;
+}
+
 export function GuardrailEfficacyCard({
   protectionOff,
   refreshKey = 0,
+  mode = 'all',
 }: {
   protectionOff: boolean;
   refreshKey?: number;
+  mode?: GuardrailEfficacyMode;
 }) {
   const { can, capabilities, role } = useSession();
   const canViewGovernance =
     role !== 'developer' &&
     (can.canViewOrgAndFinops || (!role && capabilities.authMode === 'dev_open'));
   const canViewTools =
+    mode === 'all' &&
     role !== 'developer' &&
     (can.canViewFinopsAndToolAudit || (!role && capabilities.authMode === 'dev_open'));
-  const canViewFindings = can.canViewSocPromptAudit;
+  const canViewFindings = mode !== 'budget' && can.canViewSocPromptAudit;
 
   const [gov, setGov] = useState<DeepDiveGovernanceResponse | null>(null);
   const [tools, setTools] = useState<ToolDeepDiveDiagnosticsResponse | null>(null);
@@ -211,7 +243,7 @@ export function GuardrailEfficacyCard({
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
-      if (!canViewGovernance) {
+      if (!canViewGovernance && !canViewFindings) {
         setLoading(false);
         return;
       }
@@ -219,7 +251,12 @@ export function GuardrailEfficacyCard({
       setError(null);
       try {
         const [govRes, toolsRes, findingsRes] = await Promise.all([
-          getDeepDiveGovernance({ range: '30d' }, { signal }),
+          canViewGovernance
+            ? getDeepDiveGovernance({ range: '30d' }, { signal }).catch((err) => {
+                if (mode === 'safety') return null;
+                throw err;
+              })
+            : Promise.resolve(null),
           canViewTools
             ? getToolDeepDiveDiagnostics({ range: '30d' }, { signal }).catch(() => null)
             : Promise.resolve(null),
@@ -241,7 +278,7 @@ export function GuardrailEfficacyCard({
         if (!signal?.aborted) setLoading(false);
       }
     },
-    [canViewGovernance, canViewTools, canViewFindings],
+    [canViewGovernance, canViewTools, canViewFindings, mode],
   );
 
   useEffect(() => {
@@ -253,9 +290,97 @@ export function GuardrailEfficacyCard({
   const matrix = useMemo(() => (gov ? buildScopeActionMatrix(gov.scopeActions) : null), [gov]);
   const deniedTools = useMemo(() => summarizeDeniedTools(tools), [tools]);
   const armor = useMemo(
-    () => (gov ? summarizeModelArmorEfficacy(findings, gov.summary.totalRequests) : null),
+    () => summarizeModelArmorEfficacy(findings, gov?.summary.totalRequests ?? 0),
     [gov, findings],
   );
+
+  // Safety-only mode: clean 30-day Model Armor Verdicts SplitBar without duplicating the daily findings chart.
+  if (mode === 'safety') {
+    if (!canViewFindings) return null;
+    return (
+      <Card
+        span={12}
+        icon={ShieldCheck}
+        tone={protectionOff ? 'bad' : armor.blockedCount > 0 ? 'warn' : 'good'}
+        title="Model Armor verdicts"
+        finding={!loading ? describeSafetyEfficacy(armor, protectionOff) : null}
+        info="Share of screened prompts over the last 30 days that passed cleanly, had sensitive data masked, or were blocked before reaching a model."
+        testId="efficacy-model-armor-breakdown"
+        action={<Chip tone="plain">Last 30 days</Chip>}
+      >
+        {loading && !findings ? (
+          <Skeleton className="h-[112px] rounded-xl" />
+        ) : protectionOff ? (
+          <p className="text-small text-muted">
+            Prompt protection is disabled; prompts are not screened before reaching models.
+          </p>
+        ) : armor.totalChecked === 0 ? (
+          <p className="text-small text-muted">
+            No screened prompts recorded in the last 30 days.
+          </p>
+        ) : (
+          <div className="space-y-3.5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
+                <p className="text-caption text-muted">Prompts screened</p>
+                <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
+                  {formatCount(armor.totalChecked)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
+                <p className="text-caption text-muted">Sensitive data masked</p>
+                <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
+                  {formatCount(armor.maskedCount)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-caption text-muted">Blocked before model</p>
+                  <Chip tone={armor.blockedCount > 0 ? 'bad' : 'good'}>{armor.caughtPct.toFixed(1)}% flagged</Chip>
+                </div>
+                <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
+                  {formatCount(armor.blockedCount)}
+                </p>
+              </div>
+            </div>
+            <SplitBar
+              label="Model Armor verdicts"
+              parts={[
+                {
+                  id: 'masked',
+                  label: 'Masked',
+                  value: armor.maskedCount,
+                  color: 'var(--viz-3)',
+                  display: formatCount(armor.maskedCount),
+                },
+                {
+                  id: 'blocked',
+                  label: 'Blocked',
+                  value: armor.blockedCount,
+                  color: 'var(--bad-fill)',
+                  display: formatCount(armor.blockedCount),
+                },
+                {
+                  id: 'passed',
+                  label: 'Passed',
+                  value: armor.passedCount,
+                  color: 'var(--good-fill)',
+                  display: formatCount(armor.passedCount),
+                },
+              ]}
+            />
+            <Legend
+              items={[
+                { label: 'Masked', color: 'var(--viz-3)', display: formatCount(armor.maskedCount) },
+                { label: 'Blocked', color: 'var(--bad-fill)', display: formatCount(armor.blockedCount) },
+                { label: 'Passed', color: 'var(--good-fill)', display: formatCount(armor.passedCount) },
+              ]}
+            />
+          </div>
+        )}
+      </Card>
+    );
+  }
 
   if (!canViewGovernance) return null;
 
@@ -276,6 +401,138 @@ export function GuardrailEfficacyCard({
           : []),
       ]
     : [];
+
+  // Budget-only mode: Triggered scope by budget action (Downgrades & Hard stops, 30d).
+  if (mode === 'budget') {
+    return (
+      <Card
+        span={12}
+        icon={ShieldCheck}
+        tone="blue"
+        title="Triggered scope by budget action"
+        finding={gov ? describeBudgetEfficacy(gov) : null}
+        info="Shows which budget tier triggered automatic downgrades or hard stops over the last 30 days of live gateway traffic."
+        testId="guardrail-efficacy-card"
+        action={<Chip tone="plain">Last 30 days</Chip>}
+      >
+        {error && !gov ? (
+          <LoadError what="Budget enforcement efficacy" detail={error} onRetry={() => void load()} />
+        ) : loading && !gov ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <Skeleton className="h-[88px] rounded-xl" />
+              <Skeleton className="h-[88px] rounded-xl" />
+              <Skeleton className="h-[88px] rounded-xl" />
+            </div>
+            <Skeleton className="h-[220px] rounded-xl" />
+          </div>
+        ) : gov && matrix ? (
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-3" data-testid="efficacy-kpi-downgrades">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium whitespace-nowrap text-mid">
+                    <ArrowRightLeft className="size-3.5 shrink-0 text-hot" strokeWidth={1.75} aria-hidden="true" />
+                    Downgrades
+                  </span>
+                  {preventPct !== null ? (
+                    <Chip tone={preventPct >= 60 ? 'good' : 'warn'} className="shrink-0 whitespace-nowrap">
+                      {preventPct}% saved
+                    </Chip>
+                  ) : null}
+                </div>
+                <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
+                  {gov.summary.downgradeCount.toLocaleString('en-US')}
+                </p>
+                <p className="mt-0.5 text-caption text-muted">
+                  {gov.summary.estimatedDowngradeSavingsUsd > 0
+                    ? `Est. ${formatDisplayCurrency(gov.summary.estimatedDowngradeSavingsUsd)} saved vs requested model`
+                    : `${gov.summary.downgradeRatePct.toFixed(1)}% of ${formatCount(gov.summary.totalRequests)} requests`}
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-3" data-testid="efficacy-kpi-blocks">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium whitespace-nowrap text-mid">
+                    <OctagonX className="size-3.5 shrink-0 text-bad" strokeWidth={1.75} aria-hidden="true" />
+                    Hard stops
+                  </span>
+                  <Chip tone={gov.summary.blockCount > 0 ? 'bad' : 'good'} className="shrink-0 whitespace-nowrap">
+                    {gov.summary.blockRatePct.toFixed(1)}%
+                  </Chip>
+                </div>
+                <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
+                  {gov.summary.blockCount.toLocaleString('en-US')}
+                </p>
+                <p className="mt-0.5 text-caption text-muted">
+                  of {formatCount(gov.summary.totalRequests)} evaluated requests
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-3" data-testid="efficacy-kpi-events">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium whitespace-nowrap text-mid">
+                    <ShieldCheck className="size-3.5 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                    Enforcement events
+                  </span>
+                  <Chip tone="blue" className="shrink-0 whitespace-nowrap">
+                    {matrix.scopes.length} {matrix.scopes.length === 1 ? 'tier' : 'tiers'}
+                  </Chip>
+                </div>
+                <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
+                  {formatCount(matrix.totalEnforced)}
+                </p>
+                <p className="mt-0.5 text-caption text-muted">
+                  {gov.summary.longContextRequests > 0
+                    ? `${formatCount(gov.summary.longContextRequests)} long-context calls (${formatDisplayCurrency(gov.summary.longContextSurchargeUsd)} surcharge)`
+                    : 'Across personal, team, unit, and org caps'}
+                </p>
+              </div>
+            </div>
+
+            <div data-testid="efficacy-scope-actions-chart">
+              {matrix.scopes.length === 0 || scopeSeries.length === 0 ? (
+                <div className="rounded-xl border border-line bg-paper/40 py-6">
+                  <EmptyArt
+                    size="sm"
+                    scene="done"
+                    title="No budget limits triggered"
+                    detail="Every request over the last 30 days stayed under configured caps."
+                  />
+                </div>
+              ) : (
+                <ColumnChart
+                  stacked
+                  label="Triggered scope by budget action"
+                  height={224}
+                  x={matrix.labels}
+                  series={scopeSeries}
+                  format={formatCount}
+                  header={
+                    <Legend
+                      items={scopeSeries.map((s) => ({
+                        label: s.label,
+                        color: s.color,
+                        display: formatCount(s.values.reduce((a, b) => a + b, 0)),
+                      }))}
+                    />
+                  }
+                  table={{
+                    columns: ['Triggered scope', ...scopeSeries.map((s) => s.label), 'Total'],
+                    rows: matrix.labels.map((label, i) => [
+                      label,
+                      ...scopeSeries.map((s) => formatCount(s.values[i] ?? 0)),
+                      formatCount(scopeSeries.reduce((sum, s) => sum + (s.values[i] ?? 0), 0)),
+                    ]),
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        ) : null}
+      </Card>
+    );
+  }
 
   return (
     <Card
@@ -300,7 +557,7 @@ export function GuardrailEfficacyCard({
           </div>
           <Skeleton className="h-[220px] rounded-xl" />
         </div>
-      ) : gov && matrix && armor ? (
+      ) : gov && matrix ? (
         <div className="space-y-5">
           {/* 4-KPI efficacy summary strip */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">

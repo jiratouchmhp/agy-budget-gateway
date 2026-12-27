@@ -24,13 +24,13 @@ export const ROLE_SUMMARIES: Record<UserRole, string> = {
   bu_admin:
     'Manages teams, users, spending limits, budget requests, and audit logs within their own business unit. Views models, settings, and SSO read-only.',
   team_manager:
-    'Views team spend, edits member spending limits (except their own), approves team budget requests, and manages team devices and keys.',
+    'Views team spend, edits member spending limits (except their own), approves team budget requests, and manages enrolled team devices.',
   finops_viewer:
     'Views organization-wide spend, savings, chargeback, request metadata, and system health. Cannot change settings or view prompt contents.',
   security_auditor:
     'Views security findings (with case review), request metadata, admin changes, roles, and system health across the organization. Cannot change budgets or access.',
   developer:
-    'Views personal usage, manages own devices and personal keys, browses available models, and requests budget top-ups.',
+    'Views personal usage, connects own editor devices via the extension, browses available models, and requests budget top-ups.',
 };
 
 export const ROLE_SCOPES: Record<UserRole, string> = {
@@ -66,7 +66,7 @@ export const SEPARATION_RULES: Record<string, { title: string; description: stri
   security_auditor_read_only_separation: {
     title: 'Read-only auditor separation',
     description:
-      'Security auditors can inspect security findings, update case status, and read request and admin audit logs across the organization, but cannot modify budgets, users, models, SSO settings, keys, devices, or budget decisions.',
+      'Security auditors can inspect security findings, update case status, run prompt-protection simulations, and read request and admin audit logs across the organization, but cannot modify budgets, users, models, SSO settings, devices, or budget decisions.',
   },
 };
 
@@ -172,8 +172,8 @@ export const PERMISSIONS: Permission[] = [
   },
   {
     id: 'models_vault',
-    label: 'Models and provider keys',
-    description: 'Add models, edit token prices, and manage external provider credentials.',
+    label: 'Models and routing governance',
+    description: 'Enable models from Model Garden, edit token pricing, and configure fallback routing.',
     resolve: (e) => {
       if (e.canManageModelsAndVault) return { level: 'full', label: 'All' };
       if (e.canViewModels) return { level: 'readonly', label: 'Read' };
@@ -182,8 +182,8 @@ export const PERMISSIONS: Permission[] = [
   },
   {
     id: 'test_and_health',
-    label: 'Model testing and system health',
-    description: 'Send test prompts through the gateway and inspect infrastructure health.',
+    label: 'Policy simulator and system health',
+    description: 'Run policy and prompt-protection simulations and inspect platform health.',
     resolve: (e) => {
       if (e.canUseGatewaySimulator && e.canViewSystemHealth) {
         return { level: 'full', label: 'Both' };
@@ -215,8 +215,8 @@ export const PERMISSIONS: Permission[] = [
   },
   {
     id: 'devices_keys',
-    label: 'Devices and static keys',
-    description: 'Inspect and revoke enrolled devices and static API keys.',
+    label: 'Enrolled devices',
+    description: 'Inspect and revoke enrolled editor devices using short-lived extension tokens.',
     resolve: (e) => {
       if (!e.canManageDevicesAndKeys) return { level: 'none', label: 'None' };
       if (e.role === 'org_admin') return { level: 'full', label: 'All' };

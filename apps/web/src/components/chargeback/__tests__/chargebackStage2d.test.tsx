@@ -8,9 +8,18 @@ import type {
 } from '@agy/shared';
 
 vi.mock('../../../router', () => ({
-  Link: ({ children, className }: { children?: ReactNode; className?: string }) =>
-    createElement('a', { className, href: '#' }, children),
+  Link: ({ children, className, to, ...rest }: { children?: ReactNode; className?: string; to?: { page?: string; view?: string }; [k: string]: unknown }) =>
+    createElement(
+      'a',
+      {
+        ...rest,
+        className,
+        href: to?.page ? `/${to.page}${to.view ? `/${to.view}` : ''}` : '#',
+      },
+      children,
+    ),
 }));
+import { PAGES } from '../../../routes';
 import type { EnrichedCommitmentPool, ListCommitmentsResponse } from '../../../api/client';
 import { buildMonthlyChargebackHistory } from '../ChargebackHistoryCard';
 import {
@@ -408,6 +417,7 @@ describe('StatementCard search, sorting, and constituent teams/models drill-down
         report: sampleReport,
         finished: false,
         mayAdjust: true,
+        canRebalance: true,
         series,
       }),
     );
@@ -415,5 +425,10 @@ describe('StatementCard search, sorting, and constituent teams/models drill-down
     expect(html).toContain('statement-expand-CC-100');
     expect(html).toContain('Projected month-end');
     expect(html).toContain('Variance');
+    expect(html).toContain('Rebalance in Budgets');
+    expect(html).toContain('href="/budgets"');
+    expect(html).toContain('href="/organization"');
+    expect(html).not.toContain('btn-open-rebalance-modal');
+    expect(PAGES.chargeback.views.map((v) => v.id)).toEqual(['close', 'contracts', 'history']);
   });
 });

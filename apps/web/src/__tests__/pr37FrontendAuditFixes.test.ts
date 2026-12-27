@@ -96,8 +96,11 @@ describe('PR37 RBAC mount-race elimination & role-gating', () => {
       resolveActiveView(normalizeRoute({ page: 'access' }), allowedViews('access', auditorCtx)),
     ).toBe('roles');
     expect(
-      resolveActiveView(normalizeRoute({ page: 'audit', view: 'requests' }), allowedViews('audit', auditorCtx)),
+      resolveActiveView(normalizeRoute({ page: 'audit' }), allowedViews('audit', auditorCtx)),
     ).toBe('security');
+    expect(
+      resolveActiveView(normalizeRoute({ page: 'guardrails', view: 'tools' }), allowedViews('guardrails', auditorCtx)),
+    ).toBe('protection');
   });
 
   it('enforces role hierarchy on device and key revoke buttons', () => {

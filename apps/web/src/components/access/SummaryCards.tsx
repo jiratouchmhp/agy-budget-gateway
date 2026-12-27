@@ -1,13 +1,11 @@
 import type { AccessSummary } from '@agy/shared';
-import { describeExtraAccess, describeKeyExpiry } from '@agy/shared';
-import { Clock, Laptop, Users } from 'lucide-react';
+import { describeKeyExpiry } from '@agy/shared';
+import { Clock, Laptop } from 'lucide-react';
 import { Link } from '../../router';
 import { type RouteInput } from '../../routes';
-import { formatRoleLabel } from '../../utils/format';
 import { Legend } from '../ui/Bars';
 import { Card } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
-import { FaceStack } from '../ui/Face';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { ColumnChart, DonutChart, formatCount } from '../viz';
 import type { AccessSummaryState } from './useAccessSummary';
@@ -33,71 +31,8 @@ export function systemParts(rows: AccessSummary['devicesByOs']) {
   return [...parts.values()].sort((a, b) => rank(a.label) - rank(b.label));
 }
 
-const REACH: Partial<Record<AccessSummary['roles'][number]['role'], string>> = {
-  org_admin: 'Organization',
-  bu_admin: 'Own business unit',
-  team_manager: 'Own team',
-  finops_viewer: 'Costs (read-only)',
-  security_auditor: 'Audit (read-only)',
-};
-
-export function ExtraAccessCard({ summary, span }: { summary: AccessSummaryState; span: 5 | 12 }) {
-  const roles = summary.data?.roles ?? [];
-  const everyone = roles.reduce((n, r) => n + r.count, 0);
-  const more = roles.filter((r) => r.role !== 'developer' && r.count > 0);
-  return (
-    <Card
-      span={span}
-      wide
-      icon={Users}
-      title="Elevated roles"
-      finding={summary.data ? describeExtraAccess(roles) : null}
-      testId="access-more-card"
-    >
-      {summary.error ? (
-        <LoadError what="Roles" detail={summary.error} onRetry={summary.reload} />
-      ) : !summary.data ? (
-        <Skeleton className="h-[260px] w-full" />
-      ) : more.length === 0 ? (
-        <EmptyArt size="sm" scene="done" title="No elevated roles assigned" />
-      ) : (
-        <>
-          <ul className="-my-2 divide-y divide-line">
-            {more.map((r) => (
-              <li key={r.role}>
-                <Link
-                  to={{ page: 'people', params: { role: r.role } }}
-                  className="-mx-2 flex items-center justify-between gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-row-hover"
-                >
-                  <span className="min-w-0">
-                    <span className="block text-body font-semibold text-secondary-ink">{formatRoleLabel(r.role)}</span>
-                    <span className="block text-small text-mid">{REACH[r.role]}</span>
-                  </span>
-                  <FaceStack people={r.people.map((p) => ({ name: p.displayName }))} total={r.count} max={4} size={30} />
-                </Link>
-              </li>
-            ))}
-          </ul>
-          {everyone === 1 ? (
-            <EmptyArt
-              size="sm"
-              scene="list"
-              title="Only one active user"
-              action={
-                <Link to={{ page: 'people' }} className="ledger-btn-secondary">
-                  Add people
-                </Link>
-              }
-            />
-          ) : null}
-        </>
-      )}
-    </Card>
-  );
-}
-
 const CONNECT_IDE_ROUTE: RouteInput = {
-  page: 'me',
+  page: 'connect',
   params: { connect: 'ide' },
 };
 

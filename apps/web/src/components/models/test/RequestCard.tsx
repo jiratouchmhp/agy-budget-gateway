@@ -20,7 +20,15 @@ const TOKENS = [
 const compactTokenCount = (n: number) => formatTokens(n).replace(/\.0([KMB])$/, '$1');
 
 /** Who asks, which model, and the prompt. */
-export function RequestCard({ test, person }: { test: ModelTestState; person: TestPerson }) {
+export function RequestCard({
+  test,
+  person,
+  isAuditor = false,
+}: {
+  test: ModelTestState;
+  person: TestPerson;
+  isAuditor?: boolean;
+}) {
   const { isLiveGateway, model, models, running, burstStep, tokens } = test;
   const [showTokens, setShowTokens] = useState(false);
   const cheaper = model?.downgradeTargetModelId ? modelDisplayName(models, model.downgradeTargetModelId) : null;
@@ -30,11 +38,11 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
       span={5}
       wide
       icon={Send}
-      title="Test request"
+      title="Policy simulator"
       info={
         isLiveGateway
-          ? 'The live gateway is connected. Test requests count toward the selected user’s budget and incur upstream provider charges.'
-          : 'No live gateway connected. Runs against local budget policies without calling an upstream provider.'
+          ? 'The live gateway is connected. Simulated requests evaluate prompt protection, budget thresholds, and model routing against live policies.'
+          : 'No live gateway connected. Evaluates prompt protection, budget thresholds, and model routing locally without calling an upstream provider.'
       }
       action={
         <span data-testid="model-test-mode-notice">
@@ -66,6 +74,11 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
           <p className="mt-1 text-caption text-muted">
             {person.team.name}, {person.bu.name}
           </p>
+          {isAuditor ? (
+            <p className="mt-1.5 text-caption text-muted">
+              Security auditor mode: test data masking and prompt screening rules. Budget overrides remain disabled.
+            </p>
+          ) : null}
           {test.isOther ? (
             <div role="alert" data-testid="simulator-impersonation-notice" className="anim-fade mt-2.5 rounded-xl bg-warn-soft px-3 py-2 text-small text-warn">
               Counts toward the budgets of <b className="font-semibold">{person.user.displayName}</b> and is recorded in Admin changes.

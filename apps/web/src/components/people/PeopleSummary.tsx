@@ -1,27 +1,21 @@
 import { useEffect, useState } from 'react';
 import {
   describePeopleNeedingALook,
-  describePeopleSpread,
   resolvePersonBudgetStatus,
   type PaginatedUsersResponse,
-  type PeopleSpread,
   type ScopeType,
 } from '@agy/shared';
-import { Gauge, UserPlus, Users } from 'lucide-react';
+import { Gauge, UserPlus } from 'lucide-react';
 import { getPaginatedUsers } from '../../api/client';
-import { getSeries } from '../../api/series';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { usedPercent, type DirectoryPerson } from '../budgets/budgetsUtils';
 import { capColor } from '../ui/Bars';
 import { Card } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
-import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
-import { DonutChart, PeopleDots, formatMoney, formatPercentWhole } from '../viz';
-import { describeSpendRange, spendPresets, writeSpendRange, type SpendRange } from './peopleFilters';
+import { DonutChart, formatPercentWhole } from '../viz';
 
-const CHART_HEIGHT = 184;
 const STATUS_WORDS = { healthy: 'On track', alert: 'Near limit', downgraded: 'Downgraded', blocked: 'Limit reached' } as const;
 
 /** Loads one thing for a card, and lets the card show its own error. */
@@ -80,7 +74,7 @@ function CapRing({ person, onSelect }: { person: DirectoryPerson; onSelect: (per
   );
 }
 
-function NeedsALookCard({ scope, version, onSelect, onSeeAll, connectLink }: { scope: PeopleScope; version: number; onSelect: (person: DirectoryPerson) => void; onSeeAll: () => void; connectLink: boolean }) {
+export function NeedsALookCard({ scope, version, onSelect, onSeeAll, connectLink }: { scope: PeopleScope; version: number; onSelect: (person: DirectoryPerson) => void; onSeeAll: () => void; connectLink: boolean }) {
   const { capabilities: c } = useSession();
   const { data, error, retry } = useLoaded<PaginatedUsersResponse>(
     (signal) => getPaginatedUsers({ buId: scope.buId, teamId: scope.teamId, userStatus: 'active', sortBy: 'utilization_desc', page: 1, pageSize: 4 }, { signal }),
@@ -166,113 +160,5 @@ function NeedsALookCard({ scope, version, onSelect, onSeeAll, connectLink }: { s
         </div>
       )}
     </Card>
-  );
-}
-
-/** Which groups of dots a range covers, so the chart shows what the list is filtered by. */
-function binsInRange(bins: PeopleSpread['bins'], range: SpendRange | null): [number, number] | null {
-  if (!range) return null;
-  const inside = bins.flatMap((b, i) => {
-    const middle = Math.sqrt(Math.max(b.fromUsd, 1e-9) * b.toUsd);
-    return middle >= (range.fromUsd ?? 0) && middle < (range.toUsd ?? Infinity) ? [i] : [];
-  });
-  return inside.length > 0 ? [inside[0], inside[inside.length - 1]] : null;
-}
-
-function SpreadCard({ scope, version, range, onRange }: { scope: PeopleScope; version: number; range: SpendRange | null; onRange: (range: SpendRange | null) => void }) {
-  const { data, error, retry } = useLoaded(
-    (signal) => getSeries(['people_spread'], { range: 'mtd', scopeType: scope.scopeType, scopeId: scope.scopeId }, signal).then((r) => r.peopleSpread ?? null),
-    `${scope.scopeType}:${scope.scopeId}:${version}`,
-  );
-  const bins = data?.bins ?? [];
-  const presets = data ? spendPresets(data.medianUsd, data.activeCount) : [];
-  const chosen = range ? writeSpendRange(range) : 'all';
-  const finding = data ? describePeopleSpread(data) : null;
-  return (
-    <Card
-      span={7}
-      wide
-      icon={Users}
-      title="Monthly spend distribution"
-      finding={
-        data && data.activeCount <= 1
-          ? data.activeCount === 1
-            ? '1 active user this month.'
-            : null
-          : finding || 'Spend distribution across active users this month.'
-      }
-      info="Each dot represents an active user this month; larger dots indicate the highest spenders. Select a cluster or range to filter the directory below."
-      testId="people-spread"
-    >
-      {error ? (
-        <LoadError what="Spend by user" detail={error} onRetry={retry} />
-      ) : !data ? (
-        <Skeleton className="h-[232px] w-full" />
-      ) : data.activeCount === 0 ? (
-        <EmptyArt size="sm" title="No active spend this month" detail="Spend distribution appears once users record activity." />
-      ) : data.activeCount === 1 && data.top.length === 1 ? (
-        <div className="my-auto flex flex-wrap items-center justify-between gap-4 rounded-xl bg-well/60 px-4 py-4">
-          <div className="min-w-0">
-            <p className="text-small font-semibold text-ink">{data.top[0].displayName}</p>
-            <p className="text-caption text-muted">Spend distribution appears once at least two users record activity.</p>
-          </div>
-          <p className="font-mono-tabular text-title font-semibold text-secondary-ink">{formatMoney(data.top[0].spendUsd)}</p>
-        </div>
-      ) : (
-        <PeopleDots
-          label="Users by spend this month"
-          height={CHART_HEIGHT}
-          bins={bins}
-          top={data.top}
-          selected={binsInRange(bins, range)}
-          onSelect={(bin, i) => {
-            // The last group is open at the top, so the highest spender is always in it.
-            const next: SpendRange = { fromUsd: bin.fromUsd, toUsd: i === bins.length - 1 ? null : bin.toUsd };
-            onRange(chosen === writeSpendRange(next) ? null : next);
-          }}
-          header={
-            presets.length > 0 ? (
-              <Segmented
-                label="Filter by spend this month"
-                testId="people-spend-presets"
-                value={chosen}
-                onChange={(id) => onRange(presets.find((p) => writeSpendRange(p) === id) ?? null)}
-                options={[{ id: 'all', label: 'All' }, ...presets.map((p) => ({ id: writeSpendRange(p), label: describeSpendRange(p) }))]}
-              />
-            ) : undefined
-          }
-          table={{
-            columns: ['Spend this month', 'Users'],
-            rows: bins.filter((b) => b.count > 0).map((b) => [`${formatMoney(b.fromUsd)} to ${formatMoney(b.toUsd)}`, b.count]),
-          }}
-        />
-      )}
-    </Card>
-  );
-}
-
-/** Who is close to a cap, and how spend is spread over everyone. */
-export function PeopleSummary({
-  scope,
-  version,
-  range,
-  onRange,
-  onSelectPerson,
-  onSeeClosest,
-  canConnect,
-}: {
-  scope: PeopleScope;
-  version: number;
-  range: SpendRange | null;
-  onRange: (range: SpendRange | null) => void;
-  onSelectPerson: (person: DirectoryPerson) => void;
-  onSeeClosest: () => void;
-  canConnect: boolean;
-}) {
-  return (
-    <>
-      <NeedsALookCard scope={scope} version={version} onSelect={onSelectPerson} onSeeAll={onSeeClosest} connectLink={canConnect} />
-      <SpreadCard scope={scope} version={version} range={range} onRange={onRange} />
-    </>
   );
 }

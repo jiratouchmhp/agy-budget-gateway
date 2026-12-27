@@ -1,7 +1,7 @@
 import { Check, Clock3, Flag } from 'lucide-react';
 import type { HomeSummaryResponse } from '@agy/shared';
 import { Link } from '../../router';
-import { canOpenPage, type RouteInput } from '../../routes';
+import { allowedViews, canOpenPage, type RouteInput } from '../../routes';
 import { useSession, type Session } from '../../session';
 import { cn } from '../../utils/cn';
 import { Card } from '../ui/Card';
@@ -27,8 +27,10 @@ export const isNewInstallation = (home: HomeSummaryResponse) =>
 
 export function setupSteps(session: Session, requests: number): SetupStepItem[] {
   const { capabilities: c, tree, setupFinished, access, localAuthEnabled } = session;
-  const open = (page: 'access' | 'budgets' | 'people' | 'models' | 'settings', view?: string): RouteInput | null =>
-    canOpenPage(page, access) ? { page, view } : null;
+  const open = (
+    page: 'access' | 'budgets' | 'people' | 'models' | 'guardrails' | 'settings',
+    view?: string,
+  ): RouteInput | null => (canOpenPage(page, access) ? (view ? { page, view } : { page }) : null);
 
   const hasExternalSso = Boolean(
     c.oidcSsoReady ||
@@ -79,8 +81,11 @@ export function setupSteps(session: Session, requests: number): SetupStepItem[] 
   const connectParams: Record<string, string> = {
     connect: usesDesktopInstaller ? 'desktop' : 'ide',
   };
-  const connectRoute: RouteInput = { page: 'me', params: connectParams };
-  const test = access.canTestModels ? open('models', 'test') : null;
+  const connectRoute: RouteInput = { page: 'connect', params: connectParams };
+  const test =
+    access.canTestModels && allowedViews('guardrails', access).some((v) => v.id === 'simulator')
+      ? open('guardrails', 'simulator')
+      : null;
   const email = c.emailTransport !== undefined && c.emailTransport !== 'none';
 
   return [
@@ -103,11 +108,11 @@ export function setupSteps(session: Session, requests: number): SetupStepItem[] 
           ? 'Desktop client is connected to this gateway'
           : 'IDE extension or CLI is connected to this gateway'
         : usesDesktopInstaller
-          ? 'Download the desktop installer from My usage'
-          : 'Install the pre-configured IDE extension and connect from My usage',
+          ? 'Download the desktop installer from Connect tools'
+          : 'Install the pre-configured IDE extension and connect from Connect tools',
       done: laptop,
       to: connectRoute,
-      action: 'My usage',
+      action: 'Connect tools',
     },
     {
       id: 'request',
@@ -117,14 +122,14 @@ export function setupSteps(session: Session, requests: number): SetupStepItem[] 
           ? 'Requests are flowing through the gateway'
           : laptop
             ? test
-              ? 'Send a prompt from your connected tool and verify live usage in My usage or Model test'
+              ? 'Send a prompt from your connected tool and verify live usage in My usage or Policy simulator'
               : 'Send a prompt from your connected tool and verify live usage in My usage'
             : test
-              ? 'Connect your IDE or CLI first, or run a gateway test in Model test'
-              : 'Connect your IDE or CLI from My usage, then send your first prompt',
+              ? 'Connect your IDE or CLI first, or run a gateway test in Policy simulator'
+              : 'Connect your IDE or CLI from Connect tools, then send your first prompt',
       done: requests > 0,
       to: laptop ? { page: 'me' } : (test ?? connectRoute),
-      action: laptop ? 'My usage' : test ? 'Model test' : 'My usage',
+      action: laptop ? 'My usage' : test ? 'Policy simulator' : 'Connect tools',
     },
     {
       id: 'people',

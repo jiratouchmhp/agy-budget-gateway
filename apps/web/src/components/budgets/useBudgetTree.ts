@@ -33,9 +33,13 @@ function matchesStatus(kind: BudgetKind, node: BudgetNode, filter: BudgetStatusF
 const has = (text: string | null | undefined, query: string) => (text ?? '').toLowerCase().includes(query);
 
 /** Which units and teams this person sees and may change. */
-export function useBudgetUnits(showArchived: boolean) {
+export function useBudgetUnits(showArchived: boolean, selectedOrgId?: string | null) {
   const { role, buId, tree } = useSession();
-  const org = tree?.organizations[0] ?? null;
+  const organizations = tree?.organizations ?? [];
+  const org =
+    (selectedOrgId ? organizations.find((o) => o.orgId === selectedOrgId) : undefined) ??
+    organizations[0] ??
+    null;
   const ownUnit = role === 'bu_admin' ? buId : null;
   return useMemo(() => {
     const units = org?.businessUnits ?? [];
@@ -44,6 +48,7 @@ export function useBudgetUnits(showArchived: boolean) {
     const manageableUnits = ownUnit ? units.filter((u) => u.buId === ownUnit) : units;
     const manageableTeams = ownUnit ? teams.filter((t) => t.buId === ownUnit) : teams;
     return {
+      organizations,
       org,
       units,
       activeUnits,
@@ -53,9 +58,9 @@ export function useBudgetUnits(showArchived: boolean) {
       manageableTeams,
       activeManageableTeams: manageableTeams.filter((t) => t.active),
       archivedCount: units.reduce((n, u) => n + (u.active ? 0 : 1) + u.teams.filter((t) => !t.active).length, 0),
-      drawerOrganizations: (tree?.organizations ?? []).map((o) => (ownUnit ? { ...o, businessUnits: o.businessUnits.filter((u) => u.buId === ownUnit) } : o)),
+      drawerOrganizations: organizations.map((o) => (ownUnit ? { ...o, businessUnits: o.businessUnits.filter((u) => u.buId === ownUnit) } : o)),
     };
-  }, [org, tree, ownUnit, showArchived]);
+  }, [organizations, org, ownUnit, showArchived]);
 }
 
 /** The rows of the table after search and filter, and which units are open. */

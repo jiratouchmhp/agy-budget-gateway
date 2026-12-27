@@ -1,12 +1,22 @@
 import { ArrowRight } from 'lucide-react';
+import { Link } from '../../../router';
+import { linkClass } from '../../ui/Page';
 import { ChipListInput } from './ChipListInput';
 import type { PolicyForm, PolicyTarget } from './usePolicyForm';
 
 /** Rate limits, tools, limits for one request, and which cheaper model takes over. */
-export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: PolicyTarget }) {
+export function PolicyMoreLimits({
+  form,
+  target,
+  defaultOpen = false,
+}: {
+  form: PolicyForm;
+  target: PolicyTarget;
+  defaultOpen?: boolean;
+}) {
   const { downgradePct, tpmLimit, setTpmLimit, rpmLimit, setRpmLimit, maxParallelRequests, setMaxParallelRequests, allowedMcpServers, setAllowedMcpServers, allowedMcpDraft, setAllowedMcpDraft, blockedMcpServers, setBlockedMcpServers, blockedMcpDraft, setBlockedMcpDraft, blockedTools, setBlockedTools, blockedToolsDraft, setBlockedToolsDraft, maxToolSchemaEstTokens, setMaxToolSchemaEstTokens, maxInputTokensPerRequest, setMaxInputTokensPerRequest, maxCostUsdPerRequest, setMaxCostUsdPerRequest, downgradeMap, setDowngradeMap, modelLabel, frontierModels, fallbackOptions, moreLimitsCount } = form;
   return (
-    <details className="border-t border-line pt-4">
+    <details open={defaultOpen} className="border-t border-line pt-4">
       <summary className="cursor-pointer select-none text-body font-semibold text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 rounded">
         Advanced limits
         {moreLimitsCount > 0 ? (
@@ -217,10 +227,14 @@ export function PolicyMoreLimits({ form, target }: { form: PolicyForm; target: P
         <section className="space-y-3 border-t border-line pt-4">
           <div>
             <h4 className="text-small font-semibold text-ink">
-              Economy model fallback at {downgradePct || 90}%
+              Economy model fallback override at {downgradePct || 90}%
             </h4>
             <p className="mt-0.5 text-small text-muted">
-              Choose which fallback model handles requests once spend reaches {downgradePct || 90}%.
+              Overrides the organization default in{' '}
+              <Link to={{ page: 'models', view: 'routing' }} className={linkClass}>
+                Models → Routing &amp; fallbacks
+              </Link>{' '}
+              for this scope.
             </p>
           </div>
           <div className="divide-y divide-line rounded-xl border border-line bg-card">

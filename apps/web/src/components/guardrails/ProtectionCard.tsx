@@ -16,7 +16,13 @@ const MODES: ReadonlyArray<{ id: ModelArmorMode; icon: LucideIcon; label: string
 ];
 
 /** Screening of prompts before they reach a model. */
-export function ProtectionCard({ settings, canEdit, onSaved, onStale }: GuardrailCardProps) {
+export function ProtectionCard({
+  settings,
+  canEdit,
+  onSaved,
+  onStale,
+  span = 4,
+}: GuardrailCardProps & { span?: 4 | 12 }) {
   const { refresh } = useSession();
   const { pushToast } = useToast();
   const { ask, dialog } = useConfirm();
@@ -54,7 +60,7 @@ export function ProtectionCard({ settings, canEdit, onSaved, onStale }: Guardrai
 
   return (
     <Card
-      span={4}
+      span={span}
       wide
       icon={ShieldCheck}
       tone={settings.modelArmorMode === 'enforce_mask' ? 'good' : on ? 'warn' : 'bad'}

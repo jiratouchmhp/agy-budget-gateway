@@ -1,5 +1,6 @@
 import {
   Activity,
+  Building2,
   Cpu,
   DollarSign,
   FileSpreadsheet,
@@ -28,9 +29,10 @@ export const PAGE_ICONS: Record<PageId, LucideIcon> = {
   adoption: TrendingUp,
   chargeback: FileSpreadsheet,
   budgets: Wallet,
-  people: Users,
   models: Cpu,
   guardrails: ShieldCheck,
+  organization: Building2,
+  people: Users,
   access: KeyRound,
   audit: ScrollText,
   health: Activity,

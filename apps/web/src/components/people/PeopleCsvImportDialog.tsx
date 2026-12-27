@@ -47,8 +47,8 @@ export function PeopleCsvImportDialog({
     setCsvText(
       [
         'email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit',
-        `alex.chen@example.com,Alex Chen,${teamPlaceholder},developer,200,25`,
-        `priya.patel@example.com,Priya Patel,${teamPlaceholder},team_manager,350,40`,
+        `alex.chen@example.com,Alex Chen,${teamPlaceholder},developer,,`,
+        `priya.patel@example.com,Priya Patel,${teamPlaceholder},team_manager,,`,
       ].join('\n'),
     );
     setPreview(null);
@@ -100,7 +100,7 @@ export function PeopleCsvImportDialog({
         description:
           res.skipped > 0
             ? `${res.created} added, ${res.updated} updated, ${res.skipped} skipped.`
-            : `${res.created} added and ${res.updated} updated. Caps are now active.`,
+            : `${res.created} added and ${res.updated} updated. Directory profiles are now active.`,
       });
       onImported();
       onClose();
@@ -157,9 +157,17 @@ export function PeopleCsvImportDialog({
       }
     >
       <div className="space-y-4">
-        <p className="text-small text-muted">
-          Columns: <code className="font-code text-caption break-all text-mid">email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit</code>
-        </p>
+        <div className="space-y-1">
+          <p className="text-small text-muted">
+            Required columns: <code className="font-code text-caption break-all text-mid">email,displayName,teamId,role</code>
+            {' · '}Optional: <code className="font-code text-caption break-all text-mid">monthlyUsdLimit,dailyUsdLimit</code>
+          </p>
+          <p data-testid="csv-optional-caps-note" className="text-caption text-muted">
+            Leave <code className="font-code">monthlyUsdLimit</code> and{' '}
+            <code className="font-code">dailyUsdLimit</code> blank so new people inherit your
+            company or team default allowance. Custom caps can be adjusted anytime in Budgets.
+          </p>
+        </div>
         {error ? (
           <div
             role="alert"
@@ -214,7 +222,7 @@ export function PeopleCsvImportDialog({
               setPreview(null);
             }}
             placeholder={
-              `email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit\nalex@example.com,Alex Chen,${sampleTeamId || '<team-id>'},developer,200,25`
+              `email,displayName,teamId,role,monthlyUsdLimit,dailyUsdLimit\nalex@example.com,Alex Chen,${sampleTeamId || '<team-id>'},developer,,`
             }
             className="ledger-input font-code text-caption leading-relaxed"
           />

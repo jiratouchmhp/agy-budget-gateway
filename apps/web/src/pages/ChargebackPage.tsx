@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { monthCloseStep } from '@agy/shared';
-import { CalendarCheck, FileCheck2, FileSpreadsheet } from 'lucide-react';
+import { CalendarCheck, FileCheck2, FileSpreadsheet, Handshake } from 'lucide-react';
 import {
   buildExecutiveReportUrl,
   buildFocusExportCsvUrl,
   buildUsageExportCsvUrl,
   getFinOpsChargeback,
   getFinOpsDigestPreview,
+  getUsageAnalytics,
   listCommitments,
   listPeriodLocks,
   listRateCards,
@@ -21,9 +22,9 @@ import { CommitmentsCard, DiscountCoverageCard, RateCardsCard } from '../compone
 import { FocusCard, SummaryMessageCard } from '../components/chargeback/FinanceCards';
 import { MonthEndSteps } from '../components/chargeback/MonthEndSteps';
 import { PeriodCloseDialog } from '../components/chargeback/PeriodCloseDialog';
-import { RebalanceBudgetDialog } from '../components/chargeback/RebalanceBudgetDialog';
 import { StatementCard } from '../components/chargeback/StatementCard';
 import { costCentresOf } from '../components/chargeback/costCentres';
+import { BillingMatchCard } from '../components/costs/ActivityCards';
 import {
   formatExactMoney,
   formatHumanDate,
@@ -36,22 +37,25 @@ import { Card, Grid, Outlook } from '../components/ui/Card';
 import { Chip } from '../components/ui/Chip';
 import { useColorVersion } from '../components/ui/colors';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
-import { LoadError, Skeleton } from '../components/ui/Page';
+import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { usePeriod, useScope } from '../components/ui/ScopeBar';
 import { formatMoney } from '../components/viz';
 import { useRoute } from '../router';
+import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 import { formatUsdSubtitle } from '../utils/format';
 
-type OpenDialog = 'close' | 'rebalance' | 'commitment' | 'rate-card' | null;
+type OpenDialog = 'close' | 'commitment' | 'rate-card' | null;
 
 export function ChargebackPage() {
   const { route, setParams } = useRoute();
-  const { tree, role, buId, teamId, can, capabilities, reloadTree } = useSession();
+  const { access, tree, role, buId, teamId, can, capabilities } = useSession();
   const colorVersion = useColorVersion();
   const scope = useScope();
   const period = usePeriod();
+  const views = useMemo(() => allowedViews('chargeback', access), [access]);
+  const view = resolveActiveView(route, views, 'close');
 
   // Chargeback is by month. Remove a leftover range from the address.
   useEffect(() => {
@@ -75,12 +79,25 @@ export function ChargebackPage() {
   const query = { ...target, range: 'mtd' as const, month: period.month ?? undefined };
   const key = target ? JSON.stringify(query) : null;
   const orgKey = target && mayReadContracts ? 'org' : null;
+  const isClose = view === 'close';
+  const isContracts = view === 'contracts';
+  const isHistory = view === 'history';
+
   const report = useRequest(key, (signal) => getFinOpsChargeback(query, { signal }));
-  const series = useRequest(key, (signal) => getSeries(['spend_by_child', 'vendors_by_child'], query, signal));
-  const digest = useRequest(key, (signal) => getFinOpsDigestPreview(query, { signal }));
+  const series = useRequest(isClose || isHistory ? key : null, (signal) =>
+    getSeries(['spend_by_child', 'vendors_by_child'], query, signal),
+  );
+  const usage = useRequest(isClose ? key : null, (signal) =>
+    getUsageAnalytics({ ...query, childPageSize: 1 }, { signal }),
+  );
+  const digest = useRequest(isClose || isHistory ? key : null, (signal) =>
+    getFinOpsDigestPreview(query, { signal }),
+  );
   const locks = useRequest(orgKey, () => listPeriodLocks());
-  const commitments = useRequest(orgKey, (signal) => listCommitments(undefined, { signal }));
-  const rateCards = useRequest(orgKey, () => listRateCards());
+  const commitments = useRequest(isContracts ? orgKey : null, (signal) =>
+    listCommitments(undefined, { signal }),
+  );
+  const rateCards = useRequest(isContracts ? orgKey : null, () => listRateCards());
 
   const [dialog, setDialog] = useState<OpenDialog>(null);
   const [removing, setRemoving] = useState<EnrichedCommitmentPool | null>(null);
@@ -100,7 +117,7 @@ export function ChargebackPage() {
     [data, target, series.data, digest.data, step, colorVersion],
   );
 
-  const mayRebalance = useMemo(() => {
+  const canRebalance = useMemo(() => {
     if (!isOrgAdmin) return false;
     const units = tree?.organizations[0]?.businessUnits ?? [];
     const capped = (n: { active: boolean; policy: { monthlyUncapped?: boolean } }) => n.active && !n.policy.monthlyUncapped;
@@ -164,89 +181,113 @@ export function ChargebackPage() {
         }
       />
 
+      <ViewTabs page="chargeback" views={views} active={view} params={route.params} />
+
       {report.error && !data ? (
         <LoadError what="Chargeback" detail={report.error} onRetry={report.reload} />
       ) : !data || !target ? (
         <>
-          <Skeleton className="h-[52px] w-full max-w-[520px]" />
+          {isClose ? <Skeleton className="h-[52px] w-full max-w-[520px]" /> : null}
           <Grid>
-            {[12, 7, 5, 12].map((span, i) => (
+            {(isClose ? [12, 7, 5, 12] : [12, 12]).map((span, i) => (
               <Card key={i} span={span as 5 | 7 | 12} label="Loading">
-                <Skeleton className={i === 0 ? 'h-[52px] w-full' : 'h-[250px] w-full'} />
+                <Skeleton className={isClose && i === 0 ? 'h-[52px] w-full' : 'h-[250px] w-full'} />
               </Card>
             ))}
           </Grid>
         </>
       ) : (
         <div aria-busy={report.loading} className={report.loading ? 'space-y-5 opacity-60 transition-opacity' : 'space-y-5 transition-opacity'}>
-          <Outlook
-            icon={closed ? FileCheck2 : step === 'review' && locksKnown ? CalendarCheck : FileSpreadsheet}
-            tone={closed ? 'good' : 'blue'}
-            title={headline}
-            detail={
-              <>
-                <b
-                  data-testid="chargeback-month-total"
-                  data-total-usd={spent}
-                  title={formatUsdSubtitle(spent, 2) ?? undefined}
-                  className="font-mono-tabular"
-                >
-                  {spent === 0 || (spent > 0 && spent < 0.005) ? formatMoney(spent) : formatExactMoney(spent, capabilities.displayCurrency, capabilities.exchangeRateToUsd)}
-                </b>{' '}
-                spent{target.scopeType !== 'org' ? '' : centres === 1 ? ' across 1 cost center' : ` across ${centres.toLocaleString('en-US')} cost centers`}
-                {data.summary.totalEffectiveBudgetUsd > 0 ? (
+          {isClose ? (
+            <>
+              <Outlook
+                icon={closed ? FileCheck2 : step === 'review' && locksKnown ? CalendarCheck : FileSpreadsheet}
+                tone={closed ? 'good' : 'blue'}
+                title={headline}
+                detail={
                   <>
-                    , <b className="font-mono-tabular">{formatMoney(Math.abs(left))}</b> {left >= 0 ? 'remaining' : 'over budget'}
+                    <b
+                      data-testid="chargeback-month-total"
+                      data-total-usd={spent}
+                      title={formatUsdSubtitle(spent, 2) ?? undefined}
+                      className="font-mono-tabular"
+                    >
+                      {spent === 0 || (spent > 0 && spent < 0.005) ? formatMoney(spent) : formatExactMoney(spent, capabilities.displayCurrency, capabilities.exchangeRateToUsd)}
+                    </b>{' '}
+                    spent{target.scopeType !== 'org' ? '' : centres === 1 ? ' across 1 cost center' : ` across ${centres.toLocaleString('en-US')} cost centers`}
+                    {data.summary.totalEffectiveBudgetUsd > 0 ? (
+                      <>
+                        , <b className="font-mono-tabular">{formatMoney(Math.abs(left))}</b> {left >= 0 ? 'remaining' : 'over budget'}
+                      </>
+                    ) : null}
+                    .{scope?.scopeType === 'user' ? ` Showing ${data.scope.scopeName} (chargeback statements apply to business units and teams).` : ''}
                   </>
-                ) : null}
-                .{scope?.scopeType === 'user' ? ` Showing ${data.scope.scopeName} (chargeback statements apply to business units and teams).` : ''}
-              </>
-            }
-            action={
-              locksKnown ? (
-                <span data-testid="chargeback-period-status">
-                  <Chip tone={closed ? 'good' : 'blue'}>{closed ? 'Closed' : 'Open'}</Chip>
-                </span>
-              ) : undefined
-            }
-          />
+                }
+                action={
+                  locksKnown ? (
+                    <span data-testid="chargeback-period-status">
+                      <Chip tone={closed ? 'good' : 'blue'}>{closed ? 'Closed' : 'Open'}</Chip>
+                    </span>
+                  ) : undefined
+                }
+              />
 
-          <Grid>
-            {locksKnown && endsOn ? (
-              <MonthEndSteps step={step} month={month} endsOn={endsOn} today={today} startDay={capabilities.billingCycleStartDay ?? 1} lock={lock} timezone={zone} />
-            ) : null}
-            <BudgetCard rows={rows} report={data} finished={step !== 'collecting'} loading={series.loading && !series.data} />
-            <ShareCard rows={rows} report={data} series={series} scopeType={target.scopeType} monthName={monthName} />
-            <ChargebackHistoryCard target={target} tree={tree} rows={rows} currentMonth={today.slice(0, 7)} />
-            <VendorCard series={series} scopeType={target.scopeType} />
-            <StatementCard
-              rows={rows}
-              report={data}
-              finished={step !== 'collecting'}
-              mayAdjust={can.canManageOrgAndBus}
-              onRebalance={mayRebalance ? () => setDialog('rebalance') : undefined}
-              downloadHref={billingCsv}
-              series={series.data}
-              tree={tree}
-              target={target}
-              month={period.month}
-            />
-            <DiscountCoverageCard
-              report={data}
-              commitments={commitments}
-              scopeType={target.scopeType}
-              mayEditCommitments={isOrgAdmin}
-              onAddCommitment={isOrgAdmin ? () => setDialog('commitment') : undefined}
-            />
-            {mayReadContracts ? (
-              <>
-                <CommitmentsCard request={commitments} mayEdit={isOrgAdmin} onAdd={() => setDialog('commitment')} onRemove={setRemoving} />
-                <RateCardsCard request={rateCards} mayEdit={isOrgAdmin} onAdd={() => setDialog('rate-card')} />
-              </>
-            ) : null}
-            <SummaryMessageCard request={digest} report={data} maySend={maySend} target={target} month={period.month} finished={step !== 'collecting'} />
-            <FocusCard report={data} />
-          </Grid>
+              <Grid>
+                {locksKnown && endsOn ? (
+                  <MonthEndSteps step={step} month={month} endsOn={endsOn} today={today} startDay={capabilities.billingCycleStartDay ?? 1} lock={lock} timezone={zone} />
+                ) : null}
+                <BudgetCard rows={rows} report={data} finished={step !== 'collecting'} loading={series.loading && !series.data} />
+                <ShareCard rows={rows} report={data} series={series} scopeType={target.scopeType} monthName={monthName} />
+                <StatementCard
+                  rows={rows}
+                  report={data}
+                  finished={step !== 'collecting'}
+                  mayAdjust={can.canManageOrgAndBus}
+                  canRebalance={canRebalance}
+                  downloadHref={billingCsv}
+                  series={series.data}
+                  tree={tree}
+                  target={target}
+                  month={period.month}
+                />
+                {usage.data ? <BillingMatchCard data={usage.data} testId="chargeback-billing-match" /> : null}
+                <FocusCard report={data} />
+              </Grid>
+            </>
+          ) : isContracts ? (
+            <Grid>
+              <DiscountCoverageCard
+                report={data}
+                commitments={commitments}
+                scopeType={target.scopeType}
+                mayEditCommitments={isOrgAdmin}
+                onAddCommitment={isOrgAdmin ? () => setDialog('commitment') : undefined}
+              />
+              {mayReadContracts ? (
+                <>
+                  <CommitmentsCard request={commitments} mayEdit={isOrgAdmin} onAdd={() => setDialog('commitment')} onRemove={setRemoving} />
+                  <RateCardsCard request={rateCards} mayEdit={isOrgAdmin} onAdd={() => setDialog('rate-card')} />
+                </>
+              ) : (
+                <Card
+                  span={12}
+                  icon={Handshake}
+                  title="Organization contracts and rate cards"
+                  finding="Commitment pools and custom rate cards are managed at the organization level."
+                >
+                  <p className="text-small text-mid">
+                    Ask an organization administrator or FinOps viewer to review committed spend pools and negotiated unit rates.
+                  </p>
+                </Card>
+              )}
+            </Grid>
+          ) : (
+            <Grid>
+              <ChargebackHistoryCard target={target} tree={tree} rows={rows} currentMonth={today.slice(0, 7)} />
+              <VendorCard series={series} scopeType={target.scopeType} />
+              <SummaryMessageCard request={digest} report={data} maySend={maySend} target={target} month={period.month} finished={step !== 'collecting'} />
+            </Grid>
+          )}
         </div>
       )}
 
@@ -260,17 +301,6 @@ export function ChargebackPage() {
           onCompleted={() => {
             locks.reload();
             report.reload();
-          }}
-        />
-      ) : null}
-      {dialog === 'rebalance' ? (
-        <RebalanceBudgetDialog
-          tree={tree}
-          onClose={() => setDialog(null)}
-          onApplied={() => {
-            void reloadTree();
-            report.reload();
-            series.reload();
           }}
         />
       ) : null}

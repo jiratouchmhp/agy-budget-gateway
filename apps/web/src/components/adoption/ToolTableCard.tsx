@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { formatToolCategoryLabel, type ToolCategory, type ToolTelemetrySource } from '@agy/shared';
-import { Table2 } from 'lucide-react';
+import { ArrowRight, Table2 } from 'lucide-react';
 import type { ExtendedToolUsageAnalyticsResponse } from '../../api/client';
 import { Link } from '../../router';
 import type { RouteParams } from '../../routes';
@@ -166,8 +166,9 @@ export function ToolTableCard({
       finding={category === 'all' ? null : `Filtered to **${formatToolCategoryLabel(category)}**.`}
       action={
         can.canViewFinopsAndToolAudit ? (
-          <Link to={{ page: 'costs', view: 'tools' }} className={linkClass}>
-            Tool log
+          <Link to={{ page: 'costs', view: 'tools' }} className={`${linkClass} sm:inline-flex! items-center gap-1 whitespace-nowrap`}>
+            Open tool &amp; MCP logs
+            <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
           </Link>
         ) : undefined
       }

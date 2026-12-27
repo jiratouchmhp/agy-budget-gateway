@@ -165,9 +165,9 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
             scope={scope}
             period={period}
             wait={loading && items.length === 0 && !error}
-            category={categoryFilter}
-            onCategory={(next) => setParams({ kind: next === categoryFilter ? undefined : next }, { replace: true })}
+            recentEvents={items}
             onSearchServer={(server) => setParams({ q: server }, { replace: true })}
+            onOpenTrace={openTrace}
           />
         )}
 

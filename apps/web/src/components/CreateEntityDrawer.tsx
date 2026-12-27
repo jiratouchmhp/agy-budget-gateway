@@ -22,7 +22,7 @@ const WORDS: Record<NonNullable<EntityDrawerState>['kind'], { title: string; sub
   'edit-bu': { title: 'Edit business unit', subtitle: 'Name, cost center, owner and status.' },
   team: { title: 'Add team', subtitle: 'People who share one monthly cap.' },
   'edit-team': { title: 'Edit team', subtitle: 'Rename it, move it, change its manager or archive it.' },
-  user: { title: 'Add person', subtitle: 'Gives someone access, with their own caps.' },
+  user: { title: 'Add person', subtitle: 'Adds someone to a team using team or company allowance defaults.' },
   'edit-user': { title: 'Edit person', subtitle: 'Their primary team, secondary access, role and status.' },
 };
 

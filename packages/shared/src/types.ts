@@ -419,6 +419,7 @@ export interface CreateUserInput {
   identityConflictDetail?: string | null;
   monthlyUsdLimit?: number;
   dailyUsdLimit?: number | null;
+  allowanceSource?: AllowanceSource;
   password?: string;
   mustChangePassword?: boolean;
 }
@@ -2731,7 +2732,13 @@ export interface PaginatedUsersQuery {
   idpProvider?: IdpProvider;
   sourceId?: string;
   hasConflict?: boolean;
-  sortBy?: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
+  sortBy?:
+    | 'spend_desc'
+    | 'utilization_desc'
+    | 'requests_desc'
+    | 'name_asc'
+    | 'role_asc'
+    | 'offboarded_desc';
   page?: number;
   pageSize?: number;
 }
@@ -2745,6 +2752,13 @@ export interface PaginatedUsersFacets {
   alert: number;
   downgraded: number;
   blocked: number;
+  /** Optional server-computed directory breakdown facets for 1,000+ user charts */
+  conflictCount?: number;
+  customCapCount?: number;
+  mfaEnrolledCount?: number;
+  byRole?: Record<string, number>;
+  byProvider?: Record<string, number>;
+  byBu?: Array<{ buId: string; buName: string; activeCount: number; totalCount: number }>;
 }
 
 export interface PaginatedUsersResponse {

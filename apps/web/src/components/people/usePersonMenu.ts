@@ -1,4 +1,13 @@
-import { Activity, ChartNoAxesColumn, CirclePause, CirclePlus, History, KeyRound, LogOut, Pencil, RotateCcw, Trash2, Wrench } from 'lucide-react';
+import {
+  ChartNoAxesColumn,
+  CirclePause,
+  Gauge,
+  History,
+  KeyRound,
+  LogOut,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
 import type { DirectoryPerson } from '../budgets/budgetsUtils';
@@ -9,12 +18,10 @@ import type { MenuItem } from '../ui/Menu';
 import { rememberScopedPerson } from '../ui/ScopeBar';
 import type { ConfirmAction } from './usePeopleActions';
 
-/** The row menu of a person, with only what the signed-in person may do. */
+/** Overflow row actions for a person in the directory, filtered by the signed-in role. */
 export function usePersonMenu({
   canViewIdentity,
   openIdentitiesDrawer,
-  setEntityDrawer,
-  setTopUpTarget,
   setDeleteTarget,
   setConfirmAction,
   onOffboardUser,
@@ -22,17 +29,19 @@ export function usePersonMenu({
 }: {
   canViewIdentity: boolean;
   openIdentitiesDrawer: (person: DirectoryPerson) => void;
-  setEntityDrawer: (state: EntityDrawerState) => void;
-  setTopUpTarget: (target: TopUpDrawerTarget) => void;
+  /** @deprecated Editing is now the primary visible row button via PersonDrawer. */
+  setEntityDrawer?: (state: EntityDrawerState) => void;
+  /** @deprecated Top-up requests and grants moved to Budgets → User caps. */
+  setTopUpTarget?: (target: TopUpDrawerTarget) => void;
   setDeleteTarget: (target: ScopeDeleteTarget) => void;
   setConfirmAction: (action: ConfirmAction) => void;
   onOffboardUser: (person: DirectoryPerson) => void;
   onRehireUser: (person: DirectoryPerson) => void;
 }) {
   const { navigate } = useRoute();
-  const { userId: currentUserId, can } = useSession();
+  const { can } = useSession();
 
-  function inspectPerson(u: DirectoryPerson, view?: string) {
+  function openSpend(u: DirectoryPerson) {
     rememberScopedPerson({
       userId: u.userId,
       displayName: u.displayName,
@@ -43,7 +52,7 @@ export function usePersonMenu({
       teamId: u.teamId,
       teamName: u.teamName,
     });
-    navigate({ page: 'costs', view, params: { scopeType: 'user', scopeId: u.userId } });
+    navigate({ page: 'costs', params: { scopeType: 'user', scopeId: u.userId } });
   }
 
   return function buildPersonMenu(
@@ -51,58 +60,11 @@ export function usePersonMenu({
     opts: {
       isSelf?: boolean;
       canManageThisUser: boolean;
-      canEmergencyTopUpUser: boolean;
-      canRequestTopUpUser: boolean;
+      canEmergencyTopUpUser?: boolean;
+      canRequestTopUpUser?: boolean;
     },
   ): MenuItem[] {
-    const items: MenuItem[] = [
-      {
-        id: 'see-costs',
-        icon: ChartNoAxesColumn,
-        label: 'View costs',
-        onSelect: () => inspectPerson(u),
-      },
-      ...(can.canViewFinopsAndToolAudit
-        ? [
-            {
-              id: 'see-tools',
-              icon: Wrench,
-              label: 'Tool calls',
-              onSelect: () => inspectPerson(u, 'tools'),
-            },
-          ]
-        : []),
-      {
-        id: 'see-diagnostics',
-        icon: Activity,
-        label: 'Diagnostics',
-        onSelect: () => inspectPerson(u, 'deep-dive'),
-      },
-      ...(can.canViewAdminAudit
-        ? [
-            {
-              id: 'view-audit-history',
-              icon: History,
-              label: 'View audit history',
-              onSelect: () =>
-                navigate({
-                  page: 'audit',
-                  view: 'changes',
-                  params: { q: u.email },
-                }),
-            },
-          ]
-        : []),
-    ];
-
-    if (opts.canManageThisUser) {
-      items.push({
-        id: 'edit-details',
-        icon: Pencil,
-        label: 'Edit details',
-        onSelect: () => setEntityDrawer({ kind: 'edit-user', user: u }),
-      });
-    }
+    const items: MenuItem[] = [];
 
     if (canViewIdentity) {
       items.push({
@@ -113,24 +75,36 @@ export function usePersonMenu({
       });
     }
 
-    if (opts.canEmergencyTopUpUser || opts.canRequestTopUpUser) {
+    if (can.canViewOrgAndFinops) {
       items.push({
-        id: 'topup',
-        icon: CirclePlus,
-        label: opts.canEmergencyTopUpUser ? 'Grant budget top-up' : 'Request budget top-up',
+        id: 'manage-cap',
+        icon: Gauge,
+        label: 'Manage cap in Budgets',
         onSelect: () =>
-          setTopUpTarget({
-            mode: opts.canEmergencyTopUpUser ? 'emergency' : 'request',
-            scopeType: 'user',
-            scopeId: u.userId,
-            scopeName: u.displayName,
-            targetUserRole: u.role,
-            requesterUserId: currentUserId ?? undefined,
-            monthlySpendUsd: u.monthlySpendUsd,
-            effectiveLimitUsd: u.effectiveLimitUsd,
-            monthlyUncapped: u.monthlyUncapped || u.policy.monthlyUncapped,
-            activeTopupUsd: u.activeTopupUsd,
-            status: u.effectiveStatus ?? u.status,
+          navigate({
+            page: 'budgets',
+            view: 'users',
+            params: { q: u.email },
+          }),
+      });
+      items.push({
+        id: 'see-spend',
+        icon: ChartNoAxesColumn,
+        label: 'View spend',
+        onSelect: () => openSpend(u),
+      });
+    }
+
+    if (can.canViewAdminAudit) {
+      items.push({
+        id: 'view-audit-history',
+        icon: History,
+        label: 'View audit history',
+        onSelect: () =>
+          navigate({
+            page: 'audit',
+            view: 'changes',
+            params: { q: u.email },
           }),
       });
     }
@@ -140,7 +114,7 @@ export function usePersonMenu({
         items.push({
           id: 'suspend',
           icon: CirclePause,
-          label: 'Suspend access',
+          label: 'Suspend',
           onSelect: () => setConfirmAction({ kind: 'single_suspend', user: u }),
         });
         items.push({
@@ -160,7 +134,7 @@ export function usePersonMenu({
       items.push({
         id: 'delete',
         icon: Trash2,
-        label: 'Delete account permanently',
+        label: 'Delete permanently',
         danger: true,
         onSelect: () => setDeleteTarget({ kind: 'user', user: u }),
       });

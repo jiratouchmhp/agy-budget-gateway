@@ -537,18 +537,24 @@ describe('SetupCard checklist and Track 3 onboarding alignment', () => {
     const ideConnect = ideSteps.find((s) => s.id === 'laptop');
     expect(ideConnect).toMatchObject({
       title: 'Connect your IDE or CLI',
-      detail: 'Install the pre-configured IDE extension and connect from My usage',
+      detail: 'Install the pre-configured IDE extension and connect from Connect tools',
       done: false,
-      to: { page: 'me', params: { connect: 'ide' } },
-      action: 'My usage',
+      to: { page: 'connect', params: { connect: 'ide' } },
+      action: 'Connect tools',
+    });
+
+    const ideCaps = ideSteps.find((s) => s.id === 'caps');
+    expect(ideCaps).toMatchObject({
+      to: { page: 'budgets' },
+      action: 'Open budgets',
     });
 
     const ideRequest = ideSteps.find((s) => s.id === 'request');
     expect(ideRequest).toMatchObject({
       title: 'Send your first request',
       done: false,
-      to: { page: 'models', view: 'test' },
-      action: 'Model test',
+      to: { page: 'guardrails', view: 'simulator' },
+      action: 'Policy simulator',
     });
     expect(ideRequest?.detail).toContain('Connect your IDE or CLI first');
 
@@ -558,17 +564,17 @@ describe('SetupCard checklist and Track 3 onboarding alignment', () => {
     );
     expect(noModelTestSteps.find((s) => s.id === 'request')).toMatchObject({
       title: 'Send your first request',
-      to: { page: 'me', params: { connect: 'ide' } },
-      action: 'My usage',
+      to: { page: 'connect', params: { connect: 'ide' } },
+      action: 'Connect tools',
     });
 
     const desktopSteps = setupSteps(makeChecklistSession({ primaryDistributionChannel: 'desktop_installer' }), 0);
     expect(desktopSteps.find((s) => s.id === 'laptop')).toMatchObject({
       title: 'Connect your IDE or CLI',
-      detail: 'Download the desktop installer from My usage',
+      detail: 'Download the desktop installer from Connect tools',
       done: false,
-      to: { page: 'me', params: { connect: 'desktop' } },
-      action: 'My usage',
+      to: { page: 'connect', params: { connect: 'desktop' } },
+      action: 'Connect tools',
     });
 
     const connectedSteps = setupSteps(

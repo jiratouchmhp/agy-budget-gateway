@@ -15,10 +15,9 @@ import { ConnectLaptopCard } from '../components/me/connect/ConnectLaptopCard';
 import type { LaptopConnection } from '../components/me/connect/connection';
 import { makeMyFormat } from '../components/me/format';
 import {
-  SettingsDistributionView,
+  SettingsWorkstationsView,
   evaluateWorkstationPosture,
-} from '../components/settings/SettingsDistributionView';
-import { SettingsWorkstationsView } from '../components/settings/SettingsWorkstationsView';
+} from '../components/settings/SettingsWorkstationsView';
 import { StaticKeysCard } from '../components/settings/StaticKeysCard';
 import { SettingsProvider } from '../components/settings/settingsStore';
 import { ThemeProvider } from '../components/ThemeProvider';
@@ -321,9 +320,9 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
     expect(thHtml).toContain('portal-step3-integrated-terminal-note');
   });
 
-  it('renders Settings -> Extension with 3 clean cards, posture checks, Enforce hardened posture, and extension_only MDM', () => {
-    stubBrowserLocation('/settings/distribution');
-    expect(PAGES.settings.views.find((v) => v.id === 'distribution')?.label).toBe('Extension');
+  it('renders unified Settings -> Workstations & extension with posture checks, Enforce hardened posture, and extension_only MDM', () => {
+    stubBrowserLocation('/settings/workstations');
+    expect(PAGES.settings.views.find((v) => v.id === 'workstations')?.label).toBe('Workstations & extension');
     expect(allowedViews('access', { role: 'org_admin', canTestModels: true }).map((v) => v.id)).not.toContain('keys');
     expect(
       allowedViews('access', { role: 'org_admin', canTestModels: true, allowPhase1StaticKeys: true }).map((v) => v.id),
@@ -338,7 +337,7 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
     expect(hardenedEval.needsHardening).toBe(false);
 
     const hardenedHtml = renderWithSettings(
-      createElement(SettingsDistributionView, { initialManifest: manifest }),
+      createElement(SettingsWorkstationsView, { initialManifest: manifest }),
       hardenedSettings,
     );
     expect(hardenedHtml).toContain('dist-card-ide-extension');
@@ -353,7 +352,7 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
     expect(hardenedHtml).toContain('6 of 6');
     expect(hardenedHtml).not.toContain('btn-enforce-hardened-posture');
 
-    // Card 3: Extension-only MDM with zero daemon mode selector or GCP project field
+    // Extension-only MDM with zero daemon mode selector or GCP project field
     expect(hardenedHtml).toContain('dist-card-mdm-kits');
     expect(hardenedHtml).toContain('IT Fleet Rollout (Extension-Only MDM)');
     expect(hardenedHtml).toContain('macOS · Jamf Pro');
@@ -389,7 +388,7 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
     expect(legacyEval.passedCount).toBeLessThan(6);
 
     const legacyHtml = renderWithSettings(
-      createElement(SettingsDistributionView, { initialManifest: manifest }),
+      createElement(SettingsWorkstationsView, { initialManifest: manifest }),
       legacySettings,
     );
     expect(legacyHtml).toContain('btn-enforce-hardened-posture');

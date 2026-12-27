@@ -30,19 +30,19 @@ import { formatShare, formatTokenCount } from './costsUtils';
 import type { SeriesState } from './hooks';
 import { endsToday, groupDays, isThisMonth, nameDays, shortNameDays, type DayGroups, type Limits } from './periods';
 
-export type CostChart = 'cost' | 'by_model' | 'total' | 'tokens' | 'savings' | 'requests' | 'people';
+export type CostChart = 'cost' | 'by_model' | 'total' | 'tokens' | 'savings' | 'requests' | 'per_request';
 
-const CHARTS: ReadonlyArray<{ id: CostChart; label: string }> = [
+const CHARTS: ReadonlyArray<{ id: Exclude<CostChart, 'per_request'>; label: string }> = [
   { id: 'cost', label: 'Cost' },
   { id: 'by_model', label: 'By model' },
   { id: 'total', label: 'Running total' },
   { id: 'tokens', label: 'Token mix' },
   { id: 'savings', label: 'Savings' },
   { id: 'requests', label: 'Requests' },
-  { id: 'people', label: 'Per user' },
 ];
 
 export function parseCostChart(raw?: string): CostChart {
+  if (raw === 'per_request') return 'per_request';
   return CHARTS.find((c) => c.id === raw)?.id ?? 'cost';
 }
 
@@ -52,11 +52,11 @@ const FIGURE_OF: Record<CostChart, string> = {
   by_model: 'spend',
   total: 'spend',
   savings: 'spend',
-  people: 'person',
+  per_request: 'person',
   requests: 'requests',
   tokens: 'price',
 };
-const CHART_OF: Record<string, CostChart> = { spend: 'cost', person: 'people', requests: 'requests', price: 'tokens' };
+const CHART_OF: Record<string, CostChart> = { spend: 'cost', person: 'per_request', requests: 'requests', price: 'tokens' };
 
 const MODEL_STACK_COLORS = [
   SERIES_COLORS[0],
@@ -112,12 +112,16 @@ interface CostChartCardProps {
   /** Breakdowns of all usage. Empty while they load, and while a filter is on. */
   extra: SeriesState;
   onClearFilters: () => void;
+  /** Opens the canonical By person view when clicking the Per user figure. */
+  onOpenPeople?: () => void;
+  /** Quiet link beside the chart switcher directing to `/costs/people`. */
+  peopleLink?: ReactNode;
   span?: 8 | 12;
 }
 
 /** The figures of the period, and below them the chart they switch. */
 export function CostChartCard(props: CostChartCardProps) {
-  const { data, period, filtered, limits, chart, onChart, extra, span = 12 } = props;
+  const { data, period, filtered, limits, chart, onChart, extra, onOpenPeople, peopleLink, span = 12 } = props;
   const outcomes = extra.data?.outcomesByDay ?? null;
   const spread = extra.data?.peopleSpread;
   const { summary } = data;
@@ -125,6 +129,7 @@ export function CostChartCard(props: CostChartCardProps) {
   const before = useMemo(() => data.previousDailySeries ?? data.previousPeriod?.dailySeries ?? [], [data]);
   const groups = useMemo(() => groupDays(days.map((d) => d.date)), [days]);
   const onePerson = data.scope.scopeType === 'user';
+  const activeChart: CostChart = !onePerson && chart === 'per_request' ? 'cost' : chart;
   const than = before.length > 0 ? nameDays(before[0].date, before[before.length - 1].date) : 'the period before';
   const shortThan = before.length > 0 ? shortNameDays(before[0].date, before[before.length - 1].date) : 'prior';
 
@@ -200,21 +205,36 @@ export function CostChartCard(props: CostChartCardProps) {
     ];
   }, [summary, data.previousPeriod, data.adoption, before, than, shortThan, period.range, outcomes, spread, filtered, onePerson]);
 
-  const options = onePerson ? CHARTS.map((c) => (c.id === 'people' ? { ...c, label: 'Per request' } : c)) : CHARTS;
+  const options: ReadonlyArray<{ id: CostChart; label: string }> = onePerson
+    ? [...CHARTS, { id: 'per_request', label: 'Per request' }]
+    : CHARTS;
 
   return (
     <Card span={span} wide flush label="Cost over time" testId="costs-daily-chart">
-      <KpiTabs items={kpis} active={FIGURE_OF[chart]} onChange={(id) => onChart(CHART_OF[id] ?? 'cost')} label="Key figures" />
+      <KpiTabs
+        items={kpis}
+        active={FIGURE_OF[activeChart]}
+        onChange={(id) => {
+          if (id === 'person' && !onePerson) {
+            onOpenPeople?.();
+            return;
+          }
+          onChart(CHART_OF[id] ?? 'cost');
+        }}
+        label="Key figures"
+      />
       <div className="relative px-[18px] pt-4 pb-4">
-        <Segmented
-          options={options}
-          value={chart}
-          onChange={onChart}
-          label="Chart"
-          testId="costs-chart-switch"
-          className="mb-3"
-        />
-        <ChartBody key={chart} {...props} days={days} groups={groups} than={than} beside={span === 12} />
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <Segmented
+            options={options}
+            value={activeChart}
+            onChange={onChart}
+            label="Chart"
+            testId="costs-chart-switch"
+          />
+          {!onePerson && peopleLink ? peopleLink : null}
+        </div>
+        <ChartBody key={activeChart} {...props} chart={activeChart} days={days} groups={groups} than={than} beside={span === 12} />
       </div>
       {!filtered && isThisMonth(period) && data.scope.effectiveLimitUsd && !data.scope.monthlyUncapped && span === 12 ? (
         <CapStrip data={data} limits={limits} />
@@ -266,7 +286,7 @@ function ChartBody({
   });
   const pick = (value: (d: DailyUsagePoint) => number) => groups.add(days.map(value));
 
-  if (data.summary.requestCount === 0 && data.summary.totalUsd === 0 && chart !== 'people') {
+  if (data.summary.requestCount === 0 && data.summary.totalUsd === 0) {
     return (
       <EmptyArt
         title={filtered ? 'Nothing matches these filters' : 'No usage in this period'}
@@ -450,22 +470,19 @@ function ChartBody({
     );
   }
 
-  if (chart === 'people') {
-    if (data.scope.scopeType === 'user') {
-      const requests = pick((d) => d.requestCount);
-      const values = pick((d) => d.totalUsd).map((usd, i) => (requests[i] > 0 ? usd / requests[i] : null));
-      return (
-        <TrendChart
-          label={`Cost per request, ${place}`}
-          height={HEIGHT}
-          x={groups.labels}
-          series={[{ id: 'each', label: 'Per request', values, color: 'var(--viz-1)' }]}
-          header={<span />}
-          table={table(['Per request', 'Requests'], [(i) => (values[i] === null ? 'None' : formatMoney(values[i]!)), (i) => formatCount(requests[i])])}
-        />
-      );
-    }
-    return <PeopleSpreadChart state={extra} height={HEIGHT} place={place} header={<span />} />;
+  if (chart === 'per_request') {
+    const requests = pick((d) => d.requestCount);
+    const values = pick((d) => d.totalUsd).map((usd, i) => (requests[i] > 0 ? usd / requests[i] : null));
+    return (
+      <TrendChart
+        label={`Cost per request, ${place}`}
+        height={HEIGHT}
+        x={groups.labels}
+        series={[{ id: 'each', label: 'Per request', values, color: 'var(--viz-1)' }]}
+        header={<span />}
+        table={table(['Per request', 'Requests'], [(i) => (values[i] === null ? 'None' : formatMoney(values[i]!)), (i) => formatCount(requests[i])])}
+      />
+    );
   }
 
   const spend = pick((d) => d.totalUsd);

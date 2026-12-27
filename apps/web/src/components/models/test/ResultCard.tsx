@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { computeCostBreakdown, describeSecurityFinding, describeTestCost, type EnforcementScope, type ModelCatalogEntry } from '@agy/shared';
 import { MessageSquareText, RefreshCw } from 'lucide-react';
 import { Link } from '../../../router';
+import { useSession } from '../../../session';
 import { formatDisplayCurrency, formatLatency, formatTokens, pluralize } from '../../../utils/format';
 import { BudgetDecisionTag, ModelArmorVerdictTag, StatusTag } from '../../StatusTag';
 import type { TopUpDrawerTarget } from '../../TopUpDrawer';
@@ -61,6 +62,8 @@ export function ResultCard({
   onTrace: (outcome: TestOutcome) => void;
   onGrant: (target: TopUpDrawerTarget) => void;
 }) {
+  const { can, role } = useSession();
+  const isAuditor = role === 'security_auditor';
   const { outcome, answer, running, isLiveGateway, models } = test;
   const [showHeaders, setShowHeaders] = useState(false);
   const headers = Object.entries(test.headers).filter(([k]) => {
@@ -210,13 +213,22 @@ export function ResultCard({
             </span>
             {stopped ? (
               <>
-                <button type="button" id="sim-emergency-topup-btn" data-testid="sim-emergency-topup-btn" onClick={grant} className="ledger-btn-secondary">
-                  Grant budget top-up
-                </button>
-                <Link to={{ page: 'inbox', params: { kind: 'request' } }} data-testid="sim-jump-topups-btn" className={linkClass}>
-                  Open budget requests
-                </Link>
+                {can.canIssueEmergencyTopUp && !isAuditor ? (
+                  <button type="button" id="sim-emergency-topup-btn" data-testid="sim-emergency-topup-btn" onClick={grant} className="ledger-btn-secondary">
+                    Grant budget top-up
+                  </button>
+                ) : null}
+                {!isAuditor ? (
+                  <Link to={{ page: 'budgets', view: 'requests' }} data-testid="sim-jump-topups-btn" className={linkClass}>
+                    Open top-up requests
+                  </Link>
+                ) : null}
               </>
+            ) : null}
+            {can.canViewSocPromptAudit && (outcome.modelArmorVerdict === 'MASKED' || outcome.modelArmorVerdict === 'BLOCKED') ? (
+              <Link to={{ page: 'audit', view: 'security' }} className={linkClass}>
+                View in Security findings
+              </Link>
             ) : null}
             {headers.length > 0 ? (
               <button type="button" id="sim-toggle-headers" aria-expanded={showHeaders} onClick={() => setShowHeaders((v) => !v)} className={`ml-auto ${linkClass}`}>

@@ -9,7 +9,7 @@ import { AttentionCard, ATTENTION_ROWS } from '../components/home/AttentionCard'
 import { ChangeCard } from '../components/home/ChangeCard';
 import { ExecutiveCompareCard } from '../components/home/ExecutiveCompareCard';
 import { SetupCard, isNewInstallation, setupSteps } from '../components/home/SetupCard';
-import { ActivityCard, ModelsCard, OutcomesCard, SavingsCard } from '../components/home/SmallCards';
+import { ModelsCard, SavingsCard } from '../components/home/SmallCards';
 import { SpendCard } from '../components/home/SpendCard';
 import { TeamsCard } from '../components/home/TeamsCard';
 import { useLoad } from '../components/home/useLoad';
@@ -24,9 +24,6 @@ import { canOpenPage } from '../routes';
 import { useSession } from '../session';
 
 const SCOPES = new Set<string>(['org', 'bu', 'team', 'user']);
-
-/** Days with requests from which the 90-day calendar has something to say. */
-const DAYS_FOR_CALENDAR = 8;
 
 /** The sentence under the headline with its amounts in bold. The first one carries the exact total for checks. */
 function withTotals(summary: MonthSummaryResult, spentUsd: number): ReactNode {
@@ -115,16 +112,12 @@ export function HomePage() {
   }, [ready]);
 
   const scope = home?.scope;
-  const spentDays = home ? [...home.dailySeries, ...home.previousDays].filter((d) => d.totalUsd > 0).length : 0;
   const hasChange = home !== null && home.changes.previousPeriodUsd > 0;
-  const showCalendar = home !== null && !home.isPastMonth && spentDays >= DAYS_FOR_CALENDAR;
-  const showOutcomes = home !== null && (!hasChange || !showCalendar);
   const currentTeam = scope?.scopeType === 'team' && !home?.isPastMonth;
 
   const include: SeriesKind[] = [
     ...(scope?.scopeType === 'org' || scope?.scopeType === 'bu' ? (['spend_by_child'] as const) : []),
     ...(scope?.scopeType === 'team' && home?.isPastMonth ? (['vendors_by_child'] as const) : []),
-    ...(showOutcomes ? (['outcomes_by_day'] as const) : []),
   ];
   const place = scope ? { scopeType: scope.scopeType, scopeId: scope.scopeId } : {};
   const series = useLoad(
@@ -136,11 +129,6 @@ export function HomePage() {
     scope && currentTeam ? scope.scopeId : null,
     (signal) => getPaginatedUsers({ teamId: scope?.scopeId, userStatus: 'active', sortBy: 'spend_desc', pageSize: 12 }, { signal }),
     'Unable to load users.',
-  );
-  const calendar = useLoad(
-    scope && showCalendar ? scope.scopeId : null,
-    (signal) => getSeries(['outcomes_by_day'], { ...place, range: '90d' }, signal),
-    'Unable to load activity.',
   );
 
   const { displayCurrency: currency, exchangeRateToUsd } = capabilities;
@@ -215,9 +203,8 @@ export function HomePage() {
     }
     if (!empty && !isPerson) small.push((span, wide) => <ModelsCard key="models" home={home} span={span} wide={wide} />);
     if (!empty && canOpenPage('savings', access)) small.push((span, wide) => <SavingsCard key="savings" home={home} span={span} wide={wide} />);
-    if (showCalendar) small.push((span, wide) => <ActivityCard key="activity" home={home} calendar={calendar} span={span} wide={wide} />);
-    else if (hasChange) small.push((span, wide) => <OutcomesCard key="outcomes" series={series} span={span} wide={wide} />);
     const smallSpan: CardProps['span'] = small.length === 1 ? 12 : small.length === 3 ? 4 : 6;
+    const primaryRowSpan: 7 | 12 = hasChange ? 7 : 12;
 
     return (
       <Grid>
@@ -229,8 +216,12 @@ export function HomePage() {
         )}
         {showRest ? (
           <>
-            {isPerson ? <ModelsCard home={home} span={7} wide /> : <TeamsCard home={home} series={series} people={currentTeam ? people : null} />}
-            {hasChange ? <ChangeCard home={home} /> : <OutcomesCard series={series} span={5} wide />}
+            {isPerson ? (
+              <ModelsCard home={home} span={primaryRowSpan} wide />
+            ) : (
+              <TeamsCard home={home} series={series} people={currentTeam ? people : null} span={primaryRowSpan} />
+            )}
+            {hasChange ? <ChangeCard home={home} /> : null}
             <ExecutiveCompareCard home={home} />
             {small.map((card, i) => card(smallSpan, small.length === 3 && i === 2))}
           </>

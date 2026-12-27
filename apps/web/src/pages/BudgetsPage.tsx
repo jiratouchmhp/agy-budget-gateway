@@ -1,34 +1,33 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { describeFirstCap, type BudgetRunwayRow, type ModelCatalogEntry, type ScopeType } from '@agy/shared';
-import { Archive, CircleCheck, OctagonX, Plus, TriangleAlert, Users, Wallet, type LucideIcon } from 'lucide-react';
+import { Archive, ArrowRight, Building2, CircleCheck, OctagonX, TriangleAlert, Users, Wallet, type LucideIcon } from 'lucide-react';
 import { getModels, getOpsSettings, getPaginatedUsers } from '../api/client';
-import { AssignMembersDrawer, type AssignMembersTarget } from '../components/AssignMembersDrawer';
+import { AuditRequestsView } from '../components/audit/AuditRequestsView';
 import { scopeKey, toCap, useBudgetForecasts, type BudgetNode } from '../components/budgets/budgetForecast';
 import { BudgetMapCard, type BudgetRoot } from '../components/budgets/BudgetMapCard';
+import { BudgetPoliciesView } from '../components/budgets/BudgetPoliciesView';
 import { BudgetRunwayCard } from '../components/budgets/BudgetRunwayCard';
 import { BudgetTable } from '../components/budgets/BudgetTable';
-import { buildAncestorAllowedModels, formatCapMoney } from '../components/budgets/budgetsUtils';
+import { BudgetUserCapsView } from '../components/budgets/BudgetUserCapsView';
+import { buildAncestorAllowedModels, formatCapMoney, type DirectoryPerson } from '../components/budgets/budgetsUtils';
 import { BulkApplyCapDrawer } from '../components/budgets/BulkApplyCapDrawer';
 import { DeveloperDefaultsCard } from '../components/budgets/DeveloperDefaultsCard';
-import { OrganizationStructureView } from '../components/budgets/OrganizationStructureView';
 import { RebalanceBudgetDialog } from '../components/budgets/RebalanceBudgetDialog';
 import { useBudgetMenus } from '../components/budgets/useBudgetMenus';
 import { parseBudgetStatusFilter, useBudgetRows, useBudgetUnits, type BudgetStatusFilter } from '../components/budgets/useBudgetTree';
-import { CreateEntityDrawer, type EntityDrawerState } from '../components/CreateEntityDrawer';
 import { PolicyDrawer, type PolicyTarget } from '../components/PolicyDrawer';
-import { ScopeDeleteModal, type ScopeDeleteTarget } from '../components/ScopeDeleteModal';
 import { TopUpDrawer, type TopUpDrawerTarget } from '../components/TopUpDrawer';
 import { Card, Grid, Outlook } from '../components/ui/Card';
 import { EmptyArt } from '../components/ui/EmptyArt';
 import { Segmented } from '../components/ui/KpiTabs';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
-import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
+import { LoadError, Skeleton, ViewTabs, linkClass } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { SearchBox } from '../components/ui/SearchBox';
 import type { Tone } from '../components/ui/tones';
 import { formatMoney } from '../components/viz';
-import { useRoute } from '../router';
-import { allowedViews, resolveActiveView } from '../routes';
+import { Link, useRoute } from '../router';
+import { allowedViews, canOpenPage, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 const OUTLOOK_ICONS: Partial<Record<Tone, LucideIcon>> = { good: CircleCheck, warn: TriangleAlert, bad: OctagonX };
@@ -37,9 +36,17 @@ function clock(iso: string, timeZone: string): string {
   return new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone });
 }
 
+interface BulkModalState {
+  open: boolean;
+  selectedUsers: DirectoryPerson[];
+  unitId?: string;
+  teamId?: string;
+  resetToInherited?: boolean;
+}
+
 export function BudgetsPage() {
   const { route, setParams } = useRoute();
-  const { access, role, can, userId, email, buId, teamId, capabilities, tree, treeError, reloadTree, refreshInbox } = useSession();
+  const { access, role, can, userId, email, buId, teamId, tree, treeError, reloadTree, refreshInbox } = useSession();
   const isOrgAdmin = role === 'org_admin';
   const isBuAdmin = role === 'bu_admin';
   const isTeamManager = role === 'team_manager';
@@ -50,11 +57,25 @@ export function BudgetsPage() {
   const query = (route.params.q ?? '').trim();
   const filter = parseBudgetStatusFilter(route.params.status);
   const [showArchived, setShowArchived] = useState(false);
-  const { org, units, activeUnits, visibleUnits, teams, manageableUnits, manageableTeams, activeManageableTeams, archivedCount, drawerOrganizations } =
-    useBudgetUnits(showArchived);
+  const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
+
+  const {
+    organizations,
+    org,
+    units,
+    activeUnits,
+    visibleUnits,
+    teams,
+    manageableUnits,
+    manageableTeams,
+    archivedCount,
+  } = useBudgetUnits(showArchived, selectedOrgId);
 
   const [version, setVersion] = useState(0);
-  const { forecasts, error: forecastError, retry } = useBudgetForecasts(Boolean(org), version);
+  const { forecasts, error: forecastError, retry } = useBudgetForecasts(
+    Boolean(org) && effectiveView === 'allocations',
+    version,
+  );
 
   // What this person is responsible for. The organization's other units are hidden from unit admins and team managers.
   const root = useMemo<BudgetRoot | null>(() => {
@@ -70,17 +91,14 @@ export function BudgetsPage() {
     units: visibleUnits,
     hideUnitRows: root?.kind === 'team',
     showArchived,
-    query,
-    filter,
+    query: effectiveView === 'allocations' ? query : '',
+    filter: effectiveView === 'allocations' ? filter : 'all',
     forecasts,
   });
 
   const [policyTarget, setPolicyTarget] = useState<PolicyTarget | null>(null);
-  const [entityDrawer, setEntityDrawer] = useState<EntityDrawerState>(null);
   const [topUpTarget, setTopUpTarget] = useState<TopUpDrawerTarget | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<ScopeDeleteTarget>(null);
-  const [assignTarget, setAssignTarget] = useState<AssignMembersTarget | null>(null);
-  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkState, setBulkState] = useState<BulkModalState>({ open: false, selectedUsers: [] });
   const [moveOpen, setMoveOpen] = useState(false);
   const [loadingRunwayScopeId, setLoadingRunwayScopeId] = useState<string | null>(null);
   const runwayLookupSeq = useRef(0);
@@ -111,12 +129,7 @@ export function BudgetsPage() {
 
   const { orgMenuItems, buildUnitMenuItems, buildTeamMenuItems, canManageTeamInBu, canManageOrgAndBus } = useBudgetMenus({
     primaryOrg: org,
-    activeBusinessUnits: activeUnits,
-    activeTeamsInScope: activeManageableTeams,
-    setEntityDrawer,
     setTopUpTarget,
-    setDeleteTarget,
-    setAssignTarget,
   });
 
   function editCap(scopeType: ScopeType, scopeId: string, node: BudgetNode, parentLimitUsd: number | null, unitId?: string) {
@@ -136,13 +149,39 @@ export function BudgetsPage() {
     });
   }
 
+  const openPersonPolicy = useCallback(
+    (person: {
+      userId: string;
+      displayName: string;
+      buId: string;
+      teamId: string;
+      policy: BudgetNode['policy'];
+      monthlySpendUsd: number;
+      activeTopupUsd: number;
+    }) => {
+      loadPolicyDetails();
+      const parentTeam = teams.find((t) => t.teamId === person.teamId);
+      setPolicyTarget({
+        scopeType: 'user',
+        scopeId: person.userId,
+        scopeName: person.displayName,
+        policy: person.policy,
+        monthlySpendUsd: person.monthlySpendUsd,
+        activeTopupUsd: person.activeTopupUsd,
+        parentLimitUsd: parentTeam?.policy.monthlyUncapped ? null : (parentTeam?.effectiveLimitUsd ?? null),
+        buId: person.buId,
+        teamId: person.teamId,
+        ancestorAllowedModels: buildAncestorAllowedModels(org, units, teams, 'user', person.buId, person.teamId),
+      });
+    },
+    [loadPolicyDetails, org, units, teams],
+  );
+
   const capped = (nodes: readonly BudgetNode[]) => nodes.filter((n) => n.active && !n.policy.monthlyUncapped && n.effectiveLimitUsd > 0).length;
   const canMove = isOrgAdmin && (capped(teams) >= 2 || capped(activeUnits) >= 2);
+  const canOpenOrganization = canOpenPage('organization', access);
 
   const moreItems: MenuItem[] = [];
-  if (org && can.canEditMemberCaps) {
-    moreItems.push({ id: 'bulk-apply-cap', label: 'Bulk edit user caps', hint: 'Update monthly and daily caps across multiple users', icon: Users, onSelect: () => setBulkOpen(true) });
-  }
   if (archivedCount > 0) {
     moreItems.push({
       id: 'toggle-archived',
@@ -236,31 +275,6 @@ export function BudgetsPage() {
 
       if (row.scopeType === 'user') {
         const seq = ++runwayLookupSeq.current;
-        const openUserPolicy = (person: {
-          userId: string;
-          displayName: string;
-          buId: string;
-          teamId: string;
-          policy: BudgetNode['policy'];
-          monthlySpendUsd: number;
-          activeTopupUsd: number;
-        }) => {
-          loadPolicyDetails();
-          const parentTeam = teams.find((t) => t.teamId === person.teamId);
-          setPolicyTarget({
-            scopeType: 'user',
-            scopeId: person.userId,
-            scopeName: person.displayName,
-            policy: person.policy,
-            monthlySpendUsd: person.monthlySpendUsd,
-            activeTopupUsd: person.activeTopupUsd,
-            parentLimitUsd: parentTeam?.policy.monthlyUncapped ? null : (parentTeam?.effectiveLimitUsd ?? null),
-            buId: person.buId,
-            teamId: person.teamId,
-            ancestorAllowedModels: buildAncestorAllowedModels(org, units, teams, 'user', person.buId, person.teamId),
-          });
-        };
-
         const isSelfNonOrgAdmin = Boolean(userId && row.scopeId === userId && !isOrgAdmin);
 
         const openUserTopUp = () => {
@@ -286,7 +300,7 @@ export function BudgetsPage() {
         // Fast path: check in-memory tree users first before querying the paginated user directory.
         const treeUser = units.flatMap((u) => u.teams).flatMap((t) => t.users).find((u) => u.userId === row.scopeId);
         if (treeUser) {
-          openUserPolicy(treeUser);
+          openPersonPolicy(treeUser);
           return;
         }
 
@@ -306,7 +320,7 @@ export function BudgetsPage() {
             matched = teamRes.items.find((u) => u.userId === row.scopeId);
           }
           if (matched) {
-            openUserPolicy(matched);
+            openPersonPolicy(matched);
           } else {
             openUserTopUp();
           }
@@ -322,19 +336,47 @@ export function BudgetsPage() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [canInteractWithRunway, units, teams, org, orgCap, canManageOrgAndBus, canManageTeamInBu, isBuAdmin, isTeamManager, buId, teamId, userId, can.canEditMemberCaps, can.canIssueEmergencyTopUp, loadPolicyDetails, forecasts],
+    [canInteractWithRunway, units, teams, org, orgCap, canManageOrgAndBus, canManageTeamInBu, isBuAdmin, isTeamManager, buId, teamId, userId, can.canEditMemberCaps, can.canIssueEmergencyTopUp, openPersonPolicy, forecasts],
   );
 
   const clearFilters = () => setParams({ q: undefined, status: undefined }, { replace: true });
   const setFilter = (next: BudgetStatusFilter) => setParams({ status: next === 'all' ? undefined : next }, { replace: true });
   const waitingForFilter = filter === 'over' && !forecasts && !forecastError;
 
+  const orgSelector =
+    organizations.length > 1 &&
+    org &&
+    (effectiveView === 'allocations' || effectiveView === 'users' || effectiveView === 'policies') ? (
+      <div className="flex flex-wrap items-center gap-2" data-testid="budgets-org-selector">
+        <span className="inline-flex items-center gap-1.5 text-caption font-medium text-muted">
+          <Building2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+          Organization
+        </span>
+        <Segmented
+          label="Select organization"
+          value={org.orgId}
+          onChange={(nextId) => setSelectedOrgId(nextId)}
+          options={organizations.map((o) => ({
+            id: o.orgId,
+            label: o.name,
+            testId: `budgets-org-pill-${o.orgId}`,
+          }))}
+        />
+      </div>
+    ) : null;
+
   return (
     <div className="space-y-[18px]" data-testid="budgets-page">
-      <PageBar title="Budgets" note={forecasts ? `Updated ${clock(forecasts.generatedAt, forecasts.timezone)}` : undefined} />
+      <PageBar
+        title="Budgets"
+        note={effectiveView === 'allocations' && forecasts ? `Updated ${clock(forecasts.generatedAt, forecasts.timezone)}` : undefined}
+        actions={orgSelector}
+      />
       <ViewTabs page="budgets" views={views} active={effectiveView} />
 
-      {!tree && treeError ? (
+      {effectiveView === 'requests' ? (
+        <AuditRequestsView />
+      ) : !tree && treeError ? (
         <LoadError what="Budgets" detail={treeError} onRetry={() => void reloadTree()} />
       ) : !tree ? (
         <div className="space-y-[18px]" aria-busy="true">
@@ -346,26 +388,38 @@ export function BudgetsPage() {
         <Card>
           <EmptyArt title="No organization yet" detail="Budgets appear here once setup is finished." />
         </Card>
-      ) : effectiveView === 'structure' ? (
-        <div className="space-y-[18px]" data-testid="hierarchy-page">
-          {treeError ? <LoadError what="Latest organization details" detail={treeError} onRetry={() => void reloadTree()} /> : null}
-          <OrganizationStructureView
-            tree={tree}
-            role={role}
-            currentBuId={buId}
-            currentTeamId={teamId}
-            canManageOrgAndBus={canManageOrgAndBus}
-            canManageTeams={can.canManageTeams}
-            canManageUsers={can.canManageUsers}
-            showArchived={showArchived}
-            archivedCount={archivedCount}
-            version={version}
-            onToggleShowArchived={() => setShowArchived((v) => !v)}
-            onOpenEntityDrawer={setEntityDrawer}
-            onOpenDeleteModal={setDeleteTarget}
-            onOpenAssignMembers={setAssignTarget}
-          />
-        </div>
+      ) : effectiveView === 'users' ? (
+        <BudgetUserCapsView
+          units={units}
+          teams={teams}
+          version={version}
+          onEditCap={(person) => openPersonPolicy(person)}
+          onTopUp={(person, mode) =>
+            setTopUpTarget({
+              mode,
+              scopeType: 'user',
+              scopeId: person.userId,
+              scopeName: person.displayName,
+              requesterUserId: userId ?? undefined,
+              monthlySpendUsd: person.monthlySpendUsd,
+              effectiveLimitUsd: person.effectiveLimitUsd,
+              monthlyUncapped: Boolean(person.monthlyUncapped || person.policy.monthlyUncapped),
+              activeTopupUsd: person.activeTopupUsd,
+              status: person.status,
+            })
+          }
+          onBulkCaps={({ selectedUsers, unitId, teamId: tId, resetToInherited }) =>
+            setBulkState({
+              open: true,
+              selectedUsers,
+              unitId,
+              teamId: tId,
+              resetToInherited,
+            })
+          }
+        />
+      ) : effectiveView === 'policies' ? (
+        <BudgetPoliciesView org={org} onChanged={afterChange} />
       ) : (
         <div className="space-y-[18px]" data-testid="hierarchy-page">
           {treeError ? <LoadError what="Latest budget figures" detail={treeError} onRetry={() => void reloadTree()} /> : null}
@@ -456,36 +510,30 @@ export function BudgetsPage() {
                       {allOpen ? 'Collapse all' : 'Expand all'}
                     </button>
                   ) : null}
-                  <MenuButton label="More" items={moreItems} align="right" testId="budgets-more-menu" />
-                  {org && canManageOrgAndBus ? (
-                    <button
-                      type="button"
-                      id="btn-new-bu"
-                      data-testid="btn-new-bu"
-                      onClick={() => setEntityDrawer({ kind: 'bu', defaultOrgId: org.orgId })}
-                      className="ledger-btn-secondary"
-                    >
-                      <Plus className="size-3.5" strokeWidth={2} aria-hidden="true" />
-                      Add business unit
-                    </button>
+                  {moreItems.length > 0 ? (
+                    <MenuButton label="More" items={moreItems} align="right" testId="budgets-more-menu" />
                   ) : null}
-                  {can.canManageTeams && manageableUnits.length > 0 ? (
+                  {org && can.canEditMemberCaps ? (
                     <button
                       type="button"
-                      id="btn-new-team"
-                      data-testid="btn-new-team"
-                      onClick={() =>
-                        setEntityDrawer({
-                          kind: 'team',
-                          defaultOrgId: org.orgId,
-                          defaultBuId: (isBuAdmin && buId) || manageableUnits.find((u) => u.active)?.buId || manageableUnits[0]?.buId,
-                        })
-                      }
+                      id="btn-bulk-edit-user-caps"
+                      data-testid="btn-bulk-edit-user-caps"
+                      onClick={() => setBulkState({ open: true, selectedUsers: [] })}
                       className="ledger-btn-primary"
                     >
-                      <Plus className="size-3.5" strokeWidth={2} aria-hidden="true" />
-                      Add team
+                      <Users className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      Bulk edit user caps
                     </button>
+                  ) : null}
+                  {canOpenOrganization ? (
+                    <Link
+                      to={{ page: 'organization' }}
+                      data-testid="budgets-manage-structure-link"
+                      className={`${linkClass} sm:inline-flex! items-center gap-1 whitespace-nowrap px-1.5 text-small`}
+                    >
+                      Manage structure
+                      <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    </Link>
                   ) : null}
                 </div>
               </div>
@@ -511,7 +559,7 @@ export function BudgetsPage() {
                   onEdit: canManageOrgAndBus ? () => editCap('bu', bu.buId, bu, orgCap) : undefined,
                 })}
                 teamActions={(tm, bu) => ({
-                  items: buildTeamMenuItems(tm, bu),
+                  items: buildTeamMenuItems(tm),
                   onEdit: canManageTeamInBu(tm.buId)
                     ? () => editCap('team', tm.teamId, tm, bu.policy.monthlyUncapped ? null : bu.effectiveLimitUsd, bu.buId)
                     : undefined,
@@ -536,12 +584,12 @@ export function BudgetsPage() {
                       size="sm"
                       scene="list"
                       title="No business units yet"
-                      detail="Create a business unit to organize teams and set shared monthly budgets."
+                      detail="Create business units and teams under Organization to assign shared monthly budgets."
                       action={
-                        canManageOrgAndBus ? (
-                          <button type="button" onClick={() => setEntityDrawer({ kind: 'bu', defaultOrgId: org.orgId })} className="ledger-btn-secondary">
-                            Add business unit
-                          </button>
+                        canOpenOrganization ? (
+                          <Link to={{ page: 'organization' }} className="ledger-btn-secondary">
+                            Open Units &amp; teams
+                          </Link>
                         ) : undefined
                       }
                     />
@@ -554,29 +602,23 @@ export function BudgetsPage() {
       )}
 
       <PolicyDrawer target={policyTarget} models={models} orgTimezone={orgTimezone} operatorEmail={email} onClose={() => setPolicyTarget(null)} onSaved={afterChange} />
-      <CreateEntityDrawer
-        state={entityDrawer}
-        organizations={drawerOrganizations}
-        actorRole={role}
-        capabilities={capabilities}
-        isOrgAdmin={isOrgAdmin}
-        currentUserId={userId}
-        onClose={() => setEntityDrawer(null)}
-        onSaved={afterChange}
-        onRequestDelete={(target) => setDeleteTarget(target)}
-      />
-      <ScopeDeleteModal target={deleteTarget} onClose={() => setDeleteTarget(null)} onDeleted={afterChange} />
-      <AssignMembersDrawer target={assignTarget} isOrgAdmin={isOrgAdmin} isBuAdmin={isBuAdmin} currentBuId={buId} onClose={() => setAssignTarget(null)} onAssigned={afterChange} />
       <TopUpDrawer target={topUpTarget} userRole={role} currentUserId={userId} currentBuId={buId} onClose={() => setTopUpTarget(null)} onCompleted={afterChange} />
       <BulkApplyCapDrawer
-        open={bulkOpen}
-        onClose={() => setBulkOpen(false)}
-        onApplied={afterChange}
+        open={bulkState.open}
+        onClose={() => setBulkState((prev) => ({ ...prev, open: false }))}
+        onApplied={() => {
+          setBulkState((prev) => ({ ...prev, open: false, selectedUsers: [] }));
+          afterChange();
+        }}
         isOrgAdmin={isOrgAdmin}
         isTeamManager={isTeamManager}
         userTeamId={teamId}
         manageableUnits={manageableUnits}
         manageableTeams={manageableTeams}
+        defaultUnitId={bulkState.unitId}
+        defaultTeamId={bulkState.teamId}
+        selectedUsers={bulkState.selectedUsers}
+        initialResetToInherited={bulkState.resetToInherited}
       />
       <RebalanceBudgetDialog open={moveOpen} onClose={() => setMoveOpen(false)} onApplied={afterChange} units={units} teams={teams} />
     </div>

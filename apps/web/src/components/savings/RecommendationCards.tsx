@@ -8,7 +8,7 @@ import {
 } from '@agy/shared';
 import { ArrowRight, Brain, KeyRound, Layers, RefreshCcw, Shuffle, TriangleAlert, WalletCards, Wallet, type LucideIcon } from 'lucide-react';
 import { Link } from '../../router';
-import { canOpenPage, type RouteInput } from '../../routes';
+import { allowedViews, canOpenPage, type AccessContext, type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { formatShortDate } from '../../utils/format';
 import { formatHumanDateTime, sanitizePlainText, type SavingsPart } from '../finops/finopsFormat';
@@ -45,22 +45,35 @@ function lookOf(rec: FinOpsRecommendation): { icon: LucideIcon; tone: Tone; titl
   }
 }
 
+/** Filters out legacy static-key recommendations when static API keys are retired and unused. */
+export function visibleRecommendations(
+  recs: readonly FinOpsRecommendation[],
+  access: AccessContext,
+): FinOpsRecommendation[] {
+  const showStaticKeys =
+    access.allowPhase1StaticKeys === true || (access.activePhase1KeyCount ?? 0) > 0;
+  return recs.filter((rec) => rec.category !== 'idle_keys' || showStaticKeys);
+}
+
 function useAction(): (rec: FinOpsRecommendation) => { label: string; to: RouteInput } {
   const { access, can } = useSession();
   const plan: RouteInput = { page: 'savings', view: 'plan' };
+  const canOpenBudgetPolicies =
+    canOpenPage('budgets', access) &&
+    allowedViews('budgets', access).some((v) => v.id === 'policies');
   return (rec) => {
     if (isRunaway(rec)) {
-      return canOpenPage('guardrails', access)
-        ? { label: 'Configure limits', to: { page: 'guardrails' } }
+      return canOpenBudgetPolicies
+        ? { label: 'Configure limits', to: { page: 'budgets', view: 'policies' } }
         : { label: 'Manage budgets', to: { page: 'budgets' } };
     }
     switch (rec.category) {
       case 'long_context':
-        return can.canViewFinopsAndToolAudit
-          ? { label: 'View requests', to: { page: 'costs', view: 'requests' } }
+        return canOpenPage('costs', access)
+          ? { label: 'Inspect long prompts', to: { page: 'costs', view: 'deep-dive' } }
           : { label: 'View models', to: { page: 'models' } };
       case 'budget_rightsize':
-        return { label: 'Rebalance budget', to: { page: 'chargeback' } };
+        return { label: 'Rebalance budget', to: { page: 'budgets' } };
       case 'chronic_topups':
         return { label: 'Adjust limit', to: { page: 'budgets' } };
       case 'idle_keys':
@@ -119,7 +132,7 @@ export function RecommendationCards({
   hasOverlapReduction?: boolean;
   combinedParts?: readonly SavingsPart[];
 }) {
-  const { tree } = useSession();
+  const { access, tree } = useSession();
   const actionFor = useAction();
   const { unitEconomicsDaily: daily, thresholds, runawayBursts, modelEfficiency, timezone, kpis } = efficiency;
   const days = daily.map((d) => formatShortDate(d.date));
@@ -259,7 +272,7 @@ export function RecommendationCards({
     };
   }
 
-  const recs = efficiency.recommendations;
+  const recs = visibleRecommendations(efficiency.recommendations, access);
   const spans = rowSpans(recs.length);
   // A mark on every card says nothing.
   const mixed = recs.some((r) => r.severity !== 'high');

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ScopeType, SeriesKind, TelemetrySourceId } from '@agy/shared';
-import { ChevronRight } from 'lucide-react';
+import { ArrowRight, ChevronRight } from 'lucide-react';
 import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
 import { Link, useRoute } from '../../router';
 import { useSession } from '../../session';
@@ -8,7 +8,7 @@ import { cn } from '../../utils/cn';
 import { Grid } from '../ui/Card';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
-import { BillingMatchCard, DailyActivityCard } from './ActivityCards';
+import { DailyActivityCard } from './ActivityCards';
 import type { ChildSort } from './BreakdownTables';
 import { CostChartCard, parseCostChart, type CostChart } from './CostChartCard';
 import { CostsBreakdownTable, type BreakdownTab } from './CostsBreakdownTable';
@@ -28,7 +28,7 @@ interface CostsOverviewViewProps {
   onResolvedScopeName: (name: string | null) => void;
 }
 
-const TABS: readonly BreakdownTab[] = ['children', 'model', 'surface', 'repo'];
+const TABS: readonly BreakdownTab[] = ['children', 'model', 'surface'];
 const SORTS: readonly ChildSort[] = ['spend_desc', 'tokens_desc', 'requests_desc', 'name_asc'];
 const CHILDREN_PER_PAGE = 10;
 
@@ -45,7 +45,7 @@ export function OverviewSkeleton() {
 }
 
 export function CostsOverviewView({ scope, period, provider, source, app, canViewRequests, onResolvedScopeName }: CostsOverviewViewProps) {
-  const { route, setParams } = useRoute();
+  const { route, navigate, setParams } = useRoute();
   const { tree } = useSession();
   const tab = TABS.find((t) => t === route.params.scope) ?? 'children';
   const sort = SORTS.find((s) => s === route.params.action) ?? 'spend_desc';
@@ -106,12 +106,38 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
   const kinds: SeriesKind[] =
     scopeType === 'user'
       ? ['outcomes_by_day', 'week_hours', 'spend_by_model_day']
-      : ['spend_by_child', 'outcomes_by_day', 'week_hours', 'people_spread', 'spend_by_model_day'];
+      : ['spend_by_child', 'outcomes_by_day', 'week_hours', 'spend_by_model_day'];
   const seriesFilters = useMemo<SeriesFilterOptions>(
     () => ({ provider, clientSurface: app, source }),
     [provider, app, source],
   );
   const extra = useSeries(ready ? kinds : [], scope, period, undefined, seriesFilters);
+
+  const sharedPeriodParams = useMemo(
+    () => ({
+      scopeType: route.params.scopeType,
+      scopeId: route.params.scopeId,
+      month: route.params.month,
+      range: route.params.range,
+      from: route.params.from,
+      to: route.params.to,
+    }),
+    [route.params.scopeType, route.params.scopeId, route.params.month, route.params.range, route.params.from, route.params.to],
+  );
+  const peopleRoute = useMemo(
+    () => ({ page: 'costs' as const, view: 'people', params: { ...sharedPeriodParams, source: route.params.source } }),
+    [sharedPeriodParams, route.params.source],
+  );
+  const deepDiveRoute = useMemo(
+    () => ({
+      page: 'costs' as const,
+      view: 'deep-dive',
+      params: { ...sharedPeriodParams, kind: route.params.kind, app: route.params.app },
+    }),
+    [sharedPeriodParams, route.params.kind, route.params.app],
+  );
+
+  const onOpenPeople = useCallback(() => navigate(peopleRoute), [navigate, peopleRoute]);
 
   const onChart = useCallback((next: CostChart) => setParams({ chart: next === 'cost' ? undefined : next }, { replace: true }), [setParams]);
   const onApp = (next: string) => setParams({ app: next === app ? undefined : next }, { replace: false });
@@ -186,6 +212,13 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
           onChart={onChart}
           extra={extra}
           onClearFilters={() => setParams({ kind: undefined, source: undefined, app: undefined }, { replace: true })}
+          onOpenPeople={onOpenPeople}
+          peopleLink={
+            <Link to={peopleRoute} className={`${linkClass} sm:inline-flex! items-center gap-1 whitespace-nowrap text-small`}>
+              Spend by person
+              <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </Link>
+          }
           span={showWho ? 8 : 12}
         />
         {showWho ? <WhoUsedItCard data={data} limits={limits} showCap={hasCap} /> : null}
@@ -215,9 +248,14 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
           onOpen={onOpen}
           app={app}
           onApp={onApp}
+          deepDiveLink={
+            <Link to={deepDiveRoute} className={`${linkClass} sm:inline-flex! items-center gap-1 whitespace-nowrap text-small`}>
+              Repositories &amp; sessions
+              <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </Link>
+          }
         />
         <DailyActivityCard data={data} period={period} />
-        <BillingMatchCard data={data} />
       </Grid>
     </div>
   );

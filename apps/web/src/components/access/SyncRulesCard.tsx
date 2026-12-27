@@ -8,7 +8,7 @@ import {
   type IdpStatusSummary,
   type MultiIdpConflictPolicy,
 } from '@agy/shared';
-import { ArrowUp, Lock, RefreshCw, TriangleAlert, Users } from 'lucide-react';
+import { RefreshCw, TriangleAlert, Users } from 'lucide-react';
 import { updateIdpConfig, updateIdpSource, updateMultiIdpPolicies } from '../../api/client';
 import {
   isCircuitBreakerPausedWarning,
@@ -186,15 +186,6 @@ export function SyncRulesCard({
     }
   }
 
-  function scrollToAuthPosture() {
-    document.getElementById('auth-posture-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
-
-  const passwordsOff =
-    status.localAuthEnabled === false ||
-    status.bootstrapAdminRetired ||
-    status.authMode === 'gcp_identity';
-  const both = !passwordsOff && (status.ssoReady || hasExternalSource);
   const interval =
     status.syncIntervalMinutes ?? status.directorySync.syncIntervalMinutes ?? config?.syncIntervalMinutes ?? 15;
   const intervalChanged = Number(syncIntervalInput) !== interval;
@@ -244,8 +235,8 @@ export function SyncRulesCard({
             </Notice>
           </div>
         ) : null}
-        <div className="grid gap-x-10 gap-y-7 lg:grid-cols-3">
-          <section className="space-y-3">
+        <div className="grid grid-cols-1 gap-x-10 gap-y-7 lg:grid-cols-12">
+          <section className="space-y-3 lg:col-span-6">
             <h3 className="flex items-center gap-2 text-body font-semibold text-secondary-ink">
               <RefreshCw className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
               Directory sync
@@ -315,7 +306,7 @@ export function SyncRulesCard({
             ) : null}
           </section>
 
-          <section className="space-y-3" data-testid="idp-multi-governance-strip">
+          <section className="space-y-3 lg:col-span-6" data-testid="idp-multi-governance-strip">
             <div className="flex items-center justify-between gap-2">
               <h3 className="flex items-center gap-2 text-body font-semibold text-secondary-ink">
                 <Users className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
@@ -339,29 +330,6 @@ export function SyncRulesCard({
                 </div>
               ))}
             </dl>
-          </section>
-
-          <section className="space-y-3">
-            <h3 className="flex items-center gap-2 text-body font-semibold text-secondary-ink">
-              <Lock className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
-              Platform passwords
-            </h3>
-            <p className="text-small text-mid">
-              {passwordsOff
-                ? 'Off — corporate single sign-on is enforced. Manage rollback and auto-redirect in the Sign-in posture card above.'
-                : both
-                  ? 'Hybrid mode — corporate SSO and platform passwords both work. Complete live SSO verification and cut over in the Sign-in posture card above.'
-                  : 'Platform sign-in is active. Connect an identity provider in the Sign-in posture card above whenever ready.'}
-            </p>
-            <button
-              type="button"
-              data-testid="btn-jump-to-auth-posture"
-              onClick={scrollToAuthPosture}
-              className="ledger-btn-secondary ledger-btn-sm"
-            >
-              <ArrowUp className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Manage in Sign-in posture
-            </button>
           </section>
         </div>
       </FoldCard>

@@ -316,7 +316,7 @@ export function SavingsPlannerView({
                 onClick={() => setApplying(true)}
                 className="ledger-btn-primary"
               >
-                Apply monthly limits
+                Apply simulated user cap
               </button>
             ) : null}
           </div>

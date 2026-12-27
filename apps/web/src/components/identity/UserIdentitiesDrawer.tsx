@@ -9,13 +9,11 @@ import { RefreshCw, TriangleAlert, Users } from 'lucide-react';
 import { getUserIdentities, unlinkUserIdentity, type UserIdentitiesResponse } from '../../api/client';
 import {
   formatDateTime,
-  formatDisplayCurrency,
   formatIdpProviderLabel,
   formatRelativeTime,
   formatRoleLabel,
   pluralize,
 } from '../../utils/format';
-import { PersonSpendSummary } from '../budgets/SpendTrendChart';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { UserStatusTag } from '../StatusTag';
 import { useToast } from '../ToastProvider';
@@ -53,14 +51,14 @@ export interface UserIdentitiesDrawerProps {
   onChanged: () => Promise<void>;
 }
 
-/** One person: what they spend, how they sign in, and any disagreement between sign-in sources. */
+/** One person: how they sign in, linked accounts, and any disagreement between sign-in sources. */
 export function UserIdentitiesDrawer({ user, onClose, ...rest }: UserIdentitiesDrawerProps) {
   return (
     <SlideOverDrawer
       open={Boolean(user)}
       onClose={onClose}
       title={user?.displayName ?? 'User'}
-      subtitle={user ? 'Monthly spend and linked accounts' : undefined}
+      subtitle={user ? 'Linked sign-in accounts and directory status' : undefined}
       widthClass="max-w-xl"
       testId="user-identities-drawer"
       footer={
@@ -204,14 +202,12 @@ export function UserIdentitiesContent({
         </div>
       </section>
 
-      <PersonSpendSummary user={user} />
-
       {data?.identityConflict ? <IdentityConflictCard user={user} data={data} sources={sources} teams={allTeamsFlat} canManage={canManageIdentity} onResolved={reload} /> : null}
 
       <FactList
         items={[
-          { label: 'Daily limit', value: user.dailyLimitUsd != null ? formatDisplayCurrency(user.dailyLimitUsd, { decimals: 2 }) : 'Uncapped' },
           { label: 'Active keys', value: user.activeKeyCount.toLocaleString('en-US') },
+          { label: 'Two-step verification (2FA)', value: user.mfaEnabled ? 'Enrolled' : 'Not enrolled' },
           { label: 'Authoritative source', value: nameOf(decidingId) ?? user.authoritativeSourceName ?? decidingId ?? formatIdpProviderLabel(user.idpProvider) },
           ...(inactive && sourceMeta ? [{ label: 'Status source', value: sourceMeta.label }] : []),
           ...(inactive && user.offboardedAt
@@ -248,7 +244,7 @@ export function UserIdentitiesContent({
             <h3 className="text-small font-semibold text-ink">
               Additional teams ({secondaryTeams.length})
             </h3>
-            <span className="text-caption text-muted">Shared personal spending limit</span>
+            <span className="text-caption text-muted">Secondary team memberships</span>
           </div>
           <div className="flex flex-wrap gap-1.5">
             {secondaryTeams.map((t) => (
@@ -274,7 +270,7 @@ export function UserIdentitiesContent({
       <section>
         <div className="mb-2.5 flex items-center gap-1.5">
           <h3 className="text-body font-semibold text-ink">{data ? `Linked accounts (${identities.length})` : 'Linked accounts'}</h3>
-          <InfoButton label="About linked accounts" text="All linked accounts for a user share the same monthly and daily spending limits." />
+          <InfoButton label="About linked accounts" text="All linked sign-in accounts resolve to this single directory profile and role." />
           <button type="button" disabled={loading} onClick={() => void load()} className="ledger-btn-secondary ledger-btn-sm ml-auto">
             <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} aria-hidden="true" />
             Refresh

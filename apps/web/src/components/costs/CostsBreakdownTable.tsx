@@ -1,18 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { ChildSpendRow, ScopeType } from '@agy/shared';
-import type { AttributionDimensionRow, ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
+import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
 import { PaginationBar } from '../PaginationBar';
 import { Card } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Segmented } from '../ui/KpiTabs';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
-import { formatWorkflowLabel } from './costsUtils';
-import { AppsTable, AttributionTable, ChildrenTable, ModelsTable, trendsById, type ChildSort, type Trends } from './BreakdownTables';
+import { AppsTable, ChildrenTable, ModelsTable, trendsById, type ChildSort, type Trends } from './BreakdownTables';
 import { useSeries, type SeriesFilterOptions, type SeriesState } from './hooks';
 import { FilterSelect, SearchBox } from './parts';
 import { isThisMonth } from './periods';
 
-export type BreakdownTab = 'children' | 'model' | 'surface' | 'repo';
+export type BreakdownTab = 'children' | 'model' | 'surface';
 
 const PAGE_SIZE = 12;
 const SORTS: ReadonlyArray<{ value: ChildSort; label: string }> = [
@@ -26,12 +25,6 @@ const LEVELS: Record<string, { one: string; many: string }> = {
   team: { one: 'Team', many: 'Teams' },
   user: { one: 'User', many: 'Users' },
 };
-
-/** Usage without a repository or project name is not a row of its own. */
-function hasName(row: AttributionDimensionRow): boolean {
-  const key = row.key.trim().toLowerCase();
-  return key !== '' && row.label.trim() !== '' && !['unattributed', 'unknown', 'none', '(none)'].includes(key) && !/^unattributed/i.test(row.label.trim());
-}
 
 interface CostsBreakdownTableProps {
   data: ExtendedTokenUsageAnalyticsResponse;
@@ -53,9 +46,11 @@ interface CostsBreakdownTableProps {
   onOpen: (scopeType: ScopeType, scopeId: string) => void;
   app: string | null;
   onApp: (app: string) => void;
+  /** Quiet link directing repository and workflow attribution lookups to `/costs/deep-dive`. */
+  deepDiveLink?: ReactNode;
 }
 
-/** The same spend by unit, model, app and repository. */
+/** Spend breakdown by unit/team, model, and client app. */
 export function CostsBreakdownTable({
   data,
   scope,
@@ -74,10 +69,10 @@ export function CostsBreakdownTable({
   onOpen,
   app,
   onApp,
+  deepDiveLink,
 }: CostsBreakdownTableProps) {
-  const [mode, setMode] = useState<'repo' | 'project'>('repo');
   const [modelPage, setModelPage] = useState(1);
-  const { byModel = [], bySurface = [], byChildScope = [], childPagination, attribution } = data;
+  const { byModel = [], bySurface = [], byChildScope = [], childPagination } = data;
   useEffect(() => setModelPage(1), [byModel.length]);
 
   const level = LEVELS[data.childScopeType];
@@ -85,8 +80,6 @@ export function CostsBreakdownTable({
 
   const models = useMemo(() => [...byModel].sort((a, b) => b.totalUsd - a.totalUsd || b.requestCount - a.requestCount), [byModel]);
   const apps = useMemo(() => [...bySurface].sort((a, b) => b.totalUsd - a.totalUsd || b.requestCount - a.requestCount), [bySurface]);
-  const named = useMemo(() => ((mode === 'repo' ? attribution?.byRepo : attribution?.byProject) ?? []).filter(hasName), [mode, attribution]);
-  const workflows = useMemo(() => (attribution?.byWorkflow ?? []).filter(hasName).slice(0, 4), [attribution]);
   const pages = Math.max(1, Math.ceil(models.length / PAGE_SIZE));
 
   const oneDay = (data.dailySeries ?? []).length < 2;
@@ -111,29 +104,21 @@ export function CostsBreakdownTable({
     ...(level ? [{ id: 'children' as const, label: level.many, count: childPagination?.total ?? byChildScope.length }] : []),
     { id: 'model' as const, label: 'Models', count: models.length },
     { id: 'surface' as const, label: 'Apps', count: apps.length },
-    { id: 'repo' as const, label: 'Repositories' },
   ];
   const many = level?.many.toLowerCase() ?? '';
 
   return (
     <Card span={12} flush label="Spend breakdown" testId="costs-breakdown-section">
       <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
-        <Segmented options={tabs} value={tab} onChange={onTab} label="Cost breakdown" />
+        <div className="flex flex-wrap items-center gap-3">
+          <Segmented options={tabs} value={tab} onChange={onTab} label="Cost breakdown" />
+          {deepDiveLink}
+        </div>
         {tab === 'children' ? (
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             <SearchBox label={`Search ${many}`} placeholder={`Search ${many}…`} value={search} onChange={onSearch} testId="costs-breakdown-search" />
             <FilterSelect label={`Sort ${many}`} value={sort} options={SORTS} onChange={(v) => onSort(v as ChildSort)} />
           </div>
-        ) : tab === 'repo' ? (
-          <Segmented
-            options={[
-              { id: 'repo', label: 'Repositories' },
-              { id: 'project', label: 'Projects' },
-            ]}
-            value={mode}
-            onChange={setMode}
-            label="Group by"
-          />
         ) : null}
       </div>
 
@@ -190,28 +175,10 @@ export function CostsBreakdownTable({
             }
           />
         )
-      ) : tab === 'surface' ? (
-        apps.length === 0 ? (
-          <EmptyArt size="sm" scene="list" title="No client app usage in this period" />
-        ) : (
-          <AppsTable rows={apps} trends={trendOf('spendByApp')} picked={app} onPick={onApp} />
-        )
-      ) : named.length === 0 ? (
-        <EmptyArt
-          size="sm"
-          scene="list"
-          title={mode === 'repo' ? 'No repository metadata recorded' : 'No project tags recorded'}
-          detail={mode === 'repo' ? 'Repository attribution appears once clients report git repository metadata.' : 'Project attribution appears once clients or automations include project tags.'}
-        />
+      ) : apps.length === 0 ? (
+        <EmptyArt size="sm" scene="list" title="No client app usage in this period" />
       ) : (
-        <>
-          <AttributionTable label={mode === 'repo' ? 'Repository' : 'Project'} rows={named.slice(0, 20)} />
-          {workflows.length > 0 ? (
-            <p className="border-t border-line px-[18px] py-3 text-small text-muted">
-              Workflows: {workflows.map((w) => `${formatWorkflowLabel(w.key)} (${w.sharePct.toFixed(0)}%)`).join(', ')}
-            </p>
-          ) : null}
-        </>
+        <AppsTable rows={apps} trends={trendOf('spendByApp')} picked={app} onPick={onApp} />
       )}
     </Card>
   );

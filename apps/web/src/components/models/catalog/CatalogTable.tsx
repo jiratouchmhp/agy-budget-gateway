@@ -112,7 +112,7 @@ export function CatalogTable({
       items.push({
         id: 'test',
         label: 'Test this model',
-        onSelect: () => navigate({ page: 'models', view: 'test', params: { q: m.modelId } }),
+        onSelect: () => navigate({ page: 'guardrails', view: 'simulator', params: { item: m.modelId } }),
       });
     }
     if (!canManage) return items;

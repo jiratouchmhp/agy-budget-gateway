@@ -111,9 +111,76 @@ interface ParsedUsersQuery {
   hasConflict?: boolean;
   minSpendUsd?: number;
   maxSpendUsd?: number;
-  sortBy: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
+  sortBy:
+    | 'spend_desc'
+    | 'utilization_desc'
+    | 'requests_desc'
+    | 'name_asc'
+    | 'role_asc'
+    | 'offboarded_desc';
   page: number;
   pageSize: number;
+}
+
+const ROLE_SORT_PRIORITY: Record<UserRole, number> = {
+  org_admin: 0,
+  bu_admin: 1,
+  team_manager: 2,
+  finops_viewer: 3,
+  security_auditor: 4,
+  developer: 5,
+};
+
+function parseOffboardedTimestampMs(offboardedAt: string | null | undefined): number | null {
+  if (!offboardedAt) return null;
+  const ts = Date.parse(offboardedAt);
+  return Number.isFinite(ts) ? ts : null;
+}
+
+function compareDirectoryUserRows(
+  a: { user: User; metrics: ScopeBudgetMetrics },
+  b: { user: User; metrics: ScopeBudgetMetrics },
+  sortBy: ParsedUsersQuery['sortBy'],
+): number {
+  switch (sortBy) {
+    case 'utilization_desc':
+      return (
+        b.metrics.utilizationPct - a.metrics.utilizationPct ||
+        b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+        a.user.displayName.localeCompare(b.user.displayName)
+      );
+    case 'requests_desc':
+      return (
+        b.metrics.requestCount - a.metrics.requestCount ||
+        b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+        a.user.displayName.localeCompare(b.user.displayName)
+      );
+    case 'name_asc':
+      return a.user.displayName.localeCompare(b.user.displayName);
+    case 'role_asc':
+      return (
+        (ROLE_SORT_PRIORITY[a.user.role] ?? 99) - (ROLE_SORT_PRIORITY[b.user.role] ?? 99) ||
+        a.user.displayName.localeCompare(b.user.displayName)
+      );
+    case 'offboarded_desc': {
+      const aInactiveBucket = a.user.status === 'active' ? 1 : 0;
+      const bInactiveBucket = b.user.status === 'active' ? 1 : 0;
+      if (aInactiveBucket !== bInactiveBucket) return aInactiveBucket - bInactiveBucket;
+      const aTs = parseOffboardedTimestampMs(a.user.offboardedAt);
+      const bTs = parseOffboardedTimestampMs(b.user.offboardedAt);
+      if (aTs !== null && bTs !== null && aTs !== bTs) return bTs - aTs;
+      if (aTs !== null && bTs === null) return -1;
+      if (aTs === null && bTs !== null) return 1;
+      return a.user.displayName.localeCompare(b.user.displayName);
+    }
+    case 'spend_desc':
+    default:
+      return (
+        b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+        b.metrics.utilizationPct - a.metrics.utilizationPct ||
+        a.user.displayName.localeCompare(b.user.displayName)
+      );
+  }
 }
 
 function emptyRollup(): ScopeSpendRollup {
@@ -291,34 +358,70 @@ async function queryUsersWithMultiIdp(
         : query.buId || undefined;
 
   const needsAllIdentitiesUpfront = Boolean(query.idpProvider || query.sourceId);
-  const [orgs, bus, teams, primaryUsers, policies, rollup, bqRollup, upfrontIdentities, allSources] =
-    await Promise.all([
-      services.repo.listOrganizations(),
-      services.repo.listBusinessUnits(),
-      services.repo.listTeams(),
-      services.repo.listUsers({
-        buId: effectiveBuId,
-        teamId: effectiveTeamId,
-      }),
-      services.repo.listBudgetPolicies(),
-      services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
-      services.bqTelemetry.isFinOpsEnabled
-        ? services.bqTelemetry
-            .getScopeSpendSummary({ monthStartIso, dayStartIso })
-            .catch(() => emptyRollup())
-        : Promise.resolve(emptyRollup()),
-      needsAllIdentitiesUpfront
-        ? services.repo.listUserIdentities()
-        : Promise.resolve([] as UserIdentityLink[]),
-      services.repo.listIdpSources(),
-    ]);
+  const canQueryFacetsUpfront = !effectiveTeamId || !effectiveBuId;
+  const [
+    orgs,
+    bus,
+    teams,
+    primaryUsers,
+    policies,
+    rollup,
+    bqRollup,
+    upfrontIdentities,
+    allSources,
+    upfrontDirectoryFacets,
+  ] = await Promise.all([
+    services.repo.listOrganizations(),
+    services.repo.listBusinessUnits(),
+    services.repo.listTeams(),
+    services.repo.listUsers({
+      buId: effectiveBuId,
+      teamId: effectiveTeamId,
+    }),
+    services.repo.listBudgetPolicies(),
+    services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+    services.bqTelemetry.isFinOpsEnabled
+      ? services.bqTelemetry
+          .getScopeSpendSummary({ monthStartIso, dayStartIso })
+          .catch(() => emptyRollup())
+      : Promise.resolve(emptyRollup()),
+    needsAllIdentitiesUpfront
+      ? services.repo.listUserIdentities()
+      : Promise.resolve([] as UserIdentityLink[]),
+    services.repo.listIdpSources(),
+    canQueryFacetsUpfront
+      ? services.repo.getUserDirectoryFacetSummary({
+          buId: effectiveBuId,
+          teamId: effectiveTeamId,
+          includeSecondaryTeamMembers: Boolean(effectiveTeamId),
+        })
+      : Promise.resolve(null),
+  ]);
+
+  const selectedTeam = effectiveTeamId
+    ? teams.find((t) => t.teamId === effectiveTeamId)
+    : undefined;
+  const includeSecondaryTeamMembers = Boolean(
+    effectiveTeamId && (!effectiveBuId || selectedTeam?.buId === effectiveBuId),
+  );
 
   // Include secondary team members when scoped/filtered to a specific team (read-only visibility for secondary team managers)
   let users = primaryUsers;
-  if (effectiveTeamId) {
-    const teamMems = await services.repo.listTeamMemberships(effectiveTeamId);
+  const [secondaryTeamMemberships, deferredDirectoryFacets] = await Promise.all([
+    includeSecondaryTeamMembers && effectiveTeamId
+      ? services.repo.listTeamMemberships(effectiveTeamId)
+      : Promise.resolve(null),
+    upfrontDirectoryFacets
+      ? Promise.resolve(upfrontDirectoryFacets)
+      : services.repo.getUserDirectoryFacetSummary({
+          buId: effectiveBuId,
+          teamId: effectiveTeamId,
+          includeSecondaryTeamMembers,
+        }),
+  ]);
+  if (secondaryTeamMemberships) {
     const existingIds = new Set(primaryUsers.map((u) => u.userId));
-    const secondaryUserIds = teamMems
+    const secondaryUserIds = secondaryTeamMemberships
       .filter((m) => m.membershipType === 'secondary' && !existingIds.has(m.userId))
       .map((m) => m.userId);
     if (secondaryUserIds.length > 0) {
@@ -328,6 +431,7 @@ async function queryUsersWithMultiIdp(
       users = [...primaryUsers, ...secondaryUsers];
     }
   }
+  const directoryFacets = deferredDirectoryFacets;
 
   const upfrontIndex = buildMultiIdpIndex(upfrontIdentities, allSources);
   const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
@@ -377,14 +481,20 @@ async function queryUsersWithMultiIdp(
   }
 
   const facets: PaginatedUsersFacets = {
-    total: users.length,
-    active: 0,
-    suspended: 0,
-    offboarded: 0,
+    total: directoryFacets.total,
+    active: directoryFacets.active,
+    suspended: directoryFacets.suspended,
+    offboarded: directoryFacets.offboarded,
     healthy: 0,
     alert: 0,
     downgraded: 0,
     blocked: 0,
+    conflictCount: directoryFacets.conflictCount,
+    customCapCount: directoryFacets.customCapCount,
+    mfaEnrolledCount: directoryFacets.mfaEnrolledCount,
+    byRole: directoryFacets.byRole,
+    byProvider: directoryFacets.byProvider,
+    byBu: directoryFacets.byBu,
   };
 
   const qLower = query.q?.trim().toLowerCase() ?? '';
@@ -396,10 +506,6 @@ async function queryUsersWithMultiIdp(
   }> = [];
 
   for (const u of users) {
-    if (u.status === 'active') facets.active += 1;
-    else if (u.status === 'suspended') facets.suspended += 1;
-    else facets.offboarded += 1;
-
     const metrics = buildMetrics({
       policy: getPolicy('user', u.userId),
       agg: mergeScopeAggregate(rollup.monthlyByUser.get(u.userId), bqRollup.monthlyByUser.get(u.userId), 0),
@@ -438,30 +544,7 @@ async function queryUsersWithMultiIdp(
     candidates.push({ user: u, buName, teamName, metrics });
   }
 
-  candidates.sort((a, b) => {
-    switch (query.sortBy) {
-      case 'utilization_desc':
-        return (
-          b.metrics.utilizationPct - a.metrics.utilizationPct ||
-          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
-          a.user.displayName.localeCompare(b.user.displayName)
-        );
-      case 'requests_desc':
-        return (
-          b.metrics.requestCount - a.metrics.requestCount ||
-          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd
-        );
-      case 'name_asc':
-        return a.user.displayName.localeCompare(b.user.displayName);
-      case 'spend_desc':
-      default:
-        return (
-          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
-          b.metrics.utilizationPct - a.metrics.utilizationPct ||
-          a.user.displayName.localeCompare(b.user.displayName)
-        );
-    }
-  });
+  candidates.sort((a, b) => compareDirectoryUserRows(a, b, query.sortBy));
 
   const total = candidates.length;
   const totalPages = Math.max(1, Math.ceil(total / query.pageSize));
@@ -882,30 +965,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       });
     }
 
-    exportRows.sort((a, b) => {
-      switch (parsed.sortBy) {
-        case 'utilization_desc':
-          return (
-            b.metrics.utilizationPct - a.metrics.utilizationPct ||
-            b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
-            a.user.displayName.localeCompare(b.user.displayName)
-          );
-        case 'requests_desc':
-          return (
-            b.metrics.requestCount - a.metrics.requestCount ||
-            b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd
-          );
-        case 'name_asc':
-          return a.user.displayName.localeCompare(b.user.displayName);
-        case 'spend_desc':
-        default:
-          return (
-            b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
-            b.metrics.utilizationPct - a.metrics.utilizationPct ||
-            a.user.displayName.localeCompare(b.user.displayName)
-          );
-      }
-    });
+    exportRows.sort((a, b) => compareDirectoryUserRows(a, b, parsed.sortBy));
 
     const cappedRows = exportRows.slice(0, 25_000);
     const header = [
@@ -2371,7 +2431,12 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           ? 'standalone_local'
           : idpConfig.activeProvider;
 
-    const { password, mustChangePassword, ...createUserInput } = input;
+    const {
+      password,
+      mustChangePassword,
+      allowanceSource: requestedAllowanceSource,
+      ...createUserInput
+    } = input;
     if (!localAuthEnabled && (isStandaloneIdpProvider(resolvedIdpProvider) || password !== undefined)) {
       return reply.code(403).send({
         error:
@@ -2419,7 +2484,12 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     let policy: BudgetPolicy;
-    if (input.monthlyUsdLimit === undefined && input.dailyUsdLimit === undefined) {
+    if (
+      requestedAllowanceSource === 'inherited' ||
+      (input.monthlyUsdLimit === undefined &&
+        input.dailyUsdLimit === undefined &&
+        requestedAllowanceSource !== 'custom')
+    ) {
       policy = await applyInheritedAllowanceForUser(services, user, actorEmail);
     } else {
       const inherited = await resolveInheritedAllowanceForScope(services.repo, {
@@ -2437,16 +2507,19 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         input.monthlyUsdLimit === undefined ? inherited.monthlyUncapped : false;
       const dailyUsdLimit =
         input.dailyUsdLimit !== undefined ? input.dailyUsdLimit : inherited.dailyUsdLimit;
-      const allowanceSource: AllowanceSource = allowanceValuesMatch(
-        { monthlyUsdLimit, monthlyUncapped, dailyUsdLimit },
-        {
-          monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
-          monthlyUncapped: inherited.monthlyUncapped,
-          dailyUsdLimit: inherited.dailyUsdLimit,
-        },
-      )
-        ? 'inherited'
-        : 'custom';
+      const allowanceSource: AllowanceSource =
+        requestedAllowanceSource === 'custom'
+          ? 'custom'
+          : allowanceValuesMatch(
+                { monthlyUsdLimit, monthlyUncapped, dailyUsdLimit },
+                {
+                  monthlyUsdLimit: inherited.monthlyUncapped ? 0 : inherited.monthlyUsdLimit,
+                  monthlyUncapped: inherited.monthlyUncapped,
+                  dailyUsdLimit: inherited.dailyUsdLimit,
+                },
+              )
+            ? 'inherited'
+            : 'custom';
       policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
         monthlyUsdLimit,
         monthlyUncapped,
@@ -2470,6 +2543,8 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         idpProvider: user.idpProvider,
         hasLocalPassword: Boolean(password),
         monthlyUsdLimit: policy.monthlyUsdLimit,
+        dailyUsdLimit: policy.dailyUsdLimit,
+        allowanceSource: policy.allowanceSource,
       },
     });
     return reply.code(201).send({ user, policy });

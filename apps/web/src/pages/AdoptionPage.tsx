@@ -169,8 +169,8 @@ export function AdoptionPage() {
     if (can.canViewFinopsAndToolAudit) {
       items.push({
         id: 'open-tool-log',
-        label: 'Open tool call log',
-        hint: 'Inspect individual tool calls in Costs',
+        label: 'Open tool & MCP logs',
+        hint: 'Inspect diagnostics and individual tool calls in Costs',
         onSelect: () => navigate({ page: 'costs', view: 'tools' }),
       });
     }
@@ -184,7 +184,7 @@ export function AdoptionPage() {
   return (
     <div className="space-y-5" data-testid="adoption-page">
       <PageBar
-        title="Adoption"
+        title="Adoption and value"
         scope="all"
         scopeLabel={scopeLabel}
         actions={exportItems.length > 0 ? <MenuButton label="Export" items={exportItems} testId="adoption-export-menu" /> : undefined}

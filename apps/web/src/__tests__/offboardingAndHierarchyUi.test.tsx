@@ -505,12 +505,10 @@ describe('PeopleToolbar, PeopleTable, PeopleBulkBar & usePersonMenu', () => {
     const html = renderToStaticMarkup(
       createElement(PeopleTable, {
         people: [offboardedManual, offboardedScim, suspendedIdp, singleSecondary],
-        version: 1,
-        capUsageByScopeId: new Map(),
         teamNameById: teamNames,
-        sort: 'spend_desc',
+        sort: 'name_asc',
         onSort: () => {},
-        actions: () => ({ items: [] }),
+        actions: () => ({ items: [], onEdit: () => {} }),
       }),
     );
 
@@ -544,10 +542,8 @@ describe('PeopleToolbar, PeopleTable, PeopleBulkBar & usePersonMenu', () => {
         inactiveCount: 1,
         busy: false,
         isOrgAdmin: true,
-        canBulkApplyCaps: true,
         canManageUsers: true,
         units: [],
-        onSetCap: () => {},
         onAssign: async () => {},
         onStatus: () => {},
         onRestore: () => {},
@@ -556,6 +552,7 @@ describe('PeopleToolbar, PeopleTable, PeopleBulkBar & usePersonMenu', () => {
     );
     expect(enabledHtml).toContain('bulk-restore-btn');
     expect(enabledHtml).toContain('Restore selected');
+    expect(enabledHtml).not.toContain('Set cap');
     expect(enabledHtml).not.toMatch(/data-testid="bulk-restore-btn"[^>]*disabled/);
 
     const disabledHtml = renderToStaticMarkup(
@@ -564,10 +561,8 @@ describe('PeopleToolbar, PeopleTable, PeopleBulkBar & usePersonMenu', () => {
         inactiveCount: 0,
         busy: false,
         isOrgAdmin: true,
-        canBulkApplyCaps: true,
         canManageUsers: true,
         units: [],
-        onSetCap: () => {},
         onAssign: async () => {},
         onStatus: () => {},
         onRestore: () => {},
@@ -588,8 +583,6 @@ describe('PeopleToolbar, PeopleTable, PeopleBulkBar & usePersonMenu', () => {
       const build = usePersonMenu({
         canViewIdentity: true,
         openIdentitiesDrawer: () => {},
-        setEntityDrawer: () => {},
-        setTopUpTarget: () => {},
         setDeleteTarget: () => {},
         setConfirmAction: () => {},
         onOffboardUser,
@@ -598,22 +591,16 @@ describe('PeopleToolbar, PeopleTable, PeopleBulkBar & usePersonMenu', () => {
       capturedActiveItems = build(makePerson({ userId: 'u-other', email: 'dev@acme.example' }), {
         isSelf: false,
         canManageThisUser: true,
-        canEmergencyTopUpUser: true,
-        canRequestTopUpUser: false,
       });
       capturedSelfItems = build(makePerson({ userId: 'u-admin', email: 'admin@acme.example' }), {
         isSelf: true,
         canManageThisUser: false,
-        canEmergencyTopUpUser: true,
-        canRequestTopUpUser: false,
       });
       capturedOffboardedItems = build(
         makePerson({ userId: 'u-left', email: 'left@acme.example', userStatus: 'offboarded' }),
         {
           isSelf: false,
           canManageThisUser: true,
-          canEmergencyTopUpUser: false,
-          canRequestTopUpUser: false,
         },
       );
       return null;

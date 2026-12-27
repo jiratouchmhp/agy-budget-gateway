@@ -75,7 +75,7 @@ export function stripTransientConnectSearch(search: string): string {
 /** Dedicated IDE extension onboarding and enrolled devices (zero static API keys). */
 export function ConnectToolsPage() {
   const { route, setParams } = useRoute();
-  const { capabilities, role, refresh } = useSession();
+  const { capabilities, whoAmI, refresh } = useSession();
   const { locale, setLocale, copy } = usePortalLocale();
   const tp = copy.portal;
 
@@ -187,7 +187,10 @@ export function ConnectToolsPage() {
               userId={user.userId}
               initial={devices}
               max={me.maxDevicesPerUser ?? capabilities.maxDevicesPerUser ?? 2}
-              canDisconnect={role !== 'finops_viewer' && role !== 'security_auditor'}
+              canDisconnect={
+                (whoAmI.authenticated || capabilities.authMode === 'dev_open') &&
+                user.userStatus === 'active'
+              }
               telemetryHealth={me.telemetryHealth}
               onChanged={() => void load(true, user.userId)}
             />

@@ -198,12 +198,15 @@ export function SetupStepActivate({
             <Link to={{ page: 'models' }} data-testid="btn-onboarding-open-models" className="ledger-btn-secondary ledger-btn-sm">
               Open models
             </Link>
+            <Link to={{ page: 'guardrails', view: 'simulator' }} data-testid="btn-onboarding-open-simulator" className="ledger-btn-secondary ledger-btn-sm">
+              Policy simulator
+            </Link>
           </div>
         }
       >
         <p className="text-small text-mid">
           {modelReadiness?.isReady
-            ? 'Users need at least one verified model enabled before sending their first prompt. You can manage enabled models or run a live check anytime in Models.'
+            ? 'Users need at least one verified model enabled before sending their first prompt. Manage enabled models in Models or test prompts in Guardrails → Policy simulator.'
             : 'Users need at least one verified model enabled before sending their first prompt. Open Models to enable a model and verify its gateway connection.'}
         </p>
       </Card>

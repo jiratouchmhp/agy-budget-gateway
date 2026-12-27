@@ -180,7 +180,7 @@ export function SetupStepBilling({
   );
 }
 
-/** Budget guardrail thresholds. The bar reflects the thresholds configured below. */
+/** Budget alert & enforcement thresholds. The bar reflects the thresholds configured below. */
 function LimitsCard({ form, change }: { form: BudgetForm; change: (patch: Partial<BudgetForm>) => void }) {
   const limits = readLimits(form);
   const fields = [
@@ -200,16 +200,16 @@ function LimitsCard({ form, change }: { form: BudgetForm; change: (patch: Partia
     <Card
       icon={TriangleAlert}
       tone={limits ? 'blue' : 'warn'}
-      title="Budget guardrail thresholds"
+      title="Budget alert & enforcement thresholds"
       finding={
         limits
           ? `Alerts at **${limits.first}%**, fallback models at **${limits.cheaper}%**, hard stop at **${limits.stop}%**.`
           : 'Thresholds must be between 1% and 100% in ascending order.'
       }
-      info="Applies to the organization, business units, and teams above. Managers receive threshold alerts. Individual teams can be customized later."
+      info="Applies to the organization, business units, and teams above. Managers receive threshold alerts. Adjust anytime under Budgets → Policies & thresholds."
     >
       <SplitBar
-        label="Budget guardrail thresholds"
+        label="Budget alert & enforcement thresholds"
         className="mb-4"
         parts={
           limits

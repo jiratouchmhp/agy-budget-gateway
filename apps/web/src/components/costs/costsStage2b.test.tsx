@@ -46,9 +46,9 @@ describe('Stage 2B routes and period helpers', () => {
     expect(PAGES.costs.views.map((v) => v.id)).toEqual([
       'overview',
       'people',
+      'deep-dive',
       'requests',
       'tools',
-      'deep-dive',
     ]);
     const parsed = parseRoute('/costs/deep-dive', '?range=30d');
     expect(parsed).toEqual(
@@ -160,6 +160,8 @@ describe('Stage 2B Overview chart upgrades', () => {
     expect(chartHtml).toContain('Share (%)');
     expect(chartHtml).toContain('Gemini 2.5 Pro');
     expect(chartHtml).toContain('Claude Sonnet 4');
+    // Per user chart is deduplicated to /costs/people
+    expect(chartHtml).not.toContain('>Per user</button>');
 
     const hoursHtml = renderToStaticMarkup(
       createElement(HoursCard, {
@@ -525,6 +527,8 @@ describe('Stage 2B Deep dive sections SSR integrity', () => {
     expect(govHtml).toContain('data-viz="MatrixHeatmap"');
     expect(govHtml).toContain('Budget limit reached');
     expect(govHtml).toContain('200k–272k');
+    expect(govHtml).toContain('costs-deep-dive-error-pareto-card');
+    expect(govHtml).not.toContain('costs-deep-dive-scope-actions-card');
     expect(govHtml).not.toMatch(/NaN|Infinity/);
   });
 

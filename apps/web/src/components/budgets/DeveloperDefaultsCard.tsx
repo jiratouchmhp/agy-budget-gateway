@@ -361,11 +361,11 @@ export function DeveloperDefaultsCard({
                   Allowance coverage ({pluralize(data.totalActiveUsers, 'active developer', 'active developers')})
                 </p>
                 <Link
-                  to={{ page: 'people' }}
+                  to={{ page: 'budgets', view: 'users' }}
                   data-testid="developer-defaults-people-link"
                   className="inline-flex items-center gap-1 text-small font-medium text-plot underline-offset-2 hover:underline"
                 >
-                  View in People
+                  View user caps
                   <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
                 </Link>
               </div>

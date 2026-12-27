@@ -9,13 +9,10 @@ import {
 import type { ExtendedTokenUsageAnalyticsResponse, ExtendedToolUsageAnalyticsResponse } from '../../../api/client';
 import { RouterProvider } from '../../../router';
 import { SessionContext, type Session } from '../../../session';
-import type { DirectoryPerson } from '../../budgets/budgetsUtils';
 import type { Request } from '../../finops/useRequest';
-import { PeopleRiskQuadrantCard } from '../../people/PeopleRiskQuadrantCard';
-import { PeopleTable, type ClientPosture } from '../../people/PeopleTable';
-import { parsePeopleFilters, toPeopleQuery } from '../../people/peopleFilters';
 import { CohortRetentionCard } from '../CohortRetentionCard';
 import { DepthCard, type DepthFilter } from '../DepthCard';
+import { PeopleView } from '../PeopleView';
 import {
   ScopeTableCard,
   classifyScopeRowDepth,
@@ -35,6 +32,7 @@ import {
   formatLanguageLabel,
   formatTerminationReasonLabel,
 } from '../ToolDiagnosticsCards';
+import { ToolsView } from '../ToolsView';
 import { ToolTableCard } from '../ToolTableCard';
 
 const noop = () => {};
@@ -53,6 +51,7 @@ beforeEach(() => {
       scrollTo: noop,
       setTimeout: globalThis.setTimeout,
       clearTimeout: globalThis.clearTimeout,
+      matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
     },
   });
 });
@@ -627,89 +626,123 @@ describe('Tools & Agents deep-dive diagnostics', () => {
   });
 });
 
-describe('PeoplePage Risk Quadrant, Dormant ($0) filter, and Client Posture badges', () => {
-  it('parses and queries the Dormant ($0) filter with exclusive server upper bound', () => {
-    const filters = parsePeopleFilters({ spend: 'dormant' });
-    expect(filters.dormant).toBe(true);
-    expect(filters.spend).toBeNull();
-
-    const query = toPeopleQuery(filters, { buId: 'bu-1' });
-    expect(query.minSpendUsd).toBe(0);
-    expect(query.maxSpendUsd).toBeGreaterThan(0);
-    expect(query.maxSpendUsd).toBeLessThan(0.000001);
+describe('Adoption deduplication — Engagement & ROI and Tools & agents', () => {
+  it('replaces OutcomeCard and single-user spend duplication in PeopleView with a Costs callout', () => {
+    const userUsage = {
+      scope: { scopeType: 'user', scopeId: 'u-1', scopeName: 'Alex Rivera' },
+      childScopeType: 'surface',
+      timezone: 'UTC',
+      summary: { totalUsd: 42, totalTokens: 120_000, requestCount: 15, activeUsersCount: 1, avgCostPerActiveUserUsd: 42, avgTokensPerRequest: 8000 },
+      dailySeries: [],
+      byChildScope: [],
+      aiCoeOutcomes: { completedRequests: 14, erroredRequests: 1, errorLoopWasteUsd: 0.5, costPerCompletedRequestUsd: 3, successRatePct: 93.3 },
+    } as unknown as ExtendedTokenUsageAnalyticsResponse;
+    const emptyReq = { data: null, loading: false, error: null, reload: noop };
+    const html = renderWithApp(
+      createElement(PeopleView, {
+        data: userUsage,
+        efficiency: emptyReq,
+        last7: emptyReq,
+        last28: emptyReq,
+        spread: emptyReq,
+        table: {
+          search: '',
+          onSearch: noop,
+          sort: 'spend_desc',
+          onSort: noop,
+          page: 1,
+          pageSize: 25,
+          onPage: noop,
+          onPageSize: noop,
+        },
+      }),
+    );
+    expect(html).toContain('adoption-user-scope-callout');
+    expect(html).toContain('Open user costs');
+    expect(html).toContain('/costs?scopeType=user&amp;scopeId=u-1');
+    expect(html).not.toContain('Spend by day');
+    expect(html).not.toContain('Request outcomes');
   });
 
-  it('renders PeopleRiskQuadrantCard and inline client posture badges on PeopleTable', () => {
-    const people = [
-      {
-        userId: 'u-1',
-        email: 'maya@example.com',
-        displayName: 'Maya Chen',
-        orgId: 'org-1',
-        buId: 'bu-1',
-        buName: 'Platform',
-        teamId: 'team-1',
-        teamName: 'Core',
-        role: 'developer',
-        userStatus: 'active',
-        status: 'alert',
-        effectiveStatus: 'alert',
-        monthlySpendUsd: 88,
-        effectiveLimitUsd: 100,
-        utilizationPct: 88,
-        requestCount: 340,
-        activeKeyCount: 1,
-        policy: { monthlyUncapped: false, alertPct1: 70, downgradePct: 90, hardStopPct: 100 },
+  it('keeps ToolsView focused on 6 adoption cards + ToolTableCard without engineering diagnostic cards', () => {
+    const toolData = {
+      timezone: 'UTC',
+      scope: { scopeType: 'org', scopeId: 'org-1', scopeName: 'Acme' },
+      coverage: { truncated: false },
+      summary: {
+        totalInvocations: 120,
+        distinctToolsUsed: 4,
+        successRatePct: 95,
+        errorCount: 4,
+        deniedCount: 1,
+        canceledCount: 1,
+        mcpInvocations: 40,
+        activeMcpServers: 1,
+        mcpSharePct: 33.3,
+        p50DurationMs: 220,
+        p95DurationMs: 850,
+        avgLlmCallsPerAgentTurn: 2.1,
+        totalAgentTurns: 50,
+        estimatedToolTokenTaxUsd: 3.5,
+        toolSchemaEstTokens: 40_000,
+        toolResultEstTokens: 20_000,
       },
-      {
-        userId: 'u-2',
-        email: 'liam@example.com',
-        displayName: 'Liam Park',
-        orgId: 'org-1',
-        buId: 'bu-1',
-        buName: 'Platform',
-        teamId: 'team-1',
-        teamName: 'Core',
-        role: 'developer',
-        userStatus: 'active',
-        status: 'healthy',
-        effectiveStatus: 'healthy',
-        monthlySpendUsd: 12,
-        effectiveLimitUsd: 100,
-        utilizationPct: 12,
-        requestCount: 45,
-        activeKeyCount: 0,
-        policy: { monthlyUncapped: false, alertPct1: 70, downgradePct: 90, hardStopPct: 100 },
-      },
-    ] as unknown as DirectoryPerson[];
+      dailyTrend: [
+        { date: '2026-12-23', totalInvocations: 60, errorCount: 2, errorRatePct: 3.3, mcp: 20, filesystem: 20, terminal: 10, codeSearch: 10, webBrowser: 0, subagent: 0, planning: 0, hook: 0, other: 0 },
+        { date: '2026-12-24', totalInvocations: 60, errorCount: 2, errorRatePct: 3.3, mcp: 20, filesystem: 20, terminal: 10, codeSearch: 10, webBrowser: 0, subagent: 0, planning: 0, hook: 0, other: 0 },
+      ],
+      categoryMix: [
+        { category: 'filesystem', label: 'Files', invocations: 40, sharePct: 33.3, errorCount: 0, errorRatePct: 0 },
+        { category: 'mcp', label: 'MCP servers', invocations: 40, sharePct: 33.3, errorCount: 2, errorRatePct: 5 },
+      ],
+      topTools: [
+        { toolName: 'read_file', category: 'filesystem', mcpServer: null, invocations: 40, sharePct: 33.3, successCount: 40, errorRatePct: 0, p50DurationMs: 120, p95DurationMs: 300, attributedUsd: 1.5, uniqueUsers: 8 },
+      ],
+      mcpServers: [
+        { mcpServer: 'github-mcp', toolCount: 2, topTools: ['get_pr'], invocations: 40, shareOfMcpPct: 100, errorRatePct: 5, p95DurationMs: 420, attributedUsd: 2.1, resultEstTokens: 12_000, uniqueUsers: 6 },
+      ],
+      clientFleet: [
+        { clientSurface: 'vscode', clientVersion: '1.96.0', uniqueUsers: 10, otlpEnabled: true },
+      ],
+      hookOutcomes: [],
+      byScope: [],
+      tablePagination: { page: 1, pageSize: 25, totalTools: 1, totalPages: 1 },
+    } as unknown as ExtendedToolUsageAnalyticsResponse;
 
-    const quadrantHtml = renderToStaticMarkup(
-      createElement(PeopleRiskQuadrantCard, {
-        people,
-        onSelectPerson: noop,
-      }),
-    );
-    expect(quadrantHtml).toContain('Spend vs. cap utilization');
-    expect(quadrantHtml).toContain('data-viz="QuadrantScatterChart"');
-    expect(quadrantHtml).toContain('1</strong> of 2 capped users');
-
-    const postureByUserId = new Map<string, ClientPosture>([
-      ['u-1', 'device'],
-      ['u-2', 'mtls'],
-    ]);
-    const tableHtml = renderToStaticMarkup(
-      createElement(PeopleTable, {
-        people,
-        version: 1,
-        capUsageByScopeId: new Map(),
-        postureByUserId,
-        sort: 'spend_desc',
+    const html = renderWithApp(
+      createElement(ToolsView, {
+        data: toolData,
+        diagnostics: { data: SAMPLE_TOOL_DIAGNOSTICS, loading: false, error: null, reload: noop },
+        category: 'all',
+        source: 'all',
+        search: '',
+        onFilter: noop,
+        sort: 'invocations_desc',
         onSort: noop,
-        actions: () => ({ items: [] }),
+        page: 1,
+        pageSize: 25,
+        onPage: noop,
+        onPageSize: noop,
       }),
     );
-    expect(tableHtml).toContain('Device proof');
-    expect(tableHtml).toContain('mTLS');
-    expect(tableHtml).not.toMatch(/\bDPoP\b/);
+
+    // 6 crisp adoption cards + ToolTableCard
+    expect(html).toContain('tools-daily-trend-panel');
+    expect(html).toContain('tools-category-mix-card');
+    expect(html).toContain('tools-leaderboard-card');
+    expect(html).toContain('tools-workflow-health-card');
+    expect(html).toContain('tools-language-usage-card');
+    expect(html).toContain('tools-all-figures-card');
+    expect(html).toContain('Open tool &amp; MCP logs');
+    expect(html).toContain('/costs/tools');
+
+    // 7 engineering diagnostic cards moved exclusively to Costs -> Tool & MCP logs
+    expect(html).not.toContain('tools-telemetry-coverage-card');
+    expect(html).not.toContain('tools-mcp-quadrant-card');
+    expect(html).not.toContain('tools-error-pareto-card');
+    expect(html).not.toContain('tools-schema-bloat-card');
+    expect(html).not.toContain('tools-retry-loops-card');
+    expect(html).not.toContain('tools-termination-reasons-card');
+    expect(html).not.toContain('tools-model-category-matrix-card');
   });
 });

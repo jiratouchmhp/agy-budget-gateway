@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, Sparkles } from 'lucide-react';
+import { Plus } from 'lucide-react';
+import { ModelAnalyticsView } from '../components/models/ModelAnalyticsView';
 import { ModelCatalog } from '../components/models/ModelCatalog';
 import { ModelGardenBrowser } from '../components/models/ModelGardenBrowser';
 import { ModelRoutingView } from '../components/models/ModelRoutingView';
-import { ModelTest } from '../components/models/ModelTest';
 import { ProviderKeys } from '../components/models/ProviderKeys';
 import { ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { PersonScopeBanner } from '../components/ui/PersonScopeBanner';
 import { useScope } from '../components/ui/ScopeBar';
-import { Link, useRoute } from '../router';
+import { useRoute } from '../router';
 import { activeView, allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
@@ -43,67 +43,47 @@ export function ModelsPage() {
     }
   }, [rawView, modelGardenMaasOnly, navigate]);
 
-  const action = (id: string, label: string, what: 'model' | 'key', primary = true) => (
+  const addButton = (id: string, label: string, onClick: () => void) => (
     <button
       type="button"
       id={id}
       data-testid={id}
-      onClick={() => setAdding(what)}
-      className={primary ? 'ledger-btn-primary' : 'ledger-btn-secondary'}
+      onClick={onClick}
+      className="ledger-btn-primary"
     >
       <Plus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
       {label}
     </button>
   );
 
-  const catalogActions = !can.canManageModelsAndVault ? null : modelGardenMaasOnly ? (
-    <>
-      {action('btn-onboard-model', 'Add model', 'model', false)}
-      <Link
-        to={{ page: 'models', view: 'garden' }}
-        id="btn-browse-model-garden"
-        data-testid="btn-browse-model-garden"
-        className="ledger-btn-primary"
-      >
-        <Sparkles className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-        Browse Model Garden
-      </Link>
-    </>
-  ) : (
-    <>
-      <Link
-        to={{ page: 'models', view: 'garden' }}
-        id="btn-browse-model-garden"
-        data-testid="btn-browse-model-garden"
-        className="ledger-btn-secondary"
-      >
-        <Sparkles className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-        Browse Model Garden
-      </Link>
-      {action('btn-onboard-model', 'Add model', 'model', true)}
-    </>
-  );
+  const catalogActions = !can.canManageModelsAndVault
+    ? null
+    : modelGardenMaasOnly
+      ? addButton('btn-onboard-model', 'Add model', () => navigate({ page: 'models', view: 'garden' }))
+      : addButton('btn-onboard-model', 'Add model', () => setAdding('model'));
 
   return (
     <div className="space-y-[18px]" data-testid="models-page">
       <PageBar
         title="Models"
-        scope={effectiveView === 'catalog' ? 'all' : 'none'}
-        scopeLabel={resolvedScopeName ?? undefined}
+        scope={effectiveView === 'analytics' ? 'all' : 'none'}
+        scopeLabel={effectiveView === 'analytics' ? (resolvedScopeName ?? undefined) : undefined}
         actions={
           effectiveView === 'catalog'
             ? catalogActions
             : effectiveView === 'credentials' && can.canManageModelsAndVault
-              ? action('btn-add-external-credential', 'Add provider key', 'key', true)
+              ? addButton('btn-add-external-credential', 'Add provider key', () => setAdding('key'))
               : null
         }
       />
-      {effectiveView === 'catalog' ? <PersonScopeBanner personName={resolvedScopeName} /> : null}
+      {effectiveView === 'analytics' ? <PersonScopeBanner personName={resolvedScopeName} /> : null}
       <ViewTabs page="models" views={views} active={effectiveView} />
       {effectiveView === 'routing' ? (
         <ModelRoutingView />
       ) : effectiveView === 'garden' ? (
         <ModelGardenBrowser />
+      ) : effectiveView === 'analytics' ? (
+        <ModelAnalyticsView onResolvedScopeName={handleResolvedScopeName} />
       ) : effectiveView === 'credentials' ? (
         <ProviderKeys
           canManage={can.canManageModelsAndVault}
@@ -112,13 +92,10 @@ export function ModelsPage() {
           addOpen={adding === 'key'}
           onAddOpenChange={(open) => setAdding(open ? 'key' : null)}
         />
-      ) : effectiveView === 'test' ? (
-        <ModelTest />
       ) : (
         <ModelCatalog
           wizardOpen={adding === 'model'}
           onWizardOpenChange={(open) => setAdding(open ? 'model' : null)}
-          onResolvedScopeName={handleResolvedScopeName}
         />
       )}
     </div>

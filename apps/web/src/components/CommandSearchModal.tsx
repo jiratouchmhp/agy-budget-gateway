@@ -37,29 +37,47 @@ const PAGE_WORDS: Partial<Record<string, string>> = {
   home: 'dashboard overview forecast',
   inbox: 'approvals top-ups alerts anomalies requests',
   costs: 'usage spend analytics tokens',
+  'costs/people': 'by person top spenders individual usage',
+  'costs/deep-dive': 'sessions attribution diagnostics anomalies bursts repositories',
   'costs/requests': 'ledger finops log trace',
-  'costs/tools': 'tool log mcp',
-  savings: 'efficiency waste cache recommendations',
-  'savings/plan': 'what-if simulator scenario',
-  adoption: 'active users value roi',
-  chargeback: 'showback focus export invoice cost center period lock rate card',
-  budgets: 'caps limits org unit team hierarchy',
-  people: 'users directory engineers members',
+  'costs/tools': 'tool mcp logs errors schema retry',
+  savings: 'efficiency waste cache recommendations opportunities',
+  'savings/plan': 'what-if simulator scenario planner',
+  adoption: 'active users value roi engagement',
+  'adoption/tools': 'tools agents clients editors languages',
+  chargeback: 'showback focus export invoice cost center monthly close reconciliation',
+  'chargeback/contracts': 'commitments discounts rate cards agreements',
+  'chargeback/history': 'digests slack teams historical statements vendor',
+  budgets: 'caps limits pools allowances defaults runway rebalance',
+  'budgets/users': 'user caps personal limits near limit overrides bulk',
+  'budgets/policies': 'policies thresholds enforcement approvals anomaly alerts',
+  'budgets/requests': 'top-up requests budget approvals history',
   models: 'catalog pricing gemini claude',
-  'models/credentials': 'vault provider key secret',
-  'models/test': 'console simulator playground',
-  guardrails: 'model armor fallback downgrade thresholds',
-  access: 'identity sso sign-in idp okta entra saml scim',
+  'models/garden': 'vertex model garden maas managed',
+  'models/routing': 'fallbacks downgrade routing',
+  'models/analytics': 'performance usage latency frontier spend migration',
+  'models/credentials': 'vault provider key secret vpc cidr',
+  guardrails: 'safety policies',
+  'guardrails/protection': 'model armor prompt protection safety pii masking',
+  'guardrails/tools': 'tools mcp allowlist blocklist rate limits rpm tpm concurrency',
+  'guardrails/simulator': 'console policy simulator test playground masking',
+  organization: 'units teams hierarchy structure cost center business unit managers',
+  people: 'users directory engineers members lifecycle offboarding sign-in conflicts',
+  access: 'identity permissions',
+  'access/sources': 'sso sign-in idp okta entra saml scim',
   'access/keys': 'virtual keys',
   'access/workloads': 'ci cd service account',
   'access/tokens': 'admin api terraform',
   'access/reviews': 'certification',
-  audit: 'soc prompt findings security logs',
-  health: 'status operations',
-  settings: 'timezone currency fiscal',
-  'settings/notifications': 'slack teams email webhook telemetry',
-  'settings/distribution': 'extension vsix mdm auto-update',
-  'settings/workstations': 'device broker mtls refresh token',
+  audit: 'logs history',
+  'audit/security': 'soc prompt findings security logs',
+  'audit/changes': 'admin changes activity history',
+  'audit/alerts': 'alerts history anomalies',
+  health: 'status operations uptime latency',
+  settings: 'timezone currency fiscal general',
+  'settings/notifications': 'slack teams email webhook',
+  'settings/workstations': 'workstations extension vsix mdm auto-update device broker mtls refresh token distribution',
+  'settings/data': 'usage data retention export',
   me: 'my usage personal budget spend quota',
   connect: 'connect tools install setup extension vsix ide vscode antigravity cli devices',
 };
@@ -92,7 +110,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
   const q = query.trim().toLowerCase();
 
   useClosingCopy(rootRef);
-  const canSearchPeople = canOpenPage('costs', access);
+  const canSearchPeople = canOpenPage('people', access);
 
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
@@ -137,11 +155,18 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
       .flatMap<Result>((page) => {
         const spec = PAGES[page];
         const views = allowedViews(page, access);
+        const firstAllowed = views[0];
         const mark = <IconTile icon={PAGE_ICONS[page]} tone="plain" size="sm" />;
         const rows: Result[] = [
-          { id: `page:${page}`, title: spec.label, detail: '', mark, to: { page } },
+          {
+            id: `page:${page}`,
+            title: spec.label,
+            detail: '',
+            mark,
+            to: firstAllowed ? { page, view: firstAllowed.id } : { page },
+          },
           ...views
-            .filter((v) => v.id !== spec.views[0]?.id)
+            .filter((v) => v.id !== firstAllowed?.id)
             .map((v) => ({
               id: `page:${page}/${v.id}`,
               title: v.label,
@@ -151,7 +176,17 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
             })),
         ];
         return q
-          ? rows.filter((r) => has(r.title, r.detail, PAGE_WORDS[r.id.slice('page:'.length)]))
+          ? rows.filter((r) => {
+              const key = r.id.slice('page:'.length);
+              const isPrimaryRow = key === page;
+              return has(
+                r.title,
+                r.detail,
+                PAGE_WORDS[key],
+                isPrimaryRow ? firstAllowed?.label : undefined,
+                isPrimaryRow && firstAllowed ? PAGE_WORDS[`${page}/${firstAllowed.id}`] : undefined,
+              );
+            })
           : rows.slice(0, 1);
       });
     if (!q) return [{ label: 'Go to', results: pages }];

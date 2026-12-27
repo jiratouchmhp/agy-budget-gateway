@@ -9,7 +9,7 @@ import { ReliabilityBreakdownCard } from '../components/health/ReliabilityBreakd
 import { AvailabilityBudgetCard, GatewayLatencyStackCard } from '../components/health/ReliabilityDeepDiveCards';
 import { RequestPathCard } from '../components/health/RequestPathCard';
 import { ServicesCard } from '../components/health/ServicesCard';
-import { HoursCard, RequestTimeCard, ResultsCard, resultsFromSeries, resultsFromSummary, totalOf } from '../components/health/TrafficCards';
+import { HoursCard, ResultsCard, resultsFromSeries, resultsFromSummary, totalOf } from '../components/health/TrafficCards';
 import { formatComponentDetail, serviceInfo } from '../components/health/healthText';
 import { formatHumanDateTime } from '../components/finops/finopsFormat';
 import { Card, Grid, Outlook } from '../components/ui/Card';
@@ -26,10 +26,10 @@ const OUTLOOK_ICON: Record<HealthTone, LucideIcon> = { good: Check, warn: Triang
 
 export type HealthWindowId = '1d' | '7d' | '30d';
 
-const HEALTH_WINDOWS: ReadonlyArray<{ id: HealthWindowId; label: string; phrase: string }> = [
-  { id: '1d', label: '24h', phrase: 'last 24 hours' },
-  { id: '7d', label: '7d', phrase: 'last 7 days' },
-  { id: '30d', label: '30d', phrase: 'last 30 days' },
+const HEALTH_WINDOWS: ReadonlyArray<{ id: HealthWindowId; label: string; title: string; phrase: string }> = [
+  { id: '1d', label: '24h', title: 'Last 24 hours', phrase: 'last 24 hours' },
+  { id: '7d', label: '7d', title: 'Last 7 days', phrase: 'last 7 days' },
+  { id: '30d', label: '30d', title: 'Last 30 days', phrase: 'last 30 days' },
 ];
 
 const AUTO_REFRESH_MS = 30_000;
@@ -77,10 +77,20 @@ export function SystemHealthPage() {
     'Could not complete health checks.',
     true,
   );
-  const hoursLoad = useLoad(
-    canLoadReliability ? `hours:${round}:${autoTick}` : null,
-    (signal) => getSeries(['outcomes_by_hour'], { range: '1d' }, signal),
-    'Could not load 24-hour request history.',
+  const outcomesLoad = useLoad(
+    canLoadReliability
+      ? `outcomes:${windowId}:${round}:${autoTick}:${role ?? 'anon'}:${isUnit ? (buId ?? '') : 'org'}`
+      : null,
+    (signal) =>
+      getSeries(
+        [windowId === '1d' ? 'outcomes_by_hour' : 'outcomes_by_day'],
+        {
+          range: windowId as UsageTimeRange,
+          ...(isUnit && buId ? { scopeType: 'bu', scopeId: buId } : {}),
+        },
+        signal,
+      ),
+    `Could not load ${windowMeta.phrase} request history.`,
     true,
   );
   const reliabilityLoad = useLoad(
@@ -104,20 +114,39 @@ export function SystemHealthPage() {
   const timeZone = tree?.organizations[0]?.policy.resetTimezone || 'UTC';
   const checking = summaryLoad.loading;
 
-  // A business unit admin sees the hours and reliability metrics of their own business unit, while checks are for the whole organization.
+  // A business unit admin sees the outcomes and reliability metrics of their own business unit, while checks are for the whole organization.
   const where = isUnit ? ' (business unit)' : '';
-  const hours = hoursLoad.data?.outcomesByHour ?? null;
-  const hoursError = hoursLoad.error ?? (hoursLoad.data && !hours ? 'Could not load 24-hour request history.' : null);
-  const overall = summary ? (hours && !isUnit ? resultsFromSeries(hours) : resultsFromSummary(summary.slo24h)) : null;
-  const results = hours ? resultsFromSeries(hours) : hoursError ? overall : null;
-  const requests = overall ? totalOf(overall) : 0;
+  const outcomes =
+    windowId === '1d'
+      ? (outcomesLoad.data?.outcomesByHour ?? null)
+      : (outcomesLoad.data?.outcomesByDay ?? null);
+  const outcomesError =
+    outcomesLoad.error ??
+    (outcomesLoad.data && !outcomes ? `Could not load ${windowMeta.phrase} request history.` : null);
+  const overall24h = summary
+    ? windowId === '1d' && outcomes && !isUnit
+      ? resultsFromSeries(outcomes)
+      : resultsFromSummary(summary.slo24h)
+    : null;
+  const requests24h = overall24h ? totalOf(overall24h) : 0;
+  const windowResults = outcomes
+    ? resultsFromSeries(outcomes)
+    : outcomesError && windowId === '1d'
+      ? overall24h
+      : null;
+  const windowRequests = windowResults
+    ? totalOf(windowResults)
+    : windowId === '1d'
+      ? requests24h
+      : (reliabilityLoad.data?.summary.totalRequests ?? 0);
+  const showTrafficCharts = windowRequests > 0 || (outcomesLoad.loading && !outcomes);
 
   const visibleComponents = summary
     ? filterHealthComponentsForPosture(summary.components, modelGardenMaasOnly)
     : [];
   const isLocal = summary ? isLocalSetup(visibleComponents) : false;
   const answer =
-    summary && overall
+    summary && overall24h
       ? describeHealth({
           checks: visibleComponents,
           labelOf: (id) => serviceInfo({ id, label: visibleComponents.find((c) => c.id === id)?.label }).label,
@@ -128,8 +157,8 @@ export function SystemHealthPage() {
           expiredKeys: modelGardenMaasOnly
             ? 0
             : (summary.expiringCredentials ?? []).filter((c) => c.expired).length,
-          requests,
-          failed: overall.failed,
+          requests: requests24h,
+          failed: overall24h.failed,
         })
       : null;
   const aboutService = answer && visibleComponents.some((c) => c.id === answer.about) ? answer.about : null;
@@ -204,8 +233,8 @@ export function SystemHealthPage() {
           />
 
           <Grid>
-            <RequestPathCard summary={summary} requests={requests} isLocal={isLocal} checking={checking} onRunChecks={() => setRound((n) => n + 1)} />
-            {!modelGardenMaasOnly ? <KeyWarningsCard summary={summary} timeZone={timeZone} /> : null}
+            <RequestPathCard summary={summary} requests={requests24h} isLocal={isLocal} checking={checking} onRunChecks={() => setRound((n) => n + 1)} />
+            <KeyWarningsCard summary={summary} timeZone={timeZone} />
 
             {canLoadReliability ? (
               <>
@@ -228,25 +257,32 @@ export function SystemHealthPage() {
               </>
             ) : null}
 
-            {requests > 0 ? (
+            {showTrafficCharts ? (
               <>
-                <ResultsCard results={results} where={where} />
+                <ResultsCard
+                  results={windowResults}
+                  where={where}
+                  windowLabel={windowMeta.phrase}
+                  windowChip={windowMeta.label}
+                />
                 <HoursCard
-                  hours={hours}
+                  hours={outcomes}
                   timeZone={timeZone}
                   where={where}
-                  error={hoursError}
-                  onRetry={hoursLoad.reload}
+                  granularity={windowId === '1d' ? 'hour' : 'day'}
+                  windowTitle={windowMeta.title}
+                  windowLabel={windowMeta.phrase}
+                  error={outcomesError}
+                  onRetry={outcomesLoad.reload}
                   canInspect={can.canViewFinopsAndToolAudit}
                 />
-                <RequestTimeCard slo={summary.slo24h} hours={hours} timeZone={timeZone} />
               </>
             ) : (
-              <Card span={7} wide label="Last 24 hours">
-                <EmptyArt title="No requests in the last 24 hours" detail="Request outcomes and latency metrics appear here once model traffic is recorded." />
+              <Card span={7} wide label={windowMeta.title}>
+                <EmptyArt title={`No requests in the ${windowMeta.phrase}`} detail="Request outcomes and latency metrics appear here once model traffic is recorded." />
               </Card>
             )}
-            <ConnectionsCard summary={summary} />
+            <ConnectionsCard summary={summary} span={showTrafficCharts ? 12 : 5} />
 
             {canLoadReliability ? (
               <ReliabilityBreakdownCard

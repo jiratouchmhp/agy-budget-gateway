@@ -1,22 +1,22 @@
 import {
+  countOf,
   describeFailureHours,
   describeHealthResults,
-  describeRequestTime,
-  formatMs,
-  splitRequestTime,
   workedPercent,
   type OutcomeSeries,
 } from '@agy/shared';
-import { Activity, ChartPie, Timer } from 'lucide-react';
+import { Activity, ChartPie } from 'lucide-react';
 import type { ExtendedOpsHealthSummaryResponse } from '../../api/client';
 import { Link } from '../../router';
-import { Legend, SplitBar } from '../ui/Bars';
+import { formatShortDate } from '../../utils/format';
+import { Legend } from '../ui/Bars';
 import { Card } from '../ui/Card';
+import { Chip } from '../ui/Chip';
 import { colorFor } from '../ui/colors';
 import { DonutList } from '../ui/DonutList';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { formatHumanDateTime } from '../finops/finopsFormat';
-import { ColumnChart, TrendChart } from '../viz';
+import { ColumnChart } from '../viz';
 
 type Slo = ExtendedOpsHealthSummaryResponse['slo24h'];
 const sum = (values: readonly number[]) => values.reduce((a, b) => a + b, 0);
@@ -51,7 +51,17 @@ export function resultsFromSummary(slo: Slo): Results {
   return { ...known, other: Math.max(0, slo.totalRequests - totalOf(known)) };
 }
 
-export function ResultsCard({ results, where }: { results: Results | null; where: string }) {
+export function ResultsCard({
+  results,
+  where,
+  windowLabel = 'last 24 hours',
+  windowChip = '24h',
+}: {
+  results: Results | null;
+  where: string;
+  windowLabel?: string;
+  windowChip?: string;
+}) {
   const lists = results
     ? { answered: [results.answered], cheaper: [results.cheaper], stopped: [results.stopped], protected: [results.protected], failed: [results.failed], other: [results.other] }
     : null;
@@ -62,8 +72,9 @@ export function ResultsCard({ results, where }: { results: Results | null; where
       icon={ChartPie}
       title={`Request results${where}`}
       finding={lists ? describeHealthResults(lists) : null}
-      info="Requests succeeded unless a server error occurred. Policy-enforced budget stops and prompt blocks count toward availability."
+      info={`Requests succeeded unless a server error occurred over ${windowLabel}. Policy-enforced budget stops and prompt blocks count toward availability.`}
       testId="health-kpi-availability"
+      action={<Chip tone="plain">{windowChip}</Chip>}
     >
       {results ? (
         <DonutList
@@ -93,10 +104,28 @@ export function ResultsCard({ results, where }: { results: Results | null; where
 const hourLabel = (iso: string, timeZone: string) =>
   new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone }).format(new Date(iso));
 
+function describeFailureDays(labels: readonly string[], totals: readonly number[], failed: readonly number[]): string | null {
+  const total = sum(totals);
+  if (total === 0) return null;
+  const bad = sum(failed);
+  const badDays = failed.filter((v) => v > 0).length;
+  if (bad > 0) {
+    return badDays === 1
+      ? `**${countOf(bad, 'failure', 'failures')}** recorded on ${labels[failed.findIndex((v) => v > 0)]}.`
+      : `**${countOf(bad, 'failure', 'failures')}** across ${countOf(badDays, 'day', 'days')}.`;
+  }
+  const peak = Math.max(...totals);
+  const peakIdx = totals.indexOf(peak);
+  return peakIdx >= 0 ? `Peak traffic on **${labels[peakIdx]}** (${count(peak)} requests).` : null;
+}
+
 export function HoursCard({
   hours,
   timeZone,
   where,
+  granularity = 'hour',
+  windowTitle = 'Last 24 hours',
+  windowLabel = 'last 24 hours',
   error,
   onRetry,
   canInspect,
@@ -104,15 +133,21 @@ export function HoursCard({
   hours: OutcomeSeries | null;
   timeZone: string;
   where: string;
+  granularity?: 'hour' | 'day';
+  windowTitle?: string;
+  windowLabel?: string;
   error: string | null;
   onRetry: () => void;
   canInspect: boolean;
 }) {
-  const labels = hours?.keys.map((k) => hourLabel(k, timeZone)) ?? [];
+  const isDaily = granularity === 'day';
+  const labels = hours?.keys.map((k) => (isDaily ? formatShortDate(k) : hourLabel(k, timeZone))) ?? [];
+  const titles = hours?.keys.map((k) => (isDaily ? formatShortDate(k) : formatHumanDateTime(k, timeZone))) ?? [];
   const worked = hours?.keys.map((_, i) => hours.answered[i] + hours.cheaper[i]) ?? [];
   const stopped = hours?.keys.map((_, i) => hours.stopped[i] + hours.protected[i]) ?? [];
   const failed = hours?.failed ?? [];
   const other = hours?.other ?? [];
+  const totals = worked.map((w, i) => w + stopped[i] + failed[i] + other[i]);
   const series = [
     { id: 'worked', label: 'Completed', values: worked, color: 'var(--viz-1)' },
     { id: 'stopped', label: 'Policy-stopped', values: stopped, color: 'var(--warn-fill)' },
@@ -124,9 +159,14 @@ export function HoursCard({
       span={8}
       wide
       icon={Activity}
-      title={`Last 24 hours${where}`}
-      finding={hours ? describeFailureHours(labels, worked.map((w, i) => w + stopped[i] + failed[i] + other[i]), failed) : null}
-      info={`Hourly request counts (${timeZone}). The first and latest buckets may reflect partial hours.`}
+      title={`${windowTitle}${where}`}
+      finding={hours ? (isDaily ? describeFailureDays(labels, totals, failed) : describeFailureHours(labels, totals, failed)) : null}
+      info={
+        isDaily
+          ? `Daily request counts over ${windowLabel} (${timeZone}).`
+          : `Hourly request counts (${timeZone}). The first and latest buckets may reflect partial hours.`
+      }
+      testId="health-traffic-volume-card"
       action={
         canInspect ? (
           <Link to={{ page: 'costs', view: 'requests' }} className={linkClass}>
@@ -136,92 +176,25 @@ export function HoursCard({
       }
     >
       {error ? (
-        <LoadError what="Hourly request volume" detail={error} onRetry={onRetry} />
+        <LoadError what={isDaily ? 'Daily request volume' : 'Hourly request volume'} detail={error} onRetry={onRetry} />
       ) : hours ? (
         <ColumnChart
           stacked
-          label="Requests by hour"
+          label={isDaily ? 'Requests by day' : 'Requests by hour'}
           height={182}
           x={labels}
-          titles={hours.keys.map((k) => formatHumanDateTime(k, timeZone))}
+          titles={titles}
           series={series}
           format={count}
           header={<Legend items={series} />}
           table={{
-            columns: ['Hour', ...series.map((s) => s.label)],
-            rows: hours.keys.map((k, i) => [formatHumanDateTime(k, timeZone), ...series.map((s) => count(s.values[i]))]),
+            columns: [isDaily ? 'Day' : 'Hour', ...series.map((s) => s.label)],
+            rows: titles.map((title, i) => [title, ...series.map((s) => count(s.values[i]))]),
           }}
         />
       ) : (
         <Skeleton className="h-[222px] w-full" />
       )}
-    </Card>
-  );
-}
-
-function BigTime({ ms, label }: { ms: number | null; label: string }) {
-  if (ms === null) return null;
-  return (
-    <p>
-      <span className="block font-mono-tabular text-display leading-9 font-semibold tracking-[-0.03em] text-secondary-ink">{formatMs(ms)}</span>
-      <span className="text-small text-muted">{label}</span>
-    </p>
-  );
-}
-
-export function RequestTimeCard({ slo, hours, timeZone }: { slo: Slo; hours: OutcomeSeries | null; timeZone: string }) {
-  const parts = splitRequestTime(slo);
-  const shown = parts
-    ? [
-        { id: 'budget', label: 'Budget check', value: parts.budgetMs, color: 'var(--viz-2)', display: formatMs(parts.budgetMs) },
-        { id: 'protection', label: 'Prompt protection', value: parts.protectionMs, color: 'var(--viz-3)', display: formatMs(parts.protectionMs) },
-        { id: 'model', label: 'Model', value: parts.modelMs, color: 'var(--viz-1)', display: formatMs(parts.modelMs) },
-      ].filter((p) => p.value > 0)
-    : [];
-  // With fewer busy hours there is no line to see, only dots.
-  const measured = hours?.p50Ms.filter((v) => v !== null).length ?? 0;
-  const labels = hours?.keys.map((k) => hourLabel(k, timeZone)) ?? [];
-  return (
-    <Card
-      span={7}
-      wide
-      icon={Timer}
-      title="Response time"
-      finding={describeRequestTime(parts)}
-      info="Typical latency is the median across completed requests; gateway check timings are averages. Requests blocked before reaching a model are excluded."
-    >
-      <div className="my-auto space-y-4">
-        {parts ? (
-          <div className="space-y-3">
-            <SplitBar label="Typical request latency breakdown" height={38} parts={shown} />
-            <Legend items={shown} />
-          </div>
-        ) : null}
-        <div className="flex flex-wrap gap-x-8 gap-y-3">
-          <BigTime ms={slo.p50LatencyMs} label="Typical" />
-          <BigTime ms={slo.p95LatencyMs} label="Slowest 5%" />
-          <BigTime ms={slo.p95TtftMs} label="First response (slowest 5%)" />
-        </div>
-        {hours && measured > 3 ? (
-          <TrendChart
-            label="Response time by hour"
-            height={150}
-            x={labels}
-            series={[
-              { id: 'p50', label: 'Typical', values: hours.p50Ms, color: 'var(--viz-1)' },
-              { id: 'p95', label: 'Slowest 5%', values: hours.p95Ms, color: 'var(--viz-0)' },
-            ]}
-            format={formatMs}
-            header={<Legend items={[{ label: 'Typical', color: 'var(--viz-1)' }, { label: 'Slowest 5%', color: 'var(--viz-0)' }]} />}
-            table={{
-              columns: ['Hour', 'Typical', 'Slowest 5%'],
-              rows: hours.keys.flatMap((k, i) =>
-                hours.p50Ms[i] === null ? [] : [[formatHumanDateTime(k, timeZone), formatMs(hours.p50Ms[i] ?? 0), formatMs(hours.p95Ms[i] ?? 0)]],
-              ),
-            }}
-          />
-        ) : null}
-      </div>
     </Card>
   );
 }

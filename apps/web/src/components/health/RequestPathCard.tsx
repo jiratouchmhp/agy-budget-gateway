@@ -2,6 +2,7 @@ import { countOf, formatMs, shownStatus } from '@agy/shared';
 import { Activity, Cpu, Database, Laptop, Network, ShieldCheck, Sparkles, Wallet } from 'lucide-react';
 import type { ExtendedOpsHealthSummaryResponse } from '../../api/client';
 import { Card } from '../ui/Card';
+import { Chip } from '../ui/Chip';
 import { RequestPath, type PathStep } from '../viz';
 import type { HealthComponent } from './healthText';
 
@@ -93,17 +94,22 @@ export function RequestPathCard({
       finding={requests > 0 ? `**${countOf(requests, 'request', 'requests')}** in 24h.` : 'No requests in 24h.'}
       info="Gateway checks and model timings reflect 24-hour medians; gateway and log latency show the latest health probe."
       action={
-        <button
-          type="button"
-          id="health-refresh-btn"
-          data-testid="health-refresh-btn"
-          disabled={checking}
-          onClick={onRunChecks}
-          className="ledger-btn-secondary"
-        >
-          <Activity className={checking ? 'size-3.5 animate-pulse' : 'size-3.5'} strokeWidth={1.75} aria-hidden="true" />
-          {checking ? 'Running checks…' : 'Run checks'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <span data-testid="health-request-path-live-chip">
+            <Chip tone="plain">Live 24h</Chip>
+          </span>
+          <button
+            type="button"
+            id="health-refresh-btn"
+            data-testid="health-refresh-btn"
+            disabled={checking}
+            onClick={onRunChecks}
+            className="ledger-btn-secondary"
+          >
+            <Activity className={checking ? 'size-3.5 animate-pulse' : 'size-3.5'} strokeWidth={1.75} aria-hidden="true" />
+            {checking ? 'Running checks…' : 'Run checks'}
+          </button>
+        </div>
       }
     >
       <RequestPath label="Request processing path" steps={pathSteps(summary, requests, isLocal)} live={isFlowing} />

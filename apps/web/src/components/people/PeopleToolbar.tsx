@@ -1,12 +1,11 @@
 import type { ReactNode } from 'react';
 import type { PaginatedUsersResponse, UserRole } from '@agy/shared';
-import { X } from 'lucide-react';
+import { KeyRound, X } from 'lucide-react';
 import type { RouteParams } from '../../routes';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
 import { SearchBox } from '../ui/SearchBox';
-import { formatMoney } from '../viz';
-import { ROLE_OPTIONS, SORT_OPTIONS, STATUS_OPTIONS, describeSpendRange, type PeopleFilters } from './peopleFilters';
+import { ROLE_OPTIONS, SORT_OPTIONS, STATUS_OPTIONS, type PeopleFilters } from './peopleFilters';
 
 const selectClass =
   'h-10 rounded-[10px] border border-line bg-card px-2 text-small font-medium text-ink shadow-[var(--elevation-button)] transition-colors hover:border-line-strong sm:h-9';
@@ -32,7 +31,14 @@ function FilterSelect({
   className?: string;
 }) {
   return (
-    <select id={id} data-testid={testId} aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} className={`${selectClass} ${className}`}>
+    <select
+      id={id}
+      data-testid={testId}
+      aria-label={label}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className={`${selectClass} ${className}`}
+    >
       {all ? <option value="">{all}</option> : null}
       {options.map((o) => (
         <option key={o.id} value={o.id}>
@@ -43,12 +49,13 @@ function FilterSelect({
   );
 }
 
-/** Search, filters and order of the list. Everything chosen here is in the address. */
+/** Search, directory filters, quick lifecycle pills, and sort order for People. */
 export function PeopleToolbar({
   filters,
   setParams,
   units,
   teams,
+  sources = [],
   unitId,
   teamId,
   fixedUnit,
@@ -62,6 +69,8 @@ export function PeopleToolbar({
   /** Empty when this person only sees their own unit or team. */
   units: ReadonlyArray<{ id: string; label: string }>;
   teams: ReadonlyArray<{ id: string; label: string }>;
+  /** Available corporate sign-in sources / providers for filtering. */
+  sources?: ReadonlyArray<{ id: string; label: string }>;
   unitId: string;
   teamId: string;
   /** This person cannot leave their unit. */
@@ -73,6 +82,8 @@ export function PeopleToolbar({
 }) {
   const set = (next: RouteParams) => setParams(next, { replace: true });
   const everyone = data?.facets.total;
+  const conflictCount = data?.facets.conflictCount ?? 0;
+
   return (
     <div className="space-y-3 px-4 py-3.5">
       <div className="flex flex-wrap items-center gap-1.5">
@@ -80,7 +91,11 @@ export function PeopleToolbar({
           id="people-search-input"
           testId="people-search-input"
           label="Search people by name, email, or team"
-          placeholder={everyone && everyone > 1 ? `Search ${everyone.toLocaleString('en-US')} people` : 'Search people'}
+          placeholder={
+            everyone && everyone > 1
+              ? `Search ${everyone.toLocaleString('en-US')} people`
+              : 'Search people'
+          }
           value={filters.q}
           onChange={(q) => set({ q: q || undefined })}
           className="sm:w-44 min-[1400px]:w-52"
@@ -92,7 +107,9 @@ export function PeopleToolbar({
             all="All units"
             value={unitId}
             options={units}
-            onChange={(id) => set(id ? { scopeType: 'bu', scopeId: id } : { scopeType: undefined, scopeId: undefined })}
+            onChange={(id) =>
+              set(id ? { scopeType: 'bu', scopeId: id } : { scopeType: undefined, scopeId: undefined })
+            }
             className="max-w-[134px]"
           />
         ) : null}
@@ -104,12 +121,39 @@ export function PeopleToolbar({
             value={teamId}
             options={teams}
             onChange={(id) =>
-              set(id ? { scopeType: 'team', scopeId: id } : unitId && !fixedUnit ? { scopeType: 'bu', scopeId: unitId } : { scopeType: undefined, scopeId: undefined })
+              set(
+                id
+                  ? { scopeType: 'team', scopeId: id }
+                  : unitId && !fixedUnit
+                    ? { scopeType: 'bu', scopeId: unitId }
+                    : { scopeType: undefined, scopeId: undefined },
+              )
             }
-            className="max-w-[116px]"
+            className="max-w-[120px]"
           />
         ) : null}
-        <FilterSelect id="people-role-filter" testId="people-role-filter" label="Filter by role" all="All roles" value={filters.role} options={ROLE_OPTIONS} onChange={(role) => set({ role: (role as UserRole) || undefined })} className="max-w-[104px]" />
+        <FilterSelect
+          id="people-role-filter"
+          testId="people-role-filter"
+          label="Filter by role"
+          all="All roles"
+          value={filters.role}
+          options={ROLE_OPTIONS}
+          onChange={(role) => set({ role: (role as UserRole) || undefined })}
+          className="max-w-[116px]"
+        />
+        {sources.length > 0 ? (
+          <FilterSelect
+            id="people-source-filter"
+            testId="people-source-filter"
+            label="Filter by sign-in source"
+            all="All sign-in sources"
+            value={filters.source}
+            options={sources}
+            onChange={(source) => set({ source: source || undefined })}
+            className="max-w-[164px]"
+          />
+        ) : null}
         <FilterSelect
           id="people-status-filter"
           testId="people-status-filter"
@@ -118,7 +162,7 @@ export function PeopleToolbar({
           value={filters.status === 'all' ? '' : filters.status}
           options={STATUS_OPTIONS}
           onChange={(status) => set({ status: status || undefined })}
-          className="max-w-[116px]"
+          className="max-w-[126px]"
         />
         <div className="flex items-center gap-1.5 sm:ml-auto">{actions}</div>
       </div>
@@ -128,7 +172,9 @@ export function PeopleToolbar({
           {data ? (
             <>
               <b className="font-semibold text-ink">{pluralize(data.total, 'person', 'people')}</b>
-              {filtered ? ` of ${data.facets.total.toLocaleString('en-US')}` : `, ${data.facets.active.toLocaleString('en-US')} active`}
+              {filtered
+                ? ` of ${data.facets.total.toLocaleString('en-US')}`
+                : `, ${data.facets.active.toLocaleString('en-US')} active`}
             </>
           ) : (
             'Loading…'
@@ -138,24 +184,28 @@ export function PeopleToolbar({
           <>
             <button
               type="button"
-              data-testid="people-offboarded-chip"
-              aria-pressed={filters.status === 'offboarded'}
-              onClick={() => set({ status: filters.status === 'offboarded' ? undefined : 'offboarded' })}
+              data-testid="people-active-chip"
+              aria-pressed={filters.status === 'active'}
+              onClick={() => set({ status: filters.status === 'active' ? undefined : 'active' })}
               className={cn(
                 'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-caption font-semibold transition-colors sm:min-h-[26px]',
-                filters.status === 'offboarded'
-                  ? 'border-status-blocked-border bg-bad-soft text-bad hover:brightness-95'
+                filters.status === 'active'
+                  ? 'border-accent-border bg-accent-subtle text-plot hover:brightness-95'
                   : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
               )}
             >
-              <span>Offboarded ({data.facets.offboarded.toLocaleString('en-US')})</span>
-              {filters.status === 'offboarded' ? <X className="size-3" strokeWidth={2.25} aria-hidden="true" /> : null}
+              <span>Active ({data.facets.active.toLocaleString('en-US')})</span>
+              {filters.status === 'active' ? (
+                <X className="size-3" strokeWidth={2.25} aria-hidden="true" />
+              ) : null}
             </button>
             <button
               type="button"
               data-testid="people-suspended-chip"
               aria-pressed={filters.status === 'suspended'}
-              onClick={() => set({ status: filters.status === 'suspended' ? undefined : 'suspended' })}
+              onClick={() =>
+                set({ status: filters.status === 'suspended' ? undefined : 'suspended' })
+              }
               className={cn(
                 'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-caption font-semibold transition-colors sm:min-h-[26px]',
                 filters.status === 'suspended'
@@ -164,45 +214,72 @@ export function PeopleToolbar({
               )}
             >
               <span>Suspended ({data.facets.suspended.toLocaleString('en-US')})</span>
-              {filters.status === 'suspended' ? <X className="size-3" strokeWidth={2.25} aria-hidden="true" /> : null}
+              {filters.status === 'suspended' ? (
+                <X className="size-3" strokeWidth={2.25} aria-hidden="true" />
+              ) : null}
             </button>
+            <button
+              type="button"
+              data-testid="people-offboarded-chip"
+              aria-pressed={filters.status === 'offboarded'}
+              onClick={() =>
+                set({ status: filters.status === 'offboarded' ? undefined : 'offboarded' })
+              }
+              className={cn(
+                'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-caption font-semibold transition-colors sm:min-h-[26px]',
+                filters.status === 'offboarded'
+                  ? 'border-status-blocked-border bg-bad-soft text-bad hover:brightness-95'
+                  : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
+              )}
+            >
+              <span>Offboarded ({data.facets.offboarded.toLocaleString('en-US')})</span>
+              {filters.status === 'offboarded' ? (
+                <X className="size-3" strokeWidth={2.25} aria-hidden="true" />
+              ) : null}
+            </button>
+            {conflictCount > 0 || filters.status === 'conflict' ? (
+              <button
+                type="button"
+                data-testid="people-conflict-chip"
+                aria-pressed={filters.status === 'conflict'}
+                onClick={() =>
+                  set({ status: filters.status === 'conflict' ? undefined : 'conflict' })
+                }
+                className={cn(
+                  'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-caption font-semibold transition-colors sm:min-h-[26px]',
+                  filters.status === 'conflict'
+                    ? 'border-status-alert-border bg-warn-soft text-warn hover:brightness-95'
+                    : 'border-status-alert-border/70 bg-warn-soft/45 text-warn hover:bg-warn-soft',
+                )}
+              >
+                <KeyRound className="size-3" strokeWidth={2} aria-hidden="true" />
+                <span>Sign-in conflicts ({conflictCount.toLocaleString('en-US')})</span>
+                {filters.status === 'conflict' ? (
+                  <X className="size-3" strokeWidth={2.25} aria-hidden="true" />
+                ) : null}
+              </button>
+            ) : null}
           </>
         ) : null}
-        <button
-          type="button"
-          data-testid="people-dormant-chip"
-          aria-pressed={filters.dormant}
-          onClick={() => set({ spend: filters.dormant ? undefined : 'dormant' })}
-          className={cn(
-            'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-caption font-semibold transition-colors sm:min-h-[26px]',
-            filters.dormant
-              ? 'border-plot/30 bg-accent-subtle text-plot hover:brightness-95'
-              : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
-          )}
-        >
-          <span>Dormant ({formatMoney(0)})</span>
-          {filters.dormant ? <X className="size-3" strokeWidth={2.25} aria-hidden="true" /> : null}
-        </button>
-        {filters.spend ? (
+        {filtered ? (
           <button
             type="button"
-            data-testid="people-spend-chip"
-            aria-label={`Remove filter: spend ${describeSpendRange(filters.spend)}`}
-            onClick={() => set({ spend: undefined })}
-            className="anim-fade inline-flex min-h-10 items-center gap-1.5 rounded-full bg-accent-subtle px-2.5 text-caption font-semibold text-plot transition-colors hover:brightness-95 sm:min-h-[26px]"
+            data-testid="people-clear-filters"
+            onClick={onClear}
+            className="font-medium text-plot hover:underline max-sm:min-h-10"
           >
-            Spend: {describeSpendRange(filters.spend)}
-            <X className="size-3" strokeWidth={2.25} aria-hidden="true" />
-          </button>
-        ) : null}
-        {filtered ? (
-          <button type="button" data-testid="people-clear-filters" onClick={onClear} className="font-medium text-plot hover:underline max-sm:min-h-10">
             Clear filters
           </button>
         ) : null}
         <label className="ml-auto flex items-center gap-2">
           <span className="text-muted">Sort</span>
-          <FilterSelect testId="people-sort-select" label="Sort people" value={filters.sort} options={SORT_OPTIONS} onChange={(id) => set({ action: id === 'spend_desc' ? undefined : id })} />
+          <FilterSelect
+            testId="people-sort-select"
+            label="Sort people"
+            value={filters.sort}
+            options={SORT_OPTIONS}
+            onChange={(id) => set({ action: id === 'name_asc' ? undefined : id })}
+          />
         </label>
       </div>
     </div>

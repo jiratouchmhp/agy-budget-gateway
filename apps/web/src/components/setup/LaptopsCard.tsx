@@ -89,7 +89,7 @@ export function LaptopsCard({
       icon={Laptop}
       title="How devices connect"
       finding="Every developer connects through the single pre-configured, auto-updating **agy-connect.vsix** extension."
-      info="Workstations authenticate with short-lived, device-bound tokens — zero static keys on disk and automatic in-IDE updates. IT admins can also push the exact same .vsix via Jamf, Intune, or Ansible under Settings → Extension."
+      info="Workstations authenticate with short-lived, device-bound tokens — zero static keys on disk and automatic in-IDE updates. IT admins can also push the exact same .vsix via Jamf, Intune, or Ansible under Settings → Workstations & extension."
       action={
         <div className="flex flex-wrap items-center gap-1.5">
           <Chip tone="blue" icon={Puzzle}>

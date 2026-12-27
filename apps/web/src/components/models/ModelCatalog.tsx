@@ -1,38 +1,125 @@
 import { useCallback, useMemo, useState } from 'react';
 import type { ModelCatalogEntry, ModelProvider } from '@agy/shared';
-import { Search, Trash2, TriangleAlert, X } from 'lucide-react';
-import { useRoute } from '../../router';
+import { ArrowRight, Layers, Search, Trash2, TriangleAlert, X } from 'lucide-react';
+import { Link, useRoute } from '../../router';
 import { formatProviderLabel } from '../../utils/format';
-import { Grid } from '../ui/Card';
+import { Legend, SplitBar, type SplitPart } from '../ui/Bars';
+import { Card, Grid } from '../ui/Card';
 import { Dialog } from '../ui/Dialog';
 import { EmptyArt } from '../ui/EmptyArt';
-import { LoadError, Skeleton } from '../ui/Page';
-import { usePeriod, useScope } from '../ui/ScopeBar';
+import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { ModelOnboardingWizard } from './ModelOnboardingWizard';
-import { PriceCard, SpendCard } from './catalog/CatalogCharts';
+import { PriceCard } from './catalog/CatalogCharts';
 import { CatalogNotices } from './catalog/CatalogNotices';
 import { CatalogTable } from './catalog/CatalogTable';
-import { ModelDeepDiveSection } from './catalog/ModelDeepDiveSection';
 import { ModelDrawer } from './catalog/ModelDrawer';
-import { STATUS_FILTERS, matchesStatus, type StatusFilter } from './catalog/modelText';
+import { STATUS_FILTERS, connectionHealthOf, lifecycleOf, matchesStatus, type StatusFilter } from './catalog/modelText';
 import { useModelCatalog } from './catalog/useModelCatalog';
 
 export interface ModelCatalogProps {
   wizardOpen?: boolean;
   onWizardOpenChange?: (open: boolean) => void;
-  onResolvedScopeName?: (name: string | null) => void;
 }
 
 const NO_MODELS: ModelCatalogEntry[] = [];
 
-/** Every model: what it costs, how much it is used, and who may use it. */
-export function ModelCatalog({ wizardOpen = false, onWizardOpenChange, onResolvedScopeName }: ModelCatalogProps) {
+function CatalogInventoryCard({ models }: { models: readonly ModelCatalogEntry[] }) {
+  const summary = useMemo(() => {
+    let active = 0;
+    let pilot = 0;
+    let draft = 0;
+    let off = 0;
+    let healthy = 0;
+    let attention = 0;
+    for (const m of models) {
+      const lc = lifecycleOf(m);
+      if (lc === 'draft') draft += 1;
+      else if (!m.enabled) off += 1;
+      else if (lc === 'pilot') pilot += 1;
+      else active += 1;
+
+      const health = connectionHealthOf(m);
+      if (health.label === 'Connected') healthy += 1;
+      else if (health.label === 'Failed' || health.label === 'Drifted') attention += 1;
+    }
+    return { active, pilot, draft, off, healthy, attention };
+  }, [models]);
+
+  const parts: SplitPart[] = [
+    { id: 'active', label: 'Active', value: summary.active, color: 'var(--viz-1)', display: String(summary.active) },
+    { id: 'pilot', label: 'Pilot', value: summary.pilot, color: 'var(--viz-3)', display: String(summary.pilot) },
+    { id: 'draft', label: 'Draft', value: summary.draft, color: 'var(--warn-fill)', display: String(summary.draft) },
+    { id: 'off', label: 'Disabled', value: summary.off, color: 'var(--viz-0)', display: String(summary.off) },
+  ].filter((p) => p.value > 0);
+
+  const finding =
+    summary.attention > 0
+      ? `**${summary.attention}** ${summary.attention === 1 ? 'model needs' : 'models need'} a connection or sync check.`
+      : `**${summary.active + summary.pilot}** of **${models.length}** ${models.length === 1 ? 'model is' : 'models are'} enabled for routing.`;
+
+  return (
+    <Card
+      span={5}
+      icon={Layers}
+      tone={summary.attention > 0 ? 'warn' : 'good'}
+      title="Catalog status"
+      finding={finding}
+      info="Live inventory of enabled, pilot, draft, and disabled models. Open Performance & usage for spend, latency, and spend migration charts."
+      testId="model-inventory-summary-card"
+      action={
+        <Link
+          to={{ page: 'models', view: 'analytics' }}
+          data-testid="catalog-open-analytics-link"
+          className={`${linkClass} sm:inline-flex! items-center gap-1 whitespace-nowrap text-small`}
+        >
+          Performance &amp; usage
+          <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+        </Link>
+      }
+    >
+      <div className="flex flex-1 flex-col justify-between gap-4">
+        <div className="space-y-2.5">
+          {parts.length > 0 ? (
+            <>
+              <SplitBar height={14} label="Models by catalog lifecycle status" parts={parts} />
+              <Legend items={parts} />
+            </>
+          ) : (
+            <p className="text-small text-muted">No models configured yet.</p>
+          )}
+        </div>
+
+        <dl className="grid grid-cols-3 gap-2.5 border-t border-line pt-3">
+          <div className="rounded-xl border border-line bg-paper/60 px-3 py-2">
+            <dt className="text-caption text-muted">Connected</dt>
+            <dd className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
+              {summary.healthy}
+            </dd>
+          </div>
+          <div className="rounded-xl border border-line bg-paper/60 px-3 py-2">
+            <dt className="text-caption text-muted">Pilot</dt>
+            <dd className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
+              {summary.pilot}
+            </dd>
+          </div>
+          <div className="rounded-xl border border-line bg-paper/60 px-3 py-2">
+            <dt className="text-caption text-muted">Needs check</dt>
+            <dd className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
+              {summary.attention}
+            </dd>
+          </div>
+        </dl>
+      </div>
+    </Card>
+  );
+}
+
+/** Inventory-first model catalog: pricing, readiness, access controls, and drawer settings. */
+export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCatalogProps) {
   const { route, setParams } = useRoute();
-  const scope = useScope();
-  const period = usePeriod();
   const open = useCallback((modelId: string) => setParams({ item: modelId }), [setParams]);
   const close = useCallback(() => setParams({ item: undefined }), [setParams]);
-  const catalog = useModelCatalog(open, scope, period, onResolvedScopeName);
+  const catalog = useModelCatalog(open);
   const [deleteTarget, setDeleteTarget] = useState<ModelCatalogEntry | null>(null);
 
   const search = route.params.q ?? '';
@@ -66,41 +153,23 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange, onResolve
     ) : (
       <div className="space-y-[18px]">
         <Grid>
-          <Skeleton className="h-[462px] rounded-2xl [--span:5]" />
-          <Skeleton className="h-[462px] rounded-2xl [--span:7]" />
+          <Skeleton className="h-[340px] rounded-2xl [--span:7]" />
+          <Skeleton className="h-[340px] rounded-2xl [--span:5]" />
         </Grid>
-        <Skeleton className="h-[640px] rounded-2xl" />
+        <Skeleton className="h-[520px] rounded-2xl" />
       </div>
     );
   }
 
   const conflict = catalog.inUse;
   return (
-    <div className="space-y-[18px]">
+    <div className="space-y-[18px]" data-testid="model-catalog-view">
       <CatalogNotices catalog={catalog} />
       {models.length > 0 ? (
-        <>
-          <Grid>
-            <PriceCard models={models} usage={usage} />
-            <SpendCard
-              models={models}
-              usage={usage}
-              error={catalog.usageError}
-              onRetry={() => void catalog.loadUsage()}
-              canOpenTest={catalog.canOpenTest}
-              periodLabel={period.label}
-              scopeLabel={scope?.label}
-            />
-          </Grid>
-          <ModelDeepDiveSection
-            models={models}
-            usage={usage}
-            modelNames={names}
-            scope={scope}
-            period={period}
-            onOpenModel={open}
-          />
-        </>
+        <Grid>
+          <PriceCard models={models} usage={usage} span={7} />
+          <CatalogInventoryCard models={models} />
+        </Grid>
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2.5">
