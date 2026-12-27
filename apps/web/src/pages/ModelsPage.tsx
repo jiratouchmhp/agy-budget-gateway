@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus } from 'lucide-react';
 import { ModelAnalyticsView } from '../components/models/ModelAnalyticsView';
 import { ModelCatalog } from '../components/models/ModelCatalog';
+import { ModelEvaluationsView } from '../components/models/ModelEvaluationsView';
 import { ModelGardenBrowser } from '../components/models/ModelGardenBrowser';
 import { ModelRoutingView } from '../components/models/ModelRoutingView';
 import { ProviderKeys } from '../components/models/ProviderKeys';
@@ -24,7 +25,7 @@ export function ModelsPage() {
     [access, modelGardenMaasOnly],
   );
   const effectiveView = resolveActiveView(route, views, 'catalog');
-  const [adding, setAdding] = useState<'model' | 'key' | null>(null);
+  const [adding, setAdding] = useState<'model' | 'key' | 'eval' | null>(null);
   const [resolvedScopeName, setResolvedScopeName] = useState<string | null>(null);
 
   const handleResolvedScopeName = useCallback((name: string | null) => {
@@ -71,9 +72,11 @@ export function ModelsPage() {
         actions={
           effectiveView === 'catalog'
             ? catalogActions
-            : effectiveView === 'credentials' && can.canManageModelsAndVault
-              ? addButton('btn-add-external-credential', 'Add provider key', () => setAdding('key'))
-              : null
+            : effectiveView === 'evaluations' && can.canRunModelEvaluations
+              ? addButton('btn-new-evaluation', 'New evaluation', () => setAdding('eval'))
+              : effectiveView === 'credentials' && can.canManageModelsAndVault
+                ? addButton('btn-add-external-credential', 'Add provider key', () => setAdding('key'))
+                : null
         }
       />
       {effectiveView === 'analytics' ? <PersonScopeBanner personName={resolvedScopeName} /> : null}
@@ -84,6 +87,11 @@ export function ModelsPage() {
         <ModelGardenBrowser />
       ) : effectiveView === 'analytics' ? (
         <ModelAnalyticsView onResolvedScopeName={handleResolvedScopeName} />
+      ) : effectiveView === 'evaluations' ? (
+        <ModelEvaluationsView
+          launcherOpen={adding === 'eval'}
+          onLauncherOpenChange={(open) => setAdding(open ? 'eval' : null)}
+        />
       ) : effectiveView === 'credentials' ? (
         <ProviderKeys
           canManage={can.canManageModelsAndVault}

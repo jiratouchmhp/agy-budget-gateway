@@ -413,6 +413,7 @@ describe('role access rules, views, and start pages', () => {
       { id: 'garden', label: 'Model Garden MaaS' },
       { id: 'routing', label: 'Routing & fallbacks' },
       { id: 'analytics', label: 'Performance & usage' },
+      { id: 'evaluations', label: 'Evaluations' },
       { id: 'credentials', label: 'Provider keys' },
     ]);
     expect(PAGES.guardrails.views).toEqual([
@@ -536,27 +537,37 @@ describe('role access rules, views, and start pages', () => {
       'garden',
       'routing',
       'analytics',
+      'evaluations',
       'credentials',
     ]);
     expect(
       allowedViews('models', { role: 'org_admin', canTestModels: true, modelGardenMaasOnly: true }).map((v) => v.id),
-    ).toEqual(['catalog', 'garden', 'routing', 'analytics']);
+    ).toEqual(['catalog', 'garden', 'routing', 'analytics', 'evaluations']);
     expect(allowedViews('models', ctx('bu_admin', true)).map((v) => v.id)).toEqual([
       'catalog',
       'garden',
       'routing',
       'analytics',
+      'evaluations',
     ]);
     expect(allowedViews('models', ctx('team_manager', true)).map((v) => v.id)).toEqual([
       'catalog',
       'routing',
       'analytics',
+      'evaluations',
     ]);
     expect(allowedViews('models', ctx('finops_viewer', true)).map((v) => v.id)).toEqual([
       'catalog',
       'routing',
       'analytics',
+      'evaluations',
     ]);
+    expect(routeHref({ page: 'models', view: 'evaluations' })).toBe('/models/evaluations');
+    expect(parseRoute('/models/evaluations', '')).toEqual({
+      page: 'models',
+      view: 'evaluations',
+      params: {},
+    });
     expect(routeHref({ page: 'models', view: 'analytics' })).toBe('/models/analytics');
     expect(parseRoute('/models/analytics', '')).toEqual({
       page: 'models',

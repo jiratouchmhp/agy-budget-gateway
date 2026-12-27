@@ -80,7 +80,7 @@ import { APP_KEY_SQL } from './seriesQueries.js';
 
 const EXCLUDE_MODEL_CHECKS_SQL = `substr(lower(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
            AND substr(lower(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
-           AND lower(COALESCE(client_surface, '')) <> 'ops-model-preflight'`;
+           AND lower(COALESCE(client_surface, '')) NOT IN ('ops-model-preflight', 'ops-eval-runner')`;
 
 const ATTRIBUTION_KEY_SQL = {
   repo: "COALESCE(NULLIF(TRIM(repo_slug), ''), 'unattributed')",
@@ -487,7 +487,7 @@ function finopsWhereClauses(
     alias
       ? `substr(lower(COALESCE(${p}served_model, '')), 1, 12) <> '__agy_probe_'
          AND substr(lower(COALESCE(${p}requested_model, '')), 1, 12) <> '__agy_probe_'
-         AND lower(COALESCE(${p}client_surface, '')) <> 'ops-model-preflight'`
+         AND lower(COALESCE(${p}client_surface, '')) NOT IN ('ops-model-preflight', 'ops-eval-runner')`
       : EXCLUDE_MODEL_CHECKS_SQL,
   ];
   if (filter.untilIso) {

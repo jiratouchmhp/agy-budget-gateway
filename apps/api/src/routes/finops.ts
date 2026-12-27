@@ -20,6 +20,7 @@ import {
   getBillingMonthBounds,
   getDefaultModelPricing,
   getMonthFraction,
+  isEvalClientSurface,
   isSafeHttpsIssuerUrl,
   pickCheapestEconomyModel,
   resolveModelAlias,
@@ -78,7 +79,7 @@ function isEphemeralProbeBucket(
   return (
     isEphemeralProbeModel(bucket.servedModel) ||
     isEphemeralProbeModel(bucket.requestedModel) ||
-    (bucket.clientSurface || '').trim().toLowerCase() === 'ops-model-preflight'
+    isEvalClientSurface(bucket.clientSurface)
   );
 }
 

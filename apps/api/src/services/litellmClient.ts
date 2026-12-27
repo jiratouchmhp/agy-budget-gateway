@@ -65,6 +65,96 @@ export interface InvokeModelProbeInput extends InvokeNativeGenAiInput {
   wireProtocol?: ModelWireProtocol;
 }
 
+export interface AgentTurnToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export type AgentTurnMessage =
+  | {
+      role: 'system' | 'user';
+      content: string;
+    }
+  | {
+      role: 'assistant';
+      content: string | null;
+      tool_calls?: AgentTurnToolCall[];
+    }
+  | {
+      role: 'tool';
+      tool_call_id: string;
+      name?: string;
+      content: string;
+    };
+
+export interface AgentTurnToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description?: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export type AgentTurnToolChoice =
+  | 'auto'
+  | 'none'
+  | 'required'
+  | { type: 'function'; function: { name: string } };
+
+export interface InvokeAgentTurnInput {
+  modelId: string;
+  apiKey: string;
+  messages: AgentTurnMessage[];
+  tools?: AgentTurnToolDefinition[];
+  toolChoice?: AgentTurnToolChoice;
+  temperature?: number;
+  maxOutputTokens?: number;
+  responseFormat?: { type: 'json_object' } | { type: 'text' } | Record<string, unknown>;
+  /** Defaults to `'ops-eval-runner'`. */
+  clientSurface?: string;
+  /** Defaults to `'api'`. */
+  workflow?: string;
+  /** Attribution project header (`X-AGY-Project`), e.g. `eval:<runId>`. */
+  project?: string;
+  /** Attribution conversation header (`X-AGY-Conversation-Id`). */
+  conversationId?: string;
+  /** Optional per-turn timeout in ms (defaults to 45_000, clamped to 2_000..120_000). */
+  timeoutMs?: number;
+  /** Optional external AbortSignal composed with the per-turn timeout. */
+  signal?: AbortSignal;
+}
+
+export interface InvokeAgentTurnResult {
+  ok: boolean;
+  httpStatus: number;
+  latencyMs: number;
+  ttftMs: number | null;
+  content: string;
+  toolCalls: AgentTurnToolCall[];
+  finishReason: string | null;
+  modelVersion: string | null;
+  servedModel: string | null;
+  modelArmorVerdict: string | null;
+  errorCode: string | null;
+  blockCategory: string | null;
+  traceId: string | null;
+  requestId: string | null;
+  usageMetadata: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+  };
+  agyHeaders: Record<string, string>;
+  errorMessage: string | null;
+  rawBody: unknown;
+}
+
 export interface LiteLlmDetailedModelInfo {
   modelName: string;
   litellmModelId: string | null;
@@ -1414,6 +1504,281 @@ export class LiteLlmClient {
       latencyMs,
       responseText,
       modelVersion,
+      usageMetadata,
+      agyHeaders,
+      errorMessage,
+      rawBody: parsed,
+    };
+  }
+
+  /**
+   * Executes a multi-turn OpenAI-compatible chat/tool-calling turn via `POST /v1/chat/completions`
+   * through the live LiteLLM Enterprise Gateway with attribution headers (`X-AGY-Client-Surface:
+   * ops-eval-runner`, `X-AGY-Workflow: api`, `X-AGY-Project`, `X-AGY-Conversation-Id`) and full
+   * `X-AGY-*` response header extraction.
+   */
+  public async invokeAgentTurn(input: InvokeAgentTurnInput): Promise<InvokeAgentTurnResult> {
+    if (!this.isRemote) {
+      throw new LiteLlmUpstreamError(
+        'Cannot invoke remote LiteLLM gateway when LITELLM_INTERNAL_URL is not configured.',
+        503,
+        'LITELLM_NOT_CONFIGURED',
+      );
+    }
+
+    const endpointPath = '/v1/chat/completions';
+    const url = `${this.config.litellmInternalUrl}${endpointPath}`;
+    const requestPayload: Record<string, unknown> = {
+      model: input.modelId,
+      messages: input.messages,
+    };
+    if (input.tools && input.tools.length > 0) {
+      requestPayload.tools = input.tools;
+      if (input.toolChoice !== undefined) {
+        requestPayload.tool_choice = input.toolChoice;
+      }
+    }
+    if (input.temperature !== undefined && Number.isFinite(input.temperature)) {
+      requestPayload.temperature = input.temperature;
+    }
+    if (input.maxOutputTokens !== undefined && input.maxOutputTokens > 0) {
+      requestPayload.max_tokens = Math.floor(input.maxOutputTokens);
+    }
+    if (input.responseFormat !== undefined) {
+      requestPayload.response_format = input.responseFormat;
+    }
+    const bodyStr = JSON.stringify(requestPayload);
+
+    const timeoutMs = Math.max(2_000, Math.min(120_000, Math.round(input.timeoutMs ?? 45_000)));
+    const clientSurface = input.clientSurface?.trim() || 'ops-eval-runner';
+    const workflow = input.workflow?.trim() || 'api';
+
+    const buildHeaders = async (): Promise<Record<string, string>> => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${input.apiKey}`,
+        'X-AGY-Client-Surface': clientSurface,
+        'X-AGY-Workflow': workflow,
+      };
+      if (input.project?.trim()) {
+        headers['X-AGY-Project'] = input.project.trim();
+      }
+      if (input.conversationId?.trim()) {
+        headers['X-AGY-Conversation-Id'] = input.conversationId.trim();
+      }
+      const serverlessAuth = await this.getServerlessAuthHeader();
+      if (serverlessAuth) {
+        headers['X-Serverless-Authorization'] = serverlessAuth;
+      }
+      return headers;
+    };
+
+    const startedMs = this.now();
+    const execute = async (): Promise<Response> => {
+      const headers = await buildHeaders();
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal = input.signal
+        ? AbortSignal.any([input.signal, timeoutSignal])
+        : timeoutSignal;
+      try {
+        return await this.fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: bodyStr,
+          signal,
+        });
+      } catch (err) {
+        if (err instanceof LiteLlmUpstreamError) throw err;
+        const timedOut = isTimeoutError(err);
+        throw new LiteLlmUpstreamError(
+          `LiteLLM ${endpointPath} ${timedOut ? 'timed out' : 'request failed'}: ${err instanceof Error ? err.message : String(err)}`,
+          timedOut ? 504 : 502,
+          timedOut ? 'LITELLM_TIMEOUT' : 'LITELLM_UNREACHABLE',
+        );
+      }
+    };
+
+    let res = await execute();
+    if (
+      (res.status === 401 || res.status === 403) &&
+      this.config.litellmIamAudience.trim().length > 0
+    ) {
+      const hasGatewayErrorHeader = Boolean(res.headers.get('x-agy-error-code'));
+      const peekText = hasGatewayErrorHeader ? '' : await res.clone().text().catch(() => '');
+      if (!hasGatewayErrorHeader && !peekText.includes('disabled by enterprise policy')) {
+        await res.text().catch(() => '');
+        this.invalidateCachedIdToken();
+        res = await execute();
+      }
+    }
+
+    const headerReceivedMs = this.now();
+    const agyHeaders = extractAgyHeaders(res.headers);
+    const rawText = await res.text().catch(() => '');
+    const latencyMs = Math.max(1, Math.round(this.now() - startedMs));
+
+    const headerTtftRaw = Number(agyHeaders['X-AGY-Ttft-Ms']);
+    const ttftMs =
+      Number.isFinite(headerTtftRaw) && headerTtftRaw >= 0
+        ? Math.round(headerTtftRaw)
+        : res.ok
+          ? Math.max(1, Math.round(headerReceivedMs - startedMs))
+          : null;
+
+    let parsed: unknown = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { rawText };
+      }
+    }
+    const obj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : {}) as Record<string, unknown>;
+
+    let content = '';
+    const toolCalls: AgentTurnToolCall[] = [];
+    let finishReason: string | null = null;
+
+    if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+      const firstChoice = obj.choices[0] as Record<string, unknown> | undefined;
+      if (typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason.trim()) {
+        finishReason = firstChoice.finish_reason.trim();
+      }
+      const message =
+        firstChoice?.message && typeof firstChoice.message === 'object'
+          ? (firstChoice.message as Record<string, unknown>)
+          : undefined;
+      const rawContent = message?.content;
+      if (typeof rawContent === 'string') {
+        content = rawContent;
+      } else if (Array.isArray(rawContent)) {
+        const textChunks: string[] = [];
+        for (const part of rawContent as Array<Record<string, unknown>>) {
+          if (part?.type === 'thinking') continue;
+          if (typeof part?.text === 'string' && part.text.length > 0) {
+            textChunks.push(part.text);
+          }
+        }
+        content = textChunks.join('');
+      }
+
+      if (Array.isArray(message?.tool_calls)) {
+        for (let idx = 0; idx < message.tool_calls.length; idx += 1) {
+          const rawTc = message.tool_calls[idx];
+          if (!rawTc || typeof rawTc !== 'object') continue;
+          const tc = rawTc as Record<string, unknown>;
+          const fn =
+            tc.function && typeof tc.function === 'object'
+              ? (tc.function as Record<string, unknown>)
+              : null;
+          const fnName = typeof fn?.name === 'string' ? fn.name.trim() : '';
+          if (!fnName) continue;
+          const tcId =
+            typeof tc.id === 'string' && tc.id.trim().length > 0 ? tc.id.trim() : `call_${idx}`;
+          let fnArgs = '{}';
+          if (typeof fn?.arguments === 'string') {
+            fnArgs = fn.arguments;
+          } else if (fn?.arguments && typeof fn.arguments === 'object') {
+            try {
+              fnArgs = JSON.stringify(fn.arguments);
+            } catch {
+              fnArgs = '{}';
+            }
+          }
+          toolCalls.push({
+            id: tcId,
+            type: 'function',
+            function: {
+              name: fnName,
+              arguments: fnArgs,
+            },
+          });
+        }
+      }
+    }
+
+    const usageObj = (
+      obj.usage && typeof obj.usage === 'object'
+        ? obj.usage
+        : obj.usageMetadata && typeof obj.usageMetadata === 'object'
+          ? obj.usageMetadata
+          : obj.usage_metadata && typeof obj.usage_metadata === 'object'
+            ? obj.usage_metadata
+            : {}
+    ) as Record<string, unknown>;
+    const promptDetails =
+      usageObj.prompt_tokens_details && typeof usageObj.prompt_tokens_details === 'object'
+        ? (usageObj.prompt_tokens_details as Record<string, unknown>)
+        : null;
+    const completionDetails =
+      usageObj.completion_tokens_details && typeof usageObj.completion_tokens_details === 'object'
+        ? (usageObj.completion_tokens_details as Record<string, unknown>)
+        : null;
+
+    const usageMetadata = {
+      inputTokens: toSafeInt(
+        usageObj.prompt_tokens ??
+          usageObj.input_tokens ??
+          usageObj.promptTokenCount ??
+          usageObj.prompt_token_count,
+      ),
+      cachedInputTokens: toSafeInt(
+        promptDetails?.cached_tokens ??
+          usageObj.cache_read_input_tokens ??
+          usageObj.cached_tokens ??
+          usageObj.cachedContentTokenCount ??
+          usageObj.cached_content_token_count,
+      ),
+      outputTokens: toSafeInt(
+        usageObj.completion_tokens ??
+          usageObj.output_tokens ??
+          usageObj.candidatesTokenCount ??
+          usageObj.candidates_token_count,
+      ),
+      thinkingTokens: toSafeInt(
+        completionDetails?.reasoning_tokens ??
+          usageObj.reasoning_tokens ??
+          usageObj.thinking_tokens ??
+          usageObj.thoughtsTokenCount ??
+          usageObj.thoughts_token_count,
+      ),
+    };
+
+    const modelVersion =
+      typeof obj.model === 'string' && obj.model.trim().length > 0
+        ? obj.model.trim()
+        : typeof obj.modelVersion === 'string' && obj.modelVersion.trim().length > 0
+          ? obj.modelVersion.trim()
+          : null;
+
+    const servedModel = agyHeaders['X-AGY-Served-Model']?.trim() || modelVersion || null;
+    const modelArmorVerdict = agyHeaders['X-AGY-Model-Armor-Verdict']?.trim() || null;
+    const errorCode = agyHeaders['X-AGY-Error-Code']?.trim() || null;
+    const blockCategory = agyHeaders['X-AGY-Block-Category']?.trim() || null;
+    const traceId = agyHeaders['X-AGY-Trace-Id']?.trim() || null;
+    const requestId =
+      agyHeaders['X-AGY-Request-Id']?.trim() ||
+      (typeof obj.id === 'string' && obj.id.trim().length > 0 ? obj.id.trim() : null);
+
+    const errorMessage = res.ok ? null : extractGatewayErrorMessage(obj, rawText, res.status);
+
+    return {
+      ok: res.ok,
+      httpStatus: res.status,
+      latencyMs,
+      ttftMs,
+      content,
+      toolCalls,
+      finishReason,
+      modelVersion,
+      servedModel,
+      modelArmorVerdict,
+      errorCode,
+      blockCategory,
+      traceId,
+      requestId,
       usageMetadata,
       agyHeaders,
       errorMessage,

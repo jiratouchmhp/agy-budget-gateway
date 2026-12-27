@@ -56,6 +56,7 @@ const PAGE_WORDS: Partial<Record<string, string>> = {
   'models/garden': 'vertex model garden maas managed',
   'models/routing': 'fallbacks downgrade routing',
   'models/analytics': 'performance usage latency frontier spend migration',
+  'models/evaluations': 'benchmark hallucination coding eval compare models expert agent',
   'models/credentials': 'vault provider key secret vpc cidr',
   guardrails: 'safety policies',
   'guardrails/protection': 'model armor prompt protection safety pii masking',

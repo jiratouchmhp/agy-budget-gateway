@@ -1531,6 +1531,10 @@ export interface OpsSettings {
   topupOrgAdminThresholdUsd?: number | null;
   /** When true (default), org_admin users may approve their own pending top-up requests (recorded with explicit audit metadata). */
   allowOrgAdminSelfApproval?: boolean;
+  /** Default per-run USD spend cap pre-filled in Coding Agent Evaluations (default $2.00). */
+  evalDefaultMaxBudgetUsd?: number;
+  /** Hard per-run USD spend ceiling enforced for Coding Agent Evaluations (default $25.00, max $500.00). */
+  evalHardMaxBudgetUsd?: number;
   /** Optional minimum required Antigravity / agy-connect client semver (null = disabled). */
   minClientVersion?: string | null;
   /** Custom fiscal billing cycle start day of month (1..28, default 1). */
@@ -1590,6 +1594,8 @@ export interface UpdateOpsSettingsInput {
   topupBuAdminThresholdUsd?: number | null;
   topupOrgAdminThresholdUsd?: number | null;
   allowOrgAdminSelfApproval?: boolean;
+  evalDefaultMaxBudgetUsd?: number;
+  evalHardMaxBudgetUsd?: number;
   minClientVersion?: string | null;
   billingCycleStartDay?: number;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */

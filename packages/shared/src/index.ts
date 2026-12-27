@@ -61,6 +61,7 @@ export * from './modelSort.js';
 export * from './modelVisibility.js';
 export * from './finopsEngine.js';
 export * from './toolAnalyticsEngine.js';
+export * from './evals.js';
 
 export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   defaultDowngradeModelId: string | null;
@@ -89,6 +90,8 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   displayCurrency: DisplayCurrency;
   exchangeRateToUsd: number;
   allowOrgAdminSelfApproval: boolean;
+  evalDefaultMaxBudgetUsd: number;
+  evalHardMaxBudgetUsd: number;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   defaultDowngradeModelId: null,
@@ -117,4 +120,6 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   displayCurrency: 'USD',
   exchangeRateToUsd: 1,
   allowOrgAdminSelfApproval: true,
+  evalDefaultMaxBudgetUsd: 2.0,
+  evalHardMaxBudgetUsd: 25.0,
 };

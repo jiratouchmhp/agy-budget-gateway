@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { getModels } from '../../api/client';
 import { getModelRoutingRules, updateModelRoutingRules } from '../../api/modelRouting';
-import { Link } from '../../router';
+import { Link, useRouter } from '../../router';
 import { allowedViews, canOpenPage } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
@@ -34,6 +34,7 @@ import { formatProviderLabel, formatTierLabel, pluralize } from '../../utils/for
 import { ModelVendorIcon } from '../icons/BrandIcons';
 import { ReadOnlyNotice, ToggleSwitch, useUnsavedChangesGuard } from '../settings/SettingsShared';
 import { useToast } from '../ToastProvider';
+import { Callout } from '../ui/Callout';
 import { Card, Grid } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { EmptyArt } from '../ui/EmptyArt';
@@ -384,6 +385,79 @@ function modelPriceSummary(m: Pick<RoutingModelInfo, 'inputUsdPer1m' | 'outputUs
   return `${shortRate(m.inputUsdPer1m)} / ${shortRate(m.outputUsdPer1m)}`;
 }
 
+export interface EvalRoutingHandoffParams {
+  action?: string;
+  targetModel?: string;
+  sourceModel?: string;
+  evalRun?: string;
+}
+
+export interface EvalRoutingHandoffResult {
+  draft: RoutingDraft;
+  targetModelId: string;
+  sourceModelId: string | null;
+  mode: 'override' | 'global';
+  evalRunId: string | null;
+}
+
+/**
+ * Applies `?action=apply_downgrade&targetModel=...&sourceModel=...&evalRun=...` query parameters
+ * onto a routing draft without saving immediately, so admins can review before committing.
+ */
+export function applyEvalRoutingHandoffDraft(
+  baseDraft: RoutingDraft,
+  models: readonly RoutingModelInfo[],
+  params: EvalRoutingHandoffParams,
+): EvalRoutingHandoffResult | null {
+  if (params.action?.trim().toLowerCase() !== 'apply_downgrade') return null;
+  const targetModelId = params.targetModel?.trim() || '';
+  if (!targetModelId) return null;
+
+  const sourceCandidate = params.sourceModel?.trim() || '';
+  const evalRunId = params.evalRun?.trim() || null;
+  const routableIds = new Set(models.filter((m) => m.selectable).map((m) => m.modelId));
+  const usePerModelOverride =
+    Boolean(sourceCandidate) &&
+    sourceCandidate !== targetModelId &&
+    (routableIds.size === 0 || routableIds.has(sourceCandidate));
+
+  if (usePerModelOverride) {
+    const existing = baseDraft.overrides[sourceCandidate] ?? {
+      downgradeTargetModelId: null,
+      fallbackModelIds: [],
+    };
+    return {
+      draft: {
+        ...baseDraft,
+        autoDowngradeEnabled: true,
+        overrides: {
+          ...baseDraft.overrides,
+          [sourceCandidate]: {
+            ...existing,
+            downgradeTargetModelId: targetModelId,
+          },
+        },
+      },
+      targetModelId,
+      sourceModelId: sourceCandidate,
+      mode: 'override',
+      evalRunId,
+    };
+  }
+
+  return {
+    draft: {
+      ...baseDraft,
+      autoDowngradeEnabled: true,
+      defaultDowngradeModelId: targetModelId,
+    },
+    targetModelId,
+    sourceModelId: null,
+    mode: 'global',
+    evalRunId,
+  };
+}
+
 export interface ModelRoutingViewProps {
   /** Optional preloaded routing rules (useful for SSR and unit testing). */
   initialRules?: ModelRoutingRulesResponse | null;
@@ -402,6 +476,7 @@ export function ModelRoutingView({
   initialDraft = null,
   initialEditingFailoverId = null,
 }: ModelRoutingViewProps) {
+  const { route, setParams } = useRouter();
   const { access, can, capabilities, role } = useSession();
   const { pushToast } = useToast();
   const canEdit = can.canManageModelsAndVault || (!role && capabilities.authMode === 'dev_open');
@@ -412,28 +487,58 @@ export function ModelRoutingView({
     [access],
   );
 
+  const handoffParams: EvalRoutingHandoffParams = {
+    action: route?.params.action,
+    targetModel: route?.params.targetModel,
+    sourceModel: route?.params.sourceModel,
+    evalRun: route?.params.evalRun,
+  };
+  const handoffKey =
+    handoffParams.action === 'apply_downgrade' && handoffParams.targetModel
+      ? `${handoffParams.action}|${handoffParams.targetModel}|${handoffParams.sourceModel ?? ''}|${handoffParams.evalRun ?? ''}`
+      : null;
+
   const [rules, setRules] = useState<ModelRoutingRulesResponse | null>(initialRules);
   const [catalogModels, setCatalogModels] = useState<readonly ModelCatalogEntry[]>(initialModels ?? []);
   const [loading, setLoading] = useState<boolean>(initialRules === null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [editingFailoverId, setEditingFailoverId] = useState<string | null>(initialEditingFailoverId);
+  const [appliedHandoffKey, setAppliedHandoffKey] = useState<string | null>(null);
+  const [dismissedHandoffKey, setDismissedHandoffKey] = useState<string | null>(null);
 
   const initialNormalizedModels = useMemo(
     () => (initialRules ? normalizeRoutingModels(initialRules, initialModels ?? []) : []),
     [initialRules, initialModels],
   );
-  const [savedDraft, setSavedDraft] = useState<RoutingDraft>(() =>
-    initialRules
-      ? createRoutingDraft(initialRules, initialNormalizedModels)
-      : {
-          autoDowngradeEnabled: true,
-          defaultDowngradeModelId: null,
-          defaultFallbackModelIds: [],
-          overrides: {},
-        },
+  const initialBaseDraft = useMemo(
+    () =>
+      initialRules
+        ? createRoutingDraft(initialRules, initialNormalizedModels)
+        : {
+            autoDowngradeEnabled: true,
+            defaultDowngradeModelId: null,
+            defaultFallbackModelIds: [],
+            overrides: {},
+          },
+    [initialRules, initialNormalizedModels],
   );
-  const [draft, setDraft] = useState<RoutingDraft>(() => initialDraft ?? savedDraft);
+  const initialHandoff = useMemo(
+    () =>
+      initialRules && !initialDraft && canEdit
+        ? applyEvalRoutingHandoffDraft(initialBaseDraft, initialNormalizedModels, handoffParams)
+        : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const [savedDraft, setSavedDraft] = useState<RoutingDraft>(() => initialBaseDraft);
+  const [draft, setDraft] = useState<RoutingDraft>(
+    () => initialDraft ?? initialHandoff?.draft ?? initialBaseDraft,
+  );
+  const [activeHandoff, setActiveHandoff] = useState<EvalRoutingHandoffResult | null>(
+    () => initialHandoff,
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -449,6 +554,7 @@ export function ModelRoutingView({
       setCatalogModels(modelsRes);
       setSavedDraft(nextDraft);
       setDraft(nextDraft);
+      setAppliedHandoffKey(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Please try again.');
     } finally {
@@ -467,6 +573,33 @@ export function ModelRoutingView({
   );
   const routableModels = useMemo(() => models.filter((m) => m.selectable), [models]);
   const modelById = useMemo(() => new Map(models.map((m) => [m.modelId, m])), [models]);
+
+  // Apply URL handoff pre-fill once data is loaded (never overwrites user edits after initial application).
+  useEffect(() => {
+    if (!canEdit || !rules || !handoffKey || appliedHandoffKey === handoffKey) return;
+    if (initialHandoff && appliedHandoffKey === null) {
+      setAppliedHandoffKey(handoffKey);
+      return;
+    }
+    const result = applyEvalRoutingHandoffDraft(savedDraft, models, handoffParams);
+    if (result) {
+      setDraft(result.draft);
+      setActiveHandoff(result);
+      setAppliedHandoffKey(handoffKey);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canEdit, rules, handoffKey, appliedHandoffKey, savedDraft, models]);
+
+  const dismissHandoffBanner = () => {
+    if (handoffKey) setDismissedHandoffKey(handoffKey);
+    setActiveHandoff(null);
+    setParams({
+      action: undefined,
+      targetModel: undefined,
+      sourceModel: undefined,
+      evalRun: undefined,
+    });
+  };
 
   const pendingChangesCount = useMemo(
     () => countPendingRoutingChanges(savedDraft, draft),
@@ -592,6 +725,62 @@ export function ModelRoutingView({
     <div className="space-y-[18px] pb-6" data-testid="model-routing-view">
       {!canEdit ? (
         <ReadOnlyNotice message="Read-only view. Organization admins can change routing and failover rules." />
+      ) : null}
+
+      {activeHandoff && handoffKey && dismissedHandoffKey !== handoffKey ? (
+        <Callout
+          tone="info"
+          testId="routing-eval-handoff-banner"
+          title="Pre-filled from model evaluation"
+          action={
+            <button
+              type="button"
+              data-testid="btn-dismiss-routing-handoff"
+              aria-label="Dismiss recommendation banner"
+              onClick={dismissHandoffBanner}
+              className="grid size-7 shrink-0 place-items-center rounded-lg text-mid transition-colors hover:bg-card hover:text-ink"
+            >
+              <X className="size-3.5" aria-hidden="true" />
+            </button>
+          }
+        >
+          <p className="text-small text-ink">
+            {activeHandoff.mode === 'override' && activeHandoff.sourceModelId ? (
+              <>
+                Staged budget downgrade from{' '}
+                <strong className="font-semibold">
+                  {modelById.get(activeHandoff.sourceModelId)?.displayName ?? activeHandoff.sourceModelId}
+                </strong>{' '}
+                to{' '}
+                <strong className="font-semibold">
+                  {modelById.get(activeHandoff.targetModelId)?.displayName ?? activeHandoff.targetModelId}
+                </strong>
+                .
+              </>
+            ) : (
+              <>
+                Staged global economy target as{' '}
+                <strong className="font-semibold">
+                  {modelById.get(activeHandoff.targetModelId)?.displayName ?? activeHandoff.targetModelId}
+                </strong>
+                .
+              </>
+            )}{' '}
+            Review the staged draft below and click{' '}
+            <strong className="font-semibold">Save routing rules</strong> to publish.
+            {activeHandoff.evalRunId ? (
+              <>
+                {' '}
+                <Link
+                  to={{ page: 'models', view: 'evaluations', params: { evalRun: activeHandoff.evalRunId } }}
+                  className="font-medium text-plot underline-offset-2 hover:underline"
+                >
+                  Back to evaluation run
+                </Link>
+              </>
+            ) : null}
+          </p>
+        </Callout>
       ) : null}
 
       <Grid>

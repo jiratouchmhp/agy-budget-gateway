@@ -69,6 +69,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerBudgetLimitRoutes } from './routes/budgetLimits.js';
 import { registerBrokerRoutes } from './routes/broker.js';
 import { registerDeepDiveRoutes } from './routes/deepDive.js';
+import { registerEvalRoutes } from './routes/evals.js';
 import { registerFinOpsRoutes } from './routes/finops.js';
 import { registerFinOpsAdvancedRoutes } from './routes/finopsAdvanced.js';
 import { registerHierarchyRoutes } from './routes/hierarchy.js';
@@ -161,6 +162,7 @@ function isCompressibleContentType(rawHeader: unknown): boolean {
   if (typeof rawHeader !== 'string' || !rawHeader.trim()) return false;
   const mime = rawHeader.split(';', 1)[0].trim().toLowerCase();
   if (!mime) return false;
+  if (mime === 'text/event-stream') return false;
   if (mime.startsWith('text/')) return true;
   if (
     mime === 'application/javascript' ||
@@ -771,6 +773,17 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       ? ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor']
       : ['org_admin'];
   }
+  // Coding Agent Evaluations & Model Comparisons (matches canViewModelEvaluations / canRunModelEvaluations;
+  // Plane B SOC prompt access is further restricted to org_admin / BU-scoped bu_admin inside routes/evals.ts)
+  if (pathname === '/api/v1/evals' || pathname.startsWith('/api/v1/evals/')) {
+    if (pathname === '/api/v1/evals/log-candidates') {
+      return ['org_admin', 'bu_admin', 'team_manager'];
+    }
+    if (m === 'GET' || m === 'HEAD') {
+      return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
+    }
+    return ['org_admin', 'bu_admin', 'team_manager'];
+  }
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
   }
@@ -881,7 +894,8 @@ const PAT_SCOPE_ALWAYS_ALLOWED_PATHS = new Set([
 
 const PAT_SCOPE_ROUTE_PREFIXES: Readonly<Record<string, readonly string[]>> = {
   budgets: ['/api/v1/budgets', '/api/v1/topups', '/api/v1/gateway/simulate'],
-  models: ['/api/v1/models', '/api/v1/model-credentials'],
+  models: ['/api/v1/models', '/api/v1/model-credentials', '/api/v1/evals'],
+  evals: ['/api/v1/evals'],
   analytics: ['/api/v1/analytics', '/api/v1/overview', '/api/v1/home', '/api/v1/series'],
   finops: [
     '/api/v1/finops',
@@ -2222,6 +2236,7 @@ export async function buildApp(
   registerBudgetLimitRoutes(app, services);
   registerHierarchyRoutes(app, services);
   registerModelAndOpsRoutes(app, services);
+  registerEvalRoutes(app, services);
   registerTopUpRoutes(app, services);
   registerIdentityRoutes(app, services);
   registerPortalRoutes(app, services);

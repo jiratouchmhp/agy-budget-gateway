@@ -9,6 +9,9 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   DEFAULT_OPS_SETTINGS,
+  EVAL_ABSOLUTE_MAX_BUDGET_USD,
+  EVAL_DEFAULT_MAX_BUDGET_USD,
+  EVAL_HARD_MAX_BUDGET_USD,
   computeActiveTopupUsd,
   resolveEffectiveMemberAllowance,
   type AccessReviewCampaign,
@@ -36,6 +39,7 @@ import {
   type CreateAccessReviewCampaignInput,
   type CreateBUInput,
   type CreateCommitmentPoolInput,
+  type CreateEvalSuiteInput,
   type CreateIdpGroupMappingInput,
   type CreateIdpSourceInput,
   type CreateModelCatalogInput,
@@ -53,6 +57,23 @@ import {
   type EnforcementScope,
   type EnrolledDevice,
   type EnrolledDeviceStatus,
+  type EvalCase,
+  type EvalCaseBaseline,
+  type EvalExecutionMode,
+  type EvalExecutiveVerdict,
+  type EvalJudgeMode,
+  type EvalRun,
+  type EvalRunStatus,
+  type EvalSourceMode,
+  type EvalSuite,
+  type EvalTrial,
+  type EvalTrialStatus,
+  type EvalTrialToolCall,
+  type EvalTrialToolResult,
+  type EvalTrialTurn,
+  type EvalWorkspaceFile,
+  type ExpertRubricScore,
+  type HallucinationEvidence,
   type FinOpsAnomaly,
   type FinOpsAnomalySeverity,
   type FinOpsAnomalyStatus,
@@ -109,6 +130,7 @@ import {
   type TopUpTargetPeriod,
   type TraceSpan,
   type UpdateBUInput,
+  type UpdateEvalSuiteInput,
   type UpdateIdpConfigInput,
   type UpdateIdpGroupMappingInput,
   type UpdateIdpSourceInput,
@@ -956,6 +978,99 @@ export interface DeletedBuLabel {
   deletedAt: string;
 }
 
+export interface ListEvalSuitesFilter {
+  includeSoc?: boolean;
+  buId?: string | null;
+  sourceMode?: EvalSourceMode;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CreateEvalSuiteRecordInput extends CreateEvalSuiteInput {
+  createdBy: string;
+}
+
+export type UpdateEvalSuiteRecordInput = UpdateEvalSuiteInput;
+
+export interface ListEvalRunsFilter {
+  suiteId?: string;
+  status?: EvalRunStatus;
+  includeSoc?: boolean;
+  buId?: string | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CreateEvalRunRecordInput {
+  runId?: string;
+  suiteId: string;
+  targetModels: string[];
+  judgeModelId?: string | null;
+  judgeMode: EvalJudgeMode;
+  maxTurns: number;
+  maxBudgetUsd: number;
+  createdBy: string;
+  buId?: string | null;
+}
+
+export interface UpdateEvalRunRecordInput {
+  status?: EvalRunStatus;
+  completedTrials?: number;
+  totalCostUsd?: number;
+  verdict?: EvalExecutiveVerdict | null;
+  finishedAt?: string | null;
+}
+
+export interface UpdateEvalTrialRecordInput {
+  status?: EvalTrialStatus;
+  claimedBy?: string | null;
+  heartbeatAt?: string | null;
+  servedModel?: string | null;
+  wasDowngraded?: boolean;
+  modelArmorVerdict?: string | null;
+  errorCode?: string | null;
+  blockCategory?: string | null;
+  turnsCount?: number;
+  toolCallsCount?: number;
+  toolErrorsCount?: number;
+  inputTokens?: number;
+  cachedTokens?: number;
+  outputTokens?: number;
+  thinkingTokens?: number;
+  costUsd?: number;
+  latencyMs?: number;
+  ttftMs?: number | null;
+  compilePassed?: boolean | null;
+  testsPassed?: number;
+  testsTotal?: number;
+  hallucinationCount?: number;
+  hallucinations?: HallucinationEvidence[];
+  deterministicScore?: number | null;
+  judgeScore?: number | null;
+  judgeRubric?: ExpertRubricScore | null;
+  compositeScore?: number | null;
+  finalDiff?: string | null;
+  finalOutputText?: string | null;
+  failureReason?: string | null;
+}
+
+export interface InsertEvalTrialTurnInput {
+  turnId?: string;
+  trialId: string;
+  turnIndex: number;
+  requestId?: string | null;
+  traceId?: string | null;
+  toolCalls: EvalTrialToolCall[];
+  toolResults: EvalTrialToolResult[];
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  costUsd: number;
+  latencyMs: number;
+  modelArmorVerdict?: string | null;
+}
+
 export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
   init(): Promise<void>;
@@ -1741,6 +1856,36 @@ export interface ControlPlaneRepository {
     itemId: string,
     input: DecideAccessReviewItemInput,
   ): Promise<AccessReviewItem | null>;
+
+  // Coding Agent Evaluation & Model Comparison
+  listEvalSuites(filter?: ListEvalSuitesFilter): Promise<EvalSuite[]>;
+  getEvalSuite(suiteId: string): Promise<EvalSuite | null>;
+  listEvalCases(suiteId: string): Promise<EvalCase[]>;
+  createEvalSuite(input: CreateEvalSuiteRecordInput): Promise<EvalSuite>;
+  updateEvalSuite(suiteId: string, input: UpdateEvalSuiteRecordInput): Promise<EvalSuite | null>;
+  deleteEvalSuite(suiteId: string): Promise<boolean>;
+  purgeSocEvalSuitesOlderThan(cutoffIso: string): Promise<number>;
+
+  listEvalRuns(filter?: ListEvalRunsFilter): Promise<EvalRun[]>;
+  getEvalRun(runId: string): Promise<EvalRun | null>;
+  createEvalRun(input: CreateEvalRunRecordInput): Promise<EvalRun>;
+  updateEvalRun(runId: string, input: UpdateEvalRunRecordInput): Promise<EvalRun | null>;
+  recomputeEvalRunProgress(runId: string): Promise<EvalRun | null>;
+  cancelEvalRun(runId: string, reason?: string): Promise<EvalRun | null>;
+
+  listEvalTrials(runId: string, options?: { includeTurns?: boolean }): Promise<EvalTrial[]>;
+  getEvalTrial(trialId: string, options?: { includeTurns?: boolean }): Promise<EvalTrial | null>;
+  claimNextPendingEvalTrial(
+    runId: string,
+    workerId: string,
+    staleMs: number,
+  ): Promise<EvalTrial | null>;
+  heartbeatEvalTrial(trialId: string, workerId: string): Promise<boolean>;
+  updateEvalTrial(trialId: string, input: UpdateEvalTrialRecordInput): Promise<EvalTrial | null>;
+  skipRemainingPendingEvalTrials(runId: string, reason: string): Promise<number>;
+
+  insertEvalTrialTurn(input: InsertEvalTrialTurnInput): Promise<EvalTrialTurn>;
+  listEvalTrialTurns(trialId: string): Promise<EvalTrialTurn[]>;
 }
 
 export function slugify(prefix: string, name: string): string {
@@ -1851,6 +1996,10 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     primaryDistributionChannel:
       DEFAULT_OPS_SETTINGS.primaryDistributionChannel ?? 'ide_extension',
     allowOrgAdminSelfApproval: DEFAULT_OPS_SETTINGS.allowOrgAdminSelfApproval ?? true,
+    evalDefaultMaxBudgetUsd:
+      DEFAULT_OPS_SETTINGS.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
+    evalHardMaxBudgetUsd:
+      DEFAULT_OPS_SETTINGS.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
     alertEmailRecipients: [...DEFAULT_OPS_SETTINGS.alertEmailRecipients],
     updatedAt: nowIso,
   };
@@ -2507,6 +2656,14 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.allow_org_admin_self_approval === undefined || r.allow_org_admin_self_approval === null
         ? true
         : toBool(r.allow_org_admin_self_approval),
+    evalDefaultMaxBudgetUsd: (() => {
+      const v = toNum(r.eval_default_max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD);
+      return v > 0 ? v : EVAL_DEFAULT_MAX_BUDGET_USD;
+    })(),
+    evalHardMaxBudgetUsd: (() => {
+      const v = toNum(r.eval_hard_max_budget_usd, EVAL_HARD_MAX_BUDGET_USD);
+      return v > 0 ? v : EVAL_HARD_MAX_BUDGET_USD;
+    })(),
     minClientVersion: toNullStr(r.min_client_version),
     billingCycleStartDay: Math.min(28, Math.max(1, Math.round(toNum(r.billing_cycle_start_day, 1)))),
     updatedBy: toNullStr(r.updated_by),
@@ -3252,6 +3409,193 @@ function mapAccessReviewItemRow(r: SqlRow): AccessReviewItem {
   };
 }
 
+function toEvalSourceMode(raw: unknown): EvalSourceMode {
+  const s = toStr(raw);
+  if (s === 'logs_soc' || s === 'logs_telemetry' || s === 'scratch') return s;
+  return 'scratch';
+}
+
+function toEvalExecutionMode(raw: unknown): EvalExecutionMode {
+  return toStr(raw) === 'single_shot' ? 'single_shot' : 'agent_workspace';
+}
+
+function toEvalJudgeMode(raw: unknown): EvalJudgeMode {
+  return toStr(raw) === 'deterministic_only' ? 'deterministic_only' : 'expert_blind';
+}
+
+function toEvalRunStatus(raw: unknown): EvalRunStatus {
+  const s = toStr(raw);
+  if (
+    s === 'queued' ||
+    s === 'running' ||
+    s === 'judging' ||
+    s === 'completed' ||
+    s === 'failed' ||
+    s === 'canceled'
+  ) {
+    return s;
+  }
+  return 'queued';
+}
+
+function toEvalTrialStatus(raw: unknown): EvalTrialStatus {
+  const s = toStr(raw);
+  if (
+    s === 'pending' ||
+    s === 'running' ||
+    s === 'passed' ||
+    s === 'failed' ||
+    s === 'error' ||
+    s === 'skipped'
+  ) {
+    return s;
+  }
+  return 'pending';
+}
+
+function mapEvalSuiteRow(r: SqlRow): EvalSuite {
+  return {
+    suiteId: toStr(r.suite_id),
+    name: toStr(r.name),
+    description: toStr(r.description, ''),
+    sourceMode: toEvalSourceMode(r.source_mode),
+    containsSocPrompt: toBool(r.contains_soc_prompt),
+    sourceBuId: toNullStr(r.source_bu_id),
+    expiresAt: toNullStr(r.expires_at),
+    createdBy: toStr(r.created_by),
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
+    ...(r.case_count !== undefined && r.case_count !== null
+      ? { caseCount: Math.round(toNum(r.case_count, 0)) }
+      : {}),
+  };
+}
+
+function mapEvalCaseRow(r: SqlRow): EvalCase {
+  const schemaCols =
+    r.schema_columns_json === null || r.schema_columns_json === undefined
+      ? undefined
+      : parseJson<string[] | undefined>(r.schema_columns_json, undefined);
+  return {
+    caseId: toStr(r.case_id),
+    suiteId: toStr(r.suite_id),
+    title: toStr(r.title),
+    category: toStr(r.category, 'custom'),
+    language: toStr(r.language, 'typescript'),
+    executionMode: toEvalExecutionMode(r.execution_mode),
+    promptText: toStr(r.prompt_text),
+    workspaceFiles: parseJson<EvalWorkspaceFile[]>(r.workspace_files_json, []),
+    testCode: toNullStr(r.test_code),
+    allowedPackages: parseJson<string[]>(r.allowed_packages_json, []),
+    expectedTools: parseJson<string[]>(r.expected_tools_json, []),
+    ...(schemaCols !== undefined ? { schemaColumns: schemaCols } : {}),
+    baseline:
+      r.baseline_json === null || r.baseline_json === undefined
+        ? null
+        : parseJson<EvalCaseBaseline | null>(r.baseline_json, null),
+    sortOrder: Math.round(toNum(r.sort_order, 0)),
+  };
+}
+
+function mapEvalRunRow(r: SqlRow): EvalRun {
+  return {
+    runId: toStr(r.run_id),
+    suiteId: toStr(r.suite_id),
+    ...(r.suite_name !== undefined && r.suite_name !== null
+      ? { suiteName: toStr(r.suite_name) }
+      : {}),
+    status: toEvalRunStatus(r.status),
+    targetModels: parseJson<string[]>(r.target_models_json, []),
+    judgeModelId: toNullStr(r.judge_model_id),
+    judgeMode: toEvalJudgeMode(r.judge_mode),
+    maxTurns: Math.max(1, Math.round(toNum(r.max_turns, 6))),
+    maxBudgetUsd: toNum(r.max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD),
+    totalTrials: Math.round(toNum(r.total_trials, 0)),
+    completedTrials: Math.round(toNum(r.completed_trials, 0)),
+    totalCostUsd: toNum(r.total_cost_usd, 0),
+    verdict:
+      r.verdict_json === null || r.verdict_json === undefined
+        ? null
+        : parseJson<EvalExecutiveVerdict | null>(r.verdict_json, null),
+    createdBy: toStr(r.created_by),
+    buId: toNullStr(r.bu_id),
+    createdAt: toStr(r.created_at),
+    finishedAt: toNullStr(r.finished_at),
+  };
+}
+
+function mapEvalTrialRow(r: SqlRow): EvalTrial {
+  const hallucinations = parseJson<HallucinationEvidence[]>(r.hallucinations_json, []);
+  return {
+    trialId: toStr(r.trial_id),
+    runId: toStr(r.run_id),
+    caseId: toStr(r.case_id),
+    modelId: toStr(r.model_id),
+    status: toEvalTrialStatus(r.status),
+    claimedBy: toNullStr(r.claimed_by),
+    heartbeatAt: toNullStr(r.heartbeat_at),
+    servedModel: toNullStr(r.served_model),
+    wasDowngraded: toBool(r.was_downgraded),
+    modelArmorVerdict: toNullStr(r.model_armor_verdict),
+    errorCode: toNullStr(r.error_code),
+    blockCategory: toNullStr(r.block_category),
+    turnsCount: Math.round(toNum(r.turns_count, 0)),
+    toolCallsCount: Math.round(toNum(r.tool_calls_count, 0)),
+    toolErrorsCount: Math.round(toNum(r.tool_errors_count, 0)),
+    inputTokens: Math.round(toNum(r.input_tokens, 0)),
+    cachedTokens: Math.round(toNum(r.cached_tokens, 0)),
+    outputTokens: Math.round(toNum(r.output_tokens, 0)),
+    thinkingTokens: Math.round(toNum(r.thinking_tokens, 0)),
+    costUsd: toNum(r.cost_usd, 0),
+    latencyMs: toNum(r.latency_ms, 0),
+    ttftMs: r.ttft_ms === null || r.ttft_ms === undefined ? null : toNum(r.ttft_ms),
+    compilePassed:
+      r.compile_passed === null || r.compile_passed === undefined
+        ? null
+        : toBool(r.compile_passed),
+    testsPassed: Math.round(toNum(r.tests_passed, 0)),
+    testsTotal: Math.round(toNum(r.tests_total, 0)),
+    hallucinationCount: Math.round(toNum(r.hallucination_count, hallucinations.length)),
+    hallucinations,
+    deterministicScore:
+      r.deterministic_score === null || r.deterministic_score === undefined
+        ? null
+        : toNum(r.deterministic_score),
+    judgeScore:
+      r.judge_score === null || r.judge_score === undefined ? null : toNum(r.judge_score),
+    judgeRubric:
+      r.judge_rubric_json === null || r.judge_rubric_json === undefined
+        ? null
+        : parseJson<ExpertRubricScore | null>(r.judge_rubric_json, null),
+    compositeScore:
+      r.composite_score === null || r.composite_score === undefined
+        ? null
+        : toNum(r.composite_score),
+    finalDiff: toNullStr(r.final_diff),
+    finalOutputText: toNullStr(r.final_output_text),
+    failureReason: toNullStr(r.failure_reason),
+  };
+}
+
+function mapEvalTrialTurnRow(r: SqlRow): EvalTrialTurn {
+  return {
+    turnId: toStr(r.turn_id),
+    trialId: toStr(r.trial_id),
+    turnIndex: Math.round(toNum(r.turn_index, 0)),
+    requestId: toNullStr(r.request_id),
+    traceId: toNullStr(r.trace_id),
+    toolCalls: parseJson<EvalTrialToolCall[]>(r.tool_calls_json, []),
+    toolResults: parseJson<EvalTrialToolResult[]>(r.tool_results_json, []),
+    inputTokens: Math.round(toNum(r.input_tokens, 0)),
+    cachedTokens: Math.round(toNum(r.cached_tokens, 0)),
+    outputTokens: Math.round(toNum(r.output_tokens, 0)),
+    thinkingTokens: Math.round(toNum(r.thinking_tokens, 0)),
+    costUsd: toNum(r.cost_usd, 0),
+    latencyMs: toNum(r.latency_ms, 0),
+    modelArmorVerdict: toNullStr(r.model_armor_verdict),
+  };
+}
+
 function deriveQuarterLabel(iso: string): string {
   const dt = new Date(iso);
   const year = Number.isNaN(dt.getTime()) ? new Date().getUTCFullYear() : dt.getUTCFullYear();
@@ -3652,6 +3996,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         topup_bu_admin_threshold_usd    REAL,
         topup_org_admin_threshold_usd   REAL,
         allow_org_admin_self_approval   INTEGER NOT NULL DEFAULT 1,
+        eval_default_max_budget_usd     REAL NOT NULL DEFAULT 2.0,
+        eval_hard_max_budget_usd        REAL NOT NULL DEFAULT 25.0,
         min_client_version              TEXT,
         billing_cycle_start_day         INTEGER NOT NULL DEFAULT 1,
         updated_by                      TEXT,
@@ -4070,6 +4416,124 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         created_at           TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS eval_suites (
+        suite_id             TEXT PRIMARY KEY,
+        name                 TEXT NOT NULL,
+        description          TEXT NOT NULL DEFAULT '',
+        source_mode          TEXT NOT NULL CHECK (source_mode IN ('logs_soc', 'logs_telemetry', 'scratch')),
+        contains_soc_prompt  INTEGER NOT NULL DEFAULT 0,
+        source_bu_id         TEXT,
+        expires_at           TEXT,
+        created_by           TEXT NOT NULL,
+        created_at           TEXT NOT NULL,
+        updated_at           TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS eval_cases (
+        case_id                TEXT PRIMARY KEY,
+        suite_id               TEXT NOT NULL REFERENCES eval_suites(suite_id) ON DELETE CASCADE,
+        title                  TEXT NOT NULL,
+        category               TEXT NOT NULL DEFAULT 'custom',
+        language               TEXT NOT NULL DEFAULT 'typescript',
+        execution_mode         TEXT NOT NULL DEFAULT 'agent_workspace'
+                               CHECK (execution_mode IN ('agent_workspace', 'single_shot')),
+        prompt_text            TEXT NOT NULL,
+        workspace_files_json   TEXT NOT NULL DEFAULT '[]',
+        test_code              TEXT,
+        allowed_packages_json  TEXT NOT NULL DEFAULT '[]',
+        expected_tools_json    TEXT NOT NULL DEFAULT '[]',
+        schema_columns_json    TEXT,
+        baseline_json          TEXT,
+        sort_order             INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS eval_runs (
+        run_id             TEXT PRIMARY KEY,
+        suite_id           TEXT NOT NULL REFERENCES eval_suites(suite_id) ON DELETE CASCADE,
+        status             TEXT NOT NULL DEFAULT 'queued'
+                           CHECK (status IN ('queued', 'running', 'judging', 'completed', 'failed', 'canceled')),
+        target_models_json TEXT NOT NULL DEFAULT '[]',
+        judge_model_id     TEXT,
+        judge_mode         TEXT NOT NULL DEFAULT 'expert_blind'
+                           CHECK (judge_mode IN ('expert_blind', 'deterministic_only')),
+        max_turns          INTEGER NOT NULL DEFAULT 6,
+        max_budget_usd     REAL NOT NULL DEFAULT 2.0,
+        total_trials       INTEGER NOT NULL DEFAULT 0,
+        completed_trials   INTEGER NOT NULL DEFAULT 0,
+        total_cost_usd     REAL NOT NULL DEFAULT 0,
+        verdict_json       TEXT,
+        created_by         TEXT NOT NULL,
+        bu_id              TEXT,
+        created_at         TEXT NOT NULL,
+        finished_at        TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS eval_trials (
+        trial_id            TEXT PRIMARY KEY,
+        run_id              TEXT NOT NULL REFERENCES eval_runs(run_id) ON DELETE CASCADE,
+        case_id             TEXT NOT NULL REFERENCES eval_cases(case_id) ON DELETE CASCADE,
+        model_id            TEXT NOT NULL,
+        status              TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped')),
+        claimed_by          TEXT,
+        heartbeat_at        TEXT,
+        served_model        TEXT,
+        was_downgraded      INTEGER NOT NULL DEFAULT 0,
+        model_armor_verdict TEXT,
+        error_code          TEXT,
+        block_category      TEXT,
+        turns_count         INTEGER NOT NULL DEFAULT 0,
+        tool_calls_count    INTEGER NOT NULL DEFAULT 0,
+        tool_errors_count   INTEGER NOT NULL DEFAULT 0,
+        input_tokens        INTEGER NOT NULL DEFAULT 0,
+        cached_tokens       INTEGER NOT NULL DEFAULT 0,
+        output_tokens       INTEGER NOT NULL DEFAULT 0,
+        thinking_tokens     INTEGER NOT NULL DEFAULT 0,
+        cost_usd            REAL NOT NULL DEFAULT 0,
+        latency_ms          REAL NOT NULL DEFAULT 0,
+        ttft_ms             REAL,
+        compile_passed      INTEGER,
+        tests_passed        INTEGER NOT NULL DEFAULT 0,
+        tests_total         INTEGER NOT NULL DEFAULT 0,
+        hallucination_count INTEGER NOT NULL DEFAULT 0,
+        hallucinations_json TEXT NOT NULL DEFAULT '[]',
+        deterministic_score REAL,
+        judge_score         REAL,
+        judge_rubric_json   TEXT,
+        composite_score     REAL,
+        final_diff          TEXT,
+        final_output_text   TEXT,
+        failure_reason      TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS eval_trial_turns (
+        turn_id             TEXT PRIMARY KEY,
+        trial_id            TEXT NOT NULL REFERENCES eval_trials(trial_id) ON DELETE CASCADE,
+        turn_index          INTEGER NOT NULL,
+        request_id          TEXT,
+        trace_id            TEXT,
+        tool_calls_json     TEXT NOT NULL DEFAULT '[]',
+        tool_results_json   TEXT NOT NULL DEFAULT '[]',
+        input_tokens        INTEGER NOT NULL DEFAULT 0,
+        cached_tokens       INTEGER NOT NULL DEFAULT 0,
+        output_tokens       INTEGER NOT NULL DEFAULT 0,
+        thinking_tokens     INTEGER NOT NULL DEFAULT 0,
+        cost_usd            REAL NOT NULL DEFAULT 0,
+        latency_ms          REAL NOT NULL DEFAULT 0,
+        model_armor_verdict TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_eval_suites_created ON eval_suites (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_eval_suites_soc_exp ON eval_suites (contains_soc_prompt, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_eval_suites_bu ON eval_suites (source_bu_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_eval_cases_suite_order ON eval_cases (suite_id, sort_order ASC);
+      CREATE INDEX IF NOT EXISTS idx_eval_runs_created ON eval_runs (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_eval_runs_suite ON eval_runs (suite_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_eval_runs_bu_status ON eval_runs (bu_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_eval_trials_run_status ON eval_trials (run_id, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_trials_run_case_model ON eval_trials (run_id, case_id, model_id);
+      CREATE INDEX IF NOT EXISTS idx_eval_trial_turns_trial_idx ON eval_trial_turns (trial_id, turn_index ASC);
+
       CREATE INDEX IF NOT EXISTS idx_finops_ts ON finops_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_user_ts ON finops_events (user_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_team_ts ON finops_events (team_id, event_ts DESC);
@@ -4373,6 +4837,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       this.db.exec(
         'ALTER TABLE ops_settings ADD COLUMN allow_org_admin_self_approval INTEGER NOT NULL DEFAULT 1;',
       );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'eval_default_max_budget_usd')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN eval_default_max_budget_usd REAL NOT NULL DEFAULT 2.0;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'eval_hard_max_budget_usd')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN eval_hard_max_budget_usd REAL NOT NULL DEFAULT 25.0;',
+      );
+    }
+    const evalCaseCols = this.db.prepare('PRAGMA table_info(eval_cases)').all() as SqlRow[];
+    if (!evalCaseCols.some((c) => toStr(c.name) === 'schema_columns_json')) {
+      this.db.exec('ALTER TABLE eval_cases ADD COLUMN schema_columns_json TEXT;');
     }
     const saCols = this.db.prepare('PRAGMA table_info(service_accounts)').all() as SqlRow[];
     if (!saCols.some((c) => toStr(c.name) === 'wif_audience')) {
@@ -7870,6 +8348,27 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.allowOrgAdminSelfApproval !== undefined
           ? input.allowOrgAdminSelfApproval
           : (current.allowOrgAdminSelfApproval ?? true),
+      ...(() => {
+        const nextHardRaw =
+          input.evalHardMaxBudgetUsd !== undefined &&
+          Number.isFinite(input.evalHardMaxBudgetUsd) &&
+          input.evalHardMaxBudgetUsd > 0
+            ? input.evalHardMaxBudgetUsd
+            : (current.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD);
+        const evalHardMaxBudgetUsd = Number(
+          Math.min(EVAL_ABSOLUTE_MAX_BUDGET_USD, Math.max(0.1, nextHardRaw)).toFixed(2),
+        );
+        const nextDefaultRaw =
+          input.evalDefaultMaxBudgetUsd !== undefined &&
+          Number.isFinite(input.evalDefaultMaxBudgetUsd) &&
+          input.evalDefaultMaxBudgetUsd > 0
+            ? input.evalDefaultMaxBudgetUsd
+            : (current.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD);
+        const evalDefaultMaxBudgetUsd = Number(
+          Math.min(evalHardMaxBudgetUsd, Math.max(0.1, nextDefaultRaw)).toFixed(2),
+        );
+        return { evalDefaultMaxBudgetUsd, evalHardMaxBudgetUsd };
+      })(),
       minClientVersion:
         input.minClientVersion !== undefined
           ? toTrimmedNull(input.minClientVersion)
@@ -7902,9 +8401,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-           allow_org_admin_self_approval,
+           allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd,
            min_client_version, billing_cycle_start_day, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -7956,6 +8455,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            topup_bu_admin_threshold_usd = excluded.topup_bu_admin_threshold_usd,
            topup_org_admin_threshold_usd = excluded.topup_org_admin_threshold_usd,
            allow_org_admin_self_approval = excluded.allow_org_admin_self_approval,
+           eval_default_max_budget_usd = excluded.eval_default_max_budget_usd,
+           eval_hard_max_budget_usd = excluded.eval_hard_max_budget_usd,
            min_client_version = excluded.min_client_version,
            billing_cycle_start_day = excluded.billing_cycle_start_day,
            updated_by = excluded.updated_by,
@@ -8012,6 +8513,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.topupBuAdminThresholdUsd ?? null,
         next.topupOrgAdminThresholdUsd ?? null,
         (next.allowOrgAdminSelfApproval ?? true) ? 1 : 0,
+        next.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
+        next.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
         next.minClientVersion ?? null,
         next.billingCycleStartDay ?? 1,
         next.updatedBy ?? null,
@@ -13721,5 +14224,786 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         .get(itemId) as SqlRow;
       return mapAccessReviewItemRow(updated);
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Coding Agent Evaluation & Model Comparison
+  // -------------------------------------------------------------------------
+
+  public async listEvalSuites(filter?: ListEvalSuitesFilter): Promise<EvalSuite[]> {
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+
+    if (filter?.includeSoc === false) {
+      clauses.push('s.contains_soc_prompt = 0');
+    }
+    if (filter?.buId) {
+      clauses.push('(s.source_bu_id IS NULL OR s.source_bu_id = ?)');
+      args.push(filter.buId);
+      clauses.push('(s.contains_soc_prompt = 0 OR s.source_bu_id = ?)');
+      args.push(filter.buId);
+    }
+    if (filter?.sourceMode) {
+      clauses.push('s.source_mode = ?');
+      args.push(filter.sourceMode);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(200, Math.max(1, Math.floor(filter?.limit ?? 100)));
+    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
+
+    const rows = this.conn()
+      .prepare(
+        `SELECT s.*,
+                (SELECT COUNT(*) FROM eval_cases c WHERE c.suite_id = s.suite_id) AS case_count
+         FROM eval_suites s
+         ${whereSql}
+         ORDER BY s.updated_at DESC, s.created_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...args, limit, offset) as SqlRow[];
+
+    return rows.map(mapEvalSuiteRow);
+  }
+
+  public async listEvalCases(suiteId: string): Promise<EvalCase[]> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM eval_cases WHERE suite_id = ? ORDER BY sort_order ASC, case_id ASC')
+      .all(suiteId) as SqlRow[];
+    return rows.map(mapEvalCaseRow);
+  }
+
+  public async getEvalSuite(suiteId: string): Promise<EvalSuite | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM eval_suites WHERE suite_id = ?')
+      .get(suiteId) as SqlRow | undefined;
+    if (!row) return null;
+    const cases = await this.listEvalCases(suiteId);
+    const suite = mapEvalSuiteRow(row);
+    return {
+      ...suite,
+      cases,
+      caseCount: cases.length,
+    };
+  }
+
+  public async createEvalSuite(input: CreateEvalSuiteRecordInput): Promise<EvalSuite> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const now = new Date().toISOString();
+      const suiteId = input.suiteId?.trim() || `es-${crypto.randomUUID()}`;
+      const containsSoc = Boolean(input.containsSocPrompt || input.sourceMode === 'logs_soc');
+
+      db.prepare(
+        `INSERT INTO eval_suites (
+           suite_id, name, description, source_mode, contains_soc_prompt,
+           source_bu_id, expires_at, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        suiteId,
+        input.name.trim(),
+        (input.description ?? '').trim(),
+        input.sourceMode,
+        containsSoc ? 1 : 0,
+        toTrimmedNull(input.sourceBuId),
+        toTrimmedNull(input.expiresAt),
+        input.createdBy.trim(),
+        now,
+        now,
+      );
+
+      const insertCase = db.prepare(
+        `INSERT INTO eval_cases (
+           case_id, suite_id, title, category, language, execution_mode,
+           prompt_text, workspace_files_json, test_code, allowed_packages_json,
+           expected_tools_json, schema_columns_json, baseline_json, sort_order
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (let i = 0; i < input.cases.length; i += 1) {
+        const c = input.cases[i];
+        const caseId = c.caseId?.trim() || `ec-${crypto.randomUUID()}`;
+        insertCase.run(
+          caseId,
+          suiteId,
+          c.title.trim(),
+          (c.category ?? 'custom').trim(),
+          (c.language ?? 'typescript').trim(),
+          c.executionMode ?? 'agent_workspace',
+          c.promptText,
+          JSON.stringify(c.workspaceFiles ?? []),
+          c.testCode ?? null,
+          JSON.stringify(c.allowedPackages ?? []),
+          JSON.stringify(c.expectedTools ?? []),
+          c.schemaColumns !== undefined ? JSON.stringify(c.schemaColumns) : null,
+          c.baseline ? JSON.stringify(c.baseline) : null,
+          c.sortOrder ?? i,
+        );
+      }
+
+      return (await this.getEvalSuite(suiteId))!;
+    });
+  }
+
+  public async updateEvalSuite(
+    suiteId: string,
+    input: UpdateEvalSuiteRecordInput,
+  ): Promise<EvalSuite | null> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const existing = db
+        .prepare('SELECT * FROM eval_suites WHERE suite_id = ?')
+        .get(suiteId) as SqlRow | undefined;
+      if (!existing) return null;
+
+      const now = new Date().toISOString();
+      const nextName = input.name !== undefined ? input.name.trim() : toStr(existing.name);
+      const nextDesc =
+        input.description !== undefined ? input.description.trim() : toStr(existing.description, '');
+      const nextExpiresAt =
+        input.expiresAt !== undefined
+          ? toTrimmedNull(input.expiresAt)
+          : toNullStr(existing.expires_at);
+
+      db.prepare(
+        `UPDATE eval_suites
+         SET name = ?, description = ?, expires_at = ?, updated_at = ?
+         WHERE suite_id = ?`,
+      ).run(nextName, nextDesc, nextExpiresAt, now, suiteId);
+
+      if (input.cases) {
+        const existingCaseIds = new Set(
+          (
+            db
+              .prepare('SELECT case_id FROM eval_cases WHERE suite_id = ?')
+              .all(suiteId) as SqlRow[]
+          ).map((r) => toStr(r.case_id)),
+        );
+        const keptIds: string[] = [];
+
+        const upsertCase = db.prepare(
+          `INSERT INTO eval_cases (
+             case_id, suite_id, title, category, language, execution_mode,
+             prompt_text, workspace_files_json, test_code, allowed_packages_json,
+             expected_tools_json, schema_columns_json, baseline_json, sort_order
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(case_id) DO UPDATE SET
+             title = excluded.title,
+             category = excluded.category,
+             language = excluded.language,
+             execution_mode = excluded.execution_mode,
+             prompt_text = excluded.prompt_text,
+             workspace_files_json = excluded.workspace_files_json,
+             test_code = excluded.test_code,
+             allowed_packages_json = excluded.allowed_packages_json,
+             expected_tools_json = excluded.expected_tools_json,
+             schema_columns_json = excluded.schema_columns_json,
+             baseline_json = excluded.baseline_json,
+             sort_order = excluded.sort_order`,
+        );
+
+        for (let i = 0; i < input.cases.length; i += 1) {
+          const c = input.cases[i];
+          const requestedId = c.caseId?.trim();
+          const caseId =
+            requestedId && existingCaseIds.has(requestedId)
+              ? requestedId
+              : `ec-${crypto.randomUUID()}`;
+          keptIds.push(caseId);
+          upsertCase.run(
+            caseId,
+            suiteId,
+            c.title.trim(),
+            (c.category ?? 'custom').trim(),
+            (c.language ?? 'typescript').trim(),
+            c.executionMode ?? 'agent_workspace',
+            c.promptText,
+            JSON.stringify(c.workspaceFiles ?? []),
+            c.testCode ?? null,
+            JSON.stringify(c.allowedPackages ?? []),
+            JSON.stringify(c.expectedTools ?? []),
+            c.schemaColumns !== undefined ? JSON.stringify(c.schemaColumns) : null,
+            c.baseline ? JSON.stringify(c.baseline) : null,
+            c.sortOrder ?? i,
+          );
+        }
+
+        if (keptIds.length === 0) {
+          db.prepare('DELETE FROM eval_cases WHERE suite_id = ?').run(suiteId);
+        } else {
+          const placeholders = keptIds.map(() => '?').join(', ');
+          db.prepare(
+            `DELETE FROM eval_cases WHERE suite_id = ? AND case_id NOT IN (${placeholders})`,
+          ).run(suiteId, ...keptIds);
+        }
+      }
+
+      return this.getEvalSuite(suiteId);
+    });
+  }
+
+  public async deleteEvalSuite(suiteId: string): Promise<boolean> {
+    const res = this.conn().prepare('DELETE FROM eval_suites WHERE suite_id = ?').run(suiteId);
+    return Number(res.changes) > 0;
+  }
+
+  public async purgeSocEvalSuitesOlderThan(cutoffIso: string): Promise<number> {
+    const nowIso = new Date().toISOString();
+    const res = this.conn()
+      .prepare(
+        `DELETE FROM eval_suites
+         WHERE contains_soc_prompt = 1
+           AND (created_at < ? OR (expires_at IS NOT NULL AND expires_at <= ?))`,
+      )
+      .run(cutoffIso, nowIso);
+    return Number(res.changes);
+  }
+
+  public async listEvalRuns(filter?: ListEvalRunsFilter): Promise<EvalRun[]> {
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+
+    if (filter?.suiteId) {
+      clauses.push('r.suite_id = ?');
+      args.push(filter.suiteId);
+    }
+    if (filter?.status) {
+      clauses.push('r.status = ?');
+      args.push(filter.status);
+    }
+    if (filter?.includeSoc === false) {
+      clauses.push('s.contains_soc_prompt = 0');
+    }
+    if (filter?.buId) {
+      clauses.push('(r.bu_id IS NULL OR r.bu_id = ?)');
+      args.push(filter.buId);
+      clauses.push('(s.contains_soc_prompt = 0 OR s.source_bu_id = ?)');
+      args.push(filter.buId);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(200, Math.max(1, Math.floor(filter?.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
+
+    const rows = this.conn()
+      .prepare(
+        `SELECT r.*, s.name AS suite_name
+         FROM eval_runs r
+         JOIN eval_suites s ON s.suite_id = r.suite_id
+         ${whereSql}
+         ORDER BY r.created_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...args, limit, offset) as SqlRow[];
+
+    return rows.map(mapEvalRunRow);
+  }
+
+  public async getEvalRun(runId: string): Promise<EvalRun | null> {
+    const row = this.conn()
+      .prepare(
+        `SELECT r.*, s.name AS suite_name
+         FROM eval_runs r
+         JOIN eval_suites s ON s.suite_id = r.suite_id
+         WHERE r.run_id = ?`,
+      )
+      .get(runId) as SqlRow | undefined;
+    return row ? mapEvalRunRow(row) : null;
+  }
+
+  public async createEvalRun(input: CreateEvalRunRecordInput): Promise<EvalRun> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const suiteRow = db
+        .prepare('SELECT * FROM eval_suites WHERE suite_id = ?')
+        .get(input.suiteId) as SqlRow | undefined;
+      if (!suiteRow) {
+        const err = new Error(`Evaluation suite '${input.suiteId}' not found`) as Error & {
+          code: string;
+          statusCode: number;
+        };
+        err.code = 'EVAL_SUITE_NOT_FOUND';
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const cases = db
+        .prepare('SELECT case_id FROM eval_cases WHERE suite_id = ? ORDER BY sort_order ASC, case_id ASC')
+        .all(input.suiteId) as SqlRow[];
+      if (cases.length === 0) {
+        const err = new Error(
+          `Evaluation suite '${input.suiteId}' has no tasks to evaluate`,
+        ) as Error & { code: string; statusCode: number };
+        err.code = 'EVAL_SUITE_EMPTY';
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const uniqueModels = Array.from(
+        new Set(input.targetModels.map((m) => m.trim()).filter(Boolean)),
+      );
+      if (uniqueModels.length === 0) {
+        const err = new Error('At least one target model is required') as Error & {
+          code: string;
+          statusCode: number;
+        };
+        err.code = 'EVAL_NO_MODELS';
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const now = new Date().toISOString();
+      const runId = input.runId?.trim() || `er-${crypto.randomUUID()}`;
+      const totalTrials = cases.length * uniqueModels.length;
+      const buId = toTrimmedNull(input.buId) ?? toNullStr(suiteRow.source_bu_id);
+
+      db.prepare(
+        `INSERT INTO eval_runs (
+           run_id, suite_id, status, target_models_json, judge_model_id,
+           judge_mode, max_turns, max_budget_usd, total_trials, completed_trials,
+           total_cost_usd, verdict_json, created_by, bu_id, created_at, finished_at
+         ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, NULL)`,
+      ).run(
+        runId,
+        input.suiteId,
+        JSON.stringify(uniqueModels),
+        toTrimmedNull(input.judgeModelId),
+        input.judgeMode,
+        Math.max(1, Math.round(input.maxTurns)),
+        input.maxBudgetUsd,
+        totalTrials,
+        input.createdBy.trim(),
+        buId,
+        now,
+      );
+
+      const insertTrial = db.prepare(
+        `INSERT INTO eval_trials (
+           trial_id, run_id, case_id, model_id, status,
+           was_downgraded, turns_count, tool_calls_count, tool_errors_count,
+           input_tokens, cached_tokens, output_tokens, thinking_tokens,
+           cost_usd, latency_ms, tests_passed, tests_total,
+           hallucination_count, hallucinations_json
+         ) VALUES (?, ?, ?, ?, 'pending', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '[]')`,
+      );
+
+      for (const caseRow of cases) {
+        const caseId = toStr(caseRow.case_id);
+        for (const modelId of uniqueModels) {
+          insertTrial.run(`et-${crypto.randomUUID()}`, runId, caseId, modelId);
+        }
+      }
+
+      return (await this.getEvalRun(runId))!;
+    });
+  }
+
+  public async updateEvalRun(
+    runId: string,
+    input: UpdateEvalRunRecordInput,
+  ): Promise<EvalRun | null> {
+    const existing = this.conn()
+      .prepare('SELECT * FROM eval_runs WHERE run_id = ?')
+      .get(runId) as SqlRow | undefined;
+    if (!existing) return null;
+
+    const status = input.status ?? toEvalRunStatus(existing.status);
+    const completedTrials =
+      input.completedTrials !== undefined
+        ? Math.max(0, Math.round(input.completedTrials))
+        : Math.round(toNum(existing.completed_trials, 0));
+    const totalCostUsd =
+      input.totalCostUsd !== undefined
+        ? Math.max(0, input.totalCostUsd)
+        : toNum(existing.total_cost_usd, 0);
+    const verdictJson =
+      input.verdict !== undefined
+        ? input.verdict
+          ? JSON.stringify(input.verdict)
+          : null
+        : (toNullStr(existing.verdict_json) ?? null);
+    const finishedAt =
+      input.finishedAt !== undefined
+        ? toTrimmedNull(input.finishedAt)
+        : toNullStr(existing.finished_at);
+
+    this.conn()
+      .prepare(
+        `UPDATE eval_runs
+         SET status = ?, completed_trials = ?, total_cost_usd = ?, verdict_json = ?, finished_at = ?
+         WHERE run_id = ?`,
+      )
+      .run(status, completedTrials, totalCostUsd, verdictJson, finishedAt, runId);
+
+    return this.getEvalRun(runId);
+  }
+
+  public async recomputeEvalRunProgress(runId: string): Promise<EvalRun | null> {
+    const agg = this.conn()
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_cnt,
+           SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END) AS completed_cnt,
+           COALESCE(SUM(cost_usd), 0) AS sum_cost
+         FROM eval_trials
+         WHERE run_id = ?`,
+      )
+      .get(runId) as SqlRow | undefined;
+    if (!agg) return null;
+
+    const completedTrials = Math.round(toNum(agg.completed_cnt, 0));
+    const totalCostUsd = Number(toNum(agg.sum_cost, 0).toFixed(6));
+
+    this.conn()
+      .prepare(
+        `UPDATE eval_runs
+         SET completed_trials = ?, total_cost_usd = ?
+         WHERE run_id = ?`,
+      )
+      .run(completedTrials, totalCostUsd, runId);
+
+    return this.getEvalRun(runId);
+  }
+
+  public async cancelEvalRun(runId: string, reason = 'Canceled by user'): Promise<EvalRun | null> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const existing = db
+        .prepare('SELECT status FROM eval_runs WHERE run_id = ?')
+        .get(runId) as SqlRow | undefined;
+      if (!existing) return null;
+
+      const curStatus = toEvalRunStatus(existing.status);
+      if (curStatus === 'completed' || curStatus === 'failed' || curStatus === 'canceled') {
+        return this.getEvalRun(runId);
+      }
+
+      const now = new Date().toISOString();
+      db.prepare(
+        `UPDATE eval_trials
+         SET status = 'skipped', claimed_by = NULL, failure_reason = COALESCE(failure_reason, ?)
+         WHERE run_id = ? AND status IN ('pending', 'running')`,
+      ).run(reason, runId);
+
+      const agg = db
+        .prepare(
+          `SELECT
+             SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END) AS completed_cnt,
+             COALESCE(SUM(cost_usd), 0) AS sum_cost
+           FROM eval_trials
+           WHERE run_id = ?`,
+        )
+        .get(runId) as SqlRow | undefined;
+
+      db.prepare(
+        `UPDATE eval_runs
+         SET status = 'canceled',
+             completed_trials = ?,
+             total_cost_usd = ?,
+             finished_at = ?
+         WHERE run_id = ?`,
+      ).run(
+        Math.round(toNum(agg?.completed_cnt, 0)),
+        Number(toNum(agg?.sum_cost, 0).toFixed(6)),
+        now,
+        runId,
+      );
+
+      return this.getEvalRun(runId);
+    });
+  }
+
+  public async listEvalTrials(
+    runId: string,
+    options?: { includeTurns?: boolean },
+  ): Promise<EvalTrial[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT t.*
+         FROM eval_trials t
+         LEFT JOIN eval_cases c ON c.case_id = t.case_id
+         WHERE t.run_id = ?
+         ORDER BY COALESCE(c.sort_order, 0) ASC, t.trial_id ASC`,
+      )
+      .all(runId) as SqlRow[];
+
+    const trials = rows.map(mapEvalTrialRow);
+    if (!options?.includeTurns || trials.length === 0) {
+      return trials;
+    }
+
+    const turnRows = this.conn()
+      .prepare(
+        `SELECT tt.*
+         FROM eval_trial_turns tt
+         JOIN eval_trials t ON t.trial_id = tt.trial_id
+         WHERE t.run_id = ?
+         ORDER BY tt.trial_id ASC, tt.turn_index ASC`,
+      )
+      .all(runId) as SqlRow[];
+
+    const turnsByTrial = new Map<string, EvalTrialTurn[]>();
+    for (const tr of turnRows) {
+      const turn = mapEvalTrialTurnRow(tr);
+      const list = turnsByTrial.get(turn.trialId);
+      if (list) list.push(turn);
+      else turnsByTrial.set(turn.trialId, [turn]);
+    }
+
+    return trials.map((t) => ({
+      ...t,
+      turns: turnsByTrial.get(t.trialId) ?? [],
+    }));
+  }
+
+  public async getEvalTrial(
+    trialId: string,
+    options?: { includeTurns?: boolean },
+  ): Promise<EvalTrial | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM eval_trials WHERE trial_id = ?')
+      .get(trialId) as SqlRow | undefined;
+    if (!row) return null;
+    const trial = mapEvalTrialRow(row);
+    if (!options?.includeTurns) return trial;
+    const turns = await this.listEvalTrialTurns(trialId);
+    return { ...trial, turns };
+  }
+
+  public async claimNextPendingEvalTrial(
+    runId: string,
+    workerId: string,
+    staleMs: number,
+  ): Promise<EvalTrial | null> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const runRow = db
+        .prepare('SELECT status FROM eval_runs WHERE run_id = ?')
+        .get(runId) as SqlRow | undefined;
+      if (!runRow) return null;
+      const runStatus = toEvalRunStatus(runRow.status);
+      if (runStatus !== 'queued' && runStatus !== 'running') {
+        return null;
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const staleCutoffIso = new Date(nowMs - Math.max(1000, staleMs)).toISOString();
+
+      const candidate = db
+        .prepare(
+          `SELECT t.trial_id
+           FROM eval_trials t
+           LEFT JOIN eval_cases c ON c.case_id = t.case_id
+           WHERE t.run_id = ?
+             AND (
+               t.status = 'pending'
+               OR (t.status = 'running' AND (t.heartbeat_at IS NULL OR t.heartbeat_at < ?))
+             )
+           ORDER BY CASE WHEN t.status = 'pending' THEN 0 ELSE 1 END ASC,
+                    COALESCE(c.sort_order, 0) ASC,
+                    t.trial_id ASC
+           LIMIT 1`,
+        )
+        .get(runId, staleCutoffIso) as SqlRow | undefined;
+
+      if (!candidate) return null;
+      const trialId = toStr(candidate.trial_id);
+
+      db.prepare(
+        `UPDATE eval_trials
+         SET status = 'running', claimed_by = ?, heartbeat_at = ?
+         WHERE trial_id = ?`,
+      ).run(workerId, nowIso, trialId);
+
+      if (runStatus === 'queued') {
+        db.prepare("UPDATE eval_runs SET status = 'running' WHERE run_id = ? AND status = 'queued'").run(
+          runId,
+        );
+      }
+
+      const claimed = db
+        .prepare('SELECT * FROM eval_trials WHERE trial_id = ?')
+        .get(trialId) as SqlRow | undefined;
+      return claimed ? mapEvalTrialRow(claimed) : null;
+    });
+  }
+
+  public async heartbeatEvalTrial(trialId: string, workerId: string): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const res = this.conn()
+      .prepare(
+        `UPDATE eval_trials
+         SET heartbeat_at = ?
+         WHERE trial_id = ? AND claimed_by = ? AND status = 'running'`,
+      )
+      .run(nowIso, trialId, workerId);
+    return Number(res.changes) > 0;
+  }
+
+  public async updateEvalTrial(
+    trialId: string,
+    input: UpdateEvalTrialRecordInput,
+  ): Promise<EvalTrial | null> {
+    const db = this.conn();
+    const existingRow = db
+      .prepare('SELECT * FROM eval_trials WHERE trial_id = ?')
+      .get(trialId) as SqlRow | undefined;
+    if (!existingRow) return null;
+
+    const cur = mapEvalTrialRow(existingRow);
+    const nextHallucinations = input.hallucinations ?? cur.hallucinations;
+    const nextHallucinationCount =
+      input.hallucinationCount !== undefined
+        ? Math.max(0, Math.round(input.hallucinationCount))
+        : input.hallucinations !== undefined
+          ? nextHallucinations.length
+          : cur.hallucinationCount;
+
+    const nextCompilePassed =
+      input.compilePassed !== undefined ? input.compilePassed : cur.compilePassed;
+
+    db.prepare(
+      `UPDATE eval_trials
+       SET status = ?,
+           claimed_by = ?,
+           heartbeat_at = ?,
+           served_model = ?,
+           was_downgraded = ?,
+           model_armor_verdict = ?,
+           error_code = ?,
+           block_category = ?,
+           turns_count = ?,
+           tool_calls_count = ?,
+           tool_errors_count = ?,
+           input_tokens = ?,
+           cached_tokens = ?,
+           output_tokens = ?,
+           thinking_tokens = ?,
+           cost_usd = ?,
+           latency_ms = ?,
+           ttft_ms = ?,
+           compile_passed = ?,
+           tests_passed = ?,
+           tests_total = ?,
+           hallucination_count = ?,
+           hallucinations_json = ?,
+           deterministic_score = ?,
+           judge_score = ?,
+           judge_rubric_json = ?,
+           composite_score = ?,
+           final_diff = ?,
+           final_output_text = ?,
+           failure_reason = ?
+       WHERE trial_id = ?`,
+    ).run(
+      input.status ?? cur.status,
+      input.claimedBy !== undefined ? input.claimedBy : cur.claimedBy,
+      input.heartbeatAt !== undefined ? input.heartbeatAt : cur.heartbeatAt,
+      input.servedModel !== undefined ? input.servedModel : cur.servedModel,
+      (input.wasDowngraded !== undefined ? input.wasDowngraded : cur.wasDowngraded) ? 1 : 0,
+      input.modelArmorVerdict !== undefined ? input.modelArmorVerdict : cur.modelArmorVerdict,
+      input.errorCode !== undefined ? input.errorCode : cur.errorCode,
+      input.blockCategory !== undefined ? input.blockCategory : cur.blockCategory,
+      input.turnsCount !== undefined ? Math.max(0, Math.round(input.turnsCount)) : cur.turnsCount,
+      input.toolCallsCount !== undefined
+        ? Math.max(0, Math.round(input.toolCallsCount))
+        : cur.toolCallsCount,
+      input.toolErrorsCount !== undefined
+        ? Math.max(0, Math.round(input.toolErrorsCount))
+        : cur.toolErrorsCount,
+      input.inputTokens !== undefined
+        ? Math.max(0, Math.round(input.inputTokens))
+        : cur.inputTokens,
+      input.cachedTokens !== undefined
+        ? Math.max(0, Math.round(input.cachedTokens))
+        : cur.cachedTokens,
+      input.outputTokens !== undefined
+        ? Math.max(0, Math.round(input.outputTokens))
+        : cur.outputTokens,
+      input.thinkingTokens !== undefined
+        ? Math.max(0, Math.round(input.thinkingTokens))
+        : cur.thinkingTokens,
+      input.costUsd !== undefined ? Math.max(0, input.costUsd) : cur.costUsd,
+      input.latencyMs !== undefined ? Math.max(0, input.latencyMs) : cur.latencyMs,
+      input.ttftMs !== undefined ? input.ttftMs : cur.ttftMs,
+      nextCompilePassed === null ? null : nextCompilePassed ? 1 : 0,
+      input.testsPassed !== undefined
+        ? Math.max(0, Math.round(input.testsPassed))
+        : cur.testsPassed,
+      input.testsTotal !== undefined ? Math.max(0, Math.round(input.testsTotal)) : cur.testsTotal,
+      nextHallucinationCount,
+      JSON.stringify(nextHallucinations),
+      input.deterministicScore !== undefined ? input.deterministicScore : cur.deterministicScore,
+      input.judgeScore !== undefined ? input.judgeScore : cur.judgeScore,
+      input.judgeRubric !== undefined
+        ? input.judgeRubric
+          ? JSON.stringify(input.judgeRubric)
+          : null
+        : cur.judgeRubric
+          ? JSON.stringify(cur.judgeRubric)
+          : null,
+      input.compositeScore !== undefined ? input.compositeScore : cur.compositeScore,
+      input.finalDiff !== undefined ? input.finalDiff : cur.finalDiff,
+      input.finalOutputText !== undefined ? input.finalOutputText : cur.finalOutputText,
+      input.failureReason !== undefined ? input.failureReason : cur.failureReason,
+      trialId,
+    );
+
+    const updated = db
+      .prepare('SELECT * FROM eval_trials WHERE trial_id = ?')
+      .get(trialId) as SqlRow;
+    return mapEvalTrialRow(updated);
+  }
+
+  public async skipRemainingPendingEvalTrials(runId: string, reason: string): Promise<number> {
+    const res = this.conn()
+      .prepare(
+        `UPDATE eval_trials
+         SET status = 'skipped', failure_reason = COALESCE(failure_reason, ?)
+         WHERE run_id = ? AND status = 'pending'`,
+      )
+      .run(reason, runId);
+    return Number(res.changes);
+  }
+
+  public async insertEvalTrialTurn(input: InsertEvalTrialTurnInput): Promise<EvalTrialTurn> {
+    const turnId = input.turnId?.trim() || `ett-${crypto.randomUUID()}`;
+    this.conn()
+      .prepare(
+        `INSERT INTO eval_trial_turns (
+           turn_id, trial_id, turn_index, request_id, trace_id,
+           tool_calls_json, tool_results_json, input_tokens, cached_tokens,
+           output_tokens, thinking_tokens, cost_usd, latency_ms, model_armor_verdict
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        turnId,
+        input.trialId,
+        Math.max(0, Math.round(input.turnIndex)),
+        toTrimmedNull(input.requestId),
+        toTrimmedNull(input.traceId),
+        JSON.stringify(input.toolCalls ?? []),
+        JSON.stringify(input.toolResults ?? []),
+        Math.max(0, Math.round(input.inputTokens)),
+        Math.max(0, Math.round(input.cachedTokens)),
+        Math.max(0, Math.round(input.outputTokens)),
+        Math.max(0, Math.round(input.thinkingTokens)),
+        Math.max(0, input.costUsd),
+        Math.max(0, input.latencyMs),
+        toTrimmedNull(input.modelArmorVerdict),
+      );
+
+    const row = this.conn()
+      .prepare('SELECT * FROM eval_trial_turns WHERE turn_id = ?')
+      .get(turnId) as SqlRow;
+    return mapEvalTrialTurnRow(row);
+  }
+
+  public async listEvalTrialTurns(trialId: string): Promise<EvalTrialTurn[]> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM eval_trial_turns WHERE trial_id = ? ORDER BY turn_index ASC')
+      .all(trialId) as SqlRow[];
+    return rows.map(mapEvalTrialTurnRow);
   }
 }

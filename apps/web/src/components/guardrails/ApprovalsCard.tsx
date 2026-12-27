@@ -1,5 +1,10 @@
 import type { ReactNode } from 'react';
-import { Building2, HandCoins, Landmark, ShieldCheck, UsersRound, Zap, type LucideIcon } from 'lucide-react';
+import {
+  EVAL_ABSOLUTE_MAX_BUDGET_USD,
+  EVAL_DEFAULT_MAX_BUDGET_USD,
+  EVAL_HARD_MAX_BUDGET_USD,
+} from '@agy/shared';
+import { Building2, FlaskConical, HandCoins, Landmark, ShieldCheck, UsersRound, Zap, type LucideIcon } from 'lucide-react';
 import { ToggleSwitch } from '../settings/SettingsShared';
 import { useToast } from '../ToastProvider';
 import { Card } from '../ui/Card';
@@ -24,12 +29,16 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
       unit: asText(settings.topupBuAdminThresholdUsd),
       org: asText(settings.topupOrgAdminThresholdUsd),
       allowOrgAdminSelfApproval: settings.allowOrgAdminSelfApproval ?? true,
+      evalDefault: asText(settings.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD),
+      evalHardCap: asText(settings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD),
     },
     canEdit,
   );
   const auto = asNumber(draft.auto);
   const unit = asNumber(draft.unit);
   const org = asNumber(draft.org);
+  const evalDefault = asNumber(draft.evalDefault);
+  const evalHardCap = asNumber(draft.evalHardCap);
 
   function save() {
     if (![auto, unit, org].every(valid)) {
@@ -39,6 +48,22 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
         description: 'Enter non-negative amounts, or leave a field blank to skip that tier.',
       });
     }
+    if (
+      evalDefault === null ||
+      evalHardCap === null ||
+      !Number.isFinite(evalDefault) ||
+      !Number.isFinite(evalHardCap) ||
+      evalDefault <= 0 ||
+      evalHardCap <= 0 ||
+      evalHardCap > EVAL_ABSOLUTE_MAX_BUDGET_USD ||
+      evalDefault > evalHardCap
+    ) {
+      return pushToast({
+        variant: 'error',
+        title: 'Invalid evaluation spend caps',
+        description: `Default budget must be greater than $0 and no higher than the max cap (up to ${usd(EVAL_ABSOLUTE_MAX_BUDGET_USD)}).`,
+      });
+    }
     void run(async () => {
       onSaved(
         await saveSettings(settings, {
@@ -46,6 +71,8 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
           topupBuAdminThresholdUsd: unit,
           topupOrgAdminThresholdUsd: org,
           allowOrgAdminSelfApproval: draft.allowOrgAdminSelfApproval,
+          evalDefaultMaxBudgetUsd: evalDefault,
+          evalHardMaxBudgetUsd: evalHardCap,
         }),
       );
       return { title: 'Approval rules saved' };
@@ -129,6 +156,73 @@ export function ApprovalsCard({ settings, canEdit, onSaved, onStale }: Guardrail
           <p className="text-caption text-muted">
             Self-approvals are recorded in the audit log; turning this off enforces two-admin sign-off.
           </p>
+        </SettingRow>
+
+        <SettingRow
+          icon={FlaskConical}
+          title="Model evaluation spend caps"
+          detail={`Default ${usd(evalDefault ?? EVAL_DEFAULT_MAX_BUDGET_USD)} · Max cap ${usd(evalHardCap ?? EVAL_HARD_MAX_BUDGET_USD)} per run`}
+          info={`Controls the default and hard maximum USD spend limit enforced for coding model evaluation runs (up to ${usd(EVAL_ABSOLUTE_MAX_BUDGET_USD)}).`}
+        >
+          {canEdit ? (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <label className="block space-y-1">
+                <span className="block text-caption font-medium text-mid">
+                  Default eval budget (USD)
+                </span>
+                <span className="relative block">
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-small text-muted"
+                  >
+                    $
+                  </span>
+                  <input
+                    id="ops-eval-default-budget"
+                    data-testid="ops-eval-default-budget"
+                    aria-label="Default eval budget (USD)"
+                    type="number"
+                    min="0.1"
+                    max={EVAL_ABSOLUTE_MAX_BUDGET_USD}
+                    step="0.5"
+                    value={draft.evalDefault}
+                    onChange={(e) => set({ evalDefault: e.target.value })}
+                    className="ledger-input pl-6 font-mono-tabular"
+                  />
+                </span>
+              </label>
+              <label className="block space-y-1">
+                <span className="block text-caption font-medium text-mid">
+                  Max eval budget cap (USD)
+                </span>
+                <span className="relative block">
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-small text-muted"
+                  >
+                    $
+                  </span>
+                  <input
+                    id="ops-eval-hard-cap"
+                    data-testid="ops-eval-hard-cap"
+                    aria-label="Max eval budget cap (USD)"
+                    type="number"
+                    min="0.5"
+                    max={EVAL_ABSOLUTE_MAX_BUDGET_USD}
+                    step="1"
+                    value={draft.evalHardCap}
+                    onChange={(e) => set({ evalHardCap: e.target.value })}
+                    className="ledger-input pl-6 font-mono-tabular"
+                  />
+                </span>
+              </label>
+            </div>
+          ) : (
+            <p className="font-mono-tabular text-small text-mid">
+              Default {usd(settings.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD)} · Max cap{' '}
+              {usd(settings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD)}
+            </p>
+          )}
         </SettingRow>
       </div>
 

@@ -149,12 +149,21 @@ export function buildQuadrantScatterDrawing(
   const highY = Math.max(maxOf(ys, -Infinity), crossY);
 
   const closeX = points.length > 1 && lowX > 0 && lowX > highX * 0.35;
-  const padX = Math.max((highX - lowX) * 0.14, Math.abs(highX) * 0.04, 1);
+  const xSpan = highX - lowX;
+  const padX = Math.max(
+    xSpan * 0.14,
+    Math.abs(highX) * 0.08,
+    highX > 0 ? highX * 0.05 : 0.001,
+  );
   const xScale = closeX
-    ? niceScale(lowX - padX, highX + padX, { tight: true, count: width < 420 ? 3 : 5 })
-    : niceScale(Math.min(0, lowX), highX + (highX === lowX ? Math.max(1, highX * 0.5) : padX * 0.4), {
-        count: width < 420 ? 3 : 5,
-      });
+    ? niceScale(Math.max(0, lowX - padX), highX + padX, { tight: true, count: width < 420 ? 3 : 5 })
+    : niceScale(
+        Math.min(0, lowX),
+        highX + (highX === lowX ? Math.max(Math.abs(highX) * 0.5, highX > 0 ? highX * 0.25 : 1) : padX * 0.4),
+        {
+          count: width < 420 ? 3 : 5,
+        },
+      );
 
   const closeY = points.length > 1 && lowY > 0 && lowY > highY * 0.35;
   const padY = Math.max((highY - lowY) * 0.14, Math.abs(highY) * 0.04, 1);

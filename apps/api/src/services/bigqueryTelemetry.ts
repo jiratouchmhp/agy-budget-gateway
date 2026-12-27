@@ -150,7 +150,7 @@ export interface GroupedSocFindingBucket {
 const EXCLUDE_MODEL_CHECKS_CLAUSES = [
   "NOT STARTS_WITH(LOWER(COALESCE(served_model, '')), '__agy_probe_')",
   "NOT STARTS_WITH(LOWER(COALESCE(requested_model, '')), '__agy_probe_')",
-  "LOWER(COALESCE(client_surface, '')) != 'ops-model-preflight'",
+  "LOWER(COALESCE(client_surface, '')) NOT IN ('ops-model-preflight', 'ops-eval-runner')",
 ] as const;
 
 const BIGQUERY_SERIES: SeriesDialect = {
@@ -1477,7 +1477,7 @@ export class BigQueryTelemetryService {
         clauses.push(
           `NOT STARTS_WITH(LOWER(COALESCE(${p}served_model, '')), '__agy_probe_')`,
           `NOT STARTS_WITH(LOWER(COALESCE(${p}requested_model, '')), '__agy_probe_')`,
-          `LOWER(COALESCE(${p}client_surface, '')) != 'ops-model-preflight'`,
+          `LOWER(COALESCE(${p}client_surface, '')) NOT IN ('ops-model-preflight', 'ops-eval-runner')`,
         );
       } else {
         clauses.push(...EXCLUDE_MODEL_CHECKS_CLAUSES);

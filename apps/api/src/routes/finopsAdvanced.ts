@@ -16,6 +16,7 @@ import {
   getBillingMonthBounds,
   getDefaultModelPricing,
   getMonthFraction,
+  isEvalClientSurface,
   microUsdToUsd,
   resolveModelAlias,
   usageCostUsd,
@@ -200,11 +201,10 @@ function isInternalProbeBucket(
 ): boolean {
   const served = (bucket.servedModel || '').trim().toLowerCase();
   const requested = (bucket.requestedModel || '').trim().toLowerCase();
-  const surface = (bucket.clientSurface || '').trim().toLowerCase();
   return (
     served.startsWith('__agy_probe_') ||
     requested.startsWith('__agy_probe_') ||
-    surface === 'ops-model-preflight'
+    isEvalClientSurface(bucket.clientSurface)
   );
 }
 

@@ -460,7 +460,7 @@ describe('Model Garden MaaS-only navigation and dynamic publisher labels/icons',
         canTestModels: true,
         modelGardenMaasOnly: true,
       }).map((v) => v.id),
-    ).toEqual(['catalog', 'garden', 'routing', 'analytics']);
+    ).toEqual(['catalog', 'garden', 'routing', 'analytics', 'evaluations']);
 
     expect(
       allowedViews('models', {
@@ -468,7 +468,7 @@ describe('Model Garden MaaS-only navigation and dynamic publisher labels/icons',
         canTestModels: true,
         modelGardenMaasOnly: false,
       }).map((v) => v.id),
-    ).toEqual(['catalog', 'garden', 'routing', 'analytics', 'credentials']);
+    ).toEqual(['catalog', 'garden', 'routing', 'analytics', 'evaluations', 'credentials']);
 
     expect(
       allowedViews('models', {
@@ -476,7 +476,7 @@ describe('Model Garden MaaS-only navigation and dynamic publisher labels/icons',
         canTestModels: true,
         modelGardenMaasOnly: true,
       }).map((v) => v.id),
-    ).toEqual(['catalog', 'garden', 'routing', 'analytics']);
+    ).toEqual(['catalog', 'garden', 'routing', 'analytics', 'evaluations']);
 
     expect(
       allowedViews('models', {
@@ -484,7 +484,7 @@ describe('Model Garden MaaS-only navigation and dynamic publisher labels/icons',
         canTestModels: true,
         modelGardenMaasOnly: true,
       }).map((v) => v.id),
-    ).toEqual(['catalog', 'routing', 'analytics']);
+    ).toEqual(['catalog', 'routing', 'analytics', 'evaluations']);
 
     expect(routeHref({ page: 'models', view: 'garden' })).toBe('/models/garden');
     expect(parseRoute('/models/garden', '')).toEqual({

@@ -181,6 +181,18 @@ export const PERMISSIONS: Permission[] = [
     },
   },
   {
+    id: 'model_evaluations',
+    label: 'Coding model evaluations',
+    description: 'Benchmark coding models on cost per solved task, hallucination rate, and blind expert audits from developer logs or starter tasks.',
+    resolve: (e) => {
+      if (!e.canViewModelEvaluations) return { level: 'none', label: 'None' };
+      if (!e.canRunModelEvaluations) return { level: 'readonly', label: 'Read' };
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
+      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
+      return { level: 'scoped', label: 'Own team (metadata only)' };
+    },
+  },
+  {
     id: 'guardrails_simulator',
     label: 'Guardrails & policy simulator',
     description: 'Model Armor prompt protection, tool & rate limits, and live policy simulations.',

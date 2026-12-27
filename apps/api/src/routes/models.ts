@@ -1,11 +1,15 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
 import {
   CreateModelCatalogInputSchema,
   CreateProviderCredentialInputSchema,
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_OPS_SETTINGS,
   DirectPaygoMdmQuerySchema,
+  EVAL_ABSOLUTE_MAX_BUDGET_USD,
+  EVAL_DEFAULT_MAX_BUDGET_USD,
+  EVAL_HARD_MAX_BUDGET_USD,
   EnableModelGardenModelInputSchema,
   ModelCandidateTestInputSchema,
   ModelGardenModelStatusQuerySchema,
@@ -6032,12 +6036,22 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   // Operations & Guardrail Settings CRUD
   // -------------------------------------------------------------------------
 
+  const OpsSettingsRouteUpdateSchema = UpdateOpsSettingsInputSchema.extend({
+    evalDefaultMaxBudgetUsd: z.number().min(0.1).max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
+    evalHardMaxBudgetUsd: z.number().min(0.1).max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
+  });
+
   app.get('/api/v1/ops/settings', async () => {
-    return services.repo.getOpsSettings();
+    const settings = await services.repo.getOpsSettings();
+    return {
+      ...settings,
+      evalDefaultMaxBudgetUsd: settings.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
+      evalHardMaxBudgetUsd: settings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
+    };
   });
 
   const handleUpdateOpsSettings = async (req: FastifyRequest, reply: FastifyReply) => {
-    const input = parseOrReply(UpdateOpsSettingsInputSchema, req.body, reply);
+    const input = parseOrReply(OpsSettingsRouteUpdateSchema, req.body, reply);
     if (!input) return;
     const before = await services.repo.getOpsSettings();
     if (
@@ -6049,6 +6063,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         code: 'STALE_SETTINGS',
         error: 'Settings were modified in another tab or panel. Reload and retry.',
         currentUpdatedAt: before.updatedAt,
+      });
+    }
+    const nextEvalHardMaxBudgetUsd =
+      input.evalHardMaxBudgetUsd ?? before.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD;
+    const nextEvalDefaultMaxBudgetUsd =
+      input.evalDefaultMaxBudgetUsd ?? before.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD;
+    if (nextEvalDefaultMaxBudgetUsd > nextEvalHardMaxBudgetUsd) {
+      return reply.code(400).send({
+        code: 'INVALID_EVAL_BUDGET_BOUNDS',
+        error: `evalDefaultMaxBudgetUsd ($${nextEvalDefaultMaxBudgetUsd.toFixed(2)}) cannot exceed evalHardMaxBudgetUsd ($${nextEvalHardMaxBudgetUsd.toFixed(2)}).`,
       });
     }
     const { expectedUpdatedAt: _expectedUpdatedAt, ...updatePayload } = input;
@@ -6141,6 +6165,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         topupBuAdminThresholdUsd: before.topupBuAdminThresholdUsd ?? null,
         topupOrgAdminThresholdUsd: before.topupOrgAdminThresholdUsd ?? null,
         allowOrgAdminSelfApproval: before.allowOrgAdminSelfApproval ?? true,
+        evalDefaultMaxBudgetUsd: before.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
+        evalHardMaxBudgetUsd: before.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
         minClientVersion: before.minClientVersion ?? null,
       },
       after: {
@@ -6183,6 +6209,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         topupBuAdminThresholdUsd: updated.topupBuAdminThresholdUsd ?? null,
         topupOrgAdminThresholdUsd: updated.topupOrgAdminThresholdUsd ?? null,
         allowOrgAdminSelfApproval: updated.allowOrgAdminSelfApproval ?? true,
+        evalDefaultMaxBudgetUsd: updated.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
+        evalHardMaxBudgetUsd: updated.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
         minClientVersion: updated.minClientVersion ?? null,
       },
     });

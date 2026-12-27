@@ -820,7 +820,11 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       1,
       Math.min(opsSettings.promptAuditRetentionDays, deployedRetentionDays),
     );
-    const deletedRows = await services.repo.purgeExpiredSocAuditEvents(retentionDays);
+    const cutoffIso = new Date(Date.now() - Math.floor(retentionDays) * 86_400_000).toISOString();
+    const [deletedRows, purgedEvalSuites] = await Promise.all([
+      services.repo.purgeExpiredSocAuditEvents(retentionDays),
+      services.repo.purgeSocEvalSuitesOlderThan(cutoffIso),
+    ]);
 
     let bigqueryRetention:
       | {
@@ -855,18 +859,20 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       action: 'soc.enforce_retention',
       targetType: 'soc_audit_log',
       targetId: 'org',
-      summary: `Enforced SOC prompt audit retention (${retentionDays}d): purged ${deletedRows} SQL record(s)${bigqueryRetention ? ` (${bigqueryRetention.note})` : ''}`,
+      summary: `Enforced SOC prompt audit retention (${retentionDays}d): purged ${deletedRows} SQL record(s) and ${purgedEvalSuites} SOC eval suite(s)${bigqueryRetention ? ` (${bigqueryRetention.note})` : ''}`,
       after: {
         retentionDays,
         configuredRetentionDays: opsSettings.promptAuditRetentionDays,
         deployedRetentionDays: Number.isFinite(deployedRetentionDays) ? deployedRetentionDays : null,
         deletedRows,
+        purgedEvalSuites,
         ...(bigqueryRetention ? { bigquery: bigqueryRetention } : {}),
       },
     });
 
     return {
       deletedRows,
+      purgedEvalSuites,
       retentionDays,
       configuredRetentionDays: opsSettings.promptAuditRetentionDays,
       deployedRetentionDays: Number.isFinite(deployedRetentionDays) ? deployedRetentionDays : null,

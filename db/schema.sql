@@ -343,6 +343,8 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     topup_bu_admin_threshold_usd    NUMERIC(12, 4),
     topup_org_admin_threshold_usd   NUMERIC(12, 4),
     allow_org_admin_self_approval   BOOLEAN NOT NULL DEFAULT TRUE,
+    eval_default_max_budget_usd     DOUBLE PRECISION NOT NULL DEFAULT 2.0,
+    eval_hard_max_budget_usd        DOUBLE PRECISION NOT NULL DEFAULT 25.0,
     min_client_version              TEXT,
     billing_cycle_start_day         INT NOT NULL DEFAULT 1 CHECK (billing_cycle_start_day BETWEEN 1 AND 28),
     updated_by                      TEXT,
@@ -845,3 +847,122 @@ CREATE INDEX IF NOT EXISTS idx_pg_tools_conv_ts ON tool_usage_events (conversati
 CREATE INDEX IF NOT EXISTS idx_pg_tools_lang_ts ON tool_usage_events (programming_language, event_ts DESC) WHERE programming_language IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_pg_soc_team_ts ON soc_audit_events (team_id, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_soc_verdict_ts ON soc_audit_events (model_armor_verdict, event_ts DESC);
+
+-- 17. Coding Agent Evaluation & Model Comparison
+CREATE TABLE IF NOT EXISTS eval_suites (
+    suite_id             TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    description          TEXT NOT NULL DEFAULT '',
+    source_mode          TEXT NOT NULL CHECK (source_mode IN ('logs_soc', 'logs_telemetry', 'scratch')),
+    contains_soc_prompt  BOOLEAN NOT NULL DEFAULT FALSE,
+    source_bu_id         TEXT,
+    expires_at           TIMESTAMPTZ,
+    created_by           TEXT NOT NULL,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS eval_cases (
+    case_id                TEXT PRIMARY KEY,
+    suite_id               TEXT NOT NULL REFERENCES eval_suites(suite_id) ON DELETE CASCADE,
+    title                  TEXT NOT NULL,
+    category               TEXT NOT NULL DEFAULT 'custom',
+    language               TEXT NOT NULL DEFAULT 'typescript',
+    execution_mode         TEXT NOT NULL DEFAULT 'agent_workspace'
+                           CHECK (execution_mode IN ('agent_workspace', 'single_shot')),
+    prompt_text            TEXT NOT NULL,
+    workspace_files_json   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    test_code              TEXT,
+    allowed_packages_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    expected_tools_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    schema_columns_json    JSONB,
+    baseline_json          JSONB,
+    sort_order             INT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    run_id             TEXT PRIMARY KEY,
+    suite_id           TEXT NOT NULL REFERENCES eval_suites(suite_id) ON DELETE CASCADE,
+    status             TEXT NOT NULL DEFAULT 'queued'
+                       CHECK (status IN ('queued', 'running', 'judging', 'completed', 'failed', 'canceled')),
+    target_models_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    judge_model_id     TEXT,
+    judge_mode         TEXT NOT NULL DEFAULT 'expert_blind'
+                       CHECK (judge_mode IN ('expert_blind', 'deterministic_only')),
+    max_turns          INT NOT NULL DEFAULT 6,
+    max_budget_usd     DOUBLE PRECISION NOT NULL DEFAULT 2.0,
+    total_trials       INT NOT NULL DEFAULT 0,
+    completed_trials   INT NOT NULL DEFAULT 0,
+    total_cost_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
+    verdict_json       JSONB,
+    created_by         TEXT NOT NULL,
+    bu_id              TEXT,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at        TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS eval_trials (
+    trial_id            TEXT PRIMARY KEY,
+    run_id              TEXT NOT NULL REFERENCES eval_runs(run_id) ON DELETE CASCADE,
+    case_id             TEXT NOT NULL REFERENCES eval_cases(case_id) ON DELETE CASCADE,
+    model_id            TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped')),
+    claimed_by          TEXT,
+    heartbeat_at        TIMESTAMPTZ,
+    served_model        TEXT,
+    was_downgraded      BOOLEAN NOT NULL DEFAULT FALSE,
+    model_armor_verdict TEXT,
+    error_code          TEXT,
+    block_category      TEXT,
+    turns_count         INT NOT NULL DEFAULT 0,
+    tool_calls_count    INT NOT NULL DEFAULT 0,
+    tool_errors_count   INT NOT NULL DEFAULT 0,
+    input_tokens        INT NOT NULL DEFAULT 0,
+    cached_tokens       INT NOT NULL DEFAULT 0,
+    output_tokens       INT NOT NULL DEFAULT 0,
+    thinking_tokens     INT NOT NULL DEFAULT 0,
+    cost_usd            DOUBLE PRECISION NOT NULL DEFAULT 0,
+    latency_ms          DOUBLE PRECISION NOT NULL DEFAULT 0,
+    ttft_ms             DOUBLE PRECISION,
+    compile_passed      BOOLEAN,
+    tests_passed        INT NOT NULL DEFAULT 0,
+    tests_total         INT NOT NULL DEFAULT 0,
+    hallucination_count INT NOT NULL DEFAULT 0,
+    hallucinations_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    deterministic_score DOUBLE PRECISION,
+    judge_score         DOUBLE PRECISION,
+    judge_rubric_json   JSONB,
+    composite_score     DOUBLE PRECISION,
+    final_diff          TEXT,
+    final_output_text   TEXT,
+    failure_reason      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS eval_trial_turns (
+    turn_id             TEXT PRIMARY KEY,
+    trial_id            TEXT NOT NULL REFERENCES eval_trials(trial_id) ON DELETE CASCADE,
+    turn_index          INT NOT NULL,
+    request_id          TEXT,
+    trace_id            TEXT,
+    tool_calls_json     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tool_results_json   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    input_tokens        INT NOT NULL DEFAULT 0,
+    cached_tokens       INT NOT NULL DEFAULT 0,
+    output_tokens       INT NOT NULL DEFAULT 0,
+    thinking_tokens     INT NOT NULL DEFAULT 0,
+    cost_usd            DOUBLE PRECISION NOT NULL DEFAULT 0,
+    latency_ms          DOUBLE PRECISION NOT NULL DEFAULT 0,
+    model_armor_verdict TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_eval_suites_created ON eval_suites (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_suites_soc_exp ON eval_suites (contains_soc_prompt, expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_suites_bu ON eval_suites (source_bu_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_cases_suite_order ON eval_cases (suite_id, sort_order ASC);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_created ON eval_runs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_suite ON eval_runs (suite_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_bu_status ON eval_runs (bu_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_trials_run_status ON eval_trials (run_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_eval_trials_run_case_model ON eval_trials (run_id, case_id, model_id);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_trial_turns_trial_idx ON eval_trial_turns (trial_id, turn_index ASC);

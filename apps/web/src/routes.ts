@@ -88,6 +88,7 @@ export const PAGES: Record<PageId, PageSpec> = {
       { id: 'garden', label: 'Model Garden MaaS' },
       { id: 'routing', label: 'Routing & fallbacks' },
       { id: 'analytics', label: 'Performance & usage' },
+      { id: 'evaluations', label: 'Evaluations' },
       { id: 'credentials', label: 'Provider keys' },
     ],
   },
@@ -171,7 +172,17 @@ export const ROUTE_PARAMS = [
   'editor',
 ] as const;
 
-export type RouteParamName = (typeof ROUTE_PARAMS)[number];
+/** Cross-page handoff query parameters (e.g. Evaluations → Routing / Scenario planner). */
+export const HANDOFF_ROUTE_PARAMS = [
+  'targetModel',
+  'sourceModel',
+  'shiftPct',
+  'evalRun',
+] as const;
+
+export const ALL_ROUTE_PARAMS = [...ROUTE_PARAMS, ...HANDOFF_ROUTE_PARAMS] as const;
+
+export type RouteParamName = (typeof ALL_ROUTE_PARAMS)[number];
 export type RouteParams = Partial<Record<RouteParamName, string>>;
 
 export interface Route {
@@ -237,7 +248,7 @@ export function normalizeRoute(input: RouteInput): Route {
   const known = PAGES[input.page].views.some((v) => v.id === aliasedView);
   const view = known && aliasedView !== defaultView(input.page) ? (aliasedView as string) : null;
   const params: RouteParams = {};
-  for (const name of ROUTE_PARAMS) {
+  for (const name of ALL_ROUTE_PARAMS) {
     const value = input.params?.[name]?.trim();
     if (value) params[name] = value;
   }
@@ -257,7 +268,7 @@ export function normalizeRoute(input: RouteInput): Route {
 export function routeHref(input: RouteInput): string {
   const route = normalizeRoute(input);
   const search = new URLSearchParams();
-  for (const name of ROUTE_PARAMS) {
+  for (const name of ALL_ROUTE_PARAMS) {
     const value = route.params[name];
     if (value) search.set(name, value);
   }
@@ -367,7 +378,7 @@ export function parseRoute(pathname: string, search: string): Route | null {
   return normalizeRoute({
     page,
     view,
-    params: pickParams(new URLSearchParams(search), ROUTE_PARAMS),
+    params: pickParams(new URLSearchParams(search), ALL_ROUTE_PARAMS),
   });
 }
 
@@ -578,6 +589,8 @@ export function allowedViews(page: PageId, ctx: AccessContext): PageView[] {
         return !auditor;
       case 'models/garden':
         return isAdmin;
+      case 'models/evaluations':
+        return c.canViewModelEvaluations;
       case 'models/credentials':
         return c.canManageModelsAndVault && ctx.modelGardenMaasOnly !== true;
       case 'guardrails/protection':

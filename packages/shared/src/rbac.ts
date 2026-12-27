@@ -32,6 +32,8 @@ export interface RolePermissionMatrixEntry extends RolePermissionEntry {
   canIssueEmergencyTopUp: boolean;
   canManageModelsAndVault: boolean;
   canViewModels: boolean;
+  canViewModelEvaluations: boolean;
+  canRunModelEvaluations: boolean;
   canUseGatewaySimulator: boolean;
   canViewSystemHealth: boolean;
   /** Canonical alias for `canViewSystemHealth`. */
@@ -93,6 +95,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canIssueEmergencyTopUp: true,
     canManageModelsAndVault: true,
     canViewModels: true,
+    canViewModelEvaluations: true,
+    canRunModelEvaluations: true,
     canUseGatewaySimulator: true,
     canViewSystemHealth: true,
     canViewHealth: true,
@@ -140,6 +144,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canIssueEmergencyTopUp: true,
     canManageModelsAndVault: false,
     canViewModels: true,
+    canViewModelEvaluations: true,
+    canRunModelEvaluations: true,
     canUseGatewaySimulator: true,
     canViewSystemHealth: true,
     canViewHealth: true,
@@ -187,6 +193,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canIssueEmergencyTopUp: false,
     canManageModelsAndVault: false,
     canViewModels: true,
+    canViewModelEvaluations: true,
+    canRunModelEvaluations: true,
     canUseGatewaySimulator: true,
     canViewSystemHealth: false,
     canViewHealth: false,
@@ -234,6 +242,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canIssueEmergencyTopUp: false,
     canManageModelsAndVault: false,
     canViewModels: true,
+    canViewModelEvaluations: true,
+    canRunModelEvaluations: false,
     canUseGatewaySimulator: false,
     canViewSystemHealth: true,
     canViewHealth: true,
@@ -281,6 +291,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canIssueEmergencyTopUp: false,
     canManageModelsAndVault: false,
     canViewModels: true,
+    canViewModelEvaluations: false,
+    canRunModelEvaluations: false,
     // Strictly self-scoped to the auditor's own userId for prompt-protection verification (never impersonates other users).
     canUseGatewaySimulator: true,
     canViewSystemHealth: true,
@@ -329,6 +341,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canIssueEmergencyTopUp: false,
     canManageModelsAndVault: false,
     canViewModels: true,
+    canViewModelEvaluations: false,
+    canRunModelEvaluations: false,
     canUseGatewaySimulator: false,
     canViewSystemHealth: false,
     canViewHealth: false,
