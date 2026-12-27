@@ -1069,7 +1069,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           project: 'eval:task-drafter',
           conversationIdPrefix: 'eval-draft',
           computeCostUsd: (modelId, usage) => computeEvalTurnCostUsd(modelId, usage, catalogById),
-          timeoutMs: 30_000,
+          timeoutMs: 60_000,
         });
 
         if (isTelemetryMode && input.telemetryProfile) {

@@ -520,12 +520,12 @@ async function executeSingleTrial(params: {
               : undefined,
           toolChoice: evalCase.executionMode === 'agent_workspace' ? 'auto' : undefined,
           temperature: 0,
-          maxOutputTokens: 2_500,
+          maxOutputTokens: 8_192,
           clientSurface: 'ops-eval-runner',
           workflow: 'api',
           project: projectTag,
           conversationId,
-          timeoutMs: Math.min(35_000, remainingMs + 2_000),
+          timeoutMs: Math.min(60_000, remainingMs + 5_000),
         });
 
         turnsCount += 1;
@@ -888,7 +888,7 @@ async function finalizeEvalRun(params: {
           project: `eval:${run.runId}`,
           conversationIdPrefix: `eval-${run.runId}-verdict`,
           computeCostUsd: (modelId, usage) => computeEvalTurnCostUsd(modelId, usage, catalogById),
-          timeoutMs: 15_000,
+          timeoutMs: 45_000,
         });
         return synthesizeExecutiveVerdict({
           leaderboard,
@@ -1181,7 +1181,7 @@ export async function executeEvalRunStep(
               conversationIdPrefix: `eval-${runId}-${nextCaseToJudge.caseId}-judge`,
               computeCostUsd: (modelId, usage) =>
                 computeEvalTurnCostUsd(modelId, usage, catalogById),
-              timeoutMs: Math.max(5_000, Math.min(30_000, deadlineMs - Date.now() + 2_000)),
+              timeoutMs: Math.max(15_000, Math.min(60_000, deadlineMs - Date.now() + 15_000)),
             });
 
             return evaluateCaseCandidatesBlind({

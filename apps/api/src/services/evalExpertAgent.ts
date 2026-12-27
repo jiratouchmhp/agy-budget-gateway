@@ -732,13 +732,13 @@ export function createLiteLlmExpertJudgeInvoker(deps: {
           { role: 'user', content: input.userPrompt },
         ],
         temperature: input.temperature,
-        maxOutputTokens: input.maxOutputTokens ?? 2_400,
+        maxOutputTokens: input.maxOutputTokens ?? 8_192,
         responseFormat: useJsonFormat ? { type: 'json_object' } : undefined,
         clientSurface: 'ops-eval-runner',
         workflow: 'api',
         project: input.project ?? deps.project,
         conversationId,
-        timeoutMs: deps.timeoutMs ?? 35_000,
+        timeoutMs: deps.timeoutMs ?? 60_000,
       });
 
     let turnRes = await runTurn(Boolean(input.expectJson));
@@ -985,7 +985,7 @@ export async function evaluateCaseCandidatesBlind(
     systemPrompt: sanitizedSystemPrompt,
     userPrompt: sanitizedUserPrompt,
     temperature: 0.1,
-    maxOutputTokens: Math.min(4_096, 900 + shuffledCandidates.length * 650),
+    maxOutputTokens: Math.min(16_384, 6_000 + shuffledCandidates.length * 1_600),
     invokeJudge: input.invokeJudge,
     project: input.runId ? `eval:${input.runId}` : undefined,
     conversationId: input.runId
@@ -1205,7 +1205,7 @@ export async function synthesizeExecutiveVerdict(
     systemPrompt: VERDICT_SYSTEM_PROMPT,
     userPrompt,
     temperature: 0.1,
-    maxOutputTokens: 900,
+    maxOutputTokens: 4_096,
     invokeJudge: input.invokeJudge,
     project: input.runId ? `eval:${input.runId}` : undefined,
     conversationId: input.runId ? `eval-${input.runId}-verdict` : undefined,
@@ -1461,7 +1461,7 @@ export async function draftEvalTaskWithExpertAgent(
     systemPrompt: TASK_DRAFTER_SYSTEM_PROMPT,
     userPrompt,
     temperature: 0.2,
-    maxOutputTokens: 3_500,
+    maxOutputTokens: 8_192,
     invokeJudge: input.invokeJudge,
     project: input.project ?? 'eval:task-drafter',
     validate: (raw) => {
@@ -1609,7 +1609,7 @@ export async function synthesizeTaskFromTelemetryProfile(
     systemPrompt: TASK_DRAFTER_SYSTEM_PROMPT,
     userPrompt,
     temperature: 0.2,
-    maxOutputTokens: 3_500,
+    maxOutputTokens: 8_192,
     invokeJudge: input.invokeJudge,
     project: input.project ?? 'eval:telemetry-synthesizer',
     validate: (raw) => {
