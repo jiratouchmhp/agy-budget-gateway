@@ -153,7 +153,7 @@ const CreateRunRouteInputSchema = z
   );
 
 const StepRunInputSchema = z.object({
-  softDeadlineMs: z.coerce.number().int().min(1_000).max(25_000).optional(),
+  softDeadlineMs: z.coerce.number().int().min(1_000).max(90_000).optional(),
   maxTrialsPerStep: z.coerce.number().int().min(1).max(4).optional(),
 });
 

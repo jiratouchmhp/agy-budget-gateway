@@ -1966,4 +1966,49 @@ describe('4. Hard spend cap enforcement, downgrade tracking, cancel & configurab
       await ctx.built.app.close();
     }
   });
+
+  it('delegates ephemeral Gateway key issuance to an enrolled active org_admin when caller is a synthetic service account', async () => {
+    const generatedUsers: string[] = [];
+    const remoteClient = new LiteLlmClient(
+      loadConfig({
+        nodeEnv: 'test',
+        litellmInternalUrl: 'https://litellm.internal.example',
+        litellmMasterKey: 'sk-master-test',
+      }),
+      {
+        fetchImpl: async (url, init) => {
+          const u = String(url);
+          if (u.endsWith('/key/generate')) {
+            const parsed = JSON.parse(String(init?.body ?? '{}')) as { user_id?: string };
+            if (parsed.user_id) generatedUsers.push(parsed.user_id);
+            return jsonResponse({ key: 'sk-eval-sa-fallback', token: 'tok-sa-fallback' });
+          }
+          if (u.endsWith('/key/delete')) {
+            return jsonResponse({ deleted: true });
+          }
+          return jsonResponse({ error: 'unexpected' }, 404);
+        },
+      },
+    );
+    const ctx = await createEvalTestOrg({ litellmClient: remoteClient });
+    try {
+      const { withEphemeralEvalKey } = await import('../services/evalRunner.js');
+      const syntheticSaUser = {
+        ...ctx.orgAdmin,
+        userId: 'sa:106877110128608258647',
+        email: 'sync-sa@example.iam.gserviceaccount.com',
+        displayName: 'Sync Service Account',
+      };
+      const key = await withEphemeralEvalKey(
+        ctx.built.services,
+        syntheticSaUser,
+        'ops-eval-sa',
+        async (k) => k,
+      );
+      expect(key).toBe('sk-eval-sa-fallback');
+      expect(generatedUsers).toEqual([ctx.orgAdmin.userId]);
+    } finally {
+      await ctx.built.app.close();
+    }
+  });
 });
