@@ -37,7 +37,7 @@ import { FilterSelect, ResultChip, SearchBox } from './parts';
 type RequestQuickFilter = 'all' | 'over_1usd' | 'over_100k';
 
 const AUTH_METHOD_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: '', label: 'All sign-in methods' },
+  { value: '', label: 'All sign-in' },
   { value: 'phase1_portal', label: 'Static API key' },
   { value: 'phase2_broker', label: 'Secure connection' },
   { value: 'phase2_loopback', label: 'Local sign-in' },
@@ -277,15 +277,66 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
         )}
 
         <Card span={12} flush label="Requests" className={cn('transition-opacity duration-200', loading && events.length > 0 && 'opacity-70')}>
-          <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
-            <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto">
+          <div className="space-y-2.5 px-[18px] py-3.5">
+            <div className="flex flex-wrap items-center gap-2">
               <SearchBox
                 testId="costs-requests-search"
                 label="Search requests by email, model, or request ID"
-                placeholder="Search email, model, or ID…"
+                placeholder="Search user, model, or ID"
                 value={search}
                 onChange={onSearch}
+                className="sm:w-60"
               />
+              <FilterSelect
+                testId="costs-requests-provider-filter"
+                label="Filter by provider"
+                value={providerFilter}
+                options={providerOptions}
+                onChange={setProviderFilter}
+                className="sm:max-w-[136px]"
+              />
+              <FilterSelect
+                testId="costs-requests-model-filter"
+                label="Filter by model"
+                value={modelFilter}
+                options={[{ value: '', label: 'All models' }, ...sortedModels.map((m) => ({ value: m.modelId, label: m.displayName }))]}
+                onChange={(v) => setParams({ kind: v || undefined }, { replace: true })}
+                className="sm:max-w-[164px]"
+              />
+              <FilterSelect
+                testId="costs-requests-result-filter"
+                label="Filter by result"
+                value={resultFilter.value}
+                options={REQUEST_RESULT_OPTIONS}
+                onChange={(v) => setParams({ status: v || undefined }, { replace: true })}
+                className="sm:max-w-[158px]"
+              />
+              <FilterSelect
+                testId="costs-requests-auth-filter"
+                label="Filter by sign-in method"
+                value={authMethodFilter}
+                options={AUTH_METHOD_OPTIONS}
+                onChange={setAuthMethodFilter}
+                className="sm:max-w-[148px]"
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {loading && events.length === 0 ? null : (
+                  <p className="font-mono-tabular text-small text-mid">
+                    <b className="font-semibold text-ink">{formatCount(effectiveTotal)}</b>{' '}
+                    {effectiveTotal === 1 ? 'request' : 'requests'}
+                    {hasClientFilter && total > CLIENT_FILTER_FETCH_LIMIT ? (
+                      <span className="text-caption text-muted"> (in latest {CLIENT_FILTER_FETCH_LIMIT})</span>
+                    ) : null}
+                  </p>
+                )}
+                {hasFilters ? (
+                  <button type="button" onClick={clearAllFilters} className="text-small font-medium text-plot hover:underline">
+                    Clear filters
+                  </button>
+                ) : null}
+              </div>
               <Segmented
                 label="Quick request filters"
                 testId="costs-requests-quick-filter"
@@ -294,52 +345,10 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                 options={[
                   { id: 'all', label: 'All' },
                   { id: 'over_1usd', label: `>${formatMoney(1)}` },
-                  { id: 'over_100k', label: '>100k tokens' },
+                  { id: 'over_100k', label: '>100k' },
                 ]}
               />
-              <FilterSelect
-                testId="costs-requests-provider-filter"
-                label="Filter by provider"
-                value={providerFilter}
-                options={providerOptions}
-                onChange={setProviderFilter}
-              />
-              <FilterSelect
-                testId="costs-requests-model-filter"
-                label="Filter by model"
-                value={modelFilter}
-                options={[{ value: '', label: 'All models' }, ...sortedModels.map((m) => ({ value: m.modelId, label: m.displayName }))]}
-                onChange={(v) => setParams({ kind: v || undefined }, { replace: true })}
-              />
-              <FilterSelect
-                testId="costs-requests-result-filter"
-                label="Filter by result"
-                value={resultFilter.value}
-                options={REQUEST_RESULT_OPTIONS}
-                onChange={(v) => setParams({ status: v || undefined }, { replace: true })}
-              />
-              <FilterSelect
-                testId="costs-requests-auth-filter"
-                label="Filter by sign-in method"
-                value={authMethodFilter}
-                options={AUTH_METHOD_OPTIONS}
-                onChange={setAuthMethodFilter}
-              />
-              {hasFilters ? (
-                <button type="button" onClick={clearAllFilters} className="ledger-btn-secondary">
-                  Clear filters
-                </button>
-              ) : null}
             </div>
-            {loading && events.length === 0 ? null : (
-              <p className="font-mono-tabular text-small text-mid">
-                <b className="font-semibold text-ink">{formatCount(effectiveTotal)}</b>{' '}
-                {effectiveTotal === 1 ? 'request' : 'requests'}
-                {hasClientFilter && total > CLIENT_FILTER_FETCH_LIMIT ? (
-                  <span className="text-caption text-muted"> (in latest {CLIENT_FILTER_FETCH_LIMIT})</span>
-                ) : null}
-              </p>
-            )}
           </div>
 
           {error ? (
@@ -370,8 +379,8 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
             <Table
               bare
               label="Requests"
-              minWidth={900}
-              className="[&_td]:px-2.5! [&_th]:px-2.5!"
+              minWidth={840}
+              className="[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
               footer={
                 effectiveTotal > pageSize || effectivePage > 1 ? (
                   <PaginationBar
@@ -404,9 +413,11 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
               <tbody>
                 {visibleEvents.map((ev) => {
                   const result = describeRequestResult(ev);
-                  const meta = [teamNames.get(ev.teamId) ?? buNames.get(ev.buId), formatClientSurfaceLabel(ev.clientSurface), ev.authMethod ? formatAuthMethodLabel(ev.authMethod) : null]
-                    .filter(Boolean)
-                    .join(' · ');
+                  const teamOrBu = teamNames.get(ev.teamId) ?? buNames.get(ev.buId);
+                  const surface = formatClientSurfaceLabel(ev.clientSurface);
+                  const auth = ev.authMethod ? formatAuthMethodLabel(ev.authMethod) : null;
+                  const meta = [teamOrBu, surface].filter(Boolean).join(' · ');
+                  const metaTitle = [teamOrBu, surface, auth].filter(Boolean).join(' · ');
                   const served = resolveModelDisplayName(ev.servedModel, modelNames);
                   const requested = resolveModelDisplayName(ev.requestedModel, modelNames);
                   const open = () => openTrace(ev.traceId || ev.requestId);
@@ -417,10 +428,10 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                         <div className="flex items-center gap-2">
                           <Face name={ev.userName || ev.userEmail} />
                           <div className="min-w-0">
-                            <p title={ev.userEmail} className="max-w-[160px] truncate font-medium text-ink">
+                            <p title={ev.userEmail} className="max-w-[165px] truncate font-medium text-ink min-[1400px]:max-w-[210px]">
                               {ev.userName || ev.userEmail}
                             </p>
-                            <p title={meta} className="max-w-[160px] truncate text-caption text-muted">
+                            <p title={metaTitle} className="max-w-[165px] truncate text-caption text-muted min-[1400px]:max-w-[210px]">
                               {meta}
                             </p>
                           </div>
@@ -428,7 +439,7 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                       </td>
                       <td>
                         <div className="flex items-center gap-2">
-                          <VendorMark provider={inferVendorFromModel(ev.servedModel, ev.provider)} />
+                          <VendorMark provider={inferVendorFromModel(ev.servedModel, ev.provider)} size={22} />
                           <div>
                             {ev.wasDowngraded && requested !== served ? <span className="block text-caption text-muted line-through">{requested}</span> : null}
                             <span className="font-medium whitespace-nowrap text-ink">{served}</span>
@@ -449,17 +460,19 @@ export function CostsRequestsView({ scope, period, models }: CostsRequestsViewPr
                       </td>
                       <td className="text-right font-mono-tabular font-semibold whitespace-nowrap text-secondary-ink">{formatMoneyRequest(ev.estimatedUsd)}</td>
                       <td className="text-right font-mono-tabular whitespace-nowrap text-mid">{formatLatency(ev.latencyMs)}</td>
-                      <td className="text-right">
+                      <td className="text-right whitespace-nowrap">
                         <button
                           type="button"
                           data-testid={`view-trace-${ev.eventId}`}
+                          aria-label={`View trace for ${ev.userName || ev.userEmail}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             open();
                           }}
-                          className="ledger-btn-secondary ledger-btn-sm"
+                          className="ledger-btn-secondary ledger-btn-sm px-2!"
                         >
-                          View trace
+                          <span className="max-[1379px]:hidden">View trace</span>
+                          <span className="min-[1380px]:hidden">Trace</span>
                         </button>
                       </td>
                     </tr>

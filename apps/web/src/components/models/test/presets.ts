@@ -35,7 +35,7 @@ export const TEST_PRESETS: PromptPreset[] = [
   },
   {
     id: 'prompt-protection',
-    label: 'Sensitive data masking',
+    label: 'Data masking',
     prompt:
       'Verification test: a sample support note mentions test SSN 123-45-6780 and test email audit-test@company.example.com. Confirm receipt in one sentence without repeating sensitive details.',
     inputTokens: 14_000,

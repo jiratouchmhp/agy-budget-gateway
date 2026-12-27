@@ -29,7 +29,6 @@ import {
   type QuadrantScatterPoint,
   type StackedAreaSeries,
 } from '../../viz';
-import { ModelTopologyCard } from './ModelTopologyCard';
 import type { UsageByModel } from './useModelCatalog';
 
 export type LatencyMetricView = 'total' | 'ttft';
@@ -263,7 +262,7 @@ export interface ModelDeepDiveSectionProps {
 }
 
 /**
- * Enterprise performance, frontier cost/speed, daily spend migration, and routing topology deep-dive
+ * Enterprise performance, frontier cost/speed, and daily spend migration deep-dive
  * for the Model Catalog.
  */
 export function ModelDeepDiveSection({
@@ -276,7 +275,7 @@ export function ModelDeepDiveSection({
   initialReliability,
   initialSpendByModelDay,
 }: ModelDeepDiveSectionProps) {
-  const { can, role, tree, treeError } = useSession();
+  const { can, role, treeError } = useSession();
   const canViewAnalytics = can.canViewOrgAndFinops && role !== 'developer';
   const isInjected = initialReliability !== undefined || initialSpendByModelDay !== undefined;
 
@@ -390,7 +389,6 @@ export function ModelDeepDiveSection({
     [modelDay, modelNames],
   );
 
-  const downgradePct = tree?.organizations[0]?.policy?.downgradePct ?? 90;
   const scopeCaption = scope ? `${scope.label} · ${period.label}` : period.label;
 
   const migrationFinding = useMemo(() => {
@@ -405,10 +403,11 @@ export function ModelDeepDiveSection({
     return null;
   }, [migration]);
 
+  if (!canViewAnalytics) return null;
+
   return (
     <div className="space-y-[18px]" data-testid="models-deep-dive-section">
-      {canViewAnalytics ? (
-        <Grid>
+      <Grid>
           {/* 1. Response latency & first-response percentile comparison */}
           <Card
             span={6}
@@ -559,17 +558,6 @@ export function ModelDeepDiveSection({
             )}
           </Card>
         </Grid>
-      ) : null}
-
-      {/* 4. Downgrade & fallback routing topology (catalog-driven, visible to all catalog viewers) */}
-      <Grid>
-        <ModelTopologyCard
-          models={models}
-          usage={usage}
-          downgradePct={downgradePct}
-          onOpenModel={onOpenModel}
-        />
-      </Grid>
     </div>
   );
 }

@@ -12,7 +12,6 @@ import { formatMoney } from '../../viz';
 import {
   backendName,
   connectionHealthOf,
-  fallbacksOf,
   lifecycleOf,
   needsSync,
   needsVerificationBeforeEnable,
@@ -100,14 +99,14 @@ export function CatalogTable({
   onDelete: (model: ModelCatalogEntry) => void;
 }) {
   const { navigate } = useRoute();
-  const { canManage, canOpenTest, usage, usageError, teamNames, names } = catalog;
+  const { canManage, canOpenTest, usage, usageError, teamNames } = catalog;
   const top = Math.max(0, ...(catalog.models ?? []).map((m) => m.outputUsdPer1m));
   const mostSpend = Math.max(0, ...[...(usage?.values() ?? [])].map((u) => u.spendPct));
 
   function menuFor(m: ModelCatalogEntry): MenuItem[] {
     const lifecycle = lifecycleOf(m);
     const items: MenuItem[] = [
-      { id: 'details', label: canManage ? 'Edit connection, price & fallback' : 'View details', onSelect: () => onOpen(m.modelId) },
+      { id: 'details', label: canManage ? 'Edit model settings' : 'View details', onSelect: () => onOpen(m.modelId) },
     ];
     if (canOpenTest && m.enabled && lifecycle !== 'draft' && m.lastLiveTestStatus !== 'failed') {
       items.push({
@@ -117,6 +116,11 @@ export function CatalogTable({
       });
     }
     if (!canManage) return items;
+    items.push({
+      id: 'routing',
+      label: 'Configure routing & fallbacks',
+      onSelect: () => navigate({ page: 'models', view: 'routing' }),
+    });
     if (lifecycle === 'draft') {
       items.push({ id: 'verify', label: 'Verify and publish', onSelect: () => onOpen(m.modelId) });
     } else {
@@ -143,11 +147,11 @@ export function CatalogTable({
   }
 
   return (
-    <Table label="Models" minWidth={980} testId="models-table">
+    <Table label="Models" minWidth={900} testId="models-table">
       <thead>
         <tr>
           <Th>Model</Th>
-          <Th>Price / 1M tokens (in · cached · out)</Th>
+          <Th title="Input, cached input, and output USD per 1M tokens">Price (1M)</Th>
           <Th className="w-[13%]">Share of spend</Th>
           <Th align="right" className={WIDE_ONLY}>
             Spend
@@ -163,13 +167,8 @@ export function CatalogTable({
         {models.map((m) => {
           const lifecycle = lifecycleOf(m);
           const used = usage?.get(m.modelId);
-          const { lowBudget, onError } = fallbacksOf(m, names);
           const waiting = usage === null && !usageError;
           const blank = <span className="text-muted">{waiting ? '…' : usageError ? '–' : '0%'}</span>;
-          const switches = [
-            lowBudget ? `Downgrade: ${lowBudget}` : null,
-            onError.length > 0 ? `Failover: ${onError.join(' → ')}` : null,
-          ].filter(Boolean);
           return (
             <tr
               key={m.modelId}
@@ -235,17 +234,12 @@ export function CatalogTable({
                 )}
               </td>
               <td className="text-small">
-                <span className="flex flex-wrap items-center gap-1.5">
+                <span className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
                   {lifecycle === 'draft' ? <Chip tone="warn">Draft</Chip> : null}
                   {lifecycle === 'pilot' ? <Chip tone="blue">Pilot</Chip> : null}
                   {lifecycle === 'deprecated' ? <Chip tone="warn">Deprecated</Chip> : null}
                   <span className="text-ink">{whoCanUse(m, teamNames)}</span>
                 </span>
-                {switches.length > 0 ? (
-                  <span title={switches.join('. ')} className="mt-0.5 block max-w-[104px] truncate min-[1380px]:max-w-[150px] text-caption text-muted">
-                    {lowBudget ? `Downgrade: ${lowBudget}` : `Failover: ${onError[0]}`}
-                  </span>
-                ) : null}
               </td>
               <td>
                 <ConnectionHealthCell model={m} />

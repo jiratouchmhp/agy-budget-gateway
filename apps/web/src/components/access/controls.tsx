@@ -64,7 +64,7 @@ export function SearchField({
         placeholder={placeholder}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="preline-search-soft h-10 pr-8 pl-8 text-small sm:h-9"
+        className="preline-search-soft h-10 w-full pr-8 pl-8 text-small sm:h-9"
       />
       {value ? (
         <button

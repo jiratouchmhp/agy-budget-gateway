@@ -734,9 +734,9 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
                 value={q}
                 onChange={(next) => filters.set({ q: next || undefined })}
                 label="Search security findings by user or model"
-                placeholder="Search email or model…"
+                placeholder="Email or model…"
                 testId="audit-search-input"
-                className="sm:w-52"
+                className="sm:max-w-[172px]"
               />
               <FilterSelect
                 label="Filter by outcome"

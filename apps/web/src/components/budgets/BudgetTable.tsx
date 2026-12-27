@@ -203,11 +203,11 @@ function PolicyPills({ kind, node }: { kind: BudgetKind; node: BudgetNode }) {
 
 function Trend({ kind, node, cap, context }: { kind: BudgetKind; node: BudgetNode; cap: CapForecast; context: RowContext }) {
   const { forecasts, failed } = context;
-  if (!forecasts) return failed ? <span className="text-caption text-muted">Not loaded</span> : <Skeleton className="h-7 w-[84px] min-[1400px]:w-[104px]" />;
+  if (!forecasts) return failed ? <span className="text-caption text-muted">Not loaded</span> : <Skeleton className="h-7 w-[72px] min-[1400px]:w-[104px]" />;
   const values = forecasts.byScope.get(scopeKey(kind, nodeId(kind, node)))?.values ?? [];
   if (!values.some((v) => v > 0)) return node.monthlySpendUsd > 0 ? <NotVisible /> : <span className="text-caption text-muted">No spend</span>;
   return (
-    <span className="block w-[84px] min-[1400px]:w-[104px]">
+    <span className="block w-[72px] min-[1400px]:w-[104px]">
       <Sparkline
         values={values}
         color={cap.stopsOn ? 'var(--bad-fill)' : kind === 'org' ? 'var(--viz-1)' : colorFor('unit', nodeId(kind, node))}
@@ -398,7 +398,7 @@ export function BudgetTable({
     <>
       <Table
         label="Budgets of business units and teams"
-        minWidth={820}
+        minWidth={780}
         bare
         className={cn(
           '[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!',
@@ -420,8 +420,8 @@ export function BudgetTable({
             <Th align="right" sorted={sortedDir('cap')} onSort={() => toggleSort('cap')}>
               Cap
             </Th>
-            <Th align="right" sorted={sortedDir('projected')} onSort={() => toggleSort('projected')}>
-              Projected month-end
+            <Th align="right" title="Projected month-end" sorted={sortedDir('projected')} onSort={() => toggleSort('projected')}>
+              Projected
             </Th>
             <Th className="max-sm:hidden" sorted={sortedDir('days_left')} onSort={() => toggleSort('days_left')}>
               Days left

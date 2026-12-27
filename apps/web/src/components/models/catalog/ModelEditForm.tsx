@@ -41,6 +41,8 @@ import {
   Waypoints,
 } from 'lucide-react';
 import { ApiError, getOpsSettings, getProviderCredentials, testCandidateModel, updateModel } from '../../../api/client';
+import { Link, useRouter, type RouterValue } from '../../../router';
+import { routeHref } from '../../../routes';
 import { useSession } from '../../../session';
 import { cn } from '../../../utils/cn';
 import {
@@ -56,6 +58,7 @@ import { Legend, SplitBar } from '../../ui/Bars';
 import { Chip } from '../../ui/Chip';
 import { colorFor } from '../../ui/colors';
 import { Dialog } from '../../ui/Dialog';
+import { linkClass } from '../../ui/Page';
 import {
   EnableModelGardenDialog,
   detectModelGardenEnablementAction,
@@ -142,6 +145,28 @@ function Field({ id, label, children }: { id: string; label: string; children: R
       </label>
       {children}
     </div>
+  );
+}
+
+function SafeRoutingDefaultsLink({ children }: { children: ReactNode }) {
+  let router: RouterValue | null = null;
+  try {
+    router = useRouter();
+  } catch {
+    router = null;
+  }
+  const to = { page: 'models' as const, view: 'routing' as const };
+  if (router) {
+    return (
+      <Link to={to} data-testid="model-downgrade-routing-link" className={linkClass}>
+        {children}
+      </Link>
+    );
+  }
+  return (
+    <a href={routeHref(to)} data-testid="model-downgrade-routing-link" className={linkClass}>
+      {children}
+    </a>
   );
 }
 
@@ -1466,6 +1491,11 @@ export function ModelEditForm({
               ))}
             </select>
           </Field>
+          <p className="mt-2 text-caption text-muted">
+            <SafeRoutingDefaultsLink>
+              Manage global defaults in Routing &amp; fallbacks →
+            </SafeRoutingDefaultsLink>
+          </p>
         </DrawerSection>
 
         <FallbackEditor

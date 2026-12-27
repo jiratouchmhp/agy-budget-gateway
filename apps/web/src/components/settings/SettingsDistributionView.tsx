@@ -354,8 +354,8 @@ function ExtensionPackageCard({
       </div>
 
       <div className="order-1 mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-        <span className="text-caption text-mid">
-          Verify what developers see when connecting their editor on Connect tools.
+        <span className="min-w-0 flex-1 text-caption text-mid">
+          Check what developers see on Connect tools.
         </span>
         <Link
           to={CONNECT_IDE_ROUTE}

@@ -151,8 +151,17 @@ export function ScopeTableCard({
             ? `Showing **${rows.length.toLocaleString('en-US')}** of ${sortedRows.length.toLocaleString('en-US')} ${names.many} matching **${depthFilter.label}**.`
             : null
       }
-      action={
-        <span className="flex flex-wrap items-center gap-2">
+      testId="adoption-breakdown-section"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-[18px] pb-3.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <SearchField
+            value={table.search}
+            onChange={table.onSearch}
+            label={`Search ${names.many}`}
+            placeholder={`Search ${names.many}…`}
+            className="w-full sm:w-56"
+          />
           {depthFilter && onClearDepthFilter ? (
             <button
               type="button"
@@ -164,25 +173,22 @@ export function ScopeTableCard({
               <X className="size-3" strokeWidth={2.25} aria-hidden="true" />
             </button>
           ) : null}
-          <SearchField value={table.search} onChange={table.onSearch} label={`Search ${names.many}`} placeholder={`Search ${names.many}`} className="w-36" />
-          <select
-            aria-label={`Sort ${names.many}`}
-            data-testid="adoption-scope-sort"
-            value={table.sort}
-            onChange={(e) => table.onSort(e.target.value as ChildTableSort)}
-            className="ledger-input !w-auto"
-          >
-            <option value="spend_desc">Highest spend</option>
-            {grouped ? <option value="adoption_desc">Adoption rate</option> : null}
-            {grouped ? <option value="spend_per_active_desc">Spend per active user</option> : null}
-            <option value="requests_desc">Most requests</option>
-            <option value="tokens_desc">Most tokens</option>
-            <option value="name_asc">Name (A–Z)</option>
-          </select>
-        </span>
-      }
-      testId="adoption-breakdown-section"
-    >
+        </div>
+        <select
+          aria-label={`Sort ${names.many}`}
+          data-testid="adoption-scope-sort"
+          value={table.sort}
+          onChange={(e) => table.onSort(e.target.value as ChildTableSort)}
+          className="ledger-input !w-auto shrink-0"
+        >
+          <option value="spend_desc">Highest spend</option>
+          {grouped ? <option value="adoption_desc">Adoption rate</option> : null}
+          {grouped ? <option value="spend_per_active_desc">Spend per active user</option> : null}
+          <option value="requests_desc">Most requests</option>
+          <option value="tokens_desc">Most tokens</option>
+          <option value="name_asc">Name (A–Z)</option>
+        </select>
+      </div>
       {rows.length === 0 ? (
         <EmptyArt
           size="sm"

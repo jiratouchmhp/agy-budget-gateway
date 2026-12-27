@@ -372,7 +372,7 @@ describe('MyEfficiencyCard cache-hit trend and attribution', () => {
     expect(html).toContain('portal-efficiency-card');
     expect(html).toContain('data-viz="TrendChart"');
     expect(html).toContain('data-viz="bar-list"');
-    expect(html).toContain('Repositories and workflows');
+    expect(html).toContain('Work attribution');
     expect(html).toContain('acme/platform-api');
     expect(html).toContain('portal-attr-tab-repos');
     expect(html).toContain('portal-attr-tab-workflows');

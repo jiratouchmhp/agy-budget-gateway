@@ -65,11 +65,11 @@ function Permission({ level, label }: { level: PermissionLevel; label: string })
 
 function Fact({ icon, label, value }: { icon: LucideIcon; label: string; value: string }) {
   return (
-    <div className="flex min-w-0 items-center gap-2.5">
+    <div className="flex min-w-0 items-center gap-2">
       <IconTile icon={icon} size="sm" />
       <div className="min-w-0">
-        <dt className="text-caption text-muted">{label}</dt>
-        <dd className="text-small font-semibold text-ink">{value}</dd>
+        <dt className="truncate text-caption text-muted">{label}</dt>
+        <dd className="truncate text-small font-semibold text-ink">{value}</dd>
       </div>
     </div>
   );
@@ -98,7 +98,10 @@ function RoleCard({
       finding={ROLE_SCOPES[entry.role] ?? plainText(entry.scope)}
       info={ROLE_SUMMARIES[entry.role] ?? plainText(entry.summary)}
       action={mine ? <Chip tone="blue">Your role</Chip> : undefined}
-      className={mine ? 'border-plot/45' : undefined}
+      className={cn(
+        'sm:[&>div:first-child]:flex-nowrap sm:[&>div:first-child>div:first-child]:basis-0 sm:[&>div:first-child>div:last-child]:shrink-0',
+        mine && 'border-plot/45',
+      )}
     >
       <div className="flex min-h-[34px] items-center justify-between gap-3">
         <span data-testid={`role-count-${entry.role}`} className="font-mono-tabular text-lead font-semibold">
@@ -190,8 +193,8 @@ export function AccessRolesView() {
     <div className="space-y-[18px]" data-testid="roles-permissions-page">
       <Grid>
         <Card span={12} label="Role provisioning posture" testId="roles-posture-strip">
-          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
-            <dl className="flex flex-1 flex-wrap gap-x-6 gap-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 lg:flex-nowrap">
+            <dl className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-3 lg:flex-nowrap xl:gap-x-6">
               <Fact icon={KeyRound} label={describeSignIn(data.authPosture)} value={formatIdpProviderLabel(data.activeProvider)} />
               <Fact icon={UserCog} label="Roles" value={managedHere ? 'Managed in console' : 'Identity provider groups'} />
               <Fact
@@ -201,7 +204,7 @@ export function AccessRolesView() {
               />
               <Fact icon={ShieldCheck} label="Scope" value={data.scopeLabel} />
             </dl>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               {canOpenPeople ? (
                 <Link to={{ page: 'people' }} data-testid="btn-roles-open-people" className="ledger-btn-secondary">
                   <Users className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />

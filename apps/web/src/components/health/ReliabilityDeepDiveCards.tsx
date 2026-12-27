@@ -367,16 +367,18 @@ export function GatewayLatencyStackCard({
       span={6}
       wide
       icon={Activity}
-      title={`Gateway latency stack${where}`}
+      title={`Gateway latency${where}`}
       finding={!error ? finding : null}
       info={`Breaks typical request duration into budget check, prompt protection, first response, and upstream generation over ${windowLabel}. Switch to Response spread to inspect typical, slowest 5%, and slowest 1% tails.`}
       testId="health-latency-stack-card"
+      className="sm:[&>div:first-child]:flex-nowrap sm:[&>div:first-child>div:first-child]:basis-0 sm:[&>div:first-child>div:last-child]:shrink-0"
       action={
         <Segmented
           label="Gateway latency view"
           testId="health-latency-mode-toggle"
           value={effectiveMode}
           onChange={setMode}
+          className="[&_button]:px-2.5"
           options={[
             { id: 'stack', label: 'Latency stack' },
             { id: 'percentiles', label: 'Response spread' },

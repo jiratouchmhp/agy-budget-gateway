@@ -51,7 +51,7 @@ function Trend({ person, trends, failed }: { person: DirectoryPerson; trends: Tr
   const values = trends?.byPerson.get(person.userId);
   if (values?.some((v) => v > 0)) {
     return (
-      <span className="block w-[84px]">
+      <span className="block w-[68px]">
         <Sparkline values={values} color={colorFor('unit', person.buId)} label={`${person.displayName}, spend per day this month`} />
       </span>
     );
@@ -59,7 +59,7 @@ function Trend({ person, trends, failed }: { person: DirectoryPerson; trends: Tr
   if (values || failed || person.monthlySpendUsd <= 0) {
     return <span className="text-caption text-muted">{failed && person.monthlySpendUsd > 0 ? 'Not loaded' : 'No spend'}</span>;
   }
-  return <Skeleton className="h-7 w-[84px]" />;
+  return <Skeleton className="h-7 w-[68px]" />;
 }
 
 const STATUS_CHIPS: Record<BudgetStatus, { tone: Tone; icon?: LucideIcon; label: string }> = {
@@ -189,14 +189,14 @@ export function PeopleTable({
       testId="people-directory"
       footer={footer}
       className={cn(
-        '[&_td]:px-2.5! [&_th]:px-2.5! [&_table]:min-w-[350px]',
-        hideTeamColumn ? 'sm:[&_table]:min-w-[680px]' : 'sm:[&_table]:min-w-[860px]',
+        '[&_td]:px-1.5! [&_th]:px-1.5! min-[1400px]:[&_td]:px-2! min-[1400px]:[&_th]:px-2! [&_table]:min-w-[350px]',
+        hideTeamColumn ? 'sm:[&_table]:min-w-[660px]' : 'sm:[&_table]:min-w-[780px]',
       )}
     >
       <thead>
         <tr>
           {selection ? (
-            <Th className="w-9 pl-4!">
+            <Th className="w-8 pl-3.5!">
               <input
                 type="checkbox"
                 aria-label="Select everyone on this page"
@@ -218,11 +218,11 @@ export function PeopleTable({
           <Th align="right" className={WIDE_ONLY} {...sortable('spend_desc', 'desc')}>
             Spend
           </Th>
-          <Th className="w-[16%] min-w-[168px]" {...sortable('utilization_desc', 'desc')}>
+          <Th className="w-[15%] min-w-[144px]" {...sortable('utilization_desc', 'desc')}>
             Personal cap
           </Th>
           <Th className={NOT_PHONE}>Status</Th>
-          <Th>
+          <Th className="pr-3.5!">
             <span className="sr-only">Actions</span>
           </Th>
         </tr>
@@ -244,7 +244,7 @@ export function PeopleTable({
           return (
             <tr key={p.userId} data-testid={`people-row-${p.userId}`} data-selected={selected || undefined}>
               {selection ? (
-                <td className="pl-4!">
+                <td className="pl-3.5!">
                   <input
                     type="checkbox"
                     aria-label={`Select ${p.displayName}`}
@@ -258,15 +258,16 @@ export function PeopleTable({
                 </td>
               ) : null}
               <td>
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2">
                   <Face name={p.displayName} />
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-nowrap items-center gap-1.5">
                       <a
                         href={routeHref({ page: 'costs', params: { scopeType: 'user', scopeId: p.userId } })}
                         data-testid={`people-inspect-link-${p.userId}`}
+                        title={p.displayName}
                         onClick={(e) => openPersonDeepDive(e, p)}
-                        className="font-semibold text-ink underline-offset-2 transition-colors hover:text-plot hover:underline"
+                        className="max-w-[140px] truncate font-semibold text-ink underline-offset-2 transition-colors hover:text-plot hover:underline"
                       >
                         {p.displayName}
                       </a>
@@ -275,12 +276,13 @@ export function PeopleTable({
                           tone={postureMeta.tone}
                           icon={postureMeta.icon}
                           title={postureMeta.title}
+                          className="shrink-0"
                         >
                           {postureMeta.label}
                         </Chip>
                       ) : null}
                     </div>
-                    <p title={p.email} className="max-w-[150px] truncate text-caption text-muted">
+                    <p title={p.email} className="max-w-[180px] truncate text-caption text-muted">
                       {p.email}
                     </p>
                     {!hideTeamColumn ? (
@@ -294,30 +296,32 @@ export function PeopleTable({
               </td>
               {hideTeamColumn ? null : (
                 <td className={NOT_PHONE}>
-                  <p title={p.teamName} className="flex max-w-[190px] items-center gap-2 text-ink">
+                  <p title={p.teamName} className="flex max-w-[155px] items-center gap-2 text-ink min-[1400px]:max-w-[175px]">
                     <span aria-hidden="true" style={{ background: colorFor('unit', p.buId) }} className="size-2 shrink-0 rounded-[3px]" />
                     <span className="truncate">{p.teamName}</span>
                   </p>
-                  <p title={p.buName} className="max-w-[190px] truncate pl-4 text-caption text-muted">
+                  <p title={p.buName} className="max-w-[155px] truncate pl-4 text-caption text-muted min-[1400px]:max-w-[175px]">
                     {p.buName}
                     <span className={cn('block', NARROW_ONLY)}>{formatRoleLabel(p.role)}</span>
                   </p>
                 </td>
               )}
-              <td className={cn('text-mid', WIDE_ONLY)}>{formatRoleLabel(p.role)}</td>
+              <td className={cn('whitespace-nowrap text-mid', WIDE_ONLY)}>{formatRoleLabel(p.role)}</td>
               <td className={NOT_PHONE}>
                 <Trend person={p} trends={trends} failed={failed} />
               </td>
-              <td className={cn('text-right', WIDE_ONLY)}>{spend}</td>
+              <td className={cn('text-right whitespace-nowrap', WIDE_ONLY)}>{spend}</td>
               <td>
-                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-caption whitespace-nowrap text-muted">
-                  <span>
+                <div className="mb-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-muted">
+                  <span className="whitespace-nowrap">
                     <span className={NARROW_ONLY}>{spend} · </span>
                     {uncapped ? 'Uncapped' : `${formatPercentWhole(usedPercent(p))} of ${formatCapMoney(p.effectiveLimitUsd)}`}
-                    {p.dailyLimitUsd !== null && p.dailyLimitUsd !== undefined
-                      ? ` · ${formatCapMoney(p.dailyLimitUsd)}/d`
-                      : ''}
                   </span>
+                  {p.dailyLimitUsd !== null && p.dailyLimitUsd !== undefined ? (
+                    <span className="whitespace-nowrap font-mono-tabular">
+                      {formatCapMoney(p.dailyLimitUsd)}/d
+                    </span>
+                  ) : null}
                   <span
                     data-testid={`people-allowance-badge-${p.userId}`}
                     title={
@@ -326,7 +330,7 @@ export function PeopleTable({
                         : 'Inherits company, unit, or team default allowance'
                     }
                     className={cn(
-                      'inline-flex h-[18px] items-center rounded-full border px-1.5 text-caption font-medium',
+                      'inline-flex h-[18px] shrink-0 items-center rounded-full border px-1.5 text-caption font-medium',
                       p.policy.allowanceSource === 'custom'
                         ? 'border-status-alert-border bg-warn-soft text-warn'
                         : 'border-line bg-well text-mid',
@@ -344,10 +348,10 @@ export function PeopleTable({
               <td className={NOT_PHONE}>
                 <PersonStatus person={p} capUsageByScopeId={capUsageByScopeId} />
               </td>
-              <td className="pr-4! text-right whitespace-nowrap">
+              <td className="pr-3.5! text-right whitespace-nowrap">
                 <div className="inline-flex items-center justify-end gap-1">
                   {onEditCap ? (
-                    <button type="button" data-testid={`btn-edit-user-cap-${p.userId}`} aria-label={`Edit cap for ${p.displayName}`} onClick={onEditCap} className="ledger-btn-secondary ledger-btn-sm">
+                    <button type="button" data-testid={`btn-edit-user-cap-${p.userId}`} aria-label={`Edit cap for ${p.displayName}`} onClick={onEditCap} className="ledger-btn-secondary ledger-btn-sm px-2!">
                       Edit cap
                     </button>
                   ) : null}

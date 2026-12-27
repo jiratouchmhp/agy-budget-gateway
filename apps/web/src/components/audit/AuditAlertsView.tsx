@@ -623,7 +623,8 @@ export function AuditAlertsView({ models }: { models: readonly ModelCatalogEntry
             value={q}
             onChange={(next) => filters.set({ q: next || undefined })}
             label="Search alerts by scope, user, or model"
-            placeholder="Search team, user, model…"
+            placeholder="Search alerts…"
+            className="sm:max-w-[172px]"
           />
           <FilterSelect
             label="Filter by alert type"

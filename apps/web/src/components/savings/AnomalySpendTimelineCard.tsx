@@ -117,7 +117,14 @@ export function AnomalySpendTimelineCard({
     }
 
     const measure = () => {
-      const svg = wrap.querySelector('[data-viz="TrendChart"] svg');
+      const svgs = Array.from(
+        wrap.querySelectorAll<SVGSVGElement>('[data-viz="TrendChart"] svg[viewBox]'),
+      );
+      const svg = svgs.find((el) => {
+        if (el.closest('button')) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 100 && rect.height > 100;
+      });
       const plot = svg?.parentElement;
       if (!svg || !plot) {
         setGeom(null);
@@ -127,7 +134,7 @@ export function AnomalySpendTimelineCard({
       const plotRect = plot.getBoundingClientRect();
       const width = Math.floor(plot.clientWidth);
       const height = Math.floor(plot.clientHeight) || CHART_HEIGHT;
-      if (width <= 0) {
+      if (width <= 100 || height <= 100) {
         setGeom(null);
         return;
       }

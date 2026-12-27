@@ -19,7 +19,6 @@ import {
   buildModelLatencyItems,
   buildModelMigrationSeries,
 } from '../../models/catalog/ModelDeepDiveSection';
-import { ModelTopologyCard, buildModelTopologyRows } from '../../models/catalog/ModelTopologyCard';
 import type { ModelUsage, UsageByModel } from '../../models/catalog/useModelCatalog';
 import {
   ReliabilityBreakdownCard,
@@ -443,7 +442,7 @@ const SAMPLE_PERIOD: SelectedPeriod = {
   label: 'Last 7 days',
 };
 
-describe('ModelsPage deep-dive analytics & routing topology', () => {
+describe('ModelsPage deep-dive analytics (single source of truth without duplicate routing topology)', () => {
   it('builds horizontal latency items for both total latency and first-response metrics', () => {
     const totalItems = buildModelLatencyItems(SAMPLE_RELIABILITY.byModel, 'total');
     expect(totalItems.map((i) => i.id)).toEqual([
@@ -488,25 +487,7 @@ describe('ModelsPage deep-dive analytics & routing topology', () => {
     expect(migration.biggestShift!.toPct).toBeGreaterThan(migration.biggestShift!.fromPct);
   });
 
-  it('maps active frontier/pro models to downgrade targets with cost savings and failover chains', () => {
-    const rows = buildModelTopologyRows(SAMPLE_MODELS, SAMPLE_USAGE);
-    // Excludes disabled legacy model and unrouted flash model
-    expect(rows.map((r) => r.model.modelId)).toEqual([
-      'claude-opus-4',
-      'gemini-2.5-pro',
-      'claude-sonnet-4',
-    ]);
-    const proRow = rows.find((r) => r.model.modelId === 'gemini-2.5-pro')!;
-    expect(proRow.downgrade?.modelId).toBe('gemini-2.5-flash');
-    expect(proRow.downgrade?.savingsPct).toBe(94);
-    expect(proRow.fallbacks.map((f) => f.modelId)).toEqual(['claude-sonnet-4', 'gemini-2.5-flash']);
-
-    const uncovered = rows.find((r) => r.model.modelId === 'claude-sonnet-4')!;
-    expect(uncovered.downgrade).toBeNull();
-    expect(uncovered.fallbacks).toHaveLength(0);
-  });
-
-  it('renders ModelDeepDiveSection and ModelTopologyCard cleanly with all pure-SVG charts and respects RBAC', () => {
+  it('renders ModelDeepDiveSection charts without duplicate ModelTopologyCard and returns empty markup for developers', () => {
     const names = new Map(SAMPLE_MODELS.map((m) => [m.modelId, m.displayName]));
     const adminHtml = renderToStaticMarkup(
       createElement(
@@ -533,12 +514,10 @@ describe('ModelsPage deep-dive analytics & routing topology', () => {
     expect(adminHtml).toContain('data-testid="model-spend-migration-card"');
     expect(adminHtml).toContain('data-viz="StackedAreaChart"');
     expect(adminHtml).toContain('% share');
-    expect(adminHtml).toContain('data-testid="model-topology-card"');
-    expect(adminHtml).toContain('At 90% cap');
-    expect(adminHtml).toContain('−94% cost');
-    expect(adminHtml).toContain('data-testid="topology-target-gemini-2.5-flash"');
+    // Routing topology belongs solely to Models -> Routing & fallbacks (/models/routing)
+    expect(adminHtml).not.toContain('data-testid="model-topology-card"');
 
-    // Developer role must never mount org analytics cards (preventing 403 storms)
+    // Developer role returns null cleanly (no empty wrapper, no org analytics 403 storms, no topology card)
     const devHtml = renderToStaticMarkup(
       createElement(
         SessionContext.Provider,
@@ -553,19 +532,11 @@ describe('ModelsPage deep-dive analytics & routing topology', () => {
         }),
       ),
     );
+    expect(devHtml).toBe('');
+    expect(devHtml).not.toContain('data-testid="models-deep-dive-section"');
     expect(devHtml).not.toContain('data-testid="model-latency-comparison-card"');
     expect(devHtml).not.toContain('data-testid="model-spend-migration-card"');
-    expect(devHtml).toContain('data-testid="model-topology-card"');
-
-    // Standalone topology card renders cleanly for empty models
-    const emptyTopology = renderToStaticMarkup(
-      createElement(ModelTopologyCard, {
-        models: [],
-        usage: null,
-        onOpenModel: noop,
-      }),
-    );
-    expect(emptyTopology).toContain('No active routing paths');
+    expect(devHtml).not.toContain('data-testid="model-topology-card"');
   });
 });
 
@@ -684,7 +655,6 @@ describe('Track 2 typography, copy, color, and hygiene guardrails', () => {
     'apps/web/src/components/models/ModelCatalog.tsx',
     'apps/web/src/components/models/catalog/useModelCatalog.ts',
     'apps/web/src/components/models/catalog/CatalogCharts.tsx',
-    'apps/web/src/components/models/catalog/ModelTopologyCard.tsx',
     'apps/web/src/components/models/catalog/ModelDeepDiveSection.tsx',
     'apps/web/src/pages/SystemHealthPage.tsx',
     'apps/web/src/components/health/ReliabilityDeepDiveCards.tsx',

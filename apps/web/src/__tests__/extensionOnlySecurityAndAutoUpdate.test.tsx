@@ -415,7 +415,8 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
       makeSettings({ allowPhase1StaticKeys: true }),
       { allowPhase1StaticKeys: true, activePhase1KeyCount: 3 },
     );
-    expect(activeLegacyHtml).toContain('Legacy static keys active');
+    expect(activeLegacyHtml).toContain('Legacy static keys');
+    expect(activeLegacyHtml).toContain('Action needed');
     expect(activeLegacyHtml).toContain('btn-revoke-phase1-keys');
     expect(activeLegacyHtml).toContain('Revoke all &amp; disable permanently');
     expect(activeLegacyHtml).not.toContain('ops-allow-phase1-toggle');

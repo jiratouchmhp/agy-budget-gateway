@@ -367,7 +367,8 @@ export function DeepDiveAttributionSection({
           <Table
             bare
             label={dimension === 'repo' ? 'Spend by repository' : 'Spend by project'}
-            minWidth={980}
+            minWidth={840}
+            className="[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
             footer={
               totalRows > pageSize || page > 1 ? (
                 <PaginationBar
@@ -387,20 +388,22 @@ export function DeepDiveAttributionSection({
                 <Th sorted={sortBy === 'label' ? 'asc' : null} onSort={() => onSortBy('label')}>
                   {dimension === 'repo' ? 'Repository' : 'Project'}
                 </Th>
-                <Th>Trend</Th>
-                <Th className="w-[17%]">Share</Th>
+                <Th className="max-[1379px]:hidden">Trend</Th>
+                <Th className="w-[14%] min-w-[110px]">Share</Th>
                 <Th align="right" sorted={sortBy === 'totalUsd' ? 'desc' : null} onSort={() => onSortBy('totalUsd')}>
                   Spend
                 </Th>
                 <Th align="right" sorted={sortBy === 'totalTokens' ? 'desc' : null} onSort={() => onSortBy('totalTokens')}>
                   Tokens
                 </Th>
-                <Th align="right" sorted={sortBy === 'cacheHitRatePct' ? 'desc' : null} onSort={() => onSortBy('cacheHitRatePct')}>
-                  Cache hit rate
+                <Th align="right" title="Cache hit rate" sorted={sortBy === 'cacheHitRatePct' ? 'desc' : null} onSort={() => onSortBy('cacheHitRatePct')}>
+                  Cache hit
                 </Th>
-                <Th align="right">Blocked / error %</Th>
-                <Th align="right" sorted={sortBy === 'activeUsersCount' ? 'desc' : null} onSort={() => onSortBy('activeUsersCount')}>
-                  Active users
+                <Th align="right" title="Blocked or error percentage">
+                  Blocked %
+                </Th>
+                <Th align="right" title="Active users" sorted={sortBy === 'activeUsersCount' ? 'desc' : null} onSort={() => onSortBy('activeUsersCount')}>
+                  Users
                 </Th>
                 <Th>Top model</Th>
               </tr>
@@ -441,7 +444,7 @@ export function DeepDiveAttributionSection({
                         <div className="flex items-center gap-2">
                           <span
                             className={cn(
-                              'max-w-[210px] truncate font-code font-medium',
+                              'max-w-[165px] truncate font-code font-medium min-[1400px]:max-w-[210px]',
                               selectable ? 'text-plot' : 'text-mid',
                             )}
                             title={row.label}
@@ -451,13 +454,15 @@ export function DeepDiveAttributionSection({
                           {isSelected ? <Chip tone="blue">Filtered</Chip> : null}
                         </div>
                         {row.topTeamName ? (
-                          <p className="text-caption text-muted">{row.topTeamName}</p>
+                          <p title={row.topTeamName} className="max-w-[165px] truncate text-caption text-muted min-[1400px]:max-w-[210px]">
+                            {row.topTeamName}
+                          </p>
                         ) : null}
                       </div>
                     </td>
-                    <td>
+                    <td className="max-[1379px]:hidden">
                       {spark && spark.some((v) => v > 0) ? (
-                        <div className="w-[84px]">
+                        <div className="w-[76px]">
                           <Sparkline
                             values={spark}
                             label={`Daily spend trend for ${row.label}`}
@@ -499,8 +504,8 @@ export function DeepDiveAttributionSection({
                     <td>
                       {row.topModel && topModelLabel ? (
                         <div className="flex items-center gap-2">
-                          <VendorMark provider={inferVendorFromModel(row.topModel)} size={22} />
-                          <span className="max-w-[140px] truncate text-ink" title={topModelLabel}>
+                          <VendorMark provider={inferVendorFromModel(row.topModel)} size={20} />
+                          <span className="max-w-[132px] truncate text-ink min-[1400px]:max-w-[155px]" title={topModelLabel}>
                             {topModelLabel}
                           </span>
                         </div>

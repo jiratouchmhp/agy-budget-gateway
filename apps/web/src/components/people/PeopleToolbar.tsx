@@ -9,7 +9,7 @@ import { formatMoney } from '../viz';
 import { ROLE_OPTIONS, SORT_OPTIONS, STATUS_OPTIONS, describeSpendRange, type PeopleFilters } from './peopleFilters';
 
 const selectClass =
-  'h-10 rounded-[10px] border border-line bg-card px-2.5 text-small font-medium text-ink shadow-[var(--elevation-button)] transition-colors hover:border-line-strong sm:h-9';
+  'h-10 rounded-[10px] border border-line bg-card px-2 text-small font-medium text-ink shadow-[var(--elevation-button)] transition-colors hover:border-line-strong sm:h-9';
 
 function FilterSelect({
   label,
@@ -75,7 +75,7 @@ export function PeopleToolbar({
   const everyone = data?.facets.total;
   return (
     <div className="space-y-3 px-4 py-3.5">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
         <SearchBox
           id="people-search-input"
           testId="people-search-input"
@@ -83,17 +83,17 @@ export function PeopleToolbar({
           placeholder={everyone && everyone > 1 ? `Search ${everyone.toLocaleString('en-US')} people` : 'Search people'}
           value={filters.q}
           onChange={(q) => set({ q: q || undefined })}
-          className="sm:max-w-52"
+          className="sm:w-44 min-[1400px]:w-52"
         />
         {units.length > 0 ? (
           <FilterSelect
             label="Filter by business unit"
             testId="people-unit-filter"
-            all="All business units"
+            all="All units"
             value={unitId}
             options={units}
             onChange={(id) => set(id ? { scopeType: 'bu', scopeId: id } : { scopeType: undefined, scopeId: undefined })}
-            className="max-w-[152px]"
+            className="max-w-[134px]"
           />
         ) : null}
         {teams.length > 0 ? (
@@ -106,10 +106,10 @@ export function PeopleToolbar({
             onChange={(id) =>
               set(id ? { scopeType: 'team', scopeId: id } : unitId && !fixedUnit ? { scopeType: 'bu', scopeId: unitId } : { scopeType: undefined, scopeId: undefined })
             }
-            className="max-w-[124px]"
+            className="max-w-[116px]"
           />
         ) : null}
-        <FilterSelect id="people-role-filter" testId="people-role-filter" label="Filter by role" all="All roles" value={filters.role} options={ROLE_OPTIONS} onChange={(role) => set({ role: (role as UserRole) || undefined })} className="max-w-[110px]" />
+        <FilterSelect id="people-role-filter" testId="people-role-filter" label="Filter by role" all="All roles" value={filters.role} options={ROLE_OPTIONS} onChange={(role) => set({ role: (role as UserRole) || undefined })} className="max-w-[104px]" />
         <FilterSelect
           id="people-status-filter"
           testId="people-status-filter"
@@ -118,9 +118,9 @@ export function PeopleToolbar({
           value={filters.status === 'all' ? '' : filters.status}
           options={STATUS_OPTIONS}
           onChange={(status) => set({ status: status || undefined })}
-          className="max-w-[118px]"
+          className="max-w-[116px]"
         />
-        <div className="flex items-center gap-2 sm:ml-auto">{actions}</div>
+        <div className="flex items-center gap-1.5 sm:ml-auto">{actions}</div>
       </div>
 
       <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-2 text-small text-mid">

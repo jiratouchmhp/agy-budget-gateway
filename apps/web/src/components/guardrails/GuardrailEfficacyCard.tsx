@@ -304,14 +304,16 @@ export function GuardrailEfficacyCard({
         <div className="space-y-5">
           {/* 4-KPI efficacy summary strip */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-xl border border-line bg-paper/60 px-4 py-3" data-testid="efficacy-kpi-downgrades">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-caption font-medium text-mid">
-                  <ArrowRightLeft className="size-3.5 text-hot" strokeWidth={1.75} aria-hidden="true" />
-                  Downgrades preventing stops
+            <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-3" data-testid="efficacy-kpi-downgrades">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium whitespace-nowrap text-mid">
+                  <ArrowRightLeft className="size-3.5 shrink-0 text-hot" strokeWidth={1.75} aria-hidden="true" />
+                  Downgrades
                 </span>
                 {preventPct !== null ? (
-                  <Chip tone={preventPct >= 60 ? 'good' : 'warn'}>{preventPct}% saved</Chip>
+                  <Chip tone={preventPct >= 60 ? 'good' : 'warn'} className="shrink-0 whitespace-nowrap">
+                    {preventPct}% saved
+                  </Chip>
                 ) : null}
               </div>
               <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
@@ -324,13 +326,13 @@ export function GuardrailEfficacyCard({
               </p>
             </div>
 
-            <div className="rounded-xl border border-line bg-paper/60 px-4 py-3" data-testid="efficacy-kpi-blocks">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-caption font-medium text-mid">
-                  <OctagonX className="size-3.5 text-bad" strokeWidth={1.75} aria-hidden="true" />
-                  Hard-stopped requests
+            <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-3" data-testid="efficacy-kpi-blocks">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium whitespace-nowrap text-mid">
+                  <OctagonX className="size-3.5 shrink-0 text-bad" strokeWidth={1.75} aria-hidden="true" />
+                  Hard stops
                 </span>
-                <Chip tone={gov.summary.blockCount > 0 ? 'bad' : 'good'}>
+                <Chip tone={gov.summary.blockCount > 0 ? 'bad' : 'good'} className="shrink-0 whitespace-nowrap">
                   {gov.summary.blockRatePct.toFixed(1)}%
                 </Chip>
               </div>
@@ -344,18 +346,22 @@ export function GuardrailEfficacyCard({
               </p>
             </div>
 
-            <div className="rounded-xl border border-line bg-paper/60 px-4 py-3" data-testid="efficacy-kpi-armor">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-caption font-medium text-mid">
-                  <ShieldCheck className="size-3.5 text-plot" strokeWidth={1.75} aria-hidden="true" />
-                  Model Armor screening
+            <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-3" data-testid="efficacy-kpi-armor">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium whitespace-nowrap text-mid">
+                  <ShieldCheck className="size-3.5 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                  Prompt checks
                 </span>
                 {protectionOff ? (
-                  <Chip tone="bad">Off</Chip>
+                  <Chip tone="bad" className="shrink-0 whitespace-nowrap">
+                    Off
+                  </Chip>
                 ) : !canViewFindings ? (
-                  <Chip tone="plain">Restricted</Chip>
+                  <Chip tone="plain" className="shrink-0 whitespace-nowrap">
+                    Restricted
+                  </Chip>
                 ) : (
-                  <Chip tone={armor.blockedCount > 0 ? 'warn' : 'good'}>
+                  <Chip tone={armor.blockedCount > 0 ? 'warn' : 'good'} className="shrink-0 whitespace-nowrap">
                     {armor.caughtPct.toFixed(1)}% flagged
                   </Chip>
                 )}
@@ -374,13 +380,13 @@ export function GuardrailEfficacyCard({
               </p>
             </div>
 
-            <div className="rounded-xl border border-line bg-paper/60 px-4 py-3" data-testid="efficacy-kpi-tools">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-caption font-medium text-mid">
-                  <Wrench className="size-3.5 text-mid" strokeWidth={1.75} aria-hidden="true" />
-                  Blocked tools &amp; MCP
+            <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-3" data-testid="efficacy-kpi-tools">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium whitespace-nowrap text-mid">
+                  <Wrench className="size-3.5 shrink-0 text-mid" strokeWidth={1.75} aria-hidden="true" />
+                  Blocked tools
                 </span>
-                <Chip tone={deniedTools.deniedToolCalls > 0 ? 'hot' : 'good'}>
+                <Chip tone={deniedTools.deniedToolCalls > 0 ? 'hot' : 'good'} className="shrink-0 whitespace-nowrap">
                   {deniedTools.deniedMcpServers > 0
                     ? `${deniedTools.deniedMcpServers} MCP`
                     : 'Within policy'}

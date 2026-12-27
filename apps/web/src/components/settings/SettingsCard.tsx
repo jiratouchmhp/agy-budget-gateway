@@ -12,6 +12,8 @@ import type { SettingsCardState } from './settingsStore';
 export interface Fact {
   label: ReactNode;
   value: ReactNode;
+  /** Stacks value full-width below the label for URLs, email lists, and long identifiers. */
+  stacked?: boolean;
 }
 
 /**
@@ -93,7 +95,25 @@ export function SettingsCard({
             {form}
           </div>
         ) : facts ? (
-          <FactList items={facts} className="-my-2 [&_dd]:min-w-0 [&_dt]:shrink-0" />
+          facts.some((f) => f.stacked) ? (
+            <dl className="-my-2 divide-y divide-line">
+              {facts.map((it, i) =>
+                it.stacked ? (
+                  <div key={i} className="space-y-1 py-2">
+                    <dt className="text-small text-mid">{it.label}</dt>
+                    <dd className="min-w-0 font-mono-tabular text-body font-semibold text-ink">{it.value}</dd>
+                  </div>
+                ) : (
+                  <div key={i} className="flex items-baseline justify-between gap-6 py-2">
+                    <dt className="min-w-0 shrink-0 text-small text-mid">{it.label}</dt>
+                    <dd className="min-w-0 text-right font-mono-tabular text-body font-semibold text-ink">{it.value}</dd>
+                  </div>
+                ),
+              )}
+            </dl>
+          ) : (
+            <FactList items={facts} className="-my-2 [&_dd]:min-w-0 [&_dt]:shrink-0" />
+          )
         ) : null}
         {state && active ? (
           <div className="anim-fade order-2 mt-auto space-y-3 border-t border-line pt-3.5">
@@ -192,9 +212,19 @@ export function OnOff({ on, off = 'Off' }: { on: boolean; off?: string }) {
   return <Chip tone={on ? 'good' : 'plain'}>{on ? 'On' : off}</Chip>;
 }
 
-/** An address or a table name. Long ones wrap instead of being cut. */
-export function Code({ children }: { children: string }) {
-  return <span className="font-code text-caption font-medium break-all">{children}</span>;
+/** An address or a table name. Pass `truncate` for single-line stacked URLs with a full hover tooltip. */
+export function Code({ children, truncate = false }: { children: string; truncate?: boolean }) {
+  return (
+    <span
+      title={truncate ? children : undefined}
+      className={cn(
+        'font-code text-caption font-medium',
+        truncate ? 'block truncate' : 'break-all',
+      )}
+    >
+      {children}
+    </span>
+  );
 }
 
 export interface Choice<T extends string> {

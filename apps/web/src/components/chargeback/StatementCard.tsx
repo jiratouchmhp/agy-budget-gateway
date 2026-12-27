@@ -381,7 +381,7 @@ export function StatementCard({
               value={search}
               onChange={setSearch}
               label="Search cost centers"
-              placeholder="Search cost center, business unit, or team"
+              placeholder="Search cost center or unit…"
               testId="statement-search-input"
             />
             <div className="flex items-center gap-2 text-caption text-muted">

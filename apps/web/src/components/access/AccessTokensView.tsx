@@ -256,8 +256,9 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
               id="admin-tokens-search-input"
               testId="admin-tokens-search-input"
               label="Search API tokens by name, prefix, role, or scope"
-              placeholder="Search name, prefix, role, scope"
+              placeholder="Search name, prefix, or role…"
               clearLabel="Clear token search"
+              className="w-full sm:w-72"
               value={search}
               onChange={setSearch}
             />

@@ -88,9 +88,9 @@ export function isLocalProvider(provider: IdpProvider): boolean {
 export function describeSignIn(posture: AuthPosture): string {
   switch (posture) {
     case 'idp_enforced':
-      return 'Single sign-on only';
+      return 'Single sign-on';
     case 'hybrid':
-      return 'Single sign-on and passwords';
+      return 'SSO & passwords';
     case 'standalone_local':
     default:
       return 'Passwords';

@@ -438,8 +438,9 @@ export function AuditChangesView() {
                 value={q}
                 onChange={(next) => filters.set({ q: next || undefined })}
                 label="Search admin changes by user, action, or summary"
-                placeholder="Search email or change…"
+                placeholder="Email or change…"
                 testId="audit-changes-search"
+                className="sm:max-w-[188px]"
               />
               <FilterSelect
                 label="Filter by kind of change"

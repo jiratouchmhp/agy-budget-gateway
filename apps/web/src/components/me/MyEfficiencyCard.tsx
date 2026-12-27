@@ -216,7 +216,7 @@ export function MyEfficiencyCard({
           className="flex min-w-0 flex-col border-t border-line pt-5 lg:col-span-5 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6"
         >
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-small font-semibold text-secondary-ink">{dc.attributionHeading}</h3>
+            <h3 className="text-small font-semibold whitespace-nowrap text-secondary-ink">{dc.attributionHeading}</h3>
             <Segmented
               label={dc.toggleAria}
               testId="portal-attribution-toggle"

@@ -94,7 +94,7 @@ export function GuardrailsPage() {
             />
             <BudgetSafetyCard {...card} org={org} models={models} />
             <ApprovalsCard {...card} />
-            <SpendAlertsCard {...card} />
+            <SpendAlertsCard {...card} span={modelGardenMaasOnly ? 12 : 6} />
             {!modelGardenMaasOnly ? <KeyPolicyCard {...card} /> : null}
           </>
         ) : error ? (

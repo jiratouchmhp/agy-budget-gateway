@@ -14,7 +14,13 @@ import { SaveBar, SettingRow } from './SettingRow';
 import { saveSettings, useDraft, useSave, type GuardrailCardProps } from './useGuardrailSettings';
 
 /** When somebody uses far more than usual within an hour. */
-export function SpendAlertsCard({ settings, canEdit, onSaved, onStale }: GuardrailCardProps) {
+export function SpendAlertsCard({
+  settings,
+  canEdit,
+  onSaved,
+  onStale,
+  span = 6,
+}: GuardrailCardProps & { span?: 6 | 12 }) {
   const { pushToast } = useToast();
   const { saving, run } = useSave(onStale);
   const { draft, dirty, set, discard } = useDraft(
@@ -61,27 +67,43 @@ export function SpendAlertsCard({ settings, canEdit, onSaved, onStale }: Guardra
     />
   );
 
+  const spendRow = (
+    <SettingRow
+      icon={DollarSign}
+      title="Hourly spend threshold"
+      detail="USD / hour"
+      control={canEdit ? field('ops-runaway-usd', 'Hourly spend threshold (USD)', 'usd', 1, 1) : formatDisplayCurrency(Number(draft.usd), { decimals: 0 })}
+    />
+  );
+  const requestsRow = (
+    <SettingRow
+      icon={MessagesSquare}
+      title="Hourly request threshold"
+      detail="Per hour"
+      control={canEdit ? field('ops-runaway-req', 'Hourly request threshold', 'requests', 5, 5) : draft.requests}
+    />
+  );
+
   return (
     <Card
-      span={6}
+      span={span}
       icon={Siren}
       title="Spend anomaly alerts"
       finding="Per user, per hour."
       info="Sends an alert to the Inbox without blocking requests."
       testId="spend-alerts-card"
     >
-      <SettingRow
-        icon={DollarSign}
-        title="Hourly spend threshold"
-        detail="USD / hour"
-        control={canEdit ? field('ops-runaway-usd', 'Hourly spend threshold (USD)', 'usd', 1, 1) : formatDisplayCurrency(Number(draft.usd), { decimals: 0 })}
-      />
-      <SettingRow
-        icon={MessagesSquare}
-        title="Hourly request threshold"
-        detail="Per hour"
-        control={canEdit ? field('ops-runaway-req', 'Hourly request threshold', 'requests', 5, 5) : draft.requests}
-      />
+      {span === 12 ? (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="rounded-xl border border-line bg-paper/60 px-4 py-3">{spendRow}</div>
+          <div className="rounded-xl border border-line bg-paper/60 px-4 py-3">{requestsRow}</div>
+        </div>
+      ) : (
+        <>
+          {spendRow}
+          {requestsRow}
+        </>
+      )}
       <SaveBar dirty={canEdit && dirty} saving={saving} label="Save alert thresholds" onSave={save} onDiscard={discard} />
     </Card>
   );

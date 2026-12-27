@@ -83,10 +83,15 @@ export function BurstsCard({
         <EmptyArt size="sm" scene="done" title="No hourly spend bursts" detail="No user exceeded hourly spend or request thresholds in the last 14 days." />
       ) : (
         <>
-          <Table label="Hourly spend bursts" bare minWidth={860}>
+          <Table
+            label="Hourly spend bursts"
+            bare
+            minWidth={820}
+            className="[&_td]:px-2.5! [&_th]:px-2.5! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
+          >
             <thead>
               <tr>
-                <Th>User</Th>
+                <Th className="min-w-[185px]">User</Th>
                 <Th>Timestamp</Th>
                 <Th>Trigger</Th>
                 <Th align="right">Requests</Th>
@@ -103,12 +108,16 @@ export function BurstsCard({
                 const isHighlighted = highlightedBurstKey === rowKey;
                 return (
                 <tr key={rowKey} data-burst-key={rowKey} data-selected={isHighlighted ? 'true' : undefined}>
-                  <td>
+                  <td className="min-w-[185px]">
                     <span className="flex items-center gap-2.5">
                       <Face name={b.displayName} />
                       <span className="min-w-0">
-                        <span className="block font-medium text-ink">{b.displayName}</span>
-                        <span className="block text-caption text-muted">{b.teamName}</span>
+                        <span title={b.displayName} className="block max-w-[180px] truncate font-medium text-ink">
+                          {b.displayName}
+                        </span>
+                        <span title={b.teamName} className="block max-w-[180px] truncate text-caption text-muted">
+                          {b.teamName}
+                        </span>
                       </span>
                     </span>
                   </td>
@@ -131,7 +140,7 @@ export function BurstsCard({
                     <span title={formatUsdSubtitle(b.spendUsd, 2) ?? undefined} className="font-mono-tabular font-semibold text-ink">
                       {formatMoney(b.spendUsd)}
                     </span>
-                    <span className="mt-1 block h-1.5 w-32 overflow-hidden rounded-full bg-well">
+                    <span className="mt-1 block h-1.5 w-20 overflow-hidden rounded-full bg-well">
                       <span
                         style={{ width: `${most > 0 ? Math.max(2, (100 * b.spendUsd) / most) : 0}%`, background: 'var(--hot-fill)' }}
                         className="anim-grow-x block h-full rounded-full"
@@ -139,7 +148,7 @@ export function BurstsCard({
                     </span>
                   </td>
                   <td className="text-right whitespace-nowrap">
-                    <span className="inline-flex items-center gap-3">
+                    <span className="inline-flex items-center gap-2.5">
                       {b.sampleTraceId ? (
                         <button type="button" onClick={() => setTraceId(b.sampleTraceId)} className="ledger-btn-secondary ledger-btn-sm">
                           View trace

@@ -366,14 +366,15 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
         ) : null}
 
         <Card span={12} flush label="People" className={cn('transition-opacity duration-200', loading && 'opacity-70')}>
-          <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-[18px] py-3.5">
             <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               <SearchBox
                 testId="costs-people-search"
                 label="Search people by name, email, team, or cost center"
-                placeholder="Search name, email, team…"
+                placeholder="Search people…"
                 value={search}
                 onChange={onSearch}
+                className="sm:w-44 min-[1400px]:w-52"
               />
               <FilterSelect
                 testId="costs-people-sort"
@@ -381,6 +382,7 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                 value={sortBy}
                 options={SORTS}
                 onChange={(v) => setParams({ action: v === 'spend_desc' ? undefined : v }, { replace: true })}
+                className="sm:max-w-[144px]"
               />
               <Segmented
                 label="Cap status filter"
@@ -390,7 +392,7 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                 options={CAP_STATUS_OPTIONS}
               />
             </div>
-            <p className="font-mono-tabular text-small text-mid">
+            <p className="font-mono-tabular text-small whitespace-nowrap text-mid">
               {hasClientFilter ? (
                 <>
                   <b className="font-semibold text-ink">{formatCount(effectiveTotal)}</b>{' '}
@@ -453,7 +455,8 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
             <Table
               bare
               label="Users by spend"
-              minWidth={960}
+              minWidth={840}
+              className="[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
               footer={
                 effectiveTotal > pageSize || effectivePage > 1 ? (
                   <PaginationBar
@@ -473,57 +476,64 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
             >
               <thead>
                 <tr>
-                  <Th align="right" className="w-12">
+                  <Th align="right" className="w-9">
                     #
                   </Th>
                   <Th>User</Th>
-                  <Th>Team and business unit</Th>
+                  <Th>Team</Th>
                   {trends === null ? null : <Th>Trend</Th>}
                   <Th align="right">Spend</Th>
-                  <Th className="w-[14%]">{rolling || month ? 'Monthly limit (this month)' : 'Monthly limit'}</Th>
+                  <Th>{rolling || month ? 'Monthly limit (this month)' : 'Monthly limit'}</Th>
                   <Th>Top model</Th>
-                  <Th align="right">Requests</Th>
+                  <Th align="right" className="max-[1379px]:hidden">
+                    Requests
+                  </Th>
                 </tr>
               </thead>
               <tbody>
-                {visibleItems.map((row) => (
+                {visibleItems.map((row) => {
+                  const unitDetail = [row.buName, row.costCenter].filter(Boolean).join(' · ');
+                  return (
                   <tr key={row.userId} data-testid={`costs-person-row-${row.userId}`} onClick={() => navigate(openPerson(row.userId))} className="cursor-pointer">
                     <td className="text-right font-mono-tabular text-muted">{row.rank}</td>
                     <td>
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex items-center gap-2">
                         <Face name={row.displayName} />
                         <div className="min-w-0">
                           <Link
                             to={openPerson(row.userId)}
                             onClick={(e) => e.stopPropagation()}
-                            className="inline-flex max-w-[150px] items-center gap-1 rounded font-semibold text-secondary-ink hover:text-plot hover:underline max-sm:-my-2 max-sm:min-h-10"
+                            className="inline-flex max-w-[175px] items-center gap-1 rounded font-semibold text-secondary-ink hover:text-plot hover:underline max-sm:-my-2 max-sm:min-h-10 min-[1400px]:max-w-[190px]"
                           >
                             <span className="truncate">{row.displayName}</span>
                             <ChevronRight className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
                           </Link>
-                          <p title={row.email} className="max-w-[150px] truncate text-caption text-muted">
+                          <p title={row.email} className="max-w-[175px] truncate text-caption text-muted min-[1400px]:max-w-[190px]">
                             {row.email}
                           </p>
                         </div>
                       </div>
                     </td>
                     <td>
-                      <p className="flex max-w-[155px] items-center gap-2 text-ink" title={row.teamName}>
+                      <p className="flex max-w-[170px] items-center gap-2 text-ink min-[1400px]:max-w-[185px]" title={row.teamName}>
                         <span aria-hidden="true" style={{ background: colorFor('unit', row.buId) }} className="size-2 shrink-0 rounded-[3px]" />
                         <span className="truncate">{row.teamName}</span>
                       </p>
-                      <p className="max-w-[155px] truncate pl-4 text-caption text-muted" title={[row.buName, row.costCenter].filter(Boolean).join(' · ')}>
-                        {[row.buName, row.costCenter].filter(Boolean).join(' · ')}
+                      <p className="max-w-[170px] truncate pl-4 text-caption text-muted min-[1400px]:max-w-[185px]" title={unitDetail}>
+                        {row.buName || row.costCenter}
                       </p>
                     </td>
                     {trends === null ? null : (
                       <td>
-                        <TrendCell trends={trends} id={row.userId} name={row.displayName} color={colorFor('unit', row.buId)} className="w-[84px]" />
+                        <TrendCell trends={trends} id={row.userId} name={row.displayName} color={colorFor('unit', row.buId)} className="w-[68px] min-[1400px]:w-[76px]" />
                       </td>
                     )}
                     <td className="text-right font-mono-tabular whitespace-nowrap">
                       <span className="font-semibold text-secondary-ink">{formatMoney(row.spendUsd)}</span>
                       {rolling ? <span className="block text-caption text-muted">{formatMoney(row.mtdSpendUsd)} this month</span> : null}
+                      <span className="block text-caption text-muted min-[1380px]:hidden">
+                        {formatCount(row.requestCount)} {row.requestCount === 1 ? 'req' : 'reqs'}
+                      </span>
                     </td>
                     <td>
                       <CapCell
@@ -537,9 +547,9 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                     <td>
                       {row.topModelName ? (
                         <div className="flex items-center gap-2">
-                          <VendorMark provider={inferVendorFromModel(row.topModelId)} size={24} />
+                          <VendorMark provider={inferVendorFromModel(row.topModelId)} size={22} />
                           <div className="min-w-0">
-                            <p className="max-w-[140px] truncate text-ink" title={row.topModelName}>
+                            <p className="max-w-[136px] truncate text-ink min-[1400px]:max-w-[155px]" title={row.topModelName}>
                               {row.topModelName}
                             </p>
                             {row.cacheHitRatePct > 0 ? <p className="text-caption text-muted">{formatShare(row.cacheHitRatePct)} cache hit</p> : null}
@@ -549,12 +559,13 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
                         <span className="text-muted">—</span>
                       )}
                     </td>
-                    <td className="text-right font-mono-tabular whitespace-nowrap">
+                    <td className="text-right font-mono-tabular whitespace-nowrap max-[1379px]:hidden">
                       {formatCount(row.requestCount)}
                       <span className="block text-caption text-muted">{formatTokenCount(row.totalTokens)} tokens</span>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </Table>
           )}

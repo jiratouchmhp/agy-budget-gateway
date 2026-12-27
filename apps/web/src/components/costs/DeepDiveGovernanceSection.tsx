@@ -334,20 +334,6 @@ export function DeepDiveGovernanceSection({
             : 'No requests exceeded the long-context pricing tier in this period.'
         }
         info="Many frontier models increase token rates once a prompt exceeds 128k–272k tokens. Compare request volume against surcharge cost impact across the 4 prompt-length tiers."
-        action={
-          totalTierRequests > 0 ? (
-            <Segmented
-              label="Long-context cliff metric"
-              testId="costs-deep-dive-cliff-metric"
-              value={cliffMetric}
-              onChange={setCliffMetric}
-              options={[
-                { id: 'requests', label: 'Requests' },
-                { id: 'spend', label: 'Spend & surcharge' },
-              ]}
-            />
-          ) : undefined
-        }
         testId="costs-deep-dive-long-context-card"
       >
         {promptSeries.error ? (
@@ -365,7 +351,18 @@ export function DeepDiveGovernanceSection({
             detail="4-tier prompt-length buckets (<=100k, 100k–200k, 200k–272k, >272k) appear once requests are logged."
           />
         ) : (
-          <div className="flex flex-1 flex-col gap-4">
+          <div className="flex flex-1 flex-col gap-3.5">
+            <Segmented
+              label="Long-context cliff metric"
+              testId="costs-deep-dive-cliff-metric"
+              className="self-start"
+              value={cliffMetric}
+              onChange={setCliffMetric}
+              options={[
+                { id: 'requests', label: 'Requests' },
+                { id: 'spend', label: 'Spend & surcharge' },
+              ]}
+            />
             {cliffMetric === 'requests' ? (
               <ColumnChart
                 label="Requests by prompt length tier"
@@ -447,14 +444,14 @@ export function DeepDiveGovernanceSection({
               />
             )}
 
-            <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <dl className="grid grid-cols-2 gap-2.5 2xl:grid-cols-4">
               {tiers.map((t) => (
                 <div key={t.id} className="rounded-xl bg-well/60 px-3 py-2">
-                  <dt className="text-caption text-mid">{t.label}</dt>
+                  <dt className="text-caption whitespace-nowrap text-mid">{t.label}</dt>
                   <dd className="mt-0.5 font-mono-tabular text-small font-semibold text-ink">
                     {formatCount(t.requests)}
                   </dd>
-                  <dd className="font-mono-tabular text-caption text-muted">
+                  <dd className="font-mono-tabular text-caption whitespace-nowrap text-muted">
                     {t.surchargeUsd > 0 ? `+${formatMoney(t.surchargeUsd)} surcharge` : formatMoney(t.costUsd)}
                   </dd>
                 </div>
@@ -478,8 +475,8 @@ export function DeepDiveGovernanceSection({
             value={offenderTab}
             onChange={setOffenderTab}
             options={[
-              { id: 'people', label: 'Users and teams', count: offenders.length },
-              { id: 'repos', label: 'Repositories', count: longContextRepos.length },
+              { id: 'people', label: 'Users', count: offenders.length },
+              { id: 'repos', label: 'Repos', count: longContextRepos.length },
               { id: 'sessions', label: 'Sessions', count: longContextSessions.length },
             ]}
           />
@@ -498,14 +495,23 @@ export function DeepDiveGovernanceSection({
           offenders.length === 0 ? (
             <EmptyArt size="sm" title="No >100k prompt usage in this period" />
           ) : (
-            <Table bare label="Top long-context users and teams" minWidth={640}>
+            <Table
+              bare
+              label="Top long-context users and teams"
+              minWidth={460}
+              className="[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
+            >
               <thead>
                 <tr>
-                  <Th>User and team</Th>
-                  <Th align="right">&gt;100k requests</Th>
-                  <Th align="right">Max input</Th>
+                  <Th>User</Th>
+                  <Th align="right" title="Requests over 100k input tokens">
+                    &gt;100k
+                  </Th>
+                  <Th align="right" title="Maximum input tokens">
+                    Max
+                  </Th>
                   <Th align="right">Surcharge</Th>
-                  <Th>Top model</Th>
+                  <Th className="max-[1379px]:hidden">Model</Th>
                 </tr>
               </thead>
               <tbody>
@@ -521,11 +527,14 @@ export function DeepDiveGovernanceSection({
                         <div className="flex items-center gap-2">
                           <Face name={row.displayName || row.userEmail} />
                           <div className="min-w-0">
-                            <p className="max-w-[160px] truncate font-medium text-ink" title={row.userEmail}>
+                            <p className="max-w-[195px] truncate font-medium text-ink min-[1400px]:max-w-[175px]" title={row.userEmail}>
                               {row.displayName || row.userEmail}
                             </p>
-                            <p className="max-w-[160px] truncate text-caption text-muted">
-                              {row.teamName} · {row.buName}
+                            <p
+                              title={`${row.teamName} · ${row.buName}`}
+                              className="max-w-[195px] truncate text-caption text-muted min-[1400px]:max-w-[175px]"
+                            >
+                              {row.teamName}
                             </p>
                           </div>
                         </div>
@@ -554,10 +563,10 @@ export function DeepDiveGovernanceSection({
                           of {formatMoney(row.totalUsd)}
                         </span>
                       </td>
-                      <td>
-                        <div className="flex items-center gap-2">
-                          <VendorMark provider={inferVendorFromModel(row.topModel)} size={20} />
-                          <span className="max-w-[130px] truncate text-ink" title={modelLabel}>
+                      <td className="max-[1379px]:hidden">
+                        <div className="flex items-center gap-1.5">
+                          <VendorMark provider={inferVendorFromModel(row.topModel)} size={18} />
+                          <span className="max-w-[122px] truncate text-ink" title={modelLabel}>
                             {modelLabel}
                           </span>
                         </div>
@@ -572,7 +581,12 @@ export function DeepDiveGovernanceSection({
           longContextRepos.length === 0 ? (
             <EmptyArt size="sm" title="No long-context repositories found" />
           ) : (
-            <Table bare label="Top long-context repositories" minWidth={540}>
+            <Table
+              bare
+              label="Top long-context repositories"
+              minWidth={460}
+              className="[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
+            >
               <thead>
                 <tr>
                   <Th>Repository</Th>
@@ -589,8 +603,12 @@ export function DeepDiveGovernanceSection({
                     onClick={() => onFilterRepo(repo.repoSlug)}
                     className="cursor-pointer"
                   >
-                    <td className="font-code font-medium text-plot">{repo.repoSlug}</td>
-                    <td className="text-mid">{repo.topTeam}</td>
+                    <td className="max-w-[180px] truncate font-code font-medium text-plot" title={repo.repoSlug}>
+                      {repo.repoSlug}
+                    </td>
+                    <td className="max-w-[140px] truncate text-mid" title={repo.topTeam}>
+                      {repo.topTeam}
+                    </td>
                     <td className="text-right font-mono-tabular">{formatCount(repo.sessions)}</td>
                     <td className="text-right font-mono-tabular text-mid">
                       {formatTokenCount(repo.totalInputTokens)}
@@ -606,10 +624,15 @@ export function DeepDiveGovernanceSection({
         ) : longContextSessions.length === 0 ? (
           <EmptyArt size="sm" title="No long-context sessions in this period" />
         ) : (
-          <Table bare label="Top long-context sessions" minWidth={600}>
+          <Table
+            bare
+            label="Top long-context sessions"
+            minWidth={460}
+            className="[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
+          >
             <thead>
               <tr>
-                <Th>User and repository</Th>
+                <Th>User and repo</Th>
                 <Th align="right">Turns</Th>
                 <Th align="right">Input tokens</Th>
                 <Th align="right">Spend</Th>
@@ -624,8 +647,8 @@ export function DeepDiveGovernanceSection({
                   className={s.sampleTraceId ? 'cursor-pointer' : undefined}
                 >
                   <td>
-                    <p className="font-medium text-ink">{s.displayName || s.userEmail}</p>
-                    <p className="font-code text-caption text-muted">
+                    <p className="max-w-[180px] truncate font-medium text-ink">{s.displayName || s.userEmail}</p>
+                    <p className="max-w-[180px] truncate font-code text-caption text-muted">
                       {s.repoSlug || s.teamName}
                     </p>
                   </td>
@@ -636,7 +659,7 @@ export function DeepDiveGovernanceSection({
                   <td className="text-right font-mono-tabular font-semibold text-secondary-ink">
                     {formatMoney(s.totalUsd)}
                   </td>
-                  <td className="text-right">
+                  <td className="text-right whitespace-nowrap">
                     {s.sampleTraceId ? (
                       <button
                         type="button"
@@ -644,9 +667,9 @@ export function DeepDiveGovernanceSection({
                           e.stopPropagation();
                           onOpenTrace(s.sampleTraceId!);
                         }}
-                        className="ledger-btn-secondary ledger-btn-sm"
+                        className="ledger-btn-secondary ledger-btn-sm px-2!"
                       >
-                        View trace
+                        Trace
                       </button>
                     ) : (
                       <span className="text-caption text-muted">—</span>

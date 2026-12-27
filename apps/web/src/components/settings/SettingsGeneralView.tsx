@@ -442,8 +442,16 @@ function AddressesCard() {
       title="Service URLs"
       info="The console URL is used in alert emails and budget notifications. The gateway URL is embedded in workstation configuration bundles."
       facts={[
-        { label: 'Console', value: settings.controlPlaneHost ? <Code>{settings.controlPlaneHost}</Code> : 'Not configured' },
-        { label: 'Gateway', value: settings.gatewayPublicHost ? <Code>{settings.gatewayPublicHost}</Code> : 'Not configured' },
+        {
+          label: 'Console',
+          stacked: Boolean(settings.controlPlaneHost),
+          value: settings.controlPlaneHost ? <Code truncate>{settings.controlPlaneHost}</Code> : 'Not configured',
+        },
+        {
+          label: 'Gateway',
+          stacked: Boolean(settings.gatewayPublicHost),
+          value: settings.gatewayPublicHost ? <Code truncate>{settings.gatewayPublicHost}</Code> : 'Not configured',
+        },
       ]}
       onSave={() =>
         void card.submit(() => {

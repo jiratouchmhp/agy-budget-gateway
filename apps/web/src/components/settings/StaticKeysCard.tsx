@@ -61,6 +61,7 @@ export function StaticKeysCard() {
         title="Zero static API keys"
         finding="Disabled; no static keys active."
         info="Long-lived static API keys are permanently disabled. All workstations authenticate with short-lived, device-bound tokens through the extension."
+        className="sm:[&>div:first-child]:flex-nowrap sm:[&>div:first-child>div:first-child]:basis-0 sm:[&>div:first-child>div:last-child]:shrink-0"
         action={
           <Chip tone="good" icon={ShieldCheck}>
             Retired
@@ -86,18 +87,20 @@ export function StaticKeysCard() {
       icon={ShieldAlert}
       tone="bad"
       testId="ops-workstation-auth-policy"
-      title="Legacy static keys active"
+      title="Legacy static keys"
       finding={describeStaticKeys(allowed, active)}
       info="Long-lived static keys increase credential leak risk. Revoke all active keys and permanently disable static key issuance so every laptop uses short-lived extension tokens."
-      action={<Chip tone="bad">Action needed</Chip>}
     >
       <div data-testid="ops-phase1-danger-zone" className="flex flex-1 flex-col gap-3">
         <div
           role="alert"
           className="rounded-xl border border-status-blocked-border bg-bad-soft px-3.5 py-3 text-small text-ink"
         >
-          <p className="font-semibold text-bad">Legacy static keys weaken workstation security</p>
-          <p className="mt-1 text-mid">
+          <div className="flex items-center justify-between gap-2">
+            <p className="font-semibold text-bad">Security risk</p>
+            <Chip tone="bad" className="shrink-0">Action needed</Chip>
+          </div>
+          <p className="mt-1.5 text-mid">
             {active > 0
               ? `${pluralize(active, 'active static key')} found. Revoke all keys and permanently disable static key issuance.`
               : 'Static key issuance is still enabled from a previous configuration. Disable it permanently below.'}

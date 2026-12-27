@@ -107,7 +107,7 @@ function pathSteps(sources: UsageSource[], health: ExtendedOpsHealthSummaryRespo
         id: 'log',
         icon: ScrollText,
         label: 'Request log',
-        detail: log === undefined || log === 'unconfigured' ? 'Console database' : log === 'healthy' ? 'Usage warehouse' : 'Unreachable',
+        detail: log === undefined || log === 'unconfigured' ? 'Console DB' : log === 'healthy' ? 'Warehouse' : 'Unreachable',
         state: log === 'degraded' || log === 'down' ? 'attention' : 'ok',
       },
       results.log,
@@ -123,7 +123,7 @@ function pathSteps(sources: UsageSource[], health: ExtendedOpsHealthSummaryRespo
       results.proxy,
     ),
     tested(known('direct', ArrowUpRight, 'Direct calls'), results.direct ?? results.audit),
-    known('bill', ReceiptText, 'Cloud billing export'),
+    known('bill', ReceiptText, 'Cloud billing'),
   ];
 }
 

@@ -14,15 +14,17 @@ export function SearchBox({
   value,
   onChange,
   testId,
+  className,
 }: {
   label: string;
   placeholder: string;
   value: string;
   onChange: (next: string) => void;
   testId?: string;
+  className?: string;
 }) {
   return (
-    <div className="relative w-full sm:w-60">
+    <div className={cn('relative w-full', className || 'sm:w-60')}>
       <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted" strokeWidth={1.75} aria-hidden="true" />
       <input
         type="text"
@@ -53,12 +55,14 @@ export function FilterSelect({
   options,
   onChange,
   testId,
+  className,
 }: {
   label: string;
   value: string;
   options: ReadonlyArray<{ value: string; label: string }>;
   onChange: (next: string) => void;
   testId?: string;
+  className?: string;
 }) {
   return (
     <select
@@ -66,7 +70,10 @@ export function FilterSelect({
       data-testid={testId}
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      className="h-10 max-w-full rounded-lg border border-line bg-card px-2.5 text-small text-ink shadow-[var(--elevation-button)] transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 sm:h-9 sm:max-w-[220px]"
+      className={cn(
+        'h-10 max-w-full rounded-lg border border-line bg-card px-2.5 text-small text-ink shadow-[var(--elevation-button)] transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 sm:h-9',
+        className || 'sm:max-w-[220px]',
+      )}
     >
       {options.map((o) => (
         <option key={o.value || 'all'} value={o.value}>

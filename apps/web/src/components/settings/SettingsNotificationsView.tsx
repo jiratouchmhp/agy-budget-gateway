@@ -135,13 +135,16 @@ function EmailCard() {
         },
         {
           label: 'Recipients',
+          stacked: recipients.length > 0,
           value:
             recipients.length > 0 ? (
-              <span className="flex flex-col items-end gap-0.5 text-small break-all">
+              <ul className="space-y-0.5 text-small font-medium text-ink">
                 {recipients.map((addr) => (
-                  <span key={addr}>{addr}</span>
+                  <li key={addr} title={addr} className="truncate">
+                    {addr}
+                  </li>
                 ))}
-              </span>
+              </ul>
             ) : (
               'None configured'
             ),

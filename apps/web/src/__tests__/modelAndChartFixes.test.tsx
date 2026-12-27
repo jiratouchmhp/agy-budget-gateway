@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ModelCatalogEntry, ModelGardenPreset } from '@agy/shared';
+import type { ModelCatalogEntry, ModelGardenPreset, OpsSettings } from '@agy/shared';
 import { testCandidateModel } from '../api/client';
+import { SpendAlertsCard } from '../components/guardrails/SmallCards';
 import {
   EnableModelGardenDialog,
   detectModelGardenEnablementAction,
@@ -13,11 +14,14 @@ import {
 } from '../components/models/EnableModelGardenDialog';
 import {
   ModelGardenProbeErrorBanner,
+  ModelGardenRowActions,
+  buildGardenRowMenuItems,
+  formatCompactGardenPath,
   gcpStatusBadge,
   sanitizeProbeErrorDetail,
   summarizeProbeToast,
 } from '../components/models/ModelGardenBrowser';
-import { buildEditCandidateTestPayload } from '../components/models/catalog/ModelEditForm';
+import { ModelEditForm, buildEditCandidateTestPayload } from '../components/models/catalog/ModelEditForm';
 import { ToastCard, ToastProvider } from '../components/ToastProvider';
 import {
   BubbleChart,
@@ -314,11 +318,194 @@ describe('ModelGardenBrowser & EnableModelGardenDialog honest status and 404 rem
   const rawVertex404 =
     `litellm.NotFoundError: Vertex_aiException - b'[{\\n  "error": {\\n    "code": 404,\\n    "message": "Publisher Model \`projects/acme-ai-project/locations/global/publishers/anthropic/models/claude-sonnet-5-6\` was not found or your project does not have access to it. Please ensure you have followed the instructions at https://docs.clo`;
 
-  it('uses honest API enabled status instead of Enabled in Google Cloud', () => {
-    const badge = gcpStatusBadge('enabled');
-    expect(badge.label).toBe('API enabled');
-    expect(badge.label).not.toBe('Enabled in Google Cloud');
-    expect(badge.title).toContain('Test and activate');
+  it('uses honest API enabled status and compact Ready (1P) / Needs enablement labels', () => {
+    const enabledBadge = gcpStatusBadge('enabled');
+    expect(enabledBadge.label).toBe('API enabled');
+    expect(enabledBadge.label).not.toBe('Enabled in Google Cloud');
+    expect(enabledBadge.title).toContain('Test and activate');
+
+    const ready1pBadge = gcpStatusBadge('ready_1p');
+    expect(ready1pBadge.label).toBe('Ready (1P)');
+    expect(ready1pBadge.title).toContain('First-party Google');
+
+    const needsPartnerBadge = gcpStatusBadge('needs_partner_service');
+    expect(needsPartnerBadge.label).toBe('Needs enablement');
+    expect(needsPartnerBadge.title).toContain('partner service');
+
+    expect(gcpStatusBadge('needs_data_sharing').label).toBe('Needs data sharing');
+    expect(gcpStatusBadge('needs_eula').label).toBe('Needs EULA');
+  });
+
+  it('formats compact publisher/model slugs without publishers/.../models/ prefix', () => {
+    expect(formatCompactGardenPath('anthropic', 'claude-haiku-4-5')).toBe(
+      'anthropic/claude-haiku-4-5',
+    );
+    expect(formatCompactGardenPath('google', 'gemini-4-neon')).toBe('google/gemini-4-neon');
+    expect(formatCompactGardenPath('publishers/anthropic/', 'models/claude-sonnet-4-5')).toBe(
+      'anthropic/claude-sonnet-4-5',
+    );
+  });
+
+  it('renders single-line primary CTA + overflow MenuButton on Model Garden rows without 2-row flex-col pyramids', () => {
+    const noop = () => {};
+
+    // 1. Needs GCP enablement row: amber Enable in Vertex AI primary CTA + overflow menu
+    const needsEnablePreset = makePreset({
+      modelId: 'claude-haiku-4-5',
+      displayName: 'Claude Haiku 4.5',
+      gcpEnablementStatus: 'needs_partner_service',
+    });
+    const enableRowHtml = renderToStaticMarkup(
+      createElement(ModelGardenRowActions, {
+        preset: needsEnablePreset,
+        activeEntry: null,
+        canManage: true,
+        activating: false,
+        anyActivating: false,
+        onOpenCatalog: noop,
+        onEnable: noop,
+        onQuickActivate: noop,
+        onCustomize: noop,
+      }),
+    );
+    expect(enableRowHtml).toContain('inline-flex flex-nowrap items-center justify-end');
+    expect(enableRowHtml).not.toContain('flex-col');
+    expect(enableRowHtml).toContain('data-testid="btn-enable-garden-claude-haiku-4-5"');
+    expect(enableRowHtml).toContain('Enable in Vertex AI');
+    expect(enableRowHtml).toContain('data-testid="garden-actions-claude-haiku-4-5"');
+    expect(enableRowHtml).not.toContain('data-testid="btn-quick-activate-claude-haiku-4-5"');
+
+    const enableMenu = buildGardenRowMenuItems({
+      preset: needsEnablePreset,
+      requiresEnable: true,
+      activating: false,
+      anyActivating: false,
+      onQuickActivate: noop,
+      onCustomize: noop,
+    });
+    expect(enableMenu.map((item) => item.label)).toEqual([
+      'Test and activate now',
+      'Customize before adding…',
+      'Open in Google Cloud',
+    ]);
+    expect(enableMenu.find((i) => i.id === 'open-gcp')?.href).toBe(
+      needsEnablePreset.consoleEnableUrl,
+    );
+
+    // 2. Ready (1P) row: primary blue Test and activate CTA + overflow menu
+    const readyPreset = makePreset({
+      modelId: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon',
+      provider: 'google',
+      publisher: 'google',
+      gcpEnablementStatus: 'ready_1p',
+      consoleEnableUrl: undefined,
+    });
+    const readyRowHtml = renderToStaticMarkup(
+      createElement(ModelGardenRowActions, {
+        preset: readyPreset,
+        activeEntry: null,
+        canManage: true,
+        activating: false,
+        anyActivating: false,
+        onOpenCatalog: noop,
+        onEnable: noop,
+        onQuickActivate: noop,
+        onCustomize: noop,
+      }),
+    );
+    expect(readyRowHtml).toContain('inline-flex flex-nowrap items-center justify-end');
+    expect(readyRowHtml).not.toContain('flex-col');
+    expect(readyRowHtml).toContain('data-testid="btn-quick-activate-gemini-4-neon"');
+    expect(readyRowHtml).toContain('Test and activate');
+    expect(readyRowHtml).toContain('data-testid="garden-actions-gemini-4-neon"');
+
+    const readyMenu = buildGardenRowMenuItems({
+      preset: readyPreset,
+      requiresEnable: false,
+      activating: false,
+      anyActivating: false,
+      onQuickActivate: noop,
+      onCustomize: noop,
+    });
+    expect(readyMenu.map((item) => item.label)).toEqual(['Customize before adding…']);
+
+    // 3. Active catalog row: single Open in catalog button without overflow menu
+    const activeEntry = makeActiveCatalogModel({ modelId: 'gemini-4-hydrogen' });
+    const activeRowHtml = renderToStaticMarkup(
+      createElement(ModelGardenRowActions, {
+        preset: makePreset({ modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen' }),
+        activeEntry,
+        canManage: true,
+        activating: false,
+        anyActivating: false,
+        onOpenCatalog: noop,
+        onEnable: noop,
+        onQuickActivate: noop,
+        onCustomize: noop,
+      }),
+    );
+    expect(activeRowHtml).toContain('data-testid="btn-open-catalog-gemini-4-hydrogen"');
+    expect(activeRowHtml).toContain('Open in catalog');
+    expect(activeRowHtml).not.toContain('garden-actions-');
+  });
+
+  it('links Budget downgrade in ModelEditForm to Routing & fallbacks and expands SpendAlertsCard to 2-column grid when span=12', () => {
+    const model = makeActiveCatalogModel();
+    const fakeSession = {
+      capabilities: {
+        gcpProjectId: 'acme-ai-project',
+        canEnableModelGardenModels: true,
+        modelGardenMaasOnly: true,
+      },
+    } as unknown as Session;
+
+    const editHtml = renderToStaticMarkup(
+      createElement(
+        ToastProvider,
+        null,
+        createElement(
+          SessionContext.Provider,
+          { value: fakeSession },
+          createElement(ModelEditForm, {
+            model,
+            models: [model],
+            globalDowngradeModelId: null,
+            globalFallbackModelIds: [],
+            onSaving: () => {},
+            onSaved: async () => {},
+            onDelete: () => {},
+          }),
+        ),
+      ),
+    );
+    expect(editHtml).toContain('data-testid="model-downgrade-routing-link"');
+    expect(editHtml).toContain('Manage global defaults in Routing &amp; fallbacks');
+    expect(editHtml).toContain('href="/models/routing"');
+
+    const fakeSettings = {
+      runawayHourlyUsdThreshold: 15,
+      runawayHourlyReqThreshold: 30,
+      updatedAt: '2026-12-26T00:00:00Z',
+    } as unknown as OpsSettings;
+
+    const fullWidthAlertsHtml = renderToStaticMarkup(
+      createElement(
+        ToastProvider,
+        null,
+        createElement(SpendAlertsCard, {
+          settings: fakeSettings,
+          canEdit: true,
+          onSaved: () => {},
+          onStale: async () => {},
+          span: 12,
+        }),
+      ),
+    );
+    expect(fullWidthAlertsHtml).toContain('data-span="12"');
+    expect(fullWidthAlertsHtml).toContain('md:grid-cols-2');
+    expect(fullWidthAlertsHtml).toContain('Hourly spend threshold');
+    expect(fullWidthAlertsHtml).toContain('Hourly request threshold');
   });
 
   it('sanitizes raw Python Vertex_aiException dumps and renders Open in Model Garden link on 404 failure', () => {

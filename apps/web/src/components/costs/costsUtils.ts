@@ -414,7 +414,7 @@ export const TOOL_SOURCE_OPTIONS: ReadonlyArray<{
   value: '' | ToolTelemetrySource;
   label: string;
 }> = [
-  { value: '', label: 'All capture sources' },
+  { value: '', label: 'All sources' },
   { value: 'gateway_wire', label: 'Gateway' },
   { value: 'client_otlp', label: 'Editor telemetry' },
 ];

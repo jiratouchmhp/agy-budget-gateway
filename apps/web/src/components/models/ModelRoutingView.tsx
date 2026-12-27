@@ -627,15 +627,15 @@ export function ModelRoutingView({
             {/* Visual 3-step pill flow */}
             <div
               data-testid="routing-downgrade-flow"
-              className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-paper px-3.5 py-3"
+              className="flex flex-wrap items-center gap-1.5 rounded-xl border border-line bg-paper px-2.5 py-2.5"
             >
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-card px-2.5 py-1 text-small font-medium text-ink">
+              <span className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2 py-1 text-caption font-medium whitespace-nowrap text-ink">
                 Frontier / Pro model
               </span>
-              <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+              <ArrowRight className="size-3 shrink-0 text-muted" aria-hidden="true" />
               <span
                 className={cn(
-                  'inline-flex items-center rounded-full px-2.5 py-1 font-mono-tabular text-caption font-semibold',
+                  'inline-flex items-center rounded-full px-2 py-0.5 font-mono-tabular text-caption font-semibold whitespace-nowrap',
                   draft.autoDowngradeEnabled
                     ? 'bg-warn-soft text-warn'
                     : 'bg-well text-muted',
@@ -643,20 +643,20 @@ export function ModelRoutingView({
               >
                 {thresholdPct}% cap
               </span>
-              <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+              <ArrowRight className="size-3 shrink-0 text-muted" aria-hidden="true" />
               {draft.autoDowngradeEnabled ? (
-                <span className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-subtle px-2.5 py-1 text-small font-semibold text-plot">
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-subtle px-2 py-1 text-caption font-semibold whitespace-nowrap text-plot">
                   {selectedGlobalDowngrade ? (
                     <ModelVendorIcon
                       provider={selectedGlobalDowngrade.provider}
                       modelId={selectedGlobalDowngrade.modelId}
-                      size={14}
+                      size={13}
                     />
                   ) : null}
                   <span>{globalDowngradeLabel}</span>
                 </span>
               ) : (
-                <span className="inline-flex items-center rounded-lg border border-line bg-well px-2.5 py-1 text-small font-medium text-muted">
+                <span className="inline-flex items-center rounded-lg border border-line bg-well px-2 py-1 text-caption font-medium whitespace-nowrap text-muted">
                   Stays on requested model
                 </span>
               )}
@@ -679,9 +679,9 @@ export function ModelRoutingView({
                       defaultDowngradeModelId: e.target.value || null,
                     }))
                   }
-                  className="ledger-input min-w-[200px] flex-1"
+                  className="ledger-input min-w-[180px] flex-1"
                 >
-                  <option value="">Cheapest economy model (auto)</option>
+                  <option value="">Cheapest economy (auto)</option>
                   {draft.defaultDowngradeModelId &&
                   !routableModels.some((m) => m.modelId === draft.defaultDowngradeModelId) ? (
                     <option value={draft.defaultDowngradeModelId}>
@@ -701,7 +701,7 @@ export function ModelRoutingView({
                     data-testid="btn-auto-pick-flash"
                     disabled={routableModels.length === 0}
                     onClick={handleAutoPickFlash}
-                    className="ledger-btn-secondary shrink-0"
+                    className="ledger-btn-secondary shrink-0 px-2.5 text-small whitespace-nowrap"
                   >
                     <Sparkles className="size-3.5 text-plot" aria-hidden="true" />
                     Auto-pick cheapest Flash
@@ -981,7 +981,7 @@ export function ModelRoutingView({
                                   downgradeTargetModelId: e.target.value || null,
                                 })
                               }
-                              className="ledger-input w-full min-w-[260px] max-w-[330px]"
+                              className="ledger-input w-full min-w-[220px] max-w-[295px]"
                             >
                               <option value="">
                                 Global default ({globalDowngradeLabel})

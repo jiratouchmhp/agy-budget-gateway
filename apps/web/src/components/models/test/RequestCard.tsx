@@ -17,6 +17,8 @@ const TOKENS = [
   { id: 'thinking', label: 'Reasoning tokens', min: 0, step: 500 },
 ] as const;
 
+const compactTokenCount = (n: number) => formatTokens(n).replace(/\.0([KMB])$/, '$1');
+
 /** Who asks, which model, and the prompt. */
 export function RequestCard({ test, person }: { test: ModelTestState; person: TestPerson }) {
   const { isLiveGateway, model, models, running, burstStep, tokens } = test;
@@ -133,7 +135,7 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
                 aria-pressed={test.prompt === preset.prompt}
                 onClick={() => test.applyPreset(preset)}
                 className={cn(
-                  'min-h-10 rounded-full border px-3 text-small font-medium transition-colors sm:min-h-7',
+                  'min-h-10 rounded-full border px-2.5 text-caption font-medium whitespace-nowrap transition-colors sm:min-h-7',
                   test.prompt === preset.prompt ? 'border-plot bg-accent-subtle text-plot' : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
                 )}
               >
@@ -144,18 +146,19 @@ export function RequestCard({ test, person }: { test: ModelTestState; person: Te
         </div>
 
         {!isLiveGateway ? (
-          <div className="rounded-xl bg-paper px-3.5 py-2.5">
+          <div className="rounded-xl bg-paper px-3 py-2.5">
             <button
               type="button"
               id="sim-toggle-tokens"
               aria-expanded={showTokens}
+              title="Simulated token counts"
               onClick={() => setShowTokens((v) => !v)}
               className="flex min-h-7 w-full items-center justify-between gap-2 text-left text-small text-mid hover:text-ink"
             >
-              <span>
-                Simulated tokens:{' '}
+              <span className="min-w-0 truncate whitespace-nowrap">
+                Tokens:{' '}
                 <span className="font-mono-tabular font-medium text-ink">
-                  {formatTokens(tokens.input)} in, {formatTokens(tokens.cached)} cached, {formatTokens(tokens.output)} out
+                  {compactTokenCount(tokens.input)} in · {compactTokenCount(tokens.cached)} cached · {compactTokenCount(tokens.output)} out
                 </span>
               </span>
               <ChevronDown className={cn('size-4 shrink-0 transition-transform', showTokens && 'rotate-180')} aria-hidden="true" />

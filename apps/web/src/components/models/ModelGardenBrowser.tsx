@@ -14,7 +14,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Cloud,
+  ExternalLink,
   FileText,
+  Play,
   Radio,
   RefreshCw,
   Search,
@@ -43,6 +45,7 @@ import { Callout } from '../ui/Callout';
 import { Chip, IconTile } from '../ui/Chip';
 import { EmptyArt } from '../ui/EmptyArt';
 import { VendorMark } from '../ui/Face';
+import { MenuButton, type MenuItem } from '../ui/Menu';
 import { LoadError, Skeleton } from '../ui/Page';
 import { Table, Th } from '../ui/Table';
 import type { Tone } from '../ui/tones';
@@ -55,6 +58,7 @@ import {
   type EnableModelGardenTarget,
 } from './EnableModelGardenDialog';
 import { ModelOnboardingWizard, type ModelWizardTeamOption } from './ModelOnboardingWizard';
+import { shortRate } from './catalog/modelText';
 
 export type GardenStatusFilter = 'all' | 'active' | 'ready' | 'needs_enablement';
 
@@ -231,6 +235,15 @@ function pricingSourceLabel(source?: ModelGardenPreset['pricingSource']): string
   }
 }
 
+/** Formats a compact readable publisher/model slug (e.g. `anthropic/claude-haiku-4-5`) for table display. */
+export function formatCompactGardenPath(publisher: string, modelSlug: string): string {
+  const pub = publisher.trim().replace(/^publishers\//i, '').replace(/\/+$/, '');
+  const slug = modelSlug.trim().replace(/^models\//i, '').replace(/^\/+/, '');
+  if (!pub) return slug;
+  if (!slug) return pub;
+  return `${pub}/${slug}`;
+}
+
 export function gcpStatusBadge(status?: ModelGardenEnablementStatus): {
   label: string;
   tone: Tone;
@@ -239,7 +252,12 @@ export function gcpStatusBadge(status?: ModelGardenEnablementStatus): {
 } {
   switch (status) {
     case 'ready_1p':
-      return { label: 'Ready (1P Google)', tone: 'blue', icon: Sparkles };
+      return {
+        label: 'Ready (1P)',
+        tone: 'blue',
+        icon: Sparkles,
+        title: 'First-party Google model ready to activate',
+      };
     case 'enabled':
       return {
         label: 'API enabled',
@@ -253,10 +271,149 @@ export function gcpStatusBadge(status?: ModelGardenEnablementStatus): {
     case 'needs_eula':
       return { label: 'Needs EULA', tone: 'warn', icon: FileText };
     case 'needs_partner_service':
-      return { label: 'Needs GCP enablement', tone: 'warn', icon: AlertTriangle };
+      return {
+        label: 'Needs enablement',
+        tone: 'warn',
+        icon: AlertTriangle,
+        title: 'Enable the partner service in Google Cloud before activating',
+      };
     default:
       return { label: 'Check on activate', tone: 'plain', icon: Cloud };
   }
+}
+
+/** Builds overflow menu items for a Model Garden MaaS table row. */
+export function buildGardenRowMenuItems(params: {
+  preset: ModelGardenPreset;
+  requiresEnable: boolean;
+  activating: boolean;
+  anyActivating: boolean;
+  onQuickActivate: () => void;
+  onCustomize: () => void;
+}): MenuItem[] {
+  const { preset, requiresEnable, activating, anyActivating, onQuickActivate, onCustomize } = params;
+  const items: MenuItem[] = [];
+  if (requiresEnable) {
+    items.push({
+      id: 'quick-activate',
+      label: activating ? 'Testing…' : 'Test and activate now',
+      hint: 'Run live probe if already enabled in Google Cloud',
+      icon: Play,
+      disabled: activating || anyActivating,
+      onSelect: onQuickActivate,
+    });
+  }
+  items.push({
+    id: 'customize',
+    label: 'Customize before adding…',
+    hint: 'Set custom alias, pricing, or pilot teams',
+    icon: SlidersHorizontal,
+    onSelect: onCustomize,
+  });
+  if (isSafeGcpConsoleUrl(preset.consoleEnableUrl)) {
+    items.push({
+      id: 'open-gcp',
+      label: 'Open in Google Cloud',
+      icon: ExternalLink,
+      href: preset.consoleEnableUrl!,
+    });
+  }
+  return items;
+}
+
+/** Uniform single-line row action cell (`[Primary CTA] + [⋯]`) across all Model Garden states. */
+export function ModelGardenRowActions({
+  preset,
+  activeEntry,
+  canManage,
+  activating,
+  anyActivating,
+  onOpenCatalog,
+  onEnable,
+  onQuickActivate,
+  onCustomize,
+}: {
+  preset: ModelGardenPreset;
+  activeEntry: ModelCatalogEntry | null;
+  canManage: boolean;
+  activating: boolean;
+  anyActivating: boolean;
+  onOpenCatalog: (modelId: string) => void;
+  onEnable: () => void;
+  onQuickActivate: () => void;
+  onCustomize: () => void;
+}) {
+  if (activeEntry) {
+    return (
+      <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
+        <button
+          type="button"
+          data-testid={`btn-open-catalog-${preset.modelId}`}
+          onClick={() => onOpenCatalog(activeEntry.modelId)}
+          className="ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap"
+        >
+          Open in catalog
+          <ArrowRight className="size-3.5" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
+
+  if (!canManage) {
+    return <span className="text-caption text-muted">Read-only</span>;
+  }
+
+  const requiresEnable = needsGcpEnablement(preset.gcpEnablementStatus);
+  const menuItems = buildGardenRowMenuItems({
+    preset,
+    requiresEnable,
+    activating,
+    anyActivating,
+    onQuickActivate,
+    onCustomize,
+  });
+
+  if (requiresEnable) {
+    return (
+      <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
+        <button
+          type="button"
+          data-testid={`btn-enable-garden-${preset.modelId}`}
+          onClick={onEnable}
+          className="ledger-btn-secondary ledger-btn-sm shrink-0 border-status-alert-border bg-warn-soft/45 whitespace-nowrap text-warn hover:bg-warn-soft"
+        >
+          Enable in Vertex AI
+        </button>
+        <MenuButton
+          icon
+          label={`More actions for ${preset.displayName}`}
+          items={menuItems}
+          testId={`garden-actions-${preset.modelId}`}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
+      <button
+        type="button"
+        data-testid={`btn-quick-activate-${preset.modelId}`}
+        disabled={activating || anyActivating}
+        aria-busy={activating}
+        onClick={onQuickActivate}
+        className="ledger-btn-primary ledger-btn-sm shrink-0 whitespace-nowrap"
+      >
+        {activating ? 'Testing…' : 'Test and activate'}
+      </button>
+      <MenuButton
+        icon
+        label={`More actions for ${preset.displayName}`}
+        items={menuItems}
+        testId={`garden-actions-${preset.modelId}`}
+      />
+    </div>
+  );
 }
 
 export interface SanitizedProbeError {
@@ -934,8 +1091,8 @@ export function ModelGardenBrowser() {
 
       {/* Filter Bar + Dynamic Publisher Chips */}
       <div className="space-y-3 rounded-2xl border border-line bg-card p-4 shadow-[var(--elevation-card)]">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative w-full sm:w-72">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-56 xl:w-64">
             <Search
               className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted"
               aria-hidden="true"
@@ -966,12 +1123,12 @@ export function ModelGardenBrowser() {
             data-testid="garden-status-filter"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as GardenStatusFilter)}
-            className="ledger-input w-auto min-w-[175px]"
+            className="ledger-input w-auto min-w-[150px]"
           >
             <option value="all">All statuses</option>
             <option value="active">Active in gateway</option>
             <option value="ready">Ready to activate</option>
-            <option value="needs_enablement">Needs GCP enablement</option>
+            <option value="needs_enablement">Needs enablement</option>
           </select>
 
           <select
@@ -979,7 +1136,7 @@ export function ModelGardenBrowser() {
             data-testid="garden-region-filter"
             value={regionFilter}
             onChange={(e) => setRegionFilter(e.target.value)}
-            className="ledger-input w-auto min-w-[140px]"
+            className="ledger-input w-auto min-w-[125px]"
           >
             <option value="all">All regions</option>
             {availableRegions.map((loc) => (
@@ -989,7 +1146,10 @@ export function ModelGardenBrowser() {
             ))}
           </select>
 
-          <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-paper px-3 py-1.5 text-small text-ink">
+          <label
+            title="Include public preview, private preview, and experimental models"
+            className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-paper px-2.5 py-1.5 text-small whitespace-nowrap text-ink"
+          >
             <input
               type="checkbox"
               data-testid="garden-show-preview-toggle"
@@ -997,10 +1157,10 @@ export function ModelGardenBrowser() {
               onChange={(e) => setShowPreview(e.target.checked)}
               className="size-4 accent-plot"
             />
-            <span>Show preview / experimental</span>
+            <span>Show preview</span>
           </label>
 
-          <span className="ml-auto font-mono-tabular text-small text-muted">
+          <span className="ml-auto font-mono-tabular text-small whitespace-nowrap text-muted">
             {filtered.length === presets.length
               ? pluralize(presets.length, 'model')
               : `${filtered.length} of ${pluralize(presets.length, 'model')}`}
@@ -1058,9 +1218,9 @@ export function ModelGardenBrowser() {
       {pageRows.length > 0 ? (
         <Table
           label="Vertex AI Model Garden MaaS models"
-          minWidth={920}
+          minWidth={860}
           testId="model-garden-table"
-          className="[&_td]:px-3 [&_th]:px-3"
+          className="[&_td]:px-2.5 [&_th]:px-2.5 min-[1380px]:[&_td]:px-3 min-[1380px]:[&_th]:px-3"
           footer={
             totalPages > 1 ? (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/60 px-4 py-2.5 text-small text-mid">
@@ -1099,8 +1259,8 @@ export function ModelGardenBrowser() {
             <tr>
               <Th>Model</Th>
               <Th>Regions</Th>
-              <Th>Price (1M tokens)</Th>
-              <Th>Google Cloud &amp; gateway status</Th>
+              <Th title="Input and output USD per 1M tokens">Price (1M)</Th>
+              <Th title="Google Cloud enablement and gateway activation status">Status</Th>
               <Th align="right" className="w-[1%] whitespace-nowrap">
                 Actions
               </Th>
@@ -1122,7 +1282,6 @@ export function ModelGardenBrowser() {
                   ? preset.supportedLocations
                   : [preset.defaultLocation || 'global'];
               const gcpBadge = gcpStatusBadge(preset.gcpEnablementStatus);
-              const requiresEnable = needsGcpEnablement(preset.gcpEnablementStatus);
               const activating = activatingId === preset.modelId;
               const rateWidth =
                 maxOutputRate > 0 ? Math.max(4, (100 * preset.outputUsdPer1m) / maxOutputRate) : 4;
@@ -1133,20 +1292,24 @@ export function ModelGardenBrowser() {
                     <div className="flex items-center gap-2.5">
                       <VendorMark
                         provider={preset.provider !== 'vertex_partner' ? preset.provider : pubSlug}
-                        size={32}
+                        size={30}
                       />
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-body font-semibold text-ink">
+                      <div className="min-w-0 max-w-[205px] min-[1380px]:max-w-[280px]">
+                        <div className="flex flex-nowrap items-center gap-1.5">
+                          <span className="truncate text-body font-semibold text-ink">
                             {preset.displayName}
                           </span>
-                          {stageChip ? <Chip tone={stageChip.tone}>{stageChip.label}</Chip> : null}
+                          {stageChip ? (
+                            <Chip tone={stageChip.tone} className="shrink-0">
+                              {stageChip.label}
+                            </Chip>
+                          ) : null}
                         </div>
                         <p
                           title={`publishers/${pubSlug}/models/${modelSlug}`}
-                          className="max-w-[230px] truncate font-code text-caption text-muted"
+                          className="truncate font-code text-caption text-muted"
                         >
-                          publishers/{pubSlug}/models/{modelSlug}
+                          {formatCompactGardenPath(pubSlug, modelSlug)}
                         </p>
                       </div>
                     </div>
@@ -1154,148 +1317,106 @@ export function ModelGardenBrowser() {
 
                   <td>
                     <div
-                      className="flex flex-wrap items-center gap-1"
+                      className="flex flex-nowrap items-center gap-1 whitespace-nowrap"
                       title={locations.join(', ')}
                     >
-                      {locations.slice(0, 3).map((loc) => (
-                        <Chip key={loc} tone="plain" className="font-mono-tabular">
-                          {loc}
-                        </Chip>
-                      ))}
-                      {locations.length > 3 ? (
-                        <Chip tone="plain" className="font-mono-tabular">
-                          +{locations.length - 3}
-                        </Chip>
+                      <Chip tone="plain" className="font-mono-tabular whitespace-nowrap">
+                        {locations[0]}
+                      </Chip>
+                      {locations.length > 1 ? (
+                        <span className="hidden min-[1380px]:inline-flex">
+                          <Chip tone="plain" className="font-mono-tabular whitespace-nowrap">
+                            {locations[1]}
+                          </Chip>
+                        </span>
+                      ) : null}
+                      {locations.length > 1 ? (
+                        <span className="inline-flex min-[1380px]:hidden">
+                          <Chip tone="plain" className="font-mono-tabular whitespace-nowrap">
+                            +{locations.length - 1}
+                          </Chip>
+                        </span>
+                      ) : null}
+                      {locations.length > 2 ? (
+                        <span className="hidden min-[1380px]:inline-flex">
+                          <Chip tone="plain" className="font-mono-tabular whitespace-nowrap">
+                            +{locations.length - 2}
+                          </Chip>
+                        </span>
                       ) : null}
                     </div>
                   </td>
 
                   <td>
-                    <div className="min-w-[168px]">
-                      <div className="flex items-center gap-1.5 whitespace-nowrap font-mono-tabular text-small text-ink">
-                        <span className="whitespace-nowrap">
-                          {formatModelRate(preset.inputUsdPer1m)} in ·{' '}
-                          {formatModelRate(preset.outputUsdPer1m)} out
+                    <div
+                      className="min-w-[138px]"
+                      title={`${formatModelRate(preset.inputUsdPer1m)} input, ${formatModelRate(preset.outputUsdPer1m)} output per 1M tokens (${pricingSourceLabel(preset.pricingSource)})`}
+                    >
+                      <div className="whitespace-nowrap font-mono-tabular text-small text-ink">
+                        {shortRate(preset.inputUsdPer1m)} in · {shortRate(preset.outputUsdPer1m)} out
+                      </div>
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <span
+                          aria-hidden="true"
+                          className="block h-1.5 w-20 overflow-hidden rounded-full bg-well"
+                        >
+                          <span
+                            style={{ width: `${rateWidth}%` }}
+                            className="block h-full rounded-full bg-[var(--viz-1)]"
+                          />
                         </span>
-                        <span className="shrink-0 rounded bg-well px-1.5 py-0.5 text-caption text-muted">
+                        <span className="shrink-0 rounded bg-well px-1.5 py-px text-caption text-muted">
                           {pricingSourceLabel(preset.pricingSource)}
                         </span>
                       </div>
-                      <span
-                        aria-hidden="true"
-                        className="mt-1.5 block h-1.5 w-28 overflow-hidden rounded-full bg-well"
-                      >
-                        <span
-                          style={{ width: `${rateWidth}%` }}
-                          className="block h-full rounded-full bg-[var(--viz-1)]"
-                        />
-                      </span>
                     </div>
                   </td>
 
                   <td>
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-nowrap items-center gap-1.5 whitespace-nowrap">
                       {activeEntry ? (
-                        <Chip tone="good" icon={CheckCircle2}>
-                          Active in gateway
-                        </Chip>
+                        <span title="Active and routable in the gateway">
+                          <Chip tone="good" icon={CheckCircle2} className="whitespace-nowrap">
+                            Active
+                          </Chip>
+                        </span>
                       ) : (
                         <span title={gcpBadge.title}>
-                          <Chip tone={gcpBadge.tone} icon={gcpBadge.icon}>
+                          <Chip tone={gcpBadge.tone} icon={gcpBadge.icon} className="whitespace-nowrap">
                             {gcpBadge.label}
                           </Chip>
                         </span>
                       )}
                       {activeEntry?.lifecycleStatus === 'pilot' ? (
-                        <Chip tone="blue">Pilot</Chip>
+                        <Chip tone="blue" className="whitespace-nowrap">
+                          Pilot
+                        </Chip>
                       ) : null}
                     </div>
                   </td>
 
                   <td className="text-right align-middle whitespace-nowrap">
-                    {activeEntry ? (
-                      <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          data-testid={`btn-open-catalog-${preset.modelId}`}
-                          onClick={() =>
-                            navigate({ page: 'models', params: { item: activeEntry.modelId } })
-                          }
-                          className="ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap"
-                        >
-                          Open in catalog
-                          <ArrowRight className="size-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    ) : canManage ? (
-                      requiresEnable ? (
-                        <div className="inline-flex flex-col items-end gap-1">
-                          <button
-                            type="button"
-                            data-testid={`btn-enable-garden-${preset.modelId}`}
-                            onClick={() =>
-                              setEnableTarget({
-                                preset,
-                                target: extractModelGardenTargetFromPreset(
-                                  preset,
-                                  discovery?.projectId ?? capabilities.gcpProjectId ?? null,
-                                ),
-                              })
-                            }
-                            className="ledger-btn-secondary ledger-btn-sm shrink-0 border-status-alert-border whitespace-nowrap text-warn"
-                          >
-                            Enable in Vertex AI
-                          </button>
-                          <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              data-testid={`btn-quick-activate-${preset.modelId}`}
-                              disabled={activating || activatingId !== null}
-                              aria-busy={activating}
-                              onClick={() => void handleQuickActivate(preset)}
-                              className="ledger-btn-primary ledger-btn-sm shrink-0 whitespace-nowrap"
-                            >
-                              {activating ? 'Testing…' : 'Test and activate'}
-                            </button>
-                            <button
-                              type="button"
-                              data-testid={`btn-customize-garden-${preset.modelId}`}
-                              onClick={() => setCustomizePreset(preset)}
-                              title="Customize pricing, alias, downgrade target, or pilot teams"
-                              className="ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap"
-                            >
-                              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
-                              Customize…
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            data-testid={`btn-quick-activate-${preset.modelId}`}
-                            disabled={activating || activatingId !== null}
-                            aria-busy={activating}
-                            onClick={() => void handleQuickActivate(preset)}
-                            className="ledger-btn-primary ledger-btn-sm shrink-0 whitespace-nowrap"
-                          >
-                            {activating ? 'Testing…' : 'Test and activate'}
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`btn-customize-garden-${preset.modelId}`}
-                            onClick={() => setCustomizePreset(preset)}
-                            title="Customize pricing, alias, downgrade target, or pilot teams"
-                            className="ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap"
-                          >
-                            <SlidersHorizontal className="size-3.5" aria-hidden="true" />
-                            Customize…
-                          </button>
-                        </div>
-                      )
-                    ) : (
-                      <span className="text-caption text-muted">Read-only</span>
-                    )}
+                    <ModelGardenRowActions
+                      preset={preset}
+                      activeEntry={activeEntry}
+                      canManage={canManage}
+                      activating={activating}
+                      anyActivating={activatingId !== null}
+                      onOpenCatalog={(modelId) =>
+                        navigate({ page: 'models', params: { item: modelId } })
+                      }
+                      onEnable={() =>
+                        setEnableTarget({
+                          preset,
+                          target: extractModelGardenTargetFromPreset(
+                            preset,
+                            discovery?.projectId ?? capabilities.gcpProjectId ?? null,
+                          ),
+                        })
+                      }
+                      onQuickActivate={() => void handleQuickActivate(preset)}
+                      onCustomize={() => setCustomizePreset(preset)}
+                    />
                   </td>
                 </tr>
               );

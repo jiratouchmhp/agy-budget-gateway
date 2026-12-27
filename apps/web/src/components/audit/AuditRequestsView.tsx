@@ -284,28 +284,29 @@ export function AuditRequestsView() {
   return (
     <div className="space-y-[18px]" data-testid="audit-requests-view">
       <AuditTopRow filters={filters}>
-        <Link to={{ page: 'inbox', params: { kind: 'request' } }} className={`${linkClass} text-small`}>
+        <Link to={{ page: 'inbox', params: { kind: 'request' } }} className={`${linkClass} whitespace-nowrap text-small`}>
           {waiting > 0 ? `${waiting.toLocaleString('en-US')} pending in Inbox` : 'Open Inbox'}
         </Link>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <a
             href={exportCsvHref}
             download
+            aria-label="Export CSV"
             data-testid="audit-requests-export-csv"
             className="ledger-btn-secondary"
           >
             <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-            Export CSV
+            Export
           </a>
           <RefreshButton loading={list.loading || seriesLoad.loading} onClick={reload} />
           {canRequest ? (
             <button type="button" data-testid="btn-new-topup-request" onClick={() => setDrawerMode('request')} className="ledger-btn-secondary">
-              Request budget top-up
+              Request top-up
             </button>
           ) : null}
           {canIssueEmergency ? (
             <button type="button" data-testid="btn-emergency-topup" onClick={() => setDrawerMode('emergency')} className="ledger-btn-primary">
-              Grant budget top-up
+              Grant top-up
             </button>
           ) : null}
         </div>
@@ -316,8 +317,8 @@ export function AuditRequestsView() {
           <>
             {chartMetric === 'count' ? (
               <DayChartCard
-                span={6}
-                height={272}
+                span={12}
+                height={224}
                 title="Requests by day"
                 days={topupsSeries ? days : []}
                 series={countSeries}
@@ -333,7 +334,7 @@ export function AuditRequestsView() {
               />
             ) : (
               <Card
-                span={6}
+                span={12}
                 wide
                 icon={ChartColumn}
                 title="Requested vs approved ($)"
@@ -349,11 +350,11 @@ export function AuditRequestsView() {
                 {chartError ? (
                   <LoadError what="Dollar volume" detail={chartError} onRetry={seriesLoad.reload} />
                 ) : !topupsSeries ? (
-                  <Skeleton className="h-[312px] w-full" />
+                  <Skeleton className="h-[264px] w-full" />
                 ) : (
                   <ColumnChart
                     label="Requested vs approved budget volume by day"
-                    height={272}
+                    height={224}
                     x={days.map(shortDay)}
                     titles={days.map(longDay)}
                     series={volumeSeries}
@@ -383,7 +384,7 @@ export function AuditRequestsView() {
             )}
 
             <Card
-              span={3}
+              span={6}
               icon={CircleCheckBig}
               title="Request outcomes"
               testId="topups-status-donut-card"
@@ -397,7 +398,7 @@ export function AuditRequestsView() {
                   <EmptyArt size="sm" title="No requests in this period" />
                 ) : (
                   <DonutList
-                    size={128}
+                    size={142}
                     label="Budget requests by outcome"
                     parts={STATUSES.map((s) => ({ ...s, value: statusCounts[s.id] ?? 0 }))}
                     centre={
@@ -413,12 +414,12 @@ export function AuditRequestsView() {
                   />
                 )
               ) : (
-                <Skeleton className="h-[240px] w-full" />
+                <Skeleton className="h-[200px] w-full" />
               )}
             </Card>
 
             <Card
-              span={3}
+              span={6}
               icon={Clock}
               title="Decision time"
               testId="topups-decision-latency-card"
@@ -428,7 +429,7 @@ export function AuditRequestsView() {
               {chartError ? (
                 <LoadError what="Decision latency" detail={chartError} onRetry={seriesLoad.reload} />
               ) : !topupsSeries ? (
-                <Skeleton className="h-[240px] w-full" />
+                <Skeleton className="h-[200px] w-full" />
               ) : decidedCount === 0 ? (
                 <EmptyArt size="sm" title="No decided requests yet" />
               ) : (
@@ -458,7 +459,8 @@ export function AuditRequestsView() {
                 value={q}
                 onChange={(next) => filters.set({ q: next || undefined })}
                 label="Search budget requests by user, scope, or reason"
-                placeholder="Search user or reason…"
+                placeholder="User or reason…"
+                className="sm:max-w-[200px]"
               />
               <FilterSelect
                 label="Filter budget requests by status"

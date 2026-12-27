@@ -243,7 +243,8 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
             <Table
               bare
               label="Tool calls"
-              minWidth={1000}
+              minWidth={840}
+              className="[&_td]:px-2! [&_th]:px-2! [&_tr>:first-child]:pl-3.5! [&_tr>:last-child]:pr-3.5!"
               footer={
                 total > pageSize || page > 1 ? (
                   <PaginationBar
@@ -266,7 +267,7 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                   <Th>Time</Th>
                   <Th>User</Th>
                   <Th>Tool</Th>
-                  <Th>Source</Th>
+                  <Th className="max-[1379px]:hidden">Source</Th>
                   <Th>Outcome</Th>
                   <Th align="right">Duration</Th>
                   <Th align="right">Size</Th>
@@ -278,15 +279,17 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                   const result = describeToolStatus(ev.status);
                   const app = `${formatClientSurfaceLabel(ev.clientSurface)}${ev.clientVersion ? ` ${ev.clientVersion}` : ''}`;
                   const meta = [teamNames.get(ev.teamId) ?? buNames.get(ev.buId), app].filter(Boolean).join(' · ');
+                  const sourceLabel = formatToolSourceLabel(ev.telemetrySource);
                   const detail = [formatToolCategoryLabel(ev.toolCategory), ev.mcpServer || null, ev.servedModel ? resolveModelDisplayName(ev.servedModel, modelNames) : null]
                     .filter(Boolean)
                     .join(' · ');
+                  const detailWithSource = [detail, sourceLabel].filter(Boolean).join(' · ');
                   const size = ev.resultEstTokens
-                    ? `${formatTokenCount(ev.resultEstTokens)} tokens`
+                    ? `${formatTokenCount(ev.resultEstTokens)} tok`
                     : ev.toolSchemaEstTokens
                       ? `${formatTokenCount(ev.toolSchemaEstTokens)} schema`
                       : ev.argBytes
-                        ? `${ev.argBytes.toLocaleString('en-US')} bytes`
+                        ? `${ev.argBytes.toLocaleString('en-US')} B`
                         : '—';
                   return (
                     <tr
@@ -297,30 +300,35 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                     >
                       <td className="font-mono-tabular whitespace-nowrap text-muted">{formatDateTime(ev.eventTs)}</td>
                       <td>
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-2">
                           <Face name={ev.userName || ev.userEmail} />
                           <div className="min-w-0">
-                            <p title={ev.userEmail} className="max-w-[185px] truncate font-medium text-ink">
+                            <p title={ev.userEmail} className="max-w-[155px] truncate font-medium text-ink min-[1400px]:max-w-[190px]">
                               {ev.userName || ev.userEmail}
                             </p>
-                            <p title={meta} className="max-w-[185px] truncate text-caption text-muted">
+                            <p title={meta} className="max-w-[155px] truncate text-caption text-muted min-[1400px]:max-w-[190px]">
                               {meta}
                             </p>
                           </div>
                         </div>
                       </td>
                       <td>
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-2">
                           <IconTile icon={toolIcon(ev.toolCategory)} size="sm" />
                           <div className="min-w-0">
-                            <p className="font-code font-semibold text-ink">{ev.toolName}</p>
-                            <p title={detail} className="max-w-[190px] truncate text-caption text-muted">
+                            <p title={ev.toolName} className="max-w-[185px] truncate font-code font-semibold text-ink min-[1400px]:max-w-[210px]">
+                              {ev.toolName}
+                            </p>
+                            <p title={detailWithSource} className="max-w-[185px] truncate text-caption text-muted min-[1380px]:hidden">
+                              {detailWithSource}
+                            </p>
+                            <p title={detail} className="hidden max-w-[210px] truncate text-caption text-muted min-[1380px]:block">
                               {detail}
                             </p>
                           </div>
                         </div>
                       </td>
-                      <td className="whitespace-nowrap text-mid">{formatToolSourceLabel(ev.telemetrySource)}</td>
+                      <td className="whitespace-nowrap text-mid max-[1379px]:hidden">{sourceLabel}</td>
                       <td>
                         <ResultChip label={result.label} tone={result.tone} />
                       </td>
@@ -330,13 +338,15 @@ export function CostsToolsView({ scope, period, models }: CostsToolsViewProps) {
                         {ev.traceId ? (
                           <button
                             type="button"
+                            aria-label={`View trace for ${ev.toolName}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               openTrace(ev.traceId!);
                             }}
-                            className="ledger-btn-secondary ledger-btn-sm"
+                            className="ledger-btn-secondary ledger-btn-sm px-2!"
                           >
-                            View trace
+                            <span className="max-[1379px]:hidden">View trace</span>
+                            <span className="min-[1380px]:hidden">Trace</span>
                           </button>
                         ) : (
                           <span className="text-caption text-muted">—</span>

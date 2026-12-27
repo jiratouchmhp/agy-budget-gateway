@@ -26,7 +26,7 @@ function pathSteps(summary: ExtendedOpsHealthSummaryResponse, requests: number, 
       id: 'laptop',
       icon: Laptop,
       label: 'Workstations',
-      detail: laptops > 0 ? `${laptops.toLocaleString('en-US')} connected` : keys > 0 ? countOf(keys, 'key in use', 'keys in use') : 'None yet',
+      detail: laptops > 0 ? `${laptops.toLocaleString('en-US')} active` : keys > 0 ? countOf(keys, 'key in use', 'keys in use') : 'None yet',
       state: laptops + keys > 0 ? 'ok' : 'off',
     },
     {

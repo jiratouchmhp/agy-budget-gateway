@@ -139,27 +139,10 @@ export function SavingsPlannerView({
           icon={SlidersHorizontal}
           title="Optimization levers"
           info={`Based on the last ${baseline.periodDays} days of actual usage in ${efficiency.scope.scopeName}. Combined estimates avoid double-counting overlapping levers. No changes take effect until you apply a policy.`}
-          action={
-            <span className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                data-testid="btn-quick-save-scenario"
-                onClick={saveNextScenarioSlot}
-                className="ledger-btn-secondary ledger-btn-sm"
-              >
-                <BookmarkPlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                Save {nextFreeSlot}
-              </button>
-              <button type="button" onClick={() => set(presetPlan('reset', baseline))} className="ledger-btn-secondary ledger-btn-sm">
-                <RotateCcw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                Reset
-              </button>
-            </span>
-          }
         >
           <Segmented
             label="Presets"
-            className="mb-5 self-start"
+            className="mb-4 self-start"
             value={matchingPreset(plan, baseline)}
             onChange={(id) => id && set(presetPlan(id, baseline))}
             options={[
@@ -249,6 +232,21 @@ export function SavingsPlannerView({
             >
               {plan.capOn ? `Checked against ${count(baseline.activeUsersCount)}` : 'Off'}
             </Lever>
+          </div>
+          <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3.5">
+            <button type="button" onClick={() => set(presetPlan('reset', baseline))} className="ledger-btn-secondary ledger-btn-sm">
+              <RotateCcw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Reset
+            </button>
+            <button
+              type="button"
+              data-testid="btn-quick-save-scenario"
+              onClick={saveNextScenarioSlot}
+              className="ledger-btn-secondary ledger-btn-sm"
+            >
+              <BookmarkPlus className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              Save {nextFreeSlot}
+            </button>
           </div>
         </Card>
 

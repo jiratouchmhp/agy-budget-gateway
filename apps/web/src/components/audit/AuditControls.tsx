@@ -29,12 +29,14 @@ export function FilterSelect({
   value,
   options,
   onChange,
+  className,
 }: {
   label: string;
   value: string;
   /** The first one stands for "all" and has an empty value. */
   options: ReadonlyArray<{ value: string; label: string }>;
   onChange: (next: string | undefined) => void;
+  className?: string;
 }) {
   return (
     <select
@@ -42,8 +44,9 @@ export function FilterSelect({
       value={value}
       onChange={(e) => onChange(e.target.value || undefined)}
       className={cn(
-        'h-10 max-w-full rounded-[9px] border bg-card px-2.5 text-small text-ink transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 sm:h-9',
+        'h-10 rounded-[9px] border bg-card px-2.5 text-small text-ink transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 sm:h-9',
         value ? 'border-plot/60 font-medium' : 'border-line',
+        className ?? 'max-w-full',
       )}
     >
       {options.map((o) => (
@@ -62,8 +65,9 @@ export function UnitFilter({ filters }: { filters: AuditFilters }) {
     <FilterSelect
       label="Filter by business unit"
       value={filters.unitId}
-      options={[{ value: '', label: 'All business units' }, ...units]}
+      options={[{ value: '', label: 'All units' }, ...units]}
       onChange={(id) => filters.set(id ? { scopeType: 'bu', scopeId: id } : { scopeType: undefined, scopeId: undefined })}
+      className="max-w-[132px] truncate"
     />
   );
 }
@@ -87,8 +91,8 @@ export function DateRangeInputs({
   itemName?: string;
 }) {
   return (
-    <>
-      <label className="inline-flex items-center gap-1.5 text-caption text-mid">
+    <div className="inline-flex shrink-0 flex-nowrap items-center gap-2">
+      <label className="inline-flex shrink-0 items-center gap-1.5 text-caption text-mid">
         <span>From</span>
         <input
           type="date"
@@ -96,10 +100,10 @@ export function DateRangeInputs({
           data-testid={`${testIdPrefix}-from-date`}
           value={fromDate}
           onChange={(e) => onFromChange(e.target.value)}
-          className="ledger-input h-9 w-auto font-mono-tabular text-small"
+          className="ledger-input h-9 w-[130px] px-2 font-mono-tabular text-small"
         />
       </label>
-      <label className="inline-flex items-center gap-1.5 text-caption text-mid">
+      <label className="inline-flex shrink-0 items-center gap-1.5 text-caption text-mid">
         <span>To</span>
         <input
           type="date"
@@ -107,7 +111,7 @@ export function DateRangeInputs({
           data-testid={`${testIdPrefix}-to-date`}
           value={toDate}
           onChange={(e) => onToChange(e.target.value)}
-          className="ledger-input h-9 w-auto font-mono-tabular text-small"
+          className="ledger-input h-9 w-[130px] px-2 font-mono-tabular text-small"
         />
       </label>
       {fromDate || toDate ? (
@@ -115,12 +119,12 @@ export function DateRangeInputs({
           type="button"
           data-testid={`${testIdPrefix}-clear-dates`}
           onClick={onClear}
-          className="ledger-btn-secondary ledger-btn-sm"
+          className="ledger-btn-secondary ledger-btn-sm shrink-0"
         >
           Clear dates
         </button>
       ) : null}
-    </>
+    </div>
   );
 }
 
