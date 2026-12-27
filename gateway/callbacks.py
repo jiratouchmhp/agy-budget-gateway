@@ -148,7 +148,28 @@ _CLIENT_BLOCKED_INTERNAL_METADATA_KEYS = frozenset({
     "agy_secret_ref",
 })
 _PRECALL_SANITIZED_METADATA_KEY = "_gateway_precall_sanitized"
-_PRECALL_SANITIZED_TOKEN = secrets.token_urlsafe(24)
+# LiteLLM Proxy's `get_instance_fn` loads each YAML entry under `callbacks:` via
+# `importlib.util.spec_from_file_location` + `exec_module`, creating separate module
+# objects per callback entry (`antigravity_compat`, `hierarchical_budget`,
+# `native_model_armor`). Anchor process-local secrets, marker classes, active context
+# registry, and callback singletons on `sys` so all module loads in the same worker
+# process share identical classes, tokens, and live request state.
+_PROCESS_SHARED_STATE: Dict[str, Any] = sys.__dict__.setdefault(
+    "_agy_gateway_process_shared_state",
+    {},
+)
+_PRECALL_SANITIZED_TOKEN: str = _PROCESS_SHARED_STATE.setdefault(
+    "precall_sanitized_token",
+    secrets.token_urlsafe(24),
+)
+_SHARED_ACTIVE_CONTEXTS: Dict[str, Tuple[float, Any]] = _PROCESS_SHARED_STATE.setdefault(
+    "active_contexts",
+    {},
+)
+_SHARED_MARKER_CLASSES: Dict[str, type] = _PROCESS_SHARED_STATE.setdefault(
+    "marker_classes",
+    {},
+)
 _ACTIVE_CONTEXT_TTL_SEC = 7200.0
 _ACTIVE_CONTEXT_MAX_ENTRIES = 16384
 
@@ -1412,7 +1433,7 @@ def _sync_metadata_key(data: Dict[str, Any], key: str, value: Any) -> Dict[str, 
     return md
 
 
-class _RequestState(dict):
+class _RequestStateDef(dict):
     """What the budget hook remembers about a request, kept as `_agy_ctx` in its metadata.
 
     LiteLLM also reports failed sign-ins, with the raw JSON the caller sent. JSON never decodes to
@@ -1455,42 +1476,61 @@ class _RequestState(dict):
         return super().__contains__(key)
 
 
-class _InternalUsageDict(dict):
+class _InternalUsageDictDef(dict):
     """Non-JSON-deserializable dict marker for Gateway-captured `_agy_stream_usage` / `_agy_sync_usage`.
 
     Client JSON payloads can never instantiate this subclass, closing metadata usage spoofing.
     """
 
 
-class _InternalModelArmorState(dict):
+class _InternalModelArmorStateDef(dict):
     """Non-JSON-deserializable dict marker for Gateway-captured `_agy_model_armor` state.
 
     Client JSON payloads can never instantiate this subclass, closing Model Armor verdict spoofing.
     """
 
 
-class _InternalCtxToken(str):
+class _InternalCtxTokenDef(str):
     """Non-JSON-deserializable str marker for process-local 256-bit `_agy_ctx_token`."""
 
 
-class _InternalTraceCtx(tuple):
+class _InternalTraceCtxDef(tuple):
     """Non-JSON-deserializable tuple marker for Gateway-captured `_agy_trace_ctx`."""
 
 
-class _InternalMcpServersDict(dict):
+class _InternalMcpServersDictDef(dict):
     """Non-JSON-deserializable dict marker for Gateway-captured `_agy_declared_mcp_servers`."""
 
 
-class _InternalToolCallsList(list):
+class _InternalToolCallsListDef(list):
     """Non-JSON-deserializable list marker for Gateway-captured tool call summaries."""
 
 
-class _InternalFlag(int):
+class _InternalFlagDef(int):
     """Non-JSON-deserializable truthy int marker for Gateway-internal boolean flags."""
 
 
-class _InternalSanitizedMarker(str):
+class _InternalSanitizedMarkerDef(str):
     """Non-JSON-deserializable str marker proving entry client-metadata stripping already ran."""
+
+
+_RequestState = _SHARED_MARKER_CLASSES.setdefault("_RequestState", _RequestStateDef)
+_InternalUsageDict = _SHARED_MARKER_CLASSES.setdefault("_InternalUsageDict", _InternalUsageDictDef)
+_InternalModelArmorState = _SHARED_MARKER_CLASSES.setdefault(
+    "_InternalModelArmorState", _InternalModelArmorStateDef
+)
+_InternalCtxToken = _SHARED_MARKER_CLASSES.setdefault("_InternalCtxToken", _InternalCtxTokenDef)
+_InternalTraceCtx = _SHARED_MARKER_CLASSES.setdefault("_InternalTraceCtx", _InternalTraceCtxDef)
+_InternalMcpServersDict = _SHARED_MARKER_CLASSES.setdefault(
+    "_InternalMcpServersDict", _InternalMcpServersDictDef
+)
+_InternalToolCallsList = _SHARED_MARKER_CLASSES.setdefault(
+    "_InternalToolCallsList", _InternalToolCallsListDef
+)
+_InternalFlag = _SHARED_MARKER_CLASSES.setdefault("_InternalFlag", _InternalFlagDef)
+_InternalSanitizedMarker = _SHARED_MARKER_CLASSES.setdefault(
+    "_InternalSanitizedMarker", _InternalSanitizedMarkerDef
+)
 
 
 def _is_trusted_sanitized_marker(value: Any) -> bool:
@@ -1507,7 +1547,9 @@ def _resolve_global_trusted_ctx(
     pop_on_final: bool = False,
 ) -> Optional[_RequestState]:
     """Resolve the live in-memory `_RequestState` via the singleton budget callback's token registry."""
-    budget_cb = globals().get("hierarchical_budget")
+    budget_cb = _PROCESS_SHARED_STATE.get("singleton_hierarchical_budget") or globals().get(
+        "hierarchical_budget"
+    )
     if budget_cb is not None:
         resolver = getattr(budget_cb, "_resolve_trusted_ctx", None)
         if callable(resolver):
@@ -1515,6 +1557,15 @@ def _resolve_global_trusted_ctx(
             if resolved is not None:
                 return resolved
     raw_ctx = _lookup_metadata_key(container, "_agy_ctx")
+    tok = _lookup_metadata_key(container, "_agy_ctx_token")
+    if not (isinstance(tok, str) and tok) and isinstance(raw_ctx, dict):
+        tok = raw_ctx.get("_agy_ctx_token")
+    if isinstance(tok, str) and tok:
+        entry = _SHARED_ACTIVE_CONTEXTS.get(tok)
+        if entry is not None:
+            if pop_on_final:
+                _SHARED_ACTIVE_CONTEXTS.pop(tok, None)
+            return entry[1]
     return raw_ctx if isinstance(raw_ctx, _RequestState) else None
 
 
@@ -1589,7 +1640,10 @@ def _strip_client_internal_metadata(data: Any) -> bool:
         if key == "_agy_ctx_token":
             if isinstance(value, _InternalCtxToken):
                 return True
-            if isinstance(value, str) and isinstance(active_contexts, dict) and value in active_contexts:
+            if isinstance(value, str) and (
+                value in _SHARED_ACTIVE_CONTEXTS
+                or (isinstance(active_contexts, dict) and value in active_contexts)
+            ):
                 return True
         if key in ("_agy_stream_usage", "_agy_sync_usage") and isinstance(value, _InternalUsageDict):
             return True
@@ -6435,6 +6489,19 @@ class HierarchicalBudgetCallback(CustomLogger):
         tok_str = str(tok)
         ctx["_agy_ctx_token"] = tok_str
         self._active_contexts[tok_str] = (now_mono, ctx)
+        if _SHARED_ACTIVE_CONTEXTS:
+            expired_shared = [
+                k for k, (ts, _) in _SHARED_ACTIVE_CONTEXTS.items() if ts < cutoff
+            ]
+            for expired_tok in expired_shared:
+                _SHARED_ACTIVE_CONTEXTS.pop(expired_tok, None)
+            while len(_SHARED_ACTIVE_CONTEXTS) >= self._active_context_max_entries:
+                try:
+                    oldest_tok = next(iter(_SHARED_ACTIVE_CONTEXTS))
+                except StopIteration:
+                    break
+                _SHARED_ACTIVE_CONTEXTS.pop(oldest_tok, None)
+        _SHARED_ACTIVE_CONTEXTS[tok_str] = (now_mono, ctx)
         _sync_metadata_key(data, "_agy_ctx", ctx)
         _sync_metadata_key(data, "_agy_ctx_token", tok)
         return tok_str
@@ -6446,6 +6513,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         tok = ctx.get("_agy_ctx_token")
         if isinstance(tok, str) and tok:
             self._active_contexts.pop(tok, None)
+            _SHARED_ACTIVE_CONTEXTS.pop(tok, None)
 
     def _resolve_trusted_ctx(
         self,
@@ -6456,7 +6524,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         """Resolve the exact live in-memory `_RequestState` for a request container.
 
         1. Look up the 256-bit process-local `_agy_ctx_token` (in metadata or inside a copied
-           plain-dict `_agy_ctx`) against `self._active_contexts`.
+           plain-dict `_agy_ctx`) against `self._active_contexts` and `_SHARED_ACTIVE_CONTEXTS`.
         2. Fallback to direct `_RequestState` instances (e.g. unit tests constructing `_RequestState`).
         3. Otherwise return None, rejecting client-forged plain dicts.
         """
@@ -6465,10 +6533,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         if not (isinstance(tok, str) and tok) and isinstance(raw_ctx, dict):
             tok = raw_ctx.get("_agy_ctx_token")
         if isinstance(tok, str) and tok:
-            entry = self._active_contexts.get(tok)
+            entry = self._active_contexts.get(tok) or _SHARED_ACTIVE_CONTEXTS.get(tok)
             if entry is not None:
                 if pop_on_final:
                     self._active_contexts.pop(tok, None)
+                    _SHARED_ACTIVE_CONTEXTS.pop(tok, None)
                 return entry[1]
         if isinstance(raw_ctx, _RequestState):
             return raw_ctx
@@ -12782,10 +12851,20 @@ class HierarchicalBudgetCallback(CustomLogger):
 # Warn loudly at startup if CLIENT_IP_HASH_SALT is default in production
 _warn_if_default_ip_salt()
 
-# Export singleton instances referenced by gateway/config.yaml
-antigravity_compat = AntigravityCompatCallback()
-native_model_armor = NativeGenAIModelArmorCallback()
-hierarchical_budget = HierarchicalBudgetCallback()
+# Export singleton instances referenced by gateway/config.yaml.
+# Share singletons across LiteLLM's per-entry `exec_module` loads via `_PROCESS_SHARED_STATE`
+# so all 3 YAML callback entries (`antigravity_compat`, `hierarchical_budget`, `native_model_armor`)
+# share identical instances, caches, Redis pools, and live `_RequestState` context registries
+# without initializing duplicate BigQuery/PubSub clients on repeated module loads.
+if "singleton_antigravity_compat" not in _PROCESS_SHARED_STATE:
+    _PROCESS_SHARED_STATE["singleton_antigravity_compat"] = AntigravityCompatCallback()
+if "singleton_native_model_armor" not in _PROCESS_SHARED_STATE:
+    _PROCESS_SHARED_STATE["singleton_native_model_armor"] = NativeGenAIModelArmorCallback()
+if "singleton_hierarchical_budget" not in _PROCESS_SHARED_STATE:
+    _PROCESS_SHARED_STATE["singleton_hierarchical_budget"] = HierarchicalBudgetCallback()
+antigravity_compat = _PROCESS_SHARED_STATE["singleton_antigravity_compat"]
+native_model_armor = _PROCESS_SHARED_STATE["singleton_native_model_armor"]
+hierarchical_budget = _PROCESS_SHARED_STATE["singleton_hierarchical_budget"]
 
 # Mount authenticated Antigravity OTLP endpoints (`/agy-otel/v1/logs`, `/agy-otel/v1/traces`)
 # onto LiteLLM Proxy's FastAPI app when running inside the gateway server.

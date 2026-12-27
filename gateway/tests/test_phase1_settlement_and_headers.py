@@ -656,5 +656,114 @@ class TestMasterKeyRouteAllowlistAndBlockHeaders(unittest.IsolatedAsyncioTestCas
         self.assertEqual(h_ma.get("X-AGY-Model-Armor-Findings"), "pi_and_jailbreak")
 
 
+class TestLiteLlmMultiExecModuleSharedState(unittest.IsolatedAsyncioTestCase):
+    """Reproduces LiteLLM Proxy's `get_instance_fn` loading `callbacks.py` 3 separate times via
+    `importlib.util.spec_from_file_location` + `exec_module` (once per `config.yaml` entry).
+    """
+
+    async def test_three_exec_module_loads_preserve_ctx_and_settle_15_sequential_calls(self) -> None:
+        import importlib.util
+
+        try:
+            vm = _cb_tests._InMemoryRedisLuaVM()
+        except RuntimeError as exc:  # pragma: no cover
+            if os.getenv("CI", "").strip().lower() == "true":
+                raise
+            self.skipTest(f"Embedded Lua VM unavailable: {exc}")
+
+        cb_path = GATEWAY_DIR / "callbacks.py"
+        loaded_mods = []
+        for idx in range(3):
+            spec = importlib.util.spec_from_file_location(f"litellm_cb_copy_{idx}", str(cb_path))
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            loaded_mods.append(mod)
+
+        mod1, mod2, mod3 = loaded_mods
+        # All 3 exec_module loads share identical marker classes, tokens, and singletons
+        self.assertIs(mod1._RequestState, mod2._RequestState)
+        self.assertIs(mod2._RequestState, mod3._RequestState)
+        self.assertIs(mod1._InternalCtxToken, mod3._InternalCtxToken)
+        self.assertEqual(mod1._PRECALL_SANITIZED_TOKEN, mod3._PRECALL_SANITIZED_TOKEN)
+        self.assertIs(mod1.hierarchical_budget, mod2.hierarchical_budget)
+        self.assertIs(mod2.hierarchical_budget, mod3.hierarchical_budget)
+
+        compat = mod1.AntigravityCompatCallback()
+        budget = mod2.HierarchicalBudgetCallback()
+        armor = mod3.NativeGenAIModelArmorCallback()
+        armor._project_id = ""
+        armor._template_id = ""
+
+        lua_redis = _LuaBackedAsyncRedis(vm, budget._lua_source)
+        budget._redis = lua_redis
+        budget._lua_sha = "sha-lua-vm"
+        vm.kv["agy:bootstrap:policies_ready"] = "1"
+        vm.hashes["agy:policy:org:org-acme"] = {"limit_micro_usd": "500000000"}
+        vm.hashes["agy:policy:bu:bu-eng"] = {"limit_micro_usd": "300000000"}
+        vm.hashes["agy:policy:team:team-platform"] = {"limit_micro_usd": "200000000"}
+        vm.hashes["agy:policy:user:u-alice"] = {
+            "limit_micro_usd": "200000000",
+            "max_parallel_requests": "6",
+        }
+        vm.hashes["agy:policy:user_daily:u-alice"] = {"limit_micro_usd": "25000000"}
+        vm.hashes["agy:model:gemini-4-hydrogen"] = {
+            "enabled": "true",
+            "lifecycle_status": "active",
+            "input_usd_per_1m": "1.50",
+            "output_usd_per_1m": "7.50",
+        }
+        user = _af_tests._make_dpop_user()
+
+        capture = _LogCaptureHandler()
+        cb_logger = logging.getLogger("agy.gateway.callbacks")
+        cb_logger.addHandler(capture)
+        try:
+            for idx in range(15):
+                data: Dict[str, Any] = {
+                    "model": "gemini-4-hydrogen",
+                    "contents": [{"role": "user", "parts": [{"text": f"hello {idx}"}]}],
+                    "metadata": {},
+                }
+                data = await compat.async_pre_call_hook(user, None, data, "generate_content")
+                data = await budget.async_pre_call_hook(user, None, data, "generate_content")
+                # Module #3 (`native_model_armor`) MUST NOT strip Module #2's `_agy_ctx` or `_agy_ctx_token`!
+                data = await armor.async_pre_call_hook(user, None, data, "generate_content")
+                self.assertIn("_agy_ctx", data["metadata"])
+                self.assertIn("_agy_ctx_token", data["metadata"])
+                self.assertIsNotNone(mod3._resolve_global_trusted_ctx(data))
+
+                # Simulate LiteLLM dict copy into async_log_success_event
+                copied_kwargs = {
+                    "litellm_params": {
+                        "metadata": {
+                            "_agy_ctx": dict(data["metadata"]["_agy_ctx"]),
+                            "_agy_ctx_token": str(data["metadata"]["_agy_ctx_token"]),
+                        }
+                    }
+                }
+                fake_resp = {
+                    "usageMetadata": {
+                        "promptTokenCount": 50,
+                        "candidatesTokenCount": 20,
+                    }
+                }
+                await budget.async_log_success_event(copied_kwargs, fake_resp, 0.0, 0.5)
+        finally:
+            cb_logger.removeHandler(capture)
+
+        strip_warnings = [
+            r.getMessage()
+            for r in capture.records
+            if "Stripped untrusted client-supplied internal metadata" in r.getMessage()
+        ]
+        self.assertEqual(strip_warnings, [])
+
+        # Every single one of the 15 calls settled cleanly -> 0 leaked inflight slots!
+        inflight_req_keys = [k for k in vm.hashes if k.endswith(":inflight_req")]
+        for k in inflight_req_keys:
+            self.assertEqual(len(vm.hashes[k]), 0, f"Leaked inflight slot in {k}")
+
+
 if __name__ == "__main__":
     unittest.main()
