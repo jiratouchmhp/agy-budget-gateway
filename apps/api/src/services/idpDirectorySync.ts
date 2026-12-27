@@ -1493,6 +1493,20 @@ export class IdpDirectorySyncService {
       };
     }
 
+    if (provider === 'saml_sso') {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning:
+          'SAML 2.0 does not expose a directory user-listing API; users are provisioned live (JIT) on SAML SSO sign-in or via SCIM 2.0.',
+        actionRequired: null,
+        serviceAccountEmail: null,
+      };
+    }
+
     if (provider === 'generic_oidc') {
       if (isOktaDirectorySource(idpConfig)) {
         return this.fetchAllOktaDirectoryUsers(idpConfig);
@@ -1795,6 +1809,20 @@ export class IdpDirectorySyncService {
         allMappedGroupsSucceeded: true,
         truncated: false,
         warning: null,
+        actionRequired: null,
+        serviceAccountEmail: null,
+      };
+    }
+
+    if (provider === 'saml_sso') {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning:
+          'SAML 2.0 relies on live JIT assertion group claims during SSO login or SCIM 2.0 provisioning; local offboarding enforcement still runs.',
         actionRequired: null,
         serviceAccountEmail: null,
       };

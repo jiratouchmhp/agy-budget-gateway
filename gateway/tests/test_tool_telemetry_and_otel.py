@@ -192,7 +192,7 @@ class TestToolClassifierAndWireExtraction(unittest.TestCase):
 
         req_data: Dict[str, Any] = {
             "metadata": {
-                "_agy_ctx": {
+                "_agy_ctx": callbacks._RequestState({
                     "request_id": "req-stream-1",
                     "trace_id": "a" * 32,
                     "span_id": "b" * 16,
@@ -231,7 +231,7 @@ class TestToolClassifierAndWireExtraction(unittest.TestCase):
                     "org_tz": "UTC",
                     "_settled": False,
                     "_finops_emitted": False,
-                }
+                })
             }
         }
 

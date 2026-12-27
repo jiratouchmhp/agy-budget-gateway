@@ -28,6 +28,7 @@ import {
   type UserNode,
   type UserRole,
   type UserStatus,
+  type UserTeamMembership,
   type BudgetStatus,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
@@ -430,12 +431,13 @@ export async function tryAutoProvisionIapUser(
     return null;
   }
 
-  const matched = services.idpAdapter.resolveMappingForGroups(
+  const matchedResolved = services.idpAdapter.resolveMappingForGroups(
     'gcp_cloud_identity',
     groupResult.groups,
     gcpMappings,
     primaryGcpSource?.sourceId ?? null,
   );
+  const matched = matchedResolved.primary;
   if (!matched) {
     return null;
   }
@@ -1163,15 +1165,20 @@ export async function buildHierarchyTree(
 
   // Merge live Memorystore Redis spend & inflight counters written by LiteLLM callbacks.py.
   // When includeUsers=false (1,000+ user overview/structure views), skip per-user Redis MGET fan-out.
-  const redisSnap = await services.budgetEngine.getLiveRedisSpendSnapshot(
-    {
-      orgIds: orgs.map((o) => o.orgId),
-      buIds: bus.map((b) => b.buId),
-      teamIds: teams.map((t) => t.teamId),
-      userIds: includeUsers ? users.map((u) => u.userId) : [],
-    },
-    now,
-  );
+  const [redisSnap, membershipsByUser] = await Promise.all([
+    services.budgetEngine.getLiveRedisSpendSnapshot(
+      {
+        orgIds: orgs.map((o) => o.orgId),
+        buIds: bus.map((b) => b.buId),
+        teamIds: teams.map((t) => t.teamId),
+        userIds: includeUsers ? users.map((u) => u.userId) : [],
+      },
+      now,
+    ),
+    includeUsers && users.length > 0
+      ? services.repo.listMembershipsForUsers(users.map((u) => u.userId))
+      : Promise.resolve(new Map<string, UserTeamMembership[]>()),
+  ]);
 
   const policyMap = new Map<string, BudgetPolicy>();
   for (const p of policies) {
@@ -1233,11 +1240,17 @@ export async function buildHierarchyTree(
       else totals.blockedCount += 1;
 
       const { status: userStatus, ...userRest } = u;
+      const userMemberships = membershipsByUser.get(u.userId) ?? [];
+      const secondaryTeamIds = userMemberships
+        .filter((m) => m.membershipType === 'secondary' && m.teamId !== u.teamId)
+        .map((m) => m.teamId);
       const node: UserNode = {
         ...userRest,
         ...metrics,
         userStatus,
         activeKeyCount: keyCountByUser.get(u.userId) ?? 0,
+        memberships: userMemberships,
+        secondaryTeamIds,
       };
       const arr = userNodesByTeam.get(u.teamId) ?? [];
       arr.push(node);

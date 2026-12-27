@@ -70,7 +70,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.2.0';
+let PACKAGE_VERSION = '1.2.1';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -111,6 +111,39 @@ const BROKER_DOMAIN_404_CODES = new Set([
   'ENROLLMENT_NOT_FOUND',
   'TEAM_NOT_FOUND',
 ]);
+
+const TERMINAL_REVOCATION_ERROR_CODES = new Set([
+  'DEVICE_REVOKED',
+  'DEVICE_NOT_FOUND',
+  'REFRESH_TOKEN_REUSE',
+  'TOKEN_REUSE_DETECTED',
+  'USER_INACTIVE',
+]);
+
+function isTerminalRevocationError(err) {
+  const code = err && typeof err.code === 'string' ? err.code.trim().toUpperCase() : '';
+  return Boolean(code && TERMINAL_REVOCATION_ERROR_CODES.has(code));
+}
+
+function formatTerminalRevocationNotice(err) {
+  const code = err && typeof err.code === 'string' ? err.code.trim().toUpperCase() : '';
+  if (code === 'DEVICE_REVOKED') {
+    return 'Previous device revoked (DEVICE_REVOKED) — sign in again to reconnect.';
+  }
+  if (code === 'DEVICE_NOT_FOUND') {
+    return 'Previous device registration was removed (DEVICE_NOT_FOUND) — sign in again to reconnect.';
+  }
+  if (code === 'REFRESH_TOKEN_REUSE' || code === 'TOKEN_REUSE_DETECTED') {
+    return `Previous session revoked for security (${code}) — sign in again to reconnect.`;
+  }
+  if (code === 'USER_INACTIVE') {
+    return 'Account is inactive (USER_INACTIVE) — contact your administrator, then sign in again.';
+  }
+  return (
+    (err && (err.shortMessage || err.fix || err.message)) ||
+    'Previous session ended — sign in again to reconnect.'
+  );
+}
 
 function createDefaultRoutingState() {
   return {
@@ -162,6 +195,7 @@ let backgroundVerifyTimer = null;
 let extensionSelfObserved = false;
 let uninstallCleanupTriggered = false;
 let sessionGeneration = 0;
+let terminalRevocationInFlight = null;
 
 function logMessage(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}`;
@@ -905,10 +939,18 @@ async function completeBootstrapEnrollment({ brokerUrl, code, privateJwk, public
  * Best-effort server-side device revocation using ES256 DPoP proof.
  * Never throws so offline revert always cleans local config & secrets.
  */
-async function revokeDeviceBestEffort(creds) {
+async function revokeDeviceBestEffort(creds, options = {}) {
   if (!creds || !creds.brokerUrl || !creds.deviceId || !creds.privateJwk || !creds.publicJwk) {
     return { revoked: false, skipped: true };
   }
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : 8 * 1000;
+  const reason =
+    typeof options.reason === 'string' && options.reason.trim()
+      ? options.reason.trim()
+      : 'vscode_extension_revert';
   try {
     const endpoint = `${String(creds.brokerUrl).trim().replace(/\/+$/, '')}/revoke`;
     const dpopProof = createDpopProof({
@@ -922,10 +964,10 @@ async function revokeDeviceBestEffort(creds) {
       {
         deviceId: creds.deviceId,
         refreshToken: creds.refreshToken || undefined,
-        reason: 'vscode_extension_revert',
+        reason,
       },
       { DPoP: dpopProof },
-      8 * 1000,
+      timeoutMs,
     );
     return { revoked: resp.statusCode >= 200 && resp.statusCode < 300, statusCode: resp.statusCode };
   } catch (err) {
@@ -1731,12 +1773,24 @@ function startSiblingProxyWatcher(
 
 async function handleLiveUninstallDetected(context) {
   sessionGeneration += 1;
+  terminalRevocationInFlight = null;
   stopBackgroundVerifyTimer();
   stopSiblingProxyWatcher();
   if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
     activePendingSignIn.cancel();
   }
   activePendingSignIn = null;
+
+  const ctx = context || activeExtensionContext;
+  const credsToRevoke = activeCreds && !activeCreds.externalManaged ? { ...activeCreds } : null;
+
+  // Best-effort revoke active device on broker (non-blocking, short 3s timeout, never throws).
+  if (credsToRevoke) {
+    void revokeDeviceBestEffort(credsToRevoke, {
+      timeoutMs: 3000,
+      reason: 'vscode_extension_uninstall',
+    }).catch(() => {});
+  }
 
   const leaseHomeDir = activeLeaseHomeDir || activeHomeDir || os.homedir();
   const canRevert = Boolean(
@@ -1775,8 +1829,23 @@ async function handleLiveUninstallDetected(context) {
     }
   }
 
-  clearOtlpEnvironmentCollection(context || activeExtensionContext);
+  clearOtlpEnvironmentCollection(ctx);
   await stopActiveProxy();
+
+  // Clear ALL persisted VS Code SecretStorage keys and cached allowedModels across all profiles
+  // so uninstalling & reinstalling ALWAYS starts on a fresh login screen.
+  if (ctx && ctx.secrets && typeof ctx.secrets.delete === 'function') {
+    await Promise.resolve(ctx.secrets.delete(PROFILES_SECRET_KEY)).catch(() => {});
+    await Promise.resolve(ctx.secrets.delete(CREDENTIALS_SECRET_KEY)).catch(() => {});
+    await Promise.resolve(ctx.secrets.delete(LOCAL_SECRET_KEY)).catch(() => {});
+  }
+  if (ctx && ctx.globalState && typeof ctx.globalState.update === 'function') {
+    await Promise.resolve(
+      ctx.globalState.update(CACHED_ALLOWED_MODELS_STATE_KEY, undefined),
+    ).catch(() => {});
+  }
+
+  activeProfileName = DEFAULT_PROFILE_NAME;
   activeCreds = null;
   activeLocalSecret = null;
   lastAuthError = null;
@@ -1797,6 +1866,173 @@ async function handleLiveUninstallDetected(context) {
       `Live uninstall failed to restart Antigravity back to native mode: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+/**
+ * Auto-self-heals permanent terminal broker revocations (`DEVICE_REVOKED`, `DEVICE_NOT_FOUND`,
+ * `REFRESH_TOKEN_REUSE`, `TOKEN_REUSE_DETECTED`, `USER_INACTIVE`):
+ * 1. Stops the dead local loopback proxy, releases the session lease, and restores native
+ *    `~/.gemini/config/config.json` + OTLP env so the IDE is never trapped on a broken proxy.
+ * 2. Purges the revoked profile's dead credentials from SecretStorage and clears `activeCreds`.
+ * 3. Retains `lastAuthError` (code + concise human notice) and refreshes UI to the clean
+ *    disconnected Sign-In screen so one click re-enrolls the workstation.
+ */
+async function handleTerminalRevocation(context, err, options = {}) {
+  const ctx = context || activeExtensionContext;
+  const code = err && typeof err.code === 'string' ? err.code.trim().toUpperCase() : '';
+  if (!code || !TERMINAL_REVOCATION_ERROR_CODES.has(code)) {
+    return { healed: false, skipped: true };
+  }
+  if (options.proxy && activeProxy && options.proxy !== activeProxy) {
+    return { healed: false, skipped: true, reason: 'stale_proxy' };
+  }
+
+  const expectedGen =
+    typeof options.generation === 'number' ? options.generation : sessionGeneration;
+  const drainMs =
+    typeof options.drainMs === 'number' && Number.isFinite(options.drainMs) && options.drainMs >= 0
+      ? options.drainMs
+      : 25;
+
+  // Let any in-flight loopback HTTP 401/403 JSON response flush to the caller before
+  // closing local proxy sockets.
+  if (drainMs > 0) {
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, drainMs);
+      if (typeof t.unref === 'function') {
+        t.unref();
+      }
+    });
+  }
+
+  if (expectedGen !== sessionGeneration) {
+    return { healed: false, skipped: true, reason: 'superseded' };
+  }
+
+  const targetProfile = options.profileName
+    ? normalizeProfileName(options.profileName)
+    : activeProfileName;
+  const expectedDeviceId =
+    (options.deviceId && String(options.deviceId)) ||
+    (activeCreds && activeCreds.deviceId) ||
+    null;
+  const leaseHomeDir =
+    options.homeDir || activeLeaseHomeDir || activeHomeDir || os.homedir();
+  const cfg = getExtensionConfig({ context: ctx });
+
+  // 1. Release session lease, stop dead loopback proxy, and restore native config.json + OTLP env
+  let leaseRes = { remainingActiveLeases: 0, remainingProxyOwners: 0 };
+  if (leaseHomeDir && activeWindowId && (hasActiveLease || activeProxy || adoptedSiblingProxy)) {
+    try {
+      leaseRes = releaseSessionLease({
+        homeDir: leaseHomeDir,
+        windowId: activeWindowId,
+        pid: process.pid,
+      });
+    } catch (leaseErr) {
+      logMessage(
+        'WARN',
+        `Failed to release session lease during terminal revocation [${code}]: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
+      );
+    }
+  }
+  hasActiveLease = false;
+  activeLeaseHomeDir = null;
+  adoptedSiblingProxy = false;
+
+  const canRevert = Boolean(
+    leaseHomeDir &&
+      isManagedByExtension({ homeDir: leaseHomeDir }) &&
+      leaseRes.remainingActiveLeases === 0,
+  );
+
+  await stopActiveProxy();
+
+  if (canRevert) {
+    try {
+      const revertRes = revertGatewayConfig({ homeDir: leaseHomeDir });
+      logMessage(
+        'INFO',
+        `Auto-self-healed terminal revocation [${code}]: ${revertRes.description}`,
+      );
+    } catch (revertErr) {
+      logMessage(
+        'WARN',
+        `Failed to restore ~/.gemini/config/config.json on terminal revocation [${code}]: ${revertErr instanceof Error ? revertErr.message : String(revertErr)}`,
+      );
+    }
+  }
+  clearOtlpEnvironmentCollection(ctx);
+
+  // 2. Purge dead credentials for the revoked profile from SecretStorage and clear activeCreds
+  if (ctx && ctx.secrets && typeof ctx.secrets.delete === 'function') {
+    try {
+      const profileStore = await loadProfileStore(ctx);
+      const existingEntry = profileStore.profiles[targetProfile];
+      if (!existingEntry || !expectedDeviceId || existingEntry.deviceId === expectedDeviceId) {
+        delete profileStore.profiles[targetProfile];
+        await clearCachedAllowedModels(ctx, targetProfile);
+        if (Object.keys(profileStore.profiles).length === 0) {
+          await ctx.secrets.delete(PROFILES_SECRET_KEY);
+          await ctx.secrets.delete(CREDENTIALS_SECRET_KEY);
+          activeProfileName = DEFAULT_PROFILE_NAME;
+        } else {
+          await saveProfileStore(ctx, profileStore);
+        }
+      }
+      await Promise.resolve(ctx.secrets.delete(LOCAL_SECRET_KEY)).catch(() => {});
+    } catch (secretErr) {
+      logMessage(
+        'WARN',
+        `Failed to purge revoked credentials from SecretStorage [${code}]: ${secretErr instanceof Error ? secretErr.message : String(secretErr)}`,
+      );
+    }
+  }
+
+  activeCreds = null;
+  activeLocalSecret = null;
+  latestUsageSnapshot = null;
+  routingState = createDefaultRoutingState();
+  activePort = cfg.localPort;
+
+  // 3. Retain lastAuthError (with code + human notice) so the clean disconnected Sign-In screen
+  //    renders the red revocation banner right above the primary "Sign in with browser" button.
+  const shortMessage = formatTerminalRevocationNotice(err);
+  lastAuthError = {
+    code,
+    title: (err && err.title) || `Reconnect required (${code})`,
+    message: (err && err.message) || shortMessage,
+    shortMessage,
+    fix: (err && err.fix) || shortMessage,
+    portalUrl: (err && err.portalUrl) || '',
+    reEnrollRequired: true,
+    terminalRevoked: true,
+  };
+
+  refreshUsageUi();
+
+  // Best-effort switch Antigravity routing back to native models without modal prompts
+  try {
+    await antigravityBridge.syncRouting(vscode, {
+      mode: 'native',
+      reason: 'terminal_revocation',
+      autoRestart: cfg.autoRestartAntigravity,
+      promptReload: false,
+      force: true,
+    });
+  } catch (syncErr) {
+    logMessage(
+      'WARN',
+      `Failed to sync Antigravity back to native models after terminal revocation [${code}]: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+    );
+  }
+
+  return {
+    healed: true,
+    code,
+    profileName: targetProfile,
+    revertedConfig: canRevert,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2275,7 +2511,7 @@ function formatStatusBarPresentation({
       tooltipText: lines.join('\n'),
       tooltipMarkdown: null,
       backgroundColorId: 'statusBarItem.errorBackground',
-      command: 'agyConnect.connectWithCode',
+      command: 'agyConnect.connect',
     };
   }
 
@@ -3075,16 +3311,49 @@ async function ensureLoopbackProxyRunning(
         },
       },
       onAuthFailure: (err) => {
-        lastAuthError = err;
+        const shortMessage = isTerminalRevocationError(err)
+          ? formatTerminalRevocationNotice(err)
+          : undefined;
+        lastAuthError = shortMessage
+          ? {
+              code: err.code,
+              title: err.title || `Reconnect required (${err.code})`,
+              message: err.message || shortMessage,
+              shortMessage,
+              fix: err.fix || shortMessage,
+              portalUrl: err.portalUrl || '',
+              reEnrollRequired: true,
+              terminalRevoked: true,
+            }
+          : err;
         logMessage('WARN', `Broker refresh failed [${err.code}]: ${err.message}`);
         updateStatusBar(
           isUpgradeRequiredError(err) ? 'upgrade_required' : 're_enroll',
           creds,
           (createdProxy && createdProxy.port) || activePort,
-          err,
+          lastAuthError,
         );
         if (usageViewProvider) {
           usageViewProvider.refresh();
+        }
+        if (isTerminalRevocationError(err) && !terminalRevocationInFlight) {
+          const revGen = ++sessionGeneration;
+          terminalRevocationInFlight = handleTerminalRevocation(context, err, {
+            profileName: targetProfile,
+            deviceId: creds.deviceId,
+            homeDir,
+            proxy: createdProxy,
+            generation: revGen,
+          })
+            .catch((healErr) => {
+              logMessage(
+                'WARN',
+                `Terminal revocation auto-self-heal failed: ${healErr instanceof Error ? healErr.message : String(healErr)}`,
+              );
+            })
+            .finally(() => {
+              terminalRevocationInFlight = null;
+            });
         }
       },
       onUpgradeRequired: (info) => {
@@ -3601,6 +3870,7 @@ async function finalizeEnrolledCredentials(
   const effectiveAllowedModels =
     enrolledAllowedModels || getCachedAllowedModels(context, targetProfile);
 
+  lastAuthError = null;
   activePendingSignIn = null;
   await stopActiveProxy();
   const started = await ensureLoopbackProxyRunning(
@@ -3804,6 +4074,7 @@ async function handleSignInFromExtension(context, options = {}) {
   const { privateJwk, publicJwk } = generateDeviceKeypair();
   const { codeVerifier, codeChallenge } = generatePkcePair();
 
+  lastAuthError = null;
   updateStatusBar('connecting');
 
   let enrollmentId = '';
@@ -5259,7 +5530,7 @@ async function handleStatus(context) {
       items.push({
         label: `$(warning) Reconnect Required (${activeErrorCode})`,
         description: activeErrorMessage || 'Select to reconnect this workstation',
-        action: 'connect',
+        action: 'signIn',
       });
     }
     items.push({
@@ -5318,6 +5589,17 @@ async function handleStatus(context) {
       action: 'revert',
     });
   } else {
+    if (lastAuthError && lastAuthError.code) {
+      items.push({
+        label: `$(warning) Reconnect Required (${lastAuthError.code})`,
+        description:
+          lastAuthError.shortMessage ||
+          lastAuthError.fix ||
+          lastAuthError.message ||
+          'Select to sign in and reconnect this workstation',
+        action: 'signIn',
+      });
+    }
     items.push({
       label: '$(circle-slash) Not Connected',
       description: 'No connected Antigravity Connect device found',
@@ -5605,6 +5887,7 @@ async function activate(context, options = {}) {
   statusBarItem.command = 'agyConnect.connect';
   context.subscriptions.push(statusBarItem);
   lastAuthError = null;
+  terminalRevocationInFlight = null;
   latestUsageSnapshot = null;
   activeCreds = null;
   activeLocalSecret = null;
@@ -5842,7 +6125,7 @@ async function activate(context, options = {}) {
   // Register commands
   context.subscriptions.push(
     vscode.commands.registerCommand('agyConnect.connect', () =>
-      activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)
+      !lastAuthError && activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)
         ? handleConnectMenu(context)
         : handleSignInFromExtension(context),
     ),
@@ -5992,6 +6275,7 @@ async function activate(context, options = {}) {
 
 async function deactivate() {
   sessionGeneration += 1;
+  terminalRevocationInFlight = null;
   stopBackgroundVerifyTimer();
   stopSiblingProxyWatcher();
   if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
@@ -6095,6 +6379,15 @@ module.exports = {
   DEFAULT_PROFILE_NAME,
   PROFILE_NAME_RE,
   CLI_TEST_COMMAND,
+  TERMINAL_REVOCATION_ERROR_CODES,
+  isTerminalRevocationError,
+  formatTerminalRevocationNotice,
+  isExtensionConnected,
+  handleLiveUninstallDetected,
+  handleTerminalRevocation,
+  handleStatus,
+  getLastAuthError: () => lastAuthError,
+  waitForTerminalRevocation: () => terminalRevocationInFlight,
   loadBundledDefaults,
   readApplicationOnlySetting,
   getExtensionConfig,

@@ -172,7 +172,21 @@ class FakeAsyncRedis:
         self.settle_result = settle_result if settle_result is not None else ["OK"]
         self.error = error
         self.hashes: Dict[str, Dict[str, str]] = dict(hashes or {})
-        self.kv: Dict[str, str] = dict(kv or {})
+        self.kv: Dict[str, str] = {
+            "agy:bootstrap:policies_ready": "1",
+            "agy:user_id:u-alice": json.dumps(
+                {
+                    "user_id": "u-alice",
+                    "org_id": "org-acme",
+                    "bu_id": "bu-eng",
+                    "team_id": "team-platform",
+                    "user_email": "alice@corp.internal",
+                    "status": "active",
+                }
+            ),
+        }
+        if kv:
+            self.kv.update(kv)
         self.lists: Dict[str, List[str]] = {}
         self.calls: List[Dict[str, Any]] = []
 
@@ -761,15 +775,15 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx["budget_action"], "ALLOW")
         self.assertEqual(ctx["requested_model"], "claude-opus-5-5")
         self.assertEqual(ctx["served_model"], "claude-opus-5-5")
-        # Dynamic reservation for small claude-opus-5-5 payload: 64*4 + 1024*20 = 20,736 micro-USD
-        self.assertEqual(ctx["reserved_micro_usd"], 20_736)
+        # Dynamic reservation for omitted max_tokens on claude-opus-5-5: 64*4 + 8192*20 = 164,096 micro-USD
+        self.assertEqual(ctx["reserved_micro_usd"], 164_096)
 
         # Verify Lua CHECK_AND_RESERVE call structure (5 scopes x 3 keys = 15 keys)
         self.assertEqual(len(fake_redis.calls), 1)
         call = fake_redis.calls[0]
         self.assertEqual(call["numkeys"], 15)
         self.assertEqual(call["argv"][0], "CHECK_AND_RESERVE")
-        self.assertEqual(call["argv"][1], "20736")
+        self.assertEqual(call["argv"][1], "164096")
         self.assertEqual(call["argv"][3], "agy:alerted")
         self.assertEqual(
             call["argv"][4:9],
@@ -916,7 +930,7 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         settle_call = fake_redis.calls[1]
         self.assertEqual(settle_call["numkeys"], 10)
         self.assertEqual(settle_call["argv"][0], "SETTLE")
-        self.assertEqual(settle_call["argv"][1], "20736")
+        self.assertEqual(settle_call["argv"][1], "164096")
         self.assertEqual(settle_call["argv"][2], "0")
         self.assertEqual(
             settle_call["argv"][3:8],
@@ -969,7 +983,7 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         # 50k*1.50 + 50k*0.075 + 8k*7.50 + 2k*7.50 = 75,000 + 3,750 + 60,000 + 15,000 = 153,750 micro-USD
         settle_call = fake_redis.calls[1]
         self.assertEqual(settle_call["argv"][0], "SETTLE")
-        self.assertEqual(settle_call["argv"][1], "20736")
+        self.assertEqual(settle_call["argv"][1], "164096")
         self.assertEqual(settle_call["argv"][2], "153750")
 
         # Split-plane BigQuery inserts: Plane A (FinOps) + Plane B (SOC Audit)
@@ -1340,11 +1354,11 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         out = await cb.async_pre_call_hook(
             _make_user_key_dict(), None, {"model": "gemini-4-hydrogen"}, "generate_content"
         )
-        out["metadata"]["_agy_model_armor"] = {
+        out["metadata"]["_agy_model_armor"] = callbacks._InternalModelArmorState({
             "verdict": "PASS",
             "sanitized_prompt": [{"role": "user", "text": "Hello clean prompt"}],
             "sanitized_response": "Hello clean response",
-        }
+        })
         camel_resp = {
             "usageMetadata": {
                 "promptTokenCount": 100_000,
@@ -2021,10 +2035,10 @@ class TestProductionBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         # Per-scope pct does NOT bleed 190% into team_monthly (stays 74%)!
         self.assertEqual(by_scope["user_daily"]["actualPct"], 190.0)
         self.assertEqual(by_scope["team_monthly"]["actualPct"], 74.0)
-        # spendUsd includes projected dynamic est_reservation ($0.01 floor for small gemini-4-hydrogen) on BLOCK
-        self.assertAlmostEqual(by_scope["user_daily"]["spendUsd"], 0.045, places=4)
+        # spendUsd includes projected dynamic est_reservation (64*1.5 + 8192*7.5 = 61,536 micro-USD = $0.061536) on BLOCK
+        self.assertAlmostEqual(by_scope["user_daily"]["spendUsd"], 0.0965, places=4)
         self.assertAlmostEqual(by_scope["user_daily"]["effectiveLimitUsd"], 0.15, places=4)
-        self.assertAlmostEqual(by_scope["team_monthly"]["spendUsd"], 0.50, places=4)
+        self.assertAlmostEqual(by_scope["team_monthly"]["spendUsd"], 0.5515, places=4)
 
     async def test_model_armor_prompt_block_emits_finops_400_and_soc_blocked_rows(self) -> None:
         fake_bq = FakeBQClient()
@@ -3020,11 +3034,11 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
         hb._lua_sha = "fake-sha"
         hb_req: Dict[str, Any] = {
             "metadata": {
-                "_agy_ctx": {
+                "_agy_ctx": callbacks._RequestState({
                     "request_id": "req-thai-1",
                     "started_at_ms": int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000),
                     "ttft_ms": None,
-                }
+                })
             }
         }
         tool_thai_frame = (
@@ -3241,16 +3255,23 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
     async def test_dynamic_reservation_sizing_floor_scaling_and_ceiling(self) -> None:
         cb = callbacks.HierarchicalBudgetCallback()
 
-        # 1. Small prompt on gemini-4-hydrogen -> clamped at $0.01 (10,000 micro-USD)
-        small_res, small_in = cb._estimate_reservation_micro_usd(
+        # 1. Tiny prompt on claude-haiku-5-5 ($0.10/$0.50) -> clamped at $0.01 (10,000 micro-USD) floor
+        tiny_res, tiny_in = cb._estimate_reservation_micro_usd(
+            {"model": "claude-haiku-5-5", "contents": [{"role": "user", "parts": [{"text": "Hi"}]}]},
+            "claude-haiku-5-5",
+        )
+        self.assertEqual(tiny_res, 10_000)
+        self.assertGreater(tiny_in, 0)
+
+        # 1b. Omitted max_tokens on gemini-4-hydrogen ($1.50/$7.50) uses conservative 8192-token default
+        omitted_res, _ = cb._estimate_reservation_micro_usd(
             {"model": "gemini-4-hydrogen", "contents": [{"role": "user", "parts": [{"text": "Hi"}]}]},
             "gemini-4-hydrogen",
         )
-        self.assertEqual(small_res, 10_000)
-        self.assertGreater(small_in, 0)
+        self.assertGreater(omitted_res, 60_000)
 
         # 2. Medium/large prompt (200 KB -> ~50,000 tokens, maxOutputTokens=4096) on gemini-4-neon ($3/$15)
-        #    50k*3 + 4096*15 = ~211,440 micro-USD (scales between $0.01 and $0.50)
+        #    50k*3 + 4096*15 = ~211,440 micro-USD
         medium_res, _ = cb._estimate_reservation_micro_usd(
             {
                 "model": "gemini-4-neon",
@@ -3262,8 +3283,8 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(medium_res, 150_000)
         self.assertLess(medium_res, 300_000)
 
-        # 3. Huge prompt (1 MB, max_tokens=16384 capped at 4096) on claude-fable-5-2 ($8/$40)
-        #    -> clamped cleanly at $0.50 (500,000 micro-USD)
+        # 3. Huge prompt (1 MB -> ~250k tokens, max_tokens=16384) on claude-fable-5-2 ($8/$40)
+        #    NEVER clamps below deterministic prompt input cost ($2.00) + bounded output ($0.655)!
         huge_res, _ = cb._estimate_reservation_micro_usd(
             {
                 "model": "claude-fable-5-2",
@@ -3272,7 +3293,7 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
             },
             "claude-fable-5-2",
         )
-        self.assertEqual(huge_res, 500_000)
+        self.assertGreaterEqual(huge_res, 2_000_000)
 
     def test_redis_budget_lua_o1_reservation_settlement_and_bounded_pruning_parity(self) -> None:
         lua_source = (GATEWAY_DIR / "redis_budget.lua").read_text(encoding="utf-8")
@@ -3300,7 +3321,10 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
             check_keys.extend([sk, ik, pk])
             settle_keys.extend([sk, ik])
 
-        # Configure $1.00 user_daily cap (1,000,000 micro-USD)
+        # Configure bootstrap sentinel + org/user monthly hashes + $1.00 user_daily cap
+        vm.kv["agy:bootstrap:policies_ready"] = "1"
+        vm.hashes["agy:policy:org_monthly"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:user_monthly"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user_daily"] = {
             "limit_micro_usd": "1000000",
             "alert1_pct": "70",
@@ -3757,7 +3781,7 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&scope=team_monthly", detail)
         self.assertIn("Asia/Bangkok", detail)
         self.assertIn("request_id=", detail)
-        self.assertIn("$10.40 / $10.00", detail)
+        self.assertIn("$10.45 / $10.00", detail)
         self.assertIsNotNone(exc.headers)
         self.assertGreaterEqual(int(exc.headers["Retry-After"]), 60)
         self.assertEqual(exc.headers["X-AGY-Triggered-Scope"], "team_monthly")

@@ -148,6 +148,7 @@ ANTIGRAVITY_CLIENT_INDICATORS: Tuple[str, ...] = (
 )
 
 EDGE_SECRET_HEADER = "x-agy-lb-edge-secret"
+TEAM_OVERRIDE_HEADER = "x-agy-team-id"
 CERT_PRESENT_HEADER = "x-client-cert-present"
 CERT_VERIFIED_HEADER = "x-client-cert-chain-verified"
 CERT_LEAF_HEADER = "x-client-cert-leaf"
@@ -423,6 +424,133 @@ def _opt_positive_int(val: Any) -> Optional[int]:
         return n if n > 0 else None
     except (TypeError, ValueError):
         return None
+
+
+def _parse_string_list_any(raw: Any) -> Optional[List[str]]:
+    """Parse an optional string list (list, JSON string array, or comma-separated string).
+
+    Returns None when unset/null, or a deduplicated list of non-empty strings.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    parsed: Any = raw
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        if not trimmed or trimmed.lower() in ("null", "none"):
+            return None
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except Exception:
+                return None
+        else:
+            parsed = [part.strip() for part in trimmed.split(",") if part.strip()]
+    if not isinstance(parsed, list):
+        return None
+    out: List[str] = []
+    for item in parsed:
+        s = str(item or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _parse_team_bu_map(raw: Any) -> Dict[str, str]:
+    """Parse optional `team_bu_map` (`{team_id: bu_id}`) from a Redis user record."""
+    if raw is None:
+        return {}
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    parsed: Any = raw
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        if not trimmed or trimmed.lower() in ("null", "none", "{}"):
+            return {}
+        try:
+            parsed = json.loads(trimmed)
+        except Exception:
+            return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    out: Dict[str, str] = {}
+    for k, v in parsed.items():
+        tk = str(k or "").strip()
+        bv = str(v or "").strip()
+        if tk and bv:
+            out[tk] = bv
+    return out
+
+
+def _resolve_active_team_and_bu(
+    record: Mapping[str, Any],
+    headers: Mapping[str, str],
+    primary_team_id: str,
+    primary_bu_id: str,
+) -> Tuple[str, str, List[str], Dict[str, str]]:
+    """Validate optional `X-AGY-Team-Id` against `[primary_team_id, *secondary_team_ids]`.
+
+    Returns `(effective_team_id, effective_bu_id, secondary_team_ids, team_bu_map)`.
+    Never modifies `user_id` so personal daily/monthly caps remain unified per person.
+    """
+    raw_sec = _parse_string_list_any(
+        record.get("secondary_team_ids")
+        if record.get("secondary_team_ids") is not None
+        else record.get("secondary_team_ids_json")
+    )
+    secondary_team_ids = [t for t in (raw_sec or []) if t and t != primary_team_id]
+    team_bu_map = _parse_team_bu_map(
+        record.get("team_bu_map")
+        if record.get("team_bu_map") is not None
+        else record.get("team_bu_map_json")
+    )
+    authorized_teams = [primary_team_id] + secondary_team_ids
+
+    requested_team = str(headers.get(TEAM_OVERRIDE_HEADER) or "").strip()
+    if requested_team:
+        if requested_team not in authorized_teams:
+            raise ProxyException(
+                message=(
+                    f"TEAM_MEMBERSHIP_REQUIRED: User is not an authorized member of "
+                    f"team '{requested_team}'."
+                ),
+                type="auth_error",
+                param=TEAM_OVERRIDE_HEADER,
+                code=403,
+            )
+        effective_team_id = requested_team
+        effective_bu_id = team_bu_map.get(requested_team) or primary_bu_id
+    else:
+        effective_team_id = primary_team_id
+        effective_bu_id = primary_bu_id
+
+    return effective_team_id, effective_bu_id, secondary_team_ids, team_bu_map
+
+
+async def _check_team_not_revoked_in_redis(r: Any, team_id: str, *, param: str) -> None:
+    """Reject calls targeting a deactivated/revoked team."""
+    if not team_id or r is None:
+        return
+    try:
+        revoked_team = await r.get(f"agy:revoked:team:{team_id}")
+    except Exception as exc:
+        logger.exception("Redis team revocation lookup failed for team '%s': %s", team_id, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
+    if isinstance(revoked_team, bytes):
+        revoked_team = revoked_team.decode("utf-8", errors="replace")
+    if revoked_team is not None and str(revoked_team).strip().lower() not in ("", "0", "false"):
+        raise ProxyException(
+            message=f"TEAM_INACTIVE: Team '{team_id}' has been deactivated.",
+            type="auth_error",
+            param=param,
+            code=403,
+        )
 
 
 def _is_numeric_timestamp(val: Any) -> bool:
@@ -1362,6 +1490,7 @@ async def _authenticate_workload_broker_token(
                             code=403,
                         )
         sa_record = await _lookup_user_by_id(mapped_user_id)
+        live_sa_allowed_models: Optional[List[str]] = None
         if isinstance(sa_record, Mapping):
             sa_status = str(sa_record.get("status") or "active").strip().lower()
             if sa_status != "active" or sa_record.get("team_active") is False:
@@ -1381,6 +1510,32 @@ async def _authenticate_workload_broker_token(
                         param="authorization",
                         code=403,
                     )
+            # Enforce live allowed_cidrs from Redis SA record if present (catches updates after mint)
+            live_cidrs = sa_record.get("allowed_cidrs")
+            if live_cidrs is None:
+                live_cidrs = sa_record.get("allowed_cidrs_json")
+            if live_cidrs is not None and live_cidrs != [] and str(live_cidrs).strip() not in (
+                "",
+                "[]",
+                "null",
+                "None",
+            ):
+                _enforce_workload_allowed_cidrs(live_cidrs, request, headers)
+            # Override stale hierarchy claims from live Redis SA record if present
+            if sa_record.get("org_id"):
+                org_id = str(sa_record["org_id"]).strip() or org_id
+            if sa_record.get("bu_id"):
+                bu_id = str(sa_record["bu_id"]).strip() or bu_id
+            if sa_record.get("team_id"):
+                live_sa_team = str(sa_record["team_id"]).strip()
+                if live_sa_team and live_sa_team != team_id:
+                    team_id = live_sa_team
+                    await _check_team_not_revoked_in_redis(r, team_id, param="authorization")
+            live_sa_allowed_models = _parse_string_list_any(
+                sa_record.get("allowed_models")
+                if sa_record.get("allowed_models") is not None
+                else sa_record.get("allowed_models_json")
+            )
     except ProxyException:
         raise
     except Exception as exc:
@@ -1392,9 +1547,33 @@ async def _authenticate_workload_broker_token(
             code=503,
         ) from exc
 
+    tok_allowed_models = _parse_string_list_any(tok_payload.get("allowed_models"))
+    effective_sa_allowed_models: Optional[List[str]] = None
+    if tok_allowed_models and live_sa_allowed_models:
+        live_lower = {m.lower() for m in live_sa_allowed_models}
+        effective_sa_allowed_models = [m for m in tok_allowed_models if m.lower() in live_lower]
+    elif live_sa_allowed_models:
+        effective_sa_allowed_models = list(live_sa_allowed_models)
+    elif tok_allowed_models:
+        effective_sa_allowed_models = list(tok_allowed_models)
+
     tpm_limit = _opt_positive_int(tok_payload.get("tpm_limit"))
     rpm_limit = _opt_positive_int(tok_payload.get("rpm_limit"))
     max_parallel_requests = _opt_positive_int(tok_payload.get("max_parallel_requests"))
+
+    sa_metadata: Dict[str, Any] = {
+        "org_id": org_id,
+        "bu_id": bu_id,
+        "team_id": team_id,
+        "user_id": mapped_user_id,
+        "user_email": email,
+        "sa_id": sa_id,
+        "sa_name": sa_name,
+        "auth_phase": "ci_workload",
+        "client_surface": "ci_workload",
+    }
+    if effective_sa_allowed_models is not None:
+        sa_metadata["allowed_models"] = effective_sa_allowed_models
 
     return UserAPIKeyAuth(
         api_key=f"sa:{sa_id[:24]}",
@@ -1404,17 +1583,7 @@ async def _authenticate_workload_broker_token(
         tpm_limit=tpm_limit,
         rpm_limit=rpm_limit,
         max_parallel_requests=max_parallel_requests,
-        metadata={
-            "org_id": org_id,
-            "bu_id": bu_id,
-            "team_id": team_id,
-            "user_id": mapped_user_id,
-            "user_email": email,
-            "sa_id": sa_id,
-            "sa_name": sa_name,
-            "auth_phase": "ci_workload",
-            "client_surface": "ci_workload",
-        },
+        metadata=sa_metadata,
     )
 
 
@@ -1822,14 +1991,38 @@ async def _authenticate_dpop_broker_token(
     rpm_limit = _opt_positive_int(record.get("rpm_limit"))
     max_parallel_requests = _opt_positive_int(record.get("max_parallel_requests"))
     effective_org_id = str(record.get("org_id") or effective_org_id)
-    effective_bu_id = str(record.get("bu_id") or effective_bu_id)
-    effective_team_id = str(record.get("team_id") or effective_team_id)
+    primary_bu_id = str(record.get("bu_id") or effective_bu_id)
+    primary_team_id = str(record.get("team_id") or effective_team_id)
     if record.get("user_email"):
         effective_email = str(record["user_email"]).strip().lower()
+
+    (
+        effective_team_id,
+        effective_bu_id,
+        secondary_team_ids,
+        team_bu_map,
+    ) = _resolve_active_team_and_bu(record, headers, primary_team_id, primary_bu_id)
+    if effective_team_id != primary_team_id:
+        await _check_team_not_revoked_in_redis(r, effective_team_id, param=TEAM_OVERRIDE_HEADER)
 
     # 4. Optional strict Antigravity client enforcement
     effective_path = req_path if req_path is not None else htu_path
     await _enforce_antigravity_client_policy(r, headers, effective_path)
+
+    dpop_metadata: Dict[str, Any] = {
+        "org_id": effective_org_id,
+        "bu_id": effective_bu_id,
+        "team_id": effective_team_id,
+        "primary_team_id": primary_team_id,
+        "user_id": sub,
+        "user_email": effective_email,
+        "auth_phase": "citizen_dpop",
+        "device_id": did,
+    }
+    if secondary_team_ids:
+        dpop_metadata["secondary_team_ids"] = secondary_team_ids
+    if team_bu_map:
+        dpop_metadata["team_bu_map"] = team_bu_map
 
     return UserAPIKeyAuth(
         api_key=f"dpop:{did[:16]}",
@@ -1838,15 +2031,7 @@ async def _authenticate_dpop_broker_token(
         tpm_limit=tpm_limit,
         rpm_limit=rpm_limit,
         max_parallel_requests=max_parallel_requests,
-        metadata={
-            "org_id": effective_org_id,
-            "bu_id": effective_bu_id,
-            "team_id": effective_team_id,
-            "user_id": sub,
-            "user_email": effective_email,
-            "auth_phase": "citizen_dpop",
-            "device_id": did,
-        },
+        metadata=dpop_metadata,
     )
 
 
@@ -1967,16 +2152,25 @@ async def _authenticate_mtls_workstation(
         or leaf_fingerprint
         or hashlib.sha256(email.encode("utf-8")).hexdigest()
     )
-    team_id = str(record.get("team_id") or "")
-    bu_id = str(record.get("bu_id") or "bu-unassigned")
+    primary_team_id = str(record.get("team_id") or "")
+    primary_bu_id = str(record.get("bu_id") or "bu-unassigned")
     org_id = str(record.get("org_id") or "org-default")
-    if not user_id or not team_id:
+    if not user_id or not primary_team_id:
         raise ProxyException(
             message=f"Workstation identity '{email}' is missing team or user hierarchy mapping.",
             type="auth_error",
             param="client_certificate",
             code=403,
         )
+
+    (
+        team_id,
+        bu_id,
+        secondary_team_ids,
+        team_bu_map,
+    ) = _resolve_active_team_and_bu(record, headers, primary_team_id, primary_bu_id)
+    if team_id != primary_team_id:
+        await _check_team_not_revoked_in_redis(r, team_id, param=TEAM_OVERRIDE_HEADER)
 
     # Enforce strict Antigravity client-only policy on mTLS workstations (parity with DPoP)
     await _enforce_antigravity_client_policy(r, headers, _extract_request_path(request))
@@ -1985,6 +2179,21 @@ async def _authenticate_mtls_workstation(
     rpm_limit = _opt_positive_int(record.get("rpm_limit"))
     max_parallel_requests = _opt_positive_int(record.get("max_parallel_requests"))
 
+    mtls_metadata: Dict[str, Any] = {
+        "org_id": org_id,
+        "bu_id": bu_id,
+        "team_id": team_id,
+        "primary_team_id": primary_team_id,
+        "user_id": user_id,
+        "user_email": email,
+        "auth_phase": "mtls_cert",
+        "cert_fingerprint": fingerprint,
+    }
+    if secondary_team_ids:
+        mtls_metadata["secondary_team_ids"] = secondary_team_ids
+    if team_bu_map:
+        mtls_metadata["team_bu_map"] = team_bu_map
+
     return UserAPIKeyAuth(
         api_key=f"mtls:{fingerprint[:16]}",
         user_id=user_id,
@@ -1992,15 +2201,7 @@ async def _authenticate_mtls_workstation(
         tpm_limit=tpm_limit,
         rpm_limit=rpm_limit,
         max_parallel_requests=max_parallel_requests,
-        metadata={
-            "org_id": org_id,
-            "bu_id": bu_id,
-            "team_id": team_id,
-            "user_id": user_id,
-            "user_email": email,
-            "auth_phase": "mtls_cert",
-            "cert_fingerprint": fingerprint,
-        },
+        metadata=mtls_metadata,
     )
 
 

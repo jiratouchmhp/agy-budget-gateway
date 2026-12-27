@@ -1094,7 +1094,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
             groups,
             sourceMappings,
             persistedSourceId,
-          );
+          ).primary;
 
     const displayName =
       (typeof verifiedPayload.name === 'string' && verifiedPayload.name.trim()) ||

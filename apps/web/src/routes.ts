@@ -64,7 +64,13 @@ export const PAGES: Record<PageId, PageSpec> = {
     ],
   },
   chargeback: { label: 'Chargeback', views: [] },
-  budgets: { label: 'Budgets', views: [] },
+  budgets: {
+    label: 'Budgets',
+    views: [
+      { id: 'allocations', label: 'Allocations & caps' },
+      { id: 'structure', label: 'Organization structure' },
+    ],
+  },
   people: { label: 'People', views: [] },
   models: {
     label: 'Models',

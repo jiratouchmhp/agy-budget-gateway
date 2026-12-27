@@ -2006,7 +2006,7 @@ export function registerSamlSsoRoutes(app: FastifyInstance, services: AppService
             parsed.groups,
             sourceMappings,
             source.sourceId,
-          );
+          ).primary;
 
     const resolution = await resolveCanonicalUserForSource({
       repo: services.repo,

@@ -1,5 +1,5 @@
 import type { IdpProvider, UserRole, UserStatus } from '@agy/shared';
-import { ShieldOff } from 'lucide-react';
+import { Plus, ShieldOff, TriangleAlert, X } from 'lucide-react';
 import { Dialog } from '../../ui/Dialog';
 import { PasswordField } from './PasswordField';
 import { isLocalIdpProvider, type EntityDrawerState, type EntityForm } from './useEntityForm';
@@ -19,9 +19,17 @@ const PLAIN_ROLE_DESCRIPTIONS: Record<UserRole, string> = {
     'Views personal usage, sets up workstation connections, and requests budget top-ups.',
 };
 
-/** Role, sign-in, status, password, and 2FA controls of a person. */
-export function EntityPerson({ form, state }: { form: EntityForm; state: Extract<EntityDrawerState, { kind: 'user' | 'edit-user' }> }) {
+/** Role, sign-in, status, secondary team access, password, and 2FA controls of a person. */
+export function EntityPerson({
+  form,
+  state,
+}: {
+  form: EntityForm;
+  state: Extract<EntityDrawerState, { kind: 'user' | 'edit-user' }>;
+}) {
   const {
+    buId,
+    teamId,
     role,
     setRole,
     status,
@@ -54,7 +62,20 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
     setResetMfaError,
     handleSaveResetPassword,
     handleConfirmResetMfa,
+    secondaryMemberships,
+    pendingSecondaryTeamId,
+    setPendingSecondaryTeamId,
+    allActiveTeamsGrouped,
+    membershipBusy,
+    membershipError,
+    canManageSecondaryMemberships,
+    handleAddSecondaryTeam,
+    handleRemoveSecondaryTeam,
   } = form;
+
+  const isSwitchingToOffboarded =
+    state.kind === 'edit-user' && status === 'offboarded' && state.user.userStatus !== 'offboarded';
+  const visibleSecondaryMemberships = secondaryMemberships.filter((m) => m.teamId !== teamId);
 
   return (
     <div className="space-y-4">
@@ -112,6 +133,7 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
             </label>
             <select
               id="entity-status"
+              data-testid="entity-status-select"
               value={status}
               onChange={(e) => setStatus(e.target.value as UserStatus)}
               className="ledger-input"
@@ -137,16 +159,144 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
         </p>
       ) : null}
 
-      {state.kind === 'edit-user' && status !== 'active' ? (
-        <p className="text-small text-status-alert">
-          {status === 'suspended'
-            ? 'Suspending pauses access immediately. Access can be restored later.'
-            : 'Offboarding revokes access immediately while retaining historical spend for reporting.'}
+      {state.kind === 'edit-user' && status === 'suspended' ? (
+        <p className="rounded-xl border border-status-alert-border bg-status-alert-bg/50 px-3.5 py-2.5 text-small text-ink">
+          Suspending pauses access immediately and revokes active sessions. Access can be restored
+          later.
         </p>
       ) : null}
 
+      {state.kind === 'edit-user' && status === 'offboarded' ? (
+        <div
+          role="alert"
+          data-testid="entity-offboard-warning-banner"
+          className="flex items-start gap-2.5 rounded-xl border border-status-blocked-border bg-status-blocked-bg px-3.5 py-3 text-small text-status-blocked"
+        >
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="font-semibold">
+              {isSwitchingToOffboarded
+                ? 'Saving as Offboarded immediately revokes all connected devices, virtual keys, and admin API tokens.'
+                : 'This account is offboarded. All devices, keys, and admin API tokens are revoked.'}
+            </p>
+            <p className="text-caption text-mid">
+              Pending budget top-up requests are also canceled. Historical spend and audit records
+              remain intact.
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {state.kind === 'edit-user' ? (
+        <div
+          data-testid="entity-secondary-teams-section"
+          className="space-y-3 border-t border-line pt-4"
+        >
+          <div>
+            <p className="text-small font-semibold text-ink">
+              Additional teams (secondary access)
+            </p>
+            <p className="mt-0.5 text-caption text-muted">
+              Secondary memberships grant pilot model access and team visibility without doubling
+              personal daily caps.
+            </p>
+          </div>
+
+          {membershipError ? (
+            <p
+              role="alert"
+              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3 py-2 text-small text-status-blocked"
+            >
+              {membershipError}
+            </p>
+          ) : null}
+
+          {visibleSecondaryMemberships.length > 0 ? (
+            <div className="flex flex-wrap gap-2" data-testid="entity-secondary-team-chips">
+              {visibleSecondaryMemberships.map((m) => {
+                const showBu = Boolean(m.buName) && m.buId !== buId;
+                return (
+                  <span
+                    key={m.teamId}
+                    data-testid={`secondary-team-chip-${m.teamId}`}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-line bg-paper px-2.5 py-1 text-caption font-medium text-ink"
+                  >
+                    <span className="max-w-[220px] truncate">
+                      {m.teamName ?? m.teamId}
+                      {showBu ? ` (${m.buName})` : ''}
+                    </span>
+                    {m.source === 'idp_group' ? (
+                      <span className="rounded bg-well px-1.5 py-0.5 text-caption text-muted">
+                        Synced
+                      </span>
+                    ) : null}
+                    {canManageSecondaryMemberships ? (
+                      <button
+                        type="button"
+                        data-testid={`remove-secondary-team-${m.teamId}`}
+                        disabled={membershipBusy}
+                        onClick={() => void handleRemoveSecondaryTeam(m.teamId)}
+                        aria-label={`Remove ${m.teamName ?? m.teamId}`}
+                        className="rounded-full p-0.5 text-muted transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+                      >
+                        <X className="size-3" strokeWidth={2} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </span>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-caption text-muted">
+              No secondary teams assigned. Only their primary home team applies.
+            </p>
+          )}
+
+          {canManageSecondaryMemberships ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Add secondary team"
+                data-testid="add-secondary-team-select"
+                value={pendingSecondaryTeamId}
+                onChange={(e) => setPendingSecondaryTeamId(e.target.value)}
+                disabled={membershipBusy || allActiveTeamsGrouped.length === 0}
+                className="ledger-input min-w-[200px] flex-1"
+              >
+                <option value="">
+                  {allActiveTeamsGrouped.length > 0
+                    ? 'Select a team to add…'
+                    : 'No other active teams available'}
+                </option>
+                {allActiveTeamsGrouped.map((group) => (
+                  <optgroup key={group.buId} label={group.buName}>
+                    {group.teams.map((tm) => (
+                      <option key={tm.teamId} value={tm.teamId}>
+                        {tm.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-testid="btn-add-secondary-team"
+                disabled={membershipBusy || !pendingSecondaryTeamId}
+                onClick={() => void handleAddSecondaryTeam()}
+                className="ledger-btn-secondary shrink-0"
+              >
+                <Plus className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                {membershipBusy ? 'Adding…' : 'Add secondary team'}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {localAuthEnabled && state.kind === 'user' && isLocalIdpProvider(idpProvider) ? (
-        <div data-testid="entity-initial-password-section" className="space-y-3 border-t border-line pt-4">
+        <div
+          data-testid="entity-initial-password-section"
+          className="space-y-3 border-t border-line pt-4"
+        >
           <PasswordField
             name="initial-password"
             label="Initial password (optional)"
@@ -248,10 +398,7 @@ export function EntityPerson({ form, state }: { form: EntityForm; state: Extract
       ) : null}
 
       {canResetUserMfa && state.kind === 'edit-user' ? (
-        <div
-          data-testid="entity-mfa-section"
-          className="space-y-2 border-t border-line pt-4"
-        >
+        <div data-testid="entity-mfa-section" className="space-y-2 border-t border-line pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="text-small font-medium text-ink">Two-step verification (2FA)</p>

@@ -10,6 +10,10 @@ import {
 } from '@agy/shared';
 import { ArrowUp, Lock, RefreshCw, TriangleAlert, Users } from 'lucide-react';
 import { updateIdpConfig, updateIdpSource, updateMultiIdpPolicies } from '../../api/client';
+import {
+  isCircuitBreakerPausedWarning,
+  sanitizeCircuitBreakerWarning,
+} from '../people/offboardingMeta';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
 import { FactList } from '../ui/Page';
@@ -48,6 +52,10 @@ export interface SyncRulesProps {
   offboardWarning: string | null;
   onRefreshAll: () => Promise<void>;
   onAddSource: () => void;
+  /** Opens the dry-run sync preview drawer so the admin can explicitly confirm a circuit-breaker override. */
+  onReviewOverride?: () => void;
+  /** Optional initial expanded state (useful when an offboarding pause needs attention or in tests). */
+  defaultOpen?: boolean;
 }
 
 /** How often people are synced and how multi-source accounts are reconciled. */
@@ -59,10 +67,12 @@ export function SyncRulesCard({
   canManageIdentity,
   offboardWarning,
   onRefreshAll,
+  onReviewOverride,
+  defaultOpen = false,
 }: SyncRulesProps) {
   const { pushToast } = useToast();
   const when = useWhen();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [syncIntervalInput, setSyncIntervalInput] = useState(
     String(
       status.syncIntervalMinutes ??
@@ -189,6 +199,10 @@ export function SyncRulesCard({
     status.syncIntervalMinutes ?? status.directorySync.syncIntervalMinutes ?? config?.syncIntervalMinutes ?? 15;
   const intervalChanged = Number(syncIntervalInput) !== interval;
   const offboarded = status.offboardedByIdpCount ?? status.directorySync.offboardedUsersCount;
+  const cleanOffboardWarning = offboardWarning
+    ? sanitizeCircuitBreakerWarning(offboardWarning)
+    : null;
+  const canOverridePause = isCircuitBreakerPausedWarning(offboardWarning);
 
   return (
     <>
@@ -199,16 +213,34 @@ export function SyncRulesCard({
         title="Sync and offboarding"
         finding={
           hasExternalSource
-            ? `Every **${interval} min** · auto-offboard ${autoOffboardInput ? 'on' : 'off'}.`
+            ? `Every **${interval} min** · auto-offboard ${autoOffboardInput ? 'on' : 'off'}${offboardWarning ? ' · offboarding paused' : ''}.`
             : 'Manual management.'
         }
         open={open}
         onToggle={setOpen}
       >
-        {offboardWarning ? (
+        {cleanOffboardWarning ? (
           <div className="mb-4">
-            <Notice tone="warn" icon={TriangleAlert} role="alert" testId="identity-circuit-breaker-warning">
-              <strong className="font-semibold">Automatic offboarding is paused.</strong> {offboardWarning}
+            <Notice
+              tone="warn"
+              icon={TriangleAlert}
+              role="alert"
+              testId="identity-circuit-breaker-warning"
+              action={
+                canManageIdentity && canOverridePause && onReviewOverride ? (
+                  <button
+                    type="button"
+                    data-testid="btn-review-offboard-override"
+                    onClick={onReviewOverride}
+                    className="ledger-btn-secondary ledger-btn-sm shrink-0"
+                  >
+                    Review &amp; confirm override
+                  </button>
+                ) : undefined
+              }
+            >
+              <strong className="font-semibold">Automatic offboarding is paused.</strong>{' '}
+              {cleanOffboardWarning}
             </Notice>
           </div>
         ) : null}
@@ -231,7 +263,7 @@ export function SyncRulesCard({
                       ? `Every ${interval} min`
                       : 'Manual',
                 },
-                { label: 'Total offboarded', value: countOf(offboarded, 'user', 'users') },
+                { label: 'Offboarded by IdP', value: countOf(offboarded, 'user', 'users') },
               ]}
             />
             {canManageIdentity ? (

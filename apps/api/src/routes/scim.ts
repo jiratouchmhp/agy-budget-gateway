@@ -7,7 +7,14 @@ import {
   type User,
 } from '@agy/shared';
 import { readCallerBearer } from '../services/googleOidc.js';
-import { isEmailDomainAllowedForSource } from '../services/multiIdpUserResolver.js';
+import {
+  evaluateCrossSourceOffboarding,
+  isEmailDomainAllowedForSource,
+} from '../services/multiIdpUserResolver.js';
+import {
+  offboardUserLifecycle,
+  reactivateUserLifecycle,
+} from '../services/offboardingLifecycle.js';
 import {
   isCohortExpired,
   recordAdminAudit,
@@ -325,59 +332,121 @@ async function offboardUserViaScim(params: {
   source: IdpSourceConfig;
   user: User;
   reason: string;
-}): Promise<{ user: User; revokedKeysCount: number; revokedDevicesCount: number }> {
+}): Promise<{
+  user: User;
+  revokedKeysCount: number;
+  revokedDevicesCount: number;
+  revokedAdminTokensCount: number;
+  canceledTopupRequestsCount: number;
+}> {
   const { services, req, source, user, reason } = params;
   const nowIso = new Date().toISOString();
 
-  const updated =
-    (await services.repo.updateUser(user.userId, {
-      status: 'offboarded',
-      statusSource: 'idp',
-      lastIdpSyncAt: nowIso,
-    })) ?? {
-      ...user,
-      status: 'offboarded' as const,
-      statusSource: 'idp' as const,
-      lastIdpSyncAt: nowIso,
-    };
-
-  await services.repo.bumpUserSessionVersion(user.userId);
-
-  const [revokedKeys, revokedDevices, identities] = await Promise.all([
-    services.repo.revokeAllUserKeys(user.userId, reason, nowIso),
-    services.repo.revokeAllDevicesForUser(user.userId, reason, nowIso),
+  const [idpConfig, allSources, identities] = await Promise.all([
+    services.repo.getIdpConfig(),
+    services.repo.listIdpSources(),
     services.repo.listUserIdentities(user.userId),
   ]);
+  const sameProviderCount = allSources.filter((s) => s.provider === source.provider).length;
+  const isSoleOrPrimaryForProvider = source.isPrimary || sameProviderCount <= 1;
 
-  for (const ui of identities) {
-    if (
-      ui.status === 'active' &&
-      (ui.sourceId === source.sourceId ||
-        (!ui.sourceId && ui.idpProvider === source.provider))
-    ) {
-      await services.repo.updateUserIdentityStatus(ui.identityId, {
-        status: 'disabled_in_idp',
-        lastSeenAt: nowIso,
+  const markSourceIdentitiesDisabled = async () => {
+    for (const ui of identities) {
+      if (
+        ui.status === 'active' &&
+        (ui.sourceId === source.sourceId ||
+          (!ui.sourceId && ui.idpProvider === source.provider && isSoleOrPrimaryForProvider))
+      ) {
+        await services.repo.updateUserIdentityStatus(ui.identityId, {
+          status: 'disabled_in_idp',
+          isAuthoritative: false,
+          lastSeenAt: nowIso,
+        });
+      }
+    }
+  };
+
+  const offboardEval = evaluateCrossSourceOffboarding({
+    user,
+    absentSource: source,
+    allUserIdentities: identities,
+    allSources,
+    crossSourceOffboardPolicy: idpConfig.crossSourceOffboardPolicy ?? 'primary_authoritative',
+    explicitlyDisabledInIdp: true,
+  });
+
+  if (offboardEval.decision === 'preserve_admin_status') {
+    await markSourceIdentitiesDisabled();
+    const preserved =
+      (await services.repo.updateUser(user.userId, {
+        lastIdpSyncAt: nowIso,
+      })) ?? user;
+    return {
+      user: preserved,
+      revokedKeysCount: 0,
+      revokedDevicesCount: 0,
+      revokedAdminTokensCount: 0,
+      canceledTopupRequestsCount: 0,
+    };
+  }
+
+  if (offboardEval.decision === 'unlink_secondary_only') {
+    await markSourceIdentitiesDisabled();
+    const promotePatch =
+      offboardEval.promotedAuthoritativeSourceId &&
+      offboardEval.promotedAuthoritativeSourceId !== user.authoritativeSourceId
+        ? { authoritativeSourceId: offboardEval.promotedAuthoritativeSourceId }
+        : {};
+    if (offboardEval.promotedAuthoritativeIdentityId) {
+      await services.repo.updateUserIdentityStatus(offboardEval.promotedAuthoritativeIdentityId, {
+        isAuthoritative: true,
       });
     }
+    const kept =
+      (await services.repo.updateUser(user.userId, {
+        ...promotePatch,
+        lastIdpSyncAt: nowIso,
+      })) ?? user;
+    await recordAdminAudit(services, req, {
+      action: 'user.scim_secondary_unlinked',
+      targetType: 'user',
+      targetId: user.userId,
+      buId: user.buId,
+      actorEmail: `scim:${source.sourceId}`,
+      actorRole: 'org_admin',
+      authSource: 'scim_bearer',
+      summary: `SCIM 2.0 unlinked secondary identity for '${user.email}' from '${source.name}' (user remains active under crossSourceOffboardPolicy)`,
+      before: { status: user.status, authoritativeSourceId: user.authoritativeSourceId ?? null },
+      after: {
+        status: kept.status,
+        authoritativeSourceId: kept.authoritativeSourceId ?? null,
+        sourceId: source.sourceId,
+        reason: offboardEval.reason,
+      },
+    });
+    return {
+      user: kept,
+      revokedKeysCount: 0,
+      revokedDevicesCount: 0,
+      revokedAdminTokensCount: 0,
+      canceledTopupRequestsCount: 0,
+    };
   }
 
-  await services.budgetEngine.revokeUserInRedis(
-    user.userId,
-    revokedDevices.map((d) => d.deviceId),
-  );
-  await services.budgetEngine.syncUserIdentityToRedis(updated);
+  const lifecycle = await offboardUserLifecycle({
+    repo: services.repo,
+    budgetEngine: services.budgetEngine,
+    litellmClient: services.litellmClient,
+    user,
+    targetStatus: 'offboarded',
+    statusSource: 'idp',
+    reason,
+    nowIso,
+    extraUserPatch: { lastIdpSyncAt: nowIso },
+    logger: req.log,
+  });
 
-  for (const key of revokedKeys) {
-    try {
-      await services.litellmClient.deleteKey(key.litellmKeyHash);
-    } catch (err) {
-      console.warn(
-        `[SCIM] Non-fatal LiteLLM key delete error for ${key.keyId}:`,
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-  }
+  await markSourceIdentitiesDisabled();
 
   await recordAdminAudit(services, req, {
     action: 'user.scim_offboarded',
@@ -387,7 +456,7 @@ async function offboardUserViaScim(params: {
     actorEmail: `scim:${source.sourceId}`,
     actorRole: 'org_admin',
     authSource: 'scim_bearer',
-    summary: `SCIM 2.0 instant offboarding of '${user.email}' from '${source.name}' (revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s))`,
+    summary: `SCIM 2.0 instant offboarding of '${user.email}' from '${source.name}' (revoked ${lifecycle.revokedKeysCount} key(s), ${lifecycle.revokedDevicesCount} device(s), ${lifecycle.revokedAdminTokensCount} PAT(s), canceled ${lifecycle.canceledTopupRequestsCount} pending top-up(s))`,
     before: {
       status: user.status,
       statusSource: user.statusSource ?? 'idp',
@@ -397,18 +466,23 @@ async function offboardUserViaScim(params: {
     after: {
       status: 'offboarded',
       statusSource: 'idp',
+      offboardedAt: lifecycle.offboardedAt,
       sourceId: source.sourceId,
       sourceName: source.name,
-      revokedKeysCount: revokedKeys.length,
-      revokedDevicesCount: revokedDevices.length,
+      revokedKeysCount: lifecycle.revokedKeysCount,
+      revokedDevicesCount: lifecycle.revokedDevicesCount,
+      revokedAdminTokensCount: lifecycle.revokedAdminTokensCount,
+      canceledTopupRequestsCount: lifecycle.canceledTopupRequestsCount,
       reason,
     },
   });
 
   return {
-    user: updated,
-    revokedKeysCount: revokedKeys.length,
-    revokedDevicesCount: revokedDevices.length,
+    user: lifecycle.user,
+    revokedKeysCount: lifecycle.revokedKeysCount,
+    revokedDevicesCount: lifecycle.revokedDevicesCount,
+    revokedAdminTokensCount: lifecycle.revokedAdminTokensCount,
+    canceledTopupRequestsCount: lifecycle.canceledTopupRequestsCount,
   };
 }
 
@@ -526,30 +600,17 @@ async function applyScimUserStateUpdate(params: {
   if (active === true && currentUser.status !== 'active') {
     const currentStatusSource = currentUser.statusSource ?? 'idp';
     if (currentStatusSource === 'idp') {
-      const reactivated =
-        (await services.repo.updateUser(currentUser.userId, {
-          status: 'active',
-          statusSource: 'idp',
-          lastIdpSyncAt: nowIso,
-        })) ?? { ...currentUser, status: 'active' as const, statusSource: 'idp' as const };
-      currentUser = reactivated;
-
-      const identities = await services.repo.listUserIdentities(currentUser.userId);
-      for (const ui of identities) {
-        if (
-          ui.status !== 'active' &&
-          (ui.sourceId === source.sourceId ||
-            (!ui.sourceId && ui.idpProvider === source.provider))
-        ) {
-          await services.repo.updateUserIdentityStatus(ui.identityId, {
-            status: 'active',
-            lastSeenAt: nowIso,
-          });
-        }
-      }
+      const reactivated = await reactivateUserLifecycle({
+        repo: services.repo,
+        budgetEngine: services.budgetEngine,
+        user: currentUser,
+        statusSource: 'idp',
+        nowIso,
+        extraUserPatch: { lastIdpSyncAt: nowIso },
+      });
+      currentUser = reactivated.user;
 
       await ensureUserDefaultPolicyAndRedisSync(services, currentUser, source);
-      await services.budgetEngine.restoreUserInRedis(currentUser.userId);
       await recordAdminAudit(services, req, {
         action: 'user.scim_reactivated',
         targetType: 'user',
@@ -569,7 +630,7 @@ async function applyScimUserStateUpdate(params: {
       });
       return currentUser;
     }
-    // ACC-01: Do not reactivate admin-suspended/offboarded accounts via SCIM
+    // ACC-01: Preserve statusSource='admin' — SCIM MUST NEVER reactivate an admin-suspended/offboarded account
   }
 
   if (hasProfileChange) {
@@ -1040,6 +1101,32 @@ export function registerScimRoutes(app: FastifyInstance, services: AppServices):
     const existing = await services.repo.getUser(req.params.id);
     if (!existing) {
       return sendScimError(reply, 404, `User '${req.params.id}' not found`);
+    }
+
+    const [identities, allSources] = await Promise.all([
+      services.repo.listUserIdentities(existing.userId),
+      services.repo.listIdpSources(),
+    ]);
+    const sameProviderCount = allSources.filter((s) => s.provider === source.provider).length;
+    const isSoleOrPrimaryForProvider = source.isPrimary || sameProviderCount <= 1;
+    const sourceOwnsOrLinksUser =
+      existing.authoritativeSourceId === source.sourceId ||
+      identities.some(
+        (ui) =>
+          ui.sourceId === source.sourceId ||
+          (!ui.sourceId && ui.idpProvider === source.provider && isSoleOrPrimaryForProvider),
+      ) ||
+      (!existing.authoritativeSourceId &&
+        identities.length === 0 &&
+        existing.idpProvider === source.provider &&
+        isSoleOrPrimaryForProvider);
+    if (!sourceOwnsOrLinksUser) {
+      return sendScimError(
+        reply,
+        403,
+        `SCIM identity source '${source.name}' does not own or link user '${existing.userId}'.`,
+        'mutability',
+      );
     }
 
     if (await wouldLeaveZeroActiveOrgAdmins(services, existing.userId, existing.role, 'offboarded')) {

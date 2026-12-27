@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  AddUserMembershipInputSchema,
   AdminSetUserPasswordInputSchema,
   BulkApplyBudgetInputSchema,
   BulkAssignUsersInputSchema,
@@ -42,6 +43,7 @@ import {
   type UserIdentityLink,
   type UserRole,
   type UserStatus,
+  type UserTeamMembership,
 } from '@agy/shared';
 import {
   hasConfiguredExternalIdp,
@@ -59,6 +61,10 @@ import {
   resolveInheritedAllowanceForScope,
   syncInheritedMemberAllowances,
 } from '../services/memberAllowanceSync.js';
+import {
+  offboardUserLifecycle,
+  reactivateUserLifecycle,
+} from '../services/offboardingLifecycle.js';
 import { hashPassword } from '../services/sessionAuth.js';
 import { validateLocalPasswordStrength } from '../services/totp.js';
 import {
@@ -285,7 +291,7 @@ async function queryUsersWithMultiIdp(
         : query.buId || undefined;
 
   const needsAllIdentitiesUpfront = Boolean(query.idpProvider || query.sourceId);
-  const [orgs, bus, teams, users, policies, rollup, bqRollup, upfrontIdentities, allSources] =
+  const [orgs, bus, teams, primaryUsers, policies, rollup, bqRollup, upfrontIdentities, allSources] =
     await Promise.all([
       services.repo.listOrganizations(),
       services.repo.listBusinessUnits(),
@@ -306,6 +312,22 @@ async function queryUsersWithMultiIdp(
         : Promise.resolve([] as UserIdentityLink[]),
       services.repo.listIdpSources(),
     ]);
+
+  // Include secondary team members when scoped/filtered to a specific team (read-only visibility for secondary team managers)
+  let users = primaryUsers;
+  if (effectiveTeamId) {
+    const teamMems = await services.repo.listTeamMemberships(effectiveTeamId);
+    const existingIds = new Set(primaryUsers.map((u) => u.userId));
+    const secondaryUserIds = teamMems
+      .filter((m) => m.membershipType === 'secondary' && !existingIds.has(m.userId))
+      .map((m) => m.userId);
+    if (secondaryUserIds.length > 0) {
+      const secondaryUsers = await services.repo.listUsersByIdsOrEmails({
+        userIds: secondaryUserIds,
+      });
+      users = [...primaryUsers, ...secondaryUsers];
+    }
+  }
 
   const upfrontIndex = buildMultiIdpIndex(upfrontIdentities, allSources);
   const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
@@ -448,30 +470,34 @@ async function queryUsersWithMultiIdp(
   const pageSlice = candidates.slice(startIdx, startIdx + query.pageSize);
 
   const sliceIds = pageSlice.map((c) => c.user.userId);
-  const [redisSnap, activeKeyCountByUser, sliceIdentities] = await Promise.all([
-    sliceIds.length > 0
-      ? services.budgetEngine.getLiveRedisSpendSnapshot(
-          { orgIds: [], buIds: [], teamIds: [], userIds: sliceIds },
-          now,
-        )
-      : Promise.resolve({
-          monthlyByOrg: new Map<string, number>(),
-          monthlyByBu: new Map<string, number>(),
-          monthlyByTeam: new Map<string, number>(),
-          monthlyByUser: new Map<string, number>(),
-          dailyByUser: new Map<string, number>(),
-          inflightMonthlyByOrg: new Map<string, number>(),
-          inflightMonthlyByBu: new Map<string, number>(),
-          inflightMonthlyByTeam: new Map<string, number>(),
-          inflightMonthlyByUser: new Map<string, number>(),
-        }),
-    sliceIds.length > 0
-      ? services.repo.countActiveKeysByUser({ userIds: sliceIds })
-      : Promise.resolve(new Map<string, number>()),
-    !needsAllIdentitiesUpfront && sliceIds.length > 0
-      ? services.repo.listUserIdentities({ userIds: sliceIds })
-      : Promise.resolve(upfrontIdentities),
-  ]);
+  const [redisSnap, activeKeyCountByUser, sliceIdentities, sliceMembershipsByUser] =
+    await Promise.all([
+      sliceIds.length > 0
+        ? services.budgetEngine.getLiveRedisSpendSnapshot(
+            { orgIds: [], buIds: [], teamIds: [], userIds: sliceIds },
+            now,
+          )
+        : Promise.resolve({
+            monthlyByOrg: new Map<string, number>(),
+            monthlyByBu: new Map<string, number>(),
+            monthlyByTeam: new Map<string, number>(),
+            monthlyByUser: new Map<string, number>(),
+            dailyByUser: new Map<string, number>(),
+            inflightMonthlyByOrg: new Map<string, number>(),
+            inflightMonthlyByBu: new Map<string, number>(),
+            inflightMonthlyByTeam: new Map<string, number>(),
+            inflightMonthlyByUser: new Map<string, number>(),
+          }),
+      sliceIds.length > 0
+        ? services.repo.countActiveKeysByUser({ userIds: sliceIds })
+        : Promise.resolve(new Map<string, number>()),
+      !needsAllIdentitiesUpfront && sliceIds.length > 0
+        ? services.repo.listUserIdentities({ userIds: sliceIds })
+        : Promise.resolve(upfrontIdentities),
+      sliceIds.length > 0
+        ? services.repo.listMembershipsForUsers(sliceIds)
+        : Promise.resolve(new Map<string, UserTeamMembership[]>()),
+    ]);
 
   const pageIndex = needsAllIdentitiesUpfront
     ? upfrontIndex
@@ -504,11 +530,17 @@ async function queryUsersWithMultiIdp(
       orgMetrics: orgMetricsById.get(u.orgId),
     });
     const { status: userStatus, ...userRest } = u;
+    const userMemberships = sliceMembershipsByUser.get(u.userId) ?? [];
+    const secondaryTeamIds = userMemberships
+      .filter((m) => m.membershipType === 'secondary' && m.teamId !== u.teamId)
+      .map((m) => m.teamId);
     return {
       ...userRest,
       ...hydratedMetrics,
       ...buildUserMultiIdpFields(u, pageIndex),
       userStatus,
+      memberships: userMemberships,
+      secondaryTeamIds,
       activeKeyCount: activeKeyCountByUser.get(u.userId) ?? 0,
       status: resolvePersonBudgetStatus(hydratedEffective.effectiveStatus, hydratedMetrics.status),
       // These two include the caps above the person, so a screen can add "Team at 72%".
@@ -1747,20 +1779,28 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       });
     }
 
-    const [teams, users, allMappings] = await Promise.all([
+    const [teams, users, allMappings, serviceAccounts] = await Promise.all([
       services.repo.listTeams(bu.buId),
       services.repo.listUsers({ buId: bu.buId }),
       services.repo.listIdpGroupMappings(),
+      services.repo.listServiceAccounts({ buId: bu.buId }),
     ]);
     const mappings = allMappings.filter((m) => m.buId === bu.buId);
 
-    if ((teams.length > 0 || users.length > 0 || mappings.length > 0) && !reassignToBuId) {
+    if (
+      (teams.length > 0 ||
+        users.length > 0 ||
+        mappings.length > 0 ||
+        serviceAccounts.length > 0) &&
+      !reassignToBuId
+    ) {
       return reply.code(409).send({
-        error: `Business unit '${bu.name}' is not empty (${teams.length} teams, ${users.length} users, ${mappings.length} IdP mappings). Specify reassignToBuId to reassign them before deleting.`,
+        error: `Business unit '${bu.name}' is not empty (${teams.length} teams, ${users.length} users, ${mappings.length} IdP mappings, ${serviceAccounts.length} service accounts). Specify reassignToBuId to reassign them before deleting.`,
         code: 'BU_NOT_EMPTY',
         teamCount: teams.length,
         userCount: users.length,
         mappingCount: mappings.length,
+        serviceAccountCount: serviceAccounts.length,
       });
     }
 
@@ -1810,14 +1850,27 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         }
       });
     }
+    if (deleteResult.affectedServiceAccountIds.length > 0) {
+      await runInBatches(
+        deleteResult.affectedServiceAccountIds,
+        BULK_CONCURRENCY_BATCH_SIZE,
+        async (saId) => {
+          const sa = await services.repo.getServiceAccount(saId);
+          if (sa) {
+            await services.budgetEngine.syncServiceAccountIdentityToRedis(sa).catch(() => {});
+          }
+        },
+      );
+    }
     await services.budgetEngine.deletePolicyFromRedis('bu', bu.buId);
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
     await recordAdminAudit(services, req, {
       action: 'bu.delete',
       targetType: 'bu',
       targetId: bu.buId,
       summary: reassignToBuId
-        ? `Deleted business unit '${bu.name}' and reassigned ${deleteResult.reassignedTeams} team(s), ${deleteResult.reassignedUsers} user(s), and ${deleteResult.reassignedMappings} mapping(s) to '${targetBu?.name ?? reassignToBuId}'`
+        ? `Deleted business unit '${bu.name}' and reassigned ${deleteResult.reassignedTeams} team(s), ${deleteResult.reassignedUsers} user(s), ${deleteResult.reassignedMappings} mapping(s), and ${deleteResult.reassignedServiceAccounts} service account(s) to '${targetBu?.name ?? reassignToBuId}'`
         : `Deleted empty business unit '${bu.name}'`,
       before: bu,
       after: {
@@ -1827,6 +1880,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         reassignedTeams: deleteResult.reassignedTeams,
         reassignedUsers: deleteResult.reassignedUsers,
         reassignedMappings: deleteResult.reassignedMappings,
+        reassignedServiceAccounts: deleteResult.reassignedServiceAccounts,
       },
     });
 
@@ -1837,9 +1891,30 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       reassignedTeams: deleteResult.reassignedTeams,
       reassignedUsers: deleteResult.reassignedUsers,
       reassignedMappings: deleteResult.reassignedMappings,
+      ...(deleteResult.reassignedServiceAccounts > 0
+        ? { reassignedServiceAccounts: deleteResult.reassignedServiceAccounts }
+        : {}),
     };
     return reply.code(200).send(response);
   });
+
+  app.get<{ Params: { buId: string } }>(
+    '/api/v1/hierarchy/bus/:buId/delete-impact',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin') {
+        return reply.code(403).send({
+          error: 'Only organization administrators can inspect business unit deletion impact',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+      const impact = await services.repo.getBuDeleteImpact(req.params.buId);
+      if (!impact) {
+        return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
+      }
+      return impact;
+    },
+  );
 
   // Team CRUD
   app.post('/api/v1/hierarchy/teams', async (req, reply) => {
@@ -1875,6 +1950,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     await services.budgetEngine.syncPolicyToRedis(policy);
     await syncTeamToLiteLlm(services, team.teamId, policy);
     const refreshedTeam = (await services.repo.getTeam(team.teamId)) ?? team;
+    await services.budgetEngine.syncTeamStatusToRedis(refreshedTeam);
     await recordAdminAudit(services, req, {
       action: 'team.create',
       targetType: 'team',
@@ -1915,18 +1991,51 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     const refreshed = (await services.repo.getTeam(updated.teamId)) ?? updated;
     let keysRevokedOnDeactivate = 0;
     let devicesRevokedOnDeactivate = 0;
-    if (
+    const teamScopeOrStatusChanged =
       before.buId !== refreshed.buId ||
       (before.expiresAt ?? null) !== (refreshed.expiresAt ?? null) ||
-      before.active !== refreshed.active
-    ) {
-      const teamUsers = await services.repo.listUsers({
-        teamId: refreshed.teamId,
-      });
+      before.active !== refreshed.active;
+
+    if (teamScopeOrStatusChanged) {
+      await services.budgetEngine.syncTeamStatusToRedis(refreshed);
+      const actorEmail = resolveActorEmail(req, 'ops-admin');
+      const [teamUsers, teamMemberships, teamServiceAccounts] = await Promise.all([
+        services.repo.listUsers({ teamId: refreshed.teamId }),
+        services.repo.listTeamMemberships(refreshed.teamId),
+        services.repo.listServiceAccounts({ teamId: refreshed.teamId }),
+      ]);
+
+      // Sync primary team members + secondary members whose team_bu_map includes this team
+      const secondaryOnlyUserIds = Array.from(
+        new Set(
+          teamMemberships
+            .filter((m) => m.membershipType === 'secondary')
+            .map((m) => m.userId),
+        ),
+      ).filter((uid) => !teamUsers.some((u) => u.userId === uid));
+      const secondaryUsers =
+        secondaryOnlyUserIds.length > 0
+          ? await services.repo.listUsersByIdsOrEmails({ userIds: secondaryOnlyUserIds })
+          : [];
       const activeTeamUsers = teamUsers.filter((u) => u.status === 'active');
-      await runInBatches(activeTeamUsers, BULK_CONCURRENCY_BATCH_SIZE, (u) =>
-        services.budgetEngine.syncUserIdentityToRedis(u),
-      );
+
+      await runInBatches([...activeTeamUsers, ...secondaryUsers], BULK_CONCURRENCY_BATCH_SIZE, async (u) => {
+        await services.budgetEngine.syncUserIdentityToRedis(u);
+        if (before.buId !== refreshed.buId && u.teamId === refreshed.teamId && u.status === 'active') {
+          const userPol = await applyInheritedAllowanceForUser(services, u, actorEmail);
+          await syncUserKeyLimitsToLiteLlm(services, u.userId, userPol);
+        }
+      });
+
+      // Sync workload service accounts (and revoke active SA JWTs in Redis if team deactivated or moved BU)
+      await runInBatches(teamServiceAccounts, BULK_CONCURRENCY_BATCH_SIZE, async (sa) => {
+        await services.budgetEngine.syncServiceAccountIdentityToRedis(sa).catch(() => {});
+        if (before.active && !refreshed.active) {
+          await services.budgetEngine.revokeServiceAccountInRedis(sa.saId);
+        } else if (!before.active && refreshed.active && sa.status === 'active') {
+          await services.budgetEngine.clearRevokedServiceAccountInRedis(sa.saId);
+        }
+      });
 
       if (before.active && !refreshed.active) {
         const revokedAt = new Date().toISOString();
@@ -1937,9 +2046,10 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             revokedAt,
           );
           devicesRevokedOnDeactivate += revokedDevices.length;
-          for (const d of revokedDevices) {
-            await services.budgetEngine.revokeDeviceInRedis(d.deviceId);
-          }
+          await services.budgetEngine.revokeUserInRedis(
+            member.userId,
+            revokedDevices.map((d) => d.deviceId),
+          );
           const revokedKeys = await services.repo.revokeAllUserKeys(
             member.userId,
             'team_deactivated',
@@ -1962,7 +2072,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             }
           }
         }
+      } else if (!before.active && refreshed.active) {
+        await runInBatches(activeTeamUsers, BULK_CONCURRENCY_BATCH_SIZE, (u) =>
+          services.budgetEngine.restoreUserInRedis(u.userId),
+        );
       }
+
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
     }
     await recordAdminAudit(services, req, {
       action: 'team.update',
@@ -2045,18 +2161,23 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         }
       }
 
-      const [users, allMappings] = await Promise.all([
+      const [users, allMappings, serviceAccounts] = await Promise.all([
         services.repo.listUsers({ teamId: team.teamId }),
         services.repo.listIdpGroupMappings(),
+        services.repo.listServiceAccounts({ teamId: team.teamId }),
       ]);
       const mappings = allMappings.filter((m) => m.teamId === team.teamId);
 
-      if ((users.length > 0 || mappings.length > 0) && !reassignToTeamId) {
+      if (
+        (users.length > 0 || mappings.length > 0 || serviceAccounts.length > 0) &&
+        !reassignToTeamId
+      ) {
         return reply.code(409).send({
-          error: `Team '${team.name}' is not empty (${users.length} users, ${mappings.length} IdP mappings). Specify reassignToTeamId to reassign them before deleting.`,
+          error: `Team '${team.name}' is not empty (${users.length} users, ${mappings.length} IdP mappings, ${serviceAccounts.length} service accounts). Specify reassignToTeamId to reassign them before deleting.`,
           code: 'TEAM_NOT_EMPTY',
           userCount: users.length,
           mappingCount: mappings.length,
+          serviceAccountCount: serviceAccounts.length,
         });
       }
 
@@ -2103,18 +2224,33 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         await runInBatches(affectedUsers, BULK_CONCURRENCY_BATCH_SIZE, async (u) => {
           await services.budgetEngine.syncUserIdentityToRedis(u);
           if (u.status === 'active') {
-            await applyInheritedAllowanceForUser(services, u, actorEmail);
+            const userPol = await applyInheritedAllowanceForUser(services, u, actorEmail);
+            await syncUserKeyLimitsToLiteLlm(services, u.userId, userPol);
           }
         });
       }
+      if (deleteResult.affectedServiceAccountIds.length > 0) {
+        await runInBatches(
+          deleteResult.affectedServiceAccountIds,
+          BULK_CONCURRENCY_BATCH_SIZE,
+          async (saId) => {
+            const sa = await services.repo.getServiceAccount(saId);
+            if (sa) {
+              await services.budgetEngine.syncServiceAccountIdentityToRedis(sa).catch(() => {});
+            }
+          },
+        );
+      }
       await services.budgetEngine.deletePolicyFromRedis('team', team.teamId);
+      await services.budgetEngine.syncAllModelsToRedis();
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
       await recordAdminAudit(services, req, {
         action: 'team.delete',
         targetType: 'team',
         targetId: team.teamId,
         summary: reassignToTeamId
-          ? `Deleted team '${team.name}' and reassigned ${deleteResult.reassignedUsers} user(s) and ${deleteResult.reassignedMappings} mapping(s) to '${targetTeam?.name ?? reassignToTeamId}'`
+          ? `Deleted team '${team.name}' and reassigned ${deleteResult.reassignedUsers} user(s), ${deleteResult.reassignedMappings} mapping(s), and ${deleteResult.reassignedServiceAccounts} service account(s) to '${targetTeam?.name ?? reassignToTeamId}'`
           : `Deleted empty team '${team.name}'`,
         before: team,
         after: {
@@ -2123,6 +2259,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           reassignToTeamName: targetTeam?.name ?? null,
           reassignedUsers: deleteResult.reassignedUsers,
           reassignedMappings: deleteResult.reassignedMappings,
+          reassignedServiceAccounts: deleteResult.reassignedServiceAccounts,
         },
       });
 
@@ -2132,8 +2269,50 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         scopeId: team.teamId,
         reassignedUsers: deleteResult.reassignedUsers,
         reassignedMappings: deleteResult.reassignedMappings,
+        ...(deleteResult.reassignedServiceAccounts > 0
+          ? { reassignedServiceAccounts: deleteResult.reassignedServiceAccounts }
+          : {}),
       };
       return reply.code(200).send(response);
+    },
+  );
+
+  app.get<{ Params: { teamId: string } }>(
+    '/api/v1/hierarchy/teams/:teamId/delete-impact',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can inspect team deletion impact',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+      const team = await services.repo.getTeam(req.params.teamId);
+      if (!team) {
+        return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+      }
+      if (authUser?.role === 'bu_admin' && team.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only inspect teams within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      const impact = await services.repo.getTeamDeleteImpact(req.params.teamId);
+      if (!impact) {
+        return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+      }
+      if (authUser?.role === 'bu_admin' && !impact.isLastProtected) {
+        const teamsInBu = await services.repo.listTeams(authUser.buId);
+        const activeTeamsInBu = teamsInBu.filter((t) => t.active);
+        if (teamsInBu.length <= 1 || (team.active && activeTeamsInBu.length <= 1)) {
+          return {
+            ...impact,
+            isLastProtected: true,
+            protectedReason: 'Cannot delete the last remaining active team in your business unit.',
+          };
+        }
+      }
+      return impact;
     },
   );
 
@@ -2529,13 +2708,42 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
     }
 
-    const updated = await services.repo.updateUser(req.params.userId, patch);
-    if (!updated) {
-      return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
-    }
-    await services.budgetEngine.syncUserIdentityToRedis(updated);
-    if (existing.status !== 'active' && updated.status === 'active') {
-      await services.budgetEngine.restoreUserInRedis(updated.userId);
+    let updated: User | null = null;
+    let offboardResult: Awaited<ReturnType<typeof offboardUserLifecycle>> | null = null;
+    let reactivatedIdentitiesCount = 0;
+
+    if (patch.status === 'offboarded' || patch.status === 'suspended') {
+      const reason =
+        patch.offboardedReason?.trim() ||
+        (patch.status === 'offboarded' ? 'user_status_offboarded' : 'user_status_suspended');
+      offboardResult = await offboardUserLifecycle({
+        repo: services.repo,
+        budgetEngine: services.budgetEngine,
+        litellmClient: services.litellmClient,
+        user: existing,
+        targetStatus: patch.status,
+        statusSource: patch.statusSource ?? 'admin',
+        reason,
+        extraUserPatch: patch,
+        logger: req.log,
+      });
+      updated = offboardResult.user;
+    } else if (existing.status !== 'active' && patch.status === 'active') {
+      const reactivated = await reactivateUserLifecycle({
+        repo: services.repo,
+        budgetEngine: services.budgetEngine,
+        user: existing,
+        statusSource: patch.statusSource ?? 'idp',
+        extraUserPatch: patch,
+      });
+      updated = reactivated.user;
+      reactivatedIdentitiesCount = reactivated.reactivatedIdentitiesCount;
+    } else {
+      updated = await services.repo.updateUser(req.params.userId, patch);
+      if (!updated) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+      await services.budgetEngine.syncUserIdentityToRedis(updated);
     }
 
     // Re-inherit allowance for non-custom users & propagate updated team_id onto LiteLLM keys
@@ -2548,59 +2756,313 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       await syncUserKeyLimitsToLiteLlm(services, updated.userId, userPolicy);
     }
 
-    // Immediately revoke all active virtual keys, browser sessions, and DPoP enrolled devices on offboarding OR suspension
-    let firstDeleteError: unknown = null;
-    try {
-      if (patch.status === 'offboarded' || patch.status === 'suspended') {
-        const reason =
-          patch.status === 'offboarded' ? 'user_status_offboarded' : 'user_status_suspended';
-        await services.repo.bumpUserSessionVersion(updated.userId);
-        const revokedDevices = await services.repo.revokeAllDevicesForUser(updated.userId, reason);
-        await services.budgetEngine.revokeUserInRedis(
-          updated.userId,
-          revokedDevices.map((d) => d.deviceId),
-        );
-        const revoked = await services.repo.revokeAllUserKeys(updated.userId, reason);
-        for (const k of revoked) {
-          try {
-            await services.litellmClient.deleteKey(k.litellmKeyHash);
-          } catch (err) {
-            if (!firstDeleteError) firstDeleteError = err;
-          }
-        }
-      }
-    } finally {
-      await recordAdminAudit(services, req, {
-        action: 'user.update',
-        targetType: 'user',
-        targetId: updated.userId,
-        summary: firstDeleteError
-          ? `Updated user '${updated.email}' (role=${updated.role}, status=${updated.status}; partialFailure during LiteLLM key deletion)`
+    const partialFailure = Boolean(offboardResult && offboardResult.litellmDeleteErrors.length > 0);
+    const auditAction =
+      patch.status === 'offboarded'
+        ? 'user.offboard'
+        : patch.status === 'suspended'
+          ? 'user.suspend'
+          : existing.status !== 'active' && updated.status === 'active'
+            ? 'user.reactivated'
+            : 'user.update';
+
+    await recordAdminAudit(services, req, {
+      action: auditAction,
+      targetType: 'user',
+      targetId: updated.userId,
+      buId: updated.buId,
+      summary: offboardResult
+        ? `${patch.status === 'offboarded' ? 'Offboarded' : 'Suspended'} user '${updated.email}' (revoked ${offboardResult.revokedKeysCount} key(s), ${offboardResult.revokedDevicesCount} device(s), ${offboardResult.revokedAdminTokensCount} PAT(s), canceled ${offboardResult.canceledTopupRequestsCount} pending top-up(s)${partialFailure ? '; partialFailure during LiteLLM key deletion' : ''})`
+        : auditAction === 'user.reactivated'
+          ? `Reactivated user '${updated.email}' from '${existing.status}' (restored ${reactivatedIdentitiesCount} IdP link(s))`
           : `Updated user '${updated.email}' (role=${updated.role}, status=${updated.status})`,
-        before: { role: existing.role, status: existing.status, teamId: existing.teamId, buId: existing.buId },
-        after: {
-          role: updated.role,
-          status: updated.status,
-          teamId: updated.teamId,
-          buId: updated.buId,
-          ...(firstDeleteError
-            ? {
-                partialFailure: true,
-                litellmDeleteError:
-                  firstDeleteError instanceof Error
-                    ? firstDeleteError.message
-                    : String(firstDeleteError),
-              }
-            : {}),
-        },
-      });
-    }
-    if (firstDeleteError) {
-      throw firstDeleteError;
-    }
+      before: {
+        role: existing.role,
+        status: existing.status,
+        statusSource: existing.statusSource ?? 'idp',
+        teamId: existing.teamId,
+        buId: existing.buId,
+      },
+      after: {
+        role: updated.role,
+        status: updated.status,
+        statusSource: updated.statusSource ?? 'idp',
+        offboardedAt: updated.offboardedAt ?? null,
+        offboardedReason: updated.offboardedReason ?? null,
+        teamId: updated.teamId,
+        buId: updated.buId,
+        ...(offboardResult
+          ? {
+              revokedKeysCount: offboardResult.revokedKeysCount,
+              revokedDevicesCount: offboardResult.revokedDevicesCount,
+              revokedAdminTokensCount: offboardResult.revokedAdminTokensCount,
+              canceledTopupRequestsCount: offboardResult.canceledTopupRequestsCount,
+            }
+          : {}),
+        ...(auditAction === 'user.reactivated' ? { reactivatedIdentitiesCount } : {}),
+        ...(partialFailure
+          ? {
+              partialFailure: true,
+              litellmDeleteError: offboardResult!.litellmDeleteErrors.join('; '),
+            }
+          : {}),
+      },
+    });
 
     return updated;
   });
+
+  // Pre-flight offboarding impact summary for a user
+  app.get<{ Params: { userId: string } }>(
+    '/api/v1/hierarchy/users/:userId/offboard-impact',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can inspect offboarding impact',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+      const user = await services.repo.getUser(req.params.userId);
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+      if (authUser?.role === 'bu_admin') {
+        if (user.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only inspect users within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (user.role === 'org_admin') {
+          return reply.code(403).send({
+            error: 'BU admins cannot offboard organization administrators',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+      const impact = await services.repo.getUserOffboardImpact(user.userId);
+      if (!impact) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+      return impact;
+    },
+  );
+
+  // Add or promote a user's Primary / Secondary team membership (multi-team / multi-BU)
+  app.post<{ Params: { userId: string } }>(
+    '/api/v1/hierarchy/users/:userId/memberships',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can manage team memberships',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      const input = parseOrReply(AddUserMembershipInputSchema, req.body ?? {}, reply);
+      if (!input) return;
+
+      const user = await services.repo.getUser(req.params.userId);
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'USER_NOT_FOUND' });
+      }
+
+      const targetTeam = await services.repo.getTeam(input.teamId);
+      if (!targetTeam) {
+        return reply.code(404).send({
+          error: `Team '${input.teamId}' not found`,
+          code: 'TEAM_NOT_FOUND',
+        });
+      }
+      if (!targetTeam.active) {
+        return reply.code(400).send({
+          error: `Target team '${targetTeam.name}' is inactive.`,
+          code: 'TEAM_INACTIVE',
+        });
+      }
+
+      const membershipType = input.membershipType ?? 'secondary';
+      if (authUser?.role === 'bu_admin') {
+        if (targetTeam.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only add team memberships for teams within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (membershipType === 'primary') {
+          if (user.buId !== authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins cannot change the primary home team of a user in another business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+          if (user.role === 'org_admin') {
+            return reply.code(403).send({
+              error: 'BU admins cannot modify primary team assignment for organization administrators',
+              code: 'FORBIDDEN_ROLE_ESCALATION',
+            });
+          }
+        }
+      }
+
+      if (membershipType === 'secondary' && targetTeam.teamId === user.teamId) {
+        return reply.code(400).send({
+          error: `Team '${targetTeam.name}' is already this user's primary home team.`,
+          code: 'CANNOT_DEMOTE_PRIMARY_MEMBERSHIP',
+        });
+      }
+
+      const membership = await services.repo.upsertUserMembership({
+        userId: user.userId,
+        orgId: targetTeam.orgId,
+        buId: targetTeam.buId,
+        teamId: targetTeam.teamId,
+        membershipType,
+        scopeRole: input.scopeRole ?? null,
+        source: 'manual',
+      });
+
+      const updatedUser = (await services.repo.getUser(user.userId)) ?? user;
+      const memberships = await services.repo.listUserMemberships(user.userId);
+      const secondaryTeamIds = memberships
+        .filter((m) => m.membershipType === 'secondary' && m.teamId !== updatedUser.teamId)
+        .map((m) => m.teamId);
+
+      await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
+      if (
+        membershipType === 'primary' &&
+        updatedUser.teamId !== user.teamId &&
+        updatedUser.status === 'active'
+      ) {
+        const userPolicy = await applyInheritedAllowanceForUser(
+          services,
+          updatedUser,
+          resolveActorEmail(req, 'ops-admin'),
+        );
+        await syncUserKeyLimitsToLiteLlm(services, updatedUser.userId, userPolicy);
+      }
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+
+      await recordAdminAudit(services, req, {
+        action: 'user.membership_upsert',
+        targetType: 'user',
+        targetId: user.userId,
+        buId: targetTeam.buId,
+        summary:
+          membershipType === 'primary'
+            ? `Promoted '${targetTeam.name}' to primary home team for '${user.email}'`
+            : `Added '${user.email}' as a secondary member of team '${targetTeam.name}'`,
+        before: { teamId: user.teamId, buId: user.buId },
+        after: {
+          teamId: updatedUser.teamId,
+          buId: updatedUser.buId,
+          membershipTeamId: targetTeam.teamId,
+          membershipType,
+          secondaryTeamIds,
+        },
+      });
+
+      return reply.code(201).send({
+        membership,
+        memberships,
+        secondaryTeamIds,
+        user: {
+          ...updatedUser,
+          memberships,
+          secondaryTeamIds,
+        },
+      });
+    },
+  );
+
+  // Remove a secondary team membership (never removes a user's primary home team)
+  app.delete<{ Params: { userId: string; teamId: string } }>(
+    '/api/v1/hierarchy/users/:userId/memberships/:teamId',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (
+        authUser &&
+        authUser.role !== 'org_admin' &&
+        authUser.role !== 'bu_admin' &&
+        authUser.role !== 'team_manager'
+      ) {
+        return reply.code(403).send({
+          error: 'Insufficient permissions to remove team memberships',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      const user = await services.repo.getUser(req.params.userId);
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'USER_NOT_FOUND' });
+      }
+
+      const targetTeamId = req.params.teamId;
+      if (authUser?.role === 'team_manager' && targetTeamId !== authUser.teamId) {
+        return reply.code(403).send({
+          error: 'Team managers can only remove secondary members from their own team',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (authUser?.role === 'bu_admin') {
+        const targetTeam = await services.repo.getTeam(targetTeamId);
+        if (targetTeam && targetTeam.buId !== authUser.buId && user.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only remove secondary memberships within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
+
+      const removal = await services.repo.removeUserSecondaryMembership(
+        user.userId,
+        targetTeamId,
+      );
+      if (!removal.removed) {
+        if (removal.reason === 'cannot_remove_primary') {
+          return reply.code(409).send({
+            error:
+              'Cannot remove a primary home team membership. Move or promote another primary team first.',
+            code: 'CANNOT_REMOVE_PRIMARY_MEMBERSHIP',
+          });
+        }
+        return reply.code(404).send({
+          error: 'Secondary team membership not found',
+          code: 'MEMBERSHIP_NOT_FOUND',
+        });
+      }
+
+      const memberships = await services.repo.listUserMemberships(user.userId);
+      const secondaryTeamIds = memberships
+        .filter((m) => m.membershipType === 'secondary' && m.teamId !== user.teamId)
+        .map((m) => m.teamId);
+
+      await services.budgetEngine.syncUserIdentityToRedis(user);
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+
+      await recordAdminAudit(services, req, {
+        action: 'user.membership_remove',
+        targetType: 'user',
+        targetId: user.userId,
+        buId: user.buId,
+        summary: `Removed secondary membership in team '${targetTeamId}' for '${user.email}'`,
+        after: {
+          removedTeamId: targetTeamId,
+          secondaryTeamIds,
+        },
+      });
+
+      return reply.code(200).send({
+        removed: true,
+        userId: user.userId,
+        teamId: targetTeamId,
+        memberships,
+        secondaryTeamIds,
+      });
+    },
+  );
 
   app.delete<{ Params: { userId: string } }>(
     '/api/v1/hierarchy/users/:userId',
@@ -2649,29 +3111,17 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         });
       }
 
-      const revokedDevices = await services.repo.revokeAllDevicesForUser(
-        existing.userId,
-        'user_deleted',
-      );
-      await services.budgetEngine.revokeUserInRedis(
-        existing.userId,
-        revokedDevices.map((d) => d.deviceId),
-      );
-      const revokedKeys = await services.repo.revokeAllUserKeys(existing.userId, 'user_deleted');
-      for (const k of revokedKeys) {
-        try {
-          await services.litellmClient.deleteKey(k.litellmKeyHash);
-        } catch (err) {
-          req.log.warn(
-            {
-              userId: existing.userId,
-              keyId: k.keyId,
-              err: err instanceof Error ? err.message : String(err),
-            },
-            'Non-fatal LiteLLM /key/delete failure during user deletion (Redis revocation already enforced)',
-          );
-        }
-      }
+      const teardown = await offboardUserLifecycle({
+        repo: services.repo,
+        budgetEngine: services.budgetEngine,
+        litellmClient: services.litellmClient,
+        user: existing,
+        targetStatus: 'offboarded',
+        statusSource: 'admin',
+        reason: 'user_deleted',
+        skipUserUpdate: true,
+        logger: req.log,
+      });
 
       const deleted = await services.repo.deleteUser(existing.userId);
       if (!deleted) {
@@ -2683,7 +3133,8 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         action: 'user.delete',
         targetType: 'user',
         targetId: existing.userId,
-        summary: `Deleted user '${existing.email}' (${existing.role}) and revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s)`,
+        buId: existing.buId,
+        summary: `Deleted user '${existing.email}' (${existing.role}) and revoked ${teardown.revokedKeysCount} key(s), ${teardown.revokedDevicesCount} device(s), ${teardown.revokedAdminTokensCount} PAT(s), and canceled ${teardown.canceledTopupRequestsCount} pending top-up(s)`,
         before: {
           email: existing.email,
           displayName: existing.displayName,
@@ -2691,13 +3142,17 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           teamId: existing.teamId,
           buId: existing.buId,
           status: existing.status,
-          keysRevoked: revokedKeys.length,
-          devicesRevoked: revokedDevices.length,
+          keysRevoked: teardown.revokedKeysCount,
+          devicesRevoked: teardown.revokedDevicesCount,
+          revokedAdminTokensCount: teardown.revokedAdminTokensCount,
+          canceledTopupRequestsCount: teardown.canceledTopupRequestsCount,
         },
         after: {
           deleted: true,
-          keysRevoked: revokedKeys.length,
-          devicesRevoked: revokedDevices.length,
+          keysRevoked: teardown.revokedKeysCount,
+          devicesRevoked: teardown.revokedDevicesCount,
+          revokedAdminTokensCount: teardown.revokedAdminTokensCount,
+          canceledTopupRequestsCount: teardown.canceledTopupRequestsCount,
         },
       });
 
@@ -2705,8 +3160,8 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         deleted: true,
         scopeType: 'user',
         scopeId: existing.userId,
-        keysRevoked: revokedKeys.length,
-        devicesRevoked: revokedDevices.length,
+        keysRevoked: teardown.revokedKeysCount,
+        devicesRevoked: teardown.revokedDevicesCount,
       };
       return reply.code(200).send(response);
     },
@@ -2873,16 +3328,41 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         }
       }
 
-      const updated = await services.repo.updateUser(user.userId, patch);
-      if (!updated) {
-        skippedReasons.push({ userId: user.userId, email: user.email, reason: 'not_found' });
-        continue;
+      let updated: User | null = null;
+      if (input.targetStatus === 'suspended' || input.targetStatus === 'offboarded') {
+        const reason =
+          input.targetStatus === 'offboarded' ? 'user_bulk_offboarded' : 'user_bulk_suspended';
+        const lifecycle = await offboardUserLifecycle({
+          repo: services.repo,
+          budgetEngine: services.budgetEngine,
+          litellmClient: services.litellmClient,
+          user,
+          targetStatus: input.targetStatus,
+          statusSource: 'admin',
+          reason,
+          extraUserPatch: patch,
+          logger: req.log,
+        });
+        updated = lifecycle.user;
+      } else if (input.targetStatus === 'active' && user.status !== 'active') {
+        const reactivated = await reactivateUserLifecycle({
+          repo: services.repo,
+          budgetEngine: services.budgetEngine,
+          user,
+          statusSource: 'idp',
+          extraUserPatch: patch,
+        });
+        updated = reactivated.user;
+      } else {
+        updated = await services.repo.updateUser(user.userId, patch);
+        if (!updated) {
+          skippedReasons.push({ userId: user.userId, email: user.email, reason: 'not_found' });
+          continue;
+        }
+        await services.budgetEngine.syncUserIdentityToRedis(updated);
       }
+
       updatedCount += 1;
-      await services.budgetEngine.syncUserIdentityToRedis(updated);
-      if (user.status !== 'active' && updated.status === 'active') {
-        await services.budgetEngine.restoreUserInRedis(updated.userId);
-      }
 
       if (targetTeam && updated.teamId !== user.teamId && updated.status === 'active') {
         const userPolicy = await applyInheritedAllowanceForUser(
@@ -2891,35 +3371,6 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           resolveActorEmail(req, 'ops-admin'),
         );
         await syncUserKeyLimitsToLiteLlm(services, updated.userId, userPolicy);
-      }
-
-      if (input.targetStatus === 'suspended' || input.targetStatus === 'offboarded') {
-        const reason =
-          input.targetStatus === 'offboarded' ? 'user_bulk_offboarded' : 'user_bulk_suspended';
-        await services.repo.bumpUserSessionVersion(updated.userId);
-        const revokedDevices = await services.repo.revokeAllDevicesForUser(
-          updated.userId,
-          reason,
-        );
-        await services.budgetEngine.revokeUserInRedis(
-          updated.userId,
-          revokedDevices.map((d) => d.deviceId),
-        );
-        const revokedKeys = await services.repo.revokeAllUserKeys(updated.userId, reason);
-        for (const k of revokedKeys) {
-          try {
-            await services.litellmClient.deleteKey(k.litellmKeyHash);
-          } catch (err) {
-            req.log.warn(
-              {
-                userId: updated.userId,
-                keyId: k.keyId,
-                err: err instanceof Error ? err.message : String(err),
-              },
-              'Non-fatal LiteLLM /key/delete failure during bulk user status update',
-            );
-          }
-        }
       }
     }
 
@@ -3171,6 +3622,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       await services.budgetEngine.syncPolicyToRedis(policy);
       await syncUserKeyLimitsToLiteLlm(services, userId, policy);
     });
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
     const updatedCount = savedTargets.length;
     const syncedRedisCount = savedTargets.length;
 
@@ -3391,6 +3843,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         updatedBy: actorEmail,
       });
       await services.budgetEngine.syncPolicyToRedis(policy);
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
       const memberDefaultsProvided =
         scopeParsed !== 'user' &&

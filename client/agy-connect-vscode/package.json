@@ -1,7 +1,7 @@
 {
   "name": "agy-connect",
   "publisher": "antigravity-gateway",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "displayName": "Antigravity Connect",
   "icon": "assets/icon.png",
   "description": "Connect Antigravity IDE, VS Code, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",

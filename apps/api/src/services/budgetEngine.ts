@@ -24,7 +24,11 @@ import {
   type OpsSettings,
   type ScopeCheckSnapshot,
   type ScopeType,
+  type ServiceAccount,
+  type Team,
+  type TopUpGrant,
   type User,
+  type UserTeamMembership,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import type { ControlPlaneRepository } from '../db/repository.js';
@@ -264,6 +268,46 @@ function parseRedisMicroUsd(raw: string | null | undefined): number {
 export const FALLBACK_LUA_SCRIPT = `
 local MAX_PRUNE_PER_CALL = 100
 
+local function derive_rl_scope_from_spend_key(spend_key)
+  local prefix = "agy:spend:"
+  if type(spend_key) ~= "string" or string.sub(spend_key, 1, #prefix) ~= prefix then
+    return nil
+  end
+  local rest = string.sub(spend_key, #prefix + 1)
+  local sep1 = string.find(rest, ":", 1, true)
+  if not sep1 then
+    return nil
+  end
+  local scope_label = string.sub(rest, 1, sep1 - 1)
+  local tag = string.sub(rest, sep1 + 1)
+  local entity_id = string.match(tag, "^(.*):[^:]+$") or tag
+  local norm_scope = scope_label
+  if norm_scope == "user_monthly" then
+    norm_scope = "user"
+  elseif norm_scope == "team_monthly" then
+    norm_scope = "team"
+  elseif norm_scope == "bu_monthly" then
+    norm_scope = "bu"
+  elseif norm_scope == "org_monthly" then
+    norm_scope = "org"
+  end
+  return norm_scope .. ":" .. entity_id
+end
+
+local function policy_hash_has_budget_fields(policy_key)
+  if type(policy_key) ~= "string" or policy_key == "" then
+    return false
+  end
+  local field_count = tonumber(redis.call("HLEN", policy_key)) or 0
+  if field_count == 0 then
+    return false
+  end
+  if redis.call("HGET", policy_key, "monthly_uncapped") == "1" then
+    return true
+  end
+  return redis.call("HGET", policy_key, "limit_micro_usd") ~= false
+end
+
 local function derive_rl_scope_id(policy_key, scope_label, scope_tag)
   local prefix = "agy:policy:"
   if type(policy_key) == "string" and string.sub(policy_key, 1, #prefix) == prefix then
@@ -375,6 +419,21 @@ end
 local mode = ARGV[1]
 
 if mode == "CHECK_AND_RESERVE" then
+  -- Fail-closed bootstrap & policy existence guard:
+  -- Prevents silent unlimited ALLOW after a Memorystore Redis flush/restart.
+  local policies_ready = redis.call("GET", "agy:bootstrap:policies_ready")
+  if policies_ready ~= "1" then
+    return { "BLOCK", "redis_bootstrap", 100, "", "", "POLICIES_NOT_READY", 5 }
+  end
+  local user_policy_key = KEYS[6]
+  local org_policy_key = KEYS[15]
+  if not policy_hash_has_budget_fields(org_policy_key) then
+    return { "BLOCK", ARGV[9] or "org_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
+  end
+  if not policy_hash_has_budget_fields(user_policy_key) then
+    return { "BLOCK", ARGV[6] or "user_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
+  end
+
   local est_micro = tonumber(ARGV[2]) or 0
   local now_sec = tonumber(ARGV[3]) or 0
   local alert_prefix = ARGV[4]
@@ -389,6 +448,10 @@ if mode == "CHECK_AND_RESERVE" then
     est_tokens = 0
   end
   est_tokens = math.floor(est_tokens)
+  local default_user_parallel = tonumber(ARGV[18])
+  if default_user_parallel == nil then
+    default_user_parallel = 6
+  end
 
   local minute_bucket = math.floor(now_sec / 60)
   local minute_str = string.format("%.0f", minute_bucket)
@@ -413,7 +476,9 @@ if mode == "CHECK_AND_RESERVE" then
   local tpm_keys_to_inc = {}
   local tpm_keys_seen = {}
 
-  -- Pass 1: O(1) Concurrency, RPM, and TPM checks across all 5 scopes (never bypassed by shadow mode)
+  -- Pass 1: O(1) Concurrency, RPM, and TPM checks across all 5 scopes.
+  -- Evaluated before budget alert dedup keys or counter increments so blocked requests
+  -- never mutate minute buckets or emit spurious budget alerts.
   for i = 0, 4 do
     local base = i * 3
     local inflight_key = KEYS[base + 2]
@@ -421,7 +486,13 @@ if mode == "CHECK_AND_RESERVE" then
     local scope_label = ARGV[5 + i]
     local scope_tag = ARGV[10 + i]
 
-    local max_parallel = tonumber(redis.call("HGET", policy_key, "max_parallel_requests"))
+    local raw_max_parallel = redis.call("HGET", policy_key, "max_parallel_requests")
+    local max_parallel = tonumber(raw_max_parallel)
+    if scope_label == "user_monthly" and (raw_max_parallel == false or raw_max_parallel == "") then
+      if default_user_parallel > 0 then
+        max_parallel = default_user_parallel
+      end
+    end
     if max_parallel and max_parallel > 0 then
       any_concurrency_limit = true
       if not pruned_scopes[i] then
@@ -478,8 +549,7 @@ if mode == "CHECK_AND_RESERVE" then
     end
   end
 
-  -- Pass 2: Hierarchical 5-scope USD budget evaluation with per-scope enforcement_mode.
-  -- Lower-scope shadow policies NEVER break out or bypass higher-scope enforce hard-stops.
+  -- Pass 2: Hierarchical 5-scope USD budget evaluation (skipped if Pass 1 blocked)
   if action ~= "BLOCK" then
     for i = 0, 4 do
       local base = i * 3
@@ -492,6 +562,8 @@ if mode == "CHECK_AND_RESERVE" then
       local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
       local monthly_uncapped = redis.call("HGET", policy_key, "monthly_uncapped")
       local limit_val = tonumber(raw_limit)
+      -- Skip scope when no policy row exists (raw_limit == false) or explicitly marked uncapped ("1").
+      -- Explicit limit_micro_usd == 0 (when monthly_uncapped ~= "1") enforces a $0 Hard-Stop freeze.
       if limit_val and limit_val >= 0 and monthly_uncapped ~= "1" then
         local topup_val = sum_active_topups(policy_key, now_sec)
         local effective_limit = limit_val + topup_val
@@ -577,6 +649,7 @@ if mode == "CHECK_AND_RESERVE" then
     end
   end
 
+  -- Commit phase: reserve inflight and increment RPM/TPM buckets ONLY when ALL 5 scopes pass
   if action ~= "BLOCK" then
     if est_micro > 0 or any_concurrency_limit then
       local expires_at = now_sec + reservation_ttl
@@ -650,6 +723,13 @@ elseif mode == "SETTLE" then
   if key_ttl < 60 then
     key_ttl = 60
   end
+  local tpm_delta = tonumber(ARGV[11]) or 0
+  if tpm_delta < 0 then
+    tpm_delta = 0
+  end
+  tpm_delta = math.floor(tpm_delta)
+  local tpm_minute_str = tostring(ARGV[12] or "")
+  local reconciled_tpm_seen = {}
 
   for i = 0, 4 do
     local spend_key = KEYS[(i * 2) + 1]
@@ -662,6 +742,18 @@ elseif mode == "SETTLE" then
     if actual > 0 then
       redis.call("INCRBY", spend_key, actual)
       redis.call("EXPIRE", spend_key, ttl)
+    end
+    if tpm_delta > 0 and tpm_minute_str ~= "" then
+      local rl_scope_id = derive_rl_scope_from_spend_key(spend_key)
+      if rl_scope_id and not reconciled_tpm_seen[rl_scope_id] then
+        reconciled_tpm_seen[rl_scope_id] = true
+        local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. tpm_minute_str
+        local tpm_pol_limit = tonumber(redis.call("HGET", "agy:policy:" .. rl_scope_id, "tpm_limit")) or 0
+        if tpm_pol_limit > 0 or redis.call("GET", tpm_key) ~= false then
+          redis.call("INCRBY", tpm_key, tpm_delta)
+          redis.call("EXPIRE", tpm_key, 120)
+        end
+      end
     end
     if reserved > 0 or request_id ~= "" then
       local current_sum = tonumber(redis.call("GET", sum_key)) or 0
@@ -761,6 +853,74 @@ return 0
  *   and merges live Redis spend written by LiteLLM `callbacks.py` into Control Plane readouts.
  * - Local Dev / Test mode: serialized atomic in-process inflight reservations + SQLite ledger.
  */
+const DAILY_TOPUP_MAX_WINDOW_MS = 86_400_000;
+
+type TopUpGrantWithGrantedAt = TopUpGrant & { grantedAt?: string };
+
+/**
+ * Computes active top-up grants applicable to `user_daily`, capping each grant's daily boost
+ * window at 24 hours from when it was granted so multi-day (e.g. 30-day) monthly grants
+ * cannot multiply a user's daily cap across 31 days (especially when `monthlyUncapped = true`).
+ */
+export function computeDailyActiveTopup(
+  policy: BudgetPolicy,
+  nowMs: number,
+): {
+  sumUsd: number;
+  maxExpiresEpoch: number;
+  grants: Array<{ amount_micro_usd: number; expires_epoch: number }>;
+} {
+  const updatedMs = policy.updatedAt ? Date.parse(policy.updatedAt) : Number.NaN;
+  const fallbackGrantedMs = Number.isFinite(updatedMs) ? updatedMs : nowMs;
+  const rawGrants = (policy.activeTopupGrants ?? []) as TopUpGrantWithGrantedAt[];
+
+  if (rawGrants.length > 0) {
+    const dailyGrants: Array<{ amount_micro_usd: number; expires_epoch: number }> = [];
+    let sumUsd = 0;
+    let maxExpSec = 0;
+    for (const g of rawGrants) {
+      if (!g || g.amountUsd <= 0) continue;
+      const grantExpMs = Date.parse(g.expiresAt);
+      if (!Number.isFinite(grantExpMs) || grantExpMs <= nowMs) continue;
+      const grantedMsRaw = g.grantedAt ? Date.parse(g.grantedAt) : Number.NaN;
+      const grantedMs = Number.isFinite(grantedMsRaw) ? grantedMsRaw : fallbackGrantedMs;
+      const effectiveDailyExpMs = Math.min(grantExpMs, grantedMs + DAILY_TOPUP_MAX_WINDOW_MS);
+      if (effectiveDailyExpMs <= nowMs) continue;
+      const expSec = Math.floor(effectiveDailyExpMs / 1000);
+      dailyGrants.push({
+        amount_micro_usd: usdToMicroUsd(g.amountUsd),
+        expires_epoch: expSec,
+      });
+      sumUsd += g.amountUsd;
+      if (expSec > maxExpSec) maxExpSec = expSec;
+    }
+    return {
+      sumUsd: Number(sumUsd.toFixed(6)),
+      maxExpiresEpoch: maxExpSec,
+      grants: dailyGrants,
+    };
+  }
+
+  const legacySum = computeActiveTopupUsd(policy, new Date(nowMs));
+  if (legacySum <= 0 || !policy.tempTopupExpiresAt) {
+    return { sumUsd: 0, maxExpiresEpoch: 0, grants: [] };
+  }
+  const legacyExpMs = Date.parse(policy.tempTopupExpiresAt);
+  if (!Number.isFinite(legacyExpMs) || legacyExpMs <= nowMs) {
+    return { sumUsd: 0, maxExpiresEpoch: 0, grants: [] };
+  }
+  const effectiveDailyExpMs = Math.min(legacyExpMs, fallbackGrantedMs + DAILY_TOPUP_MAX_WINDOW_MS);
+  if (effectiveDailyExpMs <= nowMs) {
+    return { sumUsd: 0, maxExpiresEpoch: 0, grants: [] };
+  }
+  const expSec = Math.floor(effectiveDailyExpMs / 1000);
+  return {
+    sumUsd: legacySum,
+    maxExpiresEpoch: expSec,
+    grants: [{ amount_micro_usd: usdToMicroUsd(legacySum), expires_epoch: expSec }],
+  };
+}
+
 export class BudgetEngine {
   private redis: Redis | null = null;
   private luaSha: string | null = null;
@@ -769,6 +929,7 @@ export class BudgetEngine {
   private readonly localDpopJtis = new Map<string, number>();
   private readonly localRevokedDevices = new Map<string, number>();
   private readonly localRevokedServiceAccounts = new Map<string, number>();
+  private readonly localRevokedUsers = new Map<string, number>();
   private cachedBrokerJwks: BrokerJwks | null = null;
   private lastBrokerJwksEnsureAt = 0;
   private lockChain: Promise<void> = Promise.resolve();
@@ -963,15 +1124,19 @@ export class BudgetEngine {
       try {
         this.luaSha = String(await this.redis.script('LOAD', this.luaSource));
         await this.syncAllPoliciesToRedisInternal();
+        await this.syncAllTeamStatusesToRedisInternal();
         await this.syncAllModelsToRedisInternal();
         await this.syncOpsSettingsToRedisInternal();
         await this.syncAllUserIdentitiesToRedisInternal();
+        await this.syncAllServiceAccountIdentitiesToRedisInternal();
         await this.syncRecentlyRevokedDevicesToRedisInternal();
         await this.syncRevokedServiceAccountsToRedisInternal();
+        await this.syncRevokedUsersToRedisInternal();
         if (this.cachedBrokerJwks) {
           await this.redis.set('agy:broker:jwks', JSON.stringify(this.cachedBrokerJwks));
         }
         await this.warmRedisSpendFromSql();
+        await this.redis.set('agy:bootstrap:policies_ready', '1');
         this._redisConnected = true;
         this._policiesSynced = true;
         this._lastRedisError = null;
@@ -1159,12 +1324,13 @@ export class BudgetEngine {
     if (policy.scopeType === 'user') {
       const dailyKey = `agy:policy:user_daily:${policy.scopeId}`;
       if (policy.dailyUsdLimit !== null && policy.dailyUsdLimit >= 0) {
+        const dailyTopup = computeDailyActiveTopup(policy, nowMs);
         pipe.hset(dailyKey, {
           limit_micro_usd: String(usdToMicroUsd(policy.dailyUsdLimit)),
           monthly_uncapped: '0',
-          topup_micro_usd: String(usdToMicroUsd(activeTopupSumUsd)),
-          topup_expires_epoch: String(Number.isFinite(topupExpEpoch) ? topupExpEpoch : 0),
-          active_topups_json: activeTopupsJson,
+          topup_micro_usd: String(usdToMicroUsd(dailyTopup.sumUsd)),
+          topup_expires_epoch: String(dailyTopup.maxExpiresEpoch),
+          active_topups_json: JSON.stringify(dailyTopup.grants),
           alert1_pct: String(policy.alertPct1),
           alert2_pct: String(policy.alertPct2),
           downgrade_pct: String(policy.downgradePct),
@@ -1241,6 +1407,8 @@ export class BudgetEngine {
     if (!this.redis) return;
     try {
       await this.syncAllPoliciesToRedisInternal();
+      await this.syncAllTeamStatusesToRedisInternal();
+      await this.redis.set('agy:bootstrap:policies_ready', '1');
       this._policiesSynced = true;
       this._lastRedisError = null;
     } catch (err) {
@@ -1268,6 +1436,8 @@ export class BudgetEngine {
     const keys = [`agy:policy:${scopeType}:${scopeId}`];
     if (scopeType === 'user') {
       keys.push(`agy:policy:user_daily:${scopeId}`);
+    } else if (scopeType === 'team') {
+      keys.push(`agy:revoked:team:${scopeId}`);
     }
     try {
       if (typeof this.redis.pipeline === 'function') {
@@ -1305,6 +1475,20 @@ export class BudgetEngine {
         : 'external_egress');
     const lifecycleStatus = model.lifecycleStatus ?? 'active';
     const normalizedEffortLevels = normalizeEffortLevels(model.effortLevels);
+    const extendedModel = model as ModelCatalogEntry & {
+      cacheCreationInputUsdPer1m?: number | null;
+      longContextOutputMultiplier?: number | null;
+    };
+    const cacheCreationInputUsdPer1m =
+      typeof extendedModel.cacheCreationInputUsdPer1m === 'number' &&
+      Number.isFinite(extendedModel.cacheCreationInputUsdPer1m)
+        ? extendedModel.cacheCreationInputUsdPer1m
+        : Number((model.inputUsdPer1m * 1.25).toFixed(6));
+    const longContextOutputMultiplier =
+      typeof extendedModel.longContextOutputMultiplier === 'number' &&
+      Number.isFinite(extendedModel.longContextOutputMultiplier)
+        ? extendedModel.longContextOutputMultiplier
+        : model.longContextMultiplier;
     return {
       enabled: model.enabled ? 'true' : 'false',
       display_name: model.displayName,
@@ -1312,9 +1496,11 @@ export class BudgetEngine {
       input_usd_per_1m: String(model.inputUsdPer1m),
       output_usd_per_1m: String(model.outputUsdPer1m),
       cached_input_usd_per_1m: String(model.cachedInputUsdPer1m),
+      cache_creation_input_usd_per_1m: String(cacheCreationInputUsdPer1m),
       thinking_output_usd_per_1m: String(model.thinkingOutputUsdPer1m),
       long_context_threshold: String(model.longContextThreshold),
       long_context_multiplier: String(model.longContextMultiplier),
+      long_context_output_multiplier: String(longContextOutputMultiplier),
       downgrade_target_model_id: model.downgradeTargetModelId ?? '',
       fallback_model_ids: JSON.stringify(model.fallbackModelIds ?? []),
       effort_levels: normalizedEffortLevels !== null ? JSON.stringify(normalizedEffortLevels) : '',
@@ -1721,6 +1907,132 @@ export class BudgetEngine {
   }
 
   /**
+   * Re-populates `agy:revoked:user:<userId>` tombstones in Redis after a Redis reconnect/flush
+   * for all inactive (offboarded/suspended) users plus any unexpired local revocations.
+   */
+  private async syncRevokedUsersToRedisInternal(): Promise<void> {
+    if (!this.redis) return;
+    let defaultTtl = 3600;
+    try {
+      const ops = await this.repo.getOpsSettings();
+      const tokenTtl = Math.max(300, Math.round(ops.brokerAccessTokenTtlSeconds ?? 900));
+      defaultTtl = Math.max(3600, tokenTtl * 2);
+    } catch {
+      defaultTtl = 3600;
+    }
+
+    const nowMs = Date.now();
+    const pendingRevocations = new Map<string, number>();
+
+    for (const [userId, expMs] of this.localRevokedUsers.entries()) {
+      const remSec = Math.ceil((expMs - nowMs) / 1000);
+      if (remSec > 0) {
+        pendingRevocations.set(userId, Math.max(60, remSec));
+      } else {
+        this.localRevokedUsers.delete(userId);
+      }
+    }
+
+    const [offboardedUsers, suspendedUsers] = await Promise.all([
+      this.repo.listUsers({ status: 'offboarded' }).catch(() => []),
+      this.repo.listUsers({ status: 'suspended' }).catch(() => []),
+    ]);
+    for (const u of [...offboardedUsers, ...suspendedUsers]) {
+      if (!u.userId) continue;
+      const existingTtl = pendingRevocations.get(u.userId) ?? 0;
+      if (defaultTtl > existingTtl) {
+        pendingRevocations.set(u.userId, defaultTtl);
+      }
+    }
+
+    if (pendingRevocations.size === 0) return;
+
+    const entries = Array.from(pendingRevocations.entries());
+    if (typeof this.redis.pipeline === 'function') {
+      await this.runChunkedPipeline(
+        entries,
+        (pipe, [userId, ttl]) => {
+          pipe.set(`agy:revoked:user:${userId}`, '1', 'EX', ttl);
+          return 1;
+        },
+        're-populating revoked users',
+      );
+    } else {
+      for (const [userId, ttl] of entries) {
+        await this.redis.set(`agy:revoked:user:${userId}`, '1', 'EX', ttl);
+      }
+    }
+  }
+
+  /**
+   * Publishes a team's active status and cohort expiration into Redis:
+   * - Sets `agy:revoked:team:<teamId> = "1"` when inactive (or removes it when active)
+   * - Updates `team_active` ("true"|"false") and `cohort_expires_at` on `agy:policy:team:<teamId>`
+   */
+  public async syncTeamStatusToRedis(team: Team): Promise<void> {
+    if (!this.redis) return;
+    const teamId = team.teamId.trim();
+    if (!teamId) return;
+    try {
+      if (typeof this.redis.pipeline === 'function') {
+        const pipe = this.redis.pipeline();
+        if (team.active) {
+          pipe.del(`agy:revoked:team:${teamId}`);
+        } else {
+          pipe.set(`agy:revoked:team:${teamId}`, '1');
+        }
+        pipe.hset(`agy:policy:team:${teamId}`, {
+          team_active: team.active ? 'true' : 'false',
+          cohort_expires_at: team.expiresAt ?? '',
+        });
+        const results = await pipe.exec();
+        if (results) {
+          for (const [cmdErr] of results) {
+            if (cmdErr) throw cmdErr;
+          }
+        }
+      } else {
+        if (team.active) {
+          await this.redis.del(`agy:revoked:team:${teamId}`);
+        } else {
+          await this.redis.set(`agy:revoked:team:${teamId}`, '1');
+        }
+        await this.redis.hset(`agy:policy:team:${teamId}`, {
+          team_active: team.active ? 'true' : 'false',
+          cohort_expires_at: team.expiresAt ?? '',
+        });
+      }
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] syncTeamStatusToRedis failed for team '${teamId}':`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  private async syncAllTeamStatusesToRedisInternal(): Promise<void> {
+    if (!this.redis) return;
+    const teams = await this.repo.listTeams().catch(() => []);
+    if (teams.length === 0) return;
+    await this.runChunkedPipeline(
+      teams,
+      (pipe, team) => {
+        if (team.active) {
+          pipe.del(`agy:revoked:team:${team.teamId}`);
+        } else {
+          pipe.set(`agy:revoked:team:${team.teamId}`, '1');
+        }
+        pipe.hset(`agy:policy:team:${team.teamId}`, {
+          team_active: team.active ? 'true' : 'false',
+          cohort_expires_at: team.expiresAt ?? '',
+        });
+        return 2;
+      },
+      'syncing team active statuses',
+    );
+  }
+
+  /**
    * Immediately flags all enrolled devices for a user (and a user-level tombstone
    * `agy:revoked:user:<userId>`) in Redis so short-lived DPoP broker access tokens
    * are rejected instantly on the Gateway upon suspension or offboarding.
@@ -1733,6 +2045,7 @@ export class BudgetEngine {
     const trimmed = userId.trim();
     if (!trimmed) return;
     const ttl = Math.max(60, Math.floor(ttlSeconds));
+    this.localRevokedUsers.set(trimmed, Date.now() + ttl * 1000);
     let ids: string[];
     if (Array.isArray(deviceIdsOrEmail)) {
       ids = deviceIdsOrEmail;
@@ -1764,7 +2077,9 @@ export class BudgetEngine {
    */
   public async restoreUserInRedis(userId: string): Promise<void> {
     const trimmed = userId.trim();
-    if (!trimmed || !this.redis) return;
+    if (!trimmed) return;
+    this.localRevokedUsers.delete(trimmed);
+    if (!this.redis) return;
     try {
       await this.redis.del(`agy:revoked:user:${trimmed}`);
     } catch (err) {
@@ -1859,11 +2174,31 @@ export class BudgetEngine {
     policy?: BudgetPolicy | null,
     cohortExpiresAt?: string | null,
     teamActive = true,
+    memberships?: UserTeamMembership[],
   ): string {
+    const secondaryTeamIds: string[] = [];
+    const teamBuMap: Record<string, string> = {
+      [user.teamId]: user.buId,
+    };
+    if (Array.isArray(memberships)) {
+      for (const m of memberships) {
+        if (!m.teamId) continue;
+        teamBuMap[m.teamId] = m.buId || user.buId;
+        if (
+          m.membershipType === 'secondary' &&
+          m.teamId !== user.teamId &&
+          !secondaryTeamIds.includes(m.teamId)
+        ) {
+          secondaryTeamIds.push(m.teamId);
+        }
+      }
+    }
     return JSON.stringify({
       org_id: user.orgId,
       bu_id: user.buId,
       team_id: user.teamId,
+      secondary_team_ids: secondaryTeamIds,
+      team_bu_map: teamBuMap,
       user_id: user.userId,
       user_email: user.email.toLowerCase(),
       display_name: user.displayName,
@@ -1878,23 +2213,25 @@ export class BudgetEngine {
   }
 
   /**
-   * Mirrors a user's hierarchy/status/velocity-limits/cohort-expiry record into Redis under both
-   * `agy:user_email:<email>` (for mTLS cert resolution) and `agy:user_id:<userId>` (for ES256+DPoP
-   * broker tokens) so LiteLLM Gateway `custom_auth.py` resolves identities in <1 ms and immediately
-   * blocks suspended/offboarded accounts or expired cohorts.
+   * Mirrors a user's hierarchy/status/velocity-limits/cohort-expiry/multi-team record into Redis
+   * under both `agy:user_email:<email>` (for mTLS cert resolution) and `agy:user_id:<userId>`
+   * (for ES256+DPoP broker tokens & virtual key directory override) so LiteLLM Gateway resolves
+   * identities in <1 ms and immediately blocks suspended/offboarded accounts or expired cohorts.
    */
   public async syncUserIdentityToRedis(user: User): Promise<void> {
     if (!this.redis) return;
     try {
-      const [policy, team] = await Promise.all([
+      const [policy, team, memberships] = await Promise.all([
         this.repo.getBudgetPolicy('user', user.userId),
         this.repo.getTeam(user.teamId),
+        this.repo.listUserMemberships(user.userId).catch(() => []),
       ]);
       const serialized = BudgetEngine.serializeUserIdentityForRedis(
         user,
         policy,
         team?.expiresAt ?? null,
         team ? team.active : true,
+        memberships,
       );
       const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
       const userIdKey = `agy:user_id:${user.userId}`;
@@ -1914,6 +2251,75 @@ export class BudgetEngine {
         err instanceof Error ? err.message : String(err),
       );
     }
+  }
+
+  private static serializeServiceAccountIdentityForRedis(
+    sa: ServiceAccount,
+    team?: Team | null,
+  ): string {
+    const teamActive = team ? team.active : true;
+    return JSON.stringify({
+      org_id: sa.orgId,
+      bu_id: sa.buId,
+      team_id: sa.teamId,
+      user_id: `sa:${sa.saId}`,
+      sa_id: sa.saId,
+      sa_name: sa.name,
+      user_email: `sa-${sa.saId}@workload.internal`,
+      status: sa.status,
+      team_active: teamActive,
+      cohort_expires_at: team?.expiresAt ?? null,
+      allowed_cidrs: sa.allowedCidrs ?? [],
+      allowed_models: sa.allowedModelIds ?? null,
+    });
+  }
+
+  /**
+   * Publishes live Service Account metadata (`agy:user_id:sa:<saId>`) into Redis so
+   * `gateway/custom_auth.py` immediately enforces narrowed `allowed_cidrs`, `allowed_models`,
+   * `team_id`, `team_active`, and `cohort_expires_at` on already-minted workload tokens.
+   */
+  public async syncServiceAccountIdentityToRedis(sa: ServiceAccount): Promise<void> {
+    if (!this.redis) return;
+    const team = await this.repo.getTeam(sa.teamId).catch(() => null);
+    const serialized = BudgetEngine.serializeServiceAccountIdentityForRedis(sa, team);
+    try {
+      await this.redis.set(`agy:user_id:sa:${sa.saId}`, serialized);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this._lastRedisError = errMsg;
+      console.error(
+        `[BudgetEngine] Failed to sync service account identity '${sa.saId}' to Redis:`,
+        errMsg,
+      );
+      if (await this.isFailClosedOnRedisError()) {
+        throw new BudgetServiceUnavailableError(
+          `Failed to sync service account '${sa.saId}' to Redis (fail-closed): ${errMsg}`,
+        );
+      }
+    }
+  }
+
+  private async syncAllServiceAccountIdentitiesToRedisInternal(): Promise<void> {
+    if (!this.redis) return;
+    const [serviceAccounts, teams] = await Promise.all([
+      this.repo.listServiceAccounts().catch(() => []),
+      this.repo.listTeams().catch(() => []),
+    ]);
+    if (serviceAccounts.length === 0) return;
+    const teamById = new Map(teams.map((t) => [t.teamId, t]));
+    await this.runChunkedPipeline(
+      serviceAccounts,
+      (pipe, sa) => {
+        const serialized = BudgetEngine.serializeServiceAccountIdentityForRedis(
+          sa,
+          teamById.get(sa.teamId) ?? null,
+        );
+        pipe.set(`agy:user_id:sa:${sa.saId}`, serialized);
+        return 1;
+      },
+      'syncing service account identities',
+    );
   }
 
   public async deleteUserIdentityFromRedis(
@@ -1960,6 +2366,9 @@ export class BudgetEngine {
       this.repo.listTeams(),
     ]);
     if (users.length === 0) return;
+    const membershipsByUser = await this.repo
+      .listMembershipsForUsers(users.map((u) => u.userId))
+      .catch(() => new Map<string, UserTeamMembership[]>());
     const userPolicyById = new Map(
       policies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
     );
@@ -1975,6 +2384,7 @@ export class BudgetEngine {
           userPolicyById.get(user.userId),
           team?.expiresAt ?? null,
           team ? team.active : true,
+          membershipsByUser.get(user.userId),
         );
         pipe.set(emailKey, serialized);
         pipe.set(userIdKey, serialized);
@@ -2407,13 +2817,15 @@ export class BudgetEngine {
       this.repo.getOrganization(user.orgId),
     ]);
 
-    const activeUserTopup = userPolicy ? computeActiveTopupUsd(userPolicy, now) : 0;
+    const activeDailyTopup = userPolicy
+      ? computeDailyActiveTopup(userPolicy, now.getTime()).sumUsd
+      : 0;
     const hasExplicitDailyCap =
       userPolicy?.dailyUsdLimit !== null &&
       userPolicy?.dailyUsdLimit !== undefined &&
       userPolicy.dailyUsdLimit >= 0;
     const userDailyLimit = hasExplicitDailyCap
-      ? Number((userPolicy!.dailyUsdLimit! + activeUserTopup).toFixed(6))
+      ? Number((userPolicy!.dailyUsdLimit! + activeDailyTopup).toFixed(6))
       : 0;
     const userMonthlyLimit = userPolicy ? computeEffectiveLimitUsd(userPolicy, now) : 0;
     const teamMonthlyLimit = teamPolicy ? computeEffectiveLimitUsd(teamPolicy, now) : 0;

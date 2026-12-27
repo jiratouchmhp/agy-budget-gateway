@@ -456,6 +456,18 @@ describe('role access rules, views, and start pages', () => {
       'alerts',
       'requests',
     ]);
+
+    expect(allowedViews('budgets', ctx('org_admin')).map((v) => v.id)).toEqual([
+      'allocations',
+      'structure',
+    ]);
+    expect(routeHref({ page: 'budgets', view: 'allocations' })).toBe('/budgets');
+    expect(routeHref({ page: 'budgets', view: 'structure' })).toBe('/budgets/structure');
+    expect(parseRoute('/budgets/structure', '')).toEqual({
+      page: 'budgets',
+      view: 'structure',
+      params: {},
+    });
   });
 
   it('resolves disallowed routes to the nearest allowed view or start page', () => {

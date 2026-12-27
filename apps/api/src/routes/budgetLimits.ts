@@ -179,6 +179,7 @@ export function registerBudgetLimitRoutes(app: FastifyInstance, services: AppSer
           savedPolicies.slice(i, i + REDIS_BATCH).map((s) => services.budgetEngine.syncPolicyToRedis(s)),
         );
       }
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
       await recordAdminAudit(services, req, {
         action: 'budget.limits_update',
         targetType: 'org',
@@ -277,6 +278,7 @@ export function registerBudgetLimitRoutes(app: FastifyInstance, services: AppSer
       resetCustomOverrides: Boolean(input.resetCustomOverrides),
       updatedBy: actorEmail,
     });
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
     await recordAdminAudit(services, req, {
       action: 'budget.developer_defaults_update',

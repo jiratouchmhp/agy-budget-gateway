@@ -287,6 +287,8 @@ class RedisLuaRateLimitTests(unittest.IsolatedAsyncioTestCase):
         scopes, tags, check_keys, _ = _build_lua_scope_fixtures()
 
         # Even when monthly_uncapped="1", rpm_limit must still enforce!
+        vm.kv["agy:bootstrap:policies_ready"] = "1"
+        vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {
             "limit_micro_usd": "100000000",
             "monthly_uncapped": "1",
@@ -349,7 +351,9 @@ class RedisLuaRateLimitTests(unittest.IsolatedAsyncioTestCase):
         raw_lua = (GATEWAY_DIR / "redis_budget.lua").read_text(encoding="utf-8")
         scopes, tags, check_keys, _ = _build_lua_scope_fixtures()
 
-        vm.hashes["agy:policy:user:u1"] = {"rpm_limit": "5"}
+        vm.kv["agy:bootstrap:policies_ready"] = "1"
+        vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
+        vm.hashes["agy:policy:user:u1"] = {"monthly_uncapped": "1", "rpm_limit": "5"}
         vm.hashes["agy:policy:team:t1"] = {"tpm_limit": "1000"}
 
         now_ts = 1_797_912_015  # 15s into minute -> retry_after = 45
@@ -398,6 +402,8 @@ class RedisLuaRateLimitTests(unittest.IsolatedAsyncioTestCase):
         lua_source = cb._lua_source
         scopes, tags, check_keys, settle_keys = _build_lua_scope_fixtures()
 
+        vm.kv["agy:bootstrap:policies_ready"] = "1"
+        vm.hashes["agy:policy:org:o1"] = {"monthly_uncapped": "1"}
         vm.hashes["agy:policy:user:u1"] = {
             "limit_micro_usd": "100000000",
             "max_parallel_requests": "2",

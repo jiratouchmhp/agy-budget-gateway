@@ -46,13 +46,13 @@ import otel_ingest  # noqa: E402
 
 def _make_user_key(
     *,
-    api_key: str = "sk-test-dev-key",
+    api_key: str = "dpop:dev-onboard",
     org_id: str = "org-acme",
     bu_id: str = "bu-eng",
     team_id: str = "team-platform",
     user_id: str = "u-alice",
     user_email: str = "alice@corp.internal",
-    auth_phase: str = "virtual_key",
+    auth_phase: str = "citizen_dpop",
 ) -> Dict[str, Any]:
     return {
         "api_key": api_key,

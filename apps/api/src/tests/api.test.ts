@@ -259,7 +259,7 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
         cachedTokens: 50_000,
         outputTokens: 10_000,
       }).costMicroUsd,
-    ).toBe(4_820_000);
+    ).toBe(4_840_000);
     expect(
       computeCostBreakdown({
         modelId: 'grok-4.7',

@@ -120,13 +120,13 @@ class _FakePubSubClient:
 
 def _make_user_key(
     *,
-    api_key: str = "sk-virtual-key-demo",
+    api_key: str = "dpop:dev-w1-parity",
     user_id: str = "u-alice",
     team_id: str = "team-platform",
     bu_id: str = "bu-eng",
     org_id: str = "org-acme",
     user_email: str = "alice@corp.example",
-    auth_phase: str = "virtual_key",
+    auth_phase: str = "citizen_dpop",
 ) -> SimpleNamespace:
     return SimpleNamespace(
         api_key=api_key,

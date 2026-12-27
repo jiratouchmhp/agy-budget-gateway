@@ -1559,19 +1559,24 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       billingPeriodEnd,
     } = resolveBillingWindow(query, now, timeZone, billingCycleStartDay);
 
-    const [tree, catalog, allOrgUsers, pricingHistory, commitmentPools] = await Promise.all([
-      buildHierarchyTree(services, { includeUsers: false, authUser }),
-      services.repo.listModels(),
-      services.repo.listUsers(),
-      services.repo.listModelPricingHistory(),
-      services.repo.listCommitmentPools({ status: 'active' }),
-    ]);
+    const [tree, catalog, allOrgUsers, pricingHistory, commitmentPools, deletedBuLabels] =
+      await Promise.all([
+        buildHierarchyTree(services, { includeUsers: false, authUser }),
+        services.repo.listModels(),
+        services.repo.listUsers(),
+        services.repo.listModelPricingHistory(),
+        services.repo.listCommitmentPools({ status: 'active' }),
+        services.repo.listDeletedBuLabels(),
+      ]);
     const allActiveOrgUsers = allOrgUsers.filter((u) => u.status === 'active');
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const primaryOrg = tree.organizations[0];
     const buById = new Map(
       tree.organizations.flatMap((o) => o.businessUnits.map((b) => [b.buId, b] as const)),
+    );
+    const deletedBuById = new Map(
+      deletedBuLabels.map((d) => [d.buId, d] as const),
     );
     const teamById = new Map(
       tree.organizations.flatMap((o) =>
@@ -1683,7 +1688,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         teamSpend.set(b.teamId, prevT);
         continue;
       }
-      if (!buById.has(b.buId)) {
+      if (!buById.has(b.buId) && !deletedBuById.has(b.buId)) {
         unallocatedDirectVertexUsd += calc.totalUsd;
         continue;
       }
@@ -1807,6 +1812,36 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         if (bu.policy.monthlyUncapped) prev.hasUncapped = true;
         ccGroups.set(cc, prev);
       }
+
+      // Preserve historical spend of deleted BUs under their archived BU name & Cost Center
+      if (scopeType === 'org') {
+        for (const [buId, sp] of buSpend.entries()) {
+          if (buById.has(buId)) continue;
+          const archived = deletedBuById.get(buId);
+          if (!archived || sp.usd <= 0) continue;
+          const cc = (archived.costCenter ?? '').trim() || 'UNASSIGNED';
+          const prev = ccGroups.get(cc) ?? {
+            buIds: [],
+            buNames: [],
+            provisionedUsers: 0,
+            activeUsers: 0,
+            allocatedBudgetUsd: 0,
+            topUpsGrantedUsd: 0,
+            effectiveBudgetUsd: 0,
+            actualSpendUsd: 0,
+            cacheSavingsUsd: 0,
+            downgradeSavingsUsd: 0,
+            hasUncapped: false,
+          };
+          prev.buIds.push(archived.buId);
+          prev.buNames.push(`${archived.name} (Archived)`);
+          prev.activeUsers += sp.activeUsers.size;
+          prev.actualSpendUsd += sp.usd;
+          prev.cacheSavingsUsd += sp.cacheSaved;
+          prev.downgradeSavingsUsd += sp.dgSaved;
+          ccGroups.set(cc, prev);
+        }
+      }
     }
 
     let totalAllocated = 0;
@@ -1876,9 +1911,17 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     // Spend that belongs to no cost center is still spend, so the total here matches the dashboard.
     totalActual += unallocatedDirectVertexUsd;
 
-    const buLookup = new Map(
+    const buLookup = new Map<string, { name: string; costCenter: string | null }>(
       Array.from(buById.entries()).map(([id, b]) => [id, { name: b.name, costCenter: b.costCenter }]),
     );
+    for (const archived of deletedBuLabels) {
+      if (!buLookup.has(archived.buId)) {
+        buLookup.set(archived.buId, {
+          name: `${archived.name} (Archived)`,
+          costCenter: archived.costCenter,
+        });
+      }
+    }
     const teamLookup = new Map(
       Array.from(teamById.entries()).map(([id, t]) => [id, { name: t.name }]),
     );
@@ -1957,20 +2000,30 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       billingPeriodEnd,
     } = resolveBillingWindow(query, now, timeZone, billingCycleStartDay);
 
-    const [tree, catalog, allUsers, pricingHistory, commitmentPools] = await Promise.all([
-      buildHierarchyTree(services, { includeUsers: false, authUser }),
-      services.repo.listModels(),
-      services.repo.listUsers({ status: 'active' }),
-      services.repo.listModelPricingHistory(),
-      services.repo.listCommitmentPools({ status: 'active' }),
-    ]);
+    const [tree, catalog, allUsers, pricingHistory, commitmentPools, deletedBuLabels] =
+      await Promise.all([
+        buildHierarchyTree(services, { includeUsers: false, authUser }),
+        services.repo.listModels(),
+        services.repo.listUsers({ status: 'active' }),
+        services.repo.listModelPricingHistory(),
+        services.repo.listCommitmentPools({ status: 'active' }),
+        services.repo.listDeletedBuLabels(),
+      ]);
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const primaryOrg = tree.organizations[0];
-    const buLookup = new Map(
+    const buLookup = new Map<string, { name: string; costCenter: string | null }>(
       tree.organizations.flatMap((o) =>
         o.businessUnits.map((b) => [b.buId, { name: b.name, costCenter: b.costCenter }] as const),
       ),
     );
+    for (const archived of deletedBuLabels) {
+      if (!buLookup.has(archived.buId)) {
+        buLookup.set(archived.buId, {
+          name: `${archived.name} (Archived)`,
+          costCenter: archived.costCenter,
+        });
+      }
+    }
     const teamLookup = new Map(
       tree.organizations.flatMap((o) =>
         o.businessUnits.flatMap((b) => b.teams.map((t) => [t.teamId, { name: t.name }] as const)),

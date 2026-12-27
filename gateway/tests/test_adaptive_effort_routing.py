@@ -152,7 +152,7 @@ async def _run_asgi_with_body(
 
 def _make_user_key() -> Dict[str, Any]:
     return {
-        "api_key": "sk-effort-test",
+        "api_key": "dpop:dev-effort-test",
         "user_id": "u-alice",
         "team_id": "team-platform",
         "metadata": {
@@ -161,7 +161,7 @@ def _make_user_key() -> Dict[str, Any]:
             "team_id": "team-platform",
             "user_id": "u-alice",
             "user_email": "alice@corp.internal",
-            "auth_phase": "virtual_key",
+            "auth_phase": "citizen_dpop",
         },
     }
 

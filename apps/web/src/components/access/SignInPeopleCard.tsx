@@ -1,15 +1,32 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { IdpSourceConfig, PaginatedUsersResponse, UserNode, UserStatus } from '@agy/shared';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  IdpGroupMapping,
+  IdpSourceConfig,
+  PaginatedUsersResponse,
+  UserNode,
+  UserStatus,
+} from '@agy/shared';
 import { UserCheck } from 'lucide-react';
-import { getPaginatedUsers, revokeUser, updateUser } from '../../api/client';
+import { getPaginatedUsers, updateUser } from '../../api/client';
 import { Link } from '../../router';
-import { formatIdpProviderLabel, formatRoleLabel, pluralize } from '../../utils/format';
+import {
+  formatIdpProviderLabel,
+  formatRelativeTime,
+  formatRoleLabel,
+  pluralize,
+} from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import { UserStatusTag } from '../StatusTag';
 import { useToast } from '../ToastProvider';
 import { UserIdentitiesDrawer } from '../identity/UserIdentitiesDrawer';
+import { OffboardUserModal } from '../people/OffboardUserModal';
+import { RehireUserModal } from '../people/RehireUserModal';
+import {
+  buildOffboardedTooltip,
+  formatStatusSourceMeta,
+  resolveSecondaryTeams,
+} from '../people/offboardingMeta';
 import { Chip } from '../ui/Chip';
-import { Dialog } from '../ui/Dialog';
 import { MenuButton } from '../ui/Menu';
 import { EmptyNote, LoadError, Skeleton, linkClass } from '../ui/Page';
 import { Table, Th } from '../ui/Table';
@@ -18,6 +35,7 @@ import type { TeamFlatOption } from './signInData';
 
 export interface SignInPeopleProps {
   sources: IdpSourceConfig[];
+  mappings?: IdpGroupMapping[];
   allTeamsFlat: TeamFlatOption[];
   conflictCount: number;
   canManageIdentity: boolean;
@@ -25,7 +43,14 @@ export interface SignInPeopleProps {
 }
 
 /** How each person signs in, and the ones two sources disagree about. Read only when it is opened. */
-export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canManageIdentity, onRefreshAll }: SignInPeopleProps) {
+export function SignInPeopleCard({
+  sources,
+  mappings,
+  allTeamsFlat,
+  conflictCount,
+  canManageIdentity,
+  onRefreshAll,
+}: SignInPeopleProps) {
   const { pushToast } = useToast();
   const [usersSectionOpen, setUsersSectionOpen] = useState(false);
   const [usersError, setUsersError] = useState<string | null>(null);
@@ -38,8 +63,13 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
   const [conflictsOnly, setConflictsOnly] = useState(conflictCount > 0);
   const [userPage, setUserPage] = useState(1);
   const [inspectingUser, setInspectingUser] = useState<UserNode | null>(null);
-  const [confirmOffboardUser, setConfirmOffboardUser] = useState<UserNode | null>(null);
+  const [offboardUser, setOffboardUser] = useState<(UserNode & { teamName?: string }) | null>(null);
+  const [rehireUser, setRehireUser] = useState<(UserNode & { buName?: string; teamName?: string }) | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const teamNameById = useMemo(
+    () => new Map(allTeamsFlat.map((t) => [t.teamId, t.name])),
+    [allTeamsFlat],
+  );
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -75,43 +105,21 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
     void loadUsers();
   }, [usersSectionOpen, loadUsers]);
 
-  async function handleConfirmOffboard() {
-    if (!confirmOffboardUser) return;
-    const user = confirmOffboardUser;
-    setBusyUserId(user.userId);
-    try {
-      const res = await revokeUser(user.userId, {
-        reason: 'Offboarded from Identity and access',
-        offboard: true,
-      });
-      setConfirmOffboardUser(null);
-      pushToast({
-        variant: 'warning',
-        title: `Offboarded ${user.displayName}`,
-        description: `Revoked ${pluralize(res.revokedKeysCount, 'active key')} immediately.`,
-      });
-      await Promise.all([onRefreshAll(), loadUsers()]);
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Could not offboard user',
-        description: err instanceof Error ? err.message : 'Try again in a moment.',
-      });
-    } finally {
-      setBusyUserId(null);
-    }
-  }
-
   async function handleReactivateUser(user: UserNode) {
     setBusyUserId(user.userId);
     try {
       await updateUser(user.userId, { status: 'active' });
-      pushToast({ variant: 'success', title: `Reactivated ${user.displayName}` });
+      pushToast({
+        variant: 'success',
+        title: `Restored access for ${user.displayName}`,
+        description: 'They can sign in fresh through their IDE extension.',
+      });
+      setRehireUser(null);
       await Promise.all([onRefreshAll(), loadUsers()]);
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Could not reactivate user',
+        title: 'Could not restore access',
         description: err instanceof Error ? err.message : 'Try again in a moment.',
       });
     } finally {
@@ -229,6 +237,10 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
                   {usersRes.items.map((user) => {
                     const linked = user.linkedIdentitiesCount ?? (user.linkedProviders?.length || 1);
                     const busy = busyUserId === user.userId;
+                    const inactive = user.userStatus !== 'active';
+                    const sourceMeta = inactive ? formatStatusSourceMeta(user) : null;
+                    const inactiveTooltip = inactive ? buildOffboardedTooltip(user) : undefined;
+                    const secondaryTeams = resolveSecondaryTeams(user, teamNameById);
                     return (
                       <tr key={user.userId} data-testid={`identity-user-${user.userId}`}>
                         <td className="max-w-[260px]">
@@ -239,7 +251,18 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
                           />
                         </td>
                         <td>
-                          <p className="text-ink">{user.teamName}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-ink">{user.teamName}</span>
+                            {secondaryTeams.length > 0 ? (
+                              <span
+                                title={`Additional teams: ${secondaryTeams.map((t) => t.teamName).join(', ')}`}
+                                className="inline-flex h-[18px] shrink-0 items-center rounded-full border border-accent-border bg-accent-subtle px-1.5 text-caption font-semibold text-plot"
+                              >
+                                +{secondaryTeams.length}{' '}
+                                {secondaryTeams.length === 1 ? 'team' : 'teams'}
+                              </span>
+                            ) : null}
+                          </div>
                           <p className="text-caption text-muted">{formatRoleLabel(user.role)}</p>
                         </td>
                         <td className="text-mid">
@@ -247,7 +270,23 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
                           {linked > 1 ? ` +${linked - 1} more` : ''}
                         </td>
                         <td className="whitespace-nowrap">
-                          <UserStatusTag status={user.userStatus} />
+                          <div className="flex flex-col items-start gap-1">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span title={inactiveTooltip}>
+                                <UserStatusTag status={user.userStatus} />
+                              </span>
+                              {sourceMeta ? (
+                                <Chip tone={sourceMeta.tone} title={inactiveTooltip}>
+                                  {sourceMeta.label}
+                                </Chip>
+                              ) : null}
+                            </div>
+                            {inactive && user.offboardedAt ? (
+                              <span title={inactiveTooltip} className="text-caption text-muted">
+                                {formatRelativeTime(user.offboardedAt)}
+                              </span>
+                            ) : null}
+                          </div>
                         </td>
                         <td className="text-right whitespace-nowrap">
                           <span className="inline-flex items-center gap-1">
@@ -267,16 +306,16 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
                                   user.userStatus === 'active'
                                     ? {
                                         id: 'offboard',
-                                        label: 'Offboard and revoke keys',
+                                        label: 'Offboard user',
                                         danger: true,
                                         disabled: busy,
-                                        onSelect: () => setConfirmOffboardUser(user),
+                                        onSelect: () => setOffboardUser(user),
                                       }
                                     : {
                                         id: 'reactivate',
-                                        label: 'Reactivate account',
+                                        label: 'Restore access',
                                         disabled: busy,
-                                        onSelect: () => void handleReactivateUser(user),
+                                        onSelect: () => setRehireUser(user),
                                       },
                                 ]}
                               />
@@ -296,6 +335,7 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
       <UserIdentitiesDrawer
         user={inspectingUser}
         sources={sources}
+        mappings={mappings}
         allTeamsFlat={allTeamsFlat}
         canManageIdentity={canManageIdentity}
         onClose={() => setInspectingUser(null)}
@@ -304,45 +344,22 @@ export function SignInPeopleCard({ sources, allTeamsFlat, conflictCount, canMana
         }}
       />
 
-      {confirmOffboardUser ? (
-        <Dialog
-          title={`Offboard ${confirmOffboardUser.displayName}?`}
-          busy={busyUserId === confirmOffboardUser.userId}
-          onClose={() => setConfirmOffboardUser(null)}
-          testId="offboard-user-dialog"
-          footer={
-            <>
-              <button
-                type="button"
-                disabled={busyUserId === confirmOffboardUser.userId}
-                onClick={() => setConfirmOffboardUser(null)}
-                className="ledger-btn-secondary"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                data-testid="identity-confirm-offboard-btn"
-                disabled={busyUserId === confirmOffboardUser.userId}
-                onClick={() => void handleConfirmOffboard()}
-                className="ledger-btn-danger"
-              >
-                {busyUserId === confirmOffboardUser.userId
-                  ? 'Offboarding…'
-                  : 'Offboard and revoke keys'}
-              </button>
-            </>
-          }
-        >
-          <p className="text-body text-mid">
-            This marks{' '}
-            <strong className="font-semibold text-ink">{confirmOffboardUser.email}</strong> as
-            offboarded and immediately revokes{' '}
-            {pluralize(confirmOffboardUser.activeKeyCount, 'active key')} and all enrolled
-            devices.
-          </p>
-        </Dialog>
-      ) : null}
+      <OffboardUserModal
+        user={offboardUser}
+        onClose={() => setOffboardUser(null)}
+        onOffboarded={async () => {
+          await Promise.all([onRefreshAll(), loadUsers()]);
+        }}
+      />
+
+      <RehireUserModal
+        target={rehireUser ? { kind: 'single', user: rehireUser } : null}
+        busy={Boolean(rehireUser && busyUserId === rehireUser.userId)}
+        onClose={() => setRehireUser(null)}
+        onConfirm={() => {
+          if (rehireUser) void handleReactivateUser(rehireUser);
+        }}
+      />
     </>
   );
 }

@@ -5,8 +5,11 @@ export function EntityPlacement({ form, state }: { form: EntityForm; state: NonN
   const { orgId, setOrgId, buId, setBuId, teamId, setTeamId, availableUnits, availableTeams, isEditMode, isEditingSyncedUser, organizations } = form;
   return (
     <>
-      {(!isEditMode && organizations.length > 1) ||
-      (state.kind !== 'edit-org' && state.kind !== 'bu' && state.kind !== 'edit-bu') ? (
+      {(!isEditMode && state.kind !== 'org' && organizations.length > 1) ||
+      (state.kind !== 'org' &&
+        state.kind !== 'edit-org' &&
+        state.kind !== 'bu' &&
+        state.kind !== 'edit-bu') ? (
         <section className="space-y-4">
           <h3 className="text-body font-semibold text-ink">Placement</h3>
 
@@ -74,7 +77,7 @@ export function EntityPlacement({ form, state }: { form: EntityForm; state: NonN
             <div>
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <label htmlFor="entity-team" className="text-caption font-medium text-mid">
-                  Team
+                  Primary home team (billing &amp; daily allowance)
                 </label>
                 {isEditingSyncedUser ? (
                   <span className="text-caption text-muted">Synced</span>

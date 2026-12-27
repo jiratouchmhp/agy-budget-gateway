@@ -12,7 +12,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+// Cold PowerShell + CLR + System.Security startup on Windows laptops with
+// endpoint AV or freshly booted CI runners can exceed the 5s POSIX keychain timeout.
+const windowsDPAPICmdTimeout = 20 * time.Second
 
 type windowsDPAPIStore struct {
 	homeDir  string
@@ -80,7 +85,7 @@ func (s *windowsDPAPIStore) Save(creds *StoredCredentials) error {
 		"[Console]::Out.Write([Convert]::ToBase64String($protected))",
 	}, "; ")
 
-	ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), windowsDPAPICmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, findPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript)
 	cmd.Stdin = strings.NewReader(plainB64)
@@ -124,7 +129,7 @@ func (s *windowsDPAPIStore) Load() (*StoredCredentials, error) {
 		"[Console]::Out.Write([Convert]::ToBase64String($plain))",
 	}, "; ")
 
-	ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), windowsDPAPICmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, findPowerShell(), "-NoProfile", "-NonInteractive", "-Command", psScript)
 	cmd.Stdin = strings.NewReader(protectedB64)
@@ -160,7 +165,7 @@ func lockWindowsFileOwnerACL(path string) {
 	if strings.TrimSpace(domain) != "" {
 		principal = domain + `\` + user
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), keychainCmdTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), windowsDPAPICmdTimeout)
 	defer cancel()
 	_ = exec.CommandContext(ctx, "icacls", path, "/inheritance:r", "/grant:r", "SYSTEM:(F)", principal+":(F)").Run()
 }

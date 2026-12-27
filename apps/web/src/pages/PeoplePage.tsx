@@ -17,6 +17,7 @@ import { CreateEntityDrawer, type EntityDrawerState } from '../components/Create
 import { UserIdentitiesDrawer } from '../components/identity/UserIdentitiesDrawer';
 import { PaginationBar } from '../components/PaginationBar';
 import { ConfirmPeopleDialog } from '../components/people/ConfirmPeopleDialog';
+import { OffboardUserModal } from '../components/people/OffboardUserModal';
 import { PeopleBulkBar } from '../components/people/PeopleBulkBar';
 import { PeopleCsvImportDialog } from '../components/people/PeopleCsvImportDialog';
 import { parsePeopleFilters, toPeopleQuery, writeSpendRange } from '../components/people/peopleFilters';
@@ -24,6 +25,7 @@ import { PeopleRiskQuadrantCard } from '../components/people/PeopleRiskQuadrantC
 import { PeopleSummary, type PeopleScope } from '../components/people/PeopleSummary';
 import { PeopleTable, type ClientPosture, type PeopleSelection } from '../components/people/PeopleTable';
 import { PeopleToolbar } from '../components/people/PeopleToolbar';
+import { RehireUserModal, type RehireTarget } from '../components/people/RehireUserModal';
 import { usePeopleActions } from '../components/people/usePeopleActions';
 import { usePersonMenu } from '../components/people/usePersonMenu';
 import { PolicyDrawer, type PolicyTarget } from '../components/PolicyDrawer';
@@ -150,6 +152,8 @@ export function PeoplePage() {
   const [topUpTarget, setTopUpTarget] = useState<TopUpDrawerTarget | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ScopeDeleteTarget>(null);
   const [identitiesUser, setIdentitiesUser] = useState<DirectoryPerson | null>(null);
+  const [offboardTarget, setOffboardTarget] = useState<DirectoryPerson | null>(null);
+  const [rehireTarget, setRehireTarget] = useState<RehireTarget | null>(null);
   /** People the bulk cap drawer is for. Empty means a team or unit chosen in the drawer, null means closed. */
   const [bulkCapUsers, setBulkCapUsers] = useState<DirectoryPerson[] | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -192,7 +196,15 @@ export function PeoplePage() {
     setIdentitiesUser(person);
   };
 
-  const { actionBusy, confirmAction, setConfirmAction, confirm, handleBulkAssign, handleRestoreUser } = usePeopleActions({
+  const {
+    actionBusy,
+    confirmAction,
+    setConfirmAction,
+    confirm,
+    handleBulkAssign,
+    handleRestoreUser,
+    handleBulkRestore,
+  } = usePeopleActions({
     selectedIds: Array.from(selected.keys()),
     refresh,
     onBulkDone: clearSelection,
@@ -204,7 +216,8 @@ export function PeoplePage() {
     setTopUpTarget,
     setDeleteTarget,
     setConfirmAction,
-    restore: handleRestoreUser,
+    onOffboardUser: (person) => setOffboardTarget(person),
+    onRehireUser: (person) => setRehireTarget({ kind: 'single', user: person }),
   });
 
   /** What the signed-in person may do with someone. */
@@ -258,6 +271,10 @@ export function PeoplePage() {
     for (const t of teams) usage.set(t.teamId, t.utilizationPct);
     return usage;
   }, [org, units, teams]);
+
+  const teamNameById = useMemo(() => new Map(teams.map((t) => [t.teamId, t.name])), [teams]);
+  const selectedUsersList = Array.from(selected.values());
+  const inactiveSelectedCount = selectedUsersList.filter((p) => p.userStatus !== 'active').length;
 
   const filtered = Boolean(filters.q || filters.role || filters.spend || filters.dormant) || filters.status !== 'all' || (!isTeamManager && Boolean(scopeId));
   const clearFilters = () =>
@@ -335,14 +352,18 @@ export function PeoplePage() {
           {selection && selected.size > 0 ? (
             <PeopleBulkBar
               count={selected.size}
+              inactiveCount={inactiveSelectedCount}
               busy={actionBusy}
               isOrgAdmin={isOrgAdmin}
               canBulkApplyCaps={canEditMemberCaps}
               canManageUsers={canManageUsers}
               units={manageableUnits.filter((u) => u.active).map((u) => ({ ...u, teams: u.teams.filter((t) => t.active) })).filter((u) => u.teams.length > 0)}
-              onSetCap={() => setBulkCapUsers(Array.from(selected.values()))}
-              onAssign={handleBulkAssign}
+              onSetCap={() => setBulkCapUsers(selectedUsersList)}
+              onAssign={async (change, done) => {
+                await handleBulkAssign(change, done);
+              }}
               onStatus={(status) => setConfirmAction({ kind: 'bulk_status', status, count: selected.size })}
+              onRestore={() => setRehireTarget({ kind: 'bulk', users: selectedUsersList })}
               onClear={clearSelection}
             />
           ) : null}
@@ -387,15 +408,21 @@ export function PeoplePage() {
                 version={version}
                 capUsageByScopeId={capUsageByScopeId}
                 postureByUserId={postureByUserId}
+                teamNameById={teamNameById}
                 selection={selection}
                 hideTeamColumn={isTeamManager}
                 sort={filters.sort}
                 onSort={(sort) => setParams({ action: sort === 'spend_desc' ? undefined : sort }, { replace: true })}
                 actions={(p) => {
-                  const { canEditCap, canManage, canGiveExtra, inScope } = rightsOver(p);
+                  const { self, canEditCap, canManage, canGiveExtra, inScope } = rightsOver(p);
                   return {
                     onEditCap: canEditCap ? () => editCap(p) : undefined,
-                    items: buildPersonMenu(p, { canManageThisUser: canManage, canEmergencyTopUpUser: canGiveExtra, canRequestTopUpUser: !canGiveExtra && isTeamManager && inScope }),
+                    items: buildPersonMenu(p, {
+                      isSelf: self,
+                      canManageThisUser: canManage,
+                      canEmergencyTopUpUser: canGiveExtra,
+                      canRequestTopUpUser: !canGiveExtra && isTeamManager && inScope,
+                    }),
                   };
                 }}
                 footer={
@@ -467,6 +494,34 @@ export function PeoplePage() {
         sampleTeamId={(manageableTeams.find((t) => t.active) ?? manageableTeams[0])?.teamId ?? ''}
         onClose={() => setImportOpen(false)}
         onImported={() => void refresh(false)}
+      />
+      <OffboardUserModal
+        user={offboardTarget}
+        onClose={() => setOffboardTarget(null)}
+        onOffboarded={() => {
+          clearSelection();
+          void refresh(true);
+        }}
+      />
+      <RehireUserModal
+        target={rehireTarget}
+        busy={actionBusy}
+        onClose={() => setRehireTarget(null)}
+        onConfirm={() => {
+          if (!rehireTarget) return;
+          if (rehireTarget.kind === 'single') {
+            void handleRestoreUser(rehireTarget.user).then((ok) => {
+              if (ok) setRehireTarget(null);
+            });
+          } else {
+            const ids = rehireTarget.users
+              .filter((u) => u.userStatus !== 'active')
+              .map((u) => u.userId);
+            void handleBulkRestore(ids).then((ok) => {
+              if (ok) setRehireTarget(null);
+            });
+          }
+        }}
       />
       {confirmAction ? <ConfirmPeopleDialog action={confirmAction} busy={actionBusy} onClose={() => setConfirmAction(null)} onConfirm={confirm} /> : null}
     </div>

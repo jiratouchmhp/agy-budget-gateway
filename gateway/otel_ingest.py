@@ -37,7 +37,7 @@ import sys
 import time
 import uuid
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 from fastapi import HTTPException, Request
 
@@ -3543,8 +3543,146 @@ def _extract_middleware_request_path(request: Any) -> str:
     return ""
 
 
+_BLOCKED_UNMETERED_EXACT_PATHS = frozenset({
+    "/vertex_ai",
+    "/gemini",
+    "/anthropic",
+    "/openai",
+    "/bedrock",
+    "/v1/batches",
+    "/batches",
+    "/v1/files",
+    "/files",
+    "/v1/images",
+    "/images",
+    "/v1/audio",
+    "/audio",
+    "/v1/rerank",
+    "/rerank",
+    "/v1/moderations",
+    "/moderations",
+    "/v1/responses",
+    "/responses",
+    "/v1beta/cachedcontents",
+    "/v1beta1/cachedcontents",
+})
+_BLOCKED_UNMETERED_PREFIXES: Tuple[str, ...] = (
+    "/vertex_ai/",
+    "/gemini/",
+    "/anthropic/",
+    "/openai/",
+    "/bedrock/",
+    "/v1/batches/",
+    "/batches/",
+    "/v1/files/",
+    "/files/",
+    "/v1/images/",
+    "/images/",
+    "/v1/audio/",
+    "/audio/",
+    "/v1/rerank/",
+    "/v1/moderations/",
+    "/v1/responses/",
+    "/responses/",
+    "/v1beta/cachedcontents/",
+    "/v1beta1/cachedcontents/",
+    "/v1beta/cachedcontents:",
+    "/v1beta1/cachedcontents:",
+)
+_ALLOWED_EXACT_INFERENCE_PATHS = frozenset({
+    "/health",
+    "/healthz",
+    "/v1/chat/completions",
+    "/chat/completions",
+    "/v1/completions",
+    "/completions",
+    "/v1/messages",
+    "/messages",
+    "/v1/models",
+    "/models",
+    "/model/info",
+    "/v1/model/info",
+    "/v1/embeddings",
+    "/embeddings",
+    "/v1beta/models",
+    "/v1beta1/models",
+})
+_ALLOWED_INFERENCE_PREFIXES: Tuple[str, ...] = (
+    "/health/",
+    "/v1beta/models/",
+    "/v1beta1/models/",
+    "/agy-broker/",
+    "/agy-internal/",
+    "/agy-otel/",
+    "/agy-otlp/",
+)
+_ALLOWED_MASTER_ONLY_PATHS = frozenset({
+    "/key/generate",
+    "/key/update",
+    "/key/delete",
+    "/key/info",
+    "/model/new",
+    "/model/update",
+    "/model/delete",
+})
+_ALLOWED_V1_GENAI_MODEL_ACTION_RE = re.compile(
+    r"^/v1/models/[^/:?]+:(?:streamgeneratecontent|generatecontent|counttokens)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_gateway_route_path(raw_path: str) -> Tuple[str, bool]:
+    """Normalize a request path and return `(normalized_lower_path, has_traversal)`."""
+    path_only = str(raw_path or "").split("?", 1)[0].strip()
+    if not path_only:
+        return "", False
+    decoded = unquote(path_only)
+    if not decoded.startswith("/"):
+        decoded = "/" + decoded
+    collapsed = re.sub(r"/+", "/", decoded)
+    has_traversal = ".." in collapsed.split("/")
+    lower = collapsed.lower()
+    if len(lower) > 1:
+        lower = lower.rstrip("/")
+    return lower, has_traversal
+
+
+def is_allowed_gateway_path(raw_path: str, *, is_master: bool = False) -> bool:
+    """Enforce a strict allowlist of metered inference, health, broker, and internal routes.
+
+    Blocks unguarded passthrough/unmetered LiteLLM routes (`/vertex_ai/*`, `/gemini/*`,
+    `/anthropic/*`, `/openai/*`, `/bedrock/*`, `/v1/batches*`, `/v1/files*`, `/v1/images/*`,
+    `/v1/audio/*`, `/v1/rerank`, `/v1/moderations`, `/v1/responses*`, `/v1beta/cachedContents*`)
+    and any unknown endpoints fail-closed with HTTP 403 `ENDPOINT_NOT_ALLOWED`.
+    """
+    cleaned, has_traversal = _normalize_gateway_route_path(raw_path)
+    if not cleaned or has_traversal:
+        return False
+    if cleaned in _BLOCKED_UNMETERED_EXACT_PATHS or any(
+        cleaned.startswith(prefix) for prefix in _BLOCKED_UNMETERED_PREFIXES
+    ):
+        return False
+    if cleaned in _ALLOWED_EXACT_INFERENCE_PATHS:
+        return True
+    if any(cleaned.startswith(prefix) for prefix in _ALLOWED_INFERENCE_PREFIXES):
+        return True
+    if _ALLOWED_V1_GENAI_MODEL_ACTION_RE.match(cleaned):
+        return True
+    if is_master and cleaned in _ALLOWED_MASTER_ONLY_PATHS:
+        return True
+    return False
+
+
+_ENDPOINT_NOT_ALLOWED_BODY = json.dumps({
+    "error": {
+        "code": "ENDPOINT_NOT_ALLOWED",
+        "message": "Endpoint is not allowed by enterprise gateway policy.",
+    }
+}).encode("utf-8")
+
+
 async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
-    """Block public LiteLLM Admin UI, login, SSO, and OpenAPI/route schema endpoints with 404."""
+    """Block public LiteLLM Admin UI, login, SSO, schema, and non-allowlisted endpoints."""
     req_path = _extract_middleware_request_path(request)
     if is_blocked_public_admin_path(req_path):
         if JSONResponse is not None:
@@ -3556,6 +3694,24 @@ async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
                 media_type="application/json",
             )
         raise HTTPException(status_code=404, detail="Not Found")
+    if not is_scim_path(req_path):
+        tok = _extract_models_request_token(request) if hasattr(request, "headers") else ""
+        if not is_allowed_gateway_path(req_path, is_master=_is_master_key_token(tok)):
+            if JSONResponse is not None:
+                return JSONResponse(
+                    {
+                        "error": {
+                            "code": "ENDPOINT_NOT_ALLOWED",
+                            "message": "Endpoint is not allowed by enterprise gateway policy.",
+                        }
+                    },
+                    status_code=403,
+                    headers={"X-AGY-Error-Code": "ENDPOINT_NOT_ALLOWED"},
+                )
+            raise HTTPException(
+                status_code=403,
+                detail="ENDPOINT_NOT_ALLOWED: Endpoint is not allowed by enterprise gateway policy.",
+            )
     return await call_next(request)
 
 
@@ -3615,6 +3771,24 @@ class _AdminUiLockdownASGI:
                         (b"content-type", b"application/json"),
                         (b"content-length", str(len(body)).encode("ascii")),
                         (b"cache-control", b"no-store"),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
+            allowlist_req = _AsgiRequest(scope, receive)
+            allowlist_tok = _extract_models_request_token(allowlist_req)
+            if not is_allowed_gateway_path(
+                raw_path, is_master=_is_master_key_token(allowlist_tok)
+            ):
+                body = _ENDPOINT_NOT_ALLOWED_BODY
+                await send({
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                        (b"x-agy-error-code", b"ENDPOINT_NOT_ALLOWED"),
                     ],
                 })
                 await send({"type": "http.response.body", "body": body})
@@ -5155,6 +5329,8 @@ async def invalidate_local_caches(
                 hb._user_cache.clear()
             if hasattr(hb, "_ops_cache"):
                 hb._ops_cache = None
+            if hasattr(hb, "_policies_ready_cache"):
+                hb._policies_ready_cache = None
         ma_cb = getattr(cb_mod, "native_model_armor", None)
         if ma_cb is not None and hasattr(ma_cb, "_ops_cache"):
             ma_cb._ops_cache = None
@@ -6039,7 +6215,7 @@ async def _authenticate_models_caller(request: Any) -> Dict[str, str]:
         try:
             auth_res = await custom_auth.user_api_key_auth(request, api_key=token)
             meta = getattr(auth_res, "metadata", None) or {}
-            return {
+            out_h: Dict[str, Any] = {
                 "org_id": str(meta.get("org_id", "org-default")),
                 "bu_id": str(meta.get("bu_id", "bu-unassigned")),
                 "team_id": str(
@@ -6056,6 +6232,11 @@ async def _authenticate_models_caller(request: Any) -> Dict[str, str]:
                 ),
                 "user_email": str(meta.get("user_email", "unknown@corp.internal")),
             }
+            if meta.get("primary_team_id"):
+                out_h["primary_team_id"] = str(meta["primary_team_id"])
+            if isinstance(meta.get("secondary_team_ids"), list):
+                out_h["secondary_team_ids"] = [str(t) for t in meta["secondary_team_ids"] if str(t).strip()]
+            return out_h
         except ValueError:
             pass  # Delegate to LiteLLM Virtual Key lookup
         except Exception as exc:
@@ -6668,8 +6849,16 @@ async def _build_filtered_models_response(
                     continue
                 if lifecycle == "pilot":
                     pilot_teams = cb_mod.HierarchicalBudgetCallback._parse_pilot_team_ids(cfg)
-                    caller_team = hierarchy["team_id"] if hierarchy is not None else ""
-                    if not pilot_teams or caller_team not in pilot_teams:
+                    caller_teams: Set[str] = set()
+                    if hierarchy is not None:
+                        if hierarchy.get("team_id"):
+                            caller_teams.add(str(hierarchy["team_id"]))
+                        if hierarchy.get("primary_team_id"):
+                            caller_teams.add(str(hierarchy["primary_team_id"]))
+                        for sec_t in hierarchy.get("secondary_team_ids") or []:
+                            if str(sec_t).strip():
+                                caller_teams.add(str(sec_t).strip())
+                    if not pilot_teams or not (caller_teams & set(pilot_teams)):
                         continue
                 if effective_allowed is not None and lower_id not in effective_allowed:
                     continue

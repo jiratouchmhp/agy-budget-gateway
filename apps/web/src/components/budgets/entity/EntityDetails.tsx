@@ -11,7 +11,7 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
 
       <div>
         <label htmlFor="entity-name" className="ledger-label">
-          {state.kind === 'edit-org'
+          {state.kind === 'org' || state.kind === 'edit-org'
             ? 'Organization name'
             : state.kind === 'user' || state.kind === 'edit-user'
               ? 'Full name'
@@ -26,7 +26,7 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
           required
           minLength={2}
           placeholder={
-            state.kind === 'edit-org'
+            state.kind === 'org' || state.kind === 'edit-org'
               ? 'e.g. Acme Engineering'
               : state.kind === 'bu' || state.kind === 'edit-bu'
                 ? 'e.g. Core Platform'
@@ -58,7 +58,7 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
         </div>
       ) : null}
 
-      {state.kind === 'bu' || state.kind === 'team' ? (
+      {state.kind === 'org' || state.kind === 'bu' || state.kind === 'team' ? (
         <div>
           <label htmlFor="entity-slug" className="ledger-label">
             Custom ID (optional)
@@ -66,7 +66,13 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
           <input
             id="entity-slug"
             type="text"
-            placeholder={state.kind === 'bu' ? 'bu-core-platform' : 'team-payments-core'}
+            placeholder={
+              state.kind === 'org'
+                ? 'org-acme-eng'
+                : state.kind === 'bu'
+                  ? 'bu-core-platform'
+                  : 'team-payments-core'
+            }
             value={slugId}
             onChange={(e) => setSlugId(e.target.value)}
             className="ledger-input font-code"
@@ -75,7 +81,10 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
         </div>
       ) : null}
 
-      {state.kind === 'edit-org' || state.kind === 'bu' || state.kind === 'edit-bu' ? (
+      {state.kind === 'org' ||
+      state.kind === 'edit-org' ||
+      state.kind === 'bu' ||
+      state.kind === 'edit-bu' ? (
         <div>
           <label htmlFor="entity-cost-center" className="ledger-label">
             Cost center code (optional)
@@ -93,7 +102,7 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
         </div>
       ) : null}
 
-      {state.kind !== 'edit-org' ? (
+      {state.kind !== 'org' && state.kind !== 'edit-org' ? (
         <div>
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <label htmlFor="entity-email" className="text-caption font-medium text-mid">

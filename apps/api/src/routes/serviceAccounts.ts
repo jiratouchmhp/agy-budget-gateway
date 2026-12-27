@@ -105,21 +105,38 @@ async function syncServiceAccountBudgetPolicy(
   sa: ServiceAccount,
   updatedBy: string,
 ): Promise<void> {
-  try {
-    const policy = await services.repo.upsertBudgetPolicy('user', `sa:${sa.saId}`, {
-      monthlyUsdLimit: sa.monthlyUsdLimit,
-      dailyUsdLimit: null,
-      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      allowedModelIds: sa.allowedModelIds,
-      updatedBy,
-    });
-    await services.budgetEngine.syncPolicyToRedis(policy);
-  } catch (err) {
-    console.warn(
-      `[ServiceAccounts] Non-fatal budget policy sync error for SA '${sa.saId}':`,
-      err instanceof Error ? err.message : String(err),
-    );
+  const policy = await services.repo.upsertBudgetPolicy('user', `sa:${sa.saId}`, {
+    monthlyUsdLimit: sa.monthlyUsdLimit,
+    dailyUsdLimit: null,
+    downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+    allowedModelIds: sa.allowedModelIds,
+    updatedBy,
+  });
+  await services.budgetEngine.syncPolicyToRedis(policy);
+  await services.budgetEngine.syncServiceAccountIdentityToRedis(sa);
+}
+
+function didRestrictionListNarrow(
+  before: string[] | null | undefined,
+  after: string[] | null | undefined,
+): boolean {
+  const beforeList = Array.isArray(before)
+    ? before.map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const afterList = Array.isArray(after)
+    ? after.map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : [];
+  // Empty -> non-empty introduces a brand-new restriction (narrowing)
+  if (beforeList.length === 0) {
+    return afterList.length > 0;
   }
+  // Non-empty -> empty widens access
+  if (afterList.length === 0) {
+    return false;
+  }
+  const afterSet = new Set(afterList);
+  // Any previously allowed entry removed means restrictions narrowed/changed
+  return beforeList.some((entry) => !afterSet.has(entry));
 }
 
 async function findDraftModelsInAllowlist(
@@ -419,10 +436,23 @@ export function registerServiceAccountRoutes(
     }
 
     const actorEmail = resolveActorEmail(req, 'ops-admin@local');
+    const cidrsNarrowed =
+      patch.allowedCidrs !== undefined &&
+      didRestrictionListNarrow(existing.allowedCidrs, updated.allowedCidrs);
+    const modelsNarrowed =
+      patch.allowedModelIds !== undefined &&
+      didRestrictionListNarrow(existing.allowedModelIds, updated.allowedModelIds);
+    const teamChanged = existing.teamId !== updated.teamId || existing.buId !== updated.buId;
+
     if (updated.status === 'revoked') {
       await markServiceAccountRevokedInRedis(services, updated.saId);
     } else if (existing.status === 'revoked' && updated.status === 'active') {
       await clearServiceAccountRevocationInRedis(services, updated.saId);
+    } else if (cidrsNarrowed || modelsNarrowed || teamChanged) {
+      // Force active workload JWTs carrying stale allowed_cidrs / allowed_models / team_id to re-exchange
+      const opsSettings = await services.repo.getOpsSettings().catch(() => null);
+      const tokenTtl = Math.max(300, Math.round(opsSettings?.brokerAccessTokenTtlSeconds ?? 900));
+      await markServiceAccountRevokedInRedis(services, updated.saId, tokenTtl);
     }
 
     if (
@@ -430,6 +460,11 @@ export function registerServiceAccountRoutes(
       patch.allowedModelIds !== undefined
     ) {
       await syncServiceAccountBudgetPolicy(services, updated, actorEmail);
+    } else {
+      await services.budgetEngine.syncServiceAccountIdentityToRedis(updated);
+    }
+    if (cidrsNarrowed || modelsNarrowed || teamChanged || updated.status === 'revoked') {
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
     }
 
     const wasRevokedNow = existing.status !== 'revoked' && updated.status === 'revoked';
@@ -476,6 +511,8 @@ export function registerServiceAccountRoutes(
     }
 
     await markServiceAccountRevokedInRedis(services, revoked.saId);
+    await services.budgetEngine.syncServiceAccountIdentityToRedis(revoked).catch(() => {});
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
     await recordAdminAudit(services, req, {
       action: 'service_account.revoke',

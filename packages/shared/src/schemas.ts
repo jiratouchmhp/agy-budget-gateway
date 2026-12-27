@@ -118,6 +118,12 @@ export const UserStatusSchema = z.enum(['active', 'suspended', 'offboarded']);
 
 export const UserStatusSourceSchema = z.enum(['idp', 'admin']);
 
+export const UserTeamMembershipTypeSchema = z.enum(['primary', 'secondary']);
+
+export const UserTeamMembershipSourceSchema = z.enum(['manual', 'idp_group']);
+
+export const DeleteImpactScopeTypeSchema = z.enum(['org', 'bu', 'team']);
+
 export const DisplayCurrencySchema = z.enum(['USD', 'THB', 'SGD', 'IDR', 'JPY', 'AUD']);
 
 export const BulkApplyDailyCapModeSchema = z.enum(['keep', 'set', 'remove']);
@@ -1527,6 +1533,22 @@ export const TeamSchema = z.object({
   updatedAt: z.string(),
 });
 
+export const UserTeamMembershipSchema = z.object({
+  membershipId: z.string().min(1),
+  userId: z.string().min(1),
+  orgId: z.string().min(1),
+  buId: z.string().min(1),
+  teamId: z.string().min(1),
+  teamName: z.string().optional(),
+  buName: z.string().optional(),
+  membershipType: UserTeamMembershipTypeSchema,
+  scopeRole: UserRoleSchema.nullable().optional(),
+  source: UserTeamMembershipSourceSchema,
+  idpMappingId: z.string().nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
 export const UserSchema = z.object({
   userId: z.string().min(1),
   idpProvider: IdpProviderSchema,
@@ -1539,6 +1561,10 @@ export const UserSchema = z.object({
   role: UserRoleSchema,
   status: UserStatusSchema,
   statusSource: UserStatusSourceSchema.optional().default('idp'),
+  offboardedAt: z.string().nullable().optional(),
+  offboardedReason: z.string().nullable().optional(),
+  secondaryTeamIds: z.array(z.string().min(1)).optional(),
+  memberships: z.array(UserTeamMembershipSchema).optional(),
   citizenIdHash: z.string().nullable().optional(),
   authoritativeSourceId: z.string().nullable().optional(),
   identityConflict: z.boolean().optional(),
@@ -1629,6 +1655,7 @@ export const UpdateUserInputSchema = z.object({
   role: UserRoleSchema.optional(),
   status: UserStatusSchema.optional(),
   statusSource: UserStatusSourceSchema.optional(),
+  offboardedReason: z.string().trim().max(500).nullable().optional(),
   idpProvider: IdpProviderSchema.optional(),
   idpSubject: z.string().trim().min(1).max(200).optional(),
   citizenIdHash: z.string().trim().max(128).nullable().optional(),
@@ -1655,6 +1682,58 @@ export const ChangeOwnPasswordInputSchema = z.object({
 });
 
 export type ChangeOwnPasswordInput = z.infer<typeof ChangeOwnPasswordInputSchema>;
+
+export const AddUserMembershipInputSchema = z.object({
+  teamId: z.string().trim().min(1).max(120),
+  membershipType: UserTeamMembershipTypeSchema.optional(),
+  scopeRole: UserRoleSchema.nullable().optional(),
+});
+
+export type AddUserMembershipInput = z.infer<typeof AddUserMembershipInputSchema>;
+
+export const UserOffboardImpactSchema = z.object({
+  userId: z.string().min(1),
+  email: z.string().min(1),
+  displayName: z.string(),
+  status: UserStatusSchema,
+  activeDevicesCount: z.number().int().min(0),
+  activeKeysCount: z.number().int().min(0),
+  activeAdminTokensCount: z.number().int().min(0),
+  ownedServiceAccountsCount: z.number().int().min(0),
+  ownedServiceAccountNames: z.array(z.string()),
+  pendingTopupRequestsCount: z.number().int().min(0),
+  managedTeams: z.array(
+    z.object({
+      teamId: z.string().min(1),
+      name: z.string(),
+    }),
+  ),
+  managedBus: z.array(
+    z.object({
+      buId: z.string().min(1),
+      name: z.string(),
+    }),
+  ),
+  secondaryMembershipCount: z.number().int().min(0),
+  isLastActiveOrgAdmin: z.boolean(),
+});
+
+export const ScopeDeleteImpactSchema = z.object({
+  scopeType: DeleteImpactScopeTypeSchema,
+  scopeId: z.string().min(1),
+  name: z.string(),
+  childTeamCount: z.number().int().min(0),
+  userCount: z.number().int().min(0),
+  activeUserCount: z.number().int().min(0),
+  offboardedUserCount: z.number().int().min(0),
+  secondaryMembershipCount: z.number().int().min(0),
+  idpMappingCount: z.number().int().min(0),
+  serviceAccountCount: z.number().int().min(0),
+  pendingTopupCount: z.number().int().min(0),
+  requiresReassignment: z.boolean(),
+  isLastProtected: z.boolean(),
+  protectedReason: z.string().nullable().optional(),
+});
 
 export const DeleteBuInputSchema = z.object({
   reassignToBuId: z.string().trim().min(1).max(120).optional(),
@@ -3191,6 +3270,9 @@ export const IdpSyncPlannedActionSchema = z.object({
   reason: z.string(),
   sourceId: z.string().nullable().optional(),
   sourceName: z.string().nullable().optional(),
+  matchedRuleCount: z.number().int().min(0).optional(),
+  hasAmbiguousTie: z.boolean().optional(),
+  secondaryTeamIds: z.array(z.string().min(1)).optional(),
 });
 
 export const IdpSyncPerSourceResultSchema = z.object({
@@ -3205,6 +3287,8 @@ export const IdpSyncPerSourceResultSchema = z.object({
   identitiesLinked: z.number().int().min(0),
   secondaryIdentitiesUnlinked: z.number().int().min(0),
   conflictsFlagged: z.number().int().min(0),
+  multiGroupMatches: z.number().int().min(0).optional(),
+  priorityTieWarnings: z.number().int().min(0).optional(),
   warning: z.string().nullable(),
 });
 
@@ -3232,6 +3316,8 @@ export const IdpSyncResultSchema = z.object({
   identitiesLinked: z.number().int().min(0).optional(),
   secondaryIdentitiesUnlinked: z.number().int().min(0).optional(),
   conflictsFlagged: z.number().int().min(0).optional(),
+  multiGroupMatches: z.number().int().min(0).optional(),
+  priorityTieWarnings: z.number().int().min(0).optional(),
   perSourceResults: z.array(IdpSyncPerSourceResultSchema).optional(),
   plannedActions: z.array(IdpSyncPlannedActionSchema).optional(),
 });
@@ -3308,6 +3394,9 @@ export const IdpTestUserResolutionPreviewSchema = z.object({
   resolvedRole: UserRoleSchema.nullable(),
   outcome: z.enum(['mapped', 'jit_default_team', 'denied']),
   reason: z.string(),
+  matchedRuleCount: z.number().int().min(0).optional(),
+  hasAmbiguousTie: z.boolean().optional(),
+  secondaryTeamIds: z.array(z.string().min(1)).optional(),
 });
 
 export const OnboardingTestIdpResponseSchema = z.object({
@@ -3574,6 +3663,19 @@ export const SelfEnrollResponseSchema = z.object({
 export const RevokeUserInputSchema = z.object({
   reason: z.string().trim().min(2).max(250).default('admin_manual_revocation'),
   offboard: z.boolean().default(true),
+});
+
+export const RevokeUserResponseSchema = z.object({
+  userId: z.string().min(1),
+  email: z.string().min(1),
+  status: UserStatusSchema,
+  revokedKeysCount: z.number().int().min(0),
+  revokedDevicesCount: z.number().int().min(0).optional(),
+  revokedAdminTokensCount: z.number().int().min(0).optional(),
+  canceledTopupRequestsCount: z.number().int().min(0).optional(),
+  offboardedAt: z.string().nullable().optional(),
+  revokedAt: z.string(),
+  reason: z.string(),
 });
 
 // ---------------------------------------------------------------------------

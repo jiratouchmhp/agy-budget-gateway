@@ -123,7 +123,7 @@ export function PeopleToolbar({
         <div className="flex items-center gap-1.5 sm:ml-auto">{actions}</div>
       </div>
 
-      <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-2 text-small text-mid">
+      <div className="flex min-h-7 flex-wrap items-center gap-x-2.5 gap-y-2 text-small text-mid">
         <p data-testid="people-count">
           {data ? (
             <>
@@ -134,6 +134,40 @@ export function PeopleToolbar({
             'Loading…'
           )}
         </p>
+        {data ? (
+          <>
+            <button
+              type="button"
+              data-testid="people-offboarded-chip"
+              aria-pressed={filters.status === 'offboarded'}
+              onClick={() => set({ status: filters.status === 'offboarded' ? undefined : 'offboarded' })}
+              className={cn(
+                'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-caption font-semibold transition-colors sm:min-h-[26px]',
+                filters.status === 'offboarded'
+                  ? 'border-status-blocked-border bg-bad-soft text-bad hover:brightness-95'
+                  : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
+              )}
+            >
+              <span>Offboarded ({data.facets.offboarded.toLocaleString('en-US')})</span>
+              {filters.status === 'offboarded' ? <X className="size-3" strokeWidth={2.25} aria-hidden="true" /> : null}
+            </button>
+            <button
+              type="button"
+              data-testid="people-suspended-chip"
+              aria-pressed={filters.status === 'suspended'}
+              onClick={() => set({ status: filters.status === 'suspended' ? undefined : 'suspended' })}
+              className={cn(
+                'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 text-caption font-semibold transition-colors sm:min-h-[26px]',
+                filters.status === 'suspended'
+                  ? 'border-status-alert-border bg-warn-soft text-warn hover:brightness-95'
+                  : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
+              )}
+            >
+              <span>Suspended ({data.facets.suspended.toLocaleString('en-US')})</span>
+              {filters.status === 'suspended' ? <X className="size-3" strokeWidth={2.25} aria-hidden="true" /> : null}
+            </button>
+          </>
+        ) : null}
         <button
           type="button"
           data-testid="people-dormant-chip"

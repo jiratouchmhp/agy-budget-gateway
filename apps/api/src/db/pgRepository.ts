@@ -86,6 +86,7 @@ import {
   type ProviderCredential,
   type ProviderCredentialStatus,
   type ProviderCredentialStorageMode,
+  type ScopeDeleteImpact,
   type ScopeType,
   type ServiceAccount,
   type ServiceAccountStatus,
@@ -127,9 +128,13 @@ import {
   type User,
   type UserIdentityLink,
   type UserIdentityLinkStatus,
+  type UserOffboardImpact,
   type UserRole,
   type UserStatus,
   type UserStatusSource,
+  type UserTeamMembership,
+  type UserTeamMembershipSource,
+  type UserTeamMembershipType,
   clientSurfaceSpellings,
   resolveModelAlias,
   type AdminChangeKind,
@@ -168,6 +173,7 @@ import {
   type CreateProviderCredentialRecordInput,
   type CreateTopUpRecordInput,
   type DailySpendAggregateRow,
+  type DeletedBuLabel,
   type EfficiencySignalRow,
   type EnrolledDeviceRecord,
   type InferenceToolTokenSummary,
@@ -190,6 +196,7 @@ import {
   type UpdateProviderCredentialRecordInput,
   type UpdateUserIdentityStatusPatch,
   type UpsertUserIdentityInput,
+  type UpsertUserMembershipInput,
   type UsageAnalyticsBucketRow,
   type UsageAnalyticsFilter,
   type UserMfaState,
@@ -364,6 +371,8 @@ function mapUserRow(r: PgRow): User {
     role: String(r.role) as UserRole,
     status: String(r.status) as UserStatus,
     statusSource: (String(r.status_source ?? 'idp') === 'admin' ? 'admin' : 'idp') as UserStatusSource,
+    offboardedAt: toNullIso(r.offboarded_at),
+    offboardedReason: toNullStr(r.offboarded_reason),
     citizenIdHash: toNullStr(r.citizen_id_hash),
     authoritativeSourceId: toNullStr(r.authoritative_source_id),
     identityConflict: toBool(r.identity_conflict),
@@ -373,6 +382,27 @@ function mapUserRow(r: PgRow): User {
     mustChangePassword: toBool(r.must_change_password),
     sessionVersion: Math.max(1, Math.round(toNum(r.session_version, 1))),
     lastIdpSyncAt: toIso(r.last_idp_sync_at),
+    createdAt: toIso(r.created_at),
+    updatedAt: toIso(r.updated_at),
+  };
+}
+
+function mapUserTeamMembershipRow(r: PgRow): UserTeamMembership {
+  const teamName = toNullStr(r.team_name);
+  const buName = toNullStr(r.bu_name);
+  const scopeRole = toNullStr(r.scope_role);
+  return {
+    membershipId: String(r.membership_id),
+    userId: String(r.user_id),
+    orgId: String(r.org_id),
+    buId: String(r.bu_id),
+    teamId: String(r.team_id),
+    ...(teamName ? { teamName } : {}),
+    ...(buName ? { buName } : {}),
+    membershipType: String(r.membership_type) === 'secondary' ? 'secondary' : 'primary',
+    scopeRole: (scopeRole as UserRole | null) ?? null,
+    source: String(r.source) === 'idp_group' ? 'idp_group' : 'manual',
+    idpMappingId: toNullStr(r.idp_mapping_id),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
   };
@@ -1941,6 +1971,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         role                     TEXT NOT NULL DEFAULT 'developer',
         status                   TEXT NOT NULL DEFAULT 'active',
         status_source            TEXT NOT NULL DEFAULT 'idp',
+        offboarded_at            TIMESTAMPTZ,
+        offboarded_reason        TEXT,
         last_idp_sync_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -1954,10 +1986,41 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS citizen_id_hash TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS status_source TEXT NOT NULL DEFAULT 'idp';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS offboarded_at TIMESTAMPTZ;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS offboarded_reason TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS authoritative_source_id TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_conflict BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_conflict_detail TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;
+
+      CREATE TABLE IF NOT EXISTS user_team_memberships (
+        membership_id   TEXT PRIMARY KEY,
+        user_id         UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        org_id          TEXT NOT NULL,
+        bu_id           TEXT NOT NULL,
+        team_id         TEXT NOT NULL,
+        membership_type TEXT NOT NULL CHECK (membership_type IN ('primary', 'secondary')),
+        scope_role      TEXT,
+        source          TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'idp_group')),
+        idp_mapping_id  TEXT,
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, team_id)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_user_team_memberships_primary
+        ON user_team_memberships (user_id) WHERE membership_type = 'primary';
+      CREATE INDEX IF NOT EXISTS idx_pg_user_team_memberships_team
+        ON user_team_memberships (team_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_user_team_memberships_bu
+        ON user_team_memberships (bu_id);
+
+      CREATE TABLE IF NOT EXISTS deleted_bu_labels (
+        bu_id       TEXT PRIMARY KEY,
+        org_id      TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        cost_center TEXT NOT NULL,
+        deleted_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_users_citizen_id_hash
         ON users (citizen_id_hash)
         WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';
@@ -3043,6 +3106,43 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         }
       }
 
+      // Backfill default primary `user_team_memberships` rows for existing `users` (idempotent)
+      const usersMissingPrimaryMemRes = await this.query(
+        `SELECT u.user_id, u.org_id, u.bu_id, u.team_id, u.created_at, u.updated_at
+         FROM users u
+         LEFT JOIN user_team_memberships utm
+           ON utm.user_id = u.user_id AND utm.membership_type = 'primary'
+         WHERE utm.membership_id IS NULL`,
+      );
+      if (usersMissingPrimaryMemRes.rows.length > 0) {
+        const nowIso = new Date().toISOString();
+        for (const u of usersMissingPrimaryMemRes.rows) {
+          const createdAt = toNullIso(u.created_at) ?? nowIso;
+          const updatedAt = toNullIso(u.updated_at) ?? createdAt;
+          await this.query(
+            `INSERT INTO user_team_memberships (
+               membership_id, user_id, org_id, bu_id, team_id,
+               membership_type, scope_role, source, idp_mapping_id,
+               created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5,
+               'primary', NULL, 'manual', NULL,
+               $6::timestamptz, $7::timestamptz
+             )
+             ON CONFLICT DO NOTHING`,
+            [
+              crypto.randomUUID(),
+              String(u.user_id),
+              String(u.org_id),
+              String(u.bu_id),
+              String(u.team_id),
+              createdAt,
+              updatedAt,
+            ],
+          );
+        }
+      }
+
       // Safe idempotent startup backfill for cascading developer allowances:
       // 1. Seed org policy default member allowances from ops_settings when all three columns are NULL.
       const opsBackfillRes = await this.query("SELECT * FROM ops_settings WHERE id = 'default'");
@@ -3140,11 +3240,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           issued_keys,
           budget_policies,
           service_accounts,
+          user_team_memberships,
           user_identities,
           idp_group_mappings,
           users,
           teams,
           business_units,
+          deleted_bu_labels,
           organizations,
           onboarding_state,
           ops_settings,
@@ -3264,7 +3366,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     reassignedTeams: number;
     reassignedUsers: number;
     reassignedMappings: number;
+    reassignedServiceAccounts: number;
     affectedUserIds: string[];
+    affectedServiceAccountIds: string[];
   }> {
     return this.withTransaction(async () => {
       const existing = await this.getBusinessUnit(buId);
@@ -3274,13 +3378,34 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           reassignedTeams: 0,
           reassignedUsers: 0,
           reassignedMappings: 0,
+          reassignedServiceAccounts: 0,
           affectedUserIds: [],
+          affectedServiceAccountIds: [],
         };
       }
       let reassignedTeams = 0;
       let reassignedUsers = 0;
       let reassignedMappings = 0;
+      let reassignedServiceAccounts = 0;
       let affectedUserIds: string[] = [];
+      let affectedServiceAccountIds: string[] = [];
+
+      // Archive BU cost-center label before deleting so Chargeback preserves historical attribution
+      await this.query(
+        `INSERT INTO deleted_bu_labels (bu_id, org_id, name, cost_center, deleted_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (bu_id) DO UPDATE SET
+           org_id = EXCLUDED.org_id,
+           name = EXCLUDED.name,
+           cost_center = EXCLUDED.cost_center,
+           deleted_at = EXCLUDED.deleted_at`,
+        [
+          existing.buId,
+          existing.orgId,
+          existing.name,
+          (existing.costCenter ?? '').trim() || 'UNASSIGNED',
+        ],
+      );
 
       const targetBuId = options?.reassignToBuId?.trim();
       if (targetBuId) {
@@ -3291,11 +3416,28 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         if (!targetBu) {
           throw new Error(`Target business unit '${targetBuId}' not found`);
         }
-        const userRows = await this.query(
-          'SELECT user_id::text AS user_id FROM users WHERE bu_id = $1',
-          [buId],
+        const [userRows, memUserRows, saRows] = await Promise.all([
+          this.query('SELECT user_id::text AS user_id FROM users WHERE bu_id = $1', [buId]),
+          this.query(
+            'SELECT DISTINCT user_id::text AS user_id FROM user_team_memberships WHERE bu_id = $1',
+            [buId],
+          ),
+          this.query('SELECT sa_id FROM service_accounts WHERE bu_id = $1', [buId]),
+        ]);
+        affectedUserIds = Array.from(
+          new Set([
+            ...userRows.rows.map((r) => String(r.user_id)),
+            ...memUserRows.rows.map((r) => String(r.user_id)),
+          ]),
         );
-        affectedUserIds = userRows.rows.map((r) => String(r.user_id));
+        affectedServiceAccountIds = saRows.rows.map((r) => String(r.sa_id));
+
+        // CRITICAL: Reassign service_accounts BEFORE deleting BU so ON DELETE CASCADE never wipes workloads
+        const saRes = await this.query(
+          'UPDATE service_accounts SET bu_id = $1, org_id = $2, updated_at = NOW() WHERE bu_id = $3',
+          [targetBu.buId, targetBu.orgId, buId],
+        );
+        reassignedServiceAccounts = saRes.rowCount ?? 0;
 
         const teamsRes = await this.query(
           'UPDATE teams SET bu_id = $1, org_id = $2, updated_at = NOW() WHERE bu_id = $3',
@@ -3309,11 +3451,30 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         );
         reassignedUsers = usersRes.rowCount ?? 0;
 
+        await this.query(
+          'UPDATE user_team_memberships SET bu_id = $1, org_id = $2, updated_at = NOW() WHERE bu_id = $3',
+          [targetBu.buId, targetBu.orgId, buId],
+        );
+
         const mappingsRes = await this.query(
           'UPDATE idp_group_mappings SET bu_id = $1, org_id = $2 WHERE bu_id = $3',
           [targetBu.buId, targetBu.orgId, buId],
         );
         reassignedMappings = mappingsRes.rowCount ?? 0;
+
+        await this.query(
+          "UPDATE topup_requests SET scope_id = $1 WHERE scope_type = 'bu' AND scope_id = $2 AND status = 'pending'",
+          [targetBu.buId, buId],
+        );
+      } else {
+        await this.query('DELETE FROM user_team_memberships WHERE bu_id = $1', [buId]);
+        await this.query(
+          `UPDATE topup_requests
+           SET status = 'rejected', approver_email = 'system:scope_deleted',
+               decision_note = 'Business unit deleted', decided_at = NOW()
+           WHERE scope_type = 'bu' AND scope_id = $1 AND status = 'pending'`,
+          [buId],
+        );
       }
 
       await this.query(
@@ -3327,9 +3488,97 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         reassignedTeams,
         reassignedUsers,
         reassignedMappings,
+        reassignedServiceAccounts,
         affectedUserIds,
+        affectedServiceAccountIds,
       };
     });
+  }
+
+  public async getBuDeleteImpact(buId: string): Promise<ScopeDeleteImpact | null> {
+    const bu = await this.getBusinessUnit(buId);
+    if (!bu) return null;
+    const busInOrg = await this.listBusinessUnits(bu.orgId);
+    const activeBusInOrg = busInOrg.filter((b) => b.active);
+    const isLastProtected = busInOrg.length <= 1 || (bu.active && activeBusInOrg.length <= 1);
+
+    const [
+      childTeamRes,
+      userCountRes,
+      secMemRes,
+      mappingRes,
+      saRes,
+      pendingTopupRes,
+    ] = await Promise.all([
+      this.query('SELECT COUNT(*)::int AS cnt FROM teams WHERE bu_id = $1', [buId]),
+      this.query('SELECT status, COUNT(*)::int AS cnt FROM users WHERE bu_id = $1 GROUP BY status', [buId]),
+      this.query(
+        "SELECT COUNT(*)::int AS cnt FROM user_team_memberships WHERE bu_id = $1 AND membership_type = 'secondary'",
+        [buId],
+      ),
+      this.query('SELECT COUNT(*)::int AS cnt FROM idp_group_mappings WHERE bu_id = $1', [buId]),
+      this.query('SELECT COUNT(*)::int AS cnt FROM service_accounts WHERE bu_id = $1', [buId]),
+      this.query(
+        `SELECT COUNT(*)::int AS cnt FROM topup_requests
+         WHERE status = 'pending'
+           AND ((scope_type = 'bu' AND scope_id = $1)
+             OR (scope_type = 'team' AND scope_id IN (SELECT team_id FROM teams WHERE bu_id = $1)))`,
+        [buId],
+      ),
+    ]);
+
+    let userCount = 0;
+    let activeUserCount = 0;
+    let offboardedUserCount = 0;
+    for (const r of userCountRes.rows) {
+      const cnt = Math.round(toNum(r.cnt, 0));
+      userCount += cnt;
+      const st = String(r.status ?? '');
+      if (st === 'active') activeUserCount += cnt;
+      else if (st === 'offboarded') offboardedUserCount += cnt;
+    }
+
+    const childTeamCount = Math.round(toNum(childTeamRes.rows[0]?.cnt, 0));
+    const secondaryMembershipCount = Math.round(toNum(secMemRes.rows[0]?.cnt, 0));
+    const idpMappingCount = Math.round(toNum(mappingRes.rows[0]?.cnt, 0));
+    const serviceAccountCount = Math.round(toNum(saRes.rows[0]?.cnt, 0));
+    const pendingTopupCount = Math.round(toNum(pendingTopupRes.rows[0]?.cnt, 0));
+
+    return {
+      scopeType: 'bu',
+      scopeId: bu.buId,
+      name: bu.name,
+      childTeamCount,
+      userCount,
+      activeUserCount,
+      offboardedUserCount,
+      secondaryMembershipCount,
+      idpMappingCount,
+      serviceAccountCount,
+      pendingTopupCount,
+      requiresReassignment:
+        childTeamCount > 0 ||
+        userCount > 0 ||
+        idpMappingCount > 0 ||
+        serviceAccountCount > 0,
+      isLastProtected,
+      protectedReason: isLastProtected
+        ? 'Cannot delete the last remaining active business unit in this organization.'
+        : null,
+    };
+  }
+
+  public async listDeletedBuLabels(): Promise<DeletedBuLabel[]> {
+    const res = await this.query(
+      'SELECT bu_id, org_id, name, cost_center, deleted_at FROM deleted_bu_labels ORDER BY deleted_at DESC',
+    );
+    return res.rows.map((r) => ({
+      buId: String(r.bu_id),
+      orgId: String(r.org_id),
+      name: String(r.name),
+      costCenter: String(r.cost_center ?? 'UNASSIGNED'),
+      deletedAt: toIso(r.deleted_at),
+    }));
   }
 
   // Teams
@@ -3366,31 +3615,45 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async updateTeam(teamId: string, input: UpdateTeamInput): Promise<Team | null> {
-    const existing = await this.getTeam(teamId);
-    if (!existing) return null;
-    const nextBuId = input.buId ?? existing.buId;
-    const res = await this.query(
-      `UPDATE teams
-       SET bu_id = $1, name = $2, manager_email = $3, litellm_team_id = $4, active = $5,
-           expires_at = $6::timestamptz, updated_at = NOW()
-       WHERE team_id = $7 RETURNING *`,
-      [
-        nextBuId,
-        input.name ?? existing.name,
-        input.managerEmail ?? existing.managerEmail,
-        input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
-        input.active ?? existing.active,
-        input.expiresAt !== undefined ? input.expiresAt : (existing.expiresAt ?? null),
-        teamId,
-      ],
-    );
-    if (nextBuId !== existing.buId) {
-      await this.query('UPDATE users SET bu_id = $1, updated_at = NOW() WHERE team_id = $2', [
-        nextBuId,
-        teamId,
-      ]);
-    }
-    return res.rows[0] ? mapTeamRow(res.rows[0]) : null;
+    return this.withTransaction(async () => {
+      const existing = await this.getTeam(teamId);
+      if (!existing) return null;
+      const nextBuId = input.buId ?? existing.buId;
+      const res = await this.query(
+        `UPDATE teams
+         SET bu_id = $1, name = $2, manager_email = $3, litellm_team_id = $4, active = $5,
+             expires_at = $6::timestamptz, updated_at = NOW()
+         WHERE team_id = $7 RETURNING *`,
+        [
+          nextBuId,
+          input.name ?? existing.name,
+          input.managerEmail ?? existing.managerEmail,
+          input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
+          input.active ?? existing.active,
+          input.expiresAt !== undefined ? input.expiresAt : (existing.expiresAt ?? null),
+          teamId,
+        ],
+      );
+      if (nextBuId !== existing.buId) {
+        await this.query('UPDATE users SET bu_id = $1, updated_at = NOW() WHERE team_id = $2', [
+          nextBuId,
+          teamId,
+        ]);
+        await this.query('UPDATE idp_group_mappings SET bu_id = $1 WHERE team_id = $2', [
+          nextBuId,
+          teamId,
+        ]);
+        await this.query(
+          'UPDATE user_team_memberships SET bu_id = $1, updated_at = NOW() WHERE team_id = $2',
+          [nextBuId, teamId],
+        );
+        await this.query(
+          'UPDATE service_accounts SET bu_id = $1, updated_at = NOW() WHERE team_id = $2',
+          [nextBuId, teamId],
+        );
+      }
+      return res.rows[0] ? mapTeamRow(res.rows[0]) : null;
+    });
   }
 
   public async deleteTeam(
@@ -3400,7 +3663,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     deleted: boolean;
     reassignedUsers: number;
     reassignedMappings: number;
+    reassignedServiceAccounts: number;
     affectedUserIds: string[];
+    affectedServiceAccountIds: string[];
   }> {
     return this.withTransaction(async () => {
       const existing = await this.getTeam(teamId);
@@ -3409,12 +3674,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           deleted: false,
           reassignedUsers: 0,
           reassignedMappings: 0,
+          reassignedServiceAccounts: 0,
           affectedUserIds: [],
+          affectedServiceAccountIds: [],
         };
       }
       let reassignedUsers = 0;
       let reassignedMappings = 0;
+      let reassignedServiceAccounts = 0;
       let affectedUserIds: string[] = [];
+      let affectedServiceAccountIds: string[] = [];
+
+      const memUserRes = await this.query(
+        'SELECT DISTINCT user_id::text AS user_id FROM user_team_memberships WHERE team_id = $1',
+        [teamId],
+      );
 
       const targetTeamId = options?.reassignToTeamId?.trim();
       if (targetTeamId) {
@@ -3425,17 +3699,66 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         if (!targetTeam) {
           throw new Error(`Target team '${targetTeamId}' not found`);
         }
-        const userRows = await this.query(
-          'SELECT user_id::text AS user_id FROM users WHERE team_id = $1',
-          [teamId],
+        const [userRows, saRows] = await Promise.all([
+          this.query('SELECT user_id::text AS user_id FROM users WHERE team_id = $1', [teamId]),
+          this.query('SELECT sa_id FROM service_accounts WHERE team_id = $1', [teamId]),
+        ]);
+        affectedUserIds = Array.from(
+          new Set([
+            ...userRows.rows.map((r) => String(r.user_id)),
+            ...memUserRes.rows.map((r) => String(r.user_id)),
+          ]),
         );
-        affectedUserIds = userRows.rows.map((r) => String(r.user_id));
+        affectedServiceAccountIds = saRows.rows.map((r) => String(r.sa_id));
+
+        // CRITICAL: Reassign service_accounts BEFORE deleting Team so ON DELETE CASCADE never wipes workloads
+        const saRes = await this.query(
+          'UPDATE service_accounts SET team_id = $1, bu_id = $2, org_id = $3, updated_at = NOW() WHERE team_id = $4',
+          [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, teamId],
+        );
+        reassignedServiceAccounts = saRes.rowCount ?? 0;
 
         const usersRes = await this.query(
           'UPDATE users SET team_id = $1, bu_id = $2, org_id = $3, updated_at = NOW() WHERE team_id = $4',
           [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, teamId],
         );
         reassignedUsers = usersRes.rowCount ?? 0;
+
+        // Migrate user_team_memberships safely without colliding on UNIQUE (user_id, team_id)
+        const teamMemRes = await this.query(
+          'SELECT membership_id, user_id::text AS user_id, membership_type FROM user_team_memberships WHERE team_id = $1',
+          [teamId],
+        );
+        for (const mem of teamMemRes.rows) {
+          const memId = String(mem.membership_id);
+          const uid = String(mem.user_id);
+          const memType = String(mem.membership_type);
+          const existingTargetRes = await this.query(
+            'SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id::text = $1 AND team_id = $2',
+            [uid, targetTeam.teamId],
+          );
+          const existingTarget = existingTargetRes.rows[0];
+          if (existingTarget) {
+            if (memType === 'primary' && String(existingTarget.membership_type) !== 'primary') {
+              await this.query('DELETE FROM user_team_memberships WHERE membership_id = $1', [
+                String(existingTarget.membership_id),
+              ]);
+              await this.query(
+                'UPDATE user_team_memberships SET team_id = $1, bu_id = $2, org_id = $3, updated_at = NOW() WHERE membership_id = $4',
+                [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, memId],
+              );
+            } else {
+              await this.query('DELETE FROM user_team_memberships WHERE membership_id = $1', [
+                memId,
+              ]);
+            }
+          } else {
+            await this.query(
+              'UPDATE user_team_memberships SET team_id = $1, bu_id = $2, org_id = $3, updated_at = NOW() WHERE membership_id = $4',
+              [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, memId],
+            );
+          }
+        }
 
         const mappingsRes = await this.query(
           'UPDATE idp_group_mappings SET team_id = $1, bu_id = $2, org_id = $3 WHERE team_id = $4',
@@ -3455,7 +3778,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           'UPDATE partner_federation_configs SET default_team_id = $1, updated_at = NOW() WHERE default_team_id = $2',
           [targetTeam.teamId, teamId],
         );
+        await this.query(
+          "UPDATE topup_requests SET scope_id = $1 WHERE scope_type = 'team' AND scope_id = $2 AND status = 'pending'",
+          [targetTeam.teamId, teamId],
+        );
       } else {
+        affectedUserIds = memUserRes.rows.map((r) => String(r.user_id));
+        await this.query('DELETE FROM user_team_memberships WHERE team_id = $1', [teamId]);
         await this.query(
           'UPDATE idp_config SET default_team_id = NULL, updated_at = NOW() WHERE default_team_id = $1',
           [teamId],
@@ -3468,6 +3797,43 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           'UPDATE partner_federation_configs SET default_team_id = NULL, updated_at = NOW() WHERE default_team_id = $1',
           [teamId],
         );
+        await this.query(
+          `UPDATE topup_requests
+           SET status = 'rejected', approver_email = 'system:scope_deleted',
+               decision_note = 'Team deleted', decided_at = NOW()
+           WHERE scope_type = 'team' AND scope_id = $1 AND status = 'pending'`,
+          [teamId],
+        );
+      }
+
+      // Prune deleted teamId from model_catalog.pilot_team_ids_json
+      const pilotModelsRes = await this.query(
+        'SELECT model_id, pilot_team_ids_json FROM model_catalog WHERE pilot_team_ids_json IS NOT NULL',
+      );
+      for (const m of pilotModelsRes.rows) {
+        const list = parseJson<string[]>(m.pilot_team_ids_json, []);
+        if (list.includes(teamId)) {
+          const pruned = list.filter((id) => id !== teamId);
+          await this.query(
+            'UPDATE model_catalog SET pilot_team_ids_json = $1::jsonb, updated_at = NOW() WHERE model_id = $2',
+            [JSON.stringify(pruned), String(m.model_id)],
+          );
+        }
+      }
+
+      // Prune deleted teamId from partner_federation_configs.allowed_team_ids_json
+      const partnersRes = await this.query(
+        'SELECT partner_id, allowed_team_ids_json FROM partner_federation_configs WHERE allowed_team_ids_json IS NOT NULL',
+      );
+      for (const p of partnersRes.rows) {
+        const list = parseJson<string[]>(p.allowed_team_ids_json, []);
+        if (list.includes(teamId)) {
+          const pruned = list.filter((id) => id !== teamId);
+          await this.query(
+            'UPDATE partner_federation_configs SET allowed_team_ids_json = $1::jsonb, updated_at = NOW() WHERE partner_id = $2',
+            [JSON.stringify(pruned), String(p.partner_id)],
+          );
+        }
       }
 
       await this.query(
@@ -3480,9 +3846,70 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         deleted: (deleteRes.rowCount ?? 0) > 0,
         reassignedUsers,
         reassignedMappings,
+        reassignedServiceAccounts,
         affectedUserIds,
+        affectedServiceAccountIds,
       };
     });
+  }
+
+  public async getTeamDeleteImpact(teamId: string): Promise<ScopeDeleteImpact | null> {
+    const team = await this.getTeam(teamId);
+    if (!team) return null;
+    const allTeams = await this.listTeams();
+    const teamsInOrg = allTeams.filter((t) => t.orgId === team.orgId);
+    const activeTeamsInOrg = teamsInOrg.filter((t) => t.active);
+    const isLastProtected = teamsInOrg.length <= 1 || (team.active && activeTeamsInOrg.length <= 1);
+
+    const [userCountRes, secMemRes, mappingRes, saRes, pendingTopupRes] = await Promise.all([
+      this.query('SELECT status, COUNT(*)::int AS cnt FROM users WHERE team_id = $1 GROUP BY status', [teamId]),
+      this.query(
+        "SELECT COUNT(*)::int AS cnt FROM user_team_memberships WHERE team_id = $1 AND membership_type = 'secondary'",
+        [teamId],
+      ),
+      this.query('SELECT COUNT(*)::int AS cnt FROM idp_group_mappings WHERE team_id = $1', [teamId]),
+      this.query('SELECT COUNT(*)::int AS cnt FROM service_accounts WHERE team_id = $1', [teamId]),
+      this.query(
+        "SELECT COUNT(*)::int AS cnt FROM topup_requests WHERE scope_type = 'team' AND scope_id = $1 AND status = 'pending'",
+        [teamId],
+      ),
+    ]);
+
+    let userCount = 0;
+    let activeUserCount = 0;
+    let offboardedUserCount = 0;
+    for (const r of userCountRes.rows) {
+      const cnt = Math.round(toNum(r.cnt, 0));
+      userCount += cnt;
+      const st = String(r.status ?? '');
+      if (st === 'active') activeUserCount += cnt;
+      else if (st === 'offboarded') offboardedUserCount += cnt;
+    }
+
+    const secondaryMembershipCount = Math.round(toNum(secMemRes.rows[0]?.cnt, 0));
+    const idpMappingCount = Math.round(toNum(mappingRes.rows[0]?.cnt, 0));
+    const serviceAccountCount = Math.round(toNum(saRes.rows[0]?.cnt, 0));
+    const pendingTopupCount = Math.round(toNum(pendingTopupRes.rows[0]?.cnt, 0));
+
+    return {
+      scopeType: 'team',
+      scopeId: team.teamId,
+      name: team.name,
+      childTeamCount: 0,
+      userCount,
+      activeUserCount,
+      offboardedUserCount,
+      secondaryMembershipCount,
+      idpMappingCount,
+      serviceAccountCount,
+      pendingTopupCount,
+      requiresReassignment:
+        userCount > 0 || idpMappingCount > 0 || serviceAccountCount > 0,
+      isLastProtected,
+      protectedReason: isLastProtected
+        ? 'Cannot delete the last remaining active team in this organization.'
+        : null,
+    };
   }
 
   // Users
@@ -3650,7 +4077,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async createUser(
-    input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
+    input: CreateUserInput & {
+      userId?: string;
+      lastIdpSyncAt?: string;
+      offboardedAt?: string | null;
+    },
   ): Promise<User> {
     return this.withTransaction(async () => {
       const now = new Date().toISOString();
@@ -3662,7 +4093,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const authoritativeSourceId = input.authoritativeSourceId?.trim() || null;
       const identityConflict = Boolean(input.identityConflict);
       const identityConflictDetail = input.identityConflictDetail?.trim() || null;
+      const status: UserStatus = input.status ?? 'active';
       const statusSource: UserStatusSource = input.statusSource ?? 'idp';
+      const offboardedAt =
+        input.offboardedAt !== undefined
+          ? input.offboardedAt
+          : status === 'offboarded'
+            ? now
+            : null;
+      const offboardedReason = input.offboardedReason?.trim() || null;
       const mustChangePassword = Boolean(input.mustChangePassword);
       const lastIdpSyncAt = input.lastIdpSyncAt ?? now;
       const res = await this.query(
@@ -3670,12 +4109,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
            authoritative_source_id, identity_conflict, identity_conflict_detail,
            must_change_password,
-           org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at
+           org_id, bu_id, team_id, role, status, status_source,
+           offboarded_at, offboarded_reason, last_idp_sync_at
          ) VALUES (
            $1::uuid, $2, $3, $4, $5, $6,
            $7, $8, $9,
            $10,
-           $11, $12, $13, $14, $15, $16, $17::timestamptz
+           $11, $12, $13, $14, $15, $16,
+           $17::timestamptz, $18, $19::timestamptz
          )
          RETURNING *`,
         [
@@ -3693,8 +4134,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           input.buId,
           input.teamId,
           input.role ?? 'developer',
-          input.status ?? 'active',
+          status,
           statusSource,
+          offboardedAt,
+          offboardedReason,
           lastIdpSyncAt,
         ],
       );
@@ -3728,71 +4171,157 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           created.updatedAt || now,
         ],
       );
+      await this.query(
+        `INSERT INTO user_team_memberships (
+           membership_id, user_id, org_id, bu_id, team_id,
+           membership_type, scope_role, source, idp_mapping_id,
+           created_at, updated_at
+         ) VALUES (
+           $1, $2::uuid, $3, $4, $5,
+           'primary', NULL, 'manual', NULL,
+           $6::timestamptz, $7::timestamptz
+         )
+         ON CONFLICT DO NOTHING`,
+        [
+          crypto.randomUUID(),
+          created.userId,
+          created.orgId,
+          created.buId,
+          created.teamId,
+          created.createdAt || now,
+          created.updatedAt || now,
+        ],
+      );
       return created;
     });
   }
 
   public async updateUser(
     userId: string,
-    input: UpdateUserInput & { lastIdpSyncAt?: string },
+    input: UpdateUserInput & {
+      lastIdpSyncAt?: string;
+      offboardedAt?: string | null;
+    },
   ): Promise<User | null> {
-    const existing = await this.getUser(userId);
-    if (!existing) return null;
-    const nextCitizenIdHash =
-      input.citizenIdHash !== undefined
-        ? (input.citizenIdHash?.trim() || null)
-        : (existing.citizenIdHash ?? null);
-    const nextAuthoritativeSourceId =
-      input.authoritativeSourceId !== undefined
-        ? (input.authoritativeSourceId?.trim() || null)
-        : (existing.authoritativeSourceId ?? null);
-    const nextIdentityConflict =
-      input.identityConflict !== undefined
-        ? Boolean(input.identityConflict)
-        : Boolean(existing.identityConflict);
-    const nextIdentityConflictDetail =
-      input.identityConflictDetail !== undefined
-        ? (input.identityConflictDetail?.trim() || null)
-        : (existing.identityConflictDetail ?? null);
-    const nextStatusSource: UserStatusSource =
-      input.statusSource ?? existing.statusSource ?? 'idp';
-    const nextMustChangePassword =
-      input.mustChangePassword !== undefined
-        ? Boolean(input.mustChangePassword)
-        : Boolean(existing.mustChangePassword);
-    const nextIdpProvider: IdpProvider = input.idpProvider ?? existing.idpProvider;
-    const nextIdpSubject = input.idpSubject?.trim() || existing.idpSubject;
-    const res = await this.query(
-      `UPDATE users
-       SET display_name = $1, bu_id = $2, team_id = $3, role = $4, status = $5,
-           status_source = $6, idp_provider = $7, idp_subject = $8,
-           citizen_id_hash = $9, authoritative_source_id = $10,
-           identity_conflict = $11, identity_conflict_detail = $12,
-           must_change_password = $13, last_idp_sync_at = $14::timestamptz, updated_at = NOW()
-       WHERE user_id::text = $15 RETURNING *`,
-      [
-        input.displayName ?? existing.displayName,
-        input.buId ?? existing.buId,
-        input.teamId ?? existing.teamId,
-        input.role ?? existing.role,
-        input.status ?? existing.status,
-        nextStatusSource,
-        nextIdpProvider,
-        nextIdpSubject,
-        nextCitizenIdHash,
-        nextAuthoritativeSourceId,
-        nextIdentityConflict,
-        nextIdentityConflictDetail,
-        nextMustChangePassword,
-        input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
-        userId,
-      ],
-    );
-    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+    return this.withTransaction(async () => {
+      const existing = await this.getUser(userId);
+      if (!existing) return null;
+      const now = new Date().toISOString();
+      const nextCitizenIdHash =
+        input.citizenIdHash !== undefined
+          ? (input.citizenIdHash?.trim() || null)
+          : (existing.citizenIdHash ?? null);
+      const nextAuthoritativeSourceId =
+        input.authoritativeSourceId !== undefined
+          ? (input.authoritativeSourceId?.trim() || null)
+          : (existing.authoritativeSourceId ?? null);
+      const nextIdentityConflict =
+        input.identityConflict !== undefined
+          ? Boolean(input.identityConflict)
+          : Boolean(existing.identityConflict);
+      const nextIdentityConflictDetail =
+        input.identityConflictDetail !== undefined
+          ? (input.identityConflictDetail?.trim() || null)
+          : (existing.identityConflictDetail ?? null);
+      const nextStatus: UserStatus = input.status ?? existing.status;
+      const nextStatusSource: UserStatusSource =
+        input.statusSource ?? existing.statusSource ?? 'idp';
+      let nextOffboardedAt: string | null = existing.offboardedAt ?? null;
+      let nextOffboardedReason: string | null = existing.offboardedReason ?? null;
+      if (input.offboardedAt !== undefined) {
+        nextOffboardedAt = input.offboardedAt;
+      } else if (nextStatus === 'offboarded' && existing.status !== 'offboarded') {
+        nextOffboardedAt = now;
+      } else if (nextStatus === 'active' && existing.status !== 'active') {
+        nextOffboardedAt = null;
+      }
+      if (input.offboardedReason !== undefined) {
+        nextOffboardedReason = input.offboardedReason?.trim() || null;
+      } else if (nextStatus === 'active' && existing.status !== 'active') {
+        nextOffboardedReason = null;
+      }
+      const nextMustChangePassword =
+        input.mustChangePassword !== undefined
+          ? Boolean(input.mustChangePassword)
+          : Boolean(existing.mustChangePassword);
+      const nextIdpProvider: IdpProvider = input.idpProvider ?? existing.idpProvider;
+      const nextIdpSubject = input.idpSubject?.trim() || existing.idpSubject;
+      const nextBuId = input.buId ?? existing.buId;
+      const nextTeamId = input.teamId ?? existing.teamId;
+      const res = await this.query(
+        `UPDATE users
+         SET display_name = $1, bu_id = $2, team_id = $3, role = $4, status = $5,
+             status_source = $6, offboarded_at = $7::timestamptz, offboarded_reason = $8,
+             idp_provider = $9, idp_subject = $10,
+             citizen_id_hash = $11, authoritative_source_id = $12,
+             identity_conflict = $13, identity_conflict_detail = $14,
+             must_change_password = $15, last_idp_sync_at = $16::timestamptz, updated_at = NOW()
+         WHERE user_id::text = $17 RETURNING *`,
+        [
+          input.displayName ?? existing.displayName,
+          nextBuId,
+          nextTeamId,
+          input.role ?? existing.role,
+          nextStatus,
+          nextStatusSource,
+          nextOffboardedAt,
+          nextOffboardedReason,
+          nextIdpProvider,
+          nextIdpSubject,
+          nextCitizenIdHash,
+          nextAuthoritativeSourceId,
+          nextIdentityConflict,
+          nextIdentityConflictDetail,
+          nextMustChangePassword,
+          input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
+          userId,
+        ],
+      );
+
+      if (nextTeamId !== existing.teamId || nextBuId !== existing.buId) {
+        await this.query(
+          "DELETE FROM user_team_memberships WHERE user_id::text = $1 AND team_id = $2 AND membership_type = 'secondary'",
+          [userId, nextTeamId],
+        );
+        const updPrimary = await this.query(
+          `UPDATE user_team_memberships
+           SET bu_id = $1, team_id = $2, updated_at = NOW()
+           WHERE user_id::text = $3 AND membership_type = 'primary'`,
+          [nextBuId, nextTeamId, userId],
+        );
+        if ((updPrimary.rowCount ?? 0) === 0) {
+          await this.query(
+            `INSERT INTO user_team_memberships (
+               membership_id, user_id, org_id, bu_id, team_id,
+               membership_type, scope_role, source, idp_mapping_id,
+               created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5,
+               'primary', NULL, 'manual', NULL,
+               NOW(), NOW()
+             )
+             ON CONFLICT DO NOTHING`,
+            [crypto.randomUUID(), userId, existing.orgId, nextBuId, nextTeamId],
+          );
+        }
+      }
+      return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+    });
   }
 
   public async deleteUser(userId: string): Promise<boolean> {
     return this.withTransaction(async () => {
+      await this.query(
+        "UPDATE admin_api_tokens SET status = 'revoked' WHERE owner_user_id = $1 AND status = 'active'",
+        [userId],
+      );
+      await this.query(
+        `UPDATE topup_requests
+         SET status = 'rejected', approver_email = 'system:user_deleted',
+             decision_note = 'Target user permanently deleted', decided_at = NOW()
+         WHERE status = 'pending' AND scope_type = 'user' AND scope_id = $1 AND requester_user_id::text <> $1`,
+        [userId],
+      );
       // Remove dependent rows while preserving immutable compliance/telemetry ledgers
       // (finops_events, tool_usage_events, soc_audit_events, admin_audit_events).
       await this.query('DELETE FROM topup_requests WHERE requester_user_id::text = $1', [
@@ -3804,6 +4333,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ]);
       await this.query('DELETE FROM enrolled_devices WHERE user_id::text = $1', [userId]);
       await this.query('DELETE FROM issued_keys WHERE user_id::text = $1', [userId]);
+      await this.query('DELETE FROM user_team_memberships WHERE user_id::text = $1', [userId]);
       await this.query('DELETE FROM user_identities WHERE user_id::text = $1', [userId]);
       await this.query(
         "DELETE FROM budget_policies WHERE scope_type = 'user' AND scope_id = $1",
@@ -3812,6 +4342,402 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const res = await this.query('DELETE FROM users WHERE user_id::text = $1', [userId]);
       return (res.rowCount ?? 0) > 0;
     });
+  }
+
+  public async listUserMemberships(userId: string): Promise<UserTeamMembership[]> {
+    const res = await this.query(
+      `SELECT utm.*, t.name AS team_name, bu.name AS bu_name
+       FROM user_team_memberships utm
+       LEFT JOIN teams t ON t.team_id = utm.team_id
+       LEFT JOIN business_units bu ON bu.bu_id = utm.bu_id
+       WHERE utm.user_id::text = $1
+       ORDER BY CASE WHEN utm.membership_type = 'primary' THEN 0 ELSE 1 END ASC, utm.created_at ASC`,
+      [userId],
+    );
+    return res.rows.map(mapUserTeamMembershipRow);
+  }
+
+  public async listMembershipsForUsers(
+    userIds: readonly string[],
+  ): Promise<Map<string, UserTeamMembership[]>> {
+    const map = new Map<string, UserTeamMembership[]>();
+    const uniqueIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return map;
+    const res = await this.query(
+      `SELECT utm.*, t.name AS team_name, bu.name AS bu_name
+       FROM user_team_memberships utm
+       LEFT JOIN teams t ON t.team_id = utm.team_id
+       LEFT JOIN business_units bu ON bu.bu_id = utm.bu_id
+       WHERE utm.user_id::text = ANY($1::text[])
+       ORDER BY CASE WHEN utm.membership_type = 'primary' THEN 0 ELSE 1 END ASC, utm.created_at ASC`,
+      [uniqueIds],
+    );
+    for (const row of res.rows) {
+      const mapped = mapUserTeamMembershipRow(row);
+      const list = map.get(mapped.userId) ?? [];
+      list.push(mapped);
+      map.set(mapped.userId, list);
+    }
+    return map;
+  }
+
+  public async listTeamMemberships(teamId: string): Promise<UserTeamMembership[]> {
+    const res = await this.query(
+      `SELECT utm.*, t.name AS team_name, bu.name AS bu_name
+       FROM user_team_memberships utm
+       LEFT JOIN teams t ON t.team_id = utm.team_id
+       LEFT JOIN business_units bu ON bu.bu_id = utm.bu_id
+       WHERE utm.team_id = $1
+       ORDER BY CASE WHEN utm.membership_type = 'primary' THEN 0 ELSE 1 END ASC, utm.created_at ASC`,
+      [teamId],
+    );
+    return res.rows.map(mapUserTeamMembershipRow);
+  }
+
+  public async upsertUserMembership(
+    input: UpsertUserMembershipInput,
+  ): Promise<UserTeamMembership> {
+    return this.withTransaction(async () => {
+      const source: UserTeamMembershipSource = input.source ?? 'manual';
+      const scopeRole = input.scopeRole ?? null;
+      const idpMappingId = input.idpMappingId ?? null;
+
+      const existingRes = await this.query(
+        'SELECT * FROM user_team_memberships WHERE user_id::text = $1 AND team_id = $2',
+        [input.userId, input.teamId],
+      );
+      const existingForTeam = existingRes.rows[0];
+
+      if (input.membershipType === 'secondary') {
+        if (existingForTeam && String(existingForTeam.membership_type) === 'primary') {
+          throw new Error(
+            'Cannot demote a primary home team membership to secondary without promoting another primary team first.',
+          );
+        }
+        if (existingForTeam) {
+          await this.query(
+            `UPDATE user_team_memberships
+             SET org_id = $1, bu_id = $2, scope_role = $3, source = $4, idp_mapping_id = $5, updated_at = NOW()
+             WHERE membership_id = $6`,
+            [
+              input.orgId,
+              input.buId,
+              scopeRole,
+              source,
+              idpMappingId,
+              String(existingForTeam.membership_id),
+            ],
+          );
+        } else {
+          await this.query(
+            `INSERT INTO user_team_memberships (
+               membership_id, user_id, org_id, bu_id, team_id,
+               membership_type, scope_role, source, idp_mapping_id,
+               created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5,
+               'secondary', $6, $7, $8,
+               NOW(), NOW()
+             )`,
+            [
+              crypto.randomUUID(),
+              input.userId,
+              input.orgId,
+              input.buId,
+              input.teamId,
+              scopeRole,
+              source,
+              idpMappingId,
+            ],
+          );
+        }
+      } else {
+        await this.query(
+          `UPDATE user_team_memberships
+           SET membership_type = 'secondary', updated_at = NOW()
+           WHERE user_id::text = $1 AND membership_type = 'primary' AND team_id <> $2`,
+          [input.userId, input.teamId],
+        );
+
+        if (existingForTeam) {
+          await this.query(
+            `UPDATE user_team_memberships
+             SET org_id = $1, bu_id = $2, membership_type = 'primary', scope_role = $3, source = $4, idp_mapping_id = $5, updated_at = NOW()
+             WHERE membership_id = $6`,
+            [
+              input.orgId,
+              input.buId,
+              scopeRole,
+              source,
+              idpMappingId,
+              String(existingForTeam.membership_id),
+            ],
+          );
+        } else {
+          await this.query(
+            `INSERT INTO user_team_memberships (
+               membership_id, user_id, org_id, bu_id, team_id,
+               membership_type, scope_role, source, idp_mapping_id,
+               created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5,
+               'primary', $6, $7, $8,
+               NOW(), NOW()
+             )`,
+            [
+              crypto.randomUUID(),
+              input.userId,
+              input.orgId,
+              input.buId,
+              input.teamId,
+              scopeRole,
+              source,
+              idpMappingId,
+            ],
+          );
+        }
+
+        await this.query(
+          'UPDATE users SET org_id = $1, bu_id = $2, team_id = $3, updated_at = NOW() WHERE user_id::text = $4',
+          [input.orgId, input.buId, input.teamId, input.userId],
+        );
+      }
+
+      const rowRes = await this.query(
+        `SELECT utm.*, t.name AS team_name, bu.name AS bu_name
+         FROM user_team_memberships utm
+         LEFT JOIN teams t ON t.team_id = utm.team_id
+         LEFT JOIN business_units bu ON bu.bu_id = utm.bu_id
+         WHERE utm.user_id::text = $1 AND utm.team_id = $2`,
+        [input.userId, input.teamId],
+      );
+      return mapUserTeamMembershipRow(rowRes.rows[0]);
+    });
+  }
+
+  public async removeUserSecondaryMembership(
+    userId: string,
+    teamId: string,
+  ): Promise<{ removed: boolean; reason?: 'not_found' | 'cannot_remove_primary' }> {
+    const existingRes = await this.query(
+      'SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id::text = $1 AND team_id = $2',
+      [userId, teamId],
+    );
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      return { removed: false, reason: 'not_found' };
+    }
+    if (String(existing.membership_type) === 'primary') {
+      return { removed: false, reason: 'cannot_remove_primary' };
+    }
+    const res = await this.query('DELETE FROM user_team_memberships WHERE membership_id = $1', [
+      String(existing.membership_id),
+    ]);
+    return { removed: (res.rowCount ?? 0) > 0 };
+  }
+
+  public async syncIdpGroupSecondaryMemberships(
+    userId: string,
+    orgId: string,
+    desired: Array<{
+      buId: string;
+      teamId: string;
+      scopeRole?: UserRole | null;
+      idpMappingId?: string | null;
+    }>,
+  ): Promise<void> {
+    await this.withTransaction(async () => {
+      const user = await this.getUser(userId);
+      if (!user) return;
+      const filtered = desired.filter((d) => d.teamId && d.teamId !== user.teamId);
+      const desiredTeamIds = new Set(filtered.map((d) => d.teamId));
+
+      const existingRes = await this.query(
+        "SELECT membership_id, team_id FROM user_team_memberships WHERE user_id::text = $1 AND membership_type = 'secondary' AND source = 'idp_group'",
+        [userId],
+      );
+      for (const row of existingRes.rows) {
+        if (!desiredTeamIds.has(String(row.team_id))) {
+          await this.query('DELETE FROM user_team_memberships WHERE membership_id = $1', [
+            String(row.membership_id),
+          ]);
+        }
+      }
+
+      for (const item of filtered) {
+        const existingRowRes = await this.query(
+          'SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id::text = $1 AND team_id = $2',
+          [userId, item.teamId],
+        );
+        const existingRow = existingRowRes.rows[0];
+        if (existingRow) {
+          if (String(existingRow.membership_type) === 'primary') continue;
+          await this.query(
+            `UPDATE user_team_memberships
+             SET org_id = $1, bu_id = $2, scope_role = $3, source = 'idp_group', idp_mapping_id = $4, updated_at = NOW()
+             WHERE membership_id = $5`,
+            [
+              orgId,
+              item.buId,
+              item.scopeRole ?? null,
+              item.idpMappingId ?? null,
+              String(existingRow.membership_id),
+            ],
+          );
+        } else {
+          await this.query(
+            `INSERT INTO user_team_memberships (
+               membership_id, user_id, org_id, bu_id, team_id,
+               membership_type, scope_role, source, idp_mapping_id,
+               created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5,
+               'secondary', $6, 'idp_group', $7,
+               NOW(), NOW()
+             )`,
+            [
+              crypto.randomUUID(),
+              userId,
+              orgId,
+              item.buId,
+              item.teamId,
+              item.scopeRole ?? null,
+              item.idpMappingId ?? null,
+            ],
+          );
+        }
+      }
+    });
+  }
+
+  public async getUserOffboardImpact(userId: string): Promise<UserOffboardImpact | null> {
+    const user = await this.getUser(userId);
+    if (!user) return null;
+
+    const [
+      devicesRes,
+      keysRes,
+      patsRes,
+      saRes,
+      topupsRes,
+      managedTeamsRes,
+      managedBusRes,
+      secMemRes,
+      activeOrgAdminsRes,
+    ] = await Promise.all([
+      this.query(
+        'SELECT COUNT(*)::int AS cnt FROM enrolled_devices WHERE user_id::text = $1 AND revoked_at IS NULL',
+        [userId],
+      ),
+      this.query(
+        'SELECT COUNT(*)::int AS cnt FROM issued_keys WHERE user_id::text = $1 AND revoked_at IS NULL AND expires_at > NOW()',
+        [userId],
+      ),
+      this.query(
+        "SELECT COUNT(*)::int AS cnt FROM admin_api_tokens WHERE owner_user_id = $1 AND status = 'active' AND (expires_at IS NULL OR expires_at > NOW())",
+        [userId],
+      ),
+      this.query(
+        "SELECT name FROM service_accounts WHERE owner_user_id = $1 AND status = 'active' ORDER BY name ASC",
+        [userId],
+      ),
+      this.query(
+        "SELECT COUNT(*)::int AS cnt FROM topup_requests WHERE status = 'pending' AND (requester_user_id::text = $1 OR (scope_type = 'user' AND scope_id = $1))",
+        [userId],
+      ),
+      this.query(
+        'SELECT team_id, name FROM teams WHERE LOWER(manager_email) = LOWER($1) AND active = TRUE ORDER BY name ASC',
+        [user.email],
+      ),
+      this.query(
+        'SELECT bu_id, name FROM business_units WHERE LOWER(bu_admin_email) = LOWER($1) AND active = TRUE ORDER BY name ASC',
+        [user.email],
+      ),
+      this.query(
+        "SELECT COUNT(*)::int AS cnt FROM user_team_memberships WHERE user_id::text = $1 AND membership_type = 'secondary'",
+        [userId],
+      ),
+      this.query(
+        "SELECT COUNT(*)::int AS cnt FROM users WHERE status = 'active' AND role = 'org_admin'",
+      ),
+    ]);
+
+    const isLastActiveOrgAdmin =
+      user.status === 'active' &&
+      user.role === 'org_admin' &&
+      Math.round(toNum(activeOrgAdminsRes.rows[0]?.cnt, 0)) <= 1;
+
+    return {
+      userId: user.userId,
+      email: user.email,
+      displayName: user.displayName,
+      status: user.status,
+      activeDevicesCount: Math.round(toNum(devicesRes.rows[0]?.cnt, 0)),
+      activeKeysCount: Math.round(toNum(keysRes.rows[0]?.cnt, 0)),
+      activeAdminTokensCount: Math.round(toNum(patsRes.rows[0]?.cnt, 0)),
+      ownedServiceAccountsCount: saRes.rows.length,
+      ownedServiceAccountNames: saRes.rows.map((r) => String(r.name)),
+      pendingTopupRequestsCount: Math.round(toNum(topupsRes.rows[0]?.cnt, 0)),
+      managedTeams: managedTeamsRes.rows.map((r) => ({
+        teamId: String(r.team_id),
+        name: String(r.name),
+      })),
+      managedBus: managedBusRes.rows.map((r) => ({
+        buId: String(r.bu_id),
+        name: String(r.name),
+      })),
+      secondaryMembershipCount: Math.round(toNum(secMemRes.rows[0]?.cnt, 0)),
+      isLastActiveOrgAdmin,
+    };
+  }
+
+  public async revokeAllAdminApiTokensForUser(userId: string): Promise<number> {
+    const res = await this.query(
+      "UPDATE admin_api_tokens SET status = 'revoked' WHERE owner_user_id = $1 AND status = 'active'",
+      [userId],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  public async cancelPendingTopUpRequestsForUser(
+    userId: string,
+    reason: string,
+  ): Promise<number> {
+    const cleanReason = reason.trim() || 'User offboarded';
+    const res = await this.query(
+      `UPDATE topup_requests
+       SET status = 'rejected',
+           approver_email = 'system:offboarding',
+           decision_note = $1,
+           decided_at = NOW()
+       WHERE status = 'pending'
+         AND (requester_user_id::text = $2 OR (scope_type = 'user' AND scope_id = $2))`,
+      [cleanReason, userId],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  public async invalidatePendingEnrollmentsForUser(
+    userId: string,
+  ): Promise<{ enrollmentsInvalidated: number; ssoCodesInvalidated: number }> {
+    const [enrRes, ssoRes] = await Promise.all([
+      this.query(
+        `UPDATE broker_enrollments
+         SET status = 'expired', exchange_code = NULL
+         WHERE approved_user_id::text = $1 AND status IN ('pending', 'approved') AND consumed_at IS NULL`,
+        [userId],
+      ),
+      this.query(
+        `UPDATE partner_sso_codes
+         SET consumed_at = NOW()
+         WHERE user_id::text = $1 AND consumed_at IS NULL`,
+        [userId],
+      ),
+    ]);
+    return {
+      enrollmentsInvalidated: enrRes.rowCount ?? 0,
+      ssoCodesInvalidated: ssoRes.rowCount ?? 0,
+    };
   }
 
   public async getUserPasswordHashByEmail(email: string): Promise<string | null> {
@@ -4304,6 +5230,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return (res.rowCount ?? 0) > 0;
   }
 
+  public async lockBudgetPolicyScope(scopeType: ScopeType, scopeId: string): Promise<void> {
+    await this.query(
+      'SELECT policy_id FROM budget_policies WHERE scope_type = $1 AND scope_id = $2 FOR UPDATE',
+      [scopeType, scopeId],
+    );
+  }
+
   public async applyTopUpToPolicy(
     scopeType: ScopeType,
     scopeId: string,
@@ -4312,47 +5245,65 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     updatedBy: string,
     requestId?: string,
   ): Promise<BudgetPolicy | null> {
-    const existing = await this.getBudgetPolicy(scopeType, scopeId);
-    if (!existing) return null;
-    const nowMs = Date.now();
+    return this.withTransaction(async () => {
+      const lockedRes = await this.query(
+        'SELECT * FROM budget_policies WHERE scope_type = $1 AND scope_id = $2 FOR UPDATE',
+        [scopeType, scopeId],
+      );
+      const existing = lockedRes.rows[0] ? mapPolicyRow(lockedRes.rows[0]) : null;
+      if (!existing) return null;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
-    const priorGrants: TopUpGrant[] =
-      Array.isArray(existing.activeTopupGrants) && existing.activeTopupGrants.length > 0
-        ? existing.activeTopupGrants.filter((g) => {
-            if (!g || g.amountUsd <= 0) return false;
-            const expMs = Date.parse(g.expiresAt);
-            return Number.isNaN(expMs) || expMs > nowMs;
-          })
-        : computeActiveTopupUsd(existing) > 0 && existing.tempTopupExpiresAt
-          ? [{ amountUsd: computeActiveTopupUsd(existing), expiresAt: existing.tempTopupExpiresAt }]
-          : [];
+      const priorGrants: Array<TopUpGrant & { grantedAt?: string }> =
+        Array.isArray(existing.activeTopupGrants) && existing.activeTopupGrants.length > 0
+          ? existing.activeTopupGrants.filter((g) => {
+              if (!g || g.amountUsd <= 0) return false;
+              const expMs = Date.parse(g.expiresAt);
+              return Number.isNaN(expMs) || expMs > nowMs;
+            })
+          : computeActiveTopupUsd(existing) > 0 && existing.tempTopupExpiresAt
+            ? [
+                {
+                  amountUsd: computeActiveTopupUsd(existing),
+                  expiresAt: existing.tempTopupExpiresAt,
+                  grantedAt: existing.updatedAt,
+                },
+              ]
+            : [];
 
-    const nextGrants: TopUpGrant[] = [
-      ...priorGrants,
-      { ...(requestId ? { requestId } : {}), amountUsd: Number(amountUsd.toFixed(4)), expiresAt },
-    ];
-    const nextTopup = Number(
-      nextGrants.reduce((sum, g) => sum + g.amountUsd, 0).toFixed(4),
-    );
-    const nextExpiry = nextGrants.reduce(
-      (maxIso, g) => (Date.parse(g.expiresAt) > Date.parse(maxIso) ? g.expiresAt : maxIso),
-      expiresAt,
-    );
+      const nextGrants: Array<TopUpGrant & { grantedAt?: string }> = [
+        ...priorGrants,
+        {
+          ...(requestId ? { requestId } : {}),
+          amountUsd: Number(amountUsd.toFixed(4)),
+          expiresAt,
+          grantedAt: nowIso,
+        },
+      ];
+      const nextTopup = Number(
+        nextGrants.reduce((sum, g) => sum + g.amountUsd, 0).toFixed(4),
+      );
+      const nextExpiry = nextGrants.reduce(
+        (maxIso, g) => (Date.parse(g.expiresAt) > Date.parse(maxIso) ? g.expiresAt : maxIso),
+        expiresAt,
+      );
 
-    return this.upsertBudgetPolicy(scopeType, scopeId, {
-      monthlyUsdLimit: existing.monthlyUsdLimit,
-      monthlyUncapped: existing.monthlyUncapped,
-      dailyUsdLimit: existing.dailyUsdLimit,
-      alertPct1: existing.alertPct1,
-      alertPct2: existing.alertPct2,
-      downgradePct: existing.downgradePct,
-      hardStopPct: existing.hardStopPct,
-      downgradeMap: existing.downgradeMap,
-      tempTopupUsd: nextTopup,
-      tempTopupExpiresAt: nextExpiry,
-      activeTopupGrants: nextGrants,
-      resetTimezone: existing.resetTimezone,
-      updatedBy,
+      return this.upsertBudgetPolicy(scopeType, scopeId, {
+        monthlyUsdLimit: existing.monthlyUsdLimit,
+        monthlyUncapped: existing.monthlyUncapped,
+        dailyUsdLimit: existing.dailyUsdLimit,
+        alertPct1: existing.alertPct1,
+        alertPct2: existing.alertPct2,
+        downgradePct: existing.downgradePct,
+        hardStopPct: existing.hardStopPct,
+        downgradeMap: existing.downgradeMap,
+        tempTopupUsd: nextTopup,
+        tempTopupExpiresAt: nextExpiry,
+        activeTopupGrants: nextGrants,
+        resetTimezone: existing.resetTimezone,
+        updatedBy,
+      });
     });
   }
 

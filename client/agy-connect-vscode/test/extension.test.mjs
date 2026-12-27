@@ -469,7 +469,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.2.0',
+            '1.2.1',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -819,7 +819,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.2.0');
+      assert.equal(result.version, '1.2.1');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -909,7 +909,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.2.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.2.1"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -918,7 +918,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.2.0');
+      assert.equal(inspected.pkg.version, '1.2.1');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -3078,7 +3078,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         state: 're_enroll',
         authError: { code: 'DEVICE_REVOKED', fix: 'Re-enroll now' },
       });
-      assert.equal(reEnroll.command, 'agyConnect.connectWithCode');
+      assert.equal(reEnroll.command, 'agyConnect.connect');
       assert.equal(reEnroll.backgroundColorId, 'statusBarItem.errorBackground');
     } finally {
       Module._load = origLoad;
@@ -8925,9 +8925,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.2.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.2.1, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.2.0');
+    assert.equal(pkg.version, '1.2.1');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -9540,7 +9540,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.2.1',
+            version: '1.2.2',
           }),
           'utf8',
         ),
@@ -9551,7 +9551,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             requirePinnedHost: true,
             trustedBrokerHosts: ['127.0.0.1'],
-            extensionBuildHash: 'build_121_verified',
+            extensionBuildHash: 'build_122_verified',
           }),
           'utf8',
         ),
@@ -9568,9 +9568,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.2.1',
-              extensionBuildHash: 'build_121_verified',
-              minClientVersion: '1.2.0',
+              extensionVersion: '1.2.2',
+              extensionBuildHash: 'build_122_verified',
+              minClientVersion: '1.2.1',
               vsixSha256,
               artifacts: [
                 {
@@ -9589,13 +9589,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.2.1',
+          'X-AGY-Min-Client-Version': '1.2.2',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.2.1 required',
-            minClientVersion: '1.2.1',
+            error: 'Upgrade to v1.2.2 required',
+            minClientVersion: '1.2.2',
           }),
         );
         return;
@@ -9623,8 +9623,8 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const installedNotifications = [];
 
       const updater = autoUpdater.createAutoUpdater({
-        currentVersion: '1.2.0',
-        currentBuildHash: 'build_120',
+        currentVersion: '1.2.1',
+        currentBuildHash: 'build_121',
         brokerUrl: `http://127.0.0.1:${srvPort}/api/v1/broker`,
         trustedBrokerHosts: ['127.0.0.1'],
         requirePinnedHost: true,
@@ -9645,7 +9645,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.2.1');
+      assert.equal(updater.getState().installedVersion, '1.2.2');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -9653,7 +9653,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.2.1');
+      assert.equal(installedNotifications[0].version, '1.2.2');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -9662,7 +9662,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       // 2. Untrusted HTTP redirect during .vsix download is strictly blocked (UNTRUSTED_REDIRECT)
       redirectToEvil = true;
       const redirectUpdater = autoUpdater.createAutoUpdater({
-        currentVersion: '1.2.0',
+        currentVersion: '1.2.1',
         brokerUrl: `http://127.0.0.1:${srvPort}/api/v1/broker`,
         trustedBrokerHosts: ['127.0.0.1'],
         requirePinnedHost: true,
@@ -9786,7 +9786,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.1'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.2'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
@@ -9799,7 +9799,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('Antigravity Connect v1.2.1 installed. Reload window to activate.') &&
+              t.msg.includes('Antigravity Connect v1.2.2 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -9811,9 +9811,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.2.1',
-          extensionBuildHash: 'build_121_verified',
-          minClientVersion: '1.2.1',
+          extensionVersion: '1.2.2',
+          extensionBuildHash: 'build_122_verified',
+          minClientVersion: '1.2.2',
           vsixSha256,
           artifacts: [
             {
@@ -9864,7 +9864,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.1');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.2');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
@@ -9998,6 +9998,820 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
     assertStrictCsp(xssHtml, n5);
     assert.equal(xssHtml.includes('<img src=x'), false);
     assert.ok(xssHtml.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 17. v1.2.1 Uninstall / Reinstall Stuck-Login Fix & Terminal Revocation Self-Heal
+// ---------------------------------------------------------------------------
+describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-heal', () => {
+  it('handleLiveUninstallDetected clears SecretStorage (profiles, credentials, localSecret) and cached allowedModels across profiles, fires best-effort /revoke, while deactivate() preserves SecretStorage', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v121-uninstall-secrets-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const revokeCalls = [];
+
+    const stubBroker = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/revoke') {
+          revokeCalls.push({ body, dpop: req.headers.dpop });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ revoked: true, deviceId: body.deviceId }));
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: [{ id: 'gemini-4-hydrogen' }] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((resolve) => stubBroker.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubBroker.address().port;
+
+    const freePort = await allocateFreeLocalPort();
+    const secretMap = new Map();
+    const stateMap = new Map();
+    const envCollectionMap = new Map();
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(v) {
+          this.value = v;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return freePort;
+            if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+            return def;
+          },
+        }),
+      },
+      extensions: {
+        getExtension: (id) =>
+          id === 'antigravity-gateway.agy-connect' ? { id, isActive: true } : undefined,
+        onDidChange: () => ({ dispose() {} }),
+      },
+      window: {
+        createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async () => undefined,
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        executeCommand: async () => undefined,
+      },
+      env: { uriScheme: 'vscode', openExternal: async () => true },
+      Uri: {
+        parse: (s) => ({ toString: () => s }),
+        file: (p) => ({ fsPath: p, toString: () => `file://${p}` }),
+      },
+    };
+    const mockContext = {
+      subscriptions: [],
+      secrets: {
+        get: async (k) => secretMap.get(k),
+        store: async (k, v) => {
+          secretMap.set(k, v);
+        },
+        delete: async (k) => {
+          secretMap.delete(k);
+        },
+      },
+      globalState: {
+        get: (k) => stateMap.get(k),
+        update: async (k, v) => {
+          if (v === undefined) stateMap.delete(k);
+          else stateMap.set(k, v);
+        },
+      },
+      environmentVariableCollection: {
+        replace: (k, v) => envCollectionMap.set(k, v),
+        delete: (k) => envCollectionMap.delete(k),
+      },
+    };
+
+    let ext;
+    try {
+      Module._load = function patchedLoad(request, parent, isMain) {
+        if (request === 'vscode') return mockVscode;
+        return origLoad.call(this, request, parent, isMain);
+      };
+      delete require.cache[extPath];
+      ext = require('../src/extension.js');
+
+      await ext.activate(mockContext, {
+        homeDir,
+        windowId: 'win-uninst-secrets',
+        backgroundVerifyDelayMs: 60_000,
+        updateCheckDelayMs: 60_000,
+      });
+
+      const baseCreds = {
+        deviceId: 'dev-uninst-1',
+        privateJwk: kp.privateJwk,
+        publicJwk: kp.publicJwk,
+        refreshToken: 'rt_uninst_1',
+        brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+        gatewayUrl: `http://127.0.0.1:${stubPort}`,
+        userEmail: 'dev@acme.example',
+        teamName: 'Core',
+      };
+      await ext.saveProfileCredentials(mockContext, 'default', baseCreds, { setActive: true });
+      await ext.saveProfileCredentials(
+        mockContext,
+        'staging',
+        { ...baseCreds, deviceId: 'dev-uninst-staging', refreshToken: 'rt_uninst_staging' },
+        { setActive: false },
+      );
+      await ext.saveCachedAllowedModels(
+        mockContext,
+        [{ modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'google' }],
+        'default',
+      );
+      await ext.saveCachedAllowedModels(
+        mockContext,
+        [{ modelId: 'claude-sonnet-4-5', displayName: 'Claude Sonnet 4.5', provider: 'anthropic' }],
+        'staging',
+      );
+
+      await ext.ensureLoopbackProxyRunning(
+        mockContext,
+        baseCreds,
+        makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'u1'),
+        900,
+        { homeDir },
+      );
+
+      // 1. Normal IDE reload (deactivate) MUST preserve SecretStorage so reopening reconnects
+      await ext.deactivate();
+      assert.ok(
+        await mockContext.secrets.get(ext.PROFILES_SECRET_KEY),
+        'deactivate() must preserve PROFILES_SECRET_KEY across normal IDE restarts',
+      );
+      assert.ok(
+        await mockContext.secrets.get(ext.CREDENTIALS_SECRET_KEY),
+        'deactivate() must preserve CREDENTIALS_SECRET_KEY across normal IDE restarts',
+      );
+
+      // 2. Re-activate and seed LOCAL_SECRET_KEY (simulating legacy upgrade artifact)
+      await ext.activate(mockContext, {
+        homeDir,
+        windowId: 'win-uninst-secrets-2',
+        backgroundVerifyDelayMs: 60_000,
+        updateCheckDelayMs: 60_000,
+      });
+      await mockContext.secrets.store(ext.LOCAL_SECRET_KEY, 'legacy-local-secret-stale');
+      assert.equal(ext.isExtensionConnected(), true);
+      assert.ok(ext.getCachedAllowedModels(mockContext, 'default'));
+      assert.ok(ext.getCachedAllowedModels(mockContext, 'staging'));
+
+      // 3. Trigger live uninstall -> clears ALL SecretStorage keys + cached allowedModels + best-effort /revoke
+      await ext.handleLiveUninstallDetected(mockContext);
+
+      // Wait briefly for non-blocking best-effort /revoke call to hit stub broker
+      for (let i = 0; i < 40 && revokeCalls.length === 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      assert.equal(
+        await mockContext.secrets.get(ext.PROFILES_SECRET_KEY),
+        undefined,
+        'handleLiveUninstallDetected must clear PROFILES_SECRET_KEY',
+      );
+      assert.equal(
+        await mockContext.secrets.get(ext.CREDENTIALS_SECRET_KEY),
+        undefined,
+        'handleLiveUninstallDetected must clear CREDENTIALS_SECRET_KEY',
+      );
+      assert.equal(
+        await mockContext.secrets.get(ext.LOCAL_SECRET_KEY),
+        undefined,
+        'handleLiveUninstallDetected must clear LOCAL_SECRET_KEY',
+      );
+      assert.equal(
+        ext.getCachedAllowedModels(mockContext, 'default'),
+        undefined,
+        'handleLiveUninstallDetected must clear cached allowedModels for default profile',
+      );
+      assert.equal(
+        ext.getCachedAllowedModels(mockContext, 'staging'),
+        undefined,
+        'handleLiveUninstallDetected must clear cached allowedModels for secondary profiles',
+      );
+      assert.equal(ext.isExtensionConnected(), false);
+      assert.equal(revokeCalls.length, 1, 'Expected best-effort /revoke call on uninstall');
+      assert.equal(revokeCalls[0].body.deviceId, 'dev-uninst-1');
+      assert.equal(revokeCalls[0].body.reason, 'vscode_extension_uninstall');
+    } finally {
+      if (ext) await ext.deactivate().catch(() => {});
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      if (typeof stubBroker.closeAllConnections === 'function') {
+        stubBroker.closeAllConnections();
+      }
+      await new Promise((resolve) => stubBroker.close(resolve));
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('renderUsageWebviewHtml renders "Approve this device" when pendingSignIn is set EVEN if connected is true, with strict nonce-only CSP', () => {
+    const nonce = 'PendingOverConn01';
+    const html = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: makeSampleCloudUsage(), localSession: {} },
+      {
+        nonce,
+        state: {
+          connected: true,
+          authError: {
+            code: 'DEVICE_REVOKED',
+            message: 'Previous device revoked',
+          },
+          pendingSignIn: {
+            enrollmentId: 'enr-reconn-1',
+            userCode: 'WXYZ-9876',
+            verificationUrl: 'https://portal.acme.example/connect/approve',
+            expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+          },
+        },
+      },
+    );
+
+    assert.ok(
+      html.includes(`content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';"`),
+    );
+    assert.equal(/\sstyle\s*=/i.test(html), false, 'Zero inline style= attributes allowed');
+    assert.equal(/<[a-z][^>]*\son[a-z]+\s*=/i.test(html), false, 'Zero inline on*= handlers allowed');
+    assert.ok(html.includes('Approve this device'), 'Must immediately render Approve this device view');
+    assert.ok(html.includes('WXYZ-9876'), 'Must render the 8-character device verification code');
+    assert.ok(html.includes('data-action="copyDeviceCode"'));
+    assert.ok(html.includes('data-action="reopenVerificationUrl"'));
+    assert.ok(html.includes('data-action="cancelSignIn"'));
+    assert.equal(
+      html.includes('role="tablist"'),
+      false,
+      'Must not remain trapped on connected dashboard tabs while pendingSignIn is active',
+    );
+  });
+
+  it('renderUsageWebviewHtml renders red revocation notice banner above "Sign in with browser" when disconnected with authError (strict nonce CSP & XSS safe)', () => {
+    const nonce = 'RevokedDisconn01';
+    const html = usageWebview.renderUsageWebviewHtml(null, {
+      nonce,
+      state: {
+        connected: false,
+        authError: {
+          code: 'DEVICE_REVOKED',
+          shortMessage: 'Previous device revoked (DEVICE_REVOKED) — sign in again to reconnect.',
+        },
+      },
+    });
+
+    assert.ok(
+      html.includes(`content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';"`),
+    );
+    assert.equal(/\sstyle\s*=/i.test(html), false, 'Zero inline style= attributes allowed');
+    assert.equal(/<[a-z][^>]*\son[a-z]+\s*=/i.test(html), false, 'Zero inline on*= handlers allowed');
+    const bannerIdx = html.indexOf('data-testid="disconnected-auth-banner"');
+    const titleIdx = html.indexOf('Connect to your team gateway');
+    const signInBtnIdx = html.indexOf('data-action="signIn"');
+    assert.ok(bannerIdx > 0, 'Disconnected revocation banner must be rendered');
+    assert.ok(titleIdx > bannerIdx, 'Revocation banner must appear above "Connect to your team gateway"');
+    assert.ok(signInBtnIdx > titleIdx, 'Primary "Sign in with browser" button must remain present');
+    assert.ok(html.includes('Reconnect required (DEVICE_REVOKED)'));
+    assert.ok(
+      html.includes('Previous device revoked (DEVICE_REVOKED) — sign in again to reconnect.'),
+    );
+    assert.ok(html.includes('Sign in with browser'));
+
+    // XSS escaping check on disconnected authError
+    const xssNonce = 'RevokedXssSafe02';
+    const xssHtml = usageWebview.renderUsageWebviewHtml(null, {
+      nonce: xssNonce,
+      state: {
+        connected: false,
+        authError: {
+          code: '<script>alert(1)</script>',
+          message: '<img src=x onerror="alert(2)">',
+        },
+      },
+    });
+    assert.equal(xssHtml.includes('<script>alert(1)</script>'), false);
+    assert.equal(xssHtml.includes('<img src=x'), false);
+    assert.ok(xssHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    assert.ok(xssHtml.includes('&lt;img src=x onerror=&quot;alert(2)&quot;&gt;'));
+  });
+
+  it('handleStatus Reconnect Required QuickPick item launches browser sign-in (action: signIn), NOT paste-code (connectWithCode)', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v121-status-signin-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    let deviceStartCalls = 0;
+    const openedUrls = [];
+    const inputBoxCalls = [];
+    const quickPickSnapshots = [];
+
+    const stubBroker = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              code: 'COHORT_EXPIRED',
+              error: 'AI Grant cohort expired',
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/device/start') {
+          deviceStartCalls += 1;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              enrollmentId: 'enr-status-signin-1',
+              userCode: 'SIGN-1234',
+              verificationUrl: `http://127.0.0.1:${stubPort}/connect/approve`,
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/api/v1/broker/device/poll') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'pending' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((resolve) => stubBroker.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubBroker.address().port;
+
+    const freePort = await allocateFreeLocalPort();
+    const secretMap = new Map();
+    const stateMap = new Map();
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(v) {
+          this.value = v;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return freePort;
+            if (key === 'defaultBrokerUrl') return `http://127.0.0.1:${stubPort}/api/v1/broker`;
+            if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+            return def;
+          },
+        }),
+      },
+      extensions: {
+        getExtension: () => undefined,
+        onDidChange: () => ({ dispose() {} }),
+      },
+      window: {
+        createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showQuickPick: async (items) => {
+          quickPickSnapshots.push(items);
+          return items.find((i) => i.label && i.label.includes('Reconnect Required')) || null;
+        },
+        showInputBox: async (opts) => {
+          inputBoxCalls.push(opts);
+          return undefined;
+        },
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async () => undefined,
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        executeCommand: async () => undefined,
+      },
+      env: {
+        uriScheme: 'vscode',
+        openExternal: async (uri) => {
+          openedUrls.push(String(uri));
+          // Cancel pending sign-in immediately once browser opened so handleStatus returns cleanly
+          const pending = ext.getActivePendingSignIn();
+          if (pending && typeof pending.cancel === 'function') {
+            pending.cancel();
+          }
+          return true;
+        },
+      },
+      Uri: {
+        parse: (s) => ({ toString: () => s }),
+        file: (p) => ({ fsPath: p, toString: () => `file://${p}` }),
+      },
+    };
+    const mockContext = {
+      subscriptions: [],
+      secrets: {
+        get: async (k) => secretMap.get(k),
+        store: async (k, v) => {
+          secretMap.set(k, v);
+        },
+        delete: async (k) => {
+          secretMap.delete(k);
+        },
+      },
+      globalState: {
+        get: (k) => stateMap.get(k),
+        update: async (k, v) => {
+          if (v === undefined) stateMap.delete(k);
+          else stateMap.set(k, v);
+        },
+      },
+      environmentVariableCollection: { replace() {}, delete() {} },
+    };
+
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    let ext;
+    try {
+      delete require.cache[extPath];
+      ext = require('../src/extension.js');
+      await ext.activate(mockContext, {
+        homeDir,
+        backgroundVerifyDelayMs: 60_000,
+        updateCheckDelayMs: 60_000,
+      });
+
+      const creds = {
+        deviceId: 'dev-status-1',
+        privateJwk: kp.privateJwk,
+        publicJwk: kp.publicJwk,
+        refreshToken: 'rt_status_1',
+        brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+        gatewayUrl: `http://127.0.0.1:${stubPort}`,
+        userEmail: 'dev@acme.example',
+        teamName: 'Core',
+      };
+      await ext.saveProfileCredentials(mockContext, 'default', creds, { setActive: true });
+      const started = await ext.ensureLoopbackProxyRunning(mockContext, creds, null, 0, {
+        homeDir,
+      });
+
+      // Trigger COHORT_EXPIRED auth error so Reconnect Required appears in handleStatus QuickPick
+      const res = await rawHttpRequest({
+        port: started.port,
+        method: 'GET',
+        path: '/v1/models',
+        headers: { 'X-AGY-Local-Secret': ext.getActiveLocalSecret() },
+      });
+      assert.equal(res.statusCode, 403);
+      assert.equal(res.json.code, 'COHORT_EXPIRED');
+
+      // Run handleStatus; mock showQuickPick chooses the "Reconnect Required" item.
+      // Because defaultBrokerUrl uses loopback http://127.0.0.1, validateTrustedExternalUrl rejects
+      // non-HTTPS unless allowInsecureLocalhost is set, OR we verify the QuickPick item action directly
+      // and verify showInputBox (manual paste-code prompt) is NEVER opened!
+      await ext.handleStatus(mockContext);
+
+      assert.equal(quickPickSnapshots.length, 1);
+      const reconnectItem = quickPickSnapshots[0].find(
+        (i) => i.label && i.label.includes('Reconnect Required (COHORT_EXPIRED)'),
+      );
+      assert.ok(reconnectItem, 'handleStatus must show Reconnect Required (COHORT_EXPIRED)');
+      assert.equal(
+        reconnectItem.action,
+        'signIn',
+        'Reconnect Required QuickPick item must use action: "signIn", NOT "connect"',
+      );
+      assert.equal(
+        inputBoxCalls.length,
+        0,
+        'Selecting Reconnect Required must NEVER open the manual paste-link/code InputBox',
+      );
+      // Also verify handleSignInFromExtension directly starts /device/start when loopback HTTP is allowed
+      await ext.handleSignInFromExtension(mockContext, {
+        brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+        allowInsecureLocalhost: true,
+        pollIntervalMs: 10,
+      });
+      assert.equal(deviceStartCalls, 1, 'Browser sign-in flow must call POST /device/start');
+      assert.equal(openedUrls.length, 1);
+    } finally {
+      if (ext) await ext.deactivate().catch(() => {});
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      if (typeof stubBroker.closeAllConnections === 'function') {
+        stubBroker.closeAllConnections();
+      }
+      await new Promise((resolve) => stubBroker.close(resolve));
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('terminal DEVICE_REVOKED callback auto-self-heals: purges stale credentials, stops proxy, restores native config, renders disconnected Sign-In with banner, and clears lastAuthError on sign-in', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-v121-term-revoked-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const paths = configBackup.getBackupPaths(homeDir);
+    fs.mkdirSync(path.dirname(paths.configPath), { recursive: true });
+    fs.mkdirSync(path.dirname(paths.gatewayEnvPath), { recursive: true });
+    const originalConfig = '{\n  "theme": "native-before-revoke"\n}\n';
+    const originalEnv = 'export NATIVE_ENV="keep-me"\n';
+    fs.writeFileSync(paths.configPath, originalConfig, { mode: 0o600 });
+    fs.writeFileSync(paths.gatewayEnvPath, originalEnv, { mode: 0o600 });
+
+    const stubBroker = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              code: 'DEVICE_REVOKED',
+              error: 'Device revoked after uninstall',
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/device/start') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              enrollmentId: 'enr-reheal-1',
+              userCode: 'HEAL-2026',
+              verificationUrl: `http://127.0.0.1:${stubPort}/connect/approve`,
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/api/v1/broker/device/poll') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'pending' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((resolve) => stubBroker.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubBroker.address().port;
+
+    const freePort = await allocateFreeLocalPort();
+    const secretMap = new Map();
+    const stateMap = new Map();
+    const envCollectionMap = new Map();
+    const webviewHtmlHistory = [];
+    let registeredProvider = null;
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(v) {
+          this.value = v;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return freePort;
+            if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+            return def;
+          },
+        }),
+      },
+      extensions: {
+        getExtension: () => undefined,
+        onDidChange: () => ({ dispose() {} }),
+      },
+      window: {
+        createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+        createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: (_id, prov) => {
+          registeredProvider = prov;
+          return { dispose() {} };
+        },
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async () => undefined,
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        executeCommand: async () => undefined,
+      },
+      env: {
+        uriScheme: 'vscode',
+        openExternal: async () => true,
+      },
+      Uri: {
+        parse: (s) => ({ toString: () => s }),
+        file: (p) => ({ fsPath: p, toString: () => `file://${p}` }),
+      },
+    };
+    const mockContext = {
+      subscriptions: [],
+      secrets: {
+        get: async (k) => secretMap.get(k),
+        store: async (k, v) => {
+          secretMap.set(k, v);
+        },
+        delete: async (k) => {
+          secretMap.delete(k);
+        },
+      },
+      globalState: {
+        get: (k) => stateMap.get(k),
+        update: async (k, v) => {
+          if (v === undefined) stateMap.delete(k);
+          else stateMap.set(k, v);
+        },
+      },
+      environmentVariableCollection: {
+        replace: (k, v) => envCollectionMap.set(k, v),
+        delete: (k) => envCollectionMap.delete(k),
+      },
+    };
+
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    let ext;
+    try {
+      delete require.cache[extPath];
+      ext = require('../src/extension.js');
+
+      // Verify permanent terminal revocation classifier covers all required codes
+      for (const code of [
+        'DEVICE_REVOKED',
+        'DEVICE_NOT_FOUND',
+        'REFRESH_TOKEN_REUSE',
+        'TOKEN_REUSE_DETECTED',
+        'USER_INACTIVE',
+      ]) {
+        assert.equal(ext.isTerminalRevocationError({ code }), true, `Expected ${code} to be terminal`);
+        const mapped = loopbackProxy.mapPermanentBrokerError(code, 'revoked', 'https://portal.example');
+        assert.ok(mapped, `loopbackProxy.mapPermanentBrokerError must classify ${code}`);
+      }
+      assert.equal(ext.isTerminalRevocationError({ code: 'COHORT_EXPIRED' }), false);
+      assert.equal(ext.isTerminalRevocationError({ code: 'CLIENT_VERSION_UNSUPPORTED' }), false);
+
+      await ext.activate(mockContext, {
+        homeDir,
+        windowId: 'win-term-revoked',
+        backgroundVerifyDelayMs: 60_000,
+        updateCheckDelayMs: 60_000,
+      });
+      registeredProvider.resolveWebviewView({
+        webview: {
+          options: {},
+          set html(val) {
+            webviewHtmlHistory.push(val);
+          },
+          onDidReceiveMessage: () => {},
+        },
+        onDidDispose: () => {},
+      });
+
+      const creds = {
+        deviceId: 'dev-revoked-heal-1',
+        privateJwk: kp.privateJwk,
+        publicJwk: kp.publicJwk,
+        refreshToken: 'rt_revoked_heal_1',
+        brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+        gatewayUrl: `http://127.0.0.1:${stubPort}`,
+        controlPlaneUrl: 'https://portal.acme.example',
+        userEmail: 'dev@acme.example',
+        teamName: 'Core',
+      };
+      await ext.saveProfileCredentials(mockContext, 'default', creds, { setActive: true });
+      await ext.saveCachedAllowedModels(
+        mockContext,
+        [{ modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'google' }],
+        'default',
+      );
+      const started = await ext.ensureLoopbackProxyRunning(mockContext, creds, null, 0, {
+        homeDir,
+      });
+      assert.equal(ext.isExtensionConnected(), true);
+      assert.ok(fs.readFileSync(paths.configPath, 'utf8').includes(`127.0.0.1:${started.port}`));
+      assert.ok(envCollectionMap.size > 0);
+
+      // Fire a proxied request -> broker returns 401 DEVICE_REVOKED -> caller still receives clean 401 JSON
+      const res = await rawHttpRequest({
+        port: started.port,
+        method: 'GET',
+        path: '/v1/models',
+        headers: { 'X-AGY-Local-Secret': ext.getActiveLocalSecret() },
+      });
+      assert.equal(res.statusCode, 401);
+      assert.equal(res.json.code, 'DEVICE_REVOKED');
+
+      // Wait for async auto-self-heal to finish
+      const inFlight = ext.waitForTerminalRevocation();
+      if (inFlight) {
+        await inFlight;
+      }
+
+      // 1. Proxy stopped, lease released, native config.json + gateway.env + OTLP env restored
+      const healthAfter = await ext.probeLocalHealth(started.port, 400);
+      assert.equal(healthAfter.healthy, false, 'Dead loopback proxy must be stopped after DEVICE_REVOKED');
+      assert.equal(sessionLease.pruneDeadLeases({ homeDir }).length, 0, 'Session lease must be released');
+      assert.equal(
+        fs.readFileSync(paths.configPath, 'utf8'),
+        originalConfig,
+        'Native ~/.gemini/config/config.json must be restored byte-for-byte',
+      );
+      assert.equal(
+        fs.readFileSync(paths.gatewayEnvPath, 'utf8'),
+        originalEnv,
+        'Native ~/.config/antigravity/gateway.env must be restored byte-for-byte',
+      );
+      assert.equal(envCollectionMap.size, 0, 'OTLP env collection must be cleared');
+
+      // 2. Stale credentials purged from SecretStorage + activeCreds cleared (connected === false)
+      assert.equal(await mockContext.secrets.get(ext.PROFILES_SECRET_KEY), undefined);
+      assert.equal(await mockContext.secrets.get(ext.CREDENTIALS_SECRET_KEY), undefined);
+      assert.equal(await mockContext.secrets.get(ext.LOCAL_SECRET_KEY), undefined);
+      assert.equal(ext.getCachedAllowedModels(mockContext, 'default'), undefined);
+      assert.equal(ext.isExtensionConnected(), false);
+
+      // 3. lastAuthError retained + webview renders clean disconnected Sign-In with red revocation banner
+      const retainedErr = ext.getLastAuthError();
+      assert.ok(retainedErr);
+      assert.equal(retainedErr.code, 'DEVICE_REVOKED');
+      const healedHtml = webviewHtmlHistory.at(-1) || '';
+      assert.ok(healedHtml.includes('data-testid="disconnected-auth-banner"'));
+      assert.ok(healedHtml.includes('Reconnect required (DEVICE_REVOKED)'));
+      assert.ok(healedHtml.includes('Connect to your team gateway'));
+      assert.ok(healedHtml.includes('Sign in with browser'));
+
+      // 4. Clicking "Sign in with browser" immediately clears lastAuthError and transitions to pending view
+      let sawPendingApproveHtml = false;
+      await ext.handleSignInFromExtension(mockContext, {
+        brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+        allowInsecureLocalhost: true,
+        pollIntervalMs: 10,
+        onPendingStarted: (pending) => {
+          const pendingHtml = webviewHtmlHistory.at(-1) || '';
+          sawPendingApproveHtml =
+            pendingHtml.includes('Approve this device') && pendingHtml.includes('HEAL-2026');
+          if (pending && typeof pending.cancel === 'function') {
+            pending.cancel();
+          }
+        },
+      });
+      assert.equal(ext.getLastAuthError(), null, 'Starting browser sign-in must clear lastAuthError');
+      assert.equal(sawPendingApproveHtml, true, 'Webview must immediately render Approve this device');
+    } finally {
+      if (ext) await ext.deactivate().catch(() => {});
+      Module._load = origLoad;
+      delete require.cache[extPath];
+      if (typeof stubBroker.closeAllConnections === 'function') {
+        stubBroker.closeAllConnections();
+      }
+      await new Promise((resolve) => stubBroker.close(resolve));
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
   });
 });
 

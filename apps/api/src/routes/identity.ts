@@ -45,6 +45,7 @@ import {
   markExplicitRoleManagementMode,
   resolveEffectiveRoleManagementMode,
 } from '../services/multiIdpUserResolver.js';
+import { offboardUserLifecycle } from '../services/offboardingLifecycle.js';
 import {
   getAuthenticatedUser,
   getIapIdentity,
@@ -1767,78 +1768,55 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         });
       }
 
-      const revokedAt = new Date().toISOString();
-      const revokedKeys = await services.repo.revokeAllUserKeys(
-        user.userId,
-        input.reason,
-        revokedAt,
-      );
-      const revokedDevices = await services.repo.revokeAllDevicesForUser(
-        user.userId,
-        input.reason,
-        revokedAt,
-      );
-
-      // ACC-01: Mark statusSource='admin' so IdP sync never reactivates an admin-suspended account
-      const updatedUser = await services.repo.updateUser(user.userId, {
-        status: nextStatus,
+      const lifecycle = await offboardUserLifecycle({
+        repo: services.repo,
+        budgetEngine: services.budgetEngine,
+        litellmClient: services.litellmClient,
+        user,
+        targetStatus: nextStatus,
         statusSource: 'admin',
+        reason: input.reason,
+        logger: req.log,
       });
-      await services.repo.bumpUserSessionVersion(user.userId);
-      await services.budgetEngine.revokeUserInRedis(
-        user.userId,
-        revokedDevices.map((d) => d.deviceId),
-      );
-      if (updatedUser) {
-        await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
-      }
+      const partialFailure = lifecycle.litellmDeleteErrors.length > 0;
 
-      let firstDeleteError: unknown = null;
-      try {
-        for (const key of revokedKeys) {
-          try {
-            await services.litellmClient.deleteKey(key.litellmKeyHash);
-          } catch (err) {
-            if (!firstDeleteError) firstDeleteError = err;
-          }
-        }
-      } finally {
-        await recordAdminAudit(services, req, {
-          action: input.offboard ? 'user.offboard' : 'user.suspend',
-          targetType: 'user',
-          targetId: user.userId,
-          summary: firstDeleteError
-            ? `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} ${revokedKeys.length === 1 ? 'key' : 'keys'} and ${revokedDevices.length} ${revokedDevices.length === 1 ? 'device' : 'devices'} (${input.reason}; partial failure during gateway key deletion)`
-            : `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} ${revokedKeys.length === 1 ? 'key' : 'keys'} and ${revokedDevices.length} ${revokedDevices.length === 1 ? 'device' : 'devices'} (${input.reason})`,
-          before: { status: user.status, statusSource: user.statusSource ?? 'idp' },
-          after: {
-            status: updatedUser?.status ?? nextStatus,
-            statusSource: 'admin',
-            revokedKeysCount: revokedKeys.length,
-            revokedDevicesCount: revokedDevices.length,
-            reason: input.reason,
-            ...(firstDeleteError
-              ? {
-                  partialFailure: true,
-                  litellmDeleteError:
-                    firstDeleteError instanceof Error
-                      ? firstDeleteError.message
-                      : String(firstDeleteError),
-                }
-              : {}),
-          },
-        });
-      }
-      if (firstDeleteError) {
-        throw firstDeleteError;
-      }
+      await recordAdminAudit(services, req, {
+        action: input.offboard ? 'user.offboard' : 'user.suspend',
+        targetType: 'user',
+        targetId: user.userId,
+        buId: user.buId,
+        summary: partialFailure
+          ? `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${lifecycle.revokedKeysCount} ${lifecycle.revokedKeysCount === 1 ? 'key' : 'keys'}, ${lifecycle.revokedDevicesCount} ${lifecycle.revokedDevicesCount === 1 ? 'device' : 'devices'}, ${lifecycle.revokedAdminTokensCount} PAT(s), and canceled ${lifecycle.canceledTopupRequestsCount} pending top-up(s) (${input.reason}; partial failure during gateway key deletion)`
+          : `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${lifecycle.revokedKeysCount} ${lifecycle.revokedKeysCount === 1 ? 'key' : 'keys'}, ${lifecycle.revokedDevicesCount} ${lifecycle.revokedDevicesCount === 1 ? 'device' : 'devices'}, ${lifecycle.revokedAdminTokensCount} PAT(s), and canceled ${lifecycle.canceledTopupRequestsCount} pending top-up(s) (${input.reason})`,
+        before: { status: user.status, statusSource: user.statusSource ?? 'idp' },
+        after: {
+          status: lifecycle.user.status,
+          statusSource: 'admin',
+          offboardedAt: lifecycle.offboardedAt,
+          revokedKeysCount: lifecycle.revokedKeysCount,
+          revokedDevicesCount: lifecycle.revokedDevicesCount,
+          revokedAdminTokensCount: lifecycle.revokedAdminTokensCount,
+          canceledTopupRequestsCount: lifecycle.canceledTopupRequestsCount,
+          reason: input.reason,
+          ...(partialFailure
+            ? {
+                partialFailure: true,
+                litellmDeleteError: lifecycle.litellmDeleteErrors.join('; '),
+              }
+            : {}),
+        },
+      });
 
       const response: RevokeUserResponse = {
         userId: user.userId,
         email: user.email,
-        status: updatedUser?.status ?? nextStatus,
-        revokedKeysCount: revokedKeys.length,
-        revokedAt,
+        status: lifecycle.user.status,
+        revokedKeysCount: lifecycle.revokedKeysCount,
+        revokedDevicesCount: lifecycle.revokedDevicesCount,
+        revokedAdminTokensCount: lifecycle.revokedAdminTokensCount,
+        canceledTopupRequestsCount: lifecycle.canceledTopupRequestsCount,
+        offboardedAt: lifecycle.offboardedAt,
+        revokedAt: lifecycle.revokedAt,
         reason: input.reason,
       };
       return response;

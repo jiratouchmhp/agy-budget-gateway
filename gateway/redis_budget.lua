@@ -25,9 +25,17 @@
 --   ARGV[15] = optional request_id (UUID) for per-request reservation
 --   ARGV[16] = optional reservation_ttl_seconds (default 3600 to match 60m SSE timeout)
 --   ARGV[17] = optional est_tokens (integer) for O(1) per-minute TPM enforcement
+--   ARGV[18] = optional default_user_max_parallel (integer, default 6; 0 disables default)
+--
+-- Fail-Closed Bootstrap Guard:
+--   CHECK_AND_RESERVE requires `agy:bootstrap:policies_ready == "1"` AND existing
+--   `agy:policy:org:<org_id>` and `agy:policy:user:<user_id>` hashes (each containing
+--   `limit_micro_usd` or `monthly_uncapped == "1"`). Missing keys return
+--   `{ "BLOCK", scope, 100, "", "", "POLICIES_NOT_READY", 5 }` -> HTTP 503.
 --
 -- Optional per-scope rate limit fields in policy hash `agy:policy:<scope>:<id>`:
 --   - max_parallel_requests (positive int): O(1) HLEN check on `<inflight_key>:inflight_req`
+--     (defaults to 6 on `user_monthly` when unset/empty; set "0" to explicitly disable)
 --   - rpm_limit (positive int): O(1) minute bucket `agy:rl:rpm:<scope>:<id>:<min>` (EXPIRE 120)
 --   - tpm_limit (positive int): O(1) minute bucket `agy:rl:tpm:<scope>:<id>:<min>` (EXPIRE 120)
 --   Counters are incremented ONLY after all 5 scopes pass both rate-limit and budget checks.
@@ -35,9 +43,49 @@
 -- Returns array:
 --   Normal / Budget BLOCK: { action ("ALLOW"|"DOWNGRADE"|"BLOCK"), triggered_scope, max_pct_int, newly_crossed_alerts_csv }
 --   With shadow decision:  { action, triggered_scope, max_pct_int, newly_crossed_alerts_csv, "", "", 0, shadow_action, shadow_scope }
---   Rate-Limit BLOCK:      { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after_sec }
+--   Rate-Limit / NotReady: { "BLOCK", triggered_scope, 100, "", "", reason, retry_after_sec }
 
 local MAX_PRUNE_PER_CALL = 100
+
+local function derive_rl_scope_from_spend_key(spend_key)
+  local prefix = "agy:spend:"
+  if type(spend_key) ~= "string" or string.sub(spend_key, 1, #prefix) ~= prefix then
+    return nil
+  end
+  local rest = string.sub(spend_key, #prefix + 1)
+  local sep1 = string.find(rest, ":", 1, true)
+  if not sep1 then
+    return nil
+  end
+  local scope_label = string.sub(rest, 1, sep1 - 1)
+  local tag = string.sub(rest, sep1 + 1)
+  local entity_id = string.match(tag, "^(.*):[^:]+$") or tag
+  local norm_scope = scope_label
+  if norm_scope == "user_monthly" then
+    norm_scope = "user"
+  elseif norm_scope == "team_monthly" then
+    norm_scope = "team"
+  elseif norm_scope == "bu_monthly" then
+    norm_scope = "bu"
+  elseif norm_scope == "org_monthly" then
+    norm_scope = "org"
+  end
+  return norm_scope .. ":" .. entity_id
+end
+
+local function policy_hash_has_budget_fields(policy_key)
+  if type(policy_key) ~= "string" or policy_key == "" then
+    return false
+  end
+  local field_count = tonumber(redis.call("HLEN", policy_key)) or 0
+  if field_count == 0 then
+    return false
+  end
+  if redis.call("HGET", policy_key, "monthly_uncapped") == "1" then
+    return true
+  end
+  return redis.call("HGET", policy_key, "limit_micro_usd") ~= false
+end
 
 local function derive_rl_scope_id(policy_key, scope_label, scope_tag)
   local prefix = "agy:policy:"
@@ -150,6 +198,21 @@ end
 local mode = ARGV[1]
 
 if mode == "CHECK_AND_RESERVE" then
+  -- Fail-closed bootstrap & policy existence guard:
+  -- Prevents silent unlimited ALLOW after a Memorystore Redis flush/restart.
+  local policies_ready = redis.call("GET", "agy:bootstrap:policies_ready")
+  if policies_ready ~= "1" then
+    return { "BLOCK", "redis_bootstrap", 100, "", "", "POLICIES_NOT_READY", 5 }
+  end
+  local user_policy_key = KEYS[6]
+  local org_policy_key = KEYS[15]
+  if not policy_hash_has_budget_fields(org_policy_key) then
+    return { "BLOCK", ARGV[9] or "org_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
+  end
+  if not policy_hash_has_budget_fields(user_policy_key) then
+    return { "BLOCK", ARGV[6] or "user_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
+  end
+
   local est_micro = tonumber(ARGV[2]) or 0
   local now_sec = tonumber(ARGV[3]) or 0
   local alert_prefix = ARGV[4]
@@ -164,6 +227,10 @@ if mode == "CHECK_AND_RESERVE" then
     est_tokens = 0
   end
   est_tokens = math.floor(est_tokens)
+  local default_user_parallel = tonumber(ARGV[18])
+  if default_user_parallel == nil then
+    default_user_parallel = 6
+  end
 
   local minute_bucket = math.floor(now_sec / 60)
   local minute_str = string.format("%.0f", minute_bucket)
@@ -198,7 +265,13 @@ if mode == "CHECK_AND_RESERVE" then
     local scope_label = ARGV[5 + i]
     local scope_tag = ARGV[10 + i]
 
-    local max_parallel = tonumber(redis.call("HGET", policy_key, "max_parallel_requests"))
+    local raw_max_parallel = redis.call("HGET", policy_key, "max_parallel_requests")
+    local max_parallel = tonumber(raw_max_parallel)
+    if scope_label == "user_monthly" and (raw_max_parallel == false or raw_max_parallel == "") then
+      if default_user_parallel > 0 then
+        max_parallel = default_user_parallel
+      end
+    end
     if max_parallel and max_parallel > 0 then
       any_concurrency_limit = true
       if not pruned_scopes[i] then
@@ -428,6 +501,8 @@ elseif mode == "SETTLE" then
   -- ARGV[4..8] = TTL seconds per spend key (172800 for daily, 3888000 for monthly)
   -- ARGV[9] = optional request_id matching CHECK_AND_RESERVE entry
   -- ARGV[10] = optional inflight key_ttl seconds (default 3900; pass reservation_ttl + 300)
+  -- ARGV[11] = optional positive tpm_delta_tokens (actual_tokens - reserved_est_tokens)
+  -- ARGV[12] = optional minute_bucket string matching CHECK_AND_RESERVE TPM bucket
   local reserved = tonumber(ARGV[2]) or 0
   local actual = tonumber(ARGV[3]) or 0
   local request_id = ARGV[9] or ""
@@ -435,6 +510,13 @@ elseif mode == "SETTLE" then
   if key_ttl < 60 then
     key_ttl = 60
   end
+  local tpm_delta = tonumber(ARGV[11]) or 0
+  if tpm_delta < 0 then
+    tpm_delta = 0
+  end
+  tpm_delta = math.floor(tpm_delta)
+  local tpm_minute_str = tostring(ARGV[12] or "")
+  local reconciled_tpm_seen = {}
 
   for i = 0, 4 do
     local spend_key = KEYS[(i * 2) + 1]
@@ -447,6 +529,18 @@ elseif mode == "SETTLE" then
     if actual > 0 then
       redis.call("INCRBY", spend_key, actual)
       redis.call("EXPIRE", spend_key, ttl)
+    end
+    if tpm_delta > 0 and tpm_minute_str ~= "" then
+      local rl_scope_id = derive_rl_scope_from_spend_key(spend_key)
+      if rl_scope_id and not reconciled_tpm_seen[rl_scope_id] then
+        reconciled_tpm_seen[rl_scope_id] = true
+        local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. tpm_minute_str
+        local tpm_pol_limit = tonumber(redis.call("HGET", "agy:policy:" .. rl_scope_id, "tpm_limit")) or 0
+        if tpm_pol_limit > 0 or redis.call("GET", tpm_key) ~= false then
+          redis.call("INCRBY", tpm_key, tpm_delta)
+          redis.call("EXPIRE", tpm_key, 120)
+        end
+      end
     end
     if reserved > 0 or request_id ~= "" then
       local current_sum = tonumber(redis.call("GET", sum_key)) or 0

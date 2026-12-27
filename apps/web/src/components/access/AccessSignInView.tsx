@@ -254,13 +254,13 @@ export function AccessSignInView({
     }
   }
 
-  async function handleRunSync(dryRun = false, targetSourceId?: string) {
+  async function handleRunSync(dryRun = false, targetSourceId?: string, forceOffboard = false) {
     if (!canManageIdentity) return;
     setSyncingSourceId(targetSourceId ?? 'all');
     try {
       const res = (targetSourceId
-        ? await syncIdpSource(targetSourceId, { dryRun })
-        : await runIdpSync({ dryRun })) as DetailedIdpSyncResult;
+        ? await syncIdpSource(targetSourceId, { dryRun, forceOffboard })
+        : await runIdpSync({ dryRun, forceOffboard })) as DetailedIdpSyncResult;
       setLastSyncResult(res);
       if (dryRun) {
         setDryRunDrawerOpen(true);
@@ -269,7 +269,7 @@ export function AccessSignInView({
       if (!dryRun) {
         pushToast({
           variant: res.actionRequired || res.warning || res.offboardSkippedReason ? 'warning' : 'success',
-          title: 'Directory sync finished',
+          title: forceOffboard ? 'Directory sync finished (override applied)' : 'Directory sync finished',
           description: `${res.usersCreated} added, ${res.usersUpdated} updated, ${res.usersOffboarded} offboarded.`,
         });
       }
@@ -582,6 +582,7 @@ export function AccessSignInView({
           canManageIdentity={canManageIdentity}
           offboardWarning={status.directorySync.lastOffboardSkippedReason ?? lastSyncResult?.offboardSkippedReason ?? null}
           onRefreshAll={refreshAll}
+          onReviewOverride={() => void handleRunSync(true)}
           onAddSource={() => {
             setEditingSource(null);
             setSourceDrawerOpen(true);
@@ -589,6 +590,7 @@ export function AccessSignInView({
         />
         <SignInPeopleCard
           sources={sources}
+          mappings={mappings}
           allTeamsFlat={allTeamsFlat}
           conflictCount={conflictCount}
           canManageIdentity={canManageIdentity}
@@ -624,7 +626,7 @@ export function AccessSignInView({
         canManageIdentity={canManageIdentity}
         syncing={Boolean(syncingSourceId)}
         onClose={() => setDryRunDrawerOpen(false)}
-        onApply={(sourceId) => void handleRunSync(false, sourceId)}
+        onApply={(sourceId, opts) => void handleRunSync(false, sourceId, Boolean(opts?.forceOffboard))}
       />
 
       {/* Setup wizard */}

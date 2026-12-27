@@ -275,13 +275,26 @@ class Phase1KillSwitchCallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_phase1_key_blocked_when_ops_setting_disabled_but_mtls_allowed(self) -> None:
         cb = callbacks.HierarchicalBudgetCallback()
         cb._redis = FakeAsyncRedis(
+            {
+                "agy:bootstrap:policies_ready": "1",
+                "agy:user_id:user-alice-1": json.dumps(
+                    {
+                        "user_id": "user-alice-1",
+                        "org_id": "org-acme",
+                        "bu_id": "bu-eng",
+                        "team_id": "team-platform",
+                        "user_email": "alice@example.com",
+                        "status": "active",
+                    }
+                ),
+            },
             hashes_map={
                 "agy:ops:settings": {
                     "allow_phase1_static_keys": "false",
                     "auto_downgrade_enabled": "true",
                     "fail_closed_on_redis_error": "true",
                 }
-            }
+            },
         )
         cb._lua_sha = "fake-sha-1"
 

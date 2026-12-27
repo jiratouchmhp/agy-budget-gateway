@@ -96,6 +96,7 @@ export interface RequestAuthContext {
   authType?: 'api_token' | 'session' | 'iap' | 'oidc';
   authMethod: AuthMethod;
   tokenId?: string;
+  ownerUserId?: string | null;
   role?: UserRole;
   buId?: string | null;
   teamId?: string | null;
@@ -697,6 +698,20 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     }
     return ['org_admin', 'bu_admin', 'team_manager', 'security_auditor'];
   }
+  // Pre-flight offboarding & scope-deletion impact endpoints (strictly admin-scoped)
+  if (
+    (m === 'GET' || m === 'HEAD') &&
+    /^\/api\/v1\/hierarchy\/bus\/[^/]+\/delete-impact$/.test(pathname)
+  ) {
+    return ['org_admin'];
+  }
+  if (
+    (m === 'GET' || m === 'HEAD') &&
+    (/^\/api\/v1\/hierarchy\/users\/[^/]+\/offboard-impact$/.test(pathname) ||
+      /^\/api\/v1\/hierarchy\/teams\/[^/]+\/delete-impact$/.test(pathname))
+  ) {
+    return ['org_admin', 'bu_admin'];
+  }
   // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces, Usage Export, Roles Matrix & Org Alerts require Ops/Manager/FinOps/Auditor roles
   if (
     (m === 'GET' || m === 'HEAD') &&
@@ -790,6 +805,12 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname.startsWith('/api/v1/hierarchy/bus')
   ) {
     return ['org_admin'];
+  }
+  if (
+    m === 'DELETE' &&
+    /^\/api\/v1\/hierarchy\/users\/[^/]+\/memberships\/[^/]+$/.test(pathname)
+  ) {
+    return ['org_admin', 'bu_admin', 'team_manager'];
   }
   if (
     (m === 'POST' && /^\/api\/v1\/hierarchy\/users\/[^/]+\/password$/.test(pathname)) ||
@@ -1031,6 +1052,25 @@ async function authenticateAdminApiToken(
     };
   }
 
+  if (apiToken.ownerUserId) {
+    const ownerUser = await services.repo.getUser(apiToken.ownerUserId);
+    if (!ownerUser || ownerUser.status !== 'active') {
+      return {
+        replied: reply.code(403).send({
+          error: 'Admin API token owner account is inactive or no longer exists',
+          code: 'USER_INACTIVE',
+        }),
+      };
+    }
+  } else if (config.authMode !== 'dev_open') {
+    return {
+      replied: reply.code(403).send({
+        error: 'Admin API token has no active owner account',
+        code: 'USER_INACTIVE',
+      }),
+    };
+  }
+
   let resolvedOrgId = 'org-enterprise';
   if (apiToken.buId) {
     const bu = await services.repo.getBusinessUnit(apiToken.buId);
@@ -1065,6 +1105,7 @@ async function authenticateAdminApiToken(
     authType: 'api_token',
     authMethod: 'pat',
     tokenId: apiToken.tokenId,
+    ownerUserId: apiToken.ownerUserId ?? null,
     role: apiToken.role,
     buId: apiToken.buId,
     teamId: apiToken.teamId ?? null,

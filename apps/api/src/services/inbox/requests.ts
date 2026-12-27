@@ -207,7 +207,16 @@ export async function listRequestItems(
       ...raw.filter((r) => r.scopeType === 'user').map((r) => r.scopeId),
     ],
   });
-  const visible = raw.filter((r) => isScopeVisibleToUser(ctx, r.scopeType, r.scopeId, authUser));
+  const visible = raw.filter((r) => {
+    if (!isScopeVisibleToUser(ctx, r.scopeType, r.scopeId, authUser)) return false;
+    const requester = ctx.userById.get(r.requesterUserId);
+    if (requester && requester.status !== 'active') return false;
+    if (r.scopeType === 'user') {
+      const targetUser = ctx.userById.get(r.scopeId);
+      if (targetUser && targetUser.status !== 'active') return false;
+    }
+    return true;
+  });
   if (visible.length === 0) return [];
   const snapshots = await computeRequestStatusSnapshots(services, ctx, visible);
   return visible.map((r) => buildRequestItem(ctx, r, snapshots.get(`${r.scopeType}:${r.scopeId}`), authUser).item);
@@ -226,6 +235,12 @@ export async function getRequestItemDetail(
     userIds: [req.requesterUserId, ...(req.scopeType === 'user' ? [req.scopeId] : [])],
   });
   if (!isScopeVisibleToUser(ctx, req.scopeType, req.scopeId, authUser)) return null;
+  const requesterCheck = ctx.userById.get(req.requesterUserId);
+  if (requesterCheck && requesterCheck.status !== 'active') return null;
+  if (req.scopeType === 'user') {
+    const targetCheck = ctx.userById.get(req.scopeId);
+    if (targetCheck && targetCheck.status !== 'active') return null;
+  }
 
   const snapshots = await computeRequestStatusSnapshots(services, ctx, [req]);
   const snap = snapshots.get(`${req.scopeType}:${req.scopeId}`);

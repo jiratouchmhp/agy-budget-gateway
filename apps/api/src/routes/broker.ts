@@ -69,7 +69,11 @@ import {
   setAuthenticatedUser,
   type AppServices,
 } from './context.js';
-import { dispatchTopUpWebhookNotification } from './topups.js';
+import {
+  computeAutoApproveExpiresAt,
+  dispatchTopUpWebhookNotification,
+  withAutoApproveTargetLock,
+} from './topups.js';
 
 const DEVICE_ENROLLMENT_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_APPROVAL_USER_CODE_ATTEMPTS = 5;
@@ -331,20 +335,28 @@ async function signWorkloadBrokerToken(params: {
   ttlSeconds: number;
   wifIssuer: string;
   wifSubject: string;
+  cohortExpiresAt?: string | null;
 }): Promise<string> {
-  const { services, sa, ttlSeconds, wifIssuer, wifSubject } = params;
+  const { services, sa, ttlSeconds, wifIssuer, wifSubject, cohortExpiresAt } = params;
   const broker = services.brokerCrypto as unknown as {
     signWorkloadAccessToken?: (input: {
       sa: ServiceAccount;
       ttlSeconds: number;
       wifIssuer: string;
       wifSubject: string;
+      cohortExpiresAt?: string | null;
     }) => Promise<string>;
     activeKey?: { kid: string; privateKey: crypto.KeyObject };
   };
 
   if (typeof broker.signWorkloadAccessToken === 'function') {
-    return broker.signWorkloadAccessToken({ sa, ttlSeconds, wifIssuer, wifSubject });
+    return broker.signWorkloadAccessToken({
+      sa,
+      ttlSeconds,
+      wifIssuer,
+      wifSubject,
+      cohortExpiresAt,
+    });
   }
 
   const activeKey = broker.activeKey;
@@ -359,6 +371,10 @@ async function signWorkloadBrokerToken(params: {
   const iat = Math.floor(Date.now() / 1000);
   const exp = iat + ttlSeconds;
   const jti = crypto.randomUUID();
+  const cohortExpSec =
+    cohortExpiresAt && Number.isFinite(Date.parse(cohortExpiresAt))
+      ? Math.floor(Date.parse(cohortExpiresAt) / 1000)
+      : undefined;
 
   const claims: JWTPayload = {
     typ: 'agy_workload_bt',
@@ -370,6 +386,7 @@ async function signWorkloadBrokerToken(params: {
     team_id: sa.teamId,
     allowed_cidrs: sa.allowedCidrs,
     ...(sa.allowedModelIds ? { allowed_models: sa.allowedModelIds } : {}),
+    ...(cohortExpSec !== undefined ? { cohort_exp: cohortExpSec } : {}),
     wif_iss: wifIssuer,
     wif_sub: wifSubject,
   };
@@ -734,37 +751,50 @@ async function enrollDeviceAndMintTokens(params: {
 }) {
   const { req, services, opsSettings, user, team } = params;
   const maxDevices = Math.min(10, Math.max(1, opsSettings.maxDevicesPerUser ?? 2));
-  const activeDevices = await services.repo.listActiveDevicesForUser(user.userId);
-  if (activeDevices.length >= maxDevices) {
-    const evictCount = activeDevices.length - maxDevices + 1;
-    const toEvict = activeDevices.slice(0, evictCount);
-    const evictedAt = new Date().toISOString();
-    for (const oldDevice of toEvict) {
-      await services.repo.revokeEnrolledDevice(
-        oldDevice.deviceId,
-        'max_devices_exceeded',
-        evictedAt,
-      );
-      await services.budgetEngine.revokeDeviceInRedis(oldDevice.deviceId);
-    }
-  }
-
   const refreshToken = `rt_${generateOpaqueToken(36)}`;
   const refreshTokenHash = services.brokerCrypto.hashOpaqueToken(refreshToken);
   const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 14));
   const refreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
 
-  const device = await services.repo.createEnrolledDevice({
-    userId: user.userId,
-    deviceName: params.deviceName,
-    os: params.os,
-    arch: params.arch,
-    clientVersion: params.clientVersion,
-    publicJwkJson: params.publicJwkJson,
-    jwkThumbprint: params.jwkThumbprint,
-    refreshTokenHash,
-    refreshExpiresAt,
-  });
+  // Serialize maxDevicesPerUser check + oldest-device eviction + createEnrolledDevice atomically
+  const { device, evictedDeviceIds } = await withAutoApproveTargetLock(
+    `enroll:${user.userId}`,
+    async () =>
+      services.repo.withTransaction(async () => {
+        await services.repo.lockBudgetPolicyScope('user', user.userId);
+        const activeDevices = await services.repo.listActiveDevicesForUser(user.userId);
+        const evictedIds: string[] = [];
+        if (activeDevices.length >= maxDevices) {
+          const evictCount = activeDevices.length - maxDevices + 1;
+          const toEvict = activeDevices.slice(0, evictCount);
+          const evictedAt = new Date().toISOString();
+          for (const oldDevice of toEvict) {
+            await services.repo.revokeEnrolledDevice(
+              oldDevice.deviceId,
+              'max_devices_exceeded',
+              evictedAt,
+            );
+            evictedIds.push(oldDevice.deviceId);
+          }
+        }
+        const createdDevice = await services.repo.createEnrolledDevice({
+          userId: user.userId,
+          deviceName: params.deviceName,
+          os: params.os,
+          arch: params.arch,
+          clientVersion: params.clientVersion,
+          publicJwkJson: params.publicJwkJson,
+          jwkThumbprint: params.jwkThumbprint,
+          refreshTokenHash,
+          refreshExpiresAt,
+        });
+        return { device: createdDevice, evictedDeviceIds: evictedIds };
+      }),
+  );
+
+  for (const oldId of evictedDeviceIds) {
+    await services.budgetEngine.revokeDeviceInRedis(oldId);
+  }
 
   await services.budgetEngine.syncUserIdentityToRedis(user);
   await services.budgetEngine.ensureBrokerJwksInRedis(services.brokerCrypto.getPublicJwks());
@@ -1813,6 +1843,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     await services.budgetEngine.ensureBrokerJwksInRedis(services.brokerCrypto.getPublicJwks());
+    await services.budgetEngine.clearRevokedServiceAccountInRedis(sa.saId);
+    await services.budgetEngine.syncServiceAccountIdentityToRedis(sa).catch(() => {});
 
     const ttlSeconds = Math.min(
       3600,
@@ -1826,6 +1858,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         ttlSeconds,
         wifIssuer: verifiedIss,
         wifSubject: verifiedSub,
+        cohortExpiresAt: team.expiresAt ?? null,
       });
     } catch (err) {
       return replyBrokerCryptoError(reply, err);
@@ -2237,46 +2270,56 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         normalizeTimeZone(opsSettings.defaultResetTimezone),
         normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
       );
-      const autoResult = await services.repo.withTransaction(async () => {
-        const priorRequests = await services.repo.listTopUpRequests({
-          requesterUserId: user.userId,
-          scopeType: 'user',
-        });
-        const alreadyAutoApprovedThisMonth = priorRequests.some(
-          (r) =>
-            (r.approverEmail === 'policy:auto_approve' ||
-              (r.decisionNote ?? '').includes('policy:auto_approve')) &&
-            (r.decidedAt ?? r.createdAt) >= monthStartIso,
-        );
-        if (alreadyAutoApprovedThisMonth) {
-          return null;
-        }
-        const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
-        const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
-        const autoCreated = await services.repo.createTopUpRequest({
-          requesterUserId: user.userId,
-          scopeType,
-          scopeId,
-          requestedUsd: input.requestedUsd,
-          durationDays: input.durationDays,
-          justification: input.justification,
-          status: 'approved',
-          approverEmail: 'policy:auto_approve',
-          decisionNote: autoDecisionNote,
-          decidedAt: nowIso,
-          expiresAt,
-          createdAt: nowIso,
-        });
-        const creditedPolicy = await services.repo.applyTopUpToPolicy(
-          scopeType,
-          scopeId,
-          input.requestedUsd,
-          expiresAt,
-          'policy:auto_approve',
-          autoCreated.requestId,
-        );
-        return { created: autoCreated, updatedPolicy: creditedPolicy };
-      });
+      const targetLockKey = `${scopeType}:${scopeId}`;
+      const autoResult = await withAutoApproveTargetLock(targetLockKey, async () =>
+        services.repo.withTransaction(async () => {
+          await services.repo.lockBudgetPolicyScope(scopeType, scopeId);
+          const priorRequests = await services.repo.listTopUpRequests({
+            scopeType: 'user',
+          });
+          const alreadyAutoApprovedThisMonth = priorRequests.some(
+            (r) =>
+              r.scopeType === scopeType &&
+              r.scopeId === scopeId &&
+              (r.approverEmail === 'policy:auto_approve' ||
+                (r.decisionNote ?? '').includes('policy:auto_approve')) &&
+              (r.decidedAt ?? r.createdAt) >= monthStartIso,
+          );
+          if (alreadyAutoApprovedThisMonth) {
+            return null;
+          }
+          const expiresAt = computeAutoApproveExpiresAt(
+            now,
+            input.durationDays,
+            opsSettings.defaultResetTimezone,
+            opsSettings.billingCycleStartDay,
+          );
+          const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
+          const autoCreated = await services.repo.createTopUpRequest({
+            requesterUserId: user.userId,
+            scopeType,
+            scopeId,
+            requestedUsd: input.requestedUsd,
+            durationDays: input.durationDays,
+            justification: input.justification,
+            status: 'approved',
+            approverEmail: 'policy:auto_approve',
+            decisionNote: autoDecisionNote,
+            decidedAt: nowIso,
+            expiresAt,
+            createdAt: nowIso,
+          });
+          const creditedPolicy = await services.repo.applyTopUpToPolicy(
+            scopeType,
+            scopeId,
+            input.requestedUsd,
+            expiresAt,
+            'policy:auto_approve',
+            autoCreated.requestId,
+          );
+          return { created: autoCreated, updatedPolicy: creditedPolicy };
+        }),
+      );
 
       if (autoResult) {
         if (autoResult.updatedPolicy) {

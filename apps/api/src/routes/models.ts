@@ -5488,6 +5488,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       updatedBy: actorEmail,
     });
     await services.budgetEngine.syncOpsSettingsToRedis(updated);
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
     // Keep the organization's default member allowance aligned when Settings -> General edits defaults
     if (
@@ -5740,6 +5741,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       });
       await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
     }
+    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
     if (firstDeleteError) {
       throw firstDeleteError;

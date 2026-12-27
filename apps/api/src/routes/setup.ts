@@ -20,6 +20,7 @@ import {
 } from '@agy/shared';
 import {
   CLIENT_LATEST_VERSION as CONFIG_CLIENT_LATEST_VERSION,
+  DEFAULT_CLIENT_LATEST_VERSION,
   resolveEffectiveExtensionPublisherId,
 } from '../config.js';
 import {
@@ -1516,7 +1517,8 @@ function renderExtensionOnlyMdmBundle(
       ? params.vsixSha256.toLowerCase()
       : '';
   const safePublisherId = params.extensionPublisherId.replace(/[^a-zA-Z0-9._-]/g, '');
-  const safeVersion = params.extensionVersion.replace(/[^a-zA-Z0-9._+-]/g, '') || '1.2.0';
+  const safeVersion =
+    params.extensionVersion.replace(/[^a-zA-Z0-9._+-]/g, '') || DEFAULT_CLIENT_LATEST_VERSION;
 
   if (os === 'macos') {
     const policyPath = '/Library/Application Support/Antigravity/managed_extension_settings.json';
@@ -2095,8 +2097,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       controlPlaneUrl: endpoints.controlPlaneHost,
       checksumsUrl: `${endpoints.setupBaseUrl}/checksums.txt`,
       extensionVersion: vsixAvailable
-        ? (vsixResolved.result.extensionVersion ?? '1.2.0')
-        : '1.2.0',
+        ? (vsixResolved.result.extensionVersion ?? DEFAULT_CLIENT_LATEST_VERSION)
+        : DEFAULT_CLIENT_LATEST_VERSION,
       extensionBuildHash: vsixAvailable ? (vsixResolved.result.extensionBuildHash ?? null) : null,
       minClientVersion: opsSettings.minClientVersion ?? null,
       vsixSha256: vsixAvailable ? vsixResolved.result.sha256 : null,
@@ -2433,8 +2435,8 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       const vsixSha256 = vsixResolved.status === 'ok' ? vsixResolved.result.sha256 : null;
       const extensionVersion =
         vsixResolved.status === 'ok'
-          ? (vsixResolved.result.extensionVersion ?? '1.2.0')
-          : '1.2.0';
+          ? (vsixResolved.result.extensionVersion ?? DEFAULT_CLIENT_LATEST_VERSION)
+          : DEFAULT_CLIENT_LATEST_VERSION;
       const extensionPublisherId = resolveEffectiveExtensionPublisherId(
         opsSettings.extensionPublisherId,
         services.config,

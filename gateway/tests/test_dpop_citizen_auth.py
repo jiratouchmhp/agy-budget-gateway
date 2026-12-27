@@ -1661,6 +1661,8 @@ class LiveUserBudgetHeaderTests(unittest.IsolatedAsyncioTestCase):
             settle_keys.extend([sk, ik])
 
         now_ts = 1_797_571_200
+        vm.kv["agy:bootstrap:policies_ready"] = "1"
+        vm.hashes["agy:policy:org_monthly"] = {"monthly_uncapped": "1"}
         # 1. Capped user: monthly $100 base + $100 active topup = $200; daily $25
         vm.hashes["agy:policy:user_monthly"] = {
             "limit_micro_usd": "100000000",

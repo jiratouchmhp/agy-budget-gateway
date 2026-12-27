@@ -6,6 +6,7 @@ import { ROLE_OPTIONS } from './peopleFilters';
 /** What can be done with everyone selected. */
 export function PeopleBulkBar({
   count,
+  inactiveCount,
   busy,
   isOrgAdmin,
   canBulkApplyCaps,
@@ -14,9 +15,12 @@ export function PeopleBulkBar({
   onSetCap,
   onAssign,
   onStatus,
+  onRestore,
   onClear,
 }: {
   count: number;
+  /** Number of selected people currently suspended or offboarded (eligible to restore). */
+  inactiveCount?: number;
   busy: boolean;
   isOrgAdmin: boolean;
   canBulkApplyCaps: boolean;
@@ -26,10 +30,12 @@ export function PeopleBulkBar({
   onSetCap: () => void;
   onAssign: (change: { targetTeamId: string } | { targetRole: UserRole }, done: string) => Promise<void>;
   onStatus: (status: 'suspended' | 'offboarded') => void;
+  onRestore?: () => void;
   onClear: () => void;
 }) {
   const [bulkMoveTeamId, setBulkMoveTeamId] = useState('');
   const [bulkSetRole, setBulkSetRole] = useState<UserRole | ''>('');
+  const restoreDisabled = busy || (inactiveCount !== undefined && inactiveCount === 0);
   return (
     <div
       data-testid="people-bulk-bar"
@@ -121,6 +127,22 @@ export function PeopleBulkBar({
               </button>
             </div>
 
+            {onRestore ? (
+              <button
+                type="button"
+                data-testid="bulk-restore-btn"
+                disabled={restoreDisabled}
+                title={
+                  inactiveCount === 0
+                    ? 'Select suspended or offboarded people to restore'
+                    : 'Restore access for selected suspended or offboarded people'
+                }
+                onClick={onRestore}
+                className="ledger-btn-secondary ledger-btn-sm"
+              >
+                Restore selected
+              </button>
+            ) : null}
             <button
               type="button"
               data-testid="bulk-suspend-btn"

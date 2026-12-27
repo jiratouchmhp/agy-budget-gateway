@@ -1,7 +1,12 @@
+import { useEffect, useState } from 'react';
 import type { IdpSyncPlannedAction } from '@agy/shared';
-import { RefreshCw, TriangleAlert } from 'lucide-react';
+import { RefreshCw, TriangleAlert, Users } from 'lucide-react';
 import { cn } from '../../utils/cn';
-import { formatIdpProviderLabel, formatRoleLabel } from '../../utils/format';
+import { formatIdpProviderLabel, formatRoleLabel, pluralize } from '../../utils/format';
+import {
+  isCircuitBreakerPausedWarning,
+  sanitizeCircuitBreakerWarning,
+} from '../people/offboardingMeta';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { SplitBar } from '../ui/Bars';
 import { Chip } from '../ui/Chip';
@@ -64,19 +69,150 @@ export function PlannedActionsTable({
         </tr>
       </thead>
       <tbody>
-        {actions.map((a, i) => (
-          <tr key={`${a.email}-${a.action}-${i}`} title={a.reason}>
-            <td className="text-ink">{a.email}</td>
-            <td className="whitespace-nowrap">
-              <Chip tone={PLANNED_ACTIONS[a.action].tone}>{PLANNED_ACTIONS[a.action].label}</Chip>
-            </td>
-            <td className="text-mid">{change(a.fromTeam, a.toTeam, teamName)}</td>
-            <td className="whitespace-nowrap text-mid">{change(a.fromRole, a.toRole, formatRoleLabel)}</td>
-            {withReason ? <td className="text-caption text-mid">{a.reason}</td> : null}
-          </tr>
-        ))}
+        {actions.map((a, i) => {
+          const secondaryTeams = (a.secondaryTeamIds ?? []).map((id) => ({ id, name: teamName(id) }));
+          return (
+            <tr key={`${a.email}-${a.action}-${i}`} title={a.reason}>
+              <td className="text-ink">{a.email}</td>
+              <td className="whitespace-nowrap">
+                <div className="flex flex-wrap items-center gap-1">
+                  <Chip tone={PLANNED_ACTIONS[a.action].tone}>{PLANNED_ACTIONS[a.action].label}</Chip>
+                  {a.hasAmbiguousTie ? (
+                    <Chip
+                      tone="warn"
+                      icon={TriangleAlert}
+                      title={`Matched ${a.matchedRuleCount ?? 2} group rules with the same priority`}
+                    >
+                      Priority tie
+                    </Chip>
+                  ) : null}
+                </div>
+              </td>
+              <td className="text-mid">
+                <div>{change(a.fromTeam, a.toTeam, teamName)}</div>
+                {secondaryTeams.length > 0 ? (
+                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                    <span
+                      data-testid={`sync-action-secondary-teams-${i}`}
+                      title={`Secondary teams: ${secondaryTeams.map((t) => t.name).join(', ')}`}
+                      className="inline-flex h-[18px] items-center rounded-full border border-accent-border bg-accent-subtle px-1.5 text-caption font-semibold text-plot"
+                    >
+                      +{secondaryTeams.length} {secondaryTeams.length === 1 ? 'team' : 'teams'}
+                    </span>
+                    <span className="text-caption text-muted">
+                      {secondaryTeams.map((t) => t.name).join(', ')}
+                    </span>
+                  </div>
+                ) : null}
+              </td>
+              <td className="whitespace-nowrap text-mid">{change(a.fromRole, a.toRole, formatRoleLabel)}</td>
+              {withReason ? <td className="text-caption text-mid">{a.reason}</td> : null}
+            </tr>
+          );
+        })}
       </tbody>
     </Table>
+  );
+}
+
+/** Body of the sync preview drawer — exported separately for crisp SSR testing. */
+export function SyncPreviewContent({
+  result,
+  teamName,
+  canManageIdentity,
+  overrideConfirmed,
+  onOverrideConfirmedChange,
+}: {
+  result: DetailedIdpSyncResult;
+  teamName: (id: string) => string;
+  canManageIdentity: boolean;
+  overrideConfirmed: boolean;
+  onOverrideConfirmedChange: (next: boolean) => void;
+}) {
+  const actions = result.plannedActions ?? [];
+  const canOverridePause = isCircuitBreakerPausedWarning(result.offboardSkippedReason);
+  const cleanSkipReason = result.offboardSkippedReason
+    ? sanitizeCircuitBreakerWarning(result.offboardSkippedReason)
+    : null;
+  const tieCount =
+    result.priorityTieWarnings ?? actions.filter((a) => Boolean(a.hasAmbiguousTie)).length;
+  const multiGroupCount =
+    result.multiGroupMatches ??
+    actions.filter((a) => (a.secondaryTeamIds?.length ?? 0) > 0 || (a.matchedRuleCount ?? 0) > 1)
+      .length;
+
+  return (
+    <div className="space-y-4">
+      <PlannedChanges result={result} />
+
+      {cleanSkipReason ? (
+        <div className="space-y-2.5">
+          <Notice tone="warn" icon={TriangleAlert} testId="sync-preview-offboard-paused">
+            <strong className="font-semibold">Offboarding paused.</strong> {cleanSkipReason}
+          </Notice>
+          {canOverridePause && canManageIdentity ? (
+            <label
+              data-testid="sync-override-confirmation-box"
+              className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-status-alert-border bg-warn-soft/50 px-3.5 py-3 text-small text-ink"
+            >
+              <input
+                type="checkbox"
+                data-testid="checkbox-confirm-force-offboard"
+                checked={overrideConfirmed}
+                onChange={(e) => onOverrideConfirmedChange(e.target.checked)}
+                className="mt-0.5 size-4 shrink-0 accent-plot"
+              />
+              <span>
+                <strong className="block font-semibold">
+                  Confirm safety pause override
+                </strong>
+                <span className="text-caption text-mid">
+                  I reviewed the planned offboardings below and want to proceed with automatic
+                  offboarding on this sync run.
+                </span>
+              </span>
+            </label>
+          ) : null}
+        </div>
+      ) : null}
+
+      {tieCount > 0 ? (
+        <Notice tone="warn" icon={TriangleAlert} testId="sync-preview-tie-warning">
+          <strong className="font-semibold">
+            Priority tie for {pluralize(tieCount, 'user')}.
+          </strong>{' '}
+          Multiple group rules share the same priority. Assign distinct priorities in Group rules to
+          choose each person&apos;s primary home team explicitly.
+        </Notice>
+      ) : null}
+
+      {multiGroupCount > 0 ? (
+        <Notice tone="info" icon={Users} testId="sync-preview-multigroup-summary">
+          <strong className="font-semibold">
+            {pluralize(multiGroupCount, 'user')} matched multiple groups.
+          </strong>{' '}
+          Extra matched teams are added as secondary memberships while keeping one personal spending
+          limit.
+        </Notice>
+      ) : null}
+
+      {result.warning || result.actionRequired ? (
+        <Notice tone="warn" icon={TriangleAlert}>
+          {[
+            result.warning ? sanitizeCircuitBreakerWarning(result.warning) : null,
+            result.actionRequired ? sanitizeCircuitBreakerWarning(result.actionRequired) : null,
+          ]
+            .filter(Boolean)
+            .join(' ')}
+        </Notice>
+      ) : null}
+
+      {actions.length === 0 ? (
+        <EmptyArt size="sm" scene="done" title="Everything is up to date" />
+      ) : (
+        <PlannedActionsTable actions={actions} teamName={teamName} testId="dryrun-planned-actions-table" />
+      )}
+    </div>
   );
 }
 
@@ -96,9 +232,17 @@ export function SyncPreviewDrawer({
   canManageIdentity: boolean;
   syncing: boolean;
   onClose: () => void;
-  onApply: (sourceId: string | undefined) => void;
+  onApply: (sourceId: string | undefined, options?: { forceOffboard?: boolean }) => void;
 }) {
-  const actions = result?.plannedActions ?? [];
+  const [overrideConfirmed, setOverrideConfirmed] = useState(false);
+
+  useEffect(() => {
+    setOverrideConfirmed(false);
+  }, [open, result]);
+
+  const canOverridePause = isCircuitBreakerPausedWarning(result?.offboardSkippedReason);
+  const willForceOffboard = canOverridePause && overrideConfirmed;
+
   return (
     <SlideOverDrawer
       open={open && Boolean(result?.dryRun)}
@@ -119,36 +263,29 @@ export function SyncPreviewDrawer({
               disabled={syncing}
               onClick={() => {
                 onClose();
-                onApply(result?.sourceId ?? undefined);
+                onApply(result?.sourceId ?? undefined, { forceOffboard: willForceOffboard });
               }}
-              className="ledger-btn-primary"
+              className={willForceOffboard ? 'ledger-btn-danger' : 'ledger-btn-primary'}
             >
               <RefreshCw className={cn('size-3.5', syncing && 'animate-spin')} aria-hidden="true" />
-              {syncing ? 'Syncing…' : 'Apply sync'}
+              {syncing
+                ? 'Syncing…'
+                : willForceOffboard
+                  ? 'Override & apply sync'
+                  : 'Apply sync'}
             </button>
           ) : null}
         </>
       }
     >
       {result ? (
-        <div className="space-y-4">
-          <PlannedChanges result={result} />
-          {result.offboardSkippedReason ? (
-            <Notice tone="warn" icon={TriangleAlert}>
-              <strong className="font-semibold">Offboarding paused.</strong> {result.offboardSkippedReason}
-            </Notice>
-          ) : null}
-          {result.warning || result.actionRequired ? (
-            <Notice tone="warn" icon={TriangleAlert}>
-              {[result.warning, result.actionRequired].filter(Boolean).join(' ')}
-            </Notice>
-          ) : null}
-          {actions.length === 0 ? (
-            <EmptyArt size="sm" scene="done" title="Everything is up to date" />
-          ) : (
-            <PlannedActionsTable actions={actions} teamName={teamName} testId="dryrun-planned-actions-table" />
-          )}
-        </div>
+        <SyncPreviewContent
+          result={result}
+          teamName={teamName}
+          canManageIdentity={canManageIdentity}
+          overrideConfirmed={overrideConfirmed}
+          onOverrideConfirmedChange={setOverrideConfirmed}
+        />
       ) : null}
     </SlideOverDrawer>
   );

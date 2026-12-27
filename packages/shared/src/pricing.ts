@@ -36,6 +36,9 @@ export const DEFAULT_RUNAWAY_HOURLY_USD_THRESHOLD = 15;
 /** Canonical default hourly single-user request count threshold that flags a runaway agentic loop. */
 export const DEFAULT_RUNAWAY_HOURLY_REQ_THRESHOLD = 30;
 
+/** Safe default max concurrent in-flight inference requests per user when no scope cap is configured. */
+export const DEFAULT_MAX_PARALLEL_REQUESTS_PER_USER = 6;
+
 /** Default 90% auto-downgrade map (matches `db/schema.sql` & `gateway/callbacks.py`). */
 export const DEFAULT_DOWNGRADE_MAP: Record<string, string> = {
   'gemini-4-argon': 'gemini-4-hydrogen',
@@ -590,14 +593,17 @@ export function computeCostBreakdown(input: CostCalculationInput): CostBreakdown
     pricing.thinkingOutputUsdPer1m > 0 ? pricing.thinkingOutputUsdPer1m : pricing.outputUsdPer1m;
 
   const inputCostMicroUsd = Math.round(billableInputTokens * pricing.inputUsdPer1m * multiplier);
-  const cachedInputCostMicroUsd = Math.round(cachedTokens * pricing.cachedInputUsdPer1m);
+  const cachedInputCostMicroUsd = Math.round(
+    cachedTokens * pricing.cachedInputUsdPer1m * multiplier,
+  );
   const outputCostMicroUsd = Math.round(outputTokens * pricing.outputUsdPer1m * multiplier);
   const thinkingCostMicroUsd = Math.round(thinkingTokens * thinkingRate * multiplier);
   const costMicroUsd =
     inputCostMicroUsd + cachedInputCostMicroUsd + outputCostMicroUsd + thinkingCostMicroUsd;
 
   const cacheSavingsMicroUsd = Math.round(
-    cachedTokens * Math.max(pricing.inputUsdPer1m * multiplier - pricing.cachedInputUsdPer1m, 0),
+    cachedTokens *
+      Math.max((pricing.inputUsdPer1m - pricing.cachedInputUsdPer1m) * multiplier, 0),
   );
 
   return {

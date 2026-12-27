@@ -30,11 +30,12 @@ export function usePeopleActions({
     payload:
       | { targetTeamId: string }
       | { targetRole: UserRole }
-      | { targetStatus: 'suspended' | 'offboarded' },
+      | { targetStatus: 'active' | 'suspended' | 'offboarded' },
     titlePrefix: string,
-  ) {
-    const userIds = selectedIds;
-    if (userIds.length === 0) return;
+    overrideIds?: string[],
+  ): Promise<boolean> {
+    const userIds = overrideIds ?? selectedIds;
+    if (userIds.length === 0) return false;
     setActionBusy(true);
     try {
       const res = await bulkAssignUsers({ userIds, ...payload });
@@ -47,24 +48,29 @@ export function usePeopleActions({
             `${pluralize(res.skippedCount, 'person', 'people')} skipped.`,
         });
       } else {
+        const isRestore = 'targetStatus' in payload && payload.targetStatus === 'active';
         pushToast({
           variant: res.skippedCount > 0 ? 'warning' : 'success',
           title: `${titlePrefix} (${pluralize(res.updatedCount, 'person', 'people')})`,
           description:
             res.skippedCount > 0
               ? `${pluralize(res.skippedCount, 'person', 'people')} skipped (${res.skippedReasons[0]?.reason ?? 'restricted'}).`
-              : 'Changes take effect immediately.',
+              : isRestore
+                ? 'Returning people can sign in fresh through their IDE extension.'
+                : 'Changes take effect immediately.',
         });
       }
       setConfirmAction(null);
       onBulkDone();
       await refresh(true);
+      return true;
     } catch (err) {
       pushToast({
         variant: 'error',
         title: 'Could not update selected people',
         description: err instanceof Error ? err.message : 'Try again.',
       });
+      return false;
     } finally {
       setActionBusy(false);
     }
@@ -120,24 +126,31 @@ export function usePeopleActions({
     }
   }
 
-  async function handleRestoreUser(user: DirectoryPerson) {
+  async function handleRestoreUser(user: Pick<DirectoryPerson, 'userId' | 'displayName'>): Promise<boolean> {
     setActionBusy(true);
     try {
       await updateUser(user.userId, { status: 'active' });
       pushToast({
         variant: 'success',
         title: `Restored access for ${user.displayName}`,
+        description: 'They can sign in fresh through their IDE extension to enroll a new workstation.',
       });
       await refresh(false);
+      return true;
     } catch (err) {
       pushToast({
         variant: 'error',
         title: 'Could not restore access',
         description: err instanceof Error ? err.message : 'Try again.',
       });
+      return false;
     } finally {
       setActionBusy(false);
     }
+  }
+
+  async function handleBulkRestore(userIds: string[]): Promise<boolean> {
+    return handleBulkAssign({ targetStatus: 'active' }, 'Restored access', userIds);
   }
 
   /** Runs what the open confirmation asks for. */
@@ -148,5 +161,13 @@ export function usePeopleActions({
     else void handleBulkAssign({ targetStatus: confirmAction.status }, confirmAction.status === 'suspended' ? 'Suspended users' : 'Offboarded users');
   }
 
-  return { actionBusy, confirmAction, setConfirmAction, confirm, handleBulkAssign, handleRestoreUser };
+  return {
+    actionBusy,
+    confirmAction,
+    setConfirmAction,
+    confirm,
+    handleBulkAssign,
+    handleRestoreUser,
+    handleBulkRestore,
+  };
 }

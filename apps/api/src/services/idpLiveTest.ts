@@ -359,17 +359,20 @@ function computeUserResolutionPreview(params: {
     )
     .sort((a, b) => a.priority - b.priority);
 
-  const bestMapping = services.idpAdapter.resolveMappingForGroups(
+  const resolved = services.idpAdapter.resolveMappingForGroups(
     provider,
     userGroups,
     effectiveMappings,
     sourceId,
   );
+  const bestMapping = resolved.primary;
 
   if (bestMapping) {
     const team = teamById.get(bestMapping.teamId);
     const buId = bestMapping.buId || team?.buId || '';
     const buName = (buId ? buNameById.get(buId) : undefined) ?? bestMapping.buName ?? (buId || null);
+    const secondaryTeamIds = resolved.secondaries.map((m) => m.teamId);
+    const matchedRuleCount = 1 + resolved.secondaries.length;
     return {
       email,
       matchedGroups: Array.from(new Set(matchedMappings.map((m) => m.idpGroupId))),
@@ -378,7 +381,12 @@ function computeUserResolutionPreview(params: {
       resolvedTeamName: team?.name ?? bestMapping.teamName ?? bestMapping.teamId,
       resolvedRole: bestMapping.assignedRole,
       outcome: 'mapped',
-      reason: `Matched group '${bestMapping.idpGroupName}' (${bestMapping.idpGroupId}, priority ${bestMapping.priority}).`,
+      matchedRuleCount,
+      hasAmbiguousTie: resolved.hasAmbiguousTie,
+      ...(secondaryTeamIds.length > 0 ? { secondaryTeamIds } : {}),
+      reason: resolved.hasAmbiguousTie
+        ? `Matched ${matchedRuleCount} group rules with equal top priority ${bestMapping.priority}; resolved primary to '${bestMapping.idpGroupName}' (${bestMapping.idpGroupId}) and ${secondaryTeamIds.length} secondary team(s).`
+        : `Matched group '${bestMapping.idpGroupName}' (${bestMapping.idpGroupId}, priority ${bestMapping.priority}).`,
     };
   }
 

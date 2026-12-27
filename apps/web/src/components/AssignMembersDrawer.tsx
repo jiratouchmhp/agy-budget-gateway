@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PaginatedUsersResponse, TeamNode, UserRole } from '@agy/shared';
 import { Search, X } from 'lucide-react';
-import { bulkAssignUsers, getPaginatedUsers } from '../api/client';
+import { addUserMembership, bulkAssignUsers, getPaginatedUsers } from '../api/client';
 import { cn } from '../utils/cn';
 import { formatRoleLabel, pluralize } from '../utils/format';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { useToast } from './ToastProvider';
 import { Face } from './ui/Face';
+import { Segmented } from './ui/KpiTabs';
 
 export interface AssignMembersTarget {
   team: TeamNode;
   buName: string;
+  initialMode?: 'primary' | 'secondary';
 }
 
 interface AssignMembersDrawerProps {
@@ -23,6 +25,7 @@ interface AssignMembersDrawerProps {
 }
 
 type DirectoryUser = PaginatedUsersResponse['items'][number];
+type AssignMode = 'primary' | 'secondary';
 
 export function AssignMembersDrawer({
   target,
@@ -33,6 +36,7 @@ export function AssignMembersDrawer({
   onAssigned,
 }: AssignMembersDrawerProps) {
   const { pushToast } = useToast();
+  const [mode, setMode] = useState<AssignMode>('primary');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [results, setResults] = useState<DirectoryUser[]>([]);
@@ -51,6 +55,7 @@ export function AssignMembersDrawer({
 
   useEffect(() => {
     if (!target) return;
+    setMode(target.initialMode ?? 'primary');
     setSearchInput('');
     setDebouncedQuery('');
     setResults([]);
@@ -111,6 +116,13 @@ export function AssignMembersDrawer({
   const selectedCount = selectedUsers.size;
   const selectedList = useMemo(() => Array.from(selectedUsers.values()), [selectedUsers]);
 
+  function handleModeChange(next: AssignMode) {
+    if (next === mode) return;
+    setMode(next);
+    setSelectedUsers(new Map());
+    setSubmitError(null);
+  }
+
   function toggleUser(user: DirectoryUser) {
     setSelectedUsers((prev) => {
       const next = new Map(prev);
@@ -128,6 +140,51 @@ export function AssignMembersDrawer({
     setSubmitError(null);
     setSaving(true);
     try {
+      if (mode === 'secondary') {
+        const usersToAdd = Array.from(selectedUsers.values());
+        let addedCount = 0;
+        const failures: string[] = [];
+
+        const BATCH = 6;
+        for (let i = 0; i < usersToAdd.length; i += BATCH) {
+          const chunk = usersToAdd.slice(i, i + BATCH);
+          const settled = await Promise.allSettled(
+            chunk.map((u) =>
+              addUserMembership(u.userId, {
+                teamId: target.team.teamId,
+                membershipType: 'secondary',
+              }),
+            ),
+          );
+          settled.forEach((outcome, idx) => {
+            if (outcome.status === 'fulfilled') {
+              addedCount += 1;
+            } else {
+              const reason =
+                outcome.reason instanceof Error ? outcome.reason.message : 'Could not add membership';
+              failures.push(`${chunk[idx].displayName}: ${reason}`);
+            }
+          });
+        }
+
+        if (addedCount === 0) {
+          setSubmitError(failures[0] ?? 'Could not add selected people as secondary members.');
+          return;
+        }
+
+        pushToast({
+          variant: failures.length > 0 ? 'warning' : 'success',
+          title: `Added ${pluralize(addedCount, 'person', 'people')} as secondary members of ${target.team.name}`,
+          description:
+            failures.length > 0
+              ? `${pluralize(failures.length, 'person', 'people')} could not be added (${failures[0]}).`
+              : 'Primary home teams and personal daily/monthly caps remain unchanged.',
+        });
+        onAssigned();
+        onClose();
+        return;
+      }
+
       const res = await bulkAssignUsers({
         userIds: Array.from(selectedUsers.keys()),
         targetTeamId: target.team.teamId,
@@ -147,13 +204,17 @@ export function AssignMembersDrawer({
             ? `${pluralize(res.skippedCount, 'person', 'people')} skipped (${res.skippedReasons[0]?.reason ?? 'restricted'}).`
             : selectedRole
               ? `Role updated to ${formatRoleLabel(selectedRole)}. New team cap applies right away.`
-              : 'Team membership and budget cap updated right away.',
+              : 'Primary team membership and budget cap updated right away.',
       });
       onAssigned();
       onClose();
     } catch (err) {
       setSubmitError(
-        err instanceof Error ? err.message : 'Could not move selected people. Try again.',
+        err instanceof Error
+          ? err.message
+          : mode === 'secondary'
+            ? 'Could not add secondary members. Try again.'
+            : 'Could not move selected people. Try again.',
       );
     } finally {
       setSaving(false);
@@ -167,7 +228,7 @@ export function AssignMembersDrawer({
       title={target ? `Assign members to ${target.team.name}` : 'Assign members'}
       subtitle={
         target
-          ? `${target.buName} · ${pluralize(target.team.userCount, 'person', 'people')} in team now`
+          ? `${target.buName} · ${pluralize(target.team.userCount, 'primary member')}`
           : undefined
       }
       testId="assign-members-drawer"
@@ -191,8 +252,12 @@ export function AssignMembersDrawer({
             {saving
               ? 'Saving…'
               : selectedCount > 0
-                ? `Move ${pluralize(selectedCount, 'person', 'people')} to ${target?.team.name ?? 'team'}`
-                : 'Select people to move'}
+                ? mode === 'secondary'
+                  ? `Add ${pluralize(selectedCount, 'person', 'people')} as secondary`
+                  : `Move ${pluralize(selectedCount, 'person', 'people')} to ${target?.team.name ?? 'team'}`
+                : mode === 'secondary'
+                  ? 'Select people to add'
+                  : 'Select people to move'}
           </button>
         </>
       }
@@ -209,10 +274,41 @@ export function AssignMembersDrawer({
             </div>
           ) : null}
 
-          <p className="text-body text-mid">
-            Selected people will move to <strong className="font-semibold text-ink">{target.team.name}</strong>{' '}
-            and count toward its monthly budget right away.
-          </p>
+          <div className="space-y-2.5">
+            <Segmented<AssignMode>
+              label="Membership mode"
+              value={mode}
+              onChange={handleModeChange}
+              options={[
+                {
+                  id: 'primary',
+                  label: 'Move primary team',
+                  testId: 'assign-mode-primary',
+                },
+                {
+                  id: 'secondary',
+                  label: 'Add as secondary member',
+                  testId: 'assign-mode-secondary',
+                },
+              ]}
+            />
+            {mode === 'primary' ? (
+              <p className="text-body text-mid">
+                Selected people move their primary home team to{' '}
+                <strong className="font-semibold text-ink">{target.team.name}</strong> and count
+                toward its monthly budget and allowance defaults right away.
+              </p>
+            ) : (
+              <p
+                data-testid="assign-mode-secondary-hint"
+                className="rounded-xl border border-line bg-paper px-3.5 py-2.5 text-small text-mid"
+              >
+                Selected people keep their primary home team and personal daily/monthly caps, while
+                gaining pilot model access and team visibility inside{' '}
+                <strong className="font-semibold text-ink">{target.team.name}</strong>.
+              </p>
+            )}
+          </div>
 
           <div>
             <label htmlFor="assign-members-search" className="ledger-label">
@@ -291,27 +387,29 @@ export function AssignMembersDrawer({
             </div>
           ) : null}
 
-          <div>
-            <label htmlFor="assign-members-role" className="ledger-label">
-              Also change role (optional)
-            </label>
-            <select
-              id="assign-members-role"
-              data-testid="assign-members-role-select"
-              value={selectedRole}
-              onChange={(e) => setSelectedRole(e.target.value as UserRole | '')}
-              disabled={saving}
-              className="ledger-input"
-            >
-              <option value="">Keep current role</option>
-              <option value="developer">Developer</option>
-              <option value="team_manager">Team manager</option>
-              <option value="finops_viewer">FinOps viewer</option>
-              <option value="security_auditor">Security auditor</option>
-              <option value="bu_admin">Unit admin</option>
-              {isOrgAdmin ? <option value="org_admin">Organization admin</option> : null}
-            </select>
-          </div>
+          {mode === 'primary' ? (
+            <div>
+              <label htmlFor="assign-members-role" className="ledger-label">
+                Also change role (optional)
+              </label>
+              <select
+                id="assign-members-role"
+                data-testid="assign-members-role-select"
+                value={selectedRole}
+                onChange={(e) => setSelectedRole(e.target.value as UserRole | '')}
+                disabled={saving}
+                className="ledger-input"
+              >
+                <option value="">Keep current role</option>
+                <option value="developer">Developer</option>
+                <option value="team_manager">Team manager</option>
+                <option value="finops_viewer">FinOps viewer</option>
+                <option value="security_auditor">Security auditor</option>
+                <option value="bu_admin">Unit admin</option>
+                {isOrgAdmin ? <option value="org_admin">Organization admin</option> : null}
+              </select>
+            </div>
+          ) : null}
 
           <div className="overflow-hidden rounded-xl border border-line bg-card">
             <div className="flex items-center justify-between border-b border-line bg-paper px-3.5 py-2 text-caption font-medium text-muted">
@@ -339,10 +437,30 @@ export function AssignMembersDrawer({
                 className="max-h-[340px] divide-y divide-line overflow-y-auto"
               >
                 {results.map((u) => {
-                  const alreadyInTeam = u.teamId === target.team.teamId;
-                  const restrictedForUnitAdmin = isBuAdmin && u.role === 'org_admin';
-                  const disabled = alreadyInTeam || restrictedForUnitAdmin;
+                  const isPrimaryInTeam = u.teamId === target.team.teamId;
+                  const isSecondaryInTeam = Boolean(
+                    u.secondaryTeamIds?.includes(target.team.teamId) ||
+                      u.memberships?.some(
+                        (m) => m.teamId === target.team.teamId && m.membershipType === 'secondary',
+                      ),
+                  );
+                  const restrictedForUnitAdmin =
+                    mode === 'primary' && isBuAdmin && u.role === 'org_admin';
+                  const disabled =
+                    mode === 'primary'
+                      ? isPrimaryInTeam || restrictedForUnitAdmin
+                      : isPrimaryInTeam || isSecondaryInTeam;
                   const checked = selectedUsers.has(u.userId);
+
+                  const rightNote = isPrimaryInTeam
+                    ? 'Primary member'
+                    : isSecondaryInTeam
+                      ? mode === 'secondary'
+                        ? 'Already secondary'
+                        : 'Secondary · promote'
+                      : restrictedForUnitAdmin
+                        ? 'Organization admin'
+                        : formatRoleLabel(u.role);
 
                   return (
                     <li key={u.userId}>
@@ -375,22 +493,16 @@ export function AssignMembersDrawer({
                             >
                               {u.displayName}
                             </span>
-                            <span className="text-caption text-muted">
-                              {alreadyInTeam
-                                ? 'Already in team'
-                                : restrictedForUnitAdmin
-                                  ? 'Organization admin'
-                                  : formatRoleLabel(u.role)}
-                            </span>
+                            <span className="text-caption text-muted">{rightNote}</span>
                           </div>
-                          <p
-                            title={u.email}
-                            className="truncate text-caption text-muted"
-                          >
+                          <p title={u.email} className="truncate text-caption text-muted">
                             {u.email}
                           </p>
                           <p className="mt-0.5 text-caption text-mid">
-                            {u.teamName} · {u.buName}
+                            Home: {u.teamName} · {u.buName}
+                            {u.secondaryTeamIds && u.secondaryTeamIds.length > 0
+                              ? ` · +${pluralize(u.secondaryTeamIds.length, 'secondary team')}`
+                              : ''}
                           </p>
                         </div>
                       </label>

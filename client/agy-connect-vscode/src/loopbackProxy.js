@@ -19,7 +19,7 @@ const {
   validateTrustedExternalUrl,
 } = require('./uriValidator');
 
-let PACKAGE_VERSION = '1.2.0';
+let PACKAGE_VERSION = '1.2.1';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -73,6 +73,15 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
         : 'This workstation enrollment was not found on the server. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
   }),
   TOKEN_REUSE_DETECTED: Object.freeze({
+    httpStatus: 401,
+    grpcStatus: 'UNAUTHENTICATED',
+    title: 'Session revoked for security (refresh token reuse detected)',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `A previously rotated refresh token was replayed, so this device session was revoked for security. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
+        : 'A previously rotated refresh token was replayed, so this device session was revoked for security. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+  }),
+  REFRESH_TOKEN_REUSE: Object.freeze({
     httpStatus: 401,
     grpcStatus: 'UNAUTHENTICATED',
     title: 'Session revoked for security (refresh token reuse detected)',

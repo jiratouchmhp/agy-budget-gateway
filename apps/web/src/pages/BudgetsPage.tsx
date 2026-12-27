@@ -10,6 +10,7 @@ import { BudgetTable } from '../components/budgets/BudgetTable';
 import { buildAncestorAllowedModels, formatCapMoney } from '../components/budgets/budgetsUtils';
 import { BulkApplyCapDrawer } from '../components/budgets/BulkApplyCapDrawer';
 import { DeveloperDefaultsCard } from '../components/budgets/DeveloperDefaultsCard';
+import { OrganizationStructureView } from '../components/budgets/OrganizationStructureView';
 import { RebalanceBudgetDialog } from '../components/budgets/RebalanceBudgetDialog';
 import { useBudgetMenus } from '../components/budgets/useBudgetMenus';
 import { parseBudgetStatusFilter, useBudgetRows, useBudgetUnits, type BudgetStatusFilter } from '../components/budgets/useBudgetTree';
@@ -21,12 +22,13 @@ import { Card, Grid, Outlook } from '../components/ui/Card';
 import { EmptyArt } from '../components/ui/EmptyArt';
 import { Segmented } from '../components/ui/KpiTabs';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
-import { LoadError, Skeleton } from '../components/ui/Page';
+import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { SearchBox } from '../components/ui/SearchBox';
 import type { Tone } from '../components/ui/tones';
 import { formatMoney } from '../components/viz';
 import { useRoute } from '../router';
+import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
 
 const OUTLOOK_ICONS: Partial<Record<Tone, LucideIcon>> = { good: CircleCheck, warn: TriangleAlert, bad: OctagonX };
@@ -37,10 +39,13 @@ function clock(iso: string, timeZone: string): string {
 
 export function BudgetsPage() {
   const { route, setParams } = useRoute();
-  const { role, can, userId, email, buId, teamId, capabilities, tree, treeError, reloadTree, refreshInbox } = useSession();
+  const { access, role, can, userId, email, buId, teamId, capabilities, tree, treeError, reloadTree, refreshInbox } = useSession();
   const isOrgAdmin = role === 'org_admin';
   const isBuAdmin = role === 'bu_admin';
   const isTeamManager = role === 'team_manager';
+
+  const views = useMemo(() => allowedViews('budgets', access), [access]);
+  const effectiveView = resolveActiveView(route, views, 'allocations');
 
   const query = (route.params.q ?? '').trim();
   const filter = parseBudgetStatusFilter(route.params.status);
@@ -135,9 +140,6 @@ export function BudgetsPage() {
   const canMove = isOrgAdmin && (capped(teams) >= 2 || capped(activeUnits) >= 2);
 
   const moreItems: MenuItem[] = [];
-  if (org && canManageOrgAndBus) {
-    moreItems.push({ id: 'add-unit', label: 'Add business unit', icon: Plus, onSelect: () => setEntityDrawer({ kind: 'bu', defaultOrgId: org.orgId }) });
-  }
   if (org && can.canEditMemberCaps) {
     moreItems.push({ id: 'bulk-apply-cap', label: 'Bulk edit user caps', hint: 'Update monthly and daily caps across multiple users', icon: Users, onSelect: () => setBulkOpen(true) });
   }
@@ -330,6 +332,7 @@ export function BudgetsPage() {
   return (
     <div className="space-y-[18px]" data-testid="budgets-page">
       <PageBar title="Budgets" note={forecasts ? `Updated ${clock(forecasts.generatedAt, forecasts.timezone)}` : undefined} />
+      <ViewTabs page="budgets" views={views} active={effectiveView} />
 
       {!tree && treeError ? (
         <LoadError what="Budgets" detail={treeError} onRetry={() => void reloadTree()} />
@@ -343,6 +346,26 @@ export function BudgetsPage() {
         <Card>
           <EmptyArt title="No organization yet" detail="Budgets appear here once setup is finished." />
         </Card>
+      ) : effectiveView === 'structure' ? (
+        <div className="space-y-[18px]" data-testid="hierarchy-page">
+          {treeError ? <LoadError what="Latest organization details" detail={treeError} onRetry={() => void reloadTree()} /> : null}
+          <OrganizationStructureView
+            tree={tree}
+            role={role}
+            currentBuId={buId}
+            currentTeamId={teamId}
+            canManageOrgAndBus={canManageOrgAndBus}
+            canManageTeams={can.canManageTeams}
+            canManageUsers={can.canManageUsers}
+            showArchived={showArchived}
+            archivedCount={archivedCount}
+            version={version}
+            onToggleShowArchived={() => setShowArchived((v) => !v)}
+            onOpenEntityDrawer={setEntityDrawer}
+            onOpenDeleteModal={setDeleteTarget}
+            onOpenAssignMembers={setAssignTarget}
+          />
+        </div>
       ) : (
         <div className="space-y-[18px]" data-testid="hierarchy-page">
           {treeError ? <LoadError what="Latest budget figures" detail={treeError} onRetry={() => void reloadTree()} /> : null}
@@ -434,6 +457,18 @@ export function BudgetsPage() {
                     </button>
                   ) : null}
                   <MenuButton label="More" items={moreItems} align="right" testId="budgets-more-menu" />
+                  {org && canManageOrgAndBus ? (
+                    <button
+                      type="button"
+                      id="btn-new-bu"
+                      data-testid="btn-new-bu"
+                      onClick={() => setEntityDrawer({ kind: 'bu', defaultOrgId: org.orgId })}
+                      className="ledger-btn-secondary"
+                    >
+                      <Plus className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                      Add business unit
+                    </button>
+                  ) : null}
                   {can.canManageTeams && manageableUnits.length > 0 ? (
                     <button
                       type="button"
@@ -525,8 +560,10 @@ export function BudgetsPage() {
         actorRole={role}
         capabilities={capabilities}
         isOrgAdmin={isOrgAdmin}
+        currentUserId={userId}
         onClose={() => setEntityDrawer(null)}
         onSaved={afterChange}
+        onRequestDelete={(target) => setDeleteTarget(target)}
       />
       <ScopeDeleteModal target={deleteTarget} onClose={() => setDeleteTarget(null)} onDeleted={afterChange} />
       <AssignMembersDrawer target={assignTarget} isOrgAdmin={isOrgAdmin} isBuAdmin={isBuAdmin} currentBuId={buId} onClose={() => setAssignTarget(null)} onAssigned={afterChange} />

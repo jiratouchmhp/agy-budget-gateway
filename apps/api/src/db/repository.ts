@@ -88,6 +88,7 @@ import {
   type ProviderCredential,
   type ProviderCredentialStatus,
   type ProviderCredentialStorageMode,
+  type ScopeDeleteImpact,
   type ScopeType,
   type ServiceAccount,
   type ServiceAccountStatus,
@@ -132,9 +133,13 @@ import {
   type User,
   type UserIdentityLink,
   type UserIdentityLinkStatus,
+  type UserOffboardImpact,
   type UserRole,
   type UserStatus,
   type UserStatusSource,
+  type UserTeamMembership,
+  type UserTeamMembershipSource,
+  type UserTeamMembershipType,
   clientSurfaceSpellings,
   resolveModelAlias,
 } from '@agy/shared';
@@ -910,6 +915,25 @@ export interface CreateAccessReviewCampaignRecordInput extends CreateAccessRevie
   items?: CreateAccessReviewItemSeed[];
 }
 
+export interface UpsertUserMembershipInput {
+  userId: string;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  membershipType: UserTeamMembershipType;
+  scopeRole?: UserRole | null;
+  source?: UserTeamMembershipSource;
+  idpMappingId?: string | null;
+}
+
+export interface DeletedBuLabel {
+  buId: string;
+  orgId: string;
+  name: string;
+  costCenter: string;
+  deletedAt: string;
+}
+
 export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
   init(): Promise<void>;
@@ -940,8 +964,12 @@ export interface ControlPlaneRepository {
     reassignedTeams: number;
     reassignedUsers: number;
     reassignedMappings: number;
+    reassignedServiceAccounts: number;
     affectedUserIds: string[];
+    affectedServiceAccountIds: string[];
   }>;
+  getBuDeleteImpact(buId: string): Promise<ScopeDeleteImpact | null>;
+  listDeletedBuLabels(): Promise<DeletedBuLabel[]>;
 
   // Teams
   listTeams(buId?: string): Promise<Team[]>;
@@ -955,8 +983,11 @@ export interface ControlPlaneRepository {
     deleted: boolean;
     reassignedUsers: number;
     reassignedMappings: number;
+    reassignedServiceAccounts: number;
     affectedUserIds: string[];
+    affectedServiceAccountIds: string[];
   }>;
+  getTeamDeleteImpact(teamId: string): Promise<ScopeDeleteImpact | null>;
 
   // Users
   listUsers(filter?: {
@@ -983,13 +1014,46 @@ export interface ControlPlaneRepository {
   getUserByIdpSubject(provider: IdpProvider, subject: string): Promise<User | null>;
   getUserByCitizenIdHash(citizenIdHash: string): Promise<User | null>;
   createUser(
-    input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
+    input: CreateUserInput & {
+      userId?: string;
+      lastIdpSyncAt?: string;
+      offboardedAt?: string | null;
+    },
   ): Promise<User>;
   updateUser(
     userId: string,
-    input: UpdateUserInput & { lastIdpSyncAt?: string },
+    input: UpdateUserInput & {
+      lastIdpSyncAt?: string;
+      offboardedAt?: string | null;
+    },
   ): Promise<User | null>;
   deleteUser(userId: string): Promise<boolean>;
+  listUserMemberships(userId: string): Promise<UserTeamMembership[]>;
+  listMembershipsForUsers(
+    userIds: readonly string[],
+  ): Promise<Map<string, UserTeamMembership[]>>;
+  listTeamMemberships(teamId: string): Promise<UserTeamMembership[]>;
+  upsertUserMembership(input: UpsertUserMembershipInput): Promise<UserTeamMembership>;
+  removeUserSecondaryMembership(
+    userId: string,
+    teamId: string,
+  ): Promise<{ removed: boolean; reason?: 'not_found' | 'cannot_remove_primary' }>;
+  syncIdpGroupSecondaryMemberships(
+    userId: string,
+    orgId: string,
+    desired: Array<{
+      buId: string;
+      teamId: string;
+      scopeRole?: UserRole | null;
+      idpMappingId?: string | null;
+    }>,
+  ): Promise<void>;
+  getUserOffboardImpact(userId: string): Promise<UserOffboardImpact | null>;
+  revokeAllAdminApiTokensForUser(userId: string): Promise<number>;
+  cancelPendingTopUpRequestsForUser(userId: string, reason: string): Promise<number>;
+  invalidatePendingEnrollmentsForUser(
+    userId: string,
+  ): Promise<{ enrollmentsInvalidated: number; ssoCodesInvalidated: number }>;
   getUserPasswordHashByEmail(email: string): Promise<string | null>;
   setUserPasswordHash(userId: string, passwordHash: string | null): Promise<void>;
   bumpUserSessionVersion(userId: string): Promise<number>;
@@ -1029,6 +1093,7 @@ export interface ControlPlaneRepository {
     input: UpsertBudgetPolicyInput & { policyId?: string },
   ): Promise<BudgetPolicy>;
   deleteBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<boolean>;
+  lockBudgetPolicyScope(scopeType: ScopeType, scopeId: string): Promise<void>;
   applyTopUpToPolicy(
     scopeType: ScopeType,
     scopeId: string,
@@ -1854,6 +1919,8 @@ function mapUserRow(r: SqlRow): User {
     role: toStr(r.role) as UserRole,
     status: toStr(r.status) as UserStatus,
     statusSource: (toStr(r.status_source) === 'admin' ? 'admin' : 'idp') as UserStatusSource,
+    offboardedAt: toNullStr(r.offboarded_at),
+    offboardedReason: toNullStr(r.offboarded_reason),
     citizenIdHash: toNullStr(r.citizen_id_hash),
     authoritativeSourceId: toNullStr(r.authoritative_source_id),
     identityConflict: toBool(r.identity_conflict),
@@ -1863,6 +1930,28 @@ function mapUserRow(r: SqlRow): User {
     mustChangePassword: toBool(r.must_change_password),
     sessionVersion: Math.max(1, Math.round(toNum(r.session_version, 1))),
     lastIdpSyncAt: toStr(r.last_idp_sync_at),
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapUserTeamMembershipRow(r: SqlRow): UserTeamMembership {
+  const teamName = toNullStr(r.team_name);
+  const buName = toNullStr(r.bu_name);
+  const scopeRole = toNullStr(r.scope_role);
+  return {
+    membershipId: toStr(r.membership_id),
+    userId: toStr(r.user_id),
+    orgId: toStr(r.org_id),
+    buId: toStr(r.bu_id),
+    teamId: toStr(r.team_id),
+    ...(teamName ? { teamName } : {}),
+    ...(buName ? { buName } : {}),
+    membershipType:
+      toStr(r.membership_type) === 'secondary' ? 'secondary' : 'primary',
+    scopeRole: (scopeRole as UserRole | null) ?? null,
+    source: toStr(r.source) === 'idp_group' ? 'idp_group' : 'manual',
+    idpMappingId: toNullStr(r.idp_mapping_id),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
   };
@@ -3226,10 +3315,35 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         role                     TEXT NOT NULL DEFAULT 'developer',
         status                   TEXT NOT NULL DEFAULT 'active',
         status_source            TEXT NOT NULL DEFAULT 'idp',
+        offboarded_at            TEXT,
+        offboarded_reason        TEXT,
         last_idp_sync_at         TEXT NOT NULL,
         created_at               TEXT NOT NULL,
         updated_at               TEXT NOT NULL,
         UNIQUE (idp_provider, idp_subject)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_team_memberships (
+        membership_id   TEXT PRIMARY KEY,
+        user_id         TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        org_id          TEXT NOT NULL,
+        bu_id           TEXT NOT NULL,
+        team_id         TEXT NOT NULL,
+        membership_type TEXT NOT NULL CHECK (membership_type IN ('primary', 'secondary')),
+        scope_role      TEXT,
+        source          TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'idp_group')),
+        idp_mapping_id  TEXT,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL,
+        UNIQUE (user_id, team_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS deleted_bu_labels (
+        bu_id       TEXT PRIMARY KEY,
+        org_id      TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        cost_center TEXT NOT NULL,
+        deleted_at  TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS idp_config (
@@ -4022,6 +4136,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!userCols.some((c) => toStr(c.name) === 'must_change_password')) {
       this.db.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;');
     }
+    if (!userCols.some((c) => toStr(c.name) === 'offboarded_at')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN offboarded_at TEXT;');
+    }
+    if (!userCols.some((c) => toStr(c.name) === 'offboarded_reason')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN offboarded_reason TEXT;');
+    }
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_team_memberships_primary ON user_team_memberships (user_id) WHERE membership_type = 'primary';",
+    );
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_user_team_memberships_team ON user_team_memberships (team_id);',
+    );
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_user_team_memberships_bu ON user_team_memberships (bu_id);',
+    );
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_citizen_id_hash ON users (citizen_id_hash) WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';",
     );
@@ -4588,6 +4717,40 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       }
     }
 
+    // Backfill default primary `user_team_memberships` rows for existing `users` (idempotent)
+    const usersMissingPrimaryMembership = this.db
+      .prepare(
+        `SELECT u.user_id, u.org_id, u.bu_id, u.team_id, u.created_at, u.updated_at
+         FROM users u
+         LEFT JOIN user_team_memberships utm
+           ON utm.user_id = u.user_id AND utm.membership_type = 'primary'
+         WHERE utm.membership_id IS NULL`,
+      )
+      .all() as SqlRow[];
+    if (usersMissingPrimaryMembership.length > 0) {
+      const nowIso = new Date().toISOString();
+      const insertMembershipStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO user_team_memberships (
+           membership_id, user_id, org_id, bu_id, team_id,
+           membership_type, scope_role, source, idp_mapping_id,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'primary', NULL, 'manual', NULL, ?, ?)`,
+      );
+      for (const u of usersMissingPrimaryMembership) {
+        const createdAt = toStr(u.created_at) || nowIso;
+        const updatedAt = toStr(u.updated_at) || createdAt;
+        insertMembershipStmt.run(
+          crypto.randomUUID(),
+          toStr(u.user_id),
+          toStr(u.org_id),
+          toStr(u.bu_id),
+          toStr(u.team_id),
+          createdAt,
+          updatedAt,
+        );
+      }
+    }
+
     // Safe idempotent startup backfill for cascading developer allowances:
     // 1. Seed org policy default member allowances from ops_settings when all three columns are NULL.
     const opsRowForBackfill = this.db
@@ -4729,11 +4892,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'issued_keys',
         'budget_policies',
         'service_accounts',
+        'user_team_memberships',
         'user_identities',
         'idp_group_mappings',
         'users',
         'teams',
         'business_units',
+        'deleted_bu_labels',
         'organizations',
         'onboarding_state',
         'ops_settings',
@@ -4887,7 +5052,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     reassignedTeams: number;
     reassignedUsers: number;
     reassignedMappings: number;
+    reassignedServiceAccounts: number;
     affectedUserIds: string[];
+    affectedServiceAccountIds: string[];
   }> {
     return this.withTransaction(async () => {
       const existing = await this.getBusinessUnit(buId);
@@ -4897,14 +5064,37 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           reassignedTeams: 0,
           reassignedUsers: 0,
           reassignedMappings: 0,
+          reassignedServiceAccounts: 0,
           affectedUserIds: [],
+          affectedServiceAccountIds: [],
         };
       }
       const now = new Date().toISOString();
       let reassignedTeams = 0;
       let reassignedUsers = 0;
       let reassignedMappings = 0;
+      let reassignedServiceAccounts = 0;
       let affectedUserIds: string[] = [];
+      let affectedServiceAccountIds: string[] = [];
+
+      // Archive BU cost-center label so historical chargeback never leaks into unallocatedDirectVertexUsd
+      this.conn()
+        .prepare(
+          `INSERT INTO deleted_bu_labels (bu_id, org_id, name, cost_center, deleted_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (bu_id) DO UPDATE SET
+             org_id = excluded.org_id,
+             name = excluded.name,
+             cost_center = excluded.cost_center,
+             deleted_at = excluded.deleted_at`,
+        )
+        .run(
+          existing.buId,
+          existing.orgId,
+          existing.name,
+          (existing.costCenter ?? '').trim() || 'UNASSIGNED',
+          now,
+        );
 
       const targetBuId = options?.reassignToBuId?.trim();
       if (targetBuId) {
@@ -4918,7 +5108,26 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         const userRows = this.conn()
           .prepare('SELECT user_id FROM users WHERE bu_id = ?')
           .all(buId) as SqlRow[];
-        affectedUserIds = userRows.map((r) => toStr(r.user_id));
+        const memUserRows = this.conn()
+          .prepare('SELECT DISTINCT user_id FROM user_team_memberships WHERE bu_id = ?')
+          .all(buId) as SqlRow[];
+        affectedUserIds = Array.from(
+          new Set([
+            ...userRows.map((r) => toStr(r.user_id)),
+            ...memUserRows.map((r) => toStr(r.user_id)),
+          ]),
+        );
+
+        const saRows = this.conn()
+          .prepare('SELECT sa_id FROM service_accounts WHERE bu_id = ?')
+          .all(buId) as SqlRow[];
+        affectedServiceAccountIds = saRows.map((r) => toStr(r.sa_id));
+
+        // CRITICAL: Reassign service_accounts BEFORE deleting BU so ON DELETE CASCADE never wipes workloads
+        const saRes = this.conn()
+          .prepare('UPDATE service_accounts SET bu_id = ?, org_id = ?, updated_at = ? WHERE bu_id = ?')
+          .run(targetBu.buId, targetBu.orgId, now, buId);
+        reassignedServiceAccounts = Number(saRes.changes);
 
         const teamsRes = this.conn()
           .prepare('UPDATE teams SET bu_id = ?, org_id = ?, updated_at = ? WHERE bu_id = ?')
@@ -4930,10 +5139,34 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           .run(targetBu.buId, targetBu.orgId, now, buId);
         reassignedUsers = Number(usersRes.changes);
 
+        this.conn()
+          .prepare(
+            'UPDATE user_team_memberships SET bu_id = ?, org_id = ?, updated_at = ? WHERE bu_id = ?',
+          )
+          .run(targetBu.buId, targetBu.orgId, now, buId);
+
         const mappingsRes = this.conn()
           .prepare('UPDATE idp_group_mappings SET bu_id = ?, org_id = ? WHERE bu_id = ?')
           .run(targetBu.buId, targetBu.orgId, buId);
         reassignedMappings = Number(mappingsRes.changes);
+
+        this.conn()
+          .prepare(
+            "UPDATE topup_requests SET scope_id = ? WHERE scope_type = 'bu' AND scope_id = ? AND status = 'pending'",
+          )
+          .run(targetBu.buId, buId);
+      } else {
+        this.conn()
+          .prepare('DELETE FROM user_team_memberships WHERE bu_id = ?')
+          .run(buId);
+        this.conn()
+          .prepare(
+            `UPDATE topup_requests
+             SET status = 'rejected', approver_email = 'system:scope_deleted',
+                 decision_note = 'Business unit deleted', decided_at = ?
+             WHERE scope_type = 'bu' AND scope_id = ? AND status = 'pending'`,
+          )
+          .run(now, buId);
       }
 
       this.conn()
@@ -4948,9 +5181,97 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         reassignedTeams,
         reassignedUsers,
         reassignedMappings,
+        reassignedServiceAccounts,
         affectedUserIds,
+        affectedServiceAccountIds,
       };
     });
+  }
+
+  public async getBuDeleteImpact(buId: string): Promise<ScopeDeleteImpact | null> {
+    const bu = await this.getBusinessUnit(buId);
+    if (!bu) return null;
+    const busInOrg = await this.listBusinessUnits(bu.orgId);
+    const activeBusInOrg = busInOrg.filter((b) => b.active);
+    const isLastProtected = busInOrg.length <= 1 || (bu.active && activeBusInOrg.length <= 1);
+
+    const childTeamRow = this.conn()
+      .prepare('SELECT COUNT(*) AS cnt FROM teams WHERE bu_id = ?')
+      .get(buId) as SqlRow;
+    const userCountRows = this.conn()
+      .prepare('SELECT status, COUNT(*) AS cnt FROM users WHERE bu_id = ? GROUP BY status')
+      .all(buId) as SqlRow[];
+    let userCount = 0;
+    let activeUserCount = 0;
+    let offboardedUserCount = 0;
+    for (const r of userCountRows) {
+      const cnt = Math.round(toNum(r.cnt, 0));
+      userCount += cnt;
+      const st = toStr(r.status);
+      if (st === 'active') activeUserCount += cnt;
+      else if (st === 'offboarded') offboardedUserCount += cnt;
+    }
+    const secMemRow = this.conn()
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM user_team_memberships WHERE bu_id = ? AND membership_type = 'secondary'",
+      )
+      .get(buId) as SqlRow;
+    const mappingRow = this.conn()
+      .prepare('SELECT COUNT(*) AS cnt FROM idp_group_mappings WHERE bu_id = ?')
+      .get(buId) as SqlRow;
+    const saRow = this.conn()
+      .prepare('SELECT COUNT(*) AS cnt FROM service_accounts WHERE bu_id = ?')
+      .get(buId) as SqlRow;
+    const pendingTopupRow = this.conn()
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM topup_requests
+         WHERE status = 'pending'
+           AND ((scope_type = 'bu' AND scope_id = ?)
+             OR (scope_type = 'team' AND scope_id IN (SELECT team_id FROM teams WHERE bu_id = ?)))`,
+      )
+      .get(buId, buId) as SqlRow;
+
+    const childTeamCount = Math.round(toNum(childTeamRow?.cnt, 0));
+    const secondaryMembershipCount = Math.round(toNum(secMemRow?.cnt, 0));
+    const idpMappingCount = Math.round(toNum(mappingRow?.cnt, 0));
+    const serviceAccountCount = Math.round(toNum(saRow?.cnt, 0));
+    const pendingTopupCount = Math.round(toNum(pendingTopupRow?.cnt, 0));
+
+    return {
+      scopeType: 'bu',
+      scopeId: bu.buId,
+      name: bu.name,
+      childTeamCount,
+      userCount,
+      activeUserCount,
+      offboardedUserCount,
+      secondaryMembershipCount,
+      idpMappingCount,
+      serviceAccountCount,
+      pendingTopupCount,
+      requiresReassignment:
+        childTeamCount > 0 ||
+        userCount > 0 ||
+        idpMappingCount > 0 ||
+        serviceAccountCount > 0,
+      isLastProtected,
+      protectedReason: isLastProtected
+        ? 'Cannot delete the last remaining active business unit in this organization.'
+        : null,
+    };
+  }
+
+  public async listDeletedBuLabels(): Promise<DeletedBuLabel[]> {
+    const rows = this.conn()
+      .prepare('SELECT bu_id, org_id, name, cost_center, deleted_at FROM deleted_bu_labels ORDER BY deleted_at DESC')
+      .all() as SqlRow[];
+    return rows.map((r) => ({
+      buId: toStr(r.bu_id),
+      orgId: toStr(r.org_id),
+      name: toStr(r.name),
+      costCenter: toStr(r.cost_center, 'UNASSIGNED'),
+      deletedAt: toStr(r.deleted_at),
+    }));
   }
 
   // -------------------------------------------------------------------------
@@ -4998,32 +5319,43 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async updateTeam(teamId: string, input: UpdateTeamInput): Promise<Team | null> {
-    const existing = await this.getTeam(teamId);
-    if (!existing) return null;
-    const now = new Date().toISOString();
-    const nextBuId = input.buId ?? existing.buId;
-    this.conn()
-      .prepare(
-        `UPDATE teams
-         SET bu_id = ?, name = ?, manager_email = ?, litellm_team_id = ?, active = ?, expires_at = ?, updated_at = ?
-         WHERE team_id = ?`,
-      )
-      .run(
-        nextBuId,
-        input.name ?? existing.name,
-        input.managerEmail ?? existing.managerEmail,
-        input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
-        (input.active ?? existing.active) ? 1 : 0,
-        input.expiresAt !== undefined ? input.expiresAt : (existing.expiresAt ?? null),
-        now,
-        teamId,
-      );
-    if (nextBuId !== existing.buId) {
+    return this.withTransaction(async () => {
+      const existing = await this.getTeam(teamId);
+      if (!existing) return null;
+      const now = new Date().toISOString();
+      const nextBuId = input.buId ?? existing.buId;
       this.conn()
-        .prepare('UPDATE users SET bu_id = ?, updated_at = ? WHERE team_id = ?')
-        .run(nextBuId, now, teamId);
-    }
-    return this.getTeam(teamId);
+        .prepare(
+          `UPDATE teams
+           SET bu_id = ?, name = ?, manager_email = ?, litellm_team_id = ?, active = ?, expires_at = ?, updated_at = ?
+           WHERE team_id = ?`,
+        )
+        .run(
+          nextBuId,
+          input.name ?? existing.name,
+          input.managerEmail ?? existing.managerEmail,
+          input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
+          (input.active ?? existing.active) ? 1 : 0,
+          input.expiresAt !== undefined ? input.expiresAt : (existing.expiresAt ?? null),
+          now,
+          teamId,
+        );
+      if (nextBuId !== existing.buId) {
+        this.conn()
+          .prepare('UPDATE users SET bu_id = ?, updated_at = ? WHERE team_id = ?')
+          .run(nextBuId, now, teamId);
+        this.conn()
+          .prepare('UPDATE idp_group_mappings SET bu_id = ? WHERE team_id = ?')
+          .run(nextBuId, teamId);
+        this.conn()
+          .prepare('UPDATE user_team_memberships SET bu_id = ?, updated_at = ? WHERE team_id = ?')
+          .run(nextBuId, now, teamId);
+        this.conn()
+          .prepare('UPDATE service_accounts SET bu_id = ?, updated_at = ? WHERE team_id = ?')
+          .run(nextBuId, now, teamId);
+      }
+      return this.getTeam(teamId);
+    });
   }
 
   public async deleteTeam(
@@ -5033,7 +5365,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     deleted: boolean;
     reassignedUsers: number;
     reassignedMappings: number;
+    reassignedServiceAccounts: number;
     affectedUserIds: string[];
+    affectedServiceAccountIds: string[];
   }> {
     return this.withTransaction(async () => {
       const existing = await this.getTeam(teamId);
@@ -5042,13 +5376,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           deleted: false,
           reassignedUsers: 0,
           reassignedMappings: 0,
+          reassignedServiceAccounts: 0,
           affectedUserIds: [],
+          affectedServiceAccountIds: [],
         };
       }
       const now = new Date().toISOString();
       let reassignedUsers = 0;
       let reassignedMappings = 0;
+      let reassignedServiceAccounts = 0;
       let affectedUserIds: string[] = [];
+      let affectedServiceAccountIds: string[] = [];
+
+      const memUserRows = this.conn()
+        .prepare('SELECT DISTINCT user_id FROM user_team_memberships WHERE team_id = ?')
+        .all(teamId) as SqlRow[];
 
       const targetTeamId = options?.reassignToTeamId?.trim();
       if (targetTeamId) {
@@ -5062,7 +5404,25 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         const userRows = this.conn()
           .prepare('SELECT user_id FROM users WHERE team_id = ?')
           .all(teamId) as SqlRow[];
-        affectedUserIds = userRows.map((r) => toStr(r.user_id));
+        affectedUserIds = Array.from(
+          new Set([
+            ...userRows.map((r) => toStr(r.user_id)),
+            ...memUserRows.map((r) => toStr(r.user_id)),
+          ]),
+        );
+
+        const saRows = this.conn()
+          .prepare('SELECT sa_id FROM service_accounts WHERE team_id = ?')
+          .all(teamId) as SqlRow[];
+        affectedServiceAccountIds = saRows.map((r) => toStr(r.sa_id));
+
+        // CRITICAL: Reassign service_accounts BEFORE deleting Team so ON DELETE CASCADE never wipes workloads
+        const saRes = this.conn()
+          .prepare(
+            'UPDATE service_accounts SET team_id = ?, bu_id = ?, org_id = ?, updated_at = ? WHERE team_id = ?',
+          )
+          .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, now, teamId);
+        reassignedServiceAccounts = Number(saRes.changes);
 
         const usersRes = this.conn()
           .prepare(
@@ -5070,6 +5430,45 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           )
           .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, now, teamId);
         reassignedUsers = Number(usersRes.changes);
+
+        // Migrate user_team_memberships safely without colliding on UNIQUE (user_id, team_id)
+        const teamMemRows = this.conn()
+          .prepare(
+            'SELECT membership_id, user_id, membership_type FROM user_team_memberships WHERE team_id = ?',
+          )
+          .all(teamId) as SqlRow[];
+        for (const mem of teamMemRows) {
+          const memId = toStr(mem.membership_id);
+          const uid = toStr(mem.user_id);
+          const memType = toStr(mem.membership_type);
+          const existingTarget = this.conn()
+            .prepare(
+              'SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id = ? AND team_id = ?',
+            )
+            .get(uid, targetTeam.teamId) as SqlRow | undefined;
+          if (existingTarget) {
+            if (memType === 'primary' && toStr(existingTarget.membership_type) !== 'primary') {
+              this.conn()
+                .prepare('DELETE FROM user_team_memberships WHERE membership_id = ?')
+                .run(toStr(existingTarget.membership_id));
+              this.conn()
+                .prepare(
+                  'UPDATE user_team_memberships SET team_id = ?, bu_id = ?, org_id = ?, updated_at = ? WHERE membership_id = ?',
+                )
+                .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, now, memId);
+            } else {
+              this.conn()
+                .prepare('DELETE FROM user_team_memberships WHERE membership_id = ?')
+                .run(memId);
+            }
+          } else {
+            this.conn()
+              .prepare(
+                'UPDATE user_team_memberships SET team_id = ?, bu_id = ?, org_id = ?, updated_at = ? WHERE membership_id = ?',
+              )
+              .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, now, memId);
+          }
+        }
 
         const mappingsRes = this.conn()
           .prepare(
@@ -5093,7 +5492,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
             'UPDATE partner_federation_configs SET default_team_id = ?, updated_at = ? WHERE default_team_id = ?',
           )
           .run(targetTeam.teamId, now, teamId);
+        this.conn()
+          .prepare(
+            "UPDATE topup_requests SET scope_id = ? WHERE scope_type = 'team' AND scope_id = ? AND status = 'pending'",
+          )
+          .run(targetTeam.teamId, teamId);
       } else {
+        affectedUserIds = memUserRows.map((r) => toStr(r.user_id));
+        this.conn()
+          .prepare('DELETE FROM user_team_memberships WHERE team_id = ?')
+          .run(teamId);
         this.conn()
           .prepare(
             'UPDATE idp_config SET default_team_id = NULL, updated_at = ? WHERE default_team_id = ?',
@@ -5109,6 +5517,42 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
             'UPDATE partner_federation_configs SET default_team_id = NULL, updated_at = ? WHERE default_team_id = ?',
           )
           .run(now, teamId);
+        this.conn()
+          .prepare(
+            `UPDATE topup_requests
+             SET status = 'rejected', approver_email = 'system:scope_deleted',
+                 decision_note = 'Team deleted', decided_at = ?
+             WHERE scope_type = 'team' AND scope_id = ? AND status = 'pending'`,
+          )
+          .run(now, teamId);
+      }
+
+      // Prune deleted teamId from model_catalog.pilot_team_ids_json
+      const pilotModels = this.conn()
+        .prepare("SELECT model_id, pilot_team_ids_json FROM model_catalog WHERE pilot_team_ids_json IS NOT NULL AND pilot_team_ids_json <> '[]'")
+        .all() as SqlRow[];
+      for (const m of pilotModels) {
+        const list = parseJson<string[]>(m.pilot_team_ids_json, []);
+        if (list.includes(teamId)) {
+          const pruned = list.filter((id) => id !== teamId);
+          this.conn()
+            .prepare('UPDATE model_catalog SET pilot_team_ids_json = ?, updated_at = ? WHERE model_id = ?')
+            .run(JSON.stringify(pruned), now, toStr(m.model_id));
+        }
+      }
+
+      // Prune deleted teamId from partner_federation_configs.allowed_team_ids_json
+      const partners = this.conn()
+        .prepare("SELECT partner_id, allowed_team_ids_json FROM partner_federation_configs WHERE allowed_team_ids_json IS NOT NULL AND allowed_team_ids_json <> '[]'")
+        .all() as SqlRow[];
+      for (const p of partners) {
+        const list = parseJson<string[]>(p.allowed_team_ids_json, []);
+        if (list.includes(teamId)) {
+          const pruned = list.filter((id) => id !== teamId);
+          this.conn()
+            .prepare('UPDATE partner_federation_configs SET allowed_team_ids_json = ?, updated_at = ? WHERE partner_id = ?')
+            .run(JSON.stringify(pruned), now, toStr(p.partner_id));
+        }
       }
 
       this.conn()
@@ -5122,9 +5566,75 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         deleted: Number(deleteRes.changes) > 0,
         reassignedUsers,
         reassignedMappings,
+        reassignedServiceAccounts,
         affectedUserIds,
+        affectedServiceAccountIds,
       };
     });
+  }
+
+  public async getTeamDeleteImpact(teamId: string): Promise<ScopeDeleteImpact | null> {
+    const team = await this.getTeam(teamId);
+    if (!team) return null;
+    const allTeams = await this.listTeams();
+    const teamsInOrg = allTeams.filter((t) => t.orgId === team.orgId);
+    const activeTeamsInOrg = teamsInOrg.filter((t) => t.active);
+    const isLastProtected = teamsInOrg.length <= 1 || (team.active && activeTeamsInOrg.length <= 1);
+
+    const userCountRows = this.conn()
+      .prepare('SELECT status, COUNT(*) AS cnt FROM users WHERE team_id = ? GROUP BY status')
+      .all(teamId) as SqlRow[];
+    let userCount = 0;
+    let activeUserCount = 0;
+    let offboardedUserCount = 0;
+    for (const r of userCountRows) {
+      const cnt = Math.round(toNum(r.cnt, 0));
+      userCount += cnt;
+      const st = toStr(r.status);
+      if (st === 'active') activeUserCount += cnt;
+      else if (st === 'offboarded') offboardedUserCount += cnt;
+    }
+    const secMemRow = this.conn()
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM user_team_memberships WHERE team_id = ? AND membership_type = 'secondary'",
+      )
+      .get(teamId) as SqlRow;
+    const mappingRow = this.conn()
+      .prepare('SELECT COUNT(*) AS cnt FROM idp_group_mappings WHERE team_id = ?')
+      .get(teamId) as SqlRow;
+    const saRow = this.conn()
+      .prepare('SELECT COUNT(*) AS cnt FROM service_accounts WHERE team_id = ?')
+      .get(teamId) as SqlRow;
+    const pendingTopupRow = this.conn()
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM topup_requests WHERE scope_type = 'team' AND scope_id = ? AND status = 'pending'",
+      )
+      .get(teamId) as SqlRow;
+
+    const secondaryMembershipCount = Math.round(toNum(secMemRow?.cnt, 0));
+    const idpMappingCount = Math.round(toNum(mappingRow?.cnt, 0));
+    const serviceAccountCount = Math.round(toNum(saRow?.cnt, 0));
+    const pendingTopupCount = Math.round(toNum(pendingTopupRow?.cnt, 0));
+
+    return {
+      scopeType: 'team',
+      scopeId: team.teamId,
+      name: team.name,
+      childTeamCount: 0,
+      userCount,
+      activeUserCount,
+      offboardedUserCount,
+      secondaryMembershipCount,
+      idpMappingCount,
+      serviceAccountCount,
+      pendingTopupCount,
+      requiresReassignment:
+        userCount > 0 || idpMappingCount > 0 || serviceAccountCount > 0,
+      isLastProtected,
+      protectedReason: isLastProtected
+        ? 'Cannot delete the last remaining active team in this organization.'
+        : null,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -5315,7 +5825,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async createUser(
-    input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
+    input: CreateUserInput & {
+      userId?: string;
+      lastIdpSyncAt?: string;
+      offboardedAt?: string | null;
+    },
   ): Promise<User> {
     return this.withTransaction(async () => {
       const now = new Date().toISOString();
@@ -5327,7 +5841,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const authoritativeSourceId = input.authoritativeSourceId?.trim() || null;
       const identityConflict = Boolean(input.identityConflict);
       const identityConflictDetail = input.identityConflictDetail?.trim() || null;
+      const status: UserStatus = input.status ?? 'active';
       const statusSource: UserStatusSource = input.statusSource ?? 'idp';
+      const offboardedAt =
+        input.offboardedAt !== undefined
+          ? input.offboardedAt
+          : status === 'offboarded'
+            ? now
+            : null;
+      const offboardedReason = input.offboardedReason?.trim() || null;
       const mustChangePassword = Boolean(input.mustChangePassword);
       const lastIdpSyncAt = input.lastIdpSyncAt ?? now;
       this.conn()
@@ -5336,8 +5858,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
              authoritative_source_id, identity_conflict, identity_conflict_detail,
              must_change_password,
-             org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             org_id, bu_id, team_id, role, status, status_source,
+             offboarded_at, offboarded_reason, last_idp_sync_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           userId,
@@ -5354,8 +5877,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           input.buId,
           input.teamId,
           input.role ?? 'developer',
-          input.status ?? 'active',
+          status,
           statusSource,
+          offboardedAt,
+          offboardedReason,
           lastIdpSyncAt,
           now,
           now,
@@ -5385,73 +5910,148 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           now,
           now,
         );
+      this.conn()
+        .prepare(
+          `INSERT OR IGNORE INTO user_team_memberships (
+             membership_id, user_id, org_id, bu_id, team_id,
+             membership_type, scope_role, source, idp_mapping_id,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'primary', NULL, 'manual', NULL, ?, ?)`,
+        )
+        .run(crypto.randomUUID(), userId, input.orgId, input.buId, input.teamId, now, now);
       return (await this.getUser(userId))!;
     });
   }
 
   public async updateUser(
     userId: string,
-    input: UpdateUserInput & { lastIdpSyncAt?: string },
+    input: UpdateUserInput & {
+      lastIdpSyncAt?: string;
+      offboardedAt?: string | null;
+    },
   ): Promise<User | null> {
-    const existing = await this.getUser(userId);
-    if (!existing) return null;
-    const now = new Date().toISOString();
-    const nextCitizenIdHash =
-      input.citizenIdHash !== undefined
-        ? (input.citizenIdHash?.trim() || null)
-        : (existing.citizenIdHash ?? null);
-    const nextAuthoritativeSourceId =
-      input.authoritativeSourceId !== undefined
-        ? (input.authoritativeSourceId?.trim() || null)
-        : (existing.authoritativeSourceId ?? null);
-    const nextIdentityConflict =
-      input.identityConflict !== undefined
-        ? Boolean(input.identityConflict)
-        : Boolean(existing.identityConflict);
-    const nextIdentityConflictDetail =
-      input.identityConflictDetail !== undefined
-        ? (input.identityConflictDetail?.trim() || null)
-        : (existing.identityConflictDetail ?? null);
-    const nextStatusSource: UserStatusSource =
-      input.statusSource ?? existing.statusSource ?? 'idp';
-    const nextMustChangePassword =
-      input.mustChangePassword !== undefined
-        ? Boolean(input.mustChangePassword)
-        : Boolean(existing.mustChangePassword);
-    const nextIdpProvider: IdpProvider = input.idpProvider ?? existing.idpProvider;
-    const nextIdpSubject = input.idpSubject?.trim() || existing.idpSubject;
-    this.conn()
-      .prepare(
-        `UPDATE users
-         SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, status_source = ?,
-             idp_provider = ?, idp_subject = ?,
-             citizen_id_hash = ?, authoritative_source_id = ?, identity_conflict = ?,
-             identity_conflict_detail = ?, must_change_password = ?, last_idp_sync_at = ?, updated_at = ?
-         WHERE user_id = ?`,
-      )
-      .run(
-        input.displayName ?? existing.displayName,
-        input.buId ?? existing.buId,
-        input.teamId ?? existing.teamId,
-        input.role ?? existing.role,
-        input.status ?? existing.status,
-        nextStatusSource,
-        nextIdpProvider,
-        nextIdpSubject,
-        nextCitizenIdHash,
-        nextAuthoritativeSourceId,
-        nextIdentityConflict ? 1 : 0,
-        nextIdentityConflictDetail,
-        nextMustChangePassword ? 1 : 0,
-        input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
-        now,
-        userId,
-      );
-    return this.getUser(userId);
+    return this.withTransaction(async () => {
+      const existing = await this.getUser(userId);
+      if (!existing) return null;
+      const now = new Date().toISOString();
+      const nextCitizenIdHash =
+        input.citizenIdHash !== undefined
+          ? (input.citizenIdHash?.trim() || null)
+          : (existing.citizenIdHash ?? null);
+      const nextAuthoritativeSourceId =
+        input.authoritativeSourceId !== undefined
+          ? (input.authoritativeSourceId?.trim() || null)
+          : (existing.authoritativeSourceId ?? null);
+      const nextIdentityConflict =
+        input.identityConflict !== undefined
+          ? Boolean(input.identityConflict)
+          : Boolean(existing.identityConflict);
+      const nextIdentityConflictDetail =
+        input.identityConflictDetail !== undefined
+          ? (input.identityConflictDetail?.trim() || null)
+          : (existing.identityConflictDetail ?? null);
+      const nextStatus: UserStatus = input.status ?? existing.status;
+      const nextStatusSource: UserStatusSource =
+        input.statusSource ?? existing.statusSource ?? 'idp';
+      let nextOffboardedAt: string | null = existing.offboardedAt ?? null;
+      let nextOffboardedReason: string | null = existing.offboardedReason ?? null;
+      if (input.offboardedAt !== undefined) {
+        nextOffboardedAt = input.offboardedAt;
+      } else if (nextStatus === 'offboarded' && existing.status !== 'offboarded') {
+        nextOffboardedAt = now;
+      } else if (nextStatus === 'active' && existing.status !== 'active') {
+        nextOffboardedAt = null;
+      }
+      if (input.offboardedReason !== undefined) {
+        nextOffboardedReason = input.offboardedReason?.trim() || null;
+      } else if (nextStatus === 'active' && existing.status !== 'active') {
+        nextOffboardedReason = null;
+      }
+      const nextMustChangePassword =
+        input.mustChangePassword !== undefined
+          ? Boolean(input.mustChangePassword)
+          : Boolean(existing.mustChangePassword);
+      const nextIdpProvider: IdpProvider = input.idpProvider ?? existing.idpProvider;
+      const nextIdpSubject = input.idpSubject?.trim() || existing.idpSubject;
+      const nextBuId = input.buId ?? existing.buId;
+      const nextTeamId = input.teamId ?? existing.teamId;
+      this.conn()
+        .prepare(
+          `UPDATE users
+           SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, status_source = ?,
+               offboarded_at = ?, offboarded_reason = ?,
+               idp_provider = ?, idp_subject = ?,
+               citizen_id_hash = ?, authoritative_source_id = ?, identity_conflict = ?,
+               identity_conflict_detail = ?, must_change_password = ?, last_idp_sync_at = ?, updated_at = ?
+           WHERE user_id = ?`,
+        )
+        .run(
+          input.displayName ?? existing.displayName,
+          nextBuId,
+          nextTeamId,
+          input.role ?? existing.role,
+          nextStatus,
+          nextStatusSource,
+          nextOffboardedAt,
+          nextOffboardedReason,
+          nextIdpProvider,
+          nextIdpSubject,
+          nextCitizenIdHash,
+          nextAuthoritativeSourceId,
+          nextIdentityConflict ? 1 : 0,
+          nextIdentityConflictDetail,
+          nextMustChangePassword ? 1 : 0,
+          input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
+          now,
+          userId,
+        );
+
+      if (nextTeamId !== existing.teamId || nextBuId !== existing.buId) {
+        // Delete any secondary row on the destination team to avoid UNIQUE (user_id, team_id) collision
+        this.conn()
+          .prepare(
+            "DELETE FROM user_team_memberships WHERE user_id = ? AND team_id = ? AND membership_type = 'secondary'",
+          )
+          .run(userId, nextTeamId);
+        const updPrimary = this.conn()
+          .prepare(
+            `UPDATE user_team_memberships
+             SET bu_id = ?, team_id = ?, updated_at = ?
+             WHERE user_id = ? AND membership_type = 'primary'`,
+          )
+          .run(nextBuId, nextTeamId, now, userId);
+        if (Number(updPrimary.changes) === 0) {
+          this.conn()
+            .prepare(
+              `INSERT OR IGNORE INTO user_team_memberships (
+                 membership_id, user_id, org_id, bu_id, team_id,
+                 membership_type, scope_role, source, idp_mapping_id,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, 'primary', NULL, 'manual', NULL, ?, ?)`,
+            )
+            .run(crypto.randomUUID(), userId, existing.orgId, nextBuId, nextTeamId, now, now);
+        }
+      }
+      return this.getUser(userId);
+    });
   }
 
   public async deleteUser(userId: string): Promise<boolean> {
     return this.withTransaction(async () => {
+      const now = new Date().toISOString();
+      // Revoke all admin PATs owned by this user and cancel any pending top-ups targeting them
+      // (while preserving audit history for top-ups submitted by other users).
+      this.conn()
+        .prepare("UPDATE admin_api_tokens SET status = 'revoked' WHERE owner_user_id = ? AND status = 'active'")
+        .run(userId);
+      this.conn()
+        .prepare(
+          `UPDATE topup_requests
+           SET status = 'rejected', approver_email = 'system:user_deleted',
+               decision_note = 'Target user permanently deleted', decided_at = ?
+           WHERE status = 'pending' AND scope_type = 'user' AND scope_id = ? AND requester_user_id <> ?`,
+        )
+        .run(now, userId, userId);
       // Remove dependent rows while preserving immutable compliance/telemetry ledgers
       // (finops_events, tool_usage_events, soc_audit_events, admin_audit_events).
       this.conn()
@@ -5470,6 +6070,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         .prepare('DELETE FROM issued_keys WHERE user_id = ?')
         .run(userId);
       this.conn()
+        .prepare('DELETE FROM user_team_memberships WHERE user_id = ?')
+        .run(userId);
+      this.conn()
         .prepare('DELETE FROM user_identities WHERE user_id = ?')
         .run(userId);
       this.conn()
@@ -5480,6 +6083,404 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         .run(userId);
       return Number(result.changes) > 0;
     });
+  }
+
+  public async listUserMemberships(userId: string): Promise<UserTeamMembership[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT utm.*, t.name AS team_name, bu.name AS bu_name
+         FROM user_team_memberships utm
+         LEFT JOIN teams t ON t.team_id = utm.team_id
+         LEFT JOIN business_units bu ON bu.bu_id = utm.bu_id
+         WHERE utm.user_id = ?
+         ORDER BY CASE WHEN utm.membership_type = 'primary' THEN 0 ELSE 1 END ASC, utm.created_at ASC`,
+      )
+      .all(userId) as SqlRow[];
+    return rows.map(mapUserTeamMembershipRow);
+  }
+
+  public async listMembershipsForUsers(
+    userIds: readonly string[],
+  ): Promise<Map<string, UserTeamMembership[]>> {
+    const map = new Map<string, UserTeamMembership[]>();
+    const uniqueIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return map;
+    const chunkSize = 300;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.conn()
+        .prepare(
+          `SELECT utm.*, t.name AS team_name, bu.name AS bu_name
+           FROM user_team_memberships utm
+           LEFT JOIN teams t ON t.team_id = utm.team_id
+           LEFT JOIN business_units bu ON bu.bu_id = utm.bu_id
+           WHERE utm.user_id IN (${placeholders})
+           ORDER BY CASE WHEN utm.membership_type = 'primary' THEN 0 ELSE 1 END ASC, utm.created_at ASC`,
+        )
+        .all(...chunk) as SqlRow[];
+      for (const row of rows) {
+        const mapped = mapUserTeamMembershipRow(row);
+        const list = map.get(mapped.userId) ?? [];
+        list.push(mapped);
+        map.set(mapped.userId, list);
+      }
+    }
+    return map;
+  }
+
+  public async listTeamMemberships(teamId: string): Promise<UserTeamMembership[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT utm.*, t.name AS team_name, bu.name AS bu_name
+         FROM user_team_memberships utm
+         LEFT JOIN teams t ON t.team_id = utm.team_id
+         LEFT JOIN business_units bu ON bu.bu_id = utm.bu_id
+         WHERE utm.team_id = ?
+         ORDER BY CASE WHEN utm.membership_type = 'primary' THEN 0 ELSE 1 END ASC, utm.created_at ASC`,
+      )
+      .all(teamId) as SqlRow[];
+    return rows.map(mapUserTeamMembershipRow);
+  }
+
+  public async upsertUserMembership(
+    input: UpsertUserMembershipInput,
+  ): Promise<UserTeamMembership> {
+    return this.withTransaction(async () => {
+      const now = new Date().toISOString();
+      const source: UserTeamMembershipSource = input.source ?? 'manual';
+      const scopeRole = input.scopeRole ?? null;
+      const idpMappingId = input.idpMappingId ?? null;
+
+      const existingForTeam = this.conn()
+        .prepare('SELECT * FROM user_team_memberships WHERE user_id = ? AND team_id = ?')
+        .get(input.userId, input.teamId) as SqlRow | undefined;
+
+      if (input.membershipType === 'secondary') {
+        if (existingForTeam && toStr(existingForTeam.membership_type) === 'primary') {
+          throw new Error(
+            'Cannot demote a primary home team membership to secondary without promoting another primary team first.',
+          );
+        }
+        if (existingForTeam) {
+          this.conn()
+            .prepare(
+              `UPDATE user_team_memberships
+               SET org_id = ?, bu_id = ?, scope_role = ?, source = ?, idp_mapping_id = ?, updated_at = ?
+               WHERE membership_id = ?`,
+            )
+            .run(
+              input.orgId,
+              input.buId,
+              scopeRole,
+              source,
+              idpMappingId,
+              now,
+              toStr(existingForTeam.membership_id),
+            );
+        } else {
+          this.conn()
+            .prepare(
+              `INSERT INTO user_team_memberships (
+                 membership_id, user_id, org_id, bu_id, team_id,
+                 membership_type, scope_role, source, idp_mapping_id,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, 'secondary', ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              crypto.randomUUID(),
+              input.userId,
+              input.orgId,
+              input.buId,
+              input.teamId,
+              scopeRole,
+              source,
+              idpMappingId,
+              now,
+              now,
+            );
+        }
+      } else {
+        // Promoting/setting primary: demote any previous primary row to secondary cleanly inside transaction
+        this.conn()
+          .prepare(
+            `UPDATE user_team_memberships
+             SET membership_type = 'secondary', updated_at = ?
+             WHERE user_id = ? AND membership_type = 'primary' AND team_id <> ?`,
+          )
+          .run(now, input.userId, input.teamId);
+
+        if (existingForTeam) {
+          this.conn()
+            .prepare(
+              `UPDATE user_team_memberships
+               SET org_id = ?, bu_id = ?, membership_type = 'primary', scope_role = ?, source = ?, idp_mapping_id = ?, updated_at = ?
+               WHERE membership_id = ?`,
+            )
+            .run(
+              input.orgId,
+              input.buId,
+              scopeRole,
+              source,
+              idpMappingId,
+              now,
+              toStr(existingForTeam.membership_id),
+            );
+        } else {
+          this.conn()
+            .prepare(
+              `INSERT INTO user_team_memberships (
+                 membership_id, user_id, org_id, bu_id, team_id,
+                 membership_type, scope_role, source, idp_mapping_id,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, 'primary', ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              crypto.randomUUID(),
+              input.userId,
+              input.orgId,
+              input.buId,
+              input.teamId,
+              scopeRole,
+              source,
+              idpMappingId,
+              now,
+              now,
+            );
+        }
+
+        // Atomically update canonical home team/BU/Org on users table
+        this.conn()
+          .prepare(
+            'UPDATE users SET org_id = ?, bu_id = ?, team_id = ?, updated_at = ? WHERE user_id = ?',
+          )
+          .run(input.orgId, input.buId, input.teamId, now, input.userId);
+      }
+
+      const row = this.conn()
+        .prepare(
+          `SELECT utm.*, t.name AS team_name, bu.name AS bu_name
+           FROM user_team_memberships utm
+           LEFT JOIN teams t ON t.team_id = utm.team_id
+           LEFT JOIN business_units bu ON bu.bu_id = utm.bu_id
+           WHERE utm.user_id = ? AND utm.team_id = ?`,
+        )
+        .get(input.userId, input.teamId) as SqlRow;
+      return mapUserTeamMembershipRow(row);
+    });
+  }
+
+  public async removeUserSecondaryMembership(
+    userId: string,
+    teamId: string,
+  ): Promise<{ removed: boolean; reason?: 'not_found' | 'cannot_remove_primary' }> {
+    const existing = this.conn()
+      .prepare('SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id = ? AND team_id = ?')
+      .get(userId, teamId) as SqlRow | undefined;
+    if (!existing) {
+      return { removed: false, reason: 'not_found' };
+    }
+    if (toStr(existing.membership_type) === 'primary') {
+      return { removed: false, reason: 'cannot_remove_primary' };
+    }
+    const res = this.conn()
+      .prepare('DELETE FROM user_team_memberships WHERE membership_id = ?')
+      .run(toStr(existing.membership_id));
+    return { removed: Number(res.changes) > 0 };
+  }
+
+  public async syncIdpGroupSecondaryMemberships(
+    userId: string,
+    orgId: string,
+    desired: Array<{
+      buId: string;
+      teamId: string;
+      scopeRole?: UserRole | null;
+      idpMappingId?: string | null;
+    }>,
+  ): Promise<void> {
+    await this.withTransaction(async () => {
+      const now = new Date().toISOString();
+      const user = await this.getUser(userId);
+      if (!user) return;
+      const filtered = desired.filter((d) => d.teamId && d.teamId !== user.teamId);
+      const desiredTeamIds = new Set(filtered.map((d) => d.teamId));
+
+      const existingIdpSecondaries = this.conn()
+        .prepare(
+          "SELECT membership_id, team_id FROM user_team_memberships WHERE user_id = ? AND membership_type = 'secondary' AND source = 'idp_group'",
+        )
+        .all(userId) as SqlRow[];
+      for (const row of existingIdpSecondaries) {
+        if (!desiredTeamIds.has(toStr(row.team_id))) {
+          this.conn()
+            .prepare('DELETE FROM user_team_memberships WHERE membership_id = ?')
+            .run(toStr(row.membership_id));
+        }
+      }
+
+      for (const item of filtered) {
+        const existingRow = this.conn()
+          .prepare('SELECT membership_id, membership_type FROM user_team_memberships WHERE user_id = ? AND team_id = ?')
+          .get(userId, item.teamId) as SqlRow | undefined;
+        if (existingRow) {
+          if (toStr(existingRow.membership_type) === 'primary') continue;
+          this.conn()
+            .prepare(
+              `UPDATE user_team_memberships
+               SET org_id = ?, bu_id = ?, scope_role = ?, source = 'idp_group', idp_mapping_id = ?, updated_at = ?
+               WHERE membership_id = ?`,
+            )
+            .run(
+              orgId,
+              item.buId,
+              item.scopeRole ?? null,
+              item.idpMappingId ?? null,
+              now,
+              toStr(existingRow.membership_id),
+            );
+        } else {
+          this.conn()
+            .prepare(
+              `INSERT INTO user_team_memberships (
+                 membership_id, user_id, org_id, bu_id, team_id,
+                 membership_type, scope_role, source, idp_mapping_id,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, 'secondary', ?, 'idp_group', ?, ?, ?)`,
+            )
+            .run(
+              crypto.randomUUID(),
+              userId,
+              orgId,
+              item.buId,
+              item.teamId,
+              item.scopeRole ?? null,
+              item.idpMappingId ?? null,
+              now,
+              now,
+            );
+        }
+      }
+    });
+  }
+
+  public async getUserOffboardImpact(userId: string): Promise<UserOffboardImpact | null> {
+    const user = await this.getUser(userId);
+    if (!user) return null;
+    const now = new Date().toISOString();
+
+    const devicesRow = this.conn()
+      .prepare('SELECT COUNT(*) AS cnt FROM enrolled_devices WHERE user_id = ? AND revoked_at IS NULL')
+      .get(userId) as SqlRow;
+    const keysRow = this.conn()
+      .prepare('SELECT COUNT(*) AS cnt FROM issued_keys WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?')
+      .get(userId, now) as SqlRow;
+    const patsRow = this.conn()
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM admin_api_tokens WHERE owner_user_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)",
+      )
+      .get(userId, now) as SqlRow;
+    const saRows = this.conn()
+      .prepare("SELECT name FROM service_accounts WHERE owner_user_id = ? AND status = 'active' ORDER BY name ASC")
+      .all(userId) as SqlRow[];
+    const topupsRow = this.conn()
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM topup_requests WHERE status = 'pending' AND (requester_user_id = ? OR (scope_type = 'user' AND scope_id = ?))",
+      )
+      .get(userId, userId) as SqlRow;
+    const managedTeamRows = this.conn()
+      .prepare('SELECT team_id, name FROM teams WHERE LOWER(manager_email) = LOWER(?) AND active = 1 ORDER BY name ASC')
+      .all(user.email) as SqlRow[];
+    const managedBuRows = this.conn()
+      .prepare('SELECT bu_id, name FROM business_units WHERE LOWER(bu_admin_email) = LOWER(?) AND active = 1 ORDER BY name ASC')
+      .all(user.email) as SqlRow[];
+    const secMemRow = this.conn()
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM user_team_memberships WHERE user_id = ? AND membership_type = 'secondary'",
+      )
+      .get(userId) as SqlRow;
+    const activeOrgAdminsRow = this.conn()
+      .prepare("SELECT COUNT(*) AS cnt FROM users WHERE status = 'active' AND role = 'org_admin'")
+      .get() as SqlRow;
+
+    const isLastActiveOrgAdmin =
+      user.status === 'active' &&
+      user.role === 'org_admin' &&
+      Math.round(toNum(activeOrgAdminsRow?.cnt, 0)) <= 1;
+
+    return {
+      userId: user.userId,
+      email: user.email,
+      displayName: user.displayName,
+      status: user.status,
+      activeDevicesCount: Math.round(toNum(devicesRow?.cnt, 0)),
+      activeKeysCount: Math.round(toNum(keysRow?.cnt, 0)),
+      activeAdminTokensCount: Math.round(toNum(patsRow?.cnt, 0)),
+      ownedServiceAccountsCount: saRows.length,
+      ownedServiceAccountNames: saRows.map((r) => toStr(r.name)),
+      pendingTopupRequestsCount: Math.round(toNum(topupsRow?.cnt, 0)),
+      managedTeams: managedTeamRows.map((r) => ({
+        teamId: toStr(r.team_id),
+        name: toStr(r.name),
+      })),
+      managedBus: managedBuRows.map((r) => ({
+        buId: toStr(r.bu_id),
+        name: toStr(r.name),
+      })),
+      secondaryMembershipCount: Math.round(toNum(secMemRow?.cnt, 0)),
+      isLastActiveOrgAdmin,
+    };
+  }
+
+  public async revokeAllAdminApiTokensForUser(userId: string): Promise<number> {
+    const res = this.conn()
+      .prepare("UPDATE admin_api_tokens SET status = 'revoked' WHERE owner_user_id = ? AND status = 'active'")
+      .run(userId);
+    return Number(res.changes ?? 0);
+  }
+
+  public async cancelPendingTopUpRequestsForUser(
+    userId: string,
+    reason: string,
+  ): Promise<number> {
+    const now = new Date().toISOString();
+    const cleanReason = reason.trim() || 'User offboarded';
+    const res = this.conn()
+      .prepare(
+        `UPDATE topup_requests
+         SET status = 'rejected',
+             approver_email = 'system:offboarding',
+             decision_note = ?,
+             decided_at = ?
+         WHERE status = 'pending'
+           AND (requester_user_id = ? OR (scope_type = 'user' AND scope_id = ?))`,
+      )
+      .run(cleanReason, now, userId, userId);
+    return Number(res.changes ?? 0);
+  }
+
+  public async invalidatePendingEnrollmentsForUser(
+    userId: string,
+  ): Promise<{ enrollmentsInvalidated: number; ssoCodesInvalidated: number }> {
+    const now = new Date().toISOString();
+    const enrRes = this.conn()
+      .prepare(
+        `UPDATE broker_enrollments
+         SET status = 'expired', exchange_code = NULL
+         WHERE approved_user_id = ? AND status IN ('pending', 'approved') AND consumed_at IS NULL`,
+      )
+      .run(userId);
+    const ssoRes = this.conn()
+      .prepare(
+        `UPDATE partner_sso_codes
+         SET consumed_at = ?
+         WHERE user_id = ? AND consumed_at IS NULL`,
+      )
+      .run(now, userId);
+    return {
+      enrollmentsInvalidated: Number(enrRes.changes ?? 0),
+      ssoCodesInvalidated: Number(ssoRes.changes ?? 0),
+    };
   }
 
   public async getUserPasswordHashByEmail(email: string): Promise<string | null> {
@@ -6018,6 +7019,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return Number(result.changes) > 0;
   }
 
+  public async lockBudgetPolicyScope(_scopeType: ScopeType, _scopeId: string): Promise<void> {
+    // SQLite `withTransaction` already acquires a BEGIN IMMEDIATE write lock.
+  }
+
   public async applyTopUpToPolicy(
     scopeType: ScopeType,
     scopeId: string,
@@ -6026,48 +7031,62 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     updatedBy: string,
     requestId?: string,
   ): Promise<BudgetPolicy | null> {
-    const existing = await this.getBudgetPolicy(scopeType, scopeId);
-    if (!existing) return null;
-    const nowMs = Date.now();
+    return this.withTransaction(async () => {
+      const existing = await this.getBudgetPolicy(scopeType, scopeId);
+      if (!existing) return null;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
-    // Build independent per-grant ledger: preserve existing unexpired grants (or seed from legacy pair)
-    const priorGrants: TopUpGrant[] =
-      Array.isArray(existing.activeTopupGrants) && existing.activeTopupGrants.length > 0
-        ? existing.activeTopupGrants.filter((g) => {
-            if (!g || g.amountUsd <= 0) return false;
-            const expMs = Date.parse(g.expiresAt);
-            return Number.isNaN(expMs) || expMs > nowMs;
-          })
-        : computeActiveTopupUsd(existing) > 0 && existing.tempTopupExpiresAt
-          ? [{ amountUsd: computeActiveTopupUsd(existing), expiresAt: existing.tempTopupExpiresAt }]
-          : [];
+      // Build independent per-grant ledger: preserve existing unexpired grants (or seed from legacy pair)
+      const priorGrants: Array<TopUpGrant & { grantedAt?: string }> =
+        Array.isArray(existing.activeTopupGrants) && existing.activeTopupGrants.length > 0
+          ? existing.activeTopupGrants.filter((g) => {
+              if (!g || g.amountUsd <= 0) return false;
+              const expMs = Date.parse(g.expiresAt);
+              return Number.isNaN(expMs) || expMs > nowMs;
+            })
+          : computeActiveTopupUsd(existing) > 0 && existing.tempTopupExpiresAt
+            ? [
+                {
+                  amountUsd: computeActiveTopupUsd(existing),
+                  expiresAt: existing.tempTopupExpiresAt,
+                  grantedAt: existing.updatedAt,
+                },
+              ]
+            : [];
 
-    const nextGrants: TopUpGrant[] = [
-      ...priorGrants,
-      { ...(requestId ? { requestId } : {}), amountUsd: Number(amountUsd.toFixed(4)), expiresAt },
-    ];
-    const nextTopup = Number(
-      nextGrants.reduce((sum, g) => sum + g.amountUsd, 0).toFixed(4),
-    );
-    const nextExpiry = nextGrants.reduce(
-      (maxIso, g) => (Date.parse(g.expiresAt) > Date.parse(maxIso) ? g.expiresAt : maxIso),
-      expiresAt,
-    );
+      const nextGrants: Array<TopUpGrant & { grantedAt?: string }> = [
+        ...priorGrants,
+        {
+          ...(requestId ? { requestId } : {}),
+          amountUsd: Number(amountUsd.toFixed(4)),
+          expiresAt,
+          grantedAt: nowIso,
+        },
+      ];
+      const nextTopup = Number(
+        nextGrants.reduce((sum, g) => sum + g.amountUsd, 0).toFixed(4),
+      );
+      const nextExpiry = nextGrants.reduce(
+        (maxIso, g) => (Date.parse(g.expiresAt) > Date.parse(maxIso) ? g.expiresAt : maxIso),
+        expiresAt,
+      );
 
-    return this.upsertBudgetPolicy(scopeType, scopeId, {
-      monthlyUsdLimit: existing.monthlyUsdLimit,
-      monthlyUncapped: existing.monthlyUncapped,
-      dailyUsdLimit: existing.dailyUsdLimit,
-      alertPct1: existing.alertPct1,
-      alertPct2: existing.alertPct2,
-      downgradePct: existing.downgradePct,
-      hardStopPct: existing.hardStopPct,
-      downgradeMap: existing.downgradeMap,
-      tempTopupUsd: nextTopup,
-      tempTopupExpiresAt: nextExpiry,
-      activeTopupGrants: nextGrants,
-      resetTimezone: existing.resetTimezone,
-      updatedBy,
+      return this.upsertBudgetPolicy(scopeType, scopeId, {
+        monthlyUsdLimit: existing.monthlyUsdLimit,
+        monthlyUncapped: existing.monthlyUncapped,
+        dailyUsdLimit: existing.dailyUsdLimit,
+        alertPct1: existing.alertPct1,
+        alertPct2: existing.alertPct2,
+        downgradePct: existing.downgradePct,
+        hardStopPct: existing.hardStopPct,
+        downgradeMap: existing.downgradeMap,
+        tempTopupUsd: nextTopup,
+        tempTopupExpiresAt: nextExpiry,
+        activeTopupGrants: nextGrants,
+        resetTimezone: existing.resetTimezone,
+        updatedBy,
+      });
     });
   }
 

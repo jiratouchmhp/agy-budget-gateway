@@ -1,4 +1,4 @@
-import { Activity, ChartNoAxesColumn, CirclePause, CirclePlus, KeyRound, LogOut, Pencil, RotateCcw, Trash2, Wrench } from 'lucide-react';
+import { Activity, ChartNoAxesColumn, CirclePause, CirclePlus, History, KeyRound, LogOut, Pencil, RotateCcw, Trash2, Wrench } from 'lucide-react';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
 import type { DirectoryPerson } from '../budgets/budgetsUtils';
@@ -17,7 +17,8 @@ export function usePersonMenu({
   setTopUpTarget,
   setDeleteTarget,
   setConfirmAction,
-  restore,
+  onOffboardUser,
+  onRehireUser,
 }: {
   canViewIdentity: boolean;
   openIdentitiesDrawer: (person: DirectoryPerson) => void;
@@ -25,7 +26,8 @@ export function usePersonMenu({
   setTopUpTarget: (target: TopUpDrawerTarget) => void;
   setDeleteTarget: (target: ScopeDeleteTarget) => void;
   setConfirmAction: (action: ConfirmAction) => void;
-  restore: (person: DirectoryPerson) => Promise<void>;
+  onOffboardUser: (person: DirectoryPerson) => void;
+  onRehireUser: (person: DirectoryPerson) => void;
 }) {
   const { navigate } = useRoute();
   const { userId: currentUserId, can } = useSession();
@@ -47,6 +49,7 @@ export function usePersonMenu({
   return function buildPersonMenu(
     u: DirectoryPerson,
     opts: {
+      isSelf?: boolean;
       canManageThisUser: boolean;
       canEmergencyTopUpUser: boolean;
       canRequestTopUpUser: boolean;
@@ -75,6 +78,21 @@ export function usePersonMenu({
         label: 'Diagnostics',
         onSelect: () => inspectPerson(u, 'deep-dive'),
       },
+      ...(can.canViewAdminAudit
+        ? [
+            {
+              id: 'view-audit-history',
+              icon: History,
+              label: 'View audit history',
+              onSelect: () =>
+                navigate({
+                  page: 'audit',
+                  view: 'changes',
+                  params: { q: u.email },
+                }),
+            },
+          ]
+        : []),
     ];
 
     if (opts.canManageThisUser) {
@@ -121,7 +139,7 @@ export function usePersonMenu({
       if (u.userStatus === 'active') {
         items.push({
           id: 'suspend',
-        icon: CirclePause,
+          icon: CirclePause,
           label: 'Suspend access',
           onSelect: () => setConfirmAction({ kind: 'single_suspend', user: u }),
         });
@@ -129,14 +147,14 @@ export function usePersonMenu({
           id: 'offboard',
           icon: LogOut,
           label: 'Offboard user',
-          onSelect: () => setConfirmAction({ kind: 'single_offboard', user: u }),
+          onSelect: () => onOffboardUser(u),
         });
       } else {
         items.push({
           id: 'restore',
           icon: RotateCcw,
           label: 'Restore access',
-          onSelect: () => void restore(u),
+          onSelect: () => onRehireUser(u),
         });
       }
       items.push({
@@ -145,6 +163,14 @@ export function usePersonMenu({
         label: 'Delete account permanently',
         danger: true,
         onSelect: () => setDeleteTarget({ kind: 'user', user: u }),
+      });
+    } else if (opts.isSelf && can.canManageUsers && u.userStatus === 'active') {
+      items.push({
+        id: 'offboard-self-protected',
+        icon: LogOut,
+        label: 'Offboard user',
+        hint: 'Protected — you cannot offboard your own account.',
+        disabled: true,
       });
     }
 

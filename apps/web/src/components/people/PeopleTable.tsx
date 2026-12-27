@@ -4,8 +4,13 @@ import { ArrowDownRight, Ban, Check, KeyRound, Shield, ShieldCheck, type LucideI
 import { getSeries } from '../../api/series';
 import { routeHref } from '../../routes';
 import { cn } from '../../utils/cn';
-import { formatRoleLabel, formatUsdSubtitle } from '../../utils/format';
+import { formatRelativeTime, formatRoleLabel, formatUsdSubtitle } from '../../utils/format';
 import { describeParentCap, formatCapMoney, usedPercent, type DirectoryPerson } from '../budgets/budgetsUtils';
+import {
+  buildOffboardedTooltip,
+  formatStatusSourceMeta,
+  resolveSecondaryTeams,
+} from './offboardingMeta';
 import { CapMeter } from '../ui/Bars';
 import { Chip } from '../ui/Chip';
 import { colorFor, useColorVersion } from '../ui/colors';
@@ -74,16 +79,42 @@ function PersonStatus({ person, capUsageByScopeId }: { person: DirectoryPerson; 
   // The same rule as the status filter and the counts: a stop or cheaper model can also come from the team, unit or organization.
   const chip = STATUS_CHIPS[resolvePersonBudgetStatus(person.effectiveStatus ?? person.status, person.status)];
   const above = active ? describeParentCap(person, capUsageByScopeId) : null;
+  const sourceMeta = active ? null : formatStatusSourceMeta(person);
+  const inactiveTooltip = active ? undefined : buildOffboardedTooltip(person);
   return (
     <div className="flex flex-col items-start gap-1">
       {active ? (
         <Chip tone={chip.tone} icon={chip.icon}>
           {chip.label}
         </Chip>
-      ) : person.userStatus === 'suspended' ? (
-        <Chip tone="warn">Suspended</Chip>
       ) : (
-        <Chip>Offboarded</Chip>
+        <>
+          <div className="flex flex-wrap items-center gap-1">
+            {person.userStatus === 'suspended' ? (
+              <Chip tone="warn" title={inactiveTooltip}>
+                Suspended
+              </Chip>
+            ) : (
+              <Chip title={inactiveTooltip}>Offboarded</Chip>
+            )}
+            {sourceMeta ? (
+              <span data-testid={`people-status-source-${person.userId}`} title={inactiveTooltip}>
+                <Chip tone={sourceMeta.tone} title={inactiveTooltip}>
+                  {sourceMeta.label}
+                </Chip>
+              </span>
+            ) : null}
+          </div>
+          {person.offboardedAt ? (
+            <span
+              data-testid={`people-offboarded-at-${person.userId}`}
+              title={inactiveTooltip}
+              className="text-caption text-muted"
+            >
+              {formatRelativeTime(person.offboardedAt)}
+            </span>
+          ) : null}
+        </>
       )}
       {above ? <span className={cn('text-caption font-medium', above.toneClass)}>{above.label}</span> : null}
       {person.identityConflict ? (
@@ -156,6 +187,7 @@ export function PeopleTable({
   version,
   capUsageByScopeId,
   postureByUserId,
+  teamNameById,
   selection,
   sort,
   onSort,
@@ -168,6 +200,8 @@ export function PeopleTable({
   capUsageByScopeId: ReadonlyMap<string, number>;
   /** Optional map of per-person client auth posture (`device` / `mtls` / `key`). */
   postureByUserId?: ReadonlyMap<string, ClientPosture>;
+  /** Optional lookup from teamId to human-readable team name for secondary team badges. */
+  teamNameById?: ReadonlyMap<string, string>;
   /** Left out for people who may not change anyone. */
   selection?: PeopleSelection;
   sort: PeopleSort;
@@ -241,6 +275,15 @@ export function PeopleTable({
           const posture: ClientPosture | undefined =
             postureByUserId?.get(p.userId) ?? (p.activeKeyCount > 0 ? 'key' : undefined);
           const postureMeta = posture ? POSTURE_BADGES[posture] : null;
+          const secondaryTeams = resolveSecondaryTeams(p, teamNameById);
+          const secondaryTeamLabel =
+            secondaryTeams.length > 0
+              ? `+${secondaryTeams.length} ${secondaryTeams.length === 1 ? 'team' : 'teams'}`
+              : null;
+          const secondaryTeamTooltip =
+            secondaryTeams.length > 0
+              ? `Additional teams: ${secondaryTeams.map((t) => t.teamName).join(', ')}`
+              : undefined;
           return (
             <tr key={p.userId} data-testid={`people-row-${p.userId}`} data-selected={selected || undefined}>
               {selection ? (
@@ -286,7 +329,10 @@ export function PeopleTable({
                       {p.email}
                     </p>
                     {!hideTeamColumn ? (
-                      <p className="truncate text-caption text-muted sm:hidden">{p.teamName}</p>
+                      <p className="truncate text-caption text-muted sm:hidden">
+                        {p.teamName}
+                        {secondaryTeamLabel ? ` · ${secondaryTeamLabel}` : ''}
+                      </p>
                     ) : null}
                     <div className="mt-1 sm:hidden">
                       <PersonStatus person={p} capUsageByScopeId={capUsageByScopeId} />
@@ -296,10 +342,21 @@ export function PeopleTable({
               </td>
               {hideTeamColumn ? null : (
                 <td className={NOT_PHONE}>
-                  <p title={p.teamName} className="flex max-w-[155px] items-center gap-2 text-ink min-[1400px]:max-w-[175px]">
+                  <div className="flex max-w-[185px] items-center gap-1.5 min-[1400px]:max-w-[210px]">
                     <span aria-hidden="true" style={{ background: colorFor('unit', p.buId) }} className="size-2 shrink-0 rounded-[3px]" />
-                    <span className="truncate">{p.teamName}</span>
-                  </p>
+                    <span title={p.teamName} className="truncate text-ink">
+                      {p.teamName}
+                    </span>
+                    {secondaryTeamLabel ? (
+                      <span
+                        data-testid={`people-secondary-teams-${p.userId}`}
+                        title={secondaryTeamTooltip}
+                        className="inline-flex h-[18px] shrink-0 items-center rounded-full border border-accent-border bg-accent-subtle px-1.5 text-caption font-semibold text-plot"
+                      >
+                        {secondaryTeamLabel}
+                      </span>
+                    ) : null}
+                  </div>
                   <p title={p.buName} className="max-w-[155px] truncate pl-4 text-caption text-muted min-[1400px]:max-w-[175px]">
                     {p.buName}
                     <span className={cn('block', NARROW_ONLY)}>{formatRoleLabel(p.role)}</span>

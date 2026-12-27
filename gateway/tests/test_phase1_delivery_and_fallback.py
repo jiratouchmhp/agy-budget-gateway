@@ -379,12 +379,21 @@ class FallbackSelectionTests(_GatewayTestCase):
         self.assertIs((await self._ask())["disable_fallbacks"], True)
 
     async def test_routes_without_a_router_get_no_extra_keys_and_a_log_line(self) -> None:
+        # Direct provider passthrough routes are rejected fail-closed in async_pre_call_hook (HTTP 403)
+        with self.assertRaises(callbacks.HTTPException) as cm:
+            await self._ask(None, call_type="pass_through_endpoint")
+        self.assertEqual(cm.exception.status_code, 403)
+        self.assertIn("ENDPOINT_NOT_ALLOWED", str(cm.exception.detail))
+
+        # Low-level _set_request_fallbacks still strips fallback keys and logs for non-router routes
+        raw_data: Dict[str, Any] = {"fallbacks": ["gemini-4-hydrogen"], "metadata": {}}
         with mock.patch.object(callbacks, "_log_structured") as log:
-            # LiteLLM leaves the model out of these requests, so no saved list can be looked up.
-            data = await self._ask(None, call_type="pass_through_endpoint")
-        self.assertEqual({"fallbacks", "disable_fallbacks"} & set(data), set())
+            out = callbacks.HierarchicalBudgetCallback._set_request_fallbacks(
+                raw_data, "pass_through_endpoint", ["gemini-4-hydrogen"]
+            )
+        self.assertEqual(out, [])
+        self.assertEqual({"fallbacks", "disable_fallbacks"} & set(raw_data), set())
         self.assertEqual(log.call_args.args[1], "Fallback models are not used on this route")
-        self.assertEqual(data["metadata"]["_agy_ctx"]["fallback_models"], [])
 
     async def test_reentry_does_not_double_reserve_and_unrelated_exc_info_does_not_poison_precall(
         self,

@@ -16,6 +16,8 @@ import {
 } from '@agy/shared';
 import { dispatchAlert, type AlertSeverity } from '../services/alertDispatcher.js';
 import {
+  getLocalMidnightIsoInTz,
+  getMonthKey,
   getMonthStartIsoInTz,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
@@ -359,7 +361,10 @@ class MissingBudgetError extends Error {}
 
 const autoApproveTargetLocks = new Map<string, Promise<unknown>>();
 
-async function withAutoApproveTargetLock<T>(targetKey: string, fn: () => Promise<T>): Promise<T> {
+export async function withAutoApproveTargetLock<T>(
+  targetKey: string,
+  fn: () => Promise<T>,
+): Promise<T> {
   const previous = autoApproveTargetLocks.get(targetKey) ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -376,6 +381,35 @@ async function withAutoApproveTargetLock<T>(targetKey: string, fn: () => Promise
       autoApproveTargetLocks.delete(targetKey);
     }
   }
+}
+
+/**
+ * Caps an auto-approved self-serve top-up expiry at the end of the current billing month
+ * so a grant approved late in month N can never spill over and stack with month N+1's grant.
+ */
+export function computeAutoApproveExpiresAt(
+  now: Date,
+  durationDays: number,
+  tz?: string | null,
+  billingCycleStartDay = 1,
+): string {
+  const requestedMs = now.getTime() + durationDays * 86_400_000;
+  const safeTz = normalizeTimeZone(tz);
+  const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
+  const currentMonthKey = getMonthKey(now, safeTz, startDay);
+  const [yStr, mStr] = currentMonthKey.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (Number.isFinite(y) && Number.isFinite(m) && m >= 1 && m <= 12) {
+    const nextY = m === 12 ? y + 1 : y;
+    const nextM = m === 12 ? 1 : m + 1;
+    const nextCycleStartDate = `${String(nextY).padStart(4, '0')}-${String(nextM).padStart(2, '0')}-${String(startDay).padStart(2, '0')}`;
+    const nextCycleStartMs = Date.parse(getLocalMidnightIsoInTz(nextCycleStartDate, safeTz));
+    if (Number.isFinite(nextCycleStartMs) && nextCycleStartMs > now.getTime()) {
+      return new Date(Math.min(requestedMs, nextCycleStartMs)).toISOString();
+    }
+  }
+  return new Date(requestedMs).toISOString();
 }
 
 function escapeTopUpCsvCell(value: unknown): string {
@@ -832,6 +866,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       const targetLockKey = `${input.scopeType}:${input.scopeId}`;
       const autoResult = await withAutoApproveTargetLock(targetLockKey, async () =>
         services.repo.withTransaction(async () => {
+          await services.repo.lockBudgetPolicyScope(input.scopeType, input.scopeId);
           const priorRequests = await services.repo.listTopUpRequests({
             scopeType: input.scopeType,
           });
@@ -847,7 +882,12 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             return null;
           }
 
-          const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
+          const expiresAt = computeAutoApproveExpiresAt(
+            now,
+            input.durationDays,
+            opsSettings.defaultResetTimezone,
+            opsSettings.billingCycleStartDay,
+          );
           const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
           const autoCreated = await services.repo.createTopUpRequest({
             requesterUserId,
@@ -1057,6 +1097,16 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         return { kind: 'already_decided' as const, status: existing.status };
       }
 
+      if (input.decision === 'approved' && existing.scopeType === 'user') {
+        const targetUser = await services.repo.getUser(existing.scopeId);
+        if (!targetUser || targetUser.status !== 'active') {
+          return {
+            kind: 'target_user_inactive' as const,
+            userStatus: targetUser?.status ?? 'deleted',
+          };
+        }
+      }
+
       const expiresAt =
         input.decision === 'approved'
           ? new Date(now.getTime() + existing.durationDays * 86_400_000).toISOString()
@@ -1118,6 +1168,12 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       return reply.code(409).send({
         error: `Top-up request is already '${txResult.status}'`,
         code: 'ALREADY_DECIDED',
+      });
+    }
+    if (txResult.kind === 'target_user_inactive') {
+      return reply.code(409).send({
+        error: `Cannot approve top-up: target user is inactive ('${txResult.userStatus}').`,
+        code: 'TARGET_USER_INACTIVE',
       });
     }
 

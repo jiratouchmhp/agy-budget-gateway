@@ -56,6 +56,7 @@ import {
   getAuthenticatedSource,
   getAuthenticatedUser,
   getIapIdentity,
+  isCohortExpired,
   parseOrReply,
   recordAdminAudit,
   resolveAllowlistedServiceAccountUser,
@@ -1140,6 +1141,20 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    const userTeam = await services.repo.getTeam(user.teamId);
+    if (!userTeam || !userTeam.active) {
+      return reply.code(403).send({
+        error: 'Cannot issue key: user team is inactive.',
+        code: 'TEAM_INACTIVE',
+      });
+    }
+    if (isCohortExpired(userTeam.expiresAt)) {
+      return reply.code(403).send({
+        error: 'Cannot issue key: team cohort access period has expired.',
+        code: 'COHORT_EXPIRED',
+      });
+    }
+
     const [userPolicy, syncedTeamId] = await Promise.all([
       services.repo.getBudgetPolicy('user', user.userId),
       syncTeamToLiteLlm(services, user.teamId),
@@ -1362,6 +1377,20 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       return reply.code(403).send({
         error: `Access denied: user account is '${resolvedUser.status}'`,
         code: 'USER_INACTIVE',
+      });
+    }
+
+    const resolvedTeam = await services.repo.getTeam(resolvedUser.teamId);
+    if (!resolvedTeam || !resolvedTeam.active) {
+      return reply.code(403).send({
+        error: 'Access denied: user team is inactive.',
+        code: 'TEAM_INACTIVE',
+      });
+    }
+    if (isCohortExpired(resolvedTeam.expiresAt)) {
+      return reply.code(403).send({
+        error: 'Access denied: team cohort access period has expired.',
+        code: 'COHORT_EXPIRED',
       });
     }
 

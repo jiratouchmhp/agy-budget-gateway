@@ -253,6 +253,7 @@ class LuaBudgetHardeningTests(unittest.IsolatedAsyncioTestCase):
         check_keys, _, scopes, tags = self._scope_args()
 
         # user_daily is 80% (crosses alert1=70), user_monthly is 120% SHADOW, org_monthly is 105% ENFORCE!
+        vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:user_daily:u1"] = {
             "limit_micro_usd": "1000000",
             "alert1_pct": "70",
@@ -296,6 +297,7 @@ class LuaBudgetHardeningTests(unittest.IsolatedAsyncioTestCase):
         )
         check_keys, settle_keys, scopes, tags = self._scope_args()
 
+        vm.kv["agy:bootstrap:policies_ready"] = "1"
         vm.hashes["agy:policy:user:u1"] = {
             "limit_micro_usd": "1000000",
             "hard_stop_pct": "100",

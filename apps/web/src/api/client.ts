@@ -12,6 +12,7 @@ import type {
   AccessReviewScopeType,
   AccessReviewWithItems,
   AccountLinkingPolicy,
+  AddUserMembershipInput,
   AdminApiToken,
   AdminApiTokenStatus,
   AdminAuditEvent,
@@ -149,6 +150,7 @@ import type {
   RolesMatrixResponse,
   RotateProviderCredentialInput,
   ScopeCheckSnapshot,
+  ScopeDeleteImpact,
   ScopeType,
   SeedMode,
   SelfBootstrapResponse,
@@ -210,11 +212,14 @@ import type {
   UsageTimeRange,
   User,
   UserIdentityLink,
+  UserOffboardImpact,
   UserRole,
+  UserTeamMembership,
   WorkstationOs,
 } from '@agy/shared';
 
 export type {
+  AddUserMembershipInput,
   AuthDiscoverResponse,
   AuthLoginMethodProvider,
   AuthMethod,
@@ -240,7 +245,10 @@ export type {
   PortalScopeSummary,
   PrimaryDistributionChannel,
   PublicLoginMethodsResponse,
+  RevokeUserInput,
+  RevokeUserResponse,
   RolesMatrixResponse,
+  ScopeDeleteImpact,
   SelfBootstrapResponse,
   SetupManifestArtifact,
   SetupManifestResponse,
@@ -250,6 +258,8 @@ export type {
   TopSpenderRow,
   TopSpendersResponse,
   UpdateAuthPostureInput,
+  UserOffboardImpact,
+  UserTeamMembership,
 };
 
 export class ApiError extends Error {
@@ -996,6 +1006,15 @@ export async function updateOrganization(
   return res.organization ?? res;
 }
 
+export async function deleteOrganization(orgId: string): Promise<DeleteScopeResponse> {
+  return requestJson<DeleteScopeResponse>(
+    `/api/v1/hierarchy/orgs/${encodeURIComponent(orgId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
 export async function createBusinessUnit(input: CreateBUInput): Promise<BusinessUnit> {
   const res = await requestJson<{ businessUnit?: BusinessUnit } & BusinessUnit>(
     '/api/v1/hierarchy/bus',
@@ -1015,6 +1034,12 @@ export async function updateBusinessUnit(
     method: 'PATCH',
     body: JSON.stringify(input),
   });
+}
+
+export async function getBuDeleteImpact(buId: string): Promise<ScopeDeleteImpact> {
+  return requestJson<ScopeDeleteImpact>(
+    `/api/v1/hierarchy/bus/${encodeURIComponent(buId)}/delete-impact`,
+  );
 }
 
 export async function deleteBusinessUnit(
@@ -1045,6 +1070,12 @@ export async function updateTeam(teamId: string, input: UpdateTeamInput): Promis
   });
 }
 
+export async function getTeamDeleteImpact(teamId: string): Promise<ScopeDeleteImpact> {
+  return requestJson<ScopeDeleteImpact>(
+    `/api/v1/hierarchy/teams/${encodeURIComponent(teamId)}/delete-impact`,
+  );
+}
+
 export async function deleteTeam(
   teamId: string,
   reassignToTeamId?: string,
@@ -1073,6 +1104,61 @@ export async function updateUser(userId: string, input: UpdateUserInput): Promis
     method: 'PATCH',
     body: JSON.stringify(input),
   });
+}
+
+export async function getUserOffboardImpact(userId: string): Promise<UserOffboardImpact> {
+  return requestJson<UserOffboardImpact>(
+    `/api/v1/hierarchy/users/${encodeURIComponent(userId)}/offboard-impact`,
+  );
+}
+
+export interface AddUserMembershipResponse {
+  membership: UserTeamMembership;
+  memberships: UserTeamMembership[];
+  secondaryTeamIds: string[];
+  user: User;
+}
+
+export interface RemoveUserMembershipResponse {
+  removed: boolean;
+  userId: string;
+  teamId: string;
+  memberships: UserTeamMembership[];
+  secondaryTeamIds: string[];
+}
+
+export async function addUserMembership(
+  userId: string,
+  body: {
+    teamId: string;
+    membershipType?: 'primary' | 'secondary';
+    scopeRole?: UserRole | null;
+  },
+): Promise<AddUserMembershipResponse> {
+  const payload: AddUserMembershipInput = {
+    teamId: body.teamId,
+    ...(body.membershipType !== undefined ? { membershipType: body.membershipType } : {}),
+    ...(body.scopeRole !== undefined ? { scopeRole: body.scopeRole } : {}),
+  };
+  return requestJson<AddUserMembershipResponse>(
+    `/api/v1/hierarchy/users/${encodeURIComponent(userId)}/memberships`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function removeUserMembership(
+  userId: string,
+  teamId: string,
+): Promise<RemoveUserMembershipResponse> {
+  return requestJson<RemoveUserMembershipResponse>(
+    `/api/v1/hierarchy/users/${encodeURIComponent(userId)}/memberships/${encodeURIComponent(teamId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
 }
 
 export async function deleteUser(userId: string): Promise<DeleteScopeResponse> {
@@ -1939,11 +2025,15 @@ export async function revokeUser(
   userId: string,
   input?: RevokeUserInput,
 ): Promise<RevokeUserResponse> {
+  const payload: RevokeUserInput = {
+    reason: input?.reason?.trim() || 'admin_manual_revocation',
+    offboard: input?.offboard ?? true,
+  };
   return requestJson<RevokeUserResponse>(
     `/api/v1/identity/users/${encodeURIComponent(userId)}/revoke`,
     {
       method: 'POST',
-      body: JSON.stringify(input ?? { reason: 'admin_manual_revocation', offboard: true }),
+      body: JSON.stringify(payload),
     },
   );
 }

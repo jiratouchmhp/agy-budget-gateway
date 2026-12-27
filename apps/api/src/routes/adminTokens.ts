@@ -204,7 +204,7 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
       ownerUserId:
         auth.authUser && !auth.authUser.userId.startsWith('sa:') && !auth.authUser.userId.startsWith('pat:')
           ? auth.authUser.userId
-          : null,
+          : (req.authContext?.ownerUserId ?? null),
       expiresAt,
     });
 

@@ -8,12 +8,17 @@ import type {
   UserNode,
   UserRole,
   UserStatus,
+  UserTeamMembership,
 } from '@agy/shared';
 import {
+  addUserMembership,
   createBusinessUnit,
+  createOrganization,
   createTeam,
   createUser,
+  removeUserMembership,
   resetUserMfa,
+  revokeUser,
   setUserPassword,
   updateBusinessUnit,
   updateOrganization,
@@ -23,6 +28,7 @@ import {
 import { useToast } from '../../ToastProvider';
 
 export type EntityDrawerState =
+  | { kind: 'org' }
   | { kind: 'edit-org'; org: OrgNode }
   | { kind: 'bu'; defaultOrgId: string }
   | { kind: 'edit-bu'; bu: BusinessUnitNode }
@@ -68,6 +74,62 @@ export function resolveDefaultUserIdpProvider(
   return 'standalone_local';
 }
 
+function buildInitialSecondaryMemberships(
+  user: UserNode,
+  organizations: OrgNode[],
+): UserTeamMembership[] {
+  const teamMetaById = new Map<string, { teamName: string; buName: string; buId: string; orgId: string }>();
+  for (const org of organizations) {
+    for (const bu of org.businessUnits) {
+      for (const tm of bu.teams) {
+        teamMetaById.set(tm.teamId, {
+          teamName: tm.name,
+          buName: bu.name,
+          buId: bu.buId,
+          orgId: org.orgId,
+        });
+      }
+    }
+  }
+
+  if (Array.isArray(user.memberships) && user.memberships.length > 0) {
+    return user.memberships
+      .filter((m) => m.membershipType === 'secondary' && m.teamId !== user.teamId)
+      .map((m) => {
+        const meta = teamMetaById.get(m.teamId);
+        return {
+          ...m,
+          teamName: m.teamName ?? meta?.teamName ?? m.teamId,
+          buName: m.buName ?? meta?.buName ?? m.buId,
+        };
+      });
+  }
+
+  if (Array.isArray(user.secondaryTeamIds) && user.secondaryTeamIds.length > 0) {
+    return user.secondaryTeamIds
+      .filter((tid) => tid && tid !== user.teamId)
+      .map((tid) => {
+        const meta = teamMetaById.get(tid);
+        return {
+          membershipId: `secondary:${user.userId}:${tid}`,
+          userId: user.userId,
+          orgId: meta?.orgId ?? user.orgId,
+          buId: meta?.buId ?? user.buId,
+          teamId: tid,
+          teamName: meta?.teamName ?? tid,
+          buName: meta?.buName ?? '',
+          membershipType: 'secondary' as const,
+          scopeRole: null,
+          source: 'manual' as const,
+          createdAt: user.updatedAt,
+          updatedAt: user.updatedAt,
+        };
+      });
+  }
+
+  return [];
+}
+
 /** The values of the create and edit drawer, and saving them. One form serves the organization, units, teams and people. */
 export function useEntityForm({
   state,
@@ -95,15 +157,53 @@ export function useEntityForm({
         : !actorRole || actorRole === 'org_admin';
   const localAuthEnabled = isLocalAuthEnabledFromCapabilities(capabilities);
 
-  const [orgId, setOrgId] = useState('');
-  const [buId, setBuId] = useState('');
-  const [teamId, setTeamId] = useState('');
-  const [name, setName] = useState('');
+  const [orgId, setOrgId] = useState(() =>
+    state?.kind === 'edit-org'
+      ? state.org.orgId
+      : state?.kind === 'edit-bu'
+        ? state.bu.orgId
+        : state?.kind === 'edit-team'
+          ? state.team.orgId
+          : state?.kind === 'edit-user'
+            ? state.user.orgId
+            : '',
+  );
+  const [buId, setBuId] = useState(() =>
+    state?.kind === 'edit-bu'
+      ? state.bu.buId
+      : state?.kind === 'edit-team'
+        ? state.team.buId
+        : state?.kind === 'edit-user'
+          ? state.user.buId
+          : '',
+  );
+  const [teamId, setTeamId] = useState(() =>
+    state?.kind === 'edit-team'
+      ? state.team.teamId
+      : state?.kind === 'edit-user'
+        ? state.user.teamId
+        : '',
+  );
+  const [name, setName] = useState(() =>
+    state?.kind === 'edit-org'
+      ? state.org.name
+      : state?.kind === 'edit-bu'
+        ? state.bu.name
+        : state?.kind === 'edit-team'
+          ? state.team.name
+          : state?.kind === 'edit-user'
+            ? state.user.displayName
+            : '',
+  );
   const [slugId, setSlugId] = useState('');
   const [costCenter, setCostCenter] = useState('');
-  const [email, setEmail] = useState('');
-  const [role, setRole] = useState<UserRole>('developer');
-  const [status, setStatus] = useState<UserStatus>('active');
+  const [email, setEmail] = useState(() => (state?.kind === 'edit-user' ? state.user.email : ''));
+  const [role, setRole] = useState<UserRole>(() =>
+    state?.kind === 'edit-user' ? state.user.role : 'developer',
+  );
+  const [status, setStatus] = useState<UserStatus>(() =>
+    state?.kind === 'edit-user' ? state.user.userStatus : 'active',
+  );
   const [entityStatus, setEntityStatus] = useState<'active' | 'inactive'>('active');
   const [idpProvider, setIdpProvider] = useState<IdpProvider>('standalone_local');
   const [initialPassword, setInitialPassword] = useState('');
@@ -120,6 +220,14 @@ export function useEntityForm({
   const [resetMfaConfirmOpen, setResetMfaConfirmOpen] = useState(false);
   const [resettingMfa, setResettingMfa] = useState(false);
   const [resetMfaError, setResetMfaError] = useState<string | null>(null);
+
+  const [secondaryMemberships, setSecondaryMemberships] = useState<UserTeamMembership[]>(() =>
+    state?.kind === 'edit-user' ? buildInitialSecondaryMemberships(state.user, organizations) : [],
+  );
+  const [pendingSecondaryTeamId, setPendingSecondaryTeamId] = useState('');
+  const [membershipBusy, setMembershipBusy] = useState(false);
+  const [membershipError, setMembershipError] = useState<string | null>(null);
+  const [offboardingQuick, setOffboardingQuick] = useState(false);
 
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('');
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
@@ -138,6 +246,32 @@ export function useEntityForm({
   );
   const availableTeams = useMemo(() => selectedUnit?.teams ?? [], [selectedUnit]);
 
+  const allActiveTeamsGrouped = useMemo(() => {
+    const groups: Array<{
+      buId: string;
+      buName: string;
+      teams: Array<{ teamId: string; name: string; buId: string; buName: string }>;
+    }> = [];
+    const secondaryIds = new Set(secondaryMemberships.map((m) => m.teamId));
+    for (const org of organizations) {
+      for (const bu of org.businessUnits) {
+        if (!bu.active) continue;
+        const eligible = bu.teams
+          .filter((tm) => tm.active && tm.teamId !== teamId && !secondaryIds.has(tm.teamId))
+          .map((tm) => ({
+            teamId: tm.teamId,
+            name: tm.name,
+            buId: bu.buId,
+            buName: bu.name,
+          }));
+        if (eligible.length > 0) {
+          groups.push({ buId: bu.buId, buName: bu.name, teams: eligible });
+        }
+      }
+    }
+    return groups;
+  }, [organizations, teamId, secondaryMemberships]);
+
   useEffect(() => {
     if (!state) return;
     setError(null);
@@ -155,8 +289,19 @@ export function useEntityForm({
     setUserMfaEnabled(false);
     setResetMfaConfirmOpen(false);
     setResetMfaError(null);
+    setSecondaryMemberships([]);
+    setPendingSecondaryTeamId('');
+    setMembershipBusy(false);
+    setMembershipError(null);
+    setOffboardingQuick(false);
 
-    if (state.kind === 'edit-org') {
+    if (state.kind === 'org') {
+      setOrgId('');
+      setName('');
+      setCostCenter('');
+      setEntityStatus('active');
+      setMonthlyUsdLimit('25000');
+    } else if (state.kind === 'edit-org') {
       setOrgId(state.org.orgId);
       setName(state.org.name);
       setCostCenter(state.org.costCenter ?? '');
@@ -227,6 +372,7 @@ export function useEntityForm({
       setIdpProvider(state.user.idpProvider);
       setUserHasLocalPassword(Boolean(state.user.hasLocalPassword));
       setUserMfaEnabled(Boolean(state.user.mfaEnabled));
+      setSecondaryMemberships(buildInitialSecondaryMemberships(state.user, organizations));
     }
   }, [state, organizations, capabilities, localAuthEnabled]);
 
@@ -245,7 +391,19 @@ export function useEntityForm({
     setSaving(true);
 
     try {
-      if (state.kind === 'edit-org') {
+      if (state.kind === 'org') {
+        await createOrganization({
+          orgId: slugId.trim() || undefined,
+          name: name.trim(),
+          costCenter: costCenter.trim() || null,
+          monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
+        });
+        pushToast({
+          variant: 'success',
+          title: `Added organization "${name.trim()}"`,
+          description: 'Its monthly budget cap is now active.',
+        });
+      } else if (state.kind === 'edit-org') {
         await updateOrganization(state.org.orgId, {
           name: name.trim(),
           costCenter: costCenter.trim() || null,
@@ -352,7 +510,10 @@ export function useEntityForm({
         pushToast({
           variant: 'success',
           title: `Updated ${name.trim()}`,
-          description: 'Team, role, and account status were saved.',
+          description:
+            status === 'offboarded' && state.user.userStatus !== 'offboarded'
+              ? 'Account offboarded. Connected devices, keys, and admin tokens were revoked.'
+              : 'Team, role, and account status were saved.',
         });
       }
       onSaved();
@@ -361,6 +522,106 @@ export function useEntityForm({
       setError(err instanceof Error ? err.message : 'Could not save changes. Try again.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleAddSecondaryTeam() {
+    if (state?.kind !== 'edit-user' || !pendingSecondaryTeamId || membershipBusy) return;
+    setMembershipError(null);
+    setMembershipBusy(true);
+    try {
+      const res = await addUserMembership(state.user.userId, {
+        teamId: pendingSecondaryTeamId,
+        membershipType: 'secondary',
+      });
+      const updatedSecondaries = res.memberships.filter(
+        (m) => m.membershipType === 'secondary' && m.teamId !== teamId,
+      );
+      setSecondaryMemberships(
+        updatedSecondaries.map((m) => {
+          const teamMatch = organizations
+            .flatMap((o) => o.businessUnits)
+            .flatMap((b) => b.teams.map((t) => ({ ...t, buName: b.name })))
+            .find((t) => t.teamId === m.teamId);
+          return {
+            ...m,
+            teamName: m.teamName ?? teamMatch?.name ?? m.teamId,
+            buName: m.buName ?? teamMatch?.buName ?? m.buId,
+          };
+        }),
+      );
+      setPendingSecondaryTeamId('');
+      pushToast({
+        variant: 'success',
+        title: `Added secondary team access for ${state.user.displayName}`,
+        description: 'Personal daily and monthly caps remain unified under their primary home team.',
+      });
+      onSaved();
+    } catch (err) {
+      setMembershipError(
+        err instanceof Error ? err.message : 'Could not add secondary team membership.',
+      );
+    } finally {
+      setMembershipBusy(false);
+    }
+  }
+
+  async function handleRemoveSecondaryTeam(targetTeamId: string) {
+    if (state?.kind !== 'edit-user' || membershipBusy) return;
+    setMembershipError(null);
+    setMembershipBusy(true);
+    try {
+      const res = await removeUserMembership(state.user.userId, targetTeamId);
+      setSecondaryMemberships(
+        res.memberships
+          .filter((m) => m.membershipType === 'secondary' && m.teamId !== teamId)
+          .map((m) => {
+            const teamMatch = organizations
+              .flatMap((o) => o.businessUnits)
+              .flatMap((b) => b.teams.map((t) => ({ ...t, buName: b.name })))
+              .find((t) => t.teamId === m.teamId);
+            return {
+              ...m,
+              teamName: m.teamName ?? teamMatch?.name ?? m.teamId,
+              buName: m.buName ?? teamMatch?.buName ?? m.buId,
+            };
+          }),
+      );
+      pushToast({
+        variant: 'success',
+        title: `Removed secondary team for ${state.user.displayName}`,
+      });
+      onSaved();
+    } catch (err) {
+      setMembershipError(
+        err instanceof Error ? err.message : 'Could not remove secondary team membership.',
+      );
+    } finally {
+      setMembershipBusy(false);
+    }
+  }
+
+  async function handleQuickOffboardUser() {
+    if (state?.kind !== 'edit-user' || offboardingQuick) return;
+    setError(null);
+    setOffboardingQuick(true);
+    try {
+      await revokeUser(state.user.userId, {
+        offboard: true,
+        reason: 'admin_manual_offboard',
+      });
+      pushToast({
+        variant: 'success',
+        title: `Offboarded ${state.user.displayName}`,
+        description:
+          'All connected devices, virtual keys, and admin tokens were revoked immediately.',
+      });
+      onSaved();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not offboard account. Try again.');
+    } finally {
+      setOffboardingQuick(false);
     }
   }
 
@@ -430,6 +691,9 @@ export function useEntityForm({
     state?.kind === 'edit-user' &&
     (isLocalIdpProvider(state.user.idpProvider) || userHasLocalPassword);
   const canResetUserMfa = state?.kind === 'edit-user' && canAssignOrgAdmin && userMfaEnabled;
+  const canManageSecondaryMemberships =
+    state?.kind === 'edit-user' &&
+    (!actorRole || actorRole === 'org_admin' || actorRole === 'bu_admin');
 
   return {
     orgId,
@@ -476,6 +740,17 @@ export function useEntityForm({
     resetMfaError,
     setResetMfaError,
     handleConfirmResetMfa,
+    secondaryMemberships,
+    pendingSecondaryTeamId,
+    setPendingSecondaryTeamId,
+    allActiveTeamsGrouped,
+    membershipBusy,
+    membershipError,
+    canManageSecondaryMemberships,
+    handleAddSecondaryTeam,
+    handleRemoveSecondaryTeam,
+    offboardingQuick,
+    handleQuickOffboardUser,
     localAuthEnabled,
     monthlyUsdLimit,
     setMonthlyUsdLimit,

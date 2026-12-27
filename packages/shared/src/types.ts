@@ -110,6 +110,12 @@ export type UserStatus = 'active' | 'suspended' | 'offboarded';
 
 export type UserStatusSource = 'idp' | 'admin';
 
+export type UserTeamMembershipType = 'primary' | 'secondary';
+
+export type UserTeamMembershipSource = 'manual' | 'idp_group';
+
+export type DeleteImpactScopeType = 'org' | 'bu' | 'team';
+
 export type DisplayCurrency = 'USD' | 'THB' | 'SGD' | 'IDR' | 'JPY' | 'AUD';
 
 export type BulkApplyDailyCapMode = 'keep' | 'set' | 'remove';
@@ -301,6 +307,22 @@ export interface Team {
   updatedAt: string;
 }
 
+export interface UserTeamMembership {
+  membershipId: string;
+  userId: string;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  teamName?: string;
+  buName?: string;
+  membershipType: UserTeamMembershipType;
+  scopeRole?: UserRole | null;
+  source: UserTeamMembershipSource;
+  idpMappingId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface User {
   userId: string;
   idpProvider: IdpProvider;
@@ -313,6 +335,10 @@ export interface User {
   role: UserRole;
   status: UserStatus;
   statusSource?: UserStatusSource;
+  offboardedAt?: string | null;
+  offboardedReason?: string | null;
+  secondaryTeamIds?: string[];
+  memberships?: UserTeamMembership[];
   citizenIdHash?: string | null;
   authoritativeSourceId?: string | null;
   identityConflict?: boolean;
@@ -384,6 +410,7 @@ export interface CreateUserInput {
   role?: UserRole;
   status?: UserStatus;
   statusSource?: UserStatusSource;
+  offboardedReason?: string | null;
   idpProvider?: IdpProvider;
   idpSubject?: string;
   citizenIdHash?: string | null;
@@ -403,6 +430,7 @@ export interface UpdateUserInput {
   role?: UserRole;
   status?: UserStatus;
   statusSource?: UserStatusSource;
+  offboardedReason?: string | null;
   idpProvider?: IdpProvider;
   idpSubject?: string;
   citizenIdHash?: string | null;
@@ -416,10 +444,45 @@ export type {
   AdminSetUserPasswordInput,
   SetUserPasswordInput,
   ChangeOwnPasswordInput,
+  AddUserMembershipInput,
   DeleteBuInput,
   DeleteTeamInput,
   BulkAssignUsersInput,
 } from './schemas.js';
+
+export interface UserOffboardImpact {
+  userId: string;
+  email: string;
+  displayName: string;
+  status: UserStatus;
+  activeDevicesCount: number;
+  activeKeysCount: number;
+  activeAdminTokensCount: number;
+  ownedServiceAccountsCount: number;
+  ownedServiceAccountNames: string[];
+  pendingTopupRequestsCount: number;
+  managedTeams: Array<{ teamId: string; name: string }>;
+  managedBus: Array<{ buId: string; name: string }>;
+  secondaryMembershipCount: number;
+  isLastActiveOrgAdmin: boolean;
+}
+
+export interface ScopeDeleteImpact {
+  scopeType: DeleteImpactScopeType;
+  scopeId: string;
+  name: string;
+  childTeamCount: number;
+  userCount: number;
+  activeUserCount: number;
+  offboardedUserCount: number;
+  secondaryMembershipCount: number;
+  idpMappingCount: number;
+  serviceAccountCount: number;
+  pendingTopupCount: number;
+  requiresReassignment: boolean;
+  isLastProtected: boolean;
+  protectedReason?: string | null;
+}
 
 export interface BulkAssignUsersResponse {
   dryRun: boolean;
@@ -442,6 +505,7 @@ export interface DeleteScopeResponse {
   reassignedTeams?: number;
   reassignedUsers?: number;
   reassignedMappings?: number;
+  reassignedServiceAccounts?: number;
   keysRevoked?: number;
   devicesRevoked?: number;
 }
@@ -1928,6 +1992,10 @@ export interface RevokeUserResponse {
   email: string;
   status: UserStatus;
   revokedKeysCount: number;
+  revokedDevicesCount?: number;
+  revokedAdminTokensCount?: number;
+  canceledTopupRequestsCount?: number;
+  offboardedAt?: string | null;
   revokedAt: string;
   reason: string;
 }
@@ -1942,6 +2010,9 @@ export interface IdpSyncPlannedAction {
   reason: string;
   sourceId?: string | null;
   sourceName?: string | null;
+  matchedRuleCount?: number;
+  hasAmbiguousTie?: boolean;
+  secondaryTeamIds?: string[];
 }
 
 export interface IdpSyncPerSourceResult {
@@ -1956,6 +2027,8 @@ export interface IdpSyncPerSourceResult {
   identitiesLinked: number;
   secondaryIdentitiesUnlinked: number;
   conflictsFlagged: number;
+  multiGroupMatches?: number;
+  priorityTieWarnings?: number;
   warning: string | null;
 }
 
@@ -1983,7 +2056,10 @@ export interface IdpSyncResult {
   identitiesLinked?: number;
   secondaryIdentitiesUnlinked?: number;
   conflictsFlagged?: number;
+  multiGroupMatches?: number;
+  priorityTieWarnings?: number;
   perSourceResults?: IdpSyncPerSourceResult[];
+  plannedActions?: IdpSyncPlannedAction[];
 }
 
 export interface IdpLiveTestCheck {
@@ -2006,6 +2082,9 @@ export interface IdpTestUserResolutionPreview {
   resolvedRole: UserRole | null;
   outcome: 'mapped' | 'jit_default_team' | 'denied';
   reason: string;
+  matchedRuleCount?: number;
+  hasAmbiguousTie?: boolean;
+  secondaryTeamIds?: string[];
 }
 
 export interface IdpLiveTestResponse extends OnboardingTestIdpResponse {

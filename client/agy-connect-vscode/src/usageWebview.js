@@ -46,7 +46,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.2.0';
+let DEFAULT_EXTENSION_VERSION = '1.2.1';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -2600,6 +2600,9 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       overflow: hidden;
       max-width: 100%;
     }
+    .banner + .empty-state {
+      margin-top: 0;
+    }
     .brand-lockup {
       display: inline-flex;
       align-items: center;
@@ -2882,7 +2885,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
   const rootAnimCls = animate ? 'wrap agy-animate' : 'wrap';
   let bodyHtml = '';
 
-  if (!connected && pendingSignIn) {
+  if (pendingSignIn) {
     const expiryText = formatPendingExpiry(pendingSignIn.expiresAt, nowMs);
     bodyHtml = `
       <div class="${rootAnimCls}">
@@ -2915,10 +2918,38 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     const hostPillHtml = preconfiguredHost
       ? `<span class="pill pill-accent host-pill" title="Pre-configured for ${escapedPreconfiguredHost}"><span class="host-pill-icon" aria-hidden="true">${renderUiIconSvg('shield', 11)}</span><span class="host-pill-text">Pre-configured for ${escapedPreconfiguredHost}</span></span>`
       : '';
+    const disconnectedAuthFallback = (() => {
+      const code = authError && typeof authError.code === 'string' ? authError.code.trim().toUpperCase() : '';
+      if (code === 'DEVICE_REVOKED') {
+        return 'Previous device revoked (DEVICE_REVOKED) — sign in again to reconnect.';
+      }
+      if (code === 'DEVICE_NOT_FOUND') {
+        return 'Previous device registration was removed (DEVICE_NOT_FOUND) — sign in again to reconnect.';
+      }
+      if (code === 'REFRESH_TOKEN_REUSE' || code === 'TOKEN_REUSE_DETECTED') {
+        return `Previous session revoked for security (${code}) — sign in again to reconnect.`;
+      }
+      if (code === 'USER_INACTIVE') {
+        return 'Account is inactive (USER_INACTIVE) — contact your administrator, then sign in again.';
+      }
+      return 'Previous session ended — sign in again to reconnect.';
+    })();
+    const disconnectedAuthBannerHtml = authError
+      ? `
+        <div class="banner anim-rise d-0" role="alert" data-testid="disconnected-auth-banner">
+          <div class="banner-head">
+            <span class="dot dot-err"></span>
+            <span>Reconnect required${authError.code ? ` (${escapeHtml(authError.code)})` : ''}</span>
+          </div>
+          <div class="muted">${escapeHtml(authError.shortMessage || authError.fix || authError.message || disconnectedAuthFallback)}</div>
+        </div>
+      `
+      : '';
     const disconnectedUpdateFooterHtml = renderExtensionUpdatesCard(updateState, { compact: true });
     bodyHtml = `
       <div class="${rootAnimCls}">
         ${updateBannerHtml}
+        ${disconnectedAuthBannerHtml}
         <div class="empty-state anim-rise d-0">
           ${renderSceneGraphic('disconnected', { uidPrefix: 'sc-disc' })}
           <div class="brand-lockup">

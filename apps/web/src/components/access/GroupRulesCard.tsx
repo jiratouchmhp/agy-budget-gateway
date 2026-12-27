@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { DiscoveredIdpGroup, IdpConfig, IdpGroupMapping, IdpRoleManagementMode, IdpSourceConfig } from '@agy/shared';
-import { Plus, Search, Split, Trash2 } from 'lucide-react';
+import { Plus, Search, Split, Trash2, TriangleAlert } from 'lucide-react';
 import {
   deleteIdpMapping,
   discoverIdentityGroups,
@@ -23,6 +23,30 @@ import { FilterSelect, FoldCard, Notice } from './controls';
 import type { BusinessUnitOption, DetailedIdpSyncResult } from './signInData';
 import { useWhen } from './useWhen';
 
+/**
+ * Finds group mapping IDs that share an identical priority within the same identity provider
+ * while targeting different teams, which causes ambiguous tie-breaking when a user belongs to both.
+ */
+export function findPriorityTieMappingIds(
+  mappings: readonly IdpGroupMapping[],
+): ReadonlySet<string> {
+  const buckets = new Map<string, IdpGroupMapping[]>();
+  for (const m of mappings) {
+    const key = `${m.sourceId ?? m.idpProvider}::${m.priority}`;
+    const list = buckets.get(key) ?? [];
+    list.push(m);
+    buckets.set(key, list);
+  }
+  const tied = new Set<string>();
+  for (const bucket of buckets.values()) {
+    const distinctTeams = new Set(bucket.map((m) => m.teamId));
+    if (distinctTeams.size > 1) {
+      for (const m of bucket) tied.add(m.mappingId);
+    }
+  }
+  return tied;
+}
+
 export interface GroupRulesProps {
   sources: IdpSourceConfig[];
   primarySource: IdpSourceConfig | null;
@@ -37,6 +61,8 @@ export interface GroupRulesProps {
   onOpenPreview: () => void;
   onRunSync: (dryRun: boolean, sourceId?: string) => Promise<void>;
   onRefreshAll: () => Promise<void>;
+  /** Optional initial open state (helpful for tests). */
+  defaultOpen?: boolean;
 }
 
 /** Which sign-in group gives which team and role. */
@@ -54,11 +80,12 @@ export function GroupRulesCard({
   onOpenPreview,
   onRunSync,
   onRefreshAll,
+  defaultOpen = false,
 }: GroupRulesProps) {
   const { pushToast } = useToast();
   const when = useWhen();
   const fromGroups = activeRoleMode === 'idp_group_mapped';
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const sourceById = useMemo(() => new Map(sources.map((s) => [s.sourceId, s])), [sources]);
   const [savingRoleMode, setSavingRoleMode] = useState(false);
   const [mappingSourceFilter, setMappingSourceFilter] = useState<string>('all');
@@ -159,16 +186,30 @@ export function GroupRulesCard({
   const roleCounts = [...new Map(filteredMappings.map((m) => [m.assignedRole, 0])).keys()]
     .map((role) => ({ role, count: filteredMappings.filter((m) => m.assignedRole === role).length }))
     .sort((a, b) => b.count - a.count);
+  const tiedMappingIds = useMemo(
+    () => findPriorityTieMappingIds(filteredMappings),
+    [filteredMappings],
+  );
+  const syncTieCount = lastSyncResult?.priorityTieWarnings ?? 0;
+  const syncMultiGroupCount = lastSyncResult?.multiGroupMatches ?? 0;
 
   return (
     <>
       <FoldCard
         testId="disclosure-group-mappings"
         icon={Split}
+        tone={tiedMappingIds.size > 0 || syncTieCount > 0 ? 'warn' : 'blue'}
         title="Group rules"
+        badge={
+          tiedMappingIds.size > 0 || syncTieCount > 0 ? (
+            <Chip tone="warn" icon={TriangleAlert}>
+              Priority tie
+            </Chip>
+          ) : null
+        }
         finding={
           fromGroups
-            ? `**${pluralize(mappings.length, 'group')}** mapped.`
+            ? `**${pluralize(mappings.length, 'group')}** mapped${tiedMappingIds.size > 0 ? ' · priority tie detected' : ''}.`
             : `Off.${mappings.length > 0 ? ` ${pluralize(mappings.length, 'rule')} saved.` : ''}`
         }
         open={open}
@@ -265,6 +306,17 @@ export function GroupRulesCard({
             >
               Preview from {when.time(lastSyncResult.syncedAt)}: {lastSyncResult.plannedCreates ?? 0} to add,{' '}
               {lastSyncResult.plannedUpdates ?? 0} to update, {lastSyncResult.plannedOffboards ?? 0} to offboard
+              {syncMultiGroupCount > 0 ? ` · ${pluralize(syncMultiGroupCount, 'multi-group match', 'multi-group matches')}` : ''}
+              {syncTieCount > 0 ? ` · ${pluralize(syncTieCount, 'priority tie')}` : ''}
+            </Notice>
+          ) : null}
+
+          {tiedMappingIds.size > 0 || syncTieCount > 0 ? (
+            <Notice tone="warn" icon={TriangleAlert} testId="group-rules-priority-tie-warning">
+              <strong className="font-semibold">Priority tie across group rules.</strong> When a
+              person belongs to multiple groups with the same priority, the higher role wins as their
+              primary home team and other matched teams are added as secondary memberships. Set
+              distinct priorities to choose the primary team explicitly.
             </Notice>
           ) : null}
 
@@ -306,7 +358,20 @@ export function GroupRulesCard({
                         <td className="whitespace-nowrap">
                           <Chip tone={m.assignedRole === 'developer' ? 'plain' : 'blue'}>{formatRoleLabel(m.assignedRole)}</Chip>
                         </td>
-                        <td className="text-right font-mono-tabular text-mid">{m.priority}</td>
+                        <td className="text-right font-mono-tabular text-mid">
+                          <span className="inline-flex items-center justify-end gap-1.5">
+                            {tiedMappingIds.has(m.mappingId) ? (
+                              <Chip
+                                tone="warn"
+                                icon={TriangleAlert}
+                                title="Another rule targets a different team with this same priority"
+                              >
+                                Priority tie
+                              </Chip>
+                            ) : null}
+                            <span>{m.priority}</span>
+                          </span>
+                        </td>
                         {canManageIdentity ? (
                           <td className="text-right whitespace-nowrap">
                             <MenuButton

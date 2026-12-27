@@ -652,7 +652,7 @@ describe('Production Hardening', () => {
       });
       expect(astraLongCost.longContextApplied).toBe(true);
       expect(astraLongCost.multiplier).toBe(2.0);
-      expect(astraLongCost.costMicroUsd).toBe(4_820_000);
+      expect(astraLongCost.costMicroUsd).toBe(4_840_000);
     });
 
     it('enforces CORS allowlist, disables simulator header in production, and seeds gcpClientId from oidcClientId', async () => {
