@@ -151,7 +151,28 @@ export function CatalogTable({
       <thead>
         <tr>
           <Th>Model</Th>
-          <Th title="Input, cached input, and output USD per 1M tokens">Price (1M)</Th>
+          <Th title="Input, cached input, and output USD per 1M tokens">
+            <span className="block">Price (1M)</span>
+            <span
+              data-testid="catalog-price-legend"
+              className="mt-0.5 flex items-center gap-1 font-normal text-caption whitespace-nowrap text-muted"
+            >
+              <span className="inline-flex items-center gap-1">
+                <i aria-hidden="true" className="inline-block size-2 rounded-[2px] bg-[var(--viz-1)]" />
+                in
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1">
+                <i aria-hidden="true" className="inline-block size-2 rounded-[2px] bg-[var(--heat-2)]" />
+                cached
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1">
+                <i aria-hidden="true" className="inline-block size-2 rounded-[2px] bg-[var(--viz-2)]" />
+                out
+              </span>
+            </span>
+          </Th>
           <Th className="w-[13%]">Share of spend</Th>
           <Th align="right" className={WIDE_ONLY}>
             Spend
@@ -159,7 +180,7 @@ export function CatalogTable({
           <Th>Cache hit rate</Th>
           <Th>Access</Th>
           <Th>Connection</Th>
-          <Th>Status</Th>
+          <Th>Enabled</Th>
           <Th aria-label="Actions" />
         </tr>
       </thead>
@@ -235,10 +256,13 @@ export function CatalogTable({
               </td>
               <td className="text-small">
                 <span className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
-                  {lifecycle === 'draft' ? <Chip tone="warn">Draft</Chip> : null}
                   {lifecycle === 'pilot' ? <Chip tone="blue">Pilot</Chip> : null}
                   {lifecycle === 'deprecated' ? <Chip tone="warn">Deprecated</Chip> : null}
-                  <span className="text-ink">{whoCanUse(m, teamNames)}</span>
+                  {lifecycle === 'draft' ? (
+                    <span className="text-muted">Not published</span>
+                  ) : (
+                    <span className="text-ink">{whoCanUse(m, teamNames)}</span>
+                  )}
                 </span>
               </td>
               <td>

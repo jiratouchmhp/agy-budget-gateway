@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   resolveModelAlias,
   type AuthPhase,
+  type GatewaySimulateDeclaredTool,
   type LiteLlmNativeSyncSummary,
   type ModelWireProtocol,
   type User,
@@ -56,6 +57,7 @@ export interface InvokeNativeGenAiInput {
   apiKey: string;
   prompt: string;
   maxOutputTokens?: number;
+  declaredTools?: GatewaySimulateDeclaredTool[];
   clientSurface?: string;
 }
 
@@ -226,6 +228,57 @@ function sanitizeLiteLlmErrorSnippet(raw: string, maxLen = 250): string {
 function toSafeInt(v: unknown): number {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function formatDeclaredToolWireName(tool: GatewaySimulateDeclaredTool): string {
+  const cleanName = tool.name.trim().replace(/[^A-Za-z0-9_.-]/g, '_') || 'tool';
+  const cleanServer = tool.mcpServer?.trim().replace(/[^A-Za-z0-9_.-]/g, '_');
+  if (cleanServer && !cleanName.toLowerCase().startsWith('mcp__')) {
+    return `mcp__${cleanServer}__${cleanName}`;
+  }
+  return cleanName;
+}
+
+function buildWireToolsForProbe(
+  declaredTools: readonly GatewaySimulateDeclaredTool[] | undefined,
+  wireProtocol: ModelWireProtocol,
+): unknown[] | undefined {
+  if (!declaredTools || declaredTools.length === 0) return undefined;
+  if (wireProtocol === 'genai') {
+    return [
+      {
+        functionDeclarations: declaredTools.map((tool) => ({
+          name: formatDeclaredToolWireName(tool),
+          description: `Declared tool ${tool.name.trim()}${tool.mcpServer ? ` (MCP server: ${tool.mcpServer.trim()})` : ''}`,
+          parameters: {
+            type: 'OBJECT',
+            properties: {},
+          },
+        })),
+      },
+    ];
+  }
+  if (wireProtocol === 'anthropic') {
+    return declaredTools.map((tool) => ({
+      name: formatDeclaredToolWireName(tool),
+      description: `Declared tool ${tool.name.trim()}${tool.mcpServer ? ` (MCP server: ${tool.mcpServer.trim()})` : ''}`,
+      input_schema: {
+        type: 'object',
+        properties: {},
+      },
+    }));
+  }
+  return declaredTools.map((tool) => ({
+    type: 'function',
+    function: {
+      name: formatDeclaredToolWireName(tool),
+      description: `Declared tool ${tool.name.trim()}${tool.mcpServer ? ` (MCP server: ${tool.mcpServer.trim()})` : ''}`,
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+    },
+  }));
 }
 
 function extractAgyHeaders(headers: Headers): Record<string, string> {
@@ -1054,6 +1107,10 @@ export class LiteLlmClient {
     if (input.maxOutputTokens !== undefined && input.maxOutputTokens > 0) {
       requestPayload.generationConfig = { maxOutputTokens: Math.floor(input.maxOutputTokens) };
     }
+    const wireTools = buildWireToolsForProbe(input.declaredTools, 'genai');
+    if (wireTools) {
+      requestPayload.tools = wireTools;
+    }
     const bodyStr = JSON.stringify(requestPayload);
 
     const buildHeaders = async (): Promise<Record<string, string>> => {
@@ -1209,6 +1266,10 @@ export class LiteLlmClient {
             messages: [{ role: 'user', content: input.prompt }],
             max_tokens: maxTokens,
           };
+    const wireTools = buildWireToolsForProbe(input.declaredTools, wireProtocol);
+    if (wireTools) {
+      requestPayload.tools = wireTools;
+    }
     const bodyStr = JSON.stringify(requestPayload);
 
     const buildHeaders = async (): Promise<Record<string, string>> => {

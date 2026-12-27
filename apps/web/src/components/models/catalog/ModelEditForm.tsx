@@ -26,6 +26,8 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CircleDollarSign,
   Clock,
   Play,
@@ -97,12 +99,20 @@ import {
 } from './ReasoningEffortSection';
 import {
   DEFAULT_TEST_PROMPT,
+  backendName,
   backendOf,
   connectionHealthOf,
   egressOf,
   lifecycleOf,
   wireProtocolOf,
 } from './modelText';
+
+/** Auto-expands Connection & routing for drafts or unhealthy models; collapses healthy live models. */
+export function shouldExpandConnectionByDefault(model: ModelCatalogEntry): boolean {
+  if (lifecycleOf(model) === 'draft') return true;
+  const health = connectionHealthOf(model);
+  return health.label === 'Failed' || health.label === 'Drifted' || health.label === 'Unverified';
+}
 
 const TIERS: readonly ModelTier[] = ['flash_lite', 'flash', 'pro', 'frontier'];
 const ALL_PROVIDERS: readonly ModelProvider[] = [
@@ -322,6 +332,9 @@ export function ModelEditForm({
   const [downgradeConflict, setDowngradeConflict] = useState<string | null>(null);
 
   // Inline connection test state (required before saving routing edits or enabling unverified live models)
+  const [editingConnection, setEditingConnection] = useState<boolean>(() =>
+    shouldExpandConnectionByDefault(model),
+  );
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ModelCandidateTestResponse | null>(null);
   const [testedSpec, setTestedSpec] = useState<string | null>(null);
@@ -753,6 +766,16 @@ export function ModelEditForm({
     : null;
 
   const health = connectionHealthOf(model);
+  const connectionExpanded = editingConnection || requiresConnectionTest || routingChanged;
+  const connectionRegionSummary = isExternalBackend
+    ? form.provider === 'aws_bedrock'
+      ? form.awsRegion.trim() || 'us-east-1'
+      : form.apiBase.trim() || formatProviderLabel(form.provider)
+    : form.vertexLocation.trim() || 'global';
+  const connectionBackendLabel =
+    BACKENDS.find((b) => b.id === form.deploymentBackend)?.label ?? backendName(model);
+  const connectionVerifiedLabel =
+    health.label === 'Connected' ? 'Verified' : health.label;
   const regionListId = `edit-region-list-${model.modelId}`;
   const regionOptions = isDedicatedBackend ? VERTEX_DEDICATED_REGIONS : VERTEX_MAAS_REGIONS;
 
@@ -821,22 +844,52 @@ export function ModelEditForm({
           testId="model-connection-routing-section"
         >
           <div className="space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-line bg-paper p-3 text-small">
-              <div className="min-w-0">
-                <p className="text-caption text-muted">Model ID</p>
-                <p className="font-mono-tabular text-small font-semibold break-all text-ink">{model.modelId}</p>
+            <div
+              data-testid="model-connection-summary"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-line bg-paper p-3 text-small"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono-tabular text-small font-semibold break-all text-ink">
+                    {model.modelId}
+                  </span>
+                  <Chip tone={health.tone}>{connectionVerifiedLabel}</Chip>
+                </div>
+                <p className="mt-1 text-caption text-mid">
+                  {connectionBackendLabel} · <span className="font-mono-tabular">{connectionRegionSummary}</span> · {connectionVerifiedLabel}
+                  {model.lastLiveTestAt ? (
+                    <span className="text-muted">
+                      {' '}
+                      ({formatRelativeTime(model.lastLiveTestAt)}
+                      {typeof model.lastLiveTestLatencyMs === 'number'
+                        ? `, ${formatLatency(model.lastLiveTestLatencyMs)}`
+                        : ''}
+                      )
+                    </span>
+                  ) : null}
+                </p>
               </div>
-              <div className="text-right">
-                <Chip tone={health.tone}>{health.label}</Chip>
-                {model.lastLiveTestAt ? (
-                  <p className="mt-1 text-caption text-muted">
-                    Checked {formatRelativeTime(model.lastLiveTestAt)}
-                    {typeof model.lastLiveTestLatencyMs === 'number'
-                      ? ` · ${formatLatency(model.lastLiveTestLatencyMs)}`
-                      : ''}
-                  </p>
-                ) : null}
-              </div>
+              {!requiresConnectionTest && !routingChanged ? (
+                <button
+                  type="button"
+                  data-testid="btn-toggle-edit-connection"
+                  aria-expanded={connectionExpanded}
+                  onClick={() => setEditingConnection((prev) => !prev)}
+                  className="ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap"
+                >
+                  {connectionExpanded ? (
+                    <>
+                      <ChevronUp className="size-3.5" aria-hidden="true" />
+                      Hide details
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="size-3.5" aria-hidden="true" />
+                      Edit connection
+                    </>
+                  )}
+                </button>
+              ) : null}
               {model.lastLiveTestError ? (
                 <div className="w-full rounded-lg bg-bad-soft px-3 py-2 text-caption text-bad">
                   <p className="font-medium">{model.lastLiveTestError}</p>
@@ -850,7 +903,8 @@ export function ModelEditForm({
               ) : null}
             </div>
 
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            {connectionExpanded ? (
+              <div data-testid="model-connection-fields" className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               <Field id="model-backend-select" label="Backend">
                 <select
                   id="model-backend-select"
@@ -1233,7 +1287,8 @@ export function ModelEditForm({
                   </div>
                 </>
               )}
-            </div>
+              </div>
+            ) : null}
 
             {requiresConnectionTest ? (
               <div

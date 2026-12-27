@@ -38,9 +38,21 @@ function DaysLeftCard({ tokens }: { tokens: readonly AdminApiToken[] }) {
   const withEnd = dated.filter((d): d is { t: AdminApiToken; days: number } => d.days !== null);
   const never = dated.length - withEnd.length;
   return (
-    <Card span={8} icon={Clock} title="Token expiration" finding={describeTokenExpiry(dated.map((d) => ({ daysLeft: d.days })))} testId="token-days-card">
+    <Card
+      span={8}
+      icon={Clock}
+      tone={withEnd.length === 0 ? 'warn' : 'blue'}
+      title="Token expiration"
+      finding={describeTokenExpiry(dated.map((d) => ({ daysLeft: d.days })))}
+      testId="token-days-card"
+    >
       {withEnd.length === 0 ? (
-        <EmptyArt size="sm" scene="done" title="No expiring tokens" detail="Setting an expiration date limits exposure if a token is compromised." />
+        <EmptyArt
+          size="sm"
+          scene="warn"
+          title="Active tokens have no expiration"
+          detail="Setting an expiration date limits exposure if a token is compromised."
+        />
       ) : (
         <>
           <BarList
@@ -153,14 +165,44 @@ function NewTokenNotice({ token, onClose }: { token: NewToken; onClose: () => vo
   );
 }
 
-export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onOpen: () => void; onClose: () => void }) {
+export function AccessTokensView({
+  open,
+  onOpen,
+  onClose,
+  embedded = false,
+}: {
+  open: boolean;
+  onOpen: () => void;
+  onClose: () => void;
+  embedded?: boolean;
+}) {
   const { route, setParams } = useRoute();
   const { role, capabilities, tree } = useSession();
   const { pushToast } = useToast();
   const when = useWhen();
   const canManage = !role || role === 'org_admin' || role === 'bu_admin';
-  const query = route.params.q ?? '';
-  const status = toStatus(route.params.status);
+  const iapProtected = capabilities?.iapProtected === true;
+
+  const [localQuery, setLocalQuery] = useState('');
+  const [localStatus, setLocalStatus] = useState<Status>('active');
+  const query = embedded ? localQuery : (route.params.q ?? '');
+  const status = embedded ? localStatus : toStatus(route.params.status);
+
+  const commitQuery = useCallback(
+    (next: string) => {
+      if (embedded) setLocalQuery(next);
+      else setParams({ q: next || undefined }, { replace: true });
+    },
+    [embedded, setParams],
+  );
+  const commitStatus = useCallback(
+    (next: string) => {
+      const normalized = toStatus(next);
+      if (embedded) setLocalStatus(normalized);
+      else setParams({ status: normalized === 'active' ? undefined : normalized }, { replace: true });
+    },
+    [embedded, setParams],
+  );
 
   const [pageData, setPageData] = useState<PaginatedAdminApiTokensResponse | null>(null);
   const [place, setPlace] = useState({ page: 1, size: 25, of: '' });
@@ -170,7 +212,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
   const [toRevoke, setToRevoke] = useState<AdminApiToken | null>(null);
   const [revoking, setRevoking] = useState(false);
   const [created, setCreated] = useState<NewToken | null>(null);
-  const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
+  const [search, setSearch] = useSearchBox(query, commitQuery);
   const filters = `${status}|${query}`;
   const page = place.of === filters ? place.page : 1;
   const tokens = pageData?.tokens ?? null;
@@ -198,7 +240,24 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
     () => new Map((tree?.organizations ?? []).flatMap((o) => o.businessUnits).map((b) => [b.buId, b.name])),
     [tree],
   );
-  const unitText = (id: string | null) => (id ? (units.get(id) ?? id) : 'Organization');
+  const teams = useMemo(
+    () =>
+      new Map(
+        (tree?.organizations ?? [])
+          .flatMap((o) => o.businessUnits)
+          .flatMap((b) => b.teams)
+          .map((t) => [t.teamId, t.name]),
+      ),
+    [tree],
+  );
+  const scopeLabel = (token: AdminApiToken) => {
+    const unitName = token.buId ? (units.get(token.buId) ?? token.buId) : 'Organization';
+    if (token.teamId) {
+      return `${unitName} / ${teams.get(token.teamId) ?? token.teamId}`;
+    }
+    return unitName;
+  };
+
   const totalCount = pageData?.total ?? 0;
   const totalPages = Math.max(1, pageData?.totalPages ?? Math.ceil(totalCount / place.size));
   const currentPage = Math.min(page, totalPages);
@@ -225,10 +284,12 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
 
   return (
     <div className="space-y-[18px]" data-testid="admin-api-tokens-panel">
-      {capabilities.iapProtected ? (
-        <Notice icon={ShieldAlert} testId="admin-tokens-iap-notice">
-          <strong className="font-semibold">Google Cloud IAP protects this console.</strong> Automated clients must authenticate
-          through IAP in addition to presenting an API token.
+      {iapProtected ? (
+        <Notice tone="warn" icon={ShieldAlert} testId="admin-tokens-iap-notice">
+          <p className="font-semibold text-ink">Cloud Run IAP protects this Control Plane</p>
+          <p className="mt-0.5 text-mid">
+            Automated Control Plane callers behind Google Cloud IAP must authenticate with allowlisted Google OIDC service accounts instead of static API tokens. Creating new API tokens is disabled here; you can still inspect and revoke any existing tokens below.
+          </p>
         </Notice>
       ) : null}
       {created ? <NewTokenNotice token={created} onClose={() => setCreated(null)} /> : null}
@@ -266,7 +327,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
               id="admin-tokens-status-filter"
               label="Filter API tokens by status"
               value={status}
-              onChange={(next) => setParams({ status: next === 'active' ? undefined : next }, { replace: true })}
+              onChange={commitStatus}
               options={STATUSES}
             />
           </Toolbar>
@@ -282,15 +343,29 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
           ) : shown.length === 0 ? (
             <EmptyArt
               className="border-t border-line"
-              scene={neverAny ? 'list' : 'search'}
-              title={neverAny ? 'No API tokens yet' : query.trim() ? 'No API tokens match your search' : 'No API tokens with this status'}
-              detail={neverAny ? 'Create a token for scheduled exports, Terraform, or internal automation.' : undefined}
+              scene={neverAny ? (iapProtected ? 'shield' : 'list') : 'search'}
+              title={
+                neverAny
+                  ? iapProtected
+                    ? 'No existing API tokens under IAP'
+                    : 'No API tokens yet'
+                  : query.trim()
+                    ? 'No API tokens match your search'
+                    : 'No API tokens with this status'
+              }
+              detail={
+                neverAny
+                  ? iapProtected
+                    ? 'Use allowlisted Google OIDC service accounts for automated Control Plane calls, or CI/CD Workloads above for model inference.'
+                    : 'Create a token for scheduled exports, Terraform, or internal automation.'
+                  : undefined
+              }
               action={
                 query.trim() ? (
                   <button type="button" onClick={() => setSearch('')} className="ledger-btn-secondary">
                     Clear search
                   </button>
-                ) : canManage ? (
+                ) : canManage && !iapProtected ? (
                   <button type="button" onClick={onOpen} className="ledger-btn-secondary">
                     Create API token
                   </button>
@@ -319,7 +394,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
               <thead>
                 <tr>
                   <Th>Token</Th>
-                  <Th>Role and business unit</Th>
+                  <Th>Role and scope</Th>
                   <Th>Scopes</Th>
                   <Th>Expires</Th>
                   <Th>Last used</Th>
@@ -345,7 +420,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
                       </td>
                       <td className="whitespace-nowrap">
                         <p className="text-ink">{formatRoleLabel(t.role)}</p>
-                        <p className="text-caption text-muted">{unitText(t.buId)}</p>
+                        <p className="text-caption text-muted">{scopeLabel(t)}</p>
                       </td>
                       <td className="max-w-[200px] text-mid">
                         {t.scopes.length > 0 ? (
@@ -388,7 +463,7 @@ export function AccessTokensView({ open, onOpen, onClose }: { open: boolean; onO
       </Grid>
 
       <TokenDrawer
-        open={open}
+        open={open && !iapProtected}
         onClose={onClose}
         onCreated={(token) => {
           setCreated(token);

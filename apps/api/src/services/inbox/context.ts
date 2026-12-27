@@ -248,11 +248,7 @@ export function canAcknowledgeBudgetAlerts(authUser?: User): boolean {
 
 export function canResolveSpendAnomalies(authUser?: User): boolean {
   if (!authUser) return true;
-  return (
-    authUser.role === 'org_admin' ||
-    authUser.role === 'bu_admin' ||
-    authUser.role === 'security_auditor'
-  );
+  return authUser.role === 'org_admin' || authUser.role === 'bu_admin';
 }
 
 export function canTriageSecurityFindings(authUser?: User): boolean {

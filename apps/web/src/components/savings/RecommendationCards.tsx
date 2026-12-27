@@ -78,7 +78,7 @@ function useAction(): (rec: FinOpsRecommendation) => { label: string; to: RouteI
         return { label: 'Adjust limit', to: { page: 'budgets' } };
       case 'idle_keys':
         return can.canManageDevicesAndKeys
-          ? { label: 'Review keys', to: { page: 'access', view: 'keys' } }
+          ? { label: 'Review keys', to: { page: 'access', view: 'devices' } }
           : { label: 'View users', to: { page: 'people' } };
       default:
         return { label: 'Model in planner', to: plan };

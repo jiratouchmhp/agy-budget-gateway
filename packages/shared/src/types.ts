@@ -236,6 +236,62 @@ export type ModelArmorMode = 'enforce_mask' | 'observe_only' | 'disabled';
 
 export type ModelArmorVerdict = 'PASS' | 'MASKED' | 'BLOCKED';
 
+export type ModelArmorInspectionStatus =
+  | 'live'
+  | 'unconfigured'
+  | 'local_dev'
+  | 'needs_access';
+
+export type ModelArmorSdpMode = 'inline_mask' | 'inspect_only' | 'disabled';
+
+export type ModelArmorSdpInfoTypesSource = 'dlp_api' | 'observed' | 'none';
+
+export interface ModelArmorRaiFilter {
+  category: string;
+  threshold: string;
+  enabled: boolean;
+}
+
+export interface ModelArmorFilterState {
+  piAndJailbreak: {
+    enabled: boolean;
+    confidenceLevel: string | null;
+  };
+  sdp: {
+    mode: ModelArmorSdpMode;
+    inspectTemplate: string | null;
+    deidentifyTemplate: string | null;
+    infoTypes: string[];
+    infoTypesSource: ModelArmorSdpInfoTypesSource;
+  };
+  raiFilters: ModelArmorRaiFilter[];
+  maliciousUris: {
+    enabled: boolean;
+    regionSupported: boolean;
+  };
+  csam: {
+    enabled: boolean;
+  };
+}
+
+export interface ModelArmorTemplateOption {
+  templateId: string;
+  location: string;
+  resourceName?: string;
+  displayName?: string;
+  updatedAt?: string | null;
+}
+
+export interface ModelArmorTemplateInspectionResponse extends ModelArmorFilterState {
+  status: ModelArmorInspectionStatus;
+  templateId: string | null;
+  location: string | null;
+  latencyMs: number | null;
+  checkedAt: string;
+  availableTemplates?: ModelArmorTemplateOption[];
+  note?: string;
+}
+
 export type TopUpStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 
 export type DeploymentProfile = 'enterprise' | 'government_citizen';
@@ -2825,6 +2881,11 @@ export interface ScopeCheckSnapshot {
   status: BudgetStatus;
 }
 
+export interface GatewaySimulateDeclaredTool {
+  name: string;
+  mcpServer?: string;
+}
+
 export interface GatewaySimulateRequest {
   userId: string;
   apiKey?: string;
@@ -2834,6 +2895,8 @@ export interface GatewaySimulateRequest {
   simulatedCachedTokens?: number;
   simulatedOutputTokens?: number;
   simulatedThinkingTokens?: number;
+  maxOutputTokens?: number;
+  declaredTools?: GatewaySimulateDeclaredTool[];
   clientSurface?: string;
   stream?: boolean;
 }
@@ -5567,6 +5630,17 @@ export interface ThresholdBacktestResult {
   wouldBlockUsersCount?: number;
 }
 
+export interface DeepDiveGovernanceRequestEnvelope {
+  p50InputTokens: number;
+  p95InputTokens: number;
+  maxInputTokens: number;
+  p95RequestUsd: number;
+  maxRequestUsd: number;
+  p95SchemaEstTokens: number;
+  peakRpm: number;
+  peakTpm: number;
+}
+
 export interface DeepDiveGovernanceResponse {
   generatedAt: string;
   timezone: string;
@@ -5587,6 +5661,7 @@ export interface DeepDiveGovernanceResponse {
     estimatedDowngradeSavingsUsd: number;
     longContextRequests: number;
     longContextSurchargeUsd: number;
+    requestEnvelope?: DeepDiveGovernanceRequestEnvelope;
   };
   downgradeTransitions: DowngradeTransitionRow[];
   scopeActions: ScopeActionRow[];

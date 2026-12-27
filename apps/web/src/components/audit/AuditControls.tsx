@@ -1,6 +1,10 @@
 import type { ReactNode } from 'react';
-import { RefreshCw, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { cn } from '../../utils/cn';
+import {
+  FilterSelect as UiFilterSelect,
+  RefreshButton as UiRefreshButton,
+} from '../ui/FilterBar';
 import { Segmented } from '../ui/KpiTabs';
 import { AUDIT_TIME_RANGES, longDay } from './auditUtils';
 import { useUnitOptions, type AuditFilters } from './useAuditFilters';
@@ -16,12 +20,7 @@ export function AuditTopRow({ filters, children }: { filters?: AuditFilters; chi
 }
 
 export function RefreshButton({ loading, onClick }: { loading: boolean; onClick: () => void }) {
-  return (
-    <button type="button" onClick={onClick} disabled={loading} className="ledger-btn-secondary">
-      <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} strokeWidth={1.75} aria-hidden="true" />
-      Refresh
-    </button>
-  );
+  return <UiRefreshButton loading={loading} onClick={onClick} />;
 }
 
 export function FilterSelect({
@@ -39,22 +38,14 @@ export function FilterSelect({
   className?: string;
 }) {
   return (
-    <select
-      aria-label={label}
+    <UiFilterSelect
+      label={label}
       value={value}
-      onChange={(e) => onChange(e.target.value || undefined)}
-      className={cn(
-        'h-10 rounded-[9px] border bg-card px-2.5 text-small text-ink transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 sm:h-9',
-        value ? 'border-plot/60 font-medium' : 'border-line',
-        className ?? 'max-w-full',
-      )}
-    >
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
-          {o.label}
-        </option>
-      ))}
-    </select>
+      options={options}
+      onChange={(next) => onChange(next || undefined)}
+      className={className}
+      selectClassName="truncate"
+    />
   );
 }
 
@@ -67,7 +58,7 @@ export function UnitFilter({ filters }: { filters: AuditFilters }) {
       value={filters.unitId}
       options={[{ value: '', label: 'All units' }, ...units]}
       onChange={(id) => filters.set(id ? { scopeType: 'bu', scopeId: id } : { scopeType: undefined, scopeId: undefined })}
-      className="max-w-[132px] truncate"
+      className="max-w-[152px]"
     />
   );
 }

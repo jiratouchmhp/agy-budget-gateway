@@ -1077,15 +1077,26 @@ describe('Wave 2 Enterprise Capabilities Integration Suite', () => {
     const anomalies = listAnomaliesRes.json().anomalies as FinOpsAnomaly[];
     expect(anomalies.some((a) => a.anomalyId === pushBody.anomaly.anomalyId)).toBe(true);
 
-    const triageAnomalyRes = await built.app.inject({
+    // Strict SoD: security_auditor is read-only on FinOps spend anomalies (SOC findings triage only)
+    const auditorTriageRes = await built.app.inject({
       method: 'PATCH',
       url: `/api/v1/analytics/anomalies/${pushBody.anomaly.anomalyId}`,
       headers: { cookie: auditorCookie },
       payload: { status: 'resolved' },
     });
+    expect(auditorTriageRes.statusCode).toBe(403);
+
+    const orgAdmin = (await built.services.repo.getUser(SEED_USER_IDS.priya))!;
+    const orgCookie = await buildCookieForUser(built, orgAdmin);
+    const triageAnomalyRes = await built.app.inject({
+      method: 'PATCH',
+      url: `/api/v1/analytics/anomalies/${pushBody.anomaly.anomalyId}`,
+      headers: { cookie: orgCookie },
+      payload: { status: 'resolved' },
+    });
     expect(triageAnomalyRes.statusCode).toBe(200);
     expect(triageAnomalyRes.json().status).toBe('resolved');
-    expect(triageAnomalyRes.json().updatedBy).toBe('anomalies-auditor@enterprise.local');
+    expect(triageAnomalyRes.json().updatedBy).toBe(orgAdmin.email);
   });
 
   // -------------------------------------------------------------------------

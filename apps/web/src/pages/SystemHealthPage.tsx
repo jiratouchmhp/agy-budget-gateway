@@ -165,7 +165,7 @@ export function SystemHealthPage() {
   const openService = (id: string | null) => setParams({ item: id ?? undefined }, { replace: id === null });
 
   return (
-    <div className="space-y-5" data-testid="system-health-page">
+    <div className="space-y-[18px]" data-testid="system-health-page">
       <PageBar
         title="System health"
         note={summary ? `Checked ${formatHumanDateTime(summary.generatedAt, timeZone)}` : undefined}
@@ -279,7 +279,7 @@ export function SystemHealthPage() {
               </>
             ) : (
               <Card span={7} wide label={windowMeta.title}>
-                <EmptyArt title={`No requests in the ${windowMeta.phrase}`} detail="Request outcomes and latency metrics appear here once model traffic is recorded." />
+                <EmptyArt scene="chart" title={`No requests in the ${windowMeta.phrase}`} detail="Request outcomes and latency metrics appear here once model traffic is recorded." />
               </Card>
             )}
             <ConnectionsCard summary={summary} span={showTrafficCharts ? 12 : 5} />

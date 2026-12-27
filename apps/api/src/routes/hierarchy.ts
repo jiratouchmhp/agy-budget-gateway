@@ -49,6 +49,25 @@ import {
   hasConfiguredExternalIdp,
   isStandaloneIdpProvider,
 } from '../config.js';
+
+const BU_ADMIN_ALLOWED_ROLES: ReadonlySet<UserRole> = new Set([
+  'bu_admin',
+  'team_manager',
+  'developer',
+]);
+const ORG_WIDE_ROLES: ReadonlySet<UserRole> = new Set([
+  'org_admin',
+  'finops_viewer',
+  'security_auditor',
+]);
+
+function isBuAdminAllowedRole(role: UserRole): boolean {
+  return BU_ADMIN_ALLOWED_ROLES.has(role);
+}
+
+function isOrgWideRole(role: UserRole): boolean {
+  return ORG_WIDE_ROLES.has(role);
+}
 import type { ScopeAggregate, ScopeSpendRollup } from '../db/repository.js';
 import {
   getPeriodKeys,
@@ -1321,12 +1340,16 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
               skippedCount += 1;
               continue;
             }
-            if (existingUser.role === 'org_admin' || parsedRole === 'org_admin') {
+            if (
+              isOrgWideRole(existingUser.role) ||
+              (parsedRole && !isBuAdminAllowedRole(parsedRole))
+            ) {
               errors.push({
                 row: rowNumber,
                 email,
                 code: 'FORBIDDEN_ROLE_ESCALATION',
-                message: 'BU admin cannot modify or assign the org_admin role',
+                message:
+                  'BU admins can only manage bu_admin, team_manager, and developer roles and cannot modify or assign org-wide roles',
               });
               skippedCount += 1;
               continue;
@@ -1425,12 +1448,12 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
               skippedCount += 1;
               continue;
             }
-            if (effectiveRole === 'org_admin') {
+            if (!isBuAdminAllowedRole(effectiveRole)) {
               errors.push({
                 row: rowNumber,
                 email,
                 code: 'FORBIDDEN_ROLE_ESCALATION',
-                message: 'BU admin cannot assign the org_admin role',
+                message: 'BU admins can only assign bu_admin, team_manager, or developer roles',
               });
               skippedCount += 1;
               continue;
@@ -2399,9 +2422,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
-      if (input.role === 'org_admin') {
+      if (!isBuAdminAllowedRole(input.role)) {
         return reply.code(403).send({
-          error: 'BU admins cannot assign the org_admin role',
+          error: 'BU admins can only assign bu_admin, team_manager, or developer roles',
           code: 'FORBIDDEN_ROLE_ESCALATION',
         });
       }
@@ -2584,9 +2607,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'BU_SCOPE_FORBIDDEN',
           });
         }
-        if (target.role === 'org_admin') {
+        if (isOrgWideRole(target.role)) {
           return reply.code(403).send({
-            error: 'BU admins cannot reset passwords for organization administrators',
+            error: 'BU admins cannot reset passwords for org-wide accounts',
             code: 'FORBIDDEN_ROLE',
           });
         }
@@ -2713,9 +2736,10 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
-      if (existing.role === 'org_admin' || input.role === 'org_admin') {
+      if (isOrgWideRole(existing.role) || (input.role && !isBuAdminAllowedRole(input.role))) {
         return reply.code(403).send({
-          error: 'BU admins cannot assign or modify the org_admin role',
+          error:
+            'BU admins can only manage bu_admin, team_manager, and developer roles and cannot modify or assign org-wide roles',
           code: 'FORBIDDEN_ROLE_ESCALATION',
         });
       }
@@ -3162,9 +3186,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
-        if (existing.role === 'org_admin') {
+        if (isOrgWideRole(existing.role)) {
           return reply.code(403).send({
-            error: 'BU admins cannot delete organization administrators',
+            error: 'BU admins cannot delete org-wide accounts',
             code: 'FORBIDDEN_ROLE_ESCALATION',
           });
         }
@@ -3254,9 +3278,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     const input = parseOrReply(BulkAssignUsersInputSchema, req.body, reply);
     if (!input) return;
 
-    if (authUser?.role === 'bu_admin' && input.targetRole === 'org_admin') {
+    if (authUser?.role === 'bu_admin' && input.targetRole && !isBuAdminAllowedRole(input.targetRole)) {
       return reply.code(403).send({
-        error: 'BU admins cannot assign the org_admin role',
+        error: 'BU admins can only assign bu_admin, team_manager, or developer roles',
         code: 'FORBIDDEN_ROLE_ESCALATION',
       });
     }
@@ -3310,11 +3334,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         skippedReasons.push({ userId: user.userId, reason: 'bu_scope_forbidden' });
         continue;
       }
-      if (authUser?.role === 'bu_admin' && user.role === 'org_admin') {
+      if (authUser?.role === 'bu_admin' && isOrgWideRole(user.role)) {
         skippedReasons.push({
           userId: user.userId,
           email: user.email,
-          reason: 'org_admin_protected',
+          reason: user.role === 'org_admin' ? 'org_admin_protected' : 'org_role_protected',
         });
         continue;
       }
@@ -3365,6 +3389,21 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         activeOrgAdminIds.add(user.userId);
       }
       eligibleUsers.push(user);
+    }
+
+    if (
+      authUser?.role === 'bu_admin' &&
+      eligibleUsers.length === 0 &&
+      skippedReasons.length > 0 &&
+      skippedReasons.every(
+        (s) => s.reason === 'org_admin_protected' || s.reason === 'org_role_protected',
+      )
+    ) {
+      return reply.code(403).send({
+        error:
+          'BU admins cannot modify org-wide accounts (org_admin, finops_viewer, security_auditor)',
+        code: 'FORBIDDEN_ROLE_ESCALATION',
+      });
     }
 
     if (input.dryRun === true) {
@@ -3542,6 +3581,30 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     if (input.userIds && input.userIds.length > 0) {
       const idSet = new Set(input.userIds);
       targetUsers = targetUsers.filter((u) => idSet.has(u.userId));
+    }
+
+    // Anti-escalation: BU admins cannot bulk-edit org_admin caps; team managers cannot bulk-edit org_admin or bu_admin caps.
+    if (authUser?.role === 'bu_admin') {
+      const hasOrgAdminTarget = targetUsers.some((u) => u.role === 'org_admin');
+      if (input.userIds && input.userIds.length > 0 && hasOrgAdminTarget) {
+        return reply.code(403).send({
+          error: 'BU admins cannot modify personal budget caps of organization administrators',
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
+      targetUsers = targetUsers.filter((u) => u.role !== 'org_admin');
+    } else if (authUser?.role === 'team_manager') {
+      const hasHigherAdminTarget = targetUsers.some(
+        (u) => u.role === 'org_admin' || u.role === 'bu_admin',
+      );
+      if (input.userIds && input.userIds.length > 0 && hasHigherAdminTarget) {
+        return reply.code(403).send({
+          error:
+            'Team managers cannot modify personal budget caps of organization or BU administrators',
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
+      targetUsers = targetUsers.filter((u) => u.role !== 'org_admin' && u.role !== 'bu_admin');
     }
 
     // Segregation of Duties: team_manager and bu_admin cannot alter their own personal cap via bulk-apply
@@ -3830,10 +3893,27 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'FORBIDDEN_TEAM_SCOPE',
           });
         }
+        if (
+          authUser &&
+          authUser.role === 'team_manager' &&
+          (targetUser.role === 'org_admin' || targetUser.role === 'bu_admin')
+        ) {
+          return reply.code(403).send({
+            error:
+              'Team managers cannot edit personal budgets of organization or BU administrators',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
         if (authUser && authUser.role === 'bu_admin' && targetUser.buId !== authUser.buId) {
           return reply.code(403).send({
             error: 'BU admins can only modify budgets for users in their own business unit',
             code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (authUser && authUser.role === 'bu_admin' && targetUser.role === 'org_admin') {
+          return reply.code(403).send({
+            error: 'BU admins cannot edit personal budgets of organization administrators',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
           });
         }
         targetUserObj = targetUser;
@@ -3978,7 +4058,16 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
               dailyUsdLimit: beforePolicy.dailyUsdLimit,
               downgradePct: beforePolicy.downgradePct,
               hardStopPct: beforePolicy.hardStopPct,
+              tpmLimit: beforePolicy.tpmLimit ?? null,
+              rpmLimit: beforePolicy.rpmLimit ?? null,
+              maxParallelRequests: beforePolicy.maxParallelRequests ?? null,
               allowedModelIds: beforePolicy.allowedModelIds ?? null,
+              allowedMcpServers: beforePolicy.allowedMcpServers ?? null,
+              blockedMcpServers: beforePolicy.blockedMcpServers ?? null,
+              blockedTools: beforePolicy.blockedTools ?? null,
+              maxToolSchemaEstTokens: beforePolicy.maxToolSchemaEstTokens ?? null,
+              maxInputTokensPerRequest: beforePolicy.maxInputTokensPerRequest ?? null,
+              maxCostUsdPerRequest: beforePolicy.maxCostUsdPerRequest ?? null,
             }
           : null,
         after: {
@@ -3991,6 +4080,12 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           rpmLimit: policy.rpmLimit ?? null,
           maxParallelRequests: policy.maxParallelRequests ?? null,
           allowedModelIds: policy.allowedModelIds ?? null,
+          allowedMcpServers: policy.allowedMcpServers ?? null,
+          blockedMcpServers: policy.blockedMcpServers ?? null,
+          blockedTools: policy.blockedTools ?? null,
+          maxToolSchemaEstTokens: policy.maxToolSchemaEstTokens ?? null,
+          maxInputTokensPerRequest: policy.maxInputTokensPerRequest ?? null,
+          maxCostUsdPerRequest: policy.maxCostUsdPerRequest ?? null,
         },
       });
       return policy;

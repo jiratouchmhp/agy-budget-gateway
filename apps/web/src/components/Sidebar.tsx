@@ -112,8 +112,8 @@ function SidebarBody({
         </button>
       </div>
 
-      <nav aria-label="Main menu" className="flex-1 overflow-y-auto">
-        <div ref={ref} className="relative p-3">
+      <nav aria-label="Main menu" className="flex flex-1 flex-col overflow-y-auto">
+        <div ref={ref} className="relative flex min-h-full flex-col p-3">
           {box ? (
             <span
               aria-hidden="true"
@@ -121,36 +121,40 @@ function SidebarBody({
               className="absolute rounded-[9px] bg-accent-subtle shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--plot)_14%,transparent)] transition-[top,height] duration-[280ms] ease-smooth"
             />
           ) : null}
-          {MENU.map((group) => {
-            const pages = group.pages.filter((p) => canOpenPage(p, access));
-            if (pages.length === 0) return null;
-            return (
-              <div key={group.label ?? 'top'}>
-                {group.label ? (
-                  <p className="px-2.5 pt-[9px] pb-[3px] text-caption leading-5 font-medium text-muted">{group.label}</p>
-                ) : null}
-                <ul>
-                  {pages.map((page) => (
-                    <li key={page}>
-                      <MenuLink page={page} onNavigate={onNavigate} />
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            );
-          })}
           <div>
-            <p className="px-2.5 pt-[9px] pb-[3px] text-caption leading-5 font-medium text-muted">
-              Personal
-            </p>
-            <ul>
-              <li>
-                <MenuLink page="me" onNavigate={onNavigate} />
-              </li>
-              <li>
-                <MenuLink page="connect" onNavigate={onNavigate} />
-              </li>
-            </ul>
+            {MENU.map((group) => {
+              const pages = group.pages.filter((p) => canOpenPage(p, access));
+              if (pages.length === 0) return null;
+              return (
+                <div key={group.label ?? 'top'}>
+                  {group.label ? (
+                    <p className="px-2.5 pt-[9px] pb-[3px] text-caption leading-5 font-medium text-muted">{group.label}</p>
+                  ) : null}
+                  <ul>
+                    {pages.map((page) => (
+                      <li key={page}>
+                        <MenuLink page={page} onNavigate={onNavigate} />
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })}
+          </div>
+          <div className="mt-auto">
+            <div className="mt-2 border-t border-line/70 pt-2">
+              <p className="px-2.5 pb-[3px] text-caption leading-5 font-medium text-muted">
+                Personal
+              </p>
+              <ul>
+                <li>
+                  <MenuLink page="me" onNavigate={onNavigate} />
+                </li>
+                <li>
+                  <MenuLink page="connect" onNavigate={onNavigate} />
+                </li>
+              </ul>
+            </div>
           </div>
         </div>
       </nav>

@@ -1211,7 +1211,8 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       Boolean(bqEvent) ||
       !authUser ||
       authUser.role === 'org_admin' ||
-      authUser.role === 'finops_viewer';
+      authUser.role === 'finops_viewer' ||
+      authUser.role === 'security_auditor';
     if (projectId && canQueryCloudTraceDirectly && isValidW3cTraceId(resolvedTraceId)) {
       const liveTrace = await services.cloudTraceClient
         .getTrace(projectId, resolvedTraceId)

@@ -39,7 +39,7 @@ export function AuditPage() {
   }, [view]);
 
   return (
-    <div className="space-y-5" data-testid="audit-page">
+    <div className="space-y-[18px]" data-testid="audit-page">
       <PageBar title="Audit log" />
       <ViewTabs page="audit" views={views} active={view} />
 

@@ -211,7 +211,7 @@ export function AccessRolesView() {
                   People
                 </Link>
               ) : null}
-              {can.canManageIdentityAndSync ? (
+              {can.canManageIdentityAndSync || can.canViewIdentityReadOnly ? (
                 <Link to={{ page: 'access' }} data-testid="btn-roles-configure-idp" className="ledger-btn-secondary">
                   <Settings2 className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
                   Sign-in

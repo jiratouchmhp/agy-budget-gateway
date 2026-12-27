@@ -15,6 +15,7 @@ import {
   containsEnvInterpolation,
   isForbiddenCustomHeaderName,
   resolveModelAlias,
+  sortModelGardenPresets,
   validateModelApiBaseUrl,
   type EnableModelGardenModelInput,
   type EnableModelGardenModelResponse,
@@ -381,7 +382,7 @@ export interface DiscoverModelGardenOptions {
 }
 
 const NON_CHAT_MEDIA_MODEL_REGEX =
-  /(?:^|[-_])(tts|image|imagen|veo|chirp|lyria|audio|transcribe|ocr|live|translate|translation|translategemma|medlm|robotics|virtual-try-on|alphagenome|computer-use)(?:[-_.]|$)|embedding/i;
+  /(?:^|[-_])(tts|image|imagery|imagetext|imagen|veo|chirp|lyria|audio|transcribe|ocr|live|translate|translation|translategemma|medlm|robotics|virtual-try-on|earth-ai|weather-next|alphagenome\d*|nano-banana|computer-use)(?:[-_.]|$)|embedding/i;
 
 export function isNonChatSpecializedModel(modelId: string): boolean {
   return NON_CHAT_MEDIA_MODEL_REGEX.test(modelId.trim());
@@ -2539,25 +2540,46 @@ function cloneDiscoveryResponse(res: ModelGardenDiscoveryResponse): ModelGardenD
   };
 }
 
-function formatModelDisplayName(slug: string): string {
+export function formatModelDisplayName(slug: string): string {
+  const DATE_DASH_SENTINEL = '\u0000';
   const versionNormalized = slug
     .replace(/-maas$/i, '')
+    // Keep MM-DD release dates (e.g. 04-17, 03-25, preview-11-20) intact instead of turning them
+    // into dotted version numbers (04.17) or splitting them on whitespace.
+    .replace(
+      /(^|[-_])(0[1-9])-(0[1-9]|[12]\d|3[01])(?=$|[-_])/g,
+      `$1$2${DATE_DASH_SENTINEL}$3`,
+    )
+    .replace(
+      /(^|[-_])(preview|exp|experimental)[-_](1[0-2])-(0[1-9]|[12]\d|3[01])(?=$|[-_])/gi,
+      `$1$2-$3${DATE_DASH_SENTINEL}$4`,
+    )
     // Join compact major-minor version pairs (e.g. claude-fable-5-2 -> claude-fable-5.2)
-    // while keeping long release dates (e.g. 20250514) and parameter sizes (17b) intact.
-    .replace(/([a-z])-(\d{1,2})-(\d{1,2})(?=$|[-_])/gi, '$1-$2.$3');
+    // only when the major number does not start with 0, keeping dates & parameter sizes intact.
+    .replace(/([a-z])-([1-9]\d?)-(\d{1,2})(?=$|[-_])/gi, '$1-$2.$3');
   const cleaned = versionNormalized
     .split(/[-_]+/)
     .filter(Boolean)
     .map((tok) => {
+      if (tok.includes(DATE_DASH_SENTINEL)) {
+        return tok.replaceAll(DATE_DASH_SENTINEL, '-');
+      }
       const lower = tok.toLowerCase();
-      if (lower === 'gpt' || lower === 'oss' || lower === 'glm' || lower === 'ai' || lower === 'r1') {
+      if (
+        lower === 'gpt' ||
+        lower === 'oss' ||
+        lower === 'glm' ||
+        lower === 'ai' ||
+        lower === 'r1' ||
+        lower === 'it'
+      ) {
         return tok.toUpperCase();
       }
       if (lower === 'deepseek') return 'DeepSeek';
       if (lower === 'openai') return 'OpenAI';
       if (lower === 'minimax') return 'MiniMax';
       if (lower === 'ai21') return 'AI21';
-      if (/^\d+(?:\.\d+)?[bekm]$/i.test(tok)) {
+      if (/^(?:[ae])?\d+(?:\.\d+)?[bekm]$/i.test(tok)) {
         return tok.toUpperCase();
       }
       return tok.charAt(0).toUpperCase() + tok.slice(1);
@@ -2692,13 +2714,14 @@ export async function discoverModelGardenCatalog(
   const cachedAt = new Date().toISOString();
 
   if (!projectId) {
+    const sortedFallbackPresets = sortModelGardenPresets(presets, 'newest');
     const fallbackResponse: ModelGardenDiscoveryResponse = {
       projectId: null,
       location,
       liveDiscoveryStatus: 'presets_only',
       liveDiscoveryMessage:
         'Google Cloud project ID is not configured — showing built-in Gemini fallback presets.',
-      presets,
+      presets: sortedFallbackPresets,
       dedicatedEndpoints,
       serviceUsageChecked: false,
       pricingHintsSource,
@@ -2711,13 +2734,14 @@ export async function discoverModelGardenCatalog(
   const fetchFn: FetchImpl = opts.fetchImpl ?? services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
   const tokenRes = await fetchGcpMetadataAccessToken(services, opts.fetchImpl);
   if (!tokenRes.token) {
+    const sortedFallbackPresets = sortModelGardenPresets(presets, 'newest');
     const fallbackResponse: ModelGardenDiscoveryResponse = {
       projectId,
       location,
       liveDiscoveryStatus: 'presets_only',
       liveDiscoveryMessage:
         'Google Cloud metadata credentials are unavailable in this environment — showing built-in Gemini fallback presets.',
-      presets,
+      presets: sortedFallbackPresets,
       dedicatedEndpoints,
       serviceUsageChecked: false,
       pricingHintsSource,
@@ -3157,14 +3181,15 @@ export async function discoverModelGardenCatalog(
   const discoveredPublishers = Array.from(discoveredPublishersSet).sort((a, b) =>
     a === 'google' ? -1 : b === 'google' ? 1 : a.localeCompare(b),
   );
+  const sortedPresets = sortModelGardenPresets(presets, 'newest');
 
   const finalResponse: ModelGardenDiscoveryResponse = anyLiveSuccess
     ? {
         projectId,
         location,
         liveDiscoveryStatus: 'live',
-        liveDiscoveryMessage: `Discovered ${presets.length} Model Garden ${presets.length === 1 ? 'model' : 'models'} across ${discoveredPublishers.length} ${discoveredPublishers.length === 1 ? 'publisher' : 'publishers'} in project '${projectId}' (${locationsToQuery.join(', ')}).`,
-        presets,
+        liveDiscoveryMessage: `Discovered ${sortedPresets.length} Model Garden ${sortedPresets.length === 1 ? 'model' : 'models'} across ${discoveredPublishers.length} ${discoveredPublishers.length === 1 ? 'publisher' : 'publishers'} in project '${projectId}' (${locationsToQuery.join(', ')}).`,
+        presets: sortedPresets,
         dedicatedEndpoints,
         serviceUsageChecked: serviceUsageResult.checked,
         pricingHintsSource,
@@ -3179,7 +3204,7 @@ export async function discoverModelGardenCatalog(
           failureNotes.length > 0
             ? `Live Vertex AI discovery fell back to built-in presets (${failureNotes.join(', ')}). Ensure the Vertex AI Viewer role is granted on project '${projectId}'.`
             : `Live Vertex AI discovery could not reach Vertex AI — showing built-in Gemini fallback presets.`,
-        presets,
+        presets: sortedPresets,
         dedicatedEndpoints,
         serviceUsageChecked: serviceUsageResult.checked,
         pricingHintsSource,

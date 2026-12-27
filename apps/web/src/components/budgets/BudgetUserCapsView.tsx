@@ -34,10 +34,10 @@ import { Chip } from '../ui/Chip';
 import { colorFor, useColorVersion } from '../ui/colors';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Face } from '../ui/Face';
+import { FilterSelect, SearchBox } from '../ui/FilterBar';
 import { Segmented } from '../ui/KpiTabs';
 import { MenuButton, type MenuItem } from '../ui/Menu';
 import { LoadError, Skeleton } from '../ui/Page';
-import { SearchBox } from '../ui/SearchBox';
 import { Table, Th } from '../ui/Table';
 import type { Tone } from '../ui/tones';
 import { Sparkline, formatMoney, formatPercentWhole } from '../viz';
@@ -393,9 +393,10 @@ export function BudgetUserCapsView({
       if (!can.canEditMemberCaps) return false;
       if (!isOrgAdmin && userId && person.userId === userId) return false;
       if (isBuAdmin && person.role === 'org_admin') return false;
+      if (isTeamManager && (person.role === 'org_admin' || person.role === 'bu_admin')) return false;
       return true;
     },
-    [can.canEditMemberCaps, isOrgAdmin, isBuAdmin, userId],
+    [can.canEditMemberCaps, isOrgAdmin, isBuAdmin, isTeamManager, userId],
   );
 
   const selectionBlockedReason = useCallback(
@@ -407,9 +408,12 @@ export function BudgetUserCapsView({
       if (isBuAdmin && person.role === 'org_admin') {
         return 'Organization admin caps can only be edited by an organization admin.';
       }
+      if (isTeamManager && (person.role === 'org_admin' || person.role === 'bu_admin')) {
+        return 'Administrator caps cannot be edited by a team manager.';
+      }
       return null;
     },
-    [can.canEditMemberCaps, isOrgAdmin, isBuAdmin, userId],
+    [can.canEditMemberCaps, isOrgAdmin, isBuAdmin, isTeamManager, userId],
   );
 
   const selectableOnPage = useMemo(
@@ -482,7 +486,8 @@ export function BudgetUserCapsView({
   const buildRowMenu = (person: DirectoryPerson): MenuItem[] => {
     const items: MenuItem[] = [];
     const isSelfNonOrgAdmin = Boolean(!isOrgAdmin && userId && person.userId === userId);
-    if (can.canIssueEmergencyTopUp && !isSelfNonOrgAdmin) {
+    const isHigherAdminForBu = isBuAdmin && person.role === 'org_admin';
+    if (can.canIssueEmergencyTopUp && !isSelfNonOrgAdmin && !isHigherAdminForBu) {
       items.push({
         id: 'topup',
         label: 'Grant budget top-up',
@@ -561,39 +566,31 @@ export function BudgetUserCapsView({
             />
 
             {!isBuAdmin && !isTeamManager && units.length > 0 ? (
-              <select
-                aria-label="Filter by business unit"
-                data-testid="budget-user-caps-bu-filter"
+              <FilterSelect
+                label="Filter by business unit"
+                testId="budget-user-caps-bu-filter"
+                allLabel="All units"
                 value={selectedBuId}
-                onChange={(e) => setUnitFilter(e.target.value)}
-                className="ledger-input w-auto min-w-[144px]"
-              >
-                <option value="">All units</option>
-                {units
+                options={units
                   .filter((u) => u.active)
-                  .map((u) => (
-                    <option key={u.buId} value={u.buId}>
-                      {u.name}
-                    </option>
-                  ))}
-              </select>
+                  .map((u) => ({ id: u.buId, label: u.name }))}
+                onChange={setUnitFilter}
+                className="min-w-[144px] max-w-[180px]"
+                selectClassName="truncate"
+              />
             ) : null}
 
             {!isTeamManager && teamsInSelectedBu.length > 0 ? (
-              <select
-                aria-label="Filter by team"
-                data-testid="budget-user-caps-team-filter"
+              <FilterSelect
+                label="Filter by team"
+                testId="budget-user-caps-team-filter"
+                allLabel="All teams"
                 value={selectedTeamId}
-                onChange={(e) => setTeamFilter(e.target.value)}
-                className="ledger-input w-auto min-w-[144px]"
-              >
-                <option value="">All teams</option>
-                {teamsInSelectedBu.map((tm) => (
-                  <option key={tm.teamId} value={tm.teamId}>
-                    {tm.name}
-                  </option>
-                ))}
-              </select>
+                options={teamsInSelectedBu.map((tm) => ({ id: tm.teamId, label: tm.name }))}
+                onChange={setTeamFilter}
+                className="min-w-[144px] max-w-[180px]"
+                selectClassName="truncate"
+              />
             ) : null}
 
             <Segmented
@@ -611,17 +608,19 @@ export function BudgetUserCapsView({
             />
 
             <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-              <select
-                aria-label="Sort users"
-                data-testid="budget-user-caps-sort"
+              <FilterSelect
+                label="Sort users"
+                testId="budget-user-caps-sort"
                 value={sort}
-                onChange={(e) => setSort(e.target.value as UserCapSort)}
-                className="ledger-input w-auto min-w-[164px]"
-              >
-                <option value="utilization_desc">Highest utilization</option>
-                <option value="spend_desc">Highest spend</option>
-                <option value="name_asc">Name (A–Z)</option>
-              </select>
+                defaultValue="utilization_desc"
+                options={[
+                  { value: 'utilization_desc', label: 'Highest utilization' },
+                  { value: 'spend_desc', label: 'Highest spend' },
+                  { value: 'name_asc', label: 'Name (A–Z)' },
+                ]}
+                onChange={(next) => setSort(next as UserCapSort)}
+                className="min-w-[172px]"
+              />
               {hasFilters ? (
                 <button type="button" onClick={clearFilters} className="ledger-btn-secondary">
                   Clear

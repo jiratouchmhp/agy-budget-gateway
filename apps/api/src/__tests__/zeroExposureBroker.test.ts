@@ -637,15 +637,23 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(Array.isArray(portalMe.enrolledDevices)).toBe(true);
     expect(portalMe.enrolledDevices.length).toBeGreaterThanOrEqual(3);
 
-    // 6. Device inventory RBAC + self-revoke via DPoP + admin DELETE audit log
+    // 6. Device inventory RBAC (restricted to org_admin/bu_admin/team_manager) + self-revoke via DPoP + admin DELETE audit log
     const devListRes = await built.app.inject({
       method: 'GET',
       url: '/api/v1/broker/devices?status=active',
       headers: { cookie: devCookie },
     });
-    expect(devListRes.statusCode).toBe(200);
-    const devList = PaginatedDevicesResponseSchema.parse(devListRes.json());
-    expect(devList.items.every((d) => d.userId === devUser.userId)).toBe(true);
+    expect(devListRes.statusCode).toBe(403);
+
+    const adminListRes = await built.app.inject({
+      method: 'GET',
+      url: `/api/v1/broker/devices?status=active&userId=${encodeURIComponent(devUser.userId)}`,
+      headers: { cookie: adminCookie },
+    });
+    expect(adminListRes.statusCode).toBe(200);
+    const adminList = PaginatedDevicesResponseSchema.parse(adminListRes.json());
+    expect(adminList.items.length).toBeGreaterThan(0);
+    expect(adminList.items.every((d) => d.userId === devUser.userId)).toBe(true);
 
     const selfRevokeRes = await built.app.inject({
       method: 'POST',

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type {
-  ModelCatalogEntry,
-  ModelGardenDiscoveryResponse,
-  ModelGardenEnablementStatus,
-  ModelGardenLaunchStage,
-  ModelGardenPreset,
-  ModelProvider,
+import {
+  sortModelGardenPresets,
+  type ModelCatalogEntry,
+  type ModelGardenDiscoveryResponse,
+  type ModelGardenEnablementStatus,
+  type ModelGardenLaunchStage,
+  type ModelGardenPreset,
+  type ModelGardenSortMode,
+  type ModelProvider,
 } from '@agy/shared';
 import {
   AlertTriangle,
@@ -18,8 +20,6 @@ import {
   FileText,
   Play,
   Radio,
-  RefreshCw,
-  Search,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
@@ -42,9 +42,10 @@ import {
 import { ModelVendorIcon } from '../icons/BrandIcons';
 import { useToast } from '../ToastProvider';
 import { Callout } from '../ui/Callout';
-import { Chip, IconTile } from '../ui/Chip';
+import { Chip } from '../ui/Chip';
 import { EmptyArt } from '../ui/EmptyArt';
 import { VendorMark } from '../ui/Face';
+import { FilterBar, FilterSelect, RefreshButton, SearchBox } from '../ui/FilterBar';
 import { MenuButton, type MenuItem } from '../ui/Menu';
 import { LoadError, Skeleton } from '../ui/Page';
 import { Table, Th } from '../ui/Table';
@@ -61,6 +62,33 @@ import { ModelOnboardingWizard, type ModelWizardTeamOption } from './ModelOnboar
 import { shortRate } from './catalog/modelText';
 
 export type GardenStatusFilter = 'all' | 'active' | 'ready' | 'needs_enablement';
+
+export const GARDEN_SORT_OPTIONS: ReadonlyArray<{ value: ModelGardenSortMode; label: string }> = [
+  { value: 'newest', label: 'Newest first' },
+  { value: 'active', label: 'Active first' },
+  { value: 'lowest_cost', label: 'Lowest cost' },
+  { value: 'name', label: 'Name A–Z' },
+];
+
+export function parseGardenSortMode(raw: string | undefined): ModelGardenSortMode {
+  if (raw === 'active' || raw === 'lowest_cost' || raw === 'name' || raw === 'newest') {
+    return raw;
+  }
+  return 'newest';
+}
+
+export function parseGardenStatusFilter(raw: string | undefined): GardenStatusFilter {
+  if (raw === 'active' || raw === 'ready' || raw === 'needs_enablement') {
+    return raw;
+  }
+  return 'all';
+}
+
+/** Square-root width scaling matching CatalogTable so $0.50–$2.00 rates stay readable next to $40 models. */
+export function computeGardenPriceBarWidth(outputUsdPer1m: number, maxOutputRate: number): number {
+  if (maxOutputRate <= 0 || outputUsdPer1m <= 0) return 4;
+  return Math.max(4, Math.min(100, 100 * Math.sqrt(outputUsdPer1m / maxOutputRate)));
+}
 
 export interface PublisherFilterOption {
   key: string;
@@ -631,7 +659,7 @@ export function ModelGardenProbeErrorBanner({
 
 /** Live Vertex AI Model Garden MaaS catalog browser with 1-click enablement and activation. */
 export function ModelGardenBrowser() {
-  const { navigate } = useRoute();
+  const { route, navigate, setParams } = useRoute();
   const { can, capabilities, tree } = useSession();
   const { pushToast } = useToast();
   const canManage = can.canManageModelsAndVault;
@@ -643,12 +671,26 @@ export function ModelGardenBrowser() {
   const [error, setError] = useState<string | null>(null);
   const [lastFetchedAt, setLastFetchedAt] = useState<string | null>(null);
 
-  const [search, setSearch] = useState('');
-  const [publisher, setPublisher] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<GardenStatusFilter>('all');
-  const [regionFilter, setRegionFilter] = useState<string>('all');
+  const search = route.params.q ?? '';
+  const publisher = route.params.source ?? 'all';
+  const statusFilter = parseGardenStatusFilter(route.params.status);
+  const regionFilter = route.params.scope ?? 'all';
+  const sortBy = parseGardenSortMode(route.params.sort);
   const [showPreview, setShowPreview] = useState(true);
   const [page, setPage] = useState(1);
+
+  const updateFilterParams = useCallback(
+    (patch: {
+      q?: string | undefined;
+      source?: string | undefined;
+      status?: string | undefined;
+      scope?: string | undefined;
+      sort?: string | undefined;
+    }) => {
+      setParams(patch, { replace: true });
+    },
+    [setParams],
+  );
 
   const [activatingId, setActivatingId] = useState<string | null>(null);
   const [probeErrorBanner, setProbeErrorBanner] = useState<ProbeErrorBannerState | null>(null);
@@ -760,21 +802,22 @@ export function ModelGardenBrowser() {
     };
   }, [presets, catalogByKey, publisherFilters.length]);
 
-  const filtered = useMemo(
-    () =>
-      filterGardenPresets(presets, catalogByKey, {
-        search,
-        publisher,
-        status: statusFilter,
-        region: regionFilter,
-        showPreview,
-      }),
-    [presets, catalogByKey, search, publisher, statusFilter, regionFilter, showPreview],
-  );
+  const filtered = useMemo(() => {
+    const matched = filterGardenPresets(presets, catalogByKey, {
+      search,
+      publisher,
+      status: statusFilter,
+      region: regionFilter,
+      showPreview,
+    });
+    return sortModelGardenPresets(matched, sortBy, {
+      isActiveInCatalog: (preset) => Boolean(isPresetActiveInCatalog(preset, catalogByKey)),
+    });
+  }, [presets, catalogByKey, search, publisher, statusFilter, regionFilter, showPreview, sortBy]);
 
   useEffect(() => {
     setPage(1);
-  }, [search, publisher, statusFilter, regionFilter, showPreview]);
+  }, [search, publisher, statusFilter, regionFilter, showPreview, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -937,14 +980,9 @@ export function ModelGardenBrowser() {
 
   if (loading && !discovery) {
     return (
-      <div className="space-y-4">
-        <Skeleton className="h-[104px] rounded-2xl" />
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <Skeleton className="h-[78px] rounded-2xl" />
-          <Skeleton className="h-[78px] rounded-2xl" />
-          <Skeleton className="h-[78px] rounded-2xl" />
-          <Skeleton className="h-[78px] rounded-2xl" />
-        </div>
+      <div className="space-y-[18px]">
+        <Skeleton className="h-[116px] rounded-2xl" />
+        <Skeleton className="h-[92px] rounded-2xl" />
         <Skeleton className="h-[460px] rounded-2xl" />
       </div>
     );
@@ -964,109 +1002,111 @@ export function ModelGardenBrowser() {
 
   return (
     <div className="space-y-[18px]" data-testid="model-garden-browser">
-      {/* Live Discovery Header Bar */}
-      <section className="anim-rise flex flex-wrap items-center gap-4 rounded-2xl border border-line bg-card p-4 shadow-[var(--elevation-card)]">
-        <div className="flex min-w-0 flex-1 items-start gap-3 basis-64">
-          <IconTile icon={Sparkles} tone="blue" size="lg" />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-lead font-semibold text-secondary-ink">
-                Vertex AI Model Garden (MaaS)
-              </h2>
-              <span data-testid="garden-discovery-status-chip">
-                <Chip tone={isLive ? 'good' : 'warn'} icon={isLive ? Radio : Cloud}>
-                  {isLive ? 'Live from Vertex AI' : 'Offline fallback'}
-                </Chip>
+      {/* Compact Live Discovery Header + Clickable Status KPI Strip */}
+      <section className="anim-rise overflow-hidden rounded-2xl border border-line bg-card shadow-[var(--elevation-card)]">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line bg-paper/50 px-4 py-2.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+            <Sparkles className="size-4 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+            <h2 className="text-body font-semibold text-secondary-ink">
+              Vertex AI Model Garden (MaaS)
+            </h2>
+            <span data-testid="garden-discovery-status-chip">
+              <Chip tone={isLive ? 'good' : 'warn'} icon={isLive ? Radio : Cloud}>
+                {isLive ? 'Live from Vertex AI' : 'Offline fallback'}
+              </Chip>
+            </span>
+            {discovery?.pricingHintsSource === 'gateway_litellm' ? (
+              <Chip tone="blue">Live pricing</Chip>
+            ) : null}
+            {(discovery?.projectId || lastFetchedAt) ? (
+              <span className="text-caption text-muted">
+                {[
+                  discovery?.projectId ?? null,
+                  lastFetchedAt ? `Updated ${formatRelativeTime(lastFetchedAt)}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </span>
-              {discovery?.pricingHintsSource === 'gateway_litellm' ? (
-                <Chip tone="blue">Live gateway pricing</Chip>
-              ) : null}
-            </div>
-            <p className="mt-0.5 text-small text-mid">
-              {pluralize(summaryCounts.total, 'MaaS model')} across{' '}
-              {pluralize(summaryCounts.publishers, 'publisher')}
-              {discovery?.projectId ? ` in ${discovery.projectId}` : ''}
-              {lastFetchedAt ? ` · Updated ${formatRelativeTime(lastFetchedAt)}` : ''}
-            </p>
-            {discovery?.liveDiscoveryMessage && !isLive ? (
-              <p className="mt-1 text-caption text-warn">{discovery.liveDiscoveryMessage}</p>
             ) : null}
           </div>
-        </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="btn-refresh-model-garden"
-            disabled={refreshing}
+          <RefreshButton
+            testId="btn-refresh-model-garden"
+            loading={refreshing}
             onClick={() => void loadAll(true)}
-            className="ledger-btn-secondary"
-          >
-            <RefreshCw
-              className={cn('size-3.5', refreshing && 'animate-spin')}
-              strokeWidth={1.75}
-              aria-hidden="true"
-            />
-            {refreshing ? 'Refreshing…' : 'Refresh from Vertex AI'}
-          </button>
+            label={refreshing ? 'Refreshing…' : 'Refresh'}
+          />
+        </div>
+
+        {discovery?.liveDiscoveryMessage && !isLive ? (
+          <p className="border-b border-line bg-warn-soft/35 px-4 py-1.5 text-caption text-warn">
+            {discovery.liveDiscoveryMessage}
+          </p>
+        ) : null}
+
+        <div className="grid grid-cols-2 divide-y divide-line sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+          {[
+            {
+              id: 'all' as GardenStatusFilter,
+              label: 'Discovered MaaS',
+              value: summaryCounts.total,
+              sub: pluralize(summaryCounts.publishers, 'publisher'),
+              tone: 'text-secondary-ink',
+            },
+            {
+              id: 'active' as GardenStatusFilter,
+              label: 'Active in gateway',
+              value: summaryCounts.active,
+              sub: 'Routable now',
+              tone: 'text-good',
+            },
+            {
+              id: 'ready' as GardenStatusFilter,
+              label: 'Ready to activate',
+              value: summaryCounts.ready,
+              sub: '1-click activate',
+              tone: 'text-plot',
+            },
+            {
+              id: 'needs_enablement' as GardenStatusFilter,
+              label: 'Needs enablement',
+              value: summaryCounts.needsEnable,
+              sub: 'EULA or partner API',
+              tone: summaryCounts.needsEnable > 0 ? 'text-warn' : 'text-mid',
+            },
+          ].map((card) => {
+            const selected = statusFilter === card.id;
+            return (
+              <button
+                key={card.id}
+                type="button"
+                aria-pressed={selected}
+                data-testid={`garden-kpi-${card.id}`}
+                onClick={() =>
+                  updateFilterParams({ status: card.id === 'all' ? undefined : card.id })
+                }
+                className={cn(
+                  'relative flex flex-col px-4 py-2.5 text-left transition-colors',
+                  selected ? 'bg-accent-subtle/45' : 'hover:bg-paper/70',
+                )}
+              >
+                {selected ? (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-x-0 bottom-0 h-0.5 bg-plot"
+                  />
+                ) : null}
+                <span className="text-caption font-medium text-muted">{card.label}</span>
+                <div className="mt-0.5 flex items-baseline gap-2">
+                  <span className={cn('font-mono-tabular text-lead font-semibold', card.tone)}>
+                    {card.value.toLocaleString('en-US')}
+                  </span>
+                  <span className="truncate text-caption text-mid">{card.sub}</span>
+                </div>
+              </button>
+            );
+          })}
         </div>
       </section>
-
-      {/* Clickable Summary Strip */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {[
-          {
-            id: 'all' as GardenStatusFilter,
-            label: 'Discovered MaaS',
-            value: summaryCounts.total,
-            sub: `${pluralize(summaryCounts.publishers, 'publisher')}`,
-            tone: 'text-secondary-ink',
-          },
-          {
-            id: 'active' as GardenStatusFilter,
-            label: 'Active in gateway',
-            value: summaryCounts.active,
-            sub: 'Routable for users now',
-            tone: 'text-good',
-          },
-          {
-            id: 'ready' as GardenStatusFilter,
-            label: 'Ready to activate',
-            value: summaryCounts.ready,
-            sub: '1-click probe & enable',
-            tone: 'text-plot',
-          },
-          {
-            id: 'needs_enablement' as GardenStatusFilter,
-            label: 'Needs GCP enablement',
-            value: summaryCounts.needsEnable,
-            sub: 'EULA, partner API, or data sharing',
-            tone: summaryCounts.needsEnable > 0 ? 'text-warn' : 'text-mid',
-          },
-        ].map((card) => {
-          const selected = statusFilter === card.id;
-          return (
-            <button
-              key={card.id}
-              type="button"
-              aria-pressed={selected}
-              data-testid={`garden-kpi-${card.id}`}
-              onClick={() => setStatusFilter(card.id)}
-              className={cn(
-                'anim-rise flex flex-col rounded-2xl border bg-card px-4 py-3 text-left shadow-[var(--elevation-card)] transition-colors',
-                selected
-                  ? 'border-plot bg-accent-subtle/40'
-                  : 'border-line hover:border-line-strong',
-              )}
-            >
-              <span className="text-caption font-medium text-muted">{card.label}</span>
-              <span className={cn('mt-1 font-mono-tabular text-title font-semibold', card.tone)}>
-                {card.value.toLocaleString('en-US')}
-              </span>
-              <span className="mt-0.5 text-caption text-mid">{card.sub}</span>
-            </button>
-          );
-        })}
-      </div>
 
       {probeErrorBanner ? (
         <ModelGardenProbeErrorBanner
@@ -1089,66 +1129,80 @@ export function ModelGardenBrowser() {
         />
       ) : null}
 
-      {/* Filter Bar + Dynamic Publisher Chips */}
-      <div className="space-y-3 rounded-2xl border border-line bg-card p-4 shadow-[var(--elevation-card)]">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-56 xl:w-64">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted"
-              aria-hidden="true"
+      {/* Compact Filter Bar + Dynamic Publisher Chips */}
+      <div className="space-y-2.5 rounded-2xl border border-line bg-card px-4 py-3 shadow-[var(--elevation-card)]">
+        <FilterBar
+          testId="garden-filter-bar"
+          actions={
+            hasFilters ? (
+              <div className="flex items-center gap-2">
+                <span className="font-mono-tabular text-small whitespace-nowrap text-muted">
+                  {filtered.length} of {presets.length}
+                </span>
+                <button
+                  type="button"
+                  data-testid="garden-reset-filters-btn"
+                  onClick={() => {
+                    updateFilterParams({
+                      q: undefined,
+                      source: undefined,
+                      status: undefined,
+                      scope: undefined,
+                    });
+                    setShowPreview(true);
+                  }}
+                  className="text-caption font-medium text-plot hover:underline"
+                >
+                  Reset
+                </button>
+              </div>
+            ) : undefined
+          }
+        >
+          <SearchBox
+            testId="garden-search-input"
+            label="Search Model Garden models"
+            placeholder="Search models or publishers…"
+            value={search}
+            onChange={(next) => updateFilterParams({ q: next || undefined })}
+            className="sm:w-56 xl:w-64"
+          />
+
+          <div className="inline-flex items-center gap-1.5">
+            <label htmlFor="garden-sort-filter" className="text-caption whitespace-nowrap text-muted">
+              Sort by
+            </label>
+            <FilterSelect
+              id="garden-sort-filter"
+              testId="garden-sort-filter"
+              label="Sort by"
+              value={sortBy}
+              defaultValue="newest"
+              onChange={(next) =>
+                updateFilterParams({ sort: next === 'newest' ? undefined : next })
+              }
+              options={GARDEN_SORT_OPTIONS}
+              selectClassName="min-w-[138px]"
             />
-            <input
-              type="search"
-              data-testid="garden-search-input"
-              aria-label="Search Model Garden models"
-              placeholder="Search models or publishers…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="preline-search-soft pr-8 pl-8"
-            />
-            {search ? (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => setSearch('')}
-                className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-muted hover:text-ink"
-              >
-                <X className="size-3.5" aria-hidden="true" />
-              </button>
-            ) : null}
           </div>
 
-          <select
-            aria-label="Filter by enablement status"
-            data-testid="garden-status-filter"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as GardenStatusFilter)}
-            className="ledger-input w-auto min-w-[150px]"
-          >
-            <option value="all">All statuses</option>
-            <option value="active">Active in gateway</option>
-            <option value="ready">Ready to activate</option>
-            <option value="needs_enablement">Needs enablement</option>
-          </select>
-
-          <select
-            aria-label="Filter by Vertex AI region"
-            data-testid="garden-region-filter"
+          <FilterSelect
+            id="garden-region-filter"
+            testId="garden-region-filter"
+            label="Filter by Vertex AI region"
             value={regionFilter}
-            onChange={(e) => setRegionFilter(e.target.value)}
-            className="ledger-input w-auto min-w-[125px]"
-          >
-            <option value="all">All regions</option>
-            {availableRegions.map((loc) => (
-              <option key={loc} value={loc}>
-                {loc}
-              </option>
-            ))}
-          </select>
+            defaultValue="all"
+            allLabel="All regions"
+            onChange={(next) =>
+              updateFilterParams({ scope: next === 'all' ? undefined : next })
+            }
+            options={availableRegions.map((loc) => ({ value: loc, label: loc }))}
+            selectClassName="min-w-[125px]"
+          />
 
           <label
             title="Include public preview, private preview, and experimental models"
-            className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-paper px-2.5 py-1.5 text-small whitespace-nowrap text-ink"
+            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-[9px] border border-line bg-paper px-2.5 text-small whitespace-nowrap text-ink sm:h-9"
           >
             <input
               type="checkbox"
@@ -1159,13 +1213,7 @@ export function ModelGardenBrowser() {
             />
             <span>Show preview</span>
           </label>
-
-          <span className="ml-auto font-mono-tabular text-small whitespace-nowrap text-muted">
-            {filtered.length === presets.length
-              ? pluralize(presets.length, 'model')
-              : `${filtered.length} of ${pluralize(presets.length, 'model')}`}
-          </span>
-        </div>
+        </FilterBar>
 
         {/* Dynamically Generated Publisher Chips */}
         <div
@@ -1178,16 +1226,15 @@ export function ModelGardenBrowser() {
             type="button"
             aria-pressed={publisher === 'all'}
             data-testid="garden-publisher-chip-all"
-            onClick={() => setPublisher('all')}
+            onClick={() => updateFilterParams({ source: undefined })}
             className={cn(
-              'inline-flex min-h-[30px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-small font-medium transition-colors',
+              'inline-flex min-h-[28px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-small font-medium transition-colors',
               publisher === 'all'
                 ? 'border-plot bg-accent-subtle text-plot'
                 : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
             )}
           >
             All publishers
-            <span className="font-mono-tabular text-caption opacity-80">{presets.length}</span>
           </button>
           {publisherFilters.map((pub) => {
             const active = publisher === pub.key;
@@ -1197,9 +1244,9 @@ export function ModelGardenBrowser() {
                 type="button"
                 aria-pressed={active}
                 data-testid={`garden-publisher-chip-${pub.key}`}
-                onClick={() => setPublisher(pub.key)}
+                onClick={() => updateFilterParams({ source: pub.key })}
                 className={cn(
-                  'inline-flex min-h-[30px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-small font-medium transition-colors',
+                  'inline-flex min-h-[28px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-small font-medium transition-colors',
                   active
                     ? 'border-plot bg-accent-subtle text-plot'
                     : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
@@ -1283,8 +1330,7 @@ export function ModelGardenBrowser() {
                   : [preset.defaultLocation || 'global'];
               const gcpBadge = gcpStatusBadge(preset.gcpEnablementStatus);
               const activating = activatingId === preset.modelId;
-              const rateWidth =
-                maxOutputRate > 0 ? Math.max(4, (100 * preset.outputUsdPer1m) / maxOutputRate) : 4;
+              const rateWidth = computeGardenPriceBarWidth(preset.outputUsdPer1m, maxOutputRate);
 
               return (
                 <tr key={`${pubSlug}/${modelSlug}`} data-testid={`garden-row-${preset.modelId}`}>
@@ -1438,10 +1484,12 @@ export function ModelGardenBrowser() {
                 <button
                   type="button"
                   onClick={() => {
-                    setSearch('');
-                    setPublisher('all');
-                    setStatusFilter('all');
-                    setRegionFilter('all');
+                    updateFilterParams({
+                      q: undefined,
+                      source: undefined,
+                      status: undefined,
+                      scope: undefined,
+                    });
                     setShowPreview(true);
                   }}
                   className="ledger-btn-secondary"

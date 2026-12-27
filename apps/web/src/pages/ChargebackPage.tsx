@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { monthCloseStep } from '@agy/shared';
-import { CalendarCheck, FileCheck2, FileSpreadsheet, Handshake } from 'lucide-react';
+import { CalendarCheck, Download, FileCheck2, FileSpreadsheet, Handshake } from 'lucide-react';
 import {
   buildExecutiveReportUrl,
   buildFocusExportCsvUrl,
@@ -160,13 +160,21 @@ export function ChargebackPage() {
         : `${monthName} is open until ${formatHumanDate(endsOn, zone)}`;
 
   return (
-    <div className="space-y-5" data-testid="chargeback-page">
+    <div className="space-y-[18px]" data-testid="chargeback-page">
       <PageBar
         title="Chargeback"
         scope="months"
         actions={
           <>
-            {exportItems.length > 0 ? <MenuButton label="Export" items={exportItems} testId="chargeback-export-menu" /> : null}
+            {exportItems.length > 0 ? (
+              <MenuButton
+                label="Export"
+                leadIcon={Download}
+                items={exportItems}
+                align="right"
+                testId="chargeback-export-menu"
+              />
+            ) : null}
             {data && isOrgAdmin && locksKnown && step === 'review' ? (
               <button type="button" data-testid="btn-close-month" onClick={() => setDialog('close')} className="ledger-btn-primary">
                 Close {monthName}
@@ -197,7 +205,7 @@ export function ChargebackPage() {
           </Grid>
         </>
       ) : (
-        <div aria-busy={report.loading} className={report.loading ? 'space-y-5 opacity-60 transition-opacity' : 'space-y-5 transition-opacity'}>
+        <div aria-busy={report.loading} className={report.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
           {isClose ? (
             <>
               <Outlook

@@ -281,7 +281,8 @@ export const ROLE_PERMISSIONS_MATRIX: RolePermissionMatrixEntry[] = [
     canIssueEmergencyTopUp: false,
     canManageModelsAndVault: false,
     canViewModels: true,
-    canUseGatewaySimulator: false,
+    // Strictly self-scoped to the auditor's own userId for prompt-protection verification (never impersonates other users).
+    canUseGatewaySimulator: true,
     canViewSystemHealth: true,
     canViewHealth: true,
     canManageSettingsAndGuardrails: false,

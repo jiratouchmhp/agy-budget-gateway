@@ -157,7 +157,7 @@ export function DeveloperPortalPage() {
   } else {
     body = (
       <div data-testid="portal-empty-state">
-        <EmptyArt title={tp.noProfileTitle} detail={data.isAdmin ? tp.noProfileAdminDesc : tp.noProfileDesc} />
+        <EmptyArt scene="list" title={tp.noProfileTitle} detail={data.isAdmin ? tp.noProfileAdminDesc : tp.noProfileDesc} />
       </div>
     );
   }

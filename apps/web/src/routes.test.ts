@@ -110,6 +110,7 @@ describe('parseRoute and routeHref round-trips', () => {
       item: 'req-42',
       role: 'bu_admin',
       q: 'jordan',
+      sort: 'newest',
       action: 'topup',
       scope: 'user_monthly',
       chart: 'tokens',
@@ -158,6 +159,27 @@ describe('parseRoute and routeHref round-trips', () => {
       view: null,
       params: {},
     });
+  });
+
+  it('normalizes legacy access view paths onto devices and automation', () => {
+    expect(parseRoute('/access/keys', '')).toEqual({
+      page: 'access',
+      view: 'devices',
+      params: {},
+    });
+    expect(parseRoute('/access/workloads', '')).toEqual({
+      page: 'access',
+      view: 'automation',
+      params: {},
+    });
+    expect(parseRoute('/access/tokens', '')).toEqual({
+      page: 'access',
+      view: 'automation',
+      params: {},
+    });
+    expect(routeHref({ page: 'access', view: 'workloads' })).toBe('/access/automation');
+    expect(routeHref({ page: 'access', view: 'tokens' })).toBe('/access/automation');
+    expect(routeHref({ page: 'access', view: 'keys' })).toBe('/access/devices');
   });
 
   it('returns null for unknown pages, root /, or deep nested paths', () => {
@@ -258,11 +280,14 @@ describe('translateOldAddress legacy URL compatibility', () => {
       ['?tab=roles', '/access/roles'],
       ['?tab=access&sub=keys', '/access/devices'],
       ['?tab=access&sub=keys&view=devices', '/access/devices'],
-      ['?tab=access&sub=keys&view=keys', '/access/keys'],
-      ['?tab=access&sub=keys&view=workloads', '/access/workloads'],
-      ['?tab=access&sub=keys&view=admin_tokens', '/access/tokens'],
+      ['?tab=access&sub=keys&view=keys', '/access/devices'],
+      ['?tab=access&sub=keys&view=workloads', '/access/automation'],
+      ['?tab=access&sub=keys&view=admin_tokens', '/access/automation'],
+      ['?tab=access&sub=keys&view=tokens', '/access/automation'],
       ['?tab=access&sub=keys&view=access_reviews', '/access/reviews'],
-      ['?tab=keys&view=admin_tokens', '/access/tokens'],
+      ['?tab=keys&view=admin_tokens', '/access/automation'],
+      ['?tab=keys&view=workloads', '/access/automation'],
+      ['?tab=keys&view=keys', '/access/devices'],
       ['?tab=access&sub=audit&plane=finops', '/costs/requests'],
       ['?tab=access&sub=audit&plane=tools', '/costs/tools'],
       ['?tab=access&sub=audit&plane=soc', '/audit'],
@@ -395,6 +420,13 @@ describe('role access rules, views, and start pages', () => {
       { id: 'tools', label: 'Tools & rate limits' },
       { id: 'simulator', label: 'Policy simulator' },
     ]);
+    expect(PAGES.access.views).toEqual([
+      { id: 'sources', label: 'Sign-in' },
+      { id: 'roles', label: 'Roles' },
+      { id: 'devices', label: 'Devices' },
+      { id: 'automation', label: 'Automation' },
+      { id: 'reviews', label: 'Access reviews' },
+    ]);
     expect(PAGES.audit.views).toEqual([
       { id: 'security', label: 'Security findings' },
       { id: 'changes', label: 'Admin changes' },
@@ -462,10 +494,11 @@ describe('role access rules, views, and start pages', () => {
     expect(canOpenPage('settings', ctx('team_manager'))).toBe(false);
     expect(canOpenPage('health', ctx('team_manager'))).toBe(false);
 
-    // FinOps viewer: organization, budgets, people, health allowed; guardrails & settings blocked
+    // FinOps viewer: organization, budgets, people, health allowed; access, guardrails & settings blocked
     expect(canOpenPage('organization', ctx('finops_viewer'))).toBe(true);
     expect(canOpenPage('people', ctx('finops_viewer'))).toBe(true);
     expect(canOpenPage('budgets', ctx('finops_viewer'))).toBe(true);
+    expect(canOpenPage('access', ctx('finops_viewer'))).toBe(false);
     expect(canOpenPage('guardrails', ctx('finops_viewer', true))).toBe(false);
     expect(canOpenPage('guardrails', ctx('finops_viewer', false))).toBe(false);
     expect(canOpenPage('settings', ctx('finops_viewer'))).toBe(false);
@@ -564,13 +597,19 @@ describe('role access rules, views, and start pages', () => {
     expect(allowedViews('guardrails', ctx('finops_viewer', true)).map((v) => v.id)).toEqual([]);
     expect(allowedViews('guardrails', ctx('developer', true)).map((v) => v.id)).toEqual([]);
 
-    // Access
+    // Access (5 consolidated tabs; legacy keys fold inside Devices, workloads + API tokens merge into Automation)
     expect(allowedViews('access', ctx('org_admin')).map((v) => v.id)).toEqual([
       'sources',
       'roles',
       'devices',
-      'workloads',
-      'tokens',
+      'automation',
+      'reviews',
+    ]);
+    expect(allowedViews('access', ctx('bu_admin')).map((v) => v.id)).toEqual([
+      'sources',
+      'roles',
+      'devices',
+      'automation',
       'reviews',
     ]);
     expect(allowedViews('access', ctx('security_auditor')).map((v) => v.id)).toEqual([
@@ -583,10 +622,10 @@ describe('role access rules, views, and start pages', () => {
     ]);
     expect(
       allowedViews('access', { ...ctx('team_manager'), allowPhase1StaticKeys: true }).map((v) => v.id),
-    ).toEqual(['roles', 'devices', 'keys']);
+    ).toEqual(['roles', 'devices']);
     expect(
       allowedViews('access', { ...ctx('team_manager'), activePhase1KeyCount: 2 }).map((v) => v.id),
-    ).toEqual(['roles', 'devices', 'keys']);
+    ).toEqual(['roles', 'devices']);
     expect(allowedViews('access', ctx('finops_viewer')).map((v) => v.id)).toEqual(['roles']);
 
     // Audit (3 compliance tabs; Top-up requests lives in Budgets)
@@ -640,6 +679,14 @@ describe('role access rules, views, and start pages', () => {
       routeHref(resolveAllowedRoute(normalizeRoute({ page: 'guardrails' }), ctx('finops_viewer'))),
     ).toBe('/home');
     expect(
+      routeHref(resolveAllowedRoute(normalizeRoute({ page: 'access' }), ctx('finops_viewer'))),
+    ).toBe('/home');
+    expect(
+      routeHref(
+        resolveAllowedRoute(normalizeRoute({ page: 'access', view: 'roles' }), ctx('finops_viewer')),
+      ),
+    ).toBe('/home');
+    expect(
       routeHref(resolveAllowedRoute(normalizeRoute({ page: 'guardrails' }), ctx('team_manager', false), 3)),
     ).toBe('/inbox');
     expect(
@@ -690,6 +737,11 @@ describe('role access rules, views, and start pages', () => {
         ),
       ),
     ).toBe('/guardrails/simulator');
+    expect(
+      routeHref(
+        resolveAllowedRoute(normalizeRoute({ page: 'access', view: 'automation' }), ctx('team_manager')),
+      ),
+    ).toBe('/access/roles');
     expect(
       routeHref(
         resolveAllowedRoute(normalizeRoute({ page: 'access', view: 'tokens' }), ctx('team_manager')),

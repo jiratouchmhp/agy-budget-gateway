@@ -1,5 +1,5 @@
-import { useCallback } from 'react';
-import { useRoute } from '../../router';
+import { useCallback, useMemo } from 'react';
+import { Link, useRoute } from '../../router';
 import { Grid } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
@@ -25,10 +25,20 @@ export function ModelAnalyticsView({ onResolvedScopeName }: ModelAnalyticsViewPr
     [navigate],
   );
 
-  const catalog = useModelCatalog(openModel, scope, period, onResolvedScopeName);
+  const catalog = useModelCatalog(openModel, scope, period, onResolvedScopeName, {
+    skipReadiness: true,
+  });
   const models = catalog.models;
+  const totalRequests = useMemo(() => {
+    if (!catalog.usage) return null;
+    let total = 0;
+    for (const u of catalog.usage.values()) {
+      total += u.requests;
+    }
+    return total;
+  }, [catalog.usage]);
 
-  if (!models) {
+  if (!models || (catalog.usage === null && !catalog.usageError && models.length > 0)) {
     return catalog.error ? (
       <LoadError what="Model performance" detail={catalog.error} onRetry={() => void catalog.reload()} />
     ) : (
@@ -49,6 +59,36 @@ export function ModelAnalyticsView({ onResolvedScopeName }: ModelAnalyticsViewPr
           scene="chart"
           title="No models in catalog yet"
           detail="Add a model in the catalog to track spend, latency, and spend migration here."
+        />
+      </div>
+    );
+  }
+
+  if (!catalog.usageError && totalRequests === 0) {
+    return (
+      <div
+        data-testid="model-analytics-empty"
+        className="rounded-2xl border border-line bg-card shadow-[var(--elevation-card)]"
+      >
+        <EmptyArt
+          scene="chart"
+          title={`No model requests recorded for ${period.label}`}
+          detail={
+            scope?.label
+              ? `Spend share, response latency, cost-speed frontier, and spend migration for ${scope.label} appear once requests flow through the gateway.`
+              : 'Spend share, response latency, cost-speed frontier, and spend migration appear once requests flow through the gateway.'
+          }
+          action={
+            catalog.canOpenTest ? (
+              <Link
+                to={{ page: 'guardrails', view: 'simulator' }}
+                data-testid="analytics-empty-open-simulator"
+                className="ledger-btn-secondary"
+              >
+                Policy simulator
+              </Link>
+            ) : null
+          }
         />
       </div>
     );

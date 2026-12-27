@@ -1627,6 +1627,13 @@ export async function runDeepDiveGovernance(
 
   const summaryQ = buildQuery(d, (addParam) => {
     const where = finopsWhereClauses(filter, addParam);
+    const pctCols = d.percentile
+      ? `,
+        ${d.percentile('CASE WHEN COALESCE(input_tokens, 0) > 0 THEN input_tokens END', 50)} AS p50_input_tokens,
+        ${d.percentile('CASE WHEN COALESCE(input_tokens, 0) > 0 THEN input_tokens END', 95)} AS p95_input_tokens,
+        ${d.percentile('CASE WHEN COALESCE(estimated_usd, 0) > 0 THEN estimated_usd END', 95)} AS p95_request_usd,
+        ${d.percentile('CASE WHEN COALESCE(tool_schema_est_tokens, 0) > 0 THEN tool_schema_est_tokens END', 95)} AS p95_schema_est_tokens`
+      : '';
     return `
       SELECT
         COUNT(*) AS total_reqs,
@@ -1634,9 +1641,34 @@ export async function runDeepDiveGovernance(
         SUM(CASE WHEN ${d.boolTrue('was_downgraded')} OR budget_action = 'DOWNGRADE' THEN 1 ELSE 0 END) AS downgrade_cnt,
         SUM(CASE WHEN budget_action = 'BLOCK' THEN 1 ELSE 0 END) AS block_cnt,
         SUM(CASE WHEN COALESCE(http_status, 200) >= 400 THEN 1 ELSE 0 END) AS error_cnt,
-        SUM(CASE WHEN COALESCE(input_tokens, 0) > 100000 THEN 1 ELSE 0 END) AS long_ctx_reqs
+        SUM(CASE WHEN COALESCE(input_tokens, 0) > 100000 THEN 1 ELSE 0 END) AS long_ctx_reqs,
+        COALESCE(MAX(COALESCE(input_tokens, 0)), 0) AS max_input_tokens,
+        COALESCE(MAX(COALESCE(estimated_usd, 0)), 0) AS max_request_usd${pctCols}
       FROM finops_events
       WHERE ${where}
+    `;
+  });
+
+  const peakRateQ = buildQuery(d, (addParam) => {
+    const where = finopsWhereClauses(filter, addParam);
+    const minuteBucketExpr =
+      d.kind === 'postgres'
+        ? "TO_CHAR(event_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI')"
+        : 'substr(event_ts, 1, 16)';
+    return `
+      WITH per_min AS (
+        SELECT
+          ${minuteBucketExpr} AS minute_bucket,
+          COUNT(*) AS rpm,
+          COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(thinking_tokens, 0)), 0) AS tpm
+        FROM finops_events
+        WHERE ${where}
+        GROUP BY 1
+      )
+      SELECT
+        COALESCE(MAX(rpm), 0) AS peak_rpm,
+        COALESCE(MAX(tpm), 0) AS peak_tpm
+      FROM per_min
     `;
   });
 
@@ -1724,6 +1756,7 @@ export async function runDeepDiveGovernance(
 
   const [
     summaryRows,
+    peakRateRows,
     dgRows,
     saRows,
     errPareto,
@@ -1734,6 +1767,7 @@ export async function runDeepDiveGovernance(
     teams,
   ] = await Promise.all([
     adapter.query(summaryQ.sql, summaryQ.params),
+    adapter.query(peakRateQ.sql, peakRateQ.params),
     adapter.query(downgradeQ.sql, downgradeQ.params),
     adapter.query(scopeActionQ.sql, scopeActionQ.params),
     queryErrorCodePareto(adapter, filter),
@@ -1749,12 +1783,48 @@ export async function runDeepDiveGovernance(
   const teamNameById = new Map(teams.map((t) => [t.teamId, t.name]));
 
   const sr = summaryRows[0];
+  const peakRow = peakRateRows[0];
   const totalRequests = Math.round(toNum(sr?.total_reqs));
   const allowCount = Math.round(toNum(sr?.allow_cnt));
   const downgradeCount = Math.round(toNum(sr?.downgrade_cnt));
   const blockCount = Math.round(toNum(sr?.block_cnt));
   const errorCount = Math.round(toNum(sr?.error_cnt));
   const longContextRequests = Math.round(toNum(sr?.long_ctx_reqs));
+
+  let p50InputTokens = sr ? toOptNum(sr.p50_input_tokens) : null;
+  let p95InputTokens = sr ? toOptNum(sr.p95_input_tokens) : null;
+  let p95RequestUsd = sr ? toOptNum(sr.p95_request_usd) : null;
+  let p95SchemaEstTokens = sr ? toOptNum(sr.p95_schema_est_tokens) : null;
+  if (!d.percentile && totalRequests > 0) {
+    const whereQ = buildQuery(d, (addParam) => finopsWhereClauses(filter, addParam));
+    const [inP, usdP, schemaP] = await Promise.all([
+      queryGlobalPercentilesSqlite(
+        adapter,
+        'finops_events',
+        'CASE WHEN COALESCE(input_tokens, 0) > 0 THEN input_tokens END',
+        whereQ.sql,
+        whereQ.params,
+      ),
+      queryGlobalPercentilesSqlite(
+        adapter,
+        'finops_events',
+        'CASE WHEN COALESCE(estimated_usd, 0) > 0 THEN estimated_usd END',
+        whereQ.sql,
+        whereQ.params,
+      ),
+      queryGlobalPercentilesSqlite(
+        adapter,
+        'finops_events',
+        'CASE WHEN COALESCE(tool_schema_est_tokens, 0) > 0 THEN tool_schema_est_tokens END',
+        whereQ.sql,
+        whereQ.params,
+      ),
+    ]);
+    p50InputTokens = inP.p50;
+    p95InputTokens = inP.p95;
+    p95RequestUsd = usdP.p95;
+    p95SchemaEstTokens = schemaP.p95;
+  }
 
   // Downgrade transitions + savings
   const totalDgReqs = dgRows.reduce((acc, r) => acc + Math.round(toNum(r.req_count)), 0);
@@ -1918,6 +1988,16 @@ export async function runDeepDiveGovernance(
       estimatedDowngradeSavingsUsd: roundUsd(estimatedDowngradeSavingsUsd),
       longContextRequests,
       longContextSurchargeUsd,
+      requestEnvelope: {
+        p50InputTokens: Math.round(p50InputTokens ?? 0),
+        p95InputTokens: Math.round(p95InputTokens ?? 0),
+        maxInputTokens: Math.round(toNum(sr?.max_input_tokens)),
+        p95RequestUsd: roundUsd(p95RequestUsd ?? 0),
+        maxRequestUsd: roundUsd(toNum(sr?.max_request_usd)),
+        p95SchemaEstTokens: Math.round(p95SchemaEstTokens ?? 0),
+        peakRpm: Math.round(toNum(peakRow?.peak_rpm)),
+        peakTpm: Math.round(toNum(peakRow?.peak_tpm)),
+      },
     },
     downgradeTransitions,
     scopeActions,

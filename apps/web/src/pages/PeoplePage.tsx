@@ -143,20 +143,22 @@ export function PeoplePage() {
   }, [canViewIdentity, version]);
 
   useEffect(() => {
+    if (!can.canManageDevicesAndKeys) {
+      setPostureByUserId(new Map());
+      return;
+    }
     const controller = new AbortController();
     const deviceReq = getBrokerDevices(
       { status: 'active', buId: scope.buId, teamId: scope.teamId, page: 1, pageSize: 100 },
       { signal: controller.signal },
     ).catch(() => null);
-    const keyReq = can.canManageDevicesAndKeys
-      ? getAdminKeys({
-          status: 'active',
-          buId: scope.buId,
-          teamId: scope.teamId,
-          page: 1,
-          pageSize: 100,
-        }).catch(() => null)
-      : Promise.resolve(null);
+    const keyReq = getAdminKeys({
+      status: 'active',
+      buId: scope.buId,
+      teamId: scope.teamId,
+      page: 1,
+      pageSize: 100,
+    }).catch(() => null);
 
     Promise.all([deviceReq, keyReq]).then(([devicesRes, keysRes]) => {
       if (controller.signal.aborted) return;
@@ -225,7 +227,9 @@ export function PeoplePage() {
       isOrgAdmin ||
       (isBuAdmin && (!buId || p.buId === buId)) ||
       (isTeamManager && Boolean(ownTeamId) && p.teamId === ownTeamId);
-    const higher = isBuAdmin && p.role === 'org_admin';
+    const higher =
+      isBuAdmin &&
+      (p.role === 'org_admin' || p.role === 'finops_viewer' || p.role === 'security_auditor');
     return {
       self,
       inScope,
@@ -239,7 +243,7 @@ export function PeoplePage() {
   const blockedReason = (p: DirectoryPerson) => {
     const { self, higher, inScope } = rightsOver(p);
     if (self) return 'You cannot bulk-edit your own account';
-    if (higher) return 'Organization admin accounts require an organization admin';
+    if (higher) return 'Organization-wide accounts require an organization admin';
     return inScope ? null : 'Outside your business unit';
   };
   const selectable = people.filter((p) => blockedReason(p) === null);
@@ -358,7 +362,31 @@ export function PeoplePage() {
 
   return (
     <div className="space-y-[18px]" data-testid="people-page">
-      <PageBar title="People" />
+      <PageBar
+        title="People"
+        actions={
+          <>
+            <MenuButton
+              label="More"
+              items={moreItems}
+              align="right"
+              testId="people-more-menu"
+            />
+            {canAdd ? (
+              <button
+                type="button"
+                id="btn-provision-user"
+                data-testid="btn-provision-user"
+                onClick={addPerson}
+                className="ledger-btn-primary"
+              >
+                <Plus className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                Add person
+              </button>
+            ) : null}
+          </>
+        }
+      />
 
       <Grid>
         <PeopleDirectoryCharts
@@ -414,28 +442,6 @@ export function PeoplePage() {
             data={data}
             filtered={filtered}
             onClear={clearFilters}
-            actions={
-              <>
-                <MenuButton
-                  label="More"
-                  items={moreItems}
-                  align="right"
-                  testId="people-more-menu"
-                />
-                {canAdd ? (
-                  <button
-                    type="button"
-                    id="btn-provision-user"
-                    data-testid="btn-provision-user"
-                    onClick={addPerson}
-                    className="ledger-btn-primary"
-                  >
-                    <Plus className="size-3.5" strokeWidth={2} aria-hidden="true" />
-                    Add person
-                  </button>
-                ) : null}
-              </>
-            }
           />
 
           {selection && selected.size > 0 ? (

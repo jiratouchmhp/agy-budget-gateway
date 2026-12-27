@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   NO_DOWNGRADE_SENTINEL,
+  compareModelsNewestFirst,
   isModelSelectableForRouting,
   type ModelCatalogEntry,
   type ModelProvider,
@@ -26,6 +27,7 @@ import {
 import { getModels } from '../../api/client';
 import { getModelRoutingRules, updateModelRoutingRules } from '../../api/modelRouting';
 import { Link } from '../../router';
+import { allowedViews, canOpenPage } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { formatProviderLabel, formatTierLabel, pluralize } from '../../utils/format';
@@ -163,7 +165,7 @@ export function normalizeRoutingModels(
     (a, b) =>
       TIER_RANK_CHEAPEST[b.tier] - TIER_RANK_CHEAPEST[a.tier] ||
       b.outputUsdPer1m - a.outputUsdPer1m ||
-      a.displayName.localeCompare(b.displayName),
+      compareModelsNewestFirst(a, b),
   );
 }
 
@@ -201,7 +203,7 @@ export function pickCheapestFlashModelId(models: readonly RoutingModelInfo[]): s
     a.outputUsdPer1m - b.outputUsdPer1m ||
     a.inputUsdPer1m - b.inputUsdPer1m ||
     TIER_RANK_CHEAPEST[a.tier] - TIER_RANK_CHEAPEST[b.tier] ||
-    a.modelId.localeCompare(b.modelId);
+    compareModelsNewestFirst(a, b);
   const flashModels = eligible.filter((m) => m.tier === 'flash_lite' || m.tier === 'flash');
   const pool = flashModels.length > 0 ? flashModels : eligible;
   return [...pool].sort(compare)[0]?.modelId ?? null;
@@ -217,7 +219,7 @@ export function buildRecommendedFailoverChain(models: readonly RoutingModelInfo[
       TIER_RANK_RECOMMENDED_FAILOVER[a.tier] - TIER_RANK_RECOMMENDED_FAILOVER[b.tier] ||
       a.outputUsdPer1m - b.outputUsdPer1m ||
       a.inputUsdPer1m - b.inputUsdPer1m ||
-      a.modelId.localeCompare(b.modelId),
+      compareModelsNewestFirst(a, b),
   );
 
   // Prefer one representative per tier first (Pro -> Flash -> Flash-Lite) for clean tier stepping.
@@ -289,7 +291,11 @@ export function resolveEffectiveDowngradeForRow(
   if (override === NO_DOWNGRADE_SENTINEL) {
     return { targetId: null, source: 'never', savingsPct: null };
   }
-  const candidateId = override ?? draft.defaultDowngradeModelId;
+  let candidateId = override ?? draft.defaultDowngradeModelId;
+  if (!candidateId) {
+    const compatible = compatibleTargetModels(model, [...modelById.values()]);
+    candidateId = pickCheapestFlashModelId(compatible);
+  }
   if (!candidateId || candidateId === model.modelId) {
     return { targetId: null, source: 'economy_floor', savingsPct: null };
   }
@@ -396,9 +402,15 @@ export function ModelRoutingView({
   initialDraft = null,
   initialEditingFailoverId = null,
 }: ModelRoutingViewProps) {
-  const { can, capabilities, role } = useSession();
+  const { access, can, capabilities, role } = useSession();
   const { pushToast } = useToast();
   const canEdit = can.canManageModelsAndVault || (!role && capabilities.authMode === 'dev_open');
+  const canOpenBudgetPolicies = useMemo(
+    () =>
+      canOpenPage('budgets', access) &&
+      allowedViews('budgets', access).some((v) => v.id === 'policies'),
+    [access],
+  );
 
   const [rules, setRules] = useState<ModelRoutingRulesResponse | null>(initialRules);
   const [catalogModels, setCatalogModels] = useState<readonly ModelCatalogEntry[]>(initialModels ?? []);
@@ -593,13 +605,22 @@ export function ModelRoutingView({
           testId="routing-downgrade-card"
           action={
             <div className="flex items-center gap-2">
-              <Link
-                to={{ page: 'budgets', view: 'policies' }}
-                data-testid="routing-threshold-link"
-                className="inline-flex h-[24px] items-center rounded-full bg-accent-subtle px-2.5 text-caption font-semibold text-plot transition-colors hover:bg-blue-1"
-              >
-                At {thresholdPct}% cap
-              </Link>
+              {canOpenBudgetPolicies ? (
+                <Link
+                  to={{ page: 'budgets', view: 'policies' }}
+                  data-testid="routing-threshold-link"
+                  className="inline-flex h-[24px] items-center rounded-full bg-accent-subtle px-2.5 text-caption font-semibold text-plot transition-colors hover:bg-blue-1"
+                >
+                  At {thresholdPct}% cap
+                </Link>
+              ) : (
+                <span
+                  data-testid="routing-threshold-pill"
+                  className="inline-flex h-[24px] items-center rounded-full bg-well px-2.5 text-caption font-semibold text-mid"
+                >
+                  At {thresholdPct}% cap
+                </span>
+              )}
               {canEdit ? (
                 <div className="flex items-center gap-1.5">
                   <ToggleSwitch
@@ -906,7 +927,7 @@ export function ModelRoutingView({
           <Table
             bare
             label="Active models routing overview"
-            minWidth={780}
+            minWidth={840}
             testId="routing-models-table"
           >
             <thead>
@@ -914,6 +935,11 @@ export function ModelRoutingView({
                 <Th>Model</Th>
                 <Th>Budget downgrade (at {thresholdPct}%)</Th>
                 <Th>Error failover (429 / 5xx)</Th>
+                {canEdit ? (
+                  <Th align="right" className="w-[1%] whitespace-nowrap">
+                    Actions
+                  </Th>
+                ) : null}
               </tr>
             </thead>
             <tbody>
@@ -1022,9 +1048,13 @@ export function ModelRoutingView({
                             {effectiveDg.source === 'custom' && effectiveDg.targetId ? (
                               <Chip tone="blue">Custom</Chip>
                             ) : effectiveDg.source === 'global' && effectiveDg.targetId ? (
-                              <Chip tone="plain">
-                                → {modelById.get(effectiveDg.targetId)?.displayName ?? effectiveDg.targetId}
-                              </Chip>
+                              !draft.defaultDowngradeModelId ? (
+                                <span data-testid={`row-auto-target-chip-${m.modelId}`}>
+                                  <Chip tone="plain">
+                                    → {modelById.get(effectiveDg.targetId)?.displayName ?? effectiveDg.targetId}
+                                  </Chip>
+                                </span>
+                              ) : null
                             ) : effectiveDg.source === 'never' ? (
                               <span className="text-caption text-muted">Always stays on model</span>
                             ) : effectiveDg.source === 'off' ? (
@@ -1048,75 +1078,76 @@ export function ModelRoutingView({
 
                       {/* Column 3: Error failover (429 / 5xx) */}
                       <td className="align-top">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span data-testid={`row-failover-source-${m.modelId}`}>
-                              <Chip tone={effectiveFb.isCustom ? 'blue' : 'plain'}>
-                                {effectiveFb.isCustom ? 'Custom' : 'Global'}
-                              </Chip>
-                            </span>
-                            {effectiveFb.chain.length > 0 ? (
-                              effectiveFb.chain.map((targetId, idx) => {
-                                const target = modelById.get(targetId);
-                                return (
-                                  <Fragment key={targetId}>
-                                    {idx > 0 ? (
-                                      <ArrowRight
-                                        className="size-3 shrink-0 text-muted"
-                                        aria-hidden="true"
-                                      />
-                                    ) : null}
-                                    <span className="inline-flex items-center gap-1 rounded-md border border-line bg-paper px-2 py-0.5 text-caption font-medium text-ink">
-                                      <ModelVendorIcon
-                                        provider={target?.provider ?? 'custom_openai'}
-                                        modelId={targetId}
-                                        size={12}
-                                      />
-                                      <span>{target?.displayName ?? targetId}</span>
-                                    </span>
-                                  </Fragment>
-                                );
-                              })
-                            ) : (
-                              <span className="text-caption text-muted">No backups</span>
-                            )}
-                          </div>
-
-                          {canEdit ? (
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {effectiveFb.isCustom ? (
-                                <button
-                                  type="button"
-                                  data-testid={`btn-reset-failover-${m.modelId}`}
-                                  onClick={() => {
-                                    updateOverride(m.modelId, { fallbackModelIds: [] });
-                                    if (isEditingFailover) setEditingFailoverId(null);
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-                                >
-                                  <RotateCcw className="size-3" aria-hidden="true" />
-                                  Reset to global
-                                </button>
-                              ) : null}
-                              <button
-                                type="button"
-                                data-testid={`btn-customize-failover-${m.modelId}`}
-                                aria-expanded={isEditingFailover}
-                                onClick={() =>
-                                  setEditingFailoverId(isEditingFailover ? null : m.modelId)
-                                }
-                                className={cn(
-                                  'ledger-btn-secondary ledger-btn-sm',
-                                  isEditingFailover && 'border-plot text-plot',
-                                )}
-                              >
-                                <SlidersHorizontal className="size-3" aria-hidden="true" />
-                                {isEditingFailover ? 'Done' : 'Customize'}
-                              </button>
-                            </div>
-                          ) : null}
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span data-testid={`row-failover-source-${m.modelId}`}>
+                            <Chip tone={effectiveFb.isCustom ? 'blue' : 'plain'}>
+                              {effectiveFb.isCustom ? 'Custom' : 'Global'}
+                            </Chip>
+                          </span>
+                          {effectiveFb.chain.length > 0 ? (
+                            effectiveFb.chain.map((targetId, idx) => {
+                              const target = modelById.get(targetId);
+                              return (
+                                <Fragment key={targetId}>
+                                  {idx > 0 ? (
+                                    <ArrowRight
+                                      className="size-3 shrink-0 text-muted"
+                                      aria-hidden="true"
+                                    />
+                                  ) : null}
+                                  <span className="inline-flex items-center gap-1 rounded-md border border-line bg-paper px-2 py-0.5 text-caption font-medium whitespace-nowrap text-ink">
+                                    <ModelVendorIcon
+                                      provider={target?.provider ?? 'custom_openai'}
+                                      modelId={targetId}
+                                      size={12}
+                                    />
+                                    <span>{target?.displayName ?? targetId}</span>
+                                  </span>
+                                </Fragment>
+                              );
+                            })
+                          ) : (
+                            <span className="text-caption text-muted">No backups</span>
+                          )}
                         </div>
                       </td>
+
+                      {/* Column 4: Failover actions */}
+                      {canEdit ? (
+                        <td className="text-right align-top whitespace-nowrap">
+                          <div className="inline-flex flex-nowrap items-center justify-end gap-1.5">
+                            {effectiveFb.isCustom ? (
+                              <button
+                                type="button"
+                                data-testid={`btn-reset-failover-${m.modelId}`}
+                                onClick={() => {
+                                  updateOverride(m.modelId, { fallbackModelIds: [] });
+                                  if (isEditingFailover) setEditingFailoverId(null);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium whitespace-nowrap text-mid transition-colors hover:bg-well hover:text-ink"
+                              >
+                                <RotateCcw className="size-3" aria-hidden="true" />
+                                Reset to global
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              data-testid={`btn-customize-failover-${m.modelId}`}
+                              aria-expanded={isEditingFailover}
+                              onClick={() =>
+                                setEditingFailoverId(isEditingFailover ? null : m.modelId)
+                              }
+                              className={cn(
+                                'ledger-btn-secondary ledger-btn-sm shrink-0 whitespace-nowrap',
+                                isEditingFailover && 'border-plot text-plot',
+                              )}
+                            >
+                              <SlidersHorizontal className="size-3" aria-hidden="true" />
+                              {isEditingFailover ? 'Done' : 'Customize'}
+                            </button>
+                          </div>
+                        </td>
+                      ) : null}
                     </tr>
 
                     {/* Compact inline failover chain editor row */}
@@ -1125,7 +1156,7 @@ export function ModelRoutingView({
                         data-testid={`row-failover-editor-${m.modelId}`}
                         className="bg-paper/80 hover:bg-paper/80"
                       >
-                        <td colSpan={3} className="px-4 py-3">
+                        <td colSpan={4} className="px-4 py-3">
                           <div className="anim-fade space-y-2.5 rounded-xl border border-accent-border bg-card p-3.5">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <p className="text-small font-semibold text-ink">

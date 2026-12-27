@@ -1,12 +1,34 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { DisplayCurrency } from '@agy/shared';
 import { nextMonthlyReset } from '@agy/shared';
-import { Clock, DollarSign, Globe, Target } from 'lucide-react';
+import {
+  CalendarClock,
+  Check,
+  Clock,
+  Clock3,
+  DollarSign,
+  Globe,
+  ListChecks,
+  Pencil,
+  RotateCcw,
+  SlidersHorizontal,
+  Target,
+} from 'lucide-react';
+import { getUsageAnalytics } from '../../api/client';
+import { Link } from '../../router';
+import { useSession } from '../../session';
+import { cn } from '../../utils/cn';
 import { formatDisplayCurrency } from '../../utils/format';
 import { formatHumanDate, getTodayDateKeyInTz } from '../finops/finopsFormat';
-import { Grid } from '../ui/Card';
-import { ConfigurationFileCard, SetupGuideCard } from './GeneralTools';
-import { Code, Field, SettingsCard } from './SettingsCard';
+import { setupSteps } from '../home/SetupCard';
+import { useToast } from '../ToastProvider';
+import { Card, Grid } from '../ui/Card';
+import { Chip } from '../ui/Chip';
+import { MenuButton } from '../ui/Menu';
+import { SearchableSelect } from '../ui/SearchableSelect';
+import { DonutChart, formatCount } from '../viz';
+import { ConfigurationFileCard } from './GeneralTools';
+import { ConfirmDialog, CopyButton, Field } from './SettingsCard';
 import { Invalid, useSettings, useSettingsCard } from './settingsStore';
 
 const CURRENCIES: ReadonlyArray<{ code: DisplayCurrency; name: string; symbol: string; usualRate: number }> = [
@@ -17,6 +39,9 @@ const CURRENCIES: ReadonlyArray<{ code: DisplayCurrency; name: string; symbol: s
   { code: 'JPY', name: 'Japanese yen', symbol: '¥', usualRate: 150 },
   { code: 'AUD', name: 'Australian dollars', symbol: 'A$', usualRate: 1.53 },
 ];
+
+const CACHE_MIN = 30;
+const CACHE_MAX = 95;
 
 /**
  * Resolves the next display currency and exchange rate when changing the selector.
@@ -47,300 +72,730 @@ function isTimeZone(name: string): boolean {
   }
 }
 
-function TimeCard({ span }: { span: 4 | 6 }) {
-  const { settings } = useSettings();
-  const card = useSettingsCard('time', {
-    zone: settings.defaultResetTimezone,
-    day: String(settings.billingCycleStartDay ?? 1),
-  });
-  const { zone, day } = card.value;
-  const zones = useMemo(() => {
-    const base = ['UTC', ...(Intl.supportedValuesOf?.('timeZone') ?? [])];
-    return zone && !base.includes(zone) ? [zone, ...base] : base;
-  }, [zone]);
-  const nextReset = (zone: string, day: string) => formatHumanDate(nextMonthlyReset(getTodayDateKeyInTz(zone), Number(day)));
-  return (
-    <SettingsCard
-      state={card}
-      span={span}
-      icon={Clock}
-      title="Time and billing"
-      finding={`Resets on day ${settings.billingCycleStartDay ?? 1}`}
-      info="Daily and monthly budgets reset at midnight in this time zone. The billing start day also defines the monthly period in Chargeback and My usage."
-      facts={[
-        { label: 'Time zone', value: settings.defaultResetTimezone },
-        { label: 'Next reset', value: nextReset(settings.defaultResetTimezone, String(settings.billingCycleStartDay ?? 1)) },
-      ]}
-      onSave={() =>
-        void card.submit(() => {
-          const defaultResetTimezone = zone.trim() || 'UTC';
-          if (!isTimeZone(defaultResetTimezone)) throw new Invalid('Select a valid IANA time zone (e.g., Asia/Bangkok).');
-          return { defaultResetTimezone, billingCycleStartDay: Number(day) };
-        }, 'Time and billing saved')
-      }
-      form={
-        <>
-          <Field label="Time zone" htmlFor="ops-reset-tz">
-            <select
-              id="ops-reset-tz"
-              value={zone}
-              onChange={(e) => card.set({ zone: e.target.value })}
-              className="ledger-input"
-            >
-              {zones.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label="Billing cycle start day" htmlFor="ops-billing-cycle-start-day" hint={`Next reset: ${nextReset(zone, day)}`}>
-            <select
-              id="ops-billing-cycle-start-day"
-              data-testid="ops-billing-cycle-start-day"
-              value={day}
-              onChange={(e) => card.set({ day: e.target.value })}
-              className="ledger-input"
-            >
-              {Array.from({ length: 28 }, (_, i) => String(i + 1)).map((d) => (
-                <option key={d} value={d}>
-                  {d === '1' ? 'Day 1 (calendar month)' : `Day ${d}`}
-                </option>
-              ))}
-            </select>
-          </Field>
-        </>
-      }
-    />
-  );
+function clampCache(pct: number): number {
+  return Math.min(CACHE_MAX, Math.max(CACHE_MIN, pct));
 }
 
-function CurrencyCard({ span }: { span: 4 | 6 }) {
-  const { settings } = useSettings();
-  const card = useSettingsCard('currency', {
-    currency: (settings.displayCurrency ?? 'USD') as string,
-    rate: String(settings.exchangeRateToUsd ?? 1),
-  });
-  const { currency, rate } = card.value;
-  const saved = CURRENCIES.find((c) => c.code === settings.displayCurrency) ?? CURRENCIES[0];
-  const chosen = CURRENCIES.find((c) => c.code === currency) ?? CURRENCIES[0];
-  const isUsd = chosen.code === 'USD';
-  const amount = isUsd ? 1 : Number(rate);
-  const valid = Number.isFinite(amount) && amount > 0;
+const cacheShare = (pct: number) =>
+  (100 * (clampCache(pct) - CACHE_MIN)) / (CACHE_MAX - CACHE_MIN);
 
-  function choose(code: string) {
-    card.set(resolveCurrencySelection(card.value, code));
+function SetupAndEndpointsCard({ requestCount }: { requestCount: number }) {
+  const session = useSession();
+  const { openSetup, restartSetup, health, capabilities } = session;
+  const { settings, canEdit } = useSettings();
+  const { pushToast } = useToast();
+
+  const [askingReset, setAskingReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
+
+  const urlCard = useSettingsCard('addresses', {
+    console: settings.controlPlaneHost,
+    gateway: settings.gatewayPublicHost,
+  });
+
+  // Guard partial test-mock trees that omit `totals`.
+  const safeSession = useMemo(
+    () =>
+      session.tree && !session.tree.totals
+        ? {
+            ...session,
+            tree: {
+              ...session.tree,
+              totals: {
+                activeUsers: 0,
+                totalUsers: 0,
+                activeTeams: 0,
+                activeBusinessUnits: 0,
+              } as never,
+            },
+          }
+        : session,
+    [session],
+  );
+  const steps = useMemo(() => setupSteps(safeSession, requestCount), [safeSession, requestCount]);
+  const doneCount = steps.filter((s) => s.done).length;
+  const allDone = doneCount === steps.length;
+
+  const consoleHealthy =
+    health?.status === 'ok' || health?.dbConnected === true || Boolean(settings.controlPlaneHost);
+  const gatewayLive = capabilities.liveGatewayConnected === true;
+
+  async function resetGuide() {
+    if (!restartSetup) return;
+    setResetting(true);
+    try {
+      await restartSetup();
+      setAskingReset(false);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Could not reset setup guide',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setResetting(false);
+    }
   }
 
   return (
-    <SettingsCard
-      state={card}
-      span={span}
-      icon={DollarSign}
-      testId="ops-display-currency-card"
-      title="Currency"
-      info="Changes how money is shown in the console. Budgets and exports stay in US dollars."
-      facts={[
-        { label: 'Currency', value: saved.code },
-        { label: 'Rate', value: saved.code === 'USD' ? '1.00' : `${settings.exchangeRateToUsd ?? 1} per USD` },
-      ]}
-      onSave={() =>
-        void card.submit(() => {
-          if (!valid) throw new Invalid('Enter an exchange rate above zero.');
-          return { displayCurrency: chosen.code, exchangeRateToUsd: amount };
-        }, `Currency set to ${chosen.code}`)
-      }
-      form={
-        <>
-          <Field label="Currency" htmlFor="ops-display-currency">
-            <select
-              id="ops-display-currency"
-              data-testid="ops-display-currency"
-              value={currency}
-              onChange={(e) => choose(e.target.value)}
-              className="ledger-input"
+    <Card
+      span={12}
+      wide
+      icon={ListChecks}
+      tone={allDone ? 'good' : 'blue'}
+      testId="ops-setup-wizard-card"
+      title="Setup readiness & live endpoints"
+      finding={`**${doneCount} of ${steps.length}** setup steps complete`}
+      info="Tracks initial workspace onboarding alongside the live Console and AI Gateway endpoints embedded in emails and extension bundles."
+      action={
+        <div className="flex flex-wrap items-center gap-1.5">
+          {openSetup ? (
+            <button
+              type="button"
+              id="btn-ops-open-wizard"
+              data-testid="btn-ops-open-wizard"
+              onClick={openSetup}
+              className="ledger-btn-secondary ledger-btn-sm"
             >
-              {CURRENCIES.map((c) => (
-                <option key={c.code} value={c.code}>
-                  {`${c.code} (${c.symbol}), ${c.name}`}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field
-            label={`Exchange rate (${chosen.code} per USD)`}
-            htmlFor="ops-exchange-rate"
-            hint={valid ? `$100 is shown as ${formatDisplayCurrency(100, { currency: chosen.code, rate: amount })}` : 'Enter a rate above zero.'}
-          >
-            <input
-              id="ops-exchange-rate"
-              data-testid="ops-exchange-rate"
-              type="number"
-              min="0.0001"
-              max="100000"
-              step="any"
-              disabled={isUsd}
-              value={isUsd ? '1' : rate}
-              onChange={(e) => card.set({ rate: e.target.value })}
-              className="ledger-input font-mono-tabular"
+              Open setup guide
+            </button>
+          ) : null}
+          {restartSetup ? (
+            <MenuButton
+              label="Setup guide actions"
+              icon
+              testId="btn-ops-wizard-more"
+              items={[
+                {
+                  id: 'reset-guide',
+                  label: 'Reset setup guide',
+                  hint: 'Restart onboarding from step 1 without changing data',
+                  icon: RotateCcw,
+                  danger: true,
+                  onSelect: () => setAskingReset(true),
+                },
+              ]}
             />
-          </Field>
-        </>
+          ) : null}
+        </div>
       }
-    />
+    >
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* Left: Real 6-step Setup Readiness Donut + clickable checklist */}
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center lg:col-span-7">
+          <div className="mx-auto w-[96px] shrink-0 sm:mx-0">
+            <DonutChart
+              label="Setup readiness"
+              parts={[
+                {
+                  id: 'done',
+                  label: 'Complete',
+                  value: doneCount,
+                  color: allDone ? 'var(--good-fill)' : 'var(--viz-1)',
+                  display: `${doneCount} of ${steps.length}`,
+                },
+              ]}
+              total={steps.length}
+              thickness={10}
+              height={96}
+              format={formatCount}
+              centre={
+                <span className="font-mono-tabular text-title font-semibold text-secondary-ink">
+                  {doneCount}/{steps.length}
+                </span>
+              }
+            />
+          </div>
+          <ol className="grid min-w-0 flex-1 grid-cols-1 gap-1.5 sm:grid-cols-2" data-testid="settings-setup-checklist">
+            {steps.map((step) => {
+              const rowContent = (
+                <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-line bg-paper px-2 py-1.5 transition-colors hover:border-line-strong">
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      'grid size-4 shrink-0 place-items-center rounded-full',
+                      step.done ? 'bg-good-soft text-good' : 'bg-well text-mid',
+                    )}
+                  >
+                    {step.done ? (
+                      <Check className="size-2.5" strokeWidth={2.5} />
+                    ) : (
+                      <Clock3 className="size-2.5" strokeWidth={1.75} />
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-caption font-medium text-ink" title={step.detail}>
+                    {step.title}
+                  </span>
+                </div>
+              );
+              return (
+                <li key={step.id} data-testid={`settings-setup-step-${step.id}`}>
+                  {step.to ? (
+                    <Link to={step.to} className="block focus-visible:rounded-lg">
+                      {rowContent}
+                    </Link>
+                  ) : (
+                    rowContent
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+
+        {/* Right: Non-truncated Service URLs with live reachability dots, copy, and inline edit */}
+        <div className="flex flex-col gap-3 border-t border-line pt-4 lg:col-span-5 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Globe className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              <h3 className="text-small font-semibold text-secondary-ink">Service URLs</h3>
+              {urlCard.dirty ? <Chip tone="warn">Unsaved</Chip> : null}
+            </div>
+            {canEdit && !urlCard.editing ? (
+              <button
+                type="button"
+                data-testid="btn-edit-service-urls"
+                onClick={() => urlCard.edit()}
+                className="ledger-btn-secondary ledger-btn-sm"
+              >
+                <Pencil className="size-3" strokeWidth={1.75} aria-hidden="true" />
+                Edit URLs
+              </button>
+            ) : null}
+          </div>
+
+          {urlCard.editing ? (
+            <form
+              noValidate
+              onSubmit={(e) => {
+                e.preventDefault();
+                void urlCard.submit(() => {
+                  const controlPlaneHost = urlCard.value.console.trim();
+                  const gatewayPublicHost = urlCard.value.gateway.trim();
+                  if (!controlPlaneHost || !gatewayPublicHost) {
+                    throw new Invalid('Enter both Console and Gateway URLs.');
+                  }
+                  return { controlPlaneHost, gatewayPublicHost };
+                }, 'Service URLs saved');
+              }}
+              className="anim-fade space-y-3"
+            >
+              <Field label="Console URL" htmlFor="ops-control-plane-host">
+                <input
+                  id="ops-control-plane-host"
+                  data-testid="ops-control-plane-host"
+                  type="url"
+                  value={urlCard.value.console}
+                  onChange={(e) => urlCard.set({ console: e.target.value })}
+                  placeholder="https://ai-console.example.com"
+                  className="ledger-input font-code"
+                />
+              </Field>
+              <Field label="Gateway URL" htmlFor="ops-gateway-host">
+                <input
+                  id="ops-gateway-host"
+                  data-testid="ops-gateway-host"
+                  type="url"
+                  value={urlCard.value.gateway}
+                  onChange={(e) => urlCard.set({ gateway: e.target.value })}
+                  placeholder="https://ai-gateway.example.com"
+                  className="ledger-input font-code"
+                />
+              </Field>
+              {urlCard.error ? (
+                <p role="alert" className="rounded-lg bg-bad-soft px-3 py-2 text-small text-bad">
+                  {urlCard.error}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={!urlCard.dirty || urlCard.saving}
+                  aria-busy={urlCard.saving || undefined}
+                  className="ledger-btn-primary ledger-btn-sm"
+                >
+                  {urlCard.saving ? 'Saving…' : 'Save URLs'}
+                </button>
+                <button
+                  type="button"
+                  disabled={urlCard.saving}
+                  onClick={() => urlCard.cancel()}
+                  className="ledger-btn-secondary ledger-btn-sm"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="space-y-2.5">
+              {[
+                {
+                  id: 'console',
+                  label: 'Console URL',
+                  value: settings.controlPlaneHost,
+                  live: consoleHealthy,
+                  statusText: consoleHealthy ? 'Reachable' : 'Not configured',
+                },
+                {
+                  id: 'gateway',
+                  label: 'Gateway URL',
+                  value: settings.gatewayPublicHost,
+                  live: gatewayLive,
+                  statusText: !settings.gatewayPublicHost
+                    ? 'Not configured'
+                    : gatewayLive
+                      ? 'Connected'
+                      : 'Local mode',
+                },
+              ].map((ep) => (
+                <div
+                  key={ep.id}
+                  data-testid={`service-url-row-${ep.id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-paper px-3 py-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          'size-2 shrink-0 rounded-full',
+                          !ep.value
+                            ? 'bg-line-strong'
+                            : ep.live
+                              ? 'bg-[var(--good-fill)]'
+                              : 'bg-[var(--warn-fill)]',
+                        )}
+                      />
+                      <span className="text-caption font-medium text-mid">{ep.label}</span>
+                      <span className="text-caption text-muted">· {ep.statusText}</span>
+                    </div>
+                    <p className="mt-0.5 break-all font-code text-caption font-medium text-ink select-all">
+                      {ep.value || 'Not configured'}
+                    </p>
+                  </div>
+                  {ep.value ? (
+                    <CopyButton text={ep.value} label="Copy" />
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {askingReset ? (
+        <ConfirmDialog
+          title="Reset the setup guide?"
+          icon={RotateCcw}
+          danger
+          busy={resetting}
+          confirm="Reset and open"
+          onConfirm={() => void resetGuide()}
+          onClose={() => setAskingReset(false)}
+        >
+          <p>The guide restarts from step 1. Existing budgets, models, and users remain unchanged.</p>
+        </ConfirmDialog>
+      ) : null}
+    </Card>
   );
 }
 
-function SavingsGoalCard({ span }: { span: 4 | 6 }) {
-  const { settings } = useSettings();
-  const seat = settings.seatPriceConfirmed && (settings.seatBenchmarkUsdPerUser ?? 0) > 0 ? settings.seatBenchmarkUsdPerUser! : null;
-  const card = useSettingsCard('savings-goal', {
-    cache: String(settings.cacheTargetPct ?? 70),
+function WorkspaceDefaultsCard({
+  liveCacheHitPct,
+}: {
+  liveCacheHitPct: number | null;
+}) {
+  const { settings, canEdit } = useSettings();
+  const seat =
+    settings.seatPriceConfirmed && (settings.seatBenchmarkUsdPerUser ?? 0) > 0
+      ? settings.seatBenchmarkUsdPerUser!
+      : null;
+
+  const card = useSettingsCard('workspace-defaults', {
+    zone: settings.defaultResetTimezone,
+    day: String(settings.billingCycleStartDay ?? 1),
+    currency: (settings.displayCurrency ?? 'USD') as string,
+    rate: String(settings.exchangeRateToUsd ?? 1),
+    cache: String(clampCache(settings.cacheTargetPct ?? 70)),
     compare: seat !== null,
     price: seat === null ? '' : String(seat),
   });
-  const { cache, compare, price } = card.value;
-  return (
-    <SettingsCard
-      state={card}
-      span={span}
-      icon={Target}
-      title="Savings goal"
-      info="The cache target estimates potential savings from higher prompt cache reuse. The benchmark seat price compares actual usage spend against fixed seat licenses on Adoption and value. Only active users are counted, and the comparison remains hidden until you enter a price."
-      facts={[
-        { label: 'Cache target', value: `${settings.cacheTargetPct ?? 70}%` },
-        { label: 'Benchmark seat price', value: seat === null ? 'Not configured' : `${formatDisplayCurrency(seat, { decimals: 2 })} / month` },
-      ]}
-      onSave={() =>
-        void card.submit(() => {
-          const goal = Number(cache);
-          if (cache.trim() === '' || !(goal >= 10 && goal <= 95)) throw new Invalid('Enter a cache target from 10% to 95%.');
-          const amount = Number(price);
-          if (compare && !(amount > 0 && amount <= 1000)) throw new Invalid('Enter a seat price from $1 to $1,000, or disable the comparison.');
-          return {
-            cacheTargetPct: Math.round(goal),
-            seatBenchmarkUsdPerUser: compare ? amount : 0,
-            seatPriceConfirmed: compare,
-          };
-        }, 'Savings goal saved')
-      }
-      form={
-        <>
-          <Field label="Cache target (%)" htmlFor="ops-cache-target">
-            <input
-              id="ops-cache-target"
-              data-testid="ops-cache-target"
-              type="number"
-              min="10"
-              max="95"
-              step="5"
-              value={cache}
-              onChange={(e) => card.set({ cache: e.target.value })}
-              className="ledger-input font-mono-tabular"
-            />
-          </Field>
-          <label className="flex min-h-8 cursor-pointer items-center gap-2.5 text-small text-ink">
-            <input
-              id="ops-seat-price-confirmed"
-              data-testid="ops-seat-price-confirmed"
-              type="checkbox"
-              checked={compare}
-              onChange={(e) => card.set({ compare: e.target.checked, price: e.target.checked ? price || '30' : seat === null ? '' : String(seat) })}
-              className="size-4 shrink-0"
-            />
-            Compare with a fixed seat price
-          </label>
-          {compare ? (
-            <Field label="Monthly seat price (USD / user)" htmlFor="ops-seat-benchmark">
-              <input
-                id="ops-seat-benchmark"
-                data-testid="ops-seat-benchmark"
-                type="number"
-                min="1"
-                max="1000"
-                step="any"
-                placeholder="e.g., 30"
-                value={price}
-                onChange={(e) => card.set({ price: e.target.value })}
-                className="ledger-input font-mono-tabular"
-              />
-            </Field>
-          ) : null}
-        </>
-      }
-    />
-  );
-}
 
-function AddressesCard({ span }: { span: 4 | 6 }) {
-  const { settings } = useSettings();
-  const card = useSettingsCard('addresses', { console: settings.controlPlaneHost, gateway: settings.gatewayPublicHost });
+  const { zone, day, currency, rate, cache, compare, price } = card.value;
+
+  const zoneOptions = useMemo(() => {
+    const base = ['UTC', ...(Intl.supportedValuesOf?.('timeZone') ?? [])];
+    const unique = Array.from(new Set(zone && !base.includes(zone) ? [zone, ...base] : base));
+    return unique.map((name) => ({
+      value: name,
+      label: name,
+      searchText: name.replace(/[/_]/g, ' '),
+    }));
+  }, [zone]);
+
+  const chosenCurrency = CURRENCIES.find((c) => c.code === currency) ?? CURRENCIES[0];
+  const isUsd = chosenCurrency.code === 'USD';
+  const rateNumber = isUsd ? 1 : Number(rate);
+  const validRate = Number.isFinite(rateNumber) && rateNumber > 0;
+
+  const nextResetDate = useMemo(
+    () => formatHumanDate(nextMonthlyReset(getTodayDateKeyInTz(isTimeZone(zone) ? zone : 'UTC'), Number(day) || 1)),
+    [zone, day],
+  );
+
+  const cacheVal = Number(cache);
+  const displayCache = Number.isFinite(cacheVal) ? clampCache(Math.round(cacheVal)) : 70;
+  const cacheTicks = [30, 50, 70, 85, 95];
+
+  function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canEdit || !card.dirty || card.saving) return;
+    void card.submit(() => {
+      const defaultResetTimezone = zone.trim() || 'UTC';
+      if (!isTimeZone(defaultResetTimezone)) {
+        throw new Invalid('Select a valid IANA time zone (e.g., Asia/Bangkok).');
+      }
+      if (!validRate) {
+        throw new Invalid('Enter an exchange rate above zero.');
+      }
+      const goal = Number(cache);
+      if (cache.trim() === '' || !(goal >= CACHE_MIN && goal <= CACHE_MAX)) {
+        throw new Invalid(`Enter a cache target from ${CACHE_MIN}% to ${CACHE_MAX}%.`);
+      }
+      const amount = Number(price);
+      if (compare && !(amount > 0 && amount <= 1000)) {
+        throw new Invalid('Enter a seat price from $1 to $1,000, or disable the comparison.');
+      }
+      return {
+        defaultResetTimezone,
+        billingCycleStartDay: Number(day) || 1,
+        displayCurrency: chosenCurrency.code,
+        exchangeRateToUsd: rateNumber,
+        cacheTargetPct: Math.round(goal),
+        seatBenchmarkUsdPerUser: compare ? amount : 0,
+        seatPriceConfirmed: compare,
+      };
+    }, 'Workspace defaults saved');
+  }
+
   return (
-    <SettingsCard
-      state={card}
-      span={span}
-      icon={Globe}
-      title="Service URLs"
-      info="The console URL is used in alert emails and budget notifications. The gateway URL is embedded in workstation configuration bundles."
-      facts={[
-        {
-          label: 'Console',
-          stacked: Boolean(settings.controlPlaneHost),
-          value: settings.controlPlaneHost ? <Code truncate>{settings.controlPlaneHost}</Code> : 'Not configured',
-        },
-        {
-          label: 'Gateway',
-          stacked: Boolean(settings.gatewayPublicHost),
-          value: settings.gatewayPublicHost ? <Code truncate>{settings.gatewayPublicHost}</Code> : 'Not configured',
-        },
-      ]}
-      onSave={() =>
-        void card.submit(() => {
-          const controlPlaneHost = card.value.console.trim();
-          const gatewayPublicHost = card.value.gateway.trim();
-          if (!controlPlaneHost || !gatewayPublicHost) throw new Invalid('Enter both service URLs.');
-          return { controlPlaneHost, gatewayPublicHost };
-        }, 'Service URLs saved')
-      }
-      form={
-        <>
-          <Field label="Console" htmlFor="ops-control-plane-host">
-            <input
-              id="ops-control-plane-host"
-              type="url"
-              value={card.value.console}
-              onChange={(e) => card.set({ console: e.target.value })}
-              placeholder="https://ai-console.example.com"
-              className="ledger-input font-code"
-            />
-          </Field>
-          <Field label="Gateway" htmlFor="ops-gateway-host">
-            <input
-              id="ops-gateway-host"
-              type="url"
-              value={card.value.gateway}
-              onChange={(e) => card.set({ gateway: e.target.value })}
-              placeholder="https://ai-gateway.example.com"
-              className="ledger-input font-code"
-            />
-          </Field>
-        </>
-      }
-    />
+    <Card
+      span={8}
+      icon={SlidersHorizontal}
+      testId="ops-display-currency-card"
+      title="Workspace & FinOps defaults"
+      finding="Time zone, billing cycle, display currency, and prompt-cache goal."
+      info="All changes save together in one step. Budgets and CSV exports always remain stored in US dollars."
+      action={card.dirty ? <Chip tone="warn">Unsaved changes</Chip> : null}
+    >
+      <form noValidate onSubmit={handleSave} className="flex flex-1 flex-col gap-5">
+        {/* Section 1: Time and billing */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-small font-semibold text-secondary-ink">
+              <Clock className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              Time and billing
+            </h3>
+            <Chip tone="blue" icon={CalendarClock} data-testid="settings-next-reset-pill">
+              Next reset: {nextResetDate}
+            </Chip>
+          </div>
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            <Field label="Time zone" htmlFor="ops-reset-tz">
+              {canEdit ? (
+                <SearchableSelect
+                  id="ops-reset-tz"
+                  testId="ops-reset-tz"
+                  ariaLabel="Time zone"
+                  value={zone}
+                  onChange={(next) => card.set({ zone: next })}
+                  options={zoneOptions}
+                  placeholder="Select time zone…"
+                  searchPlaceholder="Search IANA time zones…"
+                />
+              ) : (
+                <p className="rounded-lg border border-line bg-paper px-3 py-2 font-mono-tabular text-small font-medium text-ink">
+                  {settings.defaultResetTimezone}
+                </p>
+              )}
+            </Field>
+            <Field label="Billing cycle start day" htmlFor="ops-billing-cycle-start-day">
+              {canEdit ? (
+                <select
+                  id="ops-billing-cycle-start-day"
+                  data-testid="ops-billing-cycle-start-day"
+                  value={day}
+                  onChange={(e) => card.set({ day: e.target.value })}
+                  className="ledger-input"
+                >
+                  {Array.from({ length: 28 }, (_, i) => String(i + 1)).map((d) => (
+                    <option key={d} value={d}>
+                      {d === '1' ? 'Day 1 (calendar month)' : `Day ${d}`}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <p className="rounded-lg border border-line bg-paper px-3 py-2 font-mono-tabular text-small font-medium text-ink">
+                  Day {settings.billingCycleStartDay ?? 1}
+                </p>
+              )}
+            </Field>
+          </div>
+        </div>
+
+        {/* Section 2: Currency */}
+        <div className="space-y-3 border-t border-line pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-small font-semibold text-secondary-ink">
+              <DollarSign className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              Currency
+            </h3>
+            <Chip tone="plain" className="font-mono-tabular" data-testid="settings-currency-preview">
+              {validRate
+                ? `$100 displays as ${formatDisplayCurrency(100, { currency: chosenCurrency.code, rate: rateNumber })}`
+                : 'Enter a positive rate'}
+            </Chip>
+          </div>
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            <Field label="Display currency" htmlFor="ops-display-currency">
+              {canEdit ? (
+                <select
+                  id="ops-display-currency"
+                  data-testid="ops-display-currency"
+                  value={currency}
+                  onChange={(e) => card.set(resolveCurrencySelection(card.value, e.target.value))}
+                  className="ledger-input"
+                >
+                  {CURRENCIES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {`${c.code} (${c.symbol}) — ${c.name}`}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <p className="rounded-lg border border-line bg-paper px-3 py-2 font-mono-tabular text-small font-medium text-ink">
+                  {chosenCurrency.code} ({chosenCurrency.symbol})
+                </p>
+              )}
+            </Field>
+            <Field label={`Exchange rate (${chosenCurrency.code} per USD)`} htmlFor="ops-exchange-rate">
+              {canEdit ? (
+                <input
+                  id="ops-exchange-rate"
+                  data-testid="ops-exchange-rate"
+                  type="number"
+                  min="0.0001"
+                  max="100000"
+                  step="any"
+                  disabled={isUsd}
+                  value={isUsd ? '1' : rate}
+                  onChange={(e) => card.set({ rate: e.target.value })}
+                  className="ledger-input font-mono-tabular"
+                />
+              ) : (
+                <p className="rounded-lg border border-line bg-paper px-3 py-2 font-mono-tabular text-small font-medium text-ink">
+                  {isUsd ? '1.00' : `${settings.exchangeRateToUsd ?? 1} per USD`}
+                </p>
+              )}
+            </Field>
+          </div>
+        </div>
+
+        {/* Section 3: Savings goal */}
+        <div className="space-y-3 border-t border-line pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-small font-semibold text-secondary-ink">
+              <Target className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              Savings goal
+            </h3>
+            {liveCacheHitPct !== null ? (
+              <Chip
+                tone={liveCacheHitPct >= displayCache ? 'good' : 'blue'}
+                className="font-mono-tabular"
+              >
+                Current 30d org rate: {Math.round(liveCacheHitPct)}%
+              </Chip>
+            ) : null}
+          </div>
+
+          <div className="rounded-xl border border-line bg-paper p-3.5">
+            <div className="flex items-baseline justify-between gap-3">
+              <label htmlFor="ops-cache-target" className="text-small font-medium text-ink">
+                Prompt cache hit target
+              </label>
+              <span className="font-mono-tabular text-lead font-semibold text-plot">
+                {displayCache}%
+              </span>
+            </div>
+
+            <div className="relative mt-2.5">
+              {canEdit ? (
+                <input
+                  id="ops-cache-target"
+                  data-testid="ops-cache-target"
+                  type="range"
+                  min={CACHE_MIN}
+                  max={CACHE_MAX}
+                  step={5}
+                  value={displayCache}
+                  aria-valuetext={`${displayCache}% cache target`}
+                  onChange={(e) => card.set({ cache: e.target.value })}
+                  className="block h-6 w-full cursor-pointer accent-plot"
+                />
+              ) : (
+                <div className="flex h-6 items-center">
+                  <div className="relative h-2 w-full rounded-full bg-well">
+                    <span
+                      style={{ width: `${Math.max(2, cacheShare(displayCache))}%` }}
+                      className="absolute inset-y-0 left-0 rounded-full bg-[var(--viz-1)]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {liveCacheHitPct !== null ? (
+                <span
+                  aria-label={`Observed 30-day org cache hit rate ${Math.round(liveCacheHitPct)}%`}
+                  title={`Live 30-day org cache hit rate: ${Math.round(liveCacheHitPct)}%`}
+                  style={{ left: `${cacheShare(liveCacheHitPct)}%` }}
+                  className="pointer-events-none absolute top-0.5 h-5 w-0.5 -translate-x-1/2 rounded-full bg-[var(--good-fill)]"
+                />
+              ) : null}
+
+              <div aria-hidden="true" className="relative mt-1 h-4 text-caption text-muted">
+                {cacheTicks.map((t) => (
+                  <span
+                    key={t}
+                    style={{ left: `${cacheShare(t)}%` }}
+                    className={cn(
+                      'absolute whitespace-nowrap font-mono-tabular',
+                      t === CACHE_MAX ? '-translate-x-full' : t !== CACHE_MIN && '-translate-x-1/2',
+                    )}
+                  >
+                    {t}%
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            {canEdit ? (
+              <label className="flex min-h-8 cursor-pointer items-center gap-2.5 text-small text-ink">
+                <input
+                  id="ops-seat-price-confirmed"
+                  data-testid="ops-seat-price-confirmed"
+                  type="checkbox"
+                  checked={compare}
+                  onChange={(e) =>
+                    card.set({
+                      compare: e.target.checked,
+                      price: e.target.checked ? price || '30' : seat === null ? '' : String(seat),
+                    })
+                  }
+                  className="size-4 shrink-0 accent-plot"
+                />
+                Compare usage spend against a fixed seat price
+              </label>
+            ) : (
+              <span className="text-small text-mid">
+                Benchmark seat price:{' '}
+                <strong className="font-mono-tabular font-semibold text-ink">
+                  {seat === null ? 'Not configured' : `${formatDisplayCurrency(seat, { decimals: 2 })} / month`}
+                </strong>
+              </span>
+            )}
+
+            {canEdit && compare ? (
+              <div className="flex items-center gap-2">
+                <label htmlFor="ops-seat-benchmark" className="text-caption text-mid">
+                  USD / user / mo
+                </label>
+                <input
+                  id="ops-seat-benchmark"
+                  data-testid="ops-seat-benchmark"
+                  type="number"
+                  min="1"
+                  max="1000"
+                  step="any"
+                  placeholder="30"
+                  value={price}
+                  onChange={(e) => card.set({ price: e.target.value })}
+                  className="ledger-input w-28 font-mono-tabular"
+                />
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Unified Save footer bar */}
+        {canEdit ? (
+          <div className="mt-auto space-y-2.5 border-t border-line pt-3.5">
+            {card.error ? (
+              <p role="alert" className="rounded-lg bg-bad-soft px-3 py-2 text-small text-bad">
+                {card.error}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-caption text-muted">
+                {card.dirty
+                  ? 'Review your edits and save to apply across the console.'
+                  : 'All workspace defaults are saved.'}
+              </span>
+              <div className="flex items-center gap-2">
+                {card.dirty ? (
+                  <button
+                    type="button"
+                    disabled={card.saving}
+                    onClick={() => card.cancel()}
+                    className="ledger-btn-secondary ledger-btn-sm"
+                  >
+                    Discard
+                  </button>
+                ) : null}
+                <button
+                  type="submit"
+                  data-testid="btn-save-workspace-defaults"
+                  disabled={!card.dirty || card.saving}
+                  aria-busy={card.saving || undefined}
+                  className="ledger-btn-primary ledger-btn-sm"
+                >
+                  {card.saving ? 'Saving…' : 'Save changes'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </form>
+    </Card>
   );
 }
 
 export function SettingsGeneralView({ onImported }: { onImported: () => Promise<void> }) {
-  const { canEdit } = useSettings();
-  const span: 4 | 6 = canEdit ? 4 : 6;
+  const [requestCount, setRequestCount] = useState(0);
+  const [liveCacheHitPct, setLiveCacheHitPct] = useState<number | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getUsageAnalytics({ range: '30d' })
+      .then((res) => {
+        if (!active) return;
+        setRequestCount(res.summary.requestCount ?? 0);
+        if (res.summary.totalInputTokens > 0 && Number.isFinite(res.summary.cacheHitRatePct)) {
+          setLiveCacheHitPct(res.summary.cacheHitRatePct);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
   return (
     <Grid>
-      <TimeCard span={span} />
-      <CurrencyCard span={span} />
-      <SavingsGoalCard span={span} />
-      <AddressesCard span={span} />
-      {canEdit ? <SetupGuideCard /> : null}
-      {canEdit ? <ConfigurationFileCard onImported={onImported} /> : null}
+      <SetupAndEndpointsCard requestCount={requestCount} />
+      <WorkspaceDefaultsCard liveCacheHitPct={liveCacheHitPct} />
+      <ConfigurationFileCard onImported={onImported} />
     </Grid>
   );
 }

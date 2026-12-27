@@ -89,7 +89,7 @@ export function FindingsCard({ protectionOff }: { protectionOff: boolean }) {
         <Skeleton className="h-[290px]" />
       ) : series.length === 0 ? (
         <EmptyArt
-          scene="done"
+          scene={protectionOff ? 'warn' : 'shield'}
           title="No findings recorded"
           detail={protectionOff ? 'Prompt protection is disabled; prompts are not screened.' : 'No secrets or prompt attacks detected in this period.'}
           action={

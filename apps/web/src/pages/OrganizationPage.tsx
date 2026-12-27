@@ -14,6 +14,7 @@ import {
 } from '../components/organization/OrganizationStructureView';
 import { OrganizationSummaryCharts } from '../components/organization/OrganizationSummaryCharts';
 import { ScopeDeleteModal, type ScopeDeleteTarget } from '../components/ScopeDeleteModal';
+import { ReadOnlyNotice } from '../components/settings/SettingsShared';
 import { Card, Grid } from '../components/ui/Card';
 import { LoadError, Skeleton } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
@@ -68,9 +69,9 @@ export function OrganizationPage() {
     return () => controller.abort();
   }, [isBuAdmin, isTeamManager, buId, teamId, version]);
 
-  // Active workload service accounts count for structure coverage (org/unit admins only).
+  // Active workload service accounts count for structure coverage (org/unit admins and team managers).
   useEffect(() => {
-    if (!isOrgAdmin && !isBuAdmin) {
+    if (!isOrgAdmin && !isBuAdmin && !isTeamManager) {
       setServiceAccountCount(null);
       return;
     }
@@ -78,6 +79,7 @@ export function OrganizationPage() {
     listServiceAccountsPage({
       status: 'active',
       buId: isBuAdmin && buId ? buId : undefined,
+      teamId: isTeamManager && teamId ? teamId : undefined,
       page: 1,
       pageSize: 1,
     })
@@ -90,7 +92,7 @@ export function OrganizationPage() {
     return () => {
       cancelled = true;
     };
-  }, [isOrgAdmin, isBuAdmin, buId, version]);
+  }, [isOrgAdmin, isBuAdmin, isTeamManager, buId, teamId, version]);
 
   const handleChanged = useCallback(() => {
     setVersion((v) => v + 1);
@@ -155,6 +157,10 @@ export function OrganizationPage() {
           </>
         }
       />
+
+      {!canManageOrgAndBus && !canManageTeams ? (
+        <ReadOnlyNotice message="Read-only view. Organization and business unit admins can edit business units, teams, and members." />
+      ) : null}
 
       {!tree ? (
         treeError ? (

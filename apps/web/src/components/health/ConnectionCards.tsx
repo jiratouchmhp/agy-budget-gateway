@@ -95,7 +95,7 @@ export function KeyWarningsCard({ summary, timeZone }: { summary: ExtendedOpsHea
             </div>
             <StatusTag label="Within 7 days" tone="alert" />
             {canOpenStaticKeys ? (
-              <Link to={{ page: 'access', view: 'keys' }} className="ledger-btn-secondary ledger-btn-sm max-sm:min-h-10 sm:min-w-[92px]">
+              <Link to={{ page: 'access', view: 'devices' }} className="ledger-btn-secondary ledger-btn-sm max-sm:min-h-10 sm:min-w-[92px]">
                 View keys
               </Link>
             ) : can.canManageDevicesAndKeys ? (
@@ -184,7 +184,7 @@ export function ConnectionsCard({
       </div>
       {canViewActiveKeys ? (
         <p className="mt-auto pt-3 text-small">
-          <Link to={{ page: 'access', view: 'keys' }} data-testid="health-active-keys-link" className={linkClass}>
+          <Link to={{ page: 'access', view: 'devices' }} data-testid="health-active-keys-link" className={linkClass}>
             Active keys
           </Link>
         </p>

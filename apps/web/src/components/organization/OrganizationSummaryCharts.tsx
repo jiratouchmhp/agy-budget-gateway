@@ -437,7 +437,7 @@ export function OrganizationSummaryCharts({
               <p className="mt-0.5 truncate text-caption text-muted">
                 {canOpenWorkloads ? (
                   <Link
-                    to={{ page: 'access', view: 'workloads' }}
+                    to={{ page: 'access', view: 'automation' }}
                     className="font-medium text-plot hover:underline"
                   >
                     Manage

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { TOOL_CATEGORY_LABELS, type ToolCategory, type ToolTelemetrySource } from '@agy/shared';
+import { Download } from 'lucide-react';
 import {
   buildToolAnalyticsExportCsvUrl,
   buildUsageExportCsvUrl,
@@ -182,12 +183,22 @@ export function AdoptionPage() {
   const { q: _q, kind: _kind, source: _source, ...carried } = route.params;
 
   return (
-    <div className="space-y-5" data-testid="adoption-page">
+    <div className="space-y-[18px]" data-testid="adoption-page">
       <PageBar
         title="Adoption and value"
         scope="all"
         scopeLabel={scopeLabel}
-        actions={exportItems.length > 0 ? <MenuButton label="Export" items={exportItems} testId="adoption-export-menu" /> : undefined}
+        actions={
+          exportItems.length > 0 ? (
+            <MenuButton
+              label="Export"
+              leadIcon={Download}
+              items={exportItems}
+              align="right"
+              testId="adoption-export-menu"
+            />
+          ) : undefined
+        }
       />
       <PersonScopeBanner personName={scopeLabel} />
       <ViewTabs page="adoption" views={views} active={tools ? 'tools' : 'people'} params={carried} />

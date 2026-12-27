@@ -466,11 +466,11 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     expect(teamBudgetItem!.title).toContain('90%');
     expect(teamBudgetItem!.count).toBe(2);
 
-    // - >3 users without pending requests collapsed into 1 grouped item linking to /people?status=near_cap
+    // - >3 users without pending requests collapsed into 1 grouped item linking to /budgets/users?status=near_cap
     const groupedPeople = orgBody.items.find((i) => i.id === 'budget:people');
     expect(groupedPeople).toBeDefined();
     expect(groupedPeople!.title).toMatch(/^\d+ users reached a budget threshold$/);
-    expect(groupedPeople!.openPath).toBe('/people?status=near_cap');
+    expect(groupedPeople!.openPath).toBe('/budgets/users?status=near_cap');
 
     // - People who already have an open request (Jordan Kim, Maya Lin) are excluded from budget alerts
     expect(orgBody.items.some((i) => i.id === `budget:user:${devWeb.userId}`)).toBe(false);
@@ -717,7 +717,7 @@ describe('Phase 2 Inbox API & Shared Display Currency Formatter', () => {
     expect(res4.counts.budget).toBe(1);
     expect(res4.items[0].id).toBe('budget:people');
     expect(res4.items[0].title).toBe('4 users reached a budget threshold');
-    expect(res4.items[0].openPath).toBe('/people?status=near_cap');
+    expect(res4.items[0].openPath).toBe('/budgets/users?status=near_cap');
 
     // Closing the grouped `budget:people` item closes all 4 alerts and is idempotent
     const closePeople1 = await built.app.inject({

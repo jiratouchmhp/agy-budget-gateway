@@ -2418,17 +2418,23 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     let effectiveUserId = query.userId || undefined;
 
     if (authUser) {
-      if (authUser.role === 'developer') {
-        effectiveBuId = undefined;
-        effectiveTeamId = undefined;
-        effectiveUserId = authUser.userId;
-      } else if (authUser.role === 'team_manager') {
+      if (
+        authUser.role !== 'org_admin' &&
+        authUser.role !== 'bu_admin' &&
+        authUser.role !== 'team_manager'
+      ) {
+        return reply.code(403).send({
+          error:
+            'Only organization admins, BU admins, and team managers can view the enrolled device inventory',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+      if (authUser.role === 'team_manager') {
         effectiveBuId = undefined;
         effectiveTeamId = authUser.teamId;
       } else if (authUser.role === 'bu_admin') {
         effectiveBuId = authUser.buId;
       }
-      // org_admin and finops_viewer can view across all BUs/teams/users
     }
 
     const result = await services.repo.listEnrolledDevices({

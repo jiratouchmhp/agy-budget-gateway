@@ -1,21 +1,369 @@
 import { useState, type ReactNode } from 'react';
-import { computeCostBreakdown, describeSecurityFinding, describeTestCost, type EnforcementScope, type ModelCatalogEntry } from '@agy/shared';
-import { MessageSquareText, RefreshCw } from 'lucide-react';
+import {
+  computeCostBreakdown,
+  describeSecurityFinding,
+  describeTestCost,
+  type EnforcementScope,
+  type ModelCatalogEntry,
+} from '@agy/shared';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  MessageSquareText,
+  MinusCircle,
+  OctagonX,
+  RefreshCw,
+} from 'lucide-react';
 import { Link } from '../../../router';
 import { useSession } from '../../../session';
+import { cn } from '../../../utils/cn';
 import { formatDisplayCurrency, formatLatency, formatTokens, pluralize } from '../../../utils/format';
-import { BudgetDecisionTag, ModelArmorVerdictTag, StatusTag } from '../../StatusTag';
+import { ModelArmorVerdictTag, StatusTag, type TagTone } from '../../StatusTag';
 import type { TopUpDrawerTarget } from '../../TopUpDrawer';
-import { colorFor } from '../../ui/colors';
 import { Legend, SplitBar } from '../../ui/Bars';
 import { Card } from '../../ui/Card';
+import { colorFor } from '../../ui/colors';
 import { CountUp } from '../../ui/CountUp';
 import { EmptyArt } from '../../ui/EmptyArt';
 import { linkClass } from '../../ui/Page';
 import { modelDisplayName, type ModelTestState, type TestOutcome, type TestPerson } from './useModelTest';
 
 const usd = (n: number) => formatDisplayCurrency(n, { decimals: n === 0 ? 0 : 4 });
-export const wasStopped = (o: TestOutcome) => o.budgetAction === 'BLOCK' || o.httpStatus === 429;
+
+export type OutcomeKind =
+  | 'model_armor_blocked'
+  | 'tool_blocked'
+  | 'mcp_blocked'
+  | 'cap_exceeded'
+  | 'budget_blocked'
+  | 'denied'
+  | 'provider_error'
+  | 'downgraded'
+  | 'masked'
+  | 'allowed';
+
+export type PipelineStageId = 'auth' | 'armor' | 'tools' | 'budget' | 'model';
+export type PipelineStageState = 'passed' | 'masked' | 'downgraded' | 'blocked' | 'skipped';
+
+export interface OutcomeClassification {
+  kind: OutcomeKind;
+  label: string;
+  tone: TagTone;
+  stage: PipelineStageId;
+  blocked: boolean;
+  errorCode: string;
+}
+
+export interface PipelineStage {
+  id: PipelineStageId;
+  label: string;
+  state: PipelineStageState;
+  detail: string;
+}
+
+/** Case-insensitive lookup for gateway response headers. */
+export function getOutcomeHeader(outcome: TestOutcome, headerName: string): string {
+  const target = headerName.toLowerCase();
+  for (const [k, v] of Object.entries(outcome.responseHeaders ?? {})) {
+    if (k.toLowerCase() === target && typeof v === 'string') return v.trim();
+  }
+  return '';
+}
+
+/** Extracts normalized gateway error code from headers or error message prefix. */
+export function extractOutcomeErrorCode(outcome: TestOutcome): string {
+  const fromHeader = getOutcomeHeader(outcome, 'x-agy-error-code');
+  if (fromHeader) return fromHeader.toUpperCase();
+  const msg = (outcome.errorMessage ?? '').trim();
+  const prefixMatch = /^([A-Z][A-Z0-9_]{3,}):/.exec(msg);
+  if (prefixMatch) return prefixMatch[1].toUpperCase();
+  if (/MCP_SERVER_BLOCKED/i.test(msg)) return 'MCP_SERVER_BLOCKED';
+  if (/TOOL_BLOCKED/i.test(msg)) return 'TOOL_BLOCKED';
+  if (/TOOL_SCHEMA_LIMIT_EXCEEDED/i.test(msg)) return 'TOOL_SCHEMA_LIMIT_EXCEEDED';
+  if (/REQUEST_TOKEN_LIMIT_EXCEEDED/i.test(msg)) return 'REQUEST_TOKEN_LIMIT_EXCEEDED';
+  if (/REQUEST_COST_LIMIT_EXCEEDED/i.test(msg)) return 'REQUEST_COST_LIMIT_EXCEEDED';
+  if (/MODEL_ARMOR|PROMPT_BLOCKED|CONTENT_BLOCKED/i.test(msg)) return 'MODEL_ARMOR_BLOCKED';
+  return '';
+}
+
+/** Classifies a simulation outcome accurately across Model Armor, tool/MCP, caps, budget, and routing. */
+export function classifyTestOutcome(outcome: TestOutcome): OutcomeClassification {
+  const code = extractOutcomeErrorCode(outcome);
+  const scope = String(outcome.triggeredScope ?? '').toLowerCase();
+
+  if (code === 'MCP_SERVER_BLOCKED' || scope === 'mcp_governance') {
+    return {
+      kind: 'mcp_blocked',
+      label: 'MCP Blocked',
+      tone: 'blocked',
+      stage: 'tools',
+      blocked: true,
+      errorCode: code || 'MCP_SERVER_BLOCKED',
+    };
+  }
+  if (code === 'TOOL_BLOCKED' || (scope === 'tool_governance' && code !== 'TOOL_SCHEMA_LIMIT_EXCEEDED')) {
+    return {
+      kind: 'tool_blocked',
+      label: 'Tool Blocked',
+      tone: 'blocked',
+      stage: 'tools',
+      blocked: true,
+      errorCode: code || 'TOOL_BLOCKED',
+    };
+  }
+  if (
+    code === 'TOOL_SCHEMA_LIMIT_EXCEEDED' ||
+    code === 'REQUEST_TOKEN_LIMIT_EXCEEDED' ||
+    code === 'REQUEST_COST_LIMIT_EXCEEDED' ||
+    scope === 'request_limits'
+  ) {
+    return {
+      kind: 'cap_exceeded',
+      label: 'Cap Exceeded',
+      tone: 'blocked',
+      stage: 'tools',
+      blocked: true,
+      errorCode: code || 'CAP_EXCEEDED',
+    };
+  }
+  if (
+    outcome.modelArmorVerdict === 'BLOCKED' ||
+    code.includes('MODEL_ARMOR') ||
+    code.includes('PROMPT_BLOCKED') ||
+    code.includes('CONTENT_BLOCKED') ||
+    (outcome.httpStatus === 400 && /model armor|prompt injection|blocked/i.test(outcome.errorMessage ?? ''))
+  ) {
+    return {
+      kind: 'model_armor_blocked',
+      label: 'Model Armor Blocked',
+      tone: 'blocked',
+      stage: 'armor',
+      blocked: true,
+      errorCode: code || 'MODEL_ARMOR_BLOCKED',
+    };
+  }
+  if (outcome.httpStatus === 401 || outcome.httpStatus === 403) {
+    return {
+      kind: 'denied',
+      label: 'Denied',
+      tone: 'alert',
+      stage: 'auth',
+      blocked: true,
+      errorCode: code || `HTTP_${outcome.httpStatus}`,
+    };
+  }
+  if (outcome.budgetAction === 'BLOCK' || outcome.httpStatus === 429) {
+    return {
+      kind: 'budget_blocked',
+      label: 'Budget Blocked',
+      tone: 'blocked',
+      stage: 'budget',
+      blocked: true,
+      errorCode: code || 'BUDGET_EXHAUSTED',
+    };
+  }
+  if (outcome.httpStatus >= 500) {
+    return {
+      kind: 'provider_error',
+      label: 'Provider Error',
+      tone: 'blocked',
+      stage: 'model',
+      blocked: true,
+      errorCode: code || `HTTP_${outcome.httpStatus}`,
+    };
+  }
+  if (outcome.wasDowngraded || outcome.budgetAction === 'DOWNGRADE') {
+    return {
+      kind: 'downgraded',
+      label: 'Downgraded',
+      tone: 'downgraded',
+      stage: 'budget',
+      blocked: false,
+      errorCode: code,
+    };
+  }
+  if (outcome.modelArmorVerdict === 'MASKED') {
+    return {
+      kind: 'masked',
+      label: 'Masked',
+      tone: 'alert',
+      stage: 'armor',
+      blocked: false,
+      errorCode: code,
+    };
+  }
+  return {
+    kind: 'allowed',
+    label: 'Allowed',
+    tone: 'healthy',
+    stage: 'model',
+    blocked: false,
+    errorCode: code,
+  };
+}
+
+/** True strictly when a budget limit stopped the request (not tool/MCP/Model Armor blocks). */
+export const wasStopped = (o: TestOutcome) => classifyTestOutcome(o).kind === 'budget_blocked';
+
+/** Computes the 5-stage horizontal enforcement pipeline for a completed test outcome. */
+export function buildEnforcementPipeline(outcome: TestOutcome): PipelineStage[] {
+  const cls = classifyTestOutcome(outcome);
+  const armorMasked = outcome.modelArmorVerdict === 'MASKED';
+  const armorBlocked = cls.kind === 'model_armor_blocked';
+  const hasArmorSpan = (outcome.spans ?? []).some((s) => s.name.includes('armor'));
+
+  if (cls.kind === 'denied') {
+    return [
+      { id: 'auth', label: 'Auth', state: 'blocked', detail: 'Denied' },
+      { id: 'armor', label: 'Model Armor', state: 'skipped', detail: 'Skipped' },
+      { id: 'tools', label: 'Tools & Caps', state: 'skipped', detail: 'Skipped' },
+      { id: 'budget', label: '5-Scope Budget', state: 'skipped', detail: 'Skipped' },
+      { id: 'model', label: 'Model', state: 'skipped', detail: 'Not called' },
+    ];
+  }
+
+  if (armorBlocked) {
+    return [
+      { id: 'auth', label: 'Auth', state: 'passed', detail: 'Verified' },
+      { id: 'armor', label: 'Model Armor', state: 'blocked', detail: 'Blocked' },
+      { id: 'tools', label: 'Tools & Caps', state: 'skipped', detail: 'Skipped' },
+      { id: 'budget', label: '5-Scope Budget', state: 'skipped', detail: 'Skipped' },
+      { id: 'model', label: 'Model', state: 'skipped', detail: 'Not called' },
+    ];
+  }
+
+  if (cls.kind === 'tool_blocked' || cls.kind === 'mcp_blocked' || cls.kind === 'cap_exceeded') {
+    return [
+      { id: 'auth', label: 'Auth', state: 'passed', detail: 'Verified' },
+      {
+        id: 'armor',
+        label: 'Model Armor',
+        state: armorMasked ? 'masked' : hasArmorSpan ? 'passed' : 'skipped',
+        detail: armorMasked ? 'Masked' : hasArmorSpan ? 'Passed' : 'Not reached',
+      },
+      {
+        id: 'tools',
+        label: 'Tools & Caps',
+        state: 'blocked',
+        detail:
+          cls.kind === 'mcp_blocked'
+            ? 'MCP blocked'
+            : cls.kind === 'tool_blocked'
+              ? 'Tool blocked'
+              : 'Cap exceeded',
+      },
+      { id: 'budget', label: '5-Scope Budget', state: 'skipped', detail: 'Skipped' },
+      { id: 'model', label: 'Model', state: 'skipped', detail: 'Not called' },
+    ];
+  }
+
+  if (cls.kind === 'budget_blocked') {
+    return [
+      { id: 'auth', label: 'Auth', state: 'passed', detail: 'Verified' },
+      {
+        id: 'armor',
+        label: 'Model Armor',
+        state: armorMasked ? 'masked' : hasArmorSpan ? 'passed' : 'skipped',
+        detail: armorMasked ? 'Masked' : hasArmorSpan ? 'Passed' : 'Not reached',
+      },
+      { id: 'tools', label: 'Tools & Caps', state: 'passed', detail: 'Passed' },
+      { id: 'budget', label: '5-Scope Budget', state: 'blocked', detail: 'Cap reached' },
+      { id: 'model', label: 'Model', state: 'skipped', detail: 'Not called' },
+    ];
+  }
+
+  return [
+    { id: 'auth', label: 'Auth', state: 'passed', detail: 'Verified' },
+    {
+      id: 'armor',
+      label: 'Model Armor',
+      state: armorMasked ? 'masked' : 'passed',
+      detail: armorMasked ? 'Masked' : 'Passed',
+    },
+    { id: 'tools', label: 'Tools & Caps', state: 'passed', detail: 'Passed' },
+    {
+      id: 'budget',
+      label: '5-Scope Budget',
+      state: outcome.wasDowngraded || outcome.budgetAction === 'DOWNGRADE' ? 'downgraded' : 'passed',
+      detail: outcome.wasDowngraded || outcome.budgetAction === 'DOWNGRADE' ? 'Downgraded' : 'Allowed',
+    },
+    {
+      id: 'model',
+      label: 'Model',
+      state: cls.kind === 'provider_error' ? 'blocked' : 'passed',
+      detail: cls.kind === 'provider_error' ? `HTTP ${outcome.httpStatus}` : 'Served',
+    },
+  ];
+}
+
+function EnforcementPipelineBar({ outcome }: { outcome: TestOutcome }) {
+  const stages = buildEnforcementPipeline(outcome);
+
+  const stageStyles: Record<PipelineStageState, { box: string; icon: typeof CheckCircle2; iconClass: string }> = {
+    passed: {
+      box: 'border-line bg-paper/70 text-ink',
+      icon: CheckCircle2,
+      iconClass: 'text-good',
+    },
+    masked: {
+      box: 'border-warn-fill/50 bg-warn-soft/70 text-warn',
+      icon: AlertTriangle,
+      iconClass: 'text-warn',
+    },
+    downgraded: {
+      box: 'border-hot-fill/50 bg-hot-soft/70 text-hot',
+      icon: AlertTriangle,
+      iconClass: 'text-hot',
+    },
+    blocked: {
+      box: 'border-status-blocked-border bg-bad-soft/80 text-bad',
+      icon: OctagonX,
+      iconClass: 'text-bad',
+    },
+    skipped: {
+      box: 'border-dashed border-line bg-card/50 text-muted',
+      icon: MinusCircle,
+      iconClass: 'text-muted',
+    },
+  };
+
+  return (
+    <div
+      data-testid="sim-enforcement-pipeline"
+      className="mb-3.5"
+      aria-label="Gateway enforcement pipeline"
+    >
+      <ol className="flex flex-wrap items-center gap-1.5">
+        {stages.map((stage, idx) => {
+          const style = stageStyles[stage.state];
+          const Icon = style.icon;
+          return (
+            <li key={stage.id} className="flex items-center gap-1">
+              <div
+                data-testid={`pipeline-stage-${stage.id}`}
+                data-stage-state={stage.state}
+                className={cn(
+                  'flex items-center gap-1.5 rounded-lg border px-2 py-1 transition-colors',
+                  style.box,
+                )}
+              >
+                <Icon className={cn('size-3.5 shrink-0', style.iconClass)} strokeWidth={2} aria-hidden="true" />
+                <div className="leading-tight">
+                  <span className="block text-caption font-semibold">{stage.label}</span>
+                  <span className="block text-caption opacity-80">{stage.detail}</span>
+                </div>
+              </div>
+              {idx < stages.length - 1 ? (
+                <ArrowRight className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+              ) : null}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
 
 /** What each kind of token cost. Null when the parts do not add up to what was charged. */
 function costParts(o: TestOutcome, models: readonly ModelCatalogEntry[]) {
@@ -50,7 +398,7 @@ function Figure({ label, value, children }: { label: string; value: ReactNode; c
   );
 }
 
-/** The answer, what it cost, and how fast it was. */
+/** The answer, enforcement pipeline, what it cost, and how fast it was. */
 export function ResultCard({
   test,
   person,
@@ -75,16 +423,25 @@ export function ResultCard({
     return (
       <Card span={7} wide icon={MessageSquareText} title="Model response" testId="model-test-result-card">
         <div data-testid="sim-stream-output" className="grid flex-1 place-content-center">
-          <EmptyArt scene="chart" title="No test yet" />
+          <EmptyArt
+            scene="shield"
+            title="No test yet"
+            detail="Run the 4-point check above or send a custom prompt to inspect policy enforcement."
+          />
         </div>
       </Card>
     );
   }
 
-  const stopped = outcome ? wasStopped(outcome) : false;
+  const cls = outcome ? classifyTestOutcome(outcome) : null;
+  const budgetStopped = cls?.kind === 'budget_blocked';
   const parts = outcome ? costParts(outcome, models) : null;
   const written = outcome ? outcome.usage.outputTokens + outcome.usage.thinkingTokens : 0;
-  const perSecond = outcome && outcome.latencyMs > 0 && written > 0 && isLiveGateway ? Math.round((1000 * written) / outcome.latencyMs) : null;
+  const perSecond =
+    outcome && outcome.latencyMs > 0 && written > 0 && isLiveGateway
+      ? Math.round((1000 * written) / outcome.latencyMs)
+      : null;
+
   const budgetOf: Record<EnforcementScope, string> = {
     user_daily: `${person.user.displayName}, today`,
     user_monthly: `${person.user.displayName}, this month`,
@@ -92,12 +449,17 @@ export function ResultCard({
     bu_monthly: person.bu.name,
     org_monthly: person.org.name,
   };
-  const charged = budgetOf[outcome?.triggeredScope ?? 'user_monthly'];
-  const banner = !outcome
+  const validScope =
+    outcome?.triggeredScope && outcome.triggeredScope in budgetOf
+      ? outcome.triggeredScope
+      : 'user_monthly';
+  const charged = budgetOf[validScope];
+
+  const banner = !outcome || !cls
     ? undefined
-    : stopped
+    : cls.blocked
       ? 'sim-block-banner'
-      : outcome.wasDowngraded
+      : cls.kind === 'downgraded'
         ? 'sim-downgrade-banner'
         : outcome.httpStatus >= 400
           ? 'sim-error-banner'
@@ -115,6 +477,19 @@ export function ResultCard({
     );
   }
 
+  const blockedHeadline =
+    cls?.kind === 'model_armor_blocked'
+      ? 'Blocked by Model Armor prompt protection.'
+      : cls?.kind === 'mcp_blocked'
+        ? 'Blocked by MCP server policy.'
+        : cls?.kind === 'tool_blocked'
+          ? 'Blocked by tool governance rule.'
+          : cls?.kind === 'cap_exceeded'
+            ? 'Blocked by single-request safety cap.'
+            : cls?.kind === 'budget_blocked'
+              ? `Blocked: ${charged} budget cap reached.`
+              : null;
+
   return (
     <Card
       span={7}
@@ -129,11 +504,19 @@ export function ResultCard({
       }
       finding={parts ? describeTestCost(parts.map((p) => ({ label: p.label, usd: p.value }))) : null}
       action={
-        outcome ? (
+        outcome && cls ? (
           <span className="flex items-center gap-3">
-            <BudgetDecisionTag decision={outcome.budgetAction} httpStatus={outcome.httpStatus} />
+            <span data-testid="sim-outcome-tag">
+              <StatusTag label={cls.label} tone={cls.tone} />
+            </span>
             {outcome.traceId ? (
-              <button type="button" id="sim-inspect-trace-btn" data-testid="sim-inspect-trace-btn" onClick={() => onTrace(outcome)} className={linkClass}>
+              <button
+                type="button"
+                id="sim-inspect-trace-btn"
+                data-testid="sim-inspect-trace-btn"
+                onClick={() => onTrace(outcome)}
+                className={linkClass}
+              >
                 Inspect trace
               </button>
             ) : null}
@@ -143,17 +526,21 @@ export function ResultCard({
       testId="model-test-result-card"
     >
       <div data-testid={banner} className="flex flex-1 flex-col">
+        {outcome ? <EnforcementPipelineBar outcome={outcome} /> : null}
+
         <div
           data-testid="sim-stream-output"
           aria-live="polite"
-          className="max-h-[320px] min-h-[120px] flex-1 overflow-y-auto rounded-xl border border-line bg-paper p-4 text-body leading-relaxed whitespace-pre-wrap text-ink"
+          className="max-h-[300px] min-h-[112px] flex-1 overflow-y-auto rounded-xl border border-line bg-paper p-4 text-body leading-relaxed whitespace-pre-wrap text-ink"
         >
           {answer ? (
             answer
-          ) : outcome && stopped ? (
+          ) : outcome && blockedHeadline ? (
             <>
-              <span className="font-semibold text-bad">Blocked: {charged} budget cap reached.</span>
-              {outcome.errorMessage ? <span className="mt-2 block text-small text-muted">{outcome.errorMessage}</span> : null}
+              <span className="font-semibold text-bad">{blockedHeadline}</span>
+              {outcome.errorMessage ? (
+                <span className="mt-2 block text-small text-muted">{outcome.errorMessage}</span>
+              ) : null}
             </>
           ) : outcome?.errorMessage ? (
             <span className="text-bad">{outcome.errorMessage}</span>
@@ -206,15 +593,30 @@ export function ResultCard({
           </div>
         ) : null}
 
-        {outcome ? (
+        {outcome && cls ? (
           <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line pt-3 text-small">
             <span className="text-muted">
-              {stopped ? 'Blocked by' : 'Charged to'} <span className="font-medium text-ink">{charged}</span>
+              {cls.blocked ? 'Stopped at' : 'Charged to'}{' '}
+              <span className="font-medium text-ink">
+                {budgetStopped
+                  ? charged
+                  : cls.kind === 'model_armor_blocked'
+                    ? 'Model Armor'
+                    : cls.kind === 'mcp_blocked' || cls.kind === 'tool_blocked' || cls.kind === 'cap_exceeded'
+                      ? 'Tools & Caps'
+                      : charged}
+              </span>
             </span>
-            {stopped ? (
+            {budgetStopped ? (
               <>
                 {can.canIssueEmergencyTopUp && !isAuditor ? (
-                  <button type="button" id="sim-emergency-topup-btn" data-testid="sim-emergency-topup-btn" onClick={grant} className="ledger-btn-secondary">
+                  <button
+                    type="button"
+                    id="sim-emergency-topup-btn"
+                    data-testid="sim-emergency-topup-btn"
+                    onClick={grant}
+                    className="ledger-btn-secondary"
+                  >
                     Grant budget top-up
                   </button>
                 ) : null}
@@ -225,13 +627,26 @@ export function ResultCard({
                 ) : null}
               </>
             ) : null}
-            {can.canViewSocPromptAudit && (outcome.modelArmorVerdict === 'MASKED' || outcome.modelArmorVerdict === 'BLOCKED') ? (
+            {(cls.kind === 'tool_blocked' || cls.kind === 'mcp_blocked' || cls.kind === 'cap_exceeded') &&
+            !isAuditor ? (
+              <Link to={{ page: 'guardrails', view: 'tools' }} className={linkClass}>
+                Review Tools &amp; rate limits
+              </Link>
+            ) : null}
+            {can.canViewSocPromptAudit &&
+            (outcome.modelArmorVerdict === 'MASKED' || outcome.modelArmorVerdict === 'BLOCKED') ? (
               <Link to={{ page: 'audit', view: 'security' }} className={linkClass}>
                 View in Security findings
               </Link>
             ) : null}
             {headers.length > 0 ? (
-              <button type="button" id="sim-toggle-headers" aria-expanded={showHeaders} onClick={() => setShowHeaders((v) => !v)} className={`ml-auto ${linkClass}`}>
+              <button
+                type="button"
+                id="sim-toggle-headers"
+                aria-expanded={showHeaders}
+                onClick={() => setShowHeaders((v) => !v)}
+                className={`ml-auto ${linkClass}`}
+              >
                 {showHeaders ? 'Hide headers' : `Show ${pluralize(headers.length, 'header')}`}
               </button>
             ) : null}

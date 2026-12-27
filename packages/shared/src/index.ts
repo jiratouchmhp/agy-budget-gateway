@@ -56,6 +56,7 @@ export {
 } from './pricing.js';
 export * from './schemas.js';
 export * from './modelEffort.js';
+export * from './modelSort.js';
 export * from './modelVisibility.js';
 export * from './finopsEngine.js';
 export * from './toolAnalyticsEngine.js';

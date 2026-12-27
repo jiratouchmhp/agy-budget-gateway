@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { ServiceAccount } from '@agy/shared';
-import { createServiceAccount, updateServiceAccount } from '../../api/client';
+import type { ModelCatalogEntry, ServiceAccount } from '@agy/shared';
+import { Check, Search } from 'lucide-react';
+import { createServiceAccount, getModels, updateServiceAccount } from '../../api/client';
 import { useSession } from '../../session';
+import { cn } from '../../utils/cn';
 import { formatDisplayCurrency } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
+import { Chip } from '../ui/Chip';
 import { SearchableSelect } from '../ui/SearchableSelect';
 
 const WIF_ISSUER_PRESETS = [
@@ -67,20 +70,49 @@ export function WorkloadDrawer({
   open: boolean;
   editing?: ServiceAccount | null;
   onClose: () => void;
-  onCreated: () => void;
+  onCreated: (saved: ServiceAccount, isNew: boolean) => void;
 }) {
   const { pushToast } = useToast();
   const teamOptions = useTeamOptions();
   const isEditing = Boolean(editing);
+
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [selectedTeamId, setSelectedTeamId] = useState('');
   const [wifIssuer, setWifIssuer] = useState<string>(WIF_ISSUER_PRESETS[0].issuer);
   const [wifSubjectPattern, setWifSubjectPattern] = useState('');
+  const [wifAudience, setWifAudience] = useState('');
   const [allowedCidrsRaw, setAllowedCidrsRaw] = useState('');
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('100');
+
+  const [restrictModels, setRestrictModels] = useState(false);
+  const [selectedModelIds, setSelectedModelIds] = useState<string[]>([]);
+  const [modelSearch, setModelSearch] = useState('');
+  const [models, setModels] = useState<ModelCatalogEntry[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setLoadingModels(true);
+    getModels()
+      .then((list) => {
+        if (!active) return;
+        setModels(list.filter((m) => m.lifecycleStatus !== 'draft' && m.enabled !== false));
+      })
+      .catch(() => {
+        if (active) setModels([]);
+      })
+      .finally(() => {
+        if (active) setLoadingModels(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -90,19 +122,41 @@ export function WorkloadDrawer({
       setSelectedTeamId(editing.teamId);
       setWifIssuer(editing.wifIssuer);
       setWifSubjectPattern(editing.wifSubjectPattern);
+      setWifAudience(editing.wifAudience ?? '');
       setAllowedCidrsRaw(editing.allowedCidrs.join(', '));
       setMonthlyUsdLimit(String(editing.monthlyUsdLimit));
+      const initialModels = editing.allowedModelIds ?? [];
+      setRestrictModels(initialModels.length > 0);
+      setSelectedModelIds(initialModels);
     } else {
       setName('');
       setDescription('');
       setSelectedTeamId(teamOptions[0]?.teamId ?? '');
       setWifIssuer(WIF_ISSUER_PRESETS[0].issuer);
       setWifSubjectPattern('');
+      setWifAudience('');
       setAllowedCidrsRaw('');
       setMonthlyUsdLimit('100');
+      setRestrictModels(false);
+      setSelectedModelIds([]);
     }
+    setModelSearch('');
     setFormError(null);
   }, [open, editing, teamOptions]);
+
+  const filteredModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter((m) =>
+      `${m.displayName} ${m.modelId} ${m.provider}`.toLowerCase().includes(q),
+    );
+  }, [models, modelSearch]);
+
+  function toggleModel(modelId: string) {
+    setSelectedModelIds((prev) =>
+      prev.includes(modelId) ? prev.filter((id) => id !== modelId) : [...prev, modelId],
+    );
+  }
 
   async function handleCreateSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -122,22 +176,30 @@ export function WorkloadDrawer({
       setFormError('Monthly budget cap must be zero or greater.');
       return;
     }
+    if (restrictModels && selectedModelIds.length === 0) {
+      setFormError('Select at least one allowed model, or switch to allow all enabled models.');
+      return;
+    }
     const cidrs = allowedCidrsRaw
       .split(/[,\n\s]+/)
       .map((c) => c.trim())
       .filter(Boolean);
+    const audienceValue = wifAudience.trim() || null;
+    const allowedModelIds = restrictModels ? selectedModelIds : null;
 
     setCreating(true);
     try {
       if (editing) {
-        await updateServiceAccount(editing.saId, {
+        const saved = await updateServiceAccount(editing.saId, {
           name: trimmedName,
           description: description.trim() || null,
           buId: targetTeam.buId,
           teamId: targetTeam.teamId,
           wifIssuer: wifIssuer.trim(),
           wifSubjectPattern: wifSubjectPattern.trim(),
+          wifAudience: audienceValue,
           allowedCidrs: cidrs,
+          allowedModelIds,
           monthlyUsdLimit: parsedLimit,
         });
         onClose();
@@ -146,8 +208,9 @@ export function WorkloadDrawer({
           title: `Saved workload "${trimmedName}"`,
           description: `Assigned to ${targetTeam.teamName} with a ${formatDisplayCurrency(parsedLimit)} monthly cap.`,
         });
+        onCreated(saved, false);
       } else {
-        await createServiceAccount({
+        const saved = await createServiceAccount({
           name: trimmedName,
           description: description.trim() || null,
           orgId: targetTeam.orgId,
@@ -155,7 +218,9 @@ export function WorkloadDrawer({
           teamId: targetTeam.teamId,
           wifIssuer: wifIssuer.trim(),
           wifSubjectPattern: wifSubjectPattern.trim(),
+          wifAudience: audienceValue,
           allowedCidrs: cidrs,
+          allowedModelIds,
           monthlyUsdLimit: parsedLimit,
         });
         onClose();
@@ -164,8 +229,8 @@ export function WorkloadDrawer({
           title: `Added workload "${trimmedName}"`,
           description: `Assigned to ${targetTeam.teamName} with a ${formatDisplayCurrency(parsedLimit)} monthly cap.`,
         });
+        onCreated(saved, true);
       }
-      onCreated();
     } catch (err) {
       setFormError(
         err instanceof Error
@@ -180,6 +245,10 @@ export function WorkloadDrawer({
   }
 
   const activePreset = WIF_ISSUER_PRESETS.find((p) => p.issuer === wifIssuer.trim());
+  const defaultAudienceHint =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://console.example.com';
   const teamSelectOptions = useMemo(
     () =>
       teamOptions.map((tm) => ({
@@ -313,11 +382,12 @@ export function WorkloadDrawer({
                   type="button"
                   data-testid={`wi-preset-${preset.id}`}
                   onClick={() => setWifIssuer(preset.issuer)}
-                  className={`min-h-10 rounded-lg border px-2.5 py-1 text-caption sm:min-h-7 font-medium transition-colors ${
+                  className={cn(
+                    'min-h-10 rounded-lg border px-2.5 py-1 text-caption font-medium transition-colors sm:min-h-7',
                     wifIssuer.trim() === preset.issuer
                       ? 'border-plot bg-accent-subtle text-plot'
-                      : 'border-line bg-card text-mid hover:border-plot hover:text-plot'
-                  }`}
+                      : 'border-line bg-card text-mid hover:border-plot hover:text-plot',
+                  )}
                 >
                   {preset.label}
                 </button>
@@ -354,6 +424,140 @@ export function WorkloadDrawer({
               Exact subject claim or wildcard (*) pattern matched on authentication.
             </p>
           </div>
+
+          <div>
+            <label htmlFor="wi-audience" className="ledger-label">
+              Expected OIDC audience (optional)
+            </label>
+            <input
+              id="wi-audience"
+              data-testid="wi-audience"
+              type="text"
+              maxLength={256}
+              placeholder={defaultAudienceHint}
+              value={wifAudience}
+              onChange={(e) => setWifAudience(e.target.value)}
+              className="ledger-input font-code"
+            />
+            <p className="ledger-hint">
+              Leave blank to validate tokens against this console URL.
+            </p>
+          </div>
+        </div>
+
+        <div className="space-y-2.5 border-t border-line pt-4" data-testid="wi-allowed-models-section">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="ledger-label mb-0">Allowed models</span>
+            <div className="inline-flex rounded-lg border border-line bg-paper p-0.5 text-caption">
+              <button
+                type="button"
+                data-testid="wi-models-mode-all"
+                onClick={() => setRestrictModels(false)}
+                className={cn(
+                  'rounded-md px-2.5 py-1 font-medium transition-colors',
+                  !restrictModels ? 'bg-card text-ink shadow-ledger' : 'text-mid hover:text-ink',
+                )}
+              >
+                All enabled
+              </button>
+              <button
+                type="button"
+                data-testid="wi-models-mode-restrict"
+                onClick={() => setRestrictModels(true)}
+                className={cn(
+                  'rounded-md px-2.5 py-1 font-medium transition-colors',
+                  restrictModels ? 'bg-card text-ink shadow-ledger' : 'text-mid hover:text-ink',
+                )}
+              >
+                Restrict ({selectedModelIds.length})
+              </button>
+            </div>
+          </div>
+
+          {!restrictModels ? (
+            <p className="text-caption text-mid">
+              This workload can call any enabled, non-draft model permitted for its team.
+            </p>
+          ) : (
+            <div className="space-y-2 rounded-xl border border-line bg-paper p-3">
+              {models.length > 6 ? (
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    aria-label="Filter models"
+                    placeholder="Filter enabled models…"
+                    value={modelSearch}
+                    onChange={(e) => setModelSearch(e.target.value)}
+                    className="preline-search-soft h-8 w-full pl-8 pr-3 text-small"
+                  />
+                </div>
+              ) : null}
+
+              {loadingModels ? (
+                <p className="py-2 text-caption text-muted">Loading enabled models…</p>
+              ) : filteredModels.length === 0 ? (
+                <p className="py-2 text-caption text-muted">No matching enabled models found.</p>
+              ) : (
+                <ul className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
+                  {filteredModels.map((m) => {
+                    const checked = selectedModelIds.includes(m.modelId);
+                    return (
+                      <li key={m.modelId}>
+                        <label
+                          className={cn(
+                            'flex cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-small transition-colors',
+                            checked
+                              ? 'border-plot/50 bg-accent-subtle/50 text-ink'
+                              : 'border-transparent bg-card text-ink hover:bg-well',
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`wi-model-checkbox-${m.modelId}`}
+                            checked={checked}
+                            onChange={() => toggleModel(m.modelId)}
+                            className="sr-only"
+                          />
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              'grid size-4 shrink-0 place-items-center rounded border',
+                              checked
+                                ? 'border-plot bg-plot text-white'
+                                : 'border-line-strong bg-card',
+                            )}
+                          >
+                            {checked ? <Check className="size-3" strokeWidth={2.5} /> : null}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate font-medium">
+                            {m.displayName}
+                          </span>
+                          <span className="shrink-0 font-code text-caption text-muted">
+                            {m.modelId}
+                          </span>
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              {selectedModelIds.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-line pt-2">
+                  {selectedModelIds.map((id) => (
+                    <Chip key={id} tone="blue" className="font-code">
+                      {id}
+                    </Chip>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          )}
         </div>
 
         <div>

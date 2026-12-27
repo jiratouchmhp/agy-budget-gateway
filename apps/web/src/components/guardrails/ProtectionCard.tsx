@@ -1,10 +1,22 @@
-import type { ModelArmorMode } from '@agy/shared';
-import { EyeOff, Eye, ShieldCheck, ShieldOff, type LucideIcon } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type {
+  ModelArmorMode,
+  ModelArmorTemplateInspectionResponse,
+} from '@agy/shared';
+import {
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  ShieldOff,
+  type LucideIcon,
+} from 'lucide-react';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { useToast } from '../ToastProvider';
 import { Card } from '../ui/Card';
 import { Chip, IconTile } from '../ui/Chip';
+import { linkClass } from '../ui/Page';
 import { SaveBar } from './SettingRow';
 import { useConfirm } from './useConfirm';
 import { saveSettings, useDraft, useSave, type GuardrailCardProps } from './useGuardrailSettings';
@@ -15,6 +27,13 @@ const MODES: ReadonlyArray<{ id: ModelArmorMode; icon: LucideIcon; label: string
   { id: 'disabled', icon: ShieldOff, label: 'Off', effect: 'Disabled' },
 ];
 
+export interface ProtectionCardProps extends GuardrailCardProps {
+  span?: 4 | 12;
+  templateInspection?: ModelArmorTemplateInspectionResponse | null;
+  templateLoading?: boolean;
+  onRefreshTemplate?: (templateId?: string) => void;
+}
+
 /** Screening of prompts before they reach a model. */
 export function ProtectionCard({
   settings,
@@ -22,7 +41,10 @@ export function ProtectionCard({
   onSaved,
   onStale,
   span = 4,
-}: GuardrailCardProps & { span?: 4 | 12 }) {
+  templateInspection = null,
+  templateLoading = false,
+  onRefreshTemplate,
+}: ProtectionCardProps) {
   const { refresh } = useSession();
   const { pushToast } = useToast();
   const { ask, dialog } = useConfirm();
@@ -32,6 +54,25 @@ export function ProtectionCard({
     canEdit,
   );
   const on = settings.modelArmorMode !== 'disabled';
+  const availableTemplates = templateInspection?.availableTemplates ?? [];
+  const hasPickerOptions = availableTemplates.length > 0;
+  const [useCustomPath, setUseCustomPath] = useState(false);
+
+  // Automatically default to custom input only if the user explicitly toggled it or there are no project templates.
+  useEffect(() => {
+    if (!hasPickerOptions) {
+      setUseCustomPath(false);
+    }
+  }, [hasPickerOptions]);
+
+  const matchedTemplate = availableTemplates.find(
+    (opt) =>
+      opt.resourceName === draft.modelArmorTemplateId ||
+      opt.templateId === draft.modelArmorTemplateId,
+  );
+  const pickerValue = matchedTemplate
+    ? (matchedTemplate.resourceName ?? matchedTemplate.templateId)
+    : draft.modelArmorTemplateId;
 
   function choose(mode: ModelArmorMode) {
     if (mode !== 'disabled' || draft.modelArmorMode === 'disabled') return set({ modelArmorMode: mode });
@@ -47,16 +88,39 @@ export function ProtectionCard({
   function save() {
     const modelArmorTemplateId = draft.modelArmorTemplateId.trim();
     if (draft.modelArmorMode !== 'disabled' && !modelArmorTemplateId) {
-      return pushToast({ variant: 'error', title: 'Enter a Model Armor template' });
+      return pushToast({ variant: 'error', title: 'Select or enter a Model Armor template' });
     }
     void run(async () => {
       const next = await saveSettings(settings, { modelArmorMode: draft.modelArmorMode, modelArmorTemplateId });
       onSaved(next);
+      onRefreshTemplate?.(next.modelArmorTemplateId);
       await refresh();
       const mode = MODES.find((m) => m.id === next.modelArmorMode)!;
       return { title: 'Prompt protection saved', description: `${mode.label}: ${mode.effect.toLowerCase()}.` };
     }, 'Could not save prompt protection');
   }
+
+  const reachabilityChip = !on ? (
+    <Chip tone="bad">Off</Chip>
+  ) : templateLoading && !templateInspection ? (
+    <Chip tone="plain">Checking…</Chip>
+  ) : templateInspection?.status === 'live' ? (
+    <Chip tone="good" icon={CheckCircle2}>
+      {[
+        'Reachable',
+        templateInspection.location,
+        templateInspection.latencyMs !== null ? `${templateInspection.latencyMs}ms` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')}
+    </Chip>
+  ) : templateInspection?.status === 'local_dev' ? (
+    <Chip tone="plain">Local mode</Chip>
+  ) : templateInspection?.status === 'needs_access' ? (
+    <Chip tone="warn">Access needed</Chip>
+  ) : templateInspection?.status === 'unconfigured' ? (
+    <Chip tone="warn">Not configured</Chip>
+  ) : null;
 
   return (
     <Card
@@ -68,6 +132,7 @@ export function ProtectionCard({
       finding={on ? null : '**Disabled.** Prompts are not screened.'}
       info="Google Cloud Model Armor screens every prompt for prompt injection and sensitive data before it reaches a model. The template defines which categories are detected."
       testId="prompt-protection-card"
+      action={reachabilityChip ? <span data-testid="armor-reachability-chip">{reachabilityChip}</span> : null}
     >
       <div role={canEdit ? 'radiogroup' : undefined} aria-label="Prompt protection" className="space-y-2">
         {MODES.filter((m) => canEdit || m.id === settings.modelArmorMode).map((m) => {
@@ -111,20 +176,62 @@ export function ProtectionCard({
           );
         })}
       </div>
+
       <div className="mt-3.5">
         {canEdit ? (
           <>
-            <label htmlFor="ops-armor-template" className="ledger-label">
-              Model Armor template
-            </label>
-            <input
-              id="ops-armor-template"
-              type="text"
-              value={draft.modelArmorTemplateId}
-              onChange={(e) => set({ modelArmorTemplateId: e.target.value })}
-              placeholder="projects/my-project/locations/asia-southeast1/templates/default"
-              className="ledger-input font-code"
-            />
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label htmlFor="ops-armor-template" className="ledger-label mb-0">
+                Model Armor template
+              </label>
+              {hasPickerOptions ? (
+                <button
+                  type="button"
+                  data-testid="toggle-custom-armor-path"
+                  onClick={() => setUseCustomPath((v) => !v)}
+                  className={cn(linkClass, 'text-caption')}
+                >
+                  {useCustomPath ? 'Pick from project templates' : 'Custom resource path'}
+                </button>
+              ) : null}
+            </div>
+
+            {hasPickerOptions && !useCustomPath ? (
+              <select
+                id="ops-armor-template"
+                data-testid="ops-armor-template-select"
+                value={pickerValue}
+                onChange={(e) => set({ modelArmorTemplateId: e.target.value })}
+                className="ledger-input font-code"
+              >
+                {!matchedTemplate && draft.modelArmorTemplateId.trim() ? (
+                  <option value={draft.modelArmorTemplateId}>
+                    Current: {draft.modelArmorTemplateId}
+                  </option>
+                ) : null}
+                {!draft.modelArmorTemplateId.trim() ? (
+                  <option value="">Select a Model Armor template…</option>
+                ) : null}
+                {availableTemplates.map((tpl) => {
+                  const val = tpl.resourceName ?? tpl.templateId;
+                  return (
+                    <option key={val} value={val}>
+                      {tpl.displayName || tpl.templateId} ({tpl.location})
+                    </option>
+                  );
+                })}
+              </select>
+            ) : (
+              <input
+                id="ops-armor-template"
+                data-testid="ops-armor-template-input"
+                type="text"
+                value={draft.modelArmorTemplateId}
+                onChange={(e) => set({ modelArmorTemplateId: e.target.value })}
+                placeholder="projects/my-project/locations/asia-southeast1/templates/default"
+                className="ledger-input font-code"
+              />
+            )}
           </>
         ) : (
           <>
@@ -133,6 +240,7 @@ export function ProtectionCard({
           </>
         )}
       </div>
+
       <SaveBar dirty={canEdit && dirty} saving={saving} label="Save protection" onSave={save} onDiscard={discard} />
       {dialog}
     </Card>

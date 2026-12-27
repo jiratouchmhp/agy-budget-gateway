@@ -3,7 +3,6 @@ import type { ChargebackReportResponse, FinOpsDigestPayload } from '@agy/shared'
 import { ChevronDown, MessageSquareText, Send, Sheet } from 'lucide-react';
 import { sendFinOpsDigest } from '../../api/client';
 import { Link } from '../../router';
-import { canOpenPage } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { formatUsdSubtitle } from '../../utils/format';
@@ -37,7 +36,7 @@ export function SummaryMessageCard({
   /** The month is over, so its spend is final. */
   finished: boolean;
 }) {
-  const { access } = useSession();
+  const { can, role } = useSession();
   const { pushToast } = useToast();
   const [channel, setChannel] = useState<Channel>('all');
   const [sending, setSending] = useState(false);
@@ -77,10 +76,14 @@ export function SummaryMessageCard({
       action={
         <span className="flex flex-wrap items-center gap-2">
           {!digest ? null : !ready ? (
-            canOpenPage('settings', access) ? (
+            can.canManageSettingsAndGuardrails ? (
               <Link to={{ page: 'settings', view: 'notifications' }} className="ledger-btn-secondary ledger-btn-sm">
                 Configure Slack or Teams
               </Link>
+            ) : role === 'bu_admin' ? (
+              <span className="text-caption text-muted">
+                Ask an organization admin to configure Slack or Teams webhooks.
+              </span>
             ) : null
           ) : maySend ? (
             <>

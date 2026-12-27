@@ -24,6 +24,7 @@ import { ConnectionsCard, KeyWarningsCard } from '../../health/ConnectionCards';
 import { RequestPathCard } from '../../health/RequestPathCard';
 import { HoursCard, ResultsCard } from '../../health/TrafficCards';
 import { PartnerFederationTab } from '../../identity/PartnerFederationTab';
+import { SettingsDataView } from '../SettingsDataView';
 import { SettingsGeneralView } from '../SettingsGeneralView';
 import { SettingsNotificationsView } from '../SettingsNotificationsView';
 import {
@@ -542,7 +543,7 @@ describe('Admin & Setup Wizard IA alignment', () => {
     expect(hoursHtml).toContain('Requests by day');
   });
 
-  it('merges SettingsWorkstationsView, cleans SettingsGeneralView & SettingsNotificationsView, and updates Setup Wizard copy', () => {
+  it('merges SettingsWorkstationsView into 4 cards, streamlines SettingsGeneralView, SettingsNotificationsView & SettingsDataView, and enforces SettingsPage RBAC', () => {
     stubLocation('/settings/workstations');
     const webSrc = resolve(import.meta.dirname, '../../..');
     expect(existsSync(resolve(webSrc, 'components/settings/SettingsDistributionView.tsx'))).toBe(false);
@@ -550,26 +551,39 @@ describe('Admin & Setup Wizard IA alignment', () => {
     const settingsPageSrc = readFileSync(resolve(webSrc, 'pages/SettingsPage.tsx'), 'utf8');
     expect(settingsPageSrc).not.toContain('SettingsDistributionView');
     expect(settingsPageSrc).not.toContain("view === 'distribution'");
+    expect(settingsPageSrc).toContain("can.canManageSettingsAndGuardrails || (!role && capabilities.authMode === 'dev_open')");
 
-    // SettingsGeneralView: no Default budget, Alerts, or Usage & audit records cards
+    // SettingsGeneralView: 3 purposeful visual blocks (Setup & endpoints, Workspace defaults, Portability)
     const generalHtml = renderWithApp(
       createElement(SettingsGeneralView, { onImported: async () => {} }),
     );
+    expect(generalHtml).toContain('Setup readiness &amp; live endpoints');
+    expect(generalHtml).toContain('Service URLs');
+    expect(generalHtml).toContain('Workspace &amp; FinOps defaults');
     expect(generalHtml).toContain('Time and billing');
     expect(generalHtml).toContain('Currency');
     expect(generalHtml).toContain('Savings goal');
-    expect(generalHtml).toContain('Service URLs');
+    expect(generalHtml).toContain('btn-save-workspace-defaults');
+    expect(generalHtml).toContain('config-inventory-tiles');
+    expect(generalHtml).toContain('Export JSON');
     expect(generalHtml).not.toContain('settings-default-budget-card');
     expect(generalHtml).not.toContain('Default budget');
     expect(generalHtml).not.toContain('Usage &amp; audit records');
 
-    // SettingsNotificationsView: EventsCard links to /budgets/policies
-    const notifHtml = renderWithApp(createElement(SettingsNotificationsView));
+    // SettingsNotificationsView: Alert triggers at TOP + aligned inline Email/Slack/Teams + email transport guard
+    const notifHtml = renderWithApp(createElement(SettingsNotificationsView), {
+      capabilities: { emailTransport: 'none' },
+    });
     expect(notifHtml).toContain('href="/budgets/policies"');
     expect(notifHtml).toContain('Budget policies');
     expect(notifHtml).not.toContain('href="/guardrails"');
+    expect(notifHtml.indexOf('ops-alert-triggers-card')).toBeLessThan(
+      notifHtml.indexOf('ops-email-settings'),
+    );
+    expect(notifHtml).toContain('ops-email-transport-note');
+    expect(notifHtml).toMatch(/id="btn-send-test-email"[^>]*disabled/);
 
-    // SettingsWorkstationsView: merged posture + extension + broker + tokens + device rules (no dedup) + static keys + MDM
+    // SettingsWorkstationsView: 4 focused cards (Posture, Extension, Merged Token Broker & Device Policy, MDM)
     const manifest = makeManifest();
     expect(resolvePreconfiguredHost('https://portal.acme.corp')).toBe('portal.acme.corp');
     expect(evaluateWorkstationPosture(makeSettings(), manifest).passedCount).toBe(6);
@@ -580,14 +594,30 @@ describe('Admin & Setup Wizard IA alignment', () => {
     expect(wsHtml).toContain('dist-card-security-posture');
     expect(wsHtml).toContain('dist-card-ide-extension');
     expect(wsHtml).toContain('gateway-zero-exposure-broker-card');
+    expect(wsHtml).toContain('Token Broker &amp; Device Policy');
     expect(wsHtml).toContain('Access token lifetime');
     expect(wsHtml).toContain('ops-broker-refresh-ttl-card');
-    expect(wsHtml).toContain('Device and access limits');
-    expect(wsHtml).toContain('ops-workstation-auth-policy');
+    expect(wsHtml).toContain('Max devices per person');
+    expect(wsHtml).toContain('Antigravity IDE only');
     expect(wsHtml).toContain('dist-card-mdm-kits');
+    // Cleanly retired static keys -> no redundant standalone static keys card or danger zone
+    expect(wsHtml).not.toContain('ops-workstation-auth-policy');
+    expect(wsHtml).not.toContain('ops-phase1-danger-zone');
     expect(wsHtml).not.toContain('ops-min-client-version-card');
     expect(wsHtml).not.toContain('One grant per person');
     expect(wsHtml).not.toContain('toggle-require-citizen-dedup');
+
+    // Legacy static keys active -> urgent red remediation bar renders INSIDE SecurityPostureCard
+    const legacyWsHtml = renderWithApp(
+      createElement(SettingsWorkstationsView, { initialManifest: manifest }),
+      {
+        settings: makeSettings({ allowPhase1StaticKeys: true }),
+        capabilities: { allowPhase1StaticKeys: true, activePhase1KeyCount: 2 },
+      },
+    );
+    expect(legacyWsHtml).toContain('ops-phase1-danger-zone');
+    expect(legacyWsHtml).toContain('btn-revoke-phase1-keys');
+    expect(legacyWsHtml).toContain('Revoke all &amp; disable permanently');
 
     // SecurityPostureCard comes first in the top row
     expect(wsHtml.indexOf('dist-card-security-posture')).toBeLessThan(
@@ -602,6 +632,23 @@ describe('Admin & Setup Wizard IA alignment', () => {
     expect(buAdminWsHtml).toContain('mdm-kit-downloads');
     expect(buAdminWsHtml).toContain('btn-download-mdm-kit-macos');
     expect(buAdminWsHtml).toContain('My business unit');
+
+    // SettingsDataView: 3 balanced cards (Telemetry pipeline w/ Test all & folded retention + Billing w/ Test + Direct)
+    const dataHtml = renderWithApp(createElement(SettingsDataView), {
+      settings: makeSettings({
+        bqBillingExportTable: 'acme-billing.finops.gcp_billing_export_v1',
+        bqAgyVertexDirectTable: 'acme-ai.usage.request_response_logging',
+      }),
+      capabilities: { billingExportConfigured: true, deployedPromptAuditRetentionDays: 30 },
+    });
+    expect(dataHtml).toContain('ops-telemetry-pipeline-card');
+    expect(dataHtml).toContain('btn-test-all-telemetry');
+    expect(dataHtml).toContain('ops-deployed-soc-retention');
+    expect(dataHtml).toContain('href="/audit"');
+    expect(dataHtml).toContain('Audit log → Security findings');
+    expect(dataHtml).toContain('ops-billing-export-card');
+    expect(dataHtml).toContain('btn-test-billing-export');
+    expect(dataHtml).toContain('ops-direct-vertex-card');
 
     // Setup wizard copy updated
     const unitsSrc = readFileSync(resolve(webSrc, 'components/setup/UnitsAndTeams.tsx'), 'utf8');

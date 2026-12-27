@@ -290,6 +290,7 @@ function extractTraceFieldsFromHeaders(
 
 const EXPOSED_AGY_HEADERS = [
   'X-AGY-Budget-Action',
+  'X-AGY-Error-Code',
   'X-AGY-Requested-Model',
   'X-AGY-Served-Model',
   'X-AGY-Triggered-Scope',
@@ -631,6 +632,14 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' && pathname === '/api/v1/ops/health-summary') {
     return ['org_admin', 'bu_admin', 'finops_viewer', 'security_auditor'];
   }
+  // Live Model Armor Template Inspection (org_admin, bu_admin, security_auditor)
+  if ((m === 'GET' || m === 'HEAD') && pathname === '/api/v1/ops/model-armor/template') {
+    return ['org_admin', 'bu_admin', 'security_auditor'];
+  }
+  // Enrolled Device Inventory (matches canManageDevicesAndKeys; excludes finops_viewer & security_auditor)
+  if ((m === 'GET' || m === 'HEAD') && pathname === '/api/v1/broker/devices') {
+    return ['org_admin', 'bu_admin', 'team_manager'];
+  }
   // Turnkey MDM Bundle Generator (route enforces BU/Team scoping for bu_admin/team_manager)
   if (m === 'GET' && pathname.startsWith('/api/v1/ops/mdm-bundle/')) {
     return ['org_admin', 'bu_admin', 'team_manager'];
@@ -658,7 +667,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor'];
   }
   if (m === 'PATCH' && /^\/api\/v1\/analytics\/anomalies\/[^/]+$/.test(pathname)) {
-    return ['org_admin', 'bu_admin', 'security_auditor'];
+    return ['org_admin', 'bu_admin'];
   }
   // Wave 3: Scoped Programmatic Admin API Tokens (org_admin / BU-scoped bu_admin)
   if (
@@ -799,6 +808,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname === '/api/v1/ops/import-config' ||
     pathname === '/api/v1/ops/test-webhook' ||
     pathname === '/api/v1/ops/test-email' ||
+    pathname === '/api/v1/ops/test-telemetry-source' ||
     pathname === '/api/v1/ops/revoke-phase1-keys' ||
     // Covers POST/PATCH/DELETE on /api/v1/hierarchy/orgs(/:orgId) and /api/v1/hierarchy/bus(/:buId)
     pathname.startsWith('/api/v1/hierarchy/orgs') ||
@@ -821,6 +831,9 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   ) {
     return ['org_admin', 'bu_admin'];
   }
+  if (m === 'POST' && pathname === '/api/v1/hierarchy/bulk-apply-cap') {
+    return ['org_admin', 'bu_admin', 'team_manager'];
+  }
   if (
     pathname.startsWith('/api/v1/hierarchy') ||
     pathname.startsWith('/api/v1/ops') ||
@@ -830,9 +843,11 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   ) {
     return ['org_admin', 'bu_admin'];
   }
+  if (pathname === '/api/v1/gateway/simulate') {
+    return ['org_admin', 'bu_admin', 'team_manager', 'security_auditor'];
+  }
   if (
     pathname.startsWith('/api/v1/budgets/') ||
-    pathname === '/api/v1/gateway/simulate' ||
     /^\/api\/v1\/topups\/[^/]+\/decide$/.test(pathname)
   ) {
     return ['org_admin', 'bu_admin', 'team_manager'];

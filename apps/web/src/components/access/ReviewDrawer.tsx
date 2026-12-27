@@ -12,6 +12,7 @@ import {
   type PaginatedAccessReviewItemsResponse,
 } from '../../api/client';
 import { formatDisplayCurrency, formatRoleLabel, pluralize } from '../../utils/format';
+import { useSession } from '../../session';
 import { PaginationBar } from '../PaginationBar';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
@@ -55,8 +56,12 @@ export function ReviewDrawer({
   onClose: () => void;
   onDecided: () => void;
 }) {
+  const { role: sessionRole, userId: currentUserId } = useSession();
   const { pushToast } = useToast();
-  const [review, setReview] = useState<EnrichedAccessReviewWithItems | null>(null);
+  const isBuAdmin = sessionRole === 'bu_admin';
+  const [review, setReview] = useState<EnrichedAccessReviewWithItems | null>(() =>
+    reviewId && started?.reviewId === reviewId ? started : null,
+  );
   const [serverItems, setServerItems] = useState<PaginatedAccessReviewItemsResponse | null>(null);
   const [serverItemsSupported, setServerItemsSupported] = useState(true);
   const [itemsLoading, setItemsLoading] = useState(false);
@@ -292,9 +297,15 @@ export function ReviewDrawer({
     review?.items.length ??
     0;
 
+  const isProtectedForBuAdmin = useCallback(
+    (item: EnrichedAccessReviewItem) =>
+      isBuAdmin && (item.currentRole === 'org_admin' || Boolean(currentUserId && item.userId === currentUserId)),
+    [isBuAdmin, currentUserId],
+  );
+
   const pendingOnPage = useMemo(
-    () => pageItems.filter((item) => item.decision === 'pending'),
-    [pageItems],
+    () => pageItems.filter((item) => item.decision === 'pending' && !isProtectedForBuAdmin(item)),
+    [pageItems, isProtectedForBuAdmin],
   );
   const allPendingOnPageSelected =
     pendingOnPage.length > 0 && pendingOnPage.every((item) => selectedIds.has(item.itemId));
@@ -452,6 +463,16 @@ export function ReviewDrawer({
                   {pageItems.map((item) => {
                     const saving = savingId === item.itemId;
                     const isPending = item.decision === 'pending';
+                    const isSelfRow = Boolean(currentUserId && item.userId === currentUserId);
+                    const isOrgAdminRow = item.currentRole === 'org_admin';
+                    const protectedBuRow = isBuAdmin && (isOrgAdminRow || isSelfRow);
+                    const protectedCaption = protectedBuRow
+                      ? isSelfRow
+                        ? 'Your account'
+                        : 'Managed by org admin'
+                      : null;
+                    const canRevokeThisRow = !protectedBuRow && !isSelfRow;
+                    const canDowngradeThisRow = !protectedBuRow && item.currentRole !== 'developer';
                     const facts = [
                       formatRoleLabel(item.currentRole),
                       pluralize(item.activeDeviceCount, 'device'),
@@ -469,15 +490,19 @@ export function ReviewDrawer({
                         className="flex flex-wrap items-center gap-3 px-4 py-3 transition-colors hover:bg-row-hover"
                       >
                         {canWrite && campaignOpen ? (
-                          <input
-                            type="checkbox"
-                            data-testid={`access-review-select-${item.itemId}`}
-                            aria-label={`Select ${item.displayName}`}
-                            disabled={!isPending || bulkBusy}
-                            checked={selectedIds.has(item.itemId)}
-                            onChange={() => toggleItemSelection(item.itemId)}
-                            className="size-4 shrink-0 accent-plot disabled:opacity-30"
-                          />
+                          protectedBuRow ? (
+                            <span aria-hidden="true" className="size-4 shrink-0" />
+                          ) : (
+                            <input
+                              type="checkbox"
+                              data-testid={`access-review-select-${item.itemId}`}
+                              aria-label={`Select ${item.displayName}`}
+                              disabled={!isPending || bulkBusy}
+                              checked={selectedIds.has(item.itemId)}
+                              onChange={() => toggleItemSelection(item.itemId)}
+                              className="size-4 shrink-0 accent-plot disabled:opacity-30"
+                            />
+                          )
                         ) : null}
                         <Face name={item.displayName} size={34} />
                         <div className="min-w-0 flex-1 basis-52">
@@ -495,7 +520,15 @@ export function ReviewDrawer({
                           <p className="text-caption text-mid">{facts.join(' · ')}</p>
                         </div>
                         {canWrite && campaignOpen && isPending ? (
-                          <div className="flex shrink-0 items-center gap-1">
+                          <div className="flex shrink-0 items-center gap-2">
+                            {protectedCaption ? (
+                              <span
+                                data-testid={`review-item-protected-${item.itemId}`}
+                                className="text-caption text-muted"
+                              >
+                                {protectedCaption}
+                              </span>
+                            ) : null}
                             <button
                               type="button"
                               data-testid={`btn-certify-${item.itemId}`}
@@ -506,34 +539,47 @@ export function ReviewDrawer({
                               <Check className="size-3.5 text-good" strokeWidth={2} aria-hidden="true" />
                               Certify
                             </button>
-                            <MenuButton
-                              label={`More actions for ${item.displayName}`}
-                              icon
-                              items={[
-                                ...(item.currentRole !== 'developer'
-                                  ? [
-                                      {
-                                        id: 'demote',
-                                        label: 'Downgrade to developer',
-                                        hint: 'Removes administrator or manager privileges',
-                                        icon: UserMinus,
-                                        disabled: saving || bulkBusy,
-                                        onSelect: () => setToConfirm({ item, decision: 'downgrade' }),
-                                      },
-                                    ]
-                                  : []),
-                                {
-                                  id: 'revoke',
-                                  label: 'Revoke access',
-                                  hint: 'Suspends the account and revokes active keys and devices',
-                                  icon: ShieldOff,
-                                  danger: true,
-                                  disabled: saving || bulkBusy,
-                                  onSelect: () => setToConfirm({ item, decision: 'revoke' }),
-                                },
-                              ]}
-                            />
+                            {canDowngradeThisRow || canRevokeThisRow ? (
+                              <MenuButton
+                                label={`More actions for ${item.displayName}`}
+                                icon
+                                items={[
+                                  ...(canDowngradeThisRow
+                                    ? [
+                                        {
+                                          id: 'demote',
+                                          label: 'Downgrade to developer',
+                                          hint: 'Removes administrator or manager privileges',
+                                          icon: UserMinus,
+                                          disabled: saving || bulkBusy,
+                                          onSelect: () => setToConfirm({ item, decision: 'downgrade' }),
+                                        },
+                                      ]
+                                    : []),
+                                  ...(canRevokeThisRow
+                                    ? [
+                                        {
+                                          id: 'revoke',
+                                          label: 'Revoke access',
+                                          hint: 'Suspends the account and revokes active keys and devices',
+                                          icon: ShieldOff,
+                                          danger: true,
+                                          disabled: saving || bulkBusy,
+                                          onSelect: () => setToConfirm({ item, decision: 'revoke' }),
+                                        },
+                                      ]
+                                    : []),
+                                ]}
+                              />
+                            ) : null}
                           </div>
+                        ) : protectedCaption ? (
+                          <span
+                            data-testid={`review-item-protected-${item.itemId}`}
+                            className="shrink-0 text-caption text-muted"
+                          >
+                            {protectedCaption}
+                          </span>
                         ) : null}
                       </li>
                     );

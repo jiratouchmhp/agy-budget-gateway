@@ -12,27 +12,30 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Download,
+  KeyRound,
   Laptop,
+  Minus,
   Network,
   PlugZap,
+  Plus,
   Puzzle,
   RefreshCw,
   ShieldCheck,
   Timer,
   UserCheck,
 } from 'lucide-react';
-import { getSetupManifest } from '../../api/client';
+import { getSetupManifest, revokePhase1Keys } from '../../api/client';
 import { Link } from '../../router';
 import { type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
+import { pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
 import { Card, Grid } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { ConnectionPicture } from './ConnectionPicture';
 import { ManagedKitsCard } from './ManagedKitsCard';
-import { Code, ConfirmDialog, CopyButton, Field, OnOff, SettingsCard, SwitchRow } from './SettingsCard';
-import { StaticKeysCard } from './StaticKeysCard';
+import { Code, ConfirmDialog, CopyButton, Field, SettingsCard, SwitchRow } from './SettingsCard';
 import { DEFAULT_PUBLISHER } from './installChannels';
 import { Invalid, httpsAddress, useSettings, useSettingsCard } from './settingsStore';
 
@@ -97,6 +100,7 @@ export interface SecurityPostureCheck {
 export function evaluateWorkstationPosture(
   settings: OpsSettings,
   manifest: SetupManifestResponse | null,
+  activePhase1KeyCount = 0,
 ): {
   checks: SecurityPostureCheck[];
   passedCount: number;
@@ -108,7 +112,7 @@ export function evaluateWorkstationPosture(
     settings.distIdeExtensionEnabled !== false &&
     settings.distDesktopInstallerEnabled !== true &&
     settings.distBrowserWorkspaceEnabled !== true;
-  const zeroStaticKeys = settings.allowPhase1StaticKeys !== true;
+  const zeroStaticKeys = settings.allowPhase1StaticKeys !== true && activePhase1KeyCount === 0;
   const hostPinningLocked = Boolean(preconfiguredHost || readyVsix?.available);
   const autoUpdatesOn = manifest?.autoUpdateSupported ?? Boolean(readyVsix?.available);
   const pipeToShellBlocked = settings.allowPipeToShellInstallers !== true;
@@ -131,7 +135,9 @@ export function evaluateWorkstationPosture(
       label: 'Zero static API keys',
       detail: zeroStaticKeys
         ? 'Disabled for all developer workstations'
-        : 'Legacy static API keys are still enabled',
+        : settings.allowPhase1StaticKeys === true
+          ? 'Legacy static API keys are still enabled'
+          : `${pluralize(activePhase1KeyCount, 'legacy static key')} still active`,
       ok: zeroStaticKeys,
       statusLabel: zeroStaticKeys ? 'Locked' : 'Action needed',
     },
@@ -190,14 +196,27 @@ export function evaluateWorkstationPosture(
   };
 }
 
-/** Top-left: 6-check Workstation Security Posture with 1-click hardening action. */
+/**
+ * Card 1 (`span=5`): 6-check Workstation Security Posture with 1-click hardening
+ * and inline urgent legacy static-key remediation ONLY when active > 0 or still enabled.
+ */
 function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | null }) {
-  const { settings, canEdit, save } = useSettings();
+  const { settings, canEdit, save, reload } = useSettings();
+  const { capabilities, refresh } = useSession();
   const { pushToast } = useToast();
   const [enforcing, setEnforcing] = useState(false);
+  const [askingRevoke, setAskingRevoke] = useState(false);
+  const [revoking, setRevoking] = useState(false);
 
-  const { checks, passedCount, needsHardening } = evaluateWorkstationPosture(settings, manifest);
+  const legacyAllowed = settings.allowPhase1StaticKeys === true;
+  const activeLegacyKeys = capabilities.activePhase1KeyCount ?? 0;
+  const { checks, passedCount, needsHardening } = evaluateWorkstationPosture(
+    settings,
+    manifest,
+    activeLegacyKeys,
+  );
   const pct = Math.round((100 * passedCount) / checks.length);
+  const showLegacyRemediation = legacyAllowed || activeLegacyKeys > 0;
 
   async function enforceHardenedPosture() {
     if (!canEdit || enforcing) return;
@@ -229,19 +248,44 @@ function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | n
     }
   }
 
+  async function revokeAllAndDisable() {
+    setRevoking(true);
+    try {
+      const { revokedCount } = await revokePhase1Keys({ disablePhase1: true });
+      setAskingRevoke(false);
+      await Promise.all([reload(), refresh()]);
+      pushToast({
+        variant: 'success',
+        title: 'Static keys permanently disabled',
+        description:
+          revokedCount > 0
+            ? `Revoked ${pluralize(revokedCount, 'legacy key')} and locked static key issuance off.`
+            : 'Static key issuance is now permanently disabled.',
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Could not revoke static keys',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setRevoking(false);
+    }
+  }
+
   return (
     <Card
       span={5}
       wide
       icon={ShieldCheck}
-      tone={needsHardening ? 'warn' : 'good'}
+      tone={showLegacyRemediation ? 'bad' : needsHardening ? 'warn' : 'good'}
       testId="dist-card-security-posture"
       title="Workstation Security Posture"
       finding={`**${passedCount} of ${checks.length}** controls hardened`}
       info="Tracks extension-only onboarding, zero static keys, host pinning, verified auto-updates, blocked shell scripts, and short-lived device tokens."
       action={
-        <Chip tone={needsHardening ? 'warn' : 'good'}>
-          {needsHardening ? 'Review needed' : 'Hardened'}
+        <Chip tone={showLegacyRemediation ? 'bad' : needsHardening ? 'warn' : 'good'}>
+          {showLegacyRemediation ? 'Action needed' : needsHardening ? 'Review needed' : 'Hardened'}
         </Chip>
       }
     >
@@ -251,7 +295,11 @@ function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | n
             style={{ width: `${pct}%` }}
             className={cn(
               'h-full rounded-full transition-[width] duration-300',
-              needsHardening ? 'bg-[var(--warn-fill)]' : 'bg-[var(--good-fill)]',
+              showLegacyRemediation
+                ? 'bg-[var(--bad-fill)]'
+                : needsHardening
+                  ? 'bg-[var(--warn-fill)]'
+                  : 'bg-[var(--good-fill)]',
             )}
           />
         </div>
@@ -284,6 +332,40 @@ function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | n
           })}
         </ul>
 
+        {showLegacyRemediation ? (
+          <div
+            role="alert"
+            data-testid="ops-phase1-danger-zone"
+            className="space-y-2.5 rounded-xl border border-status-blocked-border bg-bad-soft px-3.5 py-3 text-small"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-semibold text-bad">Legacy static keys active</p>
+              <Chip tone="bad" className="shrink-0">
+                {activeLegacyKeys.toLocaleString('en-US')} active
+              </Chip>
+            </div>
+            <p className="text-caption text-ink">
+              {activeLegacyKeys > 0
+                ? `${pluralize(activeLegacyKeys, 'active static key')} found. Revoke all keys and permanently lock static key issuance off.`
+                : 'Static key issuance is still enabled from a previous configuration. Lock it off permanently below.'}
+            </p>
+            {canEdit ? (
+              <button
+                type="button"
+                id="btn-revoke-phase1-keys"
+                data-testid="btn-revoke-phase1-keys"
+                disabled={revoking}
+                aria-busy={revoking || undefined}
+                onClick={() => setAskingRevoke(true)}
+                className="ledger-btn-danger ledger-btn-sm w-full justify-center"
+              >
+                <KeyRound className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Revoke all &amp; disable permanently
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         {needsHardening && canEdit ? (
           <div className="mt-auto border-t border-line pt-3">
             <button
@@ -301,11 +383,31 @@ function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | n
           </div>
         ) : null}
       </div>
+
+      {askingRevoke ? (
+        <ConfirmDialog
+          title="Revoke all static keys and disable permanently?"
+          icon={KeyRound}
+          danger
+          busy={revoking}
+          confirmId="btn-confirm-revoke-phase1"
+          confirm="Revoke all & disable"
+          onConfirm={() => void revokeAllAndDisable()}
+          onClose={() => setAskingRevoke(false)}
+        >
+          <p>
+            {activeLegacyKeys > 0
+              ? `${pluralize(activeLegacyKeys, 'active static key')} will stop working immediately, and static key issuance will be permanently disabled.`
+              : 'Static key issuance will be permanently disabled.'}{' '}
+            Short-lived extension tokens and device certificates continue working uninterrupted.
+          </p>
+        </ConfirmDialog>
+      ) : null}
     </Card>
   );
 }
 
-/** Top-right: Antigravity Connect Extension (.vsix) distribution, stamping, and single minimum version policy. */
+/** Card 2 (`span=7`): Antigravity Connect Extension (.vsix) distribution, stamping, and single minimum version policy. */
 function ExtensionPackageCard({
   manifest,
   extension,
@@ -421,26 +523,27 @@ function ExtensionPackageCard({
         }, 'Extension settings saved')
       }
     >
-      <div className="space-y-3 rounded-xl border border-line bg-paper p-3.5">
-        <div className="flex flex-wrap items-center gap-2">
-          {versionTag ? (
-            <Chip tone="blue" className="font-mono-tabular">
-              <span data-testid="dist-extension-version">{versionTag}</span>
-            </Chip>
-          ) : null}
-          {buildHash ? (
-            <Chip tone="plain" title={`Build hash: ${buildHash}`} className="font-mono-tabular">
-              <span data-testid="dist-extension-build-hash">Build {buildHash.slice(0, 10)}</span>
-            </Chip>
-          ) : null}
-          <Chip tone="good" icon={ShieldCheck}>
+      <div className="space-y-2.5 rounded-xl border border-line bg-paper p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {versionTag ? (
+              <Chip tone="blue" className="font-mono-tabular">
+                <span data-testid="dist-extension-version">{versionTag}</span>
+              </Chip>
+            ) : null}
+            {buildHash ? (
+              <Chip tone="plain" title={`Build hash: ${buildHash}`} className="font-mono-tabular">
+                <span data-testid="dist-extension-build-hash">Build {buildHash.slice(0, 10)}</span>
+              </Chip>
+            ) : null}
+          </div>
+          <p className="text-caption text-mid">
             <span data-testid="dist-extension-host-pinned-badge">Host-pinned &amp; verified</span>
-          </Chip>
-          <Chip tone={autoUpdatesOn ? 'good' : 'plain'} icon={RefreshCw}>
+            {' · '}
             <span data-testid="dist-extension-autoupdate-chip">
               In-IDE auto-updates: {autoUpdatesOn ? 'On' : 'Off'}
             </span>
-          </Chip>
+          </p>
         </div>
 
         {preconfiguredHost ? (
@@ -498,51 +601,400 @@ function ExtensionPackageCard({
   );
 }
 
-function ConnectionCard() {
-  const { settings } = useSettings();
+const shareAccess = (seconds: number) =>
+  (100 * (Math.min(TTL.max, Math.max(TTL.min, seconds)) - TTL.min)) / (TTL.max - TTL.min);
+
+const shareRefresh = (days: number) =>
+  (100 * (Math.min(REFRESH_TTL_DAYS.max, Math.max(REFRESH_TTL_DAYS.min, days)) - REFRESH_TTL_DAYS.min)) /
+  (REFRESH_TTL_DAYS.max - REFRESH_TTL_DAYS.min);
+
+/**
+ * Card 3 (`span=12`): Merged inline Token Broker & Device Policy.
+ * Replaces 4 separate cards (Connection, Access TTL, Refresh TTL, Device Limits) with
+ * a live visual flow strip + 3-column always-interactive inline controls and ONE Save bar.
+ */
+function TokenBrokerPolicyCard() {
+  const { settings, canEdit } = useSettings();
   const { capabilities } = useSession();
-  const card = useSettingsCard('connection', {
+
+  const savedAccess = settings.brokerAccessTokenTtlSeconds ?? TTL.usual;
+  const savedRefresh = settings.brokerRefreshTokenTtlDays ?? REFRESH_TTL_DAYS.usual;
+  const savedMax = settings.maxDevicesPerUser ?? 2;
+
+  const card = useSettingsCard('broker-device-policy', {
     broker: settings.zeroExposureBrokerEnabled ?? true,
+    accessSeconds: String(savedAccess),
+    refreshDays: String(savedRefresh),
+    maxDevices: String(savedMax),
+    antigravityOnly: settings.enforceAntigravityClientOnly ?? false,
   });
-  const [asking, setAsking] = useState(false);
+
+  const [askingTurnOff, setAskingTurnOff] = useState(false);
+
   const certificate = capabilities.mtlsEnabled ?? false;
   const staticKey = settings.allowPhase1StaticKeys === true;
-  const accessLife = describeDuration(settings.brokerAccessTokenTtlSeconds ?? TTL.usual);
-  const refreshDays = settings.brokerRefreshTokenTtlDays ?? REFRESH_TTL_DAYS.usual;
-  const tokenDetail = `${accessLife} access · ${refreshDays}d rotating refresh`;
+
+  const parsedAccess = Number(card.value.accessSeconds);
+  const accessValid =
+    card.value.accessSeconds.trim() !== '' &&
+    parsedAccess >= TTL.min &&
+    parsedAccess <= TTL.max;
+  const shownAccess = accessValid ? Math.round(parsedAccess) : savedAccess;
+
+  const parsedRefresh = Number(card.value.refreshDays);
+  const refreshValid =
+    card.value.refreshDays.trim() !== '' &&
+    Number.isInteger(parsedRefresh) &&
+    parsedRefresh >= REFRESH_TTL_DAYS.min &&
+    parsedRefresh <= REFRESH_TTL_DAYS.max;
+  const shownRefresh = refreshValid ? parsedRefresh : savedRefresh;
+
+  const parsedDevices = Number(card.value.maxDevices);
+  const devicesValid =
+    Number.isInteger(parsedDevices) && parsedDevices >= 1 && parsedDevices <= MAX_LAPTOPS;
+  const shownDevices = devicesValid ? parsedDevices : savedMax;
+
+  const accessTicks = [TTL.min, 900, 1800, TTL.max];
+  const refreshTicks = [1, 14, 30, 90];
+  const refreshLabel = shownRefresh === 1 ? '1 day' : `${shownRefresh} days`;
+  const tokenDetail = `${describeDuration(shownAccess)} access · ${shownRefresh}d rotating refresh`;
+
+  function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canEdit || !card.dirty || card.saving) return;
+    void card.submit(() => {
+      if (!accessValid) throw new Invalid('Enter an access token lifetime from 300 to 3,600 seconds.');
+      if (!refreshValid) throw new Invalid('Enter a refresh token lifetime from 1 to 90 days.');
+      if (!devicesValid) throw new Invalid('Enter between 1 and 10 devices per person.');
+      return {
+        zeroExposureBrokerEnabled: card.value.broker,
+        brokerAccessTokenTtlSeconds: Math.round(parsedAccess),
+        brokerRefreshTokenTtlDays: parsedRefresh,
+        maxDevicesPerUser: parsedDevices,
+        enforceAntigravityClientOnly: card.value.antigravityOnly,
+      };
+    }, 'Token broker & device policy saved');
+  }
 
   return (
-    <SettingsCard
-      state={card}
+    <Card
       span={12}
       wide
       icon={Network}
       testId="gateway-zero-exposure-broker-card"
-      title="Extension token broker"
+      title="Token Broker & Device Policy"
       finding={describeConnections({ token: card.value.broker, certificate, staticKey })}
-      info="Workstations sign in once through the Antigravity Connect extension and renew short-lived, device-bound tokens automatically without saving permanent keys on disk."
-      onSave={() =>
-        void card.submit(() => ({ zeroExposureBrokerEnabled: card.value.broker }), 'Workstation broker saved')
-      }
-      form={
-        <SwitchRow
-          id="toggle-zero-exposure-broker"
-          label="Short-lived device tokens"
-          name="Enable extension token broker"
-          checked={card.value.broker}
-          onChange={(next) => (next ? card.set({ broker: true }) : setAsking(true))}
-        />
-      }
+      info="Controls how enrolled workstations authenticate, how often short-lived tokens rotate, and how many active devices each person may connect."
+      action={card.dirty ? <Chip tone="warn">Unsaved changes</Chip> : null}
     >
-      <ConnectionPicture
-        token={card.value.broker}
-        tokenLife={tokenDetail}
-        certificate={certificate}
-        staticKey={staticKey}
-        devices={settings.maxDevicesPerUser ?? 2}
-        profile="Extension broker"
-      />
-      {asking ? (
+      <form noValidate onSubmit={handleSave} className="space-y-5">
+        <ConnectionPicture
+          token={card.value.broker}
+          tokenLife={tokenDetail}
+          certificate={certificate}
+          staticKey={staticKey}
+          devices={shownDevices}
+          profile="Extension broker"
+        />
+
+        <div className="grid grid-cols-1 gap-5 border-t border-line pt-5 lg:grid-cols-3">
+          {/* Column 1: Access token TTL (5–60 min) */}
+          <div className="flex flex-col gap-3 rounded-xl border border-line bg-paper p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Timer className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                <h3 className="text-small font-semibold text-secondary-ink">Access token lifetime</h3>
+              </div>
+              <span className="font-mono-tabular text-lead font-semibold text-secondary-ink">
+                {describeDuration(shownAccess)}
+              </span>
+            </div>
+
+            <div>
+              {canEdit ? (
+                <input
+                  type="range"
+                  aria-label="Access token lifetime"
+                  aria-valuetext={describeDuration(shownAccess)}
+                  min={TTL.min}
+                  max={TTL.max}
+                  step="60"
+                  value={shownAccess}
+                  onChange={(e) => card.set({ accessSeconds: e.target.value })}
+                  className="block h-6 w-full cursor-pointer accent-plot"
+                />
+              ) : (
+                <div className="flex h-6 items-center">
+                  <div className="relative h-2 w-full rounded-full bg-well">
+                    <span
+                      style={{ width: `${Math.max(2, shareAccess(shownAccess))}%` }}
+                      className="absolute inset-y-0 left-0 rounded-full bg-[var(--viz-1)]"
+                    />
+                  </div>
+                </div>
+              )}
+              <div aria-hidden="true" className="relative mt-1 h-4 text-caption text-muted">
+                {accessTicks.map((t) => (
+                  <span
+                    key={t}
+                    style={{ left: `${shareAccess(t)}%` }}
+                    className={cn(
+                      'absolute whitespace-nowrap font-mono-tabular',
+                      t === TTL.max ? '-translate-x-full' : t !== TTL.min && '-translate-x-1/2',
+                    )}
+                  >
+                    {t === TTL.max ? '60 min' : `${t / 60}m`}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {canEdit ? (
+              <div className="mt-auto flex items-center justify-between gap-2 pt-1">
+                <label htmlFor="ops-broker-ttl-seconds" className="text-caption text-mid">
+                  Exact seconds (300–3,600)
+                </label>
+                <input
+                  id="ops-broker-ttl-seconds"
+                  data-testid="ops-broker-ttl-seconds"
+                  type="number"
+                  min={TTL.min}
+                  max={TTL.max}
+                  step="60"
+                  value={card.value.accessSeconds}
+                  onChange={(e) => card.set({ accessSeconds: e.target.value })}
+                  className="ledger-input w-24 py-1 text-right font-mono-tabular"
+                />
+              </div>
+            ) : (
+              <p className="mt-auto text-caption text-muted">Renewed automatically in the IDE extension.</p>
+            )}
+          </div>
+
+          {/* Column 2: Refresh token TTL (1–90 days, 14d recommended marker) */}
+          <div
+            data-testid="ops-broker-refresh-ttl-card"
+            className="flex flex-col gap-3 rounded-xl border border-line bg-paper p-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <RefreshCw className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                <h3 className="text-small font-semibold text-secondary-ink">Refresh token lifetime</h3>
+              </div>
+              <span className="font-mono-tabular text-lead font-semibold text-secondary-ink">
+                {refreshLabel}
+              </span>
+            </div>
+
+            <div className="relative">
+              {canEdit ? (
+                <input
+                  type="range"
+                  aria-label="Refresh token lifetime"
+                  aria-valuetext={refreshLabel}
+                  min={REFRESH_TTL_DAYS.min}
+                  max={REFRESH_TTL_DAYS.max}
+                  step="1"
+                  value={shownRefresh}
+                  onChange={(e) => card.set({ refreshDays: e.target.value })}
+                  className="block h-6 w-full cursor-pointer accent-plot"
+                />
+              ) : (
+                <div className="flex h-6 items-center">
+                  <div className="relative h-2 w-full rounded-full bg-well">
+                    <span
+                      style={{ width: `${Math.max(2, shareRefresh(shownRefresh))}%` }}
+                      className="absolute inset-y-0 left-0 rounded-full bg-[var(--viz-1)]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* 14-day recommended marker */}
+              <span
+                aria-hidden="true"
+                title="14 days recommended hardened policy"
+                style={{ left: `${shareRefresh(14)}%` }}
+                className="pointer-events-none absolute top-0.5 h-5 w-0.5 -translate-x-1/2 rounded-full bg-[var(--good-fill)]"
+              />
+
+              <div aria-hidden="true" className="relative mt-1 h-4 text-caption text-muted">
+                {refreshTicks.map((t) => (
+                  <span
+                    key={t}
+                    style={{ left: `${shareRefresh(t)}%` }}
+                    className={cn(
+                      'absolute whitespace-nowrap font-mono-tabular',
+                      t === REFRESH_TTL_DAYS.max
+                        ? '-translate-x-full'
+                        : t !== REFRESH_TTL_DAYS.min && '-translate-x-1/2',
+                      t === 14 && 'font-semibold text-good',
+                    )}
+                  >
+                    {t === REFRESH_TTL_DAYS.max ? '90 days' : `${t}d`}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {canEdit ? (
+              <div className="mt-auto flex items-center justify-between gap-2 pt-1">
+                <label htmlFor="ops-broker-refresh-ttl-days" className="text-caption text-mid">
+                  Exact days (14d recommended)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  {shownRefresh !== 14 ? (
+                    <button
+                      type="button"
+                      onClick={() => card.set({ refreshDays: '14' })}
+                      className="text-caption font-medium text-plot hover:underline"
+                    >
+                      Use 14d
+                    </button>
+                  ) : null}
+                  <input
+                    id="ops-broker-refresh-ttl-days"
+                    data-testid="ops-broker-refresh-ttl-days"
+                    type="number"
+                    min={REFRESH_TTL_DAYS.min}
+                    max={REFRESH_TTL_DAYS.max}
+                    step="1"
+                    value={card.value.refreshDays}
+                    onChange={(e) => card.set({ refreshDays: e.target.value })}
+                    className="ledger-input w-20 py-1 text-right font-mono-tabular"
+                  />
+                </div>
+              </div>
+            ) : (
+              <p className="mt-auto text-caption text-muted">14 days is the recommended hardened rotation window.</p>
+            )}
+          </div>
+
+          {/* Column 3: Broker switch + Max devices per person stepper + Antigravity IDE only */}
+          <div className="flex flex-col gap-3.5 rounded-xl border border-line bg-paper p-4">
+            <div className="flex items-center gap-2">
+              <UserCheck className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              <h3 className="text-small font-semibold text-secondary-ink">Device &amp; client rules</h3>
+            </div>
+
+            <SwitchRow
+              id="toggle-zero-exposure-broker"
+              label="Broker enabled"
+              name="Enable extension token broker"
+              canEdit={canEdit}
+              checked={card.value.broker}
+              onChange={(next) => (next ? card.set({ broker: true }) : setAskingTurnOff(true))}
+            />
+
+            <div className="space-y-2 border-t border-line pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-small text-ink">Max devices per person</span>
+                {canEdit ? (
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-line bg-card p-0.5">
+                    <button
+                      type="button"
+                      aria-label="Decrease max devices per person"
+                      disabled={shownDevices <= 1}
+                      onClick={() => card.set({ maxDevices: String(Math.max(1, shownDevices - 1)) })}
+                      className="grid size-7 place-items-center rounded-md text-mid hover:bg-well hover:text-ink disabled:opacity-40"
+                    >
+                      <Minus className="size-3.5" aria-hidden="true" />
+                    </button>
+                    <input
+                      id="ops-max-devices-per-user"
+                      data-testid="ops-max-devices-per-user"
+                      aria-label="Max devices per person"
+                      type="number"
+                      min="1"
+                      max={MAX_LAPTOPS}
+                      value={card.value.maxDevices}
+                      onChange={(e) => card.set({ maxDevices: e.target.value })}
+                      className="w-10 bg-transparent text-center font-mono-tabular text-small font-semibold text-ink focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Increase max devices per person"
+                      disabled={shownDevices >= MAX_LAPTOPS}
+                      onClick={() => card.set({ maxDevices: String(Math.min(MAX_LAPTOPS, shownDevices + 1)) })}
+                      className="grid size-7 place-items-center rounded-md text-mid hover:bg-well hover:text-ink disabled:opacity-40"
+                    >
+                      <Plus className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <strong className="font-mono-tabular text-small font-semibold text-ink">
+                    {shownDevices}
+                  </strong>
+                )}
+              </div>
+
+              <div aria-hidden="true" className="flex justify-between gap-1">
+                {Array.from({ length: MAX_LAPTOPS }, (_, i) => (
+                  <Laptop
+                    key={i}
+                    strokeWidth={1.75}
+                    className={cn(
+                      'size-4 shrink-0 transition-colors duration-200',
+                      i < shownDevices ? 'text-plot' : 'text-line-strong',
+                    )}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-auto border-t border-line pt-3">
+              <SwitchRow
+                id="toggle-enforce-antigravity-client"
+                label="Antigravity IDE only"
+                name="Require Antigravity IDE client"
+                canEdit={canEdit}
+                checked={card.value.antigravityOnly}
+                onChange={(antigravityOnly) => card.set({ antigravityOnly })}
+              />
+            </div>
+          </div>
+        </div>
+
+        {canEdit ? (
+          <div className="space-y-2.5 border-t border-line pt-3.5">
+            {card.error ? (
+              <p role="alert" className="rounded-lg bg-bad-soft px-3 py-2 text-small text-bad">
+                {card.error}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-caption text-muted">
+                {card.dirty
+                  ? 'Save to update broker lifetimes and device limits together.'
+                  : 'All broker and device policies are saved.'}
+              </span>
+              <div className="flex items-center gap-2">
+                {card.dirty ? (
+                  <button
+                    type="button"
+                    disabled={card.saving}
+                    onClick={() => card.cancel()}
+                    className="ledger-btn-secondary ledger-btn-sm"
+                  >
+                    Discard
+                  </button>
+                ) : null}
+                <button
+                  type="submit"
+                  data-testid="btn-save-broker-policy"
+                  disabled={!card.dirty || card.saving}
+                  aria-busy={card.saving || undefined}
+                  className="ledger-btn-primary ledger-btn-sm"
+                >
+                  {card.saving ? 'Saving…' : 'Save policy'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </form>
+
+      {askingTurnOff ? (
         <ConfirmDialog
           title="Turn off short-lived device tokens?"
           icon={PlugZap}
@@ -552,259 +1004,16 @@ function ConnectionCard() {
           confirm="Turn off"
           onConfirm={() => {
             card.set({ broker: false });
-            setAsking(false);
+            setAskingTurnOff(false);
           }}
-          onClose={() => setAsking(false)}
+          onClose={() => setAskingTurnOff(false)}
         >
-          <p>Workstations will no longer be able to enroll or renew tokens. Connected workstations lose access when their current token expires.</p>
+          <p>
+            Workstations will no longer be able to enroll or renew tokens. Connected workstations lose access when their current token expires.
+          </p>
         </ConfirmDialog>
       ) : null}
-    </SettingsCard>
-  );
-}
-
-const shareAccess = (seconds: number) =>
-  (100 * (Math.min(TTL.max, Math.max(TTL.min, seconds)) - TTL.min)) / (TTL.max - TTL.min);
-
-function TokenLifeCard() {
-  const { settings } = useSettings();
-  const saved = settings.brokerAccessTokenTtlSeconds ?? TTL.usual;
-  const card = useSettingsCard('token-life', { seconds: String(saved) });
-  const typed = Number(card.value.seconds);
-  const valid = card.value.seconds.trim() !== '' && typed >= TTL.min && typed <= TTL.max;
-  const shown = valid ? typed : saved;
-  const ticks = [TTL.min, 900, 1800, TTL.max];
-  return (
-    <SettingsCard
-      state={card}
-      span={6}
-      icon={Timer}
-      title="Access token lifetime"
-      info="Workstations renew short-lived access tokens automatically. Shorter lifetimes reduce exposure if a token is copied."
-      onSave={() =>
-        void card.submit(() => {
-          if (!valid) throw new Invalid('Enter 300 to 3,600 seconds.');
-          return { brokerAccessTokenTtlSeconds: Math.round(typed) };
-        }, 'Access token lifetime saved')
-      }
-      form={
-        <Field label="Seconds" htmlFor="ops-broker-ttl-seconds" hint="300–3,600 seconds (default: 900).">
-          <input
-            id="ops-broker-ttl-seconds"
-            data-testid="ops-broker-ttl-seconds"
-            type="number"
-            min={TTL.min}
-            max={TTL.max}
-            step="60"
-            value={card.value.seconds}
-            onChange={(e) => card.set({ seconds: e.target.value })}
-            className="ledger-input font-mono-tabular"
-          />
-        </Field>
-      }
-    >
-      <div>
-        <p className="font-mono-tabular text-display font-semibold text-secondary-ink">{describeDuration(shown)}</p>
-        <div className="mt-3">
-          {card.editing ? (
-            <input
-              type="range"
-              aria-label="Access token lifetime"
-              aria-valuetext={describeDuration(shown)}
-              min={TTL.min}
-              max={TTL.max}
-              step="60"
-              value={shown}
-              onChange={(e) => card.set({ seconds: e.target.value })}
-              className="block h-6 w-full cursor-pointer"
-            />
-          ) : (
-            <div className="flex h-6 items-center">
-              <div className="relative h-2 w-full rounded-full bg-well">
-                <span
-                  style={{ width: `${Math.max(2, shareAccess(shown))}%` }}
-                  className="anim-grow-x absolute inset-y-0 left-0 rounded-full bg-[var(--viz-1)] transition-[width] duration-300"
-                />
-              </div>
-            </div>
-          )}
-          <div aria-hidden="true" className="relative mt-1 h-4 text-caption text-muted">
-            {ticks.map((t) => (
-              <span
-                key={t}
-                style={{ left: `${shareAccess(t)}%` }}
-                className={cn(
-                  'absolute whitespace-nowrap',
-                  t === TTL.max ? '-translate-x-full' : t !== TTL.min && '-translate-x-1/2',
-                )}
-              >
-                {t === TTL.max ? '60 min' : t / 60}
-              </span>
-            ))}
-          </div>
-        </div>
-      </div>
-    </SettingsCard>
-  );
-}
-
-const shareRefresh = (days: number) =>
-  (100 * (Math.min(REFRESH_TTL_DAYS.max, Math.max(REFRESH_TTL_DAYS.min, days)) - REFRESH_TTL_DAYS.min)) /
-  (REFRESH_TTL_DAYS.max - REFRESH_TTL_DAYS.min);
-
-function RefreshTokenLifeCard() {
-  const { settings } = useSettings();
-  const saved = settings.brokerRefreshTokenTtlDays ?? REFRESH_TTL_DAYS.usual;
-  const card = useSettingsCard('refresh-token-life', { days: String(saved) });
-  const typed = Number(card.value.days);
-  const valid =
-    card.value.days.trim() !== '' &&
-    Number.isInteger(typed) &&
-    typed >= REFRESH_TTL_DAYS.min &&
-    typed <= REFRESH_TTL_DAYS.max;
-  const shown = valid ? typed : saved;
-  const ticks = [1, 14, 30, 90];
-  const label = shown === 1 ? '1 day' : `${shown} days`;
-
-  return (
-    <SettingsCard
-      state={card}
-      span={6}
-      icon={RefreshCw}
-      testId="ops-broker-refresh-ttl-card"
-      title="Refresh token lifetime"
-      info="Rotating refresh tokens keep enrolled laptops signed in without re-entering a browser code. Recommended hardened value is 14 days."
-      onSave={() =>
-        void card.submit(() => {
-          if (!valid) throw new Invalid('Enter a whole number between 1 and 90 days.');
-          return { brokerRefreshTokenTtlDays: typed };
-        }, 'Refresh token lifetime saved')
-      }
-      form={
-        <Field label="Days" htmlFor="ops-broker-refresh-ttl-days" hint="1–90 days (recommended: 14 days).">
-          <input
-            id="ops-broker-refresh-ttl-days"
-            data-testid="ops-broker-refresh-ttl-days"
-            type="number"
-            min={REFRESH_TTL_DAYS.min}
-            max={REFRESH_TTL_DAYS.max}
-            step="1"
-            value={card.value.days}
-            onChange={(e) => card.set({ days: e.target.value })}
-            className="ledger-input font-mono-tabular"
-          />
-        </Field>
-      }
-    >
-      <div>
-        <p className="font-mono-tabular text-display font-semibold text-secondary-ink">{label}</p>
-        <div className="mt-3">
-          {card.editing ? (
-            <input
-              type="range"
-              aria-label="Refresh token lifetime"
-              aria-valuetext={label}
-              min={REFRESH_TTL_DAYS.min}
-              max={REFRESH_TTL_DAYS.max}
-              step="1"
-              value={shown}
-              onChange={(e) => card.set({ days: e.target.value })}
-              className="block h-6 w-full cursor-pointer"
-            />
-          ) : (
-            <div className="flex h-6 items-center">
-              <div className="relative h-2 w-full rounded-full bg-well">
-                <span
-                  style={{ width: `${Math.max(2, shareRefresh(shown))}%` }}
-                  className="anim-grow-x absolute inset-y-0 left-0 rounded-full bg-[var(--viz-1)] transition-[width] duration-300"
-                />
-              </div>
-            </div>
-          )}
-          <div aria-hidden="true" className="relative mt-1 h-4 text-caption text-muted">
-            {ticks.map((t) => (
-              <span
-                key={t}
-                style={{ left: `${shareRefresh(t)}%` }}
-                className={cn(
-                  'absolute whitespace-nowrap',
-                  t === REFRESH_TTL_DAYS.max ? '-translate-x-full' : t !== REFRESH_TTL_DAYS.min && '-translate-x-1/2',
-                )}
-              >
-                {t === REFRESH_TTL_DAYS.max ? '90 days' : `${t}d`}
-              </span>
-            ))}
-          </div>
-        </div>
-      </div>
-    </SettingsCard>
-  );
-}
-
-function LaptopRulesCard() {
-  const { settings } = useSettings();
-  const saved = {
-    max: String(settings.maxDevicesPerUser ?? 2),
-    antigravityOnly: settings.enforceAntigravityClientOnly ?? false,
-  };
-  const card = useSettingsCard('laptop-rules', saved);
-  const typed = Number(card.value.max);
-  const valid = Number.isInteger(typed) && typed >= 1 && typed <= MAX_LAPTOPS;
-  const count = valid ? typed : Number(saved.max);
-  return (
-    <SettingsCard
-      state={card}
-      span={6}
-      icon={UserCheck}
-      title="Device and access limits"
-      finding={`Up to **${saved.max}** ${Number(saved.max) === 1 ? 'device' : 'devices'} per user`}
-      info='Adding another device signs out the oldest one. "Antigravity only" prevents other clients from using a workstation token.'
-      facts={[
-        { label: 'Antigravity only', value: <OnOff on={saved.antigravityOnly} /> },
-      ]}
-      onSave={() =>
-        void card.submit(() => {
-          if (!valid) throw new Invalid('Enter between 1 and 10 devices.');
-          return {
-            maxDevicesPerUser: typed,
-            enforceAntigravityClientOnly: card.value.antigravityOnly,
-          };
-        }, 'Device limits saved')
-      }
-      form={
-        <>
-          <Field label="Max devices per user" htmlFor="ops-max-devices-per-user" hint="1 to 10">
-            <input
-              id="ops-max-devices-per-user"
-              data-testid="ops-max-devices-per-user"
-              type="number"
-              min="1"
-              max={MAX_LAPTOPS}
-              value={card.value.max}
-              onChange={(e) => card.set({ max: e.target.value })}
-              className="ledger-input font-mono-tabular"
-            />
-          </Field>
-          <SwitchRow
-            id="toggle-enforce-antigravity-client"
-            label="Antigravity only"
-            name="Require Antigravity client"
-            checked={card.value.antigravityOnly}
-            onChange={(antigravityOnly) => card.set({ antigravityOnly })}
-          />
-        </>
-      }
-    >
-      <div aria-hidden="true" className="flex justify-between gap-1">
-        {Array.from({ length: MAX_LAPTOPS }, (_, i) => (
-          <Laptop
-            key={i}
-            strokeWidth={1.75}
-            className={cn('size-5 shrink-0 transition-colors duration-300', i < count ? 'text-plot' : 'text-line-strong')}
-          />
-        ))}
-      </div>
-    </SettingsCard>
+    </Card>
   );
 }
 
@@ -841,11 +1050,7 @@ export function SettingsWorkstationsView({
           extension={extension}
           preconfiguredHost={preconfiguredHost}
         />
-        <ConnectionCard />
-        <TokenLifeCard />
-        <RefreshTokenLifeCard />
-        <LaptopRulesCard />
-        <StaticKeysCard span={6} />
+        <TokenBrokerPolicyCard />
         <ManagedKitsCard />
       </Grid>
     </div>

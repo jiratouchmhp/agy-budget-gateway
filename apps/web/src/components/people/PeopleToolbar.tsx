@@ -4,50 +4,8 @@ import { KeyRound, X } from 'lucide-react';
 import type { RouteParams } from '../../routes';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
-import { SearchBox } from '../ui/SearchBox';
+import { FilterSelect, SearchBox } from '../ui/FilterBar';
 import { ROLE_OPTIONS, SORT_OPTIONS, STATUS_OPTIONS, type PeopleFilters } from './peopleFilters';
-
-const selectClass =
-  'h-10 rounded-[10px] border border-line bg-card px-2 text-small font-medium text-ink shadow-[var(--elevation-button)] transition-colors hover:border-line-strong sm:h-9';
-
-function FilterSelect({
-  label,
-  testId,
-  id,
-  value,
-  onChange,
-  all,
-  options,
-  className = '',
-}: {
-  label: string;
-  testId: string;
-  id?: string;
-  value: string;
-  onChange: (value: string) => void;
-  /** Text of the first option, which means no filter. */
-  all?: string;
-  options: ReadonlyArray<{ id: string; label: string }>;
-  className?: string;
-}) {
-  return (
-    <select
-      id={id}
-      data-testid={testId}
-      aria-label={label}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      className={`${selectClass} ${className}`}
-    >
-      {all ? <option value="">{all}</option> : null}
-      {options.map((o) => (
-        <option key={o.id} value={o.id}>
-          {o.label}
-        </option>
-      ))}
-    </select>
-  );
-}
 
 /** Search, directory filters, quick lifecycle pills, and sort order for People. */
 export function PeopleToolbar({
@@ -78,7 +36,7 @@ export function PeopleToolbar({
   data: PaginatedUsersResponse | null;
   filtered: boolean;
   onClear: () => void;
-  actions: ReactNode;
+  actions?: ReactNode;
 }) {
   const set = (next: RouteParams) => setParams(next, { replace: true });
   const everyone = data?.facets.total;
@@ -86,7 +44,7 @@ export function PeopleToolbar({
 
   return (
     <div className="space-y-3 px-4 py-3.5">
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-2">
         <SearchBox
           id="people-search-input"
           testId="people-search-input"
@@ -98,26 +56,27 @@ export function PeopleToolbar({
           }
           value={filters.q}
           onChange={(q) => set({ q: q || undefined })}
-          className="sm:w-44 min-[1400px]:w-52"
+          className="sm:w-52 min-[1400px]:w-60"
         />
         {units.length > 0 ? (
           <FilterSelect
             label="Filter by business unit"
             testId="people-unit-filter"
-            all="All units"
+            allLabel="All units"
             value={unitId}
             options={units}
             onChange={(id) =>
               set(id ? { scopeType: 'bu', scopeId: id } : { scopeType: undefined, scopeId: undefined })
             }
-            className="max-w-[134px]"
+            className="max-w-[152px]"
+            selectClassName="truncate"
           />
         ) : null}
         {teams.length > 0 ? (
           <FilterSelect
             label="Filter by team"
             testId="people-team-filter"
-            all="All teams"
+            allLabel="All teams"
             value={teamId}
             options={teams}
             onChange={(id) =>
@@ -129,42 +88,46 @@ export function PeopleToolbar({
                     : { scopeType: undefined, scopeId: undefined },
               )
             }
-            className="max-w-[120px]"
+            className="max-w-[144px]"
+            selectClassName="truncate"
           />
         ) : null}
         <FilterSelect
           id="people-role-filter"
           testId="people-role-filter"
           label="Filter by role"
-          all="All roles"
+          allLabel="All roles"
           value={filters.role}
           options={ROLE_OPTIONS}
           onChange={(role) => set({ role: (role as UserRole) || undefined })}
-          className="max-w-[116px]"
+          className="max-w-[148px]"
+          selectClassName="truncate"
         />
         {sources.length > 0 ? (
           <FilterSelect
             id="people-source-filter"
             testId="people-source-filter"
             label="Filter by sign-in source"
-            all="All sign-in sources"
+            allLabel="All sign-in sources"
             value={filters.source}
             options={sources}
             onChange={(source) => set({ source: source || undefined })}
-            className="max-w-[164px]"
+            className="max-w-[180px]"
+            selectClassName="truncate"
           />
         ) : null}
         <FilterSelect
           id="people-status-filter"
           testId="people-status-filter"
           label="Filter by status"
-          all="All statuses"
+          allLabel="All statuses"
           value={filters.status === 'all' ? '' : filters.status}
           options={STATUS_OPTIONS}
           onChange={(status) => set({ status: status || undefined })}
-          className="max-w-[126px]"
+          className="max-w-[148px]"
+          selectClassName="truncate"
         />
-        <div className="flex items-center gap-1.5 sm:ml-auto">{actions}</div>
+        {actions ? <div className="flex items-center gap-1.5 sm:ml-auto">{actions}</div> : null}
       </div>
 
       <div className="flex min-h-7 flex-wrap items-center gap-x-2.5 gap-y-2 text-small text-mid">
@@ -277,6 +240,7 @@ export function PeopleToolbar({
             testId="people-sort-select"
             label="Sort people"
             value={filters.sort}
+            defaultValue="name_asc"
             options={SORT_OPTIONS}
             onChange={(id) => set({ action: id === 'name_asc' ? undefined : id })}
           />

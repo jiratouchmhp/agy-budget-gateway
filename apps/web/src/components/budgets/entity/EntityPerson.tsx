@@ -100,10 +100,12 @@ export function EntityPerson({
             <option value="team_manager">Team manager</option>
             <option value="bu_admin">Business unit admin</option>
             {canAssignOrgAdmin ? (
-              <option value="org_admin">Organization admin</option>
+              <>
+                <option value="org_admin">Organization admin</option>
+                <option value="finops_viewer">FinOps viewer</option>
+                <option value="security_auditor">Security auditor</option>
+              </>
             ) : null}
-            <option value="finops_viewer">FinOps viewer</option>
-            <option value="security_auditor">Security auditor</option>
           </select>
         </div>
 

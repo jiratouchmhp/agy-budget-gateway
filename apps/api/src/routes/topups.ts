@@ -1434,9 +1434,12 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
               code: 'FORBIDDEN_TEAM_SCOPE',
             });
           }
-          if (targetReq.scopeType === 'team' && targetReq.scopeId !== authUser.teamId) {
+          if (targetReq.scopeType === 'team') {
             return reply.code(403).send({
-              error: 'Team managers can only cancel or revoke top-ups for their own team',
+              error:
+                targetReq.scopeId === authUser.teamId
+                  ? 'Team managers cannot revoke team-level top-up grants; contact a BU or organization administrator'
+                  : 'Team managers cannot cancel or revoke top-ups for another team',
               code: 'FORBIDDEN_TEAM_SCOPE',
             });
           }
@@ -1448,12 +1451,25 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
                 code: 'FORBIDDEN_TEAM_SCOPE',
               });
             }
+            if (targetUser.role === 'org_admin' || targetUser.role === 'bu_admin') {
+              return reply.code(403).send({
+                error:
+                  'Team managers cannot cancel or revoke top-up grants belonging to organization or BU administrators',
+                code: 'FORBIDDEN_ROLE_ESCALATION',
+              });
+            }
           }
         } else if (authUser.role === 'bu_admin') {
-          if (targetReq.scopeType === 'bu' && targetReq.scopeId !== authUser.buId) {
+          if (targetReq.scopeType === 'bu') {
             return reply.code(403).send({
-              error: 'BU admins can only cancel or revoke top-ups for their own business unit',
-              code: 'FORBIDDEN_BU_SCOPE',
+              error:
+                targetReq.scopeId === authUser.buId
+                  ? 'BU admins cannot revoke business unit-level top-up grants on their own business unit; contact an organization administrator'
+                  : 'BU admins cannot cancel or revoke top-ups for another business unit',
+              code:
+                targetReq.scopeId === authUser.buId
+                  ? 'SELF_CAP_EDIT_FORBIDDEN'
+                  : 'FORBIDDEN_BU_SCOPE',
             });
           }
           if (targetReq.scopeType === 'team') {
@@ -1471,6 +1487,13 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
               return reply.code(403).send({
                 error: 'BU admins can only cancel or revoke top-ups for users in their own business unit',
                 code: 'FORBIDDEN_BU_SCOPE',
+              });
+            }
+            if (targetUser.role === 'org_admin') {
+              return reply.code(403).send({
+                error:
+                  'BU admins cannot cancel or revoke personal top-up grants belonging to organization administrators',
+                code: 'FORBIDDEN_ROLE_ESCALATION',
               });
             }
           }

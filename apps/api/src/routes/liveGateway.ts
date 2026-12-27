@@ -9,6 +9,7 @@ import {
   type BudgetDecision,
   type EnforcementScope,
   type FinOpsEvent,
+  type GatewaySimulateDeclaredTool,
   type GatewaySimulateResult,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
@@ -25,8 +26,10 @@ import {
 } from '../services/modelArmorSim.js';
 import {
   getAuthenticatedUser,
+  getIapIdentity,
   parseOrReply,
   recordAdminAudit,
+  resolveAllowlistedServiceAccountUser,
   type AppServices,
 } from './context.js';
 
@@ -38,6 +41,12 @@ interface GenaiBody {
   systemInstruction?: {
     parts?: Array<{ text?: string }>;
   };
+  tools?: unknown[];
+  declaredTools?: GatewaySimulateDeclaredTool[];
+  maxOutputTokens?: number;
+  generationConfig?: {
+    maxOutputTokens?: number;
+  };
   prompt?: string;
   userId?: string;
   clientSurface?: string;
@@ -46,6 +55,353 @@ interface GenaiBody {
   simulatedCachedTokens?: number;
   simulatedOutputTokens?: number;
   simulatedThinkingTokens?: number;
+}
+
+interface NormalizedDeclaredTool {
+  toolName: string;
+  rawName: string;
+  mcpServer: string | null;
+}
+
+function normalizeServerLabel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '-')
+    .slice(0, 64);
+  return cleaned || null;
+}
+
+function parseMcpServerFromToolName(rawName: string): { cleanName: string; mcpServer: string | null } {
+  const clean = rawName.trim();
+  const mcpMatch = /^mcp__([A-Za-z0-9._-]+)__(.+)$/i.exec(clean);
+  if (mcpMatch) {
+    return {
+      cleanName: mcpMatch[2].trim() || clean,
+      mcpServer: normalizeServerLabel(mcpMatch[1]),
+    };
+  }
+  return { cleanName: clean, mcpServer: null };
+}
+
+function extractLocalDeclaredToolsAndSchemaTokens(body: GenaiBody): {
+  declaredTools: NormalizedDeclaredTool[];
+  toolSchemaEstTokens: number;
+} {
+  const declaredTools: NormalizedDeclaredTool[] = [];
+
+  if (Array.isArray(body.declaredTools)) {
+    for (const item of body.declaredTools) {
+      if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
+      const rawName = item.name.trim();
+      if (!rawName) continue;
+      const parsed = parseMcpServerFromToolName(rawName);
+      const explicitServer = normalizeServerLabel(item.mcpServer);
+      declaredTools.push({
+        toolName: parsed.cleanName,
+        rawName,
+        mcpServer: explicitServer ?? parsed.mcpServer,
+      });
+    }
+  }
+
+  if (declaredTools.length === 0 && Array.isArray(body.tools)) {
+    for (const entry of body.tools) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const entryServer = normalizeServerLabel(rec.mcp_server ?? rec.server_label);
+      const fnDecls = rec.functionDeclarations ?? rec.function_declarations;
+      if (Array.isArray(fnDecls)) {
+        for (const fd of fnDecls) {
+          if (!fd || typeof fd !== 'object') continue;
+          const fdRec = fd as Record<string, unknown>;
+          const rawName = typeof fdRec.name === 'string' ? fdRec.name.trim() : '';
+          if (!rawName) continue;
+          const parsed = parseMcpServerFromToolName(rawName);
+          const srv =
+            normalizeServerLabel(fdRec.mcp_server ?? fdRec.server_label) ??
+            entryServer ??
+            parsed.mcpServer;
+          declaredTools.push({
+            toolName: parsed.cleanName,
+            rawName,
+            mcpServer: srv,
+          });
+        }
+        continue;
+      }
+      const fnObj = rec.function;
+      if (fnObj && typeof fnObj === 'object') {
+        const fnRec = fnObj as Record<string, unknown>;
+        const rawName = typeof fnRec.name === 'string' ? fnRec.name.trim() : '';
+        if (!rawName) continue;
+        const parsed = parseMcpServerFromToolName(rawName);
+        const srv =
+          normalizeServerLabel(fnRec.mcp_server ?? fnRec.server_label) ??
+          entryServer ??
+          parsed.mcpServer;
+        declaredTools.push({
+          toolName: parsed.cleanName,
+          rawName,
+          mcpServer: srv,
+        });
+        continue;
+      }
+      if (typeof rec.name === 'string' && rec.name.trim()) {
+        const rawName = rec.name.trim();
+        const parsed = parseMcpServerFromToolName(rawName);
+        declaredTools.push({
+          toolName: parsed.cleanName,
+          rawName,
+          mcpServer: entryServer ?? parsed.mcpServer,
+        });
+      }
+    }
+  }
+
+  let toolSchemaEstTokens = 0;
+  if (Array.isArray(body.tools) && body.tools.length > 0) {
+    const serializedBytes = Buffer.byteLength(JSON.stringify(body.tools), 'utf8');
+    toolSchemaEstTokens = Math.max(1, Math.ceil(serializedBytes / 4));
+  } else if (declaredTools.length > 0) {
+    const syntheticSchema = [
+      {
+        functionDeclarations: declaredTools.map((t) => ({
+          name:
+            t.mcpServer && !t.rawName.toLowerCase().startsWith('mcp__')
+              ? `mcp__${t.mcpServer}__${t.rawName}`
+              : t.rawName,
+          description: `Declared tool ${t.toolName}${t.mcpServer ? ` (MCP server: ${t.mcpServer})` : ''}`,
+          parameters: { type: 'OBJECT', properties: {} },
+        })),
+      },
+    ];
+    const serializedBytes = Buffer.byteLength(JSON.stringify(syntheticSchema), 'utf8');
+    toolSchemaEstTokens = Math.max(1, Math.ceil(serializedBytes / 4));
+  }
+
+  return { declaredTools, toolSchemaEstTokens };
+}
+
+/**
+ * Matches a tool name against `blockedTools` rules (exact match or `*`/`?` glob patterns),
+ * mirroring `gateway/callbacks.py::_matches_blocked_tool_pattern`.
+ */
+function matchesBlockedToolPattern(
+  tool: NormalizedDeclaredTool,
+  patterns: ReadonlySet<string>,
+): string | null {
+  if (patterns.size === 0) return null;
+  const candidateSet = new Set<string>();
+  const addCandidate = (raw: string) => {
+    const clean = raw.trim().toLowerCase();
+    if (!clean) return;
+    candidateSet.add(clean);
+    if (clean.startsWith('default_api:')) {
+      candidateSet.add(clean.slice('default_api:'.length));
+    } else if (clean.startsWith('functions.')) {
+      candidateSet.add(clean.slice('functions.'.length));
+    }
+  };
+  addCandidate(tool.rawName);
+  addCandidate(tool.toolName);
+  if (tool.mcpServer && !tool.rawName.toLowerCase().startsWith('mcp__')) {
+    addCandidate(`mcp__${tool.mcpServer}__${tool.toolName}`);
+  }
+  const candidates = Array.from(candidateSet);
+  const sortedPatterns = Array.from(patterns).sort();
+  for (const pat of sortedPatterns) {
+    if (!pat) continue;
+    for (const cand of candidates) {
+      if (pat === cand) return pat;
+      if (pat.endsWith('*') && !pat.slice(0, -1).includes('*') && !pat.includes('?')) {
+        if (cand.startsWith(pat.slice(0, -1))) return pat;
+      } else if (pat.includes('*') || pat.includes('?')) {
+        const normalizedPat = pat.replace(/\*+/g, '*');
+        const escaped = normalizedPat
+          .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+          .replace(/\*/g, '.*')
+          .replace(/\?/g, '.');
+        if (new RegExp(`^${escaped}$`).test(cand)) return pat;
+      }
+    }
+  }
+  return null;
+}
+
+interface EffectiveLocalGovernancePolicy {
+  allowedMcpServers: Set<string> | null;
+  blockedMcpServers: Set<string>;
+  blockedTools: Set<string>;
+  maxToolSchemaEstTokens: number | null;
+  maxInputTokensPerRequest: number | null;
+  maxCostUsdPerRequest: number | null;
+}
+
+async function resolveEffectiveLocalGovernancePolicy(
+  services: AppServices,
+  user: User,
+): Promise<EffectiveLocalGovernancePolicy> {
+  const [orgPolicy, buPolicy, teamPolicy, userPolicy] = await Promise.all([
+    services.repo.getBudgetPolicy('org', user.orgId),
+    services.repo.getBudgetPolicy('bu', user.buId),
+    services.repo.getBudgetPolicy('team', user.teamId),
+    services.repo.getBudgetPolicy('user', user.userId),
+  ]);
+
+  let allowedMcpServers: Set<string> | null = null;
+  const blockedMcpServers = new Set<string>();
+  const blockedTools = new Set<string>();
+  let maxToolSchemaEstTokens: number | null = null;
+  let maxInputTokensPerRequest: number | null = null;
+  let maxCostUsdPerRequest: number | null = null;
+
+  for (const pol of [orgPolicy, buPolicy, teamPolicy, userPolicy]) {
+    if (!pol) continue;
+    if (Array.isArray(pol.allowedMcpServers) && pol.allowedMcpServers.length > 0) {
+      const scopeSet = new Set(
+        pol.allowedMcpServers.map((s) => s.trim().toLowerCase()).filter(Boolean),
+      );
+      if (scopeSet.size > 0) {
+        if (allowedMcpServers === null) {
+          allowedMcpServers = scopeSet;
+        } else {
+          const intersection = new Set<string>();
+          for (const srv of allowedMcpServers) {
+            if (scopeSet.has(srv)) intersection.add(srv);
+          }
+          allowedMcpServers = intersection;
+        }
+      }
+    }
+    if (Array.isArray(pol.blockedMcpServers)) {
+      for (const s of pol.blockedMcpServers) {
+        const norm = s.trim().toLowerCase();
+        if (norm) blockedMcpServers.add(norm);
+      }
+    }
+    if (Array.isArray(pol.blockedTools)) {
+      for (const t of pol.blockedTools) {
+        const norm = t.trim().toLowerCase();
+        if (norm) blockedTools.add(norm);
+      }
+    }
+    if (typeof pol.maxToolSchemaEstTokens === 'number' && pol.maxToolSchemaEstTokens > 0) {
+      maxToolSchemaEstTokens =
+        maxToolSchemaEstTokens === null
+          ? pol.maxToolSchemaEstTokens
+          : Math.min(maxToolSchemaEstTokens, pol.maxToolSchemaEstTokens);
+    }
+    if (typeof pol.maxInputTokensPerRequest === 'number' && pol.maxInputTokensPerRequest > 0) {
+      maxInputTokensPerRequest =
+        maxInputTokensPerRequest === null
+          ? pol.maxInputTokensPerRequest
+          : Math.min(maxInputTokensPerRequest, pol.maxInputTokensPerRequest);
+    }
+    if (typeof pol.maxCostUsdPerRequest === 'number' && pol.maxCostUsdPerRequest > 0) {
+      maxCostUsdPerRequest =
+        maxCostUsdPerRequest === null
+          ? pol.maxCostUsdPerRequest
+          : Math.min(maxCostUsdPerRequest, pol.maxCostUsdPerRequest);
+    }
+  }
+
+  return {
+    allowedMcpServers,
+    blockedMcpServers,
+    blockedTools,
+    maxToolSchemaEstTokens,
+    maxInputTokensPerRequest,
+    maxCostUsdPerRequest,
+  };
+}
+
+async function resolveOptionalAuthenticatedCaller(
+  req: FastifyRequest,
+  services: AppServices,
+): Promise<{ user: User | null; denied?: { statusCode: number; code: string; error: string } }> {
+  const existing = getAuthenticatedUser(req);
+  if (existing) {
+    return { user: existing };
+  }
+  const iap = getIapIdentity(req);
+  if (iap) {
+    const byEmail = await services.repo.getUserByEmail(iap.email);
+    const matched =
+      byEmail ??
+      resolveAllowlistedServiceAccountUser(services, {
+        email: iap.email,
+        subject: iap.subject,
+        provider: 'gcp_cloud_identity',
+      });
+    if (!matched) {
+      return {
+        user: null,
+        denied: {
+          statusCode: 403,
+          code: 'USER_NOT_ENROLLED',
+          error: 'Authenticated IAP identity is not enrolled.',
+        },
+      };
+    }
+    if (matched.status !== 'active') {
+      return {
+        user: null,
+        denied: {
+          statusCode: 403,
+          code: 'USER_INACTIVE',
+          error: `Access denied: enterprise account is '${matched.status}'`,
+        },
+      };
+    }
+    return { user: matched };
+  }
+  return { user: null };
+}
+
+function checkSimulatorCallerScope(
+  caller: User,
+  targetUser: User,
+): { allowed: true } | { allowed: false; code: string; error: string } {
+  if (caller.role === 'org_admin') {
+    return { allowed: true };
+  }
+  if (caller.role === 'security_auditor') {
+    if (targetUser.userId !== caller.userId) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_USER_SCOPE',
+        error: 'Security auditors can only run policy simulations as their own account.',
+      };
+    }
+    return { allowed: true };
+  }
+  if (caller.role === 'bu_admin') {
+    if (targetUser.buId !== caller.buId) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_BU_SCOPE',
+        error: 'BU admins can only run gateway tests for users in their own business unit.',
+      };
+    }
+    return { allowed: true };
+  }
+  if (caller.role === 'team_manager') {
+    if (targetUser.teamId !== caller.teamId) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_TEAM_SCOPE',
+        error: 'Team managers can only run gateway tests for users in their own team.',
+      };
+    }
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    code: 'FORBIDDEN_ROLE',
+    error: `Role '${caller.role}' is not permitted to run gateway policy simulations.`,
+  };
 }
 
 function extractPromptText(body: GenaiBody): string {
@@ -289,25 +645,30 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       });
     }
 
-    const user = await services.repo.getUser(input.userId);
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'security_auditor' && input.userId !== authUser.userId) {
+      return reply.code(403).send({
+        error: 'Security auditors can only run policy simulations as their own account.',
+        code: 'FORBIDDEN_USER_SCOPE',
+      });
+    }
+    const targetUserId = authUser?.role === 'security_auditor' ? authUser.userId : input.userId;
+
+    const user = await services.repo.getUser(targetUserId);
     if (!user) {
       return reply.code(404).send({
-        error: `Target user '${input.userId}' not found.`,
+        error: `Target user '${targetUserId}' not found.`,
         code: 'USER_NOT_FOUND',
       });
     }
-    const authUser = getAuthenticatedUser(req);
-    if (authUser?.role === 'team_manager' && user.teamId !== authUser.teamId) {
-      return reply.code(403).send({
-        error: 'Team managers can only run gateway tests for users in their own team.',
-        code: 'FORBIDDEN_TEAM_SCOPE',
-      });
-    }
-    if (authUser?.role === 'bu_admin' && user.buId !== authUser.buId) {
-      return reply.code(403).send({
-        error: 'BU admins can only run gateway tests for users in their own business unit.',
-        code: 'FORBIDDEN_BU_SCOPE',
-      });
+    if (authUser) {
+      const scopeCheck = checkSimulatorCallerScope(authUser, user);
+      if (!scopeCheck.allowed) {
+        return reply.code(403).send({
+          error: scopeCheck.error,
+          code: scopeCheck.code,
+        });
+      }
     }
     if (user.status !== 'active') {
       return reply.code(403).send({
@@ -355,6 +716,8 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
           modelId: requestedModel,
           apiKey: apiKeyToUse,
           prompt: input.prompt,
+          maxOutputTokens: input.maxOutputTokens,
+          declaredTools: input.declaredTools,
           clientSurface: input.clientSurface || 'ops-live-tester',
           wireProtocol: requestedCatalog?.wireProtocol ?? 'genai',
         });
@@ -368,8 +731,24 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
           liveRes.agyHeaders['X-AGY-Served-Model'] || liveRes.modelVersion || requestedModel;
         const servedModel = resolveModelAlias(rawServed);
         const headerAction = (liveRes.agyHeaders['X-AGY-Budget-Action'] ?? '').toLowerCase();
+        const headerErrorCode = (liveRes.agyHeaders['X-AGY-Error-Code'] ?? '').toUpperCase();
+        const rawTriggeredScope = (liveRes.agyHeaders['X-AGY-Triggered-Scope'] || '').trim();
+        const isGovernanceBlock =
+          headerErrorCode === 'MCP_SERVER_BLOCKED' ||
+          headerErrorCode === 'TOOL_BLOCKED' ||
+          headerErrorCode === 'TOOL_SCHEMA_LIMIT_EXCEEDED' ||
+          headerErrorCode === 'REQUEST_TOKEN_LIMIT_EXCEEDED' ||
+          headerErrorCode === 'REQUEST_COST_LIMIT_EXCEEDED' ||
+          rawTriggeredScope === 'mcp_governance' ||
+          rawTriggeredScope === 'tool_governance' ||
+          rawTriggeredScope === 'request_limits';
         let budgetAction: BudgetDecision = 'ALLOW';
-        if (liveRes.httpStatus === 429 || headerAction === 'blocked' || headerAction === 'block') {
+        if (
+          liveRes.httpStatus === 429 ||
+          headerAction === 'blocked' ||
+          headerAction === 'block' ||
+          isGovernanceBlock
+        ) {
           budgetAction = 'BLOCK';
         } else if (
           headerAction === 'downgraded' ||
@@ -379,8 +758,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
           budgetAction = 'DOWNGRADE';
         }
 
-        const triggeredScope =
-          ((liveRes.agyHeaders['X-AGY-Triggered-Scope'] || '').trim() as EnforcementScope) || null;
+        const triggeredScope = (rawTriggeredScope as EnforcementScope) || null;
 
         const rawVerdict = (liveRes.agyHeaders['X-AGY-Model-Armor-Verdict'] ?? '').toUpperCase();
         const modelArmorVerdict: ModelArmorVerdict =
@@ -519,18 +897,22 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       headers: {
         ...(input.apiKey
           ? { authorization: `Bearer ${input.apiKey}` }
-          : { 'x-agy-simulate-user-id': input.userId }),
+          : { 'x-agy-simulate-user-id': targetUserId }),
         'x-agy-client-surface': input.clientSurface || 'simulator',
       },
       payload: {
         prompt: input.prompt,
-        userId: input.userId,
+        userId: targetUserId,
         clientSurface: input.clientSurface || 'simulator',
         stream: false,
         simulatedInputTokens: input.simulatedInputTokens,
         simulatedCachedTokens: input.simulatedCachedTokens,
         simulatedOutputTokens: input.simulatedOutputTokens,
         simulatedThinkingTokens: input.simulatedThinkingTokens,
+        ...(input.maxOutputTokens !== undefined ? { maxOutputTokens: input.maxOutputTokens } : {}),
+        ...(input.declaredTools && input.declaredTools.length > 0
+          ? { declaredTools: input.declaredTools }
+          : {}),
       },
     });
 
@@ -724,12 +1106,34 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         });
       }
       const targetUserId = simUserHeader || String(body.userId);
+      const callerRes = await resolveOptionalAuthenticatedCaller(req, services);
+      if (callerRes.denied) {
+        return reply.code(callerRes.denied.statusCode).send({
+          error: callerRes.denied.error,
+          code: callerRes.denied.code,
+        });
+      }
+      if (callerRes.user?.role === 'security_auditor' && targetUserId !== callerRes.user.userId) {
+        return reply.code(403).send({
+          error: 'Security auditors can only run policy simulations as their own account.',
+          code: 'FORBIDDEN_USER_SCOPE',
+        });
+      }
       const simUser = await services.repo.getUser(targetUserId);
       if (!simUser) {
         return reply.code(401).send({
           error: `Simulated user '${targetUserId}' not found.`,
           code: 'USER_NOT_FOUND',
         });
+      }
+      if (callerRes.user) {
+        const scopeCheck = checkSimulatorCallerScope(callerRes.user, simUser);
+        if (!scopeCheck.allowed) {
+          return reply.code(403).send({
+            error: scopeCheck.error,
+            code: scopeCheck.code,
+          });
+        }
       }
       if (simUser.status !== 'active') {
         return reply.code(401).send({
@@ -785,6 +1189,8 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         parseOptionalIntHeader(req, 'x-agy-simulated-cached-tokens'),
       output:
         body.simulatedOutputTokens ??
+        body.maxOutputTokens ??
+        body.generationConfig?.maxOutputTokens ??
         parseOptionalIntHeader(req, 'x-agy-simulated-output-tokens'),
       thinking:
         body.simulatedThinkingTokens ??
@@ -799,6 +1205,218 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       thinkingTokens: tokens.thinkingTokens,
       pricingEntry: requestedCatalog ?? undefined,
     });
+
+    const authSpan: TraceSpan = {
+      spanId: rootSpanId,
+      traceId,
+      parentSpanId: null,
+      name: 'gateway_auth',
+      service: 'agy-gateway',
+      startOffsetMs: 0,
+      durationMs: authDurationMs,
+      status: 'ok',
+      attributes: {
+        'auth.mechanism': authMechanism,
+        'enduser.id': user.email,
+        'agy.bu_id': user.buId,
+        'agy.team_id': user.teamId,
+      },
+    };
+
+    // -----------------------------------------------------------------------
+    // Step 2b: Local Parity Tool/MCP Governance & Per-Request Caps
+    //          (mirrors gateway/callbacks.py 100%)
+    // -----------------------------------------------------------------------
+    const govStart = Date.now();
+    const governance = await resolveEffectiveLocalGovernancePolicy(services, user);
+    const { declaredTools, toolSchemaEstTokens } = extractLocalDeclaredToolsAndSchemaTokens(body);
+
+    let governanceRejection: {
+      httpStatus: 400 | 403;
+      code:
+        | 'MCP_SERVER_BLOCKED'
+        | 'TOOL_BLOCKED'
+        | 'TOOL_SCHEMA_LIMIT_EXCEEDED'
+        | 'REQUEST_TOKEN_LIMIT_EXCEEDED'
+        | 'REQUEST_COST_LIMIT_EXCEEDED';
+      triggeredScope: string;
+      message: string;
+    } | null = null;
+
+    for (const decl of declaredTools) {
+      if (decl.mcpServer) {
+        const mcpNorm = decl.mcpServer.toLowerCase();
+        const isBlockedMcp = governance.blockedMcpServers.has(mcpNorm);
+        const notAllowedMcp =
+          governance.allowedMcpServers !== null && !governance.allowedMcpServers.has(mcpNorm);
+        if (isBlockedMcp || notAllowedMcp) {
+          const reasonDetail = isBlockedMcp
+            ? 'blocked by enterprise MCP blocklist'
+            : 'not permitted by effective MCP server allowlist';
+          governanceRejection = {
+            httpStatus: 403,
+            code: 'MCP_SERVER_BLOCKED',
+            triggeredScope: 'mcp_governance',
+            message: `MCP_SERVER_BLOCKED: MCP server '${mcpNorm}' (declared tool '${decl.toolName}') is ${reasonDetail}.`,
+          };
+          break;
+        }
+      }
+      const matchedRule = matchesBlockedToolPattern(decl, governance.blockedTools);
+      if (matchedRule !== null) {
+        governanceRejection = {
+          httpStatus: 403,
+          code: 'TOOL_BLOCKED',
+          triggeredScope: 'tool_governance',
+          message: `TOOL_BLOCKED: Declared tool '${decl.toolName}' is blocked by enterprise governance policy (matched '${matchedRule}').`,
+        };
+        break;
+      }
+    }
+
+    if (
+      !governanceRejection &&
+      governance.maxToolSchemaEstTokens !== null &&
+      toolSchemaEstTokens > governance.maxToolSchemaEstTokens
+    ) {
+      governanceRejection = {
+        httpStatus: 400,
+        code: 'TOOL_SCHEMA_LIMIT_EXCEEDED',
+        triggeredScope: 'tool_governance',
+        message: `TOOL_SCHEMA_LIMIT_EXCEEDED: Declared tool schema overhead (~${toolSchemaEstTokens} est. tokens) exceeds policy ceiling of ${governance.maxToolSchemaEstTokens} tokens.`,
+      };
+    }
+
+    if (
+      !governanceRejection &&
+      governance.maxInputTokensPerRequest !== null &&
+      tokens.inputTokens > governance.maxInputTokensPerRequest
+    ) {
+      governanceRejection = {
+        httpStatus: 400,
+        code: 'REQUEST_TOKEN_LIMIT_EXCEEDED',
+        triggeredScope: 'request_limits',
+        message: `REQUEST_TOKEN_LIMIT_EXCEEDED: Estimated prompt input (~${tokens.inputTokens} tokens) exceeds per-request cap of ${governance.maxInputTokensPerRequest} tokens.`,
+      };
+    }
+
+    if (
+      !governanceRejection &&
+      governance.maxCostUsdPerRequest !== null &&
+      estRequestedCost.costUsd > governance.maxCostUsdPerRequest
+    ) {
+      governanceRejection = {
+        httpStatus: 400,
+        code: 'REQUEST_COST_LIMIT_EXCEEDED',
+        triggeredScope: 'request_limits',
+        message: `REQUEST_COST_LIMIT_EXCEEDED: Estimated request cost ($${estRequestedCost.costUsd.toFixed(4)}) exceeds per-request cap of $${governance.maxCostUsdPerRequest.toFixed(4)}.`,
+      };
+    }
+
+    if (governanceRejection) {
+      const govDurationMs = Math.max(1, Date.now() - govStart);
+      const totalLatencyMs = Math.max(5, Date.now() - startedMs);
+      const eventTs = new Date().toISOString();
+      const govSpan: TraceSpan = {
+        spanId: `sp-${traceId.slice(3, 11)}-gov`,
+        traceId,
+        parentSpanId: rootSpanId,
+        name: 'tool_and_request_governance',
+        service: 'agy-gateway',
+        startOffsetMs: authDurationMs,
+        durationMs: govDurationMs,
+        status: 'error',
+        attributes: {
+          'agy.error_code': governanceRejection.code,
+          'agy.triggered_scope': governanceRejection.triggeredScope,
+          'agy.declared_tool_count': declaredTools.length,
+          'agy.tool_schema_est_tokens': toolSchemaEstTokens,
+        },
+      };
+      const scopesSnap = await services.budgetEngine.getUserScopeSnapshots(user);
+      await services.repo.insertFinOpsEvent({
+        eventId: `evt-${requestId}`,
+        requestId,
+        traceId,
+        eventTs,
+        orgId: user.orgId,
+        buId: user.buId,
+        teamId: user.teamId,
+        userId: user.userId,
+        userEmail: user.email,
+        clientSurface,
+        requestedModel,
+        servedModel: requestedModel,
+        provider: requestedCatalog?.provider ?? 'google',
+        budgetAction: 'BLOCK',
+        triggeredScope: governanceRejection.triggeredScope as EnforcementScope,
+        wasDowngraded: false,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        costMicroUsd: 0,
+        estimatedUsd: 0,
+        cacheSavingsUsd: 0,
+        latencyMs: totalLatencyMs,
+        httpStatus: governanceRejection.httpStatus,
+        errorCode: governanceRejection.code,
+        declaredToolCount: declaredTools.length,
+        toolSchemaEstTokens,
+      });
+      await services.repo.insertTraceSpans(requestId, [authSpan, govSpan]);
+
+      const responseHeaders: Record<string, string> = {
+        'X-AGY-Budget-Action': 'blocked',
+        'X-AGY-Error-Code': governanceRejection.code,
+        'X-AGY-Triggered-Scope': governanceRejection.triggeredScope,
+        'X-AGY-Requested-Model': requestedModel,
+        'X-AGY-Served-Model': requestedModel,
+        'X-AGY-Trace-Id': traceId,
+        'X-AGY-Request-Id': requestId,
+        'X-AGY-Cost-Usd': '0.000000',
+      };
+      for (const [k, v] of Object.entries(responseHeaders)) {
+        reply.header(k, v);
+      }
+
+      const resultPayload: GatewaySimulateResult = {
+        executionMode: 'local_dev',
+        requestId,
+        traceId,
+        httpStatus: governanceRejection.httpStatus,
+        budgetAction: 'BLOCK',
+        triggeredScope: governanceRejection.triggeredScope as EnforcementScope,
+        requestedModel,
+        servedModel: requestedModel,
+        wasDowngraded: false,
+        responseHeaders,
+        modelArmorVerdict: 'PASS',
+        detectedFindings: [],
+        redactedPrompt: '',
+        responseText: '',
+        errorMessage: governanceRejection.message,
+        usage: {
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          costMicroUsd: 0,
+          estimatedUsd: 0,
+          cacheSavingsUsd: 0,
+        },
+        latencyMs: totalLatencyMs,
+        scopes: scopesSnap,
+        alertsEmitted: [],
+        spans: [authSpan, govSpan],
+      };
+
+      return reply.code(governanceRejection.httpStatus).send({
+        error: governanceRejection.message,
+        code: governanceRejection.code,
+        ...resultPayload,
+      });
+    }
 
     const estReserveMicroUsd = tokens.hasExplicit
       ? Math.max(1_000, estRequestedCost.costMicroUsd)
@@ -831,23 +1449,6 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       .update(req.ip || '127.0.0.1')
       .digest('hex')
       .slice(0, 16);
-
-    const authSpan: TraceSpan = {
-      spanId: rootSpanId,
-      traceId,
-      parentSpanId: null,
-      name: 'gateway_auth',
-      service: 'agy-gateway',
-      startOffsetMs: 0,
-      durationMs: authDurationMs,
-      status: 'ok',
-      attributes: {
-        'auth.mechanism': authMechanism,
-        'enduser.id': user.email,
-        'agy.bu_id': user.buId,
-        'agy.team_id': user.teamId,
-      },
-    };
 
     const budgetSpan: TraceSpan = {
       spanId: `sp-${traceId.slice(3, 11)}-budget`,
@@ -1145,6 +1746,8 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       cacheSavingsUsd: cost.cacheSavingsUsd,
       latencyMs: totalLatencyMs,
       httpStatus: 200,
+      ...(declaredTools.length > 0 ? { declaredToolCount: declaredTools.length } : {}),
+      ...(toolSchemaEstTokens > 0 ? { toolSchemaEstTokens } : {}),
     };
 
     // Plane B: SOC redacted prompt & response audit event

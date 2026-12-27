@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   DeepDiveGovernanceResponse,
+  DeepDiveReliabilityResponse,
   FindingSeries,
   ToolDeepDiveDiagnosticsResponse,
 } from '@agy/shared';
-import { ArrowRightLeft, OctagonX, ShieldCheck, Wrench } from 'lucide-react';
-import { getDeepDiveGovernance, getToolDeepDiveDiagnostics } from '../../api/deepDive';
+import { ArrowRightLeft, Gauge, OctagonX, ShieldCheck, Wrench } from 'lucide-react';
+import {
+  getDeepDiveGovernance,
+  getDeepDiveReliability,
+  getToolDeepDiveDiagnostics,
+} from '../../api/deepDive';
 import { getSeries } from '../../api/series';
 import { useSession } from '../../session';
 import { formatDisplayCurrency, formatScopeLabel } from '../../utils/format';
@@ -236,6 +241,7 @@ export function GuardrailEfficacyCard({
   const canViewFindings = mode !== 'budget' && can.canViewSocPromptAudit;
 
   const [gov, setGov] = useState<DeepDiveGovernanceResponse | null>(null);
+  const [reliability, setReliability] = useState<DeepDiveReliabilityResponse | null>(null);
   const [tools, setTools] = useState<ToolDeepDiveDiagnosticsResponse | null>(null);
   const [findings, setFindings] = useState<FindingSeries | null>(null);
   const [loading, setLoading] = useState(true);
@@ -250,12 +256,15 @@ export function GuardrailEfficacyCard({
       setLoading(true);
       setError(null);
       try {
-        const [govRes, toolsRes, findingsRes] = await Promise.all([
+        const [govRes, relRes, toolsRes, findingsRes] = await Promise.all([
           canViewGovernance
             ? getDeepDiveGovernance({ range: '30d' }, { signal }).catch((err) => {
                 if (mode === 'safety') return null;
                 throw err;
               })
+            : Promise.resolve(null),
+          mode === 'safety' && (canViewGovernance || canViewFindings)
+            ? getDeepDiveReliability({ range: '30d' }, { signal }).catch(() => null)
             : Promise.resolve(null),
           canViewTools
             ? getToolDeepDiveDiagnostics({ range: '30d' }, { signal }).catch(() => null)
@@ -268,6 +277,7 @@ export function GuardrailEfficacyCard({
         ]);
         if (signal?.aborted) return;
         setGov(govRes);
+        setReliability(relRes);
         setTools(toolsRes);
         setFindings(findingsRes);
       } catch (err) {
@@ -320,27 +330,48 @@ export function GuardrailEfficacyCard({
           </p>
         ) : (
           <div className="space-y-3.5">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="flex flex-col justify-between rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
                 <p className="text-caption text-muted">Prompts screened</p>
-                <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
+                <p className="mt-1 font-mono-tabular text-lead font-semibold text-secondary-ink">
                   {formatCount(armor.totalChecked)}
                 </p>
               </div>
-              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
+              <div className="flex flex-col justify-between rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
                 <p className="text-caption text-muted">Sensitive data masked</p>
-                <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
+                <p className="mt-1 font-mono-tabular text-lead font-semibold text-secondary-ink">
                   {formatCount(armor.maskedCount)}
                 </p>
               </div>
-              <div className="rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-caption text-muted">Blocked before model</p>
+              <div className="flex flex-col justify-between rounded-xl border border-line bg-paper/60 px-3.5 py-2.5">
+                <p className="text-caption text-muted">Blocked before model</p>
+                <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-mono-tabular text-lead font-semibold text-secondary-ink">
+                    {formatCount(armor.blockedCount)}
+                  </p>
                   <Chip tone={armor.blockedCount > 0 ? 'bad' : 'good'}>{armor.caughtPct.toFixed(1)}% flagged</Chip>
                 </div>
-                <p className="mt-0.5 font-mono-tabular text-lead font-semibold text-secondary-ink">
-                  {formatCount(armor.blockedCount)}
+              </div>
+              <div
+                className="flex flex-col justify-between rounded-xl border border-line bg-paper/60 px-3.5 py-2.5"
+                data-testid="efficacy-kpi-armor-latency"
+              >
+                <p className="flex items-center gap-1 text-caption text-muted">
+                  <Gauge className="size-3.5 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                  Inspection time
                 </p>
+                <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-mono-tabular text-lead font-semibold text-secondary-ink">
+                    {reliability?.summary.avgModelArmorMs != null
+                      ? `${Math.round(reliability.summary.avgModelArmorMs)} ms avg`
+                      : '—'}
+                  </p>
+                  {reliability?.summary.p95ModelArmorMs != null ? (
+                    <Chip tone="blue">
+                      95th pct: {Math.round(reliability.summary.p95ModelArmorMs)} ms
+                    </Chip>
+                  ) : null}
+                </div>
               </div>
             </div>
             <SplitBar

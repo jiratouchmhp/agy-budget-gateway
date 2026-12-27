@@ -293,7 +293,7 @@ function buildGroupedPeopleBudgetItem(
     count: totalAlerts,
     actions,
     note: null,
-    openPath: isAuditor ? '/audit/alerts' : '/people?status=near_cap',
+    openPath: isAuditor ? '/audit/alerts' : '/budgets/users?status=near_cap',
     openLabel: isAuditor ? 'Open alerts' : 'Open people',
   };
 }

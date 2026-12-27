@@ -760,7 +760,14 @@ export function OrganizationStructureView({
                           </Link>
 
                           <Link
-                            to={{ page: 'people', params: { scopeType: 'bu', scopeId: bu.buId } }}
+                            to={
+                              isTeamManager && currentTeamId
+                                ? {
+                                    page: 'people',
+                                    params: { scopeType: 'team', scopeId: currentTeamId },
+                                  }
+                                : { page: 'people', params: { scopeType: 'bu', scopeId: bu.buId } }
+                            }
                             data-testid={`bu-view-people-${bu.buId}`}
                             className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-caption font-medium text-plot transition-colors hover:bg-accent-subtle/50"
                           >

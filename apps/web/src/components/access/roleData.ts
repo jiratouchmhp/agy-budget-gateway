@@ -20,17 +20,17 @@ export const ROLE_ORDER: UserRole[] = [
 
 export const ROLE_SUMMARIES: Record<UserRole, string> = {
   org_admin:
-    'Manages the entire organization: business units, teams, budgets, models, guardrails, identity providers, and all audit logs.',
+    'Manages the entire organization: business units, teams, budgets, models, guardrails, identity providers, automation, access reviews, and all audit logs.',
   bu_admin:
-    'Manages teams, users, spending limits, budget requests, and audit logs within their own business unit. Views models, settings, and SSO read-only.',
+    'Manages teams, users, spending limits, budget requests, workloads, access reviews, and audit logs within their own business unit. Views models, guardrails, settings, and sign-in read-only.',
   team_manager:
-    'Views team spend, edits member spending limits (except their own), approves team budget requests, and manages enrolled team devices.',
+    'Views team spend, savings, and people, edits member spending limits (except their own), approves team budget requests, manages enrolled team devices, and runs the policy simulator.',
   finops_viewer:
-    'Views organization-wide spend, savings, chargeback, request metadata, and system health. Cannot change settings or view prompt contents.',
+    'Views organization-wide spend, savings, adoption, chargeback, models, organization directory, request logs, and system health. Read-only with no prompt contents or admin settings.',
   security_auditor:
-    'Views security findings (with case review), request metadata, admin changes, roles, and system health across the organization. Cannot change budgets or access.',
+    'Organization-wide audit access: triages security findings, runs self-scoped prompt-protection checks, reviews read-only access reviews, cost logs, admin changes, roles, and system health. Strictly read-only on spend anomalies and budgets.',
   developer:
-    'Views personal usage, connects own editor devices via the extension, browses available models, and requests budget top-ups.',
+    'Self-service portal only: views personal usage and allowed models inside My usage, connects own editor devices via the extension, and requests budget top-ups.',
 };
 
 export const ROLE_SCOPES: Record<UserRole, string> = {
@@ -38,7 +38,7 @@ export const ROLE_SCOPES: Record<UserRole, string> = {
   bu_admin: 'Own business unit',
   team_manager: 'Own team',
   finops_viewer: 'Organization · read-only',
-  security_auditor: 'Organization · audit',
+  security_auditor: 'Organization · audit & triage',
   developer: 'Own account',
 };
 
@@ -61,12 +61,12 @@ export const SEPARATION_RULES: Record<string, { title: string; description: stri
   anti_escalation_and_bu_boundary: {
     title: 'Business unit boundary enforced',
     description:
-      'Business unit admins cannot create, edit, reset passwords for, or offboard organization administrators or users outside their own business unit.',
+      'Business unit admins can only assign business unit admin, team manager, or developer roles within their own business unit, and cannot modify organization admins, FinOps viewers, or security auditors.',
   },
   security_auditor_read_only_separation: {
-    title: 'Read-only auditor separation',
+    title: 'Strict security auditor separation',
     description:
-      'Security auditors can inspect security findings, update case status, run prompt-protection simulations, and read request and admin audit logs across the organization, but cannot modify budgets, users, models, SSO settings, devices, or budget decisions.',
+      'Security auditors triage prompt security findings and run self-scoped prompt-protection simulations across the organization, while remaining strictly read-only on spend anomalies, budgets, access reviews, users, models, and settings.',
   },
 };
 
@@ -75,7 +75,7 @@ export function plainText(text: string): string {
     .replace(/\bPlane\s+[ABC]\b/gi, '')
     .replace(/\bSOC\s+Prompt\s+Audit\b/gi, 'security findings')
     .replace(/\bSOC\b/g, 'security')
-    .replace(/\bBU\s+Admins?\b/g, 'Business unit admins')
+    .replace(/\bBU\s+Admins?\b/gi, 'Business unit admins')
     .replace(/\bBU\b/g, 'business unit')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -99,12 +99,12 @@ export function describeSignIn(posture: AuthPosture): string {
 
 export const PERMISSIONS: Permission[] = [
   {
-    id: 'finops_costs',
-    label: 'Costs, savings, and chargeback',
-    description: 'Spend summaries, cost breakdowns, savings opportunities, and monthly statements.',
+    id: 'costs',
+    label: 'Costs',
+    description: 'Spend overview, per-person breakdown, sessions, request logs, and tool logs.',
     resolve: (e) => {
       if (!e.canViewOrgAndFinops) return { level: 'none', label: 'None' };
-      if (e.role === 'org_admin') return { level: 'full', label: 'All' };
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
       if (e.role === 'finops_viewer' || e.role === 'security_auditor') {
         return { level: 'readonly', label: 'Read' };
       }
@@ -113,102 +113,103 @@ export const PERMISSIONS: Permission[] = [
     },
   },
   {
-    id: 'org_structure',
-    label: 'Organization and business units',
-    description: 'Create or edit the organization ceiling, business units, and cost centers.',
-    resolve: (e) =>
-      e.canManageOrgAndBus
-        ? { level: 'full', label: 'All' }
-        : { level: 'none', label: 'None' },
-  },
-  {
-    id: 'team_management',
-    label: 'Teams and team budgets',
-    description: 'Create teams, assign managers, and set monthly team caps.',
+    id: 'savings_chargeback',
+    label: 'Savings, adoption & chargeback',
+    description: 'Savings opportunities, scenario planner, adoption & ROI, and monthly chargeback close.',
     resolve: (e) => {
-      if (!e.canManageTeams) return { level: 'none', label: 'None' };
-      return e.role === 'org_admin'
-        ? { level: 'full', label: 'All' }
-        : { level: 'scoped', label: 'Own business unit' };
-    },
-  },
-  {
-    id: 'people_passwords',
-    label: 'Users and accounts',
-    description: 'Add users, assign roles and teams, set local passwords, and suspend or offboard accounts.',
-    resolve: (e) => {
-      if (!e.canManageUsers) return { level: 'none', label: 'None' };
-      return e.role === 'org_admin'
-        ? { level: 'full', label: 'All' }
-        : { level: 'scoped', label: 'Own business unit' };
-    },
-  },
-  {
-    id: 'member_caps',
-    label: 'User spending limits',
-    description: 'Edit monthly and daily spending limits for other users.',
-    resolve: (e) => {
-      if (!e.canEditMemberCaps) return { level: 'none', label: 'None' };
-      if (e.role === 'org_admin') return { level: 'full', label: 'All' };
+      if (!e.canViewOrgAndFinops || e.role === 'security_auditor') {
+        return { level: 'none', label: 'None' };
+      }
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
+      if (e.role === 'finops_viewer') return { level: 'readonly', label: 'Read' };
       if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
       return { level: 'scoped', label: 'Own team' };
     },
   },
   {
+    id: 'org_and_people',
+    label: 'Organization & people',
+    description: 'Business units, teams, cost centers, user accounts, and role assignments.',
+    resolve: (e) => {
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
+      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Scoped write' };
+      if (e.role === 'team_manager' || e.role === 'finops_viewer') {
+        return { level: 'readonly', label: 'Read' };
+      }
+      return { level: 'none', label: 'None' };
+    },
+  },
+  {
+    id: 'member_caps',
+    label: 'Budgets & user spending limits',
+    description: 'Budget pools, developer default allowances, and per-user monthly or daily spending limits.',
+    resolve: (e) => {
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
+      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
+      if (e.role === 'team_manager') return { level: 'scoped', label: 'Own team' };
+      if (e.role === 'finops_viewer') return { level: 'readonly', label: 'Read' };
+      return { level: 'none', label: 'None' };
+    },
+  },
+  {
     id: 'budget_requests',
-    label: 'Budget requests and top-ups',
-    description: 'Approve budget top-up requests and grant temporary budget increases.',
+    label: 'Budget requests & top-ups',
+    description: 'Approve budget top-up requests and issue temporary emergency budget increases.',
     resolve: (e) => {
       if (e.canApproveTopUps && e.canIssueEmergencyTopUp) {
         return e.role === 'org_admin'
-          ? { level: 'full', label: 'All' }
+          ? { level: 'full', label: 'Full' }
           : { level: 'scoped', label: 'Own business unit' };
       }
       if (e.canApproveTopUps) {
         return { level: 'scoped', label: 'Own team' };
       }
+      if (e.role === 'finops_viewer') return { level: 'readonly', label: 'Read' };
       return { level: 'none', label: 'None' };
     },
   },
   {
-    id: 'models_vault',
-    label: 'Models and routing governance',
-    description: 'Enable models from Model Garden, edit token pricing, and configure fallback routing.',
+    id: 'models_routing',
+    label: 'Models & routing',
+    description: 'Enable models from Model Garden, edit token pricing, and configure fallback routing. Developers see allowed models inside My usage.',
     resolve: (e) => {
-      if (e.canManageModelsAndVault) return { level: 'full', label: 'All' };
-      if (e.canViewModels) return { level: 'readonly', label: 'Read' };
-      return { level: 'none', label: 'None' };
-    },
-  },
-  {
-    id: 'test_and_health',
-    label: 'Policy simulator and system health',
-    description: 'Run policy and prompt-protection simulations and inspect platform health.',
-    resolve: (e) => {
-      if (e.canUseGatewaySimulator && e.canViewSystemHealth) {
-        return { level: 'full', label: 'Both' };
+      if (e.role === 'org_admin' && e.canManageModelsAndVault) return { level: 'full', label: 'Full' };
+      if (e.role === 'bu_admin' || e.role === 'team_manager' || e.role === 'finops_viewer') {
+        return { level: 'readonly', label: 'Read' };
       }
-      if (e.canUseGatewaySimulator) return { level: 'scoped', label: 'Tests' };
-      if (e.canViewSystemHealth) return { level: 'readonly', label: 'Health' };
       return { level: 'none', label: 'None' };
     },
   },
   {
-    id: 'settings_guardrails',
-    label: 'Guardrails and settings',
-    description: 'Configure Model Armor, alert channels, display currency, and installer settings.',
+    id: 'guardrails_simulator',
+    label: 'Guardrails & policy simulator',
+    description: 'Model Armor prompt protection, tool & rate limits, and live policy simulations.',
     resolve: (e) => {
-      if (e.canManageSettingsAndGuardrails) return { level: 'full', label: 'All' };
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
+      if (e.role === 'bu_admin') return { level: 'readonly', label: 'Read' };
+      if (e.role === 'team_manager') return { level: 'scoped', label: 'Simulator' };
+      if (e.role === 'security_auditor') {
+        return { level: 'scoped', label: 'Prompt protection & self-test' };
+      }
+      return { level: 'none', label: 'None' };
+    },
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    description: 'Workspace defaults, alert channels, workstation extension policy, and telemetry sources.',
+    resolve: (e) => {
+      if (e.canManageSettingsAndGuardrails) return { level: 'full', label: 'Full' };
       if (e.canViewSettingsReadOnly) return { level: 'readonly', label: 'Read' };
       return { level: 'none', label: 'None' };
     },
   },
   {
     id: 'identity_sync',
-    label: 'Identity providers and directory sync',
-    description: 'Connect identity providers, manage group rules, and control offboarding.',
+    label: 'Sign-in & directory sync',
+    description: 'Connect identity providers, manage group rules, and control automated offboarding.',
     resolve: (e) => {
-      if (e.canManageIdentityAndSync) return { level: 'full', label: 'All' };
+      if (e.canManageIdentityAndSync) return { level: 'full', label: 'Full' };
       if (e.canViewIdentityReadOnly) return { level: 'readonly', label: 'Read' };
       return { level: 'none', label: 'None' };
     },
@@ -219,25 +220,55 @@ export const PERMISSIONS: Permission[] = [
     description: 'Inspect and revoke enrolled editor devices using short-lived extension tokens.',
     resolve: (e) => {
       if (!e.canManageDevicesAndKeys) return { level: 'none', label: 'None' };
-      if (e.role === 'org_admin') return { level: 'full', label: 'All' };
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
       if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
       return { level: 'scoped', label: 'Own team' };
     },
   },
   {
-    id: 'audit_log',
-    label: 'Audit log',
-    description: 'Inspect request metadata, masked security findings, and administrative changes.',
+    id: 'automation',
+    label: 'Automation (Workloads & tokens)',
+    description: 'Manage federated CI/CD workload identities and scoped Control Plane API tokens.',
     resolve: (e) => {
-      if (e.canViewFinopsAndToolAudit && e.canViewSocPromptAudit && e.canViewAdminAudit) {
-        if (e.role === 'org_admin') return { level: 'full', label: 'All' };
-        if (e.role === 'security_auditor') return { level: 'full', label: 'All' };
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
+      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
+      return { level: 'none', label: 'None' };
+    },
+  },
+  {
+    id: 'access_reviews',
+    label: 'Access reviews',
+    description: 'Launch periodic certification campaigns and certify, downgrade, or revoke user access.',
+    resolve: (e) => {
+      if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
+      if (e.role === 'bu_admin') return { level: 'scoped', label: 'Own business unit' };
+      if (e.role === 'security_auditor') return { level: 'readonly', label: 'Read' };
+      return { level: 'none', label: 'None' };
+    },
+  },
+  {
+    id: 'system_health',
+    label: 'System health',
+    description: 'Inspect gateway availability, latency, request outcomes, and credential health.',
+    resolve: (e) =>
+      e.canViewSystemHealth
+        ? { level: 'readonly', label: 'Read' }
+        : { level: 'none', label: 'None' },
+  },
+  {
+    id: 'audit_log',
+    label: 'Audit log & security triage',
+    description: 'Inspect masked security findings (with case triage), administrative changes, and alert history.',
+    resolve: (e) => {
+      if (e.canViewSocPromptAudit && e.canViewAdminAudit) {
+        if (e.role === 'org_admin') return { level: 'full', label: 'Full' };
+        if (e.role === 'security_auditor') return { level: 'scoped', label: 'Triage & audit' };
         return { level: 'scoped', label: 'Own business unit' };
       }
       if (e.canViewFinopsAndToolAudit) {
         return e.role === 'finops_viewer'
-          ? { level: 'readonly', label: 'Requests' }
-          : { level: 'scoped', label: 'Own team' };
+          ? { level: 'readonly', label: 'Alerts read' }
+          : { level: 'readonly', label: 'Team alerts' };
       }
       return { level: 'none', label: 'None' };
     },

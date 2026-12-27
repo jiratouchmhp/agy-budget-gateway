@@ -1,13 +1,14 @@
 import { History } from 'lucide-react';
 import { formatDisplayCurrency, formatLatency } from '../../../utils/format';
-import { BudgetDecisionTag } from '../../StatusTag';
+import { StatusTag } from '../../StatusTag';
 import { Card } from '../../ui/Card';
 import { VendorMark } from '../../ui/Face';
 import { linkClass } from '../../ui/Page';
 import { Table, Th } from '../../ui/Table';
+import { classifyTestOutcome } from './ResultCard';
 import { modelDisplayName, type ModelTestState, type TestOutcome } from './useModelTest';
 
-/** Tests since the page was opened, so models can be compared. */
+/** Tests since the page was opened, so models and guardrail verdicts can be compared. */
 export function TestHistory({ test, onTrace }: { test: ModelTestState; onTrace: (outcome: TestOutcome) => void }) {
   const { history, models } = test;
   if (history.length === 0) return null;
@@ -39,40 +40,43 @@ export function TestHistory({ test, onTrace }: { test: ModelTestState; onTrace: 
           </tr>
         </thead>
         <tbody>
-          {history.map(({ id, timestamp, userName, outcome: o }) => (
-            <tr key={id}>
-              <td className="font-mono-tabular text-small whitespace-nowrap text-muted">{timestamp}</td>
-              <td>
-                <span className="flex items-center gap-2.5">
-                  <VendorMark provider={models.find((m) => m.modelId === o.servedModel)?.provider ?? 'custom_openai'} />
-                  <span className="min-w-0">
-                    <span className="block font-medium text-ink">{modelDisplayName(models, o.servedModel)}</span>
-                    <span className="block text-caption text-muted">
-                      {o.wasDowngraded ? `Requested ${modelDisplayName(models, o.requestedModel)}` : `As ${userName}`}
+          {history.map(({ id, timestamp, userName, outcome: o }) => {
+            const cls = classifyTestOutcome(o);
+            return (
+              <tr key={id}>
+                <td className="font-mono-tabular text-small whitespace-nowrap text-muted">{timestamp}</td>
+                <td>
+                  <span className="flex items-center gap-2.5">
+                    <VendorMark provider={models.find((m) => m.modelId === o.servedModel)?.provider ?? 'custom_openai'} />
+                    <span className="min-w-0">
+                      <span className="block font-medium text-ink">{modelDisplayName(models, o.servedModel)}</span>
+                      <span className="block text-caption text-muted">
+                        {o.wasDowngraded ? `Requested ${modelDisplayName(models, o.requestedModel)}` : `As ${userName}`}
+                      </span>
                     </span>
                   </span>
-                </span>
-              </td>
-              <td className="whitespace-nowrap">
-                <BudgetDecisionTag decision={o.budgetAction} httpStatus={o.httpStatus} />
-              </td>
-              <td className="font-mono-tabular text-small text-ink">
-                {formatLatency(o.latencyMs)}
-                {bar(o.latencyMs, slowest, 'var(--viz-1)')}
-              </td>
-              <td className="font-mono-tabular text-small text-ink">
-                {formatDisplayCurrency(o.usage.estimatedUsd, { decimals: 4 })}
-                {bar(o.usage.estimatedUsd, dearest, 'var(--viz-2)')}
-              </td>
-              <td className="text-right text-small whitespace-nowrap">
-                {o.traceId ? (
-                  <button type="button" onClick={() => onTrace(o)} className={linkClass}>
-                    Inspect trace
-                  </button>
-                ) : null}
-              </td>
-            </tr>
-          ))}
+                </td>
+                <td className="whitespace-nowrap">
+                  <StatusTag label={cls.label} tone={cls.tone} />
+                </td>
+                <td className="font-mono-tabular text-small text-ink">
+                  {formatLatency(o.latencyMs)}
+                  {bar(o.latencyMs, slowest, 'var(--viz-1)')}
+                </td>
+                <td className="font-mono-tabular text-small text-ink">
+                  {formatDisplayCurrency(o.usage.estimatedUsd, { decimals: 4 })}
+                  {bar(o.usage.estimatedUsd, dearest, 'var(--viz-2)')}
+                </td>
+                <td className="text-right text-small whitespace-nowrap">
+                  {o.traceId ? (
+                    <button type="button" onClick={() => onTrace(o)} className={linkClass}>
+                      Inspect trace
+                    </button>
+                  ) : null}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </Table>
     </Card>

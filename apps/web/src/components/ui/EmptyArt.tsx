@@ -1,12 +1,70 @@
 import type { ReactNode } from 'react';
 import { cn } from '../../utils/cn';
 
-export type EmptyScene = 'chart' | 'list' | 'search' | 'done';
+export type EmptyScene = 'chart' | 'list' | 'search' | 'done' | 'shield' | 'warn';
 
 const card = { fill: 'var(--card)', stroke: 'var(--line-strong)', strokeWidth: 1.25 } as const;
 const soft = { fill: 'var(--well)' } as const;
 
 function Scene({ scene }: { scene: EmptyScene }) {
+  if (scene === 'warn') {
+    return (
+      <>
+        <rect x="38" y="20" width="104" height="64" rx="12" {...card} />
+        <rect x="54" y="38" width="44" height="6" rx="3" {...soft} />
+        <rect x="54" y="52" width="60" height="6" rx="3" {...soft} />
+        <rect x="54" y="66" width="34" height="6" rx="3" {...soft} />
+        <path
+          d="M138 48 158 83a3 3 0 0 1-2.6 4.5h-34.8A3 3 0 0 1 118 83l20-35Z"
+          fill="var(--card)"
+          stroke="var(--card)"
+          strokeWidth="4"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M138 50 156 82a2.2 2.2 0 0 1-1.9 3.3h-32.2a2.2 2.2 0 0 1-1.9-3.3l18-32Z"
+          fill="var(--warn-soft)"
+          stroke="var(--warn-fill)"
+          strokeWidth="2.2"
+          strokeLinejoin="round"
+        />
+        <path d="M138 63v9.5" fill="none" stroke="var(--warn-fill)" strokeWidth="2.8" strokeLinecap="round" />
+        <circle cx="138" cy="78.5" r="1.8" fill="var(--warn-fill)" />
+      </>
+    );
+  }
+  if (scene === 'shield') {
+    return (
+      <>
+        <rect x="34" y="24" width="112" height="58" rx="12" {...card} />
+        <rect x="46" y="38" width="24" height="5" rx="2.5" {...soft} />
+        <rect x="46" y="49" width="18" height="5" rx="2.5" {...soft} />
+        <rect x="46" y="60" width="22" height="5" rx="2.5" {...soft} />
+        <rect x="112" y="38" width="22" height="5" rx="2.5" {...soft} />
+        <rect x="112" y="49" width="18" height="5" rx="2.5" {...soft} />
+        <rect x="112" y="60" width="24" height="5" rx="2.5" {...soft} />
+        <path
+          d="M90 12 120 23v24c0 19-13 31-30 38-17-7-30-19-30-38V23l30-11Z"
+          fill="var(--card)"
+          stroke="var(--viz-1)"
+          strokeWidth="2.25"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M90 19 113 27.5v19c0 14.5-10 24-23 29.5-13-5.5-23-15-23-29.5v-19L90 19Z"
+          fill="var(--accent-subtle)"
+        />
+        <path
+          d="m80 48 6.5 6.5L101 40"
+          fill="none"
+          stroke="var(--viz-1)"
+          strokeWidth="3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </>
+    );
+  }
   if (scene === 'done') {
     return (
       <>
@@ -71,7 +129,7 @@ export function EmptyArt({
   title,
   detail,
   action,
-  scene = 'chart',
+  scene = 'list',
   size = 'md',
   className,
 }: {

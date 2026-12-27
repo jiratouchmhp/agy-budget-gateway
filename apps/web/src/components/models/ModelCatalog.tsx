@@ -1,12 +1,18 @@
 import { useCallback, useMemo, useState } from 'react';
-import type { ModelCatalogEntry, ModelProvider } from '@agy/shared';
-import { ArrowRight, Layers, Search, Trash2, TriangleAlert, X } from 'lucide-react';
+import {
+  sortCatalogModels,
+  type CatalogSortMode,
+  type ModelCatalogEntry,
+  type ModelProvider,
+} from '@agy/shared';
+import { AlertTriangle, ArrowRight, CheckCircle2, Layers, Trash2, TriangleAlert } from 'lucide-react';
 import { Link, useRoute } from '../../router';
-import { formatProviderLabel } from '../../utils/format';
+import { formatProviderLabel, pluralize } from '../../utils/format';
 import { Legend, SplitBar, type SplitPart } from '../ui/Bars';
-import { Card, Grid } from '../ui/Card';
+import { Card, Grid, Outlook } from '../ui/Card';
 import { Dialog } from '../ui/Dialog';
 import { EmptyArt } from '../ui/EmptyArt';
+import { FilterBar, FilterSelect, SearchBox } from '../ui/FilterBar';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { ModelOnboardingWizard } from './ModelOnboardingWizard';
 import { PriceCard } from './catalog/CatalogCharts';
@@ -19,6 +25,21 @@ import { useModelCatalog } from './catalog/useModelCatalog';
 export interface ModelCatalogProps {
   wizardOpen?: boolean;
   onWizardOpenChange?: (open: boolean) => void;
+}
+
+export const CATALOG_SORT_OPTIONS: ReadonlyArray<{ value: CatalogSortMode; label: string }> = [
+  { value: 'spend', label: 'Highest spend' },
+  { value: 'newest', label: 'Newest first' },
+  { value: 'active', label: 'Active first' },
+  { value: 'lowest_cost', label: 'Lowest cost' },
+  { value: 'name', label: 'Name A–Z' },
+];
+
+export function parseCatalogSortMode(raw: string | undefined): CatalogSortMode {
+  if (raw === 'newest' || raw === 'active' || raw === 'lowest_cost' || raw === 'name' || raw === 'spend') {
+    return raw;
+  }
+  return 'spend';
 }
 
 const NO_MODELS: ModelCatalogEntry[] = [];
@@ -40,7 +61,7 @@ function CatalogInventoryCard({ models }: { models: readonly ModelCatalogEntry[]
 
       const health = connectionHealthOf(m);
       if (health.label === 'Connected') healthy += 1;
-      else if (health.label === 'Failed' || health.label === 'Drifted') attention += 1;
+      else if (health.label === 'Failed' || health.label === 'Drifted' || health.label === 'Unverified') attention += 1;
     }
     return { active, pilot, draft, off, healthy, attention };
   }, [models]);
@@ -125,6 +146,7 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCa
   const search = route.params.q ?? '';
   const provider = (route.params.source as ModelProvider | undefined) ?? 'all';
   const status: StatusFilter = STATUS_FILTERS.find((f) => f.id === route.params.status)?.id ?? 'all';
+  const sortBy = parseCatalogSortMode(route.params.sort);
   const filtered = Boolean(search) || provider !== 'all' || status !== 'all';
 
   const models = catalog.models ?? NO_MODELS;
@@ -133,18 +155,35 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCa
     () => [...new Set(models.map((m) => m.provider))].sort((a, b) => formatProviderLabel(a).localeCompare(formatProviderLabel(b))),
     [models],
   );
+  const outlookSummary = useMemo(() => {
+    let activeReady = 0;
+    let attention = 0;
+    let drafts = 0;
+    for (const m of models) {
+      const lc = lifecycleOf(m);
+      if (lc === 'draft') {
+        drafts += 1;
+      } else if (m.enabled) {
+        activeReady += 1;
+      }
+      const health = connectionHealthOf(m);
+      if (health.label === 'Failed' || health.label === 'Drifted' || health.label === 'Unverified') {
+        attention += 1;
+      }
+    }
+    return { activeReady, attention, drafts };
+  }, [models]);
   const shown = useMemo(() => {
     const q = search.trim().toLowerCase();
     const cheaper = (m: ModelCatalogEntry) => (m.downgradeTargetModelId ? (names.get(m.downgradeTargetModelId) ?? m.downgradeTargetModelId) : '');
-    return models
-      .filter(
-        (m) =>
-          (provider === 'all' || m.provider === provider) &&
-          matchesStatus(m, status) &&
-          [m.displayName, m.modelId, formatProviderLabel(m.provider), cheaper(m)].some((text) => text.toLowerCase().includes(q)),
-      )
-      .sort((a, b) => (usage?.get(b.modelId)?.spendUsd ?? 0) - (usage?.get(a.modelId)?.spendUsd ?? 0) || a.displayName.localeCompare(b.displayName));
-  }, [models, provider, status, search, names, usage]);
+    const matched = models.filter(
+      (m) =>
+        (provider === 'all' || m.provider === provider) &&
+        matchesStatus(m, status) &&
+        [m.displayName, m.modelId, formatProviderLabel(m.provider), cheaper(m)].some((text) => text.toLowerCase().includes(q)),
+    );
+    return sortCatalogModels(matched, usage ?? undefined, sortBy);
+  }, [models, provider, status, search, names, usage, sortBy]);
   const selected = models.find((m) => m.modelId === route.params.item) ?? null;
 
   if (!catalog.models) {
@@ -164,6 +203,24 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCa
   const conflict = catalog.inUse;
   return (
     <div className="space-y-[18px]" data-testid="model-catalog-view">
+      {models.length > 0 ? (
+        <Outlook
+          testId="catalog-outlook"
+          icon={outlookSummary.attention > 0 ? AlertTriangle : CheckCircle2}
+          tone={outlookSummary.attention > 0 ? 'warn' : outlookSummary.activeReady > 0 ? 'good' : 'plain'}
+          title={
+            outlookSummary.attention > 0
+              ? `${pluralize(outlookSummary.activeReady, 'active model')} ready for routing · ${outlookSummary.attention} ${outlookSummary.attention === 1 ? 'needs' : 'need'} connection check`
+              : `${pluralize(outlookSummary.activeReady, 'active model')} ready for routing`
+          }
+          detail={
+            outlookSummary.drafts > 0
+              ? `${pluralize(providers.length, 'provider')} configured · ${pluralize(outlookSummary.drafts, 'draft')} awaiting verification.`
+              : `${pluralize(providers.length, 'provider')} configured across ${pluralize(models.length, 'catalog model')}.`
+          }
+        />
+      ) : null}
+
       <CatalogNotices catalog={catalog} />
       {models.length > 0 ? (
         <Grid>
@@ -172,62 +229,61 @@ export function ModelCatalog({ wizardOpen = false, onWizardOpenChange }: ModelCa
         </Grid>
       ) : null}
 
-      <div className="flex flex-wrap items-center gap-2.5">
-        <div className="relative w-full sm:w-72">
-          <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted" aria-hidden="true" />
-          <input
-            id="models-search-input"
-            data-testid="models-search-input"
-            type="search"
-            aria-label="Search models"
-            placeholder="Search models or providers"
-            value={search}
-            onChange={(e) => setParams({ q: e.target.value || undefined })}
-            className="preline-search-soft pr-8 pl-8"
-          />
-          {search ? (
-            <button
-              type="button"
-              aria-label="Clear search"
-              onClick={() => setParams({ q: undefined })}
-              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-muted hover:text-ink"
-            >
-              <X className="size-3.5" aria-hidden="true" />
-            </button>
-          ) : null}
-        </div>
-        <select
+      <FilterBar
+        testId="catalog-filter-bar"
+        actions={
+          <span className="font-mono-tabular text-small whitespace-nowrap text-muted">
+            {shown.length === models.length ? '' : `${shown.length} of `}
+            {models.length} {models.length === 1 ? 'model' : 'models'}
+          </span>
+        }
+      >
+        <SearchBox
+          id="models-search-input"
+          testId="models-search-input"
+          label="Search models"
+          placeholder="Search models or providers"
+          value={search}
+          onChange={(next) => setParams({ q: next || undefined })}
+          className="sm:w-64"
+        />
+        <FilterSelect
           id="models-provider-filter"
-          aria-label="Filter by provider"
+          testId="models-provider-filter"
+          label="Filter by provider"
           value={provider}
-          onChange={(e) => setParams({ source: e.target.value === 'all' ? undefined : e.target.value })}
-          className="ledger-input w-auto min-w-[150px]"
-        >
-          <option value="all">All providers</option>
-          {providers.map((p) => (
-            <option key={p} value={p}>
-              {formatProviderLabel(p)}
-            </option>
-          ))}
-        </select>
-        <select
+          defaultValue="all"
+          allLabel="All providers"
+          onChange={(next) => setParams({ source: next === 'all' ? undefined : next })}
+          options={providers.map((p) => ({ value: p, label: formatProviderLabel(p) }))}
+          selectClassName="min-w-[148px]"
+        />
+        <FilterSelect
           id="models-status-filter"
-          aria-label="Filter by status"
+          testId="models-status-filter"
+          label="Filter by status"
           value={status}
-          onChange={(e) => setParams({ status: e.target.value === 'all' ? undefined : e.target.value })}
-          className="ledger-input w-auto min-w-[140px]"
-        >
-          {STATUS_FILTERS.map((f) => (
-            <option key={f.id} value={f.id}>
-              {f.label}
-            </option>
-          ))}
-        </select>
-        <span className="ml-auto font-mono-tabular text-small text-muted">
-          {shown.length === models.length ? '' : `${shown.length} of `}
-          {models.length} {models.length === 1 ? 'model' : 'models'}
-        </span>
-      </div>
+          defaultValue="all"
+          onChange={(next) => setParams({ status: next === 'all' ? undefined : next })}
+          options={STATUS_FILTERS.map((f) => ({ value: f.id, label: f.label }))}
+          selectClassName="min-w-[136px]"
+        />
+        <div className="inline-flex items-center gap-1.5">
+          <label htmlFor="models-sort-filter" className="text-caption whitespace-nowrap text-muted">
+            Sort by
+          </label>
+          <FilterSelect
+            id="models-sort-filter"
+            testId="models-sort-filter"
+            label="Sort by"
+            value={sortBy}
+            defaultValue="spend"
+            onChange={(next) => setParams({ sort: next === 'spend' ? undefined : next })}
+            options={CATALOG_SORT_OPTIONS}
+            selectClassName="min-w-[144px]"
+          />
+        </div>
+      </FilterBar>
 
       {shown.length > 0 ? (
         <CatalogTable models={shown} catalog={catalog} onOpen={open} onDelete={setDeleteTarget} />

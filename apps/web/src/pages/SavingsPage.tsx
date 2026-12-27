@@ -54,7 +54,7 @@ export function SavingsPage() {
   const scopeLabel = scope?.scopeType === 'user' ? (data?.scope.scopeName ?? scope.label) : scope?.label;
 
   return (
-    <div className="space-y-5" data-testid="savings-page">
+    <div className="space-y-[18px]" data-testid="savings-page">
       <PageBar title="Savings" scope="all" scopeLabel={scopeLabel} />
       <PersonScopeBanner personName={scopeLabel} />
       <ViewTabs page="savings" views={views} active={view} params={route.params} />

@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { UserRole } from '@agy/shared';
-import { Check, ChevronDown, Copy, RefreshCw, Search, X, type LucideIcon } from 'lucide-react';
+import { Check, ChevronDown, Copy, Search, X, type LucideIcon } from 'lucide-react';
 import { getPaginatedUsers } from '../../api/client';
 import { cn } from '../../utils/cn';
 import { IconTile } from '../ui/Chip';
 import { Face } from '../ui/Face';
+import {
+  FilterBar,
+  FilterSelect as UiFilterSelect,
+  RefreshButton as UiRefreshButton,
+} from '../ui/FilterBar';
 import { Finding } from '../ui/Card';
 import type { Tone } from '../ui/tones';
 
@@ -87,6 +92,7 @@ export function FilterSelect({
   value,
   onChange,
   options,
+  defaultValue,
 }: {
   id?: string;
   testId?: string;
@@ -94,25 +100,19 @@ export function FilterSelect({
   value: string;
   onChange: (next: string) => void;
   options: ReadonlyArray<{ value: string; label: string }>;
+  defaultValue?: string;
 }) {
   return (
-    <span className="relative inline-flex">
-      <select
-        id={id}
-        data-testid={testId}
-        aria-label={label}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="h-10 max-w-60 appearance-none truncate rounded-[9px] border border-line bg-card pr-8 pl-3 text-small font-medium text-ink shadow-[0_1px_2px_rgb(16_24_40/0.05)] transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 sm:h-9"
-      >
-        {options.map((o) => (
-          <option key={o.value} value={o.value}>
-            {o.label}
-          </option>
-        ))}
-      </select>
-      <ChevronDown className="pointer-events-none absolute top-1/2 right-2.5 size-3.5 -translate-y-1/2 text-muted" strokeWidth={1.75} aria-hidden="true" />
-    </span>
+    <UiFilterSelect
+      id={id}
+      testId={testId}
+      label={label}
+      value={value}
+      onChange={onChange}
+      options={options}
+      defaultValue={defaultValue ?? options[0]?.value ?? ''}
+      selectClassName="max-w-60"
+    />
   );
 }
 
@@ -130,28 +130,23 @@ export function RefreshButton({
   onClick: () => void;
 }) {
   return (
-    <button
-      type="button"
+    <UiRefreshButton
       id={id}
-      data-testid={testId}
-      aria-label={label}
-      title={label}
+      testId={testId}
+      label={label}
+      loading={busy}
       onClick={onClick}
-      disabled={busy}
-      className="grid size-10 shrink-0 place-items-center rounded-[9px] border border-line bg-card text-mid transition-[color,background-color,transform] hover:bg-well hover:text-ink active:scale-95 disabled:opacity-60 sm:size-9"
-    >
-      <RefreshCw className={cn('size-3.5', busy && 'animate-spin')} strokeWidth={1.75} aria-hidden="true" />
-    </button>
+      compact
+    />
   );
 }
 
 /** The row of filters above a table inside `Card flush`. */
 export function Toolbar({ children, end }: { children: ReactNode; end?: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 px-[18px] pt-3.5 pb-3.5">
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">{children}</div>
-      {end ? <div className="flex items-center gap-2">{end}</div> : null}
-    </div>
+    <FilterBar actions={end} className="px-[18px] pt-3.5 pb-3.5">
+      {children}
+    </FilterBar>
   );
 }
 

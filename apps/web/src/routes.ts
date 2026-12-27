@@ -107,9 +107,7 @@ export const PAGES: Record<PageId, PageSpec> = {
       { id: 'sources', label: 'Sign-in' },
       { id: 'roles', label: 'Roles' },
       { id: 'devices', label: 'Devices' },
-      { id: 'keys', label: 'Keys' },
-      { id: 'workloads', label: 'Workloads' },
-      { id: 'tokens', label: 'API tokens' },
+      { id: 'automation', label: 'Automation' },
       { id: 'reviews', label: 'Access reviews' },
     ],
   },
@@ -162,6 +160,7 @@ export const ROUTE_PARAMS = [
   'item',
   'role',
   'q',
+  'sort',
   'action',
   'scope',
   'chart',
@@ -227,9 +226,16 @@ export function resolveActiveView(
   return views[0]?.id ?? fallback;
 }
 
+const LEGACY_VIEW_ALIASES: Readonly<Record<string, string>> = {
+  'access/keys': 'devices',
+  'access/workloads': 'automation',
+  'access/tokens': 'automation',
+};
+
 export function normalizeRoute(input: RouteInput): Route {
-  const known = PAGES[input.page].views.some((v) => v.id === input.view);
-  const view = known && input.view !== defaultView(input.page) ? (input.view as string) : null;
+  const aliasedView = input.view ? LEGACY_VIEW_ALIASES[`${input.page}/${input.view}`] ?? input.view : input.view;
+  const known = PAGES[input.page].views.some((v) => v.id === aliasedView);
+  const view = known && aliasedView !== defaultView(input.page) ? (aliasedView as string) : null;
   const params: RouteParams = {};
   for (const name of ROUTE_PARAMS) {
     const value = input.params?.[name]?.trim();
@@ -385,6 +391,8 @@ export function translateOldAddress(search: string, hash = ''): Route | null {
     'keys',
     'workloads',
     'admin_tokens',
+    'tokens',
+    'automation',
     'access_reviews',
     'guardrails',
     'workstation',
@@ -489,10 +497,11 @@ export function translateOldAddress(search: string, hash = ''): Route | null {
 
 const OLD_KEY_VIEWS: Record<string, string> = {
   devices: 'devices',
-  keys: 'keys',
-  workloads: 'workloads',
-  admin_tokens: 'tokens',
-  tokens: 'tokens',
+  keys: 'devices',
+  workloads: 'automation',
+  admin_tokens: 'automation',
+  tokens: 'automation',
+  automation: 'automation',
   access_reviews: 'reviews',
   reviews: 'reviews',
 };
@@ -576,20 +585,14 @@ export function allowedViews(page: PageId, ctx: AccessContext): PageView[] {
       case 'guardrails/tools':
         return c.canManageSettingsAndGuardrails || c.canViewSettingsReadOnly;
       case 'guardrails/simulator':
-        return (c.canUseGatewaySimulator || auditor) && ctx.canTestModels;
+        return c.canUseGatewaySimulator && ctx.canTestModels;
       case 'access/sources':
         return c.canManageIdentityAndSync || c.canViewIdentityReadOnly;
       case 'access/roles':
         return c.canViewRolesMatrix;
       case 'access/devices':
         return c.canManageDevicesAndKeys;
-      case 'access/keys':
-        return (
-          c.canManageDevicesAndKeys &&
-          (ctx.allowPhase1StaticKeys === true || (ctx.activePhase1KeyCount ?? 0) > 0)
-        );
-      case 'access/workloads':
-      case 'access/tokens':
+      case 'access/automation':
         return isAdmin;
       case 'access/reviews':
         return isAdmin || auditor;
@@ -620,6 +623,9 @@ export function canOpenPage(page: PageId, ctx: AccessContext): boolean {
     case 'people':
     case 'models':
       return !auditor;
+    case 'access':
+      if (ctx.role === 'finops_viewer') return false;
+      return allowedViews('access', ctx).length > 0;
     case 'guardrails':
       return allowedViews('guardrails', ctx).length > 0;
     case 'settings':

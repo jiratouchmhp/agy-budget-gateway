@@ -3,6 +3,12 @@ import type { UserRole } from '@agy/shared';
 import { formatRoleLabel, pluralize } from '../../utils/format';
 import { ROLE_OPTIONS } from './peopleFilters';
 
+const BU_ADMIN_ALLOWED_ROLES: ReadonlySet<UserRole> = new Set([
+  'bu_admin',
+  'team_manager',
+  'developer',
+]);
+
 /** Bulk directory & lifecycle actions for selected people (team moves, roles, restore, suspend, offboard). */
 export function PeopleBulkBar({
   count,
@@ -91,7 +97,7 @@ export function PeopleBulkBar({
                 className="h-9 sm:h-8 rounded-lg border border-line bg-card px-2 text-small text-ink focus:border-plot focus:outline-none"
               >
                 <option value="">Change role…</option>
-                {ROLE_OPTIONS.filter((r) => r.id !== 'org_admin' || isOrgAdmin).map((r) => (
+                {ROLE_OPTIONS.filter((r) => isOrgAdmin || BU_ADMIN_ALLOWED_ROLES.has(r.id)).map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.label}
                   </option>

@@ -18,6 +18,7 @@ import {
   type CompareScopeSeries,
   type DeepDiveAttributionRow,
   type DeepDiveFilter,
+  type DeepDiveGovernanceRequestEnvelope,
   type DeepDiveSessionRow,
   type DeepDiveWorkflowTrendPoint,
   type DowngradeTransitionRow,
@@ -403,6 +404,7 @@ export interface BigQueryDeepDiveGovernanceResult {
     estimatedDowngradeSavingsUsd: number;
     longContextRequests: number;
     longContextSurchargeUsd: number;
+    requestEnvelope?: DeepDiveGovernanceRequestEnvelope;
   };
   downgradeTransitions: DowngradeTransitionRow[];
   scopeActions: ScopeActionRow[];
@@ -6577,6 +6579,16 @@ export class BigQueryTelemetryService {
         estimatedDowngradeSavingsUsd: 0,
         longContextRequests: 0,
         longContextSurchargeUsd: 0,
+        requestEnvelope: {
+          p50InputTokens: 0,
+          p95InputTokens: 0,
+          maxInputTokens: 0,
+          p95RequestUsd: 0,
+          maxRequestUsd: 0,
+          p95SchemaEstTokens: 0,
+          peakRpm: 0,
+          peakTpm: 0,
+        },
       },
       downgradeTransitions: [],
       scopeActions: [],
@@ -6604,15 +6616,43 @@ export class BigQueryTelemetryService {
         const { where, params } = this.buildFinOpsDeepDiveWhere(filter);
 
         const summarySql = `
+          WITH scoped AS (
+            SELECT
+              budget_action,
+              http_status,
+              COALESCE(input_tokens, 0) AS input_tokens,
+              COALESCE(output_tokens, 0) AS output_tokens,
+              COALESCE(thinking_tokens, 0) AS thinking_tokens,
+              COALESCE(estimated_usd, 0) AS estimated_usd,
+              COALESCE(tool_schema_est_tokens, 0) AS tool_schema_est_tokens,
+              TIMESTAMP_TRUNC(event_ts, MINUTE) AS minute_bucket
+            FROM \`${this.finopsTable}\`
+            WHERE ${where}
+          ),
+          per_min AS (
+            SELECT
+              minute_bucket,
+              COUNT(*) AS rpm,
+              SUM(input_tokens + output_tokens + thinking_tokens) AS tpm
+            FROM scoped
+            GROUP BY 1
+          )
           SELECT
             COUNT(*) AS total_requests,
             COUNTIF(COALESCE(budget_action, 'ALLOW') = 'ALLOW') AS allow_count,
             COUNTIF(budget_action = 'DOWNGRADE') AS downgrade_count,
             COUNTIF(budget_action = 'BLOCK') AS block_count,
             COUNTIF(COALESCE(http_status, 200) >= 400) AS error_count,
-            COUNTIF(COALESCE(input_tokens, 0) > 100000) AS long_context_requests
-          FROM \`${this.finopsTable}\`
-          WHERE ${where}
+            COUNTIF(input_tokens > 100000) AS long_context_requests,
+            APPROX_QUANTILES(IF(input_tokens > 0, input_tokens, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(50)] AS p50_input_tokens,
+            APPROX_QUANTILES(IF(input_tokens > 0, input_tokens, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_input_tokens,
+            COALESCE(MAX(input_tokens), 0) AS max_input_tokens,
+            APPROX_QUANTILES(IF(estimated_usd > 0, estimated_usd, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_request_usd,
+            COALESCE(MAX(estimated_usd), 0) AS max_request_usd,
+            APPROX_QUANTILES(IF(tool_schema_est_tokens > 0, tool_schema_est_tokens, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_schema_est_tokens,
+            (SELECT COALESCE(MAX(rpm), 0) FROM per_min) AS peak_rpm,
+            (SELECT COALESCE(MAX(tpm), 0) FROM per_min) AS peak_tpm
+          FROM scoped
         `;
 
         const downgradeSql = `
@@ -7028,6 +7068,16 @@ export class BigQueryTelemetryService {
             estimatedDowngradeSavingsUsd,
             longContextRequests,
             longContextSurchargeUsd,
+            requestEnvelope: {
+              p50InputTokens: Math.round(toNum(sum.p50_input_tokens)),
+              p95InputTokens: Math.round(toNum(sum.p95_input_tokens)),
+              maxInputTokens: Math.round(toNum(sum.max_input_tokens)),
+              p95RequestUsd: round6(toNum(sum.p95_request_usd)),
+              maxRequestUsd: round6(toNum(sum.max_request_usd)),
+              p95SchemaEstTokens: Math.round(toNum(sum.p95_schema_est_tokens)),
+              peakRpm: Math.round(toNum(sum.peak_rpm)),
+              peakTpm: Math.round(toNum(sum.peak_tpm)),
+            },
           },
           downgradeTransitions,
           scopeActions,

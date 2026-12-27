@@ -44,10 +44,10 @@ export function PriceCard({
     const byUse = [...pool].sort((a, b) => requests(b) - requests(a));
     const byPrice = (list: readonly ModelCatalogEntry[]) => [...list].sort((a, b) => rate(a) - rate(b) || a.displayName.localeCompare(b.displayName));
     const sorted = byPrice(pool);
-    // The cheapest, the dearest and then the ones people use most.
-    const kept = new Set([sorted[0], sorted[sorted.length - 1], ...byUse].filter(Boolean).slice(0, FIRST + 2));
+    // The cheapest, the dearest and then the ones people use most — deduplicated before slicing.
+    const kept = [...new Set([sorted[0], sorted[sorted.length - 1], ...byUse].filter(Boolean))].slice(0, FIRST);
     return {
-      shown: all || pool.length <= FIRST + 1 ? sorted : byPrice([...kept].slice(0, FIRST)),
+      shown: all || pool.length <= FIRST + 1 ? sorted : byPrice(kept),
       total: pool.length,
       mostUsedId: byUse[0] && requests(byUse[0]) > 0 ? byUse[0].modelId : null,
     };
@@ -140,6 +140,7 @@ export function SpendCard({
         <Skeleton className="h-[424px]" />
       ) : points.length === 0 ? (
         <EmptyArt
+          scene="chart"
           title={periodLabel ? `No requests recorded for ${periodLabel}` : 'No requests this month'}
           detail="Each model appears here after its first request."
           action={

@@ -78,6 +78,7 @@ import type {
   FinOpsEfficiencyResponse,
   FinOpsEvent,
   FinOpsStatusClass,
+  GatewaySimulateDeclaredTool,
   GatewaySimulateRequest,
   GatewaySimulateResult,
   HierarchyTreeResponse,
@@ -100,6 +101,8 @@ import type {
   MdmConfigProfile,
   MfaEnrollResponse,
   MfaVerifyResponse,
+  ModelArmorTemplateInspectionResponse,
+  ModelArmorTemplateOption,
   ModelArmorVerdict,
   ModelCandidateTestInput,
   ModelCandidateTestResponse,
@@ -233,10 +236,13 @@ export type {
   DisplayCurrency,
   EnabledSsoSourceSummary,
   EnrollmentDeepLinks,
+  GatewaySimulateDeclaredTool,
   IdpRoleManagementMode,
   MdmBundleMode,
   MfaEnrollResponse,
   MfaVerifyResponse,
+  ModelArmorTemplateInspectionResponse,
+  ModelArmorTemplateOption,
   PartnerHandoffDownloads,
   PartnerHandoffInstallCommands,
   PartnerHandoffResponse,
@@ -2146,6 +2152,21 @@ export async function getOpsHealthSummary(
   return requestJson<ExtendedOpsHealthSummaryResponse>(`/api/v1/ops/health-summary${qs}`);
 }
 
+export async function getModelArmorTemplate(opts?: {
+  templateId?: string;
+  includeList?: boolean;
+  force?: boolean;
+}): Promise<ModelArmorTemplateInspectionResponse> {
+  const qs = toQueryString({
+    templateId: opts?.templateId?.trim() || undefined,
+    includeList: opts?.includeList ? '1' : undefined,
+    force: opts?.force ? '1' : undefined,
+  });
+  return requestJson<ModelArmorTemplateInspectionResponse>(
+    `/api/v1/ops/model-armor/template${qs}`,
+  );
+}
+
 export interface TenantConfigImportResponse extends TenantConfigImportResult {
   diff?: {
     creates: string[];
@@ -2612,9 +2633,15 @@ export async function acknowledgeAllBudgetAlerts(): Promise<{ acknowledgedCount:
 export async function simulateGatewayRequest(
   input: GatewaySimulateRequest,
 ): Promise<GatewaySimulateResult> {
+  const { declaredTools, maxOutputTokens, ...rest } = input;
+  const payload: GatewaySimulateRequest = {
+    ...rest,
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(declaredTools && declaredTools.length > 0 ? { declaredTools } : {}),
+  };
   return requestJson<GatewaySimulateResult>('/api/v1/gateway/simulate', {
     method: 'POST',
-    body: JSON.stringify(input),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -2631,6 +2658,8 @@ export interface LiveGatewayStreamParams {
   simulatedCachedTokens?: number;
   simulatedOutputTokens?: number;
   simulatedThinkingTokens?: number;
+  maxOutputTokens?: number;
+  declaredTools?: GatewaySimulateDeclaredTool[];
   clientSurface?: string;
   signal?: AbortSignal;
   onHeaders?: (headers: Record<string, string>, httpStatus: number) => void;
@@ -2722,6 +2751,10 @@ export async function streamGatewayRequest(
     simulatedCachedTokens: params.simulatedCachedTokens,
     simulatedOutputTokens: params.simulatedOutputTokens,
     simulatedThinkingTokens: params.simulatedThinkingTokens,
+    ...(params.maxOutputTokens !== undefined ? { maxOutputTokens: params.maxOutputTokens } : {}),
+    ...(params.declaredTools && params.declaredTools.length > 0
+      ? { declaredTools: params.declaredTools }
+      : {}),
   };
 
   const res = await fetch(url, {

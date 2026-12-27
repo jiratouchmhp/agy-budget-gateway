@@ -65,9 +65,8 @@ const PAGE_WORDS: Partial<Record<string, string>> = {
   people: 'users directory engineers members lifecycle offboarding sign-in conflicts',
   access: 'identity permissions',
   'access/sources': 'sso sign-in idp okta entra saml scim',
-  'access/keys': 'virtual keys',
-  'access/workloads': 'ci cd service account',
-  'access/tokens': 'admin api terraform',
+  'access/devices': 'devices workstations virtual keys',
+  'access/automation': 'workloads wif ci cd service account api token automation',
   'access/reviews': 'certification',
   audit: 'logs history',
   'audit/security': 'soc prompt findings security logs',
@@ -97,7 +96,7 @@ export function CommandSearchModal({ open, onClose }: { open: boolean; onClose: 
 
 function SearchPanel({ onClose }: { onClose: () => void }) {
   const { navigate } = useRouter();
-  const { access, can, teamId, tree } = useSession();
+  const { access, can, role, teamId, tree } = useSession();
   const [query, setQuery] = useState('');
   const [people, setPeople] = useState<PaginatedUsersResponse | null>(null);
   const [searching, setSearching] = useState(false);
@@ -191,21 +190,24 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
       });
     if (!q) return [{ label: 'Go to', results: pages }];
 
+    const isTeamManager = role === 'team_manager';
     const units = tree?.organizations.flatMap((o) => o.businessUnits) ?? [];
     const scopes: Result[] = [
-      ...units
-        .filter((u) => has(u.name, u.costCenter))
-        .map((u) => ({
-          id: `bu:${u.buId}`,
-          title: u.name,
-          detail: 'Business unit',
-          mark: unitMark(u.buId),
-          aside: formatSpendPrecise(u.monthlySpendUsd),
-          to: { page: 'costs' as const, params: { scopeType: 'bu', scopeId: u.buId } },
-        })),
+      ...(isTeamManager
+        ? []
+        : units
+            .filter((u) => has(u.name, u.costCenter))
+            .map((u) => ({
+              id: `bu:${u.buId}`,
+              title: u.name,
+              detail: 'Business unit',
+              mark: unitMark(u.buId),
+              aside: formatSpendPrecise(u.monthlySpendUsd),
+              to: { page: 'costs' as const, params: { scopeType: 'bu', scopeId: u.buId } },
+            }))),
       ...units.flatMap((u) =>
         u.teams
-          .filter((t) => has(t.name))
+          .filter((t) => (!isTeamManager || (Boolean(teamId) && t.teamId === teamId)) && has(t.name))
           .map((t) => ({
             id: `team:${t.teamId}`,
             title: t.name,
@@ -241,7 +243,10 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
             }),
         })),
       },
-      { label: 'Teams and units', results: canSearchPeople ? scopes.slice(0, MAX_PER_GROUP) : [] },
+      {
+        label: isTeamManager ? 'Teams' : 'Teams and units',
+        results: canSearchPeople ? scopes.slice(0, MAX_PER_GROUP) : [],
+      },
       {
         label: 'Models',
         results: canOpenPage('models', access)
@@ -282,7 +287,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
           : [],
       },
     ].filter((g) => g.results.length > 0);
-  }, [q, access, can.canManageModelsAndVault, teamId, tree, people, models, canSearchPeople]);
+  }, [q, access, can.canManageModelsAndVault, role, teamId, tree, people, models, canSearchPeople]);
 
   const flat = groups.flatMap((g) => g.results);
   const at = Math.min(selected, Math.max(0, flat.length - 1));

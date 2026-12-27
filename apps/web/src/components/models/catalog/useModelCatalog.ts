@@ -36,17 +36,24 @@ export interface DowngradeConflict {
   message: string;
 }
 
+export interface UseModelCatalogOptions {
+  /** Skip calling `getModelOnboardingReadiness()` on views that never display onboarding checks. */
+  skipReadiness?: boolean;
+}
+
 /** The models, how much each was used in the selected scope/period, and everything that can be done with one. */
 export function useModelCatalog(
   onNeedsCheck: (modelId: string) => void,
   scope?: SelectedScope | null,
   period?: SelectedPeriod | null,
   onResolvedScopeName?: (name: string | null) => void,
+  options?: UseModelCatalogOptions,
 ) {
   const { can, access, role, tree, treeError } = useSession();
   const { pushToast } = useToast();
   const canManage = can.canManageModelsAndVault;
-  const canViewReadiness = canManage || access.role === 'bu_admin';
+  const skipReadiness = options?.skipReadiness === true;
+  const canViewReadiness = !skipReadiness && (canManage || access.role === 'bu_admin');
   const canViewAnalytics = can.canViewOrgAndFinops && role !== 'developer';
 
   const [models, setModels] = useState<ModelCatalogEntry[] | null>(null);

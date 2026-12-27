@@ -7,12 +7,13 @@ import {
   type PrimaryDistributionChannel,
   type UserRole,
 } from '@agy/shared';
-import { Check, ChevronDown, Clock, Copy, Laptop, Package, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { Check, ChevronDown, Clock, Copy, KeyRound, Laptop, Package, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { getBrokerDevices } from '../../api/client';
 import { Link, useRoute } from '../../router';
 import { allowedViews, canOpenPage, type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
+import { pluralize } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
 import { BarList } from '../ui/Bars';
@@ -22,8 +23,9 @@ import { EmptyArt } from '../ui/EmptyArt';
 import { LoadError, Skeleton } from '../ui/Page';
 import { Table, Th } from '../ui/Table';
 import { ColumnChart, GaugeChart, formatCount } from '../viz';
+import { AccessKeysView } from './AccessKeysView';
 import { SystemsCard } from './SummaryCards';
-import { FilterSelect, PersonCell, RefreshButton, SearchField, Toolbar, canRevokeForTargetRole, describeRevokeReason, useElevatedRoleLookup, useSearchBox } from './controls';
+import { FilterSelect, FoldCard, PersonCell, RefreshButton, SearchField, Toolbar, canRevokeForTargetRole, describeRevokeReason, useElevatedRoleLookup, useSearchBox } from './controls';
 import { RevokeDeviceDialog, describeSystem, shortFingerprint, systemIcon } from './deviceParts';
 import { useAccessSummary, type AccessSummaryState } from './useAccessSummary';
 import { useWhen } from './useWhen';
@@ -82,18 +84,22 @@ export function DeviceOnboardingCard({
   empty,
   channel,
   canSeeInstallers,
+  canEditInstallers = true,
   copied,
   onCopySetupLink,
 }: {
   empty: boolean;
   channel: PrimaryDistributionChannel | undefined;
   canSeeInstallers: boolean;
+  canEditInstallers?: boolean;
   copied: boolean;
   onCopySetupLink: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const channelLabel = formatPrimaryChannelLabel(channel);
   const CopyIcon = copied ? Check : Copy;
+  const installersLabel = canEditInstallers ? 'Configure extension & MDM' : 'View extension & MDM kits';
+  const compactInstallersLabel = canEditInstallers ? 'Configure extension' : 'View extension & MDM kits';
 
   if (empty) {
     return (
@@ -139,7 +145,7 @@ export function DeviceOnboardingCard({
               className="ledger-btn-secondary"
             >
               <SlidersHorizontal className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Configure extension &amp; MDM
+              {installersLabel}
             </Link>
           ) : null}
         </div>
@@ -174,7 +180,7 @@ export function DeviceOnboardingCard({
               data-testid="btn-devices-configure-installers"
               className="ledger-btn-secondary ledger-btn-sm"
             >
-              Configure extension
+              {compactInstallersLabel}
             </Link>
           ) : null}
           <button
@@ -298,7 +304,7 @@ function DeviceCharts({ summary }: { summary: AccessSummaryState }) {
 
 export function AccessDevicesView() {
   const { route, setParams } = useRoute();
-  const { role, access, capabilities } = useSession();
+  const { role, can, access, capabilities } = useSession();
   const { pushToast } = useToast();
   const when = useWhen();
   const summary = useAccessSummary();
@@ -312,6 +318,11 @@ export function AccessDevicesView() {
   const [tick, setTick] = useState(0);
   const [toRevoke, setToRevoke] = useState<EnrolledDevice | null>(null);
   const [setupLinkCopied, setSetupLinkCopied] = useState(false);
+
+  const activeStaticKeys = access.activePhase1KeyCount ?? capabilities.activePhase1KeyCount ?? 0;
+  const legacyStaticKeysAllowed = Boolean(access.allowPhase1StaticKeys || capabilities.allowPhase1StaticKeys);
+  const showLegacyKeysRemediation = legacyStaticKeysAllowed || activeStaticKeys > 0;
+  const [legacyKeysOpen, setLegacyKeysOpen] = useState(activeStaticKeys > 0);
 
   const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
   // A new search or status starts on the first page again.
@@ -382,6 +393,8 @@ export function AccessDevicesView() {
   const nothingYet = !filtered && data?.total === 0;
   const canSeeInstallers =
     canOpenPage('settings', access) && allowedViews('settings', access).some((v) => v.id === 'workstations');
+  const canEditInstallers =
+    can.canManageSettingsAndGuardrails || (!role && capabilities.authMode === 'dev_open');
 
   return (
     <div data-testid="access-devices-view">
@@ -390,6 +403,7 @@ export function AccessDevicesView() {
           empty={nothingYet}
           channel={capabilities.primaryDistributionChannel}
           canSeeInstallers={canSeeInstallers}
+          canEditInstallers={canEditInstallers}
           copied={setupLinkCopied}
           onCopySetupLink={handleCopySetupLink}
         />
@@ -484,7 +498,7 @@ export function AccessDevicesView() {
                         data-testid="btn-devices-empty-installers"
                         className="ledger-btn-secondary"
                       >
-                        Configure extension
+                        {canEditInstallers ? 'Configure extension' : 'View extension & MDM kits'}
                       </Link>
                     ) : null}
                   </>
@@ -585,6 +599,45 @@ export function AccessDevicesView() {
             </Table>
           )}
         </Card>
+
+        {showLegacyKeysRemediation ? (
+          <FoldCard
+            icon={KeyRound}
+            tone="bad"
+            title="Legacy static API keys remediation"
+            finding={
+              activeStaticKeys > 0
+                ? `**${pluralize(activeStaticKeys, 'active static key')}** still need revocation before retiring static key access.`
+                : 'Legacy static key issuance is still enabled. Disable it permanently in Workstation settings.'
+            }
+            badge={
+              <Chip tone="bad">
+                {activeStaticKeys > 0 ? `${activeStaticKeys.toLocaleString('en-US')} active` : 'Action needed'}
+              </Chip>
+            }
+            open={legacyKeysOpen}
+            onToggle={setLegacyKeysOpen}
+            testId="devices-legacy-keys-remediation"
+          >
+            <div className="space-y-4">
+              {canSeeInstallers ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-blocked-border bg-bad-soft/40 px-3.5 py-2.5 text-small text-ink">
+                  <p className="min-w-0 flex-1 text-mid">
+                    Revoke individual legacy keys below, or disable static key issuance permanently under Workstation security settings.
+                  </p>
+                  <Link
+                    to={{ page: 'settings', view: 'workstations' }}
+                    data-testid="btn-devices-legacy-keys-settings"
+                    className="ledger-btn-secondary ledger-btn-sm shrink-0"
+                  >
+                    {canEditInstallers ? 'Disable in settings' : 'View workstation settings'}
+                  </Link>
+                </div>
+              ) : null}
+              <AccessKeysView />
+            </div>
+          </FoldCard>
+        ) : null}
       </Grid>
 
       {toRevoke ? (

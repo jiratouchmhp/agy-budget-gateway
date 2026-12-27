@@ -1,10 +1,30 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { describeWorkloadBudgets, type SeriesResponse, type ServiceAccount, type ServiceAccountStatus } from '@agy/shared';
-import { Bot, ChartNoAxesColumn, Gauge, ShieldOff } from 'lucide-react';
-import { listServiceAccountsPage, revokeServiceAccount, type PaginatedServiceAccountsResponse } from '../../api/client';
+import {
+  describeWorkloadBudgets,
+  type SeriesResponse,
+  type ServiceAccount,
+  type ServiceAccountStatus,
+} from '@agy/shared';
+import {
+  Bot,
+  ChartNoAxesColumn,
+  Check,
+  Code2,
+  Copy,
+  Gauge,
+  ShieldOff,
+  Terminal,
+} from 'lucide-react';
+import {
+  getOpsSettings,
+  listServiceAccountsPage,
+  revokeServiceAccount,
+  type PaginatedServiceAccountsResponse,
+} from '../../api/client';
 import { getSeries } from '../../api/series';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
+import { cn } from '../../utils/cn';
 import { formatShortDate } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
@@ -13,14 +33,17 @@ import { Card, Grid } from '../ui/Card';
 import { Chip, IconTile } from '../ui/Chip';
 import { Dialog } from '../ui/Dialog';
 import { EmptyArt } from '../ui/EmptyArt';
+import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
 import { Table, Th } from '../ui/Table';
 import { ColumnChart, Sparkline, formatMoney } from '../viz';
 import { WorkloadDrawer, useTeamOptions } from './WorkloadDrawer';
-import { FilterSelect, RefreshButton, SearchField, Toolbar, useSearchBox } from './controls';
+import { FilterSelect, RefreshButton, SearchField, Toolbar, useCopy, useSearchBox } from './controls';
 import { useWhen } from './useWhen';
 
 type Status = 'all' | ServiceAccountStatus;
+type SnippetTab = 'github' | 'gitlab' | 'curl';
+
 const STATUSES = [
   { value: 'active', label: 'Active' },
   { value: 'revoked', label: 'Revoked' },
@@ -32,6 +55,242 @@ const MAX_WITH_SPEND = 100;
 const MAX_METERS = 6;
 
 const toStatus = (raw: string | undefined): Status => (raw === 'revoked' || raw === 'all' ? raw : 'active');
+
+function trimTrailingSlash(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+/** Resolves the public Gateway host and expected OIDC audience for workload exchange snippets. */
+export function resolveWorkloadEndpoints(opts: {
+  gatewayPublicHost?: string | null;
+  controlPlaneHost?: string | null;
+  brokerPublicUrl?: string | null;
+  wifAudience?: string | null;
+}): { gatewayBase: string; exchangeUrl: string; audience: string } {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? trimTrailingSlash(window.location.origin)
+      : 'https://console.example.com';
+
+  const fromBroker = opts.brokerPublicUrl
+    ? trimTrailingSlash(opts.brokerPublicUrl)
+        .replace(/\/agy-broker$/i, '')
+        .replace(/\/api\/v1\/broker$/i, '')
+    : '';
+
+  const gatewayBase =
+    (opts.gatewayPublicHost && trimTrailingSlash(opts.gatewayPublicHost)) ||
+    fromBroker ||
+    origin;
+
+  const exchangeUrl = `${gatewayBase}/agy-broker/workload-exchange`;
+
+  let defaultAudience = origin;
+  if (opts.controlPlaneHost?.trim()) {
+    try {
+      defaultAudience = new URL(opts.controlPlaneHost.trim()).origin;
+    } catch {
+      defaultAudience = trimTrailingSlash(opts.controlPlaneHost);
+    }
+  }
+  const audience = opts.wifAudience?.trim() || defaultAudience;
+  return { gatewayBase, exchangeUrl, audience };
+}
+
+function buildWorkloadSnippet(
+  tab: SnippetTab,
+  sa: ServiceAccount,
+  endpoints: { gatewayBase: string; exchangeUrl: string; audience: string },
+): string {
+  const modelExample = sa.allowedModelIds?.[0] ?? 'gemini-2.5-pro';
+  if (tab === 'github') {
+    return `permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ai-task:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request GitHub OIDC token and exchange for short-lived gateway token
+        run: |
+          OIDC_JWT="$(curl -fsSL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \\
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${endpoints.audience}" | jq -r .value)"
+
+          ACCESS_TOKEN="$(curl -fsSL -X POST "${endpoints.exchangeUrl}" \\
+            -H "Content-Type: application/json" \\
+            -d "{\\"saId\\":\\"${sa.saId}\\",\\"oidcToken\\":\\"$OIDC_JWT\\"}" | jq -r .accessToken)"
+
+          curl -fsSL -X POST "${endpoints.gatewayBase}/v1/chat/completions" \\
+            -H "Authorization: Bearer $ACCESS_TOKEN" \\
+            -H "Content-Type: application/json" \\
+            -d '{"model":"${modelExample}","messages":[{"role":"user","content":"Summarize this PR"}]}'`;
+  }
+
+  if (tab === 'gitlab') {
+    return `ai_job:
+  image: curlimages/curl:8.10.1
+  id_tokens:
+    AGY_OIDC_TOKEN:
+      aud: "${endpoints.audience}"
+  script:
+    - |
+      ACCESS_TOKEN="$(curl -fsSL -X POST "${endpoints.exchangeUrl}" \\
+        -H "Content-Type: application/json" \\
+        -d "{\\"saId\\":\\"${sa.saId}\\",\\"oidcToken\\":\\"$AGY_OIDC_TOKEN\\"}" \\
+        | sed -n 's/.*"accessToken":"\\([^"]*\\)".*/\\1/p')"
+
+      curl -fsSL -X POST "${endpoints.gatewayBase}/v1/chat/completions" \\
+        -H "Authorization: Bearer $ACCESS_TOKEN" \\
+        -H "Content-Type: application/json" \\
+        -d '{"model":"${modelExample}","messages":[{"role":"user","content":"Review this merge request"}]}'`;
+  }
+
+  return `# 1. Obtain an OIDC JWT from your CI provider with audience:
+#    ${endpoints.audience}
+#
+# 2. Exchange the OIDC JWT for a short-lived workload token:
+ACCESS_TOKEN="$(curl -fsSL -X POST "${endpoints.exchangeUrl}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"saId":"${sa.saId}","oidcToken":"'"$OIDC_TOKEN"'"}' | jq -r .accessToken)"
+
+# 3. Call the AI Gateway with the short-lived token:
+curl -fsSL -X POST "${endpoints.gatewayBase}/v1/chat/completions" \\
+  -H "Authorization: Bearer $ACCESS_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${modelExample}","messages":[{"role":"user","content":"Hello from CI"}]}'`;
+}
+
+export function WorkloadIntegrationDialog({
+  workload,
+  gatewayPublicHost,
+  controlPlaneHost,
+  brokerPublicUrl,
+  justCreated = false,
+  onClose,
+}: {
+  workload: ServiceAccount;
+  gatewayPublicHost?: string | null;
+  controlPlaneHost?: string | null;
+  brokerPublicUrl?: string | null;
+  justCreated?: boolean;
+  onClose: () => void;
+}) {
+  const { copied, copy } = useCopy();
+  const [tab, setTab] = useState<SnippetTab>(() => {
+    if (workload.wifIssuer.includes('gitlab')) return 'gitlab';
+    if (workload.wifIssuer.includes('github')) return 'github';
+    return 'curl';
+  });
+
+  const endpoints = useMemo(
+    () =>
+      resolveWorkloadEndpoints({
+        gatewayPublicHost,
+        controlPlaneHost,
+        brokerPublicUrl,
+        wifAudience: workload.wifAudience,
+      }),
+    [gatewayPublicHost, controlPlaneHost, brokerPublicUrl, workload.wifAudience],
+  );
+
+  const snippet = useMemo(
+    () => buildWorkloadSnippet(tab, workload, endpoints),
+    [tab, workload, endpoints],
+  );
+
+  const facts = [
+    { key: 'saId', label: 'Workload ID (saId)', value: workload.saId },
+    { key: 'exchange', label: 'Token exchange endpoint (POST)', value: endpoints.exchangeUrl },
+    { key: 'audience', label: 'Required OIDC audience', value: endpoints.audience },
+  ];
+
+  return (
+    <Dialog
+      title={justCreated ? `Workload “${workload.name}” is ready` : `Setup guide · ${workload.name}`}
+      icon={Terminal}
+      tone={justCreated ? 'good' : 'blue'}
+      size="lg"
+      onClose={onClose}
+      testId="workload-integration-guide-dialog"
+      footer={
+        <button type="button" onClick={onClose} className="ledger-btn-primary">
+          Done
+        </button>
+      }
+    >
+      <div className="space-y-4">
+        <p className="text-small text-mid">
+          Exchange an upstream OIDC JWT at the gateway broker endpoint to receive a short-lived token scoped to this workload&apos;s monthly budget and model allowlist.
+        </p>
+
+        <dl className="divide-y divide-line rounded-xl border border-line bg-paper px-3.5">
+          {facts.map((fact) => {
+            const isCopied = copied === fact.key;
+            const Icon = isCopied ? Check : Copy;
+            return (
+              <div key={fact.key} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <dt className="text-caption text-muted">{fact.label}</dt>
+                  <dd
+                    data-testid={`workload-guide-${fact.key}`}
+                    className="mt-0.5 break-all font-code text-small font-medium text-ink select-all"
+                  >
+                    {fact.value}
+                  </dd>
+                </div>
+                <button
+                  type="button"
+                  data-testid={`btn-copy-workload-${fact.key}`}
+                  onClick={() => copy(fact.key, fact.value)}
+                  className="ledger-btn-secondary ledger-btn-sm shrink-0"
+                >
+                  <Icon className={cn('size-3.5', isCopied && 'text-good')} aria-hidden="true" />
+                  {isCopied ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            );
+          })}
+        </dl>
+
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Segmented
+              label="Choose CI/CD integration example"
+              value={tab}
+              onChange={setTab}
+              options={[
+                { id: 'github', label: 'GitHub Actions' },
+                { id: 'gitlab', label: 'GitLab CI' },
+                { id: 'curl', label: 'curl' },
+              ]}
+            />
+            <button
+              type="button"
+              data-testid="btn-copy-workload-snippet"
+              onClick={() => copy(`snippet-${tab}`, snippet)}
+              className="ledger-btn-secondary ledger-btn-sm"
+            >
+              {copied === `snippet-${tab}` ? (
+                <Check className="size-3.5 text-good" aria-hidden="true" />
+              ) : (
+                <Copy className="size-3.5" aria-hidden="true" />
+              )}
+              {copied === `snippet-${tab}` ? 'Snippet copied' : 'Copy snippet'}
+            </button>
+          </div>
+          <pre
+            data-testid="workload-integration-snippet"
+            tabIndex={0}
+            className="max-h-72 overflow-auto rounded-xl border border-line bg-paper p-3.5 font-code text-caption leading-relaxed text-ink"
+          >
+            {snippet}
+          </pre>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
 
 /** This month's spend of each workload. They spend under their own id, like a person. */
 function useWorkloadSpend(accounts: readonly ServiceAccount[] | null, tick: number) {
@@ -131,7 +390,7 @@ function DailySpendCard({ accounts, spend, onRetry }: { accounts: readonly Servi
       ) : !spend.ready ? (
         <Skeleton className="h-[280px] w-full" />
       ) : total === 0 ? (
-        <EmptyArt size="sm" title="No spend this month" detail="Columns appear here after the first request." />
+        <EmptyArt size="sm" scene="chart" title="No spend this month" detail="Columns appear here after the first request." />
       ) : (
         <ColumnChart
           label="Spend of workloads by day"
@@ -150,9 +409,17 @@ function DailySpendCard({ accounts, spend, onRetry }: { accounts: readonly Servi
   );
 }
 
-export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; onOpen: () => void; onClose: () => void }) {
+export function AccessWorkloadsView({
+  open,
+  onOpen,
+  onClose,
+}: {
+  open: boolean;
+  onOpen: () => void;
+  onClose: () => void;
+}) {
   const { route, setParams } = useRoute();
-  const { role } = useSession();
+  const { role, capabilities } = useSession();
   const { pushToast } = useToast();
   const when = useWhen();
   const teams = useTeamOptions();
@@ -166,14 +433,33 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const [editing, setEditing] = useState<ServiceAccount | null>(null);
+  const [guideTarget, setGuideTarget] = useState<{ sa: ServiceAccount; justCreated: boolean } | null>(null);
   const [toRevoke, setToRevoke] = useState<ServiceAccount | null>(null);
   const [revoking, setRevoking] = useState(false);
+  const [hosts, setHosts] = useState<{ gatewayPublicHost?: string; controlPlaneHost?: string }>({});
   const [search, setSearch] = useSearchBox(query, (next) => setParams({ q: next || undefined }, { replace: true }));
   const filters = `${status}|${query}`;
   const page = place.of === filters ? place.page : 1;
   const accounts = pageData?.serviceAccounts ?? null;
   const spend = useWorkloadSpend(accounts, tick);
   const reload = useCallback(() => setTick((t) => t + 1), []);
+
+  useEffect(() => {
+    let active = true;
+    getOpsSettings()
+      .then((s) => {
+        if (active) {
+          setHosts({
+            gatewayPublicHost: s.gatewayPublicHost,
+            controlPlaneHost: s.controlPlaneHost,
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let current = true;
@@ -238,7 +524,7 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
               id="workloads-search-input"
               testId="workloads-search-input"
               label="Search workloads by name, issuer or subject"
-              placeholder="Search name, issuer, subject"
+              placeholder="Search workloads, issuer, or ID"
               clearLabel="Clear workload search"
               value={search}
               onChange={setSearch}
@@ -263,7 +549,7 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
           ) : shown.length === 0 ? (
             <EmptyArt
               className="border-t border-line"
-              scene={neverAny ? 'chart' : 'search'}
+              scene={neverAny ? 'list' : 'search'}
               title={neverAny ? 'No workloads yet' : query.trim() ? 'No workloads match your search' : 'No workloads with this status'}
               detail={neverAny ? 'Allow CI/CD pipelines to call models using federated workload identity with a dedicated monthly spending limit.' : undefined}
               action={
@@ -282,7 +568,7 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
             <Table
               bare
               label="Workloads"
-              minWidth={940}
+              minWidth={1020}
               footer={
                 totalCount > place.size || currentPage > 1 ? (
                   <PaginationBar
@@ -302,7 +588,7 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
                   <Th>Workload</Th>
                   <Th>Team</Th>
                   <Th>Federated identity</Th>
-                  <Th>Allowed IP ranges</Th>
+                  <Th>Scope &amp; IPs</Th>
                   <Th>This month</Th>
                   <Th>Last used</Th>
                   <Th align="right">Action</Th>
@@ -311,23 +597,33 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
               <tbody>
                 {shown.map((a) => {
                   const row = spend.byId.get(a.saId);
+                  const modelCount = a.allowedModelIds?.length ?? 0;
                   return (
                     <tr key={a.saId} data-testid={`workload-row-${a.saId}`}>
-                      <td className="max-w-[230px]">
-                        <div className="flex items-center gap-2.5">
+                      <td className="max-w-[260px]">
+                        <div className="flex items-start gap-2.5">
                           <IconTile icon={Bot} tone={a.status === 'revoked' ? 'plain' : 'blue'} size="sm" />
                           <div className="min-w-0">
                             <p className="flex flex-wrap items-center gap-1.5 font-medium text-ink">
                               {a.name}
                               {a.status === 'revoked' ? <Chip tone="bad">Revoked</Chip> : null}
                             </p>
-                            <p className="truncate text-caption text-muted" title={a.description ?? a.saId}>
-                              {a.description || a.saId}
+                            <p
+                              data-testid={`workload-said-${a.saId}`}
+                              className="truncate font-code text-caption text-mid"
+                              title={a.saId}
+                            >
+                              {a.saId}
                             </p>
+                            {a.description ? (
+                              <p className="truncate text-caption text-muted" title={a.description}>
+                                {a.description}
+                              </p>
+                            ) : null}
                           </div>
                         </div>
                       </td>
-                      <td className="max-w-[170px]">
+                      <td className="max-w-[160px]">
                         <p className="truncate text-ink" title={teamText(a.teamId)}>
                           {teamNames.get(a.teamId)?.teamName ?? a.teamId}
                         </p>
@@ -335,7 +631,7 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
                           {teamNames.get(a.teamId)?.buName}
                         </p>
                       </td>
-                      <td className="max-w-[200px] font-code text-caption">
+                      <td className="max-w-[210px] font-code text-caption">
                         <p className="truncate text-ink" title={a.wifSubjectPattern}>
                           {a.wifSubjectPattern}
                         </p>
@@ -343,15 +639,20 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
                           {a.wifIssuer}
                         </p>
                       </td>
-                      <td className="max-w-[130px] text-mid">
-                        {a.allowedCidrs.length > 0 ? (
-                          <span className="block truncate font-mono-tabular" title={a.allowedCidrs.join(', ')}>
-                            {a.allowedCidrs.slice(0, 2).join(', ')}
-                            {a.allowedCidrs.length > 2 ? ` +${a.allowedCidrs.length - 2}` : ''}
-                          </span>
-                        ) : (
-                          'All'
-                        )}
+                      <td className="max-w-[150px] text-mid">
+                        <p className="truncate text-caption text-ink">
+                          {modelCount > 0
+                            ? `${modelCount} ${modelCount === 1 ? 'model' : 'models'}`
+                            : 'All models'}
+                        </p>
+                        <p
+                          className="truncate font-mono-tabular text-caption text-muted"
+                          title={a.allowedCidrs.length > 0 ? a.allowedCidrs.join(', ') : 'Any IP'}
+                        >
+                          {a.allowedCidrs.length > 0
+                            ? `${a.allowedCidrs.slice(0, 1).join(', ')}${a.allowedCidrs.length > 1 ? ` +${a.allowedCidrs.length - 1}` : ''}`
+                            : 'Any IP'}
+                        </p>
                       </td>
                       <td className="whitespace-nowrap">
                         {row ? (
@@ -372,24 +673,37 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
                       </td>
                       <td className="whitespace-nowrap text-mid">{a.lastUsedAt ? when.time(a.lastUsedAt) : 'Not used yet'}</td>
                       <td className="text-right whitespace-nowrap">
-                        {canManage && a.status === 'active' ? (
+                        {a.status === 'active' ? (
                           <span className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
-                              data-testid={`edit-workload-${a.saId}`}
-                              onClick={() => setEditing(a)}
+                              data-testid={`setup-workload-${a.saId}`}
+                              onClick={() => setGuideTarget({ sa: a, justCreated: false })}
                               className="ledger-btn-secondary ledger-btn-sm"
                             >
-                              Edit
+                              <Code2 className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                              Setup snippet
                             </button>
-                            <button
-                              type="button"
-                              data-testid={`revoke-workload-${a.saId}`}
-                              onClick={() => setToRevoke(a)}
-                              className="ledger-btn-secondary ledger-btn-sm text-status-blocked"
-                            >
-                              Revoke
-                            </button>
+                            {canManage ? (
+                              <>
+                                <button
+                                  type="button"
+                                  data-testid={`edit-workload-${a.saId}`}
+                                  onClick={() => setEditing(a)}
+                                  className="ledger-btn-secondary ledger-btn-sm"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`revoke-workload-${a.saId}`}
+                                  onClick={() => setToRevoke(a)}
+                                  className="ledger-btn-secondary ledger-btn-sm text-status-blocked"
+                                >
+                                  Revoke
+                                </button>
+                              </>
+                            ) : null}
                           </span>
                         ) : (
                           <span className="text-muted">–</span>
@@ -411,11 +725,25 @@ export function AccessWorkloadsView({ open, onOpen, onClose }: { open: boolean; 
           setEditing(null);
           onClose();
         }}
-        onCreated={() => {
+        onCreated={(saved, isNew) => {
           setEditing(null);
           reload();
+          if (isNew) {
+            setGuideTarget({ sa: saved, justCreated: true });
+          }
         }}
       />
+
+      {guideTarget ? (
+        <WorkloadIntegrationDialog
+          workload={guideTarget.sa}
+          gatewayPublicHost={hosts.gatewayPublicHost}
+          controlPlaneHost={hosts.controlPlaneHost}
+          brokerPublicUrl={capabilities.brokerPublicUrl}
+          justCreated={guideTarget.justCreated}
+          onClose={() => setGuideTarget(null)}
+        />
+      ) : null}
 
       {toRevoke ? (
         <Dialog

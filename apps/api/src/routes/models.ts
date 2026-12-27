@@ -41,6 +41,11 @@ import {
   type IdpConfig,
   type IdpProvider,
   type IdpSourceConfig,
+  type ModelArmorFilterState,
+  type ModelArmorRaiFilter,
+  type ModelArmorSdpMode,
+  type ModelArmorTemplateInspectionResponse,
+  type ModelArmorTemplateOption,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelDeploymentBackend,
@@ -119,6 +124,194 @@ import {
 } from './context.js';
 import { resolveOidcClientConfig, resolveOidcClientConfigForSource } from './oidcSso.js';
 import { resolveScimBaseUrl } from './scim.js';
+
+const MALICIOUS_URI_SUPPORTED_REGIONS: ReadonlySet<string> = new Set([
+  'us-central1',
+  'us-east1',
+  'us-east4',
+  'us-west1',
+  'europe-west1',
+  'europe-west3',
+  'europe-west4',
+  'europe-west9',
+  'europe-southwest1',
+  'us',
+  'eu',
+  'global',
+]);
+
+const SAFE_MODEL_ARMOR_SHORT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const SAFE_MODEL_ARMOR_RESOURCE_RE =
+  /^projects\/([a-z0-9-]{4,64})\/locations\/([a-z0-9-]{2,64})\/templates\/([A-Za-z0-9._-]{1,128})$/;
+const SAFE_DLP_INSPECT_TEMPLATE_RE =
+  /^projects\/[a-z0-9-]{4,64}\/(?:locations\/[a-z0-9-]{2,64}\/)?inspectTemplates\/[A-Za-z0-9._-]{1,128}$/;
+
+const NON_SDP_FINDING_MARKERS: ReadonlySet<string> = new Set([
+  'PROMPT_INJECTION',
+  'JAILBREAK',
+  'PI_AND_JAILBREAK',
+  'MALICIOUS_URI',
+  'CSAM',
+  'HATE_SPEECH',
+  'HARASSMENT',
+  'DANGEROUS',
+  'SEXUALLY_EXPLICIT',
+]);
+
+function readNonEmptyStr(val: unknown): string | null {
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
+}
+
+export function buildEmptyModelArmorFilterState(location: string | null): ModelArmorFilterState {
+  const loc = (location ?? '').trim().toLowerCase();
+  return {
+    piAndJailbreak: { enabled: false, confidenceLevel: null },
+    sdp: {
+      mode: 'disabled',
+      inspectTemplate: null,
+      deidentifyTemplate: null,
+      infoTypes: [],
+      infoTypesSource: 'none',
+    },
+    raiFilters: [],
+    maliciousUris: {
+      enabled: false,
+      regionSupported: loc ? MALICIOUS_URI_SUPPORTED_REGIONS.has(loc) : false,
+    },
+    csam: { enabled: false },
+  };
+}
+
+/**
+ * Pure parser for Google Cloud Model Armor v1 Template REST payloads (`filterConfig`).
+ * Handles both camelCase REST JSON and snake_case variants with zero mock data.
+ */
+export function parseModelArmorTemplateFilterConfig(
+  rawTemplate: unknown,
+  location: string | null,
+): ModelArmorFilterState {
+  const base = buildEmptyModelArmorFilterState(location);
+  if (!rawTemplate || typeof rawTemplate !== 'object' || Array.isArray(rawTemplate)) {
+    return base;
+  }
+  const tpl = rawTemplate as Record<string, unknown>;
+  const fcRaw = tpl.filterConfig ?? tpl.filter_config;
+  if (!fcRaw || typeof fcRaw !== 'object' || Array.isArray(fcRaw)) {
+    return base;
+  }
+  const fc = fcRaw as Record<string, unknown>;
+
+  // 1. Prompt Injection & Jailbreak
+  const piRaw = fc.piAndJailbreakFilterSettings ?? fc.pi_and_jailbreak_filter_settings;
+  const pi =
+    piRaw && typeof piRaw === 'object' && !Array.isArray(piRaw)
+      ? (piRaw as Record<string, unknown>)
+      : null;
+  const piEnforcement = String(pi?.filterEnforcement ?? pi?.filter_enforcement ?? '')
+    .trim()
+    .toUpperCase();
+  const piConfidence = readNonEmptyStr(pi?.confidenceLevel ?? pi?.confidence_level);
+
+  // 2. Sensitive Data Protection (SDP) — basic vs advanced inspect/deidentify templates
+  const sdpRaw = fc.sdpSettings ?? fc.sdp_settings;
+  const sdp =
+    sdpRaw && typeof sdpRaw === 'object' && !Array.isArray(sdpRaw)
+      ? (sdpRaw as Record<string, unknown>)
+      : null;
+  const basicRaw = sdp?.basicConfig ?? sdp?.basic_config;
+  const basic =
+    basicRaw && typeof basicRaw === 'object' && !Array.isArray(basicRaw)
+      ? (basicRaw as Record<string, unknown>)
+      : null;
+  const advRaw = sdp?.advancedConfig ?? sdp?.advanced_config;
+  const adv =
+    advRaw && typeof advRaw === 'object' && !Array.isArray(advRaw)
+      ? (advRaw as Record<string, unknown>)
+      : null;
+
+  const basicEnabled =
+    String(basic?.filterEnforcement ?? basic?.filter_enforcement ?? '')
+      .trim()
+      .toUpperCase() === 'ENABLED';
+  const inspectTemplate = readNonEmptyStr(adv?.inspectTemplate ?? adv?.inspect_template);
+  const deidentifyTemplate = readNonEmptyStr(adv?.deidentifyTemplate ?? adv?.deidentify_template);
+  let sdpMode: ModelArmorSdpMode = 'disabled';
+  if (deidentifyTemplate) {
+    sdpMode = 'inline_mask';
+  } else if (inspectTemplate || basicEnabled) {
+    sdpMode = 'inspect_only';
+  }
+
+  // 3. Responsible AI (RAI) filters
+  const raiSettingsRaw = fc.raiSettings ?? fc.rai_settings;
+  const raiSettings =
+    raiSettingsRaw && typeof raiSettingsRaw === 'object' && !Array.isArray(raiSettingsRaw)
+      ? (raiSettingsRaw as Record<string, unknown>)
+      : null;
+  const raiRawList = raiSettings?.raiFilters ?? raiSettings?.rai_filters;
+  const raiFilters: ModelArmorRaiFilter[] = [];
+  if (Array.isArray(raiRawList)) {
+    for (const item of raiRawList) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const category = readNonEmptyStr(rec.filterType ?? rec.filter_type ?? rec.category);
+      if (!category) continue;
+      const threshold =
+        readNonEmptyStr(rec.confidenceLevel ?? rec.confidence_level ?? rec.threshold) ??
+        'UNSPECIFIED';
+      const upper = threshold.toUpperCase();
+      const enabled = upper !== 'UNSPECIFIED' && upper !== 'OFF' && upper !== 'DISABLED';
+      raiFilters.push({ category, threshold, enabled });
+    }
+  }
+
+  // 4. Malicious URIs (with regional availability awareness)
+  const uriRaw = fc.maliciousUriFilterSettings ?? fc.malicious_uri_filter_settings;
+  const uri =
+    uriRaw && typeof uriRaw === 'object' && !Array.isArray(uriRaw)
+      ? (uriRaw as Record<string, unknown>)
+      : null;
+  const uriEnabled =
+    String(uri?.filterEnforcement ?? uri?.filter_enforcement ?? '')
+      .trim()
+      .toUpperCase() === 'ENABLED';
+  const locLower = (location ?? '').trim().toLowerCase();
+  const regionSupported =
+    uriEnabled || (locLower ? MALICIOUS_URI_SUPPORTED_REGIONS.has(locLower) : false);
+
+  // 5. CSAM filter
+  const csamRaw = fc.csamFilterSettings ?? fc.csam_filter_settings;
+  const csam =
+    csamRaw && typeof csamRaw === 'object' && !Array.isArray(csamRaw)
+      ? (csamRaw as Record<string, unknown>)
+      : null;
+  const csamEnabled =
+    String(csam?.filterEnforcement ?? csam?.filter_enforcement ?? '')
+      .trim()
+      .toUpperCase() === 'ENABLED';
+
+  return {
+    piAndJailbreak: {
+      enabled: piEnforcement === 'ENABLED',
+      confidenceLevel: piConfidence,
+    },
+    sdp: {
+      mode: sdpMode,
+      inspectTemplate,
+      deidentifyTemplate,
+      infoTypes: [],
+      infoTypesSource: 'none',
+    },
+    raiFilters,
+    maliciousUris: {
+      enabled: uriEnabled,
+      regionSupported,
+    },
+    csam: {
+      enabled: csamEnabled,
+    },
+  };
+}
 
 function getOidcProviderLabel(provider: IdpProvider): string {
   switch (provider) {
@@ -5458,6 +5651,383 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     },
   );
 
+  const MODEL_ARMOR_INSPECT_CACHE_TTL_MS = 60_000;
+  const modelArmorInspectCache = new Map<
+    string,
+    { expiresAtMs: number; value: ModelArmorTemplateInspectionResponse }
+  >();
+
+  const resolveModelArmorAccessToken = async (
+    fetchFn: typeof fetch,
+  ): Promise<string> => {
+    const envToken = (process.env.MODEL_ARMOR_HEALTH_ACCESS_TOKEN ?? '').trim();
+    if (envToken) return envToken;
+    try {
+      const metaRes = await fetchFn(
+        'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+        {
+          method: 'GET',
+          headers: { 'Metadata-Flavor': 'Google' },
+          signal: AbortSignal.timeout(1_500),
+        },
+      );
+      if (metaRes.ok) {
+        const metaJson = (await metaRes.json().catch(() => ({}))) as {
+          access_token?: string;
+        };
+        return metaJson.access_token?.trim() ?? '';
+      }
+    } catch {
+      // Local/non-GCE environments may not expose metadata server
+    }
+    return '';
+  };
+
+  app.get<{
+    Querystring: {
+      templateId?: string;
+      includeList?: string | boolean;
+      force?: string | boolean;
+    };
+  }>('/api/v1/ops/model-armor/template', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (
+      authUser &&
+      authUser.role !== 'org_admin' &&
+      authUser.role !== 'bu_admin' &&
+      authUser.role !== 'security_auditor'
+    ) {
+      return reply.code(403).send({
+        error: 'Only org_admin, bu_admin, or security_auditor can inspect Model Armor templates',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const rawQueryTemplate =
+      typeof req.query?.templateId === 'string' ? req.query.templateId.trim() : '';
+    const includeList =
+      req.query?.includeList === true ||
+      (typeof req.query?.includeList === 'string' &&
+        (req.query.includeList.trim() === '1' ||
+          req.query.includeList.trim().toLowerCase() === 'true'));
+    const force =
+      req.query?.force === true ||
+      (typeof req.query?.force === 'string' &&
+        (req.query.force.trim() === '1' || req.query.force.trim().toLowerCase() === 'true'));
+
+    if (
+      rawQueryTemplate &&
+      !SAFE_MODEL_ARMOR_SHORT_ID_RE.test(rawQueryTemplate) &&
+      !SAFE_MODEL_ARMOR_RESOURCE_RE.test(rawQueryTemplate)
+    ) {
+      return reply.code(400).send({
+        error: 'Invalid Model Armor templateId format',
+        code: 'INVALID_TEMPLATE_ID',
+      });
+    }
+
+    const opsSettings = await services.repo.getOpsSettings();
+    const gcpProjectId = resolveDeploymentGcpProjectId(services);
+    const opsTpl = (opsSettings.modelArmorTemplateId ?? '').trim();
+    const envTpl = (process.env.MODEL_ARMOR_TEMPLATE_ID ?? '').trim();
+    const hasCustomOpsTpl = Boolean(opsTpl && opsTpl !== DEFAULT_OPS_SETTINGS.modelArmorTemplateId);
+    const configuredTemplate = hasCustomOpsTpl
+      ? opsTpl
+      : envTpl || (gcpProjectId || opsTpl.startsWith('projects/') ? opsTpl : '');
+
+    const targetTpl = rawQueryTemplate || configuredTemplate;
+    const resMatch = SAFE_MODEL_ARMOR_RESOURCE_RE.exec(targetTpl);
+    const resolvedProjectId = resMatch?.[1] || gcpProjectId;
+    const resolvedLocation = (
+      resMatch?.[2] ||
+      process.env.MODEL_ARMOR_LOCATION ||
+      resolveDefaultGcpRegion()
+    ).trim();
+    const shortTemplateId = resMatch?.[3] || (targetTpl || null);
+
+    const cacheKey = `${resolvedProjectId ?? ''}|${resolvedLocation}|${targetTpl}|${includeList}|${opsSettings.modelArmorMode}`;
+    const nowMs = Date.now();
+    if (!force) {
+      const cached = modelArmorInspectCache.get(cacheKey);
+      if (cached && nowMs < cached.expiresAtMs) {
+        return cached.value;
+      }
+    }
+
+    const checkedAt = new Date(nowMs).toISOString();
+    const emptyState = buildEmptyModelArmorFilterState(resolvedLocation);
+    const fetchFn: typeof fetch =
+      services.oidcFetchImpl ?? ((u, init) => fetch(u, init));
+
+    const host =
+      resolvedLocation === 'global'
+        ? 'https://modelarmor.googleapis.com'
+        : `https://modelarmor.${resolvedLocation}.rep.googleapis.com`;
+
+    const fetchAvailableTemplates = async (
+      token: string,
+      projId: string | null,
+    ): Promise<ModelArmorTemplateOption[] | undefined> => {
+      if (!includeList || !token || !projId) return undefined;
+      try {
+        const listUrl = `${host}/v1/projects/${encodeURIComponent(projId)}/locations/${encodeURIComponent(resolvedLocation)}/templates?pageSize=50`;
+        const listRes = await fetchFn(listUrl, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+          signal: AbortSignal.timeout(4_000),
+        });
+        if (!listRes.ok) {
+          await listRes.text().catch(() => '');
+          return undefined;
+        }
+        const body = (await listRes.json().catch(() => ({}))) as { templates?: unknown };
+        const rawTemplates = Array.isArray(body.templates) ? body.templates : [];
+        const options: ModelArmorTemplateOption[] = [];
+        for (const item of rawTemplates) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          const rec = item as Record<string, unknown>;
+          const resourceName = readNonEmptyStr(rec.name);
+          if (!resourceName) continue;
+          const m = SAFE_MODEL_ARMOR_RESOURCE_RE.exec(resourceName);
+          const id = m?.[3] || resourceName.split('/').pop() || resourceName;
+          const loc = m?.[2] || resolvedLocation;
+          options.push({
+            templateId: id,
+            location: loc,
+            resourceName,
+            displayName: id,
+            updatedAt: readNonEmptyStr(rec.updateTime ?? rec.createTime) ?? null,
+          });
+        }
+        return options;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const loadObservedSdpCategories = async (): Promise<string[]> => {
+      try {
+        const socRes = services.bqTelemetry.isSocEnabled
+          ? await services.bqTelemetry.listSocAuditEvents({ limit: 100 })
+          : await services.repo.listSocAuditEvents({ limit: 100 });
+        const seen = new Set<string>();
+        for (const ev of socRes.events ?? []) {
+          for (const rawFinding of ev.detectedFindings ?? []) {
+            const clean = String(rawFinding ?? '').trim();
+            if (!clean) continue;
+            const upper = clean.toUpperCase();
+            if (NON_SDP_FINDING_MARKERS.has(upper) || upper.startsWith('RAI_')) continue;
+            seen.add(clean);
+          }
+        }
+        return Array.from(seen).sort();
+      } catch {
+        return [];
+      }
+    };
+
+    const cacheAndReturn = (
+      result: ModelArmorTemplateInspectionResponse,
+    ): ModelArmorTemplateInspectionResponse => {
+      modelArmorInspectCache.set(cacheKey, {
+        expiresAtMs: Date.now() + MODEL_ARMOR_INSPECT_CACHE_TTL_MS,
+        value: result,
+      });
+      return result;
+    };
+
+    const modelArmorDisabled =
+      !rawQueryTemplate &&
+      (opsSettings.modelArmorMode === 'disabled' ||
+        (process.env.MODEL_ARMOR_ENABLED ?? 'true').trim().toLowerCase() === 'false');
+
+    if (modelArmorDisabled || !targetTpl) {
+      const accessToken = includeList ? await resolveModelArmorAccessToken(fetchFn) : '';
+      const availableTemplates = await fetchAvailableTemplates(accessToken, resolvedProjectId);
+      return cacheAndReturn({
+        ...emptyState,
+        status: 'unconfigured',
+        templateId: shortTemplateId,
+        location: resolvedLocation || null,
+        latencyMs: null,
+        checkedAt,
+        ...(availableTemplates ? { availableTemplates } : {}),
+        note: modelArmorDisabled
+          ? 'Model Armor prompt protection is disabled in workspace settings.'
+          : 'No Model Armor template is configured yet.',
+      });
+    }
+
+    const accessToken = await resolveModelArmorAccessToken(fetchFn);
+    if (!accessToken) {
+      return cacheAndReturn({
+        ...emptyState,
+        status: services.litellmClient.isRemote ? 'needs_access' : 'local_dev',
+        templateId: shortTemplateId,
+        location: resolvedLocation || null,
+        latencyMs: null,
+        checkedAt,
+        note: services.litellmClient.isRemote
+          ? 'Could not obtain Google Cloud access credentials to inspect Model Armor. Verify the service account is attached and granted roles/modelarmor.viewer.'
+          : 'Running in local development without Google Cloud credentials. Live Model Armor template filters load automatically on Cloud Run.',
+      });
+    }
+
+    if (!resMatch && !resolvedProjectId) {
+      return cacheAndReturn({
+        ...emptyState,
+        status: services.litellmClient.isRemote ? 'unconfigured' : 'local_dev',
+        templateId: shortTemplateId,
+        location: resolvedLocation || null,
+        latencyMs: null,
+        checkedAt,
+        note: `Model Armor template '${targetTpl}' requires a Google Cloud project ID or full resource name.`,
+      });
+    }
+
+    const templateResource = resMatch
+      ? targetTpl
+      : `projects/${encodeURIComponent(resolvedProjectId!)}/locations/${encodeURIComponent(resolvedLocation)}/templates/${encodeURIComponent(targetTpl)}`;
+    const templateUrl = `${host}/v1/${templateResource}`;
+
+    const startedMs = Date.now();
+    try {
+      const [tplRes, availableTemplates] = await Promise.all([
+        fetchFn(templateUrl, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+          signal: AbortSignal.timeout(4_000),
+        }),
+        fetchAvailableTemplates(accessToken, resolvedProjectId),
+      ]);
+      const latencyMs = Math.max(1, Date.now() - startedMs);
+
+      if (tplRes.status === 401 || tplRes.status === 403) {
+        const errBody = await tplRes.text().catch(() => '');
+        const isDisabled = /SERVICE_DISABLED/.test(errBody);
+        return cacheAndReturn({
+          ...emptyState,
+          status: 'needs_access',
+          templateId: shortTemplateId,
+          location: resolvedLocation || null,
+          latencyMs,
+          checkedAt,
+          ...(availableTemplates ? { availableTemplates } : {}),
+          note: isDisabled
+            ? 'The Model Armor API is disabled in this Google Cloud project.'
+            : 'The console service account lacks permission to read Model Armor templates (grant roles/modelarmor.viewer).',
+        });
+      }
+
+      if (tplRes.status === 404) {
+        await tplRes.text().catch(() => '');
+        return cacheAndReturn({
+          ...emptyState,
+          status: 'unconfigured',
+          templateId: shortTemplateId,
+          location: resolvedLocation || null,
+          latencyMs,
+          checkedAt,
+          ...(availableTemplates ? { availableTemplates } : {}),
+          note: `Model Armor template '${shortTemplateId ?? targetTpl}' was not found in ${resolvedLocation}.`,
+        });
+      }
+
+      if (!tplRes.ok) {
+        await tplRes.text().catch(() => '');
+        return cacheAndReturn({
+          ...emptyState,
+          status: 'needs_access',
+          templateId: shortTemplateId,
+          location: resolvedLocation || null,
+          latencyMs,
+          checkedAt,
+          ...(availableTemplates ? { availableTemplates } : {}),
+          note: `Model Armor template lookup returned HTTP ${tplRes.status}.`,
+        });
+      }
+
+      const rawJson = (await tplRes.json().catch(() => null)) as unknown;
+      const parsedFilters = parseModelArmorTemplateFilterConfig(rawJson, resolvedLocation);
+
+      // Best-effort Cloud DLP inspectTemplate lookup for configured infoTypes
+      let dlpResolved = false;
+      const inspectTemplatePath = parsedFilters.sdp.inspectTemplate;
+      if (inspectTemplatePath && SAFE_DLP_INSPECT_TEMPLATE_RE.test(inspectTemplatePath)) {
+        try {
+          const dlpRes = await fetchFn(
+            `https://dlp.googleapis.com/v2/${inspectTemplatePath}`,
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+              signal: AbortSignal.timeout(3_000),
+            },
+          );
+          if (dlpRes.ok) {
+            const dlpJson = (await dlpRes.json().catch(() => ({}))) as {
+              inspectConfig?: { infoTypes?: Array<{ name?: unknown }> };
+            };
+            const rawInfoTypes = dlpJson?.inspectConfig?.infoTypes;
+            if (Array.isArray(rawInfoTypes)) {
+              const infoTypeNames = Array.from(
+                new Set(
+                  rawInfoTypes
+                    .map((it) => readNonEmptyStr(it?.name))
+                    .filter((n): n is string => Boolean(n)),
+                ),
+              );
+              if (infoTypeNames.length > 0) {
+                parsedFilters.sdp.infoTypes = infoTypeNames;
+                parsedFilters.sdp.infoTypesSource = 'dlp_api';
+                dlpResolved = true;
+              }
+            }
+          } else {
+            await dlpRes.text().catch(() => '');
+          }
+        } catch {
+          // Fall through cleanly to observed SOC findings
+        }
+      }
+
+      if (!dlpResolved && parsedFilters.sdp.mode !== 'disabled') {
+        const observed = await loadObservedSdpCategories();
+        if (observed.length > 0) {
+          parsedFilters.sdp.infoTypes = observed;
+          parsedFilters.sdp.infoTypesSource = 'observed';
+        } else {
+          parsedFilters.sdp.infoTypes = [];
+          parsedFilters.sdp.infoTypesSource = 'none';
+        }
+      }
+
+      const regionalNote = !parsedFilters.maliciousUris.regionSupported
+        ? `Malicious URI scanning is not available in ${resolvedLocation}.`
+        : undefined;
+
+      return cacheAndReturn({
+        ...parsedFilters,
+        status: 'live',
+        templateId: shortTemplateId,
+        location: resolvedLocation || null,
+        latencyMs,
+        checkedAt,
+        ...(availableTemplates ? { availableTemplates } : {}),
+        ...(regionalNote ? { note: regionalNote } : {}),
+      });
+    } catch (err) {
+      return cacheAndReturn({
+        ...emptyState,
+        status: 'needs_access',
+        templateId: shortTemplateId,
+        location: resolvedLocation || null,
+        latencyMs: Math.max(1, Date.now() - startedMs),
+        checkedAt,
+        note: `Model Armor inspection failed: ${err instanceof Error ? err.message : 'unreachable'}`,
+      });
+    }
+  });
+
   // -------------------------------------------------------------------------
   // Operations & Guardrail Settings CRUD
   // -------------------------------------------------------------------------
@@ -5487,6 +6057,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       ...updatePayload,
       updatedBy: actorEmail,
     });
+    if (
+      updatePayload.modelArmorMode !== undefined ||
+      updatePayload.modelArmorTemplateId !== undefined
+    ) {
+      modelArmorInspectCache.clear();
+    }
     await services.budgetEngine.syncOpsSettingsToRedis(updated);
     await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 

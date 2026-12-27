@@ -15,10 +15,10 @@ import { useSession } from '../session';
 
 export function SettingsPage() {
   const { route } = useRoute();
-  const { access, can, capabilities, refresh, reloadTree } = useSession();
+  const { access, can, capabilities, role, refresh, reloadTree } = useSession();
   const views = useMemo(() => allowedViews('settings', access), [access]);
   const view = resolveActiveView(route, views, 'general');
-  const canEdit = can.canManageSettingsAndGuardrails || capabilities.authMode === 'dev_open';
+  const canEdit = can.canManageSettingsAndGuardrails || (!role && capabilities.authMode === 'dev_open');
   const { store, error, reload, unsaved } = useSettingsSource(canEdit);
 
   const afterImport = useCallback(async () => {

@@ -1,13 +1,19 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   countOf,
   describeRecordDays,
   type TopUpRequest,
   type TopUpStatus,
   type TopupsByDaySeries,
+  type UserRole,
 } from '@agy/shared';
 import { ChartColumn, CircleCheckBig, Clock, Download, Wallet } from 'lucide-react';
-import { buildTopUpsExportCsvUrl, cancelOrRevokeTopUp, getTopUpsPage } from '../../api/client';
+import {
+  buildTopUpsExportCsvUrl,
+  cancelOrRevokeTopUp,
+  getPaginatedUsers,
+  getTopUpsPage,
+} from '../../api/client';
 import { getSeries } from '../../api/series';
 import { Link } from '../../router';
 import { useSession } from '../../session';
@@ -109,7 +115,7 @@ export function describeServerVolumeFinding(
 }
 
 export function AuditRequestsView() {
-  const { role, can, tree, reloadTree, refreshInbox } = useSession();
+  const { access, role, can, buId, teamId, tree, reloadTree, refreshInbox } = useSession();
   const { pushToast } = useToast();
   const filters = useAuditFilters('all');
   const { q, range, day, unitId, timeZone, fromDate, toDate, setFromDate, setToDate, clearDates } = filters;
@@ -188,6 +194,60 @@ export function AuditRequestsView() {
   const [revokeReason, setRevokeReason] = useState('');
   const [revoking, setRevoking] = useState(false);
   const [drawerMode, setDrawerMode] = useState<'request' | 'emergency' | null>(null);
+  const [higherRoleByUserId, setHigherRoleByUserId] = useState<ReadonlyMap<string, UserRole>>(
+    () => new Map(),
+  );
+  const [higherRolesLoading, setHigherRolesLoading] = useState(false);
+
+  const needsHigherRoleLookup = useMemo(() => {
+    if (role !== 'team_manager' && role !== 'bu_admin') return false;
+    return rows.some(
+      (r) =>
+        r.scopeType === 'user' &&
+        (r.status === 'pending' ||
+          (r.status === 'approved' && (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()))),
+    );
+  }, [role, rows]);
+
+  useEffect(() => {
+    if (!needsHigherRoleLookup) {
+      setHigherRolesLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setHigherRolesLoading(true);
+    const reqs =
+      role === 'team_manager'
+        ? [
+            getPaginatedUsers(
+              { teamId: teamId ?? undefined, role: 'org_admin', page: 1, pageSize: 100 },
+              { signal: controller.signal },
+            ).catch(() => null),
+            getPaginatedUsers(
+              { teamId: teamId ?? undefined, role: 'bu_admin', page: 1, pageSize: 100 },
+              { signal: controller.signal },
+            ).catch(() => null),
+          ]
+        : [
+            getPaginatedUsers(
+              { buId: buId ?? undefined, role: 'org_admin', page: 1, pageSize: 100 },
+              { signal: controller.signal },
+            ).catch(() => null),
+          ];
+
+    Promise.all(reqs).then((results) => {
+      if (controller.signal.aborted) return;
+      const next = new Map<string, UserRole>();
+      for (const res of results) {
+        for (const u of res?.items ?? []) {
+          next.set(u.userId, u.role);
+        }
+      }
+      setHigherRoleByUserId(next);
+      setHigherRolesLoading(false);
+    });
+    return () => controller.abort();
+  }, [needsHigherRoleLookup, role, buId, teamId]);
 
   function reload() {
     seriesLoad.reload();
@@ -284,9 +344,11 @@ export function AuditRequestsView() {
   return (
     <div className="space-y-[18px]" data-testid="audit-requests-view">
       <AuditTopRow filters={filters}>
-        <Link to={{ page: 'inbox', params: { kind: 'request' } }} className={`${linkClass} whitespace-nowrap text-small`}>
-          {waiting > 0 ? `${waiting.toLocaleString('en-US')} pending in Inbox` : 'Open Inbox'}
-        </Link>
+        {access.role !== 'finops_viewer' ? (
+          <Link to={{ page: 'inbox', params: { kind: 'request' } }} className={`${linkClass} whitespace-nowrap text-small`}>
+            {waiting > 0 ? `${waiting.toLocaleString('en-US')} pending in Inbox` : 'Open Inbox'}
+          </Link>
+        ) : null}
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <a
             href={exportCsvHref}
@@ -395,7 +457,7 @@ export function AuditRequestsView() {
                 <LoadError what="Request outcomes" detail={chartError} onRetry={seriesLoad.reload} />
               ) : topupsSeries ? (
                 totalSeriesCount === 0 ? (
-                  <EmptyArt size="sm" title="No requests in this period" />
+                  <EmptyArt size="sm" scene="list" title="No requests in this period" />
                 ) : (
                   <DonutList
                     size={142}
@@ -431,7 +493,7 @@ export function AuditRequestsView() {
               ) : !topupsSeries ? (
                 <Skeleton className="h-[200px] w-full" />
               ) : decidedCount === 0 ? (
-                <EmptyArt size="sm" title="No decided requests yet" />
+                <EmptyArt size="sm" scene="list" title="No decided requests yet" />
               ) : (
                 <div className="my-auto">
                   <BarList label="Decisions by review duration" items={latencyBuckets} />
@@ -510,6 +572,8 @@ export function AuditRequestsView() {
             <RequestsTable
               rows={rows}
               timeZone={timeZone}
+              userRoleById={higherRoleByUserId}
+              rolesLoading={higherRolesLoading}
               onCancelOrRevoke={(req) => {
                 setRevokeReason('');
                 setConfirmTarget(req);

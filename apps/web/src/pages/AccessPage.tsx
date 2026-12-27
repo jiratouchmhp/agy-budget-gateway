@@ -1,12 +1,10 @@
 import { useMemo, useState } from 'react';
 import { Plus } from 'lucide-react';
+import { AccessAutomationView } from '../components/access/AccessAutomationView';
 import { AccessDevicesView } from '../components/access/AccessDevicesView';
-import { AccessKeysView } from '../components/access/AccessKeysView';
 import { AccessReviewsView } from '../components/access/AccessReviewsView';
 import { AccessRolesView } from '../components/access/AccessRolesView';
 import { AccessSignInView } from '../components/access/AccessSignInView';
-import { AccessTokensView } from '../components/access/AccessTokensView';
-import { AccessWorkloadsView } from '../components/access/AccessWorkloadsView';
 import { consumeSsoTestResultFromBrowser, type SsoTestBannerResult } from '../components/access/signInData';
 import { PageBar } from '../components/ui/PageBar';
 import { ViewTabs } from '../components/ui/Page';
@@ -36,9 +34,18 @@ export function AccessPage() {
       onClick: () => setConnectRequest((n) => n + 1),
       allowed: can.canManageIdentityAndSync,
     },
-    workloads: { id: 'btn-create-workload-identity', label: 'Add workload', onClick: form('workloads').onOpen, allowed: isAdmin },
-    tokens: { id: 'btn-mint-admin-token', label: 'Create API token', onClick: form('tokens').onOpen, allowed: isAdmin },
-    reviews: { id: 'btn-launch-access-review', label: 'Start access review', onClick: form('reviews').onOpen, allowed: isAdmin },
+    automation: {
+      id: 'btn-create-workload-identity',
+      label: 'Add workload',
+      onClick: form('automation').onOpen,
+      allowed: isAdmin,
+    },
+    reviews: {
+      id: 'btn-launch-access-review',
+      label: 'Start access review',
+      onClick: form('reviews').onOpen,
+      allowed: isAdmin,
+    },
   };
   const action = add[view];
 
@@ -61,12 +68,8 @@ export function AccessPage() {
         <AccessRolesView />
       ) : view === 'devices' ? (
         <AccessDevicesView />
-      ) : view === 'keys' ? (
-        <AccessKeysView />
-      ) : view === 'workloads' ? (
-        <AccessWorkloadsView {...form('workloads')} />
-      ) : view === 'tokens' ? (
-        <AccessTokensView {...form('tokens')} />
+      ) : view === 'automation' ? (
+        <AccessAutomationView {...form('automation')} />
       ) : view === 'reviews' ? (
         <AccessReviewsView {...form('reviews')} />
       ) : view === 'sources' ? (

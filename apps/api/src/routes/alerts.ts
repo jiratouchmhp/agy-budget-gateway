@@ -627,7 +627,7 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
   });
 
   // -------------------------------------------------------------------------
-  // Triage a FinOps Spend Anomaly (org_admin, bu_admin, security_auditor)
+  // Triage a FinOps Spend Anomaly (org_admin, bu_admin — strict SoD for security_auditor)
   // -------------------------------------------------------------------------
   app.patch<{ Params: { anomalyId: string } }>(
     '/api/v1/analytics/anomalies/:anomalyId',
@@ -636,14 +636,9 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
       if (!input) return;
 
       const authUser = getAuthenticatedUser(req);
-      if (
-        authUser &&
-        authUser.role !== 'org_admin' &&
-        authUser.role !== 'bu_admin' &&
-        authUser.role !== 'security_auditor'
-      ) {
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
         return reply.code(403).send({
-          error: 'Only org_admin, bu_admin, or security_auditor can triage FinOps anomalies',
+          error: 'Only org_admin or bu_admin can triage FinOps anomalies',
           code: 'FORBIDDEN_ROLE',
         });
       }

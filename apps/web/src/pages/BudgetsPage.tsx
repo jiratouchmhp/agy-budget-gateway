@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { describeFirstCap, type BudgetRunwayRow, type ModelCatalogEntry, type ScopeType } from '@agy/shared';
+import { describeFirstCap, type BudgetRunwayRow, type ModelCatalogEntry, type ScopeType, type UserRole } from '@agy/shared';
 import { Archive, ArrowRight, Building2, CircleCheck, OctagonX, TriangleAlert, Users, Wallet, type LucideIcon } from 'lucide-react';
 import { getModels, getOpsSettings, getPaginatedUsers } from '../api/client';
 import { AuditRequestsView } from '../components/audit/AuditRequestsView';
@@ -277,12 +277,17 @@ export function BudgetsPage() {
         const seq = ++runwayLookupSeq.current;
         const isSelfNonOrgAdmin = Boolean(userId && row.scopeId === userId && !isOrgAdmin);
 
-        const openUserTopUp = () => {
+        const openUserTopUp = (targetRole?: UserRole) => {
+          if (isBuAdmin && targetRole === 'org_admin') return;
           setTopUpTarget({
-            mode: can.canIssueEmergencyTopUp && !isSelfNonOrgAdmin ? 'emergency' : 'request',
+            mode:
+              can.canIssueEmergencyTopUp && !isSelfNonOrgAdmin
+                ? 'emergency'
+                : 'request',
             scopeType: 'user',
             scopeId: row.scopeId,
             scopeName: row.scopeName,
+            targetUserRole: targetRole,
             requesterUserId: userId ?? undefined,
             monthlySpendUsd: row.mtdSpendUsd,
             effectiveLimitUsd: row.effectiveLimitUsd,
@@ -292,15 +297,40 @@ export function BudgetsPage() {
           });
         };
 
-        if (!can.canEditMemberCaps || isSelfNonOrgAdmin) {
-          openUserTopUp();
+        const handleMatchedPerson = (
+          person:
+            | DirectoryPerson
+            | {
+                userId: string;
+                displayName: string;
+                buId: string;
+                teamId: string;
+                role: UserRole;
+                policy: BudgetNode['policy'];
+                monthlySpendUsd: number;
+                activeTopupUsd: number;
+              },
+        ) => {
+          if (isBuAdmin && person.role === 'org_admin') return;
+          if (isTeamManager && (person.role === 'org_admin' || person.role === 'bu_admin')) {
+            return;
+          }
+          if (!can.canEditMemberCaps || isSelfNonOrgAdmin) {
+            openUserTopUp(person.role);
+            return;
+          }
+          openPersonPolicy(person);
+        };
+
+        if (isSelfNonOrgAdmin) {
+          openUserTopUp(role ?? undefined);
           return;
         }
 
         // Fast path: check in-memory tree users first before querying the paginated user directory.
         const treeUser = units.flatMap((u) => u.teams).flatMap((t) => t.users).find((u) => u.userId === row.scopeId);
         if (treeUser) {
-          openPersonPolicy(treeUser);
+          handleMatchedPerson(treeUser);
           return;
         }
 
@@ -320,12 +350,12 @@ export function BudgetsPage() {
             matched = teamRes.items.find((u) => u.userId === row.scopeId);
           }
           if (matched) {
-            openPersonPolicy(matched);
-          } else {
+            handleMatchedPerson(matched);
+          } else if (!isBuAdmin) {
             openUserTopUp();
           }
         } catch {
-          if (runwayLookupSeq.current === seq) {
+          if (runwayLookupSeq.current === seq && !isBuAdmin) {
             openUserTopUp();
           }
         } finally {
@@ -365,12 +395,36 @@ export function BudgetsPage() {
       </div>
     ) : null;
 
+  const showBulkEditCta =
+    Boolean(org) &&
+    can.canEditMemberCaps &&
+    (effectiveView === 'allocations' || effectiveView === 'users');
+  const canManageStructure = can.canManageOrgAndBus || can.canManageTeams;
+
   return (
     <div className="space-y-[18px]" data-testid="budgets-page">
       <PageBar
         title="Budgets"
         note={effectiveView === 'allocations' && forecasts ? `Updated ${clock(forecasts.generatedAt, forecasts.timezone)}` : undefined}
-        actions={orgSelector}
+        actions={
+          orgSelector || showBulkEditCta ? (
+            <>
+              {orgSelector}
+              {showBulkEditCta ? (
+                <button
+                  type="button"
+                  id="btn-bulk-edit-user-caps"
+                  data-testid="btn-bulk-edit-user-caps"
+                  onClick={() => setBulkState({ open: true, selectedUsers: [] })}
+                  className="ledger-btn-primary"
+                >
+                  <Users className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  Bulk edit user caps
+                </button>
+              ) : null}
+            </>
+          ) : undefined
+        }
       />
       <ViewTabs page="budgets" views={views} active={effectiveView} />
 
@@ -386,7 +440,7 @@ export function BudgetsPage() {
         </div>
       ) : !org || !root ? (
         <Card>
-          <EmptyArt title="No organization yet" detail="Budgets appear here once setup is finished." />
+          <EmptyArt scene="list" title="No organization yet" detail="Budgets appear here once setup is finished." />
         </Card>
       ) : effectiveView === 'users' ? (
         <BudgetUserCapsView
@@ -394,20 +448,22 @@ export function BudgetsPage() {
           teams={teams}
           version={version}
           onEditCap={(person) => openPersonPolicy(person)}
-          onTopUp={(person, mode) =>
+          onTopUp={(person, mode) => {
+            if (mode === 'emergency' && isBuAdmin && person.role === 'org_admin') return;
             setTopUpTarget({
               mode,
               scopeType: 'user',
               scopeId: person.userId,
               scopeName: person.displayName,
+              targetUserRole: person.role,
               requesterUserId: userId ?? undefined,
               monthlySpendUsd: person.monthlySpendUsd,
               effectiveLimitUsd: person.effectiveLimitUsd,
               monthlyUncapped: Boolean(person.monthlyUncapped || person.policy.monthlyUncapped),
               activeTopupUsd: person.activeTopupUsd,
               status: person.status,
-            })
-          }
+            });
+          }}
           onBulkCaps={({ selectedUsers, unitId, teamId: tId, resetToInherited }) =>
             setBulkState({
               open: true,
@@ -513,25 +569,13 @@ export function BudgetsPage() {
                   {moreItems.length > 0 ? (
                     <MenuButton label="More" items={moreItems} align="right" testId="budgets-more-menu" />
                   ) : null}
-                  {org && can.canEditMemberCaps ? (
-                    <button
-                      type="button"
-                      id="btn-bulk-edit-user-caps"
-                      data-testid="btn-bulk-edit-user-caps"
-                      onClick={() => setBulkState({ open: true, selectedUsers: [] })}
-                      className="ledger-btn-primary"
-                    >
-                      <Users className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                      Bulk edit user caps
-                    </button>
-                  ) : null}
                   {canOpenOrganization ? (
                     <Link
                       to={{ page: 'organization' }}
                       data-testid="budgets-manage-structure-link"
                       className={`${linkClass} sm:inline-flex! items-center gap-1 whitespace-nowrap px-1.5 text-small`}
                     >
-                      Manage structure
+                      {canManageStructure ? 'Manage structure' : 'View structure'}
                       <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
                     </Link>
                   ) : null}

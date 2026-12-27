@@ -2,10 +2,13 @@ import type { FastifyInstance } from 'fastify';
 import {
   UpdateBudgetLimitsSchema,
   UpdateDeveloperAllowanceDefaultsSchema,
+  resolveEffectiveMemberAllowance,
   type BudgetLimitCounts,
   type BudgetLimitRule,
   type BudgetLimitsResponse,
   type BudgetPolicy,
+  type DeveloperAllowanceDefaultsResponse,
+  type DeveloperAllowanceOverrideScope,
   type UpdateBudgetLimitsResponse,
   type UpdateDeveloperAllowanceDefaultsResponse,
   type User,
@@ -17,6 +20,7 @@ import {
 } from '../services/budgetEngine.js';
 import {
   getDeveloperAllowanceDefaultsSummary,
+  hasScopeMemberDefaultOverride,
   syncInheritedMemberAllowances,
 } from '../services/memberAllowanceSync.js';
 import {
@@ -193,8 +197,170 @@ export function registerBudgetLimitRoutes(app: FastifyInstance, services: AppSer
     return response;
   });
 
-  app.get('/api/v1/budgets/developer-defaults', async (_req, reply) => {
-    const summary = await getDeveloperAllowanceDefaultsSummary(services);
+async function getScopedDeveloperAllowanceDefaultsSummary(
+  services: AppServices,
+  authUser?: User,
+): Promise<DeveloperAllowanceDefaultsResponse | null> {
+  if (!authUser || (authUser.role !== 'bu_admin' && authUser.role !== 'team_manager')) {
+    return getDeveloperAllowanceDefaultsSummary(services);
+  }
+
+  const userFilter =
+    authUser.role === 'team_manager'
+      ? { status: 'active' as const, teamId: authUser.teamId }
+      : { status: 'active' as const, buId: authUser.buId };
+
+  const [orgs, units, teams, scopedUsersRaw, policies, opsSettings] = await Promise.all([
+    services.repo.listOrganizations(),
+    services.repo.listBusinessUnits(),
+    services.repo.listTeams(),
+    services.repo.listUsers(userFilter),
+    services.repo.listBudgetPolicies(),
+    services.repo.getOpsSettings(),
+  ]);
+
+  const org = orgs[0];
+  if (!org) return null;
+
+  const orgUnits = units.filter((u) => u.orgId === org.orgId);
+  const orgTeams = teams.filter((t) => t.orgId === org.orgId);
+  const scopedUsers = scopedUsersRaw.filter((u) => u.orgId === org.orgId);
+
+  const buById = new Map(orgUnits.map((u) => [u.buId, u]));
+  const teamById = new Map(orgTeams.map((t) => [t.teamId, t]));
+  const policyByKey = new Map(policies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
+  const orgPolicy = policyByKey.get(`org:${org.orgId}`) ?? null;
+
+  const companyResolved = resolveEffectiveMemberAllowance({
+    userPolicy: null,
+    orgPolicy,
+    opsSettings,
+    scopeNames: { orgId: org.orgId, orgName: org.name },
+  });
+
+  let inheritingCompanyCount = 0;
+  let inheritingScopeOverrideCount = 0;
+  let customOverrideCount = 0;
+
+  const activeCountByBu = new Map<string, number>();
+  const activeCountByTeam = new Map<string, number>();
+  const inheritingCountByScope = new Map<string, number>();
+
+  for (const user of scopedUsers) {
+    activeCountByBu.set(user.buId, (activeCountByBu.get(user.buId) ?? 0) + 1);
+    activeCountByTeam.set(user.teamId, (activeCountByTeam.get(user.teamId) ?? 0) + 1);
+
+    const userPolicy = policyByKey.get(`user:${user.userId}`) ?? null;
+    const teamPolicy = policyByKey.get(`team:${user.teamId}`) ?? null;
+    const buPolicy = policyByKey.get(`bu:${user.buId}`) ?? null;
+    const resolved = resolveEffectiveMemberAllowance({
+      userPolicy,
+      teamPolicy,
+      buPolicy,
+      orgPolicy,
+      opsSettings,
+      scopeNames: {
+        orgId: org.orgId,
+        orgName: org.name,
+        buId: user.buId,
+        buName: buById.get(user.buId)?.name,
+        teamId: user.teamId,
+        teamName: teamById.get(user.teamId)?.name,
+      },
+    });
+
+    if (resolved.source === 'custom') {
+      customOverrideCount += 1;
+    } else if (resolved.source === 'org') {
+      inheritingCompanyCount += 1;
+    } else {
+      inheritingScopeOverrideCount += 1;
+      if (resolved.sourceScopeId) {
+        const key = `${resolved.source}:${resolved.sourceScopeId}`;
+        inheritingCountByScope.set(key, (inheritingCountByScope.get(key) ?? 0) + 1);
+      }
+    }
+  }
+
+  const scopeOverrides: DeveloperAllowanceOverrideScope[] = [];
+  if (authUser.role === 'bu_admin') {
+    for (const bu of orgUnits) {
+      if (bu.buId !== authUser.buId) continue;
+      const pol = policyByKey.get(`bu:${bu.buId}`);
+      if (!hasScopeMemberDefaultOverride(pol)) continue;
+      scopeOverrides.push({
+        scopeType: 'bu',
+        scopeId: bu.buId,
+        scopeName: bu.name,
+        parentName: org.name,
+        dailyUsdLimit: pol!.defaultMemberDailyUsdLimit ?? null,
+        monthlyUsdLimit: pol!.defaultMemberMonthlyUncapped
+          ? 0
+          : (pol!.defaultMemberMonthlyUsdLimit ?? null),
+        monthlyUncapped: Boolean(pol!.defaultMemberMonthlyUncapped),
+        activeUserCount: activeCountByBu.get(bu.buId) ?? 0,
+        inheritingUserCount: inheritingCountByScope.get(`bu:${bu.buId}`) ?? 0,
+      });
+    }
+    for (const team of orgTeams) {
+      if (team.buId !== authUser.buId) continue;
+      const pol = policyByKey.get(`team:${team.teamId}`);
+      if (!hasScopeMemberDefaultOverride(pol)) continue;
+      scopeOverrides.push({
+        scopeType: 'team',
+        scopeId: team.teamId,
+        scopeName: team.name,
+        parentName: buById.get(team.buId)?.name,
+        dailyUsdLimit: pol!.defaultMemberDailyUsdLimit ?? null,
+        monthlyUsdLimit: pol!.defaultMemberMonthlyUncapped
+          ? 0
+          : (pol!.defaultMemberMonthlyUsdLimit ?? null),
+        monthlyUncapped: Boolean(pol!.defaultMemberMonthlyUncapped),
+        activeUserCount: activeCountByTeam.get(team.teamId) ?? 0,
+        inheritingUserCount: inheritingCountByScope.get(`team:${team.teamId}`) ?? 0,
+      });
+    }
+  } else {
+    // team_manager: only expose counts & overrides within their own teamId
+    for (const team of orgTeams) {
+      if (team.teamId !== authUser.teamId) continue;
+      const pol = policyByKey.get(`team:${team.teamId}`);
+      if (!hasScopeMemberDefaultOverride(pol)) continue;
+      scopeOverrides.push({
+        scopeType: 'team',
+        scopeId: team.teamId,
+        scopeName: team.name,
+        parentName: buById.get(team.buId)?.name,
+        dailyUsdLimit: pol!.defaultMemberDailyUsdLimit ?? null,
+        monthlyUsdLimit: pol!.defaultMemberMonthlyUncapped
+          ? 0
+          : (pol!.defaultMemberMonthlyUsdLimit ?? null),
+        monthlyUncapped: Boolean(pol!.defaultMemberMonthlyUncapped),
+        activeUserCount: activeCountByTeam.get(team.teamId) ?? 0,
+        inheritingUserCount: inheritingCountByScope.get(`team:${team.teamId}`) ?? 0,
+      });
+    }
+  }
+
+  return {
+    orgId: org.orgId,
+    orgName: org.name,
+    dailyUsdLimit: companyResolved.inheritedDailyUsdLimit,
+    monthlyUsdLimit: companyResolved.inheritedMonthlyUncapped
+      ? 0
+      : companyResolved.inheritedMonthlyUsdLimit,
+    monthlyUncapped: companyResolved.inheritedMonthlyUncapped,
+    totalActiveUsers: scopedUsers.length,
+    inheritingCompanyCount,
+    inheritingScopeOverrideCount,
+    customOverrideCount,
+    scopeOverrides,
+  };
+}
+
+  app.get('/api/v1/budgets/developer-defaults', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    const summary = await getScopedDeveloperAllowanceDefaultsSummary(services, authUser);
     if (!summary) return reply.code(404).send(NO_ORG);
     return summary;
   });

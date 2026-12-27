@@ -299,6 +299,74 @@ export const ModelArmorModeSchema = z.enum(['enforce_mask', 'observe_only', 'dis
 
 export const ModelArmorVerdictSchema = z.enum(['PASS', 'MASKED', 'BLOCKED']);
 
+export const ModelArmorInspectionStatusSchema = z.enum([
+  'live',
+  'unconfigured',
+  'local_dev',
+  'needs_access',
+]);
+
+export const ModelArmorSdpModeSchema = z.enum(['inline_mask', 'inspect_only', 'disabled']);
+
+export const ModelArmorSdpInfoTypesSourceSchema = z.enum(['dlp_api', 'observed', 'none']);
+
+export const ModelArmorRaiFilterSchema = z.object({
+  category: z.string().min(1),
+  threshold: z.string().min(1),
+  enabled: z.boolean(),
+});
+
+export const ModelArmorFilterStateSchema = z.object({
+  piAndJailbreak: z.object({
+    enabled: z.boolean(),
+    confidenceLevel: z.string().nullable(),
+  }),
+  sdp: z.object({
+    mode: ModelArmorSdpModeSchema,
+    inspectTemplate: z.string().nullable(),
+    deidentifyTemplate: z.string().nullable(),
+    infoTypes: z.array(z.string()),
+    infoTypesSource: ModelArmorSdpInfoTypesSourceSchema,
+  }),
+  raiFilters: z.array(ModelArmorRaiFilterSchema),
+  maliciousUris: z.object({
+    enabled: z.boolean(),
+    regionSupported: z.boolean(),
+  }),
+  csam: z.object({
+    enabled: z.boolean(),
+  }),
+});
+
+export const ModelArmorTemplateOptionSchema = z.object({
+  templateId: z.string().min(1),
+  location: z.string().min(1),
+  resourceName: z.string().min(1).optional(),
+  displayName: z.string().optional(),
+  updatedAt: z.string().nullable().optional(),
+});
+
+export const ModelArmorTemplateInspectionResponseSchema = ModelArmorFilterStateSchema.extend({
+  status: ModelArmorInspectionStatusSchema,
+  templateId: z.string().nullable(),
+  location: z.string().nullable(),
+  latencyMs: z.number().int().min(0).nullable(),
+  checkedAt: z.string(),
+  availableTemplates: z.array(ModelArmorTemplateOptionSchema).optional(),
+  note: z.string().optional(),
+});
+
+export const DeepDiveGovernanceRequestEnvelopeSchema = z.object({
+  p50InputTokens: z.number().min(0),
+  p95InputTokens: z.number().min(0),
+  maxInputTokens: z.number().min(0),
+  p95RequestUsd: z.number().min(0),
+  maxRequestUsd: z.number().min(0),
+  p95SchemaEstTokens: z.number().min(0),
+  peakRpm: z.number().min(0),
+  peakTpm: z.number().min(0),
+});
+
 export const TopUpStatusSchema = z.enum(['pending', 'approved', 'rejected', 'expired']);
 
 export const DeploymentProfileSchema = z.enum(['enterprise', 'government_citizen']);
@@ -4044,6 +4112,16 @@ export const ScopeCheckSnapshotSchema = z.object({
   status: BudgetStatusSchema,
 });
 
+export const GatewaySimulateDeclaredToolSchema = z.object({
+  name: z.string().trim().min(1).max(128),
+  mcpServer: z
+    .string()
+    .trim()
+    .max(128)
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+});
+
 export const GatewaySimulateRequestSchema = z.object({
   userId: z.string().trim().min(1),
   apiKey: z.string().trim().min(1).optional(),
@@ -4053,6 +4131,8 @@ export const GatewaySimulateRequestSchema = z.object({
   simulatedCachedTokens: z.number().int().min(0).max(2_000_000).optional(),
   simulatedOutputTokens: z.number().int().min(1).max(256_000).optional(),
   simulatedThinkingTokens: z.number().int().min(0).max(128_000).optional(),
+  maxOutputTokens: z.number().int().min(1).max(256_000).optional(),
+  declaredTools: z.array(GatewaySimulateDeclaredToolSchema).max(64).optional(),
   clientSurface: z.string().trim().max(64).default('simulator'),
   stream: z.boolean().default(true),
 });

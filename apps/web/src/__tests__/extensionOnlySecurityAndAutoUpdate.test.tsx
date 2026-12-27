@@ -323,10 +323,16 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
   it('renders unified Settings -> Workstations & extension with posture checks, Enforce hardened posture, and extension_only MDM', () => {
     stubBrowserLocation('/settings/workstations');
     expect(PAGES.settings.views.find((v) => v.id === 'workstations')?.label).toBe('Workstations & extension');
-    expect(allowedViews('access', { role: 'org_admin', canTestModels: true }).map((v) => v.id)).not.toContain('keys');
+    expect(allowedViews('access', { role: 'org_admin', canTestModels: true }).map((v) => v.id)).toEqual([
+      'sources',
+      'roles',
+      'devices',
+      'automation',
+      'reviews',
+    ]);
     expect(
       allowedViews('access', { role: 'org_admin', canTestModels: true, allowPhase1StaticKeys: true }).map((v) => v.id),
-    ).toContain('keys');
+    ).toEqual(['sources', 'roles', 'devices', 'automation', 'reviews']);
 
     const manifest = makeManifest();
 

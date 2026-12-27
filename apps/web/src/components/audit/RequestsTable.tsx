@@ -1,4 +1,5 @@
-import type { TopUpRequest } from '@agy/shared';
+import { useMemo } from 'react';
+import type { TopUpRequest, UserRole } from '@agy/shared';
 import { Building2, Users } from 'lucide-react';
 import { Link } from '../../router';
 import { useSession } from '../../session';
@@ -14,15 +15,40 @@ import { nameFromEmail, splitScopeName } from './auditUtils';
 export function RequestsTable({
   rows,
   timeZone,
+  userRoleById,
+  rolesLoading = false,
   onCancelOrRevoke,
 }: {
   rows: readonly TopUpRequest[];
   timeZone: string;
+  userRoleById?: ReadonlyMap<string, UserRole>;
+  rolesLoading?: boolean;
   onCancelOrRevoke: (request: TopUpRequest) => void;
 }) {
-  const { role, can, userId, email } = useSession();
+  const { role, can, userId, email, tree } = useSession();
   const isReadOnly = role === 'finops_viewer' || role === 'security_auditor';
-  const isAdmin = role === 'org_admin' || role === 'bu_admin';
+  const isOrgAdmin = role === 'org_admin' || role === null;
+  const isBuAdmin = role === 'bu_admin';
+  const isTeamManager = role === 'team_manager';
+
+  const resolvedRoleById = useMemo(() => {
+    const map = new Map<string, UserRole>();
+    for (const org of tree?.organizations ?? []) {
+      for (const bu of org.businessUnits) {
+        for (const tm of bu.teams) {
+          for (const u of tm.users ?? []) {
+            map.set(u.userId, u.role);
+          }
+        }
+      }
+    }
+    if (userRoleById) {
+      for (const [uid, r] of userRoleById.entries()) {
+        map.set(uid, r);
+      }
+    }
+    return map;
+  }, [tree, userRoleById]);
 
   return (
     <Table label="Budget requests" minWidth={860} bare>
@@ -41,8 +67,35 @@ export function RequestsTable({
           const isOwn =
             (userId && req.requesterUserId === userId) ||
             (email && req.requesterEmail.trim().toLowerCase() === email.trim().toLowerCase());
-          const canCancel = req.status === 'pending' && !isReadOnly && (isOwn || isAdmin);
-          const canRevoke = isActive && !isReadOnly && (isAdmin || can.canIssueEmergencyTopUp || can.canApproveTopUps);
+          const targetRole = req.scopeType === 'user' ? resolvedRoleById.get(req.scopeId) : undefined;
+          const isHigherRoleTarget =
+            req.scopeType === 'user' &&
+            ((isTeamManager && (targetRole === 'org_admin' || targetRole === 'bu_admin')) ||
+              (isBuAdmin && targetRole === 'org_admin'));
+          const waitingForRoleCheck =
+            rolesLoading && req.scopeType === 'user' && (isTeamManager || isBuAdmin);
+          const canCancel =
+            req.status === 'pending' &&
+            !isReadOnly &&
+            (isOwn ||
+              isOrgAdmin ||
+              (isBuAdmin && req.scopeType !== 'bu' && !isHigherRoleTarget && !waitingForRoleCheck));
+          const canRevoke =
+            isActive &&
+            !isReadOnly &&
+            !waitingForRoleCheck &&
+            (isOrgAdmin
+              ? can.canIssueEmergencyTopUp || can.canApproveTopUps || role === null
+              : isBuAdmin
+                ? req.scopeType !== 'bu' && !isHigherRoleTarget
+                : isTeamManager
+                  ? req.scopeType === 'user' && !isHigherRoleTarget && can.canApproveTopUps
+                  : false);
+          const canReview =
+            !isOwn &&
+            !(isTeamManager && (req.scopeType === 'team' || req.scopeType === 'bu')) &&
+            !(isBuAdmin && req.scopeType === 'bu') &&
+            req.canDecide !== false;
           const { name } = splitScopeName(req.scopeName);
           const granted = req.approvedUsd ?? req.requestedUsd;
           const isForSelf = req.scopeType === 'user' && req.scopeId === req.requesterUserId;
@@ -93,9 +146,9 @@ export function RequestsTable({
                   <div className="inline-flex items-center gap-2">
                     <Link
                       to={{ page: 'inbox', params: { kind: 'request', item: `request:${req.requestId}` } }}
-                      className={isOwn ? 'ledger-btn-secondary ledger-btn-sm max-sm:min-h-10' : 'ledger-btn-secondary ledger-btn-sm text-plot max-sm:min-h-10'}
+                      className={canReview ? 'ledger-btn-secondary ledger-btn-sm text-plot max-sm:min-h-10' : 'ledger-btn-secondary ledger-btn-sm max-sm:min-h-10'}
                     >
-                      {isOwn ? 'View' : 'Review'}
+                      {canReview ? 'Review' : 'View'}
                     </Link>
                     {canCancel ? (
                       <button
