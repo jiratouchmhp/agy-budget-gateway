@@ -107,6 +107,13 @@ Individual build and test targets:
 | `make test-vsix` | `cd client/agy-connect-vscode && node --test test/extension.test.mjs` | VS Code and Antigravity IDE extension (`agy-connect.vsix`) unit tests |
 | `make test-go` | `cd client/agy-connect && go test -race ./...` | Go `agy-connect` CLI broker, keychain, URI handler, and usage monitor tests |
 
+To test the extension in a real VS Code with Antigravity and a mock gateway, build it and run the end-to-end test. It is not part of `make test-all`, and it downloads VS Code and Antigravity on the first run:
+
+```bash
+node client/agy-connect-vscode/scripts/build_vsix.mjs --out /tmp/agy-connect.vsix
+node client/agy-connect-vscode/test/e2e/run.mjs --vsix /tmp/agy-connect.vsix
+```
+
 ## Code Layout for Contributors
 
 | Path | Responsibility |

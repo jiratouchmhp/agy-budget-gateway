@@ -22,7 +22,10 @@
   "activationEvents": [
     "onStartupFinished",
     "onUri",
-    "onView:agyConnect.usageView"
+    "onView:agyConnect.usageView",
+    "onView:antigravity.panel",
+    "onCustomEditor:antigravity.artifactEditor",
+    "onWebviewPanel:antigravity.editor"
   ],
   "main": "./src/extension.js",
   "scripts": {
@@ -88,7 +91,7 @@
       },
       {
         "command": "agyConnect.restartAntigravity",
-        "title": "Antigravity Connect: Restart Antigravity Agent Server"
+        "title": "Antigravity Connect: Restart Antigravity"
       },
       {
         "command": "agyConnect.checkForUpdates",
@@ -181,7 +184,7 @@
           "type": "boolean",
           "scope": "application",
           "default": true,
-          "description": "Automatically restart the Google Antigravity Agent Server when connecting, disconnecting, or restoring native models so gateway routing switches without reloading VS Code."
+          "description": "Restart Antigravity after you sign in or out. Most versions need all extensions in the window to restart. Turn off to be asked first."
         },
         "agyConnect.requirePinnedHost": {
           "type": "boolean",

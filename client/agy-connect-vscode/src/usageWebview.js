@@ -3146,6 +3146,19 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       (routing && routing.reloadRecommended) || routingStatus === 'reload_needed',
     );
 
+    const routingRestarting = routingStatus === 'restarting';
+    const noModels =
+      routingModelCount === 0 && !routingReloadRecommended && !routingRestarting && !authError;
+    const restartText = 'Restart to load gateway models';
+    const noModelsText = 'No models are enabled for your team yet';
+    const restartLabel =
+      routing && routing.restartedVia === 'reloadWindow'
+        ? 'Reload window'
+        : routing && routing.restartedVia === 'restartExtensionHost'
+          ? 'Restart extensions'
+          : 'Restart Antigravity';
+    const restartButtonHtml = `<button type="button" class="btn btn-primary" data-action="restartAntigravity">${restartLabel}</button>`;
+
     const modelCountText =
       routingModelCount !== null
         ? `${routingModelCount} ${routingModelCount === 1 ? 'model' : 'models'}`
@@ -3157,6 +3170,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       routingStatus === 'restarting' ||
       routingReloadRecommended ||
       routingExtensionMissing ||
+      noModels ||
       routingStatus === 'error';
 
     // Sync clock for header live pill
@@ -3182,8 +3196,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     } else if (routingReloadRecommended) {
       healthPillTone = 'pill-warn';
       healthDotClass = 'dot-warn';
-      healthPillLabel = 'Reload';
-      healthPillTitle = 'Reload window to activate Gateway routing';
+      healthPillLabel = 'Restart';
+      healthPillTitle = restartText;
     } else if (routingExtensionMissing) {
       healthPillTone = 'pill-warn';
       healthDotClass = 'dot-warn';
@@ -3194,6 +3208,11 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       healthDotClass = 'dot-live-warn';
       healthPillLabel = 'Restarting';
       healthPillTitle = 'Restarting Antigravity…';
+    } else if (noModels) {
+      healthPillTone = 'pill-warn';
+      healthDotClass = 'dot-warn';
+      healthPillLabel = 'No models';
+      healthPillTitle = noModelsText;
     } else if (modelCountText) {
       healthPillLabel = `Live · ${modelCountText}`;
       healthPillTitle = `Gateway active · ${modelCountText}${latencyText ? ` · ${latencyText}` : ''}`;
@@ -3256,7 +3275,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
           <div class="banner banner-warn anim-rise d-0" role="alert" aria-label="Gateway routing action required">
             <div class="banner-head">
               <span class="dot dot-warn"></span>
-              <span>Reload window to activate Gateway routing</span>
+              <span>${restartText}</span>
             </div>
             ${
               modelCountText || latencyText
@@ -3267,7 +3286,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
                 : ''
             }
             <div class="banner-actions">
-              <button type="button" class="btn btn-primary" data-action="reloadWindow">Reload window</button>
+              ${restartButtonHtml}
               <button type="button" class="btn" data-action="verifyRoute">Check connection</button>
             </div>
           </div>
@@ -3297,7 +3316,20 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
             </div>
             <div class="banner-actions">
               <button type="button" class="btn btn-primary" data-action="verifyRoute">Check connection</button>
-              <button type="button" class="btn" data-action="restartAntigravity">Restart Antigravity</button>
+              <button type="button" class="btn" data-action="restartAntigravity">${restartLabel}</button>
+            </div>
+          </div>
+        `;
+      } else if (noModels) {
+        routingAttentionBannerHtml = `
+          <div class="banner banner-warn anim-rise d-0" role="status" aria-label="Gateway models">
+            <div class="banner-head">
+              <span class="dot dot-warn"></span>
+              <span>${noModelsText}</span>
+            </div>
+            <div class="muted">Ask your administrator to enable one, then check again.</div>
+            <div class="banner-actions">
+              <button type="button" class="btn btn-primary" data-action="verifyRoute">Check again</button>
             </div>
           </div>
         `;
@@ -3327,7 +3359,11 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     );
 
     const readyCardHtml =
-      !authError && totalObservedRequests === 0
+      !authError &&
+      !routingReloadRecommended &&
+      !routingRestarting &&
+      !noModels &&
+      totalObservedRequests === 0
         ? `
           <section class="card ready-card anim-rise d-0" aria-label="Ready to code">
             ${renderSceneGraphic('ready', { uidPrefix: 'sc-ready' })}
@@ -3793,7 +3829,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     let routingSummaryText = 'Gateway proxy ready';
     let routingButtonsHtml = `
       <button type="button" class="btn" data-action="verifyRoute">Check connection</button>
-      <button type="button" class="btn" data-action="restartAntigravity">Restart Antigravity</button>
+      <button type="button" class="btn" data-action="restartAntigravity">${restartLabel}</button>
     `;
 
     if (routingStatus === 'restarting') {
@@ -3801,9 +3837,9 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       routingSummaryText = 'Restarting Antigravity…';
     } else if (routingReloadRecommended) {
       routingDotEl = '<span class="dot dot-warn"></span>';
-      routingSummaryText = 'Reload window to activate Gateway routing';
+      routingSummaryText = restartText;
       routingButtonsHtml = `
-        <button type="button" class="btn btn-primary" data-action="reloadWindow">Reload window</button>
+        ${restartButtonHtml}
         <button type="button" class="btn" data-action="verifyRoute">Check connection</button>
       `;
     } else if (routingExtensionMissing) {
@@ -3820,14 +3856,17 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         : 'Gateway route check failed';
       routingButtonsHtml = `
         <button type="button" class="btn btn-primary" data-action="verifyRoute">Check connection</button>
-        <button type="button" class="btn" data-action="restartAntigravity">Restart Antigravity</button>
+        <button type="button" class="btn" data-action="restartAntigravity">${restartLabel}</button>
       `;
+    } else if (noModels) {
+      routingDotEl = '<span class="dot dot-warn"></span>';
+      routingSummaryText = noModelsText;
     } else if (routingStatus === 'active' || routingModelCount !== null) {
       routingDotEl = '<span class="dot dot-live"></span>';
       routingSummaryText = 'Gateway routing active';
     }
 
-    const topoStatus = routingReloadRecommended
+    const topoStatus = routingReloadRecommended || noModels
       ? 'reload_needed'
       : routingExtensionMissing
         ? 'extension_missing'

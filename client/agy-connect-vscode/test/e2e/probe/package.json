@@ -1,0 +1,11 @@
+{
+  "name": "e2e-probe",
+  "publisher": "local",
+  "version": "0.0.1",
+  "displayName": "E2E probe",
+  "description": "Test helper. Reports what the Antigravity server in this window really uses. Never shipped.",
+  "engines": { "vscode": "^1.85.0" },
+  "activationEvents": ["*"],
+  "main": "./extension.js",
+  "contributes": {}
+}

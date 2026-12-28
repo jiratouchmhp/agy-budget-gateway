@@ -33,6 +33,22 @@ You can enroll a workstation in two ways:
 2. **Command Palette (paste link or code):**
    Run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`). Paste either a full `antigravity://...` / `vscode://...` enrollment link (parsed automatically with no extra Broker URL prompt) or a 5-minute single-use bootstrap code (uses `agyConnect.defaultBrokerUrl` when set, or prompts only if needed).
 
+### After you sign in or out
+
+Antigravity reads its model settings only when it starts, so the extension restarts it for you after you sign in or sign out. This takes a few seconds. Your files and terminals stay open, but an Antigravity task running in that window stops. With most Antigravity versions, the other extensions in that window restart too.
+
+The extension asks first if a debug session is running or if you turned off `agyConnect.autoRestartAntigravity`. Other open VS Code windows never restart by themselves. They offer a restart instead.
+
+In the Antigravity IDE, the extension asks you to reload the window instead of restarting by itself. It may ask again when you next open the IDE, because closing it puts your own settings back.
+
+### Still seeing native models?
+
+You signed in, but Antigravity still lists its built-in models instead of the ones your team set up.
+
+- **Version 1.2.3 or later:** The window you signed in from restarts Antigravity by itself. If the status bar or the **Antigravity Usage** view says **Restart to load gateway models**, click it to restart. You may see this in other open windows, or if you chose not to restart earlier.
+- **Version 1.2.2 or older:** Update the extension. Until then, quit VS Code completely and open it again after signing in. Avoid **Reload Window**, which can bring the native models back.
+- **Still built-in names after a restart?** Your team may have no models enabled yet. Antigravity then shows built-in names even though you are connected. Version 1.2.3 says **No models are enabled for your team yet**. Ask your admin to enable one.
+
 ## Individual usage monitoring
 
 Once enrolled, the extension polls `GET <brokerUrl>/me/usage` using your existing device session, scoped strictly to your own `sub` claim.
@@ -89,6 +105,7 @@ When the token broker returns a permanent error, the proxy responds with plain-l
 | `agyConnect.defaultBrokerUrl` | `""` | Default Token Broker base URL |
 | `agyConnect.defaultGatewayUrl` | `""` | Optional default Gateway base URL override |
 | `agyConnect.localPort` | `8787` | Local `127.0.0.1` loopback proxy port (matches `agy-connect` default) |
+| `agyConnect.autoRestartAntigravity` | `true` | Restart Antigravity after you sign in or out. Most versions need all extensions in the window to restart. Turn off to be asked first |
 | `agyConnect.usageAlertsEnabled` | `true` | Show deduplicated notifications at 70%, 85%, 90%, and 100% of a budget cap |
 | `agyConnect.statusBarFormat` | `"detailed"` | Status bar density: `detailed` (`$2.27/$200 (1.1%) · 72 tok/s`), `compact` (`$2.27 (1.1%)`), or `minimal` (`1.1%`) |
 | `agyConnect.usageRefreshSeconds` | `0` | Cloud usage polling override in seconds (`0` = automatic adaptive cadence between `30s` and `5m`; non-zero values accept `15s` to `3600s`) |
@@ -106,6 +123,9 @@ node scripts/build_vsix.mjs
 
 # Optional custom output path
 node scripts/build_vsix.mjs --out /tmp/agy-connect.vsix
+
+# Test the package in a real VS Code with Antigravity and a mock gateway (Node 24; downloads both on first run)
+node test/e2e/run.mjs --vsix dist/agy-connect.vsix
 ```
 
 See [Admin & Developer Onboarding](../../docs/onboarding.md) and [Citizen & Public-Sector Programs](../../docs/citizen-programs.md) for deployment and distribution details.

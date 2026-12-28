@@ -403,6 +403,12 @@ Best for Antigravity IDE or VS Code users who want zero terminal commands and no
 
 The extension backs up `config.json`, creates a P-256 keypair inside VS Code `SecretStorage`, starts a loopback proxy on `127.0.0.1:8787` (`agyConnect.localPort`), keeps 15-minute `agy_bt_<jwt>` tokens in RAM, and signs inference and `/agy-otel/*` traffic with DPoP proofs.
 
+**Still seeing native models?** The developer signed in, but Antigravity still lists its built-in models instead of the team's models.
+
+- **Version 1.2.3 or later:** The extension restarts Antigravity by itself after sign-in and sign-out. Other open windows ask first. If the status bar or the **Antigravity Usage** view says **Restart to load gateway models**, click it to restart. The Antigravity IDE asks to reload the window instead, and may ask again each time it opens.
+- **Version 1.2.2 or older:** Update the extension. Until then, quit VS Code completely and open it again after signing in. Avoid **Reload Window**, which can bring the native models back.
+- **Still built-in names after a restart?** The team may have no models enabled. Antigravity then shows built-in names even though the developer is connected. Check **Models** in the Admin Console and enable at least one for the team.
+
 > **`.vsix` security boundary:**
 > - **Immune to malicious repo settings:** Security-sensitive extension settings (`defaultBrokerUrl`, `defaultPortalUrl`, `defaultGatewayUrl`, `trustedBrokerHosts`, `localPort`, and telemetry flags) are application-scoped (`"scope": "application"`) and read strictly from user/global config (`globalValue`), ignoring untrusted workspace `.vscode/settings.json` overrides.
 > - **Keychain-backed PKCE + DPoP auth:** Device EC P-256 private keys and rotating refresh tokens live in OS Keychain / DPAPI / `libsecret` via VS Code `SecretStorage`; short-lived 15-minute `agy_bt_` tokens stay in RAM only, and loopback requests require a `0600` per-machine `X-AGY-Local-Secret` on `127.0.0.1`.

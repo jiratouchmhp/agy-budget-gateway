@@ -202,3 +202,50 @@ jobs:
       - name: Run full Windows distribution E2E suite
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/dist-tests/test_windows_e2e.ps1
+
+  vscode_antigravity:
+    name: VS Code + Antigravity E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - name: Build version 1.2.2 for the update-in-place test
+        shell: bash
+        env:
+          PREVIOUS_COMMIT: 04e0cf08bacd1f2f564b04d35e4118b13f455cd4
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "${PREVIOUS_COMMIT}"
+          git worktree add --detach "${RUNNER_TEMP}/previous" FETCH_HEAD
+          node "${RUNNER_TEMP}/previous/client/agy-connect-vscode/scripts/build_vsix.mjs" --out "${RUNNER_TEMP}/previous.vsix"
+
+      - name: Run real VS Code with Antigravity against a mock gateway
+        # Shorter than the job limit: a step that times out fails, so the upload below still runs.
+        timeout-minutes: 50
+        shell: bash
+        env:
+          AGY_E2E_CACHE: ${{ runner.temp }}/e2e-cache
+        run: |
+          node client/agy-connect-vscode/test/e2e/run.mjs \
+            --previous-vsix "${RUNNER_TEMP}/previous.vsix" \
+            --out "${RUNNER_TEMP}/e2e-results"
+
+      - name: Keep logs and screenshots of failures
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vscode-antigravity-e2e-${{ matrix.os }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: ${{ runner.temp }}/e2e-results

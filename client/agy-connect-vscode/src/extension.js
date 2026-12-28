@@ -27,6 +27,7 @@ const {
   createAutoUpdater,
 } = require('./autoUpdater');
 const {
+  LOCAL_BROKER_MANAGED_API_KEY,
   MANAGED_OTEL_ENV_KEYS,
   STANDARD_OTEL_ENV_KEYS,
   applyGatewayConfig,
@@ -35,17 +36,22 @@ const {
   getBackupPaths,
   getBackupStatus,
   inferProviderFromModelId,
-  isConfigManagedForActiveProxy,
   isManagedByExtension,
   normalizeAllowedModels,
   readConfiguredGatewayInfo,
   readConfiguredLocalSecret,
+  readRoutingState,
+  recordRoutingDevice,
   removeGatewayEnv,
   revertGatewayConfig,
   syncAllowedModelsConfig,
   writeGatewayEnv,
 } = require('./configBackup');
-const { createAntigravityBridge } = require('./antigravityBridge');
+const {
+  ANTIGRAVITY_EXTENSION_ID,
+  createAntigravityBridge,
+  hasAntigravityFinishedStarting,
+} = require('./antigravityBridge');
 const {
   acquireSessionLease,
   pruneDeadLeases,
@@ -93,6 +99,11 @@ const PROFILES_SECRET_KEY = 'agyConnect.profiles.v1';
 const LOCAL_SECRET_KEY = 'agyConnect.localSecret.v1';
 const LAST_PORTAL_URL_STATE_KEY = 'agyConnect.lastPortalUrl';
 const CACHED_ALLOWED_MODELS_STATE_KEY = 'agyConnect.cachedAllowedModels.v1';
+// Non-secret hint { profile, port, localPort } that lets activate() write the gateway settings at once.
+const SAVED_SESSION_STATE_KEY = 'agyConnect.session.v1';
+// Left for activate() when we restart this window ourselves: 'connected' and 'no_models' welcome the
+// user, 'signed_out' keeps them signed out, 'restarted' only says that it was us.
+const AFTER_RESTART_STATE_KEY = 'agyConnect.afterRestart.v1';
 const DEFAULT_BUNDLED_DEFAULTS_PATH = path.join(__dirname, '..', 'defaults.json');
 const DEFAULT_PROFILE_NAME = 'default';
 const PROFILE_NAME_RE = /^[a-z0-9_-]{1,32}$/;
@@ -106,6 +117,11 @@ const UPSTREAM_ALERT_COOLDOWN_MS = 60 * 1000;
 const DEVICE_POLL_INTERVAL_MS = 2500;
 const DEVICE_POLL_MAX_MS = 3 * 60 * 1000;
 const SIBLING_WATCH_INTERVAL_MS = 5000;
+const ROUTING_WATCH_INTERVAL_MS = 3000;
+const PROXY_HANDOVER_WAIT_MS = 6000;
+const WINDOW_RESTART_GRACE_MS = 5000;
+const ROUTING_LOCK_WAIT_MS = 400;
+const ROUTING_LOCK_STALE_MS = 2000;
 const POST_ENROLL_VERIFY_WAIT_MS = 2000;
 const STARTUP_VERIFY_DELAY_MS = 50;
 const CLI_TEST_COMMAND = 'source ~/.config/antigravity/gateway.env && agy -p "Hello"';
@@ -201,6 +217,23 @@ let extensionSelfObserved = false;
 let uninstallCleanupTriggered = false;
 let sessionGeneration = 0;
 let terminalRevocationInFlight = null;
+// Set while we restart this window's extensions ourselves, so deactivate() leaves config.json alone.
+let keepConfigOnDeactivate = false;
+let windowRestartTimer = null;
+let windowRestartGraceMs = WINDOW_RESTART_GRACE_MS;
+let proxyHandoverWaitMs = PROXY_HANDOVER_WAIT_MS;
+// `changedAt` of the settings Antigravity in this window loaded: null = the user's own settings,
+// undefined = older than the current ones.
+let loadedRouting = null;
+let promptedRouting;
+let siblingWatchIntervalMs = SIBLING_WATCH_INTERVAL_MS;
+let routingWatchTimer = null;
+let routingWatchRun = null;
+let lastSeenRouting;
+let ownRoutingChanges = 0;
+// The user signed out and Antigravity has not restarted since.
+let signOutPending = false;
+let profileStoreQueue = Promise.resolve();
 
 function logMessage(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}`;
@@ -217,6 +250,12 @@ function makeAntigravityBridge() {
       info: (msg) => logMessage('INFO', msg),
       warn: (msg) => logMessage('WARN', msg),
       error: (msg) => logMessage('ERROR', msg),
+    },
+    beforeWindowRestart: ({ mode }) => {
+      keepConfigOnDeactivate = mode === 'gateway';
+      return () => {
+        keepConfigOnDeactivate = false;
+      };
     },
   });
 }
@@ -1120,28 +1159,53 @@ async function loadStoredCredentials(context, profileName = null) {
   return store.profiles[target] || null;
 }
 
+/** Runs load-change-save steps on the profile store one after another, so none is lost. */
+function withProfileStore(fn) {
+  const run = profileStoreQueue.then(fn);
+  profileStoreQueue = run.catch(() => {});
+  return run;
+}
+
 async function saveStoredCredentials(context, creds, profileName = null) {
-  const store = await loadProfileStore(context);
-  const target = profileName ? normalizeProfileName(profileName) : store.activeProfile;
-  const sanitized = sanitizePersistedCredentials(creds);
-  store.profiles[target] = sanitized;
-  store.activeProfile = target;
-  await saveProfileStore(context, store);
-  activeProfileName = target;
-  return sanitized;
+  return withProfileStore(async () => {
+    const store = await loadProfileStore(context);
+    const target = profileName ? normalizeProfileName(profileName) : store.activeProfile;
+    const sanitized = sanitizePersistedCredentials(creds);
+    store.profiles[target] = sanitized;
+    store.activeProfile = target;
+    await saveProfileStore(context, store);
+    activeProfileName = target;
+    return sanitized;
+  });
 }
 
 async function saveProfileCredentials(context, profileName, creds, { setActive = true } = {}) {
   const target = validateProfileName(profileName);
-  const store = await loadProfileStore(context);
-  const sanitized = sanitizePersistedCredentials(creds);
-  store.profiles[target] = sanitized;
-  if (setActive) {
-    store.activeProfile = target;
-    activeProfileName = target;
-  }
-  await saveProfileStore(context, store);
-  return sanitized;
+  return withProfileStore(async () => {
+    const store = await loadProfileStore(context);
+    const sanitized = sanitizePersistedCredentials(creds);
+    store.profiles[target] = sanitized;
+    if (setActive) {
+      store.activeProfile = target;
+      activeProfileName = target;
+    }
+    await saveProfileStore(context, store);
+    return sanitized;
+  });
+}
+
+/**
+ * Saves refreshed credentials without changing the active profile. Does nothing when the user has
+ * signed out of the profile, or signed in again, since the refresh began.
+ */
+async function saveRotatedCredentials(context, profileName, creds) {
+  await withProfileStore(async () => {
+    const store = await loadProfileStore(context);
+    const stored = store.profiles[profileName];
+    if (!stored || stored.deviceId !== creds.deviceId) return;
+    store.profiles[profileName] = sanitizePersistedCredentials(creds);
+    await saveProfileStore(context, store);
+  });
 }
 
 async function listProfiles(context) {
@@ -1172,11 +1236,18 @@ async function listProfiles(context) {
 }
 
 async function switchProfile(context, profileName, options = {}) {
+  return withOwnRoutingChange(() => switchProfileNow(context, profileName, options));
+}
+
+async function switchProfileNow(context, profileName, options) {
   const target = validateProfileName(profileName);
-  const store = await loadProfileStore(context);
-  store.activeProfile = target;
-  await saveProfileStore(context, store);
-  activeProfileName = target;
+  const store = await withProfileStore(async () => {
+    const loaded = await loadProfileStore(context);
+    loaded.activeProfile = target;
+    await saveProfileStore(context, loaded);
+    activeProfileName = target;
+    return loaded;
+  });
 
   const targetCreds = store.profiles[target] || null;
   await stopActiveProxy();
@@ -1193,15 +1264,25 @@ async function switchProfile(context, profileName, options = {}) {
       allowedModels: cachedModels,
       forceConfigUpdate: true,
     });
+    await reconcileAntigravity(context, {
+      mode: 'gateway',
+      reason: 'profile_switch',
+      inThisWindow: true,
+      homeDir,
+    });
+    scheduleBackgroundVerify(context, { homeDir });
     return { activeProfile: target, creds: targetCreds, started };
   }
 
-  activeCreds = null;
-  activeLocalSecret = null;
-  routingState = createDefaultRoutingState();
-  clearOtlpEnvironmentCollection(context);
-  const cfg = getExtensionConfig();
-  updateStatusBar('disconnected', null, cfg.localPort);
+  await leaveGateway(context, {
+    homeDir: options.homeDir || activeHomeDir || os.homedir(),
+    alwaysRevert: true,
+  });
+  await reconcileAntigravity(context, {
+    mode: 'native',
+    reason: 'profile_switch',
+    inThisWindow: true,
+  });
   if (usageViewProvider) {
     usageViewProvider.refresh({ animate: true });
   }
@@ -1209,27 +1290,34 @@ async function switchProfile(context, profileName, options = {}) {
 }
 
 async function deleteProfile(context, profileName, options = {}) {
+  return withOwnRoutingChange(() => deleteProfileNow(context, profileName, options));
+}
+
+async function deleteProfileNow(context, profileName, options) {
   const target = validateProfileName(profileName);
-  const store = await loadProfileStore(context);
-  const existed = Object.prototype.hasOwnProperty.call(store.profiles, target);
-  delete store.profiles[target];
   await clearCachedAllowedModels(context, target);
+  const { store, existed, wasActive } = await withProfileStore(async () => {
+    const loaded = await loadProfileStore(context);
+    const hadProfile = Object.prototype.hasOwnProperty.call(loaded.profiles, target);
+    delete loaded.profiles[target];
 
-  const wasActive = store.activeProfile === target;
-  const remainingNames = Object.keys(store.profiles);
-  if (wasActive) {
-    store.activeProfile = remainingNames.includes(DEFAULT_PROFILE_NAME)
-      ? DEFAULT_PROFILE_NAME
-      : remainingNames[0] || DEFAULT_PROFILE_NAME;
-    activeProfileName = store.activeProfile;
-  }
+    const targetWasActive = loaded.activeProfile === target;
+    const remainingNames = Object.keys(loaded.profiles);
+    if (targetWasActive) {
+      loaded.activeProfile = remainingNames.includes(DEFAULT_PROFILE_NAME)
+        ? DEFAULT_PROFILE_NAME
+        : remainingNames[0] || DEFAULT_PROFILE_NAME;
+      activeProfileName = loaded.activeProfile;
+    }
 
-  if (remainingNames.length === 0) {
-    await context.secrets.delete(PROFILES_SECRET_KEY);
-    await context.secrets.delete(CREDENTIALS_SECRET_KEY);
-  } else {
-    await saveProfileStore(context, store);
-  }
+    if (remainingNames.length === 0) {
+      await context.secrets.delete(PROFILES_SECRET_KEY);
+      await context.secrets.delete(CREDENTIALS_SECRET_KEY);
+    } else {
+      await saveProfileStore(context, loaded);
+    }
+    return { store: loaded, existed: hadProfile, wasActive: targetWasActive };
+  });
 
   if (wasActive) {
     const nextCreds = store.profiles[store.activeProfile] || null;
@@ -1246,15 +1334,19 @@ async function deleteProfile(context, profileName, options = {}) {
         forceConfigUpdate: true,
       });
     } else {
-      activeCreds = null;
-      activeLocalSecret = null;
-      routingState = createDefaultRoutingState();
-      clearOtlpEnvironmentCollection(context);
-      const cfg = getExtensionConfig();
-      updateStatusBar('disconnected', null, cfg.localPort);
-      if (usageViewProvider) {
-        usageViewProvider.refresh();
-      }
+      await leaveGateway(context, {
+        homeDir: options.homeDir || activeHomeDir || os.homedir(),
+        alwaysRevert: true,
+      });
+    }
+    await reconcileAntigravity(context, {
+      mode: nextCreds ? 'gateway' : 'native',
+      reason: 'profile_deleted',
+      inThisWindow: true,
+      homeDir: options.homeDir,
+    });
+    if (nextCreds) {
+      scheduleBackgroundVerify(context, { homeDir: options.homeDir });
     }
   }
 
@@ -1418,6 +1510,14 @@ function applySyncRoutingResult(syncRes, mode = 'gateway') {
   if (syncRes.runtime && typeof syncRes.runtime.targetLabel === 'string') {
     routingState.targetLabel = syncRes.runtime.targetLabel;
   }
+  if (
+    mode === 'gateway' &&
+    syncRes.upToDate &&
+    routingState.status === 'error' &&
+    canReportRoute()
+  ) {
+    return; // Antigravity has the current settings, but the gateway check failed
+  }
   routingState.extensionMissing = Boolean(syncRes.extensionMissing);
   routingState.reloadRecommended = Boolean(syncRes.reloadRecommended);
 
@@ -1432,28 +1532,421 @@ function applySyncRoutingResult(syncRes, mode = 'gateway') {
     return;
   }
 
-  if (syncRes.restarted) {
-    routingState.restartedVia = syncRes.method || 'restartServer';
-    routingState.lastError = null;
-    routingState.status = 'active';
-  } else if (syncRes.debounced) {
-    routingState.restartedVia = routingState.restartedVia || syncRes.method || 'restartServer';
-    routingState.lastError = null;
-    routingState.status = 'active';
+  routingState.lastError = syncRes.error || null;
+  routingState.restartedVia = syncRes.method || null;
+  if (syncRes.restarting) {
+    routingState.status = 'restarting';
   } else if (syncRes.reloadRecommended) {
-    routingState.restartedVia = syncRes.method || 'reloadWindow';
     routingState.status = 'reload_needed';
   } else if (syncRes.extensionMissing) {
-    routingState.restartedVia = syncRes.method || 'installExtension';
     routingState.status = 'extension_missing';
-  } else if (syncRes.skippedBySetting) {
-    routingState.status = 'idle';
-  } else if (syncRes.error) {
-    routingState.lastError = syncRes.error;
-    routingState.status = 'error';
-  } else {
+  } else if (syncRes.restarted || syncRes.upToDate) {
     routingState.status = 'active';
+  } else {
+    routingState.status = 'idle';
   }
+}
+
+// ---------------------------------------------------------------------------
+// Keeping Antigravity, config.json and the other VS Code windows in step
+// ---------------------------------------------------------------------------
+
+function readGlobalState(context, key) {
+  const state = context && context.globalState;
+  return state && typeof state.get === 'function' ? state.get(key) : undefined;
+}
+
+async function writeGlobalState(context, key, value) {
+  const state = context && context.globalState;
+  if (!state || typeof state.update !== 'function') return;
+  try {
+    await state.update(key, value);
+  } catch {
+    // Only a non-secret hint; the next start works without it, just slower
+  }
+}
+
+/** Returns the port and key all windows share while the gateway settings are in place. */
+function readSharedSession(homeDir) {
+  const info = readConfiguredGatewayInfo({ homeDir });
+  const match = info && /^http:\/\/127\.0\.0\.1:(\d+)$/.exec(info.url || '');
+  if (!match || !info.localSecret || !isManagedByExtension({ homeDir })) {
+    return null;
+  }
+  return { port: Number(match[1]), localSecret: info.localSecret };
+}
+
+/** True while config.json still points at the proxy this window runs. */
+function holdsSharedSession(homeDir) {
+  const session = readSharedSession(homeDir);
+  return Boolean(
+    session &&
+      activeProxy &&
+      session.port === activePort &&
+      session.localSecret === activeLocalSecret,
+  );
+}
+
+/** True when the `agy-connect` CLI, not this extension, wrote the gateway settings. */
+function isConfigOwnedByCli(homeDir) {
+  const info = readConfiguredGatewayInfo({ homeDir });
+  return Boolean(
+    info && info.apiKey === LOCAL_BROKER_MANAGED_API_KEY && !isManagedByExtension({ homeDir }),
+  );
+}
+
+/**
+ * Runs `fn` under a short lock shared by all windows. Synchronous, because activate() and
+ * deactivate() need it before their first await. Goes ahead without the lock rather than wait long.
+ */
+function withRoutingLock(homeDir, fn) {
+  const lockPath = path.join(getBackupPaths(homeDir).antigravityConfigDir, 'vscode-routing.lock');
+  const deadline = Date.now() + ROUTING_LOCK_WAIT_MS;
+  let held = false;
+  while (!held && Date.now() < deadline) {
+    try {
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+      fs.closeSync(fs.openSync(lockPath, 'wx', 0o600));
+      held = true;
+    } catch (err) {
+      // Windows reports EPERM for a lock file that is just being deleted
+      if (!err || (err.code !== 'EEXIST' && err.code !== 'EPERM')) break;
+      try {
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > ROUTING_LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath); // left behind by a crash
+          continue;
+        }
+      } catch {
+        // Released in the meantime
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (held) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // Already gone
+      }
+    }
+  }
+}
+
+function releaseWindowLease(homeDir) {
+  let remaining = 0;
+  try {
+    remaining = releaseSessionLease({
+      homeDir,
+      windowId: activeWindowId,
+      pid: process.pid,
+    }).remainingActiveLeases;
+  } catch (err) {
+    logMessage(
+      'WARN',
+      `Failed to release session lease: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  hasActiveLease = false;
+  activeLeaseHomeDir = null;
+  return remaining;
+}
+
+/** Releases this window's lease and restores the user's settings once no other window needs them. */
+function restoreConfigIfLastWindow(homeDir, { alwaysRevert = false } = {}) {
+  withRoutingLock(homeDir, () => {
+    const remaining = releaseWindowLease(homeDir);
+    if ((remaining === 0 || alwaysRevert) && isManagedByExtension({ homeDir })) {
+      try {
+        revertGatewayConfig({ homeDir });
+      } catch (err) {
+        logMessage(
+          'WARN',
+          `Failed to restore ~/.gemini/config/config.json: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  });
+}
+
+function readSavedSession(context) {
+  const saved = readGlobalState(context, SAVED_SESSION_STATE_KEY);
+  if (saved && typeof saved === 'object') return saved;
+  if (saved === null) return null;
+  // Versions before 1.2.3 saved no hint, but kept a model list for every signed-in profile.
+  const cached = readGlobalState(context, CACHED_ALLOWED_MODELS_STATE_KEY);
+  const profiles = cached && typeof cached === 'object' ? Object.keys(cached) : [];
+  if (profiles.length === 0) return null;
+  return { profile: profiles.includes(DEFAULT_PROFILE_NAME) ? DEFAULT_PROFILE_NAME : profiles[0] };
+}
+
+/**
+ * Writes the gateway settings before activate() awaits anything. Antigravity reads config.json once,
+ * when its server starts, and VS Code may be starting both extensions for the same event.
+ * @param {boolean} ownRestart whether we have just restarted this window ourselves
+ * @returns {boolean} whether this window now holds a lease on the gateway settings
+ */
+function prepareRoutingOnActivate(context, homeDir, ownRestart) {
+  const saved = readSavedSession(context);
+  if (!saved) return false;
+  const cfg = getExtensionConfig({ context });
+  return withRoutingLock(homeDir, () => {
+    if (isConfigOwnedByCli(homeDir)) return false;
+    let session = readSharedSession(homeDir);
+    // A crash leaves the old key on disk, where others may have received it while the port was free
+    if (!session || !(ownRestart || pruneDeadLeases({ homeDir }).length > 0)) {
+      const lastPort =
+        Number.isInteger(saved.port) && saved.localPort === cfg.localPort
+          ? saved.port
+          : cfg.localPort;
+      session = {
+        port: session ? session.port : lastPort,
+        localSecret: crypto.randomBytes(32).toString('hex'),
+      };
+      applyGatewayConfig({
+        homeDir,
+        ...session,
+        enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+        exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+        allowedModels: getCachedAllowedModels(context, saved.profile || DEFAULT_PROFILE_NAME),
+        omitDefaultModelsWhenEmpty: true,
+      });
+    }
+    // Held from now on, so a window that closes meanwhile does not restore the old settings
+    acquireSessionLease({ homeDir, windowId: activeWindowId, port: session.port });
+    activeLeaseHomeDir = homeDir;
+    hasActiveLease = true;
+    return true;
+  });
+}
+
+function currentRouting(homeDir) {
+  try {
+    const state = readRoutingState({ homeDir });
+    return state ? state.changedAt : null;
+  } catch {
+    return undefined;
+  }
+}
+
+function clearWindowRestart() {
+  if (windowRestartTimer) {
+    clearTimeout(windowRestartTimer);
+    windowRestartTimer = null;
+  }
+  keepConfigOnDeactivate = false;
+}
+
+/**
+ * Makes sure Antigravity in this window runs on the current settings. Every change goes through
+ * here: sign-in, sign-out, profile switch, new models, startup, and changes from other windows.
+ *
+ * `inThisWindow`: the user just did this here, so restarting the extensions is fine.
+ * `askOnly`: never restart anything without asking.
+ * `userAsked`: the user clicked a restart button.
+ * `afterRestart`: what activate() should do after a restart: 'connected', 'no_models', 'signed_out'.
+ */
+async function reconcileAntigravity(
+  context,
+  {
+    mode,
+    reason,
+    homeDir = null,
+    inThisWindow = false,
+    askOnly = false,
+    userAsked = false,
+    afterRestart = null,
+  },
+) {
+  const cfg = getExtensionConfig({ context });
+  const current = currentRouting(homeDir || activeHomeDir || os.homedir());
+  const upToDate = !userAsked && current !== undefined && current === loadedRouting;
+  const debugging = Boolean(vscode.debug && vscode.debug.activeDebugSession);
+
+  if (mode === 'gateway') {
+    signOutPending = false;
+  } else if (afterRestart === 'signed_out') {
+    signOutPending = true; // Also for a restart the user starts later
+  }
+  const note = upToDate
+    ? null
+    : mode === 'gateway'
+      ? afterRestart || 'restarted'
+      : signOutPending
+        ? 'signed_out'
+        : null;
+  const mayRestart = userAsked || inThisWindow;
+  if (note && mayRestart) {
+    await writeGlobalState(context, AFTER_RESTART_STATE_KEY, note);
+  }
+  if (!upToDate && mayRestart) {
+    routingState.status = 'restarting';
+    refreshUsageUi();
+  }
+
+  clearWindowRestart();
+  const res = await antigravityBridge.syncRouting(vscode, {
+    mode,
+    reason,
+    force: true,
+    upToDate,
+    autoRestart: userAsked || (cfg.autoRestartAntigravity && !askOnly),
+    allowHostRestart: userAsked || (inThisWindow && !debugging),
+    allowReload: userAsked,
+    promptReload: !userAsked && promptedRouting !== current,
+    onAccept: () =>
+      routingState.reloadRecommended ? handleRestartAntigravity(context, { reason }) : undefined,
+  });
+
+  if (res.restarted || res.upToDate) {
+    loadedRouting = current;
+  }
+  if (res.reloadRecommended) {
+    promptedRouting = current;
+  }
+  applySyncRoutingResult(res, mode);
+  if (res.restarting) {
+    // A real restart ends this extension host. Still running after a while means it was cancelled.
+    windowRestartTimer = setTimeout(() => {
+      clearWindowRestart();
+      routingState.reloadRecommended = true;
+      routingState.status = mode === 'native' ? 'idle' : 'reload_needed';
+      refreshUsageUi();
+      void writeGlobalState(context, AFTER_RESTART_STATE_KEY, undefined);
+    }, windowRestartGraceMs);
+    if (typeof windowRestartTimer.unref === 'function') windowRestartTimer.unref();
+  } else if (note && mayRestart) {
+    await writeGlobalState(context, AFTER_RESTART_STATE_KEY, undefined);
+  }
+  refreshUsageUi();
+  return res;
+}
+
+/** Keeps the routing watch quiet while this window changes the settings itself. */
+async function withOwnRoutingChange(fn) {
+  ownRoutingChanges += 1;
+  try {
+    if (routingWatchRun) await routingWatchRun;
+    return await fn();
+  } finally {
+    ownRoutingChanges -= 1;
+  }
+}
+
+/** Disconnects this window. The user's own settings return unless other windows still need them. */
+async function leaveGateway(context, { homeDir, alwaysRevert = false }) {
+  sessionGeneration += 1;
+  await stopActiveProxy();
+  restoreConfigIfLastWindow(homeDir, { alwaysRevert });
+  activeCreds = null;
+  activeLocalSecret = null;
+  lastAuthError = null;
+  routingState = createDefaultRoutingState();
+  clearOtlpEnvironmentCollection(context);
+  activePort = getExtensionConfig({ context }).localPort;
+  await writeGlobalState(context, SAVED_SESSION_STATE_KEY, null);
+  refreshUsageUi();
+}
+
+function routingWatchKey(state) {
+  return state ? `${state.changedAt}|${state.deviceId}` : null;
+}
+
+/** Follows a sign-in, sign-out or settings change made by another window (or by a model update). */
+async function followRoutingChange(context) {
+  const homeDir = activeHomeDir || os.homedir();
+  const state = readRoutingState({ homeDir });
+  const seen = routingWatchKey(state);
+  if (seen === lastSeenRouting) return;
+
+  const signedIn = Boolean(activeCreds && !activeCreds.externalManaged);
+  const usesCliDaemon = externalDaemonHealthy && !adoptedSiblingProxy;
+  let signedOut = false;
+  let movedAccount = false;
+  if (!state && signedIn && (!usesCliDaemon || !(await loadStoredCredentials(context)))) {
+    await leaveGateway(context, { homeDir });
+    signedOut = true;
+  } else if (state) {
+    const session = readSharedSession(homeDir);
+    const outdated =
+      !signedIn ||
+      (state.deviceId && state.deviceId !== activeCreds.deviceId) ||
+      (session && session.port !== activePort);
+    if (outdated) {
+      const latest = await loadStoredCredentials(context);
+      if (!latest || (state.deviceId && latest.deviceId !== state.deviceId)) {
+        return; // The other window's sign-in has not reached this one yet; look again next time
+      }
+      await stopActiveProxy();
+      await ensureLoopbackProxyRunning(context, latest, null, 0, { homeDir, keepConfig: true });
+      movedAccount = true;
+    }
+  }
+  lastSeenRouting = seen;
+  await reconcileAntigravity(context, {
+    mode: isExtensionConnected() ? 'gateway' : 'native',
+    reason: 'changed_elsewhere',
+    homeDir,
+    askOnly: true,
+    afterRestart: signedOut ? 'signed_out' : null,
+  });
+  if (movedAccount) {
+    scheduleBackgroundVerify(context, { homeDir });
+  }
+}
+
+/** Clears "not installed" once the user has installed Antigravity. It reads the current settings. */
+function noticeInstalledAntigravity(context) {
+  if (!routingState.extensionMissing) return;
+  try {
+    if (!vscode.extensions.getExtension(ANTIGRAVITY_EXTENSION_ID)) return;
+  } catch {
+    return;
+  }
+  const homeDir = activeHomeDir || os.homedir();
+  loadedRouting = currentRouting(homeDir);
+  reconcileAntigravity(context, {
+    mode: isExtensionConnected() ? 'gateway' : 'native',
+    reason: 'antigravity_installed',
+    homeDir,
+    askOnly: true,
+  })
+    .then(() => {
+      if (isExtensionConnected()) scheduleBackgroundVerify(context, { homeDir });
+    })
+    .catch(() => {});
+}
+
+function checkRoutingChange(context) {
+  if (!routingWatchTimer || routingWatchRun || ownRoutingChanges > 0 || windowRestartTimer) return;
+  routingWatchRun = followRoutingChange(context)
+    .catch((err) => {
+      logMessage(
+        'WARN',
+        `Could not follow a settings change: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    })
+    .finally(() => {
+      routingWatchRun = null;
+    });
+}
+
+function stopRoutingWatch() {
+  if (routingWatchTimer) {
+    clearInterval(routingWatchTimer);
+    routingWatchTimer = null;
+  }
+}
+
+function startRoutingWatch(context, intervalMs) {
+  stopRoutingWatch();
+  routingWatchTimer = setInterval(
+    () => checkRoutingChange(context),
+    typeof intervalMs === 'number' && intervalMs > 0 ? intervalMs : ROUTING_WATCH_INTERVAL_MS,
+  );
+  if (typeof routingWatchTimer.unref === 'function') routingWatchTimer.unref();
 }
 
 async function syncVerifiedModelsToConfigAndCache(
@@ -1479,12 +1972,14 @@ async function syncVerifiedModelsToConfigAndCache(
     const expectedExpandedIds = expandModelsWithEffortVariants(mergedModels).map((m) => m.modelId);
     if (!haveSameModelIdSet(configuredIds, expectedExpandedIds)) {
       try {
-        const syncRes = syncAllowedModelsConfig({
-          homeDir: targetHomeDir,
-          allowedModels: mergedModels,
-        });
+        const syncRes = withRoutingLock(targetHomeDir, () =>
+          holdsSharedSession(targetHomeDir)
+            ? syncAllowedModelsConfig({ homeDir: targetHomeDir, allowedModels: mergedModels })
+            : null,
+        );
         synced = Boolean(syncRes && syncRes.updated);
         if (synced) {
+          checkRoutingChange(context);
           logMessage(
             'INFO',
             `Synced ${syncRes.modelCount} live Gateway model(s) from /v1/models to ${syncRes.configPath}`,
@@ -1545,6 +2040,15 @@ function scheduleBackgroundVerify(
   }
 }
 
+/** A working gateway says nothing about Antigravity while it still has to restart. */
+function canReportRoute() {
+  return (
+    !routingState.reloadRecommended &&
+    !routingState.extensionMissing &&
+    routingState.status !== 'restarting'
+  );
+}
+
 async function runVerifyGatewayRoute(
   context,
   { homeDir = null, syncConfig = true } = {},
@@ -1592,7 +2096,7 @@ async function runVerifyGatewayRoute(
         : null;
     routingState.verifiedAt = result.verifiedAt || new Date().toISOString();
     routingState.lastError = null;
-    if (!routingState.reloadRecommended && !routingState.extensionMissing) {
+    if (canReportRoute()) {
       routingState.status = 'active';
     }
     if (syncConfig && modelIds.length > 0) {
@@ -1604,7 +2108,7 @@ async function runVerifyGatewayRoute(
   } else {
     routingState.lastError = (result && result.error) || 'Gateway route verification failed';
     routingState.verifiedAt = (result && result.verifiedAt) || new Date().toISOString();
-    if (!routingState.reloadRecommended && !routingState.extensionMissing) {
+    if (canReportRoute()) {
       routingState.status = 'error';
     }
   }
@@ -1632,7 +2136,9 @@ async function handleVerifyRoute(context, options = {}) {
           ? Math.round(result.latencyMs)
           : 0;
       vscode.window.showInformationMessage(
-        `Gateway route verified: ${count} models ready (${ms}ms)`,
+        count === 0
+          ? 'No models are enabled for your team yet.'
+          : `Gateway route verified: ${count} models ready (${ms}ms)`,
       );
     } else {
       vscode.window.showErrorMessage(
@@ -1650,24 +2156,22 @@ async function handleRestartAntigravity(context, options = {}) {
   );
   const mode = options.mode || (connected ? 'gateway' : 'native');
 
-  routingState.status = 'restarting';
-  refreshUsageUi();
-
-  const res = await antigravityBridge.syncRouting(vscode, {
-    mode,
-    reason: options.reason || 'manual',
-    autoRestart: true,
-    promptReload: options.promptReload !== false,
-    force: true,
-  });
-
-  applySyncRoutingResult(res, mode);
-  refreshUsageUi();
+  const res = await withOwnRoutingChange(() =>
+    reconcileAntigravity(context, {
+      mode,
+      reason: options.reason || 'manual',
+      userAsked: true,
+    }),
+  );
 
   if (!options.silent) {
     if (res && res.restarted) {
       vscode.window.showInformationMessage(
-        'Antigravity Connect: Restarted Google Antigravity Agent Server.',
+        'Antigravity Connect: Restarted Antigravity.',
+      );
+    } else if (res && res.upToDate) {
+      vscode.window.showInformationMessage(
+        'Antigravity is not running in this window yet. It loads the current settings when you open it.',
       );
     } else if (res && res.extensionMissing) {
       Promise.resolve(
@@ -1685,7 +2189,7 @@ async function handleRestartAntigravity(context, options = {}) {
         .catch(() => {});
     } else if (res && res.error) {
       vscode.window.showErrorMessage(
-        `Antigravity Connect: Failed to restart Antigravity Agent Server: ${res.error}`,
+        `Antigravity Connect: Could not restart Antigravity: ${res.error}`,
       );
     }
   }
@@ -1750,11 +2254,23 @@ function startSiblingProxyWatcher(
         externalDaemonHealthy = false;
         stopExternalUsagePoller();
 
-        const cachedModels = getCachedAllowedModels(context, activeProfileName);
-        await ensureLoopbackProxyRunning(context, creds, null, 0, {
+        // The closed window has used up the refresh token we loaded when we joined its proxy
+        const latest = readRoutingState({ homeDir }) ? await loadStoredCredentials(context) : null;
+        if (gen !== sessionGeneration) return;
+        if (!latest) {
+          await leaveGateway(context, { homeDir });
+          await reconcileAntigravity(context, {
+            mode: 'native',
+            reason: 'signed_out_elsewhere',
+            homeDir,
+            askOnly: true,
+            afterRestart: 'signed_out',
+          });
+          return;
+        }
+        await ensureLoopbackProxyRunning(context, latest, null, 0, {
           homeDir,
-          allowedModels: cachedModels,
-          forceConfigUpdate: false,
+          keepConfig: true,
           siblingWatchIntervalMs: effectiveInterval,
         });
       } catch (err) {
@@ -1781,6 +2297,7 @@ async function handleLiveUninstallDetected(context) {
   terminalRevocationInFlight = null;
   stopBackgroundVerifyTimer();
   stopSiblingProxyWatcher();
+  stopRoutingWatch();
   if (activePendingSignIn && typeof activePendingSignIn.cancel === 'function') {
     activePendingSignIn.cancel();
   }
@@ -1848,6 +2365,8 @@ async function handleLiveUninstallDetected(context) {
     await Promise.resolve(
       ctx.globalState.update(CACHED_ALLOWED_MODELS_STATE_KEY, undefined),
     ).catch(() => {});
+    await writeGlobalState(ctx, SAVED_SESSION_STATE_KEY, undefined);
+    await writeGlobalState(ctx, AFTER_RESTART_STATE_KEY, undefined);
   }
 
   activeProfileName = DEFAULT_PROFILE_NAME;
@@ -1972,9 +2491,12 @@ async function handleTerminalRevocation(context, err, options = {}) {
   // 2. Purge dead credentials for the revoked profile from SecretStorage and clear activeCreds
   if (ctx && ctx.secrets && typeof ctx.secrets.delete === 'function') {
     try {
-      const profileStore = await loadProfileStore(ctx);
-      const existingEntry = profileStore.profiles[targetProfile];
-      if (!existingEntry || !expectedDeviceId || existingEntry.deviceId === expectedDeviceId) {
+      await withProfileStore(async () => {
+        const profileStore = await loadProfileStore(ctx);
+        const existingEntry = profileStore.profiles[targetProfile];
+        if (existingEntry && expectedDeviceId && existingEntry.deviceId !== expectedDeviceId) {
+          return;
+        }
         delete profileStore.profiles[targetProfile];
         await clearCachedAllowedModels(ctx, targetProfile);
         if (Object.keys(profileStore.profiles).length === 0) {
@@ -1984,7 +2506,7 @@ async function handleTerminalRevocation(context, err, options = {}) {
         } else {
           await saveProfileStore(ctx, profileStore);
         }
-      }
+      });
       await Promise.resolve(ctx.secrets.delete(LOCAL_SECRET_KEY)).catch(() => {});
     } catch (secretErr) {
       logMessage(
@@ -1993,6 +2515,8 @@ async function handleTerminalRevocation(context, err, options = {}) {
       );
     }
   }
+
+  await writeGlobalState(ctx, SAVED_SESSION_STATE_KEY, null);
 
   activeCreds = null;
   activeLocalSecret = null;
@@ -2016,14 +2540,11 @@ async function handleTerminalRevocation(context, err, options = {}) {
 
   refreshUsageUi();
 
-  // Best-effort switch Antigravity routing back to native models without modal prompts
   try {
-    await antigravityBridge.syncRouting(vscode, {
+    await reconcileAntigravity(ctx, {
       mode: 'native',
       reason: 'terminal_revocation',
-      autoRestart: cfg.autoRestartAntigravity,
-      promptReload: false,
-      force: true,
+      homeDir: leaseHomeDir,
     });
   } catch (syncErr) {
     logMessage(
@@ -2432,6 +2953,43 @@ function formatPctShort(pct) {
   return pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
 }
 
+const STATUS_BAR_ANTIGRAVITY = {
+  restart_gateway: {
+    icon: '$(sync)',
+    text: 'Restart to load gateway models',
+    hint: 'Antigravity started before you signed in or your settings changed. Click to restart.',
+    command: 'agyConnect.restartAntigravity',
+    warn: true,
+  },
+  restart_native: {
+    icon: '$(sync)',
+    text: 'Restart to load your own models',
+    hint: 'Antigravity still has the gateway settings loaded. Click to restart.',
+    command: 'agyConnect.restartAntigravity',
+    warn: true,
+  },
+  restarting: {
+    icon: '$(sync~spin)',
+    text: 'Restarting...',
+    hint: 'Loading the current settings.',
+    command: 'agyConnect.openUsageMonitor',
+  },
+  no_models: {
+    icon: '$(info)',
+    text: 'No models enabled yet',
+    hint: 'No models are enabled for your team yet.',
+    command: 'agyConnect.openUsageMonitor',
+  },
+};
+
+function getStatusBarAntigravity(state) {
+  if (routingState.reloadRecommended) {
+    return state === 'connected' ? 'restart_gateway' : 'restart_native';
+  }
+  if (routingState.status === 'restarting') return 'restarting';
+  return state === 'connected' && routingState.modelCount === 0 ? 'no_models' : null;
+}
+
 /**
  * Pure presentation helper computing status bar text, tooltip, severity background, and click
  * command across disconnected, connecting, re-enroll, connected (initial), and live usage states.
@@ -2444,7 +3002,8 @@ function formatPctShort(pct) {
  *   snapshot?: any,
  *   externalDaemon?: boolean,
  *   format?: 'detailed' | 'compact' | 'minimal',
- *   nowMs?: number
+ *   nowMs?: number,
+ *   antigravity?: 'restart_gateway' | 'restart_native' | 'restarting' | 'no_models' | null
  * }} params
  */
 function formatStatusBarPresentation({
@@ -2457,7 +3016,21 @@ function formatStatusBarPresentation({
   format = 'detailed',
   profileName = DEFAULT_PROFILE_NAME,
   nowMs = Date.now(),
+  antigravity = null,
 }) {
+  if (antigravity && (state === 'connected' || state === 'disconnected')) {
+    const line = STATUS_BAR_ANTIGRAVITY[antigravity];
+    return {
+      text: `${line.icon} Antigravity: ${line.text}`,
+      tooltipText: ['Antigravity Connect', creds && creds.userEmail, line.hint]
+        .filter(Boolean)
+        .join('\n'),
+      tooltipMarkdown: null,
+      backgroundColorId: line.warn ? 'statusBarItem.warningBackground' : null,
+      command: line.command,
+    };
+  }
+
   if (state === 'connecting') {
     return {
       text: '$(sync~spin) Antigravity: Connecting...',
@@ -2960,6 +3533,7 @@ function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = n
     externalDaemon: externalDaemonHealthy,
     format: cfg.statusBarFormat,
     profileName: activeProfileName,
+    antigravity: getStatusBarAntigravity(effectiveState),
   });
 
   statusBarItem.text = pres.text;
@@ -3342,6 +3916,19 @@ async function stopActiveProxy() {
   latestUsageSnapshot = null;
 }
 
+/** The model count and check result belong to one account. */
+function forgetRouteOfOtherAccount(creds) {
+  if (activeCreds && activeCreds.deviceId === creds.deviceId) return;
+  routingState.modelCount = null;
+  routingState.modelIds = [];
+  routingState.latencyMs = null;
+  routingState.verifiedAt = null;
+  if (routingState.status === 'error') {
+    routingState.status = 'idle';
+    routingState.lastError = null;
+  }
+}
+
 async function ensureLoopbackProxyRunning(
   context,
   creds,
@@ -3364,9 +3951,20 @@ async function ensureLoopbackProxyRunning(
     explicitAllowedModels || getCachedAllowedModels(context, targetProfile);
   const otlpEndpoint = options.otlpEndpoint || null;
 
-  let bindPort = localPort;
+  // Servers that are already running hold this port and key, so keep both while any window is open.
+  // Without an open window the key is a leftover from a crash and only the port is kept.
+  const session = readSharedSession(homeDir);
+  const wantedPort = session ? session.port : localPort;
+  const keepsKey = Boolean(session) && pruneDeadLeases({ homeDir }).length > 0;
+
+  let bindPort = wantedPort;
   let portConflict = false;
   let conflictingDeviceId = null;
+
+  const siblingOwnsPort = (port) =>
+    pruneDeadLeases({ homeDir }).some(
+      (lease) => lease.ownsProxy && lease.windowId !== activeWindowId && lease.port === port,
+    );
 
   const adoptExistingHealthyProxy = async (probeData, adoptedPort) => {
     const liveLeases = pruneDeadLeases({ homeDir });
@@ -3381,12 +3979,14 @@ async function ensureLoopbackProxyRunning(
       siblingOwner ||
         (probeData &&
           probeData.mode === 'vscode_extension_dpop' &&
-          liveLeases.some((lease) => lease.ownsProxy && lease.windowId !== activeWindowId)),
+          ((session && session.port === adoptedPort) ||
+            liveLeases.some((lease) => lease.ownsProxy && lease.windowId !== activeWindowId))),
     );
 
     externalDaemonHealthy = true;
     adoptedSiblingProxy = isSiblingVsCodeProxy;
     activePort = adoptedPort;
+    forgetRouteOfOtherAccount(creds);
     activeCreds = creds;
     activeHomeDir = homeDir;
     latestUsageSnapshot = null;
@@ -3410,8 +4010,20 @@ async function ensureLoopbackProxyRunning(
         );
       }
       startSiblingProxyWatcher(context, creds, adoptedPort, homeDir, {
-        intervalMs: options.siblingWatchIntervalMs || SIBLING_WATCH_INTERVAL_MS,
+        intervalMs: options.siblingWatchIntervalMs || siblingWatchIntervalMs,
       });
+      if (options.forceConfigUpdate && session && session.port === adoptedPort) {
+        applyGatewayConfig({
+          homeDir,
+          ...session,
+          gatewayUrl: creds.gatewayUrl,
+          otlpEndpoint,
+          enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+          exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+          allowedModels: effectiveAllowedModels,
+          omitDefaultModelsWhenEmpty: true,
+        });
+      }
     } else {
       stopSiblingProxyWatcher();
     }
@@ -3476,12 +4088,23 @@ async function ensureLoopbackProxyRunning(
   // Check if a standalone `agy-connect` daemon (or another window) is already healthy on the port,
   // verifying strict `deviceId` ownership before reusing (`EUX-07`).
   if (!activeProxy || !activeProxy.isRunning) {
-    const probe = await probeLocalHealth(localPort);
+    let probe = await probeLocalHealth(wantedPort);
+    const isOurs = () => Boolean(probe.data && probe.data.deviceId === creds.deviceId);
+    if (probe.healthy && !isOurs() && session && siblingOwnsPort(wantedPort)) {
+      // Another window still runs the shared proxy for the previous account. It switches over when
+      // it sees the new device, which keeps the port and key.
+      recordRoutingDevice({ homeDir, deviceId: creds.deviceId });
+      const deadline = Date.now() + proxyHandoverWaitMs;
+      while (probe.healthy && !isOurs() && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        probe = await probeLocalHealth(wantedPort);
+      }
+    }
     if (probe.healthy) {
       const probeDeviceId =
         probe.data && typeof probe.data.deviceId === 'string' ? probe.data.deviceId : '';
       if (probeDeviceId && probeDeviceId === creds.deviceId) {
-        return adoptExistingHealthyProxy(probe.data, localPort);
+        return adoptExistingHealthyProxy(probe.data, wantedPort);
       }
 
       // Different deviceId owns localPort: do NOT reuse; start in-process proxy on ephemeral port 0.
@@ -3490,21 +4113,22 @@ async function ensureLoopbackProxyRunning(
       bindPort = 0;
       logMessage(
         'WARN',
-        `Loopback port 127.0.0.1:${localPort} is owned by another device (${conflictingDeviceId || 'unknown'} !== ${creds.deviceId}); falling back to an ephemeral port with our own X-AGY-Local-Secret.`,
+        `Loopback port 127.0.0.1:${wantedPort} is owned by another device (${conflictingDeviceId || 'unknown'} !== ${creds.deviceId}); falling back to an ephemeral port with our own X-AGY-Local-Secret.`,
       );
     }
   }
 
   await stopActiveProxy();
 
-  // Security Gap 6: Generate a fresh ephemeral 256-bit CSPRNG localSecret in RAM on every
-  // proxy start. Never persist localSecret in VS Code SecretStorage.
-  const localSecret = crypto.randomBytes(32).toString('hex');
+  // Security Gap 6: the 256-bit CSPRNG localSecret lives as long as any VS Code window is open and
+  // is replaced when the port changes. Never persist it in VS Code SecretStorage.
+  let localSecret =
+    keepsKey && bindPort === session.port
+      ? session.localSecret
+      : crypto.randomBytes(32).toString('hex');
   if (context && context.secrets && typeof context.secrets.delete === 'function') {
     await Promise.resolve(context.secrets.delete(LOCAL_SECRET_KEY)).catch(() => {});
   }
-  let needsConfigUpdate = true;
-
   const initialExpiresAt =
     initialToken && initialExpiresInSec > 0 ? Date.now() + initialExpiresInSec * 1000 : null;
 
@@ -3531,10 +4155,7 @@ async function ensureLoopbackProxyRunning(
       attributionProvider: () => getOrCreateWorkspaceAttributionResolver().getHeaders(),
       secretStore: {
         saveCredentials: async (updated) => {
-          await saveStoredCredentials(context, {
-            ...creds,
-            ...updated,
-          });
+          await saveRotatedCredentials(context, targetProfile, { ...creds, ...updated });
         },
       },
       onAuthFailure: (err) => {
@@ -3565,13 +4186,15 @@ async function ensureLoopbackProxyRunning(
         }
         if (isTerminalRevocationError(err) && !terminalRevocationInFlight) {
           const revGen = ++sessionGeneration;
-          terminalRevocationInFlight = handleTerminalRevocation(context, err, {
-            profileName: targetProfile,
-            deviceId: creds.deviceId,
-            homeDir,
-            proxy: createdProxy,
-            generation: revGen,
-          })
+          terminalRevocationInFlight = withOwnRoutingChange(() =>
+            handleTerminalRevocation(context, err, {
+              profileName: targetProfile,
+              deviceId: creds.deviceId,
+              homeDir,
+              proxy: createdProxy,
+              generation: revGen,
+            }),
+          )
             .catch((healErr) => {
               logMessage(
                 'WARN',
@@ -3626,8 +4249,14 @@ async function ensureLoopbackProxyRunning(
       },
       onAllowedModels: async (modelsList) => {
         try {
-          await saveCachedAllowedModels(context, modelsList, activeProfileName);
-          const syncRes = syncAllowedModelsConfig({ homeDir, allowedModels: modelsList });
+          if (createdProxy !== activeProxy) return;
+          await saveCachedAllowedModels(context, modelsList, targetProfile);
+          // Another window may have restored the user's own files since this refresh began
+          const syncRes = withRoutingLock(homeDir, () =>
+            createdProxy === activeProxy && holdsSharedSession(homeDir)
+              ? syncAllowedModelsConfig({ homeDir, allowedModels: modelsList })
+              : { updated: false },
+          );
           if (syncRes.updated) {
             logMessage(
               'INFO',
@@ -3650,21 +4279,7 @@ async function ensureLoopbackProxyRunning(
               routingState.modelIds = syncRes.models.list.map((m) => m.modelId);
               refreshUsageUi();
             }
-            Promise.resolve(
-              vscode.window.showInformationMessage(
-                `Allowed Gateway models updated (${syncRes.modelCount} models). Restart Antigravity Agent Server to apply.`,
-                'Restart Now',
-              ),
-            )
-              .then((choice) => {
-                if (choice === 'Restart Now') {
-                  return handleRestartAntigravity(context, {
-                    reason: 'allowed_models_updated',
-                  });
-                }
-                return undefined;
-              })
-              .catch(() => {});
+            checkRoutingChange(context);
           }
         } catch (syncErr) {
           logMessage(
@@ -3694,11 +4309,11 @@ async function ensureLoopbackProxyRunning(
       }
 
       portConflict = true;
-      needsConfigUpdate = true;
       logMessage(
         'WARN',
         `Loopback port 127.0.0.1:${bindPort} is already in use (EADDRINUSE); falling back to an ephemeral free port.`,
       );
+      localSecret = crypto.randomBytes(32).toString('hex');
       proxy = buildProxy(0);
       started = await proxy.start();
     } else {
@@ -3706,36 +4321,68 @@ async function ensureLoopbackProxyRunning(
     }
   }
 
-  const expectedLocalUrl = `http://127.0.0.1:${started.port}`;
-  if (!needsConfigUpdate) {
-    const gwInfo = readConfiguredGatewayInfo({ homeDir });
-    if (!gwInfo || gwInfo.url !== expectedLocalUrl || gwInfo.localSecret !== localSecret) {
-      needsConfigUpdate = true;
-    }
-  }
-
-  if (needsConfigUpdate) {
-    applyGatewayConfig({
-      homeDir,
-      port: started.port,
-      localSecret,
-      gatewayUrl: creds.gatewayUrl,
-      otlpEndpoint,
-      enableOtlpTelemetry: cfg.enableOtlpTelemetry,
-      exportStandardOtelEnv: cfg.exportStandardOtelEnv,
-      allowedModels: effectiveAllowedModels,
-      omitDefaultModelsWhenEmpty: true,
+  const keepsSession = Boolean(
+    options.keepConfig && keepsKey && session.port === started.port && !portConflict,
+  );
+  // Under the lock, so that two windows which both had to leave a taken port still pick one proxy.
+  const publish = (joinWinner) =>
+    withRoutingLock(homeDir, () => {
+      const published = joinWinner ? readSharedSession(homeDir) : null;
+      if (published && published.port !== wantedPort && siblingOwnsPort(published.port)) {
+        return published;
+      }
+      if (!keepsSession) {
+        applyGatewayConfig({
+          homeDir,
+          port: started.port,
+          localSecret,
+          gatewayUrl: creds.gatewayUrl,
+          otlpEndpoint,
+          enableOtlpTelemetry: cfg.enableOtlpTelemetry,
+          exportStandardOtelEnv: cfg.exportStandardOtelEnv,
+          allowedModels: effectiveAllowedModels,
+          omitDefaultModelsWhenEmpty: true,
+        });
+      }
+      recordRoutingDevice({ homeDir, deviceId: creds.deviceId });
+      try {
+        acquireSessionLease({
+          homeDir,
+          windowId: activeWindowId,
+          pid: process.pid,
+          port: started.port,
+          deviceId: creds.deviceId,
+          ownsProxy: true,
+        });
+        activeLeaseHomeDir = homeDir;
+        hasActiveLease = true;
+      } catch (leaseErr) {
+        logMessage(
+          'WARN',
+          `Failed to acquire VS Code session lease: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
+        );
+      }
+      return null;
     });
-    if (portConflict) {
-      logMessage(
-        'INFO',
-        `Started in-process DPoP proxy on ephemeral port 127.0.0.1:${started.port} and updated config.json with our own X-AGY-Local-Secret.`,
-      );
+  const winner = publish(portConflict);
+  if (winner) {
+    const probe = await probeLocalHealth(winner.port);
+    if (probe.healthy && probe.data && probe.data.deviceId === creds.deviceId) {
+      await proxy.stop();
+      return adoptExistingHealthyProxy(probe.data, winner.port);
     }
+    publish(false);
+  }
+  if (portConflict) {
+    logMessage(
+      'INFO',
+      `Started in-process DPoP proxy on ephemeral port 127.0.0.1:${started.port} and updated config.json with our own X-AGY-Local-Secret.`,
+    );
   }
 
   activeProxy = proxy;
   activePort = started.port;
+  forgetRouteOfOtherAccount(creds);
   activeCreds = creds;
   activeHomeDir = homeDir;
   activeLocalSecret = localSecret;
@@ -3743,24 +4390,6 @@ async function ensureLoopbackProxyRunning(
   adoptedSiblingProxy = false;
   lastAuthError = null;
   latestUsageSnapshot = proxy.getUsageSnapshot();
-
-  try {
-    acquireSessionLease({
-      homeDir,
-      windowId: activeWindowId,
-      pid: process.pid,
-      port: started.port,
-      deviceId: creds.deviceId,
-      ownsProxy: true,
-    });
-    activeLeaseHomeDir = homeDir;
-    hasActiveLease = true;
-  } catch (leaseErr) {
-    logMessage(
-      'WARN',
-      `Failed to acquire VS Code session lease: ${leaseErr instanceof Error ? leaseErr.message : String(leaseErr)}`,
-    );
-  }
 
   syncOtlpTelemetryEnvironment(context, {
     homeDir,
@@ -3786,6 +4415,12 @@ async function ensureLoopbackProxyRunning(
       overrideIntervalMs,
     });
   }
+
+  await writeGlobalState(context, SAVED_SESSION_STATE_KEY, {
+    profile: targetProfile,
+    port: started.port,
+    localPort,
+  });
 
   updateStatusBar('connected', creds, started.port);
   if (usageViewProvider) {
@@ -4001,7 +4636,22 @@ async function openPortalInBrowser(context, options = {}) {
  * `~/.config/antigravity/gateway.env`, and terminal OTLP env, starts local loopback proxy,
  * clears pending sign-in state, opens the sidebar immediately, and shows confirmation.
  */
-async function finalizeEnrolledCredentials(
+async function finalizeEnrolledCredentials(context, enrolled, options) {
+  return withOwnRoutingChange(() => finalizeEnrolledCredentialsNow(context, enrolled, options));
+}
+
+/** Says "Connected" only when Antigravity really runs on the gateway. */
+function describeSignIn(creds) {
+  const teamSuffix = creds.teamName ? ` (${creds.teamName})` : '';
+  const who = `${creds.userEmail || creds.deviceId}${teamSuffix}`;
+  if (routingState.modelCount === 0) {
+    return `Antigravity Connect: Signed in as ${who}. No models are enabled for your team yet.`;
+  }
+  const state = routingState.reloadRecommended ? 'Signed in' : 'Connected';
+  return `Antigravity Connect: ${state} as ${who}. Your previous config was backed up automatically.`;
+}
+
+async function finalizeEnrolledCredentialsNow(
   context,
   enrolled,
   {
@@ -4099,6 +4749,7 @@ async function finalizeEnrolledCredentials(
 
   lastAuthError = null;
   activePendingSignIn = null;
+  const generation = sessionGeneration;
   await stopActiveProxy();
   const started = await ensureLoopbackProxyRunning(
     context,
@@ -4113,6 +4764,11 @@ async function finalizeEnrolledCredentials(
       forceConfigUpdate: true,
     },
   );
+  if (generation !== sessionGeneration) {
+    // Signed out while the proxy was starting
+    await leaveGateway(context, { homeDir: targetHomeDir, alwaysRevert: true });
+    return { creds, started };
+  }
 
   if (started.externalDaemon) {
     const extSecret = activeLocalSecret || readConfiguredLocalSecret({ homeDir: targetHomeDir });
@@ -4140,31 +4796,20 @@ async function finalizeEnrolledCredentials(
     }
   }
 
-  // Automatically sync Antigravity routing so `google.google-antigravity` switches into Gateway mode immediately.
   routingState = {
     ...createDefaultRoutingState(),
     status: 'restarting',
   };
   refreshUsageUi();
 
-  const syncRes = await antigravityBridge.syncRouting(vscode, {
-    mode: 'gateway',
-    reason: 'enroll',
-    autoRestart: cfg.autoRestartAntigravity,
-    promptReload: true,
-    force: true,
-  });
-  applySyncRoutingResult(syncRes, 'gateway');
-  refreshUsageUi();
-
-  // Run live route verification right after enrollment so routingState shows verified models + latency
-  // and syncs config.json if enrolled.allowedModels was empty. Bound wait so unreachable test stubs never hang.
+  // Check the route first: it also writes the model list when the broker sent none, and Antigravity
+  // has to restart after that. Bound wait so unreachable test stubs never hang.
   const verifyPromise = runVerifyGatewayRoute(context, {
     homeDir: targetHomeDir,
     syncConfig: true,
   }).catch(() => null);
   let waitTimer = null;
-  await Promise.race([
+  const verified = await Promise.race([
     verifyPromise,
     new Promise((resolve) => {
       waitTimer = setTimeout(resolve, POST_ENROLL_VERIFY_WAIT_MS);
@@ -4177,14 +4822,28 @@ async function finalizeEnrolledCredentials(
     clearTimeout(waitTimer);
     waitTimer = null;
   }
+  if (generation !== sessionGeneration) {
+    return { creds, started }; // Signed out meanwhile
+  }
+
+  const syncRes = await reconcileAntigravity(context, {
+    mode: 'gateway',
+    reason: 'enroll',
+    homeDir: targetHomeDir,
+    inThisWindow: true,
+    afterRestart: routingState.modelCount === 0 ? 'no_models' : 'connected',
+  });
+  if (syncRes.restarting) {
+    return { creds, started }; // activate() welcomes the user after the restart
+  }
+  if (verified && !verified.ok && canReportRoute()) {
+    routingState.status = 'error';
+    routingState.lastError = verified.error || 'Gateway route verification failed';
+  }
 
   refreshUsageUi({ animate: true });
   await handleOpenUsageMonitor(context, { refresh: false });
-
-  const teamSuffix = creds.teamName ? ` (${creds.teamName})` : '';
-  vscode.window.showInformationMessage(
-    `Antigravity Connect: Connected as ${creds.userEmail || creds.deviceId}${teamSuffix}. Your previous config was backed up automatically.`,
-  );
+  vscode.window.showInformationMessage(describeSignIn(creds));
   return { creds, started };
 }
 
@@ -5810,8 +6469,8 @@ async function handleStatus(context) {
       action: 'verifyRoute',
     });
     items.push({
-      label: '$(debug-restart) Restart Antigravity Agent Server',
-      description: 'Reload Google Antigravity to apply Gateway model routing',
+      label: '$(debug-restart) Restart Antigravity',
+      description: 'Loads the current settings. Some versions restart all extensions in this window',
       action: 'restartAntigravity',
     });
     items.push({
@@ -5944,7 +6603,10 @@ async function handleRevert(context, options = {}) {
       return;
     }
   }
+  await withOwnRoutingChange(() => disconnectAndRestore(context, cfg, homeDir));
+}
 
+async function disconnectAndRestore(context, cfg, homeDir) {
   sessionGeneration += 1;
   stopBackgroundVerifyTimer();
   stopSiblingProxyWatcher();
@@ -5991,31 +6653,44 @@ async function handleRevert(context, options = {}) {
   clearOtlpEnvironmentCollection(context);
 
   // 3. Clear VS Code SecretStorage entries and cached allowedModels for the active profile
-  const profileStore = await loadProfileStore(context);
-  const removedProfile = profileStore.activeProfile;
-  await clearCachedAllowedModels(context, removedProfile);
-  delete profileStore.profiles[removedProfile];
-  if (Object.keys(profileStore.profiles).length === 0) {
-    await context.secrets.delete(PROFILES_SECRET_KEY);
-    await context.secrets.delete(CREDENTIALS_SECRET_KEY);
-    activeProfileName = DEFAULT_PROFILE_NAME;
-  } else {
-    profileStore.activeProfile = Object.prototype.hasOwnProperty.call(
-      profileStore.profiles,
-      DEFAULT_PROFILE_NAME,
-    )
-      ? DEFAULT_PROFILE_NAME
-      : Object.keys(profileStore.profiles)[0];
-    activeProfileName = profileStore.activeProfile;
-    await saveProfileStore(context, profileStore);
-  }
+  const profileStore = await withProfileStore(async () => {
+    const store = await loadProfileStore(context);
+    const removedProfile = store.activeProfile;
+    await clearCachedAllowedModels(context, removedProfile);
+    delete store.profiles[removedProfile];
+    if (Object.keys(store.profiles).length === 0) {
+      await context.secrets.delete(PROFILES_SECRET_KEY);
+      await context.secrets.delete(CREDENTIALS_SECRET_KEY);
+      activeProfileName = DEFAULT_PROFILE_NAME;
+    } else {
+      store.activeProfile = Object.prototype.hasOwnProperty.call(
+        store.profiles,
+        DEFAULT_PROFILE_NAME,
+      )
+        ? DEFAULT_PROFILE_NAME
+        : Object.keys(store.profiles)[0];
+      activeProfileName = store.activeProfile;
+      await saveProfileStore(context, store);
+    }
+    return store;
+  });
   await context.secrets.delete(LOCAL_SECRET_KEY);
+  await writeGlobalState(
+    context,
+    SAVED_SESSION_STATE_KEY,
+    profileStore.profiles[activeProfileName] ? { profile: activeProfileName } : null,
+  );
 
   // 4. Cleanly restore or surgically revert ~/.gemini/config/config.json & gateway.env
   let revertSummary = 'Original configuration restored.';
   try {
-    const revertResult = revertGatewayConfig({ homeDir });
-    revertSummary = revertResult.description || revertSummary;
+    // Without the check this would strip the user's own keys after another window has restored them
+    const revertResult = withRoutingLock(homeDir, () =>
+      isManagedByExtension({ homeDir }) ? revertGatewayConfig({ homeDir }) : null,
+    );
+    revertSummary = revertResult
+      ? revertResult.description || revertSummary
+      : 'Your own configuration is already in place.';
   } catch (err) {
     vscode.window.showErrorMessage(
       `Disconnected credentials, but failed to revert ~/.gemini/config/config.json: ${err instanceof Error ? err.message : String(err)}`,
@@ -6024,24 +6699,7 @@ async function handleRevert(context, options = {}) {
     return;
   }
 
-  // 5. Switch Google Antigravity back to native default models immediately
-  try {
-    const nativeSync = await antigravityBridge.syncRouting(vscode, {
-      mode: 'native',
-      reason: 'disconnect',
-      autoRestart: cfg.autoRestartAntigravity,
-      promptReload: true,
-      force: true,
-    });
-    applySyncRoutingResult(nativeSync, 'native');
-  } catch (syncErr) {
-    logMessage(
-      'WARN',
-      `Failed to sync Antigravity back to native models on disconnect: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
-    );
-  }
-
-  // 6. Update status bar and notify user
+  // 5. Notify the user first: the restart below may end this extension host
   updateStatusBar('disconnected', null, cfg.localPort);
   if (usageViewProvider) {
     usageViewProvider.refresh();
@@ -6049,6 +6707,22 @@ async function handleRevert(context, options = {}) {
   vscode.window.showInformationMessage(
     `Antigravity Connect: Disconnected. ${revertSummary}`,
   );
+
+  // 6. Switch Google Antigravity back to native default models
+  try {
+    await reconcileAntigravity(context, {
+      mode: 'native',
+      reason: 'disconnect',
+      homeDir,
+      inThisWindow: true,
+      afterRestart: 'signed_out',
+    });
+  } catch (syncErr) {
+    logMessage(
+      'WARN',
+      `Failed to sync Antigravity back to native models on disconnect: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+    );
+  }
 }
 
 /**
@@ -6079,6 +6753,40 @@ async function activate(context, options = {}) {
   if (typeof vscode.window.createOutputChannel === 'function') {
     outputChannel = vscode.window.createOutputChannel('Antigravity Connect');
     context.subscriptions.push(outputChannel);
+  }
+
+  stopRoutingWatch();
+  clearWindowRestart();
+  siblingWatchIntervalMs = options.siblingWatchIntervalMs || SIBLING_WATCH_INTERVAL_MS;
+  windowRestartGraceMs = options.windowRestartGraceMs || WINDOW_RESTART_GRACE_MS;
+  proxyHandoverWaitMs = options.proxyHandoverWaitMs || PROXY_HANDOVER_WAIT_MS;
+  promptedRouting = undefined;
+  lastSeenRouting = undefined;
+  signOutPending = false;
+  const hostStartedAt =
+    typeof options.hostStartedAt === 'number'
+      ? options.hostStartedAt
+      : Date.now() - process.uptime() * 1000;
+  const afterRestart = readGlobalState(context, AFTER_RESTART_STATE_KEY);
+  const justSignedOut = afterRestart === 'signed_out';
+  const routingBefore = currentRouting(startupHomeDir);
+  let prepared = false;
+  if (!justSignedOut) {
+    try {
+      prepared = prepareRoutingOnActivate(context, startupHomeDir, Boolean(afterRestart));
+    } catch (err) {
+      logMessage(
+        'WARN',
+        `Could not write the gateway settings early: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  if (!hasAntigravityFinishedStarting(vscode)) {
+    loadedRouting = currentRouting(startupHomeDir);
+  } else if (routingBefore && routingBefore > hostStartedAt) {
+    loadedRouting = undefined; // Another window changed the settings while Antigravity started
+  } else {
+    loadedRouting = routingBefore;
   }
 
   // Layer 2 — Live Uninstall Detection (`vscode.extensions.onDidChange`) & Legacy Publisher Migration
@@ -6130,6 +6838,7 @@ async function activate(context, options = {}) {
     if (typeof vscode.extensions.onDidChange === 'function') {
       context.subscriptions.push(
         vscode.extensions.onDidChange(() => {
+          noticeInstalledAntigravity(context);
           if (!extensionSelfObserved || uninstallCleanupTriggered) {
             return;
           }
@@ -6303,7 +7012,7 @@ async function activate(context, options = {}) {
         }
         if (
           activeCreds &&
-          ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy) &&
+          (externalDaemonHealthy || holdsSharedSession(activeHomeDir || os.homedir())) &&
           activeLocalSecret
         ) {
           syncOtlpTelemetryEnvironment(context, {
@@ -6434,49 +7143,42 @@ async function activate(context, options = {}) {
   //    CLI/MDM daemon seamlessly instead of showing "Disconnected" or colliding on port 8787.
   let startupCreds = null;
   try {
-    const existingCreds = await loadStoredCredentials(context);
+    if (afterRestart) {
+      await writeGlobalState(context, AFTER_RESTART_STATE_KEY, undefined);
+    }
+    const existingCreds = justSignedOut ? null : await loadStoredCredentials(context);
     startupCreds = existingCreds;
+    // A running agy-connect CLI daemon that owns config.json keeps it
+    const cliDaemon =
+      existingCreds && isConfigOwnedByCli(startupHomeDir)
+        ? await adoptExternalDaemonIfRunning(context, { homeDir: startupHomeDir })
+        : { adopted: false };
+    if (cliDaemon.adopted && cliDaemon.creds.deviceId === existingCreds.deviceId) {
+      activeCreds = existingCreds;
+    }
     if (existingCreds) {
-      const cfgAtStartup = getExtensionConfig({ context });
-      const storedSecretAtStartup = readConfiguredLocalSecret({ homeDir: startupHomeDir }) || '';
-      const wasAlreadyConfigured = isConfigManagedForActiveProxy({
-        homeDir: startupHomeDir,
-        port: cfgAtStartup.localPort,
-        localSecret: storedSecretAtStartup,
-      });
-
-      const started = await ensureLoopbackProxyRunning(context, existingCreds, null, 0, {
-        homeDir: startupHomeDir,
-        allowedModels: getCachedAllowedModels(context, activeProfileName),
-        siblingWatchIntervalMs: options.siblingWatchIntervalMs,
-      });
-
-      const configChanged =
-        !wasAlreadyConfigured ||
-        started.port !== cfgAtStartup.localPort ||
-        (activeLocalSecret && storedSecretAtStartup && activeLocalSecret !== storedSecretAtStartup);
-
-      if (configChanged && !started.externalDaemon) {
-        routingState.status = 'restarting';
-        refreshUsageUi();
-        const syncRes = await antigravityBridge.syncRouting(vscode, {
-          mode: 'gateway',
-          reason: 'startup',
-          autoRestart: cfgAtStartup.autoRestartAntigravity,
-          promptReload: false,
+      if (!cliDaemon.adopted) {
+        const started = await ensureLoopbackProxyRunning(context, existingCreds, null, 0, {
+          homeDir: startupHomeDir,
+          allowedModels: getCachedAllowedModels(context, activeProfileName),
+          siblingWatchIntervalMs: options.siblingWatchIntervalMs,
         });
-        applySyncRoutingResult(syncRes, 'gateway');
-        refreshUsageUi();
-      } else {
-        try {
-          const runtime = await antigravityBridge.detectRuntime(vscode);
-          if (runtime && runtime.targetLabel) {
-            routingState.targetLabel = runtime.targetLabel;
-          }
-        } catch {
-          // Ignore runtime detection errors
+        if (started.externalDaemon && !started.adoptedSibling && prepared) {
+          // The CLI daemon has its own key, so the settings we wrote do not fit it
+          prepared = false;
+          restoreConfigIfLastWindow(startupHomeDir);
         }
+      }
+      await reconcileAntigravity(context, {
+        mode: 'gateway',
+        reason: 'startup',
+        homeDir: startupHomeDir,
+      });
+      if (afterRestart === 'connected' || afterRestart === 'no_models') {
+        if (afterRestart === 'no_models') routingState.modelCount = 0;
         refreshUsageUi();
+        vscode.window.showInformationMessage(describeSignIn(existingCreds));
+        handleOpenUsageMonitor(context, { refresh: false }).catch(() => {});
       }
 
       scheduleBackgroundVerify(context, {
@@ -6484,6 +7186,15 @@ async function activate(context, options = {}) {
         delayMs: options.backgroundVerifyDelayMs,
       });
     } else {
+      if (prepared) {
+        restoreConfigIfLastWindow(startupHomeDir);
+        await writeGlobalState(context, SAVED_SESSION_STATE_KEY, null);
+        await reconcileAntigravity(context, {
+          mode: 'native',
+          reason: 'startup',
+          homeDir: startupHomeDir,
+        });
+      }
       const adopted = await adoptExternalDaemonIfRunning(context, {
         homeDir: startupHomeDir,
       });
@@ -6509,7 +7220,16 @@ async function activate(context, options = {}) {
     vscode.window.showWarningMessage(
       `Antigravity Connect could not auto-start local DPoP proxy: ${err instanceof Error ? err.message : String(err)}`,
     );
+    if (prepared && !isExtensionConnected()) {
+      restoreConfigIfLastWindow(startupHomeDir);
+      await reconcileAntigravity(context, {
+        mode: 'native',
+        reason: 'startup',
+        homeDir: startupHomeDir,
+      }).catch(() => {});
+    }
   }
+  startRoutingWatch(context, options.routingWatchIntervalMs || options.siblingWatchIntervalMs);
 
   // Verified in-IDE .vsix auto-updater (10s after activation + every 6h; cleaned up on deactivate).
   if (activeAutoUpdater) {
@@ -6563,42 +7283,32 @@ async function deactivate() {
   // Layer 1 — Synchronous Lease-Protected Auto-Restore BEFORE awaiting proxy shutdown.
   // Preserves SecretStorage so closing/disabling VS Code restores native default models
   // immediately while re-opening/re-enabling reconnects automatically.
+  stopRoutingWatch();
   const leaseHomeDir = activeLeaseHomeDir || activeHomeDir;
-  const shouldAutoRestore = Boolean(
-    ((!externalDaemonHealthy && activeProxy) || adoptedSiblingProxy) &&
-      leaseHomeDir &&
-      isManagedByExtension({ homeDir: leaseHomeDir }),
-  );
-  let leaseRes = { remainingActiveLeases: 0, remainingProxyOwners: 0 };
-  if (leaseHomeDir && activeWindowId && (hasActiveLease || activeProxy || adoptedSiblingProxy)) {
-    try {
-      leaseRes = releaseSessionLease({
-        homeDir: leaseHomeDir,
-        windowId: activeWindowId,
-        pid: process.pid,
-      });
-    } catch (err) {
-      logMessage(
-        'WARN',
-        `Failed to release VS Code session lease in deactivate(): ${err instanceof Error ? err.message : String(err)}`,
-      );
+  const usesCliDaemon = externalDaemonHealthy && !adoptedSiblingProxy;
+  if (
+    leaseHomeDir &&
+    activeWindowId &&
+    (hasActiveLease || activeProxy || adoptedSiblingProxy) &&
+    !usesCliDaemon
+  ) {
+    if (keepConfigOnDeactivate) {
+      // We are restarting the extensions ourselves; Antigravity must find the gateway settings
+      releaseWindowLease(leaseHomeDir);
+    } else {
+      restoreConfigIfLastWindow(leaseHomeDir);
+      if (!isManagedByExtension({ homeDir: leaseHomeDir })) {
+        clearOtlpEnvironmentCollection(activeExtensionContext);
+      }
     }
   }
+  clearWindowRestart();
   hasActiveLease = false;
   activeLeaseHomeDir = null;
   adoptedSiblingProxy = false;
-
-  if (shouldAutoRestore && leaseRes.remainingActiveLeases === 0) {
-    try {
-      revertGatewayConfig({ homeDir: leaseHomeDir });
-    } catch (err) {
-      logMessage(
-        'WARN',
-        `Failed to auto-restore ~/.gemini/config/config.json in deactivate(): ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    clearOtlpEnvironmentCollection(activeExtensionContext);
-  }
+  loadedRouting = null;
+  promptedRouting = undefined;
+  lastSeenRouting = undefined;
 
   activeProfileName = DEFAULT_PROFILE_NAME;
   await stopActiveProxy();
@@ -6642,6 +7352,8 @@ module.exports = {
   LOCAL_SECRET_KEY,
   LAST_PORTAL_URL_STATE_KEY,
   CACHED_ALLOWED_MODELS_STATE_KEY,
+  SAVED_SESSION_STATE_KEY,
+  AFTER_RESTART_STATE_KEY,
   DEFAULT_PROFILE_NAME,
   PROFILE_NAME_RE,
   CLI_TEST_COMMAND,
