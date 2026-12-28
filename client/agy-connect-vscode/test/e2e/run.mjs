@@ -202,7 +202,8 @@ async function main() {
       rows,
     };
     fs.writeFileSync(path.join(outDir, 'results.json'), `${JSON.stringify(result, null, 2)}\n`);
-    if (!result.ok) fs.copyFileSync(path.join(root, 'backend.jsonl'), path.join(outDir, 'backend.jsonl'));
+    const requests = path.join(root, 'backend.jsonl');
+    if (!result.ok && fs.existsSync(requests)) fs.copyFileSync(requests, path.join(outDir, 'backend.jsonl'));
     printSummary(result);
     console.log(`\n${result.ok ? 'All rows passed.' : 'Some rows failed.'} Results: ${outDir}`);
     process.exitCode = result.ok ? 0 : 1;

@@ -253,14 +253,16 @@ export class Sandbox {
   }
 
   // VS Code encrypts saved sign-ins with a key from the user's keychain. macOS looks for it under HOME,
-  // so the temporary home needs its own, already unlocked.
+  // so the temporary home needs its own, already unlocked. Do not call it "login": macOS ties that name
+  // to the password of the account and then refuses ours.
   async createKeychain() {
-    const file = path.join(this.home, 'Library', 'Keychains', 'login.keychain-db');
+    const file = path.join(this.home, 'Library', 'Keychains', 'e2e.keychain-db');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.mkdirSync(path.join(this.home, 'Library', 'Preferences'), { recursive: true });
     const real = (await run('security', ['default-keychain', '-d', 'user'])).stdout.trim().replaceAll('"', '');
     const options = { env: this.env };
     await run('security', ['create-keychain', '-p', 'e2e', file], options);
+    await run('security', ['list-keychains', '-d', 'user', '-s', file], options);
     await run('security', ['default-keychain', '-d', 'user', '-s', file], options);
     await run('security', ['unlock-keychain', '-p', 'e2e', file], options);
     await run('security', ['set-keychain-settings', file], options);

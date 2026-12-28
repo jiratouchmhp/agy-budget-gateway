@@ -105,6 +105,7 @@ test('heartbeats say what was used so far, and a failed cleanup reports it too',
   };
   assert.equal(await work({ client, shutdown: new AbortController().signal, heartbeatMs: 10, attempt }), 1);
   assert.deepEqual(seen.find((s) => s.route === 'heartbeat').body.spending, { usage: used });
-  const sent = seen.at(-1).body;
+  // A heartbeat already on its way can still arrive after the result.
+  const sent = seen.find((s) => s.route === 'result').body;
   assert.deepEqual([sent.outcome, sent.tests, sent.usage], ['infra_error', null, used]);
 });
