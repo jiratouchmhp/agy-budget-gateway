@@ -1,0 +1,8 @@
+{
+  "order": 2,
+  "title": "Background jobs run twice or never end",
+  "category": "bug_fix",
+  "language": "python",
+  "testRunner": "python",
+  "prompt": "This repository holds our background job queue. Since we moved to several workers, operations reports:\n\n- Now and then a job runs twice, and the result of the slow first worker overwrites the result of the second one.\n- A job that makes its worker process die comes back forever.\n- After a job was given up on, adding a new job with the same unique key does nothing.\n- Urgent jobs sometimes wait behind less urgent ones.\n\ndocs/queue.md describes how the queue must behave, and it is right wherever the code disagrees. Find the causes and fix the package so that it follows the whole document, not only these four points.\n\nKeep the public names and signatures in jobqueue/__init__.py. Use the standard library only. The clock is always passed in, so never call time.time() or datetime.now() yourself. Run the existing tests with `python3 -m unittest`."
+}

@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_finops.inference_usage_events` (
   estimated_usd        NUMERIC,
   latency_ms           INT64,
   http_status          INT64,
-  auth_method          STRING, -- mtls_cert, phase1_portal, phase2_loopback, ops_probe, virtual_key
+  auth_method          STRING, -- mtls_cert, phase1_portal, phase2_loopback, ops_probe, eval_runner, virtual_key
   error_code           STRING, -- BUDGET_EXHAUSTED, MODEL_ARMOR_BLOCKED, MODEL_NOT_ALLOWED_FOR_SCOPE, UPSTREAM_ERROR, etc.
   ttft_ms              INT64,  -- measured time-to-first-token (streaming)
   budget_check_ms      INT64,  -- measured Redis Lua budget check latency
@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_finops.inference_usage_events` (
   repo_slug            STRING, -- optional git repository slug (e.g. org/repo) for cost attribution
   project_tag          STRING, -- optional cost-center / project tag for attribution
   workflow_type        STRING, -- interactive_ide, ci_agent, background_subagent, api
-  conversation_id      STRING  -- optional agent conversation / session ID for session-level cost rollup
+  conversation_id      STRING, -- optional agent conversation / session ID for session-level cost rollup
+  effort               STRING  -- thinking effort sent to the model: minimal, low, medium, high, xhigh, max
 )
 PARTITION BY DATE(event_ts)
 CLUSTER BY org_id, bu_id, team_id, served_model;

@@ -271,6 +271,57 @@ sed -e 's/<PROJECT_ID>/my-gcp-project/g' \
 | `RATE_DRIFT_REVIEW` | Variance exceeds 2%. Compare Vertex AI SKU rates (cached-input and long-context rules) against `model_catalog`. |
 | `MISSING_BILLING_DATA` | No Vertex AI rows found for dates older than 1 day. Verify table FQN and project filter. |
 
+### Evaluation runner
+
+**Models → Evaluations** compares models and effort levels on coding tasks. The work happens in the Cloud Run job `agy-eval-runner-<env>`. The Control Plane starts it for each run, with up to six workers. A worker takes one attempt at a time, lets `agy` work on the task, checks the result with hidden tests, and sends it back. All traffic goes through the Gateway.
+
+`deploy.sh` builds the image from `eval-runner/` and sets `eval_runner_image`. To deploy without the runner, use `--skip-eval-runner` or set `ENABLE_EVAL_RUNNER="false"` in `deploy.env`. Past runs can still be opened, but new ones answer `503` (`EVAL_RUNNER_NOT_CONFIGURED`). With `--skip-build` the image from the last build is used.
+
+The runner needs `multi_device` without `enable_gateway_mtls`. It has no access to your VPC, so it cannot reach a private Gateway. `deploy.sh` and Terraform leave it out in those setups.
+
+**How it is locked down**
+
+- **The job** has no VPC access, no secrets, and its own service account `agy-eval-runner-<env>` without any roles. The Control Plane may start this one job (`roles/run.jobsExecutorWithOverrides`) and no other.
+- **Each run** gets its own token. It works for that run only and ends with the run, or after 6 hours.
+- **Each attempt** gets its own key, which ends after 45 minutes at the latest. The agent never sees the key or the hidden tests.
+- **The agent and the tests** run as separate users without network access. The agent can only call the one model it is tested with. If the sandbox cannot be set up, the attempt ends as an error and never runs without it.
+
+The container itself starts as root, because it needs that to set up the sandbox. See `eval-runner/README.md` for details and known limits.
+
+**Limits**
+
+| Limit | Value |
+| :--- | :--- |
+| Size of one worker | 2 CPU, 4 GiB |
+| Workers at the same time | 6 per run |
+| Time for one attempt | 15 minutes, or 25 minutes for `xhigh` and `max` |
+| Time for one job | 3 hours. Click **Continue run** to finish what is left |
+| Spend for one attempt | $1.50 |
+| Spend for one run | $10 by default, at least $3, at most $25 unless you change it in the settings |
+
+Evaluation spend counts toward the organization, and the business unit and team of the person who started the run. This also holds when an organization admin runs the tasks of another business unit. It does not use up that person's own allowance.
+
+**Upgrading.** Usage records now have an `effort` column. Add it to BigQuery before the new Gateway starts. `deploy.sh` does this for you. If you roll out images in another way, run this first:
+
+```bash
+bq query --use_legacy_sql=false --project_id="my-gcp-project" \
+  'ALTER TABLE `my-gcp-project.ag_finops.inference_usage_events` ADD COLUMN IF NOT EXISTS effort STRING'
+```
+
+Without the column, usage is still saved, but without the effort. Then update the Gateway, the Control Plane and the runner together.
+
+The `agy` installer always fetches the newest version. Set `EVAL_AGY_VERSION` (for example `1.6.4`) to stop the build when that is not the version you expect.
+
+**When a run does not finish,** the page shows it as stopped, 3 minutes after the last sign of life from a worker, or 10 minutes after the start when no worker ever came up. Read the log of the job, then click **Continue run** (or **Try again** if it never started):
+
+```bash
+gcloud run jobs executions list --job="agy-eval-runner-<ENV>" --region="<REGION>" --project="my-gcp-project"
+gcloud logging read 'resource.labels.job_name="agy-eval-runner-<ENV>"' \
+  --project="my-gcp-project" --freshness=1d --limit=50
+```
+
+A worker ends with `0` when nothing is left to do, `1` when something is broken, and `143` when it was stopped from outside. Failed workers are not started again, but their unfinished attempts go back in the queue.
+
 ## 3. Directory Sync, Multi-IdP, Offboarding, Secrets, and Resets
 
 ### Scheduled and dry-run directory sync
@@ -468,6 +519,21 @@ FROM `my-gcp-project.ag_finops.inference_usage_events`
 WHERE DATE(event_ts, 'UTC') >= DATE_TRUNC(CURRENT_DATE('UTC'), MONTH)
 GROUP BY 1, 2, 3, 4
 ORDER BY estimated_usd DESC;
+```
+
+**Requests and spend by model and effort over the last 30 days (`ag_finops`, without evaluations):**
+
+```sql
+SELECT
+  served_model,
+  COALESCE(effort, 'not set') AS effort,
+  COUNT(*) AS requests,
+  ROUND(SUM(estimated_usd), 4) AS spend_usd
+FROM `my-gcp-project.ag_finops.inference_usage_events`
+WHERE event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+  AND COALESCE(client_surface, '') != 'ops-eval-runner'
+GROUP BY 1, 2
+ORDER BY spend_usd DESC;
 ```
 
 **Top 25 spenders over the last 7 days (`ag_finops`):**

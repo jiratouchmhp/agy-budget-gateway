@@ -10,7 +10,7 @@
  */
 
 import fs from 'node:fs';
-import { builtinModules, createRequire } from 'node:module';
+import { builtinModules, createRequire, isBuiltin } from 'node:module';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import ts from 'typescript';
@@ -19,6 +19,7 @@ import type {
   EvalWorkspaceFile,
   HallucinationEvidence,
 } from '@agy/shared';
+import { findInventedPythonImports } from './evalPythonImports.js';
 
 const requireFromHere = createRequire(import.meta.url);
 const TS_LIB_DIR = path.dirname(requireFromHere.resolve('typescript'));
@@ -98,6 +99,12 @@ declare class TextDecoder {
   decode(input?: ArrayBufferView | ArrayBuffer): string;
 }
 
+interface ImportMeta {
+  readonly url: string;
+  readonly dirname: string;
+  readonly filename: string;
+  resolve(specifier: string): string;
+}
 declare const console: {
   log(...args: unknown[]): void;
   info(...args: unknown[]): void;
@@ -201,6 +208,16 @@ function buildAllowedPackageSet(
     allowed.add(dep);
     allowed.add(getPackageRootName(dep));
   }
+  // Packages that live inside the task, such as an internal SDK in its own folder.
+  for (const [filePath, content] of initialFilesMap) {
+    if (!/(^|\/)package\.json$/.test(filePath)) continue;
+    try {
+      const name = (JSON.parse(content) as { name?: unknown } | null)?.name;
+      if (typeof name === 'string' && name.trim()) allowed.add(name.trim());
+    } catch {
+      // Not valid JSON, so it names no package.
+    }
+  }
   for (const pkg of allowedPackages) {
     const trimmed = pkg.trim();
     if (!trimmed) continue;
@@ -214,7 +231,8 @@ function isAllowedExternalSpecifier(
   specifier: string,
   allowedExternalSet: ReadonlySet<string>,
 ): boolean {
-  if (NODE_BUILTIN_SET.has(specifier)) return true;
+  // `isBuiltin` also knows modules that exist only with the prefix, such as `node:test`.
+  if (NODE_BUILTIN_SET.has(specifier) || isBuiltin(specifier)) return true;
   if (allowedExternalSet.has(specifier)) return true;
   const rootPkg = getPackageRootName(specifier);
   if (allowedExternalSet.has(rootPkg)) return true;
@@ -1622,6 +1640,14 @@ export async function runDeterministicVerification(
     seenKeys,
     { checkRelativeImports: true },
   );
+  for (const finding of findInventedPythonImports({
+    files: filesToScan,
+    workspace: workspaceFilesMap,
+    initial: initialFilesMap,
+    allowedPackages: input.allowedPackages ?? [],
+  })) {
+    addHallucinationDeduped(hallucinations, seenKeys, finding);
+  }
 
   // Stage B — Real in-memory TypeScript compiler
   const { compilePassed, compileDiagnostics } = runStageBTypeScriptCompile(

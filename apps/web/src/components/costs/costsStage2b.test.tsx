@@ -448,10 +448,21 @@ describe('Stage 2B Deep dive sections SSR integrity', () => {
   it('renders Sessions, Attribution, Long-Context Cliff, and Downgrade/Governance sections cleanly', () => {
     const sessionsHtml = renderToStaticMarkup(
       createElement(DeepDiveSessionsSection, {
-        scatterData: sessionsRes,
-        scatterLoading: false,
-        scatterError: null,
-        onRetryScatter: noop,
+        topSessions: sessionsRes,
+        topError: null,
+        onRetryTop: noop,
+        lengths: {
+          data: {
+            buckets: ['1 turn', '2 to 5'],
+            rows: [
+              { modelId: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', bucket: 0, sessions: 10, totalTurns: 10, totalUsd: 1 },
+              { modelId: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', bucket: 1, sessions: 5, totalTurns: 20, totalUsd: 3 },
+            ],
+          },
+          loading: false,
+          error: null,
+          reload: noop,
+        },
         tableData: sessionsRes,
         tableLoading: false,
         tableError: null,
@@ -466,12 +477,12 @@ describe('Stage 2B Deep dive sections SSR integrity', () => {
         onPageSizeChange: noop,
         modelNames,
         longContextRequestsCount: 14,
-        selectedTraceId: null,
         onOpenTrace: noop,
         onFilterRepo: noop,
       }),
     );
-    expect(sessionsHtml).toContain('data-viz="QuadrantScatterChart"');
+    expect(sessionsHtml).toContain('data-viz="SeriesPathChart"');
+    expect(sessionsHtml).not.toContain('data-viz="QuadrantScatterChart"');
     expect(sessionsHtml).toContain('Avg cost / session');
     expect(sessionsHtml).toContain('Top 5% cost / session');
     expect(sessionsHtml).toContain('conv-run');

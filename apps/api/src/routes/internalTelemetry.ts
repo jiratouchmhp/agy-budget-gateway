@@ -114,14 +114,14 @@ export function resolveBrokerRelaySecret(
     .digest('hex');
 }
 
-function timingSafeRelaySecretMatch(presented: string, expected: string): boolean {
+export function timingSafeRelaySecretMatch(presented: string, expected: string): boolean {
   if (!presented || !expected) return false;
   const hashA = crypto.createHash('sha256').update(presented, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-function readRelaySecretHeader(req: FastifyRequest): string {
+export function readRelaySecretHeader(req: FastifyRequest): string {
   const raw = req.headers['x-agy-relay-secret'];
   return (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
 }
@@ -344,6 +344,7 @@ function normalizeFinOpsEvent(
     projectTag: pickOptStr(raw, 'projectTag', 'project_tag', 64),
     workflowType: normalizeWorkflowType(pickStr(raw, 'workflowType', 'workflow_type')),
     conversationId: pickOptStr(raw, 'conversationId', 'conversation_id', 128),
+    effort: pickOptStr(raw, 'effort', 'effort', 16)?.toLowerCase() ?? null,
   };
 
   return { ok: true, event };

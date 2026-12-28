@@ -33,6 +33,7 @@ import { CloudTraceClient } from './services/cloudTraceClient.js';
 import { IdpAdapter, type VerifiedOidcClaims } from './services/idpAdapter.js';
 import { startIdpAutoSyncScheduler } from './services/idpAutoSyncScheduler.js';
 import { IdpDirectorySyncService } from './services/idpDirectorySync.js';
+import { EvalRunnerJob } from './services/evalRunnerJob.js';
 import { LiteLlmClient, LiteLlmUpstreamError, type FetchImpl } from './services/litellmClient.js';
 import { startMaintenanceScheduler } from './services/maintenance.js';
 import {
@@ -69,6 +70,11 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerBudgetLimitRoutes } from './routes/budgetLimits.js';
 import { registerBrokerRoutes } from './routes/broker.js';
 import { registerDeepDiveRoutes } from './routes/deepDive.js';
+import {
+  hasRunnerCredentials,
+  isEvalRunnerPath,
+  registerEvalRunnerRoutes,
+} from './routes/evalRunnerRoutes.js';
 import { registerEvalRoutes } from './routes/evals.js';
 import { registerFinOpsRoutes } from './routes/finops.js';
 import { registerFinOpsAdvancedRoutes } from './routes/finopsAdvanced.js';
@@ -139,6 +145,7 @@ export interface BuildAppServiceOverrides {
   bqTelemetry?: BigQueryTelemetryService;
   brokerCrypto?: BrokerCryptoService;
   cloudTraceClient?: CloudTraceClient;
+  evalRunnerJob?: EvalRunnerJob;
   idpDirectorySync?: IdpDirectorySyncService;
   litellmClient?: LiteLlmClient;
   redisClient?: Redis;
@@ -420,6 +427,9 @@ const CSRF_EXEMPT_NON_BROWSER_PATHS = new Set([
   '/api/v1/broker/me/topups',
   '/api/v1/internal/alerts/ingest',
   '/api/v1/internal/telemetry/ingest',
+  '/api/v1/evals/runner/claim',
+  '/api/v1/evals/runner/heartbeat',
+  '/api/v1/evals/runner/result',
 ]);
 
 function hasBrowserSessionOrIapAuth(req: FastifyRequest): boolean {
@@ -1325,6 +1335,7 @@ export async function buildApp(
   const litellmClient = serviceOverrides.litellmClient ?? new LiteLlmClient(config);
   const bqTelemetry = serviceOverrides.bqTelemetry ?? new BigQueryTelemetryService(config);
   const cloudTraceClient = serviceOverrides.cloudTraceClient ?? new CloudTraceClient();
+  const evalRunnerJob = serviceOverrides.evalRunnerJob ?? new EvalRunnerJob(config.evalRunnerJob);
   const gcpProjectIdForLogs =
     process.env.GCP_PROJECT_ID?.trim() ||
     process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
@@ -1341,6 +1352,7 @@ export async function buildApp(
     litellmClient,
     bqTelemetry,
     cloudTraceClient,
+    evalRunnerJob,
     sessionSecret,
     oidcFetchImpl: serviceOverrides.oidcFetchImpl,
   };
@@ -1627,6 +1639,28 @@ export async function buildApp(
     }
   });
 
+  // The evaluation runner has no user session. Its routes answer only to a caller that has the
+  // relay secret and a run token. The route then checks that the token belongs to the run.
+  app.addHook('onRequest', async (req, reply) => {
+    if (!isEvalRunnerPath((req.url || '').split('?')[0])) return;
+    const allowed = hasRunnerCredentials(req, config);
+    const clientIp = extractClientIp(req, config.trustedProxyHops);
+    const limit = await rateLimiter.consume(
+      `eval-runner-${allowed ? 'relay' : 'denied'}-ip:${clientIp}`,
+      allowed ? 3000 : 60,
+      60,
+    );
+    if (!limit.allowed) {
+      return sendRateLimitedReply(reply, limit, 'Too many evaluation runner requests.');
+    }
+    if (!allowed) {
+      return reply.code(401).send({
+        error: 'Evaluation runner credentials are missing or not valid.',
+        code: 'EVAL_RUNNER_UNAUTHORIZED',
+      });
+    }
+  });
+
   // Identity Extraction Hook:
   // 1) Google Cloud IAP headers when TRUST_IAP_HEADERS=true
   // 2) Signed HTTP-only `agy_session` cookie (attached in ALL modes including OIDC_ENFORCE=true)
@@ -1810,6 +1844,8 @@ export async function buildApp(
       if (!pathname.startsWith('/api/v1/')) {
         return;
       }
+      // Already checked by the runner hook above.
+      if (isEvalRunnerPath(pathname)) return;
 
       // 1. OIDC_ENFORCE=true mode (SEC-02):
       // Accepts Scoped Admin API Tokens (`pat_agy_*`), OIDC Bearer tokens, verified signed
@@ -2052,7 +2088,11 @@ export async function buildApp(
     app.addHook('onRequest', async (req, reply) => {
       if (req.method === 'OPTIONS') return;
       const pathname = (req.url || '').split('?')[0];
-      if (!pathname.startsWith('/api/v1/') || isPublicApiPath(pathname)) {
+      if (
+        !pathname.startsWith('/api/v1/') ||
+        isPublicApiPath(pathname) ||
+        isEvalRunnerPath(pathname)
+      ) {
         return;
       }
       const bearerToken = extractBearerToken(req);
@@ -2237,6 +2277,7 @@ export async function buildApp(
   registerHierarchyRoutes(app, services);
   registerModelAndOpsRoutes(app, services);
   registerEvalRoutes(app, services);
+  registerEvalRunnerRoutes(app, services);
   registerTopUpRoutes(app, services);
   registerIdentityRoutes(app, services);
   registerPortalRoutes(app, services);

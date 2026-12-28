@@ -121,6 +121,7 @@ Individual build and test targets:
 | `apps/api/src/bootstrapResetJob.ts` | Cloud Run v2 Job entrypoint for scoped staging DB and Redis reset |
 | `apps/web/src/pages/` | React 19 pages for the 14-link navigation (`HomePage`, `InboxPage`, `CostsPage`, `SavingsPage`, `AdoptionPage`, `ChargebackPage`, `BudgetsPage`, `PeoplePage`, `ModelsPage`, `GuardrailsPage`, `AccessPage`, `AuditPage`, `SystemHealthPage`, `SettingsPage`), plus `DeveloperPortalPage` (`/me`), `OnboardingWizardPage`, and `AuthGatePage` |
 | `gateway/` | LiteLLM `config.yaml`, `callbacks.py` (compat, Model Armor, hierarchical budget), `custom_auth.py` (DPoP and broker auth), `otel_ingest.py`, `redis_budget.lua`, `entrypoint.sh`, and Python tests (`tests/`) |
+| `eval-runner/` | Evaluation runner: runs `agy` on test tasks in a sandbox, with the tasks (`tasks/`) and its tests (`test/`). After changing a task, run `node eval-runner/build_tasks.mjs`, then `node scripts/build-eval-tasks.mjs` |
 | `client/` | Go broker CLI (`agy-connect/`), VS Code and Antigravity extension (`agy-connect-vscode/`), MDM profiles for Jamf, Intune, and Linux (`mdm/`), Phase 1 setup scripts (`setup/`), and legacy Phase 2 Python loopback helper (`loopback_helper/`) |
 | `packaging/` | Native installer specs and build scripts: macOS `.pkg` (`macos/`), Windows `.msi` (`windows/`), Linux `.deb`/`.rpm` (`linux/`), Homebrew formula (`homebrew/`), and WinGet manifest (`winget/`) |
 | `config/` | Neutral `starter-bootstrap.json` and four IdP templates under `config/templates/` |

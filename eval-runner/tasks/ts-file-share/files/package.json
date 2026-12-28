@@ -1,0 +1,6 @@
+{
+  "name": "file-share",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" }
+}

@@ -1,0 +1,13 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const DB_FOLDER = path.join(import.meta.dirname, '..', 'db');
+
+export function openDatabase(...sqlFiles: string[]): DatabaseSync {
+  const db = new DatabaseSync(':memory:');
+  for (const file of ['schema.sql', ...sqlFiles]) {
+    db.exec(fs.readFileSync(path.join(DB_FOLDER, file), 'utf8'));
+  }
+  return db;
+}

@@ -43,6 +43,14 @@ resource "google_service_account" "alert_push_sa" {
   display_name = "Antigravity Pub/Sub Budget Alert Delivery SA"
 }
 
+# The evaluation runner works on code written by a model, so its account gets no roles at all.
+resource "google_service_account" "eval_runner_sa" {
+  count        = var.enable_eval_runner ? 1 : 0
+  project      = var.project_id
+  account_id   = "agy-eval-runner-${var.environment}"
+  display_name = "Antigravity Evaluation Runner SA (no roles)"
+}
+
 resource "google_service_account" "test_vm_sa" {
   count        = var.enable_test_vm ? 1 : 0
   project      = var.project_id

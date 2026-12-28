@@ -313,6 +313,12 @@ variable "control_plane_image" {
   type        = string
 }
 
+variable "eval_runner_image" {
+  description = "Artifact Registry image URI of the evaluation runner (built from eval-runner/). Leave empty to deploy without it; model evaluations then cannot be started. Needs access_mode = 'multi_device' without enable_gateway_mtls."
+  type        = string
+  default     = ""
+}
+
 variable "gateway_public_url" {
   description = "HTTPS URL for the Antigravity Gateway (used in generated MDM snippets and Developer Portal). Leave empty to auto-resolve the deterministic Cloud Run v2 HTTPS URL in 'multi_device' mode or 'https://agy-gateway.corp.internal' in 'internal_vpc' mode."
   type        = string

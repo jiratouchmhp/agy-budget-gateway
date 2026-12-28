@@ -1,0 +1,18 @@
+[
+  {"model": "gemini-4-neon-low", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}, "effort": "high"},
+  {"model": "gemini-4-neon", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingLevel": "xhigh"}}}, "effort": "xhigh"},
+  {"model": "gemini-4-neon-medium", "body": {"contents": []}, "effort": "medium"},
+  {"model": "gemini-4-neon-low", "body": {"generation_config": {"thinking_config": {"thinking_level": "max"}}}, "effort": "max"},
+  {"model": "gemini-4-neon-low", "body": {"config": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}, "effort": "high"},
+  {"model": "gemini-4-neon-low", "body": {"reasoning_effort": "high"}, "effort": "high"},
+  {"model": "gemini-4-neon-low", "body": {"reasoning": {"effort": "medium"}}, "effort": "medium"},
+  {"model": "gemini-4-neon-high", "body": {"reasoning_effort": "none"}, "effort": null},
+  {"model": "claude-opus-5-5-max", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingLevel": 200}}}, "effort": "max"},
+  {"model": "claude-opus-5-5", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingBudget": 32768}}}, "effort": "max"},
+  {"model": "claude-opus-5-5", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingBudget": 8192}}}, "effort": "medium"},
+  {"model": "claude-opus-5-5", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingBudget": 5000}}}, "effort": null},
+  {"model": "grok-5", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingBudget": 32768}}}, "effort": "xhigh"},
+  {"model": "gemini-4-neon", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingBudget": 8192}}}, "effort": null},
+  {"model": "gemini-4-neon", "body": {"contents": [], "generationConfig": {"thinkingConfig": {"thinkingLevel": "THINKING_LEVEL_UNSPECIFIED"}}}, "effort": null},
+  {"model": "gemini-4-neon", "body": {}, "effort": null}
+]

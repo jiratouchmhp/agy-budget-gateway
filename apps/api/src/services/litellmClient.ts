@@ -13,7 +13,8 @@ import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 export interface GenerateVirtualKeyInput {
   user: User;
   alias: string;
-  authPhase: AuthPhase;
+  /** `model_preflight` keys live for one check of a new model and are never listed. */
+  authPhase: AuthPhase | 'model_preflight';
   durationSeconds: number;
   /** Optional synced LiteLLM native team_id (only attached after ensuring team exists in LiteLLM). */
   litellmTeamId?: string | null;
@@ -1142,7 +1143,8 @@ export class LiteLlmClient {
       };
     }
 
-    const phaseTag = input.authPhase === 'phase2_broker' ? 'p2' : 'p1';
+    const phaseTag =
+      input.authPhase === 'eval_runner' ? 'ev' : input.authPhase === 'phase2_broker' ? 'p2' : 'p1';
     const randomToken = crypto.randomBytes(24).toString('base64url');
     const apiKey = `sk-agy-${phaseTag}-${randomToken}`;
     return {

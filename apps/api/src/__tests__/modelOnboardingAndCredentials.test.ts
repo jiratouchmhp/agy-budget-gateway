@@ -228,6 +228,7 @@ interface MockLiteLlmHarness {
   calls: RecordedLiteLlmCall[];
   modelsById: Map<string, MockLiteLlmModelRecord>;
   deletedKeyHashes: string[];
+  keyAuthPhases: unknown[];
   deletedModelIds: string[];
   setGatewayUnreachable: (unreachable: boolean) => void;
 }
@@ -236,6 +237,7 @@ function createMockLiteLlmHarness(options: MockLiteLlmHarnessOptions = {}): Mock
   const calls: RecordedLiteLlmCall[] = [];
   const modelsById = new Map<string, MockLiteLlmModelRecord>();
   const deletedKeyHashes: string[] = [];
+  const keyAuthPhases: unknown[] = [];
   const deletedModelIds: string[] = [];
   const eulaDeniedSet = new Set(options.eulaDeniedUpstreams ?? []);
   let gatewayUnreachable = options.gatewayUnreachable ?? false;
@@ -370,6 +372,7 @@ function createMockLiteLlmHarness(options: MockLiteLlmHarnessOptions = {}): Mock
 
       if (method === 'POST' && parsed.pathname === '/key/generate') {
         keySeq += 1;
+        keyAuthPhases.push((body as { metadata?: { auth_phase?: unknown } } | null)?.metadata?.auth_phase);
         return jsonResponse({
           key: `sk-litellm-probe-${keySeq}`,
           token: `key-hash-probe-${keySeq}`,
@@ -519,6 +522,7 @@ function createMockLiteLlmHarness(options: MockLiteLlmHarnessOptions = {}): Mock
     calls,
     modelsById,
     deletedKeyHashes,
+    keyAuthPhases,
     deletedModelIds,
     setGatewayUnreachable: (unreachable: boolean) => {
       gatewayUnreachable = unreachable;
@@ -1712,6 +1716,8 @@ describe('Phase 4B: Model Onboarding, Pre-Flight Gate & Provider Credential Vaul
         // Ephemeral probe route and temporary key must both have been cleaned up
         expect(mockLiteLlm.deletedModelIds.length).toBeGreaterThanOrEqual(1);
         expect(mockLiteLlm.deletedKeyHashes.length).toBeGreaterThanOrEqual(1);
+        // Reports leave model checks out, and only this kind of key may use their label.
+        expect(new Set(mockLiteLlm.keyAuthPhases)).toEqual(new Set(['model_preflight']));
 
         // Zero DB writes to model_catalog from all failed candidate tests
         expect((await services.repo.listModels()).length).toBe(modelsCountBefore);

@@ -16,6 +16,7 @@ import { ActiveCapsMonitorCard } from '../components/budgets/ActiveCapsMonitorCa
 import { scopeKey, toCap, useBudgetForecasts, type BudgetNode } from '../components/budgets/budgetForecast';
 import { BudgetMapCard, type BudgetRoot } from '../components/budgets/BudgetMapCard';
 import { BudgetPoliciesView } from '../components/budgets/BudgetPoliciesView';
+import { MonthPaceCard } from '../components/budgets/MonthPaceCard';
 import { BudgetRunwayCard } from '../components/budgets/BudgetRunwayCard';
 import { BudgetTable } from '../components/budgets/BudgetTable';
 import { BudgetUserCapsView } from '../components/budgets/BudgetUserCapsView';
@@ -655,6 +656,10 @@ export function BudgetsPage() {
             />
 
             <BudgetMapCard root={root} onMove={canMove ? () => setMoveOpen(true) : undefined} />
+
+            {runwayRootScope && can.canViewOrgAndFinops ? (
+              <MonthPaceCard scopeType={runwayRootScope.scopeType} scopeId={runwayRootScope.scopeId} version={version} />
+            ) : null}
 
             {runwayRootScope ? (
               <BudgetRunwayCard

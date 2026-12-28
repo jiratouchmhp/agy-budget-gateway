@@ -408,6 +408,7 @@ export const AuthPhaseSchema = z.enum([
   'phase2_broker',
   'mtls_cert',
   'citizen_dpop',
+  'eval_runner',
 ]);
 
 export const PortalAuthSourceSchema = z.enum(['iap', 'oidc', 'session', 'none']);
@@ -3817,6 +3818,7 @@ export const FinOpsEventSchema = z.object({
   projectTag: z.string().nullable().optional(),
   workflowType: FinOpsWorkflowTypeSchema.nullable().optional(),
   conversationId: z.string().nullable().optional(),
+  effort: z.string().nullable().optional(),
   hasFallbackPricing: z.boolean().optional(),
 });
 
@@ -4248,7 +4250,7 @@ export const FinOpsLogsQuerySchema = z.object({
 export const AdminKeysQuerySchema = z.object({
   status: z.enum(['all', 'active', 'expiring_soon', 'expired', 'revoked']).default('active'),
   authPhase: z
-    .enum(['all', 'phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop'])
+    .enum(['all', 'phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop', 'eval_runner'])
     .default('all'),
   buId: z.string().trim().max(128).optional(),
   teamId: z.string().trim().max(128).optional(),

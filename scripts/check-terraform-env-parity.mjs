@@ -8,6 +8,7 @@
  *   - google_cloud_run_v2_job.maintenance
  *   - google_cloud_run_v2_service.control_plane
  *   - google_cloud_run_v2_service.litellm_gateway
+ *   - google_cloud_run_v2_job.eval_runner
  *
  * Usage:
  *   node scripts/check-terraform-env-parity.mjs
@@ -44,6 +45,7 @@ export const REQUIRED_ENV_VARS = [
       'MODEL_GARDEN_MAAS_ONLY',
       'ENABLE_MODEL_GARDEN_MANAGEMENT',
       'PROMPT_AUDIT_RETENTION_DAYS',
+      'EVAL_RUNNER_JOB',
     ],
   },
   {
@@ -53,6 +55,12 @@ export const REQUIRED_ENV_VARS = [
       'LITELLM_WORKERS',
       'MODEL_ARMOR_LOCATION',
     ],
+  },
+  {
+    // EVAL_RUN_ID and EVAL_RUN_TOKEN come from the Control Plane when it starts the job.
+    resourceType: 'google_cloud_run_v2_job',
+    resourceName: 'eval_runner',
+    envVars: ['EVAL_GATEWAY_URL'],
   },
 ];
 

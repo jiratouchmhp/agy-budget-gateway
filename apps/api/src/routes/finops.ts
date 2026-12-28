@@ -676,6 +676,16 @@ export function buildFocus12RecordsFromBuckets(params: {
   );
 }
 
+/** A model's part of all requests and of all spend in the period before this one. */
+interface PreviousModelShare {
+  modelId: string;
+  displayName: string;
+  requestCount: number;
+  totalUsd: number;
+  requestSharePct: number;
+  spendSharePct: number;
+}
+
 export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices): void {
   // -------------------------------------------------------------------------
   // 1. GET /api/v1/analytics/efficiency — Waste, Unit Economics, Pareto, Runaway & What-If Baseline
@@ -900,6 +910,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       }
     >();
     const prevModelUsd = new Map<string, number>();
+    const prevModelRequests = new Map<string, number>();
+    let prevTotalRequests = 0;
 
     const effortAgg = new Map<
       EffortTier,
@@ -957,6 +969,11 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         prevModelUsd.set(
           calc.resolvedModel,
           (prevModelUsd.get(calc.resolvedModel) ?? 0) + calc.totalUsd,
+        );
+        prevTotalRequests += b.requestCount;
+        prevModelRequests.set(
+          calc.resolvedModel,
+          (prevModelRequests.get(calc.resolvedModel) ?? 0) + b.requestCount,
         );
         if (childKey) {
           prevScopeDriverMap.set(childKey, (prevScopeDriverMap.get(childKey) ?? 0) + calc.totalUsd);
@@ -1498,7 +1515,28 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const previousBlendedUsdPer1mTokens =
       prevTotalTokens > 0 ? Number(((prevTotalUsd / prevTotalTokens) * 1_000_000).toFixed(2)) : null;
 
-    const response: FinOpsEfficiencyResponse = {
+    const share = (part: number, whole: number) =>
+      whole > 0 ? Number(((100 * part) / whole).toFixed(1)) : 0;
+    const previousModelShares: PreviousModelShare[] = [...prevModelRequests]
+      .filter(([, requests]) => requests > 0)
+      .map(([modelId, requestCount]) => ({
+        modelId,
+        displayName: catalogById.get(modelId)?.displayName ?? modelId,
+        requestCount,
+        totalUsd: Number((prevModelUsd.get(modelId) ?? 0).toFixed(4)),
+        requestSharePct: share(requestCount, prevTotalRequests),
+        spendSharePct: share(prevModelUsd.get(modelId) ?? 0, prevTotalUsd),
+      }));
+
+    const response: FinOpsEfficiencyResponse & {
+      previousModelShares: PreviousModelShare[];
+      previousPeriod: { from: string; to: string } | null;
+    } = {
+      previousModelShares,
+      previousPeriod:
+        previousKeys.length > 0
+          ? { from: previousKeys[0], to: previousKeys[previousKeys.length - 1] }
+          : null,
       generatedAt: now.toISOString(),
       timezone: timeZone,
       source: useBigQuery ? 'bigquery' : 'sql',

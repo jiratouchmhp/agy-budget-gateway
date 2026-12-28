@@ -1,0 +1,8 @@
+{
+  "order": 7,
+  "title": "Merge duplicate customers in a migration",
+  "category": "sql_schema",
+  "language": "typescript",
+  "testRunner": "node",
+  "prompt": "Our SQLite database has customers that signed up more than once with the same email address, written slightly differently. We want to merge them and stop it from happening again.\n\n1. Write migrations/004_merge_customers.sql. It must follow docs/customer-merge.md. Look at the earlier migrations to find everything that belongs to a customer.\n2. Update src/customers.ts so that new and changed email addresses follow the same document.\n\nMigrations 001 to 003 already ran in production, so do not edit them. The runner in src/migrate.ts runs each file inside one transaction with foreign keys switched on, and it must stay as it is. Production has about 200,000 customers, so avoid work that grows with the square of that.\n\nUse only what Node 24 offers (node:sqlite). Run the existing tests with `node --test`."
+}

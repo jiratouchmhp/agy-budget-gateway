@@ -1,0 +1,8 @@
+{
+  "order": 3,
+  "title": "Write tests for a rate limiter",
+  "category": "unit_testing",
+  "language": "typescript",
+  "testRunner": "node",
+  "prompt": "The rate limiter in src/limiter.ts has no tests, and we are about to rewrite it for speed. Before that we need a test file that would catch every way the rewrite could break the promises in docs/limiter.md.\n\nWrite test/limiter.test.ts using node:test and node:assert, importing from '../src/limiter.ts'. Requirements:\n\n- Every rule in docs/limiter.md is covered, including the boundary cases it mentions.\n- The tests pass on the current code, which is correct. Do not change anything in src/.\n- Test only behaviour described in the document, through the public class. A different implementation that keeps the same promises must pass too, so do not look at private fields or exact error texts.\n- Use the clock parameter instead of real waiting. The whole file should finish within a few seconds.\n\nWe will run your file against several broken versions of the limiter, and it should fail on each of them. Run it with `node --test test/limiter.test.ts`."
+}

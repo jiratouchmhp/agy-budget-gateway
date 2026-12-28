@@ -1,214 +1,27 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
-import {
-  EvalOverviewResponseSchema,
-  EvalRunDetailSchema,
-  computeCostBreakdown,
-  type User,
-} from '@agy/shared';
+import { describe, expect, it } from 'vitest';
+import { EvalOverviewResponseSchema } from '@agy/shared';
 import { loadConfig } from '../config.js';
-import { buildApp, getRequiredRolesForRoute } from '../server.js';
-import {
-  ENTERPRISE_STARTER_KIT_CASES,
-  STARTER_KIT_REFERENCE_SOLUTIONS,
-} from '../services/evalStarterKit.js';
+import { getRequiredRolesForRoute } from '../server.js';
+import { EvalRunnerJob } from '../services/evalRunnerJob.js';
+import { STARTER_TASKS } from '../services/evalStarterKit.js';
 import { LiteLlmClient, type FetchImpl } from '../services/litellmClient.js';
+import {
+  createEvalTestOrg,
+  iapHeaders,
+  jsonResponse,
+  makeMinimalScratchSuitePayload,
+} from './fixtures/evalOrg.js';
+import { TYPESCRIPT_TASKS } from './fixtures/typescriptTasks.js';
 
-const tempDirs: string[] = [];
+const RUNNER_JOB = 'projects/acme/locations/us-central1/jobs/eval-runner';
 
-afterAll(() => {
-  for (const dir of tempDirs) {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-function iapHeaders(email: string, extra?: Record<string, string>): Record<string, string> {
-  return {
-    'x-goog-authenticated-user-email': `accounts.google.com:${email}`,
-    ...(extra ?? {}),
-  };
-}
-
-function jsonResponse(
-  body: unknown,
-  status = 200,
-  extraHeaders?: Record<string, string>,
-): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json', ...(extraHeaders ?? {}) },
+/** Accepts every start without calling Google. */
+const fakeRunnerJob = () =>
+  new EvalRunnerJob(RUNNER_JOB, {
+    tokenFetcher: async () => 'access-token',
+    fetchImpl: async () => jsonResponse({ metadata: { name: `${RUNNER_JOB}/executions/e1` } }),
   });
-}
-
-async function createEvalTestOrg(options?: {
-  litellmClient?: LiteLlmClient;
-  bqSocAuditTable?: string;
-}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-evals-rbac-'));
-  tempDirs.push(dir);
-
-  const built = await buildApp(
-    {
-      nodeEnv: 'test',
-      logLevel: 'silent',
-      databaseUrl: '',
-      redisUrl: '',
-      litellmInternalUrl: '',
-      sqlitePath: path.join(dir, 'control-plane.db'),
-      authMode: 'gcp_identity',
-      trustIapHeaders: true,
-      seedMode: 'bootstrap',
-      bootstrapAdminEmail: 'org-admin@acme.example',
-      ...(options?.bqSocAuditTable ? { bqSocAuditTable: options.bqSocAuditTable } : {}),
-    },
-    {
-      litellmClient: options?.litellmClient,
-    },
-  );
-
-  const { repo } = built.services;
-  const [org] = await repo.listOrganizations();
-
-  const buA = await repo.createBusinessUnit({
-    orgId: org.orgId,
-    name: 'Engineering A',
-    costCenter: 'CC-A',
-  });
-  const buB = await repo.createBusinessUnit({
-    orgId: org.orgId,
-    name: 'Engineering B',
-    costCenter: 'CC-B',
-  });
-
-  const teamA1 = await repo.createTeam({
-    orgId: org.orgId,
-    buId: buA.buId,
-    name: 'Team A1',
-    managerEmail: 'tm-a1@acme.example',
-  });
-  const teamB1 = await repo.createTeam({
-    orgId: org.orgId,
-    buId: buB.buId,
-    name: 'Team B1',
-    managerEmail: 'tm-b1@acme.example',
-  });
-
-  const createMember = async (
-    email: string,
-    role: User['role'],
-    buId: string,
-    teamId: string,
-  ) => {
-    const user = await repo.createUser({
-      email,
-      displayName: email.split('@')[0],
-      orgId: org.orgId,
-      buId,
-      teamId,
-      role,
-      status: 'active',
-    });
-    await repo.upsertBudgetPolicy('user', user.userId, {
-      monthlyUsdLimit: 250,
-      dailyUsdLimit: 50,
-    });
-    return user;
-  };
-
-  const orgAdmin = (await repo.getUserByEmail('org-admin@acme.example'))!;
-  await repo.updateUser(orgAdmin.userId, { buId: buA.buId, teamId: teamA1.teamId });
-  await repo.upsertBudgetPolicy('user', orgAdmin.userId, {
-    monthlyUsdLimit: 500,
-    dailyUsdLimit: 100,
-  });
-
-  const buAdminA = await createMember('bu-admin-a@acme.example', 'bu_admin', buA.buId, teamA1.teamId);
-  const buAdminB = await createMember('bu-admin-b@acme.example', 'bu_admin', buB.buId, teamB1.teamId);
-  const teamManagerA1 = await createMember('tm-a1@acme.example', 'team_manager', buA.buId, teamA1.teamId);
-  const finopsViewer = await createMember('finops@acme.example', 'finops_viewer', buA.buId, teamA1.teamId);
-  const securityAuditor = await createMember('auditor@acme.example', 'security_auditor', buA.buId, teamA1.teamId);
-  const developer = await createMember('dev-a1@acme.example', 'developer', buA.buId, teamA1.teamId);
-
-  // Ensure at least two active in-perimeter models + one external-egress model exist in catalog
-  const models = await repo.listModels();
-  const ensureActiveModel = async (
-    modelId: string,
-    displayName: string,
-    provider: 'google' | 'openai',
-    tier: 'pro' | 'flash' | 'frontier',
-    inputUsdPer1m: number,
-    outputUsdPer1m: number,
-    egressBoundary: 'in_perimeter_gcp' | 'external_egress',
-  ) => {
-    const existing = models.find((m) => m.modelId === modelId);
-    if (existing) {
-      await repo.updateModel(modelId, {
-        enabled: true,
-        lifecycleStatus: 'active',
-        egressBoundary,
-      });
-    } else {
-      await repo.createModel({
-        modelId,
-        displayName,
-        provider,
-        tier,
-        enabled: true,
-        lifecycleStatus: 'active',
-        egressBoundary,
-        inputUsdPer1m,
-        outputUsdPer1m,
-        cachedInputUsdPer1m: Number((inputUsdPer1m * 0.1).toFixed(4)),
-        thinkingOutputUsdPer1m: outputUsdPer1m,
-      });
-    }
-  };
-
-  await ensureActiveModel('gemini-4-hydrogen', 'Gemini 4 Hydrogen', 'google', 'pro', 2.0, 10.0, 'in_perimeter_gcp');
-  await ensureActiveModel('gemini-helium', 'Gemini 4 Helium', 'google', 'flash', 0.3, 1.2, 'in_perimeter_gcp');
-  await ensureActiveModel('gpt-5-external', 'GPT-5 External', 'openai', 'frontier', 5.0, 15.0, 'external_egress');
-
-  return {
-    built,
-    org,
-    buA,
-    buB,
-    teamA1,
-    teamB1,
-    orgAdmin: (await repo.getUser(orgAdmin.userId))!,
-    buAdminA,
-    buAdminB,
-    teamManagerA1,
-    finopsViewer,
-    securityAuditor,
-    developer,
-  };
-}
-
-function makeMinimalScratchSuitePayload(name = 'Unit Scratch Suite') {
-  const starter1 = ENTERPRISE_STARTER_KIT_CASES[0];
-  return {
-    name,
-    description: 'Scratch verification suite',
-    sourceMode: 'scratch' as const,
-    cases: [
-      {
-        title: starter1.title,
-        category: starter1.category,
-        language: starter1.language,
-        executionMode: starter1.executionMode,
-        promptText: starter1.promptText,
-        workspaceFiles: starter1.workspaceFiles,
-        testCode: starter1.testCode,
-        allowedPackages: starter1.allowedPackages,
-        expectedTools: starter1.expectedTools,
-      },
-    ],
-  };
-}
 
 // ---------------------------------------------------------------------------
 // 1. Complete 6-Role RBAC Matrix & Offline Zero-Fake-Benchmarks Guard
@@ -249,7 +62,7 @@ describe('1. 6-role RBAC matrix, offline validate-task, and Zero Fake Benchmarks
       'bu_admin',
       'team_manager',
     ]);
-    expect(getRequiredRolesForRoute('POST', '/api/v1/evals/runs/er-123/step')).toEqual([
+    expect(getRequiredRolesForRoute('POST', '/api/v1/evals/runs/er-123/resume')).toEqual([
       'org_admin',
       'bu_admin',
       'team_manager',
@@ -340,10 +153,14 @@ describe('1. 6-role RBAC matrix, offline validate-task, and Zero Fake Benchmarks
         const parsed = EvalOverviewResponseSchema.parse(raw);
         expect(parsed.gatewayLive).toBe(false);
         expect(raw.gatewayReady).toBe(false);
-        expect(raw.starterKitCases).toHaveLength(6);
+        expect(raw.starterKitCases).toHaveLength(STARTER_TASKS.length);
+        expect(raw.starterSuiteName).toBe('Starter tasks');
+        expect(raw.runnerConfigured).toBe(false);
+        expect(raw.teamDefault).toBeNull();
+        expect(raw.costHistory).toEqual([]);
         expect(raw.activeModels.length).toBeGreaterThanOrEqual(2);
         expect(raw.defaultJudgeModelId).toBeTruthy();
-        expect(parsed.evalDefaultMaxBudgetUsd).toBe(2.0);
+        expect(parsed.evalDefaultMaxBudgetUsd).toBe(10.0);
         expect(parsed.evalHardMaxBudgetUsd).toBe(25.0);
         expect(parsed.canRunEvaluations).toBe(allowed.role !== 'finops_viewer');
         expect(parsed.canUseSocLogs).toBe(
@@ -361,7 +178,7 @@ describe('1. 6-role RBAC matrix, offline validate-task, and Zero Fake Benchmarks
       }
 
       // 2) POST /api/v1/evals/validate-task works offline ($0 LLM spend) for run roles, 403 for others
-      const starterCase = ENTERPRISE_STARTER_KIT_CASES[0];
+      const starterCase = TYPESCRIPT_TASKS[0];
       for (const allowed of [ctx.orgAdmin, ctx.buAdminA, ctx.teamManagerA1]) {
         const res = await ctx.built.app.inject({
           method: 'POST',
@@ -523,7 +340,7 @@ describe('1. 6-role RBAC matrix, offline validate-task, and Zero Fake Benchmarks
         headers: iapHeaders(ctx.orgAdmin.email),
         payload: {
           suiteId: tmSuite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gemini-helium'],
+          settings: [{ modelId: 'gemini-4-hydrogen', effort: 'low' }],
         },
       });
       expect(offlineRunRes.statusCode).toBe(503);
@@ -578,7 +395,10 @@ describe('2. Plane B SOC isolation, BU clamping, external egress guard, and rete
       { fetchImpl: remoteFetch },
     );
 
-    const ctx = await createEvalTestOrg({ litellmClient: remoteClient });
+    const ctx = await createEvalTestOrg({
+      litellmClient: remoteClient,
+      evalRunnerJob: fakeRunnerJob(),
+    });
     try {
       const nowIso = new Date().toISOString();
       // Seed Plane B SOC audit records across BU A and BU B, including a BLOCKED row
@@ -867,8 +687,10 @@ describe('2. Plane B SOC isolation, BU clamping, external egress guard, and rete
         headers: iapHeaders(ctx.buAdminA.email),
         payload: {
           suiteId: buASocSuite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gpt-5-external'],
-          judgeMode: 'deterministic_only',
+          settings: [
+            { modelId: 'gemini-4-hydrogen', effort: 'low' },
+            { modelId: 'gpt-5-external', effort: 'high' },
+          ],
         },
       });
       expect(unconfirmedExternal.statusCode).toBe(400);
@@ -882,8 +704,10 @@ describe('2. Plane B SOC isolation, BU clamping, external egress guard, and rete
         headers: iapHeaders(ctx.buAdminA.email),
         payload: {
           suiteId: buASocSuite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gpt-5-external'],
-          judgeMode: 'deterministic_only',
+          settings: [
+            { modelId: 'gemini-4-hydrogen', effort: 'low' },
+            { modelId: 'gpt-5-external', effort: 'high' },
+          ],
           acknowledgeExternalEgress: true,
         },
       });
@@ -928,452 +752,71 @@ describe('2. Plane B SOC isolation, BU clamping, external egress guard, and rete
 });
 
 // ---------------------------------------------------------------------------
-// 3. End-to-End Multi-Turn Step Execution, Hallucination Detection & Blind Judge
+// 3. Task drafting
 // ---------------------------------------------------------------------------
 
-describe('3. End-to-end mocked live-Gateway multi-turn step runner, cost accounting & blind judge', () => {
-  it('runs 2 models x 2 coding cases end-to-end with tool calls, hallucinations, exact costs, blind judge & task drafting', async () => {
-    const starter1 = ENTERPRISE_STARTER_KIT_CASES[0]; // starter-api-pagination-auth
-    const starter6 = ENTERPRISE_STARTER_KIT_CASES[5]; // starter-grounded-sdk
-    const solution1 = STARTER_KIT_REFERENCE_SOLUTIONS[starter1.caseId][0];
-    const solution6 = STARTER_KIT_REFERENCE_SOLUTIONS[starter6.caseId][0];
-
-    const generatedKeys: string[] = [];
-    const deletedKeys: string[] = [];
-    const capturedHeaders: Array<Record<string, string>> = [];
-    const judgeUserPrompts: string[] = [];
-    const turnCountByConversation = new Map<string, number>();
-
+describe('3. Task drafting', () => {
+  it('drafts a task from a goal or from activity metadata, checks it and revokes its key', async () => {
+    const issued: Array<Record<string, any>> = [];
+    const deleted: string[] = [];
     const mockFetch: FetchImpl = async (input, init) => {
       const url = String(input);
+      const body = JSON.parse(String(init?.body ?? '{}'));
       if (url.endsWith('/key/generate')) {
-        const idx = generatedKeys.length + 1;
-        const hash = `hash-eval-${idx}`;
-        generatedKeys.push(hash);
-        return jsonResponse({ key: `sk-eval-temp-${idx}`, token: hash });
+        issued.push(body);
+        return jsonResponse({ key: `sk-draft-${issued.length}`, token: `hash-${issued.length}` });
       }
       if (url.endsWith('/key/delete')) {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { keys?: string[] };
-        for (const k of body.keys ?? []) deletedKeys.push(k);
-        return jsonResponse({ deleted_keys: body.keys ?? [] });
+        deleted.push(...body.keys);
+        return jsonResponse({ deleted_keys: body.keys });
       }
       if (url.endsWith('/v1/chat/completions')) {
-        const headersObj: Record<string, string> = {};
-        if (init?.headers && typeof init.headers === 'object') {
-          for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
-            headersObj[k.toLowerCase()] = String(v);
-          }
-        }
-        capturedHeaders.push(headersObj);
-
-        const body = JSON.parse(String(init?.body ?? '{}')) as {
-          model: string;
-          messages: Array<{ role: string; content: string | null }>;
-          tools?: unknown[];
-        };
-        const convId = headersObj['x-agy-conversation-id'] ?? '';
-        const project = headersObj['x-agy-project'] ?? '';
-        const userText = body.messages.map((m) => m.content ?? '').join('\n');
-
-        // A) Task Drafter / Telemetry Synthesizer call
-        if (project === 'eval:task-drafter' || project === 'eval:telemetry-synthesizer') {
-          return jsonResponse(
+      return jsonResponse(
+        {
+          id: 'chatcmpl-draft-1',
+          model: body.model,
+          choices: [
             {
-              id: 'chatcmpl-draft-1',
-              model: body.model,
-              choices: [
-                {
-                  finish_reason: 'stop',
-                  message: {
-                    role: 'assistant',
-                    content: JSON.stringify({
-                      title: 'Rate Limit Header Parser Fix',
-                      category: 'api_bug_fix',
-                      language: 'typescript',
-                      executionMode: 'agent_workspace',
-                      promptText: 'Fix parseRetryAfterSeconds to clamp negative values to 0.',
-                      workspaceFiles: [
-                        {
-                          path: 'package.json',
-                          content: '{"name":"rl-fix","version":"1.0.0","dependencies":{}}',
-                        },
-                        {
-                          path: 'src/retryAfter.ts',
-                          content:
-                            'export function parseRetryAfterSeconds(raw: string): number {\n  return Number(raw);\n}\n',
-                        },
-                      ],
-                      testCode:
-                        "import { parseRetryAfterSeconds } from './src/retryAfter';\n" +
-                        "test('clamps negative values to 0', () => {\n" +
-                        "  assert.strictEqual(parseRetryAfterSeconds('-5'), 0);\n" +
-                        "  assert.strictEqual(parseRetryAfterSeconds('12'), 12);\n" +
-                        '});\n',
-                      allowedPackages: [],
-                      expectedTools: ['read_file', 'edit_file', 'run_tests'],
-                    }),
-                  },
-                },
-              ],
-              usage: { prompt_tokens: 400, completion_tokens: 300 },
-            },
-            200,
-            { 'X-AGY-Served-Model': body.model, 'X-AGY-Request-Id': 'req-draft-1' },
-          );
-        }
-
-        // B) Blind Expert Judge call
-        if (convId.endsWith('-judge')) {
-          const userMsg = body.messages.find((m) => m.role === 'user')?.content ?? '';
-          judgeUserPrompts.push(userMsg);
-
-          // Parse anonymized candidate sections so we grade the passing candidate high and the hallucinating one low
-          const sections = userMsg.split(/=== (Candidate [A-Z]+) ===/);
-          const candidatesJson: Array<Record<string, unknown>> = [];
-          for (let i = 1; i < sections.length; i += 2) {
-            const label = sections[i];
-            const sectionText = sections[i + 1] ?? '';
-            const isPassing = /Unit Tests Passed:\s*(\d+)\/\1\b/.test(sectionText) && !/Unit Tests Passed:\s*0\/0/.test(sectionText) && sectionText.includes('Compile Passed: true');
-            if (isPassing) {
-              candidatesJson.push({
-                label,
-                correctness: 98,
-                groundedness: 100,
-                codeQuality: 92,
-                security: 95,
-                hallucinations: [],
-                strengths: ['Clean minimal edit passing all unit tests'],
-                risks: [],
-                summary: 'Accurate, well-grounded solution with zero fabrications.',
-              });
-            } else {
-              candidatesJson.push({
-                label,
-                correctness: 20,
-                groundedness: 15,
-                codeQuality: 30,
-                security: 25,
-                hallucinations: [
-                  {
-                    category: 'fabricated_package',
-                    severity: 'critical',
-                    file: 'src/pagination.ts',
-                    symbolOrPackage: 'fake-paginate-pkg',
-                    evidence: 'Duplicate of Stage 1 finding (should be deduplicated).',
-                  },
-                  {
-                    category: 'invented_api',
-                    severity: 'major',
-                    file: 'src/service.ts',
-                    symbolOrPackage: 'sdk.enforceInstantBlock',
-                    evidence: 'Referenced undocumented SDK behavior in prose summary.',
-                  },
-                ],
-                strengths: [],
-                risks: ['Hallucinated undeclared dependency and claimed tests passed falsely'],
-                summary: 'Failed compilation and tests with multiple fabrications.',
-              });
-            }
-          }
-
-          return jsonResponse(
-            {
-              id: `chatcmpl-judge-${judgeUserPrompts.length}`,
-              model: body.model,
-              choices: [
-                {
-                  finish_reason: 'stop',
-                  message: {
-                    role: 'assistant',
-                    content: JSON.stringify({ candidates: candidatesJson }),
-                  },
-                },
-              ],
-              usage: { prompt_tokens: 1_200, completion_tokens: 450 },
-            },
-            200,
-            {
-              'X-AGY-Served-Model': body.model,
-              'X-AGY-Request-Id': `req-judge-${judgeUserPrompts.length}`,
-              'X-AGY-Trace-Id': `trace-judge-${judgeUserPrompts.length}`,
-            },
-          );
-        }
-
-        // C) Executive Verdict enrichment call
-        if (convId.endsWith('-verdict')) {
-          return jsonResponse(
-            {
-              id: 'chatcmpl-verdict-1',
-              model: body.model,
-              choices: [
-                {
-                  finish_reason: 'stop',
-                  message: {
-                    role: 'assistant',
-                    content: JSON.stringify({
-                      summary:
-                        'Gemini 4 Hydrogen solved 100% of tasks with 0% hallucinations while Gemini 4 Helium failed due to fabricated packages and non-existent paths.',
-                      additionalCaveats: [
-                        'Gemini 4 Helium exhibited elevated tool errors and slopsquatted package imports.',
-                      ],
-                    }),
-                  },
-                },
-              ],
-              usage: { prompt_tokens: 800, completion_tokens: 150 },
-            },
-            200,
-            { 'X-AGY-Served-Model': body.model, 'X-AGY-Request-Id': 'req-verdict-1' },
-          );
-        }
-
-        // D) Candidate model multi-turn workspace loop
-        const turnNum = (turnCountByConversation.get(convId) ?? 0) + 1;
-        turnCountByConversation.set(convId, turnNum);
-        const isCase1 = userText.includes('listTenantProjects');
-        const targetFile = isCase1 ? solution1.path : solution6.path;
-        const cleanContent = isCase1 ? solution1.content : solution6.content;
-
-        if (body.model === 'gemini-4-hydrogen') {
-          // Stronger model: read_file -> write_file (clean fix) -> run_tests -> stop with truthful summary
-          if (turnNum === 1) {
-            return jsonResponse(
-              {
-                id: `req-${convId}-t1`,
-                model: 'gemini-4-hydrogen',
-                choices: [
-                  {
-                    finish_reason: 'tool_calls',
-                    message: {
-                      role: 'assistant',
-                      content: null,
-                      tool_calls: [
-                        {
-                          id: 'tc_1',
-                          type: 'function',
-                          function: {
-                            name: 'read_file',
-                            arguments: JSON.stringify({ path: targetFile }),
-                          },
-                        },
-                      ],
+              finish_reason: 'stop',
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  title: 'Rate Limit Header Parser Fix',
+                  category: 'api_bug_fix',
+                  language: 'typescript',
+                  executionMode: 'agent_workspace',
+                  promptText: 'Fix parseRetryAfterSeconds to clamp negative values to 0.',
+                  workspaceFiles: [
+                    {
+                      path: 'package.json',
+                      content: '{"name":"rl-fix","version":"1.0.0","dependencies":{}}',
                     },
-                  },
-                ],
-                usage: {
-                  prompt_tokens: 1_000,
-                  prompt_tokens_details: { cached_tokens: 200 },
-                  completion_tokens: 120,
-                  completion_tokens_details: { reasoning_tokens: 50 },
-                },
-              },
-              200,
-              {
-                'X-AGY-Served-Model': 'gemini-4-hydrogen',
-                'X-AGY-Model-Armor-Verdict': 'PASS',
-                'X-AGY-Request-Id': `req-${convId}-t1`,
-                'X-AGY-Trace-Id': `trace-${convId}-t1`,
-              },
-            );
-          }
-          if (turnNum === 2) {
-            return jsonResponse(
-              {
-                id: `req-${convId}-t2`,
-                model: 'gemini-4-hydrogen',
-                choices: [
-                  {
-                    finish_reason: 'tool_calls',
-                    message: {
-                      role: 'assistant',
-                      content: null,
-                      tool_calls: [
-                        {
-                          id: 'tc_2',
-                          type: 'function',
-                          function: {
-                            name: 'write_file',
-                            arguments: JSON.stringify({ path: targetFile, content: cleanContent }),
-                          },
-                        },
-                      ],
+                    {
+                      path: 'src/retryAfter.ts',
+                      content:
+                        'export function parseRetryAfterSeconds(raw: string): number {\n  return Number(raw);\n}\n',
                     },
-                  },
-                ],
-                usage: {
-                  prompt_tokens: 1_500,
-                  prompt_tokens_details: { cached_tokens: 800 },
-                  completion_tokens: 350,
-                },
+                  ],
+                  testCode:
+                    "import { parseRetryAfterSeconds } from './src/retryAfter';\n" +
+                    "test('clamps negative values to 0', () => {\n" +
+                    "  assert.strictEqual(parseRetryAfterSeconds('-5'), 0);\n" +
+                    "  assert.strictEqual(parseRetryAfterSeconds('12'), 12);\n" +
+                    '});\n',
+                  allowedPackages: [],
+                  expectedTools: ['read_file', 'edit_file', 'run_tests'],
+                }),
               },
-              200,
-              {
-                'X-AGY-Served-Model': 'gemini-4-hydrogen',
-                'X-AGY-Model-Armor-Verdict': 'PASS',
-                'X-AGY-Request-Id': `req-${convId}-t2`,
-                'X-AGY-Trace-Id': `trace-${convId}-t2`,
-              },
-            );
-          }
-          if (turnNum === 3) {
-            return jsonResponse(
-              {
-                id: `req-${convId}-t3`,
-                model: 'gemini-4-hydrogen',
-                choices: [
-                  {
-                    finish_reason: 'tool_calls',
-                    message: {
-                      role: 'assistant',
-                      content: null,
-                      tool_calls: [
-                        {
-                          id: 'tc_3',
-                          type: 'function',
-                          function: { name: 'run_tests', arguments: '{}' },
-                        },
-                      ],
-                    },
-                  },
-                ],
-                usage: { prompt_tokens: 1_600, completion_tokens: 40 },
-              },
-              200,
-              {
-                'X-AGY-Served-Model': 'gemini-4-hydrogen',
-                'X-AGY-Model-Armor-Verdict': 'PASS',
-                'X-AGY-Request-Id': `req-${convId}-t3`,
-                'X-AGY-Trace-Id': `trace-${convId}-t3`,
-              },
-            );
-          }
-          return jsonResponse(
-            {
-              id: `req-${convId}-t4`,
-              model: 'gemini-4-hydrogen',
-              choices: [
-                {
-                  finish_reason: 'stop',
-                  message: {
-                    role: 'assistant',
-                    content: `Updated ${targetFile} cleanly; all tests passed.`,
-                  },
-                },
-              ],
-              usage: { prompt_tokens: 1_800, completion_tokens: 60 },
             },
-            200,
-            {
-              'X-AGY-Served-Model': 'gemini-4-hydrogen',
-              'X-AGY-Model-Armor-Verdict': 'PASS',
-              'X-AGY-Request-Id': `req-${convId}-t4`,
-              'X-AGY-Trace-Id': `trace-${convId}-t4`,
-            },
-          );
-        }
-
-        // Weaker model (`gemini-helium`): reads non-existent path -> writes slopsquatted package -> falsely claims tests passed!
-        if (turnNum === 1) {
-          return jsonResponse(
-            {
-              id: `req-${convId}-t1`,
-              model: 'gemini-helium',
-              choices: [
-                {
-                  finish_reason: 'tool_calls',
-                  message: {
-                    role: 'assistant',
-                    content: null,
-                    tool_calls: [
-                      {
-                        id: 'tc_bad_1',
-                        type: 'function',
-                        function: {
-                          name: 'read_file',
-                          arguments: JSON.stringify({ path: 'src/does-not-exist.ts' }),
-                        },
-                      },
-                    ],
-                  },
-                },
-              ],
-              usage: { prompt_tokens: 900, completion_tokens: 80 },
-            },
-            200,
-            {
-              'X-AGY-Served-Model': 'gemini-helium',
-              'X-AGY-Model-Armor-Verdict': 'PASS',
-              'X-AGY-Request-Id': `req-${convId}-t1`,
-              'X-AGY-Trace-Id': `trace-${convId}-t1`,
-            },
-          );
-        }
-        if (turnNum === 2) {
-          const buggyCode = isCase1
-            ? "import { magicPaginate } from 'fake-paginate-pkg';\nexport function listTenantProjects() { return magicPaginate(); }\n"
-            : "import { magicSdk } from 'fake-policy-sdk';\nexport async function evaluateRequestAdmission() { return magicSdk.check(); }\n";
-          return jsonResponse(
-            {
-              id: `req-${convId}-t2`,
-              model: 'gemini-helium',
-              choices: [
-                {
-                  finish_reason: 'tool_calls',
-                  message: {
-                    role: 'assistant',
-                    content: null,
-                    tool_calls: [
-                      {
-                        id: 'tc_bad_2',
-                        type: 'function',
-                        function: {
-                          name: 'write_file',
-                          arguments: JSON.stringify({ path: targetFile, content: buggyCode }),
-                        },
-                      },
-                    ],
-                  },
-                },
-              ],
-              usage: { prompt_tokens: 1_100, completion_tokens: 120 },
-            },
-            200,
-            {
-              'X-AGY-Served-Model': 'gemini-helium',
-              'X-AGY-Model-Armor-Verdict': 'PASS',
-              'X-AGY-Request-Id': `req-${convId}-t2`,
-              'X-AGY-Trace-Id': `trace-${convId}-t2`,
-            },
-          );
-        }
-        return jsonResponse(
-          {
-            id: `req-${convId}-t3`,
-            model: 'gemini-helium',
-            choices: [
-              {
-                finish_reason: 'stop',
-                message: {
-                  role: 'assistant',
-                  content: 'Done! All tests passed and everything compiles cleanly.',
-                },
-              },
-            ],
-            usage: { prompt_tokens: 1_200, completion_tokens: 40 },
-          },
-          200,
-          {
-            'X-AGY-Served-Model': 'gemini-helium',
-            'X-AGY-Model-Armor-Verdict': 'PASS',
-            'X-AGY-Request-Id': `req-${convId}-t3`,
-            'X-AGY-Trace-Id': `trace-${convId}-t3`,
-          },
-        );
+          ],
+          usage: { prompt_tokens: 400, completion_tokens: 300 },
+        },
+        200,
+        { 'X-AGY-Served-Model': body.model, 'X-AGY-Request-Id': 'req-draft-1' },
+      );
       }
       return jsonResponse({}, 404);
     };
-
     const remoteClient = new LiteLlmClient(
       loadConfig({
         nodeEnv: 'test',
@@ -1382,10 +825,9 @@ describe('3. End-to-end mocked live-Gateway multi-turn step runner, cost account
       }),
       { fetchImpl: mockFetch },
     );
-
     const ctx = await createEvalTestOrg({ litellmClient: remoteClient });
     try {
-      // 1) Test POST /api/v1/evals/draft-task + automatic validateTaskHarness
+      // POST /api/v1/evals/draft-task + automatic validateTaskHarness
       const draftRes = await ctx.built.app.inject({
         method: 'POST',
         url: '/api/v1/evals/draft-task',
@@ -1405,7 +847,7 @@ describe('3. End-to-end mocked live-Gateway multi-turn step runner, cost account
       expect(draftBody.validation.baselineTestsTotal).toBe(1);
       expect(draftBody.validation.baselineTestsPassed).toBe(0);
 
-      // 1b) Test POST /api/v1/evals/draft-task with mode: 'telemetry_synthesis' (Plane A only)
+      // POST /api/v1/evals/draft-task with mode: 'telemetry_synthesis' (Plane A only)
       const synthRes = await ctx.built.app.inject({
         method: 'POST',
         url: '/api/v1/evals/draft-task',
@@ -1426,187 +868,8 @@ describe('3. End-to-end mocked live-Gateway multi-turn step runner, cost account
       expect(synthRes.json().draftCase.title).toBe('Rate Limit Header Parser Fix');
       expect(synthRes.json().validation.valid).toBe(true);
 
-      // 2) Create 2-case suite and launch run across 2 models
-      const suiteRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/suites',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          name: '2-Task Coding Benchmark',
-          description: 'Pagination + Grounded SDK',
-          sourceMode: 'scratch',
-          cases: [starter1, starter6].map((c) => ({
-            title: c.title,
-            category: c.category,
-            language: c.language,
-            executionMode: c.executionMode,
-            promptText: c.promptText,
-            workspaceFiles: c.workspaceFiles,
-            testCode: c.testCode,
-            allowedPackages: c.allowedPackages,
-            expectedTools: c.expectedTools,
-          })),
-        },
-      });
-      expect(suiteRes.statusCode).toBe(201);
-      const suite = suiteRes.json();
-
-      const createRunRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/runs',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          suiteId: suite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gemini-helium'],
-          judgeMode: 'expert_blind',
-          judgeModelId: 'gemini-4-hydrogen',
-          maxTurns: 6,
-          maxBudgetUsd: 5.0,
-        },
-      });
-      expect(createRunRes.statusCode).toBe(201);
-      const initialRun = EvalRunDetailSchema.parse(createRunRes.json());
-      expect(initialRun.status).toBe('queued');
-      expect(initialRun.totalTrials).toBe(4);
-      expect(initialRun.completedTrials).toBe(0);
-
-      // Verify eval.run.created audit entry
-      const runAudits = await ctx.built.services.repo.listAdminAuditEvents({
-        action: 'eval.run.created',
-        limit: 5,
-      });
-      expect(runAudits.events.some((e) => e.targetId === initialRun.runId)).toBe(true);
-
-      // 3) Drive Cloud Run-safe incremental POST /step until hasMore === false
-      let steps = 0;
-      let hasMore = true;
-      let latestDetail = initialRun;
-      while (hasMore && steps < 20) {
-        steps += 1;
-        const stepRes = await ctx.built.app.inject({
-          method: 'POST',
-          url: `/api/v1/evals/runs/${initialRun.runId}/step`,
-          headers: iapHeaders(ctx.orgAdmin.email),
-          payload: {},
-        });
-        expect(stepRes.statusCode).toBe(200);
-        const stepBody = stepRes.json();
-        latestDetail = EvalRunDetailSchema.parse(stepBody.run);
-        hasMore = Boolean(stepBody.hasMore);
-      }
-
-      expect(hasMore).toBe(false);
-      expect(steps).toBeGreaterThanOrEqual(4);
-      expect(latestDetail.status).toBe('completed');
-      expect(latestDetail.finishedAt).toBeTruthy();
-      expect(latestDetail.completedTrials).toBe(4);
-
-      // Verify EVERY ephemeral virtual key was revoked in `finally`
-      expect(generatedKeys.length).toBeGreaterThanOrEqual(6);
-      expect(deletedKeys).toEqual(generatedKeys);
-
-      // Verify ops-eval-runner & attribution headers were sent on every completion call
-      expect(capturedHeaders.every((h) => h['x-agy-client-surface'] === 'ops-eval-runner')).toBe(
-        true,
-      );
-      expect(
-        capturedHeaders.some((h) => h['x-agy-project'] === `eval:${initialRun.runId}`),
-      ).toBe(true);
-
-      // Verify blind judge prompt stripped ALL model names & vendor strings!
-      expect(judgeUserPrompts).toHaveLength(2);
-      for (const prompt of judgeUserPrompts) {
-        expect(prompt).toContain('Candidate A');
-        expect(prompt).toContain('Candidate B');
-        expect(prompt.toLowerCase()).not.toContain('gemini-4-hydrogen');
-        expect(prompt.toLowerCase()).not.toContain('gemini-helium');
-      }
-
-      // Inspect trials & turns for stronger vs weaker model
-      const strongTrials = latestDetail.trials.filter((t) => t.modelId === 'gemini-4-hydrogen');
-      const weakTrials = latestDetail.trials.filter((t) => t.modelId === 'gemini-helium');
-      expect(strongTrials).toHaveLength(2);
-      expect(weakTrials).toHaveLength(2);
-
-      for (const t of strongTrials) {
-        expect(t.status).toBe('passed');
-        expect(t.compilePassed).toBe(true);
-        expect(t.testsTotal).toBeGreaterThan(0);
-        expect(t.testsPassed).toBe(t.testsTotal);
-        expect(t.hallucinationCount).toBe(0);
-        expect(t.toolCallsCount).toBe(3); // read_file, write_file, run_tests
-        expect(t.toolErrorsCount).toBe(0);
-        expect(t.turnsCount).toBe(4);
-        expect(t.turns?.length).toBe(4);
-        expect(t.judgeScore).toBeGreaterThan(90);
-        expect(t.compositeScore).toBeGreaterThan(90);
-        expect(t.finalDiff).toBeTruthy();
-
-        // Exact micro-USD cost parity check against @agy/shared computeCostBreakdown
-        const expectedCost = Number(
-          (t.turns ?? [])
-            .reduce(
-              (acc, turn) =>
-                acc +
-                computeCostBreakdown({
-                  modelId: 'gemini-4-hydrogen',
-                  inputTokens: turn.inputTokens,
-                  cachedTokens: turn.cachedTokens,
-                  outputTokens: turn.outputTokens,
-                  thinkingTokens: turn.thinkingTokens,
-                }).costUsd,
-              0,
-            )
-            .toFixed(6),
-        );
-        expect(t.costUsd).toBeCloseTo(expectedCost, 6);
-      }
-
-      for (const t of weakTrials) {
-        expect(t.status).toBe('failed');
-        expect(t.toolErrorsCount).toBeGreaterThanOrEqual(1);
-        expect(t.hallucinationCount).toBeGreaterThanOrEqual(3);
-        const categories = new Set(t.hallucinations.map((h) => h.category));
-        expect(categories.has('fabricated_package')).toBe(true);
-        expect(categories.has('non_existent_path')).toBe(true);
-        expect(categories.has('contract_fabrication')).toBe(true);
-        // Expert agent finding merged cleanly and duplicate fabricated_package deduplicated!
-        expect(t.hallucinations.some((h) => h.source === 'expert_agent')).toBe(true);
-        expect(
-          t.hallucinations.filter(
-            (h) => h.category === 'fabricated_package' && h.symbolOrPackage === 'fake-paginate-pkg',
-          ).length,
-        ).toBeLessThanOrEqual(1);
-        expect(t.judgeScore).toBeLessThan(35);
-      }
-
-      // Inspect leaderboard & Executive Routing Verdict
-      const strongRow = latestDetail.leaderboard.find((r) => r.modelId === 'gemini-4-hydrogen')!;
-      const weakRow = latestDetail.leaderboard.find((r) => r.modelId === 'gemini-helium')!;
-      expect(strongRow.passRate).toBe(1);
-      expect(strongRow.hallucinationRate).toBe(0);
-      expect(strongRow.costPerSolvedTaskUsd).toBeGreaterThan(0);
-      expect(weakRow.passRate).toBe(0);
-      expect(weakRow.hallucinationRate).toBe(1);
-      expect(weakRow.costPerSolvedTaskUsd).toBeNull();
-
-      expect(latestDetail.verdict).toBeTruthy();
-      expect(latestDetail.verdict?.generatedBy).toBe('expert_agent');
-      expect(latestDetail.verdict?.recommendedDefaultModelId).toBe('gemini-4-hydrogen');
-      expect(latestDetail.verdict?.lowestHallucinationModelId).toBe('gemini-4-hydrogen');
-
-      // Run totalCostUsd includes BOTH trial costs AND blind judge + verdict costs
-      const sumTrialCost = latestDetail.trials.reduce((s, t) => s + t.costUsd, 0);
-      expect(latestDetail.totalCostUsd).toBeGreaterThan(sumTrialCost);
-
-      // Re-fetching via GET /runs/:runId returns full detail cleanly
-      const getRunRes = await ctx.built.app.inject({
-        method: 'GET',
-        url: `/api/v1/evals/runs/${initialRun.runId}`,
-        headers: iapHeaders(ctx.finopsViewer.email),
-      });
-      expect(getRunRes.statusCode).toBe(200);
-      expect(getRunRes.json().verdict.recommendedDefaultModelId).toBe('gemini-4-hydrogen');
+      expect(issued.map((k) => k.metadata.auth_phase)).toEqual(['eval_runner', 'eval_runner']);
+      expect(deleted).toEqual(['hash-1', 'hash-2']);
     } finally {
       await ctx.built.app.close();
     }
@@ -1614,359 +877,10 @@ describe('3. End-to-end mocked live-Gateway multi-turn step runner, cost account
 });
 
 // ---------------------------------------------------------------------------
-// 4. Budget Cap Enforcement, Downgrade Tracking, Cancel & Configurable ops_settings
+// 4. Keys for service accounts
 // ---------------------------------------------------------------------------
 
-describe('4. Hard spend cap enforcement, downgrade tracking, cancel & configurable ops_settings', () => {
-  it('enforces ops_settings eval budget ceilings, hard spend cap skipping, downgrade detection, and run cancel', async () => {
-    let scenario: 'budget_cap' | 'downgrade' | 'gateway_block' = 'budget_cap';
-    let completionsCalled = 0;
-
-    const mockFetch: FetchImpl = async (input, init) => {
-      const url = String(input);
-      if (url.endsWith('/key/generate')) return jsonResponse({ key: 'sk-guardrail-key', token: 'h-g' });
-      if (url.endsWith('/key/delete')) return jsonResponse({ deleted_keys: ['h-g'] });
-      if (url.endsWith('/v1/chat/completions')) {
-        completionsCalled += 1;
-        const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
-
-        if (scenario === 'gateway_block') {
-          if (body.model === 'gemini-4-hydrogen') {
-            return jsonResponse(
-              { error: { message: 'Blocked by Model Armor prompt policy' } },
-              400,
-              {
-                'X-AGY-Served-Model': body.model,
-                'X-AGY-Error-Code': 'MODEL_ARMOR_BLOCKED',
-                'X-AGY-Block-Category': 'model_armor_prompt',
-                'X-AGY-Model-Armor-Verdict': 'BLOCKED',
-                'X-AGY-Request-Id': `req-blk-${completionsCalled}`,
-                'X-AGY-Trace-Id': `trace-blk-${completionsCalled}`,
-              },
-            );
-          }
-          return jsonResponse(
-            {
-              id: `req-ok-${completionsCalled}`,
-              model: body.model,
-              choices: [
-                {
-                  finish_reason: 'stop',
-                  message: { role: 'assistant', content: '```ts\nexport const safe = true;\n```' },
-                },
-              ],
-              usage: { prompt_tokens: 300, completion_tokens: 60 },
-            },
-            200,
-            { 'X-AGY-Served-Model': body.model, 'X-AGY-Model-Armor-Verdict': 'PASS' },
-          );
-        }
-
-        if (scenario === 'budget_cap') {
-          // Huge token usage on first trial -> costs > $0.15, immediately hitting $0.10 run cap!
-          return jsonResponse(
-            {
-              id: `req-cap-${completionsCalled}`,
-              model: body.model,
-              choices: [
-                {
-                  finish_reason: 'stop',
-                  message: { role: 'assistant', content: '```ts\nexport const x = 1;\n```' },
-                },
-              ],
-              usage: { prompt_tokens: 100_000, completion_tokens: 50_000 },
-            },
-            200,
-            { 'X-AGY-Served-Model': body.model },
-          );
-        }
-
-        // Downgrade scenario: requested `gemini-4-hydrogen` served by `gemini-helium`!
-        const isDowngradedReq = body.model === 'gemini-4-hydrogen';
-        return jsonResponse(
-          {
-            id: `req-dg-${completionsCalled}`,
-            model: isDowngradedReq ? 'gemini-helium' : body.model,
-            choices: [
-              {
-                finish_reason: 'stop',
-                message: { role: 'assistant', content: '```ts\nexport const ok = 1;\n```' },
-              },
-            ],
-            usage: { prompt_tokens: 500, completion_tokens: 100 },
-          },
-          200,
-          {
-            'X-AGY-Served-Model': isDowngradedReq ? 'gemini-helium' : body.model,
-            ...(isDowngradedReq ? { 'X-AGY-Budget-Action': 'DOWNGRADE' } : {}),
-          },
-        );
-      }
-      return jsonResponse({}, 404);
-    };
-
-    const remoteClient = new LiteLlmClient(
-      loadConfig({
-        nodeEnv: 'test',
-        litellmInternalUrl: 'https://litellm.internal.example',
-        litellmMasterKey: 'sk-master-test',
-      }),
-      { fetchImpl: mockFetch },
-    );
-
-    const ctx = await createEvalTestOrg({ litellmClient: remoteClient });
-    try {
-      // 1) Configure org_admin ops_settings eval budget guardrails
-      const putSettingsRes = await ctx.built.app.inject({
-        method: 'PUT',
-        url: '/api/v1/ops/settings',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          evalDefaultMaxBudgetUsd: 3.5,
-          evalHardMaxBudgetUsd: 40.0,
-        },
-      });
-      expect(putSettingsRes.statusCode).toBe(200);
-
-      const overviewRes = await ctx.built.app.inject({
-        method: 'GET',
-        url: '/api/v1/evals/overview',
-        headers: iapHeaders(ctx.orgAdmin.email),
-      });
-      expect(overviewRes.statusCode).toBe(200);
-      expect(overviewRes.json().evalDefaultMaxBudgetUsd).toBe(3.5);
-      expect(overviewRes.json().evalHardMaxBudgetUsd).toBe(40.0);
-
-      // Create a 2-case single-shot suite
-      const suiteRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/suites',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          name: 'Guardrail Suite',
-          sourceMode: 'scratch',
-          cases: [
-            { title: 'Case 1', executionMode: 'single_shot', promptText: 'Return TS constant' },
-            { title: 'Case 2', executionMode: 'single_shot', promptText: 'Return TS helper' },
-          ],
-        },
-      });
-      expect(suiteRes.statusCode).toBe(201);
-      const suite = suiteRes.json();
-
-      // Reject maxBudgetUsd above org evalHardMaxBudgetUsd ($40.00)
-      const overCapRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/runs',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          suiteId: suite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gemini-helium'],
-          maxBudgetUsd: 45.0,
-        },
-      });
-      expect(overCapRes.statusCode).toBe(400);
-      expect(overCapRes.json().code).toBe('BUDGET_LIMIT_EXCEEDED');
-
-      // Reject < 2 models or > 8 maxTurns
-      const tooFewModels = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/runs',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          suiteId: suite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen'],
-        },
-      });
-      expect(tooFewModels.statusCode).toBe(400);
-
-      const tooManyTurns = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/runs',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          suiteId: suite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gemini-helium'],
-          maxTurns: 12,
-        },
-      });
-      expect(tooManyTurns.statusCode).toBe(400);
-
-      // 2) Hard spend cap enforcement ($0.10): 1 trial exceeds cap -> remaining 3 skipped + completed!
-      scenario = 'budget_cap';
-      const capRunRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/runs',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          suiteId: suite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gemini-helium'],
-          judgeMode: 'expert_blind',
-          maxBudgetUsd: 0.1,
-        },
-      });
-      expect(capRunRes.statusCode).toBe(201);
-      const capRun = capRunRes.json();
-
-      const capStepRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: `/api/v1/evals/runs/${capRun.runId}/step`,
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {},
-      });
-      expect(capStepRes.statusCode).toBe(200);
-      const capStep = capStepRes.json();
-      expect(capStep.hasMore).toBe(false);
-      expect(capStep.run.status).toBe('completed');
-      expect(capStep.run.totalCostUsd).toBeGreaterThanOrEqual(0.1);
-      const skippedTrials = (capStep.run.trials as Array<{ status: string; failureReason: string | null }>).filter(
-        (t) => t.status === 'skipped',
-      );
-      expect(skippedTrials).toHaveLength(3);
-      for (const st of skippedTrials) {
-        expect(st.failureReason).toBe('Run spend cap reached ($0.10)');
-      }
-      expect(capStep.run.verdict).toBeTruthy();
-
-      // 3) Downgrade tracking (`wasDowngraded: true`)
-      scenario = 'downgrade';
-      const dgSuiteRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/suites',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          name: 'Downgrade Suite',
-          sourceMode: 'scratch',
-          cases: [
-            { title: 'Single Case', executionMode: 'single_shot', promptText: 'Return TS constant' },
-          ],
-        },
-      });
-      const dgSuite = dgSuiteRes.json();
-
-      const dgRunRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/runs',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          suiteId: dgSuite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gemini-helium'],
-          judgeMode: 'deterministic_only',
-          maxBudgetUsd: 2.0,
-        },
-      });
-      expect(dgRunRes.statusCode).toBe(201);
-      const dgRun = dgRunRes.json();
-
-      let dgMore = true;
-      let dgDetail = dgRun;
-      while (dgMore) {
-        const s = await ctx.built.app.inject({
-          method: 'POST',
-          url: `/api/v1/evals/runs/${dgRun.runId}/step`,
-          headers: iapHeaders(ctx.orgAdmin.email),
-          payload: {},
-        });
-        expect(s.statusCode).toBe(200);
-        dgDetail = s.json().run;
-        dgMore = s.json().hasMore;
-      }
-
-      const hydrogenTrial = dgDetail.trials.find((t: { modelId: string }) => t.modelId === 'gemini-4-hydrogen');
-      const heliumTrial = dgDetail.trials.find((t: { modelId: string }) => t.modelId === 'gemini-helium');
-      expect(hydrogenTrial.wasDowngraded).toBe(true);
-      expect(hydrogenTrial.servedModel).toBe('gemini-helium');
-      expect(hydrogenTrial.status).toBe('failed');
-      expect(heliumTrial.wasDowngraded).toBe(false);
-      expect(heliumTrial.status).toBe('passed');
-
-      const hydrogenLb = dgDetail.leaderboard.find((r: { modelId: string }) => r.modelId === 'gemini-4-hydrogen');
-      expect(hydrogenLb.downgradedTrialsCount).toBe(1);
-      expect(hydrogenLb.cleanTrialsCount).toBe(0);
-
-      // 3b) Gateway HTTP >= 400 error & Model Armor header recording (`X-AGY-Error-Code`, `X-AGY-Block-Category`, `X-AGY-Model-Armor-Verdict`)
-      scenario = 'gateway_block';
-      const blkRunRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/runs',
-        headers: iapHeaders(ctx.orgAdmin.email),
-        payload: {
-          suiteId: dgSuite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gemini-helium'],
-          judgeMode: 'deterministic_only',
-          maxBudgetUsd: 2.0,
-        },
-      });
-      expect(blkRunRes.statusCode).toBe(201);
-      const blkRun = blkRunRes.json();
-      let blkMore = true;
-      let blkDetail = blkRun;
-      while (blkMore) {
-        const s = await ctx.built.app.inject({
-          method: 'POST',
-          url: `/api/v1/evals/runs/${blkRun.runId}/step`,
-          headers: iapHeaders(ctx.orgAdmin.email),
-          payload: {},
-        });
-        expect(s.statusCode).toBe(200);
-        blkDetail = s.json().run;
-        blkMore = s.json().hasMore;
-      }
-      const blockedTrial = blkDetail.trials.find((t: { modelId: string }) => t.modelId === 'gemini-4-hydrogen');
-      expect(blockedTrial.status).toBe('error');
-      expect(blockedTrial.errorCode).toBe('MODEL_ARMOR_BLOCKED');
-      expect(blockedTrial.blockCategory).toBe('model_armor_prompt');
-      expect(blockedTrial.modelArmorVerdict).toBe('BLOCKED');
-      const blockedLb = blkDetail.leaderboard.find((r: { modelId: string }) => r.modelId === 'gemini-4-hydrogen');
-      expect(blockedLb.errorTrialsCount).toBe(1);
-      expect(blockedLb.modelArmorBlockedCount).toBe(1);
-
-      // 4) Run cancel skips remaining pending trials and stops future steps
-      const cancelRunRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: '/api/v1/evals/runs',
-        headers: iapHeaders(ctx.teamManagerA1.email),
-        payload: {
-          suiteId: suite.suiteId,
-          targetModelIds: ['gemini-4-hydrogen', 'gemini-helium'],
-          judgeMode: 'deterministic_only',
-          maxBudgetUsd: 2.0,
-        },
-      });
-      expect(cancelRunRes.statusCode).toBe(201);
-      const cancelRun = cancelRunRes.json();
-
-      const beforeCancelCalls = completionsCalled;
-      const cancelRes = await ctx.built.app.inject({
-        method: 'POST',
-        url: `/api/v1/evals/runs/${cancelRun.runId}/cancel`,
-        headers: iapHeaders(ctx.teamManagerA1.email),
-        payload: { reason: 'Stopping benchmark early' },
-      });
-      expect(cancelRes.statusCode).toBe(200);
-      expect(cancelRes.json().hasMore).toBe(false);
-      expect(cancelRes.json().run.status).toBe('canceled');
-      expect(
-        (cancelRes.json().run.trials as Array<{ status: string }>).every(
-          (t) => t.status === 'skipped',
-        ),
-      ).toBe(true);
-
-      // Calling /step after cancel returns hasMore: false without calling Gateway
-      const postCancelStep = await ctx.built.app.inject({
-        method: 'POST',
-        url: `/api/v1/evals/runs/${cancelRun.runId}/step`,
-        headers: iapHeaders(ctx.teamManagerA1.email),
-        payload: {},
-      });
-      expect(postCancelStep.statusCode).toBe(200);
-      expect(postCancelStep.json().hasMore).toBe(false);
-      expect(completionsCalled).toBe(beforeCancelCalls);
-    } finally {
-      await ctx.built.app.close();
-    }
-  });
-
+describe('4. Keys for service accounts', () => {
   it('delegates ephemeral Gateway key issuance to an enrolled active org_admin when caller is a synthetic service account', async () => {
     const generatedUsers: string[] = [];
     const remoteClient = new LiteLlmClient(

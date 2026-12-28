@@ -268,7 +268,7 @@ export const POSTGRES_DEEP_DIVE_DIALECT: DeepDiveDialect = {
   percentile: (col, pct) => `PERCENTILE_DISC(${pct / 100}) WITHIN GROUP (ORDER BY ${col})`,
 };
 
-function buildQuery(
+export function buildQuery(
   dialect: DeepDiveDialect,
   write: (addParam: AddParam) => string,
 ): DeepDiveSqlQuery {
@@ -476,7 +476,7 @@ function clampPagination(filter: Pick<DeepDiveFilter, 'page' | 'pageSize'>): {
   return { page, pageSize, offset: (page - 1) * pageSize };
 }
 
-function finopsWhereClauses(
+export function finopsWhereClauses(
   filter: DeepDiveFilter,
   addParam: AddParam,
   alias = '',

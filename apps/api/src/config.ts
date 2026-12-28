@@ -108,6 +108,8 @@ export interface AppConfig {
   bqToolUsageTable: string;
   /** Live BigQuery Plane B CMEK SOC prompt audit table FQN (`project.dataset.table`) */
   bqSocAuditTable: string;
+  /** Cloud Run job that runs evaluations, `projects/../locations/../jobs/..` (`EVAL_RUNNER_JOB`). */
+  evalRunnerJob: string;
   /** Optional GCP Cloud Billing export table FQN (`project.dataset.table`) for real reconciliation */
   bqBillingExportTable: string;
   /** Optional Source 3A: Vertex AI PAYG Request-Response BigQuery logging table (`project.dataset.table`) */
@@ -656,6 +658,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
         return parts.length === 3 ? `${parts[0]}.${parts[1]}.tool_usage_events` : '';
       })(),
     bqSocAuditTable: env.BQ_SOC_AUDIT_TABLE?.trim() ?? '',
+    evalRunnerJob: env.EVAL_RUNNER_JOB?.trim() ?? '',
     bqBillingExportTable: env.BQ_BILLING_EXPORT_TABLE?.trim() ?? '',
     bqAgyVertexDirectTable: env.BQ_AGY_VERTEX_DIRECT_TABLE?.trim() ?? '',
     bqAgyVertexAuditTable: env.BQ_AGY_VERTEX_AUDIT_TABLE?.trim() ?? '',

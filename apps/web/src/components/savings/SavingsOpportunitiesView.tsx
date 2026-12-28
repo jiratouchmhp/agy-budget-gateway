@@ -1,17 +1,16 @@
 import { useMemo, useState } from 'react';
 import {
   describeListPrice,
-  describeModelShare,
   describePriceSpread,
   type FinOpsEfficiencyResponse,
   type FinOpsRecommendation,
   type SeriesResponse,
 } from '@agy/shared';
-import { DollarSign, Sparkles, Target, TrendingDown } from 'lucide-react';
+import { DollarSign, Sparkles, TrendingDown } from 'lucide-react';
 import type { ExtendedTokenUsageAnalyticsResponse } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
-import { formatPercent, formatUsdSubtitle } from '../../utils/format';
+import { formatUsdSubtitle } from '../../utils/format';
 import { computeCombinedMonthlySavings } from '../finops/finopsFormat';
 import { KeyList, Loaded } from '../finops/parts';
 import type { Request } from '../finops/useRequest';
@@ -22,8 +21,9 @@ import { Chip } from '../ui/Chip';
 import { CountUp } from '../ui/CountUp';
 import { EmptyArt } from '../ui/EmptyArt';
 import { linkClass } from '../ui/Page';
-import { BubbleChart, DonutChart, StepsChart, formatMoney } from '../viz';
+import { DonutChart, StepsChart, formatMoney } from '../viz';
 import { EfficiencyTrendCard } from './EfficiencyTrendCard';
+import { ModelShiftCard, shiftModels } from './ModelShiftCard';
 import { RecommendationCards, visibleRecommendations } from './RecommendationCards';
 
 const PART_LOOK: Partial<Record<FinOpsRecommendation['category'], { label: string; color: string }>> = {
@@ -153,7 +153,7 @@ function ModelCards({ efficiency }: { efficiency: FinOpsEfficiencyResponse }) {
   const [showAllPrices, setShowAllPrices] = useState(false);
   const models = efficiency.modelEfficiency.filter((m) => m.requestCount > 0);
   const priced = [...models].filter((m) => m.effectiveUsdPer1mTokens > 0).sort((a, b) => b.effectiveUsdPer1mTokens - a.effectiveUsdPer1mTokens);
-  const several = models.length > 1;
+  const several = shiftModels(efficiency).length > 1;
   // Always keep the cheapest compared model visible beside the top expensive models so the finding matches the chart.
   const shownPriced =
     showAllPrices || priced.length <= 6
@@ -162,48 +162,7 @@ function ModelCards({ efficiency }: { efficiency: FinOpsEfficiencyResponse }) {
   return (
     <>
       {several ? (
-        <Card
-          span={6}
-          wide
-          icon={Target}
-          title="Spend vs. request share"
-          finding={describeModelShare(models)}
-          info="Bubble size reflects total spend. Models above the diagonal account for a higher share of spend than request volume."
-          action={
-            <Link to={{ page: 'models' }} className={linkClass}>
-              Models
-            </Link>
-          }
-          testId="model-efficiency-matrix"
-        >
-          <BubbleChart
-            label="Share of requests against share of spend, by model"
-            height={352}
-            xLabel="Share of requests"
-            yLabel="Share of spend"
-            fairLine
-            points={models.map((m) => ({
-              id: m.modelId,
-              label: m.displayName,
-              x: m.requestSharePct,
-              y: m.spendSharePct,
-              size: m.totalUsd,
-              icon: <ModelVendorIcon provider={m.provider} modelId={m.modelId} size={14} />,
-            }))}
-            table={{
-              columns: ['Model', 'Request share', 'Spend share', 'Spend', 'Effective rate / 1M', 'Cache hit', 'Reasoning'],
-              rows: models.map((m) => [
-                m.displayName,
-                formatPercent(m.requestSharePct),
-                formatPercent(m.spendSharePct),
-                formatMoney(m.totalUsd),
-                formatMoney(m.effectiveUsdPer1mTokens),
-                `${Math.round(m.cacheHitRatePct)}%`,
-                `${Math.round(m.thinkingCostSharePct)}%`,
-              ]),
-            }}
-          />
-        </Card>
+        <ModelShiftCard efficiency={efficiency} />
       ) : null}
       {priced.length > 0 ? (
         <Card

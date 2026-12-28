@@ -1,0 +1,6 @@
+tasks/
+test/
+*.md
+*.log
+validate_tasks.mjs
+build_tasks.mjs

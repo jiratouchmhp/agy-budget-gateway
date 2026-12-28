@@ -102,6 +102,7 @@ resource "google_bigquery_table" "inference_usage_events" {
     { name = "project_tag", type = "STRING", mode = "NULLABLE", description = "Project or cost tag sent by the client" },
     { name = "workflow_type", type = "STRING", mode = "NULLABLE", description = "interactive_ide, ci_agent, background_subagent or api" },
     { name = "conversation_id", type = "STRING", mode = "NULLABLE", description = "Agent conversation the call belongs to" },
+    { name = "effort", type = "STRING", mode = "NULLABLE", description = "Thinking effort sent to the model: minimal, low, medium, high, xhigh or max. Empty when the request named none" },
   ])
 }
 

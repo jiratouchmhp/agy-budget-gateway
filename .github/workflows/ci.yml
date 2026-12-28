@@ -81,6 +81,34 @@ jobs:
       - name: Run Loopback Helper tests
         run: python3 -m unittest discover -s client/loopback_helper/tests -v
 
+  eval_runner:
+    name: Evaluation Runner Tests & Tasks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Run evaluation runner unit tests
+        working-directory: eval-runner
+        run: node --test "test/*.test.mjs"
+
+      - name: Validate the evaluation tasks
+        run: node eval-runner/validate_tasks.mjs
+
+      - name: Check that the generated task files are up to date
+        run: |
+          set -euo pipefail
+          node eval-runner/build_tasks.mjs
+          git diff --exit-code -- eval-runner/tasks/index.json
+          node scripts/build-eval-tasks.mjs --check
+
   go_client:
     name: Go agy-connect Client Tests & Cross-Compile
     runs-on: ubuntu-latest
@@ -355,17 +383,20 @@ jobs:
           import pathlib
           import re
 
+          # The evaluation runner starts as root to set up its sandbox. It runs agy and the tests as other users.
           checks = (
-              ("gateway/Dockerfile", pathlib.Path("gateway")),
-              ("apps/api/Dockerfile", pathlib.Path(".")),
+              ("gateway/Dockerfile", pathlib.Path("gateway"), True),
+              ("apps/api/Dockerfile", pathlib.Path("."), True),
+              ("eval-runner/Dockerfile", pathlib.Path("eval-runner"), False),
           )
-          for df_str, ctx_dir in checks:
+          for df_str, ctx_dir, needs_nonroot in checks:
               text = pathlib.Path(df_str).read_text(encoding="utf-8")
               users = re.findall(r"(?m)^\s*USER\s+(\S+)", text)
-              assert users, f"{df_str} must declare a non-root USER"
-              assert users[-1].lower() not in ("root", "0", "0:0"), (
-                  f"{df_str} final USER must be non-root (got {users[-1]})"
-              )
+              if needs_nonroot:
+                  assert users, f"{df_str} must declare a non-root USER"
+                  assert users[-1].lower() not in ("root", "0", "0:0"), (
+                      f"{df_str} final USER must be non-root (got {users[-1]})"
+                  )
               for line in text.splitlines():
                   stripped = line.strip()
                   if not stripped.startswith("COPY ") or "--from=" in stripped:
@@ -374,16 +405,17 @@ jobs:
                   for src in tokens[:-1]:
                       target = ctx_dir / src
                       assert target.exists(), f"{df_str} COPY source missing: {target}"
-              print(f"[OK] Verified non-root USER={users[-1]} and COPY sources in {df_str}")
+              print(f"[OK] Verified USER={users[-1] if users else 'root'} and COPY sources in {df_str}")
           PY
 
-      - name: Run Docker BuildKit lint & syntax checks (Gateway & Control Plane)
+      - name: Run Docker BuildKit lint & syntax checks (Gateway, Control Plane & Evaluation Runner)
         run: |
           set -euo pipefail
           docker buildx version
           docker buildx build --check -f gateway/Dockerfile ./gateway
           docker buildx build --check -f apps/api/Dockerfile .
-          echo "[OK] Both Dockerfiles passed docker buildx build --check"
+          docker buildx build --check -f eval-runner/Dockerfile ./eval-runner
+          echo "[OK] All Dockerfiles passed docker buildx build --check"
 
       - name: Smoke-build LiteLLM Gateway container image
         run: |

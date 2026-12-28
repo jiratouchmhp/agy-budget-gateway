@@ -210,6 +210,8 @@ _ATTRIBUTION_TAG_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._:-]+\Z")
 _CLIENT_VERSION_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._+-]+\Z")
 _PROGRAMMING_LANGUAGE_CHARSET_RE = re.compile(r"^[a-z0-9._+-]+\Z")
 _CLIENT_SURFACE_CHARSET_RE = re.compile(r"^[a-z0-9._-]+\Z")
+# Reports leave these labels out, so each one belongs to a single kind of key.
+UNREPORTED_CLIENT_SURFACES = {"ops-eval-runner": "eval_runner", "ops-model-preflight": "model_preflight"}
 
 
 def _sanitize_attribution_token(
@@ -763,6 +765,9 @@ def _build_otlp_base_row(
         client_surface = _normalize_surface(header_client_surface)
     else:
         client_surface = "antigravity"
+    surface_owner = UNREPORTED_CLIENT_SURFACES.get(client_surface)
+    if surface_owner and auth_method not in (surface_owner, "ops_probe"):
+        client_surface = "api"
     client_version = (
         str(res_attrs.get("service.version") or "").strip()[:64]
         or header_client_version
@@ -2223,6 +2228,9 @@ RELAY_SECRET_HEADER = "X-AGY-Relay-Secret"
 # The relay signs in to the Control Plane with its own credential in `Authorization`, so a caller's
 # bearer token travels in this header instead. The Control Plane checks it like any other token.
 RELAYED_BEARER_HEADER = "X-AGY-Relayed-Bearer"
+# One-run token of the evaluation runner. The Control Plane checks it; the Gateway only passes it on.
+EVAL_RUN_TOKEN_HEADER = "X-AGY-Eval-Run-Token"
+_EVAL_RUN_TOKEN_RE = re.compile(r"\A[A-Za-z0-9_-]{32,128}\Z")
 _BEARER_VALUE_RE = re.compile(r"\A[\x21-\x7e]{1,8192}\Z")
 
 
@@ -3205,6 +3213,37 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
             upstream_path="/api/v1/internal/alerts/ingest",
             relayed_bearer=bearer,
         )
+
+    async def _forward_eval_runner(request: Request, action: str) -> Any:
+        headers = getattr(request, "headers", None) or {}
+        token = next(
+            (
+                str(v).strip()
+                for k, v in headers.items()
+                if str(k).strip().lower() == EVAL_RUN_TOKEN_HEADER.lower()
+            ),
+            "",
+        )
+        if not _EVAL_RUN_TOKEN_RE.match(token):
+            raise HTTPException(status_code=401, detail="An evaluation run token is required.")
+        return await _guarded_forward(
+            request,
+            method="POST",
+            upstream_path=f"/api/v1/evals/runner/{action}",
+            extra_request_headers={EVAL_RUN_TOKEN_HEADER: token},
+        )
+
+    @router.post("/evals/claim")
+    async def relay_eval_claim(request: Request) -> Any:
+        return await _forward_eval_runner(request, "claim")
+
+    @router.post("/evals/heartbeat")
+    async def relay_eval_heartbeat(request: Request) -> Any:
+        return await _forward_eval_runner(request, "heartbeat")
+
+    @router.post("/evals/result")
+    async def relay_eval_result(request: Request) -> Any:
+        return await _forward_eval_runner(request, "result")
 
     return router
 

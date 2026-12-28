@@ -316,6 +316,18 @@ _ATTRIBUTION_TAG_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._:-]+\Z")
 _CLIENT_VERSION_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._+-]+\Z")
 _PROGRAMMING_LANGUAGE_CHARSET_RE = re.compile(r"^[a-z0-9._+-]+\Z")
 
+BQ_EFFORT_RECHECK_SEC = 600.0
+_NO_EFFORT_COLUMN_RE = re.compile(r"no such field\W+effort\b", re.IGNORECASE)
+
+EVAL_AUTH_PHASE = "eval_runner"
+EVAL_CLIENT_SURFACE = "ops-eval-runner"
+PREFLIGHT_AUTH_PHASE = "model_preflight"
+# Reports leave these labels out, so each one belongs to a single kind of key.
+UNREPORTED_CLIENT_SURFACES: Dict[str, str] = {
+    EVAL_CLIENT_SURFACE: EVAL_AUTH_PHASE,
+    "ops-model-preflight": PREFLIGHT_AUTH_PHASE,
+}
+
 SCOPE_DISPLAY_LABELS: Dict[str, str] = {
     "user_daily": "Personal daily budget",
     "user_monthly": "Personal monthly budget",
@@ -1324,6 +1336,51 @@ def _inject_effort_into_payload(
     return False
 
 
+def _resolve_request_effort(data: Any) -> Optional[str]:
+    """Return the reasoning effort this request runs with, or None when it does not set one.
+
+    An explicit level wins, then the model ID suffix. Other providers get a token budget instead of a
+    level (see `AntigravityCompatCallback`), so a budget that equals a level is read back as that level.
+    """
+    if not isinstance(data, Mapping):
+        return None
+    budget = 0
+    for cfg_key in ("generationConfig", "generation_config", "config"):
+        cfg = data.get(cfg_key)
+        if not isinstance(cfg, Mapping):
+            continue
+        thinking_cfg = cfg.get("thinkingConfig") or cfg.get("thinking_config")
+        if not isinstance(thinking_cfg, Mapping):
+            continue
+        level = thinking_cfg.get("thinkingLevel") or thinking_cfg.get("thinking_level")
+        if isinstance(level, str) and level.strip().upper() in THINKING_LEVEL_TO_BUDGET:
+            return level.strip().lower()
+        budget = budget or _safe_int(
+            thinking_cfg.get("thinkingBudget") or thinking_cfg.get("thinking_budget")
+        )
+
+    level = data.get("reasoning_effort")
+    if level is None and isinstance(data.get("reasoning"), Mapping):
+        level = data["reasoning"].get("effort")
+    if isinstance(level, str) and level.strip():
+        cleaned = level.strip()
+        return cleaned.lower() if cleaned.upper() in THINKING_LEVEL_TO_BUDGET else None
+
+    raw_model = data.get("model") or _extract_model_from_proxy_request(dict(data))
+    suffix = _extract_model_effort_suffix(raw_model)[1]
+    if suffix:
+        return suffix
+
+    model = _extract_raw_model_slug(raw_model)
+    if budget > 0 and model and "gemini" not in model:
+        # Max and XHigh share one budget. Claude has Max, the other providers have XHigh.
+        shared = "XHIGH" if "claude" in model else "MAX"
+        for name, tokens in THINKING_LEVEL_TO_BUDGET.items():
+            if tokens == budget and name != shared:
+                return name.lower()
+    return None
+
+
 def _model_lookup_candidates(raw_model: Any) -> List[str]:
     """Return ordered unique Redis `agy:model:<key>` candidates: exact lower first, then effort-stripped."""
     if not raw_model:
@@ -2043,6 +2100,8 @@ def _extract_auth_method(user_api_key_dict: Any) -> str:
         "phase1_portal",
         "phase2_broker",
         "phase2_loopback",
+        EVAL_AUTH_PHASE,
+        PREFLIGHT_AUTH_PHASE,
     ):
         return auth_phase
     api_key = (
@@ -2237,7 +2296,53 @@ def _otel_span(
             raise
 
 
+def _is_eval_key(user_api_key_dict: Any) -> bool:
+    """True for the short-lived keys of the evaluation runner. Decided by the key alone."""
+    return HierarchicalBudgetCallback._extract_auth_phase(user_api_key_dict) == EVAL_AUTH_PHASE
+
+
+def _is_master_key(user_api_key_dict: Any) -> bool:
+    raw = (
+        user_api_key_dict.get("api_key")
+        if isinstance(user_api_key_dict, dict)
+        else getattr(user_api_key_dict, "api_key", None)
+    )
+    api_key = str(raw or "").strip()
+    if not api_key:
+        return False
+    # LiteLLM replaces the master key with this name; older versions pass its hash.
+    if api_key == "litellm_proxy_master_key":
+        return True
+    master_key = (os.getenv("LITELLM_MASTER_KEY") or "").strip()
+    return bool(master_key) and (
+        secrets.compare_digest(api_key.encode("utf-8"), master_key.encode("utf-8"))
+        or secrets.compare_digest(
+            api_key.encode("utf-8"),
+            hashlib.sha256(master_key.encode("utf-8")).hexdigest().encode("utf-8"),
+        )
+    )
+
+
 def _extract_client_surface(data: Any, user_api_key_dict: Any = None) -> str:
+    """Return the client_surface label for reports.
+
+    Reports leave evaluations and model checks out, so only their own keys and the master key may use
+    those labels.
+    """
+    if _is_eval_key(user_api_key_dict):
+        return EVAL_CLIENT_SURFACE
+    surface = _claimed_client_surface(data, user_api_key_dict)
+    owner = UNREPORTED_CLIENT_SURFACES.get(surface)
+    if (
+        owner
+        and HierarchicalBudgetCallback._extract_auth_phase(user_api_key_dict) != owner
+        and not _is_master_key(user_api_key_dict)
+    ):
+        return "api"
+    return surface
+
+
+def _claimed_client_surface(data: Any, user_api_key_dict: Any = None) -> str:
     """Derive a clean FinOps client_surface label from headers, auth metadata, or User-Agent."""
     lower_headers = _collect_request_headers(data)
     explicit = lower_headers.get("x-agy-client-surface", "").strip().lower()
@@ -3999,7 +4104,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             started_ms = int(ctx.get("started_at_ms") or int(time.time() * 1000))
             latency_ms = max(int(time.time() * 1000) - started_ms, 0)
             auth_method = str(ctx.get("auth_method") or _extract_auth_method(user_api_key_dict))
-            client_surface = str(ctx.get("client_surface") or _extract_client_surface(data))
+            client_surface = str(
+                ctx.get("client_surface") or _extract_client_surface(data, user_api_key_dict)
+            )
             budget_check_ms = ctx.get("budget_check_ms")
             ttft_ms = ctx.get("ttft_ms")
             already_emitted = bool(ctx.get("_finops_emitted"))
@@ -4073,7 +4180,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             served_model = requested_model
             latency_ms = model_armor_ms or 0
             auth_method = _extract_auth_method(user_api_key_dict)
-            client_surface = _extract_client_surface(data) or "antigravity"
+            client_surface = _extract_client_surface(data, user_api_key_dict)
             budget_check_ms = None
             ttft_ms = None
 
@@ -4101,6 +4208,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             workflow_type = fallback_attr["workflow_type"]
             conversation_id = fallback_attr["conversation_id"]
 
+        effort = ctx.get("effort") if ctx else _resolve_request_effort(data)
         in_logged, cache_logged, out_logged, think_logged = actual_tokens
         cost_usd_logged = actual_micro_usd / MICRO_USD
 
@@ -4161,6 +4269,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 project_tag=project_tag,
                 workflow_type=workflow_type,
                 conversation_id=conversation_id,
+                effort=effort,
             ),
             label="BigQuery FinOps insert on Model Armor 503",
             client=budget_cb._bq_client or "local_relay",
@@ -4349,7 +4458,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         client_surface = (
             str(ctx.get("client_surface") or "")
             if isinstance(ctx, dict) and ctx
-            else _extract_client_surface(data)
+            else _extract_client_surface(data, user_api_key_dict)
         ) or "antigravity"
         fallback_attr = _extract_attribution_headers(
             data, client_surface=client_surface, user_api_key_dict=user_api_key_dict
@@ -4384,6 +4493,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             client_version = _extract_client_version(data)
             programming_language = _extract_programming_language(data)
 
+        effort = ctx.get("effort") if ctx else _resolve_request_effort(data)
         in_logged, cache_logged, out_logged, think_logged = actual_tokens
         cost_usd_logged = actual_micro_usd / MICRO_USD
 
@@ -4450,6 +4560,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 ),
                 label="BigQuery FinOps insert on Model Armor BLOCK",
                 client=budget_cb._bq_client or "local_relay",
@@ -6422,6 +6533,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._portal_url = (os.getenv("CONTROL_PLANE_PORTAL_URL") or "").strip()
         self._alerts_topic = os.getenv("BUDGET_ALERTS_TOPIC", "")
         self._bq_finops_table = os.getenv("BQ_FINOPS_TABLE", "")
+        self._bq_effort_missing_until = 0.0
+        self._bq_effort_missing_logged = False
         self._bq_soc_table = os.getenv("BQ_SOC_AUDIT_TABLE", "")
         self._bq_tool_usage_table = (
             _otel_ingest.resolve_bq_tool_usage_table()
@@ -8043,6 +8156,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         billing_cycle_start_day: int = 1,
         model_cfg: Optional[Dict[str, str]] = None,
         attribution: Optional[Dict[str, Optional[str]]] = None,
+        effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build a lightweight fail-open `_agy_ctx` so FinOps & SOC telemetry still emit cleanly."""
         req_tool_meta = _extract_request_tool_metadata(data)
@@ -8088,6 +8202,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "user_id": hierarchy["user_id"],
             "requested_model": requested_model,
             "served_model": requested_model,
+            "effort": effort,
             "egress_boundary": egress_boundary,
             "wire_protocol": wire_protocol,
             "budget_action": "ALLOW",
@@ -9166,7 +9281,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         now_utc: dt.datetime,
         org_tz: Optional[dt.tzinfo] = None,
         billing_cycle_start_day: int = 1,
+        *,
+        skip_user_scopes: bool = False,
     ) -> Tuple[List[str], List[str], List[str]]:
+        """Return the Lua keys, labels and tags of the 5 scopes. A skipped scope has empty keys."""
         day, month = _current_period_keys(now_utc, org_tz, billing_cycle_start_day)
         scopes = [
             ("user_daily", f"{h['user_id']}:{day}", f"user_daily:{h['user_id']}"),
@@ -9179,11 +9297,14 @@ class HierarchicalBudgetCallback(CustomLogger):
         labels: List[str] = []
         tags: List[str] = []
         for label, tag, policy_suffix in scopes:
-            keys.extend([
-                f"agy:spend:{label}:{tag}",
-                f"agy:inflight:{label}:{tag}",
-                f"agy:policy:{policy_suffix}",
-            ])
+            if skip_user_scopes and label in ("user_daily", "user_monthly"):
+                keys.extend(["", "", ""])
+            else:
+                keys.extend([
+                    f"agy:spend:{label}:{tag}",
+                    f"agy:inflight:{label}:{tag}",
+                    f"agy:policy:{policy_suffix}",
+                ])
             labels.append(label)
             tags.append(tag)
         return keys, labels, tags
@@ -9355,6 +9476,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         project_tag: Optional[str] = None,
         workflow_type: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        effort: Optional[str] = None,
     ) -> None:
         """Emit structured log + non-blocking BigQuery FinOps row on 403/429/499/503 rejections."""
         eff_served = served_model or requested_model
@@ -9415,6 +9537,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 project_tag=project_tag,
                 workflow_type=workflow_type,
                 conversation_id=conversation_id,
+                effort=effort,
             ),
             label=f"BigQuery FinOps insert on {error_code} path",
             client=self._bq_client or "local_relay",
@@ -9586,6 +9709,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         conversation_id = attribution["conversation_id"]
         client_ip_hash = _extract_client_ip_hash(data)
         auth_method = _extract_auth_method(user_api_key_dict)
+        is_eval_key = _is_eval_key(user_api_key_dict)
+        effort = _resolve_request_effort(data)
         ma_prompt_ms = self._extract_model_armor_ms(data)
         budget_t0 = time.monotonic()
 
@@ -9611,6 +9736,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 project_tag=project_tag,
                 workflow_type=workflow_type,
                 conversation_id=conversation_id,
+                effort=effort,
             )
             raise HTTPException(
                 status_code=403,
@@ -9644,6 +9770,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 project_tag=project_tag,
                 workflow_type=workflow_type,
                 conversation_id=conversation_id,
+                effort=effort,
             )
             raise HTTPException(
                 status_code=400,
@@ -9708,6 +9835,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         project_tag=project_tag,
                         workflow_type=workflow_type,
                         conversation_id=conversation_id,
+                        effort=effort,
                     )
                     raise HTTPException(
                         status_code=503,
@@ -9744,6 +9872,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ),
                     model_cfg=cached_model_cfg,
                     attribution=attribution,
+                    effort=effort,
                 )
                 self._register_trusted_ctx(fail_open_ctx, data)
                 self._set_request_fallbacks(data, call_type, [])
@@ -9783,6 +9912,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         project_tag=project_tag,
                         workflow_type=workflow_type,
                         conversation_id=conversation_id,
+                        effort=effort,
                     )
                     raise HTTPException(
                         status_code=403,
@@ -9810,7 +9940,15 @@ class HierarchicalBudgetCallback(CustomLogger):
             ).strip()
             is_virtual_key = (
                 raw_api_key.startswith("sk-")
-                or auth_method in ("virtual_key", "phase1_portal", "phase2_broker", "phase2_loopback")
+                or auth_method
+                in (
+                    "virtual_key",
+                    "phase1_portal",
+                    "phase2_broker",
+                    "phase2_loopback",
+                    EVAL_AUTH_PHASE,
+                    PREFLIGHT_AUTH_PHASE,
+                )
             )
             if is_virtual_key and hierarchy["user_id"] and hierarchy["user_id"] != "anonymous":
                 is_revoked, vk_user_rec = await self._get_virtual_key_user_identity(
@@ -9843,6 +9981,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         project_tag=project_tag,
                         workflow_type=workflow_type,
                         conversation_id=conversation_id,
+                        effort=effort,
                     )
                     raise HTTPException(
                         status_code=403,
@@ -9891,6 +10030,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             project_tag=project_tag,
                             workflow_type=workflow_type,
                             conversation_id=conversation_id,
+                            effort=effort,
                         )
                         raise HTTPException(
                             status_code=vk_err_status,
@@ -9936,6 +10076,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             project_tag=project_tag,
                             workflow_type=workflow_type,
                             conversation_id=conversation_id,
+                            effort=effort,
                         )
                         raise HTTPException(
                             status_code=403,
@@ -9977,6 +10118,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 project_tag=project_tag,
                                 workflow_type=workflow_type,
                                 conversation_id=conversation_id,
+                                effort=effort,
                             )
                             raise HTTPException(
                                 status_code=403,
@@ -10005,7 +10147,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     # Support optional validated X-AGY-Team-Id active-team attribution for virtual keys
                     req_hdrs = _collect_request_headers(data)
                     req_team_override = str(req_hdrs.get("x-agy-team-id") or "").strip()
-                    if req_team_override:
+                    if req_team_override and not is_eval_key:
                         vk_authorized = self._extract_user_authorized_team_ids(
                             user_api_key_dict, hierarchy, vk_user_rec
                         )
@@ -10030,6 +10172,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 project_tag=project_tag,
                                 workflow_type=workflow_type,
                                 conversation_id=conversation_id,
+                                effort=effort,
                             )
                             raise HTTPException(
                                 status_code=403,
@@ -10099,6 +10242,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         project_tag=project_tag,
                         workflow_type=workflow_type,
                         conversation_id=conversation_id,
+                        effort=effort,
                     )
                     raise HTTPException(
                         status_code=403,
@@ -10143,6 +10287,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 raise HTTPException(
                     status_code=403,
@@ -10185,6 +10330,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 raise HTTPException(
                     status_code=403,
@@ -10228,6 +10374,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 raise HTTPException(
                     status_code=403,
@@ -10277,6 +10424,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 raise HTTPException(
                     status_code=403,
@@ -10345,6 +10493,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             project_tag=project_tag,
                             workflow_type=workflow_type,
                             conversation_id=conversation_id,
+                            effort=effort,
                         )
                         raise HTTPException(
                             status_code=403,
@@ -10389,6 +10538,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         project_tag=project_tag,
                         workflow_type=workflow_type,
                         conversation_id=conversation_id,
+                        effort=effort,
                     )
                     raise HTTPException(
                         status_code=403,
@@ -10437,6 +10587,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 raise HTTPException(
                     status_code=400,
@@ -10469,7 +10620,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                 ops_cfg.get("billing_cycle_start_day")
             )
             keys, labels, tags = self._build_scope_keys(
-                hierarchy, now_utc, org_tz, billing_cycle_start_day
+                hierarchy,
+                now_utc,
+                org_tz,
+                billing_cycle_start_day,
+                skip_user_scopes=is_eval_key,
             )
 
             est_reservation_micro, prompt_est_input_tokens = self._estimate_reservation_micro_usd(
@@ -10513,6 +10668,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 raise HTTPException(
                     status_code=400,
@@ -10561,6 +10717,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         project_tag=project_tag,
                         workflow_type=workflow_type,
                         conversation_id=conversation_id,
+                        effort=effort,
                     )
                     raise HTTPException(
                         status_code=400,
@@ -10603,7 +10760,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     str(result[3]),
                 )
                 user_snapshot = self._parse_user_budget_snapshot(
-                    result[4] if len(result) >= 5 else None
+                    result[4] if len(result) >= 5 and not is_eval_key else None
                 )
                 rate_limit_reason = ""
                 rate_limit_retry_after: Optional[int] = None
@@ -10661,6 +10818,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         project_tag=project_tag,
                         workflow_type=workflow_type,
                         conversation_id=conversation_id,
+                        effort=effort,
                     )
                     raise HTTPException(
                         status_code=503,
@@ -10689,6 +10847,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     billing_cycle_start_day=billing_cycle_start_day,
                     model_cfg=model_cfg,
                     attribution=attribution,
+                    effort=effort,
                 )
                 self._register_trusted_ctx(fail_open_ctx, data)
                 self._set_request_fallbacks(data, call_type, [])
@@ -10743,6 +10902,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 raise HTTPException(
                     status_code=503,
@@ -10807,6 +10967,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 rl_headers: Dict[str, str] = _build_rejection_headers(
                     rate_limit_reason,
@@ -10879,6 +11040,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=effort,
                 )
                 scope_label_human = SCOPE_DISPLAY_LABELS.get(
                     triggered_scope, f"AI budget ({triggered_scope})"
@@ -11145,6 +11307,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             "user_id": hierarchy["user_id"],
             "requested_model": requested_model,
             "served_model": served_model,
+            "effort": effort,
+            "skip_user_scopes": is_eval_key,
             "fallback_models": fallback_models,
             "egress_boundary": egress_boundary,
             "wire_protocol": wire_protocol,
@@ -11637,6 +11801,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                                     project_tag=ctx_now.get("project_tag"),
                                     workflow_type=ctx_now.get("workflow_type"),
                                     conversation_id=ctx_now.get("conversation_id"),
+                                    effort=ctx_now.get("effort"),
                                 )
                             )
                         except BaseException:
@@ -11899,30 +12064,15 @@ class HierarchicalBudgetCallback(CustomLogger):
         billing_cycle_start_day = _parse_billing_cycle_start_day(
             ctx.get("billing_cycle_start_day")
         )
-        day, month = _current_period_keys(now_utc, org_tz, billing_cycle_start_day)
-        pairs = [
-            (
-                f"agy:spend:user_daily:{h['user_id']}:{day}",
-                f"agy:inflight:user_daily:{h['user_id']}:{day}",
-            ),
-            (
-                f"agy:spend:user_monthly:{h['user_id']}:{month}",
-                f"agy:inflight:user_monthly:{h['user_id']}:{month}",
-            ),
-            (
-                f"agy:spend:team_monthly:{h['team_id']}:{month}",
-                f"agy:inflight:team_monthly:{h['team_id']}:{month}",
-            ),
-            (
-                f"agy:spend:bu_monthly:{h['bu_id']}:{month}",
-                f"agy:inflight:bu_monthly:{h['bu_id']}:{month}",
-            ),
-            (
-                f"agy:spend:org_monthly:{h['org_id']}:{month}",
-                f"agy:inflight:org_monthly:{h['org_id']}:{month}",
-            ),
-        ]
-        keys = [k for pair in pairs for k in pair]
+        reserve_keys, _, _ = self._build_scope_keys(
+            h,
+            now_utc,
+            org_tz,
+            billing_cycle_start_day,
+            skip_user_scopes=bool(ctx.get("skip_user_scopes")),
+        )
+        # SETTLE takes (spend, inflight) per scope, without the policy key.
+        keys = [k for i, k in enumerate(reserve_keys) if i % 3 != 2]
         inflight_key_ttl = max(60, int(self._reservation_ttl_sec)) + 300
         settle_argv: List[str] = [
             "SETTLE",
@@ -12023,6 +12173,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         project_tag: Optional[str] = None,
         workflow_type: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        effort: Optional[str] = None,
     ) -> None:
         has_bq = bool(self._bq_client and self._bq_finops_table)
         use_local_relay = (not self._bq_finops_table) and bool(
@@ -12066,13 +12217,33 @@ class HierarchicalBudgetCallback(CustomLogger):
             "tool_names_json": json.dumps(clean_tool_names) if clean_tool_names else None,
             "declared_tool_count": declared_tool_count,
             "tool_schema_est_tokens": tool_schema_est_tokens,
+            "effort": effort,
         }
         if has_bq:
-            errors = self._bq_client.insert_rows_json(self._bq_finops_table, [row])
-            if errors:
-                logger.warning("BigQuery FinOps insert errors: %s", errors)
+            self._insert_finops_row(row)
         else:
             self._relay_local_telemetry_rows(finops_events=[row])
+
+    def _insert_finops_row(self, row: Dict[str, Any]) -> None:
+        """Insert one usage row, without `effort` while the table has no such column.
+
+        BigQuery refuses the whole row for one unknown field, which would lose the usage.
+        """
+        without_effort = {k: v for k, v in row.items() if k != "effort"}
+        if time.monotonic() < self._bq_effort_missing_until:
+            row = without_effort
+        errors = self._bq_client.insert_rows_json(self._bq_finops_table, [row])
+        if errors and "effort" in row and _NO_EFFORT_COLUMN_RE.search(str(errors)):
+            self._bq_effort_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
+            if not self._bq_effort_missing_logged:
+                self._bq_effort_missing_logged = True
+                logger.warning(
+                    "The usage table has no `effort` column; writing usage without it. "
+                    "Run the deploy script to add the column."
+                )
+            errors = self._bq_client.insert_rows_json(self._bq_finops_table, [without_effort])
+        if errors:
+            logger.warning("BigQuery FinOps insert errors: %s", errors)
 
     def _emit_tool_usage_rows(
         self,
@@ -12563,7 +12734,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         ctx["_finops_emitted"] = True
 
         # Sink 1b: Real-time hourly runaway burst detection & deduplicated alert dispatch
-        if cost_micro > 0 and not ctx.get("fail_open"):
+        if cost_micro > 0 and not ctx.get("fail_open") and not ctx.get("skip_user_scopes"):
             try:
                 await self._check_and_dispatch_hourly_runaway_alert(
                     hierarchy=ctx["hierarchy"],
@@ -12621,6 +12792,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=project_tag,
                     workflow_type=workflow_type,
                     conversation_id=conversation_id,
+                    effort=ctx.get("effort"),
                 ),
             )
         except Exception as exc:
@@ -12847,6 +13019,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     project_tag=ctx.get("project_tag"),
                     workflow_type=ctx.get("workflow_type"),
                     conversation_id=ctx.get("conversation_id"),
+                    effort=ctx.get("effort"),
                 ),
             )
         except Exception as bq_exc:

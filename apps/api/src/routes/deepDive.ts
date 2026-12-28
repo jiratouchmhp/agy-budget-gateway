@@ -43,6 +43,7 @@ import {
   type UserRole,
 } from '@agy/shared';
 import type { GovernanceBacktestOptions } from '../db/deepDiveQueries.js';
+import { SESSION_LENGTH_BUCKETS, type MonthStart } from '../db/pathQueries.js';
 import type {
   BigQueryGovernanceUserSpendRow,
   BigQueryRunwayScopeRollup,
@@ -194,6 +195,32 @@ const CompareQuerySchema = z.object({
     .transform((v) => (v === '' || v.toLowerCase() === 'all' ? undefined : v))
     .optional(),
 });
+
+const TeamMonthsQuerySchema = BaseDeepDiveQuerySchema.extend({
+  level: z.enum(['bu', 'team']).default('team'),
+});
+
+/** More lines than this cannot be told apart. */
+const MOST_TEAM_LINES = 8;
+/** Five finished months and the current one. */
+const TEAM_MONTHS = 6;
+/** This month and the two before it. */
+const PACE_MONTHS = 3;
+
+/** The last `count` billing months, oldest first. The last one is still running. */
+function recentMonths(
+  now: Date,
+  timeZone: string,
+  startDay: number,
+  count: number,
+): Array<MonthStart & { startDate: string; days: number }> {
+  const [year, month] = getMonthKey(now, timeZone, startDay).split('-').map(Number);
+  return Array.from({ length: count }, (_, i) => {
+    const key = new Date(Date.UTC(year, month - count + i, 1)).toISOString().slice(0, 7);
+    const { startDate, days } = getBillingMonthBounds(key, startDay);
+    return { month: key, startDate, days, startIso: getLocalMidnightIsoInTz(startDate, timeZone) };
+  });
+}
 
 const ToolDeepDiveQuerySchema = BaseDeepDiveQuerySchema;
 
@@ -703,6 +730,133 @@ export function registerDeepDiveRoutes(app: FastifyInstance, services: AppServic
       totalPages: data.totalPages,
     };
     return response;
+  });
+
+  // Average cost of a session by its length, over every session in scope
+  app.get('/api/v1/analytics/deep-dive/session-lengths', async (req, reply) => {
+    const query = parseOrReply(BaseDeepDiveQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const ctx = await resolveDeepDiveContext(req, reply, services, query, '30d');
+    if (!ctx) return;
+    const [rows, catalog] = await Promise.all([
+      services.bqTelemetry.isFinOpsEnabled
+        ? services.bqTelemetry.getSessionLengths(ctx.filter)
+        : services.repo.getSessionLengths(ctx.filter),
+      ctx.catalogById(),
+    ]);
+    return {
+      scope: ctx.scope,
+      buckets: SESSION_LENGTH_BUCKETS.map((b) => b.label),
+      rows: rows.map((r) => ({
+        ...r,
+        displayName: catalog.get(r.modelId)?.displayName ?? r.modelId,
+        totalUsd: roundUsd(r.totalUsd),
+      })),
+    };
+  });
+
+  // Cost, tokens and typical response time of each model at each effort level
+  app.get('/api/v1/analytics/deep-dive/model-efforts', async (req, reply) => {
+    const query = parseOrReply(BaseDeepDiveQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const ctx = await resolveDeepDiveContext(req, reply, services, query, '30d');
+    if (!ctx) return;
+    const [rows, catalog] = await Promise.all([
+      services.bqTelemetry.isFinOpsEnabled
+        ? services.bqTelemetry.getModelEfforts(ctx.filter)
+        : services.repo.getModelEfforts(ctx.filter),
+      ctx.catalogById(),
+    ]);
+    return {
+      scope: ctx.scope,
+      rows: rows.map((r) => ({
+        ...r,
+        displayName: catalog.get(r.modelId)?.displayName ?? r.modelId,
+        avgCostUsd: roundUsd(r.avgCostUsd),
+        avgTokens: Math.round(r.avgTokens),
+        typicalMs: Math.round(r.typicalMs),
+      })),
+    };
+  });
+
+  // People and spend per unit or team over the last billing months
+  app.get('/api/v1/analytics/deep-dive/team-months', async (req, reply) => {
+    const query = parseOrReply(TeamMonthsQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const ctx = await resolveDeepDiveContext(req, reply, services, query, 'mtd');
+    if (!ctx) return;
+    const level = ctx.scope.scopeType === 'org' ? query.level : 'team';
+    const months = recentMonths(ctx.now, ctx.timeZone, ctx.billingCycleStartDay, TEAM_MONTHS);
+    const starts = months.map(({ month, startIso }) => ({ month, startIso }));
+    const filter: DeepDiveFilter = {
+      ...ctx.filter,
+      sinceIso: months[0].startIso,
+      untilIso: getLocalMidnightIsoInTz(addDaysToDateKey(getDateKeyInTz(ctx.now, ctx.timeZone), 1), ctx.timeZone),
+    };
+    const rows = services.bqTelemetry.isFinOpsEnabled
+      ? await services.bqTelemetry.getScopeMonths(filter, level, starts)
+      : await services.repo.getScopeMonths(filter, level, starts);
+    const names = new Map(
+      level === 'bu'
+        ? ctx.bus.map((b) => [b.buId, b.name] as const)
+        : ctx.teams.map((t) => [t.teamId, t.name] as const),
+    );
+    const totals = new Map<string, number>();
+    for (const r of rows) totals.set(r.scopeId, (totals.get(r.scopeId) ?? 0) + r.totalUsd);
+    const known = [...totals.keys()].filter((id) => names.has(id) && (totals.get(id) ?? 0) > 0);
+    const shown = known.sort((a, b) => (totals.get(b) ?? 0) - (totals.get(a) ?? 0)).slice(0, MOST_TEAM_LINES);
+    return {
+      scope: ctx.scope,
+      level,
+      /** The last month is not over yet. */
+      months: months.map((m) => m.month),
+      total: known.length,
+      items: shown.map((id) => ({
+        scopeId: id,
+        scopeName: names.get(id) ?? id,
+        months: rows
+          .filter((r) => r.scopeId === id && r.activeUsers > 0)
+          .sort((a, b) => a.month.localeCompare(b.month))
+          .map((r) => ({ month: r.month, activeUsers: r.activeUsers, totalUsd: roundUsd(r.totalUsd) })),
+      })),
+    };
+  });
+
+  // Running total of this billing month against the two before it
+  app.get('/api/v1/analytics/deep-dive/month-pace', async (req, reply) => {
+    const query = parseOrReply(BaseDeepDiveQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const ctx = await resolveDeepDiveContext(req, reply, services, query, 'mtd');
+    if (!ctx) return;
+    const todayKey = getDateKeyInTz(ctx.now, ctx.timeZone);
+    const months = recentMonths(ctx.now, ctx.timeZone, ctx.billingCycleStartDay, PACE_MONTHS);
+    const filter: DeepDiveFilter = {
+      ...ctx.filter,
+      sinceIso: months[0].startIso,
+      untilIso: getLocalMidnightIsoInTz(addDaysToDateKey(todayKey, 1), ctx.timeZone),
+    };
+    const rows = services.bqTelemetry.isFinOpsEnabled
+      ? await services.bqTelemetry.getDaySpend(filter, ctx.timeZone)
+      : await services.repo.getDaySpend(filter, ctx.timeZone);
+    const byDay = new Map(rows.map((r) => [r.day, r.totalUsd]));
+    return {
+      scope: ctx.scope,
+      currentMonth: months[months.length - 1].month,
+      months: months
+        .map((m) => {
+          let sum = 0;
+          const runningUsd: number[] = [];
+          for (let i = 0; i < m.days; i += 1) {
+            const day = addDaysToDateKey(m.startDate, i);
+            if (day > todayKey) break;
+            sum += byDay.get(day) ?? 0;
+            runningUsd.push(roundUsd(sum));
+          }
+          return { month: m.month, startDate: m.startDate, days: m.days, runningUsd };
+        })
+        // A month without spend was before the first request, so it is not a flat line at zero.
+        .filter((m) => (m.runningUsd[m.runningUsd.length - 1] ?? 0) > 0),
+    };
   });
 
   // 2. Attribution Deep-Dive (byRepo, byProject, byWorkflow, workflowTrend & tagging coverage)

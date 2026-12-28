@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import type { DeepDiveSessionRow, DeepDiveSessionsResponse } from '@agy/shared';
+import type { SessionLengthsResponse } from '../../api/deepDive';
 import {
   AlertTriangle,
   DollarSign,
@@ -12,6 +13,7 @@ import {
 import { cn } from '../../utils/cn';
 import { formatDateTime, formatLatency, formatRelativeTime } from '../../utils/format';
 import { inferVendorFromModel } from '../icons/BrandIcons';
+import type { Request } from '../finops/useRequest';
 import { PaginationBar } from '../PaginationBar';
 import { Card } from '../ui/Card';
 import { Chip, IconTile } from '../ui/Chip';
@@ -21,11 +23,8 @@ import { Face, VendorMark } from '../ui/Face';
 import { LoadError, Skeleton } from '../ui/Page';
 import { Table, Th } from '../ui/Table';
 import {
-  QuadrantScatterChart,
   formatCount,
   formatMoney,
-  type QuadrantScatterPoint,
-  type QuadrantTone,
 } from '../viz';
 import {
   formatShare,
@@ -34,6 +33,7 @@ import {
   resolveModelDisplayName,
 } from './costsUtils';
 import { FilterSelect, SearchBox } from './parts';
+import { SessionLengthChart } from './SessionLengthChart';
 
 export type SessionSortBy =
   | 'totalUsd'
@@ -75,33 +75,13 @@ function computePercentile(values: readonly number[], pct: number): number | nul
   return sorted[idx];
 }
 
-function medianOf(values: readonly number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function quadrantTone(
-  turns: number,
-  costUsd: number,
-  xThreshold: number,
-  yThreshold: number,
-): QuadrantTone {
-  const highTurns = turns >= xThreshold;
-  const highCost = costUsd >= yThreshold;
-  if (highTurns && highCost) return 'bad';
-  if (!highTurns && highCost) return 'hot';
-  if (highTurns && !highCost) return 'good';
-  return 'cobalt';
-}
-
 interface DeepDiveSessionsSectionProps {
-  /** Top sessions by spend for the scatter plot & KPI strip. */
-  scatterData: DeepDiveSessionsResponse | null;
-  scatterLoading: boolean;
-  scatterError: string | null;
-  onRetryScatter: () => void;
+  /** Top sessions by spend, for the figures above the chart. */
+  topSessions: DeepDiveSessionsResponse | null;
+  topError: string | null;
+  onRetryTop: () => void;
+  /** Every session in scope, grouped by length. */
+  lengths: Request<SessionLengthsResponse>;
   /** Server-paginated & searchable ledger rows. */
   tableData: DeepDiveSessionsResponse | null;
   tableLoading: boolean;
@@ -117,16 +97,15 @@ interface DeepDiveSessionsSectionProps {
   onPageSizeChange: (next: number) => void;
   modelNames: ReadonlyMap<string, string>;
   longContextRequestsCount?: number;
-  selectedTraceId: string | null;
   onOpenTrace: (traceId: string) => void;
   onFilterRepo: (repoSlug: string) => void;
 }
 
 export function DeepDiveSessionsSection({
-  scatterData,
-  scatterLoading,
-  scatterError,
-  onRetryScatter,
+  topSessions,
+  topError,
+  onRetryTop,
+  lengths,
   tableData,
   tableLoading,
   tableError,
@@ -141,51 +120,26 @@ export function DeepDiveSessionsSection({
   onPageSizeChange,
   modelNames,
   longContextRequestsCount,
-  selectedTraceId,
   onOpenTrace,
   onFilterRepo,
 }: DeepDiveSessionsSectionProps) {
-  const scatterRows = scatterData?.items ?? [];
-  const summary = scatterData?.summary ?? tableData?.summary;
+  const topRows = topSessions?.items ?? [];
+  const summary = topSessions?.summary ?? tableData?.summary;
 
-  const { points, xThreshold, yThreshold, overFiveCount, overFiveUsd, longContextSessionsCount, p95CostUsd, medianCostUsd } =
+  const { overFiveCount, overFiveUsd, longContextSessionsCount, p95CostUsd, medianCostUsd } =
     useMemo(() => {
-      const turnsList = scatterRows.map((r) => r.turnsCount);
-      const costList = scatterRows.map((r) => r.totalUsd);
-      const xThr = Math.max(2, Math.round(medianOf(turnsList) || 4));
-      const yThr = Math.max(0.05, Number((medianOf(costList) || 1).toFixed(4)));
+      const costList = topRows.map((r) => r.totalUsd);
 
       let over5 = 0;
       let over5Sum = 0;
       let longCtx = 0;
-      for (const r of scatterRows) {
+      for (const r of topRows) {
         if (r.totalUsd > 5) {
           over5 += 1;
           over5Sum += r.totalUsd;
         }
         if (isLongContextSession(r)) longCtx += 1;
       }
-
-      const scatterPts: QuadrantScatterPoint[] = scatterRows.map((row) => {
-        const modelLabel = resolveModelDisplayName(row.primaryModel, modelNames);
-        const contextEst = estimateContextTokens(row);
-        return {
-          id: row.conversationId,
-          label: `${row.displayName || row.userEmail} · ${shortConversationId(row.conversationId)}`,
-          x: row.turnsCount,
-          y: row.totalUsd,
-          size: row.totalTokens,
-          tone: quadrantTone(row.turnsCount, row.totalUsd, xThr, yThr),
-          meta: [
-            { label: 'Model', value: modelLabel },
-            { label: 'Avg input / turn', value: formatTokenCount(contextEst) },
-            { label: 'Cache hit', value: formatShare(row.cacheHitRatePct) },
-            ...(row.toolCallCount > 0 ? [{ label: 'Tool calls', value: formatCount(row.toolCallCount) }] : []),
-            ...(row.repoSlug ? [{ label: 'Repository', value: row.repoSlug }] : []),
-            ...(row.errorCount > 0 ? [{ label: 'Errors / retries', value: formatCount(row.errorCount) }] : []),
-          ],
-        };
-      });
 
       const resolvedP95 =
         summary?.p95CostPerSessionUsd !== undefined && summary?.p95CostPerSessionUsd !== null
@@ -197,30 +151,13 @@ export function DeepDiveSessionsSection({
           : computePercentile(costList, 50);
 
       return {
-        points: scatterPts,
-        xThreshold: xThr,
-        yThreshold: yThr,
         overFiveCount: over5,
         overFiveUsd: over5Sum,
         longContextSessionsCount: longCtx,
         p95CostUsd: resolvedP95 ?? 0,
         medianCostUsd: resolvedMedian,
       };
-    }, [scatterRows, modelNames, summary]);
-
-  const selectedConversationId = useMemo(() => {
-    if (!selectedTraceId) return null;
-    return scatterRows.find((r) => r.sampleTraceId === selectedTraceId)?.conversationId ?? null;
-  }, [selectedTraceId, scatterRows]);
-
-  const handleSelectPoint = (conversationId: string) => {
-    const match = scatterRows.find((r) => r.conversationId === conversationId);
-    if (match?.sampleTraceId) {
-      onOpenTrace(match.sampleTraceId);
-    } else if (match) {
-      onSearch(match.conversationId);
-    }
-  };
+    }, [topRows, summary]);
 
   const tableRows = tableData?.items ?? [];
   const totalSessions = tableData?.total ?? 0;
@@ -239,9 +176,14 @@ export function DeepDiveSessionsSection({
             ? `**${formatCount(summary.totalSessions)} sessions** averaging **${formatMoney(summary.avgCostPerSessionUsd)}** across **${summary.avgTurnsPerSession.toFixed(1)} turns** each.`
             : null
         }
-        info="Each bubble is a multi-turn conversation (top 50 by spend). Horizontal axis shows turns; vertical axis shows total spend; bubble size reflects total tokens. Click a bubble or row to inspect the trace timeline."
+        info="One line per model, by the model that answered most turns of a session. Each dot is the average of all sessions of about that length. Both axes grow by multiples, so equal steps are equal ratios. Open a row below to see a single session."
         testId="costs-deep-dive-sessions-scatter-card"
       >
+        {topError ? (
+          <div className="px-[18px]">
+            <LoadError what="Session figures" detail={topError} onRetry={onRetryTop} />
+          </div>
+        ) : null}
         {/* Summary KPI Strip */}
         <div
           className="grid grid-cols-2 divide-x divide-y divide-line border-t border-b border-line lg:grid-cols-4 lg:divide-y-0"
@@ -279,7 +221,7 @@ export function DeepDiveSessionsSection({
               <span>Sessions &gt;{formatMoney(5)}</span>
             </div>
             <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
-              {scatterData ? <CountUp value={overFiveCount} format={formatCount} /> : '—'}
+              {topSessions ? <CountUp value={overFiveCount} format={formatCount} /> : '—'}
             </p>
             <p className="mt-0.5 text-caption text-muted">
               {overFiveCount > 0
@@ -293,7 +235,7 @@ export function DeepDiveSessionsSection({
               <span>Long-context sessions</span>
             </div>
             <p className="mt-1.5 font-mono-tabular text-title font-semibold text-secondary-ink">
-              {scatterData ? <CountUp value={longContextSessionsCount} format={formatCount} /> : '—'}
+              {topSessions ? <CountUp value={longContextSessionsCount} format={formatCount} /> : '—'}
             </p>
             <p className="mt-0.5 text-caption text-muted">
               {longContextRequestsCount !== undefined && longContextRequestsCount > 0
@@ -304,40 +246,7 @@ export function DeepDiveSessionsSection({
         </div>
 
         <div className="px-[18px] py-4">
-          {scatterError ? (
-            <LoadError what="Session efficiency scatter" detail={scatterError} onRetry={onRetryScatter} />
-          ) : scatterLoading && !scatterData ? (
-            <Skeleton className="h-[320px] w-full" />
-          ) : points.length === 0 ? (
-            <EmptyArt
-              size="sm"
-              title="No multi-turn conversations in this period"
-              detail="Conversations appear here once agents send requests with a conversation or session ID."
-            />
-          ) : (
-            <QuadrantScatterChart
-              label="Session turns versus total spend"
-              testId="costs-deep-dive-sessions-quadrant"
-              height={320}
-              points={points}
-              xLabel="Turns"
-              yLabel="Session cost"
-              xFormat={formatCount}
-              yFormat={formatMoney}
-              sizeLabel="Total tokens"
-              sizeFormat={formatTokenCount}
-              xThreshold={xThreshold}
-              yThreshold={yThreshold}
-              quadrantLabels={[
-                'High-cost single-turn',
-                'High-cost multi-turn',
-                'Low-cost quick',
-                'Efficient multi-turn',
-              ]}
-              onSelect={handleSelectPoint}
-              selectedId={selectedConversationId}
-            />
-          )}
+          <SessionLengthChart request={lengths} modelNames={modelNames} />
         </div>
       </Card>
 

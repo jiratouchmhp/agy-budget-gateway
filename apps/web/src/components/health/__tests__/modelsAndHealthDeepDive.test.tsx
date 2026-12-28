@@ -15,11 +15,9 @@ import { SessionContext, type Session } from '../../../session';
 import type { SelectedPeriod, SelectedScope } from '../../ui/ScopeBar';
 import {
   ModelDeepDiveSection,
-  buildCostSpeedPoints,
   buildModelLatencyItems,
   buildModelMigrationSeries,
 } from '../../models/catalog/ModelDeepDiveSection';
-import type { ModelUsage, UsageByModel } from '../../models/catalog/useModelCatalog';
 import {
   ReliabilityBreakdownCard,
   isVertexFirstPartyProvider,
@@ -179,48 +177,6 @@ const SAMPLE_MODELS: ModelCatalogEntry[] = [
     fallbackModelIds: [],
   }),
 ];
-
-const SAMPLE_USAGE: UsageByModel = new Map<string, ModelUsage>([
-  [
-    'gemini-2.5-pro',
-    {
-      spendUsd: 420,
-      requests: 1400,
-      totalTokens: 120_000_000,
-      effectiveUsdPer1mTokens: 3.5,
-      spendPct: 50,
-      requestPct: 40,
-      cachePct: 45,
-      costs: { input: 160, cached: 30, output: 180, thinking: 50 },
-    },
-  ],
-  [
-    'claude-sonnet-4',
-    {
-      spendUsd: 300,
-      requests: 900,
-      totalTokens: 40_000_000,
-      effectiveUsdPer1mTokens: 7.5,
-      spendPct: 35.7,
-      requestPct: 25.7,
-      cachePct: 22,
-      costs: { input: 120, cached: 10, output: 150, thinking: 20 },
-    },
-  ],
-  [
-    'gemini-2.5-flash',
-    {
-      spendUsd: 120,
-      requests: 1200,
-      totalTokens: 300_000_000,
-      effectiveUsdPer1mTokens: 0.4,
-      spendPct: 14.3,
-      requestPct: 34.3,
-      cachePct: 60,
-      costs: { input: 50, cached: 15, output: 55, thinking: 0 },
-    },
-  ],
-]);
 
 const SAMPLE_RELIABILITY: DeepDiveReliabilityResponse = {
   generatedAt: '2026-12-25T04:00:00Z',
@@ -463,20 +419,6 @@ describe('ModelsPage deep-dive analytics (single source of truth without duplica
     expect(ttftItems[0].p99).toBeNull();
   });
 
-  it('builds cost-vs-speed frontier scatter points with effective $/1M tokens and catalog fallback', () => {
-    const points = buildCostSpeedPoints(SAMPLE_RELIABILITY.byModel, SAMPLE_MODELS, SAMPLE_USAGE);
-    expect(points).toHaveLength(3);
-    const pro = points.find((p) => p.id === 'gemini-2.5-pro');
-    expect(pro?.x).toBe(3800);
-    expect(pro?.y).toBe(3.5);
-    expect(pro?.size).toBe(1400);
-
-    // Without usage token counts, falls back cleanly to catalog blended rate
-    const fallbackPoints = buildCostSpeedPoints(SAMPLE_RELIABILITY.byModel, SAMPLE_MODELS, null);
-    const flash = fallbackPoints.find((p) => p.id === 'gemini-2.5-flash');
-    expect(flash?.y).toBeCloseTo(0.15 * 0.75 + 0.6 * 0.25, 4);
-  });
-
   it('aggregates model spend migration series and detects share shifts', () => {
     const migration = buildModelMigrationSeries(SAMPLE_SPEND_BY_MODEL_DAY);
     expect(migration.labels).toHaveLength(4);
@@ -495,13 +437,18 @@ describe('ModelsPage deep-dive analytics (single source of truth without duplica
         { value: makeSession('org_admin') },
         createElement(ModelDeepDiveSection, {
           models: SAMPLE_MODELS,
-          usage: SAMPLE_USAGE,
           modelNames: names,
           scope: SAMPLE_SCOPE,
           period: SAMPLE_PERIOD,
           onOpenModel: vi.fn(),
           initialReliability: SAMPLE_RELIABILITY,
           initialSpendByModelDay: SAMPLE_SPEND_BY_MODEL_DAY,
+          initialEfforts: {
+            rows: [
+              { modelId: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', effort: 'low', requestCount: 40, avgCostUsd: 0.01, avgTokens: 9000, typicalMs: 1500 },
+              { modelId: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', effort: 'high', requestCount: 60, avgCostUsd: 0.04, avgTokens: 21000, typicalMs: 4200 },
+            ],
+          },
         }),
       ),
     );
@@ -509,8 +456,9 @@ describe('ModelsPage deep-dive analytics (single source of truth without duplica
     expect(adminHtml).toContain('data-viz="PercentileBandChart"');
     expect(adminHtml).toContain('Total latency');
     expect(adminHtml).toContain('First response');
-    expect(adminHtml).toContain('data-testid="model-cost-speed-frontier-card"');
-    expect(adminHtml).toContain('data-viz="QuadrantScatterChart"');
+    expect(adminHtml).toContain('data-testid="model-effort-card"');
+    expect(adminHtml).toContain('data-viz="SeriesPathChart"');
+    expect(adminHtml).not.toContain('data-viz="QuadrantScatterChart"');
     expect(adminHtml).toContain('data-testid="model-spend-migration-card"');
     expect(adminHtml).toContain('data-viz="StackedAreaChart"');
     expect(adminHtml).toContain('% share');
@@ -524,7 +472,6 @@ describe('ModelsPage deep-dive analytics (single source of truth without duplica
         { value: makeSession('developer') },
         createElement(ModelDeepDiveSection, {
           models: SAMPLE_MODELS,
-          usage: SAMPLE_USAGE,
           modelNames: names,
           scope: null,
           period: SAMPLE_PERIOD,

@@ -13,6 +13,7 @@ import {
   getDeepDiveAttribution,
   getDeepDiveGovernance,
   getDeepDiveSessions,
+  getSessionLengths,
 } from '../../api/deepDive';
 import { useRoute } from '../../router';
 import { useRequest } from '../finops/useRequest';
@@ -50,7 +51,7 @@ interface CostsDeepDiveViewProps {
   onResolvedScopeName: (name: string | null) => void;
 }
 
-const SCATTER_PAGE_SIZE = 50;
+const TOP_SESSIONS = 50;
 
 export function CostsDeepDiveView({
   scope,
@@ -162,37 +163,34 @@ export function CostsDeepDiveView({
     ],
   );
 
-  // 1A. Top 50 sessions by spend (scatter plot, KPI strip, sparklines, long-context repos/sessions)
-  const [scatterData, setScatterData] = useState<DeepDiveSessionsResponse | null>(null);
-  const [scatterLoading, setScatterLoading] = useState(true);
-  const [scatterError, setScatterError] = useState<string | null>(null);
-  const [scatterAttempt, setScatterAttempt] = useState(0);
+  // 1A. Top 50 sessions by spend (KPI strip, sparklines, long-context repos/sessions)
+  const [topSessions, setTopSessions] = useState<DeepDiveSessionsResponse | null>(null);
+  const [topError, setTopError] = useState<string | null>(null);
+  const [topAttempt, setTopAttempt] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
-    setScatterLoading(true);
-    setScatterError(null);
+    setTopError(null);
     getDeepDiveSessions(
-      { ...baseParams, sortBy: 'totalUsd', page: 1, pageSize: SCATTER_PAGE_SIZE },
+      { ...baseParams, sortBy: 'totalUsd', page: 1, pageSize: TOP_SESSIONS },
       { signal: controller.signal },
     )
       .then((res) => {
         if (controller.signal.aborted) return;
-        setScatterData(res);
+        setTopSessions(res);
         if (scopeType === 'user') {
           onResolvedScopeName(res.scope.scopeName.replace(/ \([^()]*@[^()]*\)$/, ''));
         }
       })
       .catch((err: unknown) => {
         if (!controller.signal.aborted) {
-          setScatterError(err instanceof Error ? err.message : 'Unable to load sessions.');
+          setTopError(err instanceof Error ? err.message : 'Unable to load sessions.');
         }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setScatterLoading(false);
       });
     return () => controller.abort();
-  }, [baseParams, scopeType, onResolvedScopeName, scatterAttempt]);
+  }, [baseParams, scopeType, onResolvedScopeName, topAttempt]);
+
+  const lengths = useRequest(JSON.stringify(baseParams), (signal) => getSessionLengths(baseParams, { signal }));
 
   // 1B. Searchable, server-paginated sessions ledger
   const [tableData, setTableData] = useState<DeepDiveSessionsResponse | null>(null);
@@ -383,10 +381,10 @@ export function CostsDeepDiveView({
       <Grid>
         {/* Section 1: Sessions & Conversations Explorer */}
         <DeepDiveSessionsSection
-          scatterData={scatterData}
-          scatterLoading={scatterLoading}
-          scatterError={scatterError}
-          onRetryScatter={() => setScatterAttempt((n) => n + 1)}
+          topSessions={topSessions}
+          topError={topError}
+          onRetryTop={() => setTopAttempt((n) => n + 1)}
+          lengths={lengths}
           tableData={tableData}
           tableLoading={tableLoading}
           tableError={tableError}
@@ -407,7 +405,6 @@ export function CostsDeepDiveView({
           }}
           modelNames={modelNames}
           longContextRequestsCount={govData?.summary.longContextRequests}
-          selectedTraceId={selectedTraceId}
           onOpenTrace={openTrace}
           onFilterRepo={toggleRepo}
         />
@@ -439,7 +436,7 @@ export function CostsDeepDiveView({
             setAttrPage(1);
           }}
           modelNames={modelNames}
-          sessionsForSparklines={scatterData?.items ?? []}
+          sessionsForSparklines={topSessions?.items ?? []}
           selectedRepo={selectedRepo}
           selectedProject={selectedProject}
           selectedWorkflow={selectedWorkflow}
@@ -455,7 +452,7 @@ export function CostsDeepDiveView({
           governanceError={govError}
           onRetryGovernance={() => setGovAttempt((n) => n + 1)}
           promptSeries={promptSeries}
-          sessions={scatterData?.items ?? []}
+          sessions={topSessions?.items ?? []}
           modelNames={modelNames}
           onOpenTrace={openTrace}
           onFilterRepo={toggleRepo}

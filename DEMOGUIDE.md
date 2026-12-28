@@ -225,7 +225,7 @@ Wait 20–40 seconds on the first run while `pnpm install` finishes. Once Vite p
    make deploy ENV=pilot
    ```
 
-   `make deploy` runs `infra/scripts/deploy.sh`. It enables the 22 APIs, configures Cloud DLP and Model Armor templates, seeds 10 Secret Manager secrets, builds both container images in Cloud Build, pins `@sha256:` digests, and applies Terraform in an isolated workspace.
+   `make deploy` runs `infra/scripts/deploy.sh`. It enables the 22 APIs, configures Cloud DLP and Model Armor templates, seeds 10 Secret Manager secrets, builds the container images in Cloud Build, pins `@sha256:` digests, and applies Terraform in an isolated workspace.
 
    *(Google Workspace / Cloud Identity only)* After `make deploy` prints `Control Plane SA`, assign that service account the **Groups Reader** admin role in `https://admin.google.com` so directory sync can read security groups.
 

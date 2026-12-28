@@ -27,6 +27,7 @@ import {
   type BrokerUsageDeviceItem,
   type BrokerUsageLimitScope,
   type BrokerUsageWindowSummary,
+  isEvalClientSurface,
   type BudgetPolicy,
   type BudgetStatus,
   type FinOpsEvent,
@@ -73,7 +74,7 @@ export function isSyntheticProbeRecord(record: {
   return (
     isSyntheticProbeModel(record.servedModel) ||
     isSyntheticProbeModel(record.requestedModel) ||
-    (record.clientSurface || '').trim().toLowerCase() === 'ops-model-preflight'
+    isEvalClientSurface(record.clientSurface)
   );
 }
 

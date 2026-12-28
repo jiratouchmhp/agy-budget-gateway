@@ -64,3 +64,9 @@ variable "idp_client_secret_ids" {
     error_message = "Every entry in idp_client_secret_ids must start with 'agy-idp-' or 'agy-oidc-' and contain only letters, digits, underscores, or hyphens."
   }
 }
+
+variable "enable_eval_runner" {
+  description = "Create the service account of the evaluation runner job. It gets no roles."
+  type        = bool
+  default     = false
+}

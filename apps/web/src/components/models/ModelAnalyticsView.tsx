@@ -12,7 +12,7 @@ export interface ModelAnalyticsViewProps {
   onResolvedScopeName?: (name: string | null) => void;
 }
 
-/** Scoped spend, request distribution, response latency, cost-vs-speed frontier, and spend migration across models. */
+/** Scoped spend, request distribution, response latency, cost and speed by effort, and spend migration across models. */
 export function ModelAnalyticsView({ onResolvedScopeName }: ModelAnalyticsViewProps) {
   const { navigate } = useRoute();
   const scope = useScope();
@@ -75,8 +75,8 @@ export function ModelAnalyticsView({ onResolvedScopeName }: ModelAnalyticsViewPr
           title={`No model requests recorded for ${period.label}`}
           detail={
             scope?.label
-              ? `Spend share, response latency, cost-speed frontier, and spend migration for ${scope.label} appear once requests flow through the gateway.`
-              : 'Spend share, response latency, cost-speed frontier, and spend migration appear once requests flow through the gateway.'
+              ? `Spend share, response latency, cost and speed, and spend migration for ${scope.label} appear once requests flow through the gateway.`
+              : 'Spend share, response latency, cost and speed, and spend migration appear once requests flow through the gateway.'
           }
           action={
             catalog.canOpenTest ? (
@@ -111,7 +111,6 @@ export function ModelAnalyticsView({ onResolvedScopeName }: ModelAnalyticsViewPr
 
       <ModelDeepDiveSection
         models={models}
-        usage={catalog.usage}
         modelNames={catalog.names}
         scope={scope}
         period={period}

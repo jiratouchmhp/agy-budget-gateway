@@ -315,7 +315,12 @@ export type PrimaryDistributionChannel =
   | 'browser_workspace'
   | 'pipe_to_shell';
 
-export type AuthPhase = 'phase1_portal' | 'phase2_broker' | 'mtls_cert' | 'citizen_dpop';
+export type AuthPhase =
+  | 'phase1_portal'
+  | 'phase2_broker'
+  | 'mtls_cert'
+  | 'citizen_dpop'
+  | 'eval_runner';
 
 export type PortalAuthSource = 'iap' | 'oidc' | 'session' | 'none';
 
@@ -2410,6 +2415,8 @@ export interface FinOpsEvent {
   projectTag?: string | null;
   workflowType?: FinOpsWorkflowType | null;
   conversationId?: string | null;
+  /** Reasoning effort the Gateway used, or null when unknown. */
+  effort?: string | null;
   /** True when fallback/unpriced estimation rates were used for this event. */
   hasFallbackPricing?: boolean;
 }

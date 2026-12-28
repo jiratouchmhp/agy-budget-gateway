@@ -9,8 +9,13 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   EVAL_ABSOLUTE_MAX_BUDGET_USD,
+  EVAL_CLIENT_SURFACES,
   EVAL_DEFAULT_MAX_BUDGET_USD,
+  EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
   EVAL_HARD_MAX_BUDGET_USD,
+  jobTypeFromCategory,
+  pickMostUsedSetting,
+  redactEvalCase,
   computeActiveTopupUsd,
   resolveEffectiveMemberAllowance,
   type AccessReviewCampaign,
@@ -56,13 +61,16 @@ import {
   type EnrolledDeviceStatus,
   type EvalCase,
   type EvalCaseBaseline,
+  type EvalCostHistoryRow,
   type EvalExecutionMode,
   type EvalExecutiveVerdict,
   type EvalJudgeMode,
   type EvalRun,
   type EvalRunStatus,
   type EvalSourceMode,
+  type EvalSetting,
   type EvalSuite,
+  type EvalTaskFile,
   type EvalTrial,
   type EvalTrialStatus,
   type EvalTrialToolCall,
@@ -166,16 +174,33 @@ import {
   ATTRIBUTION_REPO_LIMIT,
   ATTRIBUTION_WORKFLOW_LIMIT,
   COMPLETED_REQUEST_SQL,
+  EVAL_BUILTIN_ENDED_REASON,
+  EVAL_SPEND_LIMIT_REASON,
+  EVAL_TRIAL_MAX_RETRIES,
+  EVAL_TRIAL_STALE_MS,
+  EVAL_WORKER_LOST_REASON,
+  EVAL_RUNNER_START_GRACE_MS,
+  EVAL_RUNNER_STOPPED_REASON,
+  EXCLUDE_EVALUATIONS_SQL,
   EXCLUDE_MODEL_CHECKS_SQL,
+  UNREPORTED_TRIAL_COST_SQL,
+  type QuietEvalRun,
   PROTECTED_REQUEST_SQL,
   defaultSourceNameForProvider,
   emptyAttribution,
+  evalMaxCostPerAttempt,
+  evalSpendAllowsClaim,
+  hiddenTestsToSave,
   listUtcOffsetSteps,
   makeDefaultIdpConfig,
   CredentialInUseError,
   makeDefaultOpsSettings,
+  normalizeEvalSettings,
+  sameHash,
   slugify,
   summarizeAttribution,
+  toEvalEffort,
+  toEvalRunnerState,
   utcOffsetCaseSql,
   type ApproveBrokerEnrollmentInput,
   type AttributionAndOutcomes,
@@ -183,6 +208,8 @@ import {
   type AttributionGroup,
   type BrokerEnrollmentRecord,
   type BrokerEnrollmentStatus,
+  type ClaimEvalTrialOptions,
+  type ClaimEvalTrialResult,
   type ControlPlaneRepository,
   type CreateAccessReviewCampaignRecordInput,
   type CreateAccessReviewItemSeed,
@@ -198,6 +225,8 @@ import {
   type DailySpendAggregateRow,
   type DeletedBuLabel,
   type EfficiencySignalRow,
+  type EvalCaseReadOptions,
+  type EvalRunnerInfo,
   type EnrolledDeviceRecord,
   type InferenceToolTokenSummary,
   type InsertEvalTrialTurnInput,
@@ -206,12 +235,16 @@ import {
   type ListEvalRunsFilter,
   type ListEvalSuitesFilter,
   type ModelSpendAggregateRow,
+  type MostUsedSetting,
+  type MostUsedSettingFilter,
   type PartnerSsoCodeRecord,
   type RawRunawayBurstRow,
   type RecordIdpLiveTestResultInput,
   type RecordIdpSourceSsoVerificationInput,
   type RotateDeviceRefreshTokenInput,
   type RunawayBurstThresholdOptions,
+  type SaveEvalTrialResult,
+  type SaveEvalTrialResultInput,
   type ScopeAggregate,
   type UpdateEvalRunRecordInput,
   type UpdateEvalSuiteRecordInput,
@@ -304,6 +337,17 @@ import {
   type PersonalDeepDiveResult,
   type ToolDeepDiveDiagnosticsData,
 } from './deepDiveQueries.js';
+import {
+  runDaySpend,
+  runModelEfforts,
+  runScopeMonths,
+  runSessionLengths,
+  type DaySpendRow,
+  type ModelEffortRow,
+  type MonthStart,
+  type ScopeMonthRow,
+  type SessionLengthRow,
+} from './pathQueries.js';
 
 type PgRow = Record<string, unknown>;
 
@@ -1288,6 +1332,7 @@ function mapFinOpsRow(r: PgRow): FinOpsEvent {
     projectTag: toNullStr(r.project_tag),
     workflowType: toFinOpsWorkflowType(r.workflow_type),
     conversationId: toNullStr(r.conversation_id),
+    effort: toNullStr(r.effort),
   };
 }
 
@@ -1840,10 +1885,14 @@ function mapEvalCaseRow(r: PgRow): EvalCase {
         ? null
         : parseJson<EvalCaseBaseline | null>(r.baseline_json, null),
     sortOrder: Math.round(toNum(r.sort_order, 0)),
+    jobType: jobTypeFromCategory(toNullStr(r.category)),
+    hiddenTests: parseJson<EvalTaskFile[]>(r.hidden_tests_json, []),
+    testRunner: r.test_runner === 'node' || r.test_runner === 'python' ? r.test_runner : null,
   };
 }
 
 function mapEvalRunRow(r: PgRow): EvalRun {
+  const targetModels = parseJson<string[]>(r.target_models_json, []);
   return {
     runId: String(r.run_id),
     suiteId: String(r.suite_id),
@@ -1851,7 +1900,18 @@ function mapEvalRunRow(r: PgRow): EvalRun {
       ? { suiteName: String(r.suite_name) }
       : {}),
     status: toEvalRunStatus(r.status),
-    targetModels: parseJson<string[]>(r.target_models_json, []),
+    targetModels,
+    settings: parseJson<EvalSetting[] | null>(r.settings_json, null) ??
+      targetModels.map((modelId) => ({ modelId, effort: 'default' })),
+    attempts: Math.max(1, Math.round(toNum(r.attempts, 1))),
+    harness: r.harness === 'agy' ? 'agy' : 'builtin',
+    harnessVersion: toNullStr(r.harness_version),
+    runnerState: toEvalRunnerState(r.runner_state),
+    maxCostPerAttemptUsd:
+      r.max_cost_per_attempt_usd === null || r.max_cost_per_attempt_usd === undefined
+        ? null
+        : toNum(r.max_cost_per_attempt_usd),
+    statusReason: toNullStr(r.status_reason),
     judgeModelId: toNullStr(r.judge_model_id),
     judgeMode: toEvalJudgeMode(r.judge_mode),
     maxTurns: Math.max(1, Math.round(toNum(r.max_turns, 6))),
@@ -1877,6 +1937,8 @@ function mapEvalTrialRow(r: PgRow): EvalTrial {
     runId: String(r.run_id),
     caseId: String(r.case_id),
     modelId: String(r.model_id),
+    effort: toEvalEffort(r.effort),
+    attempt: Math.max(1, Math.round(toNum(r.attempt, 1))),
     status: toEvalTrialStatus(r.status),
     claimedBy: toNullStr(r.claimed_by),
     heartbeatAt: toNullIso(r.heartbeat_at),
@@ -1886,6 +1948,8 @@ function mapEvalTrialRow(r: PgRow): EvalTrial {
     errorCode: toNullStr(r.error_code),
     blockCategory: toNullStr(r.block_category),
     turnsCount: Math.round(toNum(r.turns_count, 0)),
+    stepsCount: Math.round(toNum(r.steps_count, 0)),
+    observedEfforts: parseJson<string[]>(r.observed_efforts_json, []),
     toolCallsCount: Math.round(toNum(r.tool_calls_count, 0)),
     toolErrorsCount: Math.round(toNum(r.tool_errors_count, 0)),
     inputTokens: Math.round(toNum(r.input_tokens, 0)),
@@ -1901,6 +1965,7 @@ function mapEvalTrialRow(r: PgRow): EvalTrial {
         : toBool(r.compile_passed),
     testsPassed: Math.round(toNum(r.tests_passed, 0)),
     testsTotal: Math.round(toNum(r.tests_total, 0)),
+    testsFailedNames: parseJson<string[]>(r.tests_failed_json, []),
     hallucinationCount: Math.round(toNum(r.hallucination_count, hallucinations.length)),
     hallucinations,
     deterministicScore:
@@ -1920,6 +1985,7 @@ function mapEvalTrialRow(r: PgRow): EvalTrial {
     finalDiff: toNullStr(r.final_diff),
     finalOutputText: toNullStr(r.final_output_text),
     failureReason: toNullStr(r.failure_reason),
+    explanation: toNullStr(r.explanation),
   };
 }
 
@@ -2732,7 +2798,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_downgrade_model_id TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_fallback_model_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_org_admin_self_approval BOOLEAN NOT NULL DEFAULT TRUE;
-      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS eval_default_max_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 2.0;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS eval_default_max_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 10.0;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS eval_hard_max_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 25.0;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
@@ -2771,7 +2837,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         END LOOP;
       END $$;
       ALTER TABLE issued_keys ADD CONSTRAINT issued_keys_auth_phase_check
-        CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop'));
+        CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop', 'eval_runner'));
 
       CREATE TABLE IF NOT EXISTS enrolled_devices (
         device_id               TEXT PRIMARY KEY,
@@ -2915,7 +2981,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         repo_slug            TEXT,
         project_tag          TEXT,
         workflow_type        TEXT,
-        conversation_id      TEXT
+        conversation_id      TEXT,
+        effort               TEXT
       );
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS auth_method TEXT;
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS error_code TEXT;
@@ -3298,7 +3365,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         expected_tools_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
         schema_columns_json    JSONB,
         baseline_json          JSONB,
-        sort_order             INT NOT NULL DEFAULT 0
+        sort_order             INT NOT NULL DEFAULT 0,
+        hidden_tests_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
+        test_runner            TEXT
       );
       ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS schema_columns_json JSONB;
 
@@ -3320,7 +3389,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         created_by         TEXT NOT NULL,
         bu_id              TEXT,
         created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        finished_at        TIMESTAMPTZ
+        finished_at        TIMESTAMPTZ,
+        settings_json      JSONB,
+        attempts           INT NOT NULL DEFAULT 1,
+        harness            TEXT NOT NULL DEFAULT 'builtin',
+        harness_version    TEXT,
+        runner_state       TEXT,
+        runner_token_hash  TEXT,
+        runner_token_expires_at TIMESTAMPTZ,
+        runner_execution   TEXT,
+        runner_seen_at     TIMESTAMPTZ,
+        max_cost_per_attempt_usd DOUBLE PRECISION,
+        status_reason      TEXT
       );
 
       CREATE TABLE IF NOT EXISTS eval_trials (
@@ -3358,7 +3438,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         composite_score     DOUBLE PRECISION,
         final_diff          TEXT,
         final_output_text   TEXT,
-        failure_reason      TEXT
+        failure_reason      TEXT,
+        effort              TEXT NOT NULL DEFAULT 'default',
+        attempt             INT NOT NULL DEFAULT 1,
+        setting_index       INT NOT NULL DEFAULT 0,
+        steps_count         INT NOT NULL DEFAULT 0,
+        observed_efforts_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        tests_failed_json   JSONB NOT NULL DEFAULT '[]'::jsonb,
+        retry_count         INT NOT NULL DEFAULT 0,
+        retry_cost_usd      DOUBLE PRECISION NOT NULL DEFAULT 0,
+        running_cost_usd    DOUBLE PRECISION,
+        explanation         TEXT
       );
 
       CREATE TABLE IF NOT EXISTS eval_trial_turns (
@@ -3386,7 +3476,39 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_suite ON eval_runs (suite_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_bu_status ON eval_runs (bu_id, status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_eval_trials_run_status ON eval_trials (run_id, status);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_eval_trials_run_case_model ON eval_trials (run_id, case_id, model_id);
+      ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS hidden_tests_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS test_runner TEXT;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS settings_json JSONB;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS harness TEXT NOT NULL DEFAULT 'builtin';
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS harness_version TEXT;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_state TEXT;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_token_hash TEXT;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_token_expires_at TIMESTAMPTZ;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_execution TEXT;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_seen_at TIMESTAMPTZ;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS max_cost_per_attempt_usd DOUBLE PRECISION;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS status_reason TEXT;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS effort TEXT NOT NULL DEFAULT 'default';
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS attempt INT NOT NULL DEFAULT 1;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS setting_index INT NOT NULL DEFAULT 0;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS steps_count INT NOT NULL DEFAULT 0;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS observed_efforts_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS tests_failed_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS retry_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS running_cost_usd DOUBLE PRECISION;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS explanation TEXT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS effort TEXT;
+      DROP INDEX IF EXISTS idx_pg_eval_trials_run_case_model;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_eval_trials_attempt ON eval_trials (run_id, case_id, model_id, effort, attempt);
+      UPDATE eval_trials SET status = 'skipped', claimed_by = NULL
+      WHERE status IN ('pending', 'running')
+        AND run_id IN (SELECT run_id FROM eval_runs WHERE harness = 'builtin');
+      UPDATE eval_runs
+      SET status = 'failed', status_reason = '${EVAL_BUILTIN_ENDED_REASON}',
+          finished_at = COALESCE(finished_at, NOW())
+      WHERE harness = 'builtin' AND status IN ('queued', 'running', 'judging');
       CREATE INDEX IF NOT EXISTS idx_pg_eval_trial_turns_trial_idx ON eval_trial_turns (trial_id, turn_index ASC);
     `;
       const lockClient = this.bootstrapLockClient.getStore();
@@ -8392,6 +8514,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     userId?: string;
     activeOnly?: boolean;
     authPhase?: AuthPhase;
+    includeEvaluationKeys?: boolean;
   }): Promise<IssuedKey[]> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -8402,6 +8525,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.authPhase) {
       params.push(filter.authPhase);
       clauses.push(`k.auth_phase = $${params.length}`);
+    } else if (!filter?.includeEvaluationKeys) {
+      clauses.push("k.auth_phase <> 'eval_runner'");
     }
     if (filter?.activeOnly) {
       clauses.push('k.revoked_at IS NULL AND k.expires_at > NOW()');
@@ -8436,6 +8561,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.authPhase) {
       params.push(filter.authPhase);
       clauses.push(`auth_phase = $${params.length}`);
+    } else {
+      clauses.push("auth_phase <> 'eval_runner'");
     }
     const res = await this.query(
       `SELECT user_id::text AS user_id, COUNT(*)::int AS cnt
@@ -8470,7 +8597,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          COALESCE(SUM(CASE WHEN auth_phase = 'phase2_broker' THEN 1 ELSE 0 END), 0)::int AS active_phase2,
          COALESCE(SUM(CASE WHEN expires_at <= NOW() + INTERVAL '7 days' THEN 1 ELSE 0 END), 0)::int AS expiring_7d
        FROM issued_keys
-       WHERE revoked_at IS NULL AND expires_at > NOW()`,
+       WHERE revoked_at IS NULL AND expires_at > NOW() AND auth_phase <> 'eval_runner'`,
     );
     const row = res.rows[0];
     return {
@@ -8567,11 +8694,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          cost_micro_usd, estimated_usd, cache_savings_usd, latency_ms, http_status,
          auth_method, error_code, ttft_ms, budget_check_ms, model_armor_ms,
          tool_call_count, tool_names_json, declared_tool_count, tool_schema_est_tokens,
-         repo_slug, project_tag, workflow_type, conversation_id
+         repo_slug, project_tag, workflow_type, conversation_id, effort
        ) VALUES (
          $1, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9, $10, $11, $12,
          $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25,
-         $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38
+         $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39
        )`,
       [
         event.eventId,
@@ -8612,6 +8739,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         toTrimmedNull(event.projectTag),
         toTrimmedNull(event.workflowType),
         toTrimmedNull(event.conversationId),
+        toTrimmedNull(event.effort)?.toLowerCase() ?? null,
       ],
     );
   }
@@ -8763,6 +8891,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
     const monthlyRes = await this.query(
       `SELECT org_id, bu_id, team_id, user_id,
+              CASE WHEN ${EXCLUDE_EVALUATIONS_SQL} THEN 0 ELSE 1 END AS is_evaluation,
               SUM(cost_micro_usd)::bigint AS spend_micro,
               COUNT(*)::int AS req_count,
               SUM(CASE WHEN was_downgraded THEN 1 ELSE 0 END)::int AS downgraded_count,
@@ -8770,12 +8899,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        FROM finops_events
        WHERE event_ts >= $1::timestamptz
          AND ${EXCLUDE_MODEL_CHECKS_SQL}
-       GROUP BY org_id, bu_id, team_id, user_id`,
+       GROUP BY org_id, bu_id, team_id, user_id, is_evaluation`,
       [params.monthStartIso],
     );
 
     for (const r of monthlyRes.rows) {
-      addAgg(monthlyByUser, String(r.user_id), r);
+      if (toNum(r.is_evaluation) === 0) addAgg(monthlyByUser, String(r.user_id), r);
       addAgg(monthlyByTeam, String(r.team_id), r);
       addAgg(monthlyByBu, String(r.bu_id), r);
       addAgg(monthlyByOrg, String(r.org_id), r);
@@ -8786,6 +8915,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        FROM finops_events
        WHERE event_ts >= $1::timestamptz
          AND ${EXCLUDE_MODEL_CHECKS_SQL}
+         AND ${EXCLUDE_EVALUATIONS_SQL}
        GROUP BY user_id`,
       [params.dayStartIso],
     );
@@ -8816,11 +8946,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       org_monthly: 'org_id',
     };
     const col = colMap[scope];
+    const personal = col === 'user_id' ? `AND ${EXCLUDE_EVALUATIONS_SQL}` : '';
     const res = await this.query(
       `SELECT COALESCE(SUM(cost_micro_usd), 0)::bigint AS spend_micro
        FROM finops_events
        WHERE ${col} = $1 AND event_ts >= $2::timestamptz
-         AND ${EXCLUDE_MODEL_CHECKS_SQL}`,
+         AND ${EXCLUDE_MODEL_CHECKS_SQL} ${personal}`,
       [scopeId, sinceIso],
     );
     return toNum(res.rows[0]?.spend_micro, 0);
@@ -10581,6 +10712,26 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return runDeepDiveReliability(this.deepDiveAdapter(), filter, timeZone, sloTargetPct);
   }
 
+  public async getModelEfforts(filter: DeepDiveFilter): Promise<ModelEffortRow[]> {
+    return runModelEfforts(this.deepDiveAdapter(), filter);
+  }
+
+  public async getSessionLengths(filter: DeepDiveFilter): Promise<SessionLengthRow[]> {
+    return runSessionLengths(this.deepDiveAdapter(), filter);
+  }
+
+  public async getScopeMonths(
+    filter: DeepDiveFilter,
+    level: 'bu' | 'team',
+    months: readonly MonthStart[],
+  ): Promise<ScopeMonthRow[]> {
+    return runScopeMonths(this.deepDiveAdapter(), filter, level, months);
+  }
+
+  public async getDaySpend(filter: DeepDiveFilter, timeZone?: string): Promise<DaySpendRow[]> {
+    return runDaySpend(this.deepDiveAdapter(), filter, timeZone);
+  }
+
   public async getDeepDiveCohorts(
     filter: DeepDiveFilter,
     seatPriceUsd?: number,
@@ -12030,18 +12181,35 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows.map(mapEvalSuiteRow);
   }
 
-  public async listEvalCases(suiteId: string): Promise<EvalCase[]> {
+  public async listEvalCases(
+    suiteId: string,
+    options?: EvalCaseReadOptions,
+  ): Promise<EvalCase[]> {
     const res = await this.query(
       'SELECT * FROM eval_cases WHERE suite_id = $1 ORDER BY sort_order ASC, case_id ASC',
       [suiteId],
     );
-    return res.rows.map(mapEvalCaseRow);
+    const cases = res.rows.map(mapEvalCaseRow);
+    return options?.includeHiddenTests ? cases : cases.map(redactEvalCase);
   }
 
-  public async getEvalSuite(suiteId: string): Promise<EvalSuite | null> {
+  public async getEvalCase(
+    caseId: string,
+    options?: EvalCaseReadOptions,
+  ): Promise<EvalCase | null> {
+    const res = await this.query('SELECT * FROM eval_cases WHERE case_id = $1', [caseId]);
+    if (res.rows.length === 0) return null;
+    const evalCase = mapEvalCaseRow(res.rows[0]);
+    return options?.includeHiddenTests ? evalCase : redactEvalCase(evalCase);
+  }
+
+  public async getEvalSuite(
+    suiteId: string,
+    options?: EvalCaseReadOptions,
+  ): Promise<EvalSuite | null> {
     const res = await this.query('SELECT * FROM eval_suites WHERE suite_id = $1', [suiteId]);
     if (!res.rows[0]) return null;
-    const cases = await this.listEvalCases(suiteId);
+    const cases = await this.listEvalCases(suiteId, options);
     const suite = mapEvalSuiteRow(res.rows[0]);
     return {
       ...suite,
@@ -12079,11 +12247,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           `INSERT INTO eval_cases (
              case_id, suite_id, title, category, language, execution_mode,
              prompt_text, workspace_files_json, test_code, allowed_packages_json,
-             expected_tools_json, schema_columns_json, baseline_json, sort_order
+             expected_tools_json, schema_columns_json, baseline_json, sort_order,
+               hidden_tests_json, test_runner
            ) VALUES (
              $1, $2, $3, $4, $5, $6,
              $7, $8::jsonb, $9, $10::jsonb,
-             $11::jsonb, $12::jsonb, $13::jsonb, $14
+             $11::jsonb, $12::jsonb, $13::jsonb, $14, $15::jsonb, $16
            )`,
           [
             caseId,
@@ -12100,6 +12269,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
             c.schemaColumns !== undefined ? JSON.stringify(c.schemaColumns) : null,
             c.baseline ? JSON.stringify(c.baseline) : null,
             c.sortOrder ?? i,
+            JSON.stringify(c.hiddenTests ?? []),
+            c.testRunner ?? null,
           ],
         );
       }
@@ -12138,18 +12309,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       );
 
       if (input.cases) {
-        const existingCasesRes = await this.query(
-          'SELECT case_id FROM eval_cases WHERE suite_id = $1',
-          [suiteId],
+        const savedCases = new Map(
+          (await this.listEvalCases(suiteId, { includeHiddenTests: true })).map((c) => [
+            c.caseId,
+            c,
+          ]),
         );
-        const existingCaseIds = new Set(existingCasesRes.rows.map((r) => String(r.case_id)));
         const keptIds: string[] = [];
 
         for (let i = 0; i < input.cases.length; i += 1) {
           const c = input.cases[i];
           const requestedId = c.caseId?.trim();
           const caseId =
-            requestedId && existingCaseIds.has(requestedId)
+            requestedId && savedCases.has(requestedId)
               ? requestedId
               : `ec-${crypto.randomUUID()}`;
           keptIds.push(caseId);
@@ -12157,11 +12329,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
             `INSERT INTO eval_cases (
                case_id, suite_id, title, category, language, execution_mode,
                prompt_text, workspace_files_json, test_code, allowed_packages_json,
-               expected_tools_json, schema_columns_json, baseline_json, sort_order
+               expected_tools_json, schema_columns_json, baseline_json, sort_order,
+               hidden_tests_json, test_runner
              ) VALUES (
                $1, $2, $3, $4, $5, $6,
                $7, $8::jsonb, $9, $10::jsonb,
-               $11::jsonb, $12::jsonb, $13::jsonb, $14
+               $11::jsonb, $12::jsonb, $13::jsonb, $14, $15::jsonb, $16
              )
              ON CONFLICT (case_id) DO UPDATE SET
                title = EXCLUDED.title,
@@ -12175,7 +12348,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
                expected_tools_json = EXCLUDED.expected_tools_json,
                schema_columns_json = EXCLUDED.schema_columns_json,
                baseline_json = EXCLUDED.baseline_json,
-               sort_order = EXCLUDED.sort_order`,
+               sort_order = EXCLUDED.sort_order,
+               hidden_tests_json = EXCLUDED.hidden_tests_json,
+               test_runner = EXCLUDED.test_runner`,
             [
               caseId,
               suiteId,
@@ -12191,6 +12366,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               c.schemaColumns !== undefined ? JSON.stringify(c.schemaColumns) : null,
               c.baseline ? JSON.stringify(c.baseline) : null,
               c.sortOrder ?? i,
+              JSON.stringify(
+                hiddenTestsToSave(c) ?? savedCases.get(caseId)?.hiddenTests ?? [],
+              ),
+              c.testRunner !== undefined ? c.testRunner : (savedCases.get(caseId)?.testRunner ?? null),
             ],
           );
         }
@@ -12305,11 +12484,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         throw err;
       }
 
-      const uniqueModels = Array.from(
-        new Set(input.targetModels.map((m) => m.trim()).filter(Boolean)),
-      );
-      if (uniqueModels.length === 0) {
-        const err = new Error('At least one target model is required') as Error & {
+      const settings = normalizeEvalSettings(input.settings);
+      if (settings.length === 0) {
+        const err = new Error('At least one model is required') as Error & {
           code: string;
           statusCode: number;
         };
@@ -12319,51 +12496,53 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       }
 
       const runId = input.runId?.trim() || `er-${crypto.randomUUID()}`;
-      const totalTrials = casesRes.rows.length * uniqueModels.length;
+      const attempts = Math.max(1, Math.round(input.attempts ?? 1));
+      const targetModels = [...new Set(settings.map((s) => s.modelId))];
+      const totalTrials = casesRes.rows.length * settings.length * attempts;
       const buId = toTrimmedNull(input.buId) ?? toNullStr(suiteRow.source_bu_id);
 
       await this.query(
         `INSERT INTO eval_runs (
-           run_id, suite_id, status, target_models_json, judge_model_id,
-           judge_mode, max_turns, max_budget_usd, total_trials, completed_trials,
-           total_cost_usd, verdict_json, created_by, bu_id, created_at, finished_at
+           run_id, suite_id, status, target_models_json, judge_mode, max_budget_usd,
+           total_trials, created_by, bu_id, created_at,
+           settings_json, attempts, harness, max_cost_per_attempt_usd
          ) VALUES (
-           $1, $2, 'queued', $3::jsonb, $4,
-           $5, $6, $7, $8, 0,
-           0, NULL, $9, $10, NOW(), NULL
+           $1, $2, 'queued', $3::jsonb, 'deterministic_only', $4,
+           $5, $6, $7, NOW(),
+           $8::jsonb, $9, 'agy', $10
          )`,
         [
           runId,
           input.suiteId,
-          JSON.stringify(uniqueModels),
-          toTrimmedNull(input.judgeModelId),
-          input.judgeMode,
-          Math.max(1, Math.round(input.maxTurns)),
+          JSON.stringify(targetModels),
           input.maxBudgetUsd,
           totalTrials,
           input.createdBy.trim(),
           buId,
+          JSON.stringify(settings),
+          attempts,
+          evalMaxCostPerAttempt(input),
         ],
       );
 
-      for (const caseRow of casesRes.rows) {
-        const caseId = String(caseRow.case_id);
-        for (const modelId of uniqueModels) {
+      const caseIds = casesRes.rows.map((r) => String(r.case_id));
+      for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        for (const [index, setting] of settings.entries()) {
           await this.query(
             `INSERT INTO eval_trials (
-               trial_id, run_id, case_id, model_id, status,
-               was_downgraded, turns_count, tool_calls_count, tool_errors_count,
-               input_tokens, cached_tokens, output_tokens, thinking_tokens,
-               cost_usd, latency_ms, tests_passed, tests_total,
-               hallucination_count, hallucinations_json
-             ) VALUES (
-               $1, $2, $3, $4, 'pending',
-               FALSE, 0, 0, 0,
-               0, 0, 0, 0,
-               0, 0, 0, 0,
-               0, '[]'::jsonb
-             )`,
-            [`et-${crypto.randomUUID()}`, runId, caseId, modelId],
+               trial_id, run_id, case_id, model_id, effort, attempt, setting_index
+             )
+             SELECT t.trial_id, $3, t.case_id, $4, $5, $6, $7
+             FROM unnest($1::text[], $2::text[]) AS t(trial_id, case_id)`,
+            [
+              caseIds.map(() => `et-${crypto.randomUUID()}`),
+              caseIds,
+              runId,
+              setting.modelId,
+              setting.effort,
+              attempt,
+              index,
+            ],
           );
         }
       }
@@ -12376,43 +12555,44 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     runId: string,
     input: UpdateEvalRunRecordInput,
   ): Promise<EvalRun | null> {
-    const existingRes = await this.query('SELECT * FROM eval_runs WHERE run_id = $1', [runId]);
-    const existing = existingRes.rows[0];
-    if (!existing) return null;
+    // Write only the given columns, so a late update can't undo a cancel.
+    const sets: string[] = [];
+    const args: unknown[] = [];
+    const set = (column: string, value: unknown, cast = '') => {
+      args.push(value);
+      sets.push(`${column} = $${args.length}${cast}`);
+    };
+    if (input.status !== undefined) set('status', input.status);
+    if (input.completedTrials !== undefined) {
+      set('completed_trials', Math.max(0, Math.round(input.completedTrials)));
+    }
+    if (input.totalCostUsd !== undefined) set('total_cost_usd', Math.max(0, input.totalCostUsd));
+    if (input.verdict !== undefined) {
+      set('verdict_json', input.verdict ? JSON.stringify(input.verdict) : null, '::jsonb');
+    }
+    if (input.finishedAt !== undefined) set('finished_at', toTrimmedNull(input.finishedAt), '::timestamptz');
+    if (input.statusReason !== undefined) set('status_reason', toTrimmedNull(input.statusReason));
+    if (input.harnessVersion !== undefined) set('harness_version', toTrimmedNull(input.harnessVersion));
+    if (input.runnerExecution !== undefined) set('runner_execution', toTrimmedNull(input.runnerExecution));
 
-    const status = input.status ?? toEvalRunStatus(existing.status);
-    const completedTrials =
-      input.completedTrials !== undefined
-        ? Math.max(0, Math.round(input.completedTrials))
-        : Math.round(toNum(existing.completed_trials, 0));
-    const totalCostUsd =
-      input.totalCostUsd !== undefined
-        ? Math.max(0, input.totalCostUsd)
-        : toNum(existing.total_cost_usd, 0);
-    const verdictJson =
-      input.verdict !== undefined
-        ? input.verdict
-          ? JSON.stringify(input.verdict)
-          : null
-        : existing.verdict_json !== null && existing.verdict_json !== undefined
-          ? JSON.stringify(existing.verdict_json)
-          : null;
-    const finishedAt =
-      input.finishedAt !== undefined
-        ? toTrimmedNull(input.finishedAt)
-        : toNullIso(existing.finished_at);
+    const ended =
+      input.status === 'completed' || input.status === 'failed' || input.status === 'canceled';
+    if (ended) {
+      sets.push('runner_token_hash = NULL', 'runner_token_expires_at = NULL');
+      if (input.runnerState === undefined) {
+        sets.push("runner_state = CASE WHEN harness = 'agy' THEN 'stopped' ELSE NULL END");
+      }
+    }
+    if (input.runnerState !== undefined) set('runner_state', input.runnerState);
+    if (input.runnerState === 'starting') set('runner_seen_at', new Date().toISOString(), '::timestamptz');
 
-    await this.query(
-      `UPDATE eval_runs
-       SET status = $1,
-           completed_trials = $2,
-           total_cost_usd = $3,
-           verdict_json = $4::jsonb,
-           finished_at = $5::timestamptz
-       WHERE run_id = $6`,
-      [status, completedTrials, totalCostUsd, verdictJson, finishedAt, runId],
-    );
-
+    if (sets.length > 0) {
+      args.push(runId);
+      await this.query(
+        `UPDATE eval_runs SET ${sets.join(', ')} WHERE run_id = $${args.length}`,
+        args,
+      );
+    }
     return this.getEvalRun(runId);
   }
 
@@ -12421,7 +12601,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `SELECT
          COUNT(*)::int AS total_cnt,
          COALESCE(SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END), 0)::int AS completed_cnt,
-         COALESCE(SUM(cost_usd), 0)::double precision AS sum_cost
+         COALESCE(SUM(cost_usd + retry_cost_usd), 0)::double precision AS sum_cost
        FROM eval_trials
        WHERE run_id = $1`,
       [runId],
@@ -12458,7 +12638,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
       await this.query(
         `UPDATE eval_trials
-         SET status = 'skipped', claimed_by = NULL, failure_reason = COALESCE(failure_reason, $1)
+         SET status = 'skipped', claimed_by = NULL, failure_reason = COALESCE(failure_reason, $1),
+             retry_cost_usd = retry_cost_usd
+               + CASE WHEN status = 'running' THEN ${UNREPORTED_TRIAL_COST_SQL} ELSE 0 END,
+             running_cost_usd = NULL
          WHERE run_id = $2 AND status IN ('pending', 'running')`,
         [reason, runId],
       );
@@ -12466,7 +12649,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const aggRes = await this.query(
         `SELECT
            COALESCE(SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END), 0)::int AS completed_cnt,
-           COALESCE(SUM(cost_usd), 0)::double precision AS sum_cost
+           COALESCE(SUM(cost_usd + retry_cost_usd), 0)::double precision AS sum_cost
          FROM eval_trials
          WHERE run_id = $1`,
         [runId],
@@ -12478,7 +12661,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          SET status = 'canceled',
              completed_trials = $1,
              total_cost_usd = $2,
-             finished_at = NOW()
+             finished_at = NOW(),
+             runner_token_hash = NULL,
+             runner_token_expires_at = NULL,
+             runner_state = CASE WHEN harness = 'agy' THEN 'stopped' ELSE NULL END
          WHERE run_id = $3`,
         [
           Math.round(toNum(agg?.completed_cnt, 0)),
@@ -12500,7 +12686,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        FROM eval_trials t
        LEFT JOIN eval_cases c ON c.case_id = t.case_id
        WHERE t.run_id = $1
-       ORDER BY COALESCE(c.sort_order, 0) ASC, t.trial_id ASC`,
+       ORDER BY COALESCE(c.sort_order, 0) ASC, t.case_id ASC, t.setting_index ASC, t.attempt ASC, t.trial_id ASC`,
       [runId],
     );
 
@@ -12547,67 +12733,321 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async claimNextPendingEvalTrial(
     runId: string,
     workerId: string,
-    staleMs: number,
-  ): Promise<EvalTrial | null> {
+    options: ClaimEvalTrialOptions = {},
+  ): Promise<ClaimEvalTrialResult> {
     return this.withTransaction(async () => {
-      const runRes = await this.query('SELECT status FROM eval_runs WHERE run_id = $1', [runId]);
+      // Locking the run makes workers claim one at a time, so the spend check holds.
+      const runRes = await this.query('SELECT * FROM eval_runs WHERE run_id = $1 FOR UPDATE', [
+        runId,
+      ]);
       const runRow = runRes.rows[0];
-      if (!runRow) return null;
-      const runStatus = toEvalRunStatus(runRow.status);
-      if (runStatus !== 'queued' && runStatus !== 'running') {
-        return null;
+      const status = runRow ? toEvalRunStatus(runRow.status) : null;
+      if (!runRow || runRow.harness !== 'agy' || (status !== 'queued' && status !== 'running')) {
+        return { state: 'done', reason: 'inactive', recoveredTrialIds: [] };
       }
 
-      const staleCutoffIso = new Date(Date.now() - Math.max(1000, staleMs)).toISOString();
+      await this.markEvalRunnerSeen(runId);
+      const recoveredTrialIds = await this.recoverLostEvalTrials(runId, options.staleMs);
 
-      const candidateRes = await this.query(
-        `SELECT t.trial_id
-         FROM eval_trials t
-         LEFT JOIN eval_cases c ON c.case_id = t.case_id
-         WHERE t.run_id = $1
-           AND (
-             t.status = 'pending'
-             OR (t.status = 'running' AND (t.heartbeat_at IS NULL OR t.heartbeat_at < $2::timestamptz))
-           )
-         ORDER BY CASE WHEN t.status = 'pending' THEN 0 ELSE 1 END ASC,
-                  COALESCE(c.sort_order, 0) ASC,
-                  t.trial_id ASC
-         LIMIT 1
-         FOR UPDATE OF t SKIP LOCKED`,
-        [runId, staleCutoffIso],
+      const countsRes = await this.query(
+        `SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+              COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS in_flight,
+              COALESCE(SUM(cost_usd + retry_cost_usd), 0) AS spent
+         FROM eval_trials
+         WHERE run_id = $1`,
+        [runId],
       );
+      const counts = countsRes.rows[0];
+      const pending = toNum(counts?.pending, 0);
+      const inFlight = toNum(counts?.in_flight, 0);
+      if (pending === 0) {
+        return inFlight > 0
+          ? { state: 'wait', inFlight, recoveredTrialIds }
+          : { state: 'done', reason: 'finished', recoveredTrialIds };
+      }
 
-      const candidate = candidateRes.rows[0];
-      if (!candidate) return null;
-      const trialId = String(candidate.trial_id);
+      const maxBudgetUsd = toNum(runRow.max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD);
+      const maxCostUsd = toNum(
+        runRow.max_cost_per_attempt_usd,
+        EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
+      );
+      if (!evalSpendAllowsClaim(toNum(counts?.spent, 0), inFlight, maxCostUsd, maxBudgetUsd)) {
+        if (inFlight > 0) return { state: 'wait', inFlight, recoveredTrialIds };
+        await this.skipRemainingPendingEvalTrials(runId, EVAL_SPEND_LIMIT_REASON);
+        await this.updateEvalRun(runId, { statusReason: EVAL_SPEND_LIMIT_REASON });
+        return { state: 'done', reason: 'spend_limit', recoveredTrialIds };
+      }
 
       const claimedRes = await this.query(
         `UPDATE eval_trials
-         SET status = 'running', claimed_by = $1, heartbeat_at = NOW()
-         WHERE trial_id = $2
+         SET status = 'running', claimed_by = $1, heartbeat_at = NOW(), running_cost_usd = NULL
+         WHERE trial_id = (
+             SELECT t.trial_id
+             FROM eval_trials t
+             LEFT JOIN eval_cases c ON c.case_id = t.case_id
+             WHERE t.run_id = $2 AND t.status = 'pending'
+             ORDER BY t.attempt ASC, COALESCE(c.sort_order, 0) ASC, t.case_id ASC,
+                      t.setting_index ASC, t.trial_id ASC
+             LIMIT 1
+         )
          RETURNING *`,
-        [workerId, trialId],
+        [workerId, runId],
       );
-
-      if (runStatus === 'queued') {
-        await this.query(
-          "UPDATE eval_runs SET status = 'running' WHERE run_id = $1 AND status = 'queued'",
-          [runId],
-        );
-      }
-
-      return claimedRes.rows[0] ? mapEvalTrialRow(claimedRes.rows[0]) : null;
+      await this.updateEvalRun(runId, {
+        status: 'running',
+        runnerState: 'running',
+        ...(options.harnessVersion ? { harnessVersion: options.harnessVersion } : {}),
+      });
+      return {
+        state: 'claimed',
+        trial: mapEvalTrialRow(claimedRes.rows[0]),
+        inFlight: inFlight + 1,
+        recoveredTrialIds,
+      };
     });
   }
 
-  public async heartbeatEvalTrial(trialId: string, workerId: string): Promise<boolean> {
+  public async heartbeatEvalTrial(
+    runId: string,
+    trialId: string,
+    workerId: string,
+    spentUsd?: number,
+  ): Promise<boolean> {
     const res = await this.query(
       `UPDATE eval_trials
-       SET heartbeat_at = NOW()
-       WHERE trial_id = $1 AND claimed_by = $2 AND status = 'running'`,
-      [trialId, workerId],
+       SET heartbeat_at = NOW(), running_cost_usd = COALESCE($4, running_cost_usd)
+       WHERE trial_id = $1 AND run_id = $2 AND claimed_by = $3 AND status = 'running'`,
+      [trialId, runId, workerId, spentUsd === undefined ? null : Math.max(0, spentUsd)],
+    );
+    if ((res.rowCount ?? 0) === 0) return false;
+    await this.markEvalRunnerSeen(runId);
+    return true;
+  }
+
+  /** A worker is there. A run that was shown as stopped is working after all. */
+  private async markEvalRunnerSeen(runId: string): Promise<void> {
+    await this.query(
+      `UPDATE eval_runs
+       SET runner_seen_at = NOW(),
+           status_reason = CASE WHEN runner_state = 'stopped' THEN NULL ELSE status_reason END,
+           runner_state = CASE WHEN runner_state = 'stopped' THEN 'running' ELSE runner_state END
+       WHERE run_id = $1 AND status IN ('queued', 'running')`,
+      [runId],
+    );
+  }
+
+  /**
+   * Takes attempts back from workers that went quiet, a limited number of times. The worker's last
+   * report says what the attempt used. Without one, count the most it could have used.
+   */
+  private async recoverLostEvalTrials(runId: string, staleMs = EVAL_TRIAL_STALE_MS): Promise<string[]> {
+    const staleBefore = new Date(Date.now() - Math.max(1000, staleMs)).toISOString();
+    const res = await this.query(
+      `UPDATE eval_trials
+       SET status = CASE WHEN retry_count >= $1 THEN 'error' ELSE 'pending' END,
+           error_code = CASE WHEN retry_count >= $1 THEN 'worker_lost' ELSE error_code END,
+           failure_reason = CASE WHEN retry_count >= $1 THEN $2 ELSE failure_reason END,
+           retry_count = CASE WHEN retry_count >= $1 THEN retry_count ELSE retry_count + 1 END,
+           retry_cost_usd = retry_cost_usd + ${UNREPORTED_TRIAL_COST_SQL},
+           running_cost_usd = NULL,
+           claimed_by = NULL,
+           heartbeat_at = NULL
+       WHERE run_id = $3 AND status = 'running'
+         AND (heartbeat_at IS NULL OR heartbeat_at < $4::timestamptz)
+       RETURNING trial_id`,
+      [EVAL_TRIAL_MAX_RETRIES, EVAL_WORKER_LOST_REASON, runId, staleBefore],
+    );
+    if (res.rows.length > 0) await this.recomputeEvalRunProgress(runId);
+    return res.rows.map((r) => String(r.trial_id));
+  }
+
+  public async stopQuietEvalRuns(): Promise<QuietEvalRun[]> {
+    const quietSince = new Date(Date.now() - EVAL_TRIAL_STALE_MS).toISOString();
+    const startedBefore = new Date(Date.now() - EVAL_RUNNER_START_GRACE_MS).toISOString();
+    const quiet = `harness = 'agy' AND status IN ('queued', 'running')
+         AND COALESCE(runner_state, '') <> 'stopped'
+         AND COALESCE(runner_seen_at, created_at)
+             < CASE WHEN runner_state = 'running' THEN $1::timestamptz ELSE $2::timestamptz END`;
+    const found = await this.query(`SELECT run_id FROM eval_runs WHERE ${quiet}`, [
+      quietSince,
+      startedBefore,
+    ]);
+    const stopped: QuietEvalRun[] = [];
+    for (const { run_id } of found.rows) {
+      const runId = String(run_id);
+      const recoveredTrialIds = await this.withTransaction(async () => {
+        const res = await this.query(
+          `UPDATE eval_runs SET runner_state = 'stopped', status_reason = $3
+           WHERE run_id = $4 AND ${quiet}`,
+          [quietSince, startedBefore, EVAL_RUNNER_STOPPED_REASON, runId],
+        );
+        return (res.rowCount ?? 0) > 0 ? this.recoverLostEvalTrials(runId) : null;
+      });
+      if (recoveredTrialIds) stopped.push({ runId, recoveredTrialIds });
+    }
+    return stopped;
+  }
+
+  public async saveEvalTrialResult(input: SaveEvalTrialResultInput): Promise<SaveEvalTrialResult> {
+    return this.withTransaction(async () => {
+      const { runId, trialId, workerId, ...result } = input;
+      // Same lock order as claim and cancel: run first, then attempt.
+      await this.query('SELECT 1 FROM eval_runs WHERE run_id = $1 FOR UPDATE', [runId]);
+      const heldRes = await this.query(
+        `SELECT retry_count FROM eval_trials
+         WHERE trial_id = $1 AND run_id = $2 AND claimed_by = $3 AND status = 'running'
+         FOR UPDATE`,
+        [trialId, runId, workerId],
+      );
+      const held = heldRes.rows[0];
+      if (!held) return { saved: false, retrying: false, trial: null };
+
+      if (input.status === 'error' && toNum(held.retry_count, 0) < EVAL_TRIAL_MAX_RETRIES) {
+        // Keep what the lost try cost, so the spend limit still counts it.
+        await this.query(
+          `UPDATE eval_trials
+           SET status = 'pending', claimed_by = NULL, heartbeat_at = NULL, running_cost_usd = NULL,
+               retry_count = retry_count + 1, retry_cost_usd = retry_cost_usd + $1,
+               failure_reason = $2
+           WHERE trial_id = $3`,
+          [Math.max(0, input.costUsd ?? 0), toTrimmedNull(input.failureReason), trialId],
+        );
+        await this.recomputeEvalRunProgress(runId);
+        return { saved: true, retrying: true, trial: await this.getEvalTrial(trialId) };
+      }
+
+      const trial = await this.updateEvalTrial(trialId, result);
+      await this.recomputeEvalRunProgress(runId);
+      return { saved: true, retrying: false, trial };
+    });
+  }
+
+  public async finishEvalRunIfDone(runId: string): Promise<EvalRun | null> {
+    return this.withTransaction(async () => {
+      const rowRes = await this.query('SELECT * FROM eval_runs WHERE run_id = $1 FOR UPDATE', [
+        runId,
+      ]);
+      const row = rowRes.rows[0];
+      if (!row || row.harness !== 'agy' || (row.status !== 'queued' && row.status !== 'running')) {
+        return null;
+      }
+      const trials = await this.listEvalTrials(runId);
+      if (trials.some((t) => t.status === 'pending' || t.status === 'running')) return null;
+
+      const scored = trials.some((t) => t.status === 'passed' || t.status === 'failed');
+      await this.recomputeEvalRunProgress(runId);
+      return this.updateEvalRun(runId, {
+        status: scored ? 'completed' : 'failed',
+        finishedAt: new Date().toISOString(),
+        ...(scored || row.status_reason ? {} : { statusReason: 'No attempt could finish.' }),
+      });
+    });
+  }
+
+  public async resumeEvalRun(runId: string): Promise<EvalRun | null> {
+    return this.withTransaction(async () => {
+      const rowRes = await this.query('SELECT * FROM eval_runs WHERE run_id = $1 FOR UPDATE', [
+        runId,
+      ]);
+      const row = rowRes.rows[0];
+      if (!row || row.harness !== 'agy' || row.status === 'canceled' || row.status === 'completed') {
+        return null;
+      }
+      const trials = await this.listEvalTrials(runId);
+      if (!trials.some((t) => t.status === 'pending' || t.status === 'running')) return null;
+      return this.updateEvalRun(runId, {
+        status: 'queued',
+        finishedAt: null,
+        statusReason: null,
+        runnerState: 'starting',
+      });
+    });
+  }
+
+  public async setEvalRunnerToken(
+    runId: string,
+    tokenHash: string,
+    expiresAtIso: string,
+  ): Promise<boolean> {
+    const res = await this.query(
+      'UPDATE eval_runs SET runner_token_hash = $1, runner_token_expires_at = $2::timestamptz WHERE run_id = $3',
+      [tokenHash, expiresAtIso, runId],
     );
     return (res.rowCount ?? 0) > 0;
+  }
+
+  public async verifyEvalRunnerToken(runId: string, tokenHash: string): Promise<boolean> {
+    const rowRes = await this.query('SELECT * FROM eval_runs WHERE run_id = $1', [runId]);
+    const row = rowRes.rows[0];
+    const expiresAt = toNullIso(row?.runner_token_expires_at);
+    const matches = sameHash(toNullStr(row?.runner_token_hash) ?? '', tokenHash);
+    return (
+      matches &&
+      (row?.status === 'queued' || row?.status === 'running') &&
+      expiresAt !== null &&
+      Date.parse(expiresAt) > Date.now()
+    );
+  }
+
+  public async clearEvalRunnerToken(runId: string): Promise<void> {
+    await this.query(
+      'UPDATE eval_runs SET runner_token_hash = NULL, runner_token_expires_at = NULL WHERE run_id = $1',
+      [runId],
+    );
+  }
+
+  public async getEvalRunnerInfo(runId: string): Promise<EvalRunnerInfo | null> {
+    const rowRes = await this.query('SELECT * FROM eval_runs WHERE run_id = $1', [runId]);
+    const row = rowRes.rows[0];
+    if (!row) return null;
+    return {
+      runnerExecution: toNullStr(row.runner_execution),
+      runnerState: toEvalRunnerState(row.runner_state),
+      tokenExpiresAt: toNullIso(row.runner_token_expires_at),
+      maxCostPerAttemptUsd: toNum(
+        row.max_cost_per_attempt_usd,
+        EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
+      ),
+    };
+  }
+
+  public async listEvalCostHistory(options?: { sinceIso?: string }): Promise<EvalCostHistoryRow[]> {
+    const { rows } = await this.query(
+      `SELECT t.model_id, t.effort, AVG(t.cost_usd) AS avg_cost, COUNT(*) AS cnt
+         FROM eval_trials t
+         JOIN eval_runs r ON r.run_id = t.run_id
+         WHERE r.harness = 'agy' AND t.status IN ('passed', 'failed') AND t.cost_usd > 0
+           AND t.was_downgraded = FALSE AND r.created_at >= $1::timestamptz
+         GROUP BY t.model_id, t.effort
+         ORDER BY t.model_id, t.effort`,
+      [options?.sinceIso ?? new Date(0).toISOString()],
+    );
+    return rows.map((r) => ({
+      modelId: String(r.model_id),
+      effort: toEvalEffort(r.effort),
+      avgCostUsd: toNum(r.avg_cost, 0),
+      attempts: Math.round(toNum(r.cnt, 0)),
+    }));
+  }
+
+  public async getMostUsedSetting(filter: MostUsedSettingFilter): Promise<MostUsedSetting | null> {
+    const { rows } = await this.query(
+      `SELECT served_model, effort, COUNT(*) AS cnt
+         FROM finops_events
+         WHERE event_ts >= $1::timestamptz AND effort IS NOT NULL
+           AND http_status BETWEEN 200 AND 299
+           AND LOWER(TRIM(client_surface)) <> ALL($2::text[])
+         GROUP BY served_model, effort`,
+      [filter.sinceIso, [...EVAL_CLIENT_SURFACES]],
+    );
+    return pickMostUsedSetting(
+      rows.map((r) => ({
+        modelId: String(r.served_model),
+        effort: toNullStr(r.effort),
+        requests: toNum(r.cnt, 0),
+      })),
+      filter.minRequests,
+    );
   }
 
   public async updateEvalTrial(
@@ -12662,8 +13102,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            composite_score = $27,
            final_diff = $28,
            final_output_text = $29,
-           failure_reason = $30
-       WHERE trial_id = $31
+           failure_reason = $30,
+           steps_count = $31,
+           observed_efforts_json = $32::jsonb,
+           tests_failed_json = $33::jsonb,
+           explanation = $34
+       WHERE trial_id = $35
        RETURNING *`,
       [
         input.status ?? cur.status,
@@ -12716,6 +13160,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.finalDiff !== undefined ? input.finalDiff : cur.finalDiff,
         input.finalOutputText !== undefined ? input.finalOutputText : cur.finalOutputText,
         input.failureReason !== undefined ? input.failureReason : cur.failureReason,
+        input.stepsCount !== undefined ? Math.max(0, Math.round(input.stepsCount)) : cur.stepsCount,
+        JSON.stringify(input.observedEfforts ?? cur.observedEfforts),
+        JSON.stringify(input.testsFailedNames ?? cur.testsFailedNames),
+        input.explanation !== undefined ? input.explanation : cur.explanation,
         trialId,
       ],
     );

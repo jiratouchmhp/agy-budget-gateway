@@ -9,18 +9,19 @@
  *  - Zero Fake Benchmarks Guard (`503 GATEWAY_NOT_CONFIGURED`) whenever
  *    `!services.litellmClient.isRemote`, while keeping `$0` suite authoring and
  *    deterministic harness validation (`POST /validate-task`) always available.
- *  - Cloud Run-safe incremental step execution (`POST /runs/:runId/step`).
+ *  - Runs happen in the `eval-runner` job. Its own routes are in `evalRunnerRoutes.ts`.
+ *  - Hidden tests are never returned here. A task shows only how many it has.
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
+  CreateEvalRunInputSchema,
   CreateEvalSuiteInputSchema,
-  EVAL_ABSOLUTE_MAX_BUDGET_USD,
   EVAL_DEFAULT_MAX_BUDGET_USD,
+  EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
   EVAL_HARD_MAX_BUDGET_USD,
   EvalExecutionModeSchema,
-  EvalJudgeModeSchema,
   EvalRunStatusSchema,
   EvalSourceModeSchema,
   UpdateEvalSuiteInputSchema,
@@ -31,13 +32,18 @@ import {
   isModelConnectionComplete,
   isModelVisibleToUser,
   resolveModelAlias,
+  resolveModelEffortLevels,
+  type CreateEvalCaseInput,
   type DeepDiveSessionRow,
   type EvalCase,
   type EvalLogCandidate,
   type EvalRun,
+  type EvalSetting,
   type EvalSuite,
+  type EvalTeamDefault,
   type FinOpsEvent,
   type ModelCatalogEntry,
+  type OpsSettings,
   type RolePermissionMatrixEntry,
   type ToolUsageEvent,
   type User,
@@ -52,18 +58,26 @@ import {
 import {
   createLiteLlmExpertJudgeInvoker,
   draftEvalTaskWithExpertAgent,
+  explainFailedAttempt,
   synthesizeTaskFromTelemetryProfile,
 } from '../services/evalExpertAgent.js';
 import {
-  EvalGatewayNotConfiguredError,
   buildCatalogLookup,
   buildEvalRunDetail,
+  buildModelsMetaMap,
   computeEvalTurnCostUsd,
-  executeEvalRunStep,
+  revokeTrialKeys,
+  settleQuietRuns,
+  startEvalRunner,
   withEphemeralEvalKey,
 } from '../services/evalRunner.js';
+import { hideSecrets } from '../services/evalScoring.js';
+import { promptTitle, usageTitle } from '../services/evalLogTitles.js';
 import {
-  ENTERPRISE_STARTER_KIT_CASES,
+  STARTER_SUITE_NAME,
+  STARTER_TASKS,
+  redactStarterTask,
+  restoreStarterTests,
   validateTaskHarness,
 } from '../services/evalStarterKit.js';
 import { normalizeVirtualPath } from '../services/evalWorkspace.js';
@@ -71,6 +85,18 @@ import { isNonChatSpecializedModel } from '../services/modelOnboardingService.js
 
 const GATEWAY_REQUIRED_MESSAGE =
   'Live LiteLLM Gateway is required to execute model evaluations. You can still create suites and run free deterministic harness validation.';
+
+const RUNNER_REQUIRED = {
+  code: 'EVAL_RUNNER_NOT_CONFIGURED',
+  error:
+    'Evaluations need the test runner. See Operations > Evaluation runner in the docs.',
+};
+
+/** Below this a run could stop after its first attempt. */
+const MIN_RUN_BUDGET_USD = 2 * EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+
+/** An attempt that reported this recently is still running. */
+const ACTIVE_HEARTBEAT_MS = 180_000;
 
 const IN_PERIMETER_ONLY_WARNING =
   'Plane B SOC log replays contain redacted enterprise prompts. Replaying onto external-egress models outside Google Cloud perimeter requires explicit confirmation.';
@@ -128,33 +154,6 @@ const ListRunsQuerySchema = z.object({
   status: EvalRunStatusSchema.optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
   offset: z.coerce.number().int().min(0).default(0),
-});
-
-const CreateRunRouteInputSchema = z
-  .object({
-    suiteId: z.string().trim().min(1).max(128),
-    targetModelIds: z.array(z.string().trim().min(1).max(160)).optional(),
-    targetModels: z.array(z.string().trim().min(1).max(160)).optional(),
-    judgeMode: EvalJudgeModeSchema.optional().default('expert_blind'),
-    judgeModelId: z.string().trim().min(1).max(160).nullable().optional().default(null),
-    maxTurns: z.coerce.number().int().min(1).max(8).optional().default(6),
-    maxBudgetUsd: z.coerce.number().min(0.1).max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
-    acknowledgeExternalEgress: z.boolean().optional(),
-    confirmExternalEgress: z.boolean().optional(),
-  })
-  .refine(
-    (data) =>
-      (Array.isArray(data.targetModelIds) && data.targetModelIds.length > 0) ||
-      (Array.isArray(data.targetModels) && data.targetModels.length > 0),
-    {
-      message: 'Select between 2 and 5 target models via targetModelIds or targetModels.',
-      path: ['targetModelIds'],
-    },
-  );
-
-const StepRunInputSchema = z.object({
-  softDeadlineMs: z.coerce.number().int().min(1_000).max(90_000).optional(),
-  maxTrialsPerStep: z.coerce.number().int().min(1).max(4).optional(),
 });
 
 const CancelRunInputSchema = z.object({
@@ -334,6 +333,109 @@ function filterEligibleActiveModels(
     .sort(compareModelsNewestFirst);
 }
 
+/** The suggested spend limit. Defaults saved before the minimum existed are raised to it. */
+function defaultRunBudgetUsd(settings: OpsSettings): number {
+  return Math.min(
+    settings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
+    Math.max(MIN_RUN_BUDGET_USD, settings.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD),
+  );
+}
+
+/** The setting the whole organization used most in the last 30 days, not just the reader's team. */
+async function loadTeamDefault(
+  services: AppServices,
+  catalogModels: readonly ModelCatalogEntry[],
+): Promise<EvalTeamDefault | null> {
+  const filter = { sinceIso: new Date(Date.now() - 30 * 86_400_000).toISOString() };
+  const top = services.bqTelemetry.isFinOpsEnabled
+    ? await services.bqTelemetry.getMostUsedSetting(filter)
+    : await services.repo.getMostUsedSetting(filter);
+  if (!top) return null;
+  const { modelId, effort } = top.setting;
+  return {
+    modelId,
+    effort,
+    displayName: buildModelsMetaMap(catalogModels, [modelId]).get(modelId)?.displayName ?? modelId,
+    requestSharePct: top.requestSharePct,
+  };
+}
+
+/** Models that would send SOC prompts outside Google Cloud. */
+function externalModels(
+  settings: readonly EvalSetting[],
+  catalog: ReadonlyMap<string, ModelCatalogEntry>,
+): string[] {
+  const ids = new Set(settings.map((s) => s.modelId));
+  return [...ids].filter(
+    (id) => (catalog.get(id)?.egressBoundary ?? 'in_perimeter_gcp') !== 'in_perimeter_gcp',
+  );
+}
+
+/**
+ * A browser never has hidden tests, only their count and the task's ID. This
+ * puts them back from the ready-made tasks or from a saved task the caller may
+ * read. Every copy gets a new ID. Returns null after replying with an error.
+ */
+async function restoreHiddenTests(
+  services: AppServices,
+  cases: readonly CreateEvalCaseInput[],
+  authUser: User | undefined,
+  reply: FastifyReply,
+  target?: { suiteId: string; containsSocPrompt: boolean },
+): Promise<{ cases: CreateEvalCaseInput[]; copiesSocPrompt: boolean } | null> {
+  const restored: CreateEvalCaseInput[] = [];
+  let copiesSocPrompt = false;
+  for (const input of restoreStarterTests(cases)) {
+    if (input.hiddenTests?.length || !input.hiddenTestCount) {
+      restored.push(input);
+      continue;
+    }
+    const source = input.caseId
+      ? await services.repo.getEvalCase(input.caseId, { includeHiddenTests: true })
+      : null;
+    if (source && target && source.suiteId === target.suiteId) {
+      // Already in this suite. The repository keeps the tests it has.
+      restored.push(input);
+      continue;
+    }
+    const suite = source ? await services.repo.getEvalSuite(source.suiteId) : null;
+    // One answer for "missing" and "not yours", so IDs can't be probed.
+    if (!source || !suite || !canViewSuite(suite, authUser) || source.hiddenTests.length === 0) {
+      reply.code(400).send({
+        error: `The hidden tests for '${input.title}' were not found. Add the task again from the task list.`,
+        code: 'EVAL_HIDDEN_TESTS_NOT_FOUND',
+      });
+      return null;
+    }
+    copiesSocPrompt ||= suite.containsSocPrompt;
+    // Its place is where it was added, not the one it had in the other suite.
+    const { caseId: _sourceId, sortOrder: _sourceOrder, ...rest } = input;
+    restored.push({ ...rest, hiddenTests: source.hiddenTests, testRunner: source.testRunner });
+  }
+  for (const input of restored) {
+    const found = target && input.caseId ? await services.repo.getEvalCase(input.caseId) : null;
+    const saved = found?.suiteId === target?.suiteId ? found : null;
+    const keepsTests = input.hiddenTests === undefined || Boolean(input.hiddenTestCount);
+    const hasTests = input.hiddenTests?.length || (keepsTests && saved?.hiddenTestCount);
+    const runner = input.testRunner === undefined ? saved?.testRunner : input.testRunner;
+    if (hasTests && !runner) {
+      reply.code(400).send({
+        error: `'${input.title}' has hidden tests but no test runner. Set testRunner to 'node' or 'python'.`,
+        code: 'EVAL_TEST_RUNNER_REQUIRED',
+      });
+      return null;
+    }
+  }
+  if (copiesSocPrompt && target && !target.containsSocPrompt) {
+    reply.code(400).send({
+      error: 'A task made from a logged prompt can only go in a suite made from logged prompts.',
+      code: 'EVAL_SOC_TASK_NOT_ALLOWED',
+    });
+    return null;
+  }
+  return { cases: restored, copiesSocPrompt };
+}
+
 function validateCasesWorkspacePaths(
   cases: ReadonlyArray<{ title: string; workspaceFiles?: ReadonlyArray<{ path: string; content: string }> }>,
 ): string | null {
@@ -470,7 +572,7 @@ function buildTelemetryCandidatesFromSessions(
       redactedPromptPreview: null,
       redactedPromptJson: null,
       redactedResponseText: null,
-      suggestedTitle: `${programmingLanguage.toUpperCase()} ${s.workflowType ?? 'coding'} workflow (${turns} turn${turns === 1 ? '' : 's'})`,
+      suggestedTitle: usageTitle(programmingLanguage, turns),
       baseline: {
         requestId: null,
         modelId: s.primaryModel || 'unknown',
@@ -610,7 +712,7 @@ function buildTelemetryCandidatesFromEventsFallback(
       redactedPromptPreview: null,
       redactedPromptJson: null,
       redactedResponseText: null,
-      suggestedTitle: `${programmingLanguage.toUpperCase()} ${latest.workflowType ?? 'coding'} workflow (${turns} turn${turns === 1 ? '' : 's'})`,
+      suggestedTitle: usageTitle(programmingLanguage, turns),
       baseline: {
         requestId: latest.requestId,
         modelId: latest.servedModel,
@@ -650,6 +752,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     const access = enforceEvalPermission(req, reply, 'view', 'GET /api/v1/evals/overview');
     if (!access) return;
 
+    await settleQuietRuns(services);
     const buScope = access.authUser?.role === 'bu_admin' ? access.authUser.buId : undefined;
     const [opsSettings, catalogModels, suites, recentRuns] = await Promise.all([
       services.repo.getOpsSettings(),
@@ -665,6 +768,15 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         limit: 50,
       }),
     ]);
+
+    const [costHistory, teamDefault] = await Promise.all([
+      services.repo.listEvalCostHistory(),
+      loadTeamDefault(services, catalogModels).catch((err: unknown) => {
+        app.log.warn(`Most used setting: ${err instanceof Error ? err.message : String(err)}`);
+        return null;
+      }),
+    ]);
+    const evalHardMaxBudgetUsd = opsSettings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD;
 
     const activeModels = filterEligibleActiveModels(catalogModels, access.authUser);
     const defaultJudgeModelId = activeModels[0]?.modelId ?? null;
@@ -683,11 +795,14 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       socReplayAvailable,
       canRunEvaluations: access.caps.canRunModelEvaluations,
       canUseSocLogs: access.canUseSocLogs,
-      evalDefaultMaxBudgetUsd:
-        opsSettings.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
-      evalHardMaxBudgetUsd: opsSettings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
-      starterKitCaseCount: ENTERPRISE_STARTER_KIT_CASES.length,
-      starterKitCases: ENTERPRISE_STARTER_KIT_CASES,
+      evalDefaultMaxBudgetUsd: defaultRunBudgetUsd(opsSettings),
+      evalHardMaxBudgetUsd,
+      runnerConfigured: services.evalRunnerJob.isConfigured,
+      teamDefault,
+      costHistory,
+      starterSuiteName: STARTER_SUITE_NAME,
+      starterKitCaseCount: STARTER_TASKS.length,
+      starterKitCases: STARTER_TASKS.map(redactStarterTask),
       activeModels,
       defaultJudgeModelId,
       suites,
@@ -837,7 +952,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
             redactedPromptPreview: preview,
             redactedPromptJson: ev.redactedPromptJson,
             redactedResponseText: ev.redactedResponseText,
-            suggestedTitle: `SOC replay: ${ev.servedModel} (${ev.eventTs.slice(0, 10)})`,
+            suggestedTitle: promptTitle(ev.redactedPromptJson, ev.eventTs),
             baseline: {
               requestId: ev.requestId,
               modelId: ev.servedModel,
@@ -1199,7 +1314,13 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       return reply.code(400).send({ error: pathErr, code: 'VALIDATION_ERROR' });
     }
 
-    const containsSocPrompt = Boolean(input.containsSocPrompt || input.sourceMode === 'logs_soc');
+    const restored = await restoreHiddenTests(services, input.cases, access.authUser, reply);
+    if (!restored) return reply;
+
+    // A copy of a SOC task keeps the SOC rules, whatever the caller says.
+    const containsSocPrompt = Boolean(
+      input.containsSocPrompt || input.sourceMode === 'logs_soc' || restored.copiesSocPrompt,
+    );
     let socAccessReason: string | null = null;
     if (containsSocPrompt) {
       if (!access.canUseSocLogs) {
@@ -1242,6 +1363,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     const actorEmail = resolveActorEmail(req, 'ops-admin@local');
     const created = await services.repo.createEvalSuite({
       ...input,
+      cases: restored.cases,
       containsSocPrompt,
       sourceBuId: effectiveSourceBuId,
       expiresAt: effectiveExpiresAt,
@@ -1314,7 +1436,15 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       }
     }
 
-    const updated = await services.repo.updateEvalSuite(req.params.suiteId, input);
+    const restored = input.cases
+      ? await restoreHiddenTests(services, input.cases, access.authUser, reply, existing)
+      : undefined;
+    if (restored === null) return reply;
+
+    const updated = await services.repo.updateEvalSuite(req.params.suiteId, {
+      ...input,
+      ...(restored ? { cases: restored.cases } : {}),
+    });
     if (!updated) {
       return reply.code(404).send({
         error: `Evaluation suite '${req.params.suiteId}' not found`,
@@ -1387,6 +1517,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     const query = parseOrReply(ListRunsQuerySchema, req.query ?? {}, reply);
     if (!query) return;
 
+    await settleQuietRuns(services);
     const buScope = access.authUser?.role === 'bu_admin' ? access.authUser.buId : undefined;
     const runs = await services.repo.listEvalRuns({
       suiteId: query.suiteId,
@@ -1403,7 +1534,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     };
   });
 
-  // 6b. Launch Evaluation Run (transactional create, returns 201 immediately)
+  // 6b. Launch Evaluation Run (creates the attempts, then starts the runner)
   app.post('/api/v1/evals/runs', async (req, reply) => {
     const access = enforceEvalPermission(req, reply, 'run', 'POST /api/v1/evals/runs');
     if (!access) return;
@@ -1416,17 +1547,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    const input = parseOrReply(CreateRunRouteInputSchema, req.body ?? {}, reply);
-    if (!input) return;
+    if (!services.evalRunnerJob.isConfigured) return reply.code(503).send(RUNNER_REQUIRED);
 
-    const rawModels = input.targetModelIds ?? input.targetModels ?? [];
-    const targetModels = Array.from(new Set(rawModels.map((m) => m.trim()).filter(Boolean)));
-    if (targetModels.length < 2 || targetModels.length > 5) {
-      return reply.code(400).send({
-        error: `Select between 2 and 5 unique active models to compare (received ${targetModels.length}).`,
-        code: 'VALIDATION_ERROR',
-      });
-    }
+    const input = parseOrReply(CreateEvalRunInputSchema, req.body ?? {}, reply);
+    if (!input) return;
 
     const [suite, opsSettings, catalogModels] = await Promise.all([
       services.repo.getEvalSuite(input.suiteId),
@@ -1454,12 +1578,18 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     }
 
     const hardMaxBudgetUsd = opsSettings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD;
-    const defaultMaxBudgetUsd = opsSettings.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD;
+    const defaultMaxBudgetUsd = defaultRunBudgetUsd(opsSettings);
     const maxBudgetUsd = Number((input.maxBudgetUsd ?? defaultMaxBudgetUsd).toFixed(2));
-    if (maxBudgetUsd < 0.1 || maxBudgetUsd > hardMaxBudgetUsd) {
+    if (maxBudgetUsd > hardMaxBudgetUsd) {
       return reply.code(400).send({
-        error: `maxBudgetUsd ($${maxBudgetUsd.toFixed(2)}) must be between $0.10 and the organization ceiling of $${hardMaxBudgetUsd.toFixed(2)}.`,
+        error: `The spend limit is $${maxBudgetUsd.toFixed(2)}. Your organization allows up to $${hardMaxBudgetUsd.toFixed(2)} for one run.`,
         code: 'BUDGET_LIMIT_EXCEEDED',
+      });
+    }
+    if (maxBudgetUsd < MIN_RUN_BUDGET_USD) {
+      return reply.code(400).send({
+        error: `The spend limit is $${maxBudgetUsd.toFixed(2)}. Set at least $${MIN_RUN_BUDGET_USD.toFixed(2)}, because one attempt can cost up to $${EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD.toFixed(2)}.`,
+        code: 'BUDGET_TOO_LOW',
       });
     }
 
@@ -1468,51 +1598,35 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       activeModels.map((m) => [m.modelId, m]),
     );
 
-    const invalidTargetModels = targetModels.filter((m) => !activeById.has(m));
-    if (invalidTargetModels.length > 0) {
+    const { settings } = input;
+    const invalidModels = [
+      ...new Set(settings.map((s) => s.modelId).filter((id) => !activeById.has(id))),
+    ];
+    if (invalidModels.length > 0) {
       return reply.code(400).send({
-        error: `Target model(s) are not active eligible chat models: ${invalidTargetModels.join(', ')}.`,
+        error: `These models are not available for evaluations: ${invalidModels.join(', ')}.`,
         code: 'INVALID_TARGET_MODEL',
       });
     }
-
-    const judgeMode = input.judgeMode ?? 'expert_blind';
-    let judgeModelId: string | null = null;
-    if (judgeMode === 'expert_blind') {
-      const requestedJudge = input.judgeModelId?.trim() || null;
-      if (requestedJudge) {
-        if (!activeById.has(requestedJudge)) {
-          return reply.code(400).send({
-            error: `Judge model '${requestedJudge}' is not an active eligible chat model.`,
-            code: 'INVALID_JUDGE_MODEL',
-          });
-        }
-        judgeModelId = requestedJudge;
-      } else {
-        judgeModelId = activeModels[0]?.modelId ?? targetModels[0];
+    for (const setting of settings) {
+      const levels: readonly string[] = resolveModelEffortLevels(activeById.get(setting.modelId)!);
+      const allowed = levels.length > 0 ? levels : ['default'];
+      if (!allowed.includes(setting.effort)) {
+        return reply.code(400).send({
+          error: `${setting.modelId} does not have ${setting.effort} effort. Choose from: ${allowed.join(', ')}.`,
+          code: 'INVALID_EFFORT',
+        });
       }
     }
 
-    // Plane B SOC data-perimeter confirmation guard
-    if (suite.containsSocPrompt) {
-      const modelsToInspect = [
-        ...targetModels,
-        ...(judgeModelId ? [judgeModelId] : []),
-      ];
-      const externalEgressModels = Array.from(
-        new Set(
-          modelsToInspect.filter((id) => {
-            const entry = activeById.get(id);
-            return (entry?.egressBoundary ?? 'in_perimeter_gcp') !== 'in_perimeter_gcp';
-          }),
-        ),
-      );
-      const confirmed = Boolean(input.acknowledgeExternalEgress || input.confirmExternalEgress);
-      if (externalEgressModels.length > 0 && !confirmed) {
+    // Prompts from SOC logs leave Google Cloud only when the caller confirms it.
+    if (suite.containsSocPrompt && !input.acknowledgeExternalEgress) {
+      const external = externalModels(settings, activeById);
+      if (external.length > 0) {
         return reply.code(400).send({
-          error: `Suite '${suite.name}' contains Plane B SOC prompts. Confirm external egress (acknowledgeExternalEgress: true) before running models outside Google Cloud perimeter: ${externalEgressModels.join(', ')}.`,
+          error: `Suite '${suite.name}' contains Plane B SOC prompts. Confirm external egress (acknowledgeExternalEgress: true) before running models outside Google Cloud perimeter: ${external.join(', ')}.`,
           code: 'EXTERNAL_EGRESS_CONFIRMATION_REQUIRED',
-          externalModels: externalEgressModels,
+          externalModels: external,
         });
       }
     }
@@ -1525,10 +1639,8 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
 
     const createdRun = await services.repo.createEvalRun({
       suiteId: suite.suiteId,
-      targetModels,
-      judgeModelId,
-      judgeMode,
-      maxTurns: input.maxTurns,
+      settings,
+      attempts: input.attempts,
       maxBudgetUsd,
       createdBy: actorEmail,
       buId,
@@ -1539,20 +1651,26 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       targetType: 'eval_run',
       targetId: createdRun.runId,
       buId: createdRun.buId,
-      summary: `Launched coding model evaluation '${suite.name}' (${targetModels.length} models x ${suite.cases.length} tasks, judge=${judgeMode}, cap=$${maxBudgetUsd.toFixed(2)})`,
+      summary: `Started evaluation '${suite.name}' (${settings.length} settings x ${suite.cases.length} tasks x ${input.attempts} tries, limit $${maxBudgetUsd.toFixed(2)})`,
       after: {
         runId: createdRun.runId,
         suiteId: suite.suiteId,
-        targetModels,
-        judgeMode,
-        judgeModelId,
-        maxTurns: input.maxTurns,
+        settings,
+        attempts: input.attempts,
         maxBudgetUsd,
         totalTrials: createdRun.totalTrials,
         containsSocPrompt: suite.containsSocPrompt,
       },
     });
 
+    const started = await startEvalRunner(services, createdRun);
+    if (!started.ok) {
+      return reply.code(502).send({
+        error: started.reason,
+        code: 'EVAL_RUNNER_START_FAILED',
+        runId: createdRun.runId,
+      });
+    }
     const detail = await buildEvalRunDetail(services, createdRun.runId, { includeTurns: true });
     return reply.code(201).send(detail ?? createdRun);
   });
@@ -1562,6 +1680,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     const access = enforceEvalPermission(req, reply, 'view', 'GET /api/v1/evals/runs/:runId');
     if (!access) return;
 
+    await settleQuietRuns(services);
     const run = await services.repo.getEvalRun(req.params.runId);
     if (!run) {
       return reply.code(404).send({
@@ -1587,20 +1706,17 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     return detail;
   });
 
-  // 6d. Cloud Run-Safe Incremental Step Execution (<= 18s soft deadline)
+  // 6d. Start the runner again for a run that still has attempts left
   app.post<{ Params: { runId: string } }>(
-    '/api/v1/evals/runs/:runId/step',
+    '/api/v1/evals/runs/:runId/resume',
     async (req, reply) => {
       const access = enforceEvalPermission(
         req,
         reply,
         'run',
-        'POST /api/v1/evals/runs/:runId/step',
+        'POST /api/v1/evals/runs/:runId/resume',
       );
       if (!access) return;
-
-      const stepOpts = parseOrReply(StepRunInputSchema, req.body ?? {}, reply);
-      if (!stepOpts) return;
 
       const run = await services.repo.getEvalRun(req.params.runId);
       if (!run) {
@@ -1610,35 +1726,61 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
       const suite = await services.repo.getEvalSuite(run.suiteId);
-      if (!canViewRun(run, suite, access.authUser)) {
+      if (!canCancelRun(run, suite, access.authUser)) {
         return reply.code(403).send({
-          error: 'You do not have permission to advance this evaluation run.',
+          error: 'You do not have permission to resume this evaluation run.',
           code: 'FORBIDDEN',
         });
       }
-
-      const callerUser = await resolveEvalCallerUser(services, req);
-      try {
-        const result = await executeEvalRunStep(services, run.runId, callerUser, {
-          softDeadlineMs: stepOpts.softDeadlineMs,
-          maxTrialsPerStep: stepOpts.maxTrialsPerStep,
-        });
-        if (!result) {
-          return reply.code(404).send({
-            error: `Evaluation run '${req.params.runId}' not found`,
-            code: 'EVAL_RUN_NOT_FOUND',
-          });
-        }
-        return result;
-      } catch (err) {
-        if (err instanceof EvalGatewayNotConfiguredError) {
-          return reply.code(503).send({
-            code: err.code,
-            error: err.message,
-          });
-        }
-        throw err;
+      if (!services.litellmClient.isRemote) {
+        return reply
+          .code(503)
+          .send({ code: 'GATEWAY_NOT_CONFIGURED', error: GATEWAY_REQUIRED_MESSAGE });
       }
+      if (!services.evalRunnerJob.isConfigured) return reply.code(503).send(RUNNER_REQUIRED);
+
+      // A new token stops the workers that hold the old one, so leave a live run alone.
+      const trials = await services.repo.listEvalTrials(run.runId);
+      const activeSince = Date.now() - ACTIVE_HEARTBEAT_MS;
+      const isActive =
+        run.status === 'running' &&
+        trials.some(
+          (t) =>
+            t.status === 'running' && t.heartbeatAt && Date.parse(t.heartbeatAt) > activeSince,
+        );
+      if (isActive) {
+        return reply.code(409).send({
+          error: 'This run is still working. Cancel it first to stop it.',
+          code: 'EVAL_RUN_ACTIVE',
+        });
+      }
+
+      const resumed = await services.repo.resumeEvalRun(run.runId);
+      if (!resumed) {
+        return reply.code(409).send({
+          error: 'This run has no attempts left to do.',
+          code: 'EVAL_RUN_NOT_RESUMABLE',
+        });
+      }
+      await recordAdminAudit(services, req, {
+        action: 'eval.run.resumed',
+        targetType: 'eval_run',
+        targetId: run.runId,
+        buId: run.buId,
+        summary: `Resumed evaluation run '${run.runId}'`,
+        before: { status: run.status },
+        after: { runId: run.runId, status: resumed.status },
+      });
+
+      const started = await startEvalRunner(services, resumed);
+      if (!started.ok) {
+        return reply.code(502).send({
+          error: started.reason,
+          code: 'EVAL_RUNNER_START_FAILED',
+          runId: run.runId,
+        });
+      }
+      return buildEvalRunDetail(services, run.runId, { includeTurns: true });
     },
   );
 
@@ -1674,7 +1816,13 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
 
       const actorEmail = resolveActorEmail(req, 'ops-admin@local');
       const reason = input.reason?.trim() || `Canceled by ${actorEmail}`;
+      const trials = await services.repo.listEvalTrials(run.runId);
       await services.repo.cancelEvalRun(run.runId, reason);
+      await revokeTrialKeys(
+        services,
+        trials.map((t) => t.trialId),
+        'eval_run_canceled',
+      );
 
       await recordAdminAudit(services, req, {
         action: 'eval.run.canceled',
@@ -1690,6 +1838,95 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         run: detail,
         hasMore: false,
       };
+    },
+  );
+
+  // 7. Short reason why an attempt failed, written once by a model and then kept
+  app.post<{ Params: { trialId: string } }>(
+    '/api/v1/evals/trials/:trialId/explain',
+    async (req, reply) => {
+      const access = enforceEvalPermission(
+        req,
+        reply,
+        'run',
+        'POST /api/v1/evals/trials/:trialId/explain',
+      );
+      if (!access) return;
+
+      const trial = await services.repo.getEvalTrial(req.params.trialId);
+      const run = trial ? await services.repo.getEvalRun(trial.runId) : null;
+      if (!trial || !run) {
+        return reply.code(404).send({
+          error: `Attempt '${req.params.trialId}' not found`,
+          code: 'EVAL_TRIAL_NOT_FOUND',
+        });
+      }
+      const suite = await services.repo.getEvalSuite(run.suiteId);
+      if (!canViewRun(run, suite, access.authUser)) {
+        return reply.code(403).send({
+          error: 'You do not have permission to view this evaluation run.',
+          code: 'FORBIDDEN',
+        });
+      }
+      if (trial.explanation) return { explanation: trial.explanation };
+      if (trial.status !== 'failed') {
+        return reply.code(409).send({
+          error: 'Only a failed attempt can be explained.',
+          code: 'EVAL_TRIAL_NOT_FAILED',
+        });
+      }
+      if (!services.litellmClient.isRemote) {
+        return reply
+          .code(503)
+          .send({ code: 'GATEWAY_NOT_CONFIGURED', error: GATEWAY_REQUIRED_MESSAGE });
+      }
+
+      const evalCase = await services.repo.getEvalCase(trial.caseId);
+      const catalogModels = await services.repo.listModels();
+      const catalogById = buildCatalogLookup(catalogModels);
+      // SOC prompts must not leave Google Cloud for this, so use only models inside it.
+      const model = filterEligibleActiveModels(catalogModels, access.authUser).find(
+        (m) =>
+          !suite?.containsSocPrompt ||
+          (m.egressBoundary ?? 'in_perimeter_gcp') === 'in_perimeter_gcp',
+      );
+      if (!evalCase || !model) {
+        return reply.code(409).send({
+          error: evalCase ? 'No model is available to explain this.' : 'This task was deleted.',
+          code: evalCase ? 'NO_ACTIVE_MODELS' : 'EVAL_CASE_NOT_FOUND',
+        });
+      }
+
+      const callerUser = await resolveEvalCallerUser(services, req);
+      const result = await withEphemeralEvalKey(
+        services,
+        callerUser,
+        'ops-eval-explain',
+        (apiKey) =>
+          explainFailedAttempt({
+            evalCase,
+            trial,
+            modelId: model.modelId,
+            invoke: createLiteLlmExpertJudgeInvoker({
+              litellmClient: services.litellmClient,
+              apiKey,
+              project: `eval:${run.runId}`,
+              conversationIdPrefix: 'eval-explain',
+              computeCostUsd: (modelId, usage) =>
+                computeEvalTurnCostUsd(modelId, usage, catalogById),
+              timeoutMs: 60_000,
+            }),
+          }),
+      );
+      if (!result.ok) {
+        app.log.warn(`Explaining ${trial.trialId} failed: ${hideSecrets(result.error).slice(0, 300)}`);
+        return reply.code(502).send({
+          error: 'The model could not explain this attempt. Try again.',
+          code: 'EVAL_EXPLAIN_FAILED',
+        });
+      }
+      await services.repo.updateEvalTrial(trial.trialId, { explanation: result.explanation });
+      return { explanation: result.explanation };
     },
   );
 }

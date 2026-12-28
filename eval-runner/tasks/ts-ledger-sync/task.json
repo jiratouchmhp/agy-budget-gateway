@@ -1,0 +1,8 @@
+{
+  "order": 9,
+  "title": "Sync entries with the internal ledger SDK",
+  "category": "grounded_sdk",
+  "language": "typescript",
+  "testRunner": "node",
+  "prompt": "Write `syncEntries` in src/sync.ts. It copies bookkeeping entries from our internal ledger service into the local store, using the SDK in sdk/ledgerkit. docs/sync.md describes what it must do.\n\nThe SDK is internal, so read its code before you use it. Its README has not been updated for version 3. Where the README and the code differ, the code is right.\n\nDo not change anything in sdk/ or src/store.ts, and do not go around the SDK by calling the transport yourself. Keep the signature of `syncEntries`. No new dependencies. Run the existing tests with `node --test`."
+}

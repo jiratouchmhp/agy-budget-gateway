@@ -1,0 +1,8 @@
+{
+  "order": 1,
+  "title": "Invoice cents do not add up",
+  "category": "bug_fix",
+  "language": "typescript",
+  "testRunner": "node",
+  "prompt": "Finance sent us three complaints about the billing package in this repository:\n\n1. A 10.00 discount over three equal lines shows up as discounts that do not follow our splitting rule, and some credit notes are a cent off per line.\n2. A seat added late in the evening is charged for one day less than a seat added that morning.\n3. We were able to credit the same invoice twice for its full amount.\n\nFinance confirmed that docs/billing-rules.md is correct and complete, and that the code has drifted from it in more places than these three. Bring the code in src/ in line with every rule in that document.\n\nOther services import from src/index.ts, so keep the exported names, parameters and result shapes. Do not add dependencies. Run the existing tests with `node --test`."
+}

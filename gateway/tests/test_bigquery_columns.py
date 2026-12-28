@@ -216,6 +216,9 @@ class BigQueryColumnsTest(unittest.TestCase):
         )
         self.assertEqual(sorted(attribution - _columns_added_on_deploy("tool_usage_events")), [])
 
+    def test_effort_column_is_added_to_an_existing_table(self) -> None:
+        self.assertIn("effort", _columns_added_on_deploy("inference_usage_events"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,11 +6,11 @@ import {
   type ModelReliabilityRow,
   type SpendByModelDaySeries,
 } from '@agy/shared';
-import { Compass, Layers, Timer } from 'lucide-react';
-import { getDeepDiveReliability } from '../../../api/deepDive';
+import { Layers, Timer } from 'lucide-react';
+import { getDeepDiveReliability, type ModelEffortsResponse } from '../../../api/deepDive';
 import { getSeries } from '../../../api/series';
 import { useSession } from '../../../session';
-import { formatModelRate, formatPercent, formatProviderLabel } from '../../../utils/format';
+import { formatPercent } from '../../../utils/format';
 import { periodQueryParams } from '../../costs/costsUtils';
 import { endsToday, groupDays } from '../../costs/periods';
 import { Card, Grid } from '../../ui/Card';
@@ -21,15 +21,13 @@ import { LoadError, Skeleton } from '../../ui/Page';
 import type { SelectedPeriod, SelectedScope } from '../../ui/ScopeBar';
 import {
   PercentileBandChart,
-  QuadrantScatterChart,
   StackedAreaChart,
   formatCount,
   formatMoney,
   type PercentileHorizontalItem,
-  type QuadrantScatterPoint,
   type StackedAreaSeries,
 } from '../../viz';
-import type { UsageByModel } from './useModelCatalog';
+import { ModelEffortCard } from './ModelEffortCard';
 
 export type LatencyMetricView = 'total' | 'ttft';
 export type MigrationScale = 'usd' | 'pct';
@@ -72,55 +70,6 @@ export function buildModelLatencyItems(
       count: row.requestCount,
       color: colorFor('vendor', row.provider),
     }));
-}
-
-/** Joins live reliability latency with actual effective $/1M tokens (falling back to blended catalog rate). */
-export function buildCostSpeedPoints(
-  rows: readonly ModelReliabilityRow[],
-  models: readonly ModelCatalogEntry[],
-  usage: UsageByModel | null,
-): QuadrantScatterPoint[] {
-  const byId = new Map(models.map((m) => [m.modelId, m]));
-  const points: QuadrantScatterPoint[] = [];
-
-  for (const row of rows) {
-    const xMs = row.p95LatencyMs ?? row.p50LatencyMs;
-    if (xMs === null || xMs <= 0 || row.requestCount <= 0) continue;
-
-    const u = usage?.get(row.modelId);
-    const catalog = byId.get(row.modelId);
-    let usdPer1m: number | null = null;
-    let rateBasis = 'Effective rate';
-
-    if (u && u.effectiveUsdPer1mTokens !== null && u.effectiveUsdPer1mTokens >= 0) {
-      usdPer1m = u.effectiveUsdPer1mTokens;
-    } else if (catalog) {
-      usdPer1m = catalog.inputUsdPer1m * 0.75 + catalog.outputUsdPer1m * 0.25;
-      rateBasis = 'Catalog blend';
-    }
-
-    if (usdPer1m === null || !Number.isFinite(usdPer1m)) continue;
-
-    points.push({
-      id: row.modelId,
-      label: catalog?.displayName ?? row.displayName ?? row.modelId,
-      x: xMs,
-      y: usdPer1m,
-      size: row.requestCount,
-      color: colorFor('vendor', catalog?.provider ?? row.provider),
-      meta: [
-        ...(row.p50LatencyMs !== null
-          ? [{ label: 'Typical latency', value: formatLatencyReadout(row.p50LatencyMs) }]
-          : []),
-        { label: 'Availability', value: formatPercent(row.availabilityPct, 2) },
-        { label: 'Spend', value: formatMoney(u?.spendUsd ?? row.totalUsd) },
-        { label: 'Provider', value: formatProviderLabel(catalog?.provider ?? row.provider) },
-        { label: 'Price basis', value: rateBasis },
-      ],
-    });
-  }
-
-  return points.sort((a, b) => (b.size ?? 0) - (a.size ?? 0));
 }
 
 /** Transforms daily model spend series into stacked area series (top 5 models + Other). */
@@ -231,27 +180,8 @@ function describeLatencyComparison(items: readonly PercentileHorizontalItem[], m
   return `**${fastest.label}** leads at **${formatLatencyReadout(fastest.p50 ?? 0)}** ${kind}; **${slowest.label}** reaches **${formatLatencyReadout(slowest.p95 ?? slowest.p50 ?? 0)}** in the slowest 5%.`;
 }
 
-function describeCostSpeedFrontier(points: readonly QuadrantScatterPoint[]): string | null {
-  if (points.length === 0) return null;
-  if (points.length === 1) {
-    return `**${points[0].label}** averages **${formatModelRate(points[0].y)}** per 1M tokens at **${formatLatencyReadout(points[0].x)}** (slowest 5%).`;
-  }
-  const xs = [...points.map((p) => p.x)].sort((a, b) => a - b);
-  const ys = [...points.map((p) => p.y)].sort((a, b) => a - b);
-  const midX = xs[Math.floor(xs.length / 2)];
-  const midY = ys[Math.floor(ys.length / 2)];
-  const fastEcon = points.filter((p) => p.x <= midX && p.y <= midY);
-  if (fastEcon.length > 0) {
-    const cheapest = [...fastEcon].sort((a, b) => a.y - b.y)[0];
-    return `**${cheapest.label}** leads the low-latency, cost-efficient quadrant at **${formatModelRate(cheapest.y)}**/1M and **${formatLatencyReadout(cheapest.x)}**.`;
-  }
-  const lowestCost = [...points].sort((a, b) => a.y - b.y)[0];
-  return `**${lowestCost.label}** delivers the lowest effective rate at **${formatModelRate(lowestCost.y)}**/1M tokens.`;
-}
-
 export interface ModelDeepDiveSectionProps {
   models: readonly ModelCatalogEntry[];
-  usage: UsageByModel | null;
   modelNames: ReadonlyMap<string, string>;
   scope: SelectedScope | null;
   period: SelectedPeriod;
@@ -259,21 +189,22 @@ export interface ModelDeepDiveSectionProps {
   /** Optional injected snapshots for testing without network requests. */
   initialReliability?: DeepDiveReliabilityResponse | null;
   initialSpendByModelDay?: SpendByModelDaySeries | null;
+  initialEfforts?: ModelEffortsResponse;
 }
 
 /**
- * Enterprise performance, frontier cost/speed, and daily spend migration deep-dive
+ * Response time, cost and speed at each effort level, and daily spend migration
  * for the Model Catalog.
  */
 export function ModelDeepDiveSection({
   models,
-  usage,
   modelNames,
   scope,
   period,
   onOpenModel,
   initialReliability,
   initialSpendByModelDay,
+  initialEfforts,
 }: ModelDeepDiveSectionProps) {
   const { can, role, treeError } = useSession();
   const canViewAnalytics = can.canViewOrgAndFinops && role !== 'developer';
@@ -294,6 +225,12 @@ export function ModelDeepDiveSection({
   const scopeType = scope?.scopeType;
   const scopeId = scope?.scopeId;
   const { range, month, from, to, isCustomRange } = period;
+  const ready =
+    !isInjected && canViewAnalytics && (scope ? true : Boolean(treeError) && role !== 'bu_admin' && role !== 'team_manager');
+  const effortQuery = {
+    ...(scopeType && scopeId ? { scopeType, scopeId } : {}),
+    ...periodQueryParams(period),
+  };
 
   useEffect(() => {
     if (isInjected || !canViewAnalytics) return;
@@ -369,10 +306,6 @@ export function ModelDeepDiveSection({
     () => buildModelLatencyItems(reliability?.byModel ?? [], metric, modelNames),
     [reliability, metric, modelNames],
   );
-  const frontierPoints = useMemo(
-    () => buildCostSpeedPoints(reliability?.byModel ?? [], models, usage),
-    [reliability, models, usage],
-  );
   const migration = useMemo(
     () =>
       modelDay
@@ -410,7 +343,7 @@ export function ModelDeepDiveSection({
       <Grid>
           {/* 1. Response latency & first-response percentile comparison */}
           <Card
-            span={6}
+            span={5}
             wide
             icon={Timer}
             title="Response time by model"
@@ -461,52 +394,15 @@ export function ModelDeepDiveSection({
             )}
           </Card>
 
-          {/* 2. Cost vs Speed Frontier quadrant scatter */}
-          <Card
-            span={6}
-            wide
-            icon={Compass}
-            title="Cost vs. latency frontier"
-            finding={!reliabilityError ? describeCostSpeedFrontier(frontierPoints) : null}
-            info={`Plots slowest 5% response time against effective cost per 1 million tokens for ${scopeCaption}. Larger bubbles indicate more requests. Select any bubble to inspect its catalog entry.`}
-            testId="model-cost-speed-frontier-card"
-          >
-            {reliabilityError ? (
-              <LoadError
-                what="Cost vs. latency frontier"
-                detail={reliabilityError}
-                onRetry={() => setAttempt((n) => n + 1)}
-              />
-            ) : reliabilityLoading && !reliability ? (
-              <Skeleton className="h-[320px] w-full" />
-            ) : frontierPoints.length === 0 ? (
-              <EmptyArt
-                size="sm"
-                title="Not enough traffic to plot the frontier"
-                detail="Models appear here once both latency and spend are recorded in this window."
-              />
-            ) : (
-              <QuadrantScatterChart
-                label="Model cost versus latency frontier"
-                testId="model-cost-speed-scatter"
-                height={320}
-                points={frontierPoints}
-                xLabel="Slowest 5% response time"
-                yLabel="Effective cost per 1M tokens"
-                sizeLabel="Requests"
-                xFormat={formatLatencyReadout}
-                yFormat={(v) => formatModelRate(v)}
-                sizeFormat={formatCount}
-                quadrantLabels={[
-                  'Fast frontier',
-                  'Expensive & slow',
-                  'Fast & economical',
-                  'Slow & economical',
-                ]}
-                onSelect={handleSelectModel}
-              />
-            )}
-          </Card>
+          {/* 2. Cost and speed at each effort level */}
+          <ModelEffortCard
+            query={effortQuery}
+            requestKey={ready ? JSON.stringify(effortQuery) : null}
+            names={modelNames}
+            scopeCaption={scopeCaption}
+            span={7}
+            initialData={initialEfforts}
+          />
 
           {/* 3. Multi-model spend migration stacked area chart */}
           <Card

@@ -61,8 +61,20 @@ locals {
   default_gateway_url = (var.enable_gateway_mtls && var.mtls_alb_scheme == "external" && var.mtls_gateway_domain != "") ? "https://${var.mtls_gateway_domain}" : (var.access_mode == "multi_device" ? "https://${local.gateway_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://agy-gateway.${local.internal_dns_domain}")
   default_cp_url      = var.access_mode == "multi_device" ? "https://${local.control_plane_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://ai-portal.${local.internal_dns_domain}"
 
+  # The evaluation runner has no VPC access and sends no Google identity, so it can only use a Gateway
+  # that is open to the internet.
+  eval_runner_wanted = trimspace(var.eval_runner_image) != ""
+  enable_eval_runner = local.eval_runner_wanted && var.access_mode == "multi_device" && !var.enable_gateway_mtls
+
   effective_gateway_public_url       = var.gateway_public_url != "" ? var.gateway_public_url : local.default_gateway_url
   effective_control_plane_public_url = var.control_plane_public_url != "" ? var.control_plane_public_url : local.default_cp_url
+}
+
+check "eval_runner_reaches_gateway" {
+  assert {
+    condition     = !local.eval_runner_wanted || local.enable_eval_runner
+    error_message = "eval_runner_image is set, but the evaluation runner was left out. It needs access_mode = \"multi_device\" and enable_gateway_mtls = false, because it cannot reach a private Gateway."
+  }
 }
 
 # 1. Private VPC, Subnet, Cloud NAT, IAP Firewall, PSA Peering & Optional Internal HTTPS ALB
@@ -104,6 +116,7 @@ module "security" {
   enable_model_garden_management  = var.enable_model_garden_management
   external_provider_secret_ids    = var.external_provider_secret_ids
   idp_client_secret_ids           = var.idp_client_secret_ids
+  enable_eval_runner              = local.enable_eval_runner
 }
 
 # 3. Cloud SQL PostgreSQL 16 & Memorystore Redis 7.2
@@ -196,6 +209,8 @@ module "cloud_run" {
   control_plane_service_name      = local.control_plane_service_name
   gateway_image                   = var.gateway_image
   control_plane_image             = var.control_plane_image
+  eval_runner_image               = local.enable_eval_runner ? trimspace(var.eval_runner_image) : ""
+  eval_runner_sa_email            = module.security.eval_runner_sa_email
   gateway_sa_email                = module.security.gateway_sa_email
   control_plane_sa_email          = module.security.control_plane_sa_email
   idp_sync_sa_email               = module.security.idp_sync_sa_email

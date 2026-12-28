@@ -33,6 +33,11 @@ output "maintenance_job_name" {
   value       = google_cloud_run_v2_job.maintenance.name
 }
 
+output "eval_runner_job_name" {
+  description = "Cloud Run job that runs model evaluations (empty when it is not deployed)."
+  value       = try(google_cloud_run_v2_job.eval_runner[0].name, "")
+}
+
 output "alert_push_base_url" {
   description = "Cloud Run address of the Gateway for budget alert deliveries (exported once the Gateway and the Control Plane are ready to take them)."
   value       = google_cloud_run_v2_service.litellm_gateway.uri

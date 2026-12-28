@@ -1,0 +1,8 @@
+{
+  "order": 11,
+  "title": "Stop file downloads across customers",
+  "category": "security",
+  "language": "typescript",
+  "testRunner": "node",
+  "prompt": "A security review of our file service showed that a signed-in user could download files of another customer, and that a share link could be changed to point somewhere else. The report did not list every way to do it.\n\ndocs/security.md holds the rules the service must follow. Go through the code in src/, find every place that breaks one of them, and fix it.\n\n- Keep the exported names and signatures in src/index.ts, the routes, and the JSON shapes.\n- The nightly export in src/export.ts is not a web route and must keep working.\n- Share links made before this change may stop working.\n- Use only what Node 24 offers. Run the existing tests with `node --test`."
+}

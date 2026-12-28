@@ -13,6 +13,7 @@ import {
   type OrganizationFocusTarget,
 } from '../components/organization/OrganizationStructureView';
 import { OrganizationSummaryCharts } from '../components/organization/OrganizationSummaryCharts';
+import { TeamMonthsCard } from '../components/organization/TeamMonthsCard';
 import { ScopeDeleteModal, type ScopeDeleteTarget } from '../components/ScopeDeleteModal';
 import { ReadOnlyNotice } from '../components/settings/SettingsShared';
 import { Card, Grid } from '../components/ui/Card';
@@ -192,6 +193,12 @@ export function OrganizationPage() {
               secondaryByTeamId={secondaryByTeam}
               onSelectBu={handleSelectBu}
             />
+            {can.canViewOrgAndFinops && role !== 'developer' ? (
+              <TeamMonthsCard
+                scopeType={isTeamManager ? 'team' : isBuAdmin ? 'bu' : undefined}
+                scopeId={(isTeamManager ? teamId : isBuAdmin ? buId : null) ?? undefined}
+              />
+            ) : null}
           </Grid>
 
           <OrganizationStructureView

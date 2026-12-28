@@ -295,3 +295,84 @@ export function getToolDeepDiveDiagnostics(
     signal: resolveSignal(options),
   });
 }
+
+export interface ModelEffortRow {
+  modelId: string;
+  displayName: string;
+  /** Null when the request did not say, or was made before effort was recorded. */
+  effort: string | null;
+  requestCount: number;
+  avgCostUsd: number;
+  avgTokens: number;
+  typicalMs: number;
+}
+
+export interface ModelEffortsResponse {
+  rows: ModelEffortRow[];
+}
+
+/** Cost, tokens and typical response time of each model at each effort level. */
+export function getModelEfforts(params?: BaseDeepDiveParams, options?: DeepDiveRequestOptions): Promise<ModelEffortsResponse> {
+  return requestJson<ModelEffortsResponse>(`/api/v1/analytics/deep-dive/model-efforts${toQueryString(baseQuery(params))}`, {
+    signal: resolveSignal(options),
+  });
+}
+
+export interface SessionLengthsResponse {
+  /** Names of the session lengths, short to long. `bucket` is a place in this list. */
+  buckets: string[];
+  rows: Array<{
+    modelId: string;
+    displayName: string;
+    bucket: number;
+    sessions: number;
+    totalTurns: number;
+    totalUsd: number;
+  }>;
+}
+
+/** Every session in scope, grouped by main model and number of turns. */
+export function getSessionLengths(params?: BaseDeepDiveParams, options?: DeepDiveRequestOptions): Promise<SessionLengthsResponse> {
+  return requestJson<SessionLengthsResponse>(`/api/v1/analytics/deep-dive/session-lengths${toQueryString(baseQuery(params))}`, {
+    signal: resolveSignal(options),
+  });
+}
+
+export interface TeamMonthsResponse {
+  level: 'bu' | 'team';
+  /** Oldest first. The last month is still running. */
+  months: string[];
+  /** Teams with spend, of which only the largest are in `items`. */
+  total: number;
+  items: Array<{
+    scopeId: string;
+    scopeName: string;
+    months: Array<{ month: string; activeUsers: number; totalUsd: number }>;
+  }>;
+}
+
+/** People and spend per unit or team over the last billing months. */
+export function getTeamMonths(
+  params: { scopeType?: ScopeType; scopeId?: string; level?: 'bu' | 'team' },
+  options?: DeepDiveRequestOptions,
+): Promise<TeamMonthsResponse> {
+  return requestJson<TeamMonthsResponse>(`/api/v1/analytics/deep-dive/team-months${toQueryString({ ...params })}`, {
+    signal: resolveSignal(options),
+  });
+}
+
+export interface MonthPaceResponse {
+  currentMonth: string;
+  /** Oldest first. Months without spend are left out. */
+  months: Array<{ month: string; startDate: string; days: number; runningUsd: number[] }>;
+}
+
+/** Running total of this billing month and the two before it. */
+export function getMonthPace(
+  params: { scopeType?: ScopeType; scopeId?: string },
+  options?: DeepDiveRequestOptions,
+): Promise<MonthPaceResponse> {
+  return requestJson<MonthPaceResponse>(`/api/v1/analytics/deep-dive/month-pace${toQueryString({ ...params })}`, {
+    signal: resolveSignal(options),
+  });
+}

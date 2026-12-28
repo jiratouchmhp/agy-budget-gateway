@@ -83,6 +83,11 @@ output "maintenance_job_name" {
   value       = module.cloud_run.maintenance_job_name
 }
 
+output "eval_runner_job_name" {
+  description = "Cloud Run job that runs model evaluations (empty when it is not deployed)."
+  value       = module.cloud_run.eval_runner_job_name
+}
+
 output "bootstrap_reset_job_name" {
   description = "Cloud Run v2 Job name for cleanly purging demo data and re-bootstrapping starter configuration."
   value       = module.cloud_run.bootstrap_reset_job_name

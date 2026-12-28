@@ -1,7 +1,6 @@
 /**
- * Shared Zod schemas, domain contracts, FinOps cost math, statistical
- * confidence intervals, and leaderboard / verdict aggregation for the
- * Coding Agent Evaluation & Model Comparison feature.
+ * Schemas and helpers for model evaluations. Ranking lives in `evalRanking.ts`.
+ * The leaderboard and verdict helpers remain for runs made before that.
  */
 
 import { z } from 'zod';
@@ -14,13 +13,86 @@ import { z } from 'zod';
 export const EVAL_CLIENT_SURFACES = ['ops-model-preflight', 'ops-eval-runner'] as const;
 
 /** Default org-level per-run USD spend cap pre-filled in the launcher. */
-export const EVAL_DEFAULT_MAX_BUDGET_USD = 2.0;
+export const EVAL_DEFAULT_MAX_BUDGET_USD = 10.0;
 
 /** Default org-level hard per-run USD spend ceiling. */
 export const EVAL_HARD_MAX_BUDGET_USD = 25.0;
 
 /** Absolute upper bound configurable by `org_admin` for `evalHardMaxBudgetUsd`. */
 export const EVAL_ABSOLUTE_MAX_BUDGET_USD = 500.0;
+
+/** Default spend limit for one attempt. */
+export const EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD = 1.5;
+
+export const EVAL_MAX_SETTINGS = 20;
+export const EVAL_MAX_ATTEMPTS = 5;
+
+/** `default` means the model has no effort levels, or the run predates them. */
+export const EVAL_EFFORTS = ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const EvalEffortSchema = z.enum(EVAL_EFFORTS);
+export type EvalEffort = (typeof EVAL_EFFORTS)[number];
+
+export const EVAL_EFFORT_LABELS: Record<EvalEffort, string> = {
+  default: 'Default',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+};
+
+/** What an evaluation compares: one model at one effort level. */
+export const EvalSettingSchema = z.object({
+  modelId: z.string().trim().min(1).max(160),
+  effort: EvalEffortSchema,
+});
+export type EvalSetting = z.infer<typeof EvalSettingSchema>;
+
+export const settingKey = (s: EvalSetting): string => `${s.modelId}|${s.effort}`;
+
+/** Model ID as `agy` expects it, e.g. `gemini-4-neon` + `xhigh` -> `gemini-4-neon-xhigh`. */
+export function agyModelId(s: EvalSetting): string {
+  return s.effort === 'default' ? s.modelId : `${s.modelId}-${s.effort}`;
+}
+
+export const EVAL_JOB_TYPES = [
+  'bug_fix',
+  'unit_testing',
+  'refactor',
+  'sql_schema',
+  'grounded_sdk',
+  'security',
+  'other',
+] as const;
+export const EvalJobTypeSchema = z.enum(EVAL_JOB_TYPES);
+export type EvalJobType = (typeof EVAL_JOB_TYPES)[number];
+
+export const EVAL_JOB_TYPE_LABELS: Record<EvalJobType, string> = {
+  bug_fix: 'Fix a bug',
+  unit_testing: 'Write tests',
+  refactor: 'Refactor across files',
+  sql_schema: 'SQL and data',
+  grounded_sdk: 'Use an internal SDK',
+  security: 'Fix a security hole',
+  other: 'Other',
+};
+
+export function jobTypeFromCategory(category: string | null | undefined): EvalJobType {
+  const parsed = EvalJobTypeSchema.safeParse(category?.trim().toLowerCase());
+  return parsed.success ? parsed.data : 'other';
+}
+
+export const EvalTestRunnerSchema = z.enum(['node', 'python']);
+export type EvalTestRunner = z.infer<typeof EvalTestRunnerSchema>;
+
+export const EvalHarnessSchema = z.enum(['agy', 'builtin']);
+export type EvalHarness = z.infer<typeof EvalHarnessSchema>;
+
+export const EvalRunnerStateSchema = z.enum(['starting', 'running', 'stopped']);
+export type EvalRunnerState = z.infer<typeof EvalRunnerStateSchema>;
+
+/** `errorCode` on an attempt that hit a limit. It counts as not solved. */
+export const EVAL_STOPPED_ERROR_CODES = ['timeout', 'spend_limit'] as const;
 
 export const EvalSourceModeSchema = z.enum(['logs_soc', 'logs_telemetry', 'scratch']);
 export type EvalSourceMode = z.infer<typeof EvalSourceModeSchema>;
@@ -87,6 +159,20 @@ export const EvalWorkspaceFileSchema = z.object({
 });
 export type EvalWorkspaceFile = z.infer<typeof EvalWorkspaceFileSchema>;
 
+/** A file inside a task folder. Absolute paths and `..` are rejected. */
+export const EvalTaskFileSchema = z.object({
+  path: z
+    .string()
+    .min(1)
+    .max(512)
+    .refine(
+      (p) => !/^([/\\]|[A-Za-z]:)/.test(p) && !p.includes('\0') && !p.split(/[/\\]/).includes('..'),
+      'Path must stay inside the task folder',
+    ),
+  content: z.string().max(250_000),
+});
+export type EvalTaskFile = z.infer<typeof EvalTaskFileSchema>;
+
 export const EvalCaseBaselineSchema = z.object({
   requestId: z.string().trim().max(128).nullable().optional(),
   modelId: z.string().trim().min(1).max(160),
@@ -117,8 +203,23 @@ export const EvalCaseSchema = z.object({
   schemaColumns: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
   baseline: EvalCaseBaselineSchema.nullable().default(null),
   sortOrder: z.number().int().min(0).default(0),
+  /** Derived from `category`. */
+  jobType: EvalJobTypeSchema.default('other'),
+  /** Never sent to a browser or a model. See `redactEvalCase`. */
+  hiddenTests: z.array(EvalTaskFileSchema).max(64).default([]),
+  hiddenTestCount: z.number().int().min(0).optional(),
+  testRunner: EvalTestRunnerSchema.nullable().default(null),
 });
 export type EvalCase = z.infer<typeof EvalCaseSchema>;
+
+/** Replaces the hidden tests with their count, for every user-facing response. */
+export function redactEvalCase(evalCase: EvalCase): EvalCase {
+  return {
+    ...evalCase,
+    hiddenTests: [],
+    hiddenTestCount: evalCase.hiddenTests.length || evalCase.hiddenTestCount || 0,
+  };
+}
 
 export const EvalSuiteSchema = z.object({
   suiteId: z.string().trim().min(1).max(128),
@@ -189,6 +290,8 @@ export const EvalTrialSchema = z.object({
   runId: z.string().min(1).max(128),
   caseId: z.string().min(1).max(128),
   modelId: z.string().min(1).max(160),
+  effort: EvalEffortSchema.default('default'),
+  attempt: z.number().int().min(1).default(1),
   status: EvalTrialStatusSchema,
   claimedBy: z.string().nullable().default(null),
   heartbeatAt: z.string().nullable().default(null),
@@ -198,6 +301,9 @@ export const EvalTrialSchema = z.object({
   errorCode: z.string().nullable().default(null),
   blockCategory: z.string().nullable().default(null),
   turnsCount: z.number().int().min(0).default(0),
+  stepsCount: z.number().int().min(0).default(0),
+  /** Effort levels the Gateway saw during the attempt. */
+  observedEfforts: z.array(z.string()).default([]),
   toolCallsCount: z.number().int().min(0).default(0),
   toolErrorsCount: z.number().int().min(0).default(0),
   inputTokens: z.number().int().min(0).default(0),
@@ -210,6 +316,7 @@ export const EvalTrialSchema = z.object({
   compilePassed: z.boolean().nullable().default(null),
   testsPassed: z.number().int().min(0).default(0),
   testsTotal: z.number().int().min(0).default(0),
+  testsFailedNames: z.array(z.string()).default([]),
   hallucinationCount: z.number().int().min(0).default(0),
   hallucinations: z.array(HallucinationEvidenceSchema).default([]),
   deterministicScore: z.number().min(0).max(100).nullable().default(null),
@@ -219,6 +326,8 @@ export const EvalTrialSchema = z.object({
   finalDiff: z.string().nullable().default(null),
   finalOutputText: z.string().nullable().default(null),
   failureReason: z.string().nullable().default(null),
+  /** Short reason written on demand by a model. */
+  explanation: z.string().nullable().default(null),
   turns: z.array(EvalTrialTurnSchema).optional(),
 });
 export type EvalTrial = z.infer<typeof EvalTrialSchema>;
@@ -290,6 +399,15 @@ export const EvalRunSchema = z.object({
   suiteName: z.string().optional(),
   status: EvalRunStatusSchema,
   targetModels: z.array(z.string().min(1).max(160)).min(1),
+  settings: z.array(EvalSettingSchema).default([]),
+  attempts: z.number().int().min(1).default(1),
+  /** `builtin` marks runs made before evaluations moved to `agy`. */
+  harness: EvalHarnessSchema.default('builtin'),
+  harnessVersion: z.string().nullable().default(null),
+  runnerState: EvalRunnerStateSchema.nullable().default(null),
+  maxCostPerAttemptUsd: z.number().positive().nullable().default(null),
+  /** Why the run failed or stopped early. */
+  statusReason: z.string().nullable().default(null),
   judgeModelId: z.string().nullable().default(null),
   judgeMode: EvalJudgeModeSchema.default('expert_blind'),
   maxTurns: z.number().int().min(1).max(20).default(6),
@@ -309,9 +427,27 @@ export const EvalRunDetailSchema = EvalRunSchema.extend({
   suite: EvalSuiteSchema,
   cases: z.array(EvalCaseSchema),
   trials: z.array(EvalTrialSchema),
-  leaderboard: z.array(EvalModelComparisonRowSchema),
+  leaderboard: z.array(EvalModelComparisonRowSchema).default([]),
 });
 export type EvalRunDetail = z.infer<typeof EvalRunDetailSchema>;
+
+/** The setting the team used most, from served requests with a known effort. */
+export const EvalTeamDefaultSchema = z.object({
+  modelId: z.string().min(1),
+  effort: EvalEffortSchema,
+  displayName: z.string().min(1),
+  requestSharePct: z.number().min(0).max(100),
+});
+export type EvalTeamDefault = z.infer<typeof EvalTeamDefaultSchema>;
+
+/** Average cost of past scored attempts, for estimating a new run. */
+export const EvalCostHistoryRowSchema = z.object({
+  modelId: z.string().min(1),
+  effort: EvalEffortSchema,
+  avgCostUsd: z.number().min(0),
+  attempts: z.number().int().min(0),
+});
+export type EvalCostHistoryRow = z.infer<typeof EvalCostHistoryRowSchema>;
 
 export const EvalOverviewResponseSchema = z.object({
   gatewayLive: z.boolean(),
@@ -324,6 +460,9 @@ export const EvalOverviewResponseSchema = z.object({
   suites: z.array(EvalSuiteSchema),
   recentRuns: z.array(EvalRunSchema),
   latestRunDetail: EvalRunDetailSchema.nullable(),
+  runnerConfigured: z.boolean().default(false),
+  teamDefault: EvalTeamDefaultSchema.nullable().default(null),
+  costHistory: z.array(EvalCostHistoryRowSchema).default([]),
 });
 export type EvalOverviewResponse = z.infer<typeof EvalOverviewResponseSchema>;
 
@@ -375,6 +514,11 @@ export const CreateEvalCaseInputSchema = z.object({
   schemaColumns: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
   baseline: EvalCaseBaselineSchema.nullable().optional().default(null),
   sortOrder: z.number().int().min(0).optional(),
+  /** On update, leave out to keep the saved hidden tests. */
+  hiddenTests: z.array(EvalTaskFileSchema).max(64).optional(),
+  /** Echoed from a redacted task. A count above 0 with no `hiddenTests` keeps the saved ones. */
+  hiddenTestCount: z.number().int().min(0).optional(),
+  testRunner: EvalTestRunnerSchema.nullable().optional(),
 });
 export type CreateEvalCaseInput = z.infer<typeof CreateEvalCaseInputSchema>;
 
@@ -400,14 +544,142 @@ export type UpdateEvalSuiteInput = z.infer<typeof UpdateEvalSuiteInputSchema>;
 
 export const CreateEvalRunInputSchema = z.object({
   suiteId: z.string().trim().min(1).max(128),
-  targetModels: z.array(z.string().trim().min(1).max(160)).min(1).max(8),
-  judgeMode: EvalJudgeModeSchema.optional().default('expert_blind'),
-  judgeModelId: z.string().trim().min(1).max(160).nullable().optional().default(null),
-  maxTurns: z.number().int().min(1).max(20).optional().default(6),
+  settings: z
+    .array(EvalSettingSchema)
+    .min(1)
+    .max(EVAL_MAX_SETTINGS)
+    .refine(
+      (settings) => new Set(settings.map(settingKey)).size === settings.length,
+      'Each model and effort can be listed only once',
+    ),
+  attempts: z.number().int().min(1).max(EVAL_MAX_ATTEMPTS).optional().default(1),
   maxBudgetUsd: z.number().positive().max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
   acknowledgeExternalEgress: z.boolean().optional(),
 });
 export type CreateEvalRunInput = z.infer<typeof CreateEvalRunInputSchema>;
+
+// ---------------------------------------------------------------------------
+// Runner protocol
+// ---------------------------------------------------------------------------
+
+const RunnerIdSchema = z.string().trim().min(1).max(128);
+const clippedString = (max: number) => z.string().transform((s) => s.slice(0, max));
+
+export const EvalRunnerClaimInputSchema = z.object({
+  runId: RunnerIdSchema,
+  workerId: RunnerIdSchema,
+  harnessVersion: z.string().trim().max(128).nullable().optional().default(null),
+});
+export type EvalRunnerClaimInput = z.infer<typeof EvalRunnerClaimInputSchema>;
+
+export const EvalRunnerTrialSchema = z.object({
+  trialId: z.string().min(1),
+  attempt: z.number().int().min(1),
+  setting: EvalSettingSchema,
+  agyModelId: z.string().min(1),
+  thinkingLevel: z.string().nullable(),
+  task: z.object({
+    title: z.string(),
+    prompt: z.string(),
+    files: z.array(EvalWorkspaceFileSchema),
+    hiddenTests: z.array(EvalTaskFileSchema),
+    testRunner: EvalTestRunnerSchema.nullable(),
+  }),
+  apiKey: z.string().min(1),
+  limits: z.object({
+    timeoutSec: z.number().int().positive(),
+    maxCostUsd: z.number().positive(),
+    maxOutputBytes: z.number().int().positive(),
+  }),
+  rates: z.object({
+    inputUsdPer1m: z.number().min(0),
+    cachedInputUsdPer1m: z.number().min(0),
+    outputUsdPer1m: z.number().min(0),
+    /** A request with more input tokens than this costs `longContextMultiplier` times as much. */
+    longContextThreshold: z.number().min(0).default(0),
+    longContextMultiplier: z.number().min(1).default(1),
+  }),
+});
+export type EvalRunnerTrial = z.infer<typeof EvalRunnerTrialSchema>;
+
+export const EvalRunnerClaimResponseSchema = z.union([
+  z.object({ done: z.literal(true) }),
+  z.object({ wait: z.literal(true) }),
+  z.object({ trial: EvalRunnerTrialSchema }),
+]);
+export type EvalRunnerClaimResponse = z.infer<typeof EvalRunnerClaimResponseSchema>;
+
+const EvalTokenCountsSchema = z
+  .object({
+    inputTokens: z.number().int().min(0).default(0),
+    cachedTokens: z.number().int().min(0).default(0),
+    outputTokens: z.number().int().min(0).default(0),
+    thinkingTokens: z.number().int().min(0).default(0),
+  })
+  .default({ inputTokens: 0, cachedTokens: 0, outputTokens: 0, thinkingTokens: 0 });
+
+/**
+ * What an attempt used. The Control Plane turns it into a cost. `longContextUsage` is the part of
+ * `usage` that came from requests above the long-context threshold. `uncountedUsage` is an estimate
+ * for calls that ended without a token count.
+ */
+export const EvalSpendingSchema = z.object({
+  usage: EvalTokenCountsSchema,
+  longContextUsage: EvalTokenCountsSchema,
+  uncountedUsage: EvalTokenCountsSchema,
+  uncountedLongContextUsage: EvalTokenCountsSchema,
+});
+export type EvalSpending = z.infer<typeof EvalSpendingSchema>;
+
+export const EvalRunnerHeartbeatInputSchema = z.object({
+  runId: RunnerIdSchema,
+  trialId: RunnerIdSchema,
+  workerId: RunnerIdSchema,
+  /** Used so far. Kept in case the worker is lost. */
+  spending: EvalSpendingSchema.optional(),
+});
+export type EvalRunnerHeartbeatInput = z.infer<typeof EvalRunnerHeartbeatInputSchema>;
+
+export const EvalRunnerHeartbeatResponseSchema = z.object({ cancel: z.boolean() });
+export type EvalRunnerHeartbeatResponse = z.infer<typeof EvalRunnerHeartbeatResponseSchema>;
+
+export const EvalRunnerOutcomeSchema = z.enum([
+  'finished',
+  'timeout',
+  'spend_limit',
+  'infra_error',
+]);
+export type EvalRunnerOutcome = z.infer<typeof EvalRunnerOutcomeSchema>;
+
+export const EvalRunnerResultInputSchema = z.object({
+  runId: RunnerIdSchema,
+  trialId: RunnerIdSchema,
+  workerId: RunnerIdSchema,
+  outcome: EvalRunnerOutcomeSchema,
+  exitCode: z.number().int().nullable().default(null),
+  ...EvalSpendingSchema.shape,
+  steps: z.number().int().min(0).default(0),
+  toolCalls: z.number().int().min(0).default(0),
+  durationMs: z.number().min(0).default(0),
+  observedEfforts: z.array(z.string().max(32)).max(32).default([]),
+  servedModels: z.array(z.string().max(160)).max(32).default([]),
+  downgraded: z.boolean().default(false),
+  blocked: z.boolean().default(false),
+  files: z.array(EvalTaskFileSchema).max(200).default([]),
+  diff: clippedString(500_000).default(''),
+  finalText: clippedString(50_000).default(''),
+  tests: z
+    .object({
+      passed: z.number().int().min(0),
+      total: z.number().int().min(0),
+      failedNames: z.array(clippedString(300)).max(500).default([]),
+    })
+    .refine((t) => t.passed <= t.total, 'passed cannot be more than total')
+    .nullable()
+    .default(null),
+  errorDetail: clippedString(4000).nullable().default(null),
+});
+export type EvalRunnerResultInput = z.infer<typeof EvalRunnerResultInputSchema>;
 
 export const DraftEvalTaskTelemetryProfileSchema = z.object({
   workflowType: z.string().trim().max(64).nullable().optional(),
@@ -476,6 +748,41 @@ export function isEvalClientSurface(surface: string | null | undefined): boolean
   if (!surface) return false;
   const normalized = surface.trim().toLowerCase();
   return normalized === 'ops-model-preflight' || normalized === 'ops-eval-runner';
+}
+
+export interface SettingUsageRow {
+  modelId: string;
+  effort: string | null;
+  requests: number;
+}
+
+/**
+ * The setting with the most requests, or null when fewer than `minRequests`
+ * have a known effort. Callers leave out evaluation and preflight traffic.
+ */
+export function pickMostUsedSetting(
+  rows: readonly SettingUsageRow[],
+  minRequests = 50,
+): { setting: EvalSetting; requests: number; requestSharePct: number } | null {
+  const bySetting = new Map<string, { setting: EvalSetting; requests: number }>();
+  let total = 0;
+  for (const row of rows) {
+    const effort = EvalEffortSchema.safeParse(row.effort?.trim().toLowerCase());
+    if (!effort.success || effort.data === 'default' || !(row.requests > 0)) continue;
+    const modelId = row.modelId.trim().replace(new RegExp(`-${effort.data}$`, 'i'), '');
+    if (!modelId) continue;
+    const setting: EvalSetting = { modelId, effort: effort.data };
+    const entry = bySetting.get(settingKey(setting)) ?? { setting, requests: 0 };
+    entry.requests += row.requests;
+    total += row.requests;
+    bySetting.set(settingKey(setting), entry);
+  }
+  if (total === 0 || total < minRequests) return null;
+  const [top] = [...bySetting.values()].sort(
+    (a, b) =>
+      b.requests - a.requests || settingKey(a.setting).localeCompare(settingKey(b.setting)),
+  );
+  return { ...top, requestSharePct: Number(((top.requests / total) * 100).toFixed(1)) };
 }
 
 /**

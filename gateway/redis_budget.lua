@@ -27,6 +27,10 @@
 --   ARGV[17] = optional est_tokens (integer) for O(1) per-minute TPM enforcement
 --   ARGV[18] = optional default_user_max_parallel (integer, default 12; 0 disables default)
 --
+-- Skipped scopes (evaluation keys):
+--   A scope whose spend_key is "" is skipped everywhere: no policy check, rate limit, reservation,
+--   settlement or release. CHECK_AND_RESERVE and SETTLE must skip the same scopes for a request.
+--
 -- Fail-Closed Bootstrap Guard:
 --   CHECK_AND_RESERVE requires `agy:bootstrap:policies_ready == "1"` AND existing
 --   `agy:policy:org:<org_id>` and `agy:policy:user:<user_id>` hashes (each containing
@@ -46,6 +50,17 @@
 --   Rate-Limit / NotReady: { "BLOCK", triggered_scope, 100, "", "", reason, retry_after_sec }
 
 local MAX_PRUNE_PER_CALL = 100
+
+-- Zero-based positions of the scopes in use. `stride` is the number of keys per scope.
+local function active_scope_positions(stride)
+  local positions = {}
+  for i = 0, 4 do
+    if KEYS[(i * stride) + 1] ~= "" then
+      table.insert(positions, i)
+    end
+  end
+  return positions
+end
 
 local function derive_rl_scope_from_spend_key(spend_key)
   local prefix = "agy:spend:"
@@ -209,10 +224,11 @@ if mode == "CHECK_AND_RESERVE" then
   if not policy_hash_has_budget_fields(org_policy_key) then
     return { "BLOCK", ARGV[9] or "org_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
   end
-  if not policy_hash_has_budget_fields(user_policy_key) then
+  if user_policy_key ~= "" and not policy_hash_has_budget_fields(user_policy_key) then
     return { "BLOCK", ARGV[6] or "user_monthly", 100, "", "", "POLICIES_NOT_READY", 5 }
   end
 
+  local active_scopes = active_scope_positions(3)
   local est_micro = tonumber(ARGV[2]) or 0
   local now_sec = tonumber(ARGV[3]) or 0
   local alert_prefix = ARGV[4]
@@ -258,7 +274,7 @@ if mode == "CHECK_AND_RESERVE" then
   -- Pass 1: O(1) Concurrency, RPM, and TPM checks across all 5 scopes.
   -- Evaluated before budget alert dedup keys or counter increments so blocked requests
   -- never mutate minute buckets or emit spurious budget alerts.
-  for i = 0, 4 do
+  for _, i in ipairs(active_scopes) do
     local base = i * 3
     local inflight_key = KEYS[base + 2]
     local policy_key = KEYS[base + 3]
@@ -330,7 +346,7 @@ if mode == "CHECK_AND_RESERVE" then
 
   -- Pass 2: Hierarchical 5-scope USD budget evaluation (skipped if Pass 1 blocked)
   if action ~= "BLOCK" then
-    for i = 0, 4 do
+    for _, i in ipairs(active_scopes) do
       local base = i * 3
       local spend_key = KEYS[base + 1]
       local inflight_key = KEYS[base + 2]
@@ -432,7 +448,7 @@ if mode == "CHECK_AND_RESERVE" then
   if action ~= "BLOCK" then
     if est_micro > 0 or any_concurrency_limit then
       local expires_at = now_sec + reservation_ttl
-      for i = 0, 4 do
+      for _, i in ipairs(active_scopes) do
         local inflight_key = KEYS[(i * 3) + 2]
         local sum_key = inflight_key .. ":inflight_sum"
         local req_key = inflight_key .. ":inflight_req"
@@ -518,7 +534,7 @@ elseif mode == "SETTLE" then
   local tpm_minute_str = tostring(ARGV[12] or "")
   local reconciled_tpm_seen = {}
 
-  for i = 0, 4 do
+  for _, i in ipairs(active_scope_positions(2)) do
     local spend_key = KEYS[(i * 2) + 1]
     local inflight_key = KEYS[(i * 2) + 2]
     local sum_key = inflight_key .. ":inflight_sum"

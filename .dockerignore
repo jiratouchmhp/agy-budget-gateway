@@ -21,6 +21,8 @@ infra/terraform/*.tfstate*
 infra/terraform/terraform.tfvars
 infra/terraform/*.tfplan
 docs/
+# Has its own image. Its tasks include the solutions.
+eval-runner/
 README.md
 LICENSE
 SECURITY.md

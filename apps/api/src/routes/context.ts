@@ -50,6 +50,7 @@ import {
 import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.js';
 import type { IdpAdapter } from '../services/idpAdapter.js';
 import type { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
+import type { EvalRunnerJob } from '../services/evalRunnerJob.js';
 import type { FetchImpl, LiteLlmClient } from '../services/litellmClient.js';
 import {
   idpSourceToConfig,
@@ -68,6 +69,7 @@ export interface AppServices {
   litellmClient: LiteLlmClient;
   bqTelemetry: BigQueryTelemetryService;
   cloudTraceClient: CloudTraceClient;
+  evalRunnerJob: EvalRunnerJob;
   sessionSecret: string;
   oidcFetchImpl?: FetchImpl;
 }

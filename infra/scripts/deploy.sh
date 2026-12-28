@@ -88,6 +88,8 @@ ENABLE_TEST_VM="${ENABLE_TEST_VM:-false}"
 ENABLE_BOOTSTRAP_RESET_JOB="${ENABLE_BOOTSTRAP_RESET_JOB:-false}"
 OIDC_SERVICE_ACCOUNT_ROLES="${OIDC_SERVICE_ACCOUNT_ROLES:-}"
 REQUIRE_PINNED_LITELLM_DIGEST="${REQUIRE_PINNED_LITELLM_DIGEST:-false}"
+ENABLE_EVAL_RUNNER="${ENABLE_EVAL_RUNNER:-true}"
+EVAL_AGY_VERSION="${EVAL_AGY_VERSION:-}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
 AUTO_APPROVE="${AUTO_APPROVE:-false}"
 
@@ -199,6 +201,9 @@ Deployment Options:
   --enable-bootstrap-reset-job    Opt-in to provision destructive agy-bootstrap-reset-job-<env>
                                   (default: false for production safety).
   --enable-test-vm                Opt-in to provision a private no-public-IP IAP test VM (default: false).
+  --skip-eval-runner              Deploy without the evaluation runner. Model evaluations then cannot be started.
+                                  Always left out with internal_vpc or enable_gateway_mtls, because the runner
+                                  cannot reach a private Gateway.
   --skip-build                    Skip Cloud Build and reuse existing immutable @sha256 image digests in Artifact Registry.
   --yes, -y                       Skip interactive pause and run `terraform apply -auto-approve`.
   -h, --help                      Show this help message.
@@ -207,6 +212,8 @@ Environment Overrides:
   LITELLM_BASE_IMAGE (default: ghcr.io/berriai/litellm:main-stable; pin @sha256:<digest> for ha_prod)
   REQUIRE_PINNED_LITELLM_DIGEST (default: false; set true to fail builds without @sha256: digest)
   PINNED_BROKER_HOSTS (optional comma-separated broker/gateway host allowlist baked into agy-connect binaries),
+  ENABLE_EVAL_RUNNER (default: true; false is the same as --skip-eval-runner),
+  EVAL_AGY_VERSION (optional; stops the build when the evaluation runner would get another agy version),
   ENABLE_BOOTSTRAP_RESET_JOB (default: false), OIDC_SERVICE_ACCOUNT_ROLES, OIDC_CLIENT_SECRET_INITIAL,
   BOOTSTRAP_SKIP_WIZARD (default: false), ALLOW_BOOTSTRAP_RECOVERY (default: false),
   ENABLE_CONTROL_PLANE_IAP (default: false unless MODE=multi_device and AUTH_MODE=gcp_identity),
@@ -409,6 +416,10 @@ while [[ $# -gt 0 ]]; do
       ENABLE_TEST_VM="true"
       shift
       ;;
+    --skip-eval-runner)
+      ENABLE_EVAL_RUNNER="false"
+      shift
+      ;;
     --skip-build)
       SKIP_BUILD="true"
       shift
@@ -462,6 +473,22 @@ fi
 if [[ "${AUTH_MODE}" != "gcp_identity" && "${AUTH_MODE}" != "oidc_sso" && "${AUTH_MODE}" != "local_pilot" && "${AUTH_MODE}" != "self_serve" ]]; then
   echo "ERROR: --auth-mode must be 'gcp_identity', 'oidc_sso', 'local_pilot', or 'self_serve' (got '${AUTH_MODE}')." >&2
   exit 1
+fi
+
+if [[ "${ENABLE_EVAL_RUNNER}" != "true" && "${ENABLE_EVAL_RUNNER}" != "false" ]]; then
+  echo "ERROR: ENABLE_EVAL_RUNNER must be 'true' or 'false' (got '${ENABLE_EVAL_RUNNER}')." >&2
+  exit 1
+fi
+if [[ -n "${EVAL_AGY_VERSION}" && ! "${EVAL_AGY_VERSION}" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+  echo "ERROR: EVAL_AGY_VERSION must be a version such as 1.6.4 (got '${EVAL_AGY_VERSION}')." >&2
+  exit 1
+fi
+if [[ "${ENABLE_EVAL_RUNNER}" == "true" ]]; then
+  if [[ "${MODE}" != "multi_device" ]] ||
+    grep -Eqs '^[[:space:]]*enable_gateway_mtls[[:space:]]*=[[:space:]]*true' "${REPO_ROOT}/environments/${ENV_NAME}/overrides.tfvars"; then
+    echo "  [INFO] Leaving out the evaluation runner: it cannot reach a private Gateway (internal_vpc or enable_gateway_mtls)."
+    ENABLE_EVAL_RUNNER="false"
+  fi
 fi
 
 if [[ -z "${IDP_PROVIDER}" ]]; then
@@ -1002,10 +1029,12 @@ OIDC_CLIENT_SECRET_INITIAL="${OIDC_CLIENT_SECRET_INITIAL:-}" \
 echo ""
 
 # ------------------------------------------------------------------------------
-# Step 4: Remote Cloud Build for Gateway & Control Plane (Zero Local Docker)
+# Step 4: Remote Cloud Build for Gateway, Control Plane & Evaluation Runner (Zero Local Docker)
 # ------------------------------------------------------------------------------
 GW_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-litellm-gateway:main-stable"
 CP_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-control-plane:v1.0.0"
+EVAL_IMAGE_TAGGED="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-eval-runner:v1.0.0"
+EVAL_IMAGE=""
 
 if [[ "${SKIP_BUILD}" == "true" ]]; then
   echo "==> [Step 4/${TOTAL_STEPS}] Skipping Cloud Build (--skip-build); resolving existing Artifact Registry digests..."
@@ -1028,6 +1057,25 @@ if [[ "${SKIP_BUILD}" == "true" ]]; then
     exit 1
   fi
   echo "  [OK] Reusing immutable Control Plane image: ${CP_IMAGE}"
+
+  if [[ "${ENABLE_EVAL_RUNNER}" == "true" ]]; then
+    # Installs from before the evaluation runner have no image yet. They deploy without it.
+    EVAL_IMAGE_ERR="${TMP_DIR}/eval_image.err"
+    EVAL_IMAGE="$(gcloud artifacts docker images describe "${EVAL_IMAGE_TAGGED}" \
+      --project="${PROJECT_ID}" \
+      --format='value(image_summary.fully_qualified_digest)' \
+      --quiet 2>"${EVAL_IMAGE_ERR}" || true)"
+    if [[ "${EVAL_IMAGE}" == *"@sha256:"* ]]; then
+      echo "  [OK] Reusing immutable evaluation runner image: ${EVAL_IMAGE}"
+    elif grep -qiE "not[ _]found" "${EVAL_IMAGE_ERR}"; then
+      EVAL_IMAGE=""
+      echo "  [WARN] No evaluation runner image yet, so model evaluations cannot be started. Run once without --skip-build to add it." >&2
+    else
+      cat "${EVAL_IMAGE_ERR}" >&2
+      echo "ERROR: Could not look up '${EVAL_IMAGE_TAGGED}'. Try again, or use --skip-eval-runner to deploy without it." >&2
+      exit 1
+    fi
+  fi
   echo ""
 else
   echo "==> [Step 4/${TOTAL_STEPS}] Building & pushing container images remotely via Cloud Build (${REGION})..."
@@ -1220,6 +1268,7 @@ infra/terraform/*.tfstate*
 infra/terraform/terraform.tfstate.d/
 infra/terraform/terraform.tfvars
 environments/
+eval-runner/
 *.log
 EOF
 
@@ -1241,6 +1290,46 @@ EOF
     exit 1
   fi
   echo "  [OK] Resolved immutable Control Plane image: ${CP_IMAGE}"
+
+  if [[ "${ENABLE_EVAL_RUNNER}" == "true" ]]; then
+    EVAL_CLOUDBUILD_YAML="${TMP_DIR}/cloudbuild.eval.yaml"
+    cat <<EOF >"${EVAL_CLOUDBUILD_YAML}"
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - "build"
+      - "--build-arg"
+      - "AGY_VERSION=${EVAL_AGY_VERSION}"
+      - "-t"
+      - "${EVAL_IMAGE_TAGGED}"
+      - "."
+images:
+  - "${EVAL_IMAGE_TAGGED}"
+options:
+  logging: CLOUD_LOGGING_ONLY
+EOF
+
+    echo "  Building evaluation runner image (${EVAL_IMAGE_TAGGED}, agy=${EVAL_AGY_VERSION:-newest})..."
+    if ! submit_cloud_build "${REPO_ROOT}/eval-runner" \
+      --region="${REGION}" \
+      --service-account="${CB_SA_RESOURCE}" \
+      --config="${EVAL_CLOUDBUILD_YAML}" \
+      --project="${PROJECT_ID}" \
+      --quiet; then
+      echo "ERROR: The evaluation runner image did not build. Use --skip-eval-runner to deploy without it." >&2
+      exit 1
+    fi
+
+    EVAL_IMAGE="$(gcloud artifacts docker images describe "${EVAL_IMAGE_TAGGED}" \
+      --project="${PROJECT_ID}" \
+      --format='value(image_summary.fully_qualified_digest)' \
+      --quiet)"
+    if [[ -z "${EVAL_IMAGE}" || "${EVAL_IMAGE}" != *"@sha256:"* ]]; then
+      echo "ERROR: Could not resolve immutable Artifact Registry digest for '${EVAL_IMAGE_TAGGED}'." >&2
+      exit 1
+    fi
+    echo "  [OK] Resolved immutable evaluation runner image: ${EVAL_IMAGE}"
+  fi
   echo ""
 fi
 
@@ -1282,6 +1371,7 @@ iap_access_members              = ${IAP_MEMBERS_HCL}
 
 gateway_image       = "${GW_IMAGE}"
 control_plane_image = "${CP_IMAGE}"
+eval_runner_image   = "${EVAL_IMAGE}"
 
 gateway_public_url       = "${GATEWAY_PUBLIC_URL}"
 control_plane_public_url = "${CONTROL_PLANE_PUBLIC_URL}"
@@ -1484,7 +1574,7 @@ migrate_bq_additive_columns() {
     return 0
   fi
   local bq_url="https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/queries"
-  local finops_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.inference_usage_events\` ADD COLUMN IF NOT EXISTS auth_method STRING, ADD COLUMN IF NOT EXISTS error_code STRING, ADD COLUMN IF NOT EXISTS ttft_ms INT64, ADD COLUMN IF NOT EXISTS budget_check_ms INT64, ADD COLUMN IF NOT EXISTS model_armor_ms INT64, ADD COLUMN IF NOT EXISTS tool_call_count INT64, ADD COLUMN IF NOT EXISTS tool_names_json STRING, ADD COLUMN IF NOT EXISTS declared_tool_count INT64, ADD COLUMN IF NOT EXISTS tool_schema_est_tokens INT64, ADD COLUMN IF NOT EXISTS repo_slug STRING, ADD COLUMN IF NOT EXISTS project_tag STRING, ADD COLUMN IF NOT EXISTS workflow_type STRING, ADD COLUMN IF NOT EXISTS conversation_id STRING"
+  local finops_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.inference_usage_events\` ADD COLUMN IF NOT EXISTS auth_method STRING, ADD COLUMN IF NOT EXISTS error_code STRING, ADD COLUMN IF NOT EXISTS ttft_ms INT64, ADD COLUMN IF NOT EXISTS budget_check_ms INT64, ADD COLUMN IF NOT EXISTS model_armor_ms INT64, ADD COLUMN IF NOT EXISTS tool_call_count INT64, ADD COLUMN IF NOT EXISTS tool_names_json STRING, ADD COLUMN IF NOT EXISTS declared_tool_count INT64, ADD COLUMN IF NOT EXISTS tool_schema_est_tokens INT64, ADD COLUMN IF NOT EXISTS repo_slug STRING, ADD COLUMN IF NOT EXISTS project_tag STRING, ADD COLUMN IF NOT EXISTS workflow_type STRING, ADD COLUMN IF NOT EXISTS conversation_id STRING, ADD COLUMN IF NOT EXISTS effort STRING"
   local soc_ddl="ALTER TABLE \`${PROJECT_ID}.ag_audit_prompts.prompt_audit_events\` ADD COLUMN IF NOT EXISTS detected_findings STRING"
   local tools_ddl="CREATE TABLE IF NOT EXISTS \`${PROJECT_ID}.ag_finops.tool_usage_events\` (event_ts TIMESTAMP NOT NULL, event_id STRING NOT NULL, telemetry_source STRING NOT NULL, event_kind STRING NOT NULL, request_id STRING, trace_id STRING, conversation_id STRING, trajectory_id STRING, execution_id STRING, tool_call_id STRING, org_id STRING NOT NULL, bu_id STRING NOT NULL, team_id STRING NOT NULL, user_id STRING NOT NULL, user_email STRING NOT NULL, client_surface STRING, client_version STRING, auth_method STRING, served_model STRING, tool_name STRING, tool_category STRING, mcp_server STRING, step_type STRING, status STRING NOT NULL, error_code STRING, duration_ms INT64, arg_bytes INT64, result_bytes INT64, result_est_tokens INT64, declared_tool_count INT64, tool_schema_est_tokens INT64, attributed_usd NUMERIC, generator_invocations INT64, programming_language STRING, termination_reason STRING) PARTITION BY DATE(event_ts) CLUSTER BY org_id, bu_id, team_id, tool_name"
   local tools_columns_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.tool_usage_events\` ADD COLUMN IF NOT EXISTS repo_slug STRING, ADD COLUMN IF NOT EXISTS project_tag STRING, ADD COLUMN IF NOT EXISTS workflow_type STRING"

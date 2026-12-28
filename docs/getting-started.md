@@ -178,7 +178,7 @@ Terraform defaults match Platform Auth First (`access_mode = "multi_device"`, `a
    crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable
    ```
 
-   Build and push both images with Cloud Build (`./gateway` for the Gateway; repo root `.` with `-f apps/api/Dockerfile` for the Control Plane) and pin their `@sha256:` digests. `bootstrap_gcp.sh` prints the exact `gcloud builds submit` commands.
+   Build and push both images with Cloud Build (`./gateway` for the Gateway; repo root `.` with `-f apps/api/Dockerfile` for the Control Plane) and pin their `@sha256:` digests. `bootstrap_gcp.sh` prints the exact `gcloud builds submit` commands. For model evaluations, also build `./eval-runner` and set `eval_runner_image`.
 4. **Import secrets and apply.** Copy `infra/terraform/terraform.tfvars.example` to `environments/<env>/overrides.tfvars`, initialize the state prefix or workspace, import all 11 secret shells (`module.security.google_secret_manager_secret.secrets["<name>"]`), and run `terraform plan` and `terraform apply` with `-var-file`.
 5. **Add per-source IdP secrets later with zero redeploy.** When connecting Entra ID, Okta, or ThaID in Stage 2, upload the secret to `agy-oidc-client-secret-<env>` (already readable by `control_plane_sa`) or create a dedicated `agy-idp-<provider>-<env>` secret, list it in `idp_client_secret_ids`, apply Terraform, and enter its Secret Manager resource path in the UI's `clientSecretRef` field. The Control Plane reads Secret Manager live (5-minute cache) with no revision roll needed.
 
@@ -279,7 +279,7 @@ This runs `bash infra/scripts/deploy.sh --config environments/pilot/deploy.env` 
 1. Verifies the target project and billing link, or creates a project when `--create-project` is passed.
 2. Merges `DATA_READ` and `DATA_WRITE` audit logs for `aiplatform.googleapis.com` without overwriting existing IAM bindings.
 3. Runs `infra/scripts/bootstrap_gcp.sh` to enable 22 GCP APIs, create Artifact Registry `agy-governance`, configure regional Cloud DLP and Model Armor templates, and seed all 10 Secret Manager secrets.
-4. Builds both container images in Cloud Build with `agy-cloudbuild-sa-<env>` and pins their `@sha256:` digests. For reproducible `ha_prod` builds, set `LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<digest>"` and `REQUIRE_PINNED_LITELLM_DIGEST="true"`.
+4. Builds the Gateway, Control Plane, and [evaluation runner](operations.md#evaluation-runner) images in Cloud Build with `agy-cloudbuild-sa-<env>` and pins their `@sha256:` digests. For reproducible `ha_prod` builds, set `LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<digest>"` and `REQUIRE_PINNED_LITELLM_DIGEST="true"`.
 5. Writes `environments/<env>/generated.auto.tfvars` and loads `environments/<env>/overrides.tfvars` if present, leaving `infra/terraform/terraform.tfvars` untouched. It selects the workspace (`terraform workspace select -or-create <env>`) or GCS prefix (`agy/<PROJECT_ID>/<ENV>`) and aborts if existing state targets a different `project_id`. Finally, it imports the 10 pre-seeded secrets, any existing Cloud KMS keyring/key, and `ag_finops.tool_usage_events`, then runs `terraform plan` and `terraform apply`.
 
 For config-only changes (such as updating `IAP_MEMBERS`, `BQ_BILLING_EXPORT_TABLE`, or `BOOTSTRAP_CONFIG`), skip container rebuilds with `--skip-build`:

@@ -46,6 +46,13 @@ export {
   type RunwayCountdownItem,
   type RunwayRiskLevel,
 } from './RunwayCountdownChart';
+export {
+  SeriesPathChart,
+  type PathFrontier,
+  type PathSeries,
+  type SeriesPathChartProps,
+  type SeriesPathPoint,
+} from './SeriesPathChart';
 export { Sparkline, type SparklineProps } from './Sparkline';
 export {
   StackedAreaChart,

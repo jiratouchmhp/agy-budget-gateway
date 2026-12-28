@@ -1,15 +1,14 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { FinOpsEfficiencyResponse, ModelCatalogEntry, WhatIfBaseline } from '@agy/shared';
-import { BookmarkPlus, LineChart, ListChecks, RotateCcw, SlidersHorizontal, Users, X } from 'lucide-react';
-import { getModels, type ListCommitmentsResponse } from '../../api/client';
-import { Link, useRouter } from '../../router';
+import { useMemo, useState } from 'react';
+import type { FinOpsEfficiencyResponse } from '@agy/shared';
+import { BookmarkPlus, LineChart, ListChecks, RotateCcw, SlidersHorizontal, Users } from 'lucide-react';
+import type { ListCommitmentsResponse } from '../../api/client';
+import { Link } from '../../router';
 import { useSession } from '../../session';
 import { formatShortDate } from '../../utils/format';
 import { getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Figure } from '../finops/parts';
 import type { Request } from '../finops/useRequest';
 import { Legend, SplitBar } from '../ui/Bars';
-import { Callout } from '../ui/Callout';
 import { Card, Grid } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Segmented } from '../ui/KpiTabs';
@@ -35,229 +34,24 @@ import {
 
 const COLORS = { shift: 'var(--viz-1)', cache: 'var(--viz-2)', reasoning: 'var(--viz-3)', cap: 'var(--viz-4)' };
 
-export interface EvalPlannerHandoffParams {
-  targetModel?: string;
-  shiftPct?: string;
-  evalRun?: string;
-}
-
-export interface EvalPlannerHandoffContext {
-  targetModelId: string;
-  targetDisplayName: string;
-  shiftPct: number;
-  evalRunId: string | null;
-  isMidTierTarget: boolean;
-}
-
-/**
- * Augments the planner baseline so mid-tier evaluated winners (not only flash economy models)
- * can be selected and accurately priced in `simulateWhatIfScenario`, and seeds the initial plan.
- */
-export function buildEvalSeededBaselineAndPlan(
-  baseline: WhatIfBaseline,
-  params: EvalPlannerHandoffParams,
-  catalogModels: readonly ModelCatalogEntry[] = [],
-): {
-  effectiveBaseline: WhatIfBaseline;
-  seededPlan: Plan;
-  handoff: EvalPlannerHandoffContext | null;
-} {
-  const basePlan = firstPlan(baseline);
-  const rawTarget = params.targetModel?.trim() || '';
-  const rawShift = params.shiftPct?.trim() || '';
-  const evalRunId = params.evalRun?.trim() || null;
-
-  if (!rawTarget && !rawShift && !evalRunId) {
-    return { effectiveBaseline: baseline, seededPlan: basePlan, handoff: null };
-  }
-
-  const parsedShift = rawShift ? Number(rawShift) : Number.NaN;
-  const shiftPct = Number.isFinite(parsedShift)
-    ? Math.max(0, Math.min(80, Math.round(parsedShift / 5) * 5))
-    : rawTarget
-      ? 50
-      : basePlan.shiftPct;
-
-  let effectiveBaseline = baseline;
-  let resolvedTargetId = basePlan.targetModelId;
-  let targetDisplayName =
-    baseline.targetEconomyModels.find((m) => m.modelId === basePlan.targetModelId)?.displayName ??
-    basePlan.targetModelId;
-  let isMidTierTarget = false;
-
-  if (rawTarget) {
-    const existingEconomy = baseline.targetEconomyModels.find((m) => m.modelId === rawTarget);
-    if (existingEconomy) {
-      resolvedTargetId = existingEconomy.modelId;
-      targetDisplayName = existingEconomy.displayName;
-    } else {
-      const fromBaselineModels = baseline.models.find((m) => m.modelId === rawTarget);
-      const fromCatalog = catalogModels.find((m) => m.modelId === rawTarget);
-      if (fromBaselineModels) {
-        const added = {
-          modelId: fromBaselineModels.modelId,
-          displayName: fromBaselineModels.displayName,
-          inputUsdPer1m: fromBaselineModels.inputUsdPer1m,
-          cachedInputUsdPer1m: fromBaselineModels.cachedInputUsdPer1m,
-          outputUsdPer1m: fromBaselineModels.outputUsdPer1m,
-          thinkingOutputUsdPer1m:
-            fromBaselineModels.thinkingOutputUsdPer1m > 0
-              ? fromBaselineModels.thinkingOutputUsdPer1m
-              : fromBaselineModels.outputUsdPer1m,
-        };
-        effectiveBaseline = {
-          ...baseline,
-          targetEconomyModels: [added, ...baseline.targetEconomyModels],
-        };
-        resolvedTargetId = added.modelId;
-        targetDisplayName = added.displayName;
-        isMidTierTarget = true;
-      } else if (fromCatalog) {
-        const added = {
-          modelId: fromCatalog.modelId,
-          displayName: fromCatalog.displayName,
-          inputUsdPer1m: fromCatalog.inputUsdPer1m,
-          cachedInputUsdPer1m: fromCatalog.cachedInputUsdPer1m,
-          outputUsdPer1m: fromCatalog.outputUsdPer1m,
-          thinkingOutputUsdPer1m:
-            fromCatalog.thinkingOutputUsdPer1m > 0
-              ? fromCatalog.thinkingOutputUsdPer1m
-              : fromCatalog.outputUsdPer1m,
-        };
-        effectiveBaseline = {
-          ...baseline,
-          targetEconomyModels: [added, ...baseline.targetEconomyModels],
-        };
-        resolvedTargetId = added.modelId;
-        targetDisplayName = added.displayName;
-        isMidTierTarget = fromCatalog.tier !== 'flash' && fromCatalog.tier !== 'flash_lite';
-      } else {
-        // Preserve target selection even before catalog finishes loading.
-        const fallbackRate = baseline.targetEconomyModels[0];
-        const added = {
-          modelId: rawTarget,
-          displayName: rawTarget,
-          inputUsdPer1m: fallbackRate?.inputUsdPer1m ?? 0.3,
-          cachedInputUsdPer1m: fallbackRate?.cachedInputUsdPer1m ?? 0.075,
-          outputUsdPer1m: fallbackRate?.outputUsdPer1m ?? 2.5,
-          thinkingOutputUsdPer1m: fallbackRate?.thinkingOutputUsdPer1m ?? 2.5,
-        };
-        effectiveBaseline = {
-          ...baseline,
-          targetEconomyModels: [added, ...baseline.targetEconomyModels],
-        };
-        resolvedTargetId = rawTarget;
-        targetDisplayName = rawTarget;
-        isMidTierTarget = true;
-      }
-    }
-  }
-
-  return {
-    effectiveBaseline,
-    seededPlan: {
-      ...basePlan,
-      shiftPct,
-      targetModelId: resolvedTargetId,
-    },
-    handoff: {
-      targetModelId: resolvedTargetId,
-      targetDisplayName,
-      shiftPct,
-      evalRunId,
-      isMidTierTarget,
-    },
-  };
-}
-
 /** Sliders on the left. Two lines on the right show the next 30 days with and without the change. */
 export function SavingsPlannerView({
   efficiency,
   commitments,
   onPolicyApplied,
-  initialCatalogModels,
 }: {
   efficiency: FinOpsEfficiencyResponse;
   commitments?: Request<ListCommitmentsResponse>;
   onPolicyApplied: () => void;
-  initialCatalogModels?: readonly ModelCatalogEntry[];
 }) {
-  const { route, setParams } = useRouter();
   const { role, can } = useSession();
   const canReadCommitments =
     role === null || role === 'org_admin' || role === 'bu_admin' || role === 'finops_viewer';
-  const rawBaseline = efficiency.whatIfBaseline;
-
-  const handoffParams: EvalPlannerHandoffParams = {
-    targetModel: route?.params.targetModel,
-    shiftPct: route?.params.shiftPct,
-    evalRun: route?.params.evalRun,
-  };
-  const handoffKey =
-    handoffParams.targetModel || handoffParams.evalRun
-      ? `${handoffParams.targetModel ?? ''}|${handoffParams.shiftPct ?? ''}|${handoffParams.evalRun ?? ''}`
-      : null;
-
-  const [catalogModels, setCatalogModels] = useState<readonly ModelCatalogEntry[]>(
-    initialCatalogModels ?? [],
-  );
-  const [dismissedHandoffKey, setDismissedHandoffKey] = useState<string | null>(null);
-
-  const needsCatalogLookup = Boolean(
-    handoffParams.targetModel &&
-      !rawBaseline.targetEconomyModels.some((m) => m.modelId === handoffParams.targetModel) &&
-      !rawBaseline.models.some((m) => m.modelId === handoffParams.targetModel) &&
-      !catalogModels.some((m) => m.modelId === handoffParams.targetModel),
-  );
-
-  useEffect(() => {
-    if (!needsCatalogLookup || initialCatalogModels) return;
-    let active = true;
-    getModels()
-      .then((list) => {
-        if (active) setCatalogModels(list);
-      })
-      .catch(() => {
-        // Keep baseline target list on error.
-      });
-    return () => {
-      active = false;
-    };
-  }, [needsCatalogLookup, initialCatalogModels]);
-
-  const { effectiveBaseline: baseline, seededPlan, handoff } = useMemo(
-    () => buildEvalSeededBaselineAndPlan(rawBaseline, handoffParams, catalogModels),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      rawBaseline,
-      handoffParams.targetModel,
-      handoffParams.shiftPct,
-      handoffParams.evalRun,
-      catalogModels,
-    ],
-  );
-
-  const [plan, setPlan] = useState<Plan>(() => seededPlan);
-  const [appliedHandoffKey, setAppliedHandoffKey] = useState<string | null>(handoffKey);
-
-  useEffect(() => {
-    if (!handoffKey || appliedHandoffKey === handoffKey) return;
-    setPlan(seededPlan);
-    setAppliedHandoffKey(handoffKey);
-  }, [handoffKey, appliedHandoffKey, seededPlan]);
-
+  const baseline = efficiency.whatIfBaseline;
+  const [plan, setPlan] = useState<Plan>(() => firstPlan(baseline));
   const [scenarios, setScenarios] = useState<SavedScenario[]>([]);
   const [applying, setApplying] = useState(false);
   const set = (change: Partial<Plan>) => setPlan((p) => ({ ...p, ...change }));
-
-  const dismissHandoff = () => {
-    if (handoffKey) setDismissedHandoffKey(handoffKey);
-    setParams({
-      targetModel: undefined,
-      shiftPct: undefined,
-      evalRun: undefined,
-    });
-  };
 
   const result = useMemo(() => evaluatePlan(baseline, plan), [baseline, plan]);
   const shape = useMemo(
@@ -338,43 +132,6 @@ export function SavingsPlannerView({
 
   return (
     <div className="space-y-[18px]" data-testid="savings-planner-view">
-      {handoff && handoffKey && dismissedHandoffKey !== handoffKey ? (
-        <Callout
-          tone="info"
-          testId="savings-eval-handoff-banner"
-          title="Pre-seeded from model evaluation"
-          action={
-            <button
-              type="button"
-              data-testid="btn-dismiss-planner-handoff"
-              aria-label="Dismiss evaluation banner"
-              onClick={dismissHandoff}
-              className="grid size-7 shrink-0 place-items-center rounded-lg text-mid transition-colors hover:bg-card hover:text-ink"
-            >
-              <X className="size-3.5" aria-hidden="true" />
-            </button>
-          }
-        >
-          <p className="text-small text-ink">
-            Simulating a <strong className="font-semibold">{handoff.shiftPct}%</strong> traffic shift to{' '}
-            <strong className="font-semibold">{handoff.targetDisplayName}</strong>
-            {handoff.isMidTierTarget ? ' (evaluated mid-tier winner)' : ''}. Adjust the levers below to
-            model monthly and annual savings before updating routing rules.
-            {handoff.evalRunId ? (
-              <>
-                {' '}
-                <Link
-                  to={{ page: 'models', view: 'evaluations', params: { evalRun: handoff.evalRunId } }}
-                  className="font-medium text-plot underline-offset-2 hover:underline"
-                >
-                  Back to evaluation run
-                </Link>
-              </>
-            ) : null}
-          </p>
-        </Callout>
-      ) : null}
-
       <Grid>
         <Card
           span={5}

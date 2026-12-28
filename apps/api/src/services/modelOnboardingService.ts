@@ -6175,7 +6175,7 @@ export async function runModelCandidateLiveTest(
                 const tempKey = await services.litellmClient.generateKey({
                   user: actorUser,
                   alias: `preflight-probe-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
-                  authPhase: 'phase2_broker',
+                  authPhase: 'model_preflight',
                   durationSeconds: 300,
                 });
                 tempKeyHash = tempKey.keyHash;

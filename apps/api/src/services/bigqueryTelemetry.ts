@@ -7,6 +7,7 @@ import {
   parseWifOrCloudIdentityPrincipal,
   resolveModelAlias,
   usdToMicroUsd,
+  pickMostUsedSetting,
   type AttributionDimension,
   type BudgetDecision,
   type BudgetRunwayResponse,
@@ -111,6 +112,21 @@ import {
   type WeekHourRow,
   APP_KEY_SQL,
 } from '../db/seriesQueries.js';
+import {
+  ANSWERED_SQL,
+  BASE_MODEL_SQL,
+  readDaySpend,
+  readModelEfforts,
+  readScopeMonths,
+  readSessionLengths,
+  scopeMonthSql,
+  sessionLengthSql,
+  type DaySpendRow,
+  type ModelEffortRow,
+  type MonthStart,
+  type ScopeMonthRow,
+  type SessionLengthRow,
+} from '../db/pathQueries.js';
 
 const GCP_METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
@@ -142,6 +158,8 @@ export interface GroupedSocFindingBucket {
   auditIds: string[];
   records: GroupedSocFindingRecord[];
 }
+
+const EFFORT_COLUMN_RECHECK_MS = 10 * 60_000;
 
 /**
  * Leaves out the checks an admin runs when adding a model. They are kept in the request log but
@@ -1223,6 +1241,11 @@ export class BigQueryTelemetryService {
     value: BigQueryDeepDiveGovernanceResult;
   }>(BQ_CACHE_MAX_ENTRIES);
   private readonly deepDiveGovernanceInflight = new Map<string, Promise<BigQueryDeepDiveGovernanceResult>>();
+  private readonly pathCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: Array<Record<string, unknown>>;
+  }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly pathInflight = new Map<string, Promise<Array<Record<string, unknown>>>>();
   private readonly deepDiveReliabilityCache = new BoundedTtlLruCache<{
     expiresAtMs: number;
     value: BigQueryDeepDiveReliabilityResult;
@@ -1261,6 +1284,7 @@ export class BigQueryTelemetryService {
     expiresAtMs: number;
     value: AttributionAndOutcomes;
   }>(BQ_CACHE_MAX_ENTRIES);
+  private effortMissingUntilMs = 0;
   private readonly seriesCache = new BoundedTtlLruCache<{
     expiresAtMs: number;
     value: Promise<Array<Record<string, unknown>>>;
@@ -1408,6 +1432,7 @@ export class BigQueryTelemetryService {
     this.deepDiveAttributionCache.clear();
     this.deepDiveGovernanceCache.clear();
     this.deepDiveReliabilityCache.clear();
+    this.pathCache.clear();
     this.deepDiveCohortsCache.clear();
     this.deepDiveRunwayCache.clear();
     this.deepDiveCompareCache.clear();
@@ -1697,6 +1722,66 @@ export class BigQueryTelemetryService {
     }
 
     return allRows;
+  }
+
+  /**
+   * Runs a query that reads `effort`. Tables made before that column get NULL
+   * instead, and the answer is remembered for ten minutes.
+   */
+  private async runEffortQuery(
+    projectId: string,
+    buildSql: (effort: string) => string,
+    params: BqQueryParameter[],
+  ): Promise<Array<Record<string, unknown>>> {
+    const withoutEffort = () =>
+      this.runQuery(projectId, buildSql('CAST(NULL AS STRING) AS effort'), params);
+    if (this.now() < this.effortMissingUntilMs) return withoutEffort();
+    try {
+      return await this.runQuery(projectId, buildSql('effort'), params);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/unrecognized name:?\s*`?effort\b/i.test(message)) throw err;
+      this.effortMissingUntilMs = this.now() + EFFORT_COLUMN_RECHECK_MS;
+      return withoutEffort();
+    }
+  }
+
+  /** Most used model and effort from served requests, without evaluation and preflight traffic. */
+  public async getMostUsedSetting(filter: {
+    sinceIso: string;
+    minRequests?: number;
+  }): Promise<ReturnType<typeof pickMostUsedSetting>> {
+    if (!this.finopsTable) return null;
+    const rows = await this.runEffortQuery(
+      this.finopsTable.split('.')[0],
+      (effort) => `
+        SELECT served_model, effort, COUNT(*) AS req_count
+        FROM (
+          SELECT served_model, ${effort}
+          FROM \`${this.finopsTable}\`
+          WHERE event_ts >= @sinceTs
+            AND COALESCE(http_status, 200) BETWEEN 200 AND 299
+            AND ${EXCLUDE_MODEL_CHECKS_CLAUSES.join('\n            AND ')}
+        )
+        WHERE effort IS NOT NULL
+        GROUP BY 1, 2
+      `,
+      [
+        {
+          name: 'sinceTs',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: filter.sinceIso },
+        },
+      ],
+    );
+    return pickMostUsedSetting(
+      rows.map((r) => ({
+        modelId: toStr(r.served_model),
+        effort: toNullStr(r.effort),
+        requests: toNum(r.req_count),
+      })),
+      filter.minRequests,
+    );
   }
 
   public async getDailySpendSeries(
@@ -3317,7 +3402,7 @@ export class BigQueryTelemetryService {
     });
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const sql = `
+    const sql = (effort: string) => `
       SELECT
         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
         request_id,
@@ -3352,6 +3437,7 @@ export class BigQueryTelemetryService {
         project_tag,
         workflow_type,
         conversation_id,
+        ${effort},
         COUNT(*) OVER() AS _total_count
       FROM \`${this.finopsTable}\`
       ${where}
@@ -3359,7 +3445,7 @@ export class BigQueryTelemetryService {
       LIMIT @limit OFFSET @offset
     `;
 
-    const rows = await this.runQuery(projectId, sql, params);
+    const rows = await this.runEffortQuery(projectId, sql, params);
     const total = rows.length > 0 ? toNum(rows[0]._total_count, rows.length) : 0;
 
     const events: FinOpsEvent[] = rows.map((r) => {
@@ -3428,6 +3514,7 @@ export class BigQueryTelemetryService {
         projectTag: toNullStr(r.project_tag),
         workflowType: toNullStr(r.workflow_type) as FinOpsWorkflowType | null,
         conversationId: toNullStr(r.conversation_id),
+        effort: toNullStr(r.effort),
       };
     });
 
@@ -3442,7 +3529,7 @@ export class BigQueryTelemetryService {
   public async getEventByTraceId(traceId: string): Promise<FinOpsEvent | null> {
     if (!this.finopsTable || !traceId.trim()) return null;
     const projectId = this.finopsTable.split('.')[0];
-    const sql = `
+    const sql = (effort: string) => `
       SELECT
         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
         request_id,
@@ -3472,13 +3559,14 @@ export class BigQueryTelemetryService {
         repo_slug,
         project_tag,
         workflow_type,
-        conversation_id
+        conversation_id,
+        ${effort}
       FROM \`${this.finopsTable}\`
       WHERE trace_id = @traceId OR request_id = @traceId
       ORDER BY event_ts DESC
       LIMIT 1
     `;
-    const rows = await this.runQuery(projectId, sql, [
+    const rows = await this.runEffortQuery(projectId, sql, [
       {
         name: 'traceId',
         parameterType: { type: 'STRING' },
@@ -3539,6 +3627,7 @@ export class BigQueryTelemetryService {
       projectTag: toNullStr(r.project_tag),
       workflowType: toNullStr(r.workflow_type) as FinOpsWorkflowType | null,
       conversationId: toNullStr(r.conversation_id),
+      effort: toNullStr(r.effort),
     };
   }
 
@@ -7089,6 +7178,101 @@ export class BigQueryTelemetryService {
         };
       },
     );
+  }
+
+  private loadPath(
+    key: unknown[],
+    run: (projectId: string) => Promise<Array<Record<string, unknown>>>,
+  ): Promise<Array<Record<string, unknown>>> {
+    if (!this.finopsTable) return Promise.resolve([]);
+    return this.getOrLoadCached(this.pathCache, this.pathInflight, JSON.stringify(key), () =>
+      run(this.finopsTable.split('.')[0]),
+    );
+  }
+
+  /** Cost, tokens and typical response time of each model at each effort level. */
+  public async getModelEfforts(filter: BigQueryDeepDiveFilter): Promise<ModelEffortRow[]> {
+    const { where, params } = this.buildFinOpsDeepDiveWhere(filter);
+    const rows = await this.loadPath(['efforts', filter], (projectId) =>
+      this.runEffortQuery(
+        projectId,
+        (effort) => `
+          WITH ev AS (
+            SELECT COALESCE(served_model, '') AS served_model, ${effort}, latency_ms,
+                   COALESCE(estimated_usd, 0) AS usd,
+                   COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(thinking_tokens, 0) AS tokens
+            FROM \`${this.finopsTable}\`
+            WHERE ${where}
+              AND ${ANSWERED_SQL}
+          ),
+          keyed AS (
+            SELECT served_model, NULLIF(LOWER(TRIM(effort)), '') AS effort_key, latency_ms, usd, tokens
+            FROM ev
+          )
+          SELECT ${BASE_MODEL_SQL} AS model_key, effort_key, COUNT(*) AS req_cnt,
+                 AVG(usd) AS avg_usd, AVG(tokens) AS avg_tokens,
+                 APPROX_QUANTILES(latency_ms, 100)[SAFE_OFFSET(50)] AS typical_ms
+          FROM keyed
+          GROUP BY 1, 2
+          ORDER BY req_cnt DESC
+          LIMIT 200
+        `,
+        params,
+      ),
+    );
+    return readModelEfforts(rows);
+  }
+
+  /** Every session in scope, grouped by its main model and its number of turns. */
+  public async getSessionLengths(filter: BigQueryDeepDiveFilter): Promise<SessionLengthRow[]> {
+    const { where, params } = this.buildFinOpsDeepDiveWhere(filter);
+    const rows = await this.loadPath(['session-lengths', filter], (projectId) =>
+      this.runQuery(projectId, sessionLengthSql(`\`${this.finopsTable}\``, where), params),
+    );
+    return readSessionLengths(rows);
+  }
+
+  /** People and spend of each unit or team, by billing month. */
+  public async getScopeMonths(
+    filter: BigQueryDeepDiveFilter,
+    level: 'bu' | 'team',
+    months: readonly MonthStart[],
+  ): Promise<ScopeMonthRow[]> {
+    const { where, params } = this.buildFinOpsDeepDiveWhere(filter);
+    const rows = await this.loadPath(['scope-months', filter, level, months], (projectId) =>
+      this.runQuery(
+        projectId,
+        scopeMonthSql(
+          `\`${this.finopsTable}\``,
+          where,
+          level === 'bu' ? 'bu_id' : 'team_id',
+          months,
+          (iso) => `TIMESTAMP '${iso}'`,
+        ),
+        params,
+      ),
+    );
+    return readScopeMonths(rows);
+  }
+
+  public async getDaySpend(filter: BigQueryDeepDiveFilter, timeZone?: string): Promise<DaySpendRow[]> {
+    const { where, params } = this.buildFinOpsDeepDiveWhere(filter);
+    const tz = normalizeIanaTimeZone(timeZone);
+    const rows = await this.loadPath(['day-spend', filter, tz], (projectId) =>
+      this.runQuery(
+        projectId,
+        `
+          SELECT FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS day_key,
+                 COALESCE(SUM(estimated_usd), 0) AS total_usd
+          FROM \`${this.finopsTable}\`
+          WHERE ${where}
+          GROUP BY 1
+          ORDER BY 1
+        `,
+        [...params, { name: 'tz', parameterType: { type: 'STRING' }, parameterValue: { value: tz } }],
+      ),
+    );
+    return readDaySpend(rows);
   }
 
   /**

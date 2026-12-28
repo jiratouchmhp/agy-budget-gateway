@@ -44,6 +44,8 @@ function makeTrial(overrides: Partial<EvalTrial> = {}): EvalTrial {
     runId: 'run-1',
     caseId: 'case-1',
     modelId: 'gemini-4-hydrogen',
+    effort: 'default',
+    attempt: 1,
     status: 'passed',
     claimedBy: 'worker-1',
     heartbeatAt: '2026-12-27T12:00:00.000Z',
@@ -53,6 +55,8 @@ function makeTrial(overrides: Partial<EvalTrial> = {}): EvalTrial {
     errorCode: null,
     blockCategory: null,
     turnsCount: 2,
+    stepsCount: 2,
+    observedEfforts: [],
     toolCallsCount: 4,
     toolErrorsCount: 0,
     inputTokens: 2000,
@@ -65,6 +69,7 @@ function makeTrial(overrides: Partial<EvalTrial> = {}): EvalTrial {
     compilePassed: true,
     testsPassed: 3,
     testsTotal: 3,
+    testsFailedNames: [],
     hallucinationCount: 0,
     hallucinations: [],
     deterministicScore: 95,
@@ -74,6 +79,7 @@ function makeTrial(overrides: Partial<EvalTrial> = {}): EvalTrial {
     finalDiff: '--- a/src/app.ts\n+++ b/src/app.ts',
     finalOutputText: 'Fixed edge case and verified tests.',
     failureReason: null,
+    explanation: null,
     ...overrides,
   };
 }
@@ -190,10 +196,12 @@ describe('Coding Agent Evaluation schemas & FinOps math helpers', () => {
 
     const runInput = CreateEvalRunInputSchema.parse({
       suiteId: 'suite-1',
-      targetModels: ['gemini-4-hydrogen', 'gemini-4-neon'],
+      settings: [
+        { modelId: 'gemini-4-hydrogen', effort: 'medium' },
+        { modelId: 'gemini-4-neon', effort: 'high' },
+      ],
     });
-    assert.equal(runInput.judgeMode, 'expert_blind');
-    assert.equal(runInput.maxTurns, 6);
+    assert.equal(runInput.attempts, 1);
 
     const draftInput = DraftEvalTaskInputSchema.parse({
       goal: 'Check if models hallucinate deprecated Express 5 middleware APIs.',
@@ -319,7 +327,7 @@ describe('Coding Agent Evaluation schemas & FinOps math helpers', () => {
       recentRuns: [run],
       latestRunDetail: detail,
     });
-    assert.equal(overview.evalDefaultMaxBudgetUsd, 2.0);
+    assert.equal(overview.evalDefaultMaxBudgetUsd, 10.0);
     assert.equal(overview.evalHardMaxBudgetUsd, 25.0);
   });
 });
@@ -357,6 +365,9 @@ describe('computeModelEvalLeaderboard & buildDeterministicEvalVerdict accuracy',
             latencyMs: 3000,
           },
           sortOrder: 0,
+          jobType: 'bug_fix',
+          hiddenTests: [],
+          testRunner: null,
         },
       ],
       [
@@ -383,6 +394,9 @@ describe('computeModelEvalLeaderboard & buildDeterministicEvalVerdict accuracy',
             latencyMs: 3000,
           },
           sortOrder: 1,
+          jobType: 'other',
+          hiddenTests: [],
+          testRunner: null,
         },
       ],
     ]);
@@ -651,7 +665,7 @@ describe('6-role RBAC & OpsSettings evaluation defaults', () => {
   });
 
   it('exposes evaluation budget defaults on DEFAULT_OPS_SETTINGS', () => {
-    assert.equal(DEFAULT_OPS_SETTINGS.evalDefaultMaxBudgetUsd, 2.0);
+    assert.equal(DEFAULT_OPS_SETTINGS.evalDefaultMaxBudgetUsd, 10.0);
     assert.equal(DEFAULT_OPS_SETTINGS.evalHardMaxBudgetUsd, 25.0);
   });
 });

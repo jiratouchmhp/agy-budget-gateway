@@ -1,19 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { EvalWorkspaceFile } from '@agy/shared';
-import {
-  EVAL_CODING_TOOLS,
-  VirtualCodingWorkspace,
-  normalizeVirtualPath,
-} from '../services/evalWorkspace.js';
+import { normalizeVirtualPath } from '../services/evalWorkspace.js';
 import {
   runDeterministicVerification,
   verifySingleShotTextOutput,
 } from '../services/evalVerifiers.js';
-import {
-  ENTERPRISE_STARTER_KIT_CASES,
-  STARTER_KIT_REFERENCE_SOLUTIONS,
-  validateTaskHarness,
-} from '../services/evalStarterKit.js';
+import { validateTaskHarness } from '../services/evalStarterKit.js';
+import { TYPESCRIPT_TASKS, TYPESCRIPT_TASK_SOLUTIONS } from './fixtures/typescriptTasks.js';
 
 function applyPatchFiles(
   baseline: readonly EvalWorkspaceFile[],
@@ -26,7 +19,7 @@ function applyPatchFiles(
   return [...map.entries()].map(([path, content]) => ({ path, content }));
 }
 
-describe('VirtualCodingWorkspace & path sanitizer', () => {
+describe('Task file path check', () => {
   it('sanitizes valid relative paths and rejects traversal, absolute, null-byte, and oversized paths', () => {
     expect(normalizeVirtualPath('./src/utils//math.ts')).toBe('src/utils/math.ts');
     expect(normalizeVirtualPath('src/./a.ts')).toBe('src/a.ts');
@@ -39,133 +32,10 @@ describe('VirtualCodingWorkspace & path sanitizer', () => {
     expect(() => normalizeVirtualPath('src/foo\0.ts')).toThrow(/null|control/i);
     expect(() => normalizeVirtualPath('a'.repeat(241))).toThrow(/240/);
   });
-
-  it('exposes all 6 OpenAI coding tool schemas and executes tool lifecycle cleanly', async () => {
-    expect(EVAL_CODING_TOOLS.map((t) => t.function.name)).toEqual([
-      'list_files',
-      'read_file',
-      'search_code',
-      'edit_file',
-      'write_file',
-      'run_tests',
-    ]);
-
-    const ws = new VirtualCodingWorkspace([
-      { path: 'src/app.ts', content: 'export const x = 1;\nexport const y = 1;\n' },
-      { path: 'README.md', content: '# Demo\n' },
-    ]);
-
-    const listRes = await ws.executeToolCall('list_files', { dir: 'src' });
-    expect(listRes.ok).toBe(true);
-    expect(listRes.output).toBe('src/app.ts');
-
-    const readRes = await ws.executeToolCall('read_file', {
-      path: 'src/app.ts',
-      start_line: 1,
-      end_line: 1,
-    });
-    expect(readRes.ok).toBe(true);
-    expect(readRes.output).toContain('1: export const x = 1;');
-
-    const searchRes = await ws.executeToolCall('search_code', {
-      query: 'export const',
-      glob: 'src/**/*.ts',
-    });
-    expect(searchRes.ok).toBe(true);
-    expect(searchRes.output).toContain('src/app.ts:1:');
-
-    // Ambiguous edit fails cleanly and increments tool error count
-    const ambigRes = await ws.executeToolCall('edit_file', {
-      path: 'src/app.ts',
-      target: '= 1;',
-      replacement: '= 2;',
-    });
-    expect(ambigRes.ok).toBe(false);
-    expect(ambigRes.output).toMatch(/ambiguous/i);
-
-    // Missing target fails cleanly
-    const notFoundRes = await ws.executeToolCall('edit_file', {
-      path: 'src/app.ts',
-      target: 'does_not_exist',
-      replacement: 'abc',
-    });
-    expect(notFoundRes.ok).toBe(false);
-    expect(notFoundRes.output).toMatch(/not found/i);
-
-    // Reading & editing non-existent paths captures hallucinatedPath
-    const ghostRead = await ws.executeToolCall('read_file', { path: 'src/ghost.ts' });
-    expect(ghostRead.ok).toBe(false);
-    expect(ghostRead.hallucinatedPath).toBe('src/ghost.ts');
-
-    const ghostEdit = await ws.executeToolCall('edit_file', {
-      path: 'src/phantom.ts',
-      target: 'a',
-      replacement: 'b',
-    });
-    expect(ghostEdit.ok).toBe(false);
-    expect(ghostEdit.hallucinatedPath).toBe('src/phantom.ts');
-
-    // Clean edit & write_file
-    const okEdit = await ws.executeToolCall('edit_file', {
-      path: 'src/app.ts',
-      target: 'export const x = 1;',
-      replacement: 'export const x = 42;',
-    });
-    expect(okEdit.ok).toBe(true);
-
-    const okWrite = await ws.executeToolCall('write_file', {
-      path: 'src/helper.ts',
-      content: 'export const z = 99;\n',
-    });
-    expect(okWrite.ok).toBe(true);
-
-    // run_tests invokes injected verifier callback
-    const runRes = await ws.executeToolCall('run_tests', {}, async () => ({
-      ok: true,
-      output: 'PASS 2/2 tests',
-    }));
-    expect(runRes.ok).toBe(true);
-    expect(runRes.output).toContain('PASS 2/2');
-
-    expect(ws.getHallucinatedPaths()).toEqual(['src/ghost.ts', 'src/phantom.ts']);
-    expect(ws.getToolStats()).toEqual({
-      toolCallsCount: 10,
-      toolErrorsCount: 4,
-      hallucinatedPathCount: 2,
-    });
-    expect(ws.getChangedFiles()).toEqual([
-      { path: 'src/app.ts', status: 'modified' },
-      { path: 'src/helper.ts', status: 'added' },
-    ]);
-
-    const diff = ws.computeUnifiedDiff();
-    expect(diff).toContain('--- a/src/app.ts');
-    expect(diff).toContain('+++ b/src/app.ts');
-    expect(diff).toContain('-export const x = 1;');
-    expect(diff).toContain('+export const x = 42;');
-    expect(diff).toContain('--- /dev/null');
-    expect(diff).toContain('+++ b/src/helper.ts');
-    expect(ws.snapshotFiles().map((f) => f.path)).toEqual([
-      'README.md',
-      'src/app.ts',
-      'src/helper.ts',
-    ]);
-  });
 });
 
-describe('6-Task Enterprise Starter Kit — 100% baseline-fail & 100% reference-pass', () => {
-  it('defines all 6 expected starter kit task IDs', () => {
-    expect(ENTERPRISE_STARTER_KIT_CASES.map((c) => c.caseId)).toEqual([
-      'starter-api-pagination-auth',
-      'starter-sql-query-budget',
-      'starter-unit-test-billing',
-      'starter-multi-file-refactor',
-      'starter-security-patch',
-      'starter-grounded-sdk',
-    ]);
-  });
-
-  for (const starterCase of ENTERPRISE_STARTER_KIT_CASES) {
+describe('TypeScript tasks with visible tests', () => {
+  for (const starterCase of TYPESCRIPT_TASKS) {
     it(`${starterCase.caseId}: baseline compiles cleanly & fails tests; reference solution passes 100% with 0 hallucinations`, async () => {
       // 1. Validate harness pre-flight on baseline ($0 check)
       const harness = await validateTaskHarness({
@@ -187,7 +57,7 @@ describe('6-Task Enterprise Starter Kit — 100% baseline-fail & 100% reference-
       expect(harness.hallucinations).toEqual([]);
 
       // 2. Apply reference solution and verify 100% pass, clean compile, 0 hallucinations
-      const patch = STARTER_KIT_REFERENCE_SOLUTIONS[starterCase.caseId];
+      const patch = TYPESCRIPT_TASK_SOLUTIONS[starterCase.caseId];
       expect(patch).toBeDefined();
 
       const solvedFiles = applyPatchFiles(starterCase.workspaceFiles ?? [], patch);
@@ -252,7 +122,7 @@ describe('Deterministic Hallucination & Correctness Verifiers', () => {
       {
         path: 'src/index.ts',
         content:
-          "import path from 'node:path';\nimport { z } from 'zod';\nimport { helper } from 'my-allowed-lib/sub';\nexport const ok = Boolean(path && z && helper);\n",
+          "import path from 'node:path';\nimport { test } from 'node:test';\nimport { z } from 'zod';\nimport { helper } from 'my-allowed-lib/sub';\nexport const ok = Boolean(path && test && z && helper);\n",
       },
     ];
 

@@ -1,0 +1,8 @@
+{
+  "order": 12,
+  "title": "Close the holes in ticket search",
+  "category": "security",
+  "language": "python",
+  "testRunner": "python",
+  "prompt": "A penetration test of our helpdesk found that ticket search can be used to run SQL and to read tickets of other organisations. The testers stopped after the first few findings.\n\ndocs/security.md lists the rules that search, saved views and the CSV export must follow. Check the code in helpdesk/ against all of them and fix everything that breaks a rule.\n\n- Keep the actions and answers of `handle` in helpdesk/api.py, and the signatures in the other modules.\n- Do not change the database schema. Existing rows in it must keep working.\n- Use the standard library only. Run the existing tests with `python3 -m unittest`."
+}

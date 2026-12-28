@@ -581,3 +581,15 @@ variable "enable_scim_relay" {
   type        = bool
   default     = false
 }
+
+variable "eval_runner_image" {
+  description = "Image of the evaluation runner job. Empty means no job."
+  type        = string
+  default     = ""
+}
+
+variable "eval_runner_sa_email" {
+  description = "Service account of the evaluation runner job. It must have no roles."
+  type        = string
+  default     = ""
+}

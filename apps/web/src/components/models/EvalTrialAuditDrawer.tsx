@@ -1,691 +1,340 @@
-import { useMemo, useState } from 'react';
-import type {
-  EvalCase,
-  EvalTrial,
-  HallucinationCategory,
-  HallucinationEvidence,
-} from '@agy/shared';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle,
-  Bot,
-  CheckCircle2,
-  Code2,
-  Cpu,
-  FileCode2,
-  GitCompare,
-  Layers,
-  ShieldAlert,
-  ShieldCheck,
-  Terminal,
-  Wrench,
-  XCircle,
-} from 'lucide-react';
+  isTestedCase,
+  settingKey,
+  type EvalRunDetail,
+  type EvalSetting,
+  type EvalTrial,
+  type HallucinationCategory,
+  type SettingResult,
+} from '@agy/shared';
+import { MessageCircleQuestion } from 'lucide-react';
+import { explainEvalTrial } from '../../api/evals';
 import { cn } from '../../utils/cn';
-import { formatCurrency, formatLatency, formatTokens } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
-import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
-import { Callout } from '../ui/Callout';
+import { useToast } from '../ToastProvider';
 import { Chip } from '../ui/Chip';
-import { VendorMark } from '../ui/Face';
 import { Segmented } from '../ui/KpiTabs';
 import type { Tone } from '../ui/tones';
-import { RequestPath, RingsChart, type PathStep } from '../viz';
+import { DiffView } from './evaluations/DiffView';
+import { duration, steps, tokens, usd, type EvalView } from './evaluations/evalModel';
+import { ModelDot, fullSetting } from './evaluations/parts';
 
-export type AuditTabId = 'expert' | 'diff' | 'trajectory';
-
-export interface EvalTrialAuditDrawerProps {
-  open: boolean;
-  onClose: () => void;
-  trial: EvalTrial | null;
-  evalCase: EvalCase | null;
-  modelDisplayName: string;
-  modelProvider: string;
-  judgeModelId?: string | null;
-  initialTab?: AuditTabId;
+export interface AuditStart {
+  caseId?: string | null;
+  setting?: EvalSetting | null;
 }
 
-const HALLUCINATION_CATEGORY_LABELS: Record<HallucinationCategory, string> = {
-  fabricated_package: 'Fabricated package',
-  invented_api: 'Invented API',
-  non_existent_path: 'Bad path',
-  contract_fabrication: 'Contract error',
+export interface EvalTrialAuditDrawerProps {
+  run: EvalRunDetail;
+  view: EvalView;
+  /** Where to begin. Null keeps the drawer closed. */
+  start: AuditStart | null;
+  onClose: () => void;
+  canExplain: boolean;
+  onExplained: (trialId: string, explanation: string) => void;
+}
+
+const INVENTED: Record<HallucinationCategory, string> = {
+  fabricated_package: 'Package that does not exist',
+  invented_api: 'Function that does not exist',
+  non_existent_path: 'File that does not exist',
+  contract_fabrication: 'Made-up interface',
 };
 
-const SEVERITY_TONE: Record<HallucinationEvidence['severity'], Tone> = {
-  critical: 'bad',
-  major: 'hot',
-  minor: 'warn',
-};
-
-function trialStatusChip(trial: EvalTrial): { label: string; tone: Tone } {
-  if (trial.wasDowngraded) return { label: 'Downgraded', tone: 'warn' };
+/** One word for how an attempt ended. Without tests nobody knows if the answer was right. */
+export function attemptOutcome(trial: EvalTrial | null, tested = true): { label: string; tone: Tone } {
+  if (!trial) return { label: 'Not run', tone: 'plain' };
+  if (trial.wasDowngraded) return { label: 'Not counted, another model answered', tone: 'warn' };
   switch (trial.status) {
     case 'passed':
-      return { label: 'Passed', tone: 'good' };
+      if (!tested) return { label: 'Answered, not tested', tone: 'plain' };
+      return { label: 'Solved', tone: 'good' };
     case 'failed':
-      return { label: 'Failed', tone: 'bad' };
+      if (trial.errorCode === 'timeout') return { label: 'Ran out of time', tone: 'bad' };
+      if (trial.errorCode === 'spend_limit') return { label: 'Hit its spend limit', tone: 'bad' };
+      if (!tested) return { label: 'Not tested', tone: 'plain' };
+      return { label: 'Not solved', tone: 'bad' };
     case 'error':
-      return { label: 'Error', tone: 'bad' };
+      return { label: 'Did not finish, not counted', tone: 'warn' };
     case 'running':
-      return { label: 'Running', tone: 'blue' };
+      return { label: 'Working', tone: 'blue' };
     case 'skipped':
-      return { label: 'Skipped', tone: 'plain' };
+      return { label: 'Not run', tone: 'plain' };
     default:
-      return { label: 'Pending', tone: 'plain' };
+      return { label: 'Waiting', tone: 'plain' };
   }
 }
 
-function formatTrialCost(usd: number): string {
-  if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
-  return formatCurrency(usd, usd < 0.01 ? 4 : 3);
+/** Where two settings differ is the best place to begin: one solved the task and the other did not. */
+export function startingPair(
+  view: EvalView,
+  run: EvalRunDetail,
+  start: AuditStart,
+): { caseId: string; left: string; right: string; attempt: string } {
+  const keys = view.results.map((r) => settingKey(r.setting));
+  const left = start.setting ? settingKey(start.setting) : (view.best ? settingKey(view.best.setting) : keys[0]);
+  const outcomes = (key: string, caseId: string) =>
+    view.results.find((one) => settingKey(one.setting) === key)?.perTask[caseId]?.outcomes ?? {};
+  const favourite = view.best ? settingKey(view.best.setting) : null;
+  const others = [...(favourite ? [favourite] : []), ...keys].filter((k) => k !== left);
+  const cases = start.caseId ? [start.caseId] : run.cases.map((c) => c.caseId);
+  for (const right of others) {
+    for (const caseId of cases) {
+      const other = outcomes(right, caseId);
+      const attempt = Object.entries(outcomes(left, caseId)).find(
+        ([n, solved]) => other[Number(n)] !== undefined && other[Number(n)] !== solved,
+      )?.[0];
+      if (attempt) return { caseId, left, right, attempt };
+    }
+  }
+  return { caseId: cases[0] ?? '', left, right: others[0] ?? left, attempt: '1' };
 }
 
-/**
- * Detailed 3-tab inspection drawer for an individual (model × task) evaluation trial:
- * Expert review (rubric + hallucination evidence), Code diff & verifiers, and Agent trajectory with live Gateway trace drilldown.
- */
-export function EvalTrialAuditDrawer({
-  open,
-  onClose,
-  trial,
-  evalCase,
-  modelDisplayName,
-  modelProvider,
-  judgeModelId,
-  initialTab = 'expert',
-}: EvalTrialAuditDrawerProps) {
-  const [tab, setTab] = useState<AuditTabId>(initialTab);
-  const [activeTraceId, setActiveTraceId] = useState<string | null>(null);
+/** The same task solved by two settings, side by side. */
+export function EvalTrialAuditDrawer(props: EvalTrialAuditDrawerProps) {
+  return props.start ? <Audit {...props} start={props.start} /> : null;
+}
 
-  const statusMeta = trial ? trialStatusChip(trial) : null;
-  const turns = useMemo(
-    () => [...(trial?.turns ?? [])].sort((a, b) => a.turnIndex - b.turnIndex),
-    [trial?.turns],
-  );
+function Audit({ run, view, start, onClose, canExplain, onExplained }: EvalTrialAuditDrawerProps & { start: AuditStart }) {
+  const first = useMemo(() => startingPair(view, run, start), [start]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [caseId, setCaseId] = useState(first.caseId);
+  const [left, setLeft] = useState(first.left);
+  const [right, setRight] = useState(first.right);
+  const [attempt, setAttempt] = useState(first.attempt);
+  useEffect(() => {
+    setCaseId(first.caseId);
+    setLeft(first.left);
+    setRight(first.right);
+    setAttempt(first.attempt);
+  }, [first]);
 
-  const rubricRings = useMemo(() => {
-    const r = trial?.judgeRubric;
-    if (!r) return [];
-    return [
-      { id: 'correctness', label: 'Correctness (35%)', value: r.correctness, color: 'var(--viz-1)', display: `${Math.round(r.correctness)}/100` },
-      { id: 'groundedness', label: 'Groundedness (30%)', value: r.groundedness, color: 'var(--viz-2)', display: `${Math.round(r.groundedness)}/100` },
-      { id: 'codeQuality', label: 'Code quality (20%)', value: r.codeQuality, color: 'var(--viz-3)', display: `${Math.round(r.codeQuality)}/100` },
-      { id: 'security', label: 'Security (15%)', value: r.security, color: 'var(--viz-4)', display: `${Math.round(r.security)}/100` },
-    ];
-  }, [trial?.judgeRubric]);
-
-  const trajectorySteps = useMemo<PathStep[]>(() => {
-    if (turns.length === 0) return [];
-    return turns.map((turn) => {
-      const toolNames = turn.toolCalls.map((tc) => tc.name);
-      const hasError =
-        turn.toolResults.some((tr) => !tr.ok) ||
-        turn.modelArmorVerdict?.toUpperCase() === 'BLOCKED';
-      const label =
-        toolNames.length > 0
-          ? `Turn ${turn.turnIndex + 1} · ${toolNames[0]}${toolNames.length > 1 ? ` +${toolNames.length - 1}` : ''}`
-          : `Turn ${turn.turnIndex + 1} · Final response`;
-      const detail = `${formatLatency(turn.latencyMs)} · ${formatTokens(turn.inputTokens + turn.outputTokens)} tok`;
-      return {
-        id: turn.turnId,
-        icon: toolNames.length > 0 ? Wrench : Bot,
-        label,
-        detail,
-        state: hasError ? 'attention' : 'ok',
-      };
-    });
-  }, [turns]);
-
-  const diffLines = useMemo(() => {
-    if (!trial?.finalDiff) return [];
-    return trial.finalDiff.split('\n');
-  }, [trial?.finalDiff]);
-
-  const firstTraceId = useMemo(
-    () => turns.find((t) => Boolean(t.traceId))?.traceId ?? null,
-    [turns],
-  );
+  const task = run.cases.find((c) => c.caseId === caseId) ?? null;
+  const attempts = Math.max(1, ...run.trials.filter((t) => t.caseId === caseId).map((t) => t.attempt));
+  const find = (key: string) =>
+    run.trials.find((t) => t.caseId === caseId && t.attempt === Number(attempt) && settingKey(t) === key) ?? null;
+  const tested = !task || isTestedCase(task, run.harness);
+  const single = view.results.length < 2;
 
   return (
-    <>
-      <SlideOverDrawer
-        open={open && Boolean(trial)}
-        onClose={onClose}
-        title={evalCase?.title ?? trial?.caseId ?? 'Trial audit'}
-        subtitle={`${modelDisplayName}${trial?.servedModel && trial.servedModel !== trial.modelId ? ` (served ${trial.servedModel})` : ''}`}
-        widthClass="max-w-3xl"
-        testId="eval-trial-audit-drawer"
-      >
-        {trial ? (
-          <div className="space-y-5">
-            {/* Compact header summary strip */}
-            <div className="rounded-xl border border-line bg-paper p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <VendorMark provider={modelProvider} size={32} />
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-body font-semibold text-ink">{modelDisplayName}</span>
-                      {statusMeta ? <Chip tone={statusMeta.tone}>{statusMeta.label}</Chip> : null}
-                      {trial.hallucinationCount > 0 ? (
-                        <Chip tone="hot" icon={AlertTriangle}>
-                          {trial.hallucinationCount}{' '}
-                          {trial.hallucinationCount === 1 ? 'hallucination' : 'hallucinations'}
-                        </Chip>
-                      ) : (
-                        <Chip tone="good" icon={ShieldCheck}>
-                          0 hallucinations
-                        </Chip>
-                      )}
-                    </div>
-                    <p className="mt-0.5 text-caption text-muted">
-                      {evalCase?.category ? `${evalCase.category.replace(/_/g, ' ')} · ` : ''}
-                      {evalCase?.language ?? 'typescript'} ·{' '}
-                      {evalCase?.executionMode === 'single_shot' ? 'Single-shot replay' : 'Virtual workspace'}
-                    </p>
-                  </div>
-                </div>
-                <div className="grid grid-cols-3 gap-3 text-right">
-                  <div>
-                    <p className="text-caption text-muted">Composite</p>
-                    <p className="font-mono-tabular text-lead font-semibold text-secondary-ink">
-                      {trial.compositeScore !== null ? `${Math.round(trial.compositeScore)}/100` : '—'}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-caption text-muted">Cost</p>
-                    <p className="font-mono-tabular text-lead font-semibold text-secondary-ink">
-                      {formatTrialCost(trial.costUsd)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-caption text-muted">Latency</p>
-                    <p className="font-mono-tabular text-lead font-semibold text-secondary-ink">
-                      {formatLatency(trial.latencyMs)}
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {trial.wasDowngraded ? (
-              <Callout tone="warn" title="Budget downgrade occurred during this trial">
-                Requested <strong className="font-semibold">{trial.modelId}</strong>, but the gateway served{' '}
-                <strong className="font-semibold">{trial.servedModel ?? 'an economy model'}</strong>. This
-                trial is excluded from primary leaderboard pass-rate averages.
-              </Callout>
-            ) : null}
-
-            {trial.failureReason ? (
-              <Callout tone="bad" title="Trial failure note">
-                {trial.failureReason}
-              </Callout>
-            ) : null}
-
-            {/* 3-Tab Switcher */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
+    <SlideOverDrawer
+      open
+      onClose={onClose}
+      title={task?.title ?? 'Attempts'}
+      subtitle={single ? 'What the model wrote.' : 'What two settings wrote for the same task.'}
+      widthClass="max-w-6xl"
+      testId="eval-trial-audit-drawer"
+    >
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="block min-w-0 flex-[1_1_260px]">
+            <span className="ledger-label">Task</span>
+            <select
+              data-testid="eval-audit-task"
+              value={caseId}
+              onChange={(e) => {
+                setCaseId(e.target.value);
+                setAttempt('1');
+              }}
+              className="ledger-input"
+            >
+              {run.cases.map((c) => (
+                <option key={c.caseId} value={c.caseId}>
+                  {c.title}
+                </option>
+              ))}
+            </select>
+          </label>
+          {attempts > 1 ? (
+            <div>
+              <span className="ledger-label">Attempt</span>
               <Segmented
-                label="Trial audit sections"
-                testId="eval-audit-tabs"
-                value={tab}
-                onChange={setTab}
-                options={[
-                  { id: 'expert', label: 'Expert review', testId: 'eval-audit-tab-expert' },
-                  { id: 'diff', label: 'Code diff & verifiers', testId: 'eval-audit-tab-diff' },
-                  {
-                    id: 'trajectory',
-                    label: 'Agent trajectory',
-                    count: turns.length || trial.turnsCount,
-                    testId: 'eval-audit-tab-trajectory',
-                  },
-                ]}
+                label="Attempt"
+                testId="eval-audit-attempt"
+                value={attempt}
+                onChange={setAttempt}
+                options={Array.from({ length: attempts }, (_, i) => ({ id: String(i + 1), label: String(i + 1) }))}
               />
-              {firstTraceId ? (
-                <button
-                  type="button"
-                  data-testid="btn-inspect-gateway-trace-header"
-                  onClick={() => setActiveTraceId(firstTraceId)}
-                  className="ledger-btn-secondary ledger-btn-sm"
-                >
-                  <Layers className="size-3.5 text-plot" aria-hidden="true" />
-                  Inspect Gateway trace
-                </button>
-              ) : null}
             </div>
-
-            {/* Tab 1: Expert review */}
-            {tab === 'expert' ? (
-              <div className="space-y-4" data-testid="eval-audit-panel-expert">
-                {/* 4-Dimension Rubric RingsChart */}
-                <div className="rounded-xl border border-line bg-card p-4">
-                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-body font-semibold text-secondary-ink">
-                        Blind Expert Coding Agent rubric
-                      </h3>
-                      <p className="text-caption text-muted">
-                        {trial.judgeRubric
-                          ? `Evaluated blindly${judgeModelId ? ` by ${judgeModelId}` : ''} with model identity removed`
-                          : 'Scored using deterministic compiler, import/path, and isolated test checks ($0 judge mode).'}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      {trial.deterministicScore !== null ? (
-                        <Chip tone="plain">Deterministic {Math.round(trial.deterministicScore)}/100</Chip>
-                      ) : null}
-                      {trial.judgeScore !== null ? (
-                        <Chip tone="blue">Expert {Math.round(trial.judgeScore)}/100</Chip>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  {trial.judgeRubric ? (
-                    <div className="grid grid-cols-1 items-center gap-4 sm:grid-cols-[190px_1fr]">
-                      <div className="mx-auto w-[180px]">
-                        <RingsChart
-                          label="Expert coding agent 4-dimension rubric scores"
-                          rings={rubricRings}
-                          height={176}
-                        />
-                      </div>
-                      <div className="space-y-2.5">
-                        {rubricRings.map((ring) => (
-                          <div key={ring.id} className="space-y-1">
-                            <div className="flex items-center justify-between text-small">
-                              <span className="flex items-center gap-2 font-medium text-ink">
-                                <span
-                                  aria-hidden="true"
-                                  style={{ background: ring.color }}
-                                  className="size-2.5 rounded-[3px]"
-                                />
-                                {ring.label}
-                              </span>
-                              <span className="font-mono-tabular font-semibold text-secondary-ink">
-                                {ring.display}
-                              </span>
-                            </div>
-                            <div className="h-1.5 overflow-hidden rounded-full bg-well">
-                              <div
-                                style={{
-                                  width: `${Math.max(2, Math.min(100, ring.value))}%`,
-                                  background: ring.color,
-                                }}
-                                className="h-full rounded-full transition-[width] duration-300"
-                              />
-                            </div>
-                          </div>
-                        ))}
-                        {trial.judgeRubric.summary ? (
-                          <p className="pt-1 text-small text-mid">{trial.judgeRubric.summary}</p>
-                        ) : null}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="rounded-lg bg-well/60 px-3.5 py-3 text-small text-mid">
-                      No Expert Agent rubric recorded for this trial. Deterministic verifier score:{' '}
-                      <strong className="font-mono-tabular font-semibold text-ink">
-                        {trial.deterministicScore !== null ? `${Math.round(trial.deterministicScore)}/100` : '—'}
-                      </strong>
-                      .
-                    </div>
-                  )}
-                </div>
-
-                {/* Verified Hallucination Evidence */}
-                <div className="rounded-xl border border-line bg-card p-4" data-testid="eval-hallucination-evidence">
-                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-body font-semibold text-secondary-ink">
-                      Hallucination evidence
-                    </h3>
-                    <Chip tone={trial.hallucinations.length > 0 ? 'hot' : 'good'}>
-                      {trial.hallucinations.length}{' '}
-                      {trial.hallucinations.length === 1 ? 'finding' : 'findings'}
-                    </Chip>
-                  </div>
-
-                  {trial.hallucinations.length === 0 ? (
-                    <div className="flex items-center gap-2.5 rounded-xl border border-status-healthy-border bg-good-soft/60 px-3.5 py-3 text-small text-good">
-                      <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
-                      <span>
-                        No fabricated packages, invented APIs, missing file paths, or contract errors detected.
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {trial.hallucinations.map((item, idx) => (
-                        <div
-                          key={`${item.category}-${item.symbolOrPackage}-${idx}`}
-                          data-testid={`hallucination-evidence-item-${idx}`}
-                          className="rounded-xl border border-line bg-paper p-3"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Chip tone={item.source === 'deterministic' ? 'blue' : 'warn'}>
-                              {item.source === 'deterministic' ? 'Deterministic' : 'Expert agent'}
-                            </Chip>
-                            <Chip tone={SEVERITY_TONE[item.severity]}>
-                              {item.severity.charAt(0).toUpperCase() + item.severity.slice(1)}
-                            </Chip>
-                            <Chip tone="plain">{HALLUCINATION_CATEGORY_LABELS[item.category]}</Chip>
-                            <code className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-caption font-semibold text-ink">
-                              {item.symbolOrPackage}
-                            </code>
-                            {item.file ? (
-                              <span className="ml-auto font-mono-tabular text-caption text-muted">
-                                {item.file}
-                              </span>
-                            ) : null}
-                          </div>
-                          <p className="mt-2 text-small text-ink">{item.evidence}</p>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Strengths & Risks */}
-                {trial.judgeRubric &&
-                (trial.judgeRubric.strengths.length > 0 || trial.judgeRubric.risks.length > 0) ? (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="rounded-xl border border-line bg-card p-3.5">
-                      <h4 className="mb-2 flex items-center gap-1.5 text-small font-semibold text-good">
-                        <CheckCircle2 className="size-4" aria-hidden="true" />
-                        Strengths
-                      </h4>
-                      {trial.judgeRubric.strengths.length > 0 ? (
-                        <ul className="space-y-1.5 text-small text-ink">
-                          {trial.judgeRubric.strengths.map((s, i) => (
-                            <li key={i} className="flex items-start gap-2">
-                              <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-[var(--good-fill)]" />
-                              <span>{s}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <p className="text-caption text-muted">No specific strengths noted.</p>
-                      )}
-                    </div>
-                    <div className="rounded-xl border border-line bg-card p-3.5">
-                      <h4 className="mb-2 flex items-center gap-1.5 text-small font-semibold text-warn">
-                        <ShieldAlert className="size-4" aria-hidden="true" />
-                        Risks & caveats
-                      </h4>
-                      {trial.judgeRubric.risks.length > 0 ? (
-                        <ul className="space-y-1.5 text-small text-ink">
-                          {trial.judgeRubric.risks.map((r, i) => (
-                            <li key={i} className="flex items-start gap-2">
-                              <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-[var(--warn-fill)]" />
-                              <span>{r}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <p className="text-caption text-muted">No production risks flagged.</p>
-                      )}
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            {/* Tab 2: Code diff & verifiers */}
-            {tab === 'diff' ? (
-              <div className="space-y-4" data-testid="eval-audit-panel-diff">
-                {/* Deterministic Verifier Status Strip */}
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                  <div className="rounded-xl border border-line bg-paper p-3">
-                    <p className="text-caption text-muted">Compiler</p>
-                    <div className="mt-1 flex items-center gap-1.5">
-                      {trial.compilePassed === true ? (
-                        <Chip tone="good" icon={CheckCircle2}>
-                          Compiled
-                        </Chip>
-                      ) : trial.compilePassed === false ? (
-                        <Chip tone="bad" icon={XCircle}>
-                          Compile failed
-                        </Chip>
-                      ) : (
-                        <Chip tone="plain">Not checked</Chip>
-                      )}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-line bg-paper p-3">
-                    <p className="text-caption text-muted">Unit tests</p>
-                    <p className="mt-1 font-mono-tabular text-body font-semibold text-secondary-ink">
-                      {trial.testsTotal > 0
-                        ? `${trial.testsPassed} / ${trial.testsTotal} passed`
-                        : 'No test harness'}
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-line bg-paper p-3">
-                    <p className="text-caption text-muted">Safety check</p>
-                    <div className="mt-1">
-                      {trial.modelArmorVerdict ? (
-                        <Chip
-                          tone={
-                            trial.modelArmorVerdict.toUpperCase() === 'BLOCKED'
-                              ? 'bad'
-                              : trial.modelArmorVerdict.toUpperCase() === 'ALLOWED'
-                                ? 'good'
-                                : 'warn'
-                          }
-                        >
-                          {trial.modelArmorVerdict}
-                        </Chip>
-                      ) : (
-                        <Chip tone="plain">Allowed</Chip>
-                      )}
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-line bg-paper p-3">
-                    <p className="text-caption text-muted">Routing integrity</p>
-                    <div className="mt-1">
-                      {trial.wasDowngraded ? (
-                        <Chip tone="warn">Downgraded</Chip>
-                      ) : trial.errorCode ? (
-                        <Chip tone="bad">{trial.errorCode}</Chip>
-                      ) : (
-                        <Chip tone="good">Requested model</Chip>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Syntax-tinted Unified Diff */}
-                <div className="overflow-hidden rounded-xl border border-line bg-card">
-                  <div className="flex items-center justify-between border-b border-line bg-head/70 px-3.5 py-2.5">
-                    <span className="flex items-center gap-2 text-small font-semibold text-secondary-ink">
-                      <GitCompare className="size-4 text-plot" aria-hidden="true" />
-                      {diffLines.length > 0 ? 'Workspace patch diff' : 'Model response output'}
-                    </span>
-                    <span className="font-mono-tabular text-caption text-muted">
-                      {diffLines.length > 0 ? `${diffLines.length} lines` : 'Single-shot output'}
-                    </span>
-                  </div>
-                  {diffLines.length > 0 ? (
-                    <pre
-                      data-testid="eval-trial-diff-code"
-                      className="max-h-[420px] overflow-auto p-3 font-mono-tabular text-caption leading-5"
-                    >
-                      {diffLines.map((line, i) => {
-                        const isAdd = line.startsWith('+') && !line.startsWith('+++');
-                        const isDel = line.startsWith('-') && !line.startsWith('---');
-                        const isHunk = line.startsWith('@@') || line.startsWith('diff ') || line.startsWith('---') || line.startsWith('+++');
-                        return (
-                          <div
-                            key={i}
-                            className={cn(
-                              'px-2 whitespace-pre',
-                              isAdd && 'bg-good-soft/60 text-good',
-                              isDel && 'bg-bad-soft/60 text-bad',
-                              isHunk && 'bg-accent-subtle/60 font-semibold text-plot',
-                              !isAdd && !isDel && !isHunk && 'text-ink',
-                            )}
-                          >
-                            {line || ' '}
-                          </div>
-                        );
-                      })}
-                    </pre>
-                  ) : trial.finalOutputText ? (
-                    <pre
-                      data-testid="eval-trial-output-text"
-                      className="max-h-[420px] overflow-auto whitespace-pre-wrap p-3.5 font-mono-tabular text-caption leading-5 text-ink"
-                    >
-                      {trial.finalOutputText}
-                    </pre>
-                  ) : (
-                    <div className="flex items-center gap-2 px-4 py-8 text-small text-muted">
-                      <FileCode2 className="size-4" aria-hidden="true" />
-                      No workspace edits or text output were recorded for this trial.
-                    </div>
-                  )}
-                </div>
-              </div>
-            ) : null}
-
-            {/* Tab 3: Agent trajectory */}
-            {tab === 'trajectory' ? (
-              <div className="space-y-4" data-testid="eval-audit-panel-trajectory">
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                  <div className="rounded-xl border border-line bg-paper p-3">
-                    <p className="text-caption text-muted">Turns</p>
-                    <p className="mt-0.5 font-mono-tabular text-body font-semibold text-secondary-ink">
-                      {trial.turnsCount}
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-line bg-paper p-3">
-                    <p className="text-caption text-muted">Tool calls</p>
-                    <p className="mt-0.5 font-mono-tabular text-body font-semibold text-secondary-ink">
-                      {trial.toolCallsCount} ({trial.toolErrorsCount} err)
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-line bg-paper p-3">
-                    <p className="text-caption text-muted">Tokens (in / out)</p>
-                    <p className="mt-0.5 font-mono-tabular text-body font-semibold text-secondary-ink">
-                      {formatTokens(trial.inputTokens)} / {formatTokens(trial.outputTokens)}
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-line bg-paper p-3">
-                    <p className="text-caption text-muted">Cached / thinking</p>
-                    <p className="mt-0.5 font-mono-tabular text-body font-semibold text-secondary-ink">
-                      {formatTokens(trial.cachedTokens)} / {formatTokens(trial.thinkingTokens)}
-                    </p>
-                  </div>
-                </div>
-
-                {trajectorySteps.length > 0 ? (
-                  <div className="rounded-xl border border-line bg-card p-3.5">
-                    <p className="mb-2 text-small font-semibold text-secondary-ink">
-                      Turn-by-turn execution path
-                    </p>
-                    <RequestPath
-                      label="Agent tool execution turns"
-                      steps={trajectorySteps}
-                      height={92}
-                    />
-                  </div>
-                ) : null}
-
-                {turns.length === 0 ? (
-                  <div className="rounded-xl border border-line bg-paper px-4 py-6 text-center text-small text-muted">
-                    No individual turn logs were recorded for this trial.
-                  </div>
-                ) : (
-                  <ol className="space-y-3">
-                    {turns.map((turn) => (
-                      <li
-                        key={turn.turnId}
-                        data-testid={`eval-turn-${turn.turnIndex}`}
-                        className="rounded-xl border border-line bg-card p-3.5"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="grid size-6 place-items-center rounded-md bg-accent-subtle font-mono-tabular text-caption font-semibold text-plot">
-                              {turn.turnIndex + 1}
-                            </span>
-                            <span className="text-small font-semibold text-ink">
-                              Turn {turn.turnIndex + 1}
-                            </span>
-                            <span className="font-mono-tabular text-caption text-muted">
-                              {formatLatency(turn.latencyMs)} · {formatTrialCost(turn.costUsd)} ·{' '}
-                              {formatTokens(turn.inputTokens)} in / {formatTokens(turn.outputTokens)} out
-                            </span>
-                            {turn.modelArmorVerdict ? (
-                              <Chip
-                                tone={
-                                  turn.modelArmorVerdict.toUpperCase() === 'BLOCKED' ? 'bad' : 'plain'
-                                }
-                              >
-                                {turn.modelArmorVerdict}
-                              </Chip>
-                            ) : null}
-                          </div>
-                          {turn.traceId ? (
-                            <button
-                              type="button"
-                              data-testid={`btn-inspect-gateway-trace-${turn.turnIndex}`}
-                              onClick={() => setActiveTraceId(turn.traceId)}
-                              className="ledger-btn-secondary ledger-btn-sm"
-                            >
-                              <Cpu className="size-3.5 text-plot" aria-hidden="true" />
-                              Inspect Gateway trace
-                            </button>
-                          ) : null}
-                        </div>
-
-                        {turn.toolCalls.length > 0 ? (
-                          <div className="mt-2.5 space-y-1.5 border-t border-line pt-2.5">
-                            {turn.toolCalls.map((call, idx) => {
-                              const res = turn.toolResults[idx];
-                              return (
-                                <div
-                                  key={`${turn.turnId}-call-${idx}`}
-                                  className="rounded-lg border border-line bg-paper px-3 py-2"
-                                >
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <span className="flex items-center gap-1.5 font-mono-tabular text-caption font-semibold text-ink">
-                                      <Terminal className="size-3.5 text-plot" aria-hidden="true" />
-                                      {call.name}
-                                    </span>
-                                    {res ? (
-                                      <Chip tone={res.ok ? 'good' : 'bad'}>
-                                        {res.ok ? 'OK' : 'Error'}
-                                      </Chip>
-                                    ) : null}
-                                  </div>
-                                  {call.arguments && Object.keys(call.arguments).length > 0 ? (
-                                    <p className="mt-1 truncate font-mono-tabular text-caption text-muted">
-                                      {JSON.stringify(call.arguments)}
-                                    </p>
-                                  ) : null}
-                                  {res?.error ? (
-                                    <p className="mt-1 text-caption text-bad">{res.error}</p>
-                                  ) : res?.output ? (
-                                    <p className="mt-1 line-clamp-2 font-mono-tabular text-caption text-mid">
-                                      {res.output}
-                                    </p>
-                                  ) : null}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <p className="mt-2 flex items-center gap-1.5 text-caption text-muted">
-                            <Code2 className="size-3.5" aria-hidden="true" />
-                            Model produced final answer without tool calls.
-                          </p>
-                        )}
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              </div>
-            ) : null}
-          </div>
+          ) : null}
+        </div>
+        {task ? (
+          <details className="rounded-xl border border-line bg-paper">
+            <summary className="cursor-pointer px-3.5 py-2.5 text-small font-medium text-ink">What the model was asked to do</summary>
+            <p className="border-t border-line px-3.5 py-3 text-small whitespace-pre-wrap text-mid">{task.promptText}</p>
+          </details>
         ) : null}
-      </SlideOverDrawer>
+        <div className={cn('grid grid-cols-1 gap-4', !single && 'lg:grid-cols-2')}>
+          <Side side="left" view={view} chosen={left} onChoose={setLeft} trial={find(left)} tested={tested} canExplain={canExplain} onExplained={onExplained} />
+          {single ? null : (
+            <Side side="right" view={view} chosen={right} onChoose={setRight} trial={find(right)} tested={tested} canExplain={canExplain} onExplained={onExplained} />
+          )}
+        </div>
+      </div>
+    </SlideOverDrawer>
+  );
+}
 
-      <TraceWaterfallDrawer traceId={activeTraceId} onClose={() => setActiveTraceId(null)} />
-    </>
+function Side({
+  side,
+  view,
+  chosen,
+  onChoose,
+  trial,
+  tested,
+  canExplain,
+  onExplained,
+}: {
+  side: 'left' | 'right';
+  view: EvalView;
+  chosen: string;
+  onChoose: (key: string) => void;
+  trial: EvalTrial | null;
+  tested: boolean;
+  canExplain: boolean;
+  onExplained: (trialId: string, explanation: string) => void;
+}) {
+  const { pushToast } = useToast();
+  const [asking, setAsking] = useState(false);
+  const result: SettingResult | undefined = view.results.find((r) => settingKey(r.setting) === chosen);
+  const outcome = attemptOutcome(trial, tested);
+  const failed = tested && trial?.status === 'failed';
+  const why = trial?.explanation ?? (failed ? (trial?.judgeRubric?.summary || null) : null);
+  const name = result ? fullSetting(result) : 'this setting';
+
+  async function explain() {
+    if (!trial) return;
+    setAsking(true);
+    try {
+      onExplained(trial.trialId, await explainEvalTrial(trial.trialId));
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Could not explain this attempt',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  return (
+    <section aria-label={name} data-testid={`eval-audit-${side}`} className="flex min-w-0 flex-col gap-3 rounded-2xl border border-line bg-card p-4">
+      <div className="flex items-center gap-2.5">
+        {result ? <ModelDot color={view.models.colorOf(result.setting.modelId)} /> : null}
+        <select
+          aria-label={side === 'left' ? 'First setting' : 'Second setting'}
+          value={chosen}
+          onChange={(e) => onChoose(e.target.value)}
+          className="ledger-input min-w-0 flex-1 font-semibold"
+        >
+          {view.results.map((r) => (
+            <option key={settingKey(r.setting)} value={settingKey(r.setting)}>
+              {fullSetting(r)}
+            </option>
+          ))}
+        </select>
+        <Chip tone={outcome.tone}>{outcome.label}</Chip>
+      </div>
+
+      {trial && trial.status !== 'pending' && trial.status !== 'skipped' ? (
+        <>
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-xl bg-paper px-3.5 py-3 sm:grid-cols-4">
+            {[
+              ['Cost', usd(trial.costUsd)],
+              ['Time', duration(trial.latencyMs)],
+              ['Steps', steps(trial.stepsCount || trial.turnsCount)],
+              trial.testsTotal > 0
+                ? ['Tests passed', `${trial.testsPassed} of ${trial.testsTotal}`]
+                : ['Tokens', tokens(trial.inputTokens + trial.outputTokens + trial.thinkingTokens)],
+            ].map(([label, value]) => (
+              <div key={label}>
+                <dt className="text-caption text-muted">{label}</dt>
+                <dd className="font-mono-tabular text-body font-semibold text-secondary-ink">{value}</dd>
+              </div>
+            ))}
+          </dl>
+
+          {trial.testsFailedNames.length > 0 ? (
+            <div data-testid={`eval-audit-failed-tests-${side}`}>
+              <h3 className="text-small font-semibold text-secondary-ink">
+                {trial.testsFailedNames.length === 1 ? 'Hidden test that failed' : 'Hidden tests that failed'}
+              </h3>
+              <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto">
+                {trial.testsFailedNames.map((test, i) => (
+                  <li key={i} className="flex items-start gap-2 text-small text-ink">
+                    <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-bad-fill" />
+                    <span className="min-w-0 break-words">{test}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {trial.failureReason ? (
+            <p
+              className={`rounded-xl px-3.5 py-2.5 text-small break-words text-ink ${
+                trial.status === 'passed' ? 'bg-warn-soft/45' : 'bg-bad-soft/60'
+              }`}
+            >
+              {trial.failureReason}
+            </p>
+          ) : null}
+
+          {trial.hallucinations.length > 0 ? (
+            <div>
+              <h3 className="text-small font-semibold text-secondary-ink">Invented code</h3>
+              <ul className="mt-1.5 space-y-1.5">
+                {trial.hallucinations.map((h, i) => (
+                  <li key={i} className="text-small text-mid">
+                    <code className="rounded bg-well px-1.5 py-0.5 text-caption font-semibold break-all text-ink">{h.symbolOrPackage}</code>{' '}
+                    {INVENTED[h.category]}
+                    {h.file ? ` in ${h.file}` : ''}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {why ? (
+            <div data-testid={`eval-audit-why-${side}`} className="rounded-xl border border-accent-border bg-accent-subtle/50 px-3.5 py-3">
+              <h3 className="text-small font-semibold text-plot">Likely reason, written by AI</h3>
+              <p className="mt-0.5 text-small whitespace-pre-wrap text-ink">{why}</p>
+            </div>
+          ) : failed && canExplain ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <button
+                type="button"
+                data-testid={`btn-explain-${side}`}
+                aria-busy={asking}
+                disabled={asking}
+                onClick={() => void explain()}
+                className="ledger-btn-secondary ledger-btn-sm self-start"
+              >
+                {asking ? null : <MessageCircleQuestion className="size-3.5 text-plot" aria-hidden="true" />}
+                {asking ? 'Reading the code…' : 'Ask AI why it failed'}
+              </button>
+              <span className="text-caption text-muted">Uses one paid model call.</span>
+            </div>
+          ) : null}
+
+          {trial.finalDiff ? (
+            <DiffView diff={trial.finalDiff} label={`Code change by ${name}`} />
+          ) : trial.finalOutputText ? (
+            <pre className="max-h-[460px] overflow-auto rounded-xl border border-line bg-paper p-3 text-caption leading-5 whitespace-pre-wrap text-ink">
+              {trial.finalOutputText}
+            </pre>
+          ) : (
+            <p className="rounded-xl border border-dashed border-line-strong px-4 py-6 text-center text-small text-muted">
+              It did not change any file.
+            </p>
+          )}
+        </>
+      ) : (
+        <p className="rounded-xl border border-dashed border-line-strong px-4 py-8 text-center text-small text-muted">
+          This attempt has not run.
+        </p>
+      )}
+    </section>
   );
 }

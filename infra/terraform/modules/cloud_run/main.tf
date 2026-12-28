@@ -80,6 +80,9 @@ locals {
   effective_mfa_encryption_key_secret_id = var.mfa_encryption_key_secret_id != "" ? var.mfa_encryption_key_secret_id : lookup(var.control_plane_secret_ids, "agy-mfa-encryption-key", "")
   has_broker_relay_secret                = trimspace(var.broker_relay_secret_id) != ""
 
+  # Full name of the evaluation runner job. Empty means that evaluations cannot be started.
+  eval_runner_job_path = var.eval_runner_image != "" ? "projects/${var.project_id}/locations/${var.region}/jobs/${google_cloud_run_v2_job.eval_runner[0].name}" : ""
+
   # True when Cloud Run checks callers of the Gateway itself. It then removes the signature from their
   # token, so the Control Plane cannot check a delivery from Pub/Sub without a token of its own.
   gateway_requires_invoker_iam = !(var.access_mode == "multi_device" || var.enable_gateway_mtls) && var.argolis_require_invoker_iam
@@ -884,6 +887,10 @@ resource "google_cloud_run_v2_service" "control_plane" {
             }
           }
         }
+      }
+      env {
+        name  = "EVAL_RUNNER_JOB"
+        value = local.eval_runner_job_path
       }
       env {
         name  = "LITELLM_INTERNAL_URL"
@@ -2308,4 +2315,64 @@ resource "google_cloud_scheduler_job" "maintenance" {
   }
 
   depends_on = [google_cloud_run_v2_job_iam_member.maintenance_job_invoker]
+}
+
+# ------------------------------------------------------------------------------
+# 7. Evaluation Runner (Optional) — Runs `agy` on Test Tasks
+# ------------------------------------------------------------------------------
+# The Control Plane starts this job and passes EVAL_RUN_ID, EVAL_RUN_TOKEN and the number of tasks.
+# The job handles code written by a model, so it gets no VPC access, no secrets and an account without
+# roles. It only talks to the Gateway. The container starts as root to set up its sandbox (see
+# eval-runner/README.md), which needs the second generation environment.
+resource "google_cloud_run_v2_job" "eval_runner" {
+  count               = var.eval_runner_image != "" ? 1 : 0
+  project             = var.project_id
+  name                = "agy-eval-runner-${var.environment}"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    task_count  = 6
+    parallelism = 6
+
+    template {
+      service_account       = var.eval_runner_sa_email
+      execution_environment = "EXECUTION_ENVIRONMENT_GEN2"
+      timeout               = "10800s"
+      max_retries           = 0 # Unfinished attempts go back in the queue, so a stopped run can be resumed.
+
+      containers {
+        image = var.eval_runner_image
+
+        resources {
+          limits = {
+            cpu    = "2"
+            memory = "4Gi"
+          }
+        }
+
+        env {
+          name  = "EVAL_GATEWAY_URL"
+          value = google_cloud_run_v2_service.litellm_gateway.uri
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.eval_runner_sa_email != ""
+      error_message = "The evaluation runner needs its own service account. Without one, Cloud Run would use the default account, which can have wide access."
+    }
+  }
+}
+
+# Passing the run ID and token needs the role with overrides. It covers this job only.
+resource "google_cloud_run_v2_job_iam_member" "eval_runner_control_plane_executor" {
+  count    = var.eval_runner_image != "" ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_job.eval_runner[0].name
+  role     = "roles/run.jobsExecutorWithOverrides"
+  member   = "serviceAccount:${var.control_plane_sa_email}"
 }

@@ -63,6 +63,8 @@ self_serve_require_invite_code = false
 # --- 4. Container Images (Artifact Registry Digests or Tags) ---
 gateway_image       = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-litellm-gateway:main-stable"
 control_plane_image = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-control-plane:v1.0.0"
+# Optional: lets admins run model evaluations. Leave it out to deploy without the evaluation runner.
+# eval_runner_image = "us-central1-docker.pkg.dev/my-gcp-project/agy-governance/agy-eval-runner:v1.0.0"
 
 # --- 5. Public or Internal Endpoints & Client Distribution ---
 # Leave empty in multi_device mode to auto-derive deterministic *.run.app URLs.

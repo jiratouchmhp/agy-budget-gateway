@@ -343,7 +343,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     topup_bu_admin_threshold_usd    NUMERIC(12, 4),
     topup_org_admin_threshold_usd   NUMERIC(12, 4),
     allow_org_admin_self_approval   BOOLEAN NOT NULL DEFAULT TRUE,
-    eval_default_max_budget_usd     DOUBLE PRECISION NOT NULL DEFAULT 2.0,
+    eval_default_max_budget_usd     DOUBLE PRECISION NOT NULL DEFAULT 10.0,
     eval_hard_max_budget_usd        DOUBLE PRECISION NOT NULL DEFAULT 25.0,
     min_client_version              TEXT,
     billing_cycle_start_day         INT NOT NULL DEFAULT 1 CHECK (billing_cycle_start_day BETWEEN 1 AND 28),
@@ -369,7 +369,7 @@ CREATE TABLE IF NOT EXISTS issued_keys (
     key_prefix          TEXT NOT NULL DEFAULT 'sk-agy-****',
     litellm_key_hash    TEXT NOT NULL UNIQUE,
     key_alias           TEXT NOT NULL,
-    auth_phase          TEXT NOT NULL CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop')),
+    auth_phase          TEXT NOT NULL CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop', 'eval_runner')),
     expires_at          TIMESTAMPTZ NOT NULL,
     revoked_at          TIMESTAMPTZ,
     revoked_reason      TEXT,
@@ -521,7 +521,8 @@ CREATE TABLE IF NOT EXISTS finops_events (
     repo_slug               TEXT,
     project_tag             TEXT,
     workflow_type           TEXT,
-    conversation_id         TEXT
+    conversation_id         TEXT,
+    effort                  TEXT
 );
 
 -- 8b. Plane A (Tools): Metadata-only Antigravity Tool & Agent Usage Events
@@ -877,7 +878,9 @@ CREATE TABLE IF NOT EXISTS eval_cases (
     expected_tools_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
     schema_columns_json    JSONB,
     baseline_json          JSONB,
-    sort_order             INT NOT NULL DEFAULT 0
+    sort_order             INT NOT NULL DEFAULT 0,
+    hidden_tests_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    test_runner            TEXT
 );
 
 CREATE TABLE IF NOT EXISTS eval_runs (
@@ -898,7 +901,18 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     created_by         TEXT NOT NULL,
     bu_id              TEXT,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    finished_at        TIMESTAMPTZ
+    finished_at        TIMESTAMPTZ,
+    settings_json      JSONB,
+    attempts           INT NOT NULL DEFAULT 1,
+    harness            TEXT NOT NULL DEFAULT 'builtin',
+    harness_version    TEXT,
+    runner_state       TEXT,
+    runner_token_hash  TEXT,
+    runner_token_expires_at TIMESTAMPTZ,
+    runner_execution   TEXT,
+    runner_seen_at     TIMESTAMPTZ,
+    max_cost_per_attempt_usd DOUBLE PRECISION,
+    status_reason      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS eval_trials (
@@ -936,7 +950,17 @@ CREATE TABLE IF NOT EXISTS eval_trials (
     composite_score     DOUBLE PRECISION,
     final_diff          TEXT,
     final_output_text   TEXT,
-    failure_reason      TEXT
+    failure_reason      TEXT,
+    effort              TEXT NOT NULL DEFAULT 'default',
+    attempt             INT NOT NULL DEFAULT 1,
+    setting_index       INT NOT NULL DEFAULT 0,
+    steps_count         INT NOT NULL DEFAULT 0,
+    observed_efforts_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tests_failed_json   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    retry_count         INT NOT NULL DEFAULT 0,
+    retry_cost_usd      DOUBLE PRECISION NOT NULL DEFAULT 0,
+    running_cost_usd    DOUBLE PRECISION,
+    explanation         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS eval_trial_turns (
@@ -964,5 +988,37 @@ CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_created ON eval_runs (created_at DES
 CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_suite ON eval_runs (suite_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_bu_status ON eval_runs (bu_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_eval_trials_run_status ON eval_trials (run_id, status);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_eval_trials_run_case_model ON eval_trials (run_id, case_id, model_id);
+ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS hidden_tests_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS test_runner TEXT;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS settings_json JSONB;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS harness TEXT NOT NULL DEFAULT 'builtin';
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS harness_version TEXT;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_state TEXT;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_token_hash TEXT;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_token_expires_at TIMESTAMPTZ;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_execution TEXT;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_seen_at TIMESTAMPTZ;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS max_cost_per_attempt_usd DOUBLE PRECISION;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS status_reason TEXT;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS effort TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS attempt INT NOT NULL DEFAULT 1;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS setting_index INT NOT NULL DEFAULT 0;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS steps_count INT NOT NULL DEFAULT 0;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS observed_efforts_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS tests_failed_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS retry_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS running_cost_usd DOUBLE PRECISION;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS explanation TEXT;
+ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS effort TEXT;
+DROP INDEX IF EXISTS idx_pg_eval_trials_run_case_model;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_eval_trials_attempt ON eval_trials (run_id, case_id, model_id, effort, attempt);
+UPDATE eval_trials SET status = 'skipped', claimed_by = NULL
+WHERE status IN ('pending', 'running')
+  AND run_id IN (SELECT run_id FROM eval_runs WHERE harness = 'builtin');
+UPDATE eval_runs
+SET status = 'failed', status_reason = 'Ended by an upgrade. Start a new run to compare settings.',
+    finished_at = COALESCE(finished_at, NOW())
+WHERE harness = 'builtin' AND status IN ('queued', 'running', 'judging');
 CREATE INDEX IF NOT EXISTS idx_pg_eval_trial_turns_trial_idx ON eval_trial_turns (trial_id, turn_index ASC);

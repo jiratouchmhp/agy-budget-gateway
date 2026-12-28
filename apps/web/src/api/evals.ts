@@ -1,6 +1,5 @@
 /**
- * Typed HTTP client for Coding Agent Evaluations & Model Comparison (`/api/v1/evals/*`).
- * All requests run live against the Control Plane API with zero mocked results.
+ * Typed HTTP client for model evaluations (`/api/v1/evals/*`).
  */
 
 import type {
@@ -19,7 +18,7 @@ import type {
   ValidateEvalTaskInput,
   ValidateEvalTaskResult,
 } from '@agy/shared';
-import { requestJson, toQueryString } from './client';
+import { ApiError, requestJson, toQueryString } from './client';
 
 /** Extended overview payload returned by `GET /api/v1/evals/overview`. */
 export interface EvalOverviewApiResponse extends EvalOverviewResponse {
@@ -53,17 +52,6 @@ export interface DraftEvalTaskResponse {
   modelId?: string | null;
   costUsd?: number;
   warnings?: string[];
-}
-
-export interface EvalStepRunResponse {
-  done: boolean;
-  hasMore: boolean;
-  run: EvalRun;
-  detail: EvalRunDetail | null;
-  steppedTrials?: number;
-  judgedCases?: number;
-  budgetExhausted?: boolean;
-  message?: string | null;
 }
 
 export function isEvalRunActive(status: EvalRunStatus | null | undefined): boolean {
@@ -271,15 +259,11 @@ export async function listEvalRuns(
   return unwrapRuns(raw);
 }
 
+/** Creates the run and starts the test runner. The run goes on without the browser. */
 export async function createEvalRun(input: CreateEvalRunInput): Promise<EvalRunDetail> {
-  const payload = {
-    ...input,
-    targetModelIds: input.targetModels,
-    confirmExternalEgress: input.acknowledgeExternalEgress,
-  };
   const raw = await requestJson<unknown>('/api/v1/evals/runs', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify(input),
   });
   return unwrapRunDetail(raw);
 }
@@ -294,55 +278,6 @@ export async function getEvalRunDetail(
   return unwrapRunDetail(raw);
 }
 
-/**
- * Advances an evaluation run by 1–2 trials or a judging batch inside a bounded HTTP step.
- * Safe under serverless idle throttling and resumes cleanly on reconnect.
- */
-export async function stepEvalRun(
-  runId: string,
-  input?: { maxTrialsPerStep?: number; maxTrials?: number; softDeadlineMs?: number },
-  signal?: AbortSignal,
-): Promise<EvalStepRunResponse> {
-  const maxTrialsPerStep = input?.maxTrialsPerStep ?? input?.maxTrials;
-  const body: Record<string, number> = {};
-  if (maxTrialsPerStep !== undefined) body.maxTrialsPerStep = maxTrialsPerStep;
-  if (input?.softDeadlineMs !== undefined) body.softDeadlineMs = input.softDeadlineMs;
-
-  const raw = await requestJson<unknown>(`/api/v1/evals/runs/${encodeURIComponent(runId)}/step`, {
-    method: 'POST',
-    body: JSON.stringify(body),
-    signal,
-  });
-  const rec = asRecord(raw);
-  const detailCandidate =
-    rec && asRecord(rec.detail)
-      ? (rec.detail as EvalRunDetail)
-      : rec && asRecord(rec.run) && Array.isArray((rec.run as Record<string, unknown>).trials)
-        ? (rec.run as EvalRunDetail)
-        : rec && Array.isArray(rec.trials)
-          ? (rec as unknown as EvalRunDetail)
-          : null;
-  const runCandidate: EvalRun =
-    detailCandidate ?? (rec && asRecord(rec.run) ? (rec.run as EvalRun) : (raw as EvalRun));
-  const hasMore =
-    typeof rec?.hasMore === 'boolean'
-      ? rec.hasMore
-      : typeof rec?.done === 'boolean'
-        ? !rec.done
-        : isEvalRunActive(runCandidate.status);
-
-  return {
-    done: !hasMore,
-    hasMore,
-    run: runCandidate,
-    detail: detailCandidate,
-    steppedTrials: typeof rec?.steppedTrials === 'number' ? rec.steppedTrials : undefined,
-    judgedCases: typeof rec?.judgedCases === 'number' ? rec.judgedCases : undefined,
-    budgetExhausted: typeof rec?.budgetExhausted === 'boolean' ? rec.budgetExhausted : undefined,
-    message: typeof rec?.message === 'string' ? rec.message : null,
-  };
-}
-
 export async function cancelEvalRun(runId: string, reason?: string): Promise<EvalRun> {
   const raw = await requestJson<unknown>(`/api/v1/evals/runs/${encodeURIComponent(runId)}/cancel`, {
     method: 'POST',
@@ -351,4 +286,37 @@ export async function cancelEvalRun(runId: string, reason?: string): Promise<Eva
   const rec = asRecord(raw);
   if (rec && asRecord(rec.run)) return rec.run as EvalRun;
   return raw as EvalRun;
+}
+
+/** Starts the test runner again for a run that still has attempts left. */
+export async function resumeEvalRun(runId: string): Promise<EvalRun> {
+  const raw = await requestJson<unknown>(`/api/v1/evals/runs/${encodeURIComponent(runId)}/resume`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  const rec = asRecord(raw);
+  return (rec && asRecord(rec.run) ? rec.run : raw) as EvalRun;
+}
+
+/** Asks a model why an attempt failed. The answer is saved on the attempt. */
+export async function explainEvalTrial(trialId: string): Promise<string> {
+  const raw = await requestJson<unknown>(
+    `/api/v1/evals/trials/${encodeURIComponent(trialId)}/explain`,
+    { method: 'POST', body: JSON.stringify({}) },
+  );
+  const rec = asRecord(raw);
+  const text = rec?.explanation ?? asRecord(rec?.trial)?.explanation;
+  if (typeof text !== 'string' || !text.trim()) throw new Error('No explanation came back.');
+  return text.trim();
+}
+
+/** The run that was saved although its runner did not start, or null when the error is about something else. */
+export async function findFailedStart(err: unknown, suiteId: string): Promise<EvalRunDetail | null> {
+  if (!(err instanceof ApiError) || err.code !== 'EVAL_RUNNER_START_FAILED') return null;
+  try {
+    const [newest] = await listEvalRuns({ suiteId, limit: 1 });
+    return newest?.status === 'failed' ? await getEvalRunDetail(newest.runId) : null;
+  } catch {
+    return null;
+  }
 }
