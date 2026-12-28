@@ -1451,7 +1451,7 @@ describe('Models → Evaluations UI, Drawers, Settings & Handoffs', () => {
     expect(html).toContain('Pre-seeded from model evaluation');
     expect(html).toContain('Gemini 4 Neon');
     expect(html).toContain('evaluated mid-tier winner');
-    expect(html).toContain('Daily limit per user');
+    expect(html).toContain('Monthly limit per user');
   });
 
   it('renders Default eval budget and Max eval budget cap inputs inside ApprovalsCard', () => {

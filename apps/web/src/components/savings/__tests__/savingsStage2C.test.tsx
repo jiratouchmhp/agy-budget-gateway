@@ -513,7 +513,9 @@ describe('Stage 2C: Planner Scenario Compare, 2D Sensitivity Matrix & Commitment
     expect(fullPlannerHtml).toContain('plan-frontier-shift');
     expect(fullPlannerHtml).toContain('plan-cache-target');
     expect(fullPlannerHtml).toContain('plan-thinking-cut');
-    expect(fullPlannerHtml).toContain('Daily limit per user');
+    // The control simulates and applies `monthlyUsdLimit`, so its label must say monthly.
+    expect(fullPlannerHtml).toContain('Monthly limit per user');
+    expect(fullPlannerHtml).not.toContain('Daily limit per user');
     expect(fullPlannerHtml).toContain('data-testid="savings-scenario-compare"');
     expect(fullPlannerHtml).toContain('data-testid="savings-sensitivity-matrix"');
     expect(fullPlannerHtml).toContain('data-testid="savings-commitment-breakeven"');

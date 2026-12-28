@@ -3323,8 +3323,13 @@ class AntigravityCompatCallback(CustomLogger):
             if isinstance(gen_cfg, dict):
                 thinking_cfg = gen_cfg.get("thinkingConfig")
                 if isinstance(thinking_cfg, dict) and "thinkingLevel" in thinking_cfg:
-                    level = str(thinking_cfg.pop("thinkingLevel")).upper()
-                    thinking_cfg["thinkingBudget"] = THINKING_LEVEL_TO_BUDGET.get(level, 4096)
+                    level = str(thinking_cfg.pop("thinkingLevel")).strip().upper()
+                    if level in THINKING_LEVEL_TO_BUDGET:
+                        thinking_cfg["thinkingBudget"] = THINKING_LEVEL_TO_BUDGET[level]
+                    else:
+                        # `agy` sends Claude Max as the number 200. Keep the budget step 2b
+                        # already derived from the model ID suffix instead of lowering it.
+                        thinking_cfg.setdefault("thinkingBudget", 4096)
 
             # 5. Synthesize deterministic tool_call IDs in OpenAI messages
             messages = data.get("messages")

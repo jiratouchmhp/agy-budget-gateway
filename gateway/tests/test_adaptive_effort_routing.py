@@ -310,6 +310,21 @@ class TestAdaptiveEffortRoutingInPreCallHook(unittest.IsolatedAsyncioTestCase):
                 2048,
             )
 
+            # 2b. `agy` sends Max as numeric thinkingLevel 200 -> must stay above High (16384)
+            claude_numeric_max = {
+                "model": "claude-opus-5-5-max",
+                "contents": [{"role": "user", "parts": [{"text": "Deep audit"}]}],
+                "generationConfig": {
+                    "thinkingConfig": {"includeThoughts": True, "thinkingLevel": 200}
+                },
+            }
+            out_cn = await self.cb.async_pre_call_hook({}, None, claude_numeric_max, "generate_content")
+            self.assertEqual(out_cn["model"], "claude-opus-5-5")
+            self.assertEqual(
+                out_cn["generationConfig"]["thinkingConfig"],
+                {"includeThoughts": True, "thinkingBudget": 32768},
+            )
+
             # 3. Claude Opus 5.5 -max on OpenAI Chat Completions wire -> reasoning_effort="high"
             claude_oai = {
                 "model": "claude-opus-5-5-max",
