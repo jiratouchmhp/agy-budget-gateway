@@ -168,6 +168,20 @@ test('passes 429 and 503 back, records them, and forgets them after a good answe
   assert.equal(report.blocked, false, 'a rate limit is not a block');
 });
 
+test('counts the cost of an answer that was blocked after the model wrote it', async (t) => {
+  const plan = ['MODEL_ARMOR_PROMPT_BLOCKED', 'MODEL_ARMOR_RESPONSE_BLOCKED'];
+  const { proxy, send } = await setup(t, (_req, res) => {
+    res.writeHead(400, { 'content-type': 'application/json', 'x-agy-error-code': plan.shift(), 'x-agy-model-armor-verdict': 'BLOCKED' });
+    res.end('{"error":{"code":400}}');
+  });
+  await send(CALL);
+  assert.equal(proxy.spentUsd(), 0, 'a blocked prompt never reached the model');
+  await send(CALL);
+  assert.ok(proxy.spentUsd() > 0);
+  assert.equal(proxy.report().blocked, true);
+  assert.equal(proxy.report().missingUsage, 1);
+});
+
 test('notices a cheaper model and a budget block', async (t) => {
   const plan = [
     { 'x-agy-budget-action': 'downgraded', 'x-agy-requested-model': 'gemini-4-neon', 'x-agy-served-model': 'gemini-4-carbon' },

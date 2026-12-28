@@ -303,6 +303,10 @@ export function buildSeriesPathDrawing(
     return nearest(true) > nearest(false) ? 12 : 0;
   };
 
+  /** Beside another dot, a label reads as if it belonged to that one. */
+  const besideOther = (i: number) => (b: Rect) =>
+    spots.some((s, k) => k !== i && drawn(k) && gapTo(b, s) < gapTo(b, spots[i]) + 12) ? 4 : 0;
+
   const pointLabels: PlacedText[] = [];
   const labelPoint = (i: number) => {
     const { s, p } = flat[i];
@@ -325,6 +329,7 @@ export function buildSeriesPathDrawing(
         [x - w * 0.5 - 4, y + r + 13],
       ],
       w,
+      besideOther(i),
     );
     if (!spot) return;
     taken.push(spot.box);

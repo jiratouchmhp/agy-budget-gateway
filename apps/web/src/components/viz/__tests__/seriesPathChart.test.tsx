@@ -55,6 +55,24 @@ describe('SeriesPathChart', () => {
     expectNoCollisions(d, 664);
   });
 
+  it('does not put a step name next to the dot of another line', () => {
+    const series = [
+      line('Helium', [['Low', 0.104, 66.7], ['Medium', 0.181, 83.3], ['High', 0.319, 83.3]]),
+      line('4 Hydrogen', [['Low', 0.121, 50], ['Medium', 0.204, 83.3], ['High', 0.347, 100]]),
+      line('4 Neon', [['Low', 0.287, 66.7], ['Medium', 0.496, 100], ['High', 1, 83.3]]),
+    ];
+    for (let width = 560; width <= 720; width += 5) {
+      const d = draw(series, width, { yKind: 'percent', frontier: undefined });
+      const label = d.pointLabels.find((l) => l.id === '4 Neon:Medium');
+      if (!label) continue;
+      const { x, y, w, h } = label.box;
+      const gap = (s: { x: number; y: number }) =>
+        Math.hypot(Math.max(x - s.x, 0, s.x - x - w), Math.max(y - s.y, 0, s.y - y - h));
+      const [own, hydrogenHigh] = [d.spots[7], d.spots[5]];
+      expect(gap(own) + 12, `at ${width}`).toBeLessThanOrEqual(gap(hydrogenHigh));
+    }
+  });
+
   it('still names 1 to 8 lines on a phone', () => {
     for (let n = 1; n <= 8; n += 1) {
       const d = draw(eight.slice(0, n), 300);

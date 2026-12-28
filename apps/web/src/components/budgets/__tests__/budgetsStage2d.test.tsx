@@ -18,7 +18,7 @@ import {
   sortBudgetUnitRows,
   type UnitRow,
 } from '../BudgetTable';
-import type { BudgetForecasts } from '../budgetForecast';
+import { toCap, type BudgetForecasts } from '../budgetForecast';
 
 function makePolicy(overrides: Partial<BudgetPolicy> = {}): BudgetPolicy {
   return {
@@ -246,6 +246,13 @@ describe('BudgetTable sorting and daily-cap / shadow pills', () => {
     businessUnits: [buA, buB],
     ...makeMetrics(1300, 5000, orgPolicy),
   };
+
+  it('adds spend the daily figures leave out, so a forecast is never below what is spent', () => {
+    // 350 of the 900 is in the daily figures; the other 550 comes from test runs.
+    expect(toCap('unit', buA, forecasts).projectedEndUsd).toBe(2950);
+    expect(toCap('unit', makeBu('bu-b', 'Analytics', 75, 2000, []), forecasts).projectedEndUsd).toBe(800);
+    expect(toCap('org', org, forecasts).projectedEndUsd).toBeNull();
+  });
 
   it('sorts units and nested teams across all 6 columns cleanly', () => {
     expect(sortBudgetUnitRows(rows, { key: 'name', dir: 'asc' }, forecasts).map((r) => r.bu.name)).toEqual([

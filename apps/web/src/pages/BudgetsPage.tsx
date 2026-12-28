@@ -152,7 +152,8 @@ export function BudgetsPage() {
 
   function editCap(scopeType: ScopeType, scopeId: string, node: BudgetNode, parentLimitUsd: number | null, unitId?: string) {
     loadPolicyDetails();
-    const forecast = forecasts?.byScope.get(scopeKey(scopeType === 'bu' ? 'unit' : scopeType === 'org' ? 'org' : 'team', scopeId));
+    const kind = scopeType === 'bu' ? 'unit' : scopeType === 'org' ? 'org' : 'team';
+    const forecast = forecasts?.byScope.get(scopeKey(kind, scopeId));
     setPolicyTarget({
       scopeType,
       scopeId,
@@ -163,7 +164,7 @@ export function BudgetsPage() {
       parentLimitUsd,
       buId: unitId,
       ancestorAllowedModels: buildAncestorAllowedModels(org, units, teams, scopeType, unitId),
-      trend: forecasts && forecast ? { days: forecasts.days, values: forecast.values, projectedEndUsd: forecast.projectedEndUsd } : undefined,
+      trend: forecasts && forecast ? { days: forecasts.days, values: forecast.values, projectedEndUsd: toCap(kind, node, forecasts).projectedEndUsd } : undefined,
     });
   }
 

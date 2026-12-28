@@ -578,6 +578,29 @@ describe('Phase 2 — Daily-Only Personal Quotas, Org Admin Self-Approval, Inbox
       estimatedUsd: 0.004,
     });
 
+    // A later block in a test run says nothing about the person whose identity it used.
+    await repo.insertFinOpsEvent({
+      ...baseEvent,
+      eventId: 'evt-eval',
+      requestId: 'req-eval',
+      traceId: 'tr-eval',
+      eventTs: new Date(nowMs - 1_000).toISOString(),
+      clientSurface: 'ops-eval-runner',
+      budgetAction: 'BLOCK',
+      triggeredScope: 'model_armor_response',
+      httpStatus: 400,
+      errorCode: 'MODEL_ARMOR_RESPONSE_BLOCKED',
+    });
+    const capAdmin = (await repo.getUserByEmail('admin@acme.example'))!;
+    const capRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/budgets/cap-status',
+      headers: { cookie: await cookieFor(built, capAdmin) },
+    });
+    expect(capRes.statusCode, capRes.body).toBe(200);
+    const capUser = (capRes.json() as LiveCapStatusResponse).users.find((u) => u.userId === dev.userId);
+    expect(capUser?.lastBlockErrorCode).toBe('RATE_LIMIT_CONCURRENCY');
+
     // Check /api/v1/portal/me
     const devCookie = await cookieFor(built, dev);
     const portalRes = await built.app.inject({

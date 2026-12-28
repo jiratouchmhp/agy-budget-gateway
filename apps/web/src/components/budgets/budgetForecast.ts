@@ -95,13 +95,15 @@ export function nodeId(kind: BudgetKind, node: BudgetNode): string {
 /** A unit, team or the organization together with its forecast. */
 export function toCap(kind: BudgetKind, node: BudgetNode, forecasts: BudgetForecasts | null): CapForecast {
   const f = forecasts?.byScope.get(scopeKey(kind, nodeId(kind, node)));
+  // Test runs count toward the budget but are left out of the daily figures the forecast is made from.
+  const elsewhereUsd = f ? Math.max(0, node.monthlySpendUsd - f.values.reduce((sum, v) => sum + v, 0)) : 0;
   return {
     name: node.name,
     kind,
     status: node.status,
     capUsd: node.policy.monthlyUncapped ? null : node.effectiveLimitUsd,
     usedUsd: node.monthlySpendUsd,
-    projectedEndUsd: f?.projectedEndUsd ?? null,
+    projectedEndUsd: f && f.projectedEndUsd !== null ? f.projectedEndUsd + elsewhereUsd : null,
     cheaperFrom: f?.cheaperFrom ?? null,
     stopsOn: f?.stopsOn ?? null,
   };

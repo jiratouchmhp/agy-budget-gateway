@@ -181,6 +181,7 @@ export function createModelProxy({
     let connected = false;
     let done = false;
     let ended = false;
+    let answerBlocked = false;
     call.estimate = () => ({
       inputTokens: Math.ceil(body.length / 4),
       cachedTokens: 0,
@@ -198,9 +199,9 @@ export function createModelProxy({
       if (usage) {
         settled = addRequest(settled, usage, rates);
         dearestCallUsd = Math.max(dearestCallUsd, priceOf(usage));
-      } else if (status === 200 || (status === 0 && connected)) {
-        // The Gateway may still charge for this, also when the agent hung up before the answer.
-        // It charges nothing for calls it refused.
+      } else if (status === 200 || answerBlocked || (status === 0 && connected)) {
+        // The Gateway may still charge for this, also when the agent hung up before the answer or
+        // the answer was blocked after the model wrote it. It charges nothing for calls it refused.
         stats.missingUsage += 1;
         settled = addRequest(settled, call.estimate(), rates, { estimated: true });
       }
@@ -242,6 +243,7 @@ export function createModelProxy({
         status = upRes.statusCode ?? 502;
         if (model) {
           readHeaders(status, upRes.headers);
+          answerBlocked = upRes.headers['x-agy-error-code'] === 'MODEL_ARMOR_RESPONSE_BLOCKED';
           call.reader = createResponseReader(upRes.headers['content-type']);
         }
         const out = {};

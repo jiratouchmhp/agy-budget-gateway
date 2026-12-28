@@ -5,6 +5,7 @@ import {
   UpdateDeveloperAllowanceDefaultsSchema,
   formatBlockReason,
   microUsdToUsd,
+  isEvalClientSurface,
   resolveEffectiveMemberAllowance,
   type BudgetLimitCounts,
   type BudgetLimitRule,
@@ -744,7 +745,8 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
     // Latest blocked event per user in the last 24h (merged across SQL + BigQuery)
     const lastBlockByUser = new Map<string, FinOpsEvent>();
     for (const ev of [...sqlBlocksRes.events, ...bqBlocksRes.events]) {
-      if (!ev.userId) continue;
+      // Test runs use a person's identity, but a block there did not stop that person.
+      if (!ev.userId || isEvalClientSurface(ev.clientSurface)) continue;
       const prev = lastBlockByUser.get(ev.userId);
       if (!prev || Date.parse(ev.eventTs) > Date.parse(prev.eventTs)) {
         lastBlockByUser.set(ev.userId, ev);
