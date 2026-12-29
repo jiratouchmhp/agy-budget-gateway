@@ -7,6 +7,7 @@ import {
   getEvalOverview,
   getEvalRunDetail,
   isEvalRunActive,
+  recheckEvalRun,
   resumeEvalRun,
   type EvalOverviewApiResponse,
 } from '../../../api/evals';
@@ -15,6 +16,15 @@ import { useToast } from '../../ToastProvider';
 export const POLL_MS = 5000;
 
 const reason = (err: unknown) => (err instanceof Error ? err.message : 'Please try again.');
+
+/** Something on the page still changes: attempts are running, or saved answers are being tested again. */
+const isMoving = (run: EvalRunDetail) => isEvalRunActive(run.status) || run.trials.some((t) => t.recheckState);
+
+const COULD_NOT = {
+  cancel: 'Could not cancel the run',
+  resume: 'Could not continue the run',
+  recheck: 'Could not test the answers again',
+} as const;
 
 /** Loads the page, follows a run while it is going, and holds what a person can do to it. */
 export function useEvaluations({
@@ -34,7 +44,7 @@ export function useEvaluations({
   const [models, setModels] = useState(initialModels);
   const [error, setError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
-  const [busy, setBusy] = useState<'cancel' | 'resume' | null>(null);
+  const [busy, setBusy] = useState<keyof typeof COULD_NOT | null>(null);
   const shown = useRef(run?.runId ?? null);
   shown.current = run?.runId ?? null;
 
@@ -82,7 +92,7 @@ export function useEvaluations({
   }, [initialOverview, load]);
 
   const runId = run?.runId ?? null;
-  const active = run !== null && isEvalRunActive(run.status);
+  const active = run !== null && isMoving(run);
   useEffect(() => {
     if (!runId || !active) return;
     let stopped = false;
@@ -94,7 +104,7 @@ export function useEvaluations({
         const detail = await getEvalRunDetail(runId);
         if (stopped || shown.current !== runId) return;
         keep(detail);
-        if (!isEvalRunActive(detail.status)) {
+        if (!isMoving(detail)) {
           // The new prices help estimate the next run.
           const next = await getEvalOverview().catch(() => null);
           if (next) setOverview(next);
@@ -123,14 +133,14 @@ export function useEvaluations({
     }
   }
 
-  async function act(kind: 'cancel' | 'resume') {
+  async function act(kind: keyof typeof COULD_NOT) {
     if (!runId) return;
     setBusy(kind);
     try {
-      await (kind === 'cancel' ? cancelEvalRun(runId) : resumeEvalRun(runId));
+      await { cancel: cancelEvalRun, resume: resumeEvalRun, recheck: recheckEvalRun }[kind](runId);
       keep(await getEvalRunDetail(runId));
     } catch (err) {
-      fail(kind === 'cancel' ? 'Could not cancel the run' : 'Could not continue the run', err);
+      fail(COULD_NOT[kind], err);
     } finally {
       setBusy(null);
     }
@@ -172,6 +182,7 @@ export function useEvaluations({
     open,
     cancel: () => act('cancel'),
     resume: () => act('resume'),
+    recheck: () => act('recheck'),
     removeSuite,
     saveSuite,
     saveExplanation,

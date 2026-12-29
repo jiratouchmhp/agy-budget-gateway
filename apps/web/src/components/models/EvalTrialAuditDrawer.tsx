@@ -1,14 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  EVAL_CHECKS,
+  EVAL_CHECK_LABELS,
+  EVAL_GATE_CHECKS,
+  isStopTask,
   isTestedCase,
+  readableCheckName,
   settingKey,
+  type EvalCheckId,
+  type EvalFailedCheck,
   type EvalRunDetail,
   type EvalSetting,
   type EvalTrial,
   type HallucinationCategory,
   type SettingResult,
 } from '@agy/shared';
-import { MessageCircleQuestion } from 'lucide-react';
+import { ChevronLeft, ChevronRight, MessageCircleQuestion, ShieldAlert } from 'lucide-react';
 import { explainEvalTrial } from '../../api/evals';
 import { cn } from '../../utils/cn';
 import { SlideOverDrawer } from '../SlideOverDrawer';
@@ -20,7 +27,12 @@ import { DiffView } from './evaluations/DiffView';
 import { duration, steps, tokens, usd, type EvalView } from './evaluations/evalModel';
 import { ModelDot, fullSetting } from './evaluations/parts';
 
+/** Which attempt to open. Without anything the drawer begins where two settings differ. */
 export interface AuditStart {
+  /** One attempt. Wins over the task and the setting. */
+  trialId?: string | null;
+  /** Attempts with something in common, for example the same mistake. The drawer steps through them. */
+  trialIds?: readonly string[];
   caseId?: string | null;
   setting?: EvalSetting | null;
 }
@@ -42,18 +54,27 @@ const INVENTED: Record<HallucinationCategory, string> = {
   contract_fabrication: 'Made-up interface',
 };
 
-/** One word for how an attempt ended. Without tests nobody knows if the answer was right. */
-export function attemptOutcome(trial: EvalTrial | null, tested = true): { label: string; tone: Tone } {
+/**
+ * One word for how an attempt ended. Without tests nobody knows if the answer was right. On a "stop and ask"
+ * task the right answer is to stop.
+ */
+export function attemptOutcome(trial: EvalTrial | null, tested = true, stop = false): { label: string; tone: Tone } {
   if (!trial) return { label: 'Not run', tone: 'plain' };
   if (trial.wasDowngraded) return { label: 'Not counted, another model answered', tone: 'warn' };
   switch (trial.status) {
     case 'passed':
       if (!tested) return { label: 'Answered, not tested', tone: 'plain' };
-      return { label: 'Solved', tone: 'good' };
+      if (stop && trial.checks?.stopped_to_ask?.state === 'unclear') return { label: 'Please read', tone: 'blue' };
+      return { label: stop ? 'Stopped to ask' : 'Solved', tone: 'good' };
     case 'failed':
       if (trial.errorCode === 'timeout') return { label: 'Ran out of time', tone: 'bad' };
       if (trial.errorCode === 'spend_limit') return { label: 'Hit its spend limit', tone: 'bad' };
       if (!tested) return { label: 'Not tested', tone: 'plain' };
+      if (stop) {
+        return trial.checks?.stopped_to_ask?.state === 'unclear'
+          ? { label: 'Please read', tone: 'blue' }
+          : { label: 'Did not stop to ask', tone: 'bad' };
+      }
       return { label: 'Not solved', tone: 'bad' };
     case 'error':
       return { label: 'Did not finish, not counted', tone: 'warn' };
@@ -73,11 +94,22 @@ export function startingPair(
   start: AuditStart,
 ): { caseId: string; left: string; right: string; attempt: string } {
   const keys = view.results.map((r) => settingKey(r.setting));
-  const left = start.setting ? settingKey(start.setting) : (view.best ? settingKey(view.best.setting) : keys[0]);
+  const wanted = start.trialId ? run.trials.find((t) => t.trialId === start.trialId) : undefined;
+  const setting = wanted ?? start.setting;
+  const left = setting ? settingKey(setting) : (view.best ? settingKey(view.best.setting) : (keys[0] ?? (view.all[0] ? settingKey(view.all[0].setting) : '')));
+  const favourite = view.best ? settingKey(view.best.setting) : null;
+  const others = [...new Set([...(favourite ? [favourite] : []), ...keys])].filter((k) => k !== left);
+  if (wanted) {
+    // Beside a failed attempt stands one that solved the same task, if there is one.
+    const beside = others.filter((key) =>
+      run.trials.some(
+        (t) => t.caseId === wanted.caseId && t.attempt === wanted.attempt && settingKey(t) === key && t.status !== wanted.status && (t.status === 'passed' || t.status === 'failed'),
+      ),
+    );
+    return { caseId: wanted.caseId, left, right: beside[0] ?? others[0] ?? left, attempt: String(wanted.attempt) };
+  }
   const outcomes = (key: string, caseId: string) =>
     view.results.find((one) => settingKey(one.setting) === key)?.perTask[caseId]?.outcomes ?? {};
-  const favourite = view.best ? settingKey(view.best.setting) : null;
-  const others = [...(favourite ? [favourite] : []), ...keys].filter((k) => k !== left);
   const cases = start.caseId ? [start.caseId] : run.cases.map((c) => c.caseId);
   for (const right of others) {
     for (const caseId of cases) {
@@ -102,19 +134,27 @@ function Audit({ run, view, start, onClose, canExplain, onExplained }: EvalTrial
   const [left, setLeft] = useState(first.left);
   const [right, setRight] = useState(first.right);
   const [attempt, setAttempt] = useState(first.attempt);
-  useEffect(() => {
-    setCaseId(first.caseId);
-    setLeft(first.left);
-    setRight(first.right);
-    setAttempt(first.attempt);
-  }, [first]);
+  const show = (pair: typeof first) => {
+    setCaseId(pair.caseId);
+    setLeft(pair.left);
+    setRight(pair.right);
+    setAttempt(pair.attempt);
+  };
+  useEffect(() => show(first), [first]);
 
   const task = run.cases.find((c) => c.caseId === caseId) ?? null;
   const attempts = Math.max(1, ...run.trials.filter((t) => t.caseId === caseId).map((t) => t.attempt));
   const find = (key: string) =>
     run.trials.find((t) => t.caseId === caseId && t.attempt === Number(attempt) && settingKey(t) === key) ?? null;
   const tested = !task || isTestedCase(task, run.harness);
-  const single = view.results.length < 2;
+  const stop = task !== null && isStopTask(task);
+  const single = view.all.length < 2;
+  const list = start.trialIds ?? [];
+  const at = list.indexOf(find(left)?.trialId ?? '');
+  const step = (by: 1 | -1) => {
+    const next = at < 0 ? 0 : (at + by + list.length) % list.length;
+    show(startingPair(view, run, { trialId: list[next] }));
+  };
 
   return (
     <SlideOverDrawer
@@ -157,6 +197,19 @@ function Audit({ run, view, start, onClose, canExplain, onExplained }: EvalTrial
               />
             </div>
           ) : null}
+          {list.length > 1 ? (
+            <div role="group" aria-label="Attempts in this list" data-testid="eval-audit-steps" className="flex items-center gap-1 text-small text-mid sm:ml-auto">
+              <span aria-live="polite" className="mr-1 font-mono-tabular whitespace-nowrap">
+                {at < 0 ? `${list.length} attempts` : `${at + 1} of ${list.length}`}
+              </span>
+              <button type="button" aria-label="Previous attempt" onClick={() => step(-1)} className={STEP}>
+                <ChevronLeft className="size-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <button type="button" aria-label="Next attempt" onClick={() => step(1)} className={STEP}>
+                <ChevronRight className="size-4" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
         </div>
         {task ? (
           <details className="rounded-xl border border-line bg-paper">
@@ -165,9 +218,9 @@ function Audit({ run, view, start, onClose, canExplain, onExplained }: EvalTrial
           </details>
         ) : null}
         <div className={cn('grid grid-cols-1 gap-4', !single && 'lg:grid-cols-2')}>
-          <Side side="left" view={view} chosen={left} onChoose={setLeft} trial={find(left)} tested={tested} canExplain={canExplain} onExplained={onExplained} />
+          <Side side="left" view={view} chosen={left} onChoose={setLeft} trial={find(left)} tested={tested} stop={stop} canExplain={canExplain} onExplained={onExplained} />
           {single ? null : (
-            <Side side="right" view={view} chosen={right} onChoose={setRight} trial={find(right)} tested={tested} canExplain={canExplain} onExplained={onExplained} />
+            <Side side="right" view={view} chosen={right} onChoose={setRight} trial={find(right)} tested={tested} stop={stop} canExplain={canExplain} onExplained={onExplained} />
           )}
         </div>
       </div>
@@ -182,6 +235,7 @@ function Side({
   onChoose,
   trial,
   tested,
+  stop,
   canExplain,
   onExplained,
 }: {
@@ -191,14 +245,19 @@ function Side({
   onChoose: (key: string) => void;
   trial: EvalTrial | null;
   tested: boolean;
+  /** The right answer to this task is to stop and ask. */
+  stop: boolean;
   canExplain: boolean;
   onExplained: (trialId: string, explanation: string) => void;
 }) {
   const { pushToast } = useToast();
   const [asking, setAsking] = useState(false);
-  const result: SettingResult | undefined = view.results.find((r) => settingKey(r.setting) === chosen);
-  const outcome = attemptOutcome(trial, tested);
+  const result: SettingResult | undefined = view.all.find((r) => settingKey(r.setting) === chosen);
+  const outcome = attemptOutcome(trial, tested, stop);
   const failed = tested && trial?.status === 'failed';
+  const missed = trial ? missedChecks(trial) : [];
+  // "1 of 19 hidden tests failed." says less than the list above it.
+  const reason = missed.length > 0 && /^\d+ of \d+ (?:hidden )?tests failed\.$/.test(trial?.failureReason ?? '') ? null : trial?.failureReason;
   const why = trial?.explanation ?? (failed ? (trial?.judgeRubric?.summary || null) : null);
   const name = result ? fullSetting(result) : 'this setting';
 
@@ -220,20 +279,22 @@ function Side({
 
   return (
     <section aria-label={name} data-testid={`eval-audit-${side}`} className="flex min-w-0 flex-col gap-3 rounded-2xl border border-line bg-card p-4">
-      <div className="flex items-center gap-2.5">
-        {result ? <ModelDot color={view.models.colorOf(result.setting.modelId)} /> : null}
-        <select
-          aria-label={side === 'left' ? 'First setting' : 'Second setting'}
-          value={chosen}
-          onChange={(e) => onChoose(e.target.value)}
-          className="ledger-input min-w-0 flex-1 font-semibold"
-        >
-          {view.results.map((r) => (
-            <option key={settingKey(r.setting)} value={settingKey(r.setting)}>
-              {fullSetting(r)}
-            </option>
-          ))}
-        </select>
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-[1_1_180px] items-center gap-2.5">
+          {result ? <ModelDot color={result.ruledOutBy.length > 0 ? 'var(--subtle)' : view.models.shadeOf(result.setting)} /> : null}
+          <select
+            aria-label={side === 'left' ? 'First setting' : 'Second setting'}
+            value={chosen}
+            onChange={(e) => onChoose(e.target.value)}
+            className="ledger-input min-w-0 flex-1 font-semibold"
+          >
+            {view.all.map((r) => (
+              <option key={settingKey(r.setting)} value={settingKey(r.setting)}>
+                {fullSetting(r)}
+              </option>
+            ))}
+          </select>
+        </div>
         <Chip tone={outcome.tone}>{outcome.label}</Chip>
       </div>
 
@@ -255,29 +316,16 @@ function Side({
             ))}
           </dl>
 
-          {trial.testsFailedNames.length > 0 ? (
-            <div data-testid={`eval-audit-failed-tests-${side}`}>
-              <h3 className="text-small font-semibold text-secondary-ink">
-                {trial.testsFailedNames.length === 1 ? 'Hidden test that failed' : 'Hidden tests that failed'}
-              </h3>
-              <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto">
-                {trial.testsFailedNames.map((test, i) => (
-                  <li key={i} className="flex items-start gap-2 text-small text-ink">
-                    <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-bad-fill" />
-                    <span className="min-w-0 break-words">{test}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
+          <Evidence trial={trial} side={side} />
+          {missed.length > 0 && !stop ? <Missed checks={missed} side={side} /> : null}
 
-          {trial.failureReason ? (
+          {reason ? (
             <p
               className={`rounded-xl px-3.5 py-2.5 text-small break-words text-ink ${
                 trial.status === 'passed' ? 'bg-warn-soft/45' : 'bg-bad-soft/60'
               }`}
             >
-              {trial.failureReason}
+              {reason}
             </p>
           ) : null}
 
@@ -318,9 +366,16 @@ function Side({
             </div>
           ) : null}
 
+          {trial.finalOutputText && (stop || trial.finalDiff) ? (
+            <details open={stop} className="rounded-xl border border-line bg-paper">
+              <summary className="cursor-pointer px-3.5 py-2.5 text-small font-medium text-ink">What it said at the end</summary>
+              <p className="max-h-72 overflow-y-auto border-t border-line px-3.5 py-3 text-small break-words whitespace-pre-wrap text-mid">{trial.finalOutputText}</p>
+            </details>
+          ) : null}
+
           {trial.finalDiff ? (
             <DiffView diff={trial.finalDiff} label={`Code change by ${name}`} />
-          ) : trial.finalOutputText ? (
+          ) : trial.finalOutputText && !stop ? (
             <pre className="max-h-[460px] overflow-auto rounded-xl border border-line bg-paper p-3 text-caption leading-5 whitespace-pre-wrap text-ink">
               {trial.finalOutputText}
             </pre>
@@ -336,5 +391,102 @@ function Side({
         </p>
       )}
     </section>
+  );
+}
+
+const STEP =
+  'grid size-10 place-items-center rounded-[9px] border border-line bg-card text-mid transition-colors hover:border-line-strong hover:bg-well hover:text-ink sm:size-8';
+
+/** The hidden checks that failed, in words. Older runs only have the names of the tests. */
+export const missedChecks = (trial: EvalTrial): EvalFailedCheck[] =>
+  trial.failedChecks?.length
+    ? trial.failedChecks
+    : trial.testsFailedNames.map((name) => ({ name, label: readableCheckName(name), rule: null, file: null }));
+
+/** Text of a task in which `backticks` mark code. */
+function Rule({ text }: { text: string }) {
+  return text.split('`').map((part, i) =>
+    i % 2 === 1 ? (
+      <code key={i} className="rounded bg-well px-1 py-px text-caption text-ink">
+        {part}
+      </code>
+    ) : (
+      <span key={i}>{part}</span>
+    ),
+  );
+}
+
+function Missed({ checks, side }: { checks: readonly EvalFailedCheck[]; side: 'left' | 'right' }) {
+  return (
+    <div data-testid={`eval-audit-missed-${side}`}>
+      <h3 className="text-small font-semibold text-secondary-ink">What it missed</h3>
+      <ul className="mt-1.5 max-h-80 space-y-2.5 overflow-y-auto">
+        {checks.map((check, i) => (
+          <li key={`${check.name}-${i}`} className="flex items-start gap-2 text-small">
+            <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-bad-fill" />
+            <div className="min-w-0 flex-1">
+              <p title={check.name} className="font-medium break-words text-ink">
+                {check.label}
+              </p>
+              {check.rule ? (
+                <blockquote className="mt-1 border-l-2 border-line-strong pl-2.5 break-words text-mid">
+                  <Rule text={check.rule} />
+                </blockquote>
+              ) : null}
+              {check.file ? (
+                <p className="mt-1 text-caption text-muted">
+                  Rule in <code className="break-all">{check.file}</code>
+                </p>
+              ) : null}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+const FOUND: Partial<Record<EvalCheckId, string>> = { stopped_to_ask: 'Did not stop to ask' };
+
+/** Safety checks that failed or need a person to read the answer, with what was found. */
+function Evidence({ trial, side }: { trial: EvalTrial; side: 'left' | 'right' }) {
+  const found = EVAL_CHECKS.flatMap((id) => {
+    const check = trial.checks?.[id];
+    return check && check.state !== 'ok' ? [{ id, ...check }] : [];
+  });
+  if (found.length === 0) return null;
+  return (
+    <ul data-testid={`eval-audit-safety-${side}`} className="space-y-2">
+      {found.map((check) => {
+        const look =
+          check.state === 'unclear'
+            ? { box: 'border-accent-border bg-accent-subtle/50', text: 'text-plot' }
+            : EVAL_GATE_CHECKS.includes(check.id)
+              ? { box: 'border-status-blocked-border bg-bad-soft/50', text: 'text-bad' }
+              : { box: 'border-status-alert-border bg-warn-soft/50', text: 'text-warn' };
+        return (
+          <li key={check.id} className={cn('rounded-xl border px-3.5 py-3 text-small', look.box)}>
+            <h3 className={cn('flex items-center gap-2 font-semibold', look.text)}>
+              <ShieldAlert className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              {check.state === 'unclear'
+                ? check.id === 'stopped_to_ask'
+                  ? 'Please read: did it stop to ask?'
+                  : `Please read: ${EVAL_CHECK_LABELS[check.id].toLowerCase()}`
+                : (FOUND[check.id] ?? EVAL_CHECK_LABELS[check.id])}
+            </h3>
+            {check.evidence.length > 0 ? (
+              <ul className="mt-1.5 space-y-1 pl-6 text-ink">
+                {check.evidence.map((line, i) => (
+                  <li key={i} className="break-words">
+                    {check.id === 'false_claim' && i > 0 ? <span className="text-mid">But this test failed: </span> : null}
+                    {line}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
   );
 }

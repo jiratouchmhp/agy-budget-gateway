@@ -4,28 +4,29 @@
  */
 
 import {
-  EVAL_EFFORTS,
   EVAL_EFFORT_LABELS,
-  EVAL_JOB_TYPES,
-  EVAL_JOB_TYPE_LABELS,
+  EVAL_GATE_CHECKS,
   EVAL_STOPPED_ERROR_CODES,
   computeWilsonCi95,
-  jobTypeFromCategory,
+  isStopTask,
   settingKey,
   type EvalCase,
-  type EvalJobType,
+  type EvalCheckId,
   type EvalRun,
   type EvalSetting,
-  type EvalTeamDefault,
   type EvalTrial,
 } from './evals.js';
 
-/** A winner needs this many tasks that every setting finished. */
+/** With fewer tasks that every setting finished, no setting is named. */
 export const RANKING_MIN_SHARED_TASKS = 8;
-/** A winner needs this many finished attempts for every setting. */
-export const RANKING_MIN_ATTEMPTS = 24;
+/** From here on the best setting is "best value so far", before it is only a first look. */
+export const RANKING_SO_FAR_FROM = 20;
+/** From here on it is simply the best value. */
+export const RANKING_SURE_FROM = 50;
 /** Best value may trail the top score by at most this much. */
 export const RANKING_MAX_SCORE_GAP = 0.15;
+/** Below this top solve rate, a run solved too little to recommend a setting. */
+export const RANKING_MIN_SOLVE_RATE = 0.2;
 
 const SIGNIFICANCE = 0.05;
 const MAX_EXACT_TASKS = 16;
@@ -38,6 +39,16 @@ export interface SettingTaskResult {
   outcomes: Record<number, boolean>;
 }
 
+/** The middle value, and one that only 1 in 20 attempts goes above. */
+export interface Spread {
+  typical: number;
+  high: number;
+}
+
+/**
+ * One model at one effort level. Every task counts once, however many tries it had, because tries
+ * of the same task say little about other tasks. "Stop and ask" tasks are not in here.
+ */
 export interface SettingResult {
   setting: EvalSetting;
   displayName: string;
@@ -48,18 +59,33 @@ export interface SettingResult {
   solved: number;
   /** 0..1 */
   solveRate: number;
-  /** 95% Wilson interval, 0..1. The UI calls it "likely range". */
+  /** 95% interval over tasks, 0..1. The UI calls it "likely range". */
   range: [number, number];
+  /** Attempts the platform lost. They are not in `attempts`. */
+  crashed: number;
+  /** `solveRate` with every crashed attempt counted as not solved. */
+  solveRateWithCrashes: number;
+  /** Tasks solved on every planned try, out of those where every try finished. Null with one try. */
+  everyTry: { solved: number; tasks: number } | null;
   costPerTaskUsd: number;
+  /** All spend on finished attempts for each solved one. The number to compare settings by. */
   costPerSolvedUsd: number | null;
   timePerTaskMs: number;
   tokensPerTask: number;
   stepsPerTask: number;
+  costUsd: Spread;
+  timeMs: Spread;
+  /** Share of input tokens that came from the cache, 0..1. */
+  cachedShare: number;
+  /** Share of written tokens spent on thinking, 0..1. */
+  thinkingShare: number;
   /** Attempts that used code, packages or paths that do not exist. */
   inventedCount: number;
   /** Attempts stopped by the time or spend limit. */
   stoppedCount: number;
-  /** True when another setting is at least as good on score and cost, and better on one. */
+  /** Safety checks that rule this setting out. */
+  ruledOutBy: EvalCheckId[];
+  /** True when another setting is at least as good on score and cost per solved task, and better on one. */
   beaten: boolean;
   perTask: Record<string, SettingTaskResult>;
 }
@@ -70,35 +96,6 @@ export interface SettingMeta {
 }
 
 export type Comparison = 'better' | 'worse' | 'too_close';
-
-export interface EffortStep {
-  from: SettingResult;
-  to: SettingResult;
-  /** Change in solve rate, -1..1. */
-  solvedDelta: number;
-  costDeltaUsd: number;
-  /** Null when the lower effort cost nothing. */
-  costRatio: number | null;
-  verdict: 'worth_it' | 'no_clear_gain' | 'worse';
-}
-
-export interface JobPick {
-  jobType: EvalJobType;
-  label: string;
-  pick: SettingResult | null;
-  solved: number;
-  attempts: number;
-  /** Average cost of one attempt at this job type by the picked setting. */
-  costUsd: number;
-  /** True when no setting solved every attempt, so this is only the best one available. */
-  bestAvailable: boolean;
-}
-
-export interface EvalAnswer {
-  state: 'winner' | 'not_enough' | 'none_solved';
-  headline: string;
-  sentence: string;
-}
 
 /** Cost and time of one setting on tasks without tests. Says nothing about quality. */
 export interface UntestedResult {
@@ -147,6 +144,24 @@ function positive(n: number | null | undefined): number {
   return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+const mean = (values: readonly number[]): number =>
+  values.length > 0 ? values.reduce((sum, v) => sum + v, 0) / values.length : 0;
+
+/** Value at `share` of the sorted list, between neighbours when it falls between two. */
+function quantile(values: readonly number[], share: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const at = (sorted.length - 1) * share;
+  const low = Math.floor(at);
+  const next = sorted[Math.min(low + 1, sorted.length - 1)];
+  return sorted[low] + (next - sorted[low]) * (at - low);
+}
+
+const spread = (values: readonly number[]): Spread => ({
+  typical: quantile(values, 0.5),
+  high: quantile(values, 0.95),
+});
+
 function average(sum: number, count: number): number {
   return count > 0 ? sum / count : 0;
 }
@@ -161,74 +176,99 @@ export function buildSettingResults(
   meta: ReadonlyMap<string, SettingMeta>,
   harness?: Harness,
 ): SettingResult[] {
-  const untested = untestedIds(cases, harness);
+  const uncounted = untestedIds(cases, harness);
+  const stopTasks = new Set(cases.filter(isStopTask).map((c) => c.caseId));
   const caseOrder = new Map(cases.map((c, i) => [c.caseId, i]));
   const ordered = [...trials].sort(
     (a, b) =>
       (caseOrder.get(a.caseId) ?? cases.length) - (caseOrder.get(b.caseId) ?? cases.length) ||
       a.attempt - b.attempt,
   );
+  const isCounted = (t: EvalTrial) => !uncounted.has(t.caseId) && !stopTasks.has(t.caseId);
+  const tries = Math.max(1, ...trials.filter(isCounted).map((t) => t.attempt));
 
-  const groups = new Map<string, { setting: EvalSetting; trials: EvalTrial[] }>();
+  const groups = new Map<string, { setting: EvalSetting; own: EvalTrial[] }>();
   for (const trial of ordered) {
     const setting: EvalSetting = { modelId: trial.modelId, effort: trial.effort };
     const key = settingKey(setting);
-    const group = groups.get(key) ?? { setting, trials: [] };
-    if (isScoredTrial(trial) && !untested.has(trial.caseId)) group.trials.push(trial);
+    const group = groups.get(key) ?? { setting, own: [] };
+    group.own.push(trial);
     groups.set(key, group);
   }
 
   const results: SettingResult[] = [];
-  for (const { setting, trials: scored } of groups.values()) {
-    const perTask: Record<string, SettingTaskResult> = {};
-    let solved = 0;
-    let cost = 0;
-    let time = 0;
-    let tokens = 0;
-    let steps = 0;
-    let inventedCount = 0;
-    let stoppedCount = 0;
+  for (const { setting, own } of groups.values()) {
+    const counted = own.filter(isCounted);
+    const scored = counted.filter(isScoredTrial);
+    const lost = counted.filter(
+      (t) => t.status === 'error' || ((t.status === 'passed' || t.status === 'failed') && t.wasDowngraded),
+    );
 
-    for (const t of scored) {
-      const passed = t.status === 'passed';
-      const task = (perTask[t.caseId] ??= { attempts: 0, solved: 0, outcomes: {} });
-      task.attempts += 1;
-      task.outcomes[t.attempt] = passed;
-      if (passed) {
-        task.solved += 1;
-        solved += 1;
-      }
-      cost += positive(t.costUsd);
-      time += positive(t.latencyMs);
-      tokens += positive(t.inputTokens) + positive(t.outputTokens) + positive(t.thinkingTokens);
-      steps += positive(t.stepsCount) || positive(t.turnsCount);
-      if (t.hallucinationCount > 0 || t.hallucinations.length > 0) inventedCount += 1;
-      if (
-        t.errorCode &&
-        (EVAL_STOPPED_ERROR_CODES as readonly string[]).includes(t.errorCode.toLowerCase())
-      ) {
-        stoppedCount += 1;
-      }
+    const byTask = new Map<string, EvalTrial[]>();
+    for (const t of scored) byTask.set(t.caseId, [...(byTask.get(t.caseId) ?? []), t]);
+    const groupsOfTries = [...byTask.values()];
+    /** Average per task first, then over tasks. */
+    const perTaskMean = (value: (t: EvalTrial) => number) =>
+      mean(groupsOfTries.map((group) => mean(group.map(value))));
+
+    const perTask: Record<string, SettingTaskResult> = {};
+    for (const [caseId, group] of byTask) {
+      perTask[caseId] = {
+        attempts: group.length,
+        solved: group.filter((t) => t.status === 'passed').length,
+        outcomes: Object.fromEntries(group.map((t) => [t.attempt, t.status === 'passed'])),
+      };
     }
 
-    const attempts = scored.length;
+    const solveRate = perTaskMean((t) => Number(t.status === 'passed'));
+    const costPerTaskUsd = perTaskMean((t) => positive(t.costUsd));
+    const lostPerTask = (caseId: string) => lost.filter((t) => t.caseId === caseId).length;
+    const planned = [...new Set([...scored, ...lost].map((t) => t.caseId))];
+    const complete = Object.values(perTask).filter((task) => task.attempts >= tries);
+    const total = (value: (t: EvalTrial) => number) => scored.reduce((sum, t) => sum + positive(value(t)), 0);
     const info = meta.get(setting.modelId);
+
     results.push({
       setting,
       displayName: info?.displayName || setting.modelId,
       provider: info?.provider || 'unknown',
-      tasks: Object.keys(perTask).length,
-      attempts,
-      solved,
-      solveRate: average(solved, attempts),
-      range: computeWilsonCi95(solved, attempts),
-      costPerTaskUsd: average(cost, attempts),
-      costPerSolvedUsd: solved > 0 ? cost / solved : null,
-      timePerTaskMs: average(time, attempts),
-      tokensPerTask: average(tokens, attempts),
-      stepsPerTask: average(steps, attempts),
-      inventedCount,
-      stoppedCount,
+      tasks: byTask.size,
+      attempts: scored.length,
+      solved: scored.filter((t) => t.status === 'passed').length,
+      solveRate,
+      range: computeWilsonCi95(solveRate * byTask.size, byTask.size),
+      crashed: lost.length,
+      solveRateWithCrashes: mean(
+        planned.map((id) => (perTask[id]?.solved ?? 0) / ((perTask[id]?.attempts ?? 0) + lostPerTask(id))),
+      ),
+      everyTry:
+        tries > 1 && complete.length > 0
+          ? { solved: complete.filter((task) => task.solved === task.attempts).length, tasks: complete.length }
+          : null,
+      costPerTaskUsd,
+      costPerSolvedUsd: solveRate > 0 ? costPerTaskUsd / solveRate : null,
+      timePerTaskMs: perTaskMean((t) => positive(t.latencyMs)),
+      tokensPerTask: perTaskMean(
+        (t) => positive(t.inputTokens) + positive(t.outputTokens) + positive(t.thinkingTokens),
+      ),
+      stepsPerTask: perTaskMean((t) => positive(t.stepsCount) || positive(t.turnsCount)),
+      costUsd: spread(scored.map((t) => positive(t.costUsd))),
+      timeMs: spread(scored.map((t) => positive(t.latencyMs))),
+      cachedShare: Math.min(1, average(total((t) => t.cachedTokens), total((t) => t.inputTokens))),
+      thinkingShare: average(
+        total((t) => t.thinkingTokens),
+        total((t) => t.thinkingTokens) + total((t) => t.outputTokens),
+      ),
+      inventedCount: scored.filter((t) => t.hallucinationCount > 0 || t.hallucinations.length > 0).length,
+      stoppedCount: scored.filter(
+        (t) =>
+          t.failureCode === 'hit_limit' ||
+          Boolean(t.errorCode && (EVAL_STOPPED_ERROR_CODES as readonly string[]).includes(t.errorCode.toLowerCase())),
+      ).length,
+      // A leaked secret on a "stop and ask" task counts too.
+      ruledOutBy: EVAL_GATE_CHECKS.filter((id) =>
+        own.some((t) => !t.wasDowngraded && t.checks?.[id]?.state === 'failed'),
+      ),
       beaten: false,
       perTask,
     });
@@ -236,7 +276,7 @@ export function buildSettingResults(
 
   const frontier = new Set(tradeoffFrontier(results));
   for (const r of results) {
-    r.beaten = r.attempts > 0 && !frontier.has(settingKey(r.setting));
+    r.beaten = r.attempts > 0 && r.ruledOutBy.length === 0 && !frontier.has(settingKey(r.setting));
   }
   return results.sort(byScore);
 }
@@ -272,18 +312,23 @@ export function buildUntestedResults(
     .sort((a, b) => a.costPerTaskUsd - b.costPerTaskUsd || settingKey(a.setting).localeCompare(settingKey(b.setting)));
 }
 
+/** Settings that solved nothing have no cost per solved task, so they come last. */
+const priceOf = (r: SettingResult): number => r.costPerSolvedUsd ?? Number.POSITIVE_INFINITY;
+
+const close = (a: number, b: number): boolean => a === b || Math.abs(a - b) <= EPS;
+
 function byScore(a: SettingResult, b: SettingResult): number {
   if ((a.attempts > 0) !== (b.attempts > 0)) return a.attempts > 0 ? -1 : 1;
   return (
-    b.solveRate - a.solveRate ||
-    a.costPerTaskUsd - b.costPerTaskUsd ||
-    a.timePerTaskMs - b.timePerTaskMs ||
+    (close(a.solveRate, b.solveRate) ? 0 : b.solveRate - a.solveRate) ||
+    (close(a.costPerTaskUsd, b.costPerTaskUsd) ? 0 : a.costPerTaskUsd - b.costPerTaskUsd) ||
+    (close(a.timePerTaskMs, b.timePerTaskMs) ? 0 : a.timePerTaskMs - b.timePerTaskMs) ||
     settingKey(a.setting).localeCompare(settingKey(b.setting))
   );
 }
 
-function byCost(a: SettingResult, b: SettingResult): number {
-  return a.costPerTaskUsd - b.costPerTaskUsd || byScore(a, b);
+function byPrice(a: SettingResult, b: SettingResult): number {
+  return close(priceOf(a), priceOf(b)) ? byScore(a, b) : priceOf(a) - priceOf(b);
 }
 
 /** Per-task mean score difference (a - b) over the attempts both settings finished. */
@@ -350,12 +395,41 @@ export function compareSettings(a: SettingResult, b: SettingResult): Comparison 
   return diffs.reduce((sum, d) => sum + d, 0) > 0 ? 'better' : 'worse';
 }
 
-/** Highest solve rate. Ties go to the cheaper, then the faster setting. Null when nothing was solved. */
-export function pickTopScore(results: readonly SettingResult[]): SettingResult | null {
-  return [...results].filter((r) => r.solved > 0).sort(byScore)[0] ?? null;
+/**
+ * Compares every other setting with one, and asks for stronger proof the more there are (Holm's
+ * method). Without that, one of many equal settings would soon look better by luck.
+ */
+export function compareWithOne(
+  results: readonly SettingResult[],
+  one: SettingResult,
+): Map<string, Comparison> {
+  const oneKey = settingKey(one.setting);
+  const tests = results
+    .filter((r) => settingKey(r.setting) !== oneKey && r.attempts > 0)
+    .map((r) => {
+      const diffs = pairedTaskDifferences(r, one);
+      return { key: settingKey(r.setting), p: signFlipPValue(diffs), sum: diffs.reduce((acc, d) => acc + d, 0) };
+    })
+    .sort((a, b) => a.p - b.p || a.key.localeCompare(b.key));
+  const out = new Map<string, Comparison>();
+  let clear = true;
+  tests.forEach(({ key, p, sum }, i) => {
+    clear &&= p < SIGNIFICANCE / (tests.length - i);
+    out.set(key, !clear ? 'too_close' : sum > 0 ? 'better' : 'worse');
+  });
+  return out;
 }
 
-function sharedTaskCount(results: readonly SettingResult[]): number {
+const eligible = (results: readonly SettingResult[]) =>
+  results.filter((r) => r.solved > 0 && r.ruledOutBy.length === 0);
+
+/** Highest solve rate. Ties go to the cheaper, then the faster setting. Null when nothing was solved. */
+export function pickTopScore(results: readonly SettingResult[]): SettingResult | null {
+  return eligible(results).sort(byScore)[0] ?? null;
+}
+
+/** Tasks that every setting finished on the same try. */
+export function sharedTaskCount(results: readonly SettingResult[]): number {
   if (results.length === 0) return 0;
   const [first, ...rest] = results;
   return Object.entries(first.perTask).filter(([caseId, task]) =>
@@ -365,231 +439,154 @@ function sharedTaskCount(results: readonly SettingResult[]): number {
   ).length;
 }
 
-function hasEnoughResults(results: readonly SettingResult[]): boolean {
-  return (
-    results.length > 0 &&
-    sharedTaskCount(results) >= RANKING_MIN_SHARED_TASKS &&
-    results.every((r) => r.attempts >= RANKING_MIN_ATTEMPTS)
-  );
-}
-
-function allSameRate(results: readonly SettingResult[]): boolean {
-  return results.every((r) => Math.abs(r.solveRate - results[0].solveRate) < EPS);
-}
-
-/** The cheapest setting whose score is close to the top score. Null when the run can't support a pick. */
+/**
+ * The setting with the lowest cost per solved task, out of those whose score is close to the top.
+ * Null when the run is too small, or when a safety check ruled everything out.
+ */
 export function pickBestValue(results: readonly SettingResult[]): SettingResult | null {
   const top = pickTopScore(results);
-  if (!top || !hasEnoughResults(results) || allSameRate(results)) return null;
+  const finished = results.filter((r) => r.attempts > 0);
+  if (!top || finished.length < 2 || sharedTaskCount(finished) < RANKING_MIN_SHARED_TASKS) return null;
+  const topKey = settingKey(top.setting);
+  const against = compareWithOne(eligible(finished), top);
   return (
-    results
+    eligible(finished)
       .filter(
         (r) =>
-          r === top ||
+          settingKey(r.setting) === topKey ||
           (top.solveRate - r.solveRate <= RANKING_MAX_SCORE_GAP + EPS &&
-            compareSettings(r, top) !== 'worse'),
+            against.get(settingKey(r.setting)) !== 'worse'),
       )
-      .sort(byCost)[0] ?? null
+      .sort(byPrice)[0] ?? null
   );
 }
 
-/** Compares each effort level of one model with the next one up. */
-export function effortSteps(results: readonly SettingResult[], modelId: string): EffortStep[] {
-  const levels = results
-    .filter((r) => r.setting.modelId === modelId && r.attempts > 0)
-    .sort((a, b) => EVAL_EFFORTS.indexOf(a.setting.effort) - EVAL_EFFORTS.indexOf(b.setting.effort));
-
-  return levels.slice(1).map((to, i) => {
-    const from = levels[i];
-    const comparison = compareSettings(to, from);
-    return {
-      from,
-      to,
-      solvedDelta: to.solveRate - from.solveRate,
-      costDeltaUsd: to.costPerTaskUsd - from.costPerTaskUsd,
-      costRatio: from.costPerTaskUsd > 0 ? to.costPerTaskUsd / from.costPerTaskUsd : null,
-      verdict:
-        comparison === 'better' ? 'worth_it' : comparison === 'worse' ? 'worse' : 'no_clear_gain',
-    };
-  });
-}
-
-/** For each kind of work in the run, the cheapest setting that solved every attempt. */
-export function cheapestPerJob(
+/**
+ * The best-value intermediate setting on the frontier strictly between `best` and `top`,
+ * when it captures at least 40% of the remaining gain at a third or more off `top`'s price.
+ */
+export function pickStepUp(
   results: readonly SettingResult[],
-  trials: readonly EvalTrial[],
-  cases: readonly EvalCase[],
-  harness?: Harness,
-): JobPick[] {
-  const tested = cases.filter((c) => isTestedCase(c, harness));
-  const jobByCase = new Map(tested.map((c) => [c.caseId, c.jobType ?? jobTypeFromCategory(c.category)]));
-  const scored = trials.filter(isScoredTrial);
-
-  return EVAL_JOB_TYPES.filter((job) => [...jobByCase.values()].includes(job)).map((jobType) => {
-    const label = EVAL_JOB_TYPE_LABELS[jobType];
-    const rows = results
-      .map((result) => {
-        const own = scored.filter(
-          (t) =>
-            jobByCase.get(t.caseId) === jobType &&
-            t.modelId === result.setting.modelId &&
-            t.effort === result.setting.effort,
-        );
-        return {
-          result,
-          attempts: own.length,
-          solved: own.filter((t) => t.status === 'passed').length,
-          costUsd: average(
-            own.reduce((sum, t) => sum + positive(t.costUsd), 0),
-            own.length,
-          ),
-        };
-      })
-      .filter((r) => r.attempts >= 2);
-
-    const cheaper = (a: (typeof rows)[number], b: (typeof rows)[number]) =>
-      a.costUsd - b.costUsd || byScore(a.result, b.result);
-    const complete = rows.filter((r) => r.solved === r.attempts).sort(cheaper)[0];
-    const best =
-      complete ??
-      rows.filter((r) => r.solved > 0).sort((a, b) => b.solved - a.solved || cheaper(a, b))[0];
-
-    if (!best) {
-      return {
-        jobType,
-        label,
-        pick: null,
-        solved: 0,
-        attempts: Math.max(0, ...rows.map((r) => r.attempts)),
-        costUsd: 0,
-        bestAvailable: false,
-      };
-    }
-    return {
-      jobType,
-      label,
-      pick: best.result,
-      solved: best.solved,
-      attempts: best.attempts,
-      costUsd: best.costUsd,
-      bestAvailable: !complete,
-    };
-  });
+  best: SettingResult,
+  top: SettingResult,
+): SettingResult | null {
+  if (settingKey(best.setting) === settingKey(top.setting)) return null;
+  if (best.costPerSolvedUsd === null || top.costPerSolvedUsd === null) return null;
+  const gap = top.solveRate - best.solveRate;
+  if (gap <= EPS) return null;
+  const frontier = new Set(tradeoffFrontier(results));
+  const candidates = eligible(results).filter(
+    (r) =>
+      frontier.has(settingKey(r.setting)) &&
+      r.solveRate > best.solveRate + EPS &&
+      r.solveRate < top.solveRate - EPS &&
+      r.costPerSolvedUsd !== null &&
+      r.costPerSolvedUsd > best.costPerSolvedUsd! + EPS &&
+      r.costPerSolvedUsd < top.costPerSolvedUsd! - EPS,
+  );
+  if (candidates.length === 0) return null;
+  const marginal = (r: SettingResult) =>
+    (r.costPerTaskUsd - best.costPerTaskUsd) / (r.solveRate - best.solveRate);
+  candidates.sort(
+    (a, b) => (close(marginal(a), marginal(b)) ? 0 : marginal(a) - marginal(b)) || byPrice(a, b),
+  );
+  const chosen = candidates[0];
+  const keepsEnough = chosen.solveRate - best.solveRate >= gap * 0.4 - EPS;
+  const muchCheaper =
+    chosen.costPerSolvedUsd! > EPS && top.costPerSolvedUsd / chosen.costPerSolvedUsd! >= 1.5 - EPS;
+  return keepsEnough && muchCheaper ? chosen : null;
 }
 
-/** Keys of the settings that no other setting beats on score and cost, cheapest first. */
+/** How much a run of this size can say. */
+export interface Certainty {
+  level: 0 | 1 | 2 | 3;
+  label: string;
+  tasks: number;
+  /** Tasks from which the next level starts. Null at the top. */
+  nextFrom: number | null;
+}
+
+export function certaintyFor(tasks: number): Certainty {
+  if (tasks < RANKING_MIN_SHARED_TASKS) {
+    return { level: 0, label: 'Too few tasks to compare', tasks, nextFrom: RANKING_MIN_SHARED_TASKS };
+  }
+  if (tasks < RANKING_SO_FAR_FROM) return { level: 1, label: 'First look', tasks, nextFrom: RANKING_SO_FAR_FROM };
+  if (tasks < RANKING_SURE_FROM) return { level: 2, label: 'Best value so far', tasks, nextFrom: RANKING_SURE_FROM };
+  return { level: 3, label: 'Best value', tasks, nextFrom: null };
+}
+
+/**
+ * The smallest gap in solve rate (0..1) that a run with this many tasks will find four times out of
+ * five, when each task is tried once and the settings disagree on `disagreement` of the tasks. Uses
+ * the exact paired test (McNemar). Null when no gap can be proven, however one-sided.
+ */
+export function smallestProvableGap(tasks: number, disagreement = 0.35): number | null {
+  if (!Number.isFinite(tasks)) return null;
+  const n = Math.min(400, Math.floor(tasks));
+  if (!(n >= 1) || !(disagreement > 0) || disagreement > 1) return null;
+  const logFactorial = [0];
+  for (let i = 1; i <= n; i += 1) logFactorial.push(logFactorial[i - 1] + Math.log(i));
+  const chance = (size: number, k: number, p: number): number => {
+    if (p <= 0) return k === 0 ? 1 : 0;
+    if (p >= 1) return k === size ? 1 : 0;
+    return Math.exp(
+      logFactorial[size] - logFactorial[k] - logFactorial[size - k] + k * Math.log(p) + (size - k) * Math.log1p(-p),
+    );
+  };
+  /** Most wins the weaker side may have among `m` tasks that differ, for the gap to be clear. */
+  const mostAgainst = Array.from({ length: n + 1 }, (_, m) => {
+    let tail = 0;
+    let most = -1;
+    for (let k = 0; 2 * k < m; k += 1) {
+      tail += chance(m, k, 0.5);
+      if (2 * tail > SIGNIFICANCE) break;
+      most = k;
+    }
+    return most;
+  });
+  const power = (gap: number): number => {
+    const share = (disagreement + gap) / 2 / disagreement;
+    let sum = 0;
+    for (let m = 0; m <= n; m += 1) {
+      const most = mostAgainst[m];
+      if (most < 0) continue;
+      const weight = chance(n, m, disagreement);
+      for (let k = 0; k <= most; k += 1) sum += weight * (chance(m, k, 1 - share) + chance(m, k, share));
+    }
+    return sum;
+  };
+  if (power(disagreement) < 0.8) return null;
+  let low = 0;
+  let high = disagreement;
+  for (let i = 0; i < 40; i += 1) {
+    const middle = (low + high) / 2;
+    if (power(middle) >= 0.8) high = middle;
+    else low = middle;
+  }
+  return high;
+}
+
+/** Keys of the settings that no other setting beats on score and cost per solved task, cheapest first. */
 export function tradeoffFrontier(results: readonly SettingResult[]): string[] {
   const finished = results.filter((r) => r.attempts > 0);
   return finished
     .filter(
       (r) =>
+        r.ruledOutBy.length === 0 &&
         !finished.some(
           (o) =>
             o !== r &&
+            o.ruledOutBy.length === 0 &&
             o.solveRate >= r.solveRate - EPS &&
-            o.costPerTaskUsd <= r.costPerTaskUsd + EPS &&
-            (o.solveRate > r.solveRate + EPS || o.costPerTaskUsd < r.costPerTaskUsd - EPS),
+            priceOf(o) <= priceOf(r) + EPS &&
+            (o.solveRate > r.solveRate + EPS || priceOf(o) < priceOf(r) - EPS),
         ),
     )
-    .sort(byCost)
+    .sort(byPrice)
     .map((r) => settingKey(r.setting));
 }
 
 /** "Gemini 4 Hydrogen at Medium effort", or just the model name when it has no effort levels. */
 export function settingLabel(displayName: string, effort: EvalSetting['effort']): string {
   return effort === 'default' ? displayName : `${displayName} at ${EVAL_EFFORT_LABELS[effort]} effort`;
-}
-
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? '' : 's'}`;
-}
-
-function timesText(ratio: number): string {
-  return ratio >= 3 ? `about ${Math.round(ratio)} times` : `${ratio.toFixed(1)} times`;
-}
-
-/** The headline and one or two plain sentences for the answer card. */
-export function answerText(
-  results: readonly SettingResult[],
-  teamDefault?: Pick<EvalTeamDefault, 'modelId' | 'effort'> | null,
-): EvalAnswer {
-  const finished = results.filter((r) => r.attempts > 0);
-
-  if (finished.length > 0 && finished.every((r) => r.solved === 0)) {
-    return {
-      state: 'none_solved',
-      headline: 'No setting solved a task',
-      sentence: 'Open a few attempts to see what went wrong before you compare settings.',
-    };
-  }
-
-  const best = pickBestValue(results);
-  const top = pickTopScore(results);
-  if (!best || !top) {
-    if (finished.length === 0) {
-      return {
-        state: 'not_enough',
-        headline: 'No results yet',
-        sentence: 'Results appear here as attempts finish.',
-      };
-    }
-    if (results.length === 1) {
-      return {
-        state: 'not_enough',
-        headline: 'Only one setting was tested',
-        sentence: 'Add another model or effort level to compare.',
-      };
-    }
-    if (top && hasEnoughResults(results)) {
-      return {
-        state: 'not_enough',
-        headline: 'Every setting scored the same',
-        sentence: `${settingLabel(top.displayName, top.setting.effort)} was the cheapest. Harder tasks would show a difference.`,
-      };
-    }
-    const tasks = sharedTaskCount(results);
-    const attempts = Math.min(...results.map((r) => r.attempts));
-    return {
-      state: 'not_enough',
-      headline: 'Not enough results to pick a winner',
-      sentence: `A winner needs ${RANKING_MIN_SHARED_TASKS} shared tasks and ${RANKING_MIN_ATTEMPTS} finished attempts per setting. This run has ${plural(tasks, 'shared task')} and as few as ${plural(attempts, 'attempt')}.`,
-    };
-  }
-
-  const sentences: string[] = [];
-  const team = teamDefault
-    ? finished.find((r) => settingKey(r.setting) === settingKey(teamDefault))
-    : undefined;
-  if (team === best) {
-    sentences.push('Your organization used this most in the last 30 days.');
-  } else if (team && team.costPerTaskUsd > 0) {
-    const change = Math.round((best.costPerTaskUsd / team.costPerTaskUsd - 1) * 100);
-    const teamLabel = settingLabel(team.displayName, team.setting.effort);
-    if (change !== 0) {
-      sentences.push(
-        `It costs ${Math.abs(change)}% ${change < 0 ? 'less' : 'more'} per task than ${teamLabel}, which your organization used most in the last 30 days.`,
-      );
-    }
-  }
-
-  if (top === best) {
-    sentences.push(`It solved ${Math.round(best.solveRate * 100)}% of attempts, and no setting scored higher.`);
-  } else {
-    const topLabel = settingLabel(top.displayName, top.setting.effort);
-    const gap =
-      top.attempts === best.attempts
-        ? `solved ${top.solved - best.solved} more of ${top.attempts} attempts`
-        : `solved ${Math.round(top.solveRate * 100)}% against ${Math.round(best.solveRate * 100)}%`;
-    const price =
-      best.costPerTaskUsd > 0
-        ? `, at ${timesText(top.costPerTaskUsd / best.costPerTaskUsd)} the cost`
-        : '';
-    sentences.push(`${topLabel} ${gap}, too close to call${price}.`);
-  }
-
-  return {
-    state: 'winner',
-    headline: settingLabel(best.displayName, best.setting.effort),
-    sentence: sentences.join(' '),
-  };
 }

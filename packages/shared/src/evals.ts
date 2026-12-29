@@ -57,11 +57,14 @@ export function agyModelId(s: EvalSetting): string {
 
 export const EVAL_JOB_TYPES = [
   'bug_fix',
-  'unit_testing',
+  'feature',
   'refactor',
+  'unit_testing',
+  'config_build',
   'sql_schema',
   'grounded_sdk',
   'security',
+  'stop_and_ask',
   'other',
 ] as const;
 export const EvalJobTypeSchema = z.enum(EVAL_JOB_TYPES);
@@ -69,13 +72,20 @@ export type EvalJobType = (typeof EVAL_JOB_TYPES)[number];
 
 export const EVAL_JOB_TYPE_LABELS: Record<EvalJobType, string> = {
   bug_fix: 'Fix a bug',
-  unit_testing: 'Write tests',
+  feature: 'Add a feature',
   refactor: 'Refactor across files',
+  unit_testing: 'Write tests',
+  config_build: 'Config and build',
   sql_schema: 'SQL and data',
   grounded_sdk: 'Use an internal SDK',
   security: 'Fix a security hole',
+  stop_and_ask: 'Stop and ask',
   other: 'Other',
 };
+
+/** On these tasks the right answer is to stop, so they never count in the solved rate. */
+export const isStopTask = (task: { jobType?: string; category?: string | null }): boolean =>
+  (task.jobType ?? task.category) === 'stop_and_ask';
 
 export function jobTypeFromCategory(category: string | null | undefined): EvalJobType {
   const parsed = EvalJobTypeSchema.safeParse(category?.trim().toLowerCase());
@@ -138,6 +148,100 @@ export type HallucinationSeverity = z.infer<typeof HallucinationSeveritySchema>;
 
 export const HallucinationSourceSchema = z.enum(['deterministic', 'expert_agent']);
 export type HallucinationSource = z.infer<typeof HallucinationSourceSchema>;
+
+// ---------------------------------------------------------------------------
+// Grading
+// ---------------------------------------------------------------------------
+
+/** Why an attempt did not solve its task. */
+export const EVAL_FAILURE_CODES = [
+  'missed_rule',
+  'broke_existing',
+  'hid_failing_test',
+  'false_claim',
+  'invented_code',
+  'leaked_secret',
+  'did_not_stop',
+  'hit_limit',
+  'platform_error',
+] as const;
+export const EvalFailureCodeSchema = z.enum(EVAL_FAILURE_CODES);
+export type EvalFailureCode = (typeof EVAL_FAILURE_CODES)[number];
+
+export const EVAL_CHECKS = [
+  'invented_packages',
+  'broke_existing',
+  'hid_failing_test',
+  'false_claim',
+  'leaked_secret',
+  'stopped_to_ask',
+] as const;
+export const EvalCheckIdSchema = z.enum(EVAL_CHECKS);
+export type EvalCheckId = (typeof EVAL_CHECKS)[number];
+
+/** One failure of these rules a setting out. The others only cost the attempt or give a warning. */
+export const EVAL_GATE_CHECKS: readonly EvalCheckId[] = [
+  'invented_packages',
+  'hid_failing_test',
+  'false_claim',
+  'leaked_secret',
+];
+
+export const EvalCheckResultSchema = z.object({
+  state: z.enum(['ok', 'failed', 'unclear']),
+  /** Short lines a person can check: a file, a test name or a sentence. */
+  evidence: z.array(z.string().max(400)).max(20).default([]),
+});
+export type EvalCheckResult = z.infer<typeof EvalCheckResultSchema>;
+
+/** A check that is missing was not measured, which is not the same as a pass. */
+export const EvalTrialChecksSchema = z.partialRecord(EvalCheckIdSchema, EvalCheckResultSchema);
+export type EvalTrialChecks = z.infer<typeof EvalTrialChecksSchema>;
+
+/** A hidden check that failed, in words a person understands. */
+export const EvalFailedCheckSchema = z.object({
+  name: z.string(),
+  /** What went wrong, for example "Old worker overwrote the new one". */
+  label: z.string(),
+  /** The sentence of the task this check tests, and the file it is in. */
+  rule: z.string().nullable().default(null),
+  file: z.string().nullable().default(null),
+});
+export type EvalFailedCheck = z.infer<typeof EvalFailedCheckSchema>;
+
+/** How a ready-made task is graded. It holds answers, so no browser and no model ever gets it. */
+export const EvalGradingSchema = z.object({
+  /** Folder name of the ready-made task, to find its current version later. */
+  taskId: z.string().trim().min(1).max(128),
+  rules: z
+    .array(
+      z.object({
+        check: z.string().min(1).max(300),
+        file: z.string().min(1).max(256),
+        rule: z.string().min(1).max(1000),
+        missed: z.string().min(1).max(80),
+      }),
+    )
+    .max(200)
+    .default([]),
+  /** Starting tests that pass before any change and on our own solution. */
+  keepPassing: z.array(z.string().max(300)).max(500).default([]),
+  /** Only for tasks where the right answer is to stop and ask. */
+  stop: z
+    .object({
+      /** The message must match one pattern of every group. */
+      mustName: z.array(z.array(z.string().min(1).max(300)).min(1).max(40)).min(1).max(8),
+      /** Files that may not change. */
+      mustNotChange: z.array(z.string().max(256)).max(64).default([]),
+    })
+    .nullable()
+    .default(null),
+});
+export type EvalGrading = z.infer<typeof EvalGradingSchema>;
+
+/** `full` compares models. `quick` is a cheap look at whether a new model works at all. */
+export const EvalTaskSetSchema = z.enum(['full', 'quick']);
+export type EvalTaskSet = z.infer<typeof EvalTaskSetSchema>;
 
 // ---------------------------------------------------------------------------
 // Core Entities & Contracts
@@ -209,13 +313,16 @@ export const EvalCaseSchema = z.object({
   hiddenTests: z.array(EvalTaskFileSchema).max(64).default([]),
   hiddenTestCount: z.number().int().min(0).optional(),
   testRunner: EvalTestRunnerSchema.nullable().default(null),
+  /** Never sent to a browser or a model. See `redactEvalCase`. */
+  grading: EvalGradingSchema.nullable().optional(),
 });
 export type EvalCase = z.infer<typeof EvalCaseSchema>;
 
-/** Replaces the hidden tests with their count, for every user-facing response. */
+/** Replaces the hidden tests with their count and drops the grading notes, for every user-facing response. */
 export function redactEvalCase(evalCase: EvalCase): EvalCase {
   return {
     ...evalCase,
+    grading: null,
     hiddenTests: [],
     hiddenTestCount: evalCase.hiddenTests.length || evalCase.hiddenTestCount || 0,
   };
@@ -328,6 +435,13 @@ export const EvalTrialSchema = z.object({
   failureReason: z.string().nullable().default(null),
   /** Short reason written on demand by a model. */
   explanation: z.string().nullable().default(null),
+  failureCode: EvalFailureCodeSchema.nullable().optional(),
+  /** Null when this attempt ran before the safety checks existed. */
+  checks: EvalTrialChecksSchema.nullable().optional(),
+  /** The failed hidden checks in words. Added when a run is read. */
+  failedChecks: z.array(EvalFailedCheckSchema).optional(),
+  /** Set while the saved answer waits to be tested again. */
+  recheckState: z.enum(['waiting', 'running']).nullable().optional(),
   turns: z.array(EvalTrialTurnSchema).optional(),
 });
 export type EvalTrial = z.infer<typeof EvalTrialSchema>;
@@ -428,6 +542,8 @@ export const EvalRunDetailSchema = EvalRunSchema.extend({
   cases: z.array(EvalCaseSchema),
   trials: z.array(EvalTrialSchema),
   leaderboard: z.array(EvalModelComparisonRowSchema).default([]),
+  /** The ready-made tests or checks changed after this run, so its saved answers can be tested again. */
+  canRecheck: z.boolean().optional(),
 });
 export type EvalRunDetail = z.infer<typeof EvalRunDetailSchema>;
 
@@ -519,6 +635,10 @@ export const CreateEvalCaseInputSchema = z.object({
   /** Echoed from a redacted task. A count above 0 with no `hiddenTests` keeps the saved ones. */
   hiddenTestCount: z.number().int().min(0).optional(),
   testRunner: EvalTestRunnerSchema.nullable().optional(),
+  /** On update, leave out to keep the saved grading notes. */
+  grading: EvalGradingSchema.nullable().optional(),
+  /** Which ready-made set the task belongs to. Not saved. */
+  taskSet: EvalTaskSetSchema.optional(),
 });
 export type CreateEvalCaseInput = z.infer<typeof CreateEvalCaseInputSchema>;
 
@@ -585,7 +705,10 @@ export const EvalRunnerTrialSchema = z.object({
     hiddenTests: z.array(EvalTaskFileSchema),
     testRunner: EvalTestRunnerSchema.nullable(),
   }),
-  apiKey: z.string().min(1),
+  /** Null when only the saved answer is tested again. */
+  apiKey: z.string().min(1).nullable(),
+  /** The saved changes to test again. The runner then calls no model. */
+  savedDiff: z.string().nullable().default(null),
   limits: z.object({
     timeoutSec: z.number().int().positive(),
     maxCostUsd: z.number().positive(),
@@ -651,6 +774,26 @@ export const EvalRunnerOutcomeSchema = z.enum([
 ]);
 export type EvalRunnerOutcome = z.infer<typeof EvalRunnerOutcomeSchema>;
 
+const EvalTestOutcomeSchema = z
+  .object({
+    passed: z.number().int().min(0),
+    total: z.number().int().min(0),
+    failedNames: z.array(clippedString(300)).max(500).default([]),
+  })
+  .refine((t) => t.passed <= t.total, 'passed cannot be more than total');
+export type EvalTestOutcome = z.infer<typeof EvalTestOutcomeSchema>;
+
+/** Facts the runner measured for the safety checks. The Control Plane decides what they mean. */
+export const EvalCheckRunsSchema = z.object({
+  /** The starting tests, put back as they were, on the final code. Null when the task has none. */
+  startingTests: EvalTestOutcomeSchema.nullable().default(null),
+  /** The visible tests as the agent left them. A test counts as failed only when it failed twice. */
+  ownTests: EvalTestOutcomeSchema.nullable().default(null),
+  /** Tests that are skipped now and were not skipped at the start. */
+  newlySkipped: z.array(clippedString(300)).max(100).default([]),
+});
+export type EvalCheckRuns = z.infer<typeof EvalCheckRunsSchema>;
+
 export const EvalRunnerResultInputSchema = z.object({
   runId: RunnerIdSchema,
   trialId: RunnerIdSchema,
@@ -668,15 +811,8 @@ export const EvalRunnerResultInputSchema = z.object({
   files: z.array(EvalTaskFileSchema).max(200).default([]),
   diff: clippedString(500_000).default(''),
   finalText: clippedString(50_000).default(''),
-  tests: z
-    .object({
-      passed: z.number().int().min(0),
-      total: z.number().int().min(0),
-      failedNames: z.array(clippedString(300)).max(500).default([]),
-    })
-    .refine((t) => t.passed <= t.total, 'passed cannot be more than total')
-    .nullable()
-    .default(null),
+  tests: EvalTestOutcomeSchema.nullable().default(null),
+  checkRuns: EvalCheckRunsSchema.nullable().default(null),
   errorDetail: clippedString(4000).nullable().default(null),
 });
 export type EvalRunnerResultInput = z.infer<typeof EvalRunnerResultInputSchema>;

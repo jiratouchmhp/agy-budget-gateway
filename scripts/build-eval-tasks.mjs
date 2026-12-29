@@ -26,7 +26,10 @@ function cleanFiles(taskId, field, files) {
   });
 }
 
-/** Keeps only the fields the Control Plane needs, so `solution` can't slip through. */
+/**
+ * Keeps only the fields the Control Plane needs, so `solution` can't slip through. The Control
+ * Plane never sends `hiddenTests` or `grading` to a browser or a model.
+ */
 export function buildEvalTasks(tasks) {
   if (!Array.isArray(tasks) || tasks.length === 0) throw new Error('No tasks found');
   const ids = new Set();
@@ -42,8 +45,10 @@ export function buildEvalTasks(tasks) {
     if (hiddenTests.length === 0) throw new Error(`${task.taskId}: has no hidden tests`);
     return {
       ...Object.fromEntries(TEXT_FIELDS.map((field) => [field, task[field]])),
+      taskSet: task.taskSet ?? 'full',
       files: cleanFiles(task.taskId, 'files', task.files),
       hiddenTests,
+      grading: task.grading,
     };
   });
 }

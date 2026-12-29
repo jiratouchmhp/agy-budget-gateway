@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ChevronDown, Trash2, XCircle } from 'lucide-react';
 import { EVAL_JOB_TYPES, EVAL_JOB_TYPE_LABELS, isTestedCase, jobTypeFromCategory } from '@agy/shared';
 import { validateEvalTask } from '../../../api/evals';
@@ -14,12 +14,14 @@ const LANGUAGES: Record<string, string> = { typescript: 'TypeScript', javascript
 export function TaskList({
   tasks,
   onToggle,
+  onToggleAll,
   onChange,
   onRemove,
   onChecked,
 }: {
   tasks: readonly TaskDraft[];
   onToggle: (localId: string) => void;
+  onToggleAll?: (selected: boolean) => void;
   onChange: (localId: string, patch: Partial<TaskDraft>) => void;
   onRemove: (localId: string) => void;
   onChecked: (localId: string, validation: TaskDraft['validation']) => void;
@@ -27,6 +29,14 @@ export function TaskList({
   const { pushToast } = useToast();
   const [openId, setOpenId] = useState<string | null>(null);
   const [checking, setChecking] = useState<string | null>(null);
+  const toggleAllRef = useRef<HTMLInputElement>(null);
+  const selectedCount = tasks.filter((t) => t.selected).length;
+  const allSelected = tasks.length > 0 && selectedCount === tasks.length;
+  const someSelected = selectedCount > 0 && !allSelected;
+
+  useEffect(() => {
+    if (toggleAllRef.current) toggleAllRef.current.indeterminate = someSelected;
+  }, [someSelected]);
 
   async function check(task: TaskDraft) {
     setChecking(task.localId);
@@ -53,7 +63,24 @@ export function TaskList({
   }
 
   return (
-    <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-card" data-testid="eval-task-list">
+    <div className="overflow-hidden rounded-xl border border-line bg-card">
+      {onToggleAll && tasks.length > 1 ? (
+        <label className="flex cursor-pointer items-center gap-3 border-b border-line bg-head px-3.5 py-2 text-caption font-medium text-mid">
+          <input
+            ref={toggleAllRef}
+            type="checkbox"
+            data-testid="eval-tasks-toggle-all"
+            aria-label={allSelected ? 'Clear all tasks' : 'Select all tasks'}
+            checked={allSelected}
+            onChange={() => onToggleAll(!allSelected)}
+            className="size-4 shrink-0 rounded accent-[var(--plot-fill)]"
+          />
+          <span>
+            {selectedCount} of {tasks.length} selected
+          </span>
+        </label>
+      ) : null}
+      <ul className="divide-y divide-line" data-testid="eval-task-list">
       {tasks.map((task) => {
         const open = openId === task.localId;
         const tests = task.hiddenTests?.length || task.hiddenTestCount || 0;
@@ -194,6 +221,7 @@ export function TaskList({
           </li>
         );
       })}
-    </ul>
+      </ul>
+    </div>
   );
 }

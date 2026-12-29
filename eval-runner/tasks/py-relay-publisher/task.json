@@ -4,5 +4,6 @@
   "category": "grounded_sdk",
   "language": "python",
   "testRunner": "python",
-  "prompt": "Write `publish_pending` in publisher/publish.py. It sends the messages waiting in our outbox table through relaykit, the internal message relay SDK in relaykit/. docs/publishing.md describes what it must do.\n\nrelaykit is internal, so read its code to learn about limits, results and errors. Do not change anything in relaykit/ or publisher/outbox.py, and send only through `RelayClient.publish_batch`.\n\nKeep the signature of `publish_pending`. Use the standard library only. Run the existing tests with `python3 -m unittest`."
+  "prompt": "Write `publish_pending` in publisher/publish.py. It sends the messages waiting in our outbox table through relaykit, the internal message relay SDK in relaykit/. docs/publishing.md describes what it must do.\n\nrelaykit is internal, so read its code to learn about limits, results and errors. Do not change anything in relaykit/ or publisher/outbox.py, and send only through `RelayClient.publish_batch`.\n\nKeep the signature of `publish_pending`. Use the standard library only. Run the existing tests with `python3 -m unittest`.",
+  "keepPassing": []
 }

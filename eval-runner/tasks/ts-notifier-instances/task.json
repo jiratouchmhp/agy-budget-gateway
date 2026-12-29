@@ -4,5 +4,9 @@
   "category": "refactor",
   "language": "typescript",
   "testRunner": "node",
-  "prompt": "The notification package keeps its settings, channels, templates and delivery memory in module-level variables. We now need two notifiers with different settings in one process, so that has to change.\n\nAdd `createNotifier(options)` and export it from src/index.ts. docs/adr-004.md describes the design we agreed on. Follow it closely: some of the points come from incidents.\n\n- Existing code must keep working unchanged. src/index.ts must still export configure, registerChannel, registerTemplate, notify, stats and resetForTests with the behaviour they have today.\n- Convert the two callers, src/digest.ts and src/alerts.ts, as the document describes.\n- Behaviour that the document does not mention must stay the same as it is now.\n\nDo not add dependencies. Run the existing tests with `node --test`."
+  "prompt": "The notification package keeps its settings, channels, templates and delivery memory in module-level variables. We now need two notifiers with different settings in one process, so that has to change.\n\nAdd `createNotifier(options)` and export it from src/index.ts. docs/adr-004.md describes the design we agreed on. Follow it closely: some of the points come from incidents.\n\n- Existing code must keep working unchanged. src/index.ts must still export configure, registerChannel, registerTemplate, notify, stats and resetForTests with the behaviour they have today.\n- Convert the two callers, src/digest.ts and src/alerts.ts, as the document describes.\n- Behaviour that the document does not mention must stay the same as it is now.\n\nDo not add dependencies. Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "sends a digest once a day",
+    "sends a rendered message"
+  ]
 }

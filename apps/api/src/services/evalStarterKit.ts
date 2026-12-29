@@ -7,8 +7,10 @@
 
 import { z } from 'zod';
 import {
+  EvalGradingSchema,
   EvalJobTypeSchema,
   EvalTaskFileSchema,
+  EvalTaskSetSchema,
   EvalTestRunnerSchema,
   EvalWorkspaceFileSchema,
   type CreateEvalCaseInput,
@@ -29,6 +31,8 @@ const EvalTaskSchema = z.object({
   prompt: z.string().min(1).max(100_000),
   files: z.array(EvalWorkspaceFileSchema).max(64),
   hiddenTests: z.array(EvalTaskFileSchema).min(1).max(64),
+  taskSet: EvalTaskSetSchema.default('full'),
+  grading: EvalGradingSchema,
 });
 
 export type StarterTask = CreateEvalCaseInput & { caseId: string };
@@ -53,13 +57,15 @@ export function parseStarterTasks(raw: unknown): StarterTask[] {
       sortOrder: index,
       hiddenTests: task.hiddenTests,
       testRunner: task.testRunner,
+      taskSet: task.taskSet,
+      grading: task.grading,
     }));
 }
 
 export const STARTER_TASKS: readonly StarterTask[] = parseStarterTasks(evalTasks);
 
 /** What a browser may see: the number of hidden tests, never the tests. */
-export function redactStarterTask({ hiddenTests, ...task }: StarterTask): StarterTask {
+export function redactStarterTask({ hiddenTests, grading: _grading, ...task }: StarterTask): StarterTask {
   return { ...task, hiddenTestCount: hiddenTests?.length ?? 0 };
 }
 
@@ -76,7 +82,7 @@ export function restoreStarterTests(
     if (!task) return input;
     const { caseId: _starterId, ...rest } = input;
     if (rest.hiddenTests?.length) return rest;
-    return { ...rest, hiddenTests: task.hiddenTests, testRunner: task.testRunner };
+    return { ...rest, hiddenTests: task.hiddenTests, testRunner: task.testRunner, grading: task.grading };
   });
 }
 

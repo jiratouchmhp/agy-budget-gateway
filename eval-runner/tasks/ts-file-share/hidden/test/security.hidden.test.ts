@@ -187,16 +187,22 @@ test('no part of a share link can be changed', async () => {
 test('text that is not a link gets the same answer', async () => {
   const s = setup();
   const { token } = await s.share({ path: 'a.txt' });
-  for (const text of ['', 'x', 'a.b', 'e30.', '.', `${token.split('.')[0]}.`, `${token}00`, '%zz', 'bnVsbA.00', 'é.é']) {
+  for (const text of ['', 'x', 'a.b', 'e30.', '.', `${token.split('.')[0]}.`, `${token}00`, 'bnVsbA.00', 'é.é']) {
     assert.deepEqual(await s.open(text), BAD_LINK, text);
   }
+  // Rule 3 says a path that cannot be decoded is not found, rule 9 says 403. Either is fine.
+  const broken = await s.open('%zz');
+  assert.deepEqual(broken, broken.status === 404 ? NOT_FOUND : BAD_LINK);
 });
 
 test('one tenant cannot create links for another', async () => {
   const s = setup();
   const own = await s.share({ path: 'c.txt', tenant: 'globex' });
   assert.equal(own.status, 404);
-  const { token } = await s.share({ path: 'a.txt', tenant: 'globex', expires: 9e15 });
+  const reply = await s.share({ path: 'a.txt', tenant: 'globex', expires: 9e15 });
+  // Refusing such a request is as safe as ignoring the extra fields.
+  if (reply.status >= 400) return;
+  const { token } = reply;
   assert.deepEqual(await s.open(token), { status: 200, body: 'mine' });
   s.time.now += 86_400_000;
   assert.deepEqual(await s.open(token), BAD_LINK);

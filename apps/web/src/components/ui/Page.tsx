@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { useEffect, type CSSProperties, type ReactNode } from 'react';
 import { RotateCw, TriangleAlert } from 'lucide-react';
 import { Link } from '../../router';
 import { PAGES, type PageId, type PageView, type RouteParams } from '../../routes';
@@ -25,6 +25,12 @@ export function ViewTabs({
 }) {
   const { ref, box } = useSlider<HTMLElement>('[aria-current="page"]', `${active}:${views.length}`, `views:${page}`);
   const fade = useScrollFade(ref, `${active}:${views.length}`);
+  useEffect(() => {
+    const el = ref.current?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    }
+  }, [active, views.length, ref]);
   if (views.length < 2) return null;
   return (
     <nav

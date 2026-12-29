@@ -12,7 +12,7 @@ function day(iso: string): string {
     : new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(d);
 }
 
-/** Which run is on the page, how large it was, what ran it and what it cost. */
+/** Which run is on the page, how large it was and what it cost. */
 export function RunBar({
   run,
   runs,
@@ -45,22 +45,18 @@ export function RunBar({
               hint: `${formatDateTime(r.createdAt)} · ${pluralize(r.totalTrials, 'attempt')} · ${usd(r.totalCostUsd)} · ${PHASE_CHIP[runPhase(r)].label}`,
             }))}
             searchPlaceholder="Search runs…"
-            className="w-full sm:w-[260px]"
+            className="w-full sm:w-[340px]"
           />
-          <Chip>
-            {pluralize(run.cases.length, 'task')} × {pluralize(run.attempts, 'attempt')}
+          <Chip title={run.harness === 'agy' ? `Run by Antigravity CLI ${run.harnessVersion ?? ''}`.trim() : undefined}>
+            {pluralize(run.cases.length, 'task')} × {pluralize(run.attempts, 'try', 'tries')}
           </Chip>
-          <Chip>
-            {run.harness === 'agy'
-              ? `Antigravity CLI${run.harnessVersion ? ` ${run.harnessVersion}` : ''}`
-              : 'Older run'}
-          </Chip>
+          {run.harness === 'agy' ? null : <Chip title="Made before evaluations used the Antigravity CLI">Older run</Chip>}
           <Chip tone={phase.tone}>
             {phase.label} · {usd(run.totalCostUsd)}
           </Chip>
         </>
       ) : null}
-      <div className="ml-auto flex flex-wrap items-center gap-2">{children}</div>
+      <div className="ml-auto flex flex-wrap items-center gap-2 max-sm:ml-0">{children}</div>
     </div>
   );
 }

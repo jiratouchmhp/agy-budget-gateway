@@ -2,6 +2,8 @@
 export { BubbleChart, type BubbleChartProps, type BubblePoint } from './BubbleChart';
 export { BudgetMap, type BudgetBlock, type BudgetMapProps } from './BudgetMap';
 export { ColumnChart, type ColumnChartProps, type ColumnSeries } from './ColumnChart';
+export { CrossoverChart, type CrossoverChartProps, type CrossoverLine, type CrossoverMark, type CrossoverSpan } from './CrossoverChart';
+export { DotStrip, type DotStripProps, type StripDot, type StripTick } from './DotStrip';
 export {
   DualAxisChart,
   type DualAxisChartProps,
@@ -29,6 +31,7 @@ export {
   type QuadrantScatterPoint,
   type QuadrantTone,
 } from './QuadrantScatterChart';
+export { Pips, type PipsProps } from './Pips';
 export { RequestPath, type PathStep, type RequestPathProps } from './RequestPath';
 export {
   DonutChart,

@@ -1,44 +1,54 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   EVAL_DEFAULT_MAX_BUDGET_USD,
+  EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
   EVAL_HARD_MAX_BUDGET_USD,
-  EVAL_MAX_SETTINGS,
-  compareModelsNewestFirst,
-  isModelSelectableForRouting,
-  isTestedCase,
+  settingKey,
   type EvalLogCandidate,
   type EvalRunDetail,
   type EvalSetting,
   type EvalSuite,
+  type EvalTaskSet,
   type ModelCatalogEntry,
 } from '@agy/shared';
-import { ArrowLeft, ArrowRight, FlaskConical, PencilLine, Play, Plus, ScrollText } from 'lucide-react';
 import {
   createEvalRun,
   createEvalSuite,
-  draftEvalTask,
   findFailedStart,
   type EvalOverviewApiResponse,
 } from '../../api/evals';
-import { formatCurrency, pluralize } from '../../utils/format';
+import { cn } from '../../utils/cn';
 import { SlideOverDrawer } from '../SlideOverDrawer';
-import { useToast } from '../ToastProvider';
 import { Callout } from '../ui/Callout';
-import { Choices } from '../ui/Choices';
-import { egressOf } from './catalog/modelText';
-import { LogTasksPanel, type LogSource } from './evaluations/LogTasksPanel';
-import { SettingsStep, type AttemptChoice, type Efforts } from './evaluations/SettingsStep';
-import { TaskList } from './evaluations/TaskList';
+import { Segmented } from '../ui/KpiTabs';
+import { LaunchBar } from './evaluations/LaunchBar';
+import type { LogSource } from './evaluations/LogTasksPanel';
+import { SettingsGrid } from './evaluations/SettingsGrid';
+import { TasksCard } from './evaluations/TasksCard';
 import {
   MIN_RUN_BUDGET_USD,
-  effortChoices,
+  estimateRun,
   findSameSuite,
+  lastRunSettings,
+  limitLine,
+  offeredPicks,
+  pastPrices,
+  proofLine,
+  savings,
+  settingName,
+  settingsOf,
+  startProblem,
+  testableModels,
   toCaseInput,
-  toDraft,
-  untestedNote,
-  usualEfforts,
-  type TaskDraft,
+  toGridModels,
+  togglePick,
+  type GridModel,
+  type Picks,
+  type Saving,
 } from './evaluations/launcherModel';
+import { useLaunchTasks } from './evaluations/useLaunchTasks';
+
+export type TriesChoice = '1' | '3';
 
 export interface EvalRunLauncherDrawerProps {
   open: boolean;
@@ -46,19 +56,34 @@ export interface EvalRunLauncherDrawerProps {
   overview: EvalOverviewApiResponse;
   catalogModels: readonly ModelCatalogEntry[];
   initialSourceMode?: 'logs' | 'scratch';
-  initialStep?: 1 | 2;
   initialSuiteId?: string | null;
+  /** Settings to select when opening, such as from Run again or an untested grid cell. */
+  initialSettings?: readonly EvalSetting[];
+  /** Ready-made set to open with, such as Full set from the Answer card. */
+  initialTaskSet?: EvalTaskSet | null;
   initialLogSource?: LogSource;
   initialLogCandidates?: readonly EvalLogCandidate[];
-  initialAttempts?: AttemptChoice;
-  initialEfforts?: Efforts;
+  initialTries?: TriesChoice;
+  initialEditingTasks?: boolean;
   onRunCreated: (detail: EvalRunDetail) => void;
   onSuiteSaved?: (suite: EvalSuite) => void;
 }
 
-const STARTER_NAME = 'Starter tasks';
+const MIN_REASON_LENGTH = 6;
 
-/** Two steps: choose the tasks, then the models and effort levels to compare. The run itself goes on the page. */
+/** Two newest models at Medium, or their first offered level when Medium does not exist. */
+function starterPicks(models: readonly GridModel[]): Picks {
+  return new Set(
+    models.slice(0, 2).map((model) =>
+      settingKey({
+        modelId: model.modelId,
+        effort: model.levels.includes('medium') ? 'medium' : model.levels[0],
+      }),
+    ),
+  );
+}
+
+/** One screen to pick models and effort levels, tasks, tries and the spend limit before starting a run. */
 export function EvalRunLauncherDrawer(props: EvalRunLauncherDrawerProps) {
   // Mounted anew each time, so it always opens with fresh choices.
   return props.open ? <Launcher {...props} /> : null;
@@ -69,168 +94,170 @@ function Launcher({
   overview,
   catalogModels,
   initialSourceMode = 'scratch',
-  initialStep = 1,
   initialSuiteId = null,
+  initialSettings,
+  initialTaskSet = null,
   initialLogSource,
   initialLogCandidates,
-  initialAttempts = '3',
-  initialEfforts,
+  initialTries = '1',
+  initialEditingTasks = false,
   onRunCreated,
   onSuiteSaved,
 }: EvalRunLauncherDrawerProps) {
-  const { pushToast } = useToast();
   const maxBudgetUsd = overview.evalHardMaxBudgetUsd || EVAL_HARD_MAX_BUDGET_USD;
   const draftModelId = overview.defaultJudgeModelId ?? undefined;
-  const firstSuite = overview.suites.find((s) => s.suiteId === initialSuiteId && s.cases?.length) ?? null;
 
-  const [step, setStep] = useState<1 | 2>(initialStep);
-  const [source, setSource] = useState<'logs' | 'scratch'>(initialSourceMode);
-  const [tasks, setTasks] = useState<TaskDraft[]>(() =>
-    (firstSuite?.cases ?? overview.starterKitCases ?? []).map((c) => toDraft(c)),
+  const gridModels = useMemo(
+    () => toGridModels(testableModels(catalogModels, overview.activeModels ?? [])),
+    [catalogModels, overview.activeModels],
   );
-  const [name, setName] = useState(firstSuite?.name ?? STARTER_NAME);
-  /** Set while the tasks are exactly those of a saved set, so it is reused instead of copied. */
-  const [suiteId, setSuiteId] = useState<string | null>(firstSuite?.suiteId ?? null);
-  const [logs, setLogs] = useState<{ source: LogSource; accessReason: string } | null>(
-    firstSuite && firstSuite.sourceMode !== 'scratch' ? { source: firstSuite.sourceMode, accessReason: '' } : null,
-  );
-  const [describing, setDescribing] = useState(false);
-  const [goal, setGoal] = useState('');
-  const [drafting, setDrafting] = useState(false);
+  const prices = useMemo(() => pastPrices(overview.costHistory ?? []), [overview.costHistory]);
+  const lastRun = useMemo(() => {
+    const runs =
+      overview.recentRuns.length > 0
+        ? overview.recentRuns
+        : overview.latestRunDetail
+          ? [overview.latestRunDetail]
+          : [];
+    return offeredPicks(gridModels, lastRunSettings(runs)).picks;
+  }, [gridModels, overview.recentRuns, overview.latestRunDetail]);
 
-  const models = useMemo(() => {
-    const all = catalogModels.length > 0 ? catalogModels : (overview.activeModels ?? []);
-    const usable = all.filter((m) => isModelSelectableForRouting(m));
-    return [...(usable.length > 0 ? usable : all.filter((m) => m.enabled))].sort(compareModelsNewestFirst);
-  }, [catalogModels, overview.activeModels]);
-  const [efforts, setEfforts] = useState<Efforts>(
-    () => initialEfforts ?? Object.fromEntries(models.slice(0, 2).map((m) => [m.modelId, usualEfforts(m)])),
-  );
-  const [attempts, setAttempts] = useState<AttemptChoice>(initialAttempts);
-  const [budget, setBudget] = useState(() =>
+  const teamSetting = useMemo(() => {
+    if (!overview.teamDefault) return null;
+    const { picks: found } = offeredPicks(gridModels, [overview.teamDefault]);
+    const [setting] = settingsOf(gridModels, found);
+    return setting ? { key: settingKey(setting), name: settingName(gridModels, setting) } : null;
+  }, [gridModels, overview.teamDefault]);
+
+  const [initial] = useState(() => {
+    if (initialSettings !== undefined) return offeredPicks(gridModels, initialSettings);
+    if (lastRun.size > 0) return { picks: lastRun, missing: 0 };
+    return { picks: starterPicks(gridModels), missing: 0 };
+  });
+
+  const [picks, setPicks] = useState<Picks>(initial.picks);
+  const [editingTasks, setEditingTasks] = useState(initialEditingTasks || initialSourceMode === 'logs');
+  const [tries, setTries] = useState<TriesChoice>(initialTries);
+  const [limit, setLimit] = useState(() =>
     String(
-      Math.min(maxBudgetUsd, Math.max(MIN_RUN_BUDGET_USD, overview.evalDefaultMaxBudgetUsd || EVAL_DEFAULT_MAX_BUDGET_USD)),
+      Math.min(
+        maxBudgetUsd,
+        Math.max(MIN_RUN_BUDGET_USD, overview.evalDefaultMaxBudgetUsd || EVAL_DEFAULT_MAX_BUDGET_USD),
+      ),
     ),
   );
   const [confirmed, setConfirmed] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const chosenTasks = tasks.filter((t) => t.selected);
-  const settings: EvalSetting[] = models.flatMap((m) =>
-    effortChoices(m)
-      .filter((effort) => efforts[m.modelId]?.includes(effort))
-      .map((effort) => ({ modelId: m.modelId, effort })),
+  const tasks = useLaunchTasks({ overview, initialSuiteId, initialTaskSet });
+
+  const settings = useMemo(() => settingsOf(gridModels, picks), [gridModels, picks]);
+  const triesNum = Number(tries);
+  const attempts = settings.length * tasks.chosen.length * triesNum;
+  const cost = useMemo(
+    () => estimateRun(settings, tasks.chosen.length, triesNum, prices),
+    [settings, tasks.chosen.length, triesNum, prices],
   );
-  const hasPrompts = logs?.source === 'logs_soc';
-  const mustConfirm =
-    hasPrompts && models.some((m) => efforts[m.modelId] && egressOf(m) === 'external_egress');
-  /** Saving a new copy of past prompts is recorded with a reason. */
-  const needsReason = hasPrompts && !suiteId;
-  const cap = Number(budget);
-  const canStart =
-    overview.runnerConfigured &&
-    overview.gatewayLive &&
-    chosenTasks.length > 0 &&
-    settings.length >= 2 &&
-    settings.length <= EVAL_MAX_SETTINGS &&
-    cap >= MIN_RUN_BUDGET_USD &&
-    cap <= maxBudgetUsd &&
-    (!mustConfirm || confirmed) &&
-    (!needsReason || (logs?.accessReason.trim().length ?? 0) >= 6);
+  const limitUsd = Number(limit);
+  const limitOk = limitUsd >= MIN_RUN_BUDGET_USD && limitUsd <= maxBudgetUsd;
+  const mostUsd = Math.min(limitOk ? limitUsd : maxBudgetUsd, attempts * EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD);
 
-  /** Any change makes this a new set of tasks. */
-  function edit(change: (prev: TaskDraft[]) => TaskDraft[]) {
-    setSuiteId(null);
-    setTasks(change);
-  }
+  const hasPrompts = tasks.current.hasPrompts;
+  const outsideIds = useMemo(() => new Set(gridModels.filter((m) => m.outside).map((m) => m.modelId)), [gridModels]);
+  const mustConfirm = hasPrompts && settings.some((s) => outsideIds.has(s.modelId));
+  const needsReason = hasPrompts && tasks.current.logs?.source === 'logs_soc' && tasks.current.suiteId === null;
+  const reasonMissing = needsReason && (tasks.current.logs?.accessReason.trim().length ?? 0) < MIN_REASON_LENGTH;
 
-  function openSuite(id: string) {
-    const suite = overview.suites.find((s) => s.suiteId === id);
-    setLogs(suite && suite.sourceMode !== 'scratch' ? { source: suite.sourceMode, accessReason: '' } : null);
-    setName(suite?.name ?? STARTER_NAME);
-    setSuiteId(suite?.suiteId ?? null);
-    setTasks((suite?.cases ?? overview.starterKitCases ?? []).map((c) => toDraft(c)));
-  }
+  useEffect(() => {
+    if (!mustConfirm) setConfirmed(false);
+  }, [mustConfirm]);
 
-  function addBlankTask() {
-    edit((prev) => [
-      ...prev,
-      toDraft({
-        title: `My task ${prev.length + 1}`,
-        category: 'bug_fix',
-        language: 'typescript',
-        executionMode: 'agent_workspace',
-        promptText: 'Fix the function in src/index.ts so that every test passes.',
-        workspaceFiles: [
-          { path: 'package.json', content: '{\n  "name": "my-task",\n  "version": "1.0.0"\n}\n' },
-          { path: 'src/index.ts', content: 'export function solve(input: string): string {\n  return input;\n}\n' },
-        ],
-        testCode:
-          'const mod = require("./src/index");\nif (mod.solve("hello") !== "HELLO") throw new Error("Expected uppercase output");\n',
-        allowedPackages: [],
-        expectedTools: [],
-        baseline: null,
+  const ways = useMemo(
+    () =>
+      savings({
+        settings,
+        tasks: tasks.chosen.length,
+        quickTasks: tasks.set !== 'quick' ? tasks.ready.quick.tasks.length : 0,
+        tries: triesNum,
+        prices,
+        maxUsd: maxBudgetUsd,
+        minSettings: tasks.set === 'quick' ? 1 : 2,
       }),
-    ]);
-  }
+    [settings, tasks.chosen.length, tasks.set, tasks.ready.quick.tasks.length, triesNum, prices, maxBudgetUsd],
+  );
 
-  async function draftTask() {
-    setDrafting(true);
-    try {
-      const made = await draftEvalTask({
-        mode: 'scratch',
-        goal: goal.trim(),
-        language: 'typescript',
-        category: 'other',
-        executionMode: 'agent_workspace',
-        modelId: draftModelId,
+  const problem = tasks.opening
+    ? 'Loading the tasks.'
+    : startProblem({
+        runnerReady: overview.runnerConfigured === true,
+        gatewayReady: overview.gatewayLive === true,
+        picked: settings.length,
+        quick: tasks.set === 'quick',
+        tasks: tasks.chosen.length,
+        newSet: tasks.current.suiteId === null,
+        limitUsd,
+        maxUsd: maxBudgetUsd,
+        reasonMissing,
+        confirmMissing: mustConfirm && !confirmed,
       });
-      edit((prev) => [...prev, { ...toDraft(made.case, 'draft'), validation: made.validation ?? null }]);
-      setGoal('');
-      setDescribing(false);
-    } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Could not write the task',
-        description: err instanceof Error ? err.message : 'Please try again.',
-      });
-    } finally {
-      setDrafting(false);
+
+  const lines = useMemo(() => {
+    const note = limitOk ? limitLine(cost, attempts, limitUsd) : null;
+    return [proofLine(tasks.chosen), ...(note ? [note] : [])];
+  }, [tasks.chosen, limitOk, cost, attempts, limitUsd]);
+
+  function applyWay(way: Saving) {
+    switch (way.kind) {
+      case 'remove':
+        setPicks((prev) => togglePick(prev, settingKey(way.setting)));
+        break;
+      case 'quick':
+        tasks.choose('quick');
+        break;
+      case 'one_try':
+        setTries('1');
+        break;
+      case 'raise':
+        setLimit(String(way.limitUsd));
+        break;
+      case 'tasks':
+        setEditingTasks(true);
+        break;
     }
   }
 
   async function start() {
     setStarting(true);
     setError(null);
-    let id = suiteId;
+    let id = tasks.current.suiteId;
     try {
-      if (!id && !logs) {
-        id = findSameSuite(overview.suites, name.trim() || STARTER_NAME, chosenTasks)?.suiteId ?? null;
-        setSuiteId(id);
+      if (!id && !tasks.current.logs) {
+        id = findSameSuite(overview.suites, tasks.name, tasks.chosen)?.suiteId ?? null;
+        if (id) tasks.keepSaved(id);
       }
       if (!id) {
         const saved = await createEvalSuite(
           {
-            name: name.trim() || STARTER_NAME,
+            name: tasks.name,
             description: '',
-            sourceMode: logs?.source ?? 'scratch',
+            sourceMode: tasks.current.logs?.source ?? 'scratch',
             containsSocPrompt: hasPrompts,
             sourceBuId: null,
             expiresAt: null,
-            cases: chosenTasks.map(toCaseInput),
+            cases: tasks.chosen.map(toCaseInput),
           },
-          { accessReason: hasPrompts ? logs?.accessReason : undefined },
+          { accessReason: hasPrompts ? tasks.current.logs?.accessReason : undefined },
         );
         id = saved.suiteId;
-        setSuiteId(id);
+        tasks.keepSaved(id);
         onSuiteSaved?.(saved);
       }
       const run = await createEvalRun({
         suiteId: id,
         settings,
-        attempts: Number(attempts),
-        maxBudgetUsd: cap,
+        attempts: triesNum,
+        maxBudgetUsd: limitUsd,
         acknowledgeExternalEgress: mustConfirm ? confirmed : undefined,
       });
       onRunCreated(run);
@@ -254,52 +281,29 @@ function Launcher({
       open
       onClose={onClose}
       title="New evaluation"
-      subtitle={step === 1 ? 'Step 1 of 2: tasks' : 'Step 2 of 2: models and effort'}
-      widthClass="max-w-2xl"
+      subtitle="Click every model and effort level you want to compare."
+      widthClass="max-w-3xl"
       testId="eval-run-launcher-drawer"
       footer={
-        step === 1 ? (
-          <>
-            <span className="mr-auto text-small text-mid">{pluralize(chosenTasks.length, 'task')} chosen</span>
-            <button type="button" onClick={onClose} className="ledger-btn-secondary">
-              Cancel
-            </button>
-            <button
-              type="button"
-              data-testid="btn-eval-next-step"
-              disabled={chosenTasks.length === 0}
-              onClick={() => setStep(2)}
-              className="ledger-btn-primary"
-            >
-              Next
-              <ArrowRight className="size-3.5" aria-hidden="true" />
-            </button>
-          </>
-        ) : (
-          <>
-            <button type="button" data-testid="btn-eval-prev-step" onClick={() => setStep(1)} className="ledger-btn-secondary">
-              <ArrowLeft className="size-3.5" aria-hidden="true" />
-              Tasks
-            </button>
-            <span className="mr-auto text-small text-mid" data-testid="eval-attempt-total">
-              {pluralize(chosenTasks.length * settings.length * Number(attempts), 'attempt')}{cap > 0 ? `, up to ${formatCurrency(cap, 0)}` : ''}
-            </span>
-            <button
-              type="button"
-              data-testid="btn-launch-eval-run"
-              aria-busy={starting}
-              disabled={starting || !canStart}
-              onClick={() => void start()}
-              className="ledger-btn-primary"
-            >
-              {starting ? null : <Play className="size-3.5" aria-hidden="true" />}
-              {starting ? 'Starting…' : 'Start run'}
-            </button>
-          </>
-        )
+        <LaunchBar
+          models={gridModels}
+          attempts={attempts}
+          cost={cost}
+          mostUsd={mostUsd}
+          limit={limit}
+          onLimit={setLimit}
+          limitUsd={limitUsd}
+          maxUsd={maxBudgetUsd}
+          ways={ways}
+          onWay={applyWay}
+          lines={lines}
+          problem={problem}
+          starting={starting}
+          onStart={() => void start()}
+        />
       }
     >
-      <div className="space-y-5">
+      <div className="space-y-4">
         {!overview.runnerConfigured ? (
           <Callout tone="warn" testId="eval-launcher-no-runner" title="The test runner is not set up">
             You can prepare tasks now. To run them, see Operations &gt; Evaluation runner in the docs.
@@ -315,193 +319,79 @@ function Launcher({
           </Callout>
         ) : null}
 
-        {step === 1 ? (
-          <div className="space-y-5" data-testid="eval-launcher-step-1">
-            <Choices
-              label="Where the tasks come from"
-              value={source}
-              onChange={(next) => {
-                setSource(next);
-                if (next === 'scratch' && logs) openSuite('');
-              }}
+        <SettingsGrid
+          models={gridModels}
+          picks={picks}
+          onPicks={setPicks}
+          prices={prices}
+          lastRun={lastRun}
+          teamSetting={teamSetting}
+          missing={initial.missing}
+        />
+
+        <div className={cn('grid grid-cols-1 gap-4', !editingTasks && 'sm:grid-cols-2')}>
+          <TasksCard
+            tasks={tasks}
+            suites={overview.suites}
+            editing={editingTasks}
+            onEditing={setEditingTasks}
+            canUsePrompts={overview.socReplayAvailable ?? (overview.socEnabled && overview.canUseSocLogs)}
+            draftModelId={draftModelId}
+            initialPanel={initialSourceMode === 'logs' ? 'work' : null}
+            initialLogSource={initialLogSource}
+            initialLogCandidates={initialLogCandidates}
+          />
+
+          <section
+            aria-label="Tries per task"
+            data-testid="eval-tries-card"
+            className="min-w-0 rounded-xl border border-line bg-card p-4"
+          >
+            <h3 className="text-body font-semibold text-secondary-ink">Tries per task</h3>
+            <Segmented
+              label="Tries per task"
+              testId="eval-attempts"
+              className="mt-2.5"
+              value={tries}
+              onChange={setTries}
               options={[
-                {
-                  id: 'scratch',
-                  label: STARTER_NAME,
-                  detail: 'Ready-made tasks with hidden tests. You can add your own.',
-                  icon: FlaskConical,
-                  testId: 'eval-choice-scratch',
-                },
-                {
-                  id: 'logs',
-                  label: "Your developers' work",
-                  detail: 'New tasks like the ones your teams do.',
-                  icon: ScrollText,
-                  testId: 'eval-choice-logs',
-                },
+                { id: '1', label: '1 to compare', testId: 'eval-attempts-1' },
+                { id: '3', label: '3 to test reliability', testId: 'eval-attempts-3' },
               ]}
             />
+            <p className="mt-2 text-small text-mid">
+              To compare models, more tasks help more than more tries.
+            </p>
+          </section>
+        </div>
 
-            {source === 'logs' ? (
-              <LogTasksPanel
-                canUsePrompts={overview.socReplayAvailable ?? (overview.socEnabled && overview.canUseSocLogs)}
-                draftModelId={draftModelId}
-                initialSource={initialLogSource}
-                initialItems={initialLogCandidates}
-                onTasks={(made) => {
-                  edit(() => made.tasks);
-                  setName(made.name);
-                  setLogs({ source: made.source, accessReason: made.accessReason });
-                }}
-              />
-            ) : null}
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="block">
-                <span className="ledger-label">Name</span>
-                <input
-                  type="text"
-                  data-testid="eval-suite-name-input"
-                  value={name}
-                  onChange={(e) => {
-                    setName(e.target.value);
-                    setSuiteId(null);
-                  }}
-                  className="ledger-input"
-                />
-              </label>
-              {overview.suites.length > 0 ? (
-                <label className="block">
-                  <span className="ledger-label">Use a saved set</span>
-                  <select
-                    data-testid="eval-saved-suite-select"
-                    value={suiteId ?? ''}
-                    onChange={(e) => openSuite(e.target.value)}
-                    className="ledger-input"
-                  >
-                    <option value="">Starter tasks</option>
-                    {overview.suites.map((s) => (
-                      <option key={s.suiteId} value={s.suiteId}>
-                        {s.name} ({pluralize(s.cases?.length ?? s.caseCount ?? 0, 'task')})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : null}
-            </div>
-
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-body font-semibold text-secondary-ink">
-                  Tasks <span className="font-normal text-muted">{chosenTasks.length} of {tasks.length}</span>
-                </h3>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    data-testid="btn-toggle-draft"
-                    aria-expanded={describing}
-                    onClick={() => setDescribing((v) => !v)}
-                    className="ledger-btn-secondary ledger-btn-sm"
-                  >
-                    <PencilLine className="size-3.5" aria-hidden="true" />
-                    Describe a task
-                  </button>
-                  <button type="button" data-testid="btn-add-custom-task" onClick={addBlankTask} className="ledger-btn-secondary ledger-btn-sm">
-                    <Plus className="size-3.5" aria-hidden="true" />
-                    Add your own
-                  </button>
-                </div>
-              </div>
-              {describing ? (
-                <div data-testid="eval-draft-task-panel" className="space-y-2.5 rounded-xl border border-accent-border bg-accent-subtle/40 p-3.5">
-                  <label className="block">
-                    <span className="ledger-label">What should the model do? A model writes the files and the test.</span>
-                    <textarea
-                      rows={3}
-                      data-testid="eval-draft-goal-input"
-                      value={goal}
-                      onChange={(e) => setGoal(e.target.value)}
-                      placeholder="For example, add retries with a growing delay to our HTTP client"
-                      className="ledger-input"
-                    />
-                  </label>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      aria-busy={drafting}
-                      disabled={drafting || goal.trim().length < 5}
-                      onClick={() => void draftTask()}
-                      className="ledger-btn-primary ledger-btn-sm"
-                    >
-                      Write the task
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-              {tasks.length > 0 ? (
-                <TaskList
-                  tasks={tasks}
-                  onToggle={(id) => edit((prev) => prev.map((t) => (t.localId === id ? { ...t, selected: !t.selected } : t)))}
-                  onChange={(id, patch) =>
-                    edit((prev) => prev.map((t) => (t.localId === id ? { ...t, ...patch, validation: null } : t)))
-                  }
-                  onRemove={(id) => edit((prev) => prev.filter((t) => t.localId !== id))}
-                  onChecked={(id, validation) =>
-                    setTasks((prev) => prev.map((t) => (t.localId === id ? { ...t, validation } : t)))
-                  }
-                />
-              ) : (
-                <p className="rounded-xl border border-dashed border-line-strong px-4 py-6 text-center text-small text-muted">
-                  No tasks yet. Describe one or add your own.
-                </p>
-              )}
-            </div>
-          </div>
-        ) : (
-          <>
-            <SettingsStep
-              models={models}
-              efforts={efforts}
-              onEfforts={setEfforts}
-              settings={settings}
-              tasks={chosenTasks.length}
-              testedTasks={chosenTasks.filter((t) => isTestedCase(t)).length}
-              untestedText={untestedNote(chosenTasks)}
-              attempts={attempts}
-              onAttempts={setAttempts}
-              budget={budget}
-              onBudget={setBudget}
-              maxBudgetUsd={maxBudgetUsd}
-              history={overview.costHistory ?? []}
+        {needsReason && !editingTasks && tasks.current.logs ? (
+          <label className="block">
+            <span className="ledger-label">Why you need these prompts. This is recorded.</span>
+            <input
+              type="text"
+              data-testid="eval-save-reason"
+              value={tasks.current.logs.accessReason}
+              onChange={(e) => tasks.giveReason(e.target.value)}
+              className="ledger-input"
             />
-            {needsReason && logs ? (
-              <label className="block">
-                <span className="ledger-label">Why you need these prompts. This is recorded.</span>
-                <input
-                  type="text"
-                  data-testid="eval-save-reason"
-                  value={logs.accessReason}
-                  onChange={(e) => setLogs({ ...logs, accessReason: e.target.value })}
-                  className="ledger-input"
-                />
-              </label>
-            ) : null}
-            {mustConfirm ? (
-              <Callout tone="warn" testId="eval-soc-external-egress-warning" title="Prompts would leave Google Cloud">
-                <label className="mt-1 flex cursor-pointer items-start gap-2 text-small text-ink">
-                  <input
-                    type="checkbox"
-                    data-testid="eval-ack-external-egress"
-                    checked={confirmed}
-                    onChange={(e) => setConfirmed(e.target.checked)}
-                    className="mt-0.5 size-4 rounded"
-                  />
-                  I checked our data rules. Send these redacted prompts to the models that run outside Google Cloud.
-                </label>
-              </Callout>
-            ) : null}
-          </>
-        )}
+          </label>
+        ) : null}
+
+        {mustConfirm ? (
+          <Callout tone="warn" testId="eval-soc-external-egress-warning" title="Prompts would leave Google Cloud">
+            <label className="mt-1 flex cursor-pointer items-start gap-2 text-small text-ink">
+              <input
+                type="checkbox"
+                data-testid="eval-ack-external-egress"
+                checked={confirmed}
+                onChange={(e) => setConfirmed(e.target.checked)}
+                className="mt-0.5 size-4 rounded"
+              />
+              I checked our data rules. Send these redacted prompts to the models that run outside Google Cloud.
+            </label>
+          </Callout>
+        ) : null}
       </div>
     </SlideOverDrawer>
   );

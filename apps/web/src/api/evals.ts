@@ -298,6 +298,14 @@ export async function resumeEvalRun(runId: string): Promise<EvalRun> {
   return (rec && asRecord(rec.run) ? rec.run : raw) as EvalRun;
 }
 
+/** Runs today's tests on the saved answers of a run. No model is called, so it costs nothing. */
+export async function recheckEvalRun(runId: string): Promise<void> {
+  await requestJson<unknown>(`/api/v1/evals/runs/${encodeURIComponent(runId)}/recheck`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
 /** Asks a model why an attempt failed. The answer is saved on the attempt. */
 export async function explainEvalTrial(trialId: string): Promise<string> {
   const raw = await requestJson<unknown>(

@@ -21,9 +21,16 @@ const raw = {
   jobType: 'bug_fix',
   language: 'python',
   testRunner: 'python',
+  taskSet: 'full',
   prompt: 'Fix it.',
   files: [{ path: 'add.py', content: 'x' }],
   hiddenTests: [{ path: 'test_add.py', content: 'hidden' }],
+  grading: {
+    taskId: 'fix-add',
+    rules: [{ check: 'AddTests.test_sum', file: 'prompt', rule: 'Fix it.', missed: 'Wrong sum' }],
+    keepPassing: [],
+    stop: null,
+  },
   solution: [{ path: 'add.py', content: 'the-answer' }],
 };
 
@@ -34,7 +41,8 @@ describe('ready-made tasks', () => {
     };
     const built = buildEvalTasks([raw]);
     expect(JSON.stringify(built)).not.toContain('the-answer');
-    expect(built[0]).toEqual({ ...raw, solution: undefined });
+    const { solution: _sol, ...expected } = raw;
+    expect(built[0]).toEqual(expected);
     expect(() => buildEvalTasks([raw, raw])).toThrow('used twice');
     expect(() => buildEvalTasks([{ ...raw, hiddenTests: [] }])).toThrow('no hidden tests');
     expect(() =>
@@ -46,8 +54,14 @@ describe('ready-made tasks', () => {
     const redacted = redactStarterTask(task);
     expect(redacted).toMatchObject({ hiddenTestCount: 1 });
     expect(JSON.stringify(redacted)).not.toContain('"hidden"');
+    expect(JSON.stringify(redacted)).not.toContain('Wrong sum');
     const [restored] = restoreStarterTests([{ ...redacted, title: 'Mine' }], [task]);
-    expect(restored).toMatchObject({ title: 'Mine', hiddenTests: raw.hiddenTests, testRunner: 'python' });
+    expect(restored).toMatchObject({
+      title: 'Mine',
+      hiddenTests: raw.hiddenTests,
+      testRunner: 'python',
+      grading: raw.grading,
+    });
     expect(restored.caseId).toBeUndefined();
   });
 

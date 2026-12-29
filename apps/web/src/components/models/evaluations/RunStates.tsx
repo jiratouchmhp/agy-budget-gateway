@@ -83,7 +83,7 @@ export function RunProgress({
 }: {
   run: EvalRunDetail;
   models: RunModels;
-  busy: 'cancel' | 'resume' | null;
+  busy: string | null;
   onCancel?: () => void;
   onResume?: () => void;
 }) {
@@ -182,8 +182,11 @@ export function RunProgress({
                 { n: count('running'), color: 'var(--heat-3)' },
               ];
               return (
-                <li key={settingKey(s)} className="grid grid-cols-[minmax(0,190px)_1fr_auto] items-center gap-3 text-small">
-                  <span className="flex min-w-0 items-center gap-2 font-medium text-ink">
+                <li
+                  key={settingKey(s)}
+                  className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 text-small sm:grid-cols-[minmax(0,190px)_1fr_auto]"
+                >
+                  <span className="col-span-2 flex min-w-0 items-center gap-2 font-medium text-ink sm:col-span-1">
                     <ModelDot color={models.colorOf(s.modelId)} />
                     <span className="truncate">{models.shortOf(s.modelId)}</span>
                     <EffortTag effort={s.effort} />
@@ -243,18 +246,26 @@ function Bar({
   );
 }
 
+/** The run is over, and not one attempt came to a result. */
+export function NothingFinished({ onOpen }: { onOpen: () => void }) {
+  return (
+    <Card label="No attempt finished" testId="eval-nothing-finished">
+      <EmptyArt
+        scene="chart"
+        title="No attempt finished"
+        detail="Every attempt ended without a result, so there is nothing to compare."
+        action={
+          <button type="button" data-testid="btn-see-attempts" onClick={onOpen} className="ledger-btn-secondary">
+            See the attempts
+          </button>
+        }
+      />
+    </Card>
+  );
+}
+
 /** Why a run ended before every attempt was done. */
-export function RunEnded({
-  run,
-  busy,
-  onResume,
-  onStart,
-}: {
-  run: EvalRunDetail;
-  busy: 'cancel' | 'resume' | null;
-  onResume?: () => void;
-  onStart?: () => void;
-}) {
+export function RunEnded({ run, busy, onResume }: { run: EvalRunDetail; busy: string | null; onResume?: () => void }) {
   const phase = runPhase(run);
   if (phase === 'finished' || phase === 'starting' || phase === 'running') return null;
   const left = run.trials.filter((t) => t.status === 'skipped' || t.status === 'pending').length;
@@ -299,10 +310,6 @@ export function RunEnded({
           >
             <RotateCcw className="size-3.5" aria-hidden="true" />
             {phase === 'failed_to_start' ? 'Try again' : 'Continue run'}
-          </button>
-        ) : onStart ? (
-          <button type="button" onClick={onStart} className="ledger-btn-secondary ledger-btn-sm shrink-0">
-            Run again
           </button>
         ) : undefined
       }

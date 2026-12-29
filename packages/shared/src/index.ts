@@ -63,6 +63,7 @@ export * from './finopsEngine.js';
 export * from './toolAnalyticsEngine.js';
 export * from './evals.js';
 export * from './evalRanking.js';
+export * from './evalInsights.js';
 
 export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   defaultDowngradeModelId: string | null;

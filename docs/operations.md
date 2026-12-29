@@ -271,9 +271,32 @@ sed -e 's/<PROJECT_ID>/my-gcp-project/g' \
 | `RATE_DRIFT_REVIEW` | Variance exceeds 2%. Compare Vertex AI SKU rates (cached-input and long-context rules) against `model_catalog`. |
 | `MISSING_BILLING_DATA` | No Vertex AI rows found for dates older than 1 day. Verify table FQN and project filter. |
 
+### Compare models and effort levels
+
+**Models → Evaluations** answers one question: which model, at which effort level, gives your developers the most for the money? Each setting works on the same coding tasks, with the same agent and the same limits. Hidden tests decide whether a task is solved.
+
+**Run a comparison**
+
+1. Click **New evaluation**.
+2. Click every model and effort level you want to compare. The price in each cell is the average from past runs. A column title picks that level for every model.
+3. Keep the full set of tasks and one try per task. More tasks tell you more than more tries. Choose three tries when you want to know if a model solves a task every time.
+4. Check the likely cost and click **Start run**. The run stops when it reaches the spend cap.
+
+**Read the result**
+
+| On the page | What it tells you |
+| :--- | :--- |
+| **First look**, **Best value so far**, **Best value** | How sure the answer is: 8 to 19, 20 to 49, or 50 and more tasks. With fewer than 8 tasks no setting is named. |
+| **Cost per solved task** | Everything a setting spent, failed tries included, divided by the tasks it solved. Compare settings by this number, not by token prices. |
+| Pale bars in the chart | Where the real score may be. When two bars overlap a lot, treat the settings as equal and decide on price, speed and safety. |
+| **What a failed task costs** | The same comparison with your developers' time added. A dearer model can be cheaper overall when failures cost your team time. |
+| **Best pick** for each kind of work | A hint for routing. It rests on a few tasks, so check it with your own work before you rely on it. |
+
+The best setting is the one with the lowest cost per solved task among those that score close to the top. The runner's ready-made tasks are public. For a decision that matters, add tasks from your own code under **Change tasks**.
+
 ### Evaluation runner
 
-**Models → Evaluations** compares models and effort levels on coding tasks. The work happens in the Cloud Run job `agy-eval-runner-<env>`. The Control Plane starts it for each run, with up to six workers. A worker takes one attempt at a time, lets `agy` work on the task, checks the result with hidden tests, and sends it back. All traffic goes through the Gateway.
+The work happens in the Cloud Run job `agy-eval-runner-<env>`. The Control Plane starts it for each run, with up to six workers. A worker takes one attempt at a time, lets `agy` work on the task, checks the result with hidden tests, and sends it back. All traffic goes through the Gateway.
 
 `deploy.sh` builds the image from `eval-runner/` and sets `eval_runner_image`. To deploy without the runner, use `--skip-eval-runner` or set `ENABLE_EVAL_RUNNER="false"` in `deploy.env`. Past runs can still be opened, but new ones answer `503` (`EVAL_RUNNER_NOT_CONFIGURED`). With `--skip-build` the image from the last build is used.
 

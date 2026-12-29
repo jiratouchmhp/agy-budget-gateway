@@ -1,164 +1,223 @@
-import { useState } from 'react';
-import { settingKey, type EvalSetting, type SettingResult } from '@agy/shared';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { ChevronDown } from 'lucide-react';
+import { EVAL_CHECK_LABELS, settingKey, type EvalSetting, type SettingResult } from '@agy/shared';
 import { cn } from '../../../utils/cn';
-import { pluralize } from '../../../utils/format';
 import { Card } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
-import { Segmented } from '../../ui/KpiTabs';
 import { Table, Th } from '../../ui/Table';
-import { duration, percent, steps, tokens, usd, type EvalView } from './evalModel';
-import { EffortTag, ModelDot, fullSetting } from './parts';
+import { duration, isTooLowToPick, percent, steps, usd, type EvalView } from './evalModel';
+import { ModelDot, fullSetting } from './parts';
 
-/** Every setting in the run. Only a run with a winner is ranked. */
+interface Column {
+  id: string;
+  head: string;
+  /** Hover text. The page itself does not explain columns. */
+  what?: string;
+  value: (r: SettingResult) => number | null;
+  show: (r: SettingResult) => ReactNode;
+  /** Small numbers are the good ones, so the first click puts them on top. */
+  low?: boolean;
+}
+
+function columnsFor(view: EvalView): Column[] {
+  const some = (test: (r: SettingResult) => boolean) => view.results.some(test);
+  const hasCrashes = some((r) => r.crashed > 0);
+  return [
+    {
+      id: 'solved',
+      head: 'Solved',
+      value: (r) => r.solveRate,
+      show: (r) => (
+        <>
+          <span className="font-semibold">{percent(r.solveRate)}</span>{' '}
+          <span className="text-muted">
+            {r.solved} of {r.attempts}
+          </span>
+        </>
+      ),
+    },
+    ...(hasCrashes
+      ? [{ id: 'crashed', head: 'Crashed', what: 'Attempts that ended without a result. They are not counted.', value: (r: SettingResult) => r.crashed, show: (r: SettingResult) => r.crashed || 'None', low: true }]
+      : []),
+    {
+      id: 'range',
+      head: 'Likely range',
+      what: 'With many more tasks, the score would most likely be in here.',
+      value: (r) => r.range[0],
+      show: (r) => `${percent(r.range[0])} to ${percent(r.range[1])}`,
+    },
+    ...(some((r) => r.everyTry !== null)
+      ? [
+          {
+            id: 'every',
+            head: 'Solved on every try',
+            what: 'Tasks it solved each time, out of the tasks where every try finished.',
+            value: (r: SettingResult) => (r.everyTry ? r.everyTry.solved / r.everyTry.tasks : null),
+            show: (r: SettingResult) => (r.everyTry ? `${r.everyTry.solved} of ${r.everyTry.tasks}` : '—'),
+          },
+        ]
+      : []),
+    {
+      id: 'perSolved',
+      head: 'Cost per solved task',
+      what: hasCrashes
+        ? 'What one solved task costs across finished attempts. Spend on crashed attempts is left out.'
+        : 'What one solved task costs, with the money spent on failed attempts included.',
+      value: (r) => r.costPerSolvedUsd,
+      show: (r) => <span className="font-semibold">{usd(r.costPerSolvedUsd)}</span>,
+      low: true,
+    },
+    { id: 'cost', head: 'Typical cost', what: 'Half of the attempts cost less than this.', value: (r) => r.costUsd.typical, show: (r) => usd(r.costUsd.typical), low: true },
+    { id: 'costHigh', head: 'High cost', what: 'Only 1 in 20 attempts cost more than this.', value: (r) => r.costUsd.high, show: (r) => usd(r.costUsd.high), low: true },
+    { id: 'time', head: 'Typical time', what: 'Half of the attempts were faster than this.', value: (r) => r.timeMs.typical, show: (r) => duration(r.timeMs.typical), low: true },
+    { id: 'timeHigh', head: 'High time', what: 'Only 1 in 20 attempts took longer than this.', value: (r) => r.timeMs.high, show: (r) => duration(r.timeMs.high), low: true },
+    { id: 'cached', head: 'Cached input', what: 'Share of the input that came from the cache, which costs less.', value: (r) => r.cachedShare, show: (r) => percent(r.cachedShare) },
+    { id: 'thinking', head: 'Thinking', what: 'Share of the written tokens that went into thinking.', value: (r) => r.thinkingShare, show: (r) => percent(r.thinkingShare), low: true },
+    { id: 'steps', head: 'Steps', what: 'Steps the agent took for one task, on average.', value: (r) => r.stepsPerTask, show: (r) => steps(r.stepsPerTask), low: true },
+  ];
+}
+
+/** Everything that was measured, for every setting. Closed at first. */
 export function SettingsTable({
   view,
   onOpen,
+  startOpen = false,
 }: {
   view: EvalView;
   onOpen: (setting: EvalSetting) => void;
+  startOpen?: boolean;
 }) {
-  const [mode, setMode] = useState<'all' | 'per_model'>('all');
-  const ranked = view.best !== null;
-  const several = new Set(view.results.map((r) => r.setting.modelId)).size < view.results.length;
-  const seen = new Set<string>();
-  // Results come best score first, so the first row of a model is its best one.
-  const rows = view.results
-    .map((r, i) => ({ r, place: i + 1 }))
-    .filter(({ r }) => {
-      if (mode === 'all') return true;
-      if (seen.has(r.setting.modelId)) return false;
-      seen.add(r.setting.modelId);
-      return true;
-    });
+  const [open, setOpen] = useState(startOpen);
+  const [sort, setSort] = useState<{ id: string; up: boolean } | null>(null);
+  const [moreRight, setMoreRight] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  const panel = useId();
+  const columns = columnsFor(view);
+  const by = sort && columns.find((c) => c.id === sort.id);
+  const rows = by
+    ? [...view.results].sort((a, b) => {
+        const [x, y] = [by.value(a), by.value(b)];
+        // A setting without this number stays at the end, whichever way the column is sorted.
+        if (x === null || y === null || a.attempts === 0 || b.attempts === 0) return Number(x === null || a.attempts === 0) - Number(y === null || b.attempts === 0);
+        return sort!.up ? x - y : y - x;
+      })
+    : view.results;
+  const tooLow = isTooLowToPick(view.best);
 
-  const faded = ranked && rows.some(({ r }) => r.beaten);
-  const finding = !ranked
-    ? 'Click a row to see the code it wrote.'
-    : faded
-      ? 'For each faded row, another setting is as good or better on both score and cost.'
-      : 'A higher score costs more in every row here.';
+  useEffect(() => {
+    if (!open) return setMoreRight(false);
+    const root = wrap.current;
+    const scroller = root?.querySelector<HTMLElement>('.overflow-x-auto, [role="region"]');
+    if (!root || !scroller) return;
+    const update = () => setMoreRight(scroller.scrollWidth - scroller.scrollLeft - scroller.clientWidth > 2);
+    update();
+    scroller.addEventListener('scroll', update, { passive: true });
+    const watcher = new ResizeObserver(update);
+    watcher.observe(root);
+    watcher.observe(scroller);
+    return () => {
+      scroller.removeEventListener('scroll', update);
+      watcher.disconnect();
+    };
+  }, [open, columns.length, rows.length]);
 
   return (
-    <Card
-      flush
-      title={ranked ? 'All settings, ranked' : view.hasEffort ? 'All settings' : 'All models'}
-      finding={finding}
-      testId="eval-settings"
-      action={
-        several ? (
-          <Segmented
-            label="Rows to show"
-            value={mode}
-            onChange={setMode}
-            options={[
-              { id: 'all', label: 'Every effort', testId: 'eval-rows-all' },
-              { id: 'per_model', label: 'Best per model', testId: 'eval-rows-model' },
-            ]}
-          />
-        ) : undefined
-      }
-    >
-      <Table bare label="Results for each setting" minWidth={860} testId="eval-settings-table">
-        <thead>
-          <tr>
-            {ranked ? <Th className="w-10">#</Th> : null}
-            <Th>Model</Th>
-            <Th>Attempts solved</Th>
-            <Th align="right">Cost per task</Th>
-            <Th align="right">Time per task</Th>
-            <Th align="right">Tokens</Th>
-            <Th align="right">Steps</Th>
-            <Th align="right">Invented code</Th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(({ r, place }) => {
-            const best = view.best === r;
-            const dim = ranked && r.beaten;
-            const none = r.attempts === 0;
-            return (
-              <tr
-                key={settingKey(r.setting)}
-                data-testid={`eval-row-${settingKey(r.setting)}`}
-                data-beaten={dim || undefined}
-                data-selected={best || undefined}
-                onClick={() => onOpen(r.setting)}
-                className={cn('cursor-pointer font-mono-tabular', dim ? 'text-muted' : 'text-ink')}
-              >
-                {ranked ? <td>{none ? '' : place}</td> : null}
-                <td className="whitespace-nowrap">
-                  <span className="flex items-center gap-2">
-                    <ModelDot color={view.models.colorOf(r.setting.modelId)} className={dim ? 'opacity-50' : undefined} />
-                    <button
-                      type="button"
-                      aria-label={`${fullSetting(r)}. See its attempts`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpen(r.setting);
-                      }}
-                      className="rounded font-semibold hover:underline"
-                    >
-                      {r.displayName}
-                    </button>
-                    <EffortTag effort={r.setting.effort} />
-                    {best ? <Chip tone="good">Best value</Chip> : null}
-                    {r.stoppedCount > 0 ? (
-                      <Chip tone="warn" title={`${pluralize(r.stoppedCount, 'attempt')} ran out of time or money. They count as not solved.`}>
-                        {r.stoppedCount} hit a limit
-                      </Chip>
-                    ) : null}
-                  </span>
-                </td>
-                {none ? (
-                  <td colSpan={6} className="text-muted">
-                    No finished attempts
-                  </td>
-                ) : (
-                  <>
-                    <td className="whitespace-nowrap">
-                      <Solved result={r} color={view.models.colorOf(r.setting.modelId)} dim={dim} ranked={ranked} />
-                    </td>
-                    <td className="text-right">{usd(r.costPerTaskUsd)}</td>
-                    <td className="text-right">{duration(r.timePerTaskMs)}</td>
-                    <td className="text-right">{tokens(r.tokensPerTask)}</td>
-                    <td className="text-right">{steps(r.stepsPerTask)}</td>
-                    <td className="text-right">{r.inventedCount || 'None'}</td>
-                  </>
-                )}
+    <Card flush label="All numbers" testId="eval-settings">
+      <h2>
+        <button
+          type="button"
+          data-testid="eval-settings-toggle"
+          aria-expanded={open}
+          aria-controls={panel}
+          onClick={() => setOpen((was) => !was)}
+          className={cn(
+            'flex w-full items-center justify-between gap-3 px-[18px] py-3.5 text-left text-body font-semibold text-secondary-ink transition-colors hover:bg-well/50 focus-visible:-outline-offset-2',
+            open ? 'rounded-t-[15px]' : 'rounded-[15px]',
+          )}
+        >
+          <span>All numbers</span>
+          <span className="flex items-center gap-2.5">
+            {open && moreRight ? <span className="text-caption font-normal text-muted">Scroll for more columns</span> : null}
+            <ChevronDown aria-hidden="true" className={cn('size-4 text-muted transition-transform duration-200', open && 'rotate-180')} />
+          </span>
+        </button>
+      </h2>
+      <div id={panel} ref={wrap} hidden={!open} className="relative overflow-hidden rounded-b-[15px]">
+        {open ? (
+          <Table bare label="All numbers for each setting" minWidth={1180} testId="eval-settings-table">
+            <thead>
+              <tr>
+                <Th className="sticky left-0 z-[3]">Setting</Th>
+                {columns.map((c) => (
+                  <Th
+                    key={c.id}
+                    align="right"
+                    title={c.what}
+                    sorted={sort?.id === c.id ? (sort.up ? 'asc' : 'desc') : null}
+                    onSort={() => setSort((was) => (was?.id === c.id ? { id: c.id, up: !was.up } : { id: c.id, up: Boolean(c.low) }))}
+                  >
+                    {c.head}
+                  </Th>
+                ))}
               </tr>
-            );
-          })}
-        </tbody>
-      </Table>
-      <p className="border-t border-line px-[18px] py-2.5 text-caption text-muted">
-        The thin line on each bar is the likely range.
-        {view.notCounted > 0
-          ? ` ${pluralize(view.notCounted, 'attempt')} ended without a result and ${view.notCounted === 1 ? 'is' : 'are'} not counted.`
-          : ''}
-      </p>
+            </thead>
+            <tbody>
+              {rows.map((r) => {
+                const best = !tooLow && view.best === r;
+                const out = r.ruledOutBy.length > 0;
+                return (
+                  <tr
+                    key={settingKey(r.setting)}
+                    data-testid={`eval-row-${settingKey(r.setting)}`}
+                    data-selected={best || undefined}
+                    onClick={() => onOpen(r.setting)}
+                    className={cn('group cursor-pointer font-mono-tabular whitespace-nowrap', out ? 'text-muted' : 'text-ink')}
+                  >
+                    <td className={cn('sticky left-0 z-[1] transition-colors', best ? 'bg-[color-mix(in_srgb,var(--plot-fill)_8%,var(--card))]' : 'bg-card group-hover:bg-row-hover')}>
+                      <span className="flex items-center gap-2">
+                        <ModelDot color={out ? 'var(--subtle)' : view.models.shadeOf(r.setting)} />
+                        <button
+                          type="button"
+                          aria-label={`${fullSetting(r)}${best ? ', recommended' : ''}. See its attempts`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpen(r.setting);
+                          }}
+                          className="rounded font-semibold hover:underline"
+                        >
+                          {view.models.labelOf(r.setting)}
+                        </button>
+                        {out ? (
+                          <Chip tone="bad" title={r.ruledOutBy.map((id) => EVAL_CHECK_LABELS[id]).join(', ')}>
+                            Ruled out
+                          </Chip>
+                        ) : null}
+                      </span>
+                    </td>
+                    {r.attempts === 0 ? (
+                      <td colSpan={columns.length} className="text-muted">
+                        No finished attempts
+                      </td>
+                    ) : (
+                      columns.map((c) => (
+                        <td key={c.id} className="text-right">
+                          {c.show(r)}
+                        </td>
+                      ))
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </Table>
+        ) : null}
+        {open && moreRight ? (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 z-[4] w-10 bg-gradient-to-l from-card to-transparent"
+          />
+        ) : null}
+      </div>
     </Card>
-  );
-}
-
-function Solved({ result, color, dim, ranked }: { result: SettingResult; color: string; dim: boolean; ranked: boolean }) {
-  const [low, high] = result.range;
-  const range = `Likely range ${percent(low)} to ${percent(high)}`;
-  return (
-    <span className="flex items-center gap-2.5" title={range}>
-      <span aria-hidden="true" className="relative block h-2.5 w-[92px] shrink-0 rounded-full bg-well">
-        <span
-          className={cn('anim-grow-x absolute inset-y-0 left-0 rounded-full', dim && 'opacity-35')}
-          style={{ width: `${result.solveRate * 100}%`, background: color }}
-        />
-        <span
-          className="absolute top-1/2 h-2 -translate-y-1/2 border-x-2 border-ink/70 before:absolute before:inset-x-0 before:top-1/2 before:h-0.5 before:-translate-y-1/2 before:bg-ink/70"
-          style={{ left: `${low * 100}%`, width: `${Math.max(0, high - low) * 100}%` }}
-        />
-      </span>
-      <span className="font-semibold">
-        {ranked ? percent(result.solveRate) : `${result.solved} of ${result.attempts}`}
-      </span>
-      <span className="sr-only">{range}</span>
-    </span>
   );
 }

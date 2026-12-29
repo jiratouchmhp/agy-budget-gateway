@@ -225,7 +225,7 @@ export function VizFrame({
           const last = drawing.point(pointCount - 1);
           const fmt = (p: HoverPoint) =>
             `${p.title}: ${p.rows.map((r) => `${r.label} ${r.value}`).join(', ')}`;
-          return `${label} (${pointCount} points). First — ${fmt(first)}. Last — ${fmt(last)}.`;
+          return `${label} (${pointCount} points). First: ${fmt(first)}. Last: ${fmt(last)}.`;
         })()
       : null;
 

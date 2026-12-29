@@ -6,10 +6,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_OPS_SETTINGS,
   EvalCaseSchema,
-  EvalLogCandidateSchema,
   EvalRunSchema,
   EvalTrialSchema,
   getRoleCapabilities,
+  settingKey,
   type EvalCase,
   type EvalEffort,
   type EvalRunDetail,
@@ -50,24 +50,31 @@ import {
   explainEvalTrial,
   findFailedStart,
   getEvalLogCandidates,
+  recheckEvalRun,
   resumeEvalRun,
   type EvalOverviewApiResponse,
 } from '../api/evals';
 import { ApprovalsCard } from '../components/guardrails/ApprovalsCard';
-import { EvalRunLauncherDrawer } from '../components/models/EvalRunLauncherDrawer';
 import { EvalTrialAuditDrawer, attemptOutcome, startingPair } from '../components/models/EvalTrialAuditDrawer';
 import { ModelEvaluationsView } from '../components/models/ModelEvaluationsView';
+import { SettingsTable } from '../components/models/evaluations/SettingsTable';
 import { effortSeries } from '../components/models/evaluations/TradeoffCard';
 import {
   buildEvalView,
   canContinue,
   duration,
+  durationTick,
+  formatUnknownModelId,
+  isTooLowToPick,
   runPhase,
+  sideBySide,
+  sideBySideRole,
+  stepTicks,
+  steps,
+  timeTicks,
   tokens,
   usd,
 } from '../components/models/evaluations/evalModel';
-import { draftGoal } from '../components/models/evaluations/LogTasksPanel';
-import { estimateRun, findSameSuite, runSize, toCaseInput, toDraft, untestedNote, usualEfforts } from '../components/models/evaluations/launcherModel';
 import {
   ModelRoutingView,
   applyEvalRoutingHandoffDraft,
@@ -265,16 +272,17 @@ function makeCatalogModels(): ModelCatalogEntry[] {
   ];
 }
 
-const JOBS = ['bug_fix', 'unit_testing', 'refactor', 'sql_schema', 'grounded_sdk', 'security'];
+const JOBS = ['bug_fix', 'unit_testing', 'refactor', 'sql_schema', 'grounded_sdk', 'security'] as const;
 
-function makeCases(count = 12): EvalCase[] {
+function makeCases(count = 12, taskSet: 'full' | 'quick' = 'full'): EvalCase[] {
   return Array.from({ length: count }, (_, i) =>
     EvalCaseSchema.parse({
-      caseId: `case-${i}`,
+      caseId: `case-${taskSet}-${i}`,
       suiteId: 'suite-1',
       title: `Task number ${i + 1}`,
       category: JOBS[Math.floor(i / 2) % JOBS.length],
       jobType: JOBS[Math.floor(i / 2) % JOBS.length],
+      taskSet,
       language: 'python',
       promptText: 'Fix it so that every test passes.',
       sortOrder: i,
@@ -314,8 +322,8 @@ const SPECS: SettingSpec[] = [
   { modelId: 'gemini-4-neon', effort: 'high', solves: 11, cost: 0.44, seconds: 250 },
 ];
 
-function makeRun(patch: Partial<EvalRunDetail> = {}, specs = SPECS): EvalRunDetail {
-  const cases = makeCases();
+function makeRun(patch: Partial<EvalRunDetail> = {}, specs = SPECS, taskCount = 12, attempts = 3): EvalRunDetail {
+  const cases = makeCases(taskCount);
   const run = EvalRunSchema.parse({
     runId: 'run-1',
     suiteId: 'suite-1',
@@ -323,17 +331,18 @@ function makeRun(patch: Partial<EvalRunDetail> = {}, specs = SPECS): EvalRunDeta
     status: 'completed',
     targetModels: [...new Set(specs.map((s) => s.modelId))],
     settings: specs.map(({ modelId, effort }) => ({ modelId, effort })),
-    attempts: 3,
+    attempts,
     harness: 'agy',
     harnessVersion: '1.6.4',
     runnerState: 'stopped',
     maxBudgetUsd: 25,
-    totalTrials: specs.length * 36,
-    completedTrials: specs.length * 36,
+    totalTrials: specs.length * taskCount * attempts,
+    completedTrials: specs.length * taskCount * attempts,
     totalCostUsd: 21.4,
     createdBy: 'org_admin@acme.example',
     createdAt: '2026-12-28T10:00:00Z',
   });
+  const tries = Array.from({ length: attempts }, (_, i) => i + 1);
   return {
     ...run,
     cases,
@@ -352,7 +361,7 @@ function makeRun(patch: Partial<EvalRunDetail> = {}, specs = SPECS): EvalRunDeta
     },
     trials: specs.flatMap((s) =>
       cases.flatMap((c, i) =>
-        [1, 2, 3].map((attempt) =>
+        tries.map((attempt) =>
           makeTrial({
             caseId: c.caseId,
             modelId: s.modelId,
@@ -438,18 +447,6 @@ const view = (run: EvalRunDetail | null, patch: Partial<EvalOverviewApiResponse>
     true,
   );
 
-const launcher = (props: Partial<Parameters<typeof EvalRunLauncherDrawer>[0]> = {}, patch: Partial<EvalOverviewApiResponse> = {}) =>
-  renderApp(
-    createElement(EvalRunLauncherDrawer, {
-      open: true,
-      onClose: noop,
-      overview: makeOverview(null, patch),
-      catalogModels: makeCatalogModels(),
-      onRunCreated: noop,
-      ...props,
-    }),
-  );
-
 const EFFORT_WORDS = /\b(Low|Medium|High|XHigh|Max|Default)\b/;
 
 describe('Evaluations page', () => {
@@ -482,72 +479,259 @@ describe('Evaluations page', () => {
     expect(html).not.toContain('data-testid="eval-answer"');
   });
 
-  it('shows progress and money spent while a run is going, and never an early winner', () => {
+  it('shows progress and money spent while a run is going, and never an early answer', () => {
     const run = makeRun({ status: 'running', runnerState: 'running', totalCostUsd: 3.2 });
     run.trials = run.trials.map((t) => (t.attempt === 3 ? { ...t, status: 'pending' as const } : t));
     const html = view(run);
     expect(html).toContain('Run in progress');
     expect(html).toContain('Results appear when it ends.');
-    expect(html).not.toContain('winner');
+    expect(html).not.toContain('data-testid="eval-answer"');
     expect(html).toContain('No result');
     expect(html).toMatch(/144(<\/span>)+ of 216/);
     expect(html).toContain('$3.20');
     expect(html).toContain('of $25');
     expect(html).toContain('data-testid="btn-cancel-eval-run"');
-    expect(html).not.toContain('Best value on these tasks');
+    expect(html).not.toContain('Best value');
     expect(view(run, {}, 'finops_viewer')).not.toContain('data-testid="btn-cancel-eval-run"');
   });
 
-  it('names the winner, the top score and what the team uses today', () => {
+  it('names the best value as a first look, keeps All numbers closed, and shows Test more tasks only when the full set is larger', () => {
     const teamDefault = { modelId: 'gemini-4-neon', effort: 'medium' as const, displayName: 'Gemini 4 Neon', requestSharePct: 61 };
-    const html = view(makeRun(), { teamDefault });
-    expect(html).toContain('Best value on these tasks');
+    const stopTask = EvalCaseSchema.parse({
+      ...makeCases(1)[0],
+      caseId: 'stop-1',
+      category: 'stop_and_ask',
+      jobType: 'stop_and_ask',
+    });
+    const html = view(makeRun(), {
+      teamDefault,
+      starterKitCaseCount: 25,
+      starterKitCases: [...makeCases(24, 'full'), stopTask, ...makeCases(8, 'quick')],
+    });
+    expect(html).toContain('data-testid="eval-certainty"');
+    expect(html).toContain('First look');
     expect(html).toContain('Gemini 4 Hydrogen at Medium effort');
-    expect(html).toContain('Highest score');
-    expect(html).toContain('Most used in your organization');
-    expect(html).toContain('which your organization used most in the last 30 days');
-    expect(html).not.toMatch(/your team/i);
-    expect(html).toContain('57% less per task');
-    expect(html).toContain('12 tasks × 3 attempts');
+    expect(html).toContain('which you use most');
+    expect(html).toContain('12 tasks × 3 tries');
     expect(html).toContain('Antigravity CLI 1.6.4');
     expect(html).toContain('Finished · $21.40');
-    for (const id of ['eval-tradeoff', 'eval-effort-worth', 'eval-jobs', 'eval-settings']) {
+    for (const id of ['eval-toggles', 'eval-answer', 'eval-tradeoff', 'eval-effort-grid', 'eval-settings', 'eval-settings-toggle']) {
       expect(html).toContain(`data-testid="${id}"`);
     }
-    expect(html).toContain('All settings, ranked');
-    expect(html).toContain('data-beaten="true"');
+    expect(html).not.toContain('data-testid="eval-settings-table"');
+    expect(html).toContain('data-testid="btn-more-tasks"');
+    expect(html).toContain('Test more tasks to be sure');
+    expect(html).not.toContain('data-testid="btn-handoff-routing"');
+    expect(html).toContain('data-testid="eval-pick-gemini-4-hydrogen|medium"');
+    expect(html).toContain('data-testid="eval-pick-gemini-4-neon|high"');
+    expect(html).toContain('data-testid="eval-pick-gemini-4-neon|medium"');
+
+    // When the full set has no more coding tasks than the run, offer adding own tasks instead.
+    const sameSize = view(makeRun(), { starterKitCases: [...makeCases(12, 'full'), stopTask] });
+    expect(sameSize).not.toContain('data-testid="btn-more-tasks"');
+    expect(sameSize).toContain('data-testid="btn-more-tasks-own"');
+    expect(sameSize).toContain('Run with more tasks');
+    // People who cannot start runs never see it either.
+    const viewer = view(makeRun(), { starterKitCases: makeCases(24, 'full') }, 'finops_viewer');
+    expect(viewer).not.toContain('data-testid="btn-more-tasks"');
+    expect(viewer).not.toContain('data-testid="btn-more-tasks-own"');
+  });
+
+  it('offers the routing button from Best value so far on, and hides it from viewers', () => {
+    const bigger: SettingSpec[] = [
+      { modelId: 'gemini-4-hydrogen', effort: 'medium', solves: 20, cost: 0.09, seconds: 70 },
+      { modelId: 'gemini-4-neon', effort: 'high', solves: 22, cost: 0.44, seconds: 250 },
+    ];
+    const run = makeRun({}, bigger, 24, 1);
+    const html = view(run, { starterKitCases: makeCases(30, 'full') });
+    expect(html).toContain('Best value so far');
     expect(html).toContain('data-testid="btn-handoff-routing"');
-    expect(html).toContain('Use Hydrogen when a budget runs low');
-    expect(html).toContain('Effort is not changed.');
-    expect(html).not.toContain('fallback model');
-    expect(html).toContain('Attempts solved');
-    expect(html).not.toContain('Tasks solved');
-    expect(html).toContain('another setting is as good or better on both score and cost');
+    expect(html).toContain('Use as fallback near spend cap');
+    expect(html).toContain('Switches to Hydrogen when a team nears its cap. Set effort to Medium in the client to match these scores.');
+    expect(html).not.toContain('data-testid="btn-more-tasks"');
+    expect(view(run, { starterKitCases: makeCases(30, 'full') }, 'finops_viewer')).not.toContain('data-testid="btn-handoff-routing"');
   });
 
-  it('uses the fastest good setting for the third card when the team setting was not tested', () => {
+  it('lists up to four settings side by side: best, top score, ruled out, most used, then cheapest', () => {
     const v = buildEvalView(makeRun(), makeCatalogModels(), {
-      modelId: 'gemini-4-carbon',
-      effort: 'high',
-      displayName: 'Gemini 4 Carbon',
-      requestSharePct: 80,
+      modelId: 'gemini-4-neon',
+      effort: 'medium',
+      displayName: 'Gemini 4 Neon',
+      requestSharePct: 61,
     });
-    // Medium is both the best value and the fastest, so the two titles share one card.
-    expect(v.cards.map((c) => c.title)).toEqual(['Best value, fastest with a similar score', 'Highest score']);
-    expect(v.cards[0].highlight).toBe(true);
+    expect(sideBySide(v).map((r) => settingKey(r.setting))).toEqual([
+      'gemini-4-hydrogen|medium',
+      'gemini-4-neon|high',
+      'gemini-4-neon|medium',
+      'gemini-4-hydrogen|low',
+    ]);
   });
 
-  it('says which steps in effort pay off', () => {
-    const html = view(makeRun());
-    const step = (id: string) => html.slice(html.indexOf(`data-testid="eval-step-${id}"`)).slice(0, 1600);
-    expect(step('medium')).toContain('Solves more');
-    expect(step('medium')).toContain('+21 solved');
-    expect(step('high')).toContain('No clear gain');
-    expect(html).toContain('2,000 tasks');
-    expect(html).toContain('$180');
+  it('shows the crash note when attempts crashed', () => {
+    const run = makeRun({}, SPECS.slice(1, 3), 12, 2);
+    run.trials[0] = { ...run.trials[0], status: 'error' };
+    const html = view(run);
+    expect(html).toContain('1 attempt crashed and is not counted.');
+    expect(html).toContain('Hydrogen Medium solved');
   });
 
-  it('draws one line per model from low to high effort, with the winner ringed', () => {
+  it('folds long toggle lists strictly after eight, labels the filter, and recomputes from visible settings', () => {
+    const nine: SettingSpec[] = [
+      ...SPECS,
+      { modelId: 'gemini-4-carbon', effort: 'low', solves: 5, cost: 0.2, seconds: 60 },
+      { modelId: 'gemini-4-carbon', effort: 'medium', solves: 8, cost: 0.35, seconds: 120 },
+      { modelId: 'gemini-4-carbon', effort: 'high', solves: 9, cost: 0.6, seconds: 180 },
+    ];
+    const html = view(makeRun({}, nine, 12, 1));
+    expect(html).toContain('Compare:');
+    expect(html).toContain('data-testid="eval-toggles-more"');
+    expect(html).toContain('+1 more');
+
+    expect(view(makeRun({}, SPECS.slice(0, 2), 12, 1))).not.toContain('data-testid="eval-toggles"');
+
+    const run = makeRun();
+    const hidden = buildEvalView(run, makeCatalogModels(), null, new Set(['gemini-4-hydrogen|medium']));
+    expect(hidden.all).toHaveLength(6);
+    expect(hidden.results).toHaveLength(5);
+    expect(hidden.best && settingKey(hidden.best.setting)).not.toBe('gemini-4-hydrogen|medium');
+  });
+
+  it('prefers non-dominated step-ups over beaten rows, labels roles, and reports shortlist count', () => {
+    const specs: SettingSpec[] = [
+      { modelId: 'gemini-4-hydrogen', effort: 'low', solves: 6, cost: 0.14, seconds: 50 }, // beaten ($0.37)
+      { modelId: 'gemini-4-hydrogen', effort: 'medium', solves: 13, cost: 0.18, seconds: 80 }, // best ($0.22, within 15 pts of top)
+      { modelId: 'gemini-4-hydrogen', effort: 'high', solves: 14, cost: 0.33, seconds: 140 }, // step up ($0.38)
+      { modelId: 'gemini-4-neon', effort: 'low', solves: 8, cost: 0.09, seconds: 40 }, // cheapest ($0.18)
+      { modelId: 'gemini-4-neon', effort: 'high', solves: 15, cost: 1.1, seconds: 300 }, // top ($1.17)
+    ];
+    const run = makeRun({}, specs, 16, 1);
+    const v = buildEvalView(run, makeCatalogModels(), null);
+    const rows = sideBySide(v);
+    expect(rows.map((r) => settingKey(r.setting))).toEqual([
+      'gemini-4-hydrogen|medium',
+      'gemini-4-neon|high',
+      'gemini-4-hydrogen|high',
+      'gemini-4-neon|low',
+    ]);
+    expect(rows.map((r) => sideBySideRole(v, r))).toEqual(['Recommended', 'Top score', 'Middle option', 'Cheapest']);
+    const html = view(run);
+    expect(html).toContain('Showing 4 of 5 settings');
+  });
+
+  it('does not crown a winner below a 20% solve rate and suggests trying stronger models', () => {
+    const specs: SettingSpec[] = [
+      { modelId: 'gemini-4-hydrogen', effort: 'low', solves: 1, cost: 0.1, seconds: 30 },
+      { modelId: 'gemini-4-neon', effort: 'low', solves: 0, cost: 0.1, seconds: 30 },
+    ];
+    const run = makeRun({}, specs, 10, 1);
+    const v = buildEvalView(run, makeCatalogModels(), null);
+    expect(isTooLowToPick(v.best)).toBe(true);
+    expect(sideBySide(v).map((r) => sideBySideRole(v, r))).toEqual([null, null]);
+    expect(effortSeries(v, 'cost').flatMap((s) => s.points).some((p) => p.ring)).toBe(false);
+    const html = view(run, { starterKitCases: makeCases(24, 'full') });
+    expect(html).toContain('Too few solved to pick a winner');
+    expect(html).toContain('data-testid="btn-try-stronger"');
+    expect(html).not.toContain('data-testid="btn-more-tasks"');
+    expect(html).not.toContain('data-best="true"');
+    const answer = html.slice(html.indexOf('data-testid="eval-answer"'), html.indexOf('data-testid="eval-effort-grid"'));
+    expect(answer).not.toContain('text-good');
+    expect(answer).not.toContain('Top score');
+  });
+
+  it('treats tied displayed prices equally and suggests harder tasks when all tie at 100%', () => {
+    const specs: SettingSpec[] = [
+      { modelId: 'gemini-4-hydrogen', effort: 'medium', solves: 12, cost: 0.2057, seconds: 113 },
+      { modelId: 'gemini-4-neon', effort: 'medium', solves: 12, cost: 0.207, seconds: 123 },
+      { modelId: 'gemini-4-carbon', effort: 'medium', solves: 12, cost: 0.59, seconds: 271 },
+    ];
+    const html = view(makeRun({}, specs, 12, 1));
+    expect(html).toContain('Try harder tasks or lower effort');
+    const answer = html.slice(html.indexOf('data-testid="eval-answer"'), html.indexOf('data-testid="eval-tradeoff"'));
+    // Both $0.21 rows get green cost text; $0.59 stays neutral.
+    const greenPrices = answer.match(/text-good[^"]*">\$0\.21</g) ?? [];
+    expect(greenPrices).toHaveLength(2);
+  });
+
+  it('shows exact attempt counts beside uneven percentages and places Crashed right after Solved', () => {
+    const run = makeRun({}, SPECS.slice(1, 3), 12, 1);
+    run.trials[0] = { ...run.trials[0], status: 'error' };
+    const html = view(run);
+    expect(html).toContain('9 of 11');
+    expect(html).toContain('10 of 12');
+    const table = renderApp(createElement(SettingsTable, { view: buildEvalView(run, makeCatalogModels(), null), onOpen: noop, startOpen: true }));
+    expect(table.indexOf('Crashed')).toBeGreaterThan(table.indexOf('Solved'));
+    expect(table.indexOf('Crashed')).toBeLessThan(table.indexOf('Likely range'));
+    expect(table).toContain('Spend on crashed attempts is left out.');
+  });
+
+  it('formats unknown model IDs, infers vendor, and uses distinct oklch shades for 6+ models', () => {
+    expect(formatUnknownModelId('claude-opus-5-6')).toBe('Claude Opus 5.6');
+    expect(formatUnknownModelId('gpt-6-3-astra')).toBe('GPT-6.3 Astra');
+    expect(formatUnknownModelId('vertex_ai/gemini-2-5-pro')).toBe('Gemini 2.5 Pro');
+    const specs: SettingSpec[] = [
+      { modelId: 'm-1', effort: 'medium', solves: 8, cost: 0.1, seconds: 40 },
+      { modelId: 'm-2', effort: 'medium', solves: 8, cost: 0.2, seconds: 40 },
+      { modelId: 'm-3', effort: 'medium', solves: 8, cost: 0.3, seconds: 40 },
+      { modelId: 'm-4', effort: 'medium', solves: 8, cost: 0.4, seconds: 40 },
+      { modelId: 'm-5', effort: 'medium', solves: 8, cost: 0.5, seconds: 40 },
+      { modelId: 'claude-opus-5-6', effort: 'low', solves: 7, cost: 0.6, seconds: 50 },
+      { modelId: 'claude-opus-5-6', effort: 'high', solves: 10, cost: 1.2, seconds: 90 },
+      { modelId: 'm-7', effort: 'medium', solves: 8, cost: 0.7, seconds: 60 },
+    ];
+    const v = buildEvalView(makeRun({}, specs, 12, 1), [], null);
+    expect(v.models.nameOf('claude-opus-5-6')).toBe('Claude Opus 5.6');
+    expect(v.models.shortOf('claude-opus-5-6')).toBe('Opus 5.6');
+    expect(v.models.meta.get('claude-opus-5-6')?.provider).toBe('anthropic');
+    const colors = ['m-1', 'm-2', 'm-3', 'm-4', 'm-5', 'claude-opus-5-6', 'm-7'].map((id) => v.models.colorOf(id));
+    expect(new Set(colors).size).toBe(7);
+    expect(v.models.colorOf('claude-opus-5-6')).toBe('var(--viz-5)');
+    expect(v.models.colorOf('m-7')).toBe('var(--viz-6)');
+    expect(colors.every((c) => !c.includes('heat-3') && !c.includes('viz-1-strong'))).toBe(true);
+    expect(v.models.shadeOf({ modelId: 'claude-opus-5-6', effort: 'high' })).toContain('oklch(from');
+  });
+
+  it('widens the effort grid when five effort columns exist', () => {
+    const catalog: ModelCatalogEntry[] = [
+      ...makeCatalogModels().map((m) =>
+        m.modelId === 'gemini-4-hydrogen' ? { ...m, effortLevels: ['low', 'medium', 'high', 'xhigh'] as ModelCatalogEntry['effortLevels'] } : m,
+      ),
+      {
+        ...makeCatalogModels()[0],
+        modelId: 'claude-opus-5-6',
+        displayName: 'Claude Opus 5.6',
+        provider: 'anthropic',
+        effortLevels: ['low', 'medium', 'high', 'max'] as ModelCatalogEntry['effortLevels'],
+      },
+    ];
+    const run = makeRun(
+      {},
+      [
+        { modelId: 'gemini-4-hydrogen', effort: 'xhigh', solves: 10, cost: 0.25, seconds: 120 },
+        { modelId: 'claude-opus-5-6', effort: 'max', solves: 11, cost: 1.2, seconds: 300 },
+      ],
+      12,
+      1,
+    );
+    const html = renderApp(
+      createElement(ModelEvaluationsView, { initialOverview: makeOverview(run), initialModels: catalog }),
+      'org_admin',
+      '/models/evaluations',
+      '',
+      true,
+    );
+    expect(html).toContain('data-testid="eval-effort-grid" data-span="6"');
+  });
+
+  it('shows all required columns when All numbers is open, and hides Solved on every try for single-try runs', () => {
+    const multi = renderApp(createElement(SettingsTable, { view: buildEvalView(makeRun(), makeCatalogModels(), null), onOpen: noop, startOpen: true }));
+    for (const head of ['Solved', 'Likely range', 'Solved on every try', 'Cost per solved task', 'Typical cost', 'High cost', 'Typical time', 'High time', 'Cached input', 'Thinking', 'Steps']) {
+      expect(multi).toContain(head);
+    }
+    const single = renderApp(createElement(SettingsTable, { view: buildEvalView(makeRun({}, SPECS, 12, 1), makeCatalogModels(), null), onOpen: noop, startOpen: true }));
+    expect(single).not.toContain('Solved on every try');
+  });
+
+  it('draws one line per model from low to high effort, with the best ringed and likely ranges included', () => {
     const v = buildEvalView(makeRun(), makeCatalogModels(), null);
     const series = effortSeries(v, 'cost');
     expect(series.map((s) => s.points.map((p) => p.label))).toEqual([
@@ -555,22 +739,21 @@ describe('Evaluations page', () => {
       ['Low', 'Medium', 'High'],
     ]);
     expect(series.flatMap((s) => s.points).filter((p) => p.ring).map((p) => p.id)).toEqual(['gemini-4-hydrogen|medium']);
+    expect(series.every((s) => s.points.every((p) => Array.isArray(p.range) && p.range.length === 2))).toBe(true);
     expect(effortSeries(v, 'time').find((s) => s.id === 'gemini-4-hydrogen')?.points[0].x).toBe(35_000);
+    expect(effortSeries(v, 'steps').find((s) => s.id === 'gemini-4-hydrogen')?.points[0].x).toBe(14);
     expect(new Set(series.map((s) => s.color)).size).toBe(2);
   });
 
-  it('opens an old run as a small run without effort words', () => {
+  it('opens an old run without effort words and asks for more tasks when too small', () => {
     const html = view(makeOldRun());
-    expect(html).toContain('Not enough results to pick a winner');
-    expect(html).toContain('All three models solved both tasks');
-    expect(html).toContain('Cheapest and fastest');
+    expect(html).toContain('Too few tasks to compare');
+    expect(html).toContain('This run has 2 shared tasks. A first look needs 8.');
     expect(html).toContain('2 of 2');
     expect(html).toContain('$0.053');
     expect(html).toContain('Older run');
-    expect(html).toContain('Run the 12-task comparison');
+    expect(html).toContain('data-testid="btn-more-tasks"');
     expect(html).not.toContain('Best value');
-    expect(html).not.toContain('ranked');
-    expect(html).not.toContain('data-testid="eval-effort-worth"');
     expect(html.replace(/<[^>]*>/g, ' ')).not.toMatch(EFFORT_WORDS);
   });
 
@@ -579,75 +762,64 @@ describe('Evaluations page', () => {
     run.cases = run.cases.map((c) => ({ ...c, hiddenTestCount: 0, executionMode: 'single_shot' as const }));
     const html = view(run);
     expect(html).toContain('data-testid="eval-untested"');
-    expect(html).toContain('Answered, not tested');
-    expect(html).toContain('no tests, so this run cannot say which setting is better');
+    expect(html).toContain('These tasks have no tests, so nobody checked the answers.');
     expect(html).toContain('36 of 36');
     expect(html).toContain('$0.44');
-    for (const gone of ['eval-settings', 'eval-tradeoff', 'eval-effort-worth', 'eval-jobs', 'btn-handoff-routing']) {
+    for (const gone of ['eval-answer', 'eval-settings', 'eval-tradeoff', 'eval-effort-grid', 'btn-handoff-routing']) {
       expect(html).not.toContain(`data-testid="${gone}"`);
     }
     expect(html).not.toMatch(/Best value|Solved|solved/);
     // The same tasks in an older run keep their scores.
-    expect(view({ ...run, harness: 'builtin' })).toContain('Best value on these tasks');
+    expect(view({ ...run, harness: 'builtin' })).toContain('First look');
   });
 
-  it('keeps past prompts out of the score when other tasks have tests', () => {
+  it('keeps past prompts and stop-and-ask tasks out of the solved rate', () => {
     const run = makeRun();
     const plain = buildEvalView(run, makeCatalogModels(), null);
     const prompt = { ...run.cases[0], caseId: 'prompt-1', hiddenTestCount: 0, executionMode: 'single_shot' as const };
-    run.cases = [...run.cases, prompt];
-    run.trials = [...run.trials, makeTrial({ caseId: 'prompt-1', modelId: 'gemini-4-hydrogen', effort: 'low', status: 'passed', costUsd: 9 })];
+    const stop = { ...run.cases[0], caseId: 'stop-1', category: 'stop_and_ask', jobType: 'stop_and_ask' as const };
+    run.cases = [...run.cases, prompt, stop];
+    run.trials = [
+      ...run.trials,
+      makeTrial({ caseId: 'prompt-1', modelId: 'gemini-4-hydrogen', effort: 'low', status: 'passed', costUsd: 9 }),
+      makeTrial({ caseId: 'stop-1', modelId: 'gemini-4-hydrogen', effort: 'medium', status: 'failed', costUsd: 5 }),
+    ];
     const v = buildEvalView(run, makeCatalogModels(), null);
     expect(v.results).toEqual(plain.results);
-    expect(v.headline).toBe(plain.headline);
+    expect(v.answer.headline).toBe(plain.answer.headline);
+    expect(v.codingTasks).toBe(12);
     expect(v.untested).toMatchObject([{ attempts: 1, answered: 1, costPerTaskUsd: 9 }]);
     expect(v.untestedTasks).toBe(1);
-    expect(view(run)).toContain('1 task without tests');
+    expect(view(run)).toContain('data-testid="eval-untested"');
   });
 
-  it('gives a cheapest or fastest label only to the lowest number of the whole run', () => {
-    const specs: SettingSpec[] = [
-      { modelId: 'gemini-4-neon', effort: 'low', solves: 4, cost: 0.3, seconds: 100 },
-      { modelId: 'gemini-4-neon', effort: 'medium', solves: 4, cost: 0.4, seconds: 110 },
-      { modelId: 'gemini-4-neon', effort: 'high', solves: 4, cost: 0.5, seconds: 120 },
-      { modelId: 'gemini-4-hydrogen', effort: 'low', solves: 3, cost: 0.03, seconds: 20 },
-    ];
-    const small = makeRun({}, specs);
-    small.cases = small.cases.slice(0, 4);
-    small.trials = small.trials.filter((t) => small.cases.some((c) => c.caseId === t.caseId) && t.attempt === 1);
-    const v = buildEvalView(small, makeCatalogModels(), null);
-    expect(v.best).toBeNull();
-    expect(v.cards.map((c) => c.title)).toEqual(['', '', '']);
+  it('fades a ruled-out setting in the tradeoff chart and handles all settings ruled out', () => {
+    const run = makeRun({}, SPECS.slice(1, 3), 12, 1);
+    const leak = { leaked_secret: { state: 'failed' as const, evidence: ['src/config.ts: a key'] } };
+    run.trials[0] = { ...run.trials[0], checks: leak };
+    const v = buildEvalView(run, makeCatalogModels(), null);
+    const faded = effortSeries(v, 'cost').flatMap((s) => s.points).find((p) => p.id === 'gemini-4-hydrogen|medium');
+    expect(faded?.faded).toBe(true);
+    expect(faded?.note).toContain('Ruled out');
+
+    const allOut = makeRun({}, SPECS.slice(1, 3), 12, 1);
+    allOut.trials = allOut.trials.map((t) => ({ ...t, checks: leak }));
+    expect(view(allOut)).toContain('Every setting failed a safety check');
+    expect(view(allOut)).toContain('data-testid="btn-see-attempts"');
   });
 
-  it('gives no verdict, no monthly cost and only an early look without a winner', () => {
-    const run = makeRun({ attempts: 1 });
-    run.trials = run.trials.filter((t) => t.attempt === 1);
-    const html = view(run);
-    expect(html).toContain('What more effort changed');
-    expect(html).toContain('do not plan spend with these numbers');
-    expect(html).not.toMatch(/Solves more|Solves less|No clear gain|Worth it|Monthly cost/);
-    expect(html).toContain('Early look by type of work');
-    expect(html).not.toContain('Cheapest setting for each type of work');
+  it('shows the recheck note when saved answers can be tested again', () => {
+    const html = view(makeRun({ canRecheck: true }, SPECS.slice(1, 3), 12, 1));
+    expect(html).toContain('data-testid="eval-recheck"');
+    expect(html).toContain('Test the saved answers again, free');
   });
 
-  it('says when no setting solved every task of a job type', () => {
-    const run = makeRun({}, SPECS.filter((s) => s.solves !== 11));
-    run.trials = run.trials.map((t) => (t.caseId === 'case-0' && t.attempt === 1 ? { ...t, status: 'failed' as const } : t));
-    const html = view(run);
-    const job = html.slice(html.indexOf('data-testid="eval-job-bug_fix"')).slice(0, 1500);
-    expect(html).toContain('Cheapest setting for each type of work');
-    expect(job).toContain('No setting solved all of these. Best so far:');
-    expect(job).toContain('5 of 6 solved');
-    expect(html).not.toContain('attempts per job type');
-  });
-
-  it('counts the tasks of the run in the headline, not only those that finished', () => {
-    const run = makeRun({ statusReason: 'Stopped at the spend limit for this run.' }, SPECS.slice(1, 3));
-    run.trials = run.trials.map((t) =>
-      ['case-0', 'case-1'].includes(t.caseId) ? t : { ...t, status: 'skipped' as const },
-    );
-    expect(buildEvalView(run, makeCatalogModels(), null).headline).toBe('Both settings solved the 2 tasks that finished, of 12');
+  it('offers to compare when only one setting ran, with a full-width effort grid', () => {
+    const html = view(makeRun({}, SPECS.slice(1, 2), 12, 1));
+    expect(html).toContain('data-testid="btn-compare"');
+    expect(html).not.toContain('data-testid="eval-toggles"');
+    expect(html).not.toContain('data-testid="eval-tradeoff"');
+    expect(html).toContain('data-testid="eval-effort-grid" data-span="12"');
   });
 
   it('explains a run whose test runner is gone and offers to continue it', () => {
@@ -693,7 +865,6 @@ describe('Evaluations page', () => {
     expect(html).toContain('Stopped at the $25 spend cap');
     expect(html).toContain('72 attempts did not run');
     expect(html).toContain('data-testid="eval-answer"');
-    expect(html).toContain('72 attempts ended without a result');
   });
 
   it('gives the reason when a run did not start, with a way to try again', () => {
@@ -718,164 +889,19 @@ describe('Evaluations page', () => {
     expect(runPhase({ ...run, status: 'running' })).toBe('running');
   });
 
-  it('writes money, time and tokens the way people read them', () => {
+  it('writes money, time, tokens and steps the way people read them', () => {
     expect([0, 0.0004, 0.053, 0.09, 0.44, 82.1].map(usd)).toEqual(['$0.00', '<$0.001', '$0.053', '$0.09', '$0.44', '$82.10']);
     expect([400, 45_000, 60_000, 70_400, 3_900_000].map(duration)).toEqual(['<1s', '45s', '1m 00s', '1m 10s', '1h 05m']);
+    expect([30_000, 120_000, 3_600_000].map(durationTick)).toEqual(['30s', '2m', '1h']);
+    expect(timeTicks([30_000, 180_000], false).length).toBeGreaterThanOrEqual(2);
+    expect(timeTicks([10_000, 300_000], true).length).toBeGreaterThanOrEqual(3);
     expect([0, 840, 9_100, 92_000, 1_200_000].map(tokens)).toEqual(['0', '840', '9.1K', '92K', '1.2M']);
+    expect([0, 4.25, 14.4, Number.NaN].map(steps)).toEqual(['0', '4.3', '14', '—']);
+    expect(stepTicks([8.9, 9.2, 9.8])).toEqual([8.5, 9, 9.5, 10]);
   });
 });
 
-describe('Evaluation launcher', () => {
-  it('lists the tasks with their job type and never shows hidden tests', () => {
-    const html = launcher();
-    expect(html).toContain('data-testid="eval-launcher-step-1"');
-    expect(html).toContain('Task number 1');
-    expect(html).toContain('Fix a bug');
-    expect(html).toContain('1 hidden test file');
-    expect(html).toContain('12 tasks chosen');
-  });
-
-  it('offers usage and redacted prompts as a source, and asks for a reason before showing prompts', () => {
-    const candidate = EvalLogCandidateSchema.parse({
-      candidateId: 'cand-1',
-      source: 'logs_soc',
-      eventTs: '2026-12-27T09:00:00Z',
-      servedModel: 'gemini-4-carbon',
-      suggestedTitle: 'Fix currency rounding',
-    });
-    const html = launcher({ initialSourceMode: 'logs', initialLogSource: 'logs_soc', initialLogCandidates: [candidate] });
-    expect(html).toContain('Past prompts have no tests. You can compare cost and time, not quality.');
-    expect(html).toContain('data-testid="eval-soc-access-reason"');
-    expect(html).toContain('data-testid="eval-log-candidate-cand-1"');
-    const usageOnly = launcher({ initialSourceMode: 'logs' }, { socReplayAvailable: false });
-    expect(usageOnly).not.toContain('data-testid="eval-submode-soc"');
-  });
-
-  it('starts with Low, Medium and High on and XHigh off, and counts the attempts', () => {
-    const html = launcher({ initialStep: 2, initialEfforts: { 'gemini-4-neon': ['low', 'medium', 'high'] } });
-    const pressed = (level: string) =>
-      new RegExp(`aria-pressed="(true|false)" data-testid="eval-effort-gemini-4-neon-${level}"`).exec(html)?.[1];
-    expect(['low', 'medium', 'high', 'xhigh'].map(pressed)).toEqual(['true', 'true', 'true', 'false']);
-    expect(html).toContain('108 attempts');
-    expect(html).toContain('12 tasks × 3 settings × 3 attempts');
-    expect(html).toContain('Big enough to name a winner');
-    expect(usualEfforts(makeCatalogModels().find((m) => m.modelId === 'gemini-4-neon')!)).toEqual(['low', 'medium', 'high']);
-    expect(usualEfforts({ ...makeCatalogModels()[0], effortLevels: ['high'] })).toEqual(['high']);
-    expect(usualEfforts({ ...makeCatalogModels()[0], modelId: 'text-embedding-9' })).toEqual(['default']);
-  });
-
-  it('shows only the hard cap when there is no past price', () => {
-    const html = launcher({ initialStep: 2 });
-    expect(html).toContain('No past price for these settings yet');
-    expect(html).toContain('Costs at most');
-    expect(html).toContain('One attempt may spend up to $1.50');
-    expect(html).not.toContain('Likely cost');
-  });
-
-  it('estimates from past prices and warns when the cap is too low', () => {
-    const html = launcher(
-      { initialStep: 2, initialEfforts: { 'gemini-4-neon': ['medium', 'high'] } },
-      {
-        costHistory: [
-          { modelId: 'gemini-4-neon', effort: 'medium', avgCostUsd: 0.2, attempts: 36 },
-          { modelId: 'gemini-4-neon', effort: 'high', avgCostUsd: 0.4, attempts: 36 },
-        ],
-      },
-    );
-    expect(html).toContain('About $21.60');
-    expect(html).toContain('This cap will probably stop the run early.');
-    expect(html).toContain('Use $24');
-  });
-
-  it('says when a run is too small to name a winner', () => {
-    expect(launcher({ initialStep: 2, initialAttempts: '1' })).toContain('Three attempts per task would be enough.');
-    expect(launcher({ initialStep: 2 }, { starterKitCases: makeCases(3) })).toContain('Use at least 8 tasks and 24 attempts per setting.');
-    expect(runSize(12, 6, 3)).toEqual({ total: 216, perSetting: 36, canRank: true, attemptsNeeded: 2 });
-    expect(runSize(12, 1, 3).canRank).toBe(false);
-    expect(runSize(7, 6, 5).canRank).toBe(false);
-  });
-
-  it('keeps the start button off without a test runner', () => {
-    const html = launcher({ initialStep: 2 }, { runnerConfigured: false });
-    expect(html).toContain('The test runner is not set up');
-    expect(html).toMatch(/<button[^>]*data-testid="btn-launch-eval-run"[^>]*disabled/);
-    expect(launcher({ initialStep: 2 })).not.toMatch(/<button[^>]*data-testid="btn-launch-eval-run"[^>]*disabled/);
-  });
-
-  it('never calls a run of past prompts big enough', () => {
-    const prompts = makeCases().map((c) => ({ ...c, hiddenTestCount: 0, executionMode: 'single_shot' as const }));
-    const html = launcher({ initialStep: 2 }, { starterKitCases: prompts });
-    expect(html).toContain('data-can-rank="false"');
-    expect(html).toContain('Past prompts have no tests. You can compare cost and time, not quality.');
-    expect(launcher({}, { starterKitCases: prompts })).toContain('Not tested');
-    expect(launcher()).not.toContain('Not tested');
-    expect(runSize(12, 2, 3, 4)).toEqual({ total: 72, perSetting: 12, canRank: false, attemptsNeeded: null });
-    expect(untestedNote([...makeCases(8), prompts[0]])).toBe(
-      '1 of 9 tasks have no tests. They show cost and time, and do not count toward a winner.',
-    );
-    expect(untestedNote(makeCases(2))).toBeNull();
-  });
-
-  it('calls a partial price a lower limit and warns about the cap', () => {
-    const priced = (attempts: number) =>
-      launcher(
-        { initialStep: 2, initialEfforts: { 'gemini-4-neon': ['low', 'medium', 'high'] } },
-        { costHistory: [{ modelId: 'gemini-4-neon', effort: 'low', avgCostUsd: 0.04, attempts }] },
-      );
-    expect(priced(12)).toContain('At least $1.44');
-    expect(priced(12)).toContain('2 of 3 settings have no past price yet');
-    expect(priced(12)).toContain('The cap may stop this run before there is a winner.');
-    // One past attempt is not a price.
-    expect(priced(1)).toContain('No past price for these settings yet');
-    expect(priced(1)).toContain('data-testid="eval-cap-unknown"');
-  });
-
-  it('tells what the drafting model gets, and hides raw error codes', () => {
-    const candidate = EvalLogCandidateSchema.parse({
-      candidateId: 'cand-2',
-      source: 'logs_telemetry',
-      eventTs: '2026-12-27T09:00:00Z',
-      servedModel: 'gemini-4-carbon',
-      suggestedTitle: 'Python session, 4 turns',
-      errorCode: 'HTTP_429',
-    });
-    const html = launcher({ initialSourceMode: 'logs', initialLogCandidates: [candidate] });
-    expect(html).toMatch(/error codes and the short\s+repository name\. Never what a developer wrote\./);
-    expect(html).toContain('Had errors');
-    expect(html).not.toContain('HTTP_429');
-    expect(draftGoal({ ...candidate, repoSlug: 'acme/secret-billing', programmingLanguage: 'python' })).toBe(
-      'Create a realistic self-contained python coding task like a ide session.',
-    );
-  });
-
-  it('finds the saved copy of the same tasks instead of saving another', () => {
-    const cases = makeCases(3);
-    const suite = { ...makeRun().suite, name: 'Starter tasks', cases: cases.map((c) => ({ ...c, caseId: `copy-${c.caseId}` })).reverse() };
-    expect(findSameSuite([suite], 'Starter tasks', cases)?.suiteId).toBe('suite-1');
-    expect(findSameSuite([suite], 'Other name', cases)).toBeNull();
-    expect(findSameSuite([suite], 'Starter tasks', cases.slice(1))).toBeNull();
-    expect(findSameSuite([suite], 'Starter tasks', [{ ...cases[0], promptText: 'Changed' }, cases[1], cases[2]])).toBeNull();
-    expect(launcher()).not.toContain('Coding tasks');
-  });
-
-  it('prices only settings that ran before', () => {
-    const settings = [
-      { modelId: 'a', effort: 'low' as const },
-      { modelId: 'a', effort: 'high' as const },
-    ];
-    const history = [{ modelId: 'a', effort: 'low' as const, avgCostUsd: 0.05, attempts: 4 }];
-    expect(estimateRun(settings, 10, 2, history)).toEqual({ usd: 1, priced: 1, unpriced: 1 });
-  });
-
-  it('names the task whose hidden tests the server must copy, and nothing else', () => {
-    const [starter] = makeCases(1);
-    const sent = toCaseInput(toDraft(starter), 4);
-    expect(sent).toMatchObject({ caseId: 'case-0', hiddenTestCount: 1, sortOrder: 4 });
-    expect(sent).not.toHaveProperty('hiddenTests');
-    expect(sent).not.toHaveProperty('localId');
-    expect(toCaseInput(toDraft({ ...starter, hiddenTestCount: 0 }), 0)).not.toHaveProperty('caseId');
-  });
-});
+// Launcher tests live in `evalLauncher.test.tsx`.
 
 describe('Comparing two attempts', () => {
   const run = makeRun();
@@ -894,15 +920,15 @@ describe('Comparing two attempts', () => {
 
   it('starts on a task where the two settings differ', () => {
     const pair = startingPair(v, run, { setting: { modelId: 'gemini-4-hydrogen', effort: 'low' } });
-    expect(pair).toEqual({ caseId: 'case-3', left: 'gemini-4-hydrogen|low', right: 'gemini-4-hydrogen|medium', attempt: '1' });
+    expect(pair).toEqual({ caseId: 'case-full-3', left: 'gemini-4-hydrogen|low', right: 'gemini-4-hydrogen|medium', attempt: '1' });
   });
 
-  it('shows both code changes, the hidden tests that failed and the explain button', () => {
+  it('shows both code changes, what it missed and the explain button', () => {
     const html = drawer({ setting: { modelId: 'gemini-4-hydrogen', effort: 'low' } });
     expect(html).toContain('written by gemini-4-hydrogen low');
     expect(html).toContain('written by gemini-4-hydrogen medium');
-    expect(html).toContain('Hidden tests that failed');
-    expect(html).toContain('test_keeps_order');
+    expect(html).toContain('What it missed');
+    expect(html).toContain('Keeps order');
     expect(html).toContain('2 of 4');
     expect(html).toContain('data-testid="btn-explain-left"');
     expect(html).toContain('Uses one paid model call.');
@@ -971,6 +997,9 @@ describe('Evaluations: API client, routes and handoffs', () => {
     await getEvalLogCandidates({ source: 'logs_soc', onlyErrors: true }, { accessReason: 'Compare models' });
     expect(calls[3].url).toContain('highErrorOnly=true');
     expect((calls[3].init?.headers as Record<string, string>)['X-AGY-Access-Reason']).toBe('Compare models');
+
+    await recheckEvalRun('run-1');
+    expect(calls[4]).toMatchObject({ url: '/api/v1/evals/runs/run-1/recheck', init: { method: 'POST' } });
   });
 
   it('finds the saved run when the runner did not start', async () => {

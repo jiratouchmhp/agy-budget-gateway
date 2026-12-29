@@ -90,6 +90,8 @@
   --viz-2: #00b8db;
   --viz-3: #a684ff;
   --viz-4: #00786f;
+  --viz-5: #c92a7c;
+  --viz-6: #a16207;
   --viz-0: #cad5e2;
   --viz-1-strong: #193cb8;
   --heat-1: #dbeafe;
@@ -204,6 +206,8 @@ html.dark {
   --viz-2: #53eafd;
   --viz-3: #c4b4ff;
   --viz-4: #00bba7;
+  --viz-5: #f472b6;
+  --viz-6: #eab308;
   --viz-0: #5b6472;
   --viz-1-strong: #a9cfff;
   --heat-1: rgb(59 130 246 / 0.2);
@@ -279,6 +283,8 @@ html.dark {
   --color-viz-2: var(--viz-2);
   --color-viz-3: var(--viz-3);
   --color-viz-4: var(--viz-4);
+  --color-viz-5: var(--viz-5);
+  --color-viz-6: var(--viz-6);
   --color-good: var(--good);
   --color-good-fill: var(--good-fill);
   --color-good-soft: var(--good-soft);
