@@ -182,6 +182,16 @@ test('counts the cost of an answer that was blocked after the model wrote it', a
   assert.equal(proxy.report().missingUsage, 1);
 });
 
+test('counts a blocked answer when only the body says so', async (t) => {
+  const { proxy, send } = await setup(t, (_req, res) => {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end('{"error":{"message":"MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.","code":"400"}}');
+  });
+  await send(CALL);
+  assert.ok(proxy.spentUsd() > 0);
+  assert.equal(proxy.report().blocked, true);
+});
+
 test('notices a cheaper model and a budget block', async (t) => {
   const plan = [
     { 'x-agy-budget-action': 'downgraded', 'x-agy-requested-model': 'gemini-4-neon', 'x-agy-served-model': 'gemini-4-carbon' },

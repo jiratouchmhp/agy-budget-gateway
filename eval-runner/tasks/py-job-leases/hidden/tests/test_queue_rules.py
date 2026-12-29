@@ -163,7 +163,9 @@ class WorkerTests(Base):
 
         self.assertEqual(Worker(self.queue, {"slow": slow}, "w1").run_once(), "lost")
         job = self.queue.get(job_id)
-        self.assertEqual((job.state, job.worker, job.result, job.error), (LEASED, "w2", None, None))
+        self.assertEqual((job.state, job.worker, job.result), (LEASED, "w2", None))
+        # The document does not say if the lost attempt leaves its error on the job.
+        self.assertIn(job.error, (None, "lease expired"))
         self.queue.complete(job_id, taken[0][1], "second result")
         self.assertEqual(self.queue.get(job_id).result, "second result")
 
@@ -176,7 +178,9 @@ class WorkerTests(Base):
             raise ValueError("late error")
 
         self.assertEqual(Worker(self.queue, {"slow": slow}, "w1").run_once(), "lost")
-        self.assertEqual((self.queue.get(job_id).state, self.queue.get(job_id).error), (LEASED, None))
+        job = self.queue.get(job_id)
+        self.assertEqual(job.state, LEASED)
+        self.assertIn(job.error, (None, "lease expired"))
 
     def test_expired_lease_without_new_holder_is_lost(self):
         job_id = self.queue.enqueue("slow").id

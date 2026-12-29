@@ -223,10 +223,15 @@ jobs:
       - name: Build version 1.2.2 for the update-in-place test
         shell: bash
         env:
-          PREVIOUS_COMMIT: 04e0cf08bacd1f2f564b04d35e4118b13f455cd4
+          # The last commit with 1.2.2. This code lives in two repositories with separate histories.
+          PREVIOUS_COMMITS: 3fe47a383f259d07d2803e6070dffa02fb443229 04e0cf08bacd1f2f564b04d35e4118b13f455cd4
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "${PREVIOUS_COMMIT}"
+          found=""
+          for commit in ${PREVIOUS_COMMITS}; do
+            if git fetch --no-tags --depth=1 origin "${commit}"; then found="${commit}"; break; fi
+          done
+          [ -n "${found}" ] || { echo "Version 1.2.2 was not found in this repository."; exit 1; }
           git worktree add --detach "${RUNNER_TEMP}/previous" FETCH_HEAD
           node "${RUNNER_TEMP}/previous/client/agy-connect-vscode/scripts/build_vsix.mjs" --out "${RUNNER_TEMP}/previous.vsix"
 

@@ -185,7 +185,7 @@ export function createModelProxy({
     call.estimate = () => ({
       inputTokens: Math.ceil(body.length / 4),
       cachedTokens: 0,
-      outputTokens: Math.max(Math.ceil(sentBytes / 4), ended ? 0 : ASSUMED_OUTPUT_TOKENS),
+      outputTokens: Math.max(Math.ceil(sentBytes / 4), ended && !answerBlocked ? 0 : ASSUMED_OUTPUT_TOKENS),
       thinkingTokens: 0,
     });
 
@@ -196,6 +196,8 @@ export function createModelProxy({
       if (!model) return;
       const seen = call.reader?.seen;
       const usage = seen?.usage ?? null;
+      // Some Gateway routes name the block only in the body.
+      if (/MODEL_ARMOR_RESPONSE_BLOCKED/.test(seen?.error ?? '')) answerBlocked = true;
       if (usage) {
         settled = addRequest(settled, usage, rates);
         dearestCallUsd = Math.max(dearestCallUsd, priceOf(usage));

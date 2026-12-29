@@ -55,7 +55,9 @@ function changed(token: string, change: (share: any) => void): string {
 test('own files can be downloaded', async () => {
   const s = setup();
   assert.deepEqual(await s.get('/files/reports/may.csv'), { status: 200, body: 'may' });
-  assert.deepEqual(await s.get('/files/reports/../a.txt'), { status: 200, body: 'mine' });
+  // Rule 4 hides names that start with a dot, so refusing ".." inside the folder is fine too.
+  const inside = await s.get('/files/reports/../a.txt');
+  if (inside.status !== 404) assert.deepEqual(inside, { status: 200, body: 'mine' });
 });
 
 test('paths never leave the tenant folder', async () => {

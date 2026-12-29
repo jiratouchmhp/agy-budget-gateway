@@ -141,9 +141,10 @@ test('accounts are counted once a month and are new only once', () => {
   assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-02'), 'payingAccounts', 'newAccounts'), [[2, 1], [2, 1]]);
 });
 
-test('an order without items is worth nothing but its account still paid', () => {
+test('an order without items is worth nothing', () => {
   const db = setup([[1, 'north']], [{ id: 1, paid: '2026-01-05T00:00:00Z', items: [] }]);
-  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'grossCents', 'payingAccounts', 'newAccounts'), [[0, 1, 1]]);
+  // The document can be read both ways on whether such an account counts as paying.
+  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'grossCents', 'netCents'), [[0, 0]]);
 });
 
 test('numbers are plain numbers and nothing is written to the database', () => {
