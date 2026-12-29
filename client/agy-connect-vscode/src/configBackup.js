@@ -1136,6 +1136,57 @@ function isConfigManagedForActiveProxy({ homeDir = os.homedir(), port, localSecr
   return gwInfo.url === `http://127.0.0.1:${port}` && gwInfo.localSecret === expectedSecret;
 }
 
+function getRoutingStatePath(paths) {
+  return path.join(paths.antigravityConfigDir, 'vscode-routing.json');
+}
+
+function writeRoutingState(paths, patch) {
+  const previous = parseJsonObjectOrNull(readFileOrNull(getRoutingStatePath(paths))) || {};
+  const next = { ...previous, ...patch };
+  writeFileAtomic(getRoutingStatePath(paths), `${JSON.stringify(next)}\n`, 0o600, 0o700);
+}
+
+function recordRoutingChange(paths) {
+  const previous = parseJsonObjectOrNull(readFileOrNull(getRoutingStatePath(paths)));
+  const previousAt = previous && typeof previous.changedAt === 'number' ? previous.changedAt : 0;
+  writeRoutingState(paths, { changedAt: Math.max(Date.now(), previousAt + 1) });
+}
+
+function routingSettingsCanonical(cfg) {
+  return stableJsonStringify({ gateway: cfg.gateway ?? null, models: cfg.models ?? null });
+}
+
+/**
+ * Reads when the managed `gateway`/`models` settings last changed and which device they belong to.
+ * Antigravity reads those settings once, when its server starts, so every window compares this time
+ * with what its own server loaded. Returns `null` when the user's own settings are in place.
+ * @param {{ homeDir?: string }} [options={}]
+ * @returns {{ changedAt: number, deviceId: string } | null}
+ */
+function readRoutingState({ homeDir = os.homedir() } = {}) {
+  const paths = getBackupPaths(homeDir);
+  const manifest = parseJsonObjectOrNull(readFileOrNull(paths.manifestPath));
+  if (!manifest) return null;
+  const state = parseJsonObjectOrNull(readFileOrNull(getRoutingStatePath(paths))) || {};
+  return {
+    // Versions before 1.2.3 left only the manifest.
+    changedAt:
+      typeof state.changedAt === 'number' ? state.changedAt : Date.parse(manifest.backedUpAt) || 0,
+    deviceId: typeof state.deviceId === 'string' ? state.deviceId : '',
+  };
+}
+
+/**
+ * Tells the other windows which signed-in device the shared proxy should run for.
+ * @param {{ homeDir?: string, deviceId: string }} options
+ */
+function recordRoutingDevice({ homeDir = os.homedir(), deviceId }) {
+  const current = readRoutingState({ homeDir });
+  if (current && deviceId && current.deviceId !== deviceId) {
+    writeRoutingState(getBackupPaths(homeDir), { changedAt: current.changedAt, deviceId });
+  }
+}
+
 /**
  * Updates `models` (`models.list`, `defaultModelId`, `tiers`) in `~/.gemini/config/config.json`
  * from a broker `allowedModels` array WITHOUT disturbing the original backup manifest
@@ -1149,6 +1200,14 @@ function isConfigManagedForActiveProxy({ homeDir = os.homedir(), port, localSecr
  */
 function syncAllowedModelsConfig({ homeDir = os.homedir(), allowedModels }) {
   const paths = getBackupPaths(homeDir);
+  if (!isManagedByExtension({ homeDir })) {
+    return {
+      updated: false,
+      unchanged: false,
+      reason: 'not_managed',
+      configPath: paths.configPath,
+    };
+  }
   const currentBytes = readFileOrNull(paths.configPath);
   const existingCfg = parseJsonObjectOrNull(currentBytes);
   if (existingCfg === null) {
@@ -1186,6 +1245,9 @@ function syncAllowedModelsConfig({ homeDir = os.homedir(), allowedModels }) {
   existingCfg.models = nextModels;
   const encodedCfg = Buffer.from(`${JSON.stringify(existingCfg, null, 2)}\n`, 'utf8');
   writeFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
+  if (readFileOrNull(paths.manifestPath) !== null) {
+    recordRoutingChange(paths);
+  }
 
   return {
     updated: true,
@@ -1266,6 +1328,7 @@ function applyGatewayConfig({
   // Merge `gateway` + `models` into existing config.json while preserving all unrelated user keys.
   const currentBytes = readFileOrNull(paths.configPath);
   const existingCfg = parseJsonObjectOrNull(currentBytes) || {};
+  const routingBefore = routingSettingsCanonical(existingCfg);
 
   const localBaseUrl = `http://127.0.0.1:${port}`;
   existingCfg.gateway = {
@@ -1351,6 +1414,11 @@ function applyGatewayConfig({
   };
   writeFileAtomic(paths.goMetadataPath, `${JSON.stringify(goMetadata, null, 2)}\n`, 0o600, 0o700);
 
+  const routingChanged = routingBefore !== routingSettingsCanonical(existingCfg);
+  if (routingChanged) {
+    recordRoutingChange(paths);
+  }
+
   return {
     configPath: paths.configPath,
     gatewayEnvPath: paths.gatewayEnvPath,
@@ -1360,6 +1428,7 @@ function applyGatewayConfig({
     originalConfigBackup: paths.originalConfigBackup,
     manifest,
     createdBackup,
+    routingChanged,
   };
 }
 
@@ -1495,6 +1564,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     paths.goMetadataPath,
     paths.originalConfigBackup,
     paths.originalGatewayEnvBackup,
+    getRoutingStatePath(paths),
   ]) {
     try {
       fs.unlinkSync(p);
@@ -1546,6 +1616,8 @@ module.exports = {
   readConfiguredLocalSecret,
   isManagedByExtension,
   isConfigManagedForActiveProxy,
+  readRoutingState,
+  recordRoutingDevice,
   syncAllowedModelsConfig,
   applyGatewayConfig,
   revertGatewayConfig,

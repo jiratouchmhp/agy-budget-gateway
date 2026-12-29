@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -469,7 +469,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.2.2',
+            '1.2.3',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -819,7 +819,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.2.2');
+      assert.equal(result.version, '1.2.3');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -909,7 +909,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.2.2"'));
+      assert.ok(inspected.manifest.includes('Version="1.2.3"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -918,7 +918,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.2.2');
+      assert.equal(inspected.pkg.version, '1.2.3');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -5560,15 +5560,15 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       assert.equal(storedCreds.deviceId, 'dev-native-01');
       assert.equal(storedCreds.refreshToken, 'rt_native_flow_secret_1');
       assert.equal('accessToken' in storedCreds, false);
-      assert.equal(statusBar.text, '$(shield) Antigravity: Connected');
+      // The standalone IDE read its settings before this sign-in, so it still has to reload
+      assert.equal(statusBar.text, '$(sync) Antigravity: Restart to load gateway models');
       assert.ok(executedCommands.includes('workbench.view.extension.agyConnect'));
       assert.ok(envCollectionMap.has('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'));
       assert.equal(fs.existsSync(configBackup.getBackupPaths(homeDir).configPath), true);
       assert.equal(fs.existsSync(configBackup.getBackupPaths(homeDir).gatewayEnvPath), true);
-      assert.ok(fakeWebviewView.webview.html.includes("You're connected"));
-      assert.ok(fakeWebviewView.webview.html.includes(`127.0.0.1:${freePort}`));
-      assert.ok(fakeWebviewView.webview.html.includes('data-action="openTestTerminal"'));
-      assert.ok(fakeWebviewView.webview.html.includes('data-action="copyTestCommand"'));
+      assert.equal(fakeWebviewView.webview.html.includes("You're connected"), false);
+      assert.ok(fakeWebviewView.webview.html.includes('Restart to load gateway models'));
+      assert.ok(fakeWebviewView.webview.html.includes('data-action="restartAntigravity"'));
 
       // Exercise openPortalInBrowser while connected -> personal usage analytics on /me
       const portalUrl = await ext.openPortalInBrowser(mockContext, {
@@ -5896,7 +5896,12 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     autoRestartAntigravity = true,
     enableOtlpTelemetry = true,
     hasAntigravityExtension = true,
-    hasRestartCommand = true,
+    // Published Antigravity versions do not have antigravity.restartServer
+    hasRestartCommand = false,
+    antigravityStarted = true,
+    debugSession = null,
+    onPrompt = null,
+    onCommand = null,
     selfInstalledInitially = true,
     uriScheme = 'vscode',
     appName = 'Visual Studio Code',
@@ -5910,6 +5915,16 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     const executedCommands = [];
     const infoMessages = [];
     const errorMessages = [];
+    const outputLines = [];
+    const antigravity = {
+      id: 'google.google-antigravity',
+      // 'starting': it has registered its commands, but its server is not up yet
+      get isActive() {
+        return antigravityStarted === true;
+      },
+      packageJSON: { contributes: { commands: [{ command: 'antigravity.reconnect' }] } },
+    };
+    let webviewProvider = null;
     const extChangeListeners = [];
     let selfInstalled = selfInstalledInitially;
     const statusBar = {
@@ -5950,7 +5965,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
             return selfInstalled ? { id, isActive: true } : undefined;
           }
           if (id === 'google.google-antigravity') {
-            return hasAntigravityExtension ? { id, isActive: true } : undefined;
+            return hasAntigravityExtension ? antigravity : undefined;
           }
           return undefined;
         },
@@ -5964,13 +5979,21 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
           };
         },
       },
+      debug: { activeDebugSession: debugSession },
       window: {
+        createOutputChannel: () => ({
+          appendLine: (line) => outputLines.push(line),
+          dispose() {},
+        }),
         createStatusBarItem: () => statusBar,
         registerUriHandler: () => ({ dispose() {} }),
-        registerWebviewViewProvider: () => ({ dispose() {} }),
+        registerWebviewViewProvider: (_id, provider) => {
+          webviewProvider = provider;
+          return { dispose() {} };
+        },
         showInformationMessage: async (msg, ...rest) => {
           infoMessages.push({ msg, rest });
-          return undefined;
+          return onPrompt ? onPrompt(msg, rest) : undefined;
         },
         showWarningMessage: async () => undefined,
         showErrorMessage: async (msg) => {
@@ -5985,9 +6008,14 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
           registeredCommands.set(id, cb);
           return { dispose() {} };
         },
-        getCommands: async () => (hasRestartCommand ? ['antigravity.restartServer'] : []),
+        getCommands: async () => [
+          'workbench.action.restartExtensionHost',
+          ...(antigravityStarted ? ['antigravity.reconnect'] : []),
+          ...(hasRestartCommand ? ['antigravity.restartServer'] : []),
+        ],
         executeCommand: async (id, ...args) => {
           executedCommands.push({ id, args });
+          return onCommand ? onCommand(id) : undefined;
         },
       },
       env: {
@@ -6045,7 +6073,25 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       executedCommands,
       infoMessages,
       errorMessages,
+      outputLines,
       statusBar,
+      count: (id) => executedCommands.filter((c) => c.id === id).length,
+      /** Restart prompts the user has seen so far. */
+      prompts: () =>
+        infoMessages.filter((m) =>
+          ['Restart Extensions', 'Restart Antigravity', 'Reload Window'].includes(m.rest[0]),
+        ),
+      renderView() {
+        const view = {
+          webview: { options: null, html: '', onDidReceiveMessage: () => {} },
+          onDidDispose: () => {},
+        };
+        webviewProvider.resolveWebviewView(view);
+        return view.webview.html;
+      },
+      installAntigravity() {
+        hasAntigravityExtension = true;
+      },
       setSelfInstalled(val) {
         selfInstalled = Boolean(val);
       },
@@ -6072,18 +6118,31 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     modelIds = ['gemini-4-hydrogen', 'claude-sonnet-4-5'],
     deviceId = 'dev-vsx-route-1',
     jwkThumbprint = null,
+    detectTokenReuse = false,
+    tokenTtlSec = 900,
   } = {}) {
+    // Tests may change these while the stub runs
+    const options = { modelIds, tokenTtlSec, tokenExtra: {}, beforeToken: null };
+    const usedRefreshTokens = new Set();
     let tokenHits = 0;
     let modelsHits = 0;
     const stub = http.createServer((req, res) => {
       const reqUrl = new URL(req.url, `http://${req.headers.host}`);
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
-      req.on('end', () => {
+      req.on('end', async () => {
         if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
           tokenHits += 1;
+          if (options.beforeToken) await options.beforeToken();
+          const { refreshToken } = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          if (detectTokenReuse && usedRefreshTokens.has(refreshToken)) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'TOKEN_REUSE_DETECTED', error: 'Token was already used' }));
+            return;
+          }
+          usedRefreshTokens.add(refreshToken);
           const accessToken = makeStubBrokerAccessToken(
-            Math.floor(Date.now() / 1000) + 900,
+            Math.floor(Date.now() / 1000) + options.tokenTtlSec,
             `vsx-${tokenHits}`,
           );
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -6092,8 +6151,9 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
               deviceId,
               accessToken,
               refreshToken: `rt_vsx_rot_${tokenHits}`,
-              expiresIn: 900,
+              expiresIn: options.tokenTtlSec,
               gatewayUrl: `http://127.0.0.1:${port}`,
+              ...options.tokenExtra,
             }),
           );
           return;
@@ -6124,7 +6184,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
           res.end(
             JSON.stringify({
               object: 'list',
-              data: modelIds.map((id) => ({ id, object: 'model' })),
+              data: options.modelIds.map((id) => ({ id, object: 'model' })),
             }),
           );
           return;
@@ -6137,6 +6197,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     const port = stub.address().port;
     return {
       port,
+      options,
       baseUrl: `http://127.0.0.1:${port}`,
       brokerUrl: `http://127.0.0.1:${port}/api/v1/broker`,
       getModelsHits: () => modelsHits,
@@ -6338,6 +6399,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       const h1 = loadRoutingExtensionInstance({
         localPort: freePort1,
         autoRestartAntigravity: true,
+        hasRestartCommand: true,
         sharedSecretMap: sharedSecrets,
         sharedGlobalStateMap: sharedGlobal,
       });
@@ -6436,6 +6498,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       const h1Reconnect = loadRoutingExtensionInstance({
         localPort: freePort1,
         autoRestartAntigravity: true,
+        hasRestartCommand: true,
         sharedSecretMap: sharedSecrets,
         sharedGlobalStateMap: sharedGlobal,
       });
@@ -6486,6 +6549,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       const hFresh = loadRoutingExtensionInstance({
         localPort: freePort2,
         autoRestartAntigravity: false,
+        hasRestartCommand: true,
       });
       await hFresh.ext.activate(hFresh.mockContext, {
         homeDir: homeFresh,
@@ -7402,6 +7466,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         routing: {
           status: 'reload_needed',
           reloadRecommended: true,
+          restartedVia: 'reloadWindow',
           targetLabel: 'Antigravity IDE',
           modelCount: 3,
           latencyMs: 95,
@@ -7411,9 +7476,10 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     assertStrictNonceCsp(reloadHtml, reloadNonce);
     assert.ok(reloadHtml.includes('aria-label="Gateway routing action required"'));
     assert.ok(reloadHtml.includes('Antigravity IDE'));
-    assert.ok(reloadHtml.includes('Reload window to activate Gateway routing'));
-    assert.ok(reloadHtml.includes('data-action="reloadWindow"'));
+    assert.ok(reloadHtml.includes('Restart to load gateway models'));
+    assert.ok(reloadHtml.includes('data-action="restartAntigravity"'));
     assert.ok(reloadHtml.includes('Reload window'));
+    assert.equal(/Live|You're connected|Gateway routing active/.test(reloadHtml), false);
     assert.ok(reloadHtml.includes('3 models verified'));
     assert.ok(reloadHtml.includes('95ms'));
 
@@ -7456,6 +7522,1401 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     assert.equal(xssHtml.includes('<script>alert(2)'), false);
     assert.ok(xssHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
     assert.ok(xssHtml.includes('bad gateway&quot;&gt;&lt;script&gt;alert(2)&lt;/script&gt;'));
+  });
+
+  // -------------------------------------------------------------------------
+  // Antigravity reads its settings once, when its server starts. The mock has no
+  // antigravity.restartServer here, like the published Antigravity versions.
+  // -------------------------------------------------------------------------
+  const HOST_RESTART = 'workbench.action.restartExtensionHost';
+  const SERVER_RESTART = 'antigravity.restartServer';
+  const RELOAD = 'workbench.action.reloadWindow';
+  const USER_CONFIG = '{\n  "theme": "my-own",\n  "models": { "defaultModelId": "mine" }\n}\n';
+  const HYDROGEN = {
+    modelId: 'gemini-4-hydrogen',
+    displayName: 'Gemini 4 Hydrogen',
+    provider: 'google',
+  };
+  const SONNET = {
+    modelId: 'claude-sonnet-4-5',
+    displayName: 'Claude Sonnet 4.5',
+    provider: 'anthropic',
+  };
+
+  async function waitUntil(check, what, timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await check()) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail(`Timed out waiting for: ${what}`);
+  }
+
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** One user on one computer: a temporary home and the storage all windows share. */
+  async function withComputer(options, fn) {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-restart-'));
+    const paths = configBackup.getBackupPaths(homeDir);
+    fs.mkdirSync(path.dirname(paths.configPath), { recursive: true });
+    fs.writeFileSync(paths.configPath, USER_CONFIG, { mode: 0o600 });
+    const stub = await startLocalGatewayStub({ modelIds: ['gemini-4-hydrogen'], ...options });
+    const keys = dpopCrypto.generateDeviceKeypair();
+    const secrets = new Map();
+    const globalState = new Map();
+    const localPort = await allocateFreeLocalPort();
+    const windows = [];
+
+    const pc = {
+      homeDir,
+      paths,
+      stub,
+      secrets,
+      globalState,
+      localPort,
+      userConfigIsBack: () => fs.readFileSync(paths.configPath, 'utf8') === USER_CONFIG,
+      session: () => configBackup.readConfiguredGatewayInfo({ homeDir }),
+      isGateway: () => {
+        const info = configBackup.readConfiguredGatewayInfo({ homeDir });
+        return Boolean(info && info.localSecret);
+      },
+      leases: () => sessionLease.pruneDeadLeases({ homeDir }),
+      window(windowId, windowOptions = {}) {
+        const win = loadRoutingExtensionInstance({
+          localPort,
+          sharedSecretMap: secrets,
+          sharedGlobalStateMap: globalState,
+          ...windowOptions,
+        });
+        windows.push(win);
+        win.open = (activateOptions = {}) => {
+          win.opening = win.ext.activate(win.mockContext, {
+            homeDir,
+            windowId,
+            // This test process is older than the "extension host" it plays
+            hostStartedAt: Date.now(),
+            backgroundVerifyDelayMs: 60_000,
+            siblingWatchIntervalMs: 60_000,
+            routingWatchIntervalMs: 20,
+            ...activateOptions,
+          });
+          return win.opening;
+        };
+        win.signIn = (enrolled = {}) =>
+          win.ext.finalizeEnrolledCredentials(
+            win.mockContext,
+            {
+              deviceId: 'dev-restart-1',
+              accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'restart'),
+              refreshToken: 'rt_restart_1',
+              expiresIn: 900,
+              brokerUrl: stub.brokerUrl,
+              gatewayUrl: stub.baseUrl,
+              userEmail: 'dev@example.com',
+              teamName: 'Platform',
+              allowedModels: [HYDROGEN],
+              ...enrolled,
+            },
+            keys,
+            { homeDir },
+          );
+        win.signOut = () => win.ext.handleRevert(win.mockContext, { homeDir, skipConfirm: true });
+        win.saveProfile = (name, deviceId) =>
+          win.ext.saveProfileCredentials(
+            win.mockContext,
+            name,
+            {
+              ...keys,
+              deviceId,
+              refreshToken: `rt_${deviceId}`,
+              brokerUrl: stub.brokerUrl,
+              gatewayUrl: stub.baseUrl,
+              userEmail: `${name}@example.com`,
+            },
+            { setActive: false },
+          );
+        return win;
+      },
+      /** A window whose extension host really goes away when VS Code restarts or reloads it. */
+      restartableWindow(windowId, windowOptions = {}) {
+        let gone = false;
+        const win = pc.window(windowId, {
+          ...windowOptions,
+          onCommand: async (id) => {
+            if (id !== HOST_RESTART && id !== RELOAD) return undefined;
+            await win.ext.deactivate();
+            gone = true;
+            return new Promise(() => {});
+          },
+        });
+        win.shutDown = () => waitUntil(() => gone, 'the extension host to restart');
+        return win;
+      },
+    };
+    try {
+      await fn(pc);
+    } finally {
+      // A failed assertion must not close a window that is still starting: its proxy would stay open
+      await Promise.allSettled(windows.map((win) => win.opening));
+      for (const win of windows) await win.dispose().catch(() => {});
+      await stub.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  }
+
+  const assertNotLive = (win) => {
+    assert.notEqual(win.ext.getRoutingState().status, 'active');
+    assert.equal(/Connected/.test(win.statusBar.text), false, win.statusBar.text);
+    assert.equal(/Live|You're connected|Gateway routing active/.test(win.renderView()), false);
+    assert.equal(
+      win.infoMessages.some((m) => /Connected as/.test(m.msg)),
+      false,
+    );
+  };
+  const assertLive = (win) => {
+    assert.equal(win.ext.getRoutingState().status, 'active');
+    assert.equal(win.statusBar.text, '$(shield) Antigravity: Connected');
+    assert.ok(win.renderView().includes('Live'));
+  };
+
+  it('package.json: starts for every event that starts Antigravity', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
+    for (const event of [
+      'onStartupFinished',
+      'onView:antigravity.panel',
+      'onCustomEditor:antigravity.artifactEditor',
+      'onWebviewPanel:antigravity.editor',
+    ]) {
+      assert.ok(pkg.activationEvents.includes(event), event);
+    }
+  });
+
+  it('bridge: without antigravity.restartServer it restarts the extension host, or asks, and never claims a restart that did not happen', async () => {
+    const executed = [];
+    const prompts = [];
+    let fail = false;
+    let undone = 0;
+    let commands = [];
+    const vscodeApi = {
+      extensions: {
+        getExtension: () => ({
+          isActive: false,
+          packageJSON: { contributes: { commands: [{ command: 'antigravity.reconnect' }] } },
+        }),
+      },
+      commands: {
+        getCommands: async () => commands,
+        executeCommand: async (id) => {
+          executed.push(id);
+          if (fail) throw new Error('cannot restart');
+        },
+      },
+      env: { uriScheme: 'vscode', appName: 'Visual Studio Code' },
+      window: {
+        showInformationMessage: async (msg, button) => {
+          prompts.push({ msg, button });
+          return undefined;
+        },
+      },
+    };
+    const bridge = antigravityBridge.createAntigravityBridge({
+      beforeWindowRestart: () => () => {
+        undone += 1;
+      },
+    });
+
+    // Not started: its server will read the current settings by itself
+    const early = await bridge.syncRouting(vscodeApi, { allowHostRestart: true });
+    assert.equal(early.upToDate, true);
+    assert.equal(early.runtime.hasAntigravityStarted, false);
+    assert.deepEqual([executed, prompts], [[], []]);
+
+    // A registered command means it has started
+    commands = ['antigravity.reconnect'];
+    const asked = await bridge.syncRouting(vscodeApi, {});
+    await pause(0);
+    assert.equal(asked.reloadRecommended, true);
+    assert.equal(asked.restarted, false);
+    assert.deepEqual(executed, []);
+    assert.deepEqual(prompts, [
+      {
+        msg: 'Restart extensions to load your gateway models in Antigravity.',
+        button: 'Restart Extensions',
+      },
+    ]);
+
+    // A restart ends this extension host, so a command that returns was refused
+    const refused = await bridge.syncRouting(vscodeApi, { allowHostRestart: true });
+    assert.equal(refused.reloadRecommended, true);
+    assert.equal(refused.restarted, false);
+    assert.deepEqual(executed, [HOST_RESTART]);
+    assert.equal(undone, 1);
+
+    fail = true;
+    const failed = await bridge.syncRouting(vscodeApi, { allowHostRestart: true });
+    assert.equal(failed.reloadRecommended, true);
+    assert.equal(failed.error, 'cannot restart');
+    assert.equal(undone, 2);
+
+    // With its own restart command only Antigravity restarts
+    fail = false;
+    executed.length = 0;
+    commands = ['antigravity.reconnect', SERVER_RESTART];
+    const server = await bridge.syncRouting(vscodeApi, { allowHostRestart: true, force: true });
+    assert.equal(server.restarted, true);
+    assert.deepEqual(executed, [SERVER_RESTART]);
+
+    // A failed server restart leaves the old settings loaded
+    fail = true;
+    const serverFailed = await bridge.syncRouting(vscodeApi, { force: true });
+    assert.equal(serverFailed.restarted, false);
+    assert.equal(serverFailed.reloadRecommended, true);
+  });
+
+  it('sign-in restarts the extensions once, keeps config, port and key through it, and only then says Connected; a normal close restores the user config', async () => {
+    await withComputer({}, async (pc) => {
+      const before = pc.restartableWindow('w');
+      await before.open();
+      void before.signIn();
+      await before.shutDown();
+
+      assert.equal(before.count(HOST_RESTART), 1);
+      assert.equal(before.infoMessages.some((m) => /Connected as/.test(m.msg)), false);
+      const session = pc.session();
+      assert.ok(session && session.localSecret, 'deactivate() must keep the gateway settings');
+
+      const after = pc.window('w');
+      await after.open();
+      assert.deepEqual(pc.session(), session, 'Antigravity must find the same port and key');
+      assert.equal(after.ext.getActiveLocalSecret(), session.localSecret);
+      assert.equal(after.count(HOST_RESTART), 0, 'no restart loop');
+      assert.equal(after.prompts().length, 0);
+      assertLive(after);
+      assert.equal(after.infoMessages.filter((m) => /Connected as dev@example\.com/.test(m.msg)).length, 1);
+
+      // The key is only ever in config.json and gateway.env
+      const stored = JSON.stringify([[...pc.secrets], [...pc.globalState]]);
+      assert.equal(stored.includes(session.localSecret), false);
+      const logged = [...before.outputLines, ...after.outputLines].join('\n');
+      assert.equal(logged.includes(session.localSecret), false);
+
+      await after.dispose();
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(fs.readdirSync(pc.paths.antigravityConfigDir).some((f) => /routing/.test(f)), false);
+
+      const next = pc.window('next');
+      await next.open();
+      assert.notEqual(pc.session().localSecret, session.localSecret, 'a new session has a new key');
+      assert.equal(next.infoMessages.some((m) => /Connected as/.test(m.msg)), false);
+    });
+  });
+
+  it('a restart that fails or is cancelled stays pending, and closing the window then still restores the user config', async () => {
+    for (const outcome of ['fails', 'is cancelled']) {
+      await withComputer({}, async (pc) => {
+        const win = pc.window('w', {
+          onCommand: (id) => {
+            if (id === HOST_RESTART && outcome === 'fails') throw new Error('nope');
+          },
+        });
+        await win.open();
+        await win.signIn();
+        assertNotLive(win);
+        assert.equal(win.statusBar.text, '$(sync) Antigravity: Restart to load gateway models');
+        await win.dispose();
+        assert.ok(pc.userConfigIsBack(), outcome);
+      });
+    }
+  });
+
+  it('activate() writes the gateway settings before its first await and puts the original file back when the user is signed out', async () => {
+    await withComputer({}, async (pc) => {
+      const first = pc.window('first', { antigravityStarted: false });
+      await first.open();
+      await first.signIn();
+      assertLive(first);
+      assert.equal(first.count(HOST_RESTART), 0, 'Antigravity had not started, so nothing to restart');
+      await first.dispose();
+      assert.ok(pc.userConfigIsBack());
+
+      const second = pc.window('second', { antigravityStarted: 'starting' });
+      const opening = second.open();
+      assert.ok(pc.isGateway(), 'must be written synchronously');
+      const early = fs.readFileSync(pc.paths.configPath, 'utf8');
+      assert.ok(early.includes('gemini-4-hydrogen'));
+      await opening;
+      assert.deepEqual(pc.session(), configBackup.readConfiguredGatewayInfo({ homeDir: pc.homeDir }));
+      assert.equal(JSON.parse(early).gateway.url, pc.session().url);
+      assert.equal(second.prompts().length, 0, 'Antigravity started with us and read the new file');
+      assertLive(second);
+      await second.dispose();
+
+      // Signed out behind our back
+      const saved = new Map(pc.secrets);
+      pc.secrets.clear();
+      const third = pc.window('third');
+      const openingThird = third.open();
+      assert.ok(pc.isGateway());
+      await openingThird;
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(pc.leases().length, 0);
+      assert.equal(third.prompts().length, 0);
+      await third.dispose();
+      const fourth = pc.window('fourth');
+      const openingFourth = fourth.open();
+      assert.ok(pc.userConfigIsBack(), 'the signed-in flag is cleared');
+      await openingFourth;
+
+      // The credential store cannot be read
+      for (const [key, value] of saved) pc.secrets.set(key, value);
+      pc.globalState.set(fourth.ext.SAVED_SESSION_STATE_KEY, { profile: 'default' });
+      const fifth = pc.window('fifth');
+      fifth.mockContext.secrets.get = async () => {
+        throw new Error('locked');
+      };
+      await fifth.open();
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(pc.leases().length, 0);
+    });
+  });
+
+  it('startup only asks when Antigravity was running first: one prompt, a working button in the status bar and usage view', async () => {
+    await withComputer({}, async (pc) => {
+      const seed = pc.window('seed', { antigravityStarted: false });
+      await seed.open();
+      await seed.signIn();
+      await seed.dispose();
+
+      const win = pc.window('w');
+      await win.open();
+      await pause(80);
+      assert.equal(win.count(HOST_RESTART), 0);
+      assert.equal(win.prompts().length, 1);
+      assertNotLive(win);
+      assert.equal(win.statusBar.text, '$(sync) Antigravity: Restart to load gateway models');
+      assert.equal(win.statusBar.command, 'agyConnect.restartAntigravity');
+      const html = win.renderView();
+      assert.ok(html.includes('Restart to load gateway models'));
+      assert.ok(html.includes('data-action="restartAntigravity"'));
+
+      // A working gateway does not hide the pending restart
+      await win.ext.handleVerifyRoute(win.mockContext, { silent: true });
+      assertNotLive(win);
+
+      await win.registeredCommands.get(win.statusBar.command)();
+      assert.equal(win.count(HOST_RESTART), 1);
+    });
+  });
+
+  it('asks instead of restarting during a debug session or with autoRestartAntigravity off', async () => {
+    for (const windowOptions of [
+      { debugSession: { id: 'debug-1' } },
+      { autoRestartAntigravity: false },
+      { autoRestartAntigravity: false, hasRestartCommand: true },
+    ]) {
+      await withComputer({}, async (pc) => {
+        let accept;
+        const win = pc.window('w', {
+          ...windowOptions,
+          onPrompt: (_msg, [button]) =>
+            /^Restart/.test(button || '')
+              ? new Promise((resolve) => {
+                  accept = () => resolve(button);
+                })
+              : undefined,
+        });
+        await win.open();
+        await win.signIn();
+        const command = windowOptions.hasRestartCommand ? SERVER_RESTART : HOST_RESTART;
+        assert.equal(win.count(command), 0);
+        assert.equal(win.prompts().length, 1);
+        assertNotLive(win);
+        accept();
+        await waitUntil(() => win.count(command) === 1, 'restart after the click');
+        if (windowOptions.hasRestartCommand) {
+          await waitUntil(() => win.ext.getRoutingState().status === 'active', 'active');
+        }
+      });
+    }
+  });
+
+  it('other windows notice sign-in and sign-out, ask once per change, never restart by themselves, and share one port and key', async () => {
+    for (const hasRestartCommand of [false, true]) {
+      await withComputer({}, async (pc) => {
+        const a = pc.window('a', { antigravityStarted: false });
+        const b = pc.window('b', { hasRestartCommand });
+        await a.open();
+        await b.open();
+        await a.signIn();
+        const session = pc.session();
+
+        await waitUntil(() => b.prompts().length > 0, 'window b asks');
+        await pause(100);
+        assert.equal(b.prompts().length, 1, 'one prompt per change');
+        assert.equal(b.count(HOST_RESTART) + b.count(SERVER_RESTART), 0);
+        assert.equal(b.ext.isExtensionConnected(), true);
+        assertNotLive(b);
+        assert.deepEqual(pc.session(), session);
+        assert.equal(b.ext.getActiveLocalSecret(), session.localSecret);
+        assert.deepEqual(pc.leases().map((l) => l.ownsProxy).sort(), [false, true]);
+
+        // Signing out before b restarted: b still runs the user's own settings, nothing to do
+        await a.signOut();
+        await waitUntil(() => !b.ext.isExtensionConnected(), 'window b signs out');
+        await waitUntil(() => !b.ext.getRoutingState().reloadRecommended, 'nothing pending');
+        assert.equal(b.prompts().length, 1);
+        assert.ok(pc.userConfigIsBack());
+        assert.equal(pc.leases().length, 0);
+      });
+    }
+  });
+
+  it('a window running on gateway settings is asked to restart when another one signs out', async () => {
+    await withComputer({}, async (pc) => {
+      const a = pc.window('a', { antigravityStarted: false });
+      await a.open();
+      await a.signIn();
+      const b = pc.window('b', { antigravityStarted: 'starting' });
+      await b.open();
+      assertLive(b);
+
+      await a.signOut();
+      await waitUntil(() => b.prompts().length > 0, 'window b asks');
+      await pause(100);
+      assert.equal(b.prompts().length, 1);
+      assert.match(b.prompts()[0].msg, /go back to your own Antigravity models/);
+      assert.equal(b.statusBar.text, '$(sync) Antigravity: Restart to load your own models');
+      assert.equal(b.count(HOST_RESTART), 0);
+      assert.ok(pc.userConfigIsBack());
+    });
+  });
+
+  it('taking over the proxy uses the current refresh token and keeps port and key', async () => {
+    await withComputer({ detectTokenReuse: true, tokenTtlSec: 1 }, async (pc) => {
+      const a = pc.window('a', { antigravityStarted: false });
+      await a.open();
+      await a.signIn({ accessToken: null });
+      const b = pc.window('b', { antigravityStarted: 'starting' });
+      await b.open({ siblingWatchIntervalMs: 30 });
+      const session = pc.session();
+      const tokensAtOpen = pc.stub.getTokenHits();
+      await a.ext.handleVerifyRoute(a.mockContext, { silent: true });
+      const tokensUsed = pc.stub.getTokenHits();
+      assert.ok(tokensUsed > tokensAtOpen, 'the first window has used up the token b knows');
+
+      await a.dispose();
+      await waitUntil(() => pc.leases().some((l) => l.windowId === 'b' && l.ownsProxy), 'takeover');
+      await b.ext.handleVerifyRoute(b.mockContext, { silent: true });
+      assert.ok(pc.stub.getTokenHits() > tokensUsed, 'the new owner has refreshed');
+      await pause(60);
+
+      assert.equal(b.ext.isExtensionConnected(), true);
+      assert.equal(b.ext.getLastAuthError(), null);
+      assert.deepEqual(pc.session(), session);
+      assert.equal(b.prompts().length, 0);
+      assertLive(b);
+      await b.dispose();
+      assert.ok(pc.userConfigIsBack(), 'the last window restores the user config');
+    });
+  });
+
+  it('a profile switch restarts Antigravity only when its settings changed', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w', { hasRestartCommand: true });
+      await win.open();
+      await win.signIn();
+      assert.equal(win.count(SERVER_RESTART), 1);
+      const session = pc.session();
+      await win.saveProfile('same', 'dev-same');
+      await win.saveProfile('other', 'dev-other');
+      await win.ext.saveCachedAllowedModels(win.mockContext, [HYDROGEN], 'same');
+      await win.ext.saveCachedAllowedModels(win.mockContext, [SONNET], 'other');
+
+      await win.ext.switchProfile(win.mockContext, 'same');
+      assert.equal(win.count(SERVER_RESTART), 1, 'same models, port and key');
+      assertLive(win);
+      await win.ext.switchProfile(win.mockContext, 'other');
+      assert.equal(win.count(SERVER_RESTART), 2);
+      assert.deepEqual(pc.session(), session);
+
+      // A profile without a sign-in goes back to the user's own settings
+      await win.ext.switchProfile(win.mockContext, 'empty');
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(win.count(SERVER_RESTART), 3);
+      assert.equal(win.statusBar.text, '$(shield) Antigravity: Not Connected');
+    });
+  });
+
+  it('a profile switch in one window moves the shared proxy of another window to the new account on the same port and key', async () => {
+    await withComputer({}, async (pc) => {
+      const owner = pc.window('owner', { antigravityStarted: false });
+      await owner.open();
+      await owner.signIn();
+      const session = pc.session();
+      const other = pc.window('other', { antigravityStarted: 'starting' });
+      await other.open();
+      await other.saveProfile('work', 'dev-work');
+
+      await other.ext.switchProfile(other.mockContext, 'work');
+      const port = Number(new URL(session.url).port);
+      const health = await other.ext.probeLocalHealth(port);
+      assert.equal(health.data.deviceId, 'dev-work');
+      assert.deepEqual(pc.session(), session);
+      assert.deepEqual(
+        pc.leases().filter((l) => l.ownsProxy).map((l) => l.windowId),
+        ['owner'],
+      );
+      const store = await other.ext.loadProfileStore(other.mockContext);
+      assert.equal(store.activeProfile, 'work');
+      assert.equal(store.profiles.work.deviceId, 'dev-work');
+      assert.equal(store.profiles.default.deviceId, 'dev-restart-1');
+    });
+  });
+
+  it('two windows starting together end on one port and key, also when the port is taken', async () => {
+    for (const portTaken of [false, true]) {
+      await withComputer({}, async (pc) => {
+        const seed = pc.window('seed', { antigravityStarted: false });
+        await seed.open();
+        await seed.signIn();
+        await seed.dispose();
+
+        const squatter = http.createServer((_req, res) => res.end('another app'));
+        if (portTaken) {
+          await new Promise((resolve) => squatter.listen(pc.localPort, '127.0.0.1', resolve));
+        }
+        try {
+          const a = pc.window('a', { antigravityStarted: false });
+          const b = pc.window('b', { antigravityStarted: false });
+          await Promise.all([a.open(), b.open()]);
+          const session = pc.session();
+          const port = Number(new URL(session.url).port);
+          assert.equal(port === pc.localPort, !portTaken);
+          for (const win of [a, b]) {
+            assert.equal(win.ext.getActiveLocalSecret(), session.localSecret);
+          }
+          assert.deepEqual(pc.leases().map((l) => l.port), [port, port]);
+          assert.equal(pc.leases().filter((l) => l.ownsProxy).length, 1);
+          assert.equal((await a.ext.probeLocalHealth(port)).healthy, true);
+          await a.dispose();
+          await b.dispose();
+          assert.ok(pc.userConfigIsBack());
+        } finally {
+          if (portTaken) {
+            squatter.closeAllConnections();
+            await new Promise((resolve) => squatter.close(resolve));
+          }
+        }
+      });
+    }
+  });
+
+  it('a lock left by a crash does not hold up the start', async () => {
+    await withComputer({}, async (pc) => {
+      const seed = pc.window('seed', { antigravityStarted: false });
+      await seed.open();
+      await seed.signIn();
+      await seed.dispose();
+      const lock = path.join(pc.paths.antigravityConfigDir, 'vscode-routing.lock');
+
+      for (const ageMs of [60_000, 0]) {
+        fs.writeFileSync(lock, '');
+        const at = new Date(Date.now() - ageMs);
+        fs.utimesSync(lock, at, at);
+        const win = pc.window(`w${ageMs}`, { antigravityStarted: false });
+        const opening = win.open();
+        assert.ok(pc.isGateway());
+        // An old lock is removed at once; a fresh one is respected, but only for a moment
+        assert.equal(fs.existsSync(lock), ageMs === 0);
+        await opening;
+        fs.rmSync(lock, { force: true });
+        await win.dispose();
+        assert.ok(pc.userConfigIsBack());
+      }
+    });
+  });
+
+  it('leaves settings of the agy-connect CLI alone, also while signed in here', async () => {
+    await withComputer({}, async (pc) => {
+      const seed = pc.window('seed', { antigravityStarted: false });
+      await seed.open();
+      await seed.signIn();
+      await seed.dispose();
+
+      const daemon = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, mode: 'standalone_daemon', deviceId: 'dev-cli' }));
+      });
+      await new Promise((resolve) => daemon.listen(0, '127.0.0.1', resolve));
+      try {
+        const cliConfig = JSON.stringify({
+          gateway: {
+            enabled: true,
+            url: `http://127.0.0.1:${daemon.address().port}`,
+            apiKey: 'local-broker-managed',
+            headers: { 'X-AGY-Local-Secret': 'cli-key' },
+          },
+        });
+        fs.writeFileSync(pc.paths.configPath, cliConfig);
+        fs.mkdirSync(pc.paths.backupDir, { recursive: true });
+        fs.writeFileSync(pc.paths.goMetadataPath, '{"version":1,"existedBefore":false}');
+
+        const win = pc.window('w');
+        const opening = win.open();
+        assert.equal(fs.readFileSync(pc.paths.configPath, 'utf8'), cliConfig);
+        await opening;
+        await pause(60);
+        assert.equal(fs.readFileSync(pc.paths.configPath, 'utf8'), cliConfig);
+        assert.equal(win.prompts().length, 0);
+        await win.dispose();
+        assert.equal(fs.readFileSync(pc.paths.configPath, 'utf8'), cliConfig);
+      } finally {
+        daemon.closeAllConnections();
+        await new Promise((resolve) => daemon.close(resolve));
+      }
+    });
+  });
+
+  it('says that no models are enabled instead of Live or native', async () => {
+    await withComputer({ modelIds: [] }, async (pc) => {
+      const win = pc.window('w', { hasRestartCommand: true });
+      await win.open();
+      await win.signIn({ allowedModels: [] });
+      const html = win.renderView();
+      assert.ok(html.includes('No models are enabled for your team yet'));
+      assert.equal(/Live|native|You're connected|Gateway routing active/.test(html), false);
+      assert.equal(win.statusBar.text, '$(info) Antigravity: No models enabled yet');
+      assert.ok(win.infoMessages.some((m) => /No models are enabled for your team yet/.test(m.msg)));
+      await win.ext.handleVerifyRoute(win.mockContext);
+      assert.equal(win.infoMessages.at(-1).msg, 'No models are enabled for your team yet.');
+    });
+  });
+
+  it('writes the live model list before the restart when the broker sent none', async () => {
+    await withComputer({}, async (pc) => {
+      let modelsAtRestart = null;
+      const win = pc.window('w', {
+        hasRestartCommand: true,
+        onCommand: (id) => {
+          if (id === SERVER_RESTART) {
+            modelsAtRestart = JSON.parse(fs.readFileSync(pc.paths.configPath, 'utf8')).models;
+          }
+        },
+      });
+      await win.open();
+      await win.signIn({ allowedModels: undefined });
+      assert.ok(modelsAtRestart.list.some((m) => m.modelId.startsWith('gemini-4-hydrogen')));
+      await pause(80);
+      assert.equal(win.count(SERVER_RESTART), 1);
+      assert.equal(win.prompts().length, 0);
+    });
+  });
+
+  it('a changed model list asks for one restart', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w', { hasRestartCommand: true });
+      await win.open();
+      await win.signIn();
+      assertLive(win);
+      configBackup.syncAllowedModelsConfig({ homeDir: pc.homeDir, allowedModels: [HYDROGEN, SONNET] });
+      await waitUntil(() => win.prompts().length > 0, 'prompt');
+      await pause(100);
+      assert.equal(win.prompts().length, 1);
+      assert.equal(win.count(SERVER_RESTART), 1, 'only the sign-in restarted it');
+      assertNotLive({ ...win, infoMessages: [] });
+    });
+  });
+
+  it('first launch after an update from 1.2.2: signed in without the new saved values', async () => {
+    await withComputer({}, async (pc) => {
+      const old = pc.window('old', { antigravityStarted: false });
+      await old.open();
+      await old.signIn();
+      await old.dispose();
+      pc.globalState.delete(old.ext.SAVED_SESSION_STATE_KEY);
+
+      const win = pc.window('new', { antigravityStarted: 'starting' });
+      const opening = win.open();
+      assert.ok(pc.isGateway(), 'the saved model list shows that the user is signed in');
+      await opening;
+      assertLive(win);
+      assert.equal(win.prompts().length, 0);
+      await win.dispose();
+
+      // 1.2.2 still open in another window: its settings carry no change time
+      configBackup.applyGatewayConfig({
+        homeDir: pc.homeDir,
+        port: pc.localPort,
+        localSecret: 'a'.repeat(64),
+        allowedModels: [HYDROGEN],
+      });
+      fs.rmSync(path.join(pc.paths.antigravityConfigDir, 'vscode-routing.json'));
+      sessionLease.acquireSessionLease({ homeDir: pc.homeDir, windowId: 'v122', port: pc.localPort });
+      assert.ok(configBackup.readRoutingState({ homeDir: pc.homeDir }).changedAt > 0);
+      const next = pc.window('next', { antigravityStarted: 'starting' });
+      await next.open();
+      assert.equal(next.ext.getActiveLocalSecret(), 'a'.repeat(64));
+      assertLive(next);
+    });
+  });
+
+  it('standalone IDE: asks to reload after sign-in, and the reload keeps the gateway settings', async () => {
+    const ide = { hasAntigravityExtension: false, uriScheme: 'antigravity', appName: 'Antigravity' };
+    await withComputer({}, async (pc) => {
+      let accept;
+      const before = pc.restartableWindow('w', {
+        ...ide,
+        onPrompt: (_msg, [button]) =>
+          button === 'Reload Window'
+            ? new Promise((resolve) => {
+                accept = () => resolve(button);
+              })
+            : undefined,
+      });
+      await before.open();
+      await before.signIn();
+      assert.equal(before.count(RELOAD), 0, 'never reloads the window without asking');
+      assert.equal(before.prompts().length, 1);
+      assertNotLive(before);
+      assert.ok(before.renderView().includes('Reload window'));
+      const session = pc.session();
+
+      accept();
+      await before.shutDown();
+      assert.deepEqual(pc.session(), session);
+      const after = pc.window('w', ide);
+      await after.open();
+      assert.deepEqual(pc.session(), session);
+      assertLive(after);
+      assert.equal(after.prompts().length, 0);
+
+      // The user's own reload is a normal close
+      await after.dispose();
+      assert.ok(pc.userConfigIsBack());
+    });
+  });
+
+  it('sign-out restarts the extensions and stays signed out, even with another saved profile', async () => {
+    await withComputer({}, async (pc) => {
+      const seed = pc.window('seed', { antigravityStarted: false });
+      await seed.open();
+      await seed.signIn();
+      await seed.saveProfile('work', 'dev-work');
+      await seed.dispose();
+
+      const before = pc.restartableWindow('w', { antigravityStarted: 'starting' });
+      await before.open();
+      assertLive(before);
+      void before.signOut();
+      await before.shutDown();
+      assert.equal(before.count(HOST_RESTART), 1);
+      assert.ok(before.infoMessages.some((m) => /Disconnected/.test(m.msg)));
+      assert.ok(pc.userConfigIsBack());
+
+      const after = pc.window('w');
+      await after.open();
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(after.ext.isExtensionConnected(), false);
+      assert.equal(after.prompts().length, 0);
+      assert.equal(after.statusBar.text, '$(shield) Antigravity: Not Connected');
+    });
+  });
+
+  it('missing or not yet started Antigravity: no restart, no prompt, no wrong status', async () => {
+    await withComputer({}, async (pc) => {
+      const missing = pc.window('missing', { hasAntigravityExtension: false });
+      await missing.open();
+      await missing.signIn();
+      assert.equal(missing.ext.getRoutingState().status, 'extension_missing');
+      assert.ok(missing.renderView().includes('Install Google Antigravity'));
+      assert.equal(missing.prompts().length, 0);
+      assert.equal(missing.count(HOST_RESTART), 0);
+      await missing.dispose();
+
+      const reopened = pc.window('reopened', { hasAntigravityExtension: false });
+      await reopened.open();
+      assert.equal(reopened.ext.getRoutingState().status, 'extension_missing');
+      await reopened.dispose();
+
+      const idle = pc.window('idle', { antigravityStarted: false });
+      await idle.open();
+      await idle.ext.handleRestartAntigravity(idle.mockContext);
+      assert.equal(idle.count(HOST_RESTART), 0);
+      assert.match(idle.infoMessages.at(-1).msg, /not running in this window yet/);
+    });
+  });
+
+  // Settings and credentials that change while something else is still running
+  const signedInBefore = async (pc, enrolled) => {
+    const seed = pc.window('seed', { antigravityStarted: false });
+    await seed.open();
+    await seed.signIn(enrolled);
+    await seed.dispose();
+    return seed;
+  };
+  const listen = async (handler, port = 0) => {
+    const server = http.createServer(handler);
+    await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+    return {
+      port: server.address().port,
+      close: () => {
+        server.closeAllConnections();
+        return new Promise((resolve) => server.close(resolve));
+      },
+    };
+  };
+
+  it('a failed gateway check stays visible after the routing watch has run', async () => {
+    const assertError = (win) => {
+      const state = win.ext.getRoutingState();
+      assert.equal(state.status, 'error');
+      assert.match(state.lastError, /ECONNREFUSED/);
+      assert.equal(/<span>Live|Gateway routing active/.test(win.renderView()), false);
+    };
+    await withComputer({}, async (pc) => {
+      const gatewayUrl = `http://127.0.0.1:${await allocateFreeLocalPort()}`;
+      const win = pc.window('w', { hasRestartCommand: true });
+      await win.open({ routingWatchIntervalMs: 60 });
+      await win.signIn({ gatewayUrl });
+      assertError(win);
+      await pause(200);
+      assertError(win);
+      await win.dispose();
+
+      const next = pc.window('next', { antigravityStarted: 'starting' });
+      await next.open({ backgroundVerifyDelayMs: 1, routingWatchIntervalMs: 250 });
+      await waitUntil(() => next.ext.getRoutingState().status === 'error', 'the failed check');
+      await pause(400);
+      assertError(next);
+    });
+  });
+
+  it('a token refresh for the old account does not undo a profile switch', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w', { hasRestartCommand: true });
+      await win.open();
+      await win.signIn({ accessToken: null });
+      await win.saveProfile('work', 'dev-work');
+      let release;
+      pc.stub.options.tokenTtlSec = 1;
+      await win.ext.ensureLoopbackProxyRunning(
+        win.mockContext,
+        (await win.ext.loadProfileStore(win.mockContext)).profiles.default,
+        null,
+        0,
+        { homeDir: pc.homeDir },
+      );
+      pc.stub.options.beforeToken = () =>
+        new Promise((resolve) => {
+          release = resolve;
+        });
+      const checking = win.ext.handleVerifyRoute(win.mockContext, { silent: true });
+      await waitUntil(() => release, 'the refresh to start');
+      pc.stub.options.beforeToken = null;
+      await win.ext.switchProfile(win.mockContext, 'work');
+      release();
+      await checking;
+      await pause(50);
+      const store = await win.ext.loadProfileStore(win.mockContext);
+      assert.equal(store.activeProfile, 'work');
+      assert.equal(store.profiles.work.deviceId, 'dev-work');
+      assert.match(store.profiles.default.refreshToken, /^rt_vsx_rot_/, 'the rotated token is kept');
+    });
+
+    // The window running the proxy refreshes before it notices the switch in another window
+    await withComputer({ tokenTtlSec: 1 }, async (pc) => {
+      const owner = pc.window('owner', { antigravityStarted: false });
+      await owner.open({ routingWatchIntervalMs: 300 });
+      await owner.signIn({ accessToken: null });
+      await pause(350);
+      const session = pc.session();
+      const other = pc.window('other', { antigravityStarted: 'starting' });
+      await other.open();
+      await other.saveProfile('work', 'dev-work');
+      const switching = other.ext.switchProfile(other.mockContext, 'work');
+      await pause(20);
+      await owner.ext.handleVerifyRoute(owner.mockContext, { silent: true });
+      await switching;
+      assert.equal((await other.ext.loadProfileStore(other.mockContext)).activeProfile, 'work');
+      assert.deepEqual(pc.session(), session);
+      assert.equal(pc.leases().filter((l) => l.ownsProxy).length, 1);
+    });
+  });
+
+  it('saving credentials and switching the profile at the same time loses neither', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w', { antigravityStarted: false });
+      await win.open();
+      await win.signIn();
+      await win.saveProfile('work', 'dev-work');
+      await Promise.all([
+        win.saveProfile('default', 'dev-saved'),
+        win.ext.switchProfile(win.mockContext, 'work'),
+      ]);
+      const store = await win.ext.loadProfileStore(win.mockContext);
+      assert.equal(store.activeProfile, 'work');
+      assert.equal(store.profiles.default.deviceId, 'dev-saved');
+    });
+  });
+
+  it('a refresh does not bring back credentials that were replaced meanwhile', async () => {
+    await withComputer({ tokenTtlSec: 1 }, async (pc) => {
+      const win = pc.window('w', { antigravityStarted: false });
+      await win.open();
+      await win.signIn({ accessToken: null });
+      await win.saveProfile('default', 'dev-new');
+      await win.ext.handleVerifyRoute(win.mockContext, { silent: true });
+      const store = await win.ext.loadProfileStore(win.mockContext);
+      assert.equal(store.profiles.default.deviceId, 'dev-new');
+    });
+  });
+
+  it('a startup failure asks neutrally and does not sign the user out', async () => {
+    await withComputer({}, async (pc) => {
+      await signedInBefore(pc);
+      const broken = pc.restartableWindow('w', { antigravityStarted: 'starting' });
+      broken.mockContext.secrets.get = async () => {
+        throw new Error('locked');
+      };
+      await broken.open();
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(broken.statusBar.text, '$(sync) Antigravity: Restart to load your own models');
+      void broken.registeredCommands.get(broken.statusBar.command)();
+      await broken.shutDown();
+
+      const next = pc.window('w', { antigravityStarted: 'starting' });
+      await next.open();
+      assert.equal(next.ext.isExtensionConnected(), true);
+      assertLive(next);
+    });
+  });
+
+  it('a profile without a sign-in is not called a sign-out', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w', { antigravityStarted: 'starting', autoRestartAntigravity: false });
+      await signedInBefore(pc);
+      await win.open();
+      await win.ext.switchProfile(win.mockContext, 'empty');
+      assert.equal(win.statusBar.text, '$(sync) Antigravity: Restart to load your own models');
+    });
+  });
+
+  it('checks the models of the new account after a switch, a deletion and a change elsewhere', async () => {
+    await withComputer({ modelIds: [] }, async (pc) => {
+      const win = pc.window('w', { hasRestartCommand: true });
+      const other = pc.window('other', { hasRestartCommand: true });
+      await win.open();
+      await win.signIn({ allowedModels: [] });
+      await other.open();
+      await other.ext.handleVerifyRoute(other.mockContext, { silent: true });
+      for (const w of [win, other]) assert.equal(w.ext.getRoutingState().modelCount, 0);
+      await win.saveProfile('work', 'dev-work');
+      await win.ext.saveCachedAllowedModels(win.mockContext, [HYDROGEN], 'work');
+
+      pc.stub.options.modelIds = ['gemini-4-hydrogen'];
+      await win.ext.switchProfile(win.mockContext, 'work');
+      for (const w of [win, other]) {
+        await waitUntil(() => w.ext.getRoutingState().modelCount === 1, 'the new model count');
+        assert.equal(/No models/.test(w.statusBar.text + w.renderView()), false);
+      }
+      await other.dispose();
+
+      pc.stub.options.modelIds = [];
+      await win.ext.deleteProfile(win.mockContext, 'work');
+      await waitUntil(() => win.ext.getRoutingState().modelCount === 0, 'the check after deleting');
+    });
+  });
+
+  it('signing out while sign-in still checks the gateway ends signed out', async () => {
+    await withComputer({}, async (pc) => {
+      const silent = await listen(() => {});
+      try {
+        const win = pc.window('w', { hasRestartCommand: true });
+        await win.open();
+        const signingIn = win.signIn({ gatewayUrl: `http://127.0.0.1:${silent.port}` });
+        await waitUntil(() => win.ext.isExtensionConnected(), 'the proxy');
+        await win.signOut();
+        await silent.close();
+        await signingIn;
+        assert.equal(win.ext.isExtensionConnected(), false);
+        assert.equal(win.infoMessages.some((m) => /Connected as|Signed in as/.test(m.msg)), false);
+        assert.notEqual(win.ext.getRoutingState().status, 'active');
+        assert.ok(pc.userConfigIsBack());
+      } finally {
+        await silent.close().catch(() => {});
+      }
+    });
+  });
+
+  it('closing the window right after a refused restart restores the user config', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w');
+      await win.open();
+      await win.signIn();
+      assert.equal(win.count(HOST_RESTART), 1);
+      assert.equal(win.ext.getRoutingState().reloadRecommended, true);
+      await win.dispose();
+      assert.ok(pc.userConfigIsBack());
+    });
+  });
+
+  it('notices that Antigravity was installed after sign-in', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w', { hasAntigravityExtension: false });
+      await win.open();
+      await win.signIn();
+      await pause(60);
+      assert.equal(win.ext.getRoutingState().status, 'extension_missing');
+      win.installAntigravity();
+      win.fireExtensionsChanged();
+      await waitUntil(() => win.ext.getRoutingState().status === 'active', 'the new extension');
+      assert.equal(win.renderView().includes('Install Google Antigravity'), false);
+      assert.equal(win.prompts().length, 0);
+    });
+  });
+
+  it('a late token refresh in another window leaves the restored user files alone', async () => {
+    await withComputer({ tokenTtlSec: 1 }, async (pc) => {
+      const owner = pc.window('owner', { antigravityStarted: false });
+      await owner.open({ routingWatchIntervalMs: 60_000 });
+      await owner.signIn({ accessToken: null });
+      const other = pc.window('other', { antigravityStarted: 'starting' });
+      await other.open();
+      await other.ext.switchProfile(other.mockContext, 'empty');
+      assert.ok(pc.userConfigIsBack());
+
+      pc.stub.options.tokenExtra = { allowedModels: [SONNET] };
+      const tokens = pc.stub.getTokenHits();
+      await owner.ext.handleVerifyRoute(owner.mockContext, { silent: true });
+      assert.ok(pc.stub.getTokenHits() > tokens);
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(fs.existsSync(pc.paths.gatewayEnvPath), false);
+
+      const direct = configBackup.syncAllowedModelsConfig({
+        homeDir: pc.homeDir,
+        allowedModels: [SONNET],
+      });
+      assert.equal(direct.updated, false);
+      assert.ok(pc.userConfigIsBack());
+
+      // Another window has signed in again on another port: this proxy no longer owns the settings
+      configBackup.applyGatewayConfig({
+        homeDir: pc.homeDir,
+        port: await allocateFreeLocalPort(),
+        localSecret: 'c'.repeat(64),
+        allowedModels: [HYDROGEN],
+      });
+      const newer = fs.readFileSync(pc.paths.configPath, 'utf8');
+      await owner.ext.handleVerifyRoute(owner.mockContext, { silent: true });
+      assert.equal(fs.readFileSync(pc.paths.configPath, 'utf8'), newer);
+    });
+  });
+
+  it('disconnecting never touches a config that is already the user\'s own', async () => {
+    for (const order of ['one after the other', 'together', 'while signed out']) {
+      await withComputer({}, async (pc) => {
+        const a = pc.window('a', { antigravityStarted: false });
+        const b = pc.window('b', { antigravityStarted: false });
+        await a.open({ routingWatchIntervalMs: 60_000 });
+        if (order !== 'while signed out') {
+          await a.signIn();
+          await b.open({ routingWatchIntervalMs: 60_000 });
+        }
+        if (order === 'together') {
+          await Promise.all([a.signOut(), b.signOut()]);
+        } else {
+          await a.signOut();
+          if (order !== 'while signed out') await b.signOut();
+        }
+        assert.ok(pc.userConfigIsBack(), order);
+      });
+    }
+  });
+
+  it('a session left by a crash gets a new key on the same port', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w', { antigravityStarted: false });
+      await win.open();
+      await win.signIn();
+      const old = pc.session();
+      const files = [pc.paths.configPath, pc.paths.gatewayEnvPath]
+        .concat(fs.readdirSync(pc.paths.backupDir).map((f) => path.join(pc.paths.backupDir, f)))
+        .concat(path.join(pc.paths.antigravityConfigDir, 'vscode-routing.json'))
+        .map((file) => [file, fs.readFileSync(file)]);
+      await win.dispose();
+      const crash = () => {
+        for (const [file, content] of files) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, content);
+        }
+      };
+
+      for (const withHint of [true, false]) {
+        crash();
+        if (!withHint) pc.globalState.clear();
+        const next = pc.window(`next-${withHint}`, { antigravityStarted: 'starting' });
+        await next.open();
+        const session = pc.session();
+        assert.notEqual(session.localSecret, old.localSecret);
+        assert.equal(session.url, old.url);
+        assert.equal(next.ext.getActiveLocalSecret(), session.localSecret);
+        await next.dispose();
+        assert.ok(pc.userConfigIsBack());
+      }
+    });
+  });
+
+  it('says after the restart that no models are enabled', async () => {
+    await withComputer({ modelIds: [] }, async (pc) => {
+      const before = pc.restartableWindow('w');
+      await before.open();
+      void before.signIn({ allowedModels: [] });
+      await before.shutDown();
+      const after = pc.window('w', { antigravityStarted: 'starting' });
+      await after.open();
+      assert.equal(after.statusBar.text, '$(info) Antigravity: No models enabled yet');
+      const messages = after.infoMessages.map((m) => m.msg).join('\n');
+      assert.match(messages, /No models are enabled for your team yet/);
+      assert.equal(/Connected as/.test(messages), false);
+    });
+  });
+
+  it('another window asks within 5 seconds with the real interval', async () => {
+    await withComputer({}, async (pc) => {
+      const a = pc.window('a', { antigravityStarted: false });
+      const b = pc.window('b');
+      const real = { routingWatchIntervalMs: undefined, siblingWatchIntervalMs: undefined };
+      await a.open(real);
+      await b.open(real);
+      await a.signIn();
+      await waitUntil(() => b.prompts().length > 0, 'window b to ask', 5000);
+    });
+  });
+
+  it('deleting the only profile restores the user config and restarts Antigravity', async () => {
+    await withComputer({}, async (pc) => {
+      const win = pc.window('w', { hasRestartCommand: true });
+      await win.open();
+      await win.signIn();
+      await win.ext.deleteProfile(win.mockContext, 'default');
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(pc.leases().length, 0);
+      assert.equal(win.count(SERVER_RESTART), 2);
+      assert.equal(win.statusBar.text, '$(shield) Antigravity: Not Connected');
+    });
+  });
+
+  it('a revoked device restores the user config and asks for a restart', async () => {
+    await withComputer({}, async (pc) => {
+      await signedInBefore(pc);
+      const win = pc.window('w', { antigravityStarted: 'starting' });
+      await win.open({ routingWatchIntervalMs: 60_000 });
+      assertLive(win);
+      await win.ext.handleTerminalRevocation(
+        win.mockContext,
+        { code: 'DEVICE_REVOKED' },
+        { drainMs: 0, homeDir: pc.homeDir },
+      );
+      await pause(0);
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(win.prompts().length, 1);
+      assert.equal(win.ext.getRoutingState().reloadRecommended, true);
+      assert.equal(win.count(HOST_RESTART), 0);
+    });
+  });
+
+  it('a window does not take over the proxy after a sign-out elsewhere', async () => {
+    await withComputer({}, async (pc) => {
+      const a = pc.window('a', { antigravityStarted: false });
+      await a.open();
+      await a.signIn();
+      await a.saveProfile('work', 'dev-work');
+      const b = pc.window('b', { antigravityStarted: 'starting' });
+      await b.open({ siblingWatchIntervalMs: 30, routingWatchIntervalMs: 60_000 });
+      await a.signOut();
+      await waitUntil(() => !b.ext.isExtensionConnected(), 'window b to disconnect');
+      await waitUntil(() => b.prompts().length === 1, 'window b to ask');
+      await pause(80);
+      assert.equal(b.ext.isExtensionConnected(), false);
+      assert.ok(pc.userConfigIsBack());
+      assert.equal(pc.leases().length, 0);
+    });
+  });
+
+  it('settings changed by another window while Antigravity was starting count as not loaded', async () => {
+    await withComputer({}, async (pc) => {
+      const hostStartedAt = Date.now() - 1000;
+      const a = pc.window('a', { antigravityStarted: false });
+      await a.open();
+      await a.signIn();
+      const b = pc.window('b');
+      await b.open({ hostStartedAt });
+      assertNotLive(b);
+      assert.equal(b.ext.getRoutingState().reloadRecommended, true);
+    });
+  });
+
+  it('undoes its early settings when a CLI daemon runs for the same device', async () => {
+    await withComputer({}, async (pc) => {
+      await signedInBefore(pc);
+      const daemon = await listen((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, mode: 'standalone_daemon', deviceId: 'dev-restart-1' }));
+      }, pc.localPort);
+      try {
+        const win = pc.window('w', { antigravityStarted: false });
+        await win.open();
+        assert.equal(win.ext.isExtensionConnected(), true);
+        assert.ok(pc.userConfigIsBack(), 'our key would not fit the daemon');
+        assert.equal(pc.leases().length, 0);
+      } finally {
+        await daemon.close();
+      }
+    });
+  });
+
+  it('windows in separate processes wait for each other before they write settings', async () => {
+    const script = `
+      const fs = require('node:fs');
+      const Module = require('node:module');
+      const { homeDir, dir, port, secrets, extension } = JSON.parse(process.argv[1]);
+      const item = { show() {}, dispose() {} };
+      const vscode = {
+        StatusBarAlignment: { Right: 2 },
+        workspace: { getConfiguration: () => ({ get: (key, def) =>
+          key === 'localPort' ? port : key === 'trustedBrokerHosts' ? ['127.0.0.1'] : def }) },
+        window: {
+          createStatusBarItem: () => item,
+          registerUriHandler: () => item,
+          showInformationMessage: async () => undefined,
+          showWarningMessage: async () => undefined,
+        },
+        commands: { registerCommand: () => item, getCommands: async () => [] },
+        env: {},
+      };
+      const load = Module._load;
+      Module._load = (request, ...rest) => (request === 'vscode' ? vscode : load(request, ...rest));
+      const ext = require(extension);
+      const store = new Map(secrets);
+      const state = new Map([['agyConnect.session.v1', { profile: 'default', port, localPort: port }]]);
+      const context = {
+        subscriptions: [],
+        globalState: { get: (k) => state.get(k), update: async (k, v) => state.set(k, v) },
+        secrets: {
+          get: async (k) => {
+            while (!fs.existsSync(dir + '/go')) await new Promise((r) => setTimeout(r, 5));
+            return store.get(k);
+          },
+          store: async (k, v) => store.set(k, v),
+          delete: async (k) => store.delete(k),
+        },
+      };
+      const readUrl = () =>
+        JSON.parse(fs.readFileSync(homeDir + '/.gemini/config/config.json', 'utf8')).gateway;
+      fs.writeFileSync(dir + '/started', '');
+      const opening = ext.activate(context, { homeDir, windowId: 'child', backgroundVerifyDelayMs: 60000 });
+      const key = readUrl().headers['X-AGY-Local-Secret'];
+      fs.writeFileSync(dir + '/prepared.tmp', key);
+      fs.renameSync(dir + '/prepared.tmp', dir + '/prepared');
+      opening.then(() => {
+        fs.writeFileSync(dir + '/open.tmp', JSON.stringify({ key: ext.getActiveLocalSecret(), url: readUrl().url }));
+        fs.renameSync(dir + '/open.tmp', dir + '/open');
+      });
+    `;
+    // The lock is given up after 400 ms, so a very slow machine may need another attempt.
+    // Without a lock no attempt can succeed: the child writes long before this process does.
+    const attempt = async (step) => {
+      let ok = false;
+      await withComputer({}, async (pc) => {
+        await signedInBefore(pc);
+        const dir = fs.mkdtempSync(path.join(pc.homeDir, 'sync-'));
+        const lock = path.join(pc.paths.antigravityConfigDir, 'vscode-routing.lock');
+        const seen = (name) => fs.existsSync(path.join(dir, name));
+        const shared = await listen((_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({ ok: true, mode: 'vscode_extension_dpop', deviceId: 'dev-restart-1' }),
+          );
+        });
+        const squatter = await listen((_req, res) => res.end('another app'), pc.localPort);
+        const publish = () => {
+          const session = { port: shared.port, localSecret: 'b'.repeat(64) };
+          configBackup.applyGatewayConfig({ homeDir: pc.homeDir, ...session });
+          sessionLease.acquireSessionLease({
+            homeDir: pc.homeDir,
+            windowId: 'parent',
+            port: shared.port,
+            deviceId: 'dev-restart-1',
+            ownsProxy: true,
+          });
+          fs.rmSync(lock, { force: true });
+          return session;
+        };
+        const child = spawn(
+          process.execPath,
+          [
+            '-e',
+            script,
+            JSON.stringify({
+              homeDir: pc.homeDir,
+              dir,
+              port: pc.localPort,
+              secrets: [...pc.secrets],
+              extension: path.join(EXT_ROOT, 'src', 'extension.js'),
+            }),
+          ],
+          { stdio: 'inherit' },
+        );
+        const exited = new Promise((resolve) => child.on('exit', resolve));
+        try {
+          if (step === 'start') {
+            fs.writeFileSync(lock, '');
+            await waitUntil(() => seen('started'), 'the child to start', 15_000);
+            await pause(80);
+            const session = publish();
+            await waitUntil(() => seen('prepared'), 'the first write', 15_000);
+            ok = fs.readFileSync(path.join(dir, 'prepared'), 'utf8') === session.localSecret;
+          } else {
+            // The child has settings for a port that is taken, so it has to publish another one
+            await waitUntil(() => seen('prepared'), 'the first write', 15_000);
+            fs.writeFileSync(lock, '');
+            fs.writeFileSync(path.join(dir, 'go'), '');
+            await pause(250);
+            const session = publish();
+            await waitUntil(() => seen('open'), 'the child to finish', 15_000);
+            const result = JSON.parse(fs.readFileSync(path.join(dir, 'open'), 'utf8'));
+            ok =
+              result.key === session.localSecret &&
+              result.url === `http://127.0.0.1:${session.port}`;
+          }
+        } finally {
+          child.kill('SIGKILL');
+          await exited;
+          await shared.close();
+          await squatter.close();
+        }
+      });
+      return ok;
+    };
+    for (const step of ['start', 'publish']) {
+      let ok = false;
+      for (let i = 0; i < 5 && !ok; i += 1) ok = await attempt(step);
+      assert.ok(ok, `the lock must hold while another process writes (${step})`);
+    }
+  });
+
+  it('restart buttons name what really restarts', () => {
+    const render = (restartedVia, status = 'active') =>
+      usageWebview.renderUsageWebviewHtml(null, {
+        state: { connected: true, routing: { status, restartedVia, modelCount: 2 } },
+      });
+    for (const status of ['active', 'error']) {
+      const html = render('restartExtensionHost', status);
+      assert.ok(html.includes('data-action="restartAntigravity">Restart extensions</button>'));
+      assert.equal(html.includes('>Restart Antigravity</button>'), false);
+      assert.ok(render('restartServer', status).includes('>Restart Antigravity</button>'));
+      assert.ok(render('reloadWindow', status).includes('>Reload window</button>'));
+    }
   });
 });
 
@@ -8933,9 +10394,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.2.2, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.2.3, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.2.2');
+    assert.equal(pkg.version, '1.2.3');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -9308,7 +10769,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       );
 
       // Gap 6: Ephemeral per-session 256-bit localSecret generated in RAM, purged from SecretStorage,
-      // rotated on every proxy restart, and wiped on deactivate()!
+      // kept while a window is open (running servers hold it), and replaced after the last one closes!
       const enrolledRes = await ext.finalizeEnrolledCredentials(
         mockContext,
         {
@@ -9362,16 +10823,19 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         `http://127.0.0.1:${stubPort}`,
       );
 
-      // Next proxy start generates a brand-new ephemeral secret!
+      await ext.ensureLoopbackProxyRunning(mockContext, enrolledRes.creds, null, 0, { homeDir });
+      assert.equal(ext.getActiveLocalSecret(), secret1, 'A proxy restart must keep the key');
+      assert.equal(secretMap.has(ext.LOCAL_SECRET_KEY), false);
+
+      // deactivate() wipes activeLocalSecret in RAM and on disk
+      await ext.deactivate();
+      assert.equal(ext.getActiveLocalSecret(), null);
+      assert.equal(configBackup.readConfiguredLocalSecret({ homeDir }), null);
+
       await ext.ensureLoopbackProxyRunning(mockContext, enrolledRes.creds, null, 0, { homeDir });
       const secret2 = ext.getActiveLocalSecret();
       assert.ok(secret2 && /^[a-f0-9]{64}$/.test(secret2));
-      assert.notEqual(secret2, secret1, 'Each proxy start must mint a fresh ephemeral localSecret');
-      assert.equal(secretMap.has(ext.LOCAL_SECRET_KEY), false);
-
-      // deactivate() wipes activeLocalSecret in RAM
-      await ext.deactivate();
-      assert.equal(ext.getActiveLocalSecret(), null);
+      assert.notEqual(secret2, secret1, 'The next session must mint a fresh localSecret');
     } finally {
       if (ext) await ext.deactivate().catch(() => {});
       Module._load = origLoad;
@@ -9548,7 +11012,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.2.3',
+            version: '1.2.4',
           }),
           'utf8',
         ),
@@ -9576,7 +11040,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.2.3',
+              extensionVersion: '1.2.4',
               extensionBuildHash: 'build_123_verified',
               minClientVersion: '1.2.2',
               vsixSha256,
@@ -9597,13 +11061,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.2.3',
+          'X-AGY-Min-Client-Version': '1.2.4',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.2.3 required',
-            minClientVersion: '1.2.3',
+            error: 'Upgrade to v1.2.4 required',
+            minClientVersion: '1.2.4',
           }),
         );
         return;
@@ -9653,7 +11117,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.2.3');
+      assert.equal(updater.getState().installedVersion, '1.2.4');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -9661,7 +11125,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.2.3');
+      assert.equal(installedNotifications[0].version, '1.2.4');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -9794,7 +11258,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.3'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.4'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
@@ -9807,7 +11271,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('Antigravity Connect v1.2.3 installed. Reload window to activate.') &&
+              t.msg.includes('Antigravity Connect v1.2.4 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -9819,9 +11283,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.2.3',
+          extensionVersion: '1.2.4',
           extensionBuildHash: 'build_123_verified',
-          minClientVersion: '1.2.3',
+          minClientVersion: '1.2.4',
           vsixSha256,
           artifacts: [
             {
@@ -9872,7 +11336,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.3');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.4');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
