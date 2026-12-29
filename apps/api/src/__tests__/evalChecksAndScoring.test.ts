@@ -656,5 +656,22 @@ describe('planEvalRecheck', () => {
     );
     expect(missingChecks.caseUpdates).toEqual([]);
     expect(missingChecks.trialIds.sort()).toEqual(['t-none', 't-retry']);
+
+    // Force queues every usable finished trial (including custom tasks) without changing cases.
+    const custom = makeCase({ caseId: 'ec-custom', grading: null, title: 'Custom' });
+    const forced = planEvalRecheck(
+      [same, custom],
+      [
+        { trialId: 't-has', caseId: 'ec-1', status: 'passed', finalDiff: '', checks: {} },
+        { trialId: 't-custom', caseId: 'ec-custom', status: 'failed', finalDiff: '', checks: {} },
+        { trialId: 't-err', caseId: 'ec-1', status: 'error', finalDiff: '', checks: {} },
+        { trialId: 't-null', caseId: 'ec-1', status: 'failed', finalDiff: null, checks: {} },
+      ],
+      [],
+      [starter],
+      { force: true },
+    );
+    expect(forced.caseUpdates).toEqual([]);
+    expect(forced.trialIds.sort()).toEqual(['t-custom', 't-has']);
   });
 });

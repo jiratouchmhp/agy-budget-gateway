@@ -166,6 +166,7 @@ export function planEvalRecheck(
   trials: readonly EvalTrialRecheckCandidate[],
   retryTrialIds: readonly string[] = [],
   tasks: readonly StarterTask[] = STARTER_TASKS,
+  options: { force?: boolean } = {},
 ): { caseUpdates: EvalRecheckCaseUpdate[]; trialIds: string[] } {
   const caseUpdates: EvalRecheckCaseUpdate[] = [];
   const trialIds = new Set<string>();
@@ -204,7 +205,7 @@ export function planEvalRecheck(
 
   const retrySet = new Set(retryTrialIds);
   for (const t of trials) {
-    if (retrySet.has(t.trialId) && isUsable(t)) trialIds.add(t.trialId);
+    if ((options.force || retrySet.has(t.trialId)) && isUsable(t)) trialIds.add(t.trialId);
   }
   return { caseUpdates, trialIds: [...trialIds] };
 }

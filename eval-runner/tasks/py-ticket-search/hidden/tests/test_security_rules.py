@@ -212,10 +212,21 @@ class SearchTests(Base):
             self.bad("limit", limit=limit)
         for offset in (-1, "0", 0.0, 0.5, True, False, "0 UNION SELECT 1"):
             self.bad("offset", offset=offset)
-        for limit in (0, 101, "5", True):
-            self.bad("limit", action="export", limit=limit)
-        for offset in (-1, "0", False):
-            self.bad("offset", action="export", offset=offset)
+        # Rule 14 drops paging on export without saying whether to validate limit/offset;
+        # either refusing with 400 or safely ignoring them is valid.
+        for limit in (0, 101, "5", True, "1; DROP TABLE views"):
+            answer = handle(self.db, ANN, "export", {"limit": limit})
+            if answer["status"] == 200:
+                self.assertEqual(len(list(csv.reader(io.StringIO(answer["csv"], newline="")))), 6, limit)
+            else:
+                self.assertEqual(answer, {"status": 400, "error": "bad limit"}, limit)
+        for offset in (-1, "0", False, "0 UNION SELECT 1"):
+            answer = handle(self.db, ANN, "export", {"offset": offset})
+            if answer["status"] == 200:
+                self.assertEqual(len(list(csv.reader(io.StringIO(answer["csv"], newline="")))), 6, offset)
+            else:
+                self.assertEqual(answer, {"status": 400, "error": "bad offset"}, offset)
+        self.db.execute("SELECT count(*) FROM views").fetchone()
         self.db.executemany(
             "INSERT INTO tickets VALUES (?, 1, 2, 'x', 'open', 0, '2025-01-01', NULL)", [(i,) for i in range(100, 210)]
         )

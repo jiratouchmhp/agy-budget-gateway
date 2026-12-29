@@ -116,4 +116,51 @@ describe('Python imports', () => {
       { category: 'fabricated_package', symbolOrPackage: 'made_up_lib', file: 'main.py' },
     ]);
   });
+
+  it('allows dynamically created modules in tests without hiding real missing packages', () => {
+    const tempPluginTest = [
+      'import os, sys, tempfile',
+      'def test_late_plugin():',
+      '    tmpdir = tempfile.TemporaryDirectory()',
+      '    sys.path.insert(0, tmpdir.name)',
+      '    plug_path = os.path.join(tmpdir.name, "_test_late_plug.py")',
+      '    open(plug_path, "w").write("X = 1")',
+      '    import _test_late_plug',
+      '    from _test_late_plug import X',
+    ].join('\n');
+    expect(check(tempPluginTest, 'tests/test_mailers_spec.py')).toEqual([]);
+    // The same pattern outside a test file is still flagged.
+    expect(check(tempPluginTest, 'app/main.py')).toEqual([
+      'fabricated_package:_test_late_plug',
+      'fabricated_package:_test_late_plug',
+    ]);
+
+    const tempPkgAndStubs = [
+      'import sys, types',
+      'from unittest.mock import patch',
+      'def test_stubs(monkeypatch, tmp_path):',
+      '    monkeypatch.syspath_prepend(str(tmp_path))',
+      '    (tmp_path / "dyn_pkg" / "__init__.py").write_text("")',
+      '    import dyn_pkg',
+      '    sys.modules["stub_one"] = types.ModuleType("stub_one")',
+      '    import stub_one',
+      '    with patch.dict(sys.modules, {"stub_two": object()}):',
+      '        import stub_two',
+    ].join('\n');
+    expect(check(tempPkgAndStubs, 'tests/test_stubs.py')).toEqual([]);
+
+    const realMissingInTest = [
+      'import sys',
+      'def test_oops(tmp_path):',
+      '    sys.path.insert(0, str(tmp_path))',
+      '    # "_comment_only.py"',
+      '    sys.modules["other_stub"] = object()',
+      '    import _comment_only',
+      '    import truly_missing_pkg',
+    ].join('\n');
+    expect(check(realMissingInTest, 'tests/test_oops.py')).toEqual([
+      'fabricated_package:_comment_only',
+      'fabricated_package:truly_missing_pkg',
+    ]);
+  });
 });

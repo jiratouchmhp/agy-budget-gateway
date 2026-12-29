@@ -1407,12 +1407,14 @@ describe('grading redaction and free re-check', () => {
       }
       expect((await t.as(t.teamManagerA1.email)('POST', `/runs/${runId}/recheck`)).status).toBe(200);
 
-      // Custom task -> 409 nothing to do.
+      // Custom task -> 409 nothing to do unless an org admin passes force: true.
       const custom = await t.startRun();
       const ct = await t.claim(custom.runId);
       await t.runner('result', t.result(custom.runId, ct.trial, { diff: '', files: [] }));
       expect((await t.detail(custom.runId)).canRecheck).toBe(false);
       expect((await t.admin('POST', `/runs/${custom.runId}/recheck`)).status).toBe(409);
+      expect((await t.as(t.teamManagerA1.email)('POST', `/runs/${custom.runId}/recheck`, { force: true })).status).toBe(403);
+      expect((await t.admin('POST', `/runs/${custom.runId}/recheck`, { force: true })).status).toBe(200);
     }),
   );
 });

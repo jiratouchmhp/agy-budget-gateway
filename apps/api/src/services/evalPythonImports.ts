@@ -46,6 +46,17 @@ const IMPORT_NAMES: Readonly<Record<string, string>> = {
 };
 
 const PYTHON_FILE_RE = /\.pyi?$/i;
+const PYTHON_TEST_FILE_RE = /(^|\/)(?:tests?\/|conftest\.py$|test_[^/]*\.py$|[^/]*_test\.py$)/i;
+const PYTHON_COMMENT_OR_STRING_RE =
+  /#[^\n]*|'''(?:\\[\s\S]|(?!''')[\s\S])*(?:'''|$)|"""(?:\\[\s\S]|(?!""")[\s\S])*(?:"""|$)|'(?:\\[\s\S]|[^'\\\n])*'?|"(?:\\[\s\S]|[^"\\\n])*"?/g;
+const CHANGES_IMPORT_PATH_RE =
+  /\bsys\.(?:path|meta_path)\b|\bsyspath_prepend\b|\bspec_from_file_location\b/;
+const REGISTERS_MODULE_RE =
+  /\bsys\.modules\s*(?:\[|\.(?:setdefault|update)\s*\()|\b(?:setitem|patch\.dict)\s*\(\s*sys\.modules\b|\bModuleType\s*\(|\bspec_from_loader\s*\(/;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 export interface PythonImport {
   /** Dotted module, empty for `from . import x`. */
@@ -60,10 +71,7 @@ export interface PythonImport {
 function toStatements(source: string): string[] {
   const code = source
     .replace(/\r\n?/g, '\n')
-    .replace(
-      /#[^\n]*|'''(?:\\[\s\S]|(?!''')[\s\S])*(?:'''|$)|"""(?:\\[\s\S]|(?!""")[\s\S])*(?:"""|$)|'(?:\\[\s\S]|[^'\\\n])*'?|"(?:\\[\s\S]|[^"\\\n])*"?/g,
-      (match) => (match.startsWith('#') ? '' : "''"),
-    )
+    .replace(PYTHON_COMMENT_OR_STRING_RE, (match) => (match.startsWith('#') ? '' : "''"))
     .replace(/\\\n/g, ' ');
   const statements: string[] = [];
   let depth = 0;
@@ -138,6 +146,40 @@ function declaredPackages(files: ReadonlyMap<string, string>): string[] {
     }
   }
   return names;
+}
+
+/**
+ * Tests often write a tiny module into a temp folder and put it on `sys.path`, or stub one into
+ * `sys.modules`, then `import` it. Recognise those in test files so we do not call them made up.
+ */
+function dynamicTestModuleMatcher(path: string, source: string): (top: string) => boolean {
+  if (!PYTHON_TEST_FILE_RE.test(path)) return () => false;
+  const normalized = source.replace(/\r\n?/g, '\n');
+  const withoutComments = normalized.replace(PYTHON_COMMENT_OR_STRING_RE, (match) =>
+    match.startsWith('#') ? '' : match,
+  );
+  const code = toStatements(normalized).join('\n');
+  const changesImportPath =
+    CHANGES_IMPORT_PATH_RE.test(code) || /["']PYTHONPATH["']/.test(withoutComments);
+  const registersModule = REGISTERS_MODULE_RE.test(code);
+  if (!changesImportPath && !registersModule) return () => false;
+  const hasInitPy = changesImportPath && /["']__init__\.py["']/.test(withoutComments);
+  const cache = new Map<string, boolean>();
+  return (top: string) => {
+    const cached = cache.get(top);
+    if (cached !== undefined) return cached;
+    const escaped = escapeRegExp(top);
+    const matches =
+      (changesImportPath &&
+        new RegExp(
+          String.raw`["'](?:[^"'\n]*[/\\])?${escaped}(?:\.pyi?|[/\\]__init__\.py)["']`,
+        ).test(withoutComments)) ||
+      (hasInitPy && new RegExp(String.raw`["']${escaped}["']`).test(withoutComments)) ||
+      (registersModule &&
+        new RegExp(String.raw`["']${escaped}(?:\.[^\W\d]\w*)*["']`, 'u').test(withoutComments));
+    cache.set(top, matches);
+    return matches;
+  };
 }
 
 export function findInventedPythonImports(input: {
@@ -216,6 +258,7 @@ export function findInventedPythonImports(input: {
 
   for (const file of input.files) {
     if (!PYTHON_FILE_RE.test(file.path)) continue;
+    const isDynamicTestModule = dynamicTestModuleMatcher(file.path, file.content);
     for (const { module, level, names } of parsePythonImports(file.content)) {
       const modulePath = module.replaceAll('.', '/');
 
@@ -234,7 +277,14 @@ export function findInventedPythonImports(input: {
 
       const top = module.split('.')[0];
       if (moduleFiles(top).length === 0) {
-        if (STDLIB.has(top) || TEST_TOOLS.has(top) || allowed.has(packageKey(top))) continue;
+        if (
+          STDLIB.has(top) ||
+          TEST_TOOLS.has(top) ||
+          allowed.has(packageKey(top)) ||
+          isDynamicTestModule(top)
+        ) {
+          continue;
+        }
         report('fabricated_package', file.path, top, `'${file.path}' imports '${module}', which is not in Python, the project or its declared packages.`);
       } else if (STDLIB.has(top)) {
         // The project shadows a standard module. Either one may be meant.

@@ -166,6 +166,11 @@ const CancelRunInputSchema = z.object({
   reason: z.string().trim().max(300).optional(),
 });
 
+const RecheckRunInputSchema = z.object({
+  /** Re-run checks on every usable saved answer even when task tests did not change. */
+  force: z.boolean().optional(),
+});
+
 // ---------------------------------------------------------------------------
 // RBAC, Scoping & Helper Utilities
 // ---------------------------------------------------------------------------
@@ -1816,6 +1821,16 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       );
       if (!access) return;
 
+      const input = parseOrReply(RecheckRunInputSchema, req.body ?? {}, reply);
+      if (!input) return;
+      const force = input.force === true;
+      if (force && access.authUser && access.authUser.role !== 'org_admin') {
+        return reply.code(403).send({
+          error: 'Only an administrator can force a full re-check of unchanged tasks.',
+          code: 'FORBIDDEN',
+        });
+      }
+
       await settleQuietRuns(services);
       const run = await services.repo.getEvalRun(req.params.runId);
       if (!run) {
@@ -1852,7 +1867,8 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         runnerTokenHash: tokenHash,
         runnerTokenExpiresAt: tokenExpiresAt,
         allowCaseUpdates: Boolean(suite && canManageSuite(suite, access.authUser)),
-        plan: (cases, summaries, retryTrialIds) => planEvalRecheck(cases, summaries, retryTrialIds),
+        plan: (cases, summaries, retryTrialIds) =>
+          planEvalRecheck(cases, summaries, retryTrialIds, undefined, { force }),
       });
       if (!started.ok) {
         if (started.reason === 'not_found') {
