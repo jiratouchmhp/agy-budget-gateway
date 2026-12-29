@@ -1,0 +1,12 @@
+body {
+  color: #222;
+  font: 16px/1.5 sans-serif;
+}
+
+nav {
+  user-select: none;
+}
+
+nav a {
+  color: $accent;
+}

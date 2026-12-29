@@ -1,0 +1,17 @@
+{
+  "order": 41,
+  "title": "New settings rules, same values in production",
+  "category": "config_build",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "Our booking service reads its settings from JSON files and from environment variables, and the loader has let us down three times in recent months. During an outage we could not change the size of the database pool with a variable, because production.json wins over it. A wrong key in a file was ignored without a word. And the database password was printed in the log.\n\ndocs/settings.md describes how settings have to work from now on. The code in src/ still follows the old rules. Change the loader so that it follows the whole document, and change the files in config/ and deploy/ with it.\n\nThe new rules read some of today's files differently, and nobody wants a surprise in production. With the files in config/ and deploy/, every environment must keep the values it has today, except for the changes the document lists. `node scripts/show-settings.ts production` prints what an environment gets.\n\n- Keep the exported names and signatures in src/index.ts. The server calls src/cors.ts for every request and starts the export worker with src/worker.ts. Both must keep working.\n- Keep the names of the files in config/ and deploy/. You may add files to config/.\n- Use only what Node 24 offers. Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "a reference is filled in",
+    "a variable wins over default.json",
+    "every environment loads",
+    "listed pages and our own may call us",
+    "the export worker reads the settings",
+    "the file of the environment wins over default.json"
+  ]
+}

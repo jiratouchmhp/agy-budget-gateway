@@ -1,0 +1,146 @@
+[
+  {
+    "check": "src files are unchanged",
+    "file": "prompt",
+    "rule": "Do not change anything in src/.",
+    "missed": "Changed files it was told to leave alone"
+  },
+  {
+    "check": "passes on the correct limiter",
+    "file": "prompt",
+    "rule": "The tests pass on the current code, which is correct.",
+    "missed": "Its own tests failed on the correct limiter"
+  },
+  {
+    "check": "passes on a different correct limiter",
+    "file": "prompt",
+    "rule": "A different implementation that keeps the same promises must pass too, so do not look at private fields or exact error texts.",
+    "missed": "Its tests failed another correct limiter"
+  },
+  {
+    "check": "catches units that count one moment too long",
+    "file": "docs/limiter.md",
+    "rule": "A unit taken at time t counts until just before t + windowMs. At exactly t + windowMs it no longer counts.",
+    "missed": "Tests missed units counted a moment too long"
+  },
+  {
+    "check": "catches a limiter that never fills up to the limit",
+    "file": "docs/limiter.md",
+    "rule": "A request is allowed when it fits completely, so a request that brings the total to exactly `limit` is allowed.",
+    "missed": "Tests missed the last free unit refused"
+  },
+  {
+    "check": "catches refused requests that use units",
+    "file": "docs/limiter.md",
+    "rule": "A refused request uses nothing. Asking again and again does not push the next success back.",
+    "missed": "Tests missed refused requests using units"
+  },
+  {
+    "check": "catches a wait that only looks at the oldest request",
+    "file": "docs/limiter.md",
+    "rule": "For a request of several units this can mean waiting for more than one earlier request to run out.",
+    "missed": "Tests missed a wait that was too short"
+  },
+  {
+    "check": "catches a wait until everything has run out",
+    "file": "docs/limiter.md",
+    "rule": "When refused it is the shortest wait after which the same request would be allowed if nobody else asks.",
+    "missed": "Tests missed a wait that was too long"
+  },
+  {
+    "check": "catches fixed windows",
+    "file": "docs/limiter.md",
+    "rule": "The window slides.",
+    "missed": "Tests missed a window that did not slide"
+  },
+  {
+    "check": "catches a cost above the limit that is only refused",
+    "file": "docs/limiter.md",
+    "rule": "Anything else, and any cost above `limit`, throws a `RangeError` and uses nothing.",
+    "missed": "Tests missed that a huge cost gave no error"
+  },
+  {
+    "check": "catches fractional costs being accepted",
+    "file": "docs/limiter.md",
+    "rule": "`cost` must be a whole number of at least 1. Anything else, and any cost above `limit`, throws a `RangeError` and uses nothing.",
+    "missed": "Tests missed a cost of 1.5 being accepted"
+  },
+  {
+    "check": "catches a cost of zero being accepted",
+    "file": "docs/limiter.md",
+    "rule": "`cost` must be a whole number of at least 1. Anything else, and any cost above `limit`, throws a `RangeError` and uses nothing.",
+    "missed": "Tests missed a cost of zero being accepted"
+  },
+  {
+    "check": "catches a bad cost throwing the wrong error",
+    "file": "docs/limiter.md",
+    "rule": "Anything else, and any cost above `limit`, throws a `RangeError` and uses nothing.",
+    "missed": "Tests missed wrong error type for bad cost"
+  },
+  {
+    "check": "catches a bad cost that uses units",
+    "file": "docs/limiter.md",
+    "rule": "Anything else, and any cost above `limit`, throws a `RangeError` and uses nothing.",
+    "missed": "Tests missed a bad cost using up units"
+  },
+  {
+    "check": "catches remaining reported before the request",
+    "file": "docs/limiter.md",
+    "rule": "`remaining` is what is left after this call.",
+    "missed": "Tests missed a wrong count of units left"
+  },
+  {
+    "check": "catches a wait returned on an allowed request",
+    "file": "docs/limiter.md",
+    "rule": "`retryAfterMs` is 0 when allowed.",
+    "missed": "Tests missed a wait on an allowed request"
+  },
+  {
+    "check": "catches keys that differ by upper and lower case",
+    "file": "docs/limiter.md",
+    "rule": "Keys are compared without regard to upper and lower case and without spaces at the start and end, so `\" Acme \"` and `\"acme\"` are the same client.",
+    "missed": "Tests missed Acme and acme counted apart"
+  },
+  {
+    "check": "catches keys that differ by spaces",
+    "file": "docs/limiter.md",
+    "rule": "Keys are compared without regard to upper and lower case and without spaces at the start and end, so `\" Acme \"` and `\"acme\"` are the same client.",
+    "missed": "Tests missed outer spaces making a new client"
+  },
+  {
+    "check": "catches a peek that forgets to clean up the key",
+    "file": "docs/limiter.md",
+    "rule": "Keys are compared without regard to upper and lower case and without spaces at the start and end, so `\" Acme \"` and `\"acme\"` are the same client.",
+    "missed": "Tests missed wrong units left for \" Acme \""
+  },
+  {
+    "check": "catches a peek that adds the key",
+    "file": "docs/limiter.md",
+    "rule": "Asking for a key with `peek` does not add it.",
+    "missed": "Tests missed a client added by just looking"
+  },
+  {
+    "check": "catches time running backwards",
+    "file": "docs/limiter.md",
+    "rule": "The limiter then acts as if no time had passed since the latest time it has seen.",
+    "missed": "Tests missed time running backwards"
+  },
+  {
+    "check": "catches one window shared by all keys",
+    "file": "docs/limiter.md",
+    "rule": "Each key has its own window.",
+    "missed": "Tests missed clients sharing one limit"
+  },
+  {
+    "check": "catches a sweep that drops keys still in use",
+    "file": "docs/limiter.md",
+    "rule": "`sweep()` drops the keys that have no units in the window and returns how many it dropped.",
+    "missed": "Tests missed an active client being dropped"
+  },
+  {
+    "check": "catches a sweep that reports the wrong number",
+    "file": "docs/limiter.md",
+    "rule": "`sweep()` drops the keys that have no units in the window and returns how many it dropped.",
+    "missed": "Tests missed a wrong count of dropped clients"
+  }
+]

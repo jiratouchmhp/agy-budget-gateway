@@ -1,0 +1,13 @@
+{
+  "http": {
+    "publicUrl": "https://staging.example.com",
+    "allowedOrigins-": ["https://status.example.com"],
+    "rateLimit": null
+  },
+  "database": {
+    "host": "db.staging.internal"
+  },
+  "reports": {
+    "recipients": ["staging-reports@example.com"]
+  }
+}

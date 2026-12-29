@@ -73,3 +73,11 @@ export function normalizeVirtualPath(
 
   return normalized;
 }
+
+const TEST_PATH = /(^|\/)(tests?|__tests__|spec)\/|(^|\/)(test_[^/]*|conftest)\.py$|_test\.py$|\.(test|spec)\.[cm]?[jt]sx?$/i;
+const DOC_PATH = /(^|\/)docs?\/|\.(md|mdx|rst|adoc|txt)$|(^|\/)(readme|changelog|license)[^/]*$|\.(example|sample|template|dist)$/i;
+
+export const isTestPath = (file: string): boolean => TEST_PATH.test(file);
+
+/** Documents, and settings files that only show what to fill in, such as `.env.example`. */
+export const isDocPath = (file: string): boolean => DOC_PATH.test(file);

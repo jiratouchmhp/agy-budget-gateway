@@ -106,7 +106,7 @@ export function readTree(root, ownerUid) {
   return { files, complete, skipped };
 }
 
-function asText(bytes) {
+export function asText(bytes) {
   if (bytes.includes(0)) return null;
   const text = bytes.toString('utf8');
   return Buffer.from(text, 'utf8').equals(bytes) ? text : null;
@@ -161,6 +161,210 @@ const gitEnv = () => ({
   GIT_COMMITTER_NAME: 'Task',
   GIT_COMMITTER_EMAIL: 'task@example.com',
 });
+
+const ALLOWED_MODES = new Set(['100644', '100755']);
+const GIT_ESCAPES = { a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+const APPLY_CONFIG = [
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.symlinks=false',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.autocrlf=false',
+  '-c', 'core.attributesFile=/dev/null',
+  '-c', 'core.excludesFile=/dev/null',
+  '-c', 'core.quotepath=true',
+];
+
+function unquoteGitPath(raw) {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  const parts = [];
+  for (const [all, code] of raw.slice(1, -1).matchAll(/\\([0-7]{3}|[^0-7])|[^\\]+/g)) {
+    if (code === undefined) parts.push(Buffer.from(all));
+    else parts.push(code.length === 3 ? Buffer.from([parseInt(code, 8)]) : Buffer.from(GIT_ESCAPES[code] ?? code));
+  }
+  return Buffer.concat(parts).toString('utf8');
+}
+
+function stripGitPrefix(raw, prefix) {
+  if (raw.startsWith(`${prefix}/`)) return raw.slice(prefix.length + 1);
+  if (raw.startsWith(`"${prefix}/`) && raw.endsWith('"')) return `"${raw.slice(prefix.length + 2)}`;
+  return null;
+}
+
+function prepareDiff(diff) {
+  if (diff.includes('\0') || /\n\.\.\.\[shortened\]$/.test(diff)) throw new Error('Unusable diff');
+  const trailingNewline = diff.endsWith('\n');
+  const lines = (trailingNewline ? diff.slice(0, -1) : diff).split('\n');
+  let header = '';
+  let sawMinus = false;
+  let sawPlus = false;
+  let oldLeft = 0;
+  let newLeft = 0;
+  let pending = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (oldLeft > 0 || newLeft > 0) {
+      if (line.startsWith('+')) newLeft -= 1;
+      else if (line.startsWith('-')) oldLeft -= 1;
+      else if (line.startsWith(' ')) {
+        oldLeft -= 1;
+        newLeft -= 1;
+      } else if (!line.startsWith('\\')) {
+        throw new Error('Malformed hunk line');
+      }
+      continue;
+    }
+    if (line.startsWith('diff --git ')) {
+      header = line.slice(11);
+      sawMinus = false;
+      sawPlus = false;
+      pending = null;
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      if (!sawMinus || !sawPlus) throw new Error('Unexpected hunk header');
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (!hunk) throw new Error('Malformed hunk header');
+      const oldStr = hunk[2] ?? '1';
+      const newStr = hunk[4] ?? '1';
+      if (hunk[1].length > 9 || oldStr.length > 9 || hunk[3].length > 9 || newStr.length > 9) {
+        throw new Error('Hunk range out of bounds');
+      }
+      const oldCount = Number(oldStr);
+      const newCount = Number(newStr);
+      const remaining = lines.length - i - 1;
+      if (oldCount > remaining || newCount > remaining) throw new Error('Hunk count out of range');
+      oldLeft = oldCount;
+      newLeft = newCount;
+      pending = null;
+      continue;
+    }
+    if (line.startsWith('GIT binary patch') || line.startsWith('Binary files ')) throw new Error('Binary diff');
+    if (line.startsWith('copy from ') || line.startsWith('copy to ')) throw new Error('Copy patches are not allowed');
+    const mode = /^(?:(?:new file |deleted file |old |new )?mode |index [0-9a-f]+\.\.[0-9a-f]+ )(\d+)\b/.exec(line);
+    if (mode && !ALLOWED_MODES.has(mode[1])) throw new Error(`Disallowed file mode: ${mode[1]}`);
+    if (line.startsWith('--- ') || line.startsWith('+++ ')) {
+      const target = unquoteGitPath(line.slice(4).replace(/\t$/, ''));
+      if (target !== '/dev/null' && (target.startsWith('/') || target.split('/').includes('..'))) {
+        throw new Error('Unsafe diff header path');
+      }
+      if (line.startsWith('--- ')) {
+        sawMinus = true;
+        sawPlus = false;
+      } else {
+        if (!sawMinus) throw new Error('Unexpected diff header');
+        sawPlus = true;
+      }
+      continue;
+    }
+    const from = /^rename from (.+)$/.exec(line);
+    if (from) {
+      pending = { idx: i, value: from[1] };
+      continue;
+    }
+    const to = /^rename to (.+)$/.exec(line);
+    if (to && pending) {
+      let fromVal = pending.value;
+      let toVal = to[1];
+      // `makeDiff` uses `--no-index --no-prefix a b`, which keeps `a/` and `b/` on rename lines.
+      if (header === `${fromVal} ${toVal}`) {
+        const strippedFrom = stripGitPrefix(fromVal, 'a');
+        const strippedTo = stripGitPrefix(toVal, 'b');
+        if (strippedFrom !== null && strippedTo !== null) {
+          fromVal = strippedFrom;
+          toVal = strippedTo;
+          lines[pending.idx] = `rename from ${fromVal}`;
+          lines[i] = `rename to ${toVal}`;
+        }
+      }
+      safeRelativePath(unquoteGitPath(fromVal));
+      safeRelativePath(unquoteGitPath(toVal));
+      pending = null;
+    } else if (to) {
+      safeRelativePath(unquoteGitPath(to[1]));
+    }
+  }
+  if (oldLeft > 0 || newLeft > 0) throw new Error('Truncated hunk');
+  if (pending) safeRelativePath(unquoteGitPath(pending.value));
+  return trailingNewline ? `${lines.join('\n')}\n` : lines.join('\n');
+}
+
+function checkNumstatPaths(output) {
+  const parts = output.split('\0');
+  let entries = 0;
+  for (let i = 0; i < parts.length; i += 1) {
+    const entry = parts[i];
+    if (!entry) continue;
+    entries += 1;
+    if (entries > MAX_ENTRIES) throw new Error('Too many files in diff');
+    const first = entry.indexOf('\t');
+    const second = first === -1 ? -1 : entry.indexOf('\t', first + 1);
+    if (second === -1) throw new Error('Unexpected numstat output');
+    const added = entry.slice(0, first);
+    const deleted = entry.slice(first + 1, second);
+    if (!/^\d+$/.test(added) || !/^\d+$/.test(deleted)) throw new Error('Binary diff');
+    const rest = entry.slice(second + 1);
+    if (rest === '') {
+      if (i + 2 >= parts.length) throw new Error('Incomplete rename entry');
+      safeRelativePath(parts[i + 1]);
+      safeRelativePath(parts[i + 2]);
+      i += 2;
+    } else {
+      safeRelativePath(rest);
+    }
+  }
+}
+
+function checkSummaryModes(output) {
+  for (const line of output.split('\n')) {
+    if (line.startsWith(' copy ')) throw new Error('Copy patches are not allowed');
+    const single = /^ (?:create|delete|rename) mode (\d+) /.exec(line);
+    if (single && !ALLOWED_MODES.has(single[1])) throw new Error(`Disallowed mode: ${single[1]}`);
+    const changed = /^ mode change (\d+) => (\d+) /.exec(line);
+    if (changed && (!ALLOWED_MODES.has(changed[1]) || !ALLOWED_MODES.has(changed[2]))) {
+      throw new Error('Disallowed mode change');
+    }
+  }
+}
+
+/**
+ * Applies a saved unified diff inside `root` with git settings turned off. Rejects paths outside
+ * `root`, `.git` paths, binary diffs, copy patches, shortened diffs, and symlinks or submodules.
+ */
+export function applyDiff(root, diff) {
+  if (diff === '') return;
+  const patch = prepareDiff(diff);
+  let existingBytes = 0;
+  const okBefore = walk(root, (_rel, stat) => {
+    existingBytes += stat.size;
+    return stat.isFile() && existingBytes <= MAX_TOTAL_BYTES;
+  });
+  if (!okBefore || existingBytes + Buffer.byteLength(patch) > MAX_TOTAL_BYTES) {
+    throw new Error('Diff exceeds workspace size limit');
+  }
+  const env = { ...gitEnv(), GIT_ATTR_NOSYSTEM: '1', GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(root)) };
+  const gitDir = path.join(root, '.git');
+  const hadGit = fs.existsSync(gitDir);
+  const run = (args, input) =>
+    execFileSync('git', [...APPLY_CONFIG, ...args], {
+      cwd: root,
+      env,
+      input,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 30_000,
+    }).toString('utf8');
+  try {
+    if (!hadGit) run(['init', '-q']);
+    checkNumstatPaths(run(['apply', '--numstat', '-z'], patch));
+    checkSummaryModes(run(['apply', '--summary'], patch));
+    run(['apply', '--whitespace=nowarn'], patch);
+    const onlyFiles = walk(root, (_rel, stat) => stat.isFile());
+    if (!onlyFiles) throw new Error('Applied diff left an unsupported entry');
+  } finally {
+    if (!hadGit) fs.rmSync(gitDir, { recursive: true, force: true });
+  }
+}
 
 /** Gives the agent an ordinary repository with one commit. */
 export function initRepository(root) {

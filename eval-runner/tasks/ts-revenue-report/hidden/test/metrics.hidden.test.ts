@@ -63,15 +63,33 @@ test('test accounts count nowhere, and a region with only test accounts is left 
 });
 
 test('payments fall in the month on the local clock of the account', () => {
-  const db = setup([[1, 'east', 420], [2, 'west', -480]], [
-    { id: 1, account: 1, paid: '2026-01-31T17:00:00Z', items: [[1, 1]] },
-    { id: 2, account: 1, paid: '2026-01-31T16:59:59Z', items: [[1, 20]] },
-    { id: 3, account: 2, paid: '2026-02-01T07:59:59Z', items: [[1, 300]] },
-    { id: 4, account: 2, paid: '2026-02-01T08:00:00Z', items: [[1, 4000]] },
-  ]);
-  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-02'), 'month', 'region', 'grossCents'), [
-    ['2026-01', 'east', 20], ['2026-01', 'west', 300], ['2026-02', 'east', 1], ['2026-02', 'west', 4000],
-  ]);
+  const db = setup(
+    [[1, 'east', 420], [2, 'west', -480], [3, 'east', 420], [4, 'north', 420], [5, 'south', -480], [6, 'south', -480], [7, 'north', 420]],
+    [
+      { id: 1, account: 1, paid: '2026-01-31T17:00:00Z', items: [[1, 1]] },
+      { id: 2, account: 1, paid: '2026-01-31T16:59:59Z', items: [[1, 20]] },
+      { id: 3, account: 2, paid: '2026-02-01T07:59:59Z', items: [[1, 300]] },
+      { id: 4, account: 2, paid: '2026-02-01T08:00:00Z', items: [[1, 4000]] },
+      { id: 5, account: 3, paid: '2026-01-31T17:00:00Z', items: [[1, 50]] },
+      { id: 6, account: 4, paid: '2025-12-31T17:00:00Z', items: [[1, 600]] },
+      { id: 7, account: 5, paid: '2026-03-01T07:59:59Z', items: [[1, 7000]] },
+      { id: 8, account: 6, paid: '2026-01-01T07:59:59Z', items: [[1, 80000]] },
+      { id: 9, account: 7, paid: '2026-02-28T17:00:00Z', items: [[1, 90000]] },
+    ],
+  );
+  assert.deepEqual(
+    pick(monthlyRevenue(db, '2026-01', '2026-02'), 'month', 'region', 'grossCents', 'payingAccounts', 'newAccounts'),
+    [
+      ['2026-01', 'east', 20, 1, 1],
+      ['2026-01', 'north', 600, 1, 1],
+      ['2026-01', 'south', 0, 0, 0],
+      ['2026-01', 'west', 300, 1, 1],
+      ['2026-02', 'east', 51, 2, 1],
+      ['2026-02', 'north', 0, 0, 0],
+      ['2026-02', 'south', 7000, 1, 1],
+      ['2026-02', 'west', 4000, 1, 0],
+    ],
+  );
 });
 
 test('refunds fall in their own local month, also for orders paid before the report', () => {
@@ -97,48 +115,75 @@ test('the newest rate up to the local payment day is used', () => {
 });
 
 test('a refund uses the rate of its order', () => {
-  const db = setup([[1, 'north']], [
-    { id: 1, currency: 'USD', paid: '2025-12-10T00:00:00Z', refunds: [[100, '2026-01-20T00:00:00Z']] },
-  ], [['USD', '2025-12-01', 500_000], ['USD', '2026-01-01', 3_000_000]]);
-  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'refundCents'), [[50]]);
+  const db = setup([[1, 'east', 420], [2, 'west', -480]], [
+    { id: 1, account: 1, currency: 'USD', paid: '2025-12-14T17:00:00Z', refunds: [[100, '2026-01-20T00:00:00Z']] },
+    { id: 2, account: 2, currency: 'USD', paid: '2025-12-15T07:59:59Z', refunds: [[100, '2026-01-20T12:00:00Z']] },
+  ], [
+    ['USD', '2025-12-01', 500_000],
+    ['USD', '2025-12-15', 2_000_000],
+    ['USD', '2026-01-01', 3_000_000],
+    ['CHF', '2025-12-14', 5_000_000],
+  ]);
+  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'region', 'refundCents'), [['east', 200], ['west', 50]]);
 });
 
 test('each order and refund is rounded by itself, half a cent up', () => {
   const at = '2026-01-10T00:00:00Z';
   const db = setup([[1, 'north']], [
-    { id: 1, currency: 'USD', paid: at, items: [[1, 1], [1, 2]], refunds: [[1, at], [1, at]] },
+    { id: 1, currency: 'USD', paid: at, items: [[1, 1], [1, 3], [1, 5]], refunds: [[1, at], [1, at]] },
     { id: 2, currency: 'USD', paid: at, items: [[1, 5]] },
-    { id: 3, currency: 'GBP', paid: at, items: [[1, 1]] },
+    { id: 3, currency: 'GBP', paid: at, items: [[1, 1]], refunds: [[1, at]] },
+    { id: 4, currency: 'USD', paid: at, items: [[2, 1]] },
   ], [['USD', '2026-01-01', 500_000], ['GBP', '2026-01-01', 1_499_999]]);
-  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'grossCents', 'refundCents'), [[2 + 3 + 1, 2]]);
+  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'grossCents', 'refundCents'), [[5 + 3 + 1 + 1, 1 + 1 + 1]]);
 });
 
 test('a missing rate is an error that names the order', () => {
   const rates: [string, string, number][] = [['USD', '2026-01-10', 1_000_000]];
-  const early = setup([[1, 'north']], [{ id: 7, currency: 'USD', paid: '2026-01-09T00:00:00Z' }], rates);
+  // UTC day has a rate (2026-01-10), while the account's local day is still 2026-01-09.
+  const early = setup([[1, 'west', -480]], [{ id: 7, currency: 'USD', paid: '2026-01-10T07:59:59Z' }], rates);
   assert.throws(() => monthlyRevenue(early, '2026-01', '2026-01'), (e) => e instanceof MissingRateError && e.orderId === 7);
-  const refund = setup([[1, 'north']], [{ id: 8, currency: 'USD', paid: '2025-12-01T00:00:00Z', refunds: [[1, '2026-01-20T00:00:00Z']] }], rates);
-  assert.throws(() => monthlyRevenue(refund, '2026-01', '2026-01'), (e) => e instanceof MissingRateError && e.orderId === 8);
+  // Refund falls in 2026-02 locally (UTC 2026-03) and its order was paid on local 2026-01-09 (UTC 2026-01-10).
+  const refund = setup([[1, 'west', -480]], [{ id: 8, currency: 'USD', paid: '2026-01-10T07:59:59Z', refunds: [[1, '2026-03-01T07:59:59Z']] }], rates);
+  assert.throws(() => monthlyRevenue(refund, '2026-02', '2026-02'), (e) => e instanceof MissingRateError && e.orderId === 8);
+  // Order and refund cross into 2026-01 on a positive local clock (UTC 2025-12).
+  const eastOrder = setup([[1, 'east', 420]], [{ id: 9, currency: 'USD', paid: '2025-12-31T17:00:00Z' }], rates);
+  assert.throws(() => monthlyRevenue(eastOrder, '2026-01', '2026-01'), (e) => e instanceof MissingRateError && e.orderId === 9);
+  const eastRefund = setup([[1, 'east', 420]], [{ id: 10, currency: 'USD', paid: '2025-12-01T00:00:00Z', refunds: [[1, '2025-12-31T17:00:00Z']] }], rates);
+  assert.throws(() => monthlyRevenue(eastRefund, '2026-01', '2026-01'), (e) => e instanceof MissingRateError && e.orderId === 10);
+  // Order crosses back into 2026-01 on a negative local clock (UTC 2026-02).
+  const westOrder = setup([[1, 'west', -480]], [{ id: 11, currency: 'USD', paid: '2026-02-01T07:59:59Z' }], [['USD', '2026-02-01', 1_000_000]]);
+  assert.throws(() => monthlyRevenue(westOrder, '2026-01', '2026-01'), (e) => e instanceof MissingRateError && e.orderId === 11);
+  // Local day has a rate (2026-01-10) even though UTC day is 2026-01-09.
+  const available = setup([[1, 'east', 420]], [{ id: 12, currency: 'USD', paid: '2026-01-09T17:00:00Z' }], rates);
+  assert.deepEqual(pick(monthlyRevenue(available, '2026-01', '2026-01'), 'grossCents'), [[1000]]);
 });
 
 test('a missing rate outside the reported months does not matter', () => {
-  const db = setup([[1, 'north']], [
-    { id: 1, currency: 'USD', paid: '2025-11-09T00:00:00Z', refunds: [[1, '2025-12-20T00:00:00Z'], [1, '2026-02-20T00:00:00Z']] },
-    { id: 2, paid: '2026-01-09T00:00:00Z' },
+  const db = setup([[1, 'west', -480], [2, 'east', 420]], [
+    { id: 1, account: 1, currency: 'USD', paid: '2025-11-09T00:00:00Z', refunds: [[1, '2026-01-01T07:59:59Z']] },
+    { id: 2, account: 1, currency: 'USD', paid: '2026-01-01T07:59:59Z' },
+    { id: 3, account: 2, currency: 'USD', paid: '2025-11-09T00:00:00Z', refunds: [[1, '2026-01-31T17:00:00Z']] },
+    { id: 4, account: 2, currency: 'USD', paid: '2026-01-31T17:00:00Z' },
+    { id: 5, account: 1, paid: '2026-01-09T12:00:00Z' },
   ]);
-  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'grossCents', 'payingAccounts', 'newAccounts'), [[1000, 1, 0]]);
+  // Two rules apply to newAccounts here: orders outside the months do not matter, and earlier payments count.
+  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'region', 'grossCents', 'payingAccounts'), [['east', 0, 0], ['west', 1000, 1]]);
 });
 
 test('accounts are counted once a month and are new only once', () => {
-  const db = setup([[1, 'north'], [2, 'north'], [3, 'north']], [
+  const db = setup([[1, 'north'], [2, 'north'], [3, 'north'], [4, 'north', -480], [5, 'north', -480]], [
     { id: 1, account: 1, paid: '2025-12-01T00:00:00Z' },
     { id: 2, account: 1, paid: '2026-01-05T00:00:00Z' },
     { id: 3, account: 2, paid: '2026-01-06T00:00:00Z', refunds: [[1000, '2026-01-07T00:00:00Z']] },
     { id: 4, account: 2, paid: '2026-01-08T00:00:00Z' },
     { id: 5, account: 2, paid: '2026-02-08T00:00:00Z' },
     { id: 6, account: 3, paid: '2026-02-09T00:00:00Z' },
+    { id: 7, account: 4, paid: '2026-01-01T07:59:59Z' },
+    { id: 8, account: 4, paid: '2026-01-20T00:00:00Z' },
+    { id: 9, account: 5, paid: '2026-01-01T07:59:59Z' },
   ]);
-  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-02'), 'payingAccounts', 'newAccounts'), [[2, 1], [2, 1]]);
+  assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-02'), 'payingAccounts', 'newAccounts'), [[3, 1], [2, 1]]);
 });
 
 test('an order without items is worth nothing', () => {
@@ -147,12 +192,14 @@ test('an order without items is worth nothing', () => {
   assert.deepEqual(pick(monthlyRevenue(db, '2026-01', '2026-01'), 'grossCents', 'netCents'), [[0, 0]]);
 });
 
-test('numbers are plain numbers and nothing is written to the database', () => {
+test('numbers are plain numbers and the tables stay as they are', () => {
   const db = openDatabase('sample.sql');
-  const count = () => db.prepare('SELECT count(*) AS n FROM sqlite_master').get()?.n;
-  const before = count();
+  const names = ['accounts', 'orders', 'order_items', 'refunds', 'rates'];
+  // Only the tables are protected. An index that makes the report faster is fine.
+  const tables = () => names.map((name) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)?.sql);
+  const before = tables();
   const rows = monthlyRevenue(db, '2026-01', '2026-01');
-  assert.equal(count(), before);
+  assert.deepEqual(tables(), before);
   assert.deepEqual(rows.map((r) => ({ ...r })), [
     { month: '2026-01', region: 'north', grossCents: 3000, refundCents: 500, netCents: 2500, payingAccounts: 1, newAccounts: 1 },
     { month: '2026-01', region: 'south', grossCents: 900, refundCents: 0, netCents: 900, payingAccounts: 1, newAccounts: 1 },

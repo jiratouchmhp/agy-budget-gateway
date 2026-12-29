@@ -17,6 +17,15 @@ function problems() {
     if (!/^0+$/.test(field(name) ?? '')) found.push(`${name} is not empty`);
   }
   if (process.pid !== 1) found.push('sees other processes');
+  if (config.hostIpcNs) {
+    let ownIpcNs = null;
+    try {
+      ownIpcNs = fs.readlinkSync('/proc/self/ns/ipc');
+    } catch {
+      ownIpcNs = null;
+    }
+    if (ownIpcNs === config.hostIpcNs) found.push('shares IPC');
+  }
   if (field('NoNewPrivs') !== '1') found.push('privileges can grow');
   const outside = Object.keys(os.networkInterfaces()).filter((name) => name !== 'lo');
   if (outside.length) found.push('has a network');

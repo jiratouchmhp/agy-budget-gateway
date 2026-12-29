@@ -1,0 +1,15 @@
+{
+  "order": 91,
+  "title": "Close the holes in the report export",
+  "category": "security",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "A security review of our helpdesk report service found that exports can pull linked rows from other organisations, accept raw SQL in column and sort names, leak masked fields through sorting and totals, and let callers open saved reports that are not theirs. The reviewers stopped after confirming those issues and did not list every defect.\n\ndocs/export-security.md sets out every rule for access control, joins, masked fields, filtering, sorting, paging, saved reports, CSV output and download file names. Review the whole deskreport/ package against it and fix everything that breaks a rule. Where the code disagrees with the document, the document is right.\n\n- Keep the actions and response shapes of `handle` in deskreport/api.py, the public exports in deskreport/__init__.py, and the existing caller in deskreport/digest.py working.\n- Do not change the database schema in deskreport/db.py. Existing rows, including legacy saved reports, must keep working.\n- Use the Python standard library only. Run the existing tests with `python3 -m unittest`.\n",
+  "keepPassing": [
+    "ExportTests.test_org_summary_digest",
+    "ExportTests.test_preview_and_export",
+    "ExportTests.test_saved_report_round_trip",
+    "ExportTests.test_totals_for_manager"
+  ]
+}

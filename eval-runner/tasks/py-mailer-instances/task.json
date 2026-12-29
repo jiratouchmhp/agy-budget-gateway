@@ -1,0 +1,15 @@
+{
+  "order": 51,
+  "title": "Run two mailers in one process",
+  "category": "refactor",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "Our newsletter is moving into the process of the shop. Both send their mails with the `mailer` package in this repository, and that package keeps everything only once: settings, handlers, templates, opt-outs. If we did nothing, a reader who leaves the newsletter would no longer get receipts.\n\nAdd a class `Mailer` and export it from `mailer`, so that the shop and the newsletter can each have their own. Convert the two callers in shop/mails.py as well. docs/mailers.md is what we agreed on with the other teams. Follow all of it. Where it differs from what the code does today, the document is right.\n\n- Existing code must keep working. The package keeps its functions and `outbox`, with the same names and parameters.\n- Do not change anything in plugins/ or in shop/support.py. Other teams own them.\n- What the document does not mention stays as it is now.\n\nUse the standard library only. Run the existing tests with `python3 -m unittest`.",
+  "keepPassing": [
+    "MailerTests.test_a_handler_can_change_or_stop_a_mail",
+    "MailerTests.test_sends_a_receipt",
+    "MailerTests.test_skips_readers_who_opted_out",
+    "MailerTests.test_uses_the_configured_transport"
+  ]
+}

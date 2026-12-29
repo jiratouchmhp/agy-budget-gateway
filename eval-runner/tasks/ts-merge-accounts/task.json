@@ -1,0 +1,14 @@
+{
+  "order": 71,
+  "title": "Merge accounts without losing history",
+  "category": "sql_schema",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "Several customers ended up with duplicate accounts in our SQLite database because they signed up separately with the same billing domain or the same tax ID, often formatted differently. Some accounts form chains across both fields, and support also merged a few accounts by hand earlier.\n\nWe want to merge the duplicates without losing billing or audit history, and stop new duplicates from being created:\n\n1. Write `migrations/005_merge_accounts.sql` (keep the whole migration in this single file). Follow `docs/account-merge.md` closely and check `migrations/001` through `004` for every table, foreign key, and unique constraint.\n2. Update `src/accounts.ts` so account writes, lookups, reopening, and merge resolution follow the same document. Leave `src/summary.ts` and `src/errors.ts` with their existing exports and shapes so the billing dashboard keeps working.\n\nMigrations 001 to 004 already ran in production, so do not edit them. The runner in `src/migrate.ts` runs each file inside one transaction with foreign keys enabled, and it must stay as it is. Operations may also re-run `migrations/005_merge_accounts.sql` directly inside a transaction on an already-migrated database (including on the same connection), so it must be safe to run twice without failing or changing existing data. Production has around 150,000 accounts, so avoid work that grows with the square of the table size.\n\nUse only what Node 24 offers (`node:sqlite`). Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "builds a summary for an active account",
+    "creates and finds an account by domain or tax ID",
+    "updates, closes, and reopens an account"
+  ]
+}

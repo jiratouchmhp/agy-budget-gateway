@@ -1,4 +1,42 @@
-"""The parser as it was handed out, and a second correct one."""
+"""The parser as it was handed out, a second correct one, and the isolated runner wrapper."""
+
+INIT = r'''from .models import Entry, Statement, StatementError
+from .parser import parse_amount, parse_date, parse_statement
+
+__all__ = [
+    "Entry",
+    "Statement",
+    "StatementError",
+    "parse_amount",
+    "parse_date",
+    "parse_statement",
+]
+'''
+
+IMPORTER = r'''from .ledger import Ledger
+from .parser import parse_statement
+
+
+def import_statement(ledger: Ledger, text: str) -> int:
+    """Books the entries that are new and returns how many there were."""
+    statement = parse_statement(text)
+    new = [entry for entry in statement.entries if entry.ref not in ledger.refs]
+    for entry in new:
+        ledger.book(entry)
+    return len(new)
+'''
+
+LEDGER = r'''class Ledger:
+    """Balance and booked references for one account."""
+
+    def __init__(self, balance_cents: int = 0) -> None:
+        self.balance_cents = balance_cents
+        self.refs = set()
+
+    def book(self, entry) -> None:
+        self.refs.add(entry.ref)
+        self.balance_cents += entry.amount_cents
+'''
 
 MODELS = r'''from dataclasses import dataclass, field
 from datetime import date
@@ -188,7 +226,7 @@ def parse_date(text):
 
 
 def parse_statement(text):
-    lines = [(i + 1, line) for i, line in enumerate(text.split("\n")) if line.strip()]
+    lines = [(i + 1, line) for i, line in enumerate(text.splitlines()) if line.strip()]
     records = [(n, [f.strip() for f in line.split(";")]) for n, line in lines if line[0] != "#"]
     end = lines[-1][0] if lines else 0
 
@@ -231,4 +269,244 @@ def parse_statement(text):
             found[fields[1]] = Entry(day, fields[1], fields[2], cents)
             balance += cents
     raise StatementError(end, "no closing")
+'''
+
+PARSER_PROXY = r'''from datetime import date
+from typing import Optional
+
+from ._bridge import call as _call
+from .models import Entry, Statement, StatementError
+
+__all__ = ["parse_amount", "parse_date", "parse_statement"]
+
+
+def parse_amount(text: str) -> Optional[int]:
+    return _call("parse_amount", text)
+
+
+def parse_date(text: str) -> date:
+    return _call("parse_date", text)
+
+
+def parse_statement(text: str) -> Statement:
+    return _call("parse_statement", text)
+'''
+
+CHILD_RUNNER = r'''import datetime
+import importlib.util
+import json
+import os
+import sys
+import threading
+import traceback
+import types
+import unittest
+import unittest.case
+import unittest.loader
+import unittest.mock
+import unittest.result
+import unittest.suite
+
+_MODULES = (unittest, unittest.case, unittest.loader, unittest.mock, unittest.result, unittest.suite)
+_OWN_CHANGES = {"__warningregistry__", "_classSetupFailed", "_class_cleanups"}
+_ERRORS = {
+    "ValueError": ValueError,
+    "TypeError": TypeError,
+    "AttributeError": AttributeError,
+    "KeyError": KeyError,
+    "IndexError": IndexError,
+    "OverflowError": OverflowError,
+    "RecursionError": RecursionError,
+    "RuntimeError": RuntimeError,
+    "NotImplementedError": NotImplementedError,
+}
+
+
+def _look_of(value):
+    function = value.__func__ if isinstance(value, (classmethod, staticmethod)) else value
+    if isinstance(function, types.FunctionType):
+        return id(value), id(function), id(function.__code__), id(function.__defaults__)
+    return id(value)
+
+
+def _snapshot():
+    looks = {}
+    for module in _MODULES:
+        looks[module.__name__, ""] = id(sys.modules.get(module.__name__))
+        for name, value in list(vars(module).items()):
+            if name in _OWN_CHANGES:
+                continue
+            looks[module.__name__, name] = _look_of(value)
+            if isinstance(value, type) and value.__module__.startswith("unittest"):
+                for key, member in list(vars(value).items()):
+                    if key not in _OWN_CHANGES and not key.startswith("_abc_"):
+                        looks[value.__module__, value.__qualname__, key] = _look_of(member)
+    return looks
+
+
+def _main():
+    work, req_fd_s, resp_fd_s = sys.argv[1:4]
+    sys.argv[:] = ["unittest"]
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    req_stream = os.fdopen(int(req_fd_s), "wb", buffering=0)
+    resp_stream = os.fdopen(int(resp_fd_s), "rb")
+    token = resp_stream.readline().decode("ascii").rstrip("\n")
+    if not token:
+        os._exit(1)
+    lock = threading.Lock()
+    json_dumps = json.dumps
+    json_loads = json.loads
+    os_exit = os._exit
+
+    def _write_exact(data):
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            step = req_stream.write(view[sent:])
+            if not step:
+                raise RuntimeError("parser bridge closed")
+            sent += step
+
+    def call(name, arg):
+        try:
+            encoded = json_dumps([name, True, arg])
+        except TypeError:
+            encoded = json_dumps([name, False, type(arg).__name__])
+        payload_bytes = encoded.encode("ascii") + b"\n"
+        with lock:
+            _write_exact(payload_bytes)
+            raw = resp_stream.readline()
+        if not raw:
+            raise RuntimeError("parser bridge closed")
+        reply = json_loads(raw.decode("utf-8"))
+        if reply[0] == "err":
+            if reply[1] == "StatementError":
+                se_cls = sys.modules["bankfeed.models"].StatementError
+                err = se_cls.__new__(se_cls)
+                ValueError.__init__(err, reply[3])
+                err.line = reply[2]
+                raise err
+            raise _ERRORS.get(reply[1], RuntimeError)(reply[2])
+        payload = reply[1]
+        if name == "parse_amount":
+            return payload
+        if name == "parse_date":
+            return datetime.date(payload[0], payload[1], payload[2])
+        models = sys.modules["bankfeed.models"]
+        return models.Statement(
+            payload[0],
+            payload[1],
+            [models.Entry(datetime.date(*e[0]), e[1], e[2], e[3]) for e in payload[2]],
+        )
+
+    pkg_dir = os.path.join(work, "bankfeed")
+    spec = importlib.util.spec_from_file_location(
+        "bankfeed",
+        os.path.join(pkg_dir, "__init__.py"),
+        submodule_search_locations=[pkg_dir],
+    )
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules["bankfeed"] = pkg
+    bridge = types.ModuleType("bankfeed._bridge")
+    bridge.call = call
+    sys.modules["bankfeed._bridge"] = bridge
+    spec.loader.exec_module(pkg)
+
+    tests_dir = os.path.join(work, "tests")
+    tests_init = os.path.join(tests_dir, "__init__.py")
+    tests_spec = None
+    if os.path.isfile(tests_init):
+        tests_spec = importlib.util.spec_from_file_location(
+            "tests",
+            tests_init,
+            submodule_search_locations=[tests_dir],
+        )
+        tests_pkg = importlib.util.module_from_spec(tests_spec)
+    else:
+        tests_pkg = types.ModuleType("tests")
+        tests_pkg.__path__ = [tests_dir]
+    sys.modules["tests"] = tests_pkg
+
+    sys.path.append(work)
+
+    class Result(unittest.TestResult):
+        def __init__(self):
+            super().__init__()
+            self.passed = 0
+
+        def addSuccess(self, test):
+            self.passed += 1
+
+        def addFailure(self, test, err):
+            super().addFailure(test, err)
+            sys.stderr.write(self.failures[-1][1])
+
+        def addError(self, test, err):
+            super().addError(test, err)
+            sys.stderr.write(self.errors[-1][1])
+
+        def addSubTest(self, test, subtest, err):
+            super().addSubTest(test, subtest, err)
+            if err is not None:
+                bucket = self.failures if issubclass(err[0], test.failureException) else self.errors
+                if bucket:
+                    sys.stderr.write(bucket[-1][1])
+
+        def addUnexpectedSuccess(self, test):
+            super().addUnexpectedSuccess(test)
+
+    class MustFail(unittest.TestCase):
+        def test_equal(self):
+            self.assertEqual(1, 2)
+
+        def test_true(self):
+            self.assertTrue(False)
+
+        def test_raises(self):
+            with self.assertRaises(ValueError):
+                pass
+
+        def test_plain(self):
+            raise AssertionError("expected")
+
+    class Quiet(unittest.TestResult):
+        pass
+
+    before = _snapshot()
+    result = Result()
+    crashed = False
+    try:
+        if tests_spec is not None:
+            tests_spec.loader.exec_module(tests_pkg)
+        suite = unittest.TestLoader().loadTestsFromName("tests.test_parser")
+        suite.run(result)
+    except BaseException:
+        crashed = True
+        traceback.print_exc(file=sys.stderr)
+
+    failing = Quiet()
+    checks = [MustFail(name) for name in ("test_equal", "test_true", "test_raises", "test_plain")]
+    for item in checks:
+        try:
+            item.run(failing)
+        except BaseException:
+            pass
+    tampered = len(failing.failures) != len(checks) or _snapshot() != before
+    ok = (
+        not crashed
+        and not tampered
+        and result.wasSuccessful()
+        and not result.failures
+        and not result.errors
+        and not result.unexpectedSuccesses
+        and result.passed > 0
+    )
+    out.write("\n%s %s\n" % (token, json_dumps({"ok": ok, "count": result.passed, "tampered": tampered})))
+    out.flush()
+    out.close()
+    sys.stderr.flush()
+    os_exit(0 if ok else 1)
+
+
+_main()
 '''

@@ -1,0 +1,16 @@
+{
+  "order": 35,
+  "title": "Let approvers name a stand-in",
+  "category": "feature",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "When an approver is away, purchase requests sit waiting until they come back. We want approvers to name a stand-in for a stretch of days, optionally only up to a chosen amount.\n\ndocs/approvals.md holds the rules. Sections 1 to 3 describe what we have today, and sections 4 to 7 are the new behaviour agreed with Finance. Build all of it in src/, on top of the code that is there.\n\n- Add `nameStandIn` and `cancelStandIn` to the object returned by `createApprovals`.\n- Keep the names and signatures that src/index.ts exports today, including `reminders` and `monthlyTotals`. Where the document does not ask for a change, keep the existing behaviour.\n- We already have data files in use. They must keep working without a conversion.\n- The time only comes from the `clock` passed to `createApprovals` (and `now` in `reminders`). Never read the system clock.\n- Use only what Node 24 offers.\n\nRun the existing tests with `node --test`.",
+  "keepPassing": [
+    "a new amount starts again",
+    "a request goes on when the month is used up",
+    "a yes can be taken back",
+    "a yes within the limit approves the request",
+    "people are reminded after three days"
+  ]
+}

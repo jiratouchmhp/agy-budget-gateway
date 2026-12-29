@@ -1,0 +1,146 @@
+[
+  {
+    "check": "mixes legacy callback and async plugins with this binding",
+    "file": "docs/pipeline-v2.md",
+    "rule": "Every hook (`setup`, `process`, `teardown`) is called with its own plugin object as `this`, because stateful plugins store configuration or handles on `this`.",
+    "missed": "Broke mixing old and new plugins"
+  },
+  {
+    "check": "keeps input order while bounding concurrency",
+    "file": "docs/pipeline-v2.md",
+    "rule": "At most `concurrency` records may be in flight at once. Whenever a slot is open, the pipeline starts the lowest-index unstarted record that is eligible (not blocked by `keyField`; see section 5b).",
+    "missed": "Scrambled result order or ran too many"
+  },
+  {
+    "check": "validates configuration and rejects invalid options",
+    "file": "docs/pipeline-v2.md",
+    "rule": "`createPipeline` validates its arguments and throws a `PipelineError` with `code: 'INVALID_CONFIG'` synchronously if anything is wrong:",
+    "missed": "Accepted broken settings without failing"
+  },
+  {
+    "check": "snapshots inputs and clones records across boundaries",
+    "file": "docs/pipeline-v2.md",
+    "rule": "Each input record is deep-cloned synchronously when `run()` is called (not deferred until a plugin runs), and each non-null record a plugin produces is deep-cloned immediately when it is returned, resolved, or passed to `done`",
+    "missed": "Shared mutable records or setup lists"
+  },
+  {
+    "check": "runs setup in order and teardown in reverse order",
+    "file": "docs/pipeline-v2.md",
+    "rule": "**Setup** calls `plugin.setup` for each plugin in registration order (`0` to `n - 1`), waiting for each call to finish before starting the next.",
+    "missed": "Ran setup or cleanup in the wrong order"
+  },
+  {
+    "check": "tears down only plugins whose setup finished",
+    "file": "docs/pipeline-v2.md",
+    "rule": "If plugin `k`'s `setup` fails (`PLUGIN_ERROR` or `STEP_TIMEOUT`), is timed out by `runTimeoutMs`, or is cancelled by `signal`, plugins `k + 1` through `n - 1` are not set up, no records are processed, and `teardown` runs only for plugins `0` through `k - 1` (in reverse order). Plugin `k` itself is not torn down.",
+    "missed": "Cleaned up plugins that never finished setup"
+  },
+  {
+    "check": "continues remaining teardowns after a teardown fails",
+    "file": "docs/pipeline-v2.md",
+    "rule": "If one plugin's `teardown` fails or times out, the error is recorded in `teardownErrors` and teardown still continues for all remaining earlier plugins.",
+    "missed": "Stopped cleaning up after one cleanup failed"
+  },
+  {
+    "check": "stops starting work and drains in-flight steps on stop error",
+    "file": "docs/pipeline-v2.md",
+    "rule": "However, the pipeline still waits for each currently executing plugin call to finish, fail, or hit its step timeout before starting `teardown`",
+    "missed": "Did not stop or drain running work on error"
+  },
+  {
+    "check": "keeps processing remaining records on continue error",
+    "file": "docs/pipeline-v2.md",
+    "rule": "When `onError` is `'continue'`, a failed record (including `STEP_TIMEOUT`) is recorded and other records keep running; sibling records' `ctx.signal` is not aborted.",
+    "missed": "Stopped or dropped sibling records on error"
+  },
+  {
+    "check": "enforces per-step timeout per plugin call without aborting siblings",
+    "file": "docs/pipeline-v2.md",
+    "rule": "**`stepTimeoutMs`** applies independently to each single `setup` call and each single `(record, plugin)` `process` call — not to the total time spent across all plugins for a record.",
+    "missed": "Applied step time limits the wrong way"
+  },
+  {
+    "check": "enforces shared run timeout across setup and process",
+    "file": "docs/pipeline-v2.md",
+    "rule": "**`runTimeoutMs`** starts once at the beginning of `setup` and covers `setup` and `process` together as one shared budget.",
+    "missed": "Let a run pass its total time limit"
+  },
+  {
+    "check": "gives teardown its own timeout outside the run deadline",
+    "file": "docs/pipeline-v2.md",
+    "rule": "Unlike `setup` and `process`, `teardown` is **not** subject to `runTimeoutMs`. The run timer is cleared as soon as the `process` phase ends (or `setup` stops early), before `teardown` begins.",
+    "missed": "Cut off cleanup using the wrong time limit"
+  },
+  {
+    "check": "cancels before start without calling any plugin",
+    "file": "docs/pipeline-v2.md",
+    "rule": "If `runOptions.signal` is already aborted when `run()` is called, do not call `setup`, `process`, or `teardown` and do not schedule any timers.",
+    "missed": "Started work on an already cancelled run"
+  },
+  {
+    "check": "cancels mid-run, stops waiting immediately, and still runs teardown",
+    "file": "docs/pipeline-v2.md",
+    "rule": "If `runOptions.signal` aborts during `setup` or `process` (before `teardown` begins and before `runTimeoutMs` has fired), the pipeline immediately aborts every in-flight `setup` or `process` call's `ctx.signal`, stops waiting for them, keeps already-finished items as they are, marks all in-flight and unstarted items as `'cancelled'`, and proceeds straight to `teardown`.",
+    "missed": "Hung or skipped cleanup when cancelled"
+  },
+  {
+    "check": "ignores caller cancellation during teardown and keeps status precedence",
+    "file": "docs/pipeline-v2.md",
+    "rule": "If `runOptions.signal` aborts after `teardown` has begun, `teardown` continues normally and overall `status` is not changed to `'cancelled'`.",
+    "missed": "Let cancel or cleanup overwrite run status"
+  },
+  {
+    "check": "ignores duplicate callbacks and synchronous throws after callback",
+    "file": "docs/pipeline-v2.md",
+    "rule": "If a hook already settled on its own (via a prior `done(...)` call or a synchronous throw), any further `done(...)` call — or a synchronous throw that happens after `done(...)` was already called — is ignored",
+    "missed": "Let a second callback change the result"
+  },
+  {
+    "check": "handles late settlements without unhandled rejections or mutating result",
+    "file": "docs/pipeline-v2.md",
+    "rule": "Once `run()` has resolved, `result` is no longer mutated; any later settlement is still passed to `onWarning` (if provided) and still cannot cause an unhandled rejection.",
+    "missed": "Crashed or changed results on late replies"
+  },
+  {
+    "check": "isolates state, run IDs, and failures across concurrent runs",
+    "file": "docs/pipeline-v2.md",
+    "rule": "Overlapping runs on the same `Pipeline` must not interfere with each other's state, signals, options, or outcomes.",
+    "missed": "Mixed up state between overlapping runs"
+  },
+  {
+    "check": "clears all timers and abort listeners when a run finishes",
+    "file": "docs/pipeline-v2.md",
+    "rule": "When a run finishes (regardless of outcome), every timer it scheduled on `scheduler` must be cleared and every `'abort'` listener it attached to `runOptions.signal` must be removed.",
+    "missed": "Left timers or cancel listeners behind"
+  },
+  {
+    "check": "keeps legacy runImport and importCatalog working with old and new plugins",
+    "file": "docs/pipeline-v2.md",
+    "rule": "`runImport(plugins, records, callback)` keeps its three-argument signature and runs with default options (`concurrency: 1`, `onError: 'stop'`, `systemScheduler`, no timeouts). It works with legacy callback plugins, async plugins, and mixes of both.",
+    "missed": "Broke the existing callback import callers"
+  },
+  {
+    "check": "retries process steps with backoff, fresh clones, and isolated attempts",
+    "file": "docs/pipeline-v2.md",
+    "rule": "Each attempt receives a fresh deep clone of the record as it entered that plugin (so mutations made by a failed attempt do not leak into the next attempt), a fresh non-aborted `ctx.signal`, its own `stepTimeoutMs` timer, and an incremented 1-based `ctx.attempt`.",
+    "missed": "Retried failed steps the wrong way"
+  },
+  {
+    "check": "cancels retry backoff on stop, run timeout, and abort",
+    "file": "docs/pipeline-v2.md",
+    "rule": "If `onError: 'stop'`, `runTimeoutMs`, or `signal` triggers during the wait, the delay timer is cleared immediately and no further attempt starts.",
+    "missed": "Kept retrying after stop, timeout, or cancel"
+  },
+  {
+    "check": "enforces per-plugin concurrency without starving or leaking slots",
+    "file": "docs/pipeline-v2.md",
+    "rule": "`stepTimeoutMs` starts only once a record acquires a plugin slot and the hook is invoked — not while waiting in the plugin's queue. `runTimeoutMs` still ticks while waiting.",
+    "missed": "Broke per-plugin concurrency or leaked slots"
+  },
+  {
+    "check": "serializes matching keys and emits onItem in order without nesting",
+    "file": "docs/pipeline-v2.md",
+    "rule": "`onItem` calls are never nested: if an `onItem` callback synchronously finalizes additional items (for example by aborting `signal`), those items are delivered only after the current `onItem` call returns.",
+    "missed": "Mixed up keyed order or item callbacks"
+  }
+]

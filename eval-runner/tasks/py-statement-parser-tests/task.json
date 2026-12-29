@@ -7,5 +7,6 @@
   "prompt": "bankfeed/parser.py reads the statement files we get from banks. It has no tests of its own, and a colleague will soon replace it with a faster version. We need a test file that notices if the new version breaks any rule in docs/format.md.\n\nWrite tests/test_parser.py with unittest. Requirements:\n\n- Every rule in docs/format.md is covered, including the special cases it names.\n- The tests pass on the current parser, which is correct. Do not change anything in bankfeed/.\n- Test only what the document promises, through parse_amount, parse_date and parse_statement. Another correct implementation must pass as well, so do not check exact error texts or call private helpers. The line number on StatementError is part of the document and may be checked.\n\nWe will run your file against several broken versions of the parser, and it should fail on each of them. Run it with `python3 -m unittest tests.test_parser`.",
   "keepPassing": [
     "ImporterTests.test_books_each_entry_once"
-  ]
+  ],
+  "set": "full"
 }

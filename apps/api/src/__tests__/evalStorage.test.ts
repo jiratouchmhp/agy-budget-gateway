@@ -126,6 +126,182 @@ for (const driver of drivers) {
       expect(cleared?.cases?.[0]).toMatchObject({ hiddenTestCount: 0, testRunner: null });
     });
 
+    it('keeps grading hidden from readers and preserves it across edits without grading', async () => {
+      const grading = {
+        taskId: 'ts-sample',
+        rules: [{ check: 'checks edge', file: 'prompt', rule: 'Fix it', missed: 'Edge case' }],
+        keepPassing: ['base'],
+        stop: null,
+      };
+      const suite = await repo.createEvalSuite({
+        name: 'Graded',
+        description: '',
+        sourceMode: 'scratch',
+        containsSocPrompt: false,
+        sourceBuId: null,
+        expiresAt: null,
+        createdBy: 'admin@acme.example',
+        cases: [
+          {
+            title: 'Task',
+            category: 'bug_fix',
+            language: 'typescript',
+            executionMode: 'agent_workspace',
+            promptText: 'Fix it',
+            workspaceFiles: [],
+            testCode: null,
+            allowedPackages: [],
+            expectedTools: [],
+            baseline: null,
+            hiddenTests: [{ path: 'test/a.test.js', content: 'h' }],
+            testRunner: 'node',
+            grading,
+          },
+        ],
+      });
+      expect(JSON.stringify(suite)).not.toContain('Edge case');
+      const [task] = suite.cases!;
+      expect(task.grading).toBeUndefined();
+
+      // Browser sends back the redacted task (omitting `grading` while `hiddenTestCount: 1`).
+      await repo.updateEvalSuite(suite.suiteId, { cases: [{ ...task, title: 'Edited' }] });
+      expect((await repo.getEvalCase(task.caseId, { includeHiddenTests: true }))?.grading).toEqual(grading);
+
+      // Caller omits `grading`.
+      const { grading: _g, hiddenTests: _t, hiddenTestCount: _c, ...bare } = task;
+      await repo.updateEvalSuite(suite.suiteId, { cases: [bare] });
+      expect((await repo.getEvalCase(task.caseId, { includeHiddenTests: true }))?.grading).toEqual(grading);
+
+      // Clearing hidden tests and grading explicitly removes grading.
+      await repo.updateEvalSuite(suite.suiteId, {
+        cases: [{ ...bare, hiddenTests: [], testRunner: null, grading: null }],
+      });
+      expect((await repo.getEvalCase(task.caseId, { includeHiddenTests: true }))?.grading).toBeNull();
+    });
+
+    it('preserves empty finalDiff separately from null and stores re-check lifecycle safely', async () => {
+      const { suite, run } = await createRun({ tasks: 1, settings: [LOW, HIGH] });
+      const tEmpty = await claim(run.runId, 'w1');
+      const tNull = await claim(run.runId, 'w2');
+      await repo.saveEvalTrialResult({
+        runId: run.runId,
+        trialId: tEmpty.trialId,
+        workerId: 'w1',
+        status: 'failed',
+        costUsd: 0.42,
+        inputTokens: 123,
+        stepsCount: 4,
+        latencyMs: 5000,
+        finalDiff: '',
+        finalOutputText: 'Changed nothing.',
+        failureCode: 'missed_rule',
+        checks: { leaked_secret: { state: 'failed', evidence: ['a.ts:1'] } },
+      });
+      await repo.saveEvalTrialResult({
+        runId: run.runId,
+        trialId: tNull.trialId,
+        workerId: 'w2',
+        status: 'failed',
+        costUsd: 0.25,
+        finalDiff: null,
+        failureCode: 'missed_rule',
+        checks: null,
+      });
+      await repo.finishEvalRunIfDone(run.runId);
+      expect((await repo.getEvalTrial(tEmpty.trialId))?.finalDiff).toBe('');
+      expect((await repo.getEvalTrial(tNull.trialId))?.finalDiff).toBeNull();
+
+      const started = await repo.startEvalRecheck({
+        runId: run.runId,
+        caseUpdates: [
+          {
+            caseId: suite.cases![0].caseId,
+            hiddenTests: [{ path: 'test/0.test.js', content: 'v2' }],
+            grading: { taskId: 't0', rules: [], keepPassing: [], stop: null },
+            testRunner: 'node',
+          },
+        ],
+        trialIds: [tEmpty.trialId, tNull.trialId],
+        actorEmail: 'admin@acme.example',
+        actorRole: 'org_admin',
+      });
+      expect(started).toMatchObject({ ok: true, queued: 1 });
+      expect((await repo.getEvalTrial(tEmpty.trialId))?.recheckState).toBe('waiting');
+      expect((await repo.getEvalTrial(tNull.trialId))?.recheckState).toBeNull();
+
+      const hash = crypto.createHash('sha256').update('rtok').digest('hex');
+      await repo.setEvalRunnerToken(run.runId, hash, new Date(Date.now() + 60_000).toISOString());
+      expect(await repo.verifyEvalRunnerToken(run.runId, hash)).toBe(true);
+
+      // Second start while active is rejected.
+      expect(
+        await repo.startEvalRecheck({
+          runId: run.runId,
+          caseUpdates: [],
+          trialIds: [tEmpty.trialId],
+          actorEmail: 'admin@acme.example',
+          actorRole: 'org_admin',
+        }),
+      ).toEqual({ ok: false, reason: 'already_running' });
+
+      const claimed = await repo.claimNextPendingEvalTrial(run.runId, 'rw1');
+      expect(claimed).toMatchObject({
+        state: 'claimed',
+        trial: { trialId: tEmpty.trialId, status: 'failed', recheckState: 'running', finalDiff: '' },
+      });
+      expect(await repo.heartbeatEvalTrial(run.runId, tEmpty.trialId, 'rw1', 99)).toBe(true);
+      expect(await repo.heartbeatEvalTrial(run.runId, tEmpty.trialId, 'rw2')).toBe(false);
+
+      // Saving a re-check result updates only allowed columns.
+      const saved = await repo.saveEvalTrialResult({
+        runId: run.runId,
+        trialId: tEmpty.trialId,
+        workerId: 'rw1',
+        status: 'passed',
+        errorCode: null,
+        failureReason: null,
+        compilePassed: true,
+        testsPassed: 2,
+        testsTotal: 2,
+        testsFailedNames: [],
+        hallucinationCount: 0,
+        hallucinations: [],
+        checks: { leaked_secret: { state: 'failed', evidence: ['a.ts:1'] } },
+        failureCode: null,
+        // Disallowed fields must be ignored.
+        costUsd: 0,
+        inputTokens: 0,
+        stepsCount: 0,
+        latencyMs: 0,
+        finalDiff: 'overwritten',
+        finalOutputText: 'overwritten',
+      });
+      expect(saved.saved).toBe(true);
+      expect(saved.trial).toMatchObject({
+        status: 'passed',
+        costUsd: 0.42,
+        inputTokens: 123,
+        stepsCount: 4,
+        latencyMs: 5000,
+        finalDiff: '',
+        finalOutputText: 'Changed nothing.',
+        recheckState: null,
+        checks: { leaked_secret: { state: 'failed', evidence: ['a.ts:1'] } },
+        failureCode: null,
+      });
+
+      const finished = await repo.finishEvalRecheckIfDone(run.runId);
+      expect(finished).toMatchObject({
+        total: 1,
+        changed: 1,
+        actorEmail: 'admin@acme.example',
+        before: { passed: 0, failed: 2, error: 0, skipped: 0 },
+        after: { passed: 1, failed: 1, error: 0, skipped: 0 },
+      });
+      expect(await repo.finishEvalRecheckIfDone(run.runId)).toBeNull();
+      expect(await repo.verifyEvalRunnerToken(run.runId, hash)).toBe(false);
+    });
+
     it('creates tasks x settings x attempts and drops repeated settings', async () => {
       const { run } = await createRun({ tasks: 2, settings: [LOW, HIGH, LOW, PLAIN], attempts: 3 });
       expect(run).toMatchObject({
@@ -198,6 +374,7 @@ for (const driver of drivers) {
       expect(await repo.getEvalTrial(trialId)).toMatchObject({
         status: 'error',
         errorCode: 'worker_lost',
+        failureCode: 'platform_error',
         failureReason: EVAL_WORKER_LOST_REASON,
       });
       expect(await repo.finishEvalRunIfDone(run.runId)).toMatchObject({
@@ -740,8 +917,18 @@ CREATE UNIQUE INDEX idx_eval_trials_run_case_model ON eval_trials (run_id, case_
       });
       const trials = await repo.listEvalTrials('er-done', { includeTurns: true });
       expect(trials).toMatchObject([
-        { trialId: 'et-1', effort: 'default', attempt: 1, stepsCount: 0, observedEfforts: [], turnsCount: 3 },
-        { trialId: 'et-2', status: 'failed' },
+        {
+          trialId: 'et-1',
+          effort: 'default',
+          attempt: 1,
+          stepsCount: 0,
+          observedEfforts: [],
+          turnsCount: 3,
+          failureCode: null,
+          checks: null,
+          recheckState: null,
+        },
+        { trialId: 'et-2', status: 'failed', checks: null, recheckState: null },
       ]);
       expect(trials[0].turns).toHaveLength(1);
 
@@ -771,9 +958,16 @@ CREATE UNIQUE INDEX idx_eval_trials_run_case_model ON eval_trials (run_id, case_
 
     const after = new DatabaseSync(file);
     const indexes = (after.prepare('PRAGMA index_list(eval_trials)').all() as Array<{ name: string }>).map((r) => r.name);
+    const trialCols = (after.prepare('PRAGMA table_info(eval_trials)').all() as Array<{ name: string }>).map((r) => r.name);
+    const caseCols = (after.prepare('PRAGMA table_info(eval_cases)').all() as Array<{ name: string }>).map((r) => r.name);
     after.close();
     expect(indexes).toContain('idx_eval_trials_attempt');
+    expect(indexes).toContain('idx_eval_trials_recheck');
     expect(indexes).not.toContain('idx_eval_trials_run_case_model');
+    expect(caseCols).toContain('grading_json');
+    for (const col of ['failure_code', 'checks_json', 'recheck_state', 'recheck_claimed_by', 'recheck_heartbeat_at']) {
+      expect(trialCols).toContain(col);
+    }
   });
 });
 
@@ -792,20 +986,77 @@ describe('PostgreSQL statements', () => {
       created_at: new Date(),
     };
     const trial = { trial_id: 'et-1', run_id: 'er-1', case_id: 'ec-1', model_id: 'm-a', status: 'running', retry_count: 0 };
+    let mode: 'normal' | 'recheck_start' | 'recheck_active' | 'recheck_done' = 'normal';
+    const recheckMeta = {
+      active: true,
+      total: 1,
+      changed: 0,
+      actorEmail: 'a@acme.example',
+      actorRole: 'org_admin',
+      before: { passed: 0, failed: 1, error: 0, skipped: 0 },
+      retryTrialIds: [],
+    };
     const query = async (text: string, params: unknown[] = []) => {
       sent.push(text);
       const used = new Set([...text.matchAll(/\$(\d+)/g)].map((m) => Number(m[1])));
       expect([...used].sort((a, b) => a - b), text).toEqual(params.map((_, i) => i + 1));
       expect(text).not.toMatch(/[=(,] ?\?/);
-      if (/AS in_flight/.test(text)) return { rows: [{ pending: 1, in_flight: 0, spent: 0 }], rowCount: 1 };
+      if (/AS in_flight/.test(text)) {
+        return { rows: [{ pending: 1, waiting: 1, in_flight: 0, spent: 0 }], rowCount: 1 };
+      }
+      if (/SELECT COUNT\(\*\)::int AS cnt FROM eval_trials/.test(text)) {
+        return { rows: [{ cnt: mode === 'recheck_active' ? 1 : 0 }], rowCount: 1 };
+      }
+      if (/SELECT 1 AS ok FROM eval_trials/.test(text)) {
+        return { rows: mode === 'recheck_active' ? [{ ok: 1 }] : [], rowCount: mode === 'recheck_active' ? 1 : 0 };
+      }
+      if (/GROUP BY status/.test(text)) {
+        return { rows: [{ status: 'passed', cnt: 1 }], rowCount: 1 };
+      }
+      if (/AS has_usable_diff/.test(text)) {
+        return {
+          rows: [
+            {
+              trial_id: 'et-1',
+              case_id: 'ec-1',
+              status: mode === 'recheck_done' ? 'passed' : 'failed',
+              recheck_state: mode === 'recheck_active' ? 'running' : null,
+              has_usable_diff: 1,
+              has_checks: 1,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
       if (/heartbeat_at < /.test(text)) return { rows: [], rowCount: 0 };
       if (/finops_events|AVG\(/.test(text)) return { rows: [], rowCount: 0 };
       if (/AS sum_cost/.test(text)) return { rows: [{ completed_cnt: 0, sum_cost: 0 }], rowCount: 1 };
-      if (/FROM eval_trials|UPDATE eval_trials/.test(text)) return { rows: [trial], rowCount: 1 };
+      if (/claimed_by = \$3 AND status = 'running'/.test(text) && mode === 'recheck_active') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/FROM eval_trials|UPDATE eval_trials/.test(text)) {
+        const row =
+          mode === 'recheck_start'
+            ? { ...trial, status: 'failed', final_diff: '', recheck_state: null }
+            : mode === 'recheck_active'
+              ? { ...trial, status: 'failed', final_diff: '', recheck_state: 'running' }
+              : mode === 'recheck_done'
+                ? { ...trial, status: 'passed', final_diff: '', recheck_state: null }
+                : trial;
+        return { rows: [row], rowCount: 1 };
+      }
       if (/FROM eval_cases/.test(text)) {
         return { rows: [{ case_id: 'ec-1', suite_id: 'es-1', hidden_tests_json: [{ path: 'a', content: 'b' }] }], rowCount: 1 };
       }
-      if (/FROM eval_runs|FROM eval_suites/.test(text)) return { rows: [run], rowCount: 1 };
+      if (/FROM eval_runs|FROM eval_suites/.test(text)) {
+        const r =
+          mode === 'recheck_start'
+            ? { ...run, status: 'completed', recheck_meta_json: null }
+            : mode === 'recheck_active' || mode === 'recheck_done'
+              ? { ...run, status: 'completed', recheck_meta_json: recheckMeta }
+              : run;
+        return { rows: [r], rowCount: 1 };
+      }
       return { rows: [], rowCount: 1 };
     };
     const pool = (repo as unknown as { pool: Record<string, unknown> }).pool;
@@ -842,7 +1093,34 @@ describe('PostgreSQL statements', () => {
     await repo.listEvalTrials('er-1');
     await repo.listEvalCostHistory();
     await repo.getMostUsedSetting({ sinceIso: new Date().toISOString() });
-    expect(sent.length).toBeGreaterThan(30);
+
+    mode = 'recheck_start';
+    await repo.getEvalRecheckMeta('er-1');
+    await repo.listEvalTrialRecheckSummaries('er-1');
+    await repo.startEvalRecheck({
+      runId: 'er-1',
+      caseUpdates: [
+        { caseId: 'ec-1', hiddenTests: [{ path: 'a', content: 'b' }], grading: null, testRunner: 'node' },
+      ],
+      trialIds: ['et-1'],
+      actorEmail: 'a@acme.example',
+      actorRole: 'org_admin',
+      runnerTokenHash: 'b'.repeat(64),
+      runnerTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    mode = 'recheck_active';
+    await repo.setEvalRecheckExecution('er-1', 'b'.repeat(64), 'exec-1');
+    await repo.claimNextPendingEvalTrial('er-1', 'w1');
+    await repo.heartbeatEvalTrial('er-1', 'et-1', 'w1');
+    await repo.saveEvalTrialResult({ ...save, status: 'passed', checks: {}, failureCode: null });
+    await repo.saveEvalTrialResult({ ...save, status: 'error', errorCode: 'infra_error' });
+    await repo.saveEvalTrialResult({ ...save, status: 'error', errorCode: 'diff_not_applied' });
+    await repo.cancelEvalRecheck('er-1', { expectedTokenHash: 'b'.repeat(64) });
+    await repo.cancelEvalRunDetailed('er-1');
+    await repo.stopQuietEvalRuns();
+    mode = 'recheck_done';
+    await repo.finishEvalRecheckIfDone('er-1');
+    expect(sent.length).toBeGreaterThan(45);
   });
 
   it('declares the same evaluation columns in schema.sql, PostgreSQL and SQLite', () => {

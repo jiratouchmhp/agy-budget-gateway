@@ -1,0 +1,13 @@
+import { Settings } from './settings.ts';
+
+/** Environment variables for the export worker, which is started as a process of its own. */
+export function workerEnv(settings: Settings): Record<string, string> {
+  const { environment } = settings;
+  return { APP_ENV: environment, WORKER_SETTINGS: JSON.stringify({ environment, entries: settings.entries() }) };
+}
+
+/** Called by the export worker when it starts, with its environment variables. */
+export function readWorkerSettings(env: Record<string, string | undefined>): Settings {
+  const { environment, entries } = JSON.parse(env.WORKER_SETTINGS ?? '');
+  return new Settings(environment, entries);
+}

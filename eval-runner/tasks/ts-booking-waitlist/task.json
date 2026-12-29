@@ -1,0 +1,17 @@
+{
+  "order": 31,
+  "title": "Add a waiting list to class bookings",
+  "category": "feature",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "Our evening classes are often full, and places that members give back stay empty because nobody hears about them. The studios want a waiting list in the booking service in this repository.\n\ndocs/waiting-list.md holds the rules we agreed on with the studio managers. Please build all of it in src/, on top of the code that is there.\n\n- What src/index.ts exports today keeps its names, parameters and results. Where the document does not say anything, everything works as it does now.\n- Our studios already have data files. They have to open without a conversion.\n- The time only comes from the `clock` that is passed in, and there are no new dependencies.\n\nRun the existing tests with `node --test`.",
+  "keepPassing": [
+    "a full class refuses more bookings",
+    "books places and gives them back",
+    "calling off a class cancels every booking without a fee",
+    "cancelling late costs a fee for each place",
+    "reminds the members of classes in the next 24 hours",
+    "the statement adds up the fees of a period"
+  ]
+}

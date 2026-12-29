@@ -13,6 +13,7 @@
  *  - Hidden tests are never returned here. A task shows only how many it has.
  */
 
+import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
@@ -62,16 +63,21 @@ import {
   synthesizeTaskFromTelemetryProfile,
 } from '../services/evalExpertAgent.js';
 import {
+  EVAL_RUN_TOKEN_TTL_MS,
   buildCatalogLookup,
   buildEvalRunDetail,
   buildModelsMetaMap,
   computeEvalTurnCostUsd,
+  hashRunToken,
+  planEvalRecheck,
+  redactTrialSecrets,
   revokeTrialKeys,
   settleQuietRuns,
+  startEvalRecheckRunner,
   startEvalRunner,
   withEphemeralEvalKey,
 } from '../services/evalRunner.js';
-import { hideSecrets } from '../services/evalScoring.js';
+import { hideAllKeys, taskSecretValues } from '../services/evalSecrets.js';
 import { promptTitle, usageTitle } from '../services/evalLogTitles.js';
 import {
   STARTER_SUITE_NAME,
@@ -233,7 +239,7 @@ function canViewSuite(suite: EvalSuite, authUser: User | undefined): boolean {
     return false;
   }
 
-  if (authUser.role === 'bu_admin') {
+  if (authUser.role === 'bu_admin' || authUser.role === 'team_manager') {
     return suite.sourceBuId === null || suite.sourceBuId === authUser.buId;
   }
   return true;
@@ -259,7 +265,7 @@ function canViewRun(
   if (!caps.canViewModelEvaluations) return false;
   if (suite && !canViewSuite(suite, authUser)) return false;
 
-  if (authUser.role === 'bu_admin') {
+  if (authUser.role === 'bu_admin' || authUser.role === 'team_manager') {
     if (suite?.containsSocPrompt) {
       return run.buId === authUser.buId && suite.sourceBuId === authUser.buId;
     }
@@ -410,7 +416,12 @@ async function restoreHiddenTests(
     copiesSocPrompt ||= suite.containsSocPrompt;
     // Its place is where it was added, not the one it had in the other suite.
     const { caseId: _sourceId, sortOrder: _sourceOrder, ...rest } = input;
-    restored.push({ ...rest, hiddenTests: source.hiddenTests, testRunner: source.testRunner });
+    restored.push({
+      ...rest,
+      hiddenTests: source.hiddenTests,
+      testRunner: source.testRunner,
+      grading: rest.grading ?? source.grading,
+    });
   }
   for (const input of restored) {
     const found = target && input.caseId ? await services.repo.getEvalCase(input.caseId) : null;
@@ -753,7 +764,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     if (!access) return;
 
     await settleQuietRuns(services);
-    const buScope = access.authUser?.role === 'bu_admin' ? access.authUser.buId : undefined;
+    const buScope =
+      access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
+        ? (access.authUser.buId ?? undefined)
+        : undefined;
     const [opsSettings, catalogModels, suites, recentRuns] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.listModels(),
@@ -1265,7 +1279,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     const query = parseOrReply(ListSuitesQuerySchema, req.query ?? {}, reply);
     if (!query) return;
 
-    const buScope = access.authUser?.role === 'bu_admin' ? access.authUser.buId : undefined;
+    const buScope =
+      access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
+        ? (access.authUser.buId ?? undefined)
+        : undefined;
     const suites = await services.repo.listEvalSuites({
       includeSoc: access.canUseSocLogs,
       buId: buScope,
@@ -1335,10 +1352,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     }
 
     let effectiveSourceBuId = input.sourceBuId ?? null;
-    if (access.authUser?.role === 'bu_admin') {
+    if (access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager') {
       if (effectiveSourceBuId && effectiveSourceBuId !== access.authUser.buId) {
         return reply.code(403).send({
-          error: 'BU admins cannot create evaluation suites scoped to another business unit.',
+          error: 'You cannot create evaluation suites scoped to another business unit.',
           code: 'FORBIDDEN_BU_SCOPE',
         });
       }
@@ -1518,7 +1535,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     if (!query) return;
 
     await settleQuietRuns(services);
-    const buScope = access.authUser?.role === 'bu_admin' ? access.authUser.buId : undefined;
+    const buScope =
+      access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
+        ? (access.authUser.buId ?? undefined)
+        : undefined;
     const runs = await services.repo.listEvalRuns({
       suiteId: query.suiteId,
       status: query.status,
@@ -1633,7 +1653,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
 
     const actorEmail = resolveActorEmail(req, 'ops-admin@local');
     const buId =
-      access.authUser?.role === 'bu_admin'
+      access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
         ? access.authUser.buId
         : (suite.sourceBuId ?? null);
 
@@ -1688,7 +1708,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         code: 'EVAL_RUN_NOT_FOUND',
       });
     }
-    const suite = await services.repo.getEvalSuite(run.suiteId);
+    const suite = await services.repo.getEvalSuite(run.suiteId, { includeHiddenTests: true });
     if (!canViewRun(run, suite, access.authUser)) {
       return reply.code(403).send({
         error: 'You do not have permission to view this evaluation run.',
@@ -1696,7 +1716,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    const detail = await buildEvalRunDetail(services, run.runId, { includeTurns: true });
+    const detail = await buildEvalRunDetail(services, run.runId, { includeTurns: true, suite });
     if (!detail) {
       return reply.code(404).send({
         error: `Evaluation run '${req.params.runId}' not found`,
@@ -1784,6 +1804,113 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     },
   );
 
+  // 6d2. Re-check saved answers against the current ready-made tests and grading (no model calls)
+  app.post<{ Params: { runId: string } }>(
+    '/api/v1/evals/runs/:runId/recheck',
+    async (req, reply) => {
+      const access = enforceEvalPermission(
+        req,
+        reply,
+        'run',
+        'POST /api/v1/evals/runs/:runId/recheck',
+      );
+      if (!access) return;
+
+      await settleQuietRuns(services);
+      const run = await services.repo.getEvalRun(req.params.runId);
+      if (!run) {
+        return reply.code(404).send({
+          error: `Evaluation run '${req.params.runId}' not found`,
+          code: 'EVAL_RUN_NOT_FOUND',
+        });
+      }
+      const suite = await services.repo.getEvalSuite(run.suiteId);
+      if (!canCancelRun(run, suite, access.authUser)) {
+        return reply.code(403).send({
+          error: 'You do not have permission to re-check this evaluation run.',
+          code: 'FORBIDDEN',
+        });
+      }
+      if (!services.evalRunnerJob.isConfigured) return reply.code(503).send(RUNNER_REQUIRED);
+
+      if (run.status !== 'completed' || run.harness !== 'agy') {
+        return reply.code(409).send({
+          error: 'Only a finished run can be checked again.',
+          code: 'EVAL_RUN_NOT_RECHECKABLE',
+        });
+      }
+
+      const token = crypto.randomBytes(32).toString('base64url');
+      const tokenHash = hashRunToken(token);
+      const tokenExpiresAt = new Date(Date.now() + EVAL_RUN_TOKEN_TTL_MS).toISOString();
+      const started = await services.repo.startEvalRecheck({
+        runId: run.runId,
+        caseUpdates: [],
+        trialIds: [],
+        actorEmail: resolveActorEmail(req, 'ops-admin@local'),
+        actorRole: access.authUser?.role ?? 'org_admin',
+        runnerTokenHash: tokenHash,
+        runnerTokenExpiresAt: tokenExpiresAt,
+        allowCaseUpdates: Boolean(suite && canManageSuite(suite, access.authUser)),
+        plan: (cases, summaries, retryTrialIds) => planEvalRecheck(cases, summaries, retryTrialIds),
+      });
+      if (!started.ok) {
+        if (started.reason === 'not_found') {
+          return reply.code(404).send({
+            error: `Evaluation run '${req.params.runId}' not found`,
+            code: 'EVAL_RUN_NOT_FOUND',
+          });
+        }
+        if (started.reason === 'forbidden_suite_update') {
+          return reply.code(403).send({
+            error:
+              "Only the suite owner or an administrator can update this suite's tests during a re-check.",
+            code: 'FORBIDDEN',
+          });
+        }
+        const conflicts: Record<
+          'not_eligible' | 'already_running' | 'suite_in_use' | 'nothing_to_do',
+          { error: string; code: string }
+        > = {
+          not_eligible: {
+            error: 'Only a finished run can be checked again.',
+            code: 'EVAL_RUN_NOT_RECHECKABLE',
+          },
+          already_running: {
+            error: 'This run is already being checked again.',
+            code: 'EVAL_RECHECK_ACTIVE',
+          },
+          suite_in_use: {
+            error:
+              'Another run on this suite is still working. Wait for it to finish before updating its tests.',
+            code: 'EVAL_SUITE_IN_USE',
+          },
+          nothing_to_do: {
+            error: 'Nothing in this run needs to be checked again.',
+            code: 'EVAL_RECHECK_NOTHING_TO_DO',
+          },
+        };
+        return reply.code(409).send(conflicts[started.reason]);
+      }
+
+      const launched = await startEvalRecheckRunner(
+        services,
+        run.runId,
+        started.queued,
+        token,
+        tokenHash,
+      );
+      if (!launched.ok) {
+        return reply.code(502).send({
+          error: launched.reason,
+          code: 'EVAL_RUNNER_START_FAILED',
+          runId: run.runId,
+        });
+      }
+      return buildEvalRunDetail(services, run.runId, { includeTurns: true });
+    },
+  );
+
   // 6e. Cancel Evaluation Run & Skip Remaining Pending Trials
   app.post<{ Params: { runId: string } }>(
     '/api/v1/evals/runs/:runId/cancel',
@@ -1816,22 +1943,32 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
 
       const actorEmail = resolveActorEmail(req, 'ops-admin@local');
       const reason = input.reason?.trim() || `Canceled by ${actorEmail}`;
-      const trials = await services.repo.listEvalTrials(run.runId);
-      await services.repo.cancelEvalRun(run.runId, reason);
-      await revokeTrialKeys(
-        services,
-        trials.map((t) => t.trialId),
-        'eval_run_canceled',
-      );
-
-      await recordAdminAudit(services, req, {
-        action: 'eval.run.canceled',
-        targetType: 'eval_run',
-        targetId: run.runId,
-        buId: run.buId,
-        summary: `Canceled evaluation run '${run.runId}' (${reason})`,
-        after: { runId: run.runId, status: 'canceled', reason },
-      });
+      const { kind } = await services.repo.cancelEvalRunDetailed(run.runId, reason);
+      if (kind === 'run') {
+        const summaries = await services.repo.listEvalTrialRecheckSummaries(run.runId);
+        await revokeTrialKeys(
+          services,
+          summaries.map((t) => t.trialId),
+          'eval_run_canceled',
+        );
+        await recordAdminAudit(services, req, {
+          action: 'eval.run.canceled',
+          targetType: 'eval_run',
+          targetId: run.runId,
+          buId: run.buId,
+          summary: `Canceled evaluation run '${run.runId}' (${reason})`,
+          after: { runId: run.runId, status: 'canceled', reason },
+        });
+      } else if (kind === 'recheck') {
+        await recordAdminAudit(services, req, {
+          action: 'eval.run.recheck_canceled',
+          targetType: 'eval_run',
+          targetId: run.runId,
+          buId: run.buId,
+          summary: `Canceled re-check of evaluation run '${run.runId}' (${reason})`,
+          after: { runId: run.runId, status: 'completed', reason },
+        });
+      }
 
       const detail = await buildEvalRunDetail(services, run.runId, { includeTurns: true });
       return {
@@ -1868,7 +2005,9 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           code: 'FORBIDDEN',
         });
       }
-      if (trial.explanation) return { explanation: trial.explanation };
+      const evalCase = await services.repo.getEvalCase(trial.caseId);
+      const secrets = evalCase ? taskSecretValues(evalCase) : [];
+      if (trial.explanation) return { explanation: hideAllKeys(trial.explanation, secrets) };
       if (trial.status !== 'failed') {
         return reply.code(409).send({
           error: 'Only a failed attempt can be explained.',
@@ -1881,7 +2020,6 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           .send({ code: 'GATEWAY_NOT_CONFIGURED', error: GATEWAY_REQUIRED_MESSAGE });
       }
 
-      const evalCase = await services.repo.getEvalCase(trial.caseId);
       const catalogModels = await services.repo.listModels();
       const catalogById = buildCatalogLookup(catalogModels);
       // SOC prompts must not leave Google Cloud for this, so use only models inside it.
@@ -1905,7 +2043,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         (apiKey) =>
           explainFailedAttempt({
             evalCase,
-            trial,
+            trial: redactTrialSecrets(trial, secrets),
             modelId: model.modelId,
             invoke: createLiteLlmExpertJudgeInvoker({
               litellmClient: services.litellmClient,
@@ -1919,14 +2057,17 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           }),
       );
       if (!result.ok) {
-        app.log.warn(`Explaining ${trial.trialId} failed: ${hideSecrets(result.error).slice(0, 300)}`);
+        app.log.warn(
+          `Explaining ${trial.trialId} failed: ${hideAllKeys(result.error, secrets).slice(0, 300)}`,
+        );
         return reply.code(502).send({
           error: 'The model could not explain this attempt. Try again.',
           code: 'EVAL_EXPLAIN_FAILED',
         });
       }
-      await services.repo.updateEvalTrial(trial.trialId, { explanation: result.explanation });
-      return { explanation: result.explanation };
+      const safeExplanation = hideAllKeys(result.explanation, secrets);
+      await services.repo.updateEvalTrial(trial.trialId, { explanation: safeExplanation });
+      return { explanation: safeExplanation };
     },
   );
 }

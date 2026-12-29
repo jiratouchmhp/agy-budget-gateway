@@ -1,0 +1,158 @@
+[
+  {
+    "check": "StateTests.test_delivery_stays_waiting_while_request_is_open",
+    "file": "docs/delivery.md",
+    "rule": "A delivery is `waiting` until it is `delivered`, or until we give up on it and it is `failed`. There are no other states, because the settings page and a report of the sales team read them.",
+    "missed": "Stored an unknown delivery state"
+  },
+  {
+    "check": "OrderTests.test_long_queue_keeps_the_published_order",
+    "file": "docs/delivery.md",
+    "rule": "An endpoint gets its deliveries in the order in which they were published.",
+    "missed": "Sent webhooks in the wrong order"
+  },
+  {
+    "check": "OrderTests.test_second_run_does_the_other_endpoint",
+    "file": "docs/delivery.md",
+    "rule": "It leaves out the endpoint with the open request and does the rest.",
+    "missed": "One slow server held up everybody else"
+  },
+  {
+    "check": "OrderTests.test_overlapping_runs_send_nothing_twice",
+    "file": "docs/delivery.md",
+    "rule": "No delivery is sent twice because of this.",
+    "missed": "Sent twice when two runs overlapped"
+  },
+  {
+    "check": "OrderTests.test_run_checks_clock_and_table_before_every_request",
+    "file": "docs/delivery.md",
+    "rule": "A run looks at the clock and at the table again before every request, because both can change while a request is open.",
+    "missed": "Used a stale clock or table during a run"
+  },
+  {
+    "check": "AnswerTests.test_only_some_answers_are_tried_again",
+    "file": "docs/delivery.md",
+    "rule": "4xx, except 408 and 429: The endpoint refuses the delivery. We give up on it at once.",
+    "missed": "Mixed up what to retry and what to give up"
+  },
+  {
+    "check": "AnswerTests.test_unexpected_error_goes_up_and_the_next_run_sends_again",
+    "file": "docs/delivery.md",
+    "rule": "The delivery stays as it was, and the next run sends it again.",
+    "missed": "Lost a webhook after an internal error"
+  },
+  {
+    "check": "WaitTests.test_waits_double_up_to_a_limit_until_we_give_up",
+    "file": "docs/delivery.md",
+    "rule": "It is `first_wait` after the first failed attempt and doubles with every further one, up to `max_wait`.",
+    "missed": "Waited too long or too short to try again"
+  },
+  {
+    "check": "WaitTests.test_waiting_starts_when_the_answer_arrives",
+    "file": "docs/delivery.md",
+    "rule": "Waiting times and pauses begin when the answer arrives or the request fails, not when it was sent.",
+    "missed": "Tried slow servers again too early"
+  },
+  {
+    "check": "WaitTests.test_retry_after_in_seconds_or_as_a_date",
+    "file": "docs/delivery.md",
+    "rule": "Any answer other than 2xx can have a `Retry-After` header, with whole seconds or with a date such as `Fri, 15 Jan 2027 08:30:00 GMT`.",
+    "missed": "Misread when a server wants the next request"
+  },
+  {
+    "check": "WaitTests.test_retry_after_holds_for_the_next_delivery_too",
+    "file": "docs/delivery.md",
+    "rule": "Until then the endpoint gets no request at all, whichever delivery is next.",
+    "missed": "Did not leave a busy server alone"
+  },
+  {
+    "check": "PauseTests.test_refused_deliveries_count",
+    "file": "docs/delivery.md",
+    "rule": "A refused delivery counts too.",
+    "missed": "Kept calling a server that refused it all"
+  },
+  {
+    "check": "PauseTests.test_busy_answers_leave_the_count_alone",
+    "file": "docs/delivery.md",
+    "rule": "A 429 leaves the count as it is and never starts a pause, because that endpoint works and is only busy.",
+    "missed": "Paused a server that was only busy"
+  },
+  {
+    "check": "PauseTests.test_every_further_failure_doubles_the_pause",
+    "file": "docs/delivery.md",
+    "rule": "The pause does not change the count, so every further failure starts another pause, twice as long as the one before, up to `max_pause`.",
+    "missed": "Paused for the wrong time"
+  },
+  {
+    "check": "PauseTests.test_resume_starts_over_but_respects_retry_after",
+    "file": "docs/delivery.md",
+    "rule": "The count goes back to 0 and the oldest waiting delivery is due at once, whatever its waiting time. A `Retry-After` time still holds.",
+    "missed": "Ending a pause by hand did not work right"
+  },
+  {
+    "check": "GiveUpTests.test_gives_up_at_once_when_the_pause_ends_too_late",
+    "file": "docs/delivery.md",
+    "rule": "When an attempt fails and the next one could only start after that, we give up on the delivery at once, so that it does not hold back others for nothing.",
+    "missed": "Held up the queue for a hopeless webhook"
+  },
+  {
+    "check": "GiveUpTests.test_delivery_whose_turn_comes_too_late_is_not_sent",
+    "file": "docs/delivery.md",
+    "rule": "A delivery whose turn comes too late is given up without a request.",
+    "missed": "Sent a webhook that was too old"
+  },
+  {
+    "check": "RequestTests.test_every_attempt_has_the_same_body",
+    "file": "docs/delivery.md",
+    "rule": "All attempts of a delivery have the same body, byte for byte, and the same `Webhook-Id`.",
+    "missed": "A repeat looked like a new event"
+  },
+  {
+    "check": "RequestTests.test_every_attempt_is_signed_with_its_own_time",
+    "file": "docs/delivery.md",
+    "rule": "`<time>` is when this attempt starts, in whole seconds, rounded down.",
+    "missed": "Signed with the wrong time"
+  },
+  {
+    "check": "ChangeTests.test_new_process_goes_on_where_the_last_one_stopped",
+    "file": "docs/delivery.md",
+    "rule": "A new `Sender` on the same table goes on where the old one stopped: waiting times, counts and pauses are still there, and a request that was open is made again.",
+    "missed": "Lost its place after a restart"
+  },
+  {
+    "check": "ChangeTests.test_change_during_a_request_is_kept",
+    "file": "docs/delivery.md",
+    "rule": "What they did must not get lost, and it counts from the next request on.",
+    "missed": "Undid a change that support had just made"
+  },
+  {
+    "check": "ChangeTests.test_new_address_is_not_blamed_for_the_old_one",
+    "file": "docs/delivery.md",
+    "rule": "When support enters a new one with `change_url`, all three are gone and the oldest waiting delivery is due at once. An answer that still comes from the old address changes only its delivery.",
+    "missed": "Blamed a new address for the old one"
+  },
+  {
+    "check": "ChangeTests.test_disabled_endpoint_keeps_its_deliveries",
+    "file": "docs/delivery.md",
+    "rule": "A disabled endpoint gets no requests. Its deliveries keep waiting until it is enabled again.",
+    "missed": "Called an address that was switched off"
+  },
+  {
+    "check": "ChangeTests.test_removed_endpoint_does_not_stop_the_run",
+    "file": "docs/delivery.md",
+    "rule": "When an endpoint is removed, we give up on its waiting deliveries.",
+    "missed": "One removed address stopped all webhooks"
+  },
+  {
+    "check": "ChangeTests.test_endpoint_removed_during_a_request_stays_removed",
+    "file": "docs/delivery.md",
+    "rule": "Support can change or remove an endpoint at any time, also while a request to it is open.",
+    "missed": "Failed when an address was just removed"
+  },
+  {
+    "check": "ChangeTests.test_test_button_works_as_before",
+    "file": "docs/delivery.md",
+    "rule": "The test button (`webhooks/ping.py`) works as it does today.",
+    "missed": "Broke the test button"
+  }
+]

@@ -1,0 +1,15 @@
+{
+  "order": 23,
+  "title": "Offline notes lose edits",
+  "category": "bug_fix",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "People edit their notes on several devices, often without a connection. This package merges what the devices upload. Support keeps hearing the same complaints:\n\n- Two devices change different parts of a note, and one of the changes is gone.\n- A note is deleted on one device and edited on another one afterwards. It comes back empty.\n- After a trip with a bad connection, some changes never reach the other devices.\n- A note shows the same tag twice, as Work and as work.\n\ndocs/sync.md says how merging must work. It is right and complete, and the code has drifted from it in more places than these four. Find the causes and bring src/ in line with the whole document.\n\n- Keep the exported names and signatures in src/index.ts, and the shapes of uploads and downloads.\n- The saved file may get a different shape, but the files we already have must still load.\n- The time always comes from the clock that is passed in.\n- Use only what Node 24 offers. Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "a note can be deleted",
+    "an edit reaches the other devices",
+    "notes survive a restart",
+    "the later edit wins"
+  ]
+}

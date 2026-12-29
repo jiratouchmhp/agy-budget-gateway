@@ -1,0 +1,14 @@
+{
+  "order": 72,
+  "title": "Recurring revenue report is off",
+  "category": "sql_schema",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "Finance uses `recurring_revenue` in `subreport/report.py` to build the monthly recurring revenue report from our billing database. They checked last quarter against the ledger and reported several gaps:\n\n- Mid-month upgrades and seat changes are not split by day.\n- Yearly plans show their full annual price every month.\n- Paused subscriptions and free trials are still billed and counted as active.\n- Months with no new charges are missing from the output, and returning customers are never tracked.\n\nThose are only the first problems Finance noticed. `docs/recurring.md` sets out every rule for the report, including local clocks, region transfers, customer merges, discounts, contract-year renewals, rounding across months, exchange rates, refunds, and how pauses work and affect churn. Rewrite `subreport/report.py` so that it follows the whole document.\n\nKeep the public names and signatures in `subreport/__init__.py`, the `MonthRow` shape in `subreport/models.py`, and the existing callers `subreport/render.py` and `subreport/summary.py` working. The tables in `db/schema.sql` must stay as they are, and `recurring_revenue` must not modify database rows or the caller's connection `row_factory`. `db/sample.sql` holds a small dataset to try things out.\n\nUse the Python standard library only. Never read the system clock. Run the existing tests with `python3 -m unittest`.\n",
+  "keepPassing": [
+    "ReportTests.test_monthly_totals",
+    "ReportTests.test_render_report",
+    "ReportTests.test_sample_month"
+  ]
+}

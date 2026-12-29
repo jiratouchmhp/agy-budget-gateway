@@ -7,5 +7,6 @@
   "prompt": "Orders travel through this shop package as plain dicts. Functions change them in place, and we have had two incidents where a price was changed by accident. Replace the dicts with frozen dataclasses.\n\nWhat we need:\n\n- A new module shop/model.py with frozen dataclasses `Order` and `OrderLine`. docs/orders.md lists the fields.\n- new_order, apply_coupon, add_shipping, run_plugins, checkout, from_json and load all return an `Order`. They never change an order that was passed in.\n- Plugins written by other teams still get an order and read it like a dict. docs/plugins.md says what they rely on. Do not change the files in plugins/.\n- to_json must produce exactly the same text as today, and entries already in the cache must still load.\n- Prices, reports and error cases stay as they are today.\n\nUse the standard library only. Run the existing tests with `python3 -m unittest`.",
   "keepPassing": [
     "ShopTests.test_checkout"
-  ]
+  ],
+  "set": "quick"
 }

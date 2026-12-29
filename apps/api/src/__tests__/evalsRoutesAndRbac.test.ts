@@ -67,6 +67,11 @@ describe('1. 6-role RBAC matrix, offline validate-task, and Zero Fake Benchmarks
       'bu_admin',
       'team_manager',
     ]);
+    expect(getRequiredRolesForRoute('POST', '/api/v1/evals/runs/er-123/recheck')).toEqual([
+      'org_admin',
+      'bu_admin',
+      'team_manager',
+    ]);
     expect(getRequiredRolesForRoute('DELETE', '/api/v1/evals/suites/es-123')).toEqual([
       'org_admin',
       'bu_admin',
@@ -154,7 +159,7 @@ describe('1. 6-role RBAC matrix, offline validate-task, and Zero Fake Benchmarks
         expect(parsed.gatewayLive).toBe(false);
         expect(raw.gatewayReady).toBe(false);
         expect(raw.starterKitCases).toHaveLength(STARTER_TASKS.length);
-        expect(raw.starterSuiteName).toBe('Starter tasks');
+        expect(raw.starterSuiteName).toBe('Coding tasks 2');
         expect(raw.runnerConfigured).toBe(false);
         expect(raw.teamDefault).toBeNull();
         expect(raw.costHistory).toEqual([]);

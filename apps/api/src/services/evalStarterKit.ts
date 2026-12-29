@@ -20,7 +20,7 @@ import {
 import evalTasks from './evalTasks.json' with { type: 'json' };
 import { runDeterministicVerification } from './evalVerifiers.js';
 
-export const STARTER_SUITE_NAME = 'Starter tasks';
+export const STARTER_SUITE_NAME = 'Coding tasks 2';
 
 const EvalTaskSchema = z.object({
   taskId: z.string().min(1).max(128),

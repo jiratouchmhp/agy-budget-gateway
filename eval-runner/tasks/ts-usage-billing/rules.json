@@ -1,0 +1,194 @@
+[
+  {
+    "check": "all seats fill the price tiers together",
+    "file": "docs/invoices.md",
+    "rule": "All seats of a contract fill the tiers together.",
+    "missed": "Charged every seat from the first tier again"
+  },
+  {
+    "check": "the charge of a meter is rounded once",
+    "file": "docs/invoices.md",
+    "rule": "An amount is worked out exactly and rounded once, at the end. Exactly half a cent is rounded up.",
+    "missed": "Rounded the price of usage a cent wrong"
+  },
+  {
+    "check": "left-over cents go to the largest fraction, and equal ones to the seat listed first",
+    "file": "docs/invoices.md",
+    "rule": "The cents left over go out one at a time to the parts that lost the largest fraction. When two parts lost exactly the same fraction, the one listed first goes first.",
+    "missed": "Gave the left-over cents to the wrong seat"
+  },
+  {
+    "check": "billions of units are split to the exact cent",
+    "file": "docs/invoices.md",
+    "rule": "This has to be exact for our largest customers too. They use several billion units a month.",
+    "missed": "Got cents wrong for very large customers"
+  },
+  {
+    "check": "usage counts for its UTC month",
+    "file": "docs/invoices.md",
+    "rule": "Days and months are UTC, whatever offset a time is written with.",
+    "missed": "Billed usage in the wrong month"
+  },
+  {
+    "check": "a correction replaces the whole record",
+    "file": "docs/invoices.md",
+    "rule": "Records with the same `id` are one record, and the version we received last counts. A correction can change every other field, also the contract and the time.",
+    "missed": "Billed the old version of a corrected record"
+  },
+  {
+    "check": "a seat adds to the minimum for its active days",
+    "file": "docs/invoices.md",
+    "rule": "Any other seat adds `seatMinimumCents` x active days / days in that month. The days `from` and `to` are active days.",
+    "missed": "Counted the wrong days for the minimum"
+  },
+  {
+    "check": "a seat that left and came back is one seat",
+    "file": "docs/invoices.md",
+    "rule": "It is still one seat, and no day counts twice.",
+    "missed": "Charged a seat twice after it came back"
+  },
+  {
+    "check": "the seats share the minimum, and a top-up goes to those that used too little",
+    "file": "docs/invoices.md",
+    "rule": "The top-up is split over the seats whose usage charges from those meters are lower than what they add to the minimum. The weight of a seat is the exact difference between the two.",
+    "missed": "Charged the minimum to the wrong seats"
+  },
+  {
+    "check": "the credit that runs out first is used first",
+    "file": "docs/invoices.md",
+    "rule": "The credit that runs out first is used first. Credits that never run out come last. Of two with the same last day, or two that never run out, the one listed first goes first.",
+    "missed": "Used the credits in the wrong order"
+  },
+  {
+    "check": "a credit that runs out during the month pays for the usage until then",
+    "file": "docs/invoices.md",
+    "rule": "To find what a single day costs, take what section 3 gives when we leave out all usage after that day (keeping the month's free-unit pool and caps the same), and subtract what section 3 gives up to the day before.",
+    "missed": "Paid a wrong amount with an expiring credit"
+  },
+  {
+    "check": "two credits never pay for the same usage",
+    "file": "docs/invoices.md",
+    "rule": "Each credit starts with the earliest day in its range that still has an unpaid amount, and what one credit has paid cannot be paid again by the next.",
+    "missed": "Paid the same usage with two credits"
+  },
+  {
+    "check": "credits never take an invoice below the minimum",
+    "file": "docs/invoices.md",
+    "rule": "Because credits pay only usage charges and never a top-up, all credits on an invoice together are never more than the total usage charges plus any top-ups minus the minimum, no matter on which day the usage reached the minimum.",
+    "missed": "Used credits on the part below the minimum"
+  },
+  {
+    "check": "all credits together are split once over the usage lines",
+    "file": "docs/invoices.md",
+    "rule": "The credits used are added up, and the sum is split once over the usage lines by their amounts.",
+    "missed": "Showed credits a cent off on some lines"
+  },
+  {
+    "check": "lines with the same rate are taxed together",
+    "file": "docs/invoices.md",
+    "rule": "All lines with the same rate are taxed together, because Finance reports one amount for each rate.",
+    "missed": "Was a cent off in the tax"
+  },
+  {
+    "check": "a meter with the rate 0 is tax-free",
+    "file": "docs/invoices.md",
+    "rule": "A meter can have its own tax rate, and 0 means tax-free.",
+    "missed": "Charged tax on something tax-free"
+  },
+  {
+    "check": "a preview changes nothing",
+    "file": "docs/invoices.md",
+    "rule": "It changes nothing.",
+    "missed": "Changed the real invoice by previewing it"
+  },
+  {
+    "check": "a preview is the invoice that closing the month gives",
+    "file": "docs/invoices.md",
+    "rule": "A preview is exactly the invoice that we would store if we closed the month now.",
+    "missed": "Previewed another amount than it billed"
+  },
+  {
+    "check": "closing a month again bills nothing twice",
+    "file": "docs/invoices.md",
+    "rule": "Closing the month again returns the stored invoices and takes nothing more from the credits.",
+    "missed": "Went wrong when a month was closed again"
+  },
+  {
+    "check": "changing a returned invoice leaves the stored one alone",
+    "file": "docs/invoices.md",
+    "rule": "Other services may change the invoices we return. That must never change the stored ones.",
+    "missed": "Let other services change stored invoices"
+  },
+  {
+    "check": "a contract that cannot be billed does not stop the others",
+    "file": "docs/invoices.md",
+    "rule": "It is reported in `failed` and uses no credits, and the other contracts are billed as usual.",
+    "missed": "One bad record stopped all other invoices"
+  },
+  {
+    "check": "a contract that failed can be closed after a correction",
+    "file": "docs/invoices.md",
+    "rule": "The month stays open for this contract, so that we can close it after a correction.",
+    "missed": "Billed a corrected month wrong or not at all"
+  },
+  {
+    "check": "late usage goes on the next invoice as usage of its first day",
+    "file": "docs/invoices.md",
+    "rule": "Usage from an earlier month that is already closed for the contract goes on the next invoice we make for this contract; usage from a closed month after the one we are billing is never pulled back onto it. It counts on that invoice as usage of the first day of the invoice's month.",
+    "missed": "Lost late usage or gave it the wrong day"
+  },
+  {
+    "check": "a record on a stored invoice is not billed again",
+    "file": "docs/invoices.md",
+    "rule": "A record on a stored invoice is settled. Versions of it that arrive later are ignored.",
+    "missed": "Billed the same usage in two months"
+  },
+  {
+    "check": "included units are shared, prorated by active days and taken off before the tiers",
+    "file": "docs/invoices.md",
+    "rule": "The pool is `includedPerSeat` x the sum of active days of the contract's seats (section 4) / days in that month, rounded once (half up). For this meter, the pool is subtracted from the total units of all seats (down to 0), and only the remaining billable units go through the price tiers, starting at unit 1.",
+    "missed": "Counted included free units wrong"
+  },
+  {
+    "check": "meter caps and a contract cap limit usage charges and what a credit can pay",
+    "file": "docs/invoices.md",
+    "rule": "When the contract cap lowers that sum, the capped sum is split over the meters by their capped charges, and each meter's share is then split over its seats by their total units.",
+    "missed": "Applied meter or contract caps wrong"
+  },
+  {
+    "check": "a meter excluded from the minimum is still paid for by credits",
+    "file": "docs/invoices.md",
+    "rule": "A meter with `countsTowardMinimum` set to `false` does not count toward the monthly minimum, neither for the contract nor for what each seat used.",
+    "missed": "Got an excluded meter and minimum wrong"
+  },
+  {
+    "check": "a credit with a start day pays only for usage from that day on",
+    "file": "docs/invoices.md",
+    "rule": "A credit pays only for usage from its `firstDay` (if set, included) up to and including its `lastDay` (if set).",
+    "missed": "Used a credit outside its valid days"
+  },
+  {
+    "check": "unused included units roll over in order and expire after the limit",
+    "file": "docs/invoices.md",
+    "rule": "In each month, a meter's total units consume the oldest available units first, before that month's own pool. To find the rolled-over units entering a month, replay the unbroken run of consecutive calendar months already closed for the contract directly before it, starting with no rolled-over units, using each closed month's own rounded pool and the total units on that meter's lines in its stored invoice (0 if the meter has no line).",
+    "missed": "Got rolled-over included units wrong"
+  },
+  {
+    "check": "a credit stops at its monthly cap across contracts and runs",
+    "file": "docs/invoices.md",
+    "rule": "A credit can have `monthlyCapCents`, which limits the total it can pay across all invoices of the customer for that invoice month, whether stored in an earlier run or created now (0 means it pays nothing).",
+    "missed": "Spent a credit past its monthly cap"
+  },
+  {
+    "check": "mid-month price changes keep the billable unit count and round once",
+    "file": "docs/invoices.md",
+    "rule": "The meter's free-unit pool is used up first; once it is gone, each day's remaining billable units continue the cumulative billable unit count from where earlier days stopped, priced in the tiers active on that day. Exact thousandths of a cent are added across the whole month and rounded once at the end, then capped and split over the seats by their total units on that meter.",
+    "missed": "Priced usage wrong across a price change"
+  },
+  {
+    "check": "voided invoices are kept untouched and treated as absent",
+    "file": "docs/invoices.md",
+    "rule": "Leave voided invoices untouched in `books.invoices`, and treat them as absent when checking whether a month is closed, returning stored invoices, finding settled records or late usage, counting `monthlyCapCents`, or replaying `rolloverMonths`.",
+    "missed": "Counted a voided invoice as active"
+  }
+]

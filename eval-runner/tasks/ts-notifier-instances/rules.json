@@ -1,0 +1,98 @@
+[
+  {
+    "check": "two notifiers have their own settings and channels",
+    "file": "docs/adr-004.md",
+    "rule": "Settings, channels, templates, compiled templates, the memory of sent messages, deliveries in progress and counters all belong to one notifier.",
+    "missed": "Two notifiers shared settings or channels"
+  },
+  {
+    "check": "templates and compiled templates are not shared",
+    "file": "docs/adr-004.md",
+    "rule": "Settings, channels, templates, compiled templates, the memory of sent messages, deliveries in progress and counters all belong to one notifier.",
+    "missed": "Changed a template for every notifier"
+  },
+  {
+    "check": "sent messages and counters are not shared",
+    "file": "docs/adr-004.md",
+    "rule": "Settings, channels, templates, compiled templates, the memory of sent messages, deliveries in progress and counters all belong to one notifier.",
+    "missed": "Mixed up what two notifiers had sent"
+  },
+  {
+    "check": "deliveries in progress are not shared",
+    "file": "docs/adr-004.md",
+    "rule": "Settings, channels, templates, compiled templates, the memory of sent messages, deliveries in progress and counters all belong to one notifier.",
+    "missed": "Skipped a message due to another notifier"
+  },
+  {
+    "check": "the options object is copied",
+    "file": "docs/adr-004.md",
+    "rule": "The notifier keeps its own copy: changing the options object or its `channels` afterwards has no effect.",
+    "missed": "Followed later changes to its options"
+  },
+  {
+    "check": "functions work after being taken out of the object",
+    "file": "docs/adr-004.md",
+    "rule": "Callers take single functions out of the object and pass them on, as in `const { notify } = createNotifier()`. That must work.",
+    "missed": "Broke when a function was passed on alone"
+  },
+  {
+    "check": "missing options get the defaults, one by one",
+    "file": "docs/adr-004.md",
+    "rule": "Missing settings get the same defaults as today.",
+    "missed": "Got a default setting wrong"
+  },
+  {
+    "check": "changing dedupeMs applies to messages sent before",
+    "file": "docs/adr-004.md",
+    "rule": "No changes to how deduplication, templates or counting work.",
+    "missed": "Ignored a new repeat time for old messages"
+  },
+  {
+    "check": "a failed message is counted and can be sent again",
+    "file": "docs/adr-004.md",
+    "rule": "No changes to how deduplication, templates or counting work.",
+    "missed": "Miscounted or blocked a failed message"
+  },
+  {
+    "check": "the default notifier reads NOTIFY_SENDER on first use",
+    "file": "docs/adr-004.md",
+    "rule": "It is created on first use, not when the module is imported, because some services set `NOTIFY_SENDER` after importing us. `NOTIFY_SENDER` is read once, when a notifier is created, and only when no `sender` is given.",
+    "missed": "Read the sender address at the wrong time"
+  },
+  {
+    "check": "resetForTests gives the package functions a fresh notifier",
+    "file": "docs/adr-004.md",
+    "rule": "**resetForTests** replaces the default notifier with a fresh one.",
+    "missed": "Kept old state after a reset"
+  },
+  {
+    "check": "resetForTests leaves other notifiers alone",
+    "file": "docs/adr-004.md",
+    "rule": "Other notifiers are not touched.",
+    "missed": "Reset the other notifiers too"
+  },
+  {
+    "check": "package functions and instances are separate",
+    "file": "docs/adr-004.md",
+    "rule": "Settings, channels, templates, compiled templates, the memory of sent messages, deliveries in progress and counters all belong to one notifier.",
+    "missed": "Mixed old functions with new notifiers"
+  },
+  {
+    "check": "callers accept a notify function and default to the package one",
+    "file": "docs/adr-004.md",
+    "rule": "`sendDigest` and `raiseAlert` get an optional last parameter `notify: Notify = defaultNotify`, where `defaultNotify` is the package-level function.",
+    "missed": "Sent alerts through the wrong notifier"
+  },
+  {
+    "check": "Notify is exported from src/types.ts",
+    "file": "docs/adr-004.md",
+    "rule": "`Notify` is exported from `src/types.ts`.",
+    "missed": "Did not export the notifier function type"
+  },
+  {
+    "check": "callers follow the default notifier after a reset",
+    "file": "docs/adr-004.md",
+    "rule": "Functions that a caller imported earlier keep working and use the fresh one.",
+    "missed": "Callers used the old notifier after a reset"
+  }
+]

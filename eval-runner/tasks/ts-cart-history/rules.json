@@ -1,0 +1,212 @@
+[
+  {
+    "check": "the first part of the events gives the cart as it was",
+    "file": "docs/cart.md",
+    "rule": "The first part of a list gives the cart as it was at that time.",
+    "missed": "Could not show the cart as it was earlier"
+  },
+  {
+    "check": "an event is only about its own call",
+    "file": "docs/cart.md",
+    "rule": "An event is plain JSON data with a `type` and the time `at` from the clock. Beyond that it says what its call was about, in any form you like, and nothing about the other lines of the cart.",
+    "missed": "Copied the whole cart into its events"
+  },
+  {
+    "check": "more pieces of an item cost what the line costs",
+    "file": "docs/cart.md",
+    "rule": "Adding more pieces with `add` or `reorder` strictly before `lockedAt + 24` hours keeps the locked price (even if the item has left the price list) and does not extend `lockedAt`.",
+    "missed": "Refused or repriced more of the same item"
+  },
+  {
+    "check": "a coupon keeps the percentage it had when it was entered",
+    "file": "docs/cart.md",
+    "rule": "A coupon keeps every rule it had when it was entered (`percent`, `minGoods`, `skus`, `maxDiscount` and `expiresAt`), even if the `coupons` map or its `skus` array changes later.",
+    "missed": "Used the wrong percentage for a coupon"
+  },
+  {
+    "check": "undo brings back the price, the place and the coupon",
+    "file": "docs/cart.md",
+    "rule": "Both are then exactly as they were before that call, with the same prices and in the same order.",
+    "missed": "Undo brought back a different cart"
+  },
+  {
+    "check": "undo goes back one call at a time to the start",
+    "file": "docs/cart.md",
+    "rule": "The next `undo` takes back the call before that one, and so on, back to the start of the list.",
+    "missed": "Undo skipped steps or stopped too early"
+  },
+  {
+    "check": "undo skips calls that changed nothing",
+    "file": "docs/cart.md",
+    "rule": "`undo(id)` takes back the last call that changed the lines or the coupon.",
+    "missed": "Undo did nothing after a call without effect"
+  },
+  {
+    "check": "undo leaves the customer signed in",
+    "file": "docs/cart.md",
+    "rule": "Signing in is not a step. No `undo` signs the customer out.",
+    "missed": "Undo signed the customer out"
+  },
+  {
+    "check": "undo also takes back what a plugin changed",
+    "file": "docs/cart.md",
+    "rule": "What a plugin changes while it is told about a call belongs to that call and is not a step of its own.",
+    "missed": "Undo left behind what a plugin had added"
+  },
+  {
+    "check": "undo gets past what a plugin adds during an undo",
+    "file": "docs/cart.md",
+    "rule": "This is also true when it is told about an `undo`.",
+    "missed": "Undo got stuck on an item a plugin put back"
+  },
+  {
+    "check": "a repeated call does nothing",
+    "file": "docs/cart.md",
+    "rule": "A call with a used id does nothing and is never refused.",
+    "missed": "Carried out the same request twice"
+  },
+  {
+    "check": "a call that changed nothing uses its id too",
+    "file": "docs/cart.md",
+    "rule": "A request id counts as used as soon as its call was carried out, also when the call changed nothing.",
+    "missed": "A late repeat changed the cart after all"
+  },
+  {
+    "check": "a refused call changes nothing and can be sent again",
+    "file": "docs/cart.md",
+    "rule": "A call that is refused with an error changes nothing, and its id stays unused.",
+    "missed": "Left half of a refused order in the cart"
+  },
+  {
+    "check": "a loaded cart goes on with its whole history",
+    "file": "docs/cart.md",
+    "rule": "The cart comes back with its whole history: undo goes on where it was, and used ids stay used.",
+    "missed": "Lost the history when a cart was saved"
+  },
+  {
+    "check": "nightly jobs can read new texts",
+    "file": "docs/cart.md",
+    "rule": "Nightly jobs read `customer`, `total` and `savedAt` from the top level of the text.",
+    "missed": "Broke the nightly job that reads saved carts"
+  },
+  {
+    "check": "undo goes back through the steps of an old text",
+    "file": "docs/cart.md",
+    "rule": "Undo goes back through them and stops at the oldest one.",
+    "missed": "Lost the undo steps of old carts"
+  },
+  {
+    "check": "ids from an old text stay used",
+    "file": "docs/cart.md",
+    "rule": "`requests`: the request ids that were used. They stay used.",
+    "missed": "Forgot which requests old carts had handled"
+  },
+  {
+    "check": "old lines without a price get one for good",
+    "file": "docs/cart.md",
+    "rule": "A line without a price gets today's price when it is loaded, and keeps it like any other line.",
+    "missed": "Got the price of old items wrong"
+  },
+  {
+    "check": "an old cart can hold more than 20 pieces",
+    "file": "docs/cart.md",
+    "rule": "Old carts above either limit stay as they are; `undo` and `rebuildCart` never enforce these limits.",
+    "missed": "Refused or cut an old cart with many pieces"
+  },
+  {
+    "check": "a plugin always sees the cart as it is",
+    "file": "docs/cart.md",
+    "rule": "Whenever a plugin looks at its cart — including after a reload — it sees the cart as it is at that moment.",
+    "missed": "Showed plugins an outdated cart"
+  },
+  {
+    "check": "the cart still reads like a plain object",
+    "file": "docs/cart.md",
+    "rule": "`Object.keys(cart)`, `{ ...cart }` and `JSON.stringify(cart)` give the same as today.",
+    "missed": "Broke plugins that copy the cart as text"
+  },
+  {
+    "check": "a list can be sorted, cut or used again without an effect",
+    "file": "docs/cart.md",
+    "rule": "Plugins may sort or shorten the lists they read, and callers may go on using a list they passed in. None of this has an effect on the cart.",
+    "missed": "Let a plugin change the order of the lines"
+  },
+  {
+    "check": "plugins are told once after each call that changed something",
+    "file": "docs/cart.md",
+    "rule": "`changed` is called after each call that changed the lines or the coupon, also after `undo`, in the order plugins were added with `use`.",
+    "missed": "Told plugins too often or not at all"
+  },
+  {
+    "check": "a plugin that throws does not take the change back",
+    "file": "docs/cart.md",
+    "rule": "All changes recorded so far stay and the call's request id is used, because the shop front will send the call again.",
+    "missed": "Lost track of a change when a plugin failed"
+  },
+  {
+    "check": "a coupon with a minimum drops when the goods fall below it",
+    "file": "docs/cart.md",
+    "rule": "`applyCoupon` refuses the coupon when the matching goods are below `minGoods`. If a later change to `lines` brings the matching goods below `minGoods`, the coupon comes off as part of that same change, not as a step of its own.",
+    "missed": "Kept or refused a coupon for the wrong total"
+  },
+  {
+    "check": "a coupon minimum stays off the cart and updates when re-entered",
+    "file": "docs/cart.md",
+    "rule": "On a cart (both the live cart and the result of `rebuildCart`), `coupon` still has only `code` and `percent` (never `minGoods`, `skus`, `maxDiscount` or `expiresAt`), so the payment team's JSON does not change.",
+    "missed": "Leaked or missed a coupon minimum change"
+  },
+  {
+    "check": "a call that a plugin reverses is not an undo step",
+    "file": "docs/cart.md",
+    "rule": "If a call together with the plugin changes it triggered ends with the exact same `lines` and `coupon` (including its optional rules from section 2) as right before the call, it is not an undo step — the next `undo` skips past it.",
+    "missed": "Undid a call that a plugin had reversed"
+  },
+  {
+    "check": "plugins settle in passes without hearing the same cart twice",
+    "file": "docs/cart.md",
+    "rule": "On a later pass of the same call, skip a plugin if the cart's `lines` and `coupon` (including its optional rules from section 2) are the same as when that plugin's `changed` last finished.",
+    "missed": "Told plugins twice or missed a follow-up"
+  },
+  {
+    "check": "plugins that keep changing the cart stop after ten passes",
+    "file": "docs/cart.md",
+    "rule": "If 10 full passes all change the cart, stop and throw an error.",
+    "missed": "Did not stop plugins changing a cart forever"
+  },
+  {
+    "check": "loading an open cart replaces it in place without reattaching",
+    "file": "docs/cart.md",
+    "rule": "If `load(text)` loads a cart whose `id` is already open, it replaces that cart's history and used request ids with the loaded ones.",
+    "missed": "Broke open handles or reattached on reload"
+  },
+  {
+    "check": "a locked price expires after 24 hours on add or reorder",
+    "file": "docs/cart.md",
+    "rule": "At or after `lockedAt + 24` hours, `add` or `reorder` refreshes the whole line (existing pieces included) to today's price from the price list and starts a new 24-hour window from `at`; if the item is missing from the price list, the call is refused and changes nothing.",
+    "missed": "Kept or dropped a locked price at wrong time"
+  },
+  {
+    "check": "a coupon can restrict items and cap the discount",
+    "file": "docs/cart.md",
+    "rule": "When present (even as `[]`, which matches no lines), `minGoods` and `percent` apply only to matching lines (`Math.round((eligible * percent) / 100)`).",
+    "missed": "Applied a coupon to wrong items or over cap"
+  },
+  {
+    "check": "a cart holds at most 35 paid pieces while free items do not count",
+    "file": "docs/cart.md",
+    "rule": "They also refuse if the resulting total of paid pieces (lines with `price > 0`, using each line's price after any refresh in this call, checked on the whole resulting cart for `reorder`) would be more than 35 — unless the cart already had more than 35 paid pieces and the call does not increase the paid total.",
+    "missed": "Got the 35 paid-piece cart limit wrong"
+  },
+  {
+    "check": "a coupon expires at its timestamp on the next real change",
+    "file": "docs/cart.md",
+    "rule": "Whenever `add`, `setQuantity`, `remove` or `reorder` actually changes `lines` at `at >= expiresAt`, the expired coupon comes off as part of that same change, not as a step of its own.",
+    "missed": "Expired a coupon at the wrong time or call"
+  },
+  {
+    "check": "undo drops expired coupons and skips steps that end unchanged",
+    "file": "docs/cart.md",
+    "rule": "When `undo` runs at time `at`, any candidate step whose coupon has `expiresAt` with `at >= expiresAt` drops that expired coupon right away.",
+    "missed": "Undo kept an expired coupon or empty step"
+  }
+]

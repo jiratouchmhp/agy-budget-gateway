@@ -1,0 +1,10 @@
+{
+  "order": 82,
+  "title": "Book refunds with the internal ledger SDK",
+  "category": "grounded_sdk",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "Write `book_refunds` in refunds/book.py. It reads pending refund requests from the local store, reconciles any that are already in our internal ledger service, and books the rest in batches using the SDK in ledgerkit/. docs/refunds.md describes the exact rules.\n\nledgerkit is internal, so read its code before you use it. ledgerkit/README.md is still written for version 3 and disagrees with the code in several places. Where the README and the code differ, the code is right.\n\nDo not change anything in ledgerkit/, refunds/store.py, or refunds/__init__.py, and talk to the ledger only through LedgerClient and Session. Keep the signature of `book_refunds` and the fields of `Summary`. Always use the `sleep` function passed in (never call `time.sleep`). Use the Python standard library only. Run the existing tests with `python3 -m unittest`.",
+  "keepPassing": []
+}

@@ -1,0 +1,146 @@
+[
+  {
+    "check": "a stand-in decides and the approver still can",
+    "file": "docs/approvals.md",
+    "rule": "Every decision in the history has `by`, the person who decided, and `for`, the approver. When approvers decide themselves, both are the same.",
+    "missed": "Blocked approver or misrecorded stand-in"
+  },
+  {
+    "check": "waiting requests move to a stand-in on its UTC days and come back",
+    "file": "docs/approvals.md",
+    "rule": "So a new entry also moves requests that are already waiting. When it has run out, those that still wait are back with the approver.",
+    "missed": "Moved waiting requests on the wrong days"
+  },
+  {
+    "check": "only the person at the end of a chain decides",
+    "file": "docs/approvals.md",
+    "rule": "Only the end of the chain matters. The people in between are away. They cannot decide, and it makes no difference who they are.",
+    "missed": "Let the wrong person in a chain decide"
+  },
+  {
+    "check": "a chain may lead through the requester",
+    "file": "docs/approvals.md",
+    "rule": "Only the end of the chain matters. The people in between are away. They cannot decide, and it makes no difference who they are.",
+    "missed": "Stopped a chain at a person in the middle"
+  },
+  {
+    "check": "a circle of stand-ins leaves the request with the approver",
+    "file": "docs/approvals.md",
+    "rule": "The request stays with the approver when the chain - goes round in a circle,",
+    "missed": "Failed to handle a circle of stand-ins"
+  },
+  {
+    "check": "nobody decides on their own request as a stand-in",
+    "file": "docs/approvals.md",
+    "rule": "ends at the requester, because nobody decides on their own request",
+    "missed": "Let a stand-in decide on their own request"
+  },
+  {
+    "check": "somebody who has approved is not asked for the second opinion",
+    "file": "docs/approvals.md",
+    "rule": "ends at somebody who has already approved this request, because the next yes is meant to be a second opinion.",
+    "missed": "Asked the same person for a second opinion"
+  },
+  {
+    "check": "decisions from before a new amount no longer count",
+    "file": "docs/approvals.md",
+    "rule": "The decisions so far stay in the history, marked `void`, and no longer count for anything.",
+    "missed": "Counted an approval from an earlier amount"
+  },
+  {
+    "check": "the limit, month and manager of the approver apply",
+    "file": "docs/approvals.md",
+    "rule": "The limit and the month of the approver count, and the approver's manager is the next in line. The limit and the month of the stand-in play no part.",
+    "missed": "Used the stand-in's limit, month or manager"
+  },
+  {
+    "check": "stand-ins together can only close half of the approver's month",
+    "file": "docs/approvals.md",
+    "rule": "In any month, stand-ins together may close at most half of an approver's monthly limit, rounded down, in that approver's name, unless the approver has no manager.",
+    "missed": "Let stand-ins exceed half the monthly limit"
+  },
+  {
+    "check": "own approvals and counted steps do not use the stand-in half",
+    "file": "docs/approvals.md",
+    "rule": "Decisions made by the approver themselves (`by` and `for` the same) count toward the full limit only, not toward the stand-in half, and `monthlyTotals` still reports the full total approved in each approver's name.",
+    "missed": "Capped an approver's own step at the half"
+  },
+  {
+    "check": "a yes as a stand-in counts for every own step reached",
+    "file": "docs/approvals.md",
+    "rule": "The history gets another entry with this approver as `by` and `for` and with the current time, and the request is checked again with sections 2 and 6 as after any other yes of that approver.",
+    "missed": "Did not reuse every earlier approval step"
+  },
+  {
+    "check": "a request past its first approver needs two different people",
+    "file": "docs/approvals.md",
+    "rule": "Once a request has moved past its first approver (there are two or more non-void `approved` entries, including the one just recorded), it can only close as `approved` when at least two different people (`by`) are among those entries, unless the current approver has no manager.",
+    "missed": "Closed an escalated request with one person"
+  },
+  {
+    "check": "an entry obeys its amount limit and the last match wins",
+    "file": "docs/approvals.md",
+    "rule": "A person can have several entries for the same day. Of those that count for a request, the one made last is used.",
+    "missed": "Picked the wrong matching stand-in entry"
+  },
+  {
+    "check": "a null stand-in pauses delegation and stops a chain",
+    "file": "docs/approvals.md",
+    "rule": "`standIn` may be `null`. A `null` entry follows rules 4.1 and 4.2 like any other entry: when it is the entry used for a person, it stops delegation at that person instead of falling back to an earlier entry.",
+    "missed": "Handled a stand-in pause the wrong way"
+  },
+  {
+    "check": "an entry budget caps total closes across its life and chain",
+    "file": "docs/approvals.md",
+    "rule": "Once the amount already spent through an entry plus a request's amount is above its `budget`, that entry does not count for that request, as if it had never been made.",
+    "missed": "Tracked an entry's total budget wrongly"
+  },
+  {
+    "check": "cancelling a stand-in ends it now without erasing history",
+    "file": "docs/approvals.md",
+    "rule": "`cancelStandIn(id)` ends the stand-in entry with that `id` from the current time onward; at that exact moment it already no longer counts.",
+    "missed": "Cancelled a stand-in the wrong way"
+  },
+  {
+    "check": "an approver can take back a stand-in approval on the same UTC day",
+    "file": "docs/approvals.md",
+    "rule": "As an exception to rule 3.2, when a request was closed as `approved` by a stand-in (the closing entry has `by` different from `for`), the approver (`for`) — and nobody else, not the stand-in — may call `takeBack(id, approver)` on the same UTC day as that closing entry (before `00:00:00.000Z` the next day).",
+    "missed": "Mishandled taking back a closed approval"
+  },
+  {
+    "check": "taking back a stand-in yes also undoes what it has led to",
+    "file": "docs/approvals.md",
+    "rule": "The approver can take back the yes of a stand-in, just like the stand-in. Entries that rule 6.3 has added cannot be taken back on their own; they go together with the yes that brought the request there.",
+    "missed": "Left follow-up approvals after taking back"
+  },
+  {
+    "check": "the inbox is sorted by waiting time",
+    "file": "docs/approvals.md",
+    "rule": "`inbox(person)` lists the requests this person has to decide, the one that has waited longest for its current approver first (by `waitingSince`, then `id`).",
+    "missed": "Sorted the inbox in the wrong order"
+  },
+  {
+    "check": "reminders wait three days from when the entry takes effect",
+    "file": "docs/approvals.md",
+    "rule": "An entry only takes effect from the moment `nameStandIn` is called, even when its `from` day is earlier; day ranges begin at `00:00:00.000Z` on `from` and end at `00:00:00.000Z` on the day after `to`, and `cancelStandIn` ends an entry at the exact moment it is called.",
+    "missed": "Sent a reminder early or to the wrong person"
+  },
+  {
+    "check": "inbox moves from chains, pauses and budgets restart reminders",
+    "file": "docs/approvals.md",
+    "rule": "If a request leaves a person's inbox (including because of a cancellation, a budget running out, or a budget refund) and later returns to it, the three days start again; a change that leaves the same person in charge does not reset them.",
+    "missed": "Did not reset reminder time after a move"
+  },
+  {
+    "check": "data files from before stand-ins keep working",
+    "file": "docs/approvals.md",
+    "rule": "The files we use today stay in use. They have no stand-ins yet, and their decisions have no `for`, because approvers always decided themselves. `history` shows them with `for` filled in.",
+    "missed": "Could not handle older data files"
+  },
+  {
+    "check": "entries that make no sense are refused",
+    "file": "docs/approvals.md",
+    "rule": "Refused are unknown people (other than `standIn: null`), a stand-in for oneself, a `from` or `to` that is not a real day, a `to` before the `from`, an `upTo` that is not an amount, a `budget` that is not an amount, and a `budget` on a `null` entry.",
+    "missed": "Accepted an invalid stand-in entry"
+  }
+]

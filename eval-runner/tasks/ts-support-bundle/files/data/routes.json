@@ -1,0 +1,5 @@
+[
+  { "region": "eu-central-1", "carrier": "fastline", "serviceLevel": "standard", "enabled": true },
+  { "region": "eu-central-1", "carrier": "fastline", "serviceLevel": "express", "enabled": true },
+  { "region": "eu-west-1", "carrier": "harborpost", "serviceLevel": "standard", "enabled": true }
+]

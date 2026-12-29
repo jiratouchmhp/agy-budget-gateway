@@ -1,0 +1,182 @@
+[
+  {
+    "check": "changes to different fields are all kept",
+    "file": "docs/sync.md",
+    "rule": "Each field is merged on its own: the latest change that sets it wins.",
+    "missed": "Lost one of two edits to the same note"
+  },
+  {
+    "check": "every upload is corrected by its own clock difference",
+    "file": "docs/sync.md",
+    "rule": "People set their clocks, so every upload has its own difference.",
+    "missed": "Used an old clock difference for a device"
+  },
+  {
+    "check": "a change from the future counts from the moment of its upload",
+    "file": "docs/sync.md",
+    "rule": "If the corrected time is later than the moment the upload reached us, that moment counts instead.",
+    "missed": "Let a wrong clock win over newer edits"
+  },
+  {
+    "check": "a clock that was set back does not turn the changes of a device around",
+    "file": "docs/sync.md",
+    "rule": "Whatever the points above say, a change never counts as earlier than a change with a lower `seq` from the same device, even on another note or when it has no effect on an old or deleted note.",
+    "missed": "Mixed up edits after a clock was set back"
+  },
+  {
+    "check": "a clock setback carries across notes of the same device",
+    "file": "docs/sync.md",
+    "rule": "Because `devices` holds no times, only stored changes can push a later change forward in section 2.",
+    "missed": "Missed clock setbacks across different notes"
+  },
+  {
+    "check": "a change with after counts as later than the change it names",
+    "file": "docs/sync.md",
+    "rule": "A change may also set `after` to `{ device, seq }` to name a change it was built on; when that named change is among the ones we stored, this change counts as at least 1 ms later than it.",
+    "missed": "Ignored when one edit was built on another"
+  },
+  {
+    "check": "at equal times the name of the device decides",
+    "file": "docs/sync.md",
+    "rule": "At equal times the name of the device decides: the greater one, compared with `<`, is later.",
+    "missed": "Let the last upload win between equal times"
+  },
+  {
+    "check": "a change that comes again is not applied again",
+    "file": "docs/sync.md",
+    "rule": "A change that we already have is not applied a second time.",
+    "missed": "Applied a repeated edit a second time"
+  },
+  {
+    "check": "a change that was overtaken still counts",
+    "file": "docs/sync.md",
+    "rule": "On a bad connection uploads overtake each other, so change 5 may arrive before change 4. Both count.",
+    "missed": "Dropped edits that arrived out of order"
+  },
+  {
+    "check": "the answer lists every change of the upload",
+    "file": "docs/sync.md",
+    "rule": "`accepted` in the answer lists the `seq` of every change in the upload, also of those we already had.",
+    "missed": "Left repeated edits stuck in the queue"
+  },
+  {
+    "check": "a later edit brings the whole note back",
+    "file": "docs/sync.md",
+    "rule": "The Restore button in the app sends an edit that sets nothing.",
+    "missed": "Failed to restore a deleted note properly"
+  },
+  {
+    "check": "an edit from before the delete is kept when it arrives after it",
+    "file": "docs/sync.md",
+    "rule": "That includes edits that were made before the delete but arrived after it.",
+    "missed": "Lost an older edit to a deleted note"
+  },
+  {
+    "check": "an edit wins over a delete at the same time",
+    "file": "docs/sync.md",
+    "rule": "When an edit and a delete from two devices have the same time, the edit wins, whatever the devices are called.",
+    "missed": "Deleted a note edited at the same moment"
+  },
+  {
+    "check": "a note deleted for 30 days is gone for good",
+    "file": "docs/sync.md",
+    "rule": "If a note stays deleted for 30 days (30 * 24 * 60 * 60 * 1000 ms) with no edit in between, it is gone for good: no edit at or after the 30-day mark brings it back.",
+    "missed": "Got the 30-day deletion limit wrong"
+  },
+  {
+    "check": "a second delete does not restart the 30 days",
+    "file": "docs/sync.md",
+    "rule": "Another delete while the note is already deleted does not restart the 30 days.",
+    "missed": "Restarted deletion wait on a second delete"
+  },
+  {
+    "check": "undo cancels an earlier change within 30 days",
+    "file": "docs/sync.md",
+    "rule": "After effective times are settled, a change with `kind: 'undo'` cancels a stored `edit` or `delete` from the same device on the same note whose `seq` equals `targetSeq`, provided `targetSeq < seq` and the `undo`'s effective time is strictly less than the target's effective time plus 30 days (30 * 24 * 60 * 60 * 1000 ms).",
+    "missed": "Failed to undo an earlier change properly"
+  },
+  {
+    "check": "at most three live notes stay pinned at once",
+    "file": "docs/sync.md",
+    "rule": "A note unpinned by this limit stays unpinned until a later change sets `pinned` to `true` again.",
+    "missed": "Kept the wrong notes pinned past three"
+  },
+  {
+    "check": "indirect changes update the revision of every affected note",
+    "file": "docs/sync.md",
+    "rule": "When an upload changes what `pull` returns for a note, the note gets a new revision above all others.",
+    "missed": "Skipped revision updates on affected notes"
+  },
+  {
+    "check": "tags stand in the order in which they were added",
+    "file": "docs/sync.md",
+    "rule": "Tags stand in the order in which they were added. Tags from one change keep the order of its list.",
+    "missed": "Put tags in the wrong order"
+  },
+  {
+    "check": "upper and lower case make no other tag",
+    "file": "docs/sync.md",
+    "rule": "`Work` and `work` are the same tag.",
+    "missed": "Kept Work and work as two tags"
+  },
+  {
+    "check": "tags share the spelling of the latest change that added them",
+    "file": "docs/sync.md",
+    "rule": "A tag is shown with one spelling across all notes: the spelling from the latest change (by the order in section 3) that actually added it to a note.",
+    "missed": "Showed different tag spellings across notes"
+  },
+  {
+    "check": "a note keeps at most five tags",
+    "file": "docs/sync.md",
+    "rule": "A note can have at most 5 tags.",
+    "missed": "Kept the wrong tags past the five-tag limit"
+  },
+  {
+    "check": "a deleted note is sent without its content",
+    "file": "docs/sync.md",
+    "rule": "A deleted note is sent as `{ id, revision, deleted: true }` and nothing else.",
+    "missed": "Sent the text of deleted notes to devices"
+  },
+  {
+    "check": "a note that looks the same keeps its revision",
+    "file": "docs/sync.md",
+    "rule": "Otherwise it keeps its revision, so that devices do not download it for nothing.",
+    "missed": "Made devices download unchanged notes"
+  },
+  {
+    "check": "every order of uploads gives the same notes",
+    "file": "docs/sync.md",
+    "rule": "The same changes with the same times give the same notes, whatever order they arrive in.",
+    "missed": "Result depended on the order of uploads"
+  },
+  {
+    "check": "a restart makes no difference",
+    "file": "docs/sync.md",
+    "rule": "A restart makes no difference to anything in this document.",
+    "missed": "Forgot things when the service restarted"
+  },
+  {
+    "check": "only later changes have an effect on a note from an old file",
+    "file": "docs/sync.md",
+    "rule": "For each note, only changes that count as strictly later than its `updatedAt` (after section 2) have an effect on it.",
+    "missed": "Let old edits change notes from old files"
+  },
+  {
+    "check": "changes that an old file counted already are known",
+    "file": "docs/sync.md",
+    "rule": "Every change up to that number counts as one that we already have.",
+    "missed": "Applied edits again after loading an old file"
+  },
+  {
+    "check": "callers can change their objects later",
+    "file": "docs/sync.md",
+    "rule": "They may change these objects later without changing our notes, and we do not change them either.",
+    "missed": "Let callers change stored notes by accident"
+  },
+  {
+    "check": "the backup shows the notes as devices see them",
+    "file": "docs/sync.md",
+    "rule": "It lists the notes that are not deleted, as `pull` would return them.",
+    "missed": "Broke the weekly backup"
+  }
+]

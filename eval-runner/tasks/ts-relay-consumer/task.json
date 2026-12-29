@@ -1,0 +1,10 @@
+{
+  "order": 81,
+  "title": "Read messages with the internal relay SDK",
+  "category": "grounded_sdk",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "Write `consumeMessages` in src/consumer.ts. It reads messages from our internal message relay using the SDK in sdk/relaykit, passes decoded events to a handler, skips duplicates using the inbox, keeps leases alive while working, and moves messages that cannot succeed to the dead-letter queue.\n\ndocs/consuming.md describes the rules it must follow.\n\nThe SDK is internal, so read its code before you use it. sdk/relaykit/README.md is still on version 2 and disagrees with the code in several places. Where the README and the code differ, the code is right.\n\n- Do not change anything in sdk/, src/inbox.ts, src/errors.ts, src/types.ts, or src/index.ts.\n- Talk to the relay only through `RelayClient`.\n- Keep the exported name and signature of `consumeMessages`.\n- Always use the `clock` passed in for current time and timers; never call `Date.now`, `setTimeout`, or `setInterval` directly.\n- Use only Node 24 built-ins, with no new dependencies. Run the existing tests with `node --test`.",
+  "keepPassing": []
+}

@@ -1,0 +1,15 @@
+{
+  "order": 43,
+  "title": "The build uses old results",
+  "category": "config_build",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "The handbook for our field staff is built by a small tool in src/. It runs the steps in build.json and keeps their results in a cache, so that a build takes seconds. But nobody trusts it any more, and people delete the cache before every release:\n\n- We gave the menu a new heading, and the pages still show the old one.\n- We deleted a page, and it is still in dist/.\n- After switching back to an older branch the build says that all steps are cached, but dist/ has the style sheet of the newer branch.\n- A step failed. The next build says that it is cached, although its files are missing.\n\ndocs/build.md describes how the build has to work, and it is right wherever the code or build.json disagree. Bring the tool and build.json in line with the whole document, not only with these four points.\n\n- src/actions.ts and the files in content/, templates/ and theme/ are correct. Leave them as they are.\n- Keep the exported names and signatures in src/index.ts, the names of the steps, and the paths of the files in dist/.\n- We will delete all caches when this goes live, so you can store results in any form you like.\n- Use only what Node 24 offers. Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "a changed file runs its step again",
+    "a second build takes everything from the cache",
+    "a step that does not exist is reported",
+    "builds the handbook"
+  ]
+}

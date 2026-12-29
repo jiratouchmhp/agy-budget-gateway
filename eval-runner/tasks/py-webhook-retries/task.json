@@ -1,0 +1,15 @@
+{
+  "order": 34,
+  "title": "Retry failed webhooks",
+  "category": "feature",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "Our webhook sender tries every delivery once. When the server of a customer is down for a minute, the event is lost, and support has to send it again by hand. We want the sender to try again.\n\ndocs/delivery.md describes how delivery has to work from now on. Change the package in webhooks/ so that it follows the whole document. The numbers in webhooks/settings.py are agreed with operations, but nothing reads them yet.\n\n- Keep the names and signatures that exist today. The web app and the timer use them.\n- The clock and the HTTP client are passed in. Never sleep, and never call time.time() or datetime.now() yourself.\n- Use the standard library only. Run the existing tests with `python3 -m unittest`.",
+  "keepPassing": [
+    "SenderTests.test_delivery_ends_as_delivered_or_failed",
+    "SenderTests.test_sends_to_endpoints_that_want_the_event",
+    "SenderTests.test_signs_the_body",
+    "SenderTests.test_test_button"
+  ]
+}

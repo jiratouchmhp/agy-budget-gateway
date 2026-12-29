@@ -1,0 +1,14 @@
+{
+  "http": {
+    "publicUrl": "https://booking.example.com",
+    "allowedOrigins": ["https://partners.example.com", "https://agents.example.com"],
+    "timeout": 30
+  },
+  "database": {
+    "host": "db.production.internal",
+    "poolSize": 40
+  },
+  "mail": {
+    "sandbox": false
+  }
+}

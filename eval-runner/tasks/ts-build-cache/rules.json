@@ -1,0 +1,230 @@
+[
+  {
+    "check": "a change reaches every later step in the same build",
+    "file": "docs/build.md",
+    "rule": "- its input files, and all outputs of the steps before it,",
+    "missed": "Later steps used old files"
+  },
+  {
+    "check": "a step does not run when nothing it uses has changed",
+    "file": "docs/build.md",
+    "rule": "2. A step only runs when something it uses has changed.",
+    "missed": "Ran steps again although nothing changed"
+  },
+  {
+    "check": "every difference in the input files counts",
+    "file": "docs/build.md",
+    "rule": "Two files are the same when they have the same path, the same bytes and the same execute permission.",
+    "missed": "Missed a change in a source file"
+  },
+  {
+    "check": "settings, variables, the version of the action and the output paths count",
+    "file": "docs/build.md",
+    "rule": "- its action, by name and `version`, - its `settings`. The order of the fields in an object means nothing, at any depth. The order of a list does, - the variables in `env`. A variable that is not set is not the same as an empty one,",
+    "missed": "Missed a change in the settings of a step"
+  },
+  {
+    "check": "an action gets only its own variables and its own copy of the settings",
+    "file": "docs/build.md",
+    "rule": "- An action gets its own copy of the settings, and only those environment variables that its step lists.",
+    "missed": "Let steps see or change shared values"
+  },
+  {
+    "check": "missing, changed and extra output files are put right without a run",
+    "file": "docs/build.md",
+    "rule": "- The outputs are then put back as they were when the result was stored. Missing files come back, changed files are replaced, and files that were not there are removed.",
+    "missed": "Did not repair changed or deleted files"
+  },
+  {
+    "check": "a file can take the place of a folder and the other way round",
+    "file": "docs/build.md",
+    "rule": "- The outputs are then put back as they were when the result was stored.",
+    "missed": "Broke when a folder became a file again"
+  },
+  {
+    "check": "files that are right keep their time stamps",
+    "file": "docs/build.md",
+    "rule": "- Files that are already right are not written again.",
+    "missed": "Wrote files again that were already right"
+  },
+  {
+    "check": "output files whose name starts with a dot count like all others",
+    "file": "docs/build.md",
+    "rule": "This is only about inputs. For outputs every file counts, whatever its name is.",
+    "missed": "Lost files whose name starts with a dot"
+  },
+  {
+    "check": "editing an output does not change the stored result",
+    "file": "docs/build.md",
+    "rule": "- A stored result never changes when somebody edits a file in the project.",
+    "missed": "An edit in dist also changed the cache"
+  },
+  {
+    "check": "a damaged result is not used and gets replaced",
+    "file": "docs/build.md",
+    "rule": "A damaged result counts as no result and is removed when found: the step runs, and its new result takes the place of the old one.",
+    "missed": "Kept a damaged result in the cache"
+  },
+  {
+    "check": "a result is not stored when a file changed during the run",
+    "file": "docs/build.md",
+    "rule": "- If anything the step uses changes while its action is running (including an extra file or `!` path written to `deps`), the result is not stored.",
+    "missed": "Stored a result made from mixed versions"
+  },
+  {
+    "check": "two folders can build at the same time and share a cache",
+    "file": "docs/build.md",
+    "rule": "Builds of different folders do not wait for each other.",
+    "missed": "Two folders could not share the cache"
+  },
+  {
+    "check": "a failed step leaves no outputs and runs again",
+    "file": "docs/build.md",
+    "rule": "- The outputs (and `deps` file) of failed steps and of selected steps skipped because a step before them failed are removed, so that nobody uploads half a site or the pages of last week.",
+    "missed": "Left half-written files of a failed step"
+  },
+  {
+    "check": "only the steps after a failed one are skipped, and their outputs are removed",
+    "file": "docs/build.md",
+    "rule": "- When a step fails, every selected step that has it among the steps before it is skipped. All other selected steps still run, and their results are stored.",
+    "missed": "Stopped good steps or kept their old files"
+  },
+  {
+    "check": "steps start as soon as they can, from the top, and never too many at once",
+    "file": "docs/build.md",
+    "rule": "- When several steps are waiting to run their action, pick the one further up in `build.json` whose pool has a free slot.",
+    "missed": "Started steps late or in the wrong order"
+  },
+  {
+    "check": "builds of one folder run one after another",
+    "file": "docs/build.md",
+    "rule": "Builds of the same project folder run one after another in the order of the calls, even when an earlier one fails or is refused.",
+    "missed": "Mixed up two builds of the same folder"
+  },
+  {
+    "check": "all mistakes are reported, and nothing is run or changed",
+    "file": "docs/build.md",
+    "rule": "`checkConfig` returns all mistakes as `{ step, code }`, once per step and code.",
+    "missed": "Did not report all mistakes in the config"
+  },
+  {
+    "check": "only the steps inside a loop are reported as a loop",
+    "file": "docs/build.md",
+    "rule": "| `loop` | The step is among the steps before itself |",
+    "missed": "Blamed steps that are not part of a loop"
+  },
+  {
+    "check": "overlapping paths are found, however they are written",
+    "file": "docs/build.md",
+    "rule": "Two paths overlap when they are the same or when one is inside the other. `./dist/a.css` and `dist/a.css` are the same path. `dist/docs/` and `dist/docs-old/` do not overlap.",
+    "missed": "Missed steps that write to the same place"
+  },
+  {
+    "check": "the handbook builds, and only what has to runs again",
+    "file": "docs/build.md",
+    "rule": "- A step lists everything its action reads, and nothing else.",
+    "missed": "Rebuilt pages that had not changed"
+  },
+  {
+    "check": "everything the style sheet is made from counts",
+    "file": "docs/build.md",
+    "rule": "If an action needs such a file, the step lists it by its full path.",
+    "missed": "Ignored a change of the browser list"
+  },
+  {
+    "check": "the address of the site reaches the pages",
+    "file": "docs/build.md",
+    "rule": "A missing entry gives old results, and a needless one makes the step run for nothing.",
+    "missed": "Pages kept the old address of the site"
+  },
+  {
+    "check": "the checksums belong to the files next to them",
+    "file": "docs/build.md",
+    "rule": "1. After a build, the outputs are exactly what a build from scratch would give, that is, a build with an empty cache and no old outputs.",
+    "missed": "Checksums did not match the style sheet"
+  },
+  {
+    "check": "extra inputs in deps are checked and each variant stays cached",
+    "file": "docs/build.md",
+    "rule": "If a step runs again because an extra file changed, the new result is stored alongside the old one, so switching back still hits the cache (unless the old result was dropped for `maxBytes`).",
+    "missed": "Missed or overwrote extra input variants"
+  },
+  {
+    "check": "a missing or bad deps file fails the step and leaves nothing behind",
+    "file": "docs/build.md",
+    "rule": "If the `deps` file is missing or is a folder after the action finishes, or contains any invalid path, the step fails (even when `cache` is `false`), its outputs and `deps` file are removed, and nothing is stored.",
+    "missed": "Accepted missing or bad extra-input file"
+  },
+  {
+    "check": "two variants of deps survive concurrent builds and a damaged sibling",
+    "file": "docs/build.md",
+    "rule": "Keep each stored result's files separate so that damaging one result (or one stored variant of a step with `deps`) does not damage another.",
+    "missed": "Lost a variant on parallel runs or damage"
+  },
+  {
+    "check": "maxBytes drops the least recently used results without relying on the clock",
+    "file": "docs/build.md",
+    "rule": "Keep this order inside the cache itself (not in file time stamps, wall-clock time or only in memory), because several processes share the cache and two builds can finish in the same millisecond.",
+    "missed": "Evicted the wrong result when cache was full"
+  },
+  {
+    "check": "maxBytes handles oversized results, replacements, damaged entries and deps variants",
+    "file": "docs/build.md",
+    "rule": "If a single result is larger than `maxBytes`, it is not stored and all existing results are left alone.",
+    "missed": "Handled cache limit edge cases wrongly"
+  },
+  {
+    "check": "only builds the chosen steps and leaves the rest untouched",
+    "file": "docs/build.md",
+    "rule": "All other steps are left alone: they get the status `skipped`, and their existing outputs and `deps` files are not removed, even if a step before them failed.",
+    "missed": "Changed wrong steps in a partial build"
+  },
+  {
+    "check": "pools cap matching actions without blocking other steps or cache hits",
+    "file": "docs/build.md",
+    "rule": "A step waiting on a full pool does not hold up a step further down that has no pool or a pool with a free slot.",
+    "missed": "Pool limits blocked ready steps or cache hits"
+  },
+  {
+    "check": "pools are validated, stay per build, and do not change the cache key",
+    "file": "docs/build.md",
+    "rule": "`pool` and `pools` do not count either: changing them does not cause a step to run again.",
+    "missed": "Bad pool check or rebuilt after pool change"
+  },
+  {
+    "check": "symbolic links in inputs and deps are followed safely",
+    "file": "docs/build.md",
+    "rule": "If a link (or a folder link on the way) is missing its target, forms a cycle, or resolves outside the project folder, the step fails (and its outputs and `deps` file are removed).",
+    "missed": "Followed unsafe or broken input links"
+  },
+  {
+    "check": "symbolic links in outputs are stored verbatim and never followed",
+    "file": "docs/build.md",
+    "rule": "When removing, reading or restoring a declared output path (including its parent folders inside the project folder, such as `dist` for `dist/a.txt`), never follow an existing symbolic link: replace or remove the link itself instead.",
+    "missed": "Followed or misstored output symbolic links"
+  },
+  {
+    "check": "absent deps paths invalidated when created and ignore missing parents",
+    "file": "docs/build.md",
+    "rule": "When a parent folder along a `!` path does not exist or is a regular file, the path counts as absent.",
+    "missed": "Mishandled absent-file extra input checks"
+  },
+  {
+    "check": "aborting signal cancels queued builds immediately and drains running ones",
+    "file": "docs/build.md",
+    "rule": "Wait for all already-running actions to finish before returning and before starting the next queued build of the same folder.",
+    "missed": "Cancelled a build late or stopped mid-action"
+  },
+  {
+    "check": "build snapshots options at call time and queues symlinked roots together",
+    "file": "docs/build.md",
+    "rule": "`build` snapshots `config` (including `pools` and nested `settings`), `env` and `only` at the moment it is called, so changing those objects afterwards (while waiting or running) has no effect on that build, and `build` never changes them.",
+    "missed": "Let later edits change a queued build"
+  },
+  {
+    "check": "waiting steps re-check inputs and cache when a slot opens",
+    "file": "docs/build.md",
+    "rule": "When it gets a slot, check its inputs and cache again against the current files on disk before running its action:",
+    "missed": "Did not re-check cache after waiting for slot"
+  }
+]

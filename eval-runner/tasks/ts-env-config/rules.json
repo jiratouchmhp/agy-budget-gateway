@@ -1,0 +1,194 @@
+[
+  {
+    "check": "a variable wins over the files unless it is empty",
+    "file": "docs/settings.md",
+    "rule": "An empty variable counts as not set.",
+    "missed": "Let an empty variable replace a real value"
+  },
+  {
+    "check": "a list replaces the earlier one or is added to it",
+    "file": "docs/settings.md",
+    "rule": "A list replaces the list of the layers before it. When its key ends with `+`, as in `\"allowedOrigins+\"`, its entries are added to the end of that list instead.",
+    "missed": "Mixed up replacing a list and adding to it"
+  },
+  {
+    "check": "entries can be added to a list that comes from another setting",
+    "file": "docs/settings.md",
+    "rule": "Later keys in the same file and later layers can still add entries to such a list or remove entries from it, without changing the referenced setting.",
+    "missed": "Lost entries of a list taken from elsewhere"
+  },
+  {
+    "check": "null takes away a value or a whole group",
+    "file": "docs/settings.md",
+    "rule": "`null` takes away the value that earlier layers gave. On a group it takes away all values in the group.",
+    "missed": "Kept a value that a file had switched off"
+  },
+  {
+    "check": "text from variables is read strictly by type",
+    "file": "docs/settings.md",
+    "rule": "An integer has only digits, with a `-` in front when it is negative. A boolean is `true` or `false`.",
+    "missed": "Took text like 80x or yes for a valid value"
+  },
+  {
+    "check": "references follow the final values and keep the type",
+    "file": "docs/settings.md",
+    "rule": "References are filled in after the last layer, so a variable that changes `database.host` also changes every value that refers to it.",
+    "missed": "Kept an old value where settings are linked"
+  },
+  {
+    "check": "text from a variable is never searched for references",
+    "file": "docs/settings.md",
+    "rule": "Text from a variable is never searched for references, also not after it was filled in somewhere else.",
+    "missed": "Damaged a password that has a dollar sign"
+  },
+  {
+    "check": "all problems are reported together",
+    "file": "docs/settings.md",
+    "rule": "The loader finds every problem before it gives up, so nobody has to start the service five times to see five mistakes.",
+    "missed": "Reported an incomplete list of mistakes"
+  },
+  {
+    "check": "a setting is not listed for the problem of another one",
+    "file": "docs/settings.md",
+    "rule": "A setting that fails only because it refers to a setting with a problem, or checks it in `requiredWhen`, is not listed.",
+    "missed": "Blamed settings that had no mistake"
+  },
+  {
+    "check": "a circle is reported for every setting in it and no other",
+    "file": "docs/settings.md",
+    "rule": "The setting is part of a circle of references or `requiredWhen` checks, or it refers to itself.",
+    "missed": "Named the wrong settings in a circular link"
+  },
+  {
+    "check": "a secret from a file does not count where it is required",
+    "file": "docs/settings.md",
+    "rule": "Where a secret is required, the files do not count for it.",
+    "missed": "Let a development key into production"
+  },
+  {
+    "check": "the log text hides everything made with a secret and nothing else",
+    "file": "docs/settings.md",
+    "rule": "So does every setting whose value was made with a secret, directly or through other settings, including when a secret is referenced in a `-` key (even when there was no earlier list and a later layer adds entries), when a secret is used to build a dynamic reference name (even if the outer fallback is used), or when an entry from a secret is later removed with `-` or `_REMOVE`.",
+    "missed": "Hid the wrong values in the start-up log"
+  },
+  {
+    "check": "secrets stay out of JSON, inspect and errors",
+    "file": "docs/settings.md",
+    "rule": "No secret appears in `JSON.stringify(settings)`, in `util.inspect(settings)` or in a `SettingsError`.",
+    "missed": "Leaked a secret into an error or a log"
+  },
+  {
+    "check": "a caller can change a list without changing the settings",
+    "file": "docs/settings.md",
+    "rule": "Callers may change a list they got. This does not change the settings.",
+    "missed": "Let one request change settings for all"
+  },
+  {
+    "check": "the export worker gets the same settings",
+    "file": "docs/settings.md",
+    "rule": "`get` returns the same values there, also for secrets, and `describe()` returns the same text.",
+    "missed": "Gave the export worker different settings"
+  },
+  {
+    "check": "staging and production allow the same websites as today",
+    "file": "docs/settings.md",
+    "rule": "Every environment keeps the values it has today.",
+    "missed": "Locked out a website that had access"
+  },
+  {
+    "check": "production keeps its database pool",
+    "file": "docs/settings.md",
+    "rule": "Every environment keeps the values it has today.",
+    "missed": "Doubled the production database pool"
+  },
+  {
+    "check": "production keeps its file store",
+    "file": "docs/settings.md",
+    "rule": "Every environment keeps the values it has today.",
+    "missed": "Moved production to an empty file store"
+  },
+  {
+    "check": "staging keeps mail in the sandbox",
+    "file": "docs/settings.md",
+    "rule": "Every environment keeps the values it has today.",
+    "missed": "Made staging send real mail"
+  },
+  {
+    "check": "staging keeps its request limit",
+    "file": "docs/settings.md",
+    "rule": "Every environment keeps the values it has today.",
+    "missed": "Removed the request limit in staging"
+  },
+  {
+    "check": "staging still pages nobody",
+    "file": "docs/settings.md",
+    "rule": "Every environment keeps the values it has today.",
+    "missed": "Made staging page the person on call"
+  },
+  {
+    "check": "the two planned changes are made",
+    "file": "docs/settings.md",
+    "rule": "`alerts.webhook` ends with the token in staging and production.",
+    "missed": "Left out one of the two planned changes"
+  },
+  {
+    "check": "everything else keeps its value",
+    "file": "docs/settings.md",
+    "rule": "Every environment keeps the values it has today.",
+    "missed": "Changed a value nobody asked to change"
+  },
+  {
+    "check": "every password, key and token is required and hidden",
+    "file": "docs/settings.md",
+    "rule": "Every password, key and token is marked with `\"secret\": true` and is required in staging and production.",
+    "missed": "Left a password or key unprotected"
+  },
+  {
+    "check": "entries can be removed from a list in layer order",
+    "file": "docs/settings.md",
+    "rule": "Each layer finishes before the next starts, so an entry removed in an earlier layer can be added back by a later one.",
+    "missed": "Removed list entries in the wrong order"
+  },
+  {
+    "check": "a conditional rule follows final values and problem rules",
+    "file": "docs/settings.md",
+    "rule": "`requiredWhen` is only checked when needed: when `requiredIn` does not already include this environment, and either the setting has no value or it is a secret that still has entries left from a file (not cleared by `null` or replaced by its plain environment variable).",
+    "missed": "Checked a conditional rule too early"
+  },
+  {
+    "check": "a secret required by a condition ignores files",
+    "file": "docs/settings.md",
+    "rule": "This holds whether it is required through `requiredIn` or through `requiredWhen`: file entries do not count as a value, as a starting list for `_ADD` or `_REMOVE`, or for checking references, circles or types.",
+    "missed": "Kept a file secret when a condition applied"
+  },
+  {
+    "check": "a reference fallback runs only when a setting has no value",
+    "file": "docs/settings.md",
+    "rule": "In a file, `${name??fallback}` gives a fallback for when `name` is in the schema, has no value, and has no problem.",
+    "missed": "Misused a fallback on a set or bad value"
+  },
+  {
+    "check": "an environment file can extend another file",
+    "file": "docs/settings.md",
+    "rule": "An environment file may have `\"extends\"` at the top level: either a single non-empty text (like `\"other\"`) or a non-empty list of non-empty texts (like `[\"production\", \"eu\"]`), naming `.json` files to load right before itself from left to right.",
+    "missed": "Loaded a chain of settings files wrong"
+  },
+  {
+    "check": "a fallback is evaluated only when used and can be nested",
+    "file": "docs/settings.md",
+    "rule": "A fallback is evaluated only when it is used, so references inside an unused fallback are not checked for circles, bad references, wrong types or secret hiding.",
+    "missed": "Checked an unused or nested fallback wrong"
+  },
+  {
+    "check": "an environment file can extend a list of files once each",
+    "file": "docs/settings.md",
+    "rule": "Each file is loaded only once, the first time it is reached while loading parents from left to right (so a file reached through two parents is not loaded twice and is not a circle; if `default` appears, it is already loaded first).",
+    "missed": "Loaded a shared parent in the wrong order"
+  },
+  {
+    "check": "a reference name can itself be built from references",
+    "file": "docs/settings.md",
+    "rule": "A reference name may itself contain references, such as `${endpoints.${region}}`: the name is filled in as a text first, and only then looked up in the schema (so a `??` coming from a variable is part of the name, not a fallback separator).",
+    "missed": "Built a dynamic reference name wrong"
+  }
+]

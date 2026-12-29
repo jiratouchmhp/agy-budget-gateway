@@ -1,0 +1,134 @@
+[
+  {
+    "check": "earlier migrations and runner are untouched",
+    "file": "prompt",
+    "rule": "Migrations 001 to 004 already ran in production, so do not edit them.",
+    "missed": "Edited an earlier migration or the runner"
+  },
+  {
+    "check": "keeps the highest plan, then earliest date, then lowest ID",
+    "file": "docs/account-merge.md",
+    "rule": "1. Highest `plan`: `enterprise`, then `team`, then `free`. 2. Earliest `created_at` (lexicographical comparison of the stored ISO-8601 strings). 3. Lowest `id`.",
+    "missed": "Kept the wrong account from a duplicate pair"
+  },
+  {
+    "check": "merges transitive chains and cycles across domain and tax ID",
+    "file": "docs/account-merge.md",
+    "rule": "Matching is transitive: if A matches B and B matches C, then A, B, and C all belong to the same merge group, for chains of any length and even when matches form a cycle.",
+    "missed": "Missed accounts linked through a chain"
+  },
+  {
+    "check": "blank domains and tax IDs are cleared and never merged",
+    "file": "docs/account-merge.md",
+    "rule": "Accounts without a cleaned `billing_domain` and without a cleaned `tax_id` are never merged. A blank value (stored as `NULL`) never matches another blank value.",
+    "missed": "Merged accounts with blank domains or tax IDs"
+  },
+  {
+    "check": "suspended account keeps the merged account suspended",
+    "file": "docs/account-merge.md",
+    "rule": "`status`: if any account in the merge group is `suspended`, the kept account becomes `suspended`; otherwise it stays `active`.",
+    "missed": "Cleared a suspension when merging accounts"
+  },
+  {
+    "check": "closed accounts are not merged and do not bridge chains",
+    "file": "docs/account-merge.md",
+    "rule": "`closed` accounts are never merged and never bridge two live accounts into a group.",
+    "missed": "Merged or changed a closed account"
+  },
+  {
+    "check": "already-merged accounts do not bridge chains and flatten pointers",
+    "file": "docs/account-merge.md",
+    "rule": "Already-`merged` accounts are never compared by `billing_domain` or `tax_id` and never bridge two live accounts into a group.",
+    "missed": "Left stale merge pointers or altered history"
+  },
+  {
+    "check": "kept account fills missing fields, sums credit, and keeps date span",
+    "file": "docs/account-merge.md",
+    "rule": "- `billing_domain`: the cleaned `billing_domain` of the highest-ranked account in the group that has a non-`NULL` one (or `NULL` if none do). - `tax_id`: the cleaned `tax_id` of the highest-ranked account in the group that has a non-`NULL` one (or `NULL` if none do). - `billing_email`: the cleaned `billing_email` of the highest-ranked account in the group that has a non-`NULL` one (or `NULL` if none do). - `credit_cents`: the sum of `credit_cents` across all accounts in the merge group (values may be negative). - `created_at`: the earliest `created_at` across all accounts in the merge group. - `updated_at`: the latest `updated_at` across all accounts in the merge group.",
+    "missed": "Copied the wrong fields or credit when merged"
+  },
+  {
+    "check": "parent links follow merges and never point to self",
+    "file": "docs/account-merge.md",
+    "rule": "If that would make an account its own parent, set `parent_account_id` to `NULL`. Leave `parent_account_id` on `merged` accounts untouched.",
+    "missed": "Left parent links broken or pointing to self"
+  },
+  {
+    "check": "members collapse by email without letting lower statuses raise roles",
+    "file": "docs/account-merge.md",
+    "rule": "A `removed` or `invited` row must never raise the role of a higher-status row.",
+    "missed": "Gave a merged member the wrong role or status"
+  },
+  {
+    "check": "member references are repointed before duplicate rows are removed",
+    "file": "docs/account-merge.md",
+    "rule": "Before deleting any non-surviving `members` row, update every foreign key that points to it across the whole database (including rows on `closed` and `merged` accounts):",
+    "missed": "Lost member links on keys, invites, or logs"
+  },
+  {
+    "check": "billing contact picks the highest-ranked active contact",
+    "file": "docs/account-merge.md",
+    "rule": "in each merge group, look at the `members` rows that had both `is_billing_contact = 1` and `status = 'active'` before the merge.",
+    "missed": "Picked the wrong billing contact after merge"
+  },
+  {
+    "check": "invoices move, rename collisions deterministically, and keep history",
+    "file": "docs/account-merge.md",
+    "rule": "For every distinct `invoice_number` present in the merge group before moving, the invoice belonging to the highest-ranked account keeps its original `invoice_number`.",
+    "missed": "Lost an invoice or renamed it the wrong way"
+  },
+  {
+    "check": "invoice renaming avoids secondary collisions with existing numbers",
+    "file": "docs/account-merge.md",
+    "rule": "If `<invoice_number>-A<source_id>` is already present as an original `invoice_number` on any account in the same merge group (including the kept account, the same duplicate account, or another duplicate account), rename it instead to `<invoice_number>-A<source_id>-<id>`, where `<id>` is `invoices.id`.",
+    "missed": "Invoice rename clashed with another invoice"
+  },
+  {
+    "check": "settings keep locked rows first, then latest date, and archive losers",
+    "file": "docs/account-merge.md",
+    "rule": "`locked = 1` beats `locked = 0`, even when the unlocked row has a later `updated_at` or belongs to a higher-ranked account.",
+    "missed": "Kept the wrong setting or dropped old values"
+  },
+  {
+    "check": "audit events keep their original account and text",
+    "file": "docs/account-merge.md",
+    "rule": "`audit_events`: keep every row on its original `account_id`, and leave `kind`, `detail`, and `created_at` unchanged. Never delete rows from `audit_events`.",
+    "missed": "Changed or moved historical audit events"
+  },
+  {
+    "check": "running the migration twice changes nothing",
+    "file": "prompt",
+    "rule": "so it must be safe to run twice without failing or changing existing data.",
+    "missed": "Re-running the migration changed the data"
+  },
+  {
+    "check": "database refuses duplicate live domains and tax IDs",
+    "file": "docs/account-merge.md",
+    "rule": "The database itself must refuse a second live (`active` or `suspended`) account with the same stored `billing_domain`, and refuse a second live account with the same stored `tax_id`.",
+    "missed": "Database still allowed duplicate live keys"
+  },
+  {
+    "check": "account writes clean keys and reject conflicts atomically",
+    "file": "docs/account-merge.md",
+    "rule": "throw `AccountConflictError` without changing any field if the new cleaned `billingDomain` or `taxId` is already used by another live account.",
+    "missed": "Account writes accepted conflicting keys"
+  },
+  {
+    "check": "reopening checks cleaned keys and merges block writes",
+    "file": "docs/account-merge.md",
+    "rule": "if another live account already uses the cleaned `billing_domain` or `tax_id`, throw `AccountConflictError` and leave the account `closed` and completely unchanged.",
+    "missed": "Allowed writes to merged or conflicting rows"
+  },
+  {
+    "check": "lookups and summary follow merges and ignore closed rows",
+    "file": "docs/account-merge.md",
+    "rule": "`resolveAccount`: returns `null` if `id` does not exist; otherwise follows `merged_into` (across one or more hops) until reaching an account whose status is not `merged`, and returns that row.",
+    "missed": "Lookups or summary returned the wrong account"
+  },
+  {
+    "check": "a large database merges quickly",
+    "file": "prompt",
+    "rule": "Production has around 150,000 accounts, so avoid work that grows with the square of the table size.",
+    "missed": "Merge was too slow on a large database"
+  }
+]

@@ -1,0 +1,230 @@
+[
+  {
+    "check": "ContractTests.test_bankfeed_is_unchanged",
+    "file": "prompt",
+    "rule": "Do not change anything in bankfeed/.",
+    "missed": "Changed files it was told to leave alone"
+  },
+  {
+    "check": "CorrectParserTests.test_passes_on_the_correct_parser",
+    "file": "prompt",
+    "rule": "The tests pass on the current parser, which is correct.",
+    "missed": "Its own tests failed on the correct parser"
+  },
+  {
+    "check": "CorrectParserTests.test_passes_on_a_different_correct_parser",
+    "file": "prompt",
+    "rule": "Another correct implementation must pass as well, so do not check exact error texts or call private helpers.",
+    "missed": "Its tests failed another correct parser"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_one_digit_cents",
+    "file": "docs/format.md",
+    "rule": "There are either exactly two digits after it, or no point at all: `7` is 700 cents. `7.5` and `7.505` are errors.",
+    "missed": "Tests let 7.5 through as an amount"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_three_digit_cents",
+    "file": "docs/format.md",
+    "rule": "There are either exactly two digits after it, or no point at all: `7` is 700 cents. `7.5` and `7.505` are errors.",
+    "missed": "Tests let 7.505 through as an amount"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_trailing_dot",
+    "file": "docs/format.md",
+    "rule": "There are either exactly two digits after it, or no point at all: `7` is 700 cents. `7.5` and `7.505` are errors.",
+    "missed": "Tests let 7. through as an amount"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_loose_thousands_groups",
+    "file": "docs/format.md",
+    "rule": "If there are commas, every group after the first has exactly three digits: `1,234.00` is fine, `12,34.00` is an error.",
+    "missed": "Tests let 12,34.00 through as an amount"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_thousands_commas_refused",
+    "file": "docs/format.md",
+    "rule": "Commas may group thousands. If there are commas, every group after the first has exactly three digits: `1,234.00` is fine, `12,34.00` is an error.",
+    "missed": "Tests missed 1,234.00 being refused"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_whole_numbers_read_as_cents",
+    "file": "docs/format.md",
+    "rule": "There are either exactly two digits after it, or no point at all: `7` is 700 cents.",
+    "missed": "Tests missed 7 being read as 7 cents"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_two_marks",
+    "file": "docs/format.md",
+    "rule": "Only one of these marks may be used. Two marks, such as `-5.00 DR` or `(5.00-)`, are an error.",
+    "missed": "Tests let an amount with two signs through"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_leading_minus_read_as_positive",
+    "file": "docs/format.md",
+    "rule": "An amount is negative when it has a minus in front (`-5.00`), a minus behind (`5.00-`), is in brackets (`(5.00)`) or ends in `DR` (`5.00 DR`).",
+    "missed": "Tests missed -5.00 counted as plus"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_dr_read_as_positive",
+    "file": "docs/format.md",
+    "rule": "An amount is negative when it has a minus in front (`-5.00`), a minus behind (`5.00-`), is in brackets (`(5.00)`) or ends in `DR` (`5.00 DR`).",
+    "missed": "Tests missed a debit counted as a credit"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_cr_read_as_negative",
+    "file": "docs/format.md",
+    "rule": "`CR` at the end means positive.",
+    "missed": "Tests missed a credit counted as a debit"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_lower_case_marks_refused",
+    "file": "docs/format.md",
+    "rule": "`CR` and `DR` may be written in lower case and with or without a space before them.",
+    "missed": "Tests missed lower case cr and dr refused"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_marks_that_need_a_space",
+    "file": "docs/format.md",
+    "rule": "`CR` and `DR` may be written in lower case and with or without a space before them.",
+    "missed": "Tests missed 5.00DR refused without a space"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_spaced_marks_refused",
+    "file": "docs/format.md",
+    "rule": "`CR` and `DR` may be written in lower case and with or without a space before them.",
+    "missed": "Tests missed 5.00 DR refused with a space"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_brackets_read_as_positive",
+    "file": "docs/format.md",
+    "rule": "An amount is negative when it has a minus in front (`-5.00`), a minus behind (`5.00-`), is in brackets (`(5.00)`) or ends in `DR` (`5.00 DR`).",
+    "missed": "Tests missed (5.00) counted as plus"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_minus_behind_refused",
+    "file": "docs/format.md",
+    "rule": "An amount is negative when it has a minus in front (`-5.00`), a minus behind (`5.00-`), is in brackets (`(5.00)`) or ends in `DR` (`5.00 DR`).",
+    "missed": "Tests missed 5.00- being refused"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_empty_amount_read_as_zero",
+    "file": "docs/format.md",
+    "rule": "Returns whole cents as an `int`, or `None` when the text is empty or only spaces.",
+    "missed": "Tests missed an empty amount read as zero"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_spaces_only_amount_rejected",
+    "file": "docs/format.md",
+    "rule": "Returns whole cents as an `int`, or `None` when the text is empty or only spaces.",
+    "missed": "Tests missed spaces-only amount refused"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_wrong_century_border",
+    "file": "docs/format.md",
+    "rule": "Two-digit years 00 to 68 mean 2000 to 2068, and 69 to 99 mean 1969 to 1999.",
+    "missed": "Tests missed the year 69 read as 2069"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_century_border_one_year_early",
+    "file": "docs/format.md",
+    "rule": "Two-digit years 00 to 68 mean 2000 to 2068, and 69 to 99 mean 1969 to 1999.",
+    "missed": "Tests missed the year 68 read as 1968"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_month_first_dates",
+    "file": "docs/format.md",
+    "rule": "Day first: `DD/MM/YYYY` or `DD/MM/YY`.",
+    "missed": "Tests missed day and month mixed up"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_invalid_calendar_dates",
+    "file": "docs/format.md",
+    "rule": "A date that does not exist is a `ValueError`.",
+    "missed": "Tests let an impossible date through"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_comments_not_skipped",
+    "file": "docs/format.md",
+    "rule": "Empty lines and lines that start with `#` are skipped anywhere in the file.",
+    "missed": "Tests missed comment lines being refused"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_line_numbers_that_leave_out_skipped_lines",
+    "file": "docs/format.md",
+    "rule": "Its `line` is the number of the line in the file, counting from 1 and counting skipped lines too.",
+    "missed": "Tests missed skipped lines left uncounted"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_line_numbers_from_zero",
+    "file": "docs/format.md",
+    "rule": "Its `line` is the number of the line in the file, counting from 1 and counting skipped lines too.",
+    "missed": "Tests missed lines counted from zero"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_missing_opening_record",
+    "file": "docs/format.md",
+    "rule": "The first record is `opening`, the second is the header line `date;ref;text;amount`, the last is `closing`.",
+    "missed": "Tests let a wrong opening line through"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_missing_or_wrong_header",
+    "file": "docs/format.md",
+    "rule": "The first record is `opening`, the second is the header line `date;ref;text;amount`, the last is `closing`.",
+    "missed": "Tests let a bad or missing header through"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_repeated_refs_kept",
+    "file": "docs/format.md",
+    "rule": "An entry with a `ref` that was seen before in the file is left out and does not count toward the balance.",
+    "missed": "Tests missed a repeated entry booked twice"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_a_repeat_that_replaces_the_first",
+    "file": "docs/format.md",
+    "rule": "An entry with a `ref` that was seen before in the file is left out and does not count toward the balance.",
+    "missed": "Tests missed a repeat replacing the first"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_unchecked_balance",
+    "file": "docs/format.md",
+    "rule": "Opening balance plus all entries must equal the closing balance.",
+    "missed": "Tests let a wrong closing balance through"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_a_missing_closing_record",
+    "file": "docs/format.md",
+    "rule": "The first record is `opening`, the second is the header line `date;ref;text;amount`, the last is `closing`.",
+    "missed": "Tests let a cut-off file through"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_the_wrong_line_for_a_missing_closing",
+    "file": "docs/format.md",
+    "rule": "When the file ends without `closing`, `line` is the number of the last line that is not empty.",
+    "missed": "Tests missed a wrong line for a cut-off file"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_records_after_closing",
+    "file": "docs/format.md",
+    "rule": "The first record is `opening`, the second is the header line `date;ref;text;amount`, the last is `closing`.",
+    "missed": "Tests let entries after the end through"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_plain_value_errors_from_fields",
+    "file": "docs/format.md",
+    "rule": "Any problem raises `StatementError`, a kind of `ValueError`.",
+    "missed": "Tests missed errors without a line number"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_spaces_kept_around_fields",
+    "file": "docs/format.md",
+    "rule": "Spaces around fields are removed.",
+    "missed": "Tests missed spaces kept around fields"
+  },
+  {
+    "check": "BrokenParserTests.test_catches_empty_text_refused",
+    "file": "docs/format.md",
+    "rule": "The text field may be empty.",
+    "missed": "Tests missed an entry without text refused"
+  }
+]

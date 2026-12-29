@@ -44,7 +44,7 @@ class ClaimTests(Base):
     def test_same_worker_gets_a_new_token(self):
         self.queue.enqueue("a")
         _, old = self.claim("w1")
-        self.clock.now += 30
+        self.clock.now += 31
         job_id, new = self.claim("w1")
         self.assertNotEqual(old, new)
         with self.assertRaises(StaleLease):
@@ -56,7 +56,7 @@ class ClaimTests(Base):
         job_id = self.queue.enqueue("a", max_attempts=2).id
         for _ in range(2):
             self.assertEqual(self.claim()[0], job_id)
-            self.clock.now += 30
+            self.clock.now += 31
         self.assertIsNone(self.claim())
         job = self.queue.get(job_id)
         self.assertEqual((job.state, job.error, job.attempts), (DEAD, "lease expired", 2))
@@ -81,23 +81,70 @@ class LeaseTests(Base):
         with self.assertRaises(StaleLease):
             self.queue.fail(job_id, token, "late")
         job = self.queue.get(job_id)
-        self.assertEqual((job.state, job.result, job.error), (LEASED, None, None))
+        # The document does not say if such a job stays leased or goes back to ready until the next
+        # claim, or if the lost attempt leaves its error on the job.
+        self.assertIn(job.state, (LEASED, READY))
+        self.assertIsNone(job.result)
+        self.assertIn(job.error, (None, "lease expired"))
 
     def test_finished_and_returned_jobs_refuse_the_old_token(self):
         done = self.queue.enqueue("a").id
         _, token = self.claim()
         self.queue.complete(done, token, "first")
+        done_lease = self.queue.get(done).lease_until
+        self.clock.now += 5
+        with self.assertRaises(StaleLease):
+            self.queue.heartbeat(done, token)
         with self.assertRaises(StaleLease):
             self.queue.complete(done, token, "second")
         with self.assertRaises(StaleLease):
             self.queue.fail(done, token, "x")
-        self.assertEqual((self.queue.get(done).state, self.queue.get(done).result), (DONE, "first"))
+        job = self.queue.get(done)
+        self.assertEqual((job.state, job.result, job.error, job.lease_until), (DONE, "first", None, done_lease))
+
+        dead = self.queue.enqueue("a", max_attempts=1).id
+        _, token = self.claim()
+        self.queue.fail(dead, token, "fatal")
+        dead_lease = self.queue.get(dead).lease_until
+        self.clock.now += 5
+        with self.assertRaises(StaleLease):
+            self.queue.heartbeat(dead, token)
+        with self.assertRaises(StaleLease):
+            self.queue.complete(dead, token, "late")
+        with self.assertRaises(StaleLease):
+            self.queue.fail(dead, token, "again")
+        job = self.queue.get(dead)
+        self.assertEqual((job.state, job.result, job.error, job.lease_until), (DEAD, None, "fatal", dead_lease))
+
         back = self.queue.enqueue("a").id
         _, token = self.claim()
         self.queue.fail(back, token, "x")
+        back_before = self.queue.get(back)
+        back_lease, back_run_at = back_before.lease_until, back_before.run_at
+        self.clock.now += 5
+        with self.assertRaises(StaleLease):
+            self.queue.heartbeat(back, token)
         with self.assertRaises(StaleLease):
             self.queue.complete(back, token, 1)
-        self.assertEqual(self.queue.get(back).state, READY)
+        with self.assertRaises(StaleLease):
+            self.queue.fail(back, token, "again")
+        job = self.queue.get(back)
+        self.assertEqual(
+            (job.state, job.result, job.error, job.run_at, job.lease_until),
+            (READY, None, "x", back_run_at, back_lease),
+        )
+
+    def test_old_token_cannot_extend_a_reclaimed_lease(self):
+        job_id = self.queue.enqueue("a").id
+        _, old = self.claim("w1")
+        self.clock.now += 31
+        _, new = self.claim("w2")
+        lease_until = self.queue.get(job_id).lease_until
+        self.clock.now += 10
+        with self.assertRaises(StaleLease):
+            self.queue.heartbeat(job_id, old)
+        job = self.queue.get(job_id)
+        self.assertEqual((job.state, job.worker, job.token, job.lease_until), (LEASED, "w2", new, lease_until))
 
     def test_heartbeat_counts_from_now(self):
         job_id = self.queue.enqueue("a").id
@@ -134,6 +181,14 @@ class UniqueKeyTests(Base):
         self.queue.fail(first, token, "x")
         again = self.queue.enqueue("a", {"v": 3}, unique_key="k", priority=8)
         self.assertEqual((again.id, again.payload, again.priority), (first, {"v": 1}, 0))
+
+    def test_key_is_free_after_finishing(self):
+        first = self.queue.enqueue("a", unique_key="k").id
+        _, token = self.claim()
+        self.queue.complete(first, token, "ok")
+        second = self.queue.enqueue("a", unique_key="k").id
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.queue.enqueue("a", unique_key="k").id, second)
 
     def test_key_is_free_after_giving_up(self):
         first = self.queue.enqueue("a", unique_key="k", max_attempts=1).id
@@ -189,7 +244,7 @@ class WorkerTests(Base):
             self.clock.now += 30
 
         self.assertEqual(Worker(self.queue, {"slow": slow}, "w1").run_once(), "lost")
-        self.assertEqual(self.queue.get(job_id).state, LEASED)
+        self.assertIn(self.queue.get(job_id).state, (LEASED, READY))
 
     def test_missing_handler(self):
         job_id = self.queue.enqueue("unknown").id
@@ -199,7 +254,8 @@ class WorkerTests(Base):
     def test_key_error_in_a_handler_is_not_a_missing_handler(self):
         job_id = self.queue.enqueue("a").id
         self.assertEqual(Worker(self.queue, {"a": lambda p: p["gone"]}, "w1").run_once(), "failed")
-        self.assertEqual(self.queue.get(job_id).error, "'gone'")
+        # The real error has to be there. How Python writes a KeyError is not part of the rules.
+        self.assertIn("gone", self.queue.get(job_id).error)
 
     def test_next_attempt_sees_the_original_payload(self):
         job_id = self.queue.enqueue("a", {"items": [1, 2]}).id
@@ -213,7 +269,7 @@ class WorkerTests(Base):
 
         worker = Worker(self.queue, {"a": handler}, "w1")
         worker.run_once()
-        self.clock.now += 10
+        self.clock.now += 100  # Longer than any waiting time. That rule has its own test.
         worker.run_once()
         self.assertEqual(seen, [[1, 2], [1, 2]])
         self.assertEqual(self.queue.get(job_id).payload, {"items": [1, 2]})

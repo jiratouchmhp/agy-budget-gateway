@@ -1,0 +1,97 @@
+# Which CI jobs a change of the platform repository needs.
+# docs/ci-selection.md explains the keys.
+
+run_all = [
+  "requirements.lock",
+  "web/package-lock.json",
+  "ci.toml",
+  "ciselect/**",
+]
+
+# The last pattern that matches a file decides.
+ignore = [
+  "**/*.md",
+  "!docs/**",
+  "docs/drafts/**",
+  "web/**/*.png",
+  "web/**/*.svg",
+]
+
+# A change in these files only matters to the package they are in.
+tests = ["**/tests/**"]
+
+# Packages
+
+[packages.api]
+paths = ["services/api/**"]
+uses = ["events"]
+test_uses = ["fixtures"]
+
+[packages.billing]
+paths = ["services/billing/**"]
+uses = ["events", "money"]
+test_uses = ["fixtures"]
+
+[packages.events]
+paths = ["libs/events/**"]
+uses = ["money"]
+test_uses = ["fixtures"]
+
+[packages.fixtures]
+paths = ["libs/fixtures/**"]
+uses = ["money"]
+
+[packages.money]
+paths = ["libs/money/**"]
+test_uses = ["fixtures"]
+
+[packages.shop]
+paths = [
+  "web/shop/**",
+  "web/theme", # a submodule, git lists only its folder
+  "libs/events/schemas/**",
+]
+uses = ["ui"]
+
+[packages.ui]
+paths = ["web/ui/**"]
+
+# Jobs, in the order in which they start
+
+[jobs.commit-names]
+always = true
+
+[jobs.test-libs]
+packages = ["money", "events", "fixtures"]
+
+[jobs.test-api]
+packages = ["api"]
+
+[jobs.test-billing]
+packages = ["billing"]
+
+[jobs.test-web]
+packages = ["shop", "ui"]
+
+[jobs.build-api]
+packages = ["api"]
+
+[jobs.build-shop]
+packages = ["shop"]
+
+# Opens the payment pages with a test card.
+[jobs.payment-pages]
+paths = ["web/shop/app/pay/[orderId]/**"]
+needs = ["build-shop"]
+
+[jobs.docs]
+paths = ["docs/**"]
+
+[jobs.deploy-api]
+packages = ["api"]
+needs = ["test-api", "build-api"]
+main_only = true
+
+[jobs.deploy-infra]
+paths = ["infra/**"]
+main_only = true

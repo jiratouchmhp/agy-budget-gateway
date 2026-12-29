@@ -4,7 +4,7 @@ import { createProtocolClient, RunOverError } from '../lib/protocol.mjs';
 import { readEnvironment, work } from '../run.mjs';
 import { listen, trialFor } from './helpers.mjs';
 
-const RESULT = { outcome: 'finished', files: [], diff: '', finalText: '', errorDetail: null, tests: null };
+const RESULT = { outcome: 'finished', files: [], diff: '', finalText: '', errorDetail: null, tests: null, checkRuns: null };
 const quiet = (t) => t.mock.method(console, 'log', () => {});
 
 async function controlPlane(t, routes) {
@@ -64,6 +64,40 @@ test('SIGTERM reports the current attempt and takes no more', async (t) => {
   assert.deepEqual(seen.map((s) => s.route), ['claim', 'result']);
 });
 
+test('SIGTERM during a re-check skips posting transient infra_error so it can be retried', async (t) => {
+  quiet(t);
+  const stop = new AbortController();
+  const { client, seen } = await controlPlane(t, {
+    claim: () => [200, { trial: trialFor({}, { apiKey: null, savedDiff: '' }) }],
+    result: () => [200, {}],
+  });
+  const attempt = async () => {
+    stop.abort();
+    return { ...RESULT, outcome: 'infra_error', errorDetail: 'The runner was stopped.' };
+  };
+  assert.equal(await work({ client, shutdown: stop.signal, attempt }), 143);
+  assert.deepEqual(seen.map((s) => s.route), ['claim']);
+
+  // A re-check that already finished when SIGTERM arrives is still reported.
+  const stop2 = new AbortController();
+  const finished = await controlPlane(t, {
+    claim: () => [200, { trial: trialFor({}, { apiKey: null, savedDiff: '' }) }],
+    result: () => [200, {}],
+  });
+  assert.equal(
+    await work({
+      client: finished.client,
+      shutdown: stop2.signal,
+      attempt: async () => {
+        stop2.abort();
+        return { ...RESULT, outcome: 'finished' };
+      },
+    }),
+    143,
+  );
+  assert.deepEqual(finished.seen.map((s) => s.route), ['claim', 'result']);
+});
+
 test('a container that cannot be cleaned reports and leaves', async (t) => {
   quiet(t);
   const { client, seen } = await controlPlane(t, { claim: () => [200, { trial: trialFor({}) }], result: () => [200, {}] });
@@ -87,9 +121,10 @@ test('an ended run stops the worker quietly, a broken Gateway does not', async (
 
 test('a rejected result is sent again without its files', async (t) => {
   const { client, seen } = await controlPlane(t, { result: (body) => (body.files.length ? [413] : [200, {}]), heartbeat: () => [410] });
-  await client.result('x', { ...RESULT, files: [{ path: 'a', content: 'b' }], tests: { passed: 1, total: 1, failedNames: [] } });
+  await client.result('x', { ...RESULT, files: [{ path: 'a', content: 'b' }], tests: { passed: 1, total: 1, failedNames: [] }, checkRuns: { startingTests: null, ownTests: null, newlySkipped: ['s'] } });
   assert.equal(seen.length, 2);
   assert.equal(seen[1].body.tests.passed, 1);
+  assert.deepEqual(seen[1].body.checkRuns, { startingTests: null, ownTests: null, newlySkipped: ['s'] });
   assert.match(seen[1].body.errorDetail, /could not be stored/);
   await assert.rejects(client.heartbeat('x'), RunOverError);
 });
@@ -101,11 +136,11 @@ test('heartbeats say what was used so far, and a failed cleanup reports it too',
   const attempt = async (_trial, { meter }) => {
     meter.read = () => ({ usage: used });
     await new Promise((r) => setTimeout(r, 60));
-    throw Object.assign(new Error('still running'), { attempt: { ...RESULT, usage: used, tests: { passed: 1, total: 1, failedNames: [] } } });
+    throw Object.assign(new Error('still running'), { attempt: { ...RESULT, usage: used, tests: { passed: 1, total: 1, failedNames: [] }, checkRuns: { startingTests: null, ownTests: null, newlySkipped: ['x'] } } });
   };
   assert.equal(await work({ client, shutdown: new AbortController().signal, heartbeatMs: 10, attempt }), 1);
   assert.deepEqual(seen.find((s) => s.route === 'heartbeat').body.spending, { usage: used });
   // A heartbeat already on its way can still arrive after the result.
   const sent = seen.find((s) => s.route === 'result').body;
-  assert.deepEqual([sent.outcome, sent.tests, sent.usage], ['infra_error', null, used]);
+  assert.deepEqual([sent.outcome, sent.tests, sent.checkRuns, sent.usage], ['infra_error', null, null, used]);
 });

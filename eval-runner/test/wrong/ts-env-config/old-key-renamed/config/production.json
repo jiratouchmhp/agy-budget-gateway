@@ -1,0 +1,18 @@
+{
+  "http": {
+    "publicUrl": "https://booking.example.com",
+    "allowedOrigins+": ["https://partners.example.com", "https://agents.example.com"],
+    "timeoutSeconds": 30
+  },
+  "database": {
+    "host": "db.production.internal",
+    "poolSize": 40
+  },
+  "storage": {
+    "//": "The service runs in eu-2, but its files are still in eu-1.",
+    "bucket": "booking-uploads-eu-1"
+  },
+  "mail": {
+    "sandbox": false
+  }
+}

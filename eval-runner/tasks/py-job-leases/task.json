@@ -10,5 +10,6 @@
     "QueueTests.test_failed_job_goes_back",
     "QueueTests.test_runs_a_job",
     "QueueTests.test_unique_key_returns_the_waiting_job"
-  ]
+  ],
+  "set": "full"
 }

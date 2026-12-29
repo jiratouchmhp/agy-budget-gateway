@@ -34,9 +34,12 @@ describe('evaluation contract', () => {
       promptText: 'p',
       hiddenTests: [{ path: 'tests/a.test.js', content: 'secret' }],
       testRunner: 'node',
+      grading: { taskId: 'sample', rules: [], keepPassing: [], stop: null },
     });
     const redacted = redactEvalCase(full);
     assert.equal(redacted.hiddenTestCount, 1);
+    assert.equal('grading' in redacted, false);
+    assert.equal(redacted.grading, undefined);
     assert.equal(JSON.stringify(redacted).includes('secret'), false);
     assert.equal(redactEvalCase(redacted).hiddenTestCount, 1);
   });

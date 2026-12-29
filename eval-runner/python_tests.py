@@ -49,11 +49,26 @@ def main() -> None:
     files = sys.argv[1:]
     out = os.fdopen(os.dup(1), "w", encoding="utf-8")
 
+    reported = set()
+
     def report(name: str, result: str) -> None:
+        if result in ("pass", "fail", "skip"):
+            reported.add(name)
         out.write("\n%s %s\n" % (code, json.dumps({"name": name, "result": result})))
         out.flush()
 
+    def iter_tests(suite):
+        for item in suite:
+            if isinstance(item, unittest.TestSuite):
+                yield from iter_tests(item)
+            else:
+                yield item
+
     class Result(unittest.TestResult):
+        def __init__(self):
+            super().__init__()
+            self.current_module_tests = []
+
         def _name(self, test: object) -> str:
             method = getattr(test, "_testMethodName", None)
             return "%s.%s" % (type(test).__name__, method) if method else str(test)
@@ -72,10 +87,26 @@ def main() -> None:
             sys.stderr.write(self.errors[-1][1])
 
         def addSkip(self, test, reason):
+            if getattr(test, "_testMethodName", None) is None and self.current_module_tests:
+                desc = str(test)
+                if desc.startswith("setUpModule ("):
+                    for leaf in self.current_module_tests:
+                        leaf_name = self._name(leaf)
+                        if leaf_name not in reported:
+                            report(leaf_name, "skip")
+                    return
+                if desc.startswith("setUpClass (") and desc.endswith(")"):
+                    cls = desc[len("setUpClass (") : -1].rsplit(".", 1)[-1]
+                    for leaf in self.current_module_tests:
+                        if type(leaf).__name__ == cls:
+                            leaf_name = self._name(leaf)
+                            if leaf_name not in reported:
+                                report(leaf_name, "skip")
+                    return
             report(self._name(test), "skip")
 
         def addExpectedFailure(self, test, err):
-            report(self._name(test), "pass")
+            report(self._name(test), "skip")
 
         def addUnexpectedSuccess(self, test):
             report(self._name(test), "fail")
@@ -110,7 +141,10 @@ def main() -> None:
     loader = unittest.TestLoader()
     for file in files:
         module = file[: -len(".py")].replace("/", ".")
-        loader.loadTestsFromName(module).run(result)
+        suite = loader.loadTestsFromName(module)
+        result.current_module_tests = list(iter_tests(suite))
+        suite.run(result)
+        result.current_module_tests = []
 
     failing = Quiet()
     checks = [MustFail(name) for name in ("test_equal", "test_true", "test_raises", "test_plain")]

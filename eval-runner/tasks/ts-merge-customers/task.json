@@ -8,5 +8,6 @@
   "keepPassing": [
     "creates and finds a customer",
     "deletes softly"
-  ]
+  ],
+  "set": "quick"
 }

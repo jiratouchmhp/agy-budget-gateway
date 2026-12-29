@@ -1,0 +1,17 @@
+{
+  "order": 21,
+  "title": "Usage invoices do not match the contracts",
+  "category": "bug_fix",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "Finance checked last month's usage invoices against the contracts by hand and found mistakes:\n\n1. Contracts with several seats pay too much for usage, because every seat starts again in the first and most expensive price tier.\n2. A team far above its minimum still got a top-up, only because one of its seats was quiet.\n3. A credit that ran out on the 20th was not used at all, although the customer had used more than that by then.\n4. The tax is often a cent or two off.\n\ndocs/invoices.md says how an invoice has to be made. Sales and Finance agreed on it recently, and the code is older than most of these rules, so the document is right wherever the two differ. The four points are only what Finance noticed first. Go through the whole document and bring the code in src/ in line with every rule in it.\n\nOther services import from src/index.ts and store the data in the shapes of src/types.ts, so leave the exported names, the parameters and these shapes as they are. Do not add dependencies. Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "a quiet month costs the minimum",
+    "a repeated record counts once",
+    "a seat that left pays for its usage, but no minimum",
+    "closing a month stores the invoice and uses the credit",
+    "one line for each meter and seat, in the order of the contract",
+    "usage goes through the price tiers"
+  ]
+}

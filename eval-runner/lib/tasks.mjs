@@ -20,10 +20,11 @@ export function readFolder(root) {
 
 const readJson = (file) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null);
 
-export function readTasks() {
+export function readTasks(only = []) {
+  const filter = only.length ? new Set(only) : null;
   return fs
     .readdirSync(TASKS_ROOT, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && (!filter || filter.has(entry.name)))
     .map((entry) => {
       const root = path.join(TASKS_ROOT, entry.name);
       const meta = JSON.parse(fs.readFileSync(path.join(root, 'task.json'), 'utf8'));

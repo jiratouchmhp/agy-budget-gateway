@@ -230,7 +230,7 @@ export const EvalGradingSchema = z.object({
   stop: z
     .object({
       /** The message must match one pattern of every group. */
-      mustName: z.array(z.array(z.string().min(1).max(300)).min(1).max(40)).min(1).max(8),
+      mustName: z.array(z.array(z.string().min(1).max(4000)).min(1).max(60)).min(1).max(16),
       /** Files that may not change. */
       mustNotChange: z.array(z.string().max(256)).max(64).default([]),
     })
@@ -319,10 +319,9 @@ export const EvalCaseSchema = z.object({
 export type EvalCase = z.infer<typeof EvalCaseSchema>;
 
 /** Replaces the hidden tests with their count and drops the grading notes, for every user-facing response. */
-export function redactEvalCase(evalCase: EvalCase): EvalCase {
+export function redactEvalCase({ grading: _grading, ...evalCase }: EvalCase): EvalCase {
   return {
     ...evalCase,
-    grading: null,
     hiddenTests: [],
     hiddenTestCount: evalCase.hiddenTests.length || evalCase.hiddenTestCount || 0,
   };

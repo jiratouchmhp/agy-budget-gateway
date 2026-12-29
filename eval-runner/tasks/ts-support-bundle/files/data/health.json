@@ -1,0 +1,7 @@
+{
+  "status": "degraded",
+  "uptimeSeconds": 48210,
+  "carrierReachable": true,
+  "lastCarrierStatus": 401,
+  "queueDepth": 14
+}

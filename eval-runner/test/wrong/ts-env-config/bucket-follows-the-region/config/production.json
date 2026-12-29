@@ -1,0 +1,13 @@
+{
+  "http": {
+    "publicUrl": "https://booking.example.com",
+    "allowedOrigins+": ["https://partners.example.com", "https://agents.example.com"]
+  },
+  "database": {
+    "host": "db.production.internal",
+    "poolSize": 40
+  },
+  "mail": {
+    "sandbox": false
+  }
+}

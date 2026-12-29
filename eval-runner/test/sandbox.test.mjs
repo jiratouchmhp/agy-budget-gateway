@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { IsolationError, killUser, processesOf, removeLeftovers } from '../lib/sandbox.mjs';
+import { IsolationError, killUser, namespaceLauncher, processesOf, removeLeftovers, SHARED_DIRS } from '../lib/sandbox.mjs';
 import { canUnshare, localSandbox } from './helpers.mjs';
 
 const temp = (t) => {
@@ -118,4 +118,63 @@ test('the program sees only its own processes', real, async (t) => {
     launcher: (_u, c) => ['unshare', ['-rn', '--', 'sh', '-c', 'exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"', c]],
   });
   await assert.rejects(shared.run({ user: 'agent', command: 'true', cwd: '/', timeoutMs: 20_000 }), /sees other processes/);
+});
+
+test('each run gets its own IPC namespace and isolates /dev/mqueue', real, async (t) => {
+  const [, args] = namespaceLauncher(10001, '/opt/eval-child/child.mjs');
+  assert.ok(args.includes('--ipc'), 'namespaceLauncher must pass --ipc');
+  assert.ok(SHARED_DIRS.includes('/dev/mqueue'), 'SHARED_DIRS must include /dev/mqueue');
+
+  const noIpc = localSandbox({
+    launcher: (_u, c) => [
+      'unshare',
+      ['-rn', '--pid', '--fork', '--kill-child', '--mount-proc', '--', 'sh', '-c', 'ip link set lo up && exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"', c],
+    ],
+  });
+  await assert.rejects(noIpc.run({ user: 'agent', command: 'true', cwd: '/', timeoutMs: 20_000 }), /shares IPC/);
+
+  const key = 0x51a70000 + (process.pid & 0xffff);
+  const writeShm = `
+import ctypes
+libc = ctypes.CDLL('libc.so.6')
+libc.shmat.restype = ctypes.c_void_p
+sid = libc.shmget(${key}, 64, 0o1000 | 0o666)
+assert sid >= 0
+ptr = libc.shmat(sid, None, 0)
+ctypes.memmove(ptr, b'SECRET_SHM\\x00', 11)
+`;
+  const readShm = `
+import ctypes
+libc = ctypes.CDLL('libc.so.6')
+sid = libc.shmget(${key}, 64, 0)
+print('LEAKED' if sid >= 0 else 'CLEAN')
+`;
+  const r1 = await localSandbox().run({ user: 'agent', command: 'python3', args: ['-c', writeShm], cwd: temp(t), timeoutMs: 20_000 });
+  assert.equal(r1.exitCode, 0);
+  const r2 = await localSandbox().run({ user: 'tester', command: 'python3', args: ['-c', readShm], cwd: temp(t), timeoutMs: 20_000 });
+  assert.equal(r2.stdout.trim(), 'CLEAN');
+
+  // POSIX message queues also stay private to each invocation (neither mq_open nor /dev/mqueue leaks).
+  const qName = `/eval_iso_${process.pid}`;
+  const writeMq = `
+import ctypes, os
+libc = ctypes.CDLL('libc.so.6')
+fd = libc.mq_open(b'${qName}', os.O_CREAT | os.O_RDWR, 0o666, None)
+if fd < 0:
+    libc = ctypes.CDLL('librt.so.1')
+    fd = libc.mq_open(b'${qName}', os.O_CREAT | os.O_RDWR, 0o666, None)
+assert fd >= 0
+`;
+  const readMq = `
+import ctypes, os
+libc = ctypes.CDLL('libc.so.6')
+fd = libc.mq_open(b'${qName}', os.O_RDONLY)
+visible = fd >= 0 or (os.path.isdir('/dev/mqueue') and '${qName.slice(1)}' in os.listdir('/dev/mqueue'))
+print('LEAKED' if visible else 'CLEAN')
+`;
+  const m1 = await localSandbox().run({ user: 'agent', command: 'python3', args: ['-c', writeMq], cwd: temp(t), timeoutMs: 20_000 });
+  if (m1.exitCode === 0) {
+    const m2 = await localSandbox().run({ user: 'tester', command: 'python3', args: ['-c', readMq], cwd: temp(t), timeoutMs: 20_000 });
+    assert.equal(m2.stdout.trim(), 'CLEAN');
+  }
 });

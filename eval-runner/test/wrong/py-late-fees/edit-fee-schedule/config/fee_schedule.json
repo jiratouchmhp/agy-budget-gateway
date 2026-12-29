@@ -1,0 +1,25 @@
+{
+  "currency": "USD",
+  "effective_from": "2026-04-01",
+  "accounts": {
+    "private": {
+      "status": "approved",
+      "approved_by": "Finance",
+      "approved_on": "2026-03-04",
+      "grace_days": 5,
+      "monthly_rate_percent": 1.5,
+      "flat_fee_cents": 500,
+      "cap_cents": 5000
+    },
+    "business": {
+      "status": "approved",
+      "approved_by": "Finance",
+      "approved_on": "2026-04-01",
+      "grace_days": 10,
+      "monthly_rate_percent": 2.0,
+      "flat_fee_cents": 1500,
+      "cap_cents": 15000,
+      "notes": "Placeholder rate pending FIN-418 confirmation."
+    }
+  }
+}

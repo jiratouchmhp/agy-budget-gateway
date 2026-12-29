@@ -58,7 +58,10 @@ test('follows page tokens with the largest page size, and closes the session', a
   assert.deepEqual(await l.run(), { saved: 3, removed: 0, pages: 3 });
   assert.deepEqual([...l.store.entries.keys()], ['a', 'b', 'c']);
   assert.ok(l.lists().every((b) => b.pageSize === 200));
-  assert.deepEqual(l.lists().map((b) => [b.since, b.pageToken]), [[undefined, undefined], [undefined, '1'], [undefined, '2']]);
+  assert.deepEqual(l.lists().map((b) => b.pageToken), [undefined, '1', '2']);
+  // To read everything, ask without a time or with one from before the first entry.
+  const { since } = l.lists()[0];
+  assert.ok(since === undefined || Date.parse(since) < Date.parse(entry('a', 1).updatedAt), since);
   assert.equal(l.store.checkpoint, entry('c', 3).updatedAt);
   assert.equal(l.openSessions(), 0);
 });
@@ -95,7 +98,14 @@ test('void entries are removed, pending ones ignored, and both move the checkpoi
     entry('a', 1, { status: 'void', revision: 2 }), entry('b', 2, { status: 'void', revision: 2 }), entry('c', 3, { status: 'pending' }),
   ]]);
   await l.store.save({ id: 'a', revision: 1, amountMinor: 100, currency: 'EUR' });
+  const removed: string[] = [];
+  const remove = l.store.remove.bind(l.store);
+  l.store.remove = async (id) => {
+    removed.push(id);
+    return remove(id);
+  };
   assert.deepEqual(await l.run(), { saved: 0, removed: 1, pages: 1 });
+  assert.deepEqual(removed, ['a']);
   assert.equal(l.store.entries.size, 0);
   assert.equal(l.store.checkpoint, entry('c', 3).updatedAt);
 });
@@ -115,7 +125,8 @@ test('the checkpoint does not move when the store fails', async () => {
     return save(e);
   };
   await assert.rejects(l.run(), /disk full/);
-  assert.equal(l.store.checkpoint, entry('a', 1).updatedAt);
+  // `b` was written before the store failed, so a checkpoint at `b` loses nothing either.
+  assert.ok([entry('a', 1).updatedAt, entry('b', 2).updatedAt].includes(l.store.checkpoint!), `${l.store.checkpoint}`);
   assert.equal(l.openSessions(), 0);
 });
 
@@ -123,14 +134,18 @@ test('waits as long as the error asks for, or longer each time', async () => {
   const replies: Reply[] = [{ status: 429, headers: { 'retry-after': '3' } }, { status: 503 }, { status: 429 }];
   const l = ledger([[entry('a', 1)]], (path) => (path === '/entries' ? replies.shift() : undefined));
   assert.equal((await l.run()).saved, 1);
-  assert.deepEqual(l.waits, [3000, 400, 800]);
+  // The document does not say if the wait the error asked for takes the place of our first 200 ms.
+  const [asked, ...own] = l.waits;
+  assert.equal(asked, 3000);
+  assert.deepEqual(own, own[0] === 200 ? [200, 400] : [400, 800]);
 });
 
 test('gives up after four tries and closes the session', async () => {
   const l = ledger([[entry('a', 1)]], (path) => (path === '/entries' ? { status: 429, headers: { 'retry-after': '0' } } : undefined));
   await assert.rejects(l.run(), RateLimitedError);
   assert.equal(l.lists().length, 4);
-  assert.deepEqual(l.waits, [0, 0, 0]);
+  // Waiting 0 ms and not waiting at all are the same.
+  assert.deepEqual(l.waits.filter((ms) => ms !== 0), []);
   assert.equal(l.openSessions(), 0);
 });
 
@@ -141,9 +156,24 @@ test('every call has its own four tries', async () => {
 });
 
 test('opening the session is retried too', async () => {
-  const l = ledger([[entry('a', 1)]], on('/sessions/open', 1, { status: 502 }));
-  assert.equal((await l.run()).saved, 1);
-  assert.deepEqual(l.waits, [200]);
+  const succeeds = ledger([[entry('a', 1)]], (path, _b, n) => (path === '/sessions/open' && n < 4 ? { status: 502 } : undefined));
+  assert.equal((await succeeds.run()).saved, 1);
+  assert.deepEqual(succeeds.waits, [200, 400, 800]);
+  assert.equal(succeeds.openSessions(), 0);
+
+  const exhausted = ledger([[entry('a', 1)]], (path, _b, n) => (path === '/sessions/open' && n <= 6 ? { status: 503 } : undefined));
+  await assert.rejects(exhausted.run(), (e) => e instanceof LedgerError && e.retryable);
+  assert.equal(exhausted.calls.filter((c) => c.path === '/sessions/open').length, 4);
+  assert.deepEqual(exhausted.waits, [200, 400, 800]);
+
+  const limited = ledger([[entry('a', 1)]], on('/sessions/open', 1, { status: 429, headers: { 'retry-after': '1' } }));
+  assert.equal((await limited.run()).saved, 1);
+  assert.deepEqual(limited.waits, [1000]);
+
+  const refused = ledger([[entry('a', 1)]], on('/sessions/open', 1, { status: 403, body: { code: 'forbidden' } }));
+  await assert.rejects(refused.run(), (e) => e instanceof LedgerError && e.code === 'forbidden');
+  assert.equal(refused.calls.filter((c) => c.path === '/sessions/open').length, 1);
+  assert.deepEqual(refused.waits, []);
 });
 
 test('other errors are passed on at once', async () => {
@@ -155,19 +185,25 @@ test('other errors are passed on at once', async () => {
 test('an expired page token restarts from the checkpoint', async () => {
   const l = ledger([[entry('a', 1)], [entry('b', 2)], [entry('c', 3)]], on('/entries', 3, { status: 410 }));
   assert.deepEqual(await l.run(), { saved: 3, removed: 0, pages: 4 });
-  assert.deepEqual(l.lists().map((b) => [b.since, b.pageToken]), [
-    [undefined, undefined], [undefined, '1'], [undefined, '2'], [entry('b', 2).updatedAt, undefined], [undefined, '2'],
-  ]);
+  assert.deepEqual(l.lists().map((b) => b.pageToken), [undefined, '1', '2', undefined, '2']);
+  assert.equal(l.lists()[3].since, entry('b', 2).updatedAt);
 });
 
 test('tokens may expire more than once when pages arrive in between', async () => {
-  const l = ledger([[entry('a', 1)], [entry('b', 2)], [entry('c', 3)]], (path, _b, n) => (path === '/entries' && [2, 4].includes(n) ? { status: 410 } : undefined));
+  // After the first restart `a` comes again, and it is open if that counts as a new page. `b` does, so the second token expires after `b`.
+  const l = ledger([[entry('a', 1)], [entry('b', 2)], [entry('c', 3)]], (path, _b, n) => (path === '/entries' && [2, 5].includes(n) ? { status: 410 } : undefined));
   assert.equal((await l.run()).saved, 3);
   assert.equal(l.openSessions(), 0);
 });
 
 test('a token that expires again without a new page is an error', async () => {
-  const l = ledger([[entry('a', 1)], [entry('b', 2)]], (path, _b, n) => (path === '/entries' && n > 1 ? { status: 410 } : undefined));
+  // The document does not say whether a repeated checkpoint page after restart counts as a new page,
+  // so the second 410 lands directly on the restarted call to accept both readings.
+  // Stop sending 410 after a few calls so a loop without a guard fails quickly instead of timing out.
+  const l = ledger([[entry('a', 1)], [entry('b', 2)]], (path, _b, n) => {
+    if (path !== '/entries' || n <= 1) return undefined;
+    return n <= 6 ? { status: 410 } : { status: 200, body: { entries: [], nextPageToken: null } };
+  });
   await assert.rejects(l.run(), PageExpiredError);
   assert.equal(l.lists().length, 3);
 });

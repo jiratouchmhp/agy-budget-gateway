@@ -9,6 +9,7 @@ import { loadConfig } from '../config.js';
 import { buildApp } from '../server.js';
 import { resolveBrokerRelaySecret } from '../routes/internalTelemetry.js';
 import { EvalRunnerJob } from '../services/evalRunnerJob.js';
+import { STARTER_TASKS } from '../services/evalStarterKit.js';
 import { LiteLlmClient, type FetchImpl } from '../services/litellmClient.js';
 import { createEvalTestOrg, iapHeaders, jsonResponse } from './fixtures/evalOrg.js';
 import { TYPESCRIPT_TASKS, TYPESCRIPT_TASK_SOLUTIONS } from './fixtures/typescriptTasks.js';
@@ -977,6 +978,441 @@ describe('explaining a failed attempt', () => {
       expect(t.chats).toHaveLength(1);
       expect(t.keys.deleted.at(-1)).toBe(`hash-${t.keys.issued.length}`);
       expect((await t.services.repo.getEvalTrial(trial.trialId))?.explanation).toBe(first.body.explanation);
+    }),
+  );
+});
+
+describe('grading redaction and free re-check', () => {
+  const starterCase = (over: Json = {}) => {
+    const base = STARTER_TASKS[0];
+    const { caseId: _id, taskSet: _set, ...rest } = base;
+    return {
+      ...rest,
+      hiddenTests: [{ path: 'test/old.test.ts', content: '// old hidden test\n' }],
+      grading: {
+        taskId: base.caseId,
+        rules: [
+          {
+            check: 'half a cent rounds away from zero',
+            file: 'docs/billing-rules.md',
+            rule: 'Round away from zero',
+            missed: 'Rounded half cent wrong',
+          },
+          {
+            check: 'passing secret check',
+            file: 'docs/billing-rules.md',
+            rule: 'PASSING_RULE_MUST_NOT_LEAK',
+            missed: 'Passing missed label',
+          },
+        ],
+        keepPassing: base.grading?.keepPassing ?? [],
+        stop: null,
+      },
+      ...over,
+    };
+  };
+
+  it(
+    'never exposes grading or passing rules to browsers or workers, and populates failedChecks',
+    withSetup(async (t) => {
+      const suite = await t.createSuite([starterCase()]);
+      const [saved] = suite.cases;
+      expect(saved.grading).toBeUndefined();
+      expect(JSON.stringify(suite)).not.toContain('PASSING_RULE_MUST_NOT_LEAK');
+      expect(JSON.stringify(suite)).not.toContain('Rounded half cent wrong');
+
+      // Copying a suite keeps grading on the server without returning it.
+      const copy = await t.admin('POST', '/suites', {
+        name: 'Copy',
+        sourceMode: 'scratch',
+        cases: [{ ...saved, title: 'Copied' }],
+      });
+      expect(copy.status, copy.text).toBe(201);
+      expect(copy.text).not.toContain('PASSING_RULE_MUST_NOT_LEAK');
+      const copiedStored = await t.services.repo.getEvalCase(copy.body.cases[0].caseId, {
+        includeHiddenTests: true,
+      });
+      expect(copiedStored?.grading?.taskId).toBe(STARTER_TASKS[0].caseId);
+
+      const run = await t.admin('POST', '/runs', { suiteId: suite.suiteId, settings: [LOW] });
+      const { trial } = await t.claim(run.body.runId);
+      expect(JSON.stringify(trial)).not.toContain('PASSING_RULE_MUST_NOT_LEAK');
+      expect(trial.savedDiff).toBeNull();
+
+      await t.runner(
+        'result',
+        t.result(run.body.runId, trial, {
+          tests: {
+            passed: 1,
+            total: 3,
+            failedNames: ['half a cent rounds away from zero', 'BillingTests.test_unknown_case'],
+          },
+          checkRuns: { startingTests: null, ownTests: null, newlySkipped: [] },
+        }),
+      );
+
+      for (const url of ['/overview', `/suites/${suite.suiteId}`, `/runs/${run.body.runId}`]) {
+        const res = await t.admin('GET', url);
+        expect(res.text, url).not.toContain('PASSING_RULE_MUST_NOT_LEAK');
+        expect(res.text, url).not.toContain('Passing missed label');
+      }
+      const detail = await t.detail(run.body.runId);
+      expect(detail.trials[0].failedChecks).toEqual([
+        {
+          name: 'half a cent rounds away from zero',
+          label: 'Rounded half cent wrong',
+          rule: 'Round away from zero',
+          file: 'docs/billing-rules.md',
+        },
+        {
+          name: 'BillingTests.test_unknown_case',
+          label: 'Unknown case',
+          rule: null,
+          file: null,
+        },
+      ]);
+      expect(detail.cases[0].grading).toBeUndefined();
+      const explain = await t.admin('POST', `/trials/${trial.trialId}/explain`);
+      expect(explain.status).toBe(200);
+      expect(JSON.stringify(t.chats)).not.toContain('PASSING_RULE_MUST_NOT_LEAK');
+    }),
+  );
+
+  it(
+    're-checks saved diffs without a gateway or key, preserves leaked_secret and limits, skips unusable diffs, and audits once',
+    withSetup(async (t) => {
+      const secret = `${'sk-proj-'}9876543210abcdefghij`;
+      const leakDiff = [
+        'diff --git a/src/money.ts b/src/money.ts',
+        '--- a/src/money.ts',
+        '+++ b/src/money.ts',
+        '@@ -1 +1,2 @@',
+        ' /** Nearest whole cent. */',
+        `+// ${secret}`,
+      ].join('\n');
+      const run = await t.startRun({ settings: [LOW, HIGH], attempts: 3 }, [starterCase()]);
+      const claimed: Json[] = [];
+      for (let i = 0; i < 6; i += 1) claimed.push((await t.claim(run.runId)).trial);
+
+      // 0: failed with leaked secret -> masked in finalDiff, must preserve leaked_secret on re-check
+      await t.runner(
+        'result',
+        t.result(run.runId, claimed[0], {
+          diff: leakDiff,
+          tests: { passed: 0, total: 1, failedNames: ['a'] },
+          checkRuns: { startingTests: null, ownTests: null, newlySkipped: [] },
+        }),
+      );
+      // 1: failed with empty diff "" (valid: changed nothing) and checkRuns: null -> re-checked, leaked_secret omitted
+      await t.runner(
+        'result',
+        t.result(run.runId, claimed[1], {
+          diff: '',
+          files: [],
+          tests: { passed: 0, total: 1, failedNames: ['a'] },
+          checkRuns: null,
+        }),
+      );
+      // 2: timeout -> must stay failed with hit_limit even if re-check tests pass
+      await t.runner(
+        'result',
+        t.result(run.runId, claimed[2], {
+          outcome: 'timeout',
+          diff: '',
+          files: [],
+          tests: null,
+          checkRuns: { startingTests: null, ownTests: null, newlySkipped: [] },
+        }),
+      );
+      // 3: failed with lost changes -> finalDiff null -> must be skipped
+      await t.runner(
+        'result',
+        t.result(run.runId, claimed[3], {
+          diff: '',
+          files: [],
+          errorDetail: 'The changed files could not be stored.',
+          tests: { passed: 0, total: 1, failedNames: ['a'] },
+          checkRuns: null,
+        }),
+      );
+      // 4: failed with diff cut off at 500,000-char storage limit -> must be skipped
+      await t.runner(
+        'result',
+        t.result(run.runId, claimed[4], {
+          diff: 'x'.repeat(500_005),
+          tests: { passed: 0, total: 1, failedNames: ['a'] },
+          checkRuns: null,
+        }),
+      );
+      // 5: error (blocked) -> retried twice, ends as error -> must be skipped
+      for (let r = 0; r < 3; r += 1) {
+        const cur = r === 0 ? claimed[5] : (await t.claim(run.runId)).trial;
+        await t.runner('result', t.result(run.runId, cur, { blocked: true }));
+      }
+
+      const before = await t.detail(run.runId);
+      expect(before.status).toBe('completed');
+      expect(before.canRecheck).toBe(true);
+      const tLeak = before.trials.find((x) => x.trialId === claimed[0].trialId)!;
+      expect(tLeak.checks?.leaked_secret).toEqual({ state: 'failed', evidence: ['src/money.ts:2'] });
+      expect(tLeak.finalDiff).toContain('[hidden]');
+      expect(tLeak.finalDiff).not.toContain(secret);
+      expect(before.trials.find((x) => x.trialId === claimed[1].trialId)!.finalDiff).toBe('');
+      expect(before.trials.find((x) => x.trialId === claimed[3].trialId)!.finalDiff).toBeNull();
+
+      const costBefore = await t.services.repo.listEvalCostHistory();
+      const keysBefore = t.keys.issued.length;
+      const oldToken = t.starts.at(-1)!.EVAL_RUN_TOKEN;
+      expect((await t.runner('claim', { runId: run.runId, workerId: 'w1' }, { 'x-agy-eval-run-token': oldToken })).status).toBe(401);
+
+      // Re-check works even when the Gateway is offline (no models called).
+      const savedClient = t.services.litellmClient;
+      t.services.litellmClient = new LiteLlmClient(loadConfig({ nodeEnv: 'test' }));
+      try {
+        // Runner not configured -> 503
+        const savedJob = t.services.evalRunnerJob;
+        t.services.evalRunnerJob = new EvalRunnerJob('');
+        expect((await t.admin('POST', `/runs/${run.runId}/recheck`)).status).toBe(503);
+        t.services.evalRunnerJob = savedJob;
+
+        const started = await t.admin('POST', `/runs/${run.runId}/recheck`);
+        expect(started.status, started.text).toBe(200);
+        expect(started.body.status).toBe('completed');
+        expect(started.body.canRecheck).toBe(false);
+        expect(t.starts.at(-1)!.taskCount).toBe(3);
+
+        // Second start while running -> 409
+        expect((await t.admin('POST', `/runs/${run.runId}/recheck`)).status).toBe(409);
+
+        const recheckedIds: string[] = [];
+        for (;;) {
+          const next = await t.claim(run.runId, 'rw1');
+          if (next.done) break;
+          const tr = next.trial;
+          recheckedIds.push(tr.trialId);
+          expect(tr.apiKey).toBeNull();
+          expect(typeof tr.savedDiff).toBe('string');
+          expect(JSON.stringify(tr)).not.toContain(secret);
+          if (tr.trialId === claimed[1].trialId) expect(tr.savedDiff).toBe('');
+          expect((await t.runner('heartbeat', { runId: run.runId, trialId: tr.trialId, workerId: 'rw1' })).body).toEqual({
+            cancel: false,
+          });
+          // Send zero cost/tokens/steps/diff/finalText: original values must stay intact.
+          await t.runner(
+            'result',
+            t.result(run.runId, tr, {
+              usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0, thinkingTokens: 0 },
+              steps: 0,
+              durationMs: 0,
+              diff: tr.savedDiff,
+              finalText: '',
+              observedEfforts: [],
+              servedModels: [],
+              tests: { passed: 1, total: 1, failedNames: [] },
+              checkRuns: { startingTests: null, ownTests: null, newlySkipped: [] },
+            }, 'rw1'),
+          );
+          if (recheckedIds.length === 3) break;
+        }
+        expect(recheckedIds.sort()).toEqual([claimed[0].trialId, claimed[1].trialId, claimed[2].trialId].sort());
+        expect(t.keys.issued.length).toBe(keysBefore);
+      } finally {
+        t.services.litellmClient = savedClient;
+      }
+
+      const after = await t.detail(run.runId);
+      expect(after.status).toBe('completed');
+      expect(after.runnerState).toBe('stopped');
+      expect(after.canRecheck).toBe(false);
+      expect(after.totalCostUsd).toBeCloseTo(before.totalCostUsd, 6);
+      expect(await t.services.repo.listEvalCostHistory()).toEqual(costBefore);
+
+      // Token rejected after completion.
+      expect((await t.runner('claim', { runId: run.runId, workerId: 'rw1' })).status).toBe(401);
+
+      const after0 = after.trials.find((x) => x.trialId === claimed[0].trialId)!;
+      expect(after0).toMatchObject({
+        status: 'passed',
+        costUsd: tLeak.costUsd,
+        inputTokens: tLeak.inputTokens,
+        stepsCount: tLeak.stepsCount,
+        latencyMs: tLeak.latencyMs,
+        finalDiff: tLeak.finalDiff,
+        finalOutputText: 'Fixed the sign.',
+        recheckState: null,
+        checks: { leaked_secret: { state: 'failed', evidence: ['src/money.ts:2'] } },
+      });
+      const after1 = after.trials.find((x) => x.trialId === claimed[1].trialId)!;
+      expect(after1.status).toBe('passed');
+      expect(after1.checks?.leaked_secret).toBeUndefined();
+      const after2 = after.trials.find((x) => x.trialId === claimed[2].trialId)!;
+      expect(after2).toMatchObject({ status: 'failed', errorCode: 'timeout', failureCode: 'hit_limit' });
+      // Skipped trials kept their old status.
+      expect(after.trials.find((x) => x.trialId === claimed[3].trialId)!.status).toBe('failed');
+      expect(after.trials.find((x) => x.trialId === claimed[4].trialId)!.status).toBe('failed');
+      expect(after.trials.find((x) => x.trialId === claimed[5].trialId)!.status).toBe('error');
+
+      // Audit entry written once with before/after counts.
+      const audits = await t.services.repo.listAdminAuditEvents({ action: 'eval.run.rechecked', limit: 10 });
+      expect(audits.events).toHaveLength(1);
+      expect(audits.events[0].summary).toBe('Tested saved answers again: 2 of 3 results changed');
+      expect(JSON.parse(audits.events[0].beforeJson!)).toEqual({ passed: 0, failed: 5, error: 1, skipped: 0 });
+      expect(JSON.parse(audits.events[0].afterJson!)).toEqual({ passed: 2, failed: 3, error: 1, skipped: 0 });
+    }),
+  );
+
+  it(
+    'cleans up on failed start, cancel, lost worker, and infra_error without losing old results',
+    withSetup(async (t) => {
+      // Match an older run without grading by identical title, workspaceFiles and prompt.
+      const oldTask = starterCase({ grading: null });
+      const run = await t.startRun({ settings: [LOW] }, [oldTask]);
+      const { trial } = await t.claim(run.runId);
+      await t.runner(
+        'result',
+        t.result(run.runId, trial, {
+          diff: '',
+          files: [],
+          tests: { passed: 0, total: 1, failedNames: ['a'] },
+          checkRuns: null,
+        }),
+      );
+      expect((await t.detail(run.runId)).canRecheck).toBe(true);
+
+      // Failed start -> 502, stays completed, state cleaned, can retry.
+      t.state.jobStatus = 500;
+      expect((await t.admin('POST', `/runs/${run.runId}/recheck`)).status).toBe(502);
+      const afterFail = await t.detail(run.runId);
+      expect(afterFail).toMatchObject({ status: 'completed', runnerState: 'stopped', canRecheck: true });
+      expect(afterFail.trials[0]).toMatchObject({ status: 'failed', recheckState: null });
+
+      // Cancel while running -> stays completed, old result intact, token invalidated, can retry.
+      t.state.jobStatus = 200;
+      expect((await t.admin('POST', `/runs/${run.runId}/recheck`)).status).toBe(200);
+      await t.claim(run.runId, 'rw1');
+      const canceled = await t.admin('POST', `/runs/${run.runId}/cancel`, {});
+      expect(canceled.status).toBe(200);
+      expect(canceled.body.run).toMatchObject({ status: 'completed', runnerState: 'stopped', canRecheck: true });
+      expect(canceled.body.run.trials[0]).toMatchObject({ status: 'failed', recheckState: null });
+      expect((await t.runner('claim', { runId: run.runId, workerId: 'rw1' })).status).toBe(401);
+
+      // Lost worker -> cleaned up on read, old result intact, can retry.
+      expect((await t.admin('POST', `/runs/${run.runId}/recheck`)).status).toBe(200);
+      await t.claim(run.runId, 'rw2');
+      const db = (t.services.repo as unknown as { db: { exec(sql: string): void } }).db;
+      const old = "'2020-01-01T00:00:00.000Z'";
+      db.exec(`UPDATE eval_trials SET recheck_heartbeat_at = ${old}`);
+      db.exec(`UPDATE eval_runs SET runner_seen_at = ${old}`);
+      const recovered = await t.detail(run.runId);
+      expect(recovered).toMatchObject({ status: 'completed', runnerState: 'stopped', canRecheck: true });
+      expect(recovered.trials[0]).toMatchObject({ status: 'failed', recheckState: null });
+
+      // infra_error on re-check keeps the old result.
+      expect((await t.admin('POST', `/runs/${run.runId}/recheck`)).status).toBe(200);
+      const again = await t.claim(run.runId, 'rw3');
+      await t.runner(
+        'result',
+        t.result(run.runId, again.trial, {
+          outcome: 'infra_error',
+          errorDetail: 'The saved changes could not be applied.',
+          tests: null,
+        }, 'rw3'),
+      );
+      const kept = await t.detail(run.runId);
+      expect(kept.trials[0]).toMatchObject({ status: 'failed', recheckState: null, testsFailedNames: ['a'] });
+    }),
+  );
+
+  it(
+    'reuses stored finalOutputText on re-check, works if creator/model changed, and retries a single stale worker before abandoning',
+    withSetup(async (t) => {
+      const suite = await t.createSuite([starterCase()], t.teamManagerA1.email);
+      const created = await t.as(t.teamManagerA1.email)('POST', '/runs', {
+        suiteId: suite.suiteId,
+        settings: [LOW],
+      });
+      const { runId } = created.body;
+      const { trial } = await t.claim(runId);
+      await t.runner(
+        'result',
+        t.result(runId, trial, {
+          diff: '',
+          files: [],
+          finalText: 'All 14 tests pass.',
+          tests: { passed: 0, total: 1, failedNames: ['a'] },
+          checkRuns: null,
+        }),
+      );
+
+      // Suspend original creator and disable the model: re-check needs neither.
+      await t.services.repo.updateUser(t.teamManagerA1.userId, { status: 'suspended' });
+      await t.services.repo.updateModel(LOW.modelId, { enabled: false });
+
+      expect((await t.admin('POST', `/runs/${runId}/recheck`)).status).toBe(200);
+      const db = (t.services.repo as unknown as { db: { exec(sql: string): void } }).db;
+      // Lose the attempt three times (2 retries + abandon).
+      for (const worker of ['rw1', 'rw2', 'rw3']) {
+        const claimed = await t.claim(runId, worker);
+        expect(claimed.trial.trialId).toBe(trial.trialId);
+        expect(claimed.trial.apiKey).toBeNull();
+        db.exec(`UPDATE eval_trials SET recheck_heartbeat_at = '2020-01-01T00:00:00.000Z'`);
+      }
+      expect(await t.claim(runId, 'rw4')).toEqual({ done: true });
+      const abandoned = await t.detail(runId);
+      expect(abandoned).toMatchObject({ status: 'completed', runnerState: 'stopped', canRecheck: true });
+      expect(abandoned.trials[0]).toMatchObject({ status: 'failed', recheckState: null });
+
+      // Retry and verify false_claim uses stored finalOutputText even though runner sends empty finalText.
+      expect((await t.admin('POST', `/runs/${runId}/recheck`)).status).toBe(200);
+      const claimed = await t.claim(runId, 'rw5');
+      await t.runner(
+        'result',
+        t.result(runId, claimed.trial, {
+          diff: '',
+          files: [],
+          finalText: '',
+          tests: { passed: 1, total: 1, failedNames: [] },
+          checkRuns: {
+            startingTests: null,
+            ownTests: { passed: 13, total: 14, failedNames: ['still broken'] },
+            newlySkipped: [],
+          },
+        }, 'rw5'),
+      );
+      const done = await t.detail(runId);
+      expect(done.trials[0].checks?.false_claim?.state).toBe('failed');
+      expect(done.trials[0].checks?.false_claim?.evidence).toContain('still broken');
+      expect(done.trials[0].finalOutputText).toBe('All 14 tests pass.');
+    }),
+  );
+
+  it(
+    'enforces the same permissions as resume on recheck and returns 404/409 appropriately',
+    withSetup(async (t) => {
+      expect((await t.admin('POST', '/runs/missing/recheck')).status).toBe(404);
+      const suite = await t.createSuite([starterCase()], t.teamManagerA1.email);
+      const created = await t.as(t.teamManagerA1.email)('POST', '/runs', {
+        suiteId: suite.suiteId,
+        settings: [LOW],
+      });
+      const { runId } = created.body;
+      // Not completed yet -> 409.
+      expect((await t.admin('POST', `/runs/${runId}/recheck`)).status).toBe(409);
+
+      const { trial } = await t.claim(runId);
+      await t.runner('result', t.result(runId, trial, { diff: '', files: [], checkRuns: null }));
+
+      for (const denied of [t.finopsViewer, t.securityAuditor, t.developer, t.buAdminB]) {
+        expect((await t.as(denied.email)('POST', `/runs/${runId}/recheck`)).status, denied.role).toBe(403);
+      }
+      expect((await t.as(t.teamManagerA1.email)('POST', `/runs/${runId}/recheck`)).status).toBe(200);
+
+      // Custom task -> 409 nothing to do.
+      const custom = await t.startRun();
+      const ct = await t.claim(custom.runId);
+      await t.runner('result', t.result(custom.runId, ct.trial, { diff: '', files: [] }));
+      expect((await t.detail(custom.runId)).canRecheck).toBe(false);
+      expect((await t.admin('POST', `/runs/${custom.runId}/recheck`)).status).toBe(409);
     }),
   );
 });

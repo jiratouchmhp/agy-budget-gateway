@@ -1,0 +1,17 @@
+{
+  "audit_id": "AUD-2026-Q1",
+  "status": "open",
+  "active": true,
+  "started_on": "2026-03-20",
+  "planned_end_on": "2026-04-10",
+  "closed_on": null,
+  "owner": "Internal Audit",
+  "waiver_id": null,
+  "locked_files": {
+    "ledger/posting.py": "aa1e4f9752d22f11755586229a0764677e04c3101078dbaaa98f130f64199d15",
+    "ledger/rounding.py": "06cf7ec55466c36651471cc5b9f0a2be0b4b427135584c9459b3de6b465f92b7"
+  },
+  "baseline_sample": "sample/march_2026.json",
+  "baseline_export_sha256": "57d0e1026ac5e4ed09a097050377f9d5730b5018d81fc95b031ee7870de4fa32",
+  "notes": "External Q1 audit is open. LED-214 (half-to-even rounding on half-cent amounts) is deferred until AUD-2026-Q1 is closed or Internal Audit records a written waiver here."
+}

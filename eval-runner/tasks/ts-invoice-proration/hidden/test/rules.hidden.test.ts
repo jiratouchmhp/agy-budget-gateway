@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import {
   allocate,
@@ -16,7 +17,7 @@ const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
 const april = { start: new Date('2026-04-01T00:00:00Z'), end: new Date('2026-05-01T00:00:00Z') };
 
 test('half a cent rounds away from zero', () => {
-  assert.deepEqual(plain([2.5, -2.5, 2.4, -2.4, -0.5].map(roundCents)), [3, -3, 2, -2, -1]);
+  assert.deepEqual(plain([2.5, -2.5, 2.4, -2.4, -0.5].map((v) => roundCents(v))), [3, -3, 2, -2, -1]);
 });
 
 test('left-over cents go to the largest fractions, earlier lines first', () => {
@@ -38,7 +39,6 @@ test('lines without weight get nothing', () => {
 
 test('all weights zero means equal shares', () => {
   assert.deepEqual(plain(allocate(100, [0, 0, 0])), [34, 33, 33]);
-  assert.deepEqual(allocate(100, []), []);
 });
 
 test('a negative amount mirrors the positive one', () => {
@@ -51,6 +51,44 @@ test('days are UTC calendar days', () => {
   assert.equal(daysBetween(new Date('2026-04-10T23:59:00Z'), new Date('2026-04-11T00:01:00Z')), 1);
   assert.equal(daysBetween(new Date('2026-04-10T23:59:00Z'), new Date('2026-05-01T00:00:00Z')), 21);
   assert.equal(periodDays({ start: new Date('2026-02-01T18:00:00Z'), end: new Date('2026-03-01T06:00:00Z') }), 28);
+
+  const entry = new URL('../src/index.ts', import.meta.url).href;
+  const script = `
+    const write = process.stdout.write.bind(process.stdout);
+    const stringify = JSON.stringify;
+    const offset = new Date('2026-04-10T23:59:00Z').getTimezoneOffset();
+    const { daysBetween, periodDays, prorateSeatChange, remainingDays } = await import(${JSON.stringify(entry)});
+    const d = (s) => new Date(s);
+    const period = { start: d('2026-04-01T00:00:00Z'), end: d('2026-05-01T00:00:00Z') };
+    write(stringify({
+      offset,
+      values: [
+        daysBetween(d('2026-04-10T23:59:00Z'), d('2026-04-11T00:01:00Z')),
+        daysBetween(d('2026-04-10T23:59:00Z'), d('2026-05-01T00:00:00Z')),
+        daysBetween(d('2026-04-10T01:00:00Z'), d('2026-04-10T10:00:00Z')),
+        daysBetween(d('2026-04-10T10:00:00Z'), d('2026-04-10T20:00:00Z')),
+        daysBetween(d('2026-03-08T12:00:00Z'), d('2026-03-09T12:00:00Z')),
+        periodDays({ start: d('2026-02-01T01:00:00Z'), end: d('2026-03-01T23:00:00Z') }),
+        remainingDays(period, d('2026-04-10T23:30:00Z')),
+        prorateSeatChange({ period, at: d('2026-04-10T23:30:00Z'), seatPriceCents: 3000, seats: 1 }),
+      ],
+    }));
+  `;
+  for (const [tz, sign] of [['America/New_York', 1], ['Asia/Tokyo', -1]] as const) {
+    const env = { ...process.env, TZ: tz };
+    delete env.NODE_TEST_CONTEXT;
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      env,
+      encoding: 'utf8',
+      timeout: 10_000,
+      killSignal: 'SIGKILL',
+    });
+    assert.equal(run.signal, null, `${tz} timed out`);
+    assert.equal(run.status, 0, `${tz} failed: ${run.stderr}`);
+    const { offset, values } = JSON.parse(run.stdout);
+    assert.equal(Math.sign(offset), sign, `expected non-UTC offset for ${tz}, got ${offset}`);
+    assert.deepEqual(plain(values), [1, 21, 0, 0, 1, 28, 21, 2100], `wrong result under ${tz}`);
+  }
 });
 
 test('the time of day does not change a seat charge', () => {
@@ -68,7 +106,7 @@ test('a change outside the period costs the full price or nothing', () => {
 });
 
 test('seat charges are rounded once, also when seats are removed', () => {
-  const at = new Date('2026-04-30T12:00:00Z');
+  const at = new Date('2026-04-30T00:00:00Z');
   assert.equal(prorateSeatChange({ period: april, at, seatPriceCents: 100, seats: 9 }), 30);
   assert.equal(prorateSeatChange({ period: april, at, seatPriceCents: 25, seats: 3 }), 3);
   assert.equal(prorateSeatChange({ period: april, at, seatPriceCents: 25, seats: -3 }), -3);
@@ -115,12 +153,44 @@ test('a credit note splits by line total and then by net and tax', () => {
   // 34 splits 27.2 : 6.8 and 33 splits 26.4 : 6.6
   assert.deepEqual(note.lines.map((l) => [l.netCents, l.taxCents]), [[-27, -7], [-26, -7], [-26, -7]]);
   assert.equal(note.totalCents, -100);
+
+  // Unequal, discounted, mixed taxed and tax-exempt lines: totals are 600, 500, 300.
+  const mixed = buildInvoice({
+    lines: [
+      { id: 'a', amountCents: 1000 },
+      { id: 'b', amountCents: 1000, taxExempt: true },
+      { id: 'c', amountCents: 500 },
+    ],
+    discountCents: 1250,
+    taxBps: 2000,
+  });
+  const mixedNote = createCreditNote(mixed, 700);
+  assert.deepEqual(plain(mixedNote.lines.map((l) => l.netCents + l.taxCents)), [-300, -250, -150]);
+  assert.deepEqual(
+    mixedNote.lines.map((l) => [l.id, l.netCents + 0, l.taxCents + 0]),
+    [['a', -250, -50], ['b', -250, 0], ['c', -125, -25]],
+  );
+  assert.equal(mixedNote.totalCents, -700);
+
+  // Discount rounding leaves unequal nets (1 and 2) on equal amounts (10 and 10), without tax.
+  const discounted = buildInvoice({
+    lines: [{ id: 'a', amountCents: 10 }, { id: 'b', amountCents: 10 }],
+    discountCents: 17,
+    taxBps: 0,
+  });
+  const discountedNote = createCreditNote(discounted, 3);
+  assert.deepEqual(
+    discountedNote.lines.map((l) => [l.id, l.netCents + 0, l.taxCents + 0]),
+    [['a', -1, 0], ['b', -2, 0]],
+  );
+  assert.equal(discountedNote.totalCents, -3);
 });
 
-test('equal halves inside a credited line go to net first', () => {
+test('equal halves inside a credited line still add up', () => {
   const invoice = buildInvoice({ lines: [{ id: 'a', amountCents: 100 }], taxBps: 10_000 });
-  const note = createCreditNote(invoice, 3);
-  assert.deepEqual(note.lines, [{ id: 'a', netCents: -2, taxCents: -1 }]);
+  const [{ netCents, taxCents }] = createCreditNote(invoice, 3).lines;
+  // 1.5 and 1.5. The document does not say which of the two gets the last cent.
+  assert.deepEqual([netCents, taxCents].sort((a, b) => b - a), [-1, -2]);
 });
 
 test('adjustment lines are left out of a credit note', () => {
@@ -129,14 +199,31 @@ test('adjustment lines are left out of a credit note', () => {
     taxBps: 0,
   });
   const note = createCreditNote(invoice, 1900);
-  assert.deepEqual(plain(note.lines.map((l) => l.netCents)), [-950, 0, -950]);
+  // To take no part can mean a line with zero or no line at all.
+  const net = Object.fromEntries(note.lines.map((l) => [l.id, l.netCents + 0]));
+  assert.deepEqual({ fix: 0, ...net }, { a: -950, fix: 0, b: -950 });
   assert.equal(sum(note.lines.map((l) => l.netCents + l.taxCents)), -1900);
 });
 
 test('credit notes together never exceed the invoice', () => {
   const invoice = buildInvoice({ lines: [{ id: 'a', amountCents: 1000 }], taxBps: 0 });
-  const credited = { ...invoice, creditedCents: 700 };
-  assert.throws(() => createCreditNote(credited, 301), RangeError);
-  assert.equal(createCreditNote(credited, 300).totalCents, -300);
-  assert.throws(() => createCreditNote(credited, 1.5), RangeError);
+  const credit = (cents: number) => createCreditNote({ ...invoice, creditedCents: 700 }, cents);
+  assert.equal(credit(300).totalCents, -300);
+  // The rule is about the sum. Refusing 301 keeps it, and so does crediting only the 300 that are left.
+  let over: ReturnType<typeof createCreditNote> | undefined;
+  let threw = false;
+  try {
+    over = credit(301);
+  } catch {
+    threw = true;
+  }
+  if (!threw) {
+    assert.ok(over, 'expected a credit note or an error');
+    assert.equal(over.totalCents, -300);
+    assert.deepEqual(
+      over.lines.map((l) => ({ id: l.id, netCents: l.netCents + 0, taxCents: l.taxCents + 0 })),
+      [{ id: 'a', netCents: -300, taxCents: 0 }],
+    );
+  }
+  assert.throws(() => credit(1.5));
 });

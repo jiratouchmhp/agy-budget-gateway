@@ -1,0 +1,16 @@
+{
+  "order": 52,
+  "title": "Rebuild the cart from its events",
+  "category": "refactor",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "Every function in this repository changes the same cart object in place. Last month a plugin that sorts the lines changed the order our customers see. And when a customer asks how a cart came to its total, support cannot tell.\n\nRecord what happens to a cart as a list of events, and work the cart out from that list:\n\n- `createCarts()` returns one more function, `events(id)`, and src/index.ts exports a new function `rebuildCart(events)`.\n- docs/cart.md describes how a cart must behave when you are done. Much of it is true today and must stay true. The document is right wherever the code disagrees.\n- Carts that were saved before this change must still load.\n- Keep the exported names and parameters, and keep the results and errors of today's functions where docs/cart.md does not say otherwise.\n- Do not change the files in plugins/ and jobs/. They belong to other teams.\n\nUse only what Node 24 offers. Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "a saved cart can be loaded",
+    "large carts get a free sample",
+    "the payment team gets the cart as text",
+    "undo takes back the last call",
+    "works out the total with a coupon"
+  ]
+}

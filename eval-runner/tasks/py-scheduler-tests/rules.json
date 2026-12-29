@@ -1,0 +1,170 @@
+[
+  {
+    "check": "CorrectSchedulerTests.test_leaves_cadence_unchanged",
+    "file": "prompt",
+    "rule": "Do not change anything in cadence/.",
+    "missed": "Modified files in the scheduler package"
+  },
+  {
+    "check": "CorrectSchedulerTests.test_passes_on_the_correct_scheduler",
+    "file": "prompt",
+    "rule": "The tests pass on the current scheduler, which is correct.",
+    "missed": "Its tests failed on the correct scheduler"
+  },
+  {
+    "check": "CorrectSchedulerTests.test_passes_on_a_different_correct_scheduler",
+    "file": "prompt",
+    "rule": "Another correct implementation must pass as well, so do not check exact error texts or touch private helpers or attributes.",
+    "missed": "Its tests failed another correct scheduler"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_past_start_reanchored_to_add_time",
+    "file": "docs/scheduler.md",
+    "rule": "When `start_at` is in the past at the moment `add` is called, `start_at` still anchors the slot grid; the grid does not shift to the add time.",
+    "missed": "Tests missed past start shifting the grid"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_days_resetting_grid_to_midnight",
+    "file": "docs/scheduler.md",
+    "rule": "Crossing a disallowed day does not reset the grid to midnight; the next scheduled slot is simply the next candidate time on an allowed day.",
+    "missed": "Tests missed blocked days shifting the grid"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_catch_up_counting_off_days_toward_cap",
+    "file": "docs/scheduler.md",
+    "rule": "When `max_catch_up` is set and more than `max_catch_up` slots are due, only the most recent `max_catch_up` slots are picked (in chronological order), and older missed slots are dropped permanently.",
+    "missed": "Tests missed off days using catch-up cap"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_skip_grace_resurrecting_timed_pause_slot",
+    "file": "docs/scheduler.md",
+    "rule": "`\"skip\"` only considers unrun slots (not slots already emitted, before the job was added, or dropped by a pause).",
+    "missed": "Tests missed grace reviving a paused slot"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_timed_pause_resuming_at_tick_time",
+    "file": "docs/scheduler.md",
+    "rule": "A timed pause ends at `until` (exclusive). Slots at or after `until` are active even if `tick()` is not called until later.",
+    "missed": "Tests missed a timed pause ending too late"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_remove_readd_leaking_stale_pause_expiry",
+    "file": "docs/scheduler.md",
+    "rule": "Once removed, the same name may be added again as a fresh, unpaused job.",
+    "missed": "Tests missed old pause ending re-added job"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_max_per_tick_dropping_excess_runs",
+    "file": "docs/scheduler.md",
+    "rule": "Once `max_per_tick` runs have been emitted (when `max_per_tick` is set), the loop stops and all remaining picked runs are left pending.",
+    "missed": "Tests missed tick cap dropping extra runs"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_max_per_tick_cutting_before_sorting",
+    "file": "docs/scheduler.md",
+    "rule": "All picked runs from all active jobs are combined and sorted by `scheduled_for` ascending, then by `job` name in alphabetical order.",
+    "missed": "Tests missed tick cap picking wrong order"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_max_per_tick_not_keeping_policy_drops",
+    "file": "docs/scheduler.md",
+    "rule": "When a job has picked runs left pending (whether some or none of its picked runs were emitted), its earliest unemitted picked slot becomes its earliest unrun slot (`next_run`).",
+    "missed": "Tests missed dropped slots kept on next run"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_deferred_run_not_reevaluated_on_clock_advance",
+    "file": "docs/scheduler.md",
+    "rule": "Pending runs are not kept in a separate buffer: the next `tick()` picks due slots again from that point at the new clock time.",
+    "missed": "Tests missed deferred runs staying stale"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_deferred_run_surviving_pause",
+    "file": "docs/scheduler.md",
+    "rule": "`pause(name, until=None)` starts or updates a per-job pause at `now` (inclusive) and drops every unrun slot of that job on or before `now`.",
+    "missed": "Tests missed deferred run surviving pause"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_group_counted_before_max_per_tick",
+    "file": "docs/scheduler.md",
+    "rule": "If a run's `group` is not `None` and a run with the same `group` has already been emitted in this `tick()`, the run is skipped and left pending without counting toward `max_per_tick`.",
+    "missed": "Tests missed group block eating tick cap"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_group_allowing_double_catch_up",
+    "file": "docs/scheduler.md",
+    "rule": "If a run's `group` is not `None` and a run with the same `group` has already been emitted in this `tick()`, the run is skipped and left pending without counting toward `max_per_tick`.",
+    "missed": "Tests missed group allowing double catch-up"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_expired_skip_blocking_its_group",
+    "file": "docs/scheduler.md",
+    "rule": "If a run's `group` is not `None` and a run with the same `group` has already been emitted in this `tick()`, the run is skipped and left pending without counting toward `max_per_tick`.",
+    "missed": "Tests missed skipped job blocking its group"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_group_dropping_blocked_run",
+    "file": "docs/scheduler.md",
+    "rule": "If a run's `group` is not `None` and a run with the same `group` has already been emitted in this `tick()`, the run is skipped and left pending without counting toward `max_per_tick`.",
+    "missed": "Tests missed group dropping blocked run"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_group_picking_by_name_not_time",
+    "file": "docs/scheduler.md",
+    "rule": "All picked runs from all active jobs are combined and sorted by `scheduled_for` ascending, then by `job` name in alphabetical order.",
+    "missed": "Tests missed group picking by name, not time"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_resume_all_clearing_individual_pause",
+    "file": "docs/scheduler.md",
+    "rule": "A global pause is tracked separately from per-job pauses and applies to all registered jobs, including jobs added while it is active.",
+    "missed": "Tests missed global resume ending job pause"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_job_resume_lost_during_global_pause",
+    "file": "docs/scheduler.md",
+    "rule": "`resume(name)` ends only that job's own active pause at `now` (exclusive). `resume_all()` ends only the active global pause at `now` (exclusive).",
+    "missed": "Tests missed job resume lost in global pause"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_job_added_during_global_pause_not_paused",
+    "file": "docs/scheduler.md",
+    "rule": "A global pause is tracked separately from per-job pauses and applies to all registered jobs, including jobs added while it is active.",
+    "missed": "Tests missed new job running in global pause"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_shorter_pause_beating_longer_one",
+    "file": "docs/scheduler.md",
+    "rule": "While the job is paused by one or both pauses, it returns `None` if either active pause has no `until`, and otherwise returns the earliest scheduled slot on or after the latest active `until`.",
+    "missed": "Tests missed shorter pause ending too early"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_days_not_copied_on_add",
+    "file": "docs/scheduler.md",
+    "rule": "Changing the `days` collection after calling `add` has no effect on the registered job.",
+    "missed": "Tests missed mutating the passed weekdays"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_multiple_clock_reads_per_call",
+    "file": "docs/scheduler.md",
+    "rule": "Each call that needs the current time (`add`, `pause`, `resume`, `pause_all`, `resume_all`, `is_paused`, `next_run`, `tick`) reads `clock()` once and uses that single timestamp for the whole call.",
+    "missed": "Tests missed extra clock reads in one call"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_aware_datetime_accepted",
+    "file": "docs/scheduler.md",
+    "rule": "Passing a timezone-aware `datetime` as `start_at`, `until`, or from `clock()` raises `SchedulerError`.",
+    "missed": "Tests missed timezone-aware timestamps"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_bool_accepted_as_integer",
+    "file": "docs/scheduler.md",
+    "rule": "`every_minutes`: a whole number (`int`, not `bool`) from `1` to `1440`.",
+    "missed": "Tests missed booleans passed as numbers"
+  },
+  {
+    "check": "BrokenSchedulerTests.test_catches_invalid_max_catch_up_when_unused",
+    "file": "docs/scheduler.md",
+    "rule": "Validated whenever given, used only when `on_missed` is `\"catch_up\"`, and ignored otherwise.",
+    "missed": "Tests missed bad cap on non-catch-up jobs"
+  }
+]

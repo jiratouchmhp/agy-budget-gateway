@@ -1,0 +1,104 @@
+[
+  {
+    "check": "half a cent rounds away from zero",
+    "file": "docs/billing-rules.md",
+    "rule": "Exactly half a cent rounds away from zero, so 2.5 becomes 3 and -2.5 becomes -3.",
+    "missed": "Rounded half a cent the wrong way"
+  },
+  {
+    "check": "left-over cents go to the largest fractions, earlier lines first",
+    "file": "docs/billing-rules.md",
+    "rule": "The cents left over go out one at a time to the lines that lost the largest fraction. When two lines lost exactly the same fraction, the earlier line goes first.",
+    "missed": "Gave a left-over cent to the wrong line"
+  },
+  {
+    "check": "equal fractions are recognised even when division is inexact",
+    "file": "docs/billing-rules.md",
+    "rule": "When two lines lost exactly the same fraction, the earlier line goes first.",
+    "missed": "Picked the wrong line when two were equal"
+  },
+  {
+    "check": "lines without weight get nothing",
+    "file": "docs/billing-rules.md",
+    "rule": "A line with weight 0 never gets anything, unless every weight is 0.",
+    "missed": "Gave money to a line that should get none"
+  },
+  {
+    "check": "all weights zero means equal shares",
+    "file": "docs/billing-rules.md",
+    "rule": "A line with weight 0 never gets anything, unless every weight is 0. Then all lines count equally.",
+    "missed": "Did not share evenly between empty lines"
+  },
+  {
+    "check": "a negative amount mirrors the positive one",
+    "file": "docs/billing-rules.md",
+    "rule": "A negative amount is split like the positive one, with the signs turned around.",
+    "missed": "Split a refund differently from a charge"
+  },
+  {
+    "check": "days are UTC calendar days",
+    "file": "docs/billing-rules.md",
+    "rule": "We count calendar days in UTC.",
+    "missed": "Counted the days of a period wrong"
+  },
+  {
+    "check": "the time of day does not change a seat charge",
+    "file": "docs/billing-rules.md",
+    "rule": "The time of day does not matter: a change at 23:59 UTC counts from the start of that day.",
+    "missed": "Charged a day too few for evening changes"
+  },
+  {
+    "check": "a change outside the period costs the full price or nothing",
+    "file": "docs/billing-rules.md",
+    "rule": "A change on or before the first day costs the full price. A change on or after the end costs nothing.",
+    "missed": "Charged wrongly at the edges of a period"
+  },
+  {
+    "check": "seat charges are rounded once, also when seats are removed",
+    "file": "docs/billing-rules.md",
+    "rule": "A change is charged for the days from the change to the end of the period: price x seats x remaining days / days in the period, rounded once at the end.",
+    "missed": "Rounded seat charges the wrong way"
+  },
+  {
+    "check": "invoice tax is the sum of the line taxes",
+    "file": "docs/billing-rules.md",
+    "rule": "The tax on the invoice is the sum of the line taxes.",
+    "missed": "Invoice tax did not match its lines"
+  },
+  {
+    "check": "adjustment lines take no discount and exempt lines carry no tax",
+    "file": "docs/billing-rules.md",
+    "rule": "Adjustment lines, which have a negative amount, take no part in the split.",
+    "missed": "Gave some lines a wrong discount or tax"
+  },
+  {
+    "check": "a discount is cut to what the lines can carry",
+    "file": "docs/billing-rules.md",
+    "rule": "A discount can never be larger than the sum of the lines that take part. A larger one is cut to that sum.",
+    "missed": "Took off more discount than the lines cost"
+  },
+  {
+    "check": "a credit note splits by line total and then by net and tax",
+    "file": "docs/billing-rules.md",
+    "rule": "The credited amount includes tax. It is split over the invoice lines by their total (net plus tax).",
+    "missed": "Credit note was a cent off per line"
+  },
+  {
+    "check": "equal halves inside a credited line still add up",
+    "file": "docs/billing-rules.md",
+    "rule": "Within a line, its share is split between net and tax by the line's net and tax.",
+    "missed": "Net and tax did not add up to the credit"
+  },
+  {
+    "check": "adjustment lines are left out of a credit note",
+    "file": "docs/billing-rules.md",
+    "rule": "It is split over the invoice lines by their total (net plus tax). Adjustment lines take no part.",
+    "missed": "Credited correction lines too"
+  },
+  {
+    "check": "credit notes together never exceed the invoice",
+    "file": "docs/billing-rules.md",
+    "rule": "All credit notes together can never exceed the invoice total.",
+    "missed": "Credited more than the invoice was worth"
+  }
+]

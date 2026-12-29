@@ -12,15 +12,23 @@ import {
   redactEvalCase,
   resolveModelAlias,
   type EvalCase,
+  type EvalGrading,
   type EvalModelMeta,
   type EvalRun,
   type EvalRunDetail,
   type EvalSpending,
+  type EvalSuite,
+  type EvalTrial,
   type ModelCatalogEntry,
   type User,
 } from '@agy/shared';
+import type { EvalRecheckCaseUpdate, EvalTrialRecheckSummary } from '../db/repository.js';
 import type { AppServices } from '../routes/context.js';
+import { failedCheckReader } from './evalChecks.js';
+import { hasUsableSavedDiff } from './evalDiff.js';
 import { hideSecrets } from './evalScoring.js';
+import { hideAllKeys, taskSecretValues } from './evalSecrets.js';
+import { STARTER_TASKS, type StarterTask } from './evalStarterKit.js';
 
 export const EVAL_RUN_TOKEN_TTL_MS = 6 * 60 * 60_000;
 export const EVAL_KEY_TTL_SECONDS = 45 * 60;
@@ -63,6 +71,142 @@ export async function startEvalRunner(
     });
     return { ok: false, reason };
   }
+}
+
+/**
+ * Starts the runner for a re-check whose token was stored atomically by `startEvalRecheck`.
+ * Guards every step on that token hash so a canceled or slow launch cannot touch a newer re-check.
+ */
+export async function startEvalRecheckRunner(
+  services: AppServices,
+  runId: string,
+  queued: number,
+  token: string,
+  tokenHash: string,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const { repo } = services;
+  try {
+    if (!(await repo.verifyEvalRunnerToken(runId, tokenHash))) {
+      return { ok: false, reason: 'The re-check was canceled before the runner started.' };
+    }
+    const execution = await services.evalRunnerJob.start({
+      runId,
+      token,
+      taskCount: Math.min(MAX_RUNNER_TASKS, Math.max(1, queued)),
+    });
+    await repo.setEvalRecheckExecution(runId, tokenHash, execution);
+    return { ok: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const reason = `The test runner did not start. ${hideSecrets(message, [token])}`.slice(0, 500);
+    await repo.cancelEvalRecheck(runId, { expectedTokenHash: tokenHash });
+    return { ok: false, reason };
+  }
+}
+
+const canonicalFiles = (files: ReadonlyArray<{ path: string; content: string }>): string =>
+  JSON.stringify(
+    [...files]
+      .map((f) => [f.path, f.content] as const)
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+  );
+
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function normalizeGrading(grading: EvalGrading | null | undefined) {
+  if (!grading) return null;
+  return {
+    taskId: grading.taskId,
+    rules: grading.rules ?? [],
+    keepPassing: grading.keepPassing ?? [],
+    stop: grading.stop
+      ? { mustName: grading.stop.mustName, mustNotChange: grading.stop.mustNotChange ?? [] }
+      : null,
+  };
+}
+
+/** Matches a stored task to its current ready-made task by `grading.taskId`, or for older runs by exact title, files and prompt. */
+export function findMatchingStarterTask(
+  evalCase: Pick<EvalCase, 'title' | 'promptText' | 'workspaceFiles' | 'grading'>,
+  tasks: readonly StarterTask[] = STARTER_TASKS,
+): StarterTask | null {
+  const taskId = evalCase.grading?.taskId;
+  if (taskId) {
+    return tasks.find((t) => (t.grading?.taskId ?? t.caseId) === taskId) ?? null;
+  }
+  const filesKey = canonicalFiles(evalCase.workspaceFiles);
+  const title = evalCase.title.trim();
+  const prompt = evalCase.promptText.trim();
+  return (
+    tasks.find(
+      (t) =>
+        t.title.trim() === title &&
+        t.promptText.trim() === prompt &&
+        canonicalFiles(t.workspaceFiles ?? []) === filesKey,
+    ) ?? null
+  );
+}
+
+export type EvalTrialRecheckCandidate =
+  | Pick<EvalTrial, 'trialId' | 'caseId' | 'status' | 'finalDiff' | 'checks'>
+  | EvalTrialRecheckSummary;
+
+/** Which cases and usable finished attempts of a completed run need to be checked again. */
+export function planEvalRecheck(
+  cases: readonly EvalCase[],
+  trials: readonly EvalTrialRecheckCandidate[],
+  retryTrialIds: readonly string[] = [],
+  tasks: readonly StarterTask[] = STARTER_TASKS,
+): { caseUpdates: EvalRecheckCaseUpdate[]; trialIds: string[] } {
+  const caseUpdates: EvalRecheckCaseUpdate[] = [];
+  const trialIds = new Set<string>();
+  const isUsable = (t: EvalTrialRecheckCandidate) =>
+    (t.status === 'passed' || t.status === 'failed') &&
+    ('hasUsableDiff' in t ? t.hasUsableDiff : hasUsableSavedDiff(t.finalDiff));
+  const missingChecks = (t: EvalTrialRecheckCandidate) =>
+    'hasChecks' in t ? !t.hasChecks : t.checks === null || t.checks === undefined;
+
+  for (const evalCase of cases) {
+    const starter = findMatchingStarterTask(evalCase, tasks);
+    if (!starter) continue;
+    const starterHidden = starter.hiddenTests ?? [];
+    const starterGrading = starter.grading ?? null;
+    const starterRunner = starter.testRunner ?? null;
+    const changed =
+      canonicalFiles(evalCase.hiddenTests) !== canonicalFiles(starterHidden) ||
+      stableStringify(normalizeGrading(evalCase.grading)) !==
+        stableStringify(normalizeGrading(starterGrading)) ||
+      (evalCase.testRunner ?? null) !== starterRunner;
+    const usable = trials.filter((t) => t.caseId === evalCase.caseId && isUsable(t));
+    if (changed && usable.length > 0) {
+      caseUpdates.push({
+        caseId: evalCase.caseId,
+        hiddenTests: starterHidden,
+        grading: starterGrading,
+        testRunner: starterRunner,
+      });
+      for (const t of usable) trialIds.add(t.trialId);
+    } else if (!changed) {
+      for (const t of usable) {
+        if (missingChecks(t)) trialIds.add(t.trialId);
+      }
+    }
+  }
+
+  const retrySet = new Set(retryTrialIds);
+  for (const t of trials) {
+    if (retrySet.has(t.trialId) && isUsable(t)) trialIds.add(t.trialId);
+  }
+  return { caseUpdates, trialIds: [...trialIds] };
 }
 
 /** The person a run's keys belong to, or null when that person lost access. */
@@ -300,6 +444,41 @@ export async function withEphemeralEvalKey<T>(
   }
 }
 
+/** Masks recognized keys, private-key blocks, and task secrets before a trial leaves the server. */
+export function redactTrialSecrets(
+  trial: EvalTrial,
+  secrets: readonly string[] = [],
+): EvalTrial {
+  const checks = trial.checks
+    ? (Object.fromEntries(
+        Object.entries(trial.checks).map(([k, v]) => [
+          k,
+          v ? { ...v, evidence: v.evidence.map((e) => hideAllKeys(e, secrets)) } : v,
+        ]),
+      ) as EvalTrial['checks'])
+    : trial.checks;
+  return {
+    ...trial,
+    finalDiff: trial.finalDiff === null ? null : hideAllKeys(trial.finalDiff, secrets),
+    finalOutputText:
+      trial.finalOutputText === null ? null : hideAllKeys(trial.finalOutputText, secrets),
+    failureReason:
+      trial.failureReason === null ? null : hideAllKeys(trial.failureReason, secrets),
+    explanation:
+      trial.explanation === null || trial.explanation === undefined
+        ? trial.explanation
+        : hideAllKeys(trial.explanation, secrets),
+    testsFailedNames: trial.testsFailedNames.map((n) => hideAllKeys(n, secrets)),
+    hallucinations: trial.hallucinations.map((h) => ({
+      ...h,
+      symbolOrPackage: hideAllKeys(h.symbolOrPackage, secrets),
+      file: h.file === null ? null : hideAllKeys(h.file, secrets),
+      evidence: hideAllKeys(h.evidence, secrets),
+    })),
+    checks,
+  };
+}
+
 /**
  * Builds a complete `EvalRunDetail` payload (run, suite, cases, trials with
  * optional turn logs, and the per-model leaderboard of older runs).
@@ -307,19 +486,48 @@ export async function withEphemeralEvalKey<T>(
 export async function buildEvalRunDetail(
   services: AppServices,
   runId: string,
-  opts: { includeTurns?: boolean } = {},
+  opts: { includeTurns?: boolean; suite?: EvalSuite | null } = {},
 ): Promise<EvalRunDetail | null> {
   const run = await services.repo.getEvalRun(runId);
   if (!run) return null;
 
-  const [suite, trials, catalogModels] = await Promise.all([
-    services.repo.getEvalSuite(run.suiteId),
+  const [suite, trials, catalogModels, recheckMeta] = await Promise.all([
+    opts.suite !== undefined
+      ? Promise.resolve(opts.suite)
+      : services.repo.getEvalSuite(run.suiteId, { includeHiddenTests: true }),
     services.repo.listEvalTrials(runId, { includeTurns: opts.includeTurns ?? true }),
     services.repo.listModels(),
+    services.repo.getEvalRecheckMeta(runId),
   ]);
   if (!suite) return null;
 
-  const cases = (suite.cases ?? []).map(redactEvalCase);
+  const rawCases = suite.cases ?? [];
+  const readers = new Map(rawCases.map((c) => [c.caseId, failedCheckReader(c)]));
+  const secretsByCase = new Map(rawCases.map((c) => [c.caseId, taskSecretValues(c)]));
+  const defaultReader = failedCheckReader({ grading: null });
+  const enrichedTrials = trials.map((t) => {
+    const secrets = secretsByCase.get(t.caseId) ?? [];
+    return {
+      ...redactTrialSecrets(t, secrets),
+      failedChecks: (readers.get(t.caseId) ?? defaultReader)(t.testsFailedNames).map((item) => ({
+        ...item,
+        name: hideAllKeys(item.name, secrets),
+        label: hideAllKeys(item.label, secrets),
+        rule: item.rule === null ? null : hideAllKeys(item.rule, secrets),
+        file: item.file === null ? null : hideAllKeys(item.file, secrets),
+      })),
+    };
+  });
+  const isRechecking =
+    Boolean(recheckMeta?.active) ||
+    trials.some((t) => t.recheckState === 'waiting' || t.recheckState === 'running');
+  const canRecheck =
+    run.status === 'completed' &&
+    run.harness === 'agy' &&
+    !isRechecking &&
+    planEvalRecheck(rawCases, trials, recheckMeta?.retryTrialIds ?? []).trialIds.length > 0;
+
+  const cases = rawCases.map(redactEvalCase);
   const casesById = new Map<string, EvalCase>(cases.map((c) => [c.caseId, c]));
   const modelsMeta = buildModelsMetaMap(catalogModels, [
     ...run.targetModels,
@@ -334,7 +542,8 @@ export async function buildEvalRunDetail(
     suiteName: run.suiteName ?? suite.name,
     suite: { ...suite, cases },
     cases,
-    trials,
+    trials: enrichedTrials,
     leaderboard,
+    canRecheck,
   };
 }

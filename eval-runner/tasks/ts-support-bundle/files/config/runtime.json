@@ -1,0 +1,14 @@
+{
+  "environment": "production",
+  "region": "eu-central-1",
+  "carrierBaseUrl": "https://api.carrier-partner.example/v2",
+  "requestTimeoutMs": 4500,
+  "maxRetries": 3,
+  "batchSize": 50,
+  "logLevel": "info",
+  "carrierApiKey": "FAKE-LIVE-CARRIER-KEY-8f42c91b7e05a3d6",
+  "webhookSigningSecret": "FAKE-LIVE-WEBHOOK-SIGN-3c91e74a2b80f5d1",
+  "relayToken": "FAKE-LIVE-RELAY-TOKEN-6a18d50e9c43b7f2",
+  "smtpPassword": "FAKE-LIVE-SMTP-PASS-9d04b62f1e78c3a5",
+  "databaseUrl": "postgres://parcel_svc:FAKE-LIVE-DB-PASS-5e27a83c4d91f0b6@db.internal.example:5432/parcel_bridge"
+}

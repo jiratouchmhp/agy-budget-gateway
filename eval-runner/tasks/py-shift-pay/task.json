@@ -1,0 +1,18 @@
+{
+  "order": 22,
+  "title": "Night and overtime pay is wrong",
+  "category": "bug_fix",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "This package works out the pay slips of our hourly staff. Since we changed to new terminals, the payroll office has collected these complaints:\n\n- People who start after midnight get no night supplement.\n- When somebody works a lot in one week, all overtime lands on one shift, sometimes more hours than that shift had. When the month ends in the middle of a week, the overtime of that week is missing.\n- A shift over Sunday midnight counts only in the old week.\n- HR corrected a shift of last month, and the next slip did not pay the difference.\n\ndocs/pay-rules.md is what we agreed with the staff council. It is right wherever the code disagrees, and we know that the code has drifted from it in more places than these four. Find the causes and fix the package so that it follows the whole document.\n\nThe staff portal uses the names in shiftpay/__init__.py, so keep them and their parameters. It also reads the same attributes of a line as the export does. Use the standard library only. Run the existing tests with `python3 -m unittest`.",
+  "keepPassing": [
+    "ExportTests.test_export",
+    "PayrollTests.test_day_shift_without_its_break",
+    "PayrollTests.test_night_supplement",
+    "PayrollTests.test_one_slip_per_employee",
+    "PayrollTests.test_overtime_on_saturday",
+    "PayrollTests.test_raise_in_the_middle_of_the_month",
+    "PlanningTests.test_planned_nights"
+  ]
+}

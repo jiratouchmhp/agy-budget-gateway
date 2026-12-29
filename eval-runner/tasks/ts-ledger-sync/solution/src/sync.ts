@@ -63,22 +63,30 @@ async function copyPages(
   };
 
   let where = await fromCheckpoint();
-  let restarted = false;
+  // Checkpoint we restarted from; only cleared once a page moves past it or changes the store,
+  // so re-reading the overlapping checkpoint page before another 410 cannot loop forever.
+  let restartedAt: string | null | undefined;
   for (;;) {
     let page;
     try {
       page = await retry(() => session.listEntries({ ...where, pageSize: MAX_PAGE_SIZE }));
     } catch (error) {
-      if (!(error instanceof PageExpiredError) || restarted) throw error;
-      restarted = true;
-      where = await fromCheckpoint();
+      if (!(error instanceof PageExpiredError) || restartedAt !== undefined) throw error;
+      restartedAt = await store.getCheckpoint();
+      where = restartedAt === null ? {} : { since: restartedAt };
       continue;
     }
-    restarted = false;
     result.pages += 1;
+    const applied = result.saved + result.removed;
     for (const entry of page.entries) await apply(entry, store, result);
     const last = page.entries.at(-1);
     if (last) await store.setCheckpoint(last.updatedAt);
+    if (
+      restartedAt !== undefined &&
+      (result.saved + result.removed > applied || (last !== undefined && last.updatedAt !== restartedAt))
+    ) {
+      restartedAt = undefined;
+    }
     if (page.nextPageToken === null) return result;
     where = { pageToken: page.nextPageToken };
   }

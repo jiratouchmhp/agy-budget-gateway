@@ -11,5 +11,6 @@
     "half a period costs half the price",
     "invoice with one line",
     "splits evenly when it can"
-  ]
+  ],
+  "set": "quick"
 }

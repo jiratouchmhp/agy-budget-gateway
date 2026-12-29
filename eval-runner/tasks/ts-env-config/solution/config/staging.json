@@ -1,0 +1,15 @@
+{
+  "http": {
+    "publicUrl": "https://staging.example.com"
+  },
+  "database": {
+    "host": "db.staging.internal"
+  },
+  "alerts": {
+    "//": "Nobody is paged for staging.",
+    "pager": ""
+  },
+  "reports": {
+    "recipients": ["staging-reports@example.com"]
+  }
+}

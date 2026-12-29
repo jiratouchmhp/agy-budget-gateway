@@ -88,6 +88,23 @@ export function clip(text, max) {
 
 const bodyBytes = (body) => Buffer.byteLength(JSON.stringify(body));
 
+const fitOutcome = (outcome) =>
+  outcome
+    ? {
+        ...outcome,
+        failedNames: (outcome.failedNames ?? []).map((n) => String(n).slice(0, 300)).slice(0, 500),
+      }
+    : null;
+
+const fitCheckRuns = (runs) =>
+  runs
+    ? {
+        startingTests: fitOutcome(runs.startingTests),
+        ownTests: fitOutcome(runs.ownTests),
+        newlySkipped: (runs.newlySkipped ?? []).map((n) => String(n).slice(0, 300)).slice(0, 100),
+      }
+    : null;
+
 /** Cuts a result down until the relay accepts it. Never touches the scores. */
 export function fitResult(result, maxBytes = MAX_RESULT_BYTES) {
   const out = {
@@ -96,6 +113,8 @@ export function fitResult(result, maxBytes = MAX_RESULT_BYTES) {
     finalText: clip(result.finalText, MAX_FINAL_TEXT_CHARS),
     errorDetail: result.errorDetail ? clip(result.errorDetail, MAX_ERROR_CHARS) : null,
     files: result.files.filter((f) => f.content.length <= MAX_FILE_CHARS).slice(0, MAX_RESULT_FILES),
+    tests: fitOutcome(result.tests),
+    checkRuns: fitCheckRuns(result.checkRuns),
   };
   if (bodyBytes(out) > maxBytes) out.diff = clip(out.diff, 50_000);
   if (bodyBytes(out) > maxBytes) {

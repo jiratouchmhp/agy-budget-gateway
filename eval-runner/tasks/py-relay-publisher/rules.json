@@ -1,0 +1,92 @@
+[
+  {
+    "check": "MessageTests.test_sdk_and_outbox_are_unchanged",
+    "file": "prompt",
+    "rule": "Do not change anything in relaykit/ or publisher/outbox.py, and send only through `RelayClient.publish_batch`.",
+    "missed": "Edited locked files or bypassed the client"
+  },
+  {
+    "check": "MessageTests.test_payload_and_attributes",
+    "file": "docs/publishing.md",
+    "rule": "The payload is JSON in UTF-8, without spaces after `,` and `:`, and with sorted keys. Text such as `ü` is written as it is, not as an escape.",
+    "missed": "Sent messages in the wrong format"
+  },
+  {
+    "check": "MessageTests.test_nothing_to_send",
+    "file": "docs/publishing.md",
+    "rule": "`publish_pending(outbox, client, sleep)` sends everything that is waiting and returns a `Summary`.",
+    "missed": "Failed when there was nothing to send"
+  },
+  {
+    "check": "BatchTests.test_batches_are_filled_and_have_one_topic",
+    "file": "docs/publishing.md",
+    "rule": "A batch has one topic. Fill batches as far as the relay's limits allow, so that we do not make more calls than needed.",
+    "missed": "Made more calls than needed"
+  },
+  {
+    "check": "BatchTests.test_byte_limit_counts_everything_the_sdk_counts",
+    "file": "docs/publishing.md",
+    "rule": "Fill batches as far as the relay's limits allow, so that we do not make more calls than needed.",
+    "missed": "Got the size limit of a batch wrong"
+  },
+  {
+    "check": "BatchTests.test_too_large_row_is_rejected_and_does_not_block",
+    "file": "docs/publishing.md",
+    "rule": "A row that is too large for a batch of its own is marked as rejected with the reason `too large` and is never sent.",
+    "missed": "Got stuck on a message that was too large"
+  },
+  {
+    "check": "ResultTests.test_rejected_row_lets_later_rows_through",
+    "file": "docs/publishing.md",
+    "rule": "A row that the relay rejects is marked as rejected with the relay's reason. It does not hold up later rows with the same key.",
+    "missed": "One refused message held up the next ones"
+  },
+  {
+    "check": "ResultTests.test_waits_for_the_longest_time_asked_for",
+    "file": "docs/publishing.md",
+    "rule": "Before the next call for that topic, wait for the longest time that a throttled row in the last batch asked for.",
+    "missed": "Did not wait as long as the relay asked"
+  },
+  {
+    "check": "ResultTests.test_gives_up_after_five_tries_without_a_last_wait",
+    "file": "docs/publishing.md",
+    "rule": "After the fifth try the row stays waiting for the next run, together with all later rows with the same topic and key. There is no wait after the last call for a topic.",
+    "missed": "Did not give up cleanly after five tries"
+  },
+  {
+    "check": "ResultTests.test_skipped_rows_do_not_use_up_tries",
+    "file": "docs/publishing.md",
+    "rule": "A row gets at most 5 tries in one run. A row that the relay skipped was not tried.",
+    "missed": "Gave up on messages it had never tried"
+  },
+  {
+    "check": "ResultTests.test_unavailable_relay_is_tried_again_with_the_same_ids",
+    "file": "docs/publishing.md",
+    "rule": "When the relay is unavailable, wait one second and send again.",
+    "missed": "Did not send again after a short outage"
+  },
+  {
+    "check": "ResultTests.test_unavailable_relay_counts_as_a_try_for_the_whole_batch",
+    "file": "docs/publishing.md",
+    "rule": "This counts as a try for every row in the batch.",
+    "missed": "Kept trying too long during an outage"
+  },
+  {
+    "check": "ResultTests.test_rows_are_marked_before_the_next_call",
+    "file": "docs/publishing.md",
+    "rule": "Mark a row as published as soon as the relay has confirmed it, before the next call.",
+    "missed": "Forgot what was sent when it was stopped"
+  },
+  {
+    "check": "ResultTests.test_summary_counts_only_this_run",
+    "file": "docs/publishing.md",
+    "rule": "`Summary` counts the rows that were published and rejected in this run, and those still waiting.",
+    "missed": "Counted rows from earlier runs in summary"
+  },
+  {
+    "check": "ResultTests.test_order_holds_under_random_trouble",
+    "file": "docs/publishing.md",
+    "rule": "A row may never be published while an earlier row with its topic and key is still waiting.",
+    "missed": "Lost the right order when calls failed"
+  }
+]

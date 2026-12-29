@@ -106,9 +106,15 @@ function total(entries: Entry[]): number {
 
 export const OTHER_CORRECT = `import type { Clock, LimiterOptions, TakeResult } from './types.ts';
 
-/** Same promises, other design: one slot per unit, holding the time it becomes free. */
+interface Client {
+  used: number;
+  /** What was taken and when, oldest first. */
+  history: { time: number; units: number }[];
+}
+
+/** Same promises, other design: each client has a running total, and old units leave it on the next look. */
 export class Limiter {
-  private readonly slots: Record<string, number[]> = Object.create(null);
+  private readonly clients: Record<string, Client> = Object.create(null);
   private readonly limit: number;
   private readonly windowMs: number;
   private readonly clock: Clock;
@@ -121,34 +127,45 @@ export class Limiter {
   }
 
   get size(): number {
-    return Object.keys(this.slots).length;
+    return Object.keys(this.clients).length;
   }
 
   take(key: string, cost: number = 1): TakeResult {
+    if (typeof cost !== 'number' || cost % 1 !== 0 || cost <= 0) throw new RangeError('bad cost');
     if (cost > this.limit) throw new RangeError('too expensive');
-    if (Math.floor(cost) !== cost || !(cost > 0)) throw new RangeError('bad cost');
     const id = key.toLowerCase().trim();
     const now = this.tick();
-    const busy = (this.slots[id] ?? []).filter((freeAt) => freeAt > now).sort((a, b) => a - b);
-    const free = this.limit - busy.length;
+    const client = this.look(id, now) ?? { used: 0, history: [] };
+    const free = this.limit - client.used;
     if (cost > free) {
-      return { allowed: false, remaining: free, retryAfterMs: busy[cost - free - 1] - now };
+      let missing = cost - free;
+      let next = 0;
+      while (missing > client.history[next].units) missing -= client.history[next++].units;
+      return { allowed: false, remaining: free, retryAfterMs: client.history[next].time + this.windowMs - now };
     }
-    this.slots[id] = busy.concat(Array(cost).fill(now + this.windowMs));
+    client.used += cost;
+    client.history.push({ time: now, units: cost });
+    this.clients[id] = client;
     return { allowed: true, remaining: free - cost, retryAfterMs: 0 };
   }
 
   peek(key: string): number {
-    const now = this.tick();
-    const busy = this.slots[key.toLowerCase().trim()] ?? [];
-    return this.limit - busy.filter((freeAt) => freeAt > now).length;
+    return this.limit - (this.look(key.toLowerCase().trim(), this.tick())?.used ?? 0);
   }
 
   sweep(): number {
     const now = this.tick();
-    const idle = Object.keys(this.slots).filter((id) => this.slots[id].every((t) => t <= now));
-    for (const id of idle) delete this.slots[id];
+    const idle = Object.keys(this.clients).filter((id) => this.look(id, now)?.used === 0);
+    for (const id of idle) delete this.clients[id];
     return idle.length;
+  }
+
+  private look(id: string, now: number): Client | undefined {
+    const client = this.clients[id];
+    while (client?.history.length && now - client.history[0].time >= this.windowMs) {
+      client.used -= client.history.shift()!.units;
+    }
+    return client;
   }
 
   private tick(): number {

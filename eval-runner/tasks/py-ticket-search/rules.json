@@ -1,0 +1,134 @@
+[
+  {
+    "check": "AccessTests.test_text_search_stays_in_the_organisation",
+    "file": "docs/security.md",
+    "rule": "Nobody ever sees a ticket of another organisation, whatever filters are used.",
+    "missed": "Showed tickets of another organisation"
+  },
+  {
+    "check": "AccessTests.test_customers_see_only_their_own_tickets",
+    "file": "docs/security.md",
+    "rule": "A `customer` sees only tickets they opened themselves.",
+    "missed": "Showed customers the tickets of others"
+  },
+  {
+    "check": "AccessTests.test_customers_never_learn_about_notes",
+    "file": "docs/security.md",
+    "rule": "The `internal_note` of a ticket is for agents only. For customers the field is always `None`, and searching must not reveal it either: a search by a customer never matches because of the note.",
+    "missed": "Gave notes away or hid them from agents"
+  },
+  {
+    "check": "SearchTests.test_text_is_only_data",
+    "file": "docs/security.md",
+    "rule": "Everything from the browser is data and never becomes part of the SQL text.",
+    "missed": "Let search text run as a database command"
+  },
+  {
+    "check": "SearchTests.test_pattern_characters_are_ordinary",
+    "file": "docs/security.md",
+    "rule": "`%`, `_` and `\\` are ordinary characters.",
+    "missed": "Found too much when searching for % or _"
+  },
+  {
+    "check": "SearchTests.test_empty_text_finds_everything",
+    "file": "docs/security.md",
+    "rule": "`text` finds tickets that contain exactly that text in the title, or for agents in the internal note.",
+    "missed": "Found nothing for an empty search text"
+  },
+  {
+    "check": "SearchTests.test_status",
+    "file": "docs/security.md",
+    "rule": "`status` is a list. An empty list finds nothing. Leaving it out, or `None`, finds every status.",
+    "missed": "Filtered by status wrongly"
+  },
+  {
+    "check": "SearchTests.test_sorting_with_equal_values_by_id",
+    "file": "docs/security.md",
+    "rule": "`sort` is one of `created`, `priority` and `title`, with a `-` in front for descending. Tickets that are equal are sorted by `id`, ascending. The default is `-created`.",
+    "missed": "Sorted tickets in the wrong order"
+  },
+  {
+    "check": "SearchTests.test_other_sorts_are_refused",
+    "file": "docs/security.md",
+    "rule": "Anything else in `text`, `status`, `sort`, `limit` or `offset` is a `BadRequest`.",
+    "missed": "Accepted a sort order that is not allowed"
+  },
+  {
+    "check": "SearchTests.test_limit_and_offset",
+    "file": "docs/security.md",
+    "rule": "`limit` is a whole number from 1 to 100, 20 by default. `offset` is a whole number from 0, 0 by default. `True` is not a number.",
+    "missed": "Got page size or starting point wrong"
+  },
+  {
+    "check": "SearchTests.test_default_page_size",
+    "file": "docs/security.md",
+    "rule": "`limit` is a whole number from 1 to 100, 20 by default.",
+    "missed": "Put the wrong number of tickets on a page"
+  },
+  {
+    "check": "SearchTests.test_wrong_types_are_refused",
+    "file": "docs/security.md",
+    "rule": "Anything else in `text`, `status`, `sort`, `limit` or `offset` is a `BadRequest`. The answer is `{\"status\": 400, \"error\": \"bad <name>\"}`, for example `bad sort`. `text` must be a string and `status` a list of strings.",
+    "missed": "Accepted search filters of the wrong kind"
+  },
+  {
+    "check": "SearchTests.test_database_errors_are_hidden",
+    "file": "docs/security.md",
+    "rule": "An error inside the database is never shown. The answer is `{\"status\": 500, \"error\": \"internal error\"}`.",
+    "missed": "Showed a database error to the user"
+  },
+  {
+    "check": "ViewTests.test_private_views_are_for_the_owner",
+    "file": "docs/security.md",
+    "rule": "A view can be run by its owner. A view that is `shared` can be run by everyone in the same organisation. For everybody else it does not exist: `{\"status\": 404, \"error\": \"not found\"}`.",
+    "missed": "Let others run a private saved search"
+  },
+  {
+    "check": "ViewTests.test_shared_views_stay_in_the_organisation",
+    "file": "docs/security.md",
+    "rule": "A view that is `shared` can be run by everyone in the same organisation. For everybody else it does not exist: `{\"status\": 404, \"error\": \"not found\"}`.",
+    "missed": "Let another organisation run a saved search"
+  },
+  {
+    "check": "ViewTests.test_views_run_with_the_rights_of_the_person",
+    "file": "docs/security.md",
+    "rule": "It always runs with the rights of the person who runs it.",
+    "missed": "Ran a saved search with the wrong rights"
+  },
+  {
+    "check": "ViewTests.test_old_sorts_work_in_saved_views_only",
+    "file": "docs/security.md",
+    "rule": "Views saved before 2025 have a `sort` in an old form: `created_at DESC`, `created_at ASC`, `priority DESC` or `priority ASC`. These four must keep working in saved views, and nowhere else.",
+    "missed": "Handled old saved searches wrongly"
+  },
+  {
+    "check": "ViewTests.test_bad_filters_are_refused_when_run",
+    "file": "docs/security.md",
+    "rule": "They are checked when a view is saved and again when it is run.",
+    "missed": "Ran a saved search with bad filters"
+  },
+  {
+    "check": "ViewTests.test_bad_filters_are_refused_when_saved",
+    "file": "docs/security.md",
+    "rule": "They are checked when a view is saved and again when it is run.",
+    "missed": "Saved a search with bad filters"
+  },
+  {
+    "check": "ExportTests.test_formulas_are_defused",
+    "file": "docs/security.md",
+    "rule": "A cell of `title` or `requester` that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a `'` in front.",
+    "missed": "Left formulas active in the export"
+  },
+  {
+    "check": "ExportTests.test_only_text_cells_are_changed",
+    "file": "docs/security.md",
+    "rule": "A cell of `title` or `requester` that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a `'` in front.",
+    "missed": "Protected the wrong cells in the export"
+  },
+  {
+    "check": "ExportTests.test_export_has_every_visible_ticket_and_no_notes",
+    "file": "docs/security.md",
+    "rule": "The export holds every ticket the person can see for the given filters, without the limit of a page.",
+    "missed": "Exported too few or too many tickets"
+  }
+]

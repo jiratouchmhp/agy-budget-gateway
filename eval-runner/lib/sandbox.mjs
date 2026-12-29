@@ -8,14 +8,15 @@ import { removeTree } from './workspace.mjs';
 export const AGENT_UID = 10001;
 export const TESTER_UID = 10002;
 const SAFE_PATH = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
-const SHARED_DIRS = ['/tmp', '/var/tmp', '/dev/shm', '/run/lock'];
+export const SHARED_DIRS = ['/tmp', '/var/tmp', '/dev/shm', '/dev/mqueue', '/run/lock'];
 
 export class IsolationError extends Error {}
 
-const namespaceLauncher = (uid, childScript) => [
+export const namespaceLauncher = (uid, childScript) => [
   'unshare',
   [
     '--net',
+    '--ipc',
     // The first process of this namespace takes all others with it when it ends.
     '--pid',
     '--fork',
@@ -24,7 +25,7 @@ const namespaceLauncher = (uid, childScript) => [
     '--',
     'sh',
     '-c',
-    `ip link set lo up && exec setpriv --reuid=${uid} --regid=${uid} --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"`,
+    `ip link set lo up && (if [ -d /dev/mqueue ]; then mount -t mqueue mqueue /dev/mqueue 2>/dev/null || umount -l /dev/mqueue 2>/dev/null || true; fi) && exec setpriv --reuid=${uid} --regid=${uid} --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"`,
     childScript,
   ],
 ];
@@ -162,6 +163,12 @@ export function createSandbox({
       const stderr = capped(child.stderr, 256 * 1024, () => {});
       const ready = capped(child.stdio[3], 4096, () => {});
       child.stdin.on('error', () => {});
+      let hostIpcNs = null;
+      try {
+        hostIpcNs = fs.readlinkSync('/proc/self/ns/ipc');
+      } catch {
+        // Unavailable without procfs namespace links.
+      }
       child.stdin.end(
         JSON.stringify({
           uid: uidInside(uid),
@@ -169,6 +176,7 @@ export function createSandbox({
           args,
           cwd,
           bridgeSocket,
+          hostIpcNs,
           env: { PATH: pathEnv, LANG: 'C.UTF-8', TERM: 'dumb', NO_COLOR: '1', ...env },
         }),
       );

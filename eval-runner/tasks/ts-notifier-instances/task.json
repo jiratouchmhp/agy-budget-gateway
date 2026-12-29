@@ -8,5 +8,6 @@
   "keepPassing": [
     "sends a digest once a day",
     "sends a rendered message"
-  ]
+  ],
+  "set": "quick"
 }

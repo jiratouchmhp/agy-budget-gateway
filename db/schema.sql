@@ -880,7 +880,8 @@ CREATE TABLE IF NOT EXISTS eval_cases (
     baseline_json          JSONB,
     sort_order             INT NOT NULL DEFAULT 0,
     hidden_tests_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
-    test_runner            TEXT
+    test_runner            TEXT,
+    grading_json           JSONB
 );
 
 CREATE TABLE IF NOT EXISTS eval_runs (
@@ -912,7 +913,8 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     runner_execution   TEXT,
     runner_seen_at     TIMESTAMPTZ,
     max_cost_per_attempt_usd DOUBLE PRECISION,
-    status_reason      TEXT
+    status_reason      TEXT,
+    recheck_meta_json  JSONB
 );
 
 CREATE TABLE IF NOT EXISTS eval_trials (
@@ -960,7 +962,13 @@ CREATE TABLE IF NOT EXISTS eval_trials (
     retry_count         INT NOT NULL DEFAULT 0,
     retry_cost_usd      DOUBLE PRECISION NOT NULL DEFAULT 0,
     running_cost_usd    DOUBLE PRECISION,
-    explanation         TEXT
+    explanation         TEXT,
+    failure_code        TEXT,
+    checks_json         JSONB,
+    recheck_state       TEXT,
+    recheck_claimed_by  TEXT,
+    recheck_heartbeat_at TIMESTAMPTZ,
+    recheck_retry_count INT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS eval_trial_turns (
@@ -990,6 +998,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_bu_status ON eval_runs (bu_id, statu
 CREATE INDEX IF NOT EXISTS idx_pg_eval_trials_run_status ON eval_trials (run_id, status);
 ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS hidden_tests_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS test_runner TEXT;
+ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS grading_json JSONB;
 ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS settings_json JSONB;
 ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1;
 ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS harness TEXT NOT NULL DEFAULT 'builtin';
@@ -1001,6 +1010,7 @@ ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_execution TEXT;
 ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_seen_at TIMESTAMPTZ;
 ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS max_cost_per_attempt_usd DOUBLE PRECISION;
 ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS status_reason TEXT;
+ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS recheck_meta_json JSONB;
 ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS effort TEXT NOT NULL DEFAULT 'default';
 ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS attempt INT NOT NULL DEFAULT 1;
 ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS setting_index INT NOT NULL DEFAULT 0;
@@ -1011,9 +1021,16 @@ ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAUL
 ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS retry_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
 ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS running_cost_usd DOUBLE PRECISION;
 ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS explanation TEXT;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS failure_code TEXT;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS checks_json JSONB;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS recheck_state TEXT;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS recheck_claimed_by TEXT;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS recheck_heartbeat_at TIMESTAMPTZ;
+ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS recheck_retry_count INT NOT NULL DEFAULT 0;
 ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS effort TEXT;
 DROP INDEX IF EXISTS idx_pg_eval_trials_run_case_model;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_eval_trials_attempt ON eval_trials (run_id, case_id, model_id, effort, attempt);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_trials_recheck ON eval_trials (run_id, recheck_state) WHERE recheck_state IS NOT NULL;
 UPDATE eval_trials SET status = 'skipped', claimed_by = NULL
 WHERE status IN ('pending', 'running')
   AND run_id IN (SELECT run_id FROM eval_runs WHERE harness = 'builtin');

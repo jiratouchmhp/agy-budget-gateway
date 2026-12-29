@@ -1,0 +1,164 @@
+[
+  {
+    "check": "PatternTests.test_stars",
+    "file": "docs/ci-selection.md",
+    "rule": "`*` stands for any characters except `/`, also for none. `**` stands for any number of folders, also for none: `docs/**/*.md` matches `docs/a.md`. `docs/**` matches everything below `docs`.",
+    "missed": "Matched files in the wrong folders"
+  },
+  {
+    "check": "PatternTests.test_other_characters_stand_for_themselves",
+    "file": "docs/ci-selection.md",
+    "rule": "All other characters stand for themselves, also `[` and `]`.",
+    "missed": "Treated ordinary characters as wildcards"
+  },
+  {
+    "check": "PatternTests.test_last_matching_pattern_decides",
+    "file": "docs/ci-selection.md",
+    "rule": "A pattern that starts with `!` is an exception. When several patterns of a list match a name, the last one decides.",
+    "missed": "Applied exceptions in the wrong order"
+  },
+  {
+    "check": "ChangeTests.test_deleted_and_renamed_files",
+    "file": "docs/ci-selection.md",
+    "rule": "A deleted file (`D`) counts like a changed one. A renamed file counts under both names.",
+    "missed": "Skipped jobs for a moved or deleted file"
+  },
+  {
+    "check": "ChangeTests.test_copied_files",
+    "file": "docs/ci-selection.md",
+    "rule": "A copied file counts under its new name only, because the original has not changed.",
+    "missed": "Ran jobs for the original of a copied file"
+  },
+  {
+    "check": "ChangeTests.test_unusual_names",
+    "file": "docs/ci-selection.md",
+    "rule": "A name can contain every character except NUL, also spaces, quotes and line breaks.",
+    "missed": "Did not recognise a file with an odd name"
+  },
+  {
+    "check": "FileTests.test_ignored_files_count_for_nothing",
+    "file": "docs/ci-selection.md",
+    "rule": "1. It is on the `ignore` list: it counts for nothing.",
+    "missed": "Ran jobs for files that need no check"
+  },
+  {
+    "check": "FileTests.test_run_all_runs_everything",
+    "file": "docs/ci-selection.md",
+    "rule": "2. It is on the `run_all` list: everything runs.",
+    "missed": "Did not run all jobs for a global file"
+  },
+  {
+    "check": "FileTests.test_file_counts_for_everything_that_lists_it",
+    "file": "docs/ci-selection.md",
+    "rule": "3. It is in the `paths` of packages or jobs: it counts for each of them.",
+    "missed": "Overlooked who a changed file belongs to"
+  },
+  {
+    "check": "FileTests.test_forgotten_files_run_everything",
+    "file": "docs/ci-selection.md",
+    "rule": "4. It is in no `paths` list of `ci.toml`: we forgot this file, and everything runs.",
+    "missed": "Ran too little for a file nobody had listed"
+  },
+  {
+    "check": "PackageTests.test_change_reaches_users_through_others",
+    "file": "docs/ci-selection.md",
+    "rule": "When a change reaches the code of a package, it also reaches the code of all packages that use it (`uses`), directly or through others.",
+    "missed": "Missed packages that build on a changed one"
+  },
+  {
+    "check": "PackageTests.test_change_that_only_reaches_tests_stops_there",
+    "file": "docs/ci-selection.md",
+    "rule": "A change that only reaches the tests of a package stops there.",
+    "missed": "Ran too much after a change to tests"
+  },
+  {
+    "check": "PackageTests.test_package_reached_through_its_tests_and_its_code",
+    "file": "docs/ci-selection.md",
+    "rule": "When a change reaches the code of a package, it also reaches the code of all packages that use it (`uses`), directly or through others.",
+    "missed": "Stopped too early when tests changed as well"
+  },
+  {
+    "check": "JobTests.test_needed_jobs",
+    "file": "docs/ci-selection.md",
+    "rule": "When a job runs, the jobs in its `needs` run too, and the jobs that those need.",
+    "missed": "Got the jobs that another job needs wrong"
+  },
+  {
+    "check": "JobTests.test_main_only_jobs_never_run_for_a_pull_request",
+    "file": "docs/ci-selection.md",
+    "rule": "A job with `main_only = true` never runs for a pull request, whatever selects or needs it.",
+    "missed": "Started a deployment for a pull request"
+  },
+  {
+    "check": "JobTests.test_order_of_the_file_and_each_name_once",
+    "file": "docs/ci-selection.md",
+    "rule": "`select_jobs(config, changes, on_main=False)` returns the names of the jobs that run, in the order of `ci.toml` and each name once.",
+    "missed": "Listed the jobs in the wrong order"
+  },
+  {
+    "check": "JobTests.test_no_changes_and_unknown_changes",
+    "file": "docs/ci-selection.md",
+    "rule": "The nightly run has nothing to compare with and passes `None` for the changes. Then everything runs. An empty list is something else: no file changed.",
+    "missed": "Ran wrong jobs for empty or unknown changes"
+  },
+  {
+    "check": "JobTests.test_answers_do_not_depend_on_earlier_ones",
+    "file": "docs/ci-selection.md",
+    "rule": "The merge queue loads `ci.toml` once and asks about many changes in a row. No answer depends on an earlier one.",
+    "missed": "Mixed an earlier answer into the next one"
+  },
+  {
+    "check": "MistakeTests.test_mistakes_are_refused",
+    "file": "docs/ci-selection.md",
+    "rule": "`load_config(path)` raises `ConfigError` when a key stands where it does not belong, a value has the wrong type, `uses`, `test_uses`, `packages` or `needs` names something that does not exist, or a job stands above a job it needs.",
+    "missed": "Accepted a mistake in the config file"
+  },
+  {
+    "check": "PlatformTests.test_users_of_a_library",
+    "file": "docs/ci-selection.md",
+    "rule": "| `billing` | `services/billing/` | `events`, `money` | `fixtures` |",
+    "missed": "Did not test billing after a library change"
+  },
+  {
+    "check": "PlatformTests.test_everything_in_a_folder",
+    "file": "docs/ci-selection.md",
+    "rule": "A package owns everything in its folder. Files in folders called `tests` are tests.",
+    "missed": "Overlooked files deep inside a library"
+  },
+  {
+    "check": "PlatformTests.test_shop_schemas",
+    "file": "docs/ci-selection.md",
+    "rule": "`shop` makes its types from `libs/events/schemas/`, so these files belong to `shop` as well.",
+    "missed": "Skipped shop checks for shared event schemas"
+  },
+  {
+    "check": "PlatformTests.test_run_all_files",
+    "file": "docs/ci-selection.md",
+    "rule": "`requirements.lock`, `web/package-lock.json`, `ci.toml` and everything in `ciselect/` can change the result of every job.",
+    "missed": "Dropped a file that runs all platform jobs"
+  },
+  {
+    "check": "PlatformTests.test_documents",
+    "file": "docs/ci-selection.md",
+    "rule": "Markdown files need no check, except in `docs/`. Nothing in `docs/drafts/` needs one.",
+    "missed": "Picked the wrong jobs for the documents"
+  },
+  {
+    "check": "PlatformTests.test_pictures",
+    "file": "docs/ci-selection.md",
+    "rule": "Pictures (`.png` and `.svg`) below `web/` need no check.",
+    "missed": "Picked the wrong jobs for a changed picture"
+  },
+  {
+    "check": "PlatformTests.test_payment_pages",
+    "file": "docs/ci-selection.md",
+    "rule": "| `payment-pages` | the pages in `web/shop/app/pay/[orderId]/` | `build-shop` |",
+    "missed": "Skipped the check of the payment pages"
+  },
+  {
+    "check": "PlatformTests.test_theme",
+    "file": "docs/ci-selection.md",
+    "rule": "`web/theme` is a git submodule that belongs to `shop`. Git lists it as one name, without the files in it.",
+    "missed": "Treated the shop theme as an unknown file"
+  }
+]

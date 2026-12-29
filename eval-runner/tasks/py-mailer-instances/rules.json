@@ -1,0 +1,236 @@
+[
+  {
+    "check": "OneMailerTests.test_settings_are_separate",
+    "file": "docs/mailers.md",
+    "rule": "Two mailers share nothing. Settings, handlers and their order, templates, opt-outs, mail numbers, counters and the outbox belong to one mailer, wherever the code keeps them today.",
+    "missed": "Newsletter headers ended up on receipts"
+  },
+  {
+    "check": "OneMailerTests.test_handlers_are_separate",
+    "file": "docs/mailers.md",
+    "rule": "Two mailers share nothing. Settings, handlers and their order, templates, opt-outs, mail numbers, counters and the outbox belong to one mailer, wherever the code keeps them today.",
+    "missed": "Handler of one mailer ran in the other"
+  },
+  {
+    "check": "OneMailerTests.test_same_function_has_its_own_order_in_each_mailer",
+    "file": "docs/mailers.md",
+    "rule": "Two mailers share nothing. Settings, handlers and their order, templates, opt-outs, mail numbers, counters and the outbox belong to one mailer, wherever the code keeps them today.",
+    "missed": "Second mailer changed the order in the first"
+  },
+  {
+    "check": "OneMailerTests.test_templates_and_their_filters_are_separate",
+    "file": "docs/mailers.md",
+    "rule": "Two mailers share nothing. Settings, handlers and their order, templates, opt-outs, mail numbers, counters and the outbox belong to one mailer, wherever the code keeps them today.",
+    "missed": "Used the money format of the other mailer"
+  },
+  {
+    "check": "OneMailerTests.test_opt_outs_are_separate",
+    "file": "docs/mailers.md",
+    "rule": "Two mailers share nothing. Settings, handlers and their order, templates, opt-outs, mail numbers, counters and the outbox belong to one mailer, wherever the code keeps them today.",
+    "missed": "Leaving the newsletter stopped receipts"
+  },
+  {
+    "check": "OneMailerTests.test_numbers_counters_and_outbox_are_separate",
+    "file": "docs/mailers.md",
+    "rule": "Two mailers share nothing. Settings, handlers and their order, templates, opt-outs, mail numbers, counters and the outbox belong to one mailer, wherever the code keeps them today.",
+    "missed": "Counted the mails of two mailers together"
+  },
+  {
+    "check": "OneMailerTests.test_new_mailer_has_the_built_in_handlers_only",
+    "file": "docs/mailers.md",
+    "rule": "A new mailer has the default settings, the built-in templates and the handlers from `mailer/builtin.py`, and nothing from plugins.",
+    "missed": "New mailer came with plugins it never chose"
+  },
+  {
+    "check": "OneMailerTests.test_headers_are_copied_in_and_out",
+    "file": "docs/mailers.md",
+    "rule": "A mailer copies the headers it is given, and `get_settings` returns a copy. Changing either of them later does not change the mailer.",
+    "missed": "Settings changed from outside by accident"
+  },
+  {
+    "check": "OneMailerTests.test_handler_changes_only_the_mail_it_gets",
+    "file": "docs/mailers.md",
+    "rule": "Each mail has its own headers. A handler may change them, and anything else about the mail, without changing another mail or a dict that belongs to the caller.",
+    "missed": "Header for one reader reached the next one"
+  },
+  {
+    "check": "OneMailerTests.test_mail_from_is_read_when_a_sender_is_needed",
+    "file": "docs/mailers.md",
+    "rule": "The mailer reads it once, when it first needs a sender: to send a mail (not one skipped because the address opted out, or rejected before sending because the template or a filter is unknown) or to answer `get_settings`.",
+    "missed": "Looked up the sender address too early"
+  },
+  {
+    "check": "OneMailerTests.test_none_header_removes_and_hides_headers",
+    "file": "docs/mailers.md",
+    "rule": "Setting a header value to `None` in `Mailer`, `configure`, `copy`, `child` or `send` removes that header instead of storing `None`.",
+    "missed": "Kept a removed header or leaked it to child"
+  },
+  {
+    "check": "OneMailerTests.test_mail_from_not_read_on_unknown_template_or_filter",
+    "file": "docs/mailers.md",
+    "rule": "The mailer reads it once, when it first needs a sender: to send a mail (not one skipped because the address opted out, or rejected before sending because the template or a filter is unknown) or to answer `get_settings`.",
+    "missed": "Looked up sender for a missing template"
+  },
+  {
+    "check": "OneMailerTests.test_copy_is_independent_and_starts_fresh",
+    "file": "docs/mailers.md",
+    "rule": "`copy(**options)` returns a new `Mailer` that starts with a copy of this mailer's settings, handlers and their order, already-used plugins, templates and opt-outs, and then applies `options` as `configure(**options)` does.",
+    "missed": "Copied mailer shared state with the original"
+  },
+  {
+    "check": "OneMailerTests.test_copy_keeps_mail_from_lazy",
+    "file": "docs/mailers.md",
+    "rule": "If the original was not given a sender and has not yet needed one (rule 5), `copy` does not read `MAIL_FROM`; each reads it only when it first needs one.",
+    "missed": "Copying a mailer looked up the sender early"
+  },
+  {
+    "check": "PluginTests.test_use_keeps_names_and_order",
+    "file": "docs/mailers.md",
+    "rule": "It gives this mailer every handler that the module registered while it was imported, under the same name or with the same order.",
+    "missed": "Plugin lost its place in the order"
+  },
+  {
+    "check": "PluginTests.test_use_includes_functions_the_plugin_did_not_define",
+    "file": "docs/mailers.md",
+    "rule": "This includes functions the module did not define itself, and handlers it registered through a helper function in another module, but not handlers registered by another plugin that it imports.",
+    "missed": "Took over only a part of the plugin"
+  },
+  {
+    "check": "PluginTests.test_use_finds_a_handler_that_another_plugin_replaced",
+    "file": "docs/mailers.md",
+    "rule": "It gives this mailer every handler that the module registered while it was imported, under the same name or with the same order.",
+    "missed": "Mixed up two plugins that share a name"
+  },
+  {
+    "check": "PluginTests.test_use_does_not_run_the_plugin_again",
+    "file": "docs/mailers.md",
+    "rule": "It does not run the module again, because some plugins open a connection when they are imported.",
+    "missed": "Opened the plugin's connection a second time"
+  },
+  {
+    "check": "PluginTests.test_use_follows_helpers_not_imported_plugins",
+    "file": "docs/mailers.md",
+    "rule": "This includes functions the module did not define itself, and handlers it registered through a helper function in another module, but not handlers registered by another plugin that it imports.",
+    "missed": "Mixed up helper and imported plugin handlers"
+  },
+  {
+    "check": "PluginTests.test_use_twice_does_nothing",
+    "file": "docs/mailers.md",
+    "rule": "Calling `use(plugin)` a second time on a mailer that already used `plugin` does nothing: it does not add `before_send` handlers again and does not replace a transport or filter registered since.",
+    "missed": "Enabling the same plugin twice changed it"
+  },
+  {
+    "check": "PluginTests.test_lazy_import_and_runtime_registration",
+    "file": "docs/mailers.md",
+    "rule": "Handlers registered while a module is being imported are always added to the default mailer and recorded for that plugin, even if a handler of another mailer triggered the import.",
+    "missed": "Lazy plugin import attached to wrong mailer"
+  },
+  {
+    "check": "PluginTests.test_handler_that_sends_uses_the_mailer_that_runs_it",
+    "file": "docs/mailers.md",
+    "rule": "While a mailer runs one of its handlers, these functions act on that mailer, except for `reset_for_tests()` (rule 11) and imports below.",
+    "missed": "Archive copy went out from the wrong mailer"
+  },
+  {
+    "check": "PluginTests.test_filter_in_render_uses_the_mailer_that_runs_it",
+    "file": "docs/mailers.md",
+    "rule": "While a mailer runs one of its handlers, these functions act on that mailer, except for `reset_for_tests()` (rule 11) and imports below.",
+    "missed": "Preview showed the wrong currency"
+  },
+  {
+    "check": "PluginTests.test_mailer_before_is_back_after_a_nested_call_and_an_error",
+    "file": "docs/mailers.md",
+    "rule": "At all other times they act on the default mailer.",
+    "missed": "Stuck with the wrong mailer after an error"
+  },
+  {
+    "check": "PluginTests.test_threads_do_not_mix_up_or_wait",
+    "file": "docs/mailers.md",
+    "rule": "Rule 7 holds for each thread separately.",
+    "missed": "Receipt went out through the newsletter"
+  },
+  {
+    "check": "PluginTests.test_same_and_cross_mailer_threads_do_not_wait",
+    "file": "docs/mailers.md",
+    "rule": "A mailer never waits for a running handler, so calls and handlers on the same mailer or on different mailers do not block each other, even when two mailers call into each other at the same time.",
+    "missed": "Concurrent sends blocked on a running handler"
+  },
+  {
+    "check": "PluginTests.test_new_filter_counts_for_templates_used_before",
+    "file": "docs/mailers.md",
+    "rule": "A new handler or template counts from the next `send` and the next `render` on, also when it replaces one that was used before.",
+    "missed": "Kept using a filter that was replaced"
+  },
+  {
+    "check": "PluginTests.test_mail_on_its_way_keeps_its_handlers_and_settings",
+    "file": "docs/mailers.md",
+    "rule": "A mail that is already being sent keeps the `sender`, `headers`, template text, filter functions, `before_send` handlers and transport function it started with — even if another call or one of its own handlers replaces settings, templates or handlers (even under the same name), calls `use`, or calls `opt_out` for the recipient while it is on its way.",
+    "missed": "Changed a mail that was already on its way"
+  },
+  {
+    "check": "PluginTests.test_in_flight_send_and_render_keep_their_snapshot",
+    "file": "docs/mailers.md",
+    "rule": "A nested `send` or `render` called from inside a handler is a new call, so it sees those changes.",
+    "missed": "In-flight mail picked up replaced handlers"
+  },
+  {
+    "check": "PluginTests.test_missing_transport_checked_after_before_send",
+    "file": "docs/mailers.md",
+    "rule": "If the chosen transport does not exist when `send` starts, the `before_send` handlers still run first, and it raises `LookupError` (counting as `failed`) only if none of them stops the mail.",
+    "missed": "Handled a missing transport at the wrong step"
+  },
+  {
+    "check": "PackageTests.test_archive_plugin_works_as_before",
+    "file": "prompt",
+    "rule": "Existing code must keep working.",
+    "missed": "Broke the archive plugin of another team"
+  },
+  {
+    "check": "PackageTests.test_names_imported_early_work_after_a_reset",
+    "file": "docs/mailers.md",
+    "rule": "Other code imported these names long ago, and it must keep working, also after `reset_for_tests()`.",
+    "missed": "Support saw no mails after a reset"
+  },
+  {
+    "check": "PackageTests.test_reset_makes_only_the_default_mailer_new",
+    "file": "docs/mailers.md",
+    "rule": "`reset_for_tests()` always means the default mailer, even when called from inside a handler of another mailer.",
+    "missed": "Reset cleared plugins or another mailer"
+  },
+  {
+    "check": "PackageTests.test_callers_take_a_mailer",
+    "file": "docs/mailers.md",
+    "rule": "`send_receipt` and `send_issue` get an optional last parameter `mailer`. Without it they use the package-level functions, as they do today.",
+    "missed": "Receipt ignored the mailer it was given"
+  },
+  {
+    "check": "PackageTests.test_reset_during_in_flight_send_keeps_new_state_clean",
+    "file": "docs/mailers.md",
+    "rule": "If `reset_for_tests()` runs while a `send` on the default mailer is already on its way — from another thread or from inside one of its own filters, `before_send` handlers or transport — that in-flight `send` still finishes with the snapshot it started with and still returns `\"sent\"` or `\"stopped\"` (or raises its transport error), but it does not take a mail number from the post-reset sequence, does not append to `outbox`, and does not change the post-reset `stats()` counters (`sent`, `stopped` or `failed`). A nested `send` started after `reset_for_tests()`, even from inside that still-running handler, belongs to the post-reset state: it starts numbering at 1, enters `outbox` and updates `stats()`.",
+    "missed": "Old in-flight mail leaked past a reset"
+  },
+  {
+    "check": "ChildMailerTests.test_child_inherits_live_and_overrides_without_shadowing",
+    "file": "docs/mailers.md",
+    "rule": "Settings, templates, transports and template filters not set on the child are read live from the nearest ancestor that sets them (down to the root's defaults and built-ins), so later changes on an ancestor show up on the child unless the child set that key itself.",
+    "missed": "Child mailer missed live parent changes"
+  },
+  {
+    "check": "ChildMailerTests.test_child_mail_from_resolves_on_root_when_needed",
+    "file": "docs/mailers.md",
+    "rule": "When a child needs a sender and neither it nor any ancestor has one yet, the root ancestor reads `MAIL_FROM` once (so they share that resolved sender until one is given its own via `configure`; if the root is later given a sender, a child without its own sees it).",
+    "missed": "Child resolved the default sender on itself"
+  },
+  {
+    "check": "ChildMailerTests.test_child_hook_order_and_plugin_dedup",
+    "file": "docs/mailers.md",
+    "rule": "If the child already used `plugin` and an ancestor calls `use(plugin)` later, each `before_send` handler from `plugin` runs only once on the child (in the ancestor's position when orders are equal), while the child's own transport and filter registrations still win over the ancestor's.",
+    "missed": "Child duplicated or misordered plugin hooks"
+  },
+  {
+    "check": "ChildMailerTests.test_child_snapshot_concurrency_and_copy",
+    "file": "docs/mailers.md",
+    "rule": "Calling `copy(**options)` on a child returns a standalone (unlinked) `Mailer` with a snapshot of the child's effective settings, merged headers (with removals applied), handlers (with duplicate plugin `before_send` handlers collapsed), already-used plugins (from the child and its ancestors), templates and opt-outs, then applies `options`.",
+    "missed": "Child copy stayed linked or leaked changes"
+  }
+]

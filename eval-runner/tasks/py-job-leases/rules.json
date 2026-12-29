@@ -1,0 +1,128 @@
+[
+  {
+    "check": "ClaimTests.test_highest_priority_number_first_then_run_at_then_id",
+    "file": "docs/queue.md",
+    "rule": "The highest `priority` number goes first. Among equals the earliest `run_at` goes first, then the lowest `id`.",
+    "missed": "Ran less urgent jobs before urgent ones"
+  },
+  {
+    "check": "ClaimTests.test_lease_runs_out_exactly_at_lease_until",
+    "file": "docs/queue.md",
+    "rule": "A lease has run out as soon as the clock reaches `lease_until`.",
+    "missed": "Handed a job over too early or too late"
+  },
+  {
+    "check": "ClaimTests.test_same_worker_gets_a_new_token",
+    "file": "docs/queue.md",
+    "rule": "Every claim counts as one attempt and gets a new token.",
+    "missed": "An older try could still finish the job"
+  },
+  {
+    "check": "ClaimTests.test_crashing_job_is_given_up",
+    "file": "docs/queue.md",
+    "rule": "When a lease runs out, the attempt that held it counts as failed. If that was the last allowed attempt, the job becomes `dead` with the error `lease expired` and is not handed out again.",
+    "missed": "Never gave up on a job that kept crashing"
+  },
+  {
+    "check": "ClaimTests.test_given_up_job_does_not_hide_the_next_one",
+    "file": "docs/queue.md",
+    "rule": "A job can be claimed when it is `ready` and its `run_at` is not in the future, or when it is `leased` and the lease has run out.",
+    "missed": "A crashed job blocked the jobs behind it"
+  },
+  {
+    "check": "LeaseTests.test_everything_is_refused_once_the_lease_ran_out",
+    "file": "docs/queue.md",
+    "rule": "`heartbeat`, `complete` and `fail` need the token of the current claim. They raise `StaleLease` and change nothing when the token is not the current one, when the lease has run out, or when the job is not `leased`.",
+    "missed": "Let a worker go on after its time was up"
+  },
+  {
+    "check": "LeaseTests.test_finished_and_returned_jobs_refuse_the_old_token",
+    "file": "docs/queue.md",
+    "rule": "`heartbeat`, `complete` and `fail` need the token of the current claim. They raise `StaleLease` and change nothing when the token is not the current one, when the lease has run out, or when the job is not `leased`.",
+    "missed": "Accepted an update after a try had ended"
+  },
+  {
+    "check": "LeaseTests.test_old_token_cannot_extend_a_reclaimed_lease",
+    "file": "docs/queue.md",
+    "rule": "`heartbeat`, `complete` and `fail` need the token of the current claim. They raise `StaleLease` and change nothing when the token is not the current one, when the lease has run out, or when the job is not `leased`.",
+    "missed": "Let a previous worker extend a new lease"
+  },
+  {
+    "check": "LeaseTests.test_heartbeat_counts_from_now",
+    "file": "docs/queue.md",
+    "rule": "`heartbeat` makes the lease end `lease_seconds` from now.",
+    "missed": "Gave a running job the wrong extra time"
+  },
+  {
+    "check": "FailTests.test_waiting_time_doubles_up_to_the_limit",
+    "file": "docs/queue.md",
+    "rule": "The waiting time after attempt 1 is `base_delay`, and it doubles with every further attempt, up to `max_delay`.",
+    "missed": "Waited the wrong time before the next try"
+  },
+  {
+    "check": "FailTests.test_last_attempt_ends_the_job",
+    "file": "docs/queue.md",
+    "rule": "`fail` sends the job back to `ready` after a waiting time, or makes it `dead` when it has used `max_attempts`.",
+    "missed": "Did not stop after the last allowed try"
+  },
+  {
+    "check": "UniqueKeyTests.test_key_is_taken_while_waiting_running_and_retrying",
+    "file": "docs/queue.md",
+    "rule": "`enqueue` with a `unique_key` returns the existing job when an unfinished job has that key. The existing job is left as it is.",
+    "missed": "Added a job twice or changed the first one"
+  },
+  {
+    "check": "UniqueKeyTests.test_key_is_free_after_finishing",
+    "file": "docs/queue.md",
+    "rule": "Once that job is `done` or `dead`, the key is free again.",
+    "missed": "Ignored a new job after the old one finished"
+  },
+  {
+    "check": "UniqueKeyTests.test_key_is_free_after_giving_up",
+    "file": "docs/queue.md",
+    "rule": "Once that job is `done` or `dead`, the key is free again.",
+    "missed": "Ignored a new job after the old one failed"
+  },
+  {
+    "check": "UniqueKeyTests.test_key_is_free_after_a_crash_ended_the_job",
+    "file": "docs/queue.md",
+    "rule": "Once that job is `done` or `dead`, the key is free again.",
+    "missed": "Ignored a new job after the old one crashed"
+  },
+  {
+    "check": "WorkerTests.test_slow_worker_leaves_the_job_to_the_new_holder",
+    "file": "docs/queue.md",
+    "rule": "`lost` when the lease was gone by the time the handler finished or failed. The worker then leaves the job alone.",
+    "missed": "A slow worker overwrote the newer result"
+  },
+  {
+    "check": "WorkerTests.test_slow_worker_that_fails_is_lost_too",
+    "file": "docs/queue.md",
+    "rule": "`lost` when the lease was gone by the time the handler finished or failed. The worker then leaves the job alone.",
+    "missed": "A slow worker's error stopped the newer try"
+  },
+  {
+    "check": "WorkerTests.test_expired_lease_without_new_holder_is_lost",
+    "file": "docs/queue.md",
+    "rule": "`lost` when the lease was gone by the time the handler finished or failed. The worker then leaves the job alone.",
+    "missed": "Counted a job that ran out of time as done"
+  },
+  {
+    "check": "WorkerTests.test_missing_handler",
+    "file": "docs/queue.md",
+    "rule": "A job without a handler fails with the error `no handler`.",
+    "missed": "Gave no clear error for an unknown job type"
+  },
+  {
+    "check": "WorkerTests.test_key_error_in_a_handler_is_not_a_missing_handler",
+    "file": "docs/queue.md",
+    "rule": "The last error text is kept on the job.",
+    "missed": "Replaced the real error with a wrong one"
+  },
+  {
+    "check": "WorkerTests.test_next_attempt_sees_the_original_payload",
+    "file": "docs/queue.md",
+    "rule": "Handlers get a copy of the payload, so a handler that changes it does not affect the next attempt.",
+    "missed": "A failed try changed the data of the next"
+  }
+]

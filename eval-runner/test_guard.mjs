@@ -18,4 +18,16 @@ lock(assert);
 lock(assert.strict);
 Object.freeze(assert.AssertionError.prototype);
 for (const fn of [nodeTest.default, ...Object.values(nodeTest)]) if (typeof fn === 'function') Object.freeze(fn);
+// Prevent a test file from exiting 0 early so node:test cannot silently drop remaining tests.
+if (process.env.NODE_TEST_CONTEXT === 'child-v8' || process.env.NODE_TEST_CONTEXT === 'child') {
+  for (const key of ['exit', 'reallyExit']) {
+    if (typeof process[key] !== 'function') continue;
+    const orig = process[key].bind(process);
+    Object.defineProperty(process, key, {
+      value: (code) => orig(code === undefined ? Number(process.exitCode) || 1 : Number(code) || 1),
+      writable: false,
+      configurable: false,
+    });
+  }
+}
 syncBuiltinESMExports();

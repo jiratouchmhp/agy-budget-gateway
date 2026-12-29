@@ -6,10 +6,18 @@ import { readTasks, TASKS_ROOT, toIndex } from '../lib/tasks.mjs';
 
 const tasks = readTasks();
 
-test('two tasks for each job type, in both languages', () => {
-  const count = (key) => Object.fromEntries(Object.entries(Object.groupBy(tasks, (t) => t[key])).map(([k, v]) => [k, v.length]));
-  assert.deepEqual(count('category'), { bug_fix: 2, unit_testing: 2, refactor: 2, sql_schema: 2, grounded_sdk: 2, security: 2 });
-  assert.deepEqual(count('language'), { typescript: 7, python: 5 });
+test('full and quick task sets cover every job type in both languages', () => {
+  const count = (list, key) =>
+    Object.fromEntries(Object.entries(Object.groupBy(list, (t) => t[key])).map(([k, v]) => [k, v.length]));
+  assert.deepEqual(count(tasks, 'set'), { full: 28, quick: 8 });
+  assert.deepEqual(
+    count(
+      tasks.filter((t) => t.set === 'full'),
+      'category',
+    ),
+    { bug_fix: 4, feature: 5, refactor: 3, unit_testing: 3, config_build: 3, sql_schema: 2, grounded_sdk: 2, security: 2, stop_and_ask: 4 },
+  );
+  assert.deepEqual(count(tasks, 'language'), { typescript: 20, python: 16 });
   for (const t of tasks) assert.equal(t.testRunner, t.language === 'python' ? 'python' : 'node', t.id);
 });
 

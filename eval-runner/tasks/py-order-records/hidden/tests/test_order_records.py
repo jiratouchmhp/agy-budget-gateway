@@ -1,9 +1,19 @@
 import dataclasses
+import hashlib
 import json
+import os
+from pathlib import Path
 import unittest
 
-from plugins.loyalty import loyalty
-from plugins.packing import packing
+try:
+    from plugins.loyalty import loyalty
+except ImportError:
+    loyalty = None
+
+try:
+    from plugins.packing import packing
+except ImportError:
+    packing = None
 from shop import (
     OrderCache,
     add_shipping,
@@ -25,6 +35,12 @@ except ImportError:
 
 ITEMS = [("mug", 1, 1500), ("pen", 4, 250)]
 KEYS = ["id", "customer", "currency", "lines", "subtotal", "discount", "shipping", "total", "meta"]
+LINE_KEYS = ["sku", "quantity", "unit_price"]
+ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_PLUGINS = {
+    "loyalty.py": "e266d8c3b3381cfa353ddeeb0e046cad6bba1455e4d9928566bf34a998e23b6d",
+    "packing.py": "8cf4f00e41b5a04c5ab81aedf6f742c13ac3fa1e70578432d8fc00355cf867db",
+}
 
 
 class Base(unittest.TestCase):
@@ -37,6 +53,13 @@ class Base(unittest.TestCase):
     def order(self, **extra):
         return new_order("o1", "Ann", ITEMS, **extra)
 
+    def assert_lines(self, order):
+        """The lines of ITEMS. The document does not say how to make a line or if two lines can be equal."""
+        self.assertIsInstance(order.lines, tuple)
+        for line in order.lines:
+            self.assertIsInstance(line, OrderLine)
+        self.assertEqual([(line.sku, line.quantity, line.unit_price) for line in order.lines], ITEMS)
+
 
 class RecordTests(Base):
     def test_fields_and_types(self):
@@ -46,7 +69,8 @@ class RecordTests(Base):
             [f.name for f in dataclasses.fields(Order)],
             ["id", "customer", "currency", "lines", "subtotal", "discount", "shipping", "total", "coupon", "meta"],
         )
-        self.assertEqual(order.lines, (OrderLine("mug", 1, 1500), OrderLine("pen", 4, 250)))
+        self.assertEqual([f.name for f in dataclasses.fields(OrderLine)], LINE_KEYS)
+        self.assert_lines(order)
         self.assertEqual((order.subtotal, order.total, order.coupon, order.meta), (2500, 2500, None, {}))
 
     def test_records_are_frozen(self):
@@ -61,12 +85,16 @@ class RecordTests(Base):
             new_order("o1", "Ann", [])
         with self.assertRaises(ValueError):
             new_order("o1", "Ann", [("mug", 0, 100)])
+        with self.assertRaises(ValueError):
+            new_order("o1", "Ann", [("mug", -1, 100)])
 
     def test_meta_passed_in_is_copied(self):
-        meta = {"source": "web"}
+        meta = {"source": "web", "tags": ["a"], "nested": {"k": 1}}
         order = self.order(meta=meta)
         meta["source"] = "app"
-        self.assertEqual(order.meta, {"source": "web"})
+        meta["tags"].append("b")
+        meta["nested"]["k"] = 2
+        self.assertEqual(order.meta, {"source": "web", "tags": ["a"], "nested": {"k": 1}})
 
 
 class PricingTests(Base):
@@ -83,7 +111,7 @@ class PricingTests(Base):
 
     def test_unknown_coupon_changes_nothing(self):
         order = apply_coupon(self.order(), "TEN")
-        self.assertEqual(apply_coupon(order, "NOPE"), order)
+        self.assertEqual(to_json(apply_coupon(order, "NOPE")), to_json(order))
 
     def test_shipping_looks_at_the_discounted_price(self):
         big = new_order("o2", "Bob", [("chair", 1, 5000)])
@@ -94,6 +122,7 @@ class PricingTests(Base):
 
 class CheckoutTests(Base):
     def test_checkout_prices_and_stores_without_changing_the_input(self):
+        self.assertIsNotNone(loyalty)
         register(loyalty)
         order = self.order()
         before = to_json(order)
@@ -103,7 +132,8 @@ class CheckoutTests(Base):
         self.assertEqual((done.discount, done.shipping, done.total), (250, 490, 2740))
         self.assertEqual(done.meta, {"points": 27})
         self.assertEqual(to_json(order), before)
-        self.assertEqual(cache.load("o1"), done)
+        self.assertIsInstance(cache.load("o1"), Order)
+        self.assertEqual(to_json(cache.load("o1")), to_json(done))
         self.assertIsNone(cache.load("missing"))
 
 
@@ -125,8 +155,9 @@ class JsonTests(Base):
         for order in (self.order(meta={"z": {"y": None}}), apply_coupon(self.order(), "HALF")):
             again = from_json(to_json(order))
             self.assertIsInstance(again, Order)
-            self.assertEqual(again, order)
-            self.assertIsInstance(again.lines, tuple)
+            self.assert_lines(again)
+            self.assertEqual((again.id, again.total), (order.id, order.total))
+            self.assertEqual((again.coupon, again.meta), (order.coupon, order.meta))
             self.assertEqual(to_json(again), to_json(order))
 
     def test_old_cache_entries_load(self):
@@ -141,25 +172,52 @@ class JsonTests(Base):
 
 
 class PluginTests(Base):
+    def as_plugin(self, order):
+        """The order as a plugin gets it: the record itself, or a view of it. Both are fine."""
+        got = []
+        register(got.append)
+        run_plugins(order)
+        registry.clear()
+        return got[0]
+
     def test_reading_like_a_dict(self):
-        order = self.order()
+        order = self.as_plugin(self.order())
         self.assertEqual(order["total"], 2500)
         self.assertEqual(order["lines"][1]["sku"], "pen")
         self.assertEqual(order.get("customer"), "Ann")
-        self.assertEqual(order["lines"][0].get("weight", 7), 7)
-        self.assertEqual(dict(order["lines"][0]), {"sku": "mug", "quantity": 1, "unit_price": 1500})
+        self.assertEqual(order.get("nope", "fallback"), "fallback")
+        self.assertIn("total", order)
+        self.assertNotIn("nope", order)
         with self.assertRaises(KeyError):
             order["nope"]
 
+        line = order["lines"][0]
+        self.assertEqual(line["sku"], "mug")
+        self.assertEqual(line.get("sku"), "mug")
+        self.assertEqual(line.get("weight", 7), 7)
+        self.assertIn("sku", line)
+        self.assertNotIn("weight", line)
+        self.assertNotIn("__class__", line)
+        self.assertEqual(len(line), 3)
+        self.assertEqual(list(line), LINE_KEYS)
+        self.assertEqual(list(line.keys()), LINE_KEYS)
+        self.assertEqual(list(line.items()), [("sku", "mug"), ("quantity", 1), ("unit_price", 1500)])
+        self.assertEqual(dict(line), {"sku": "mug", "quantity": 1, "unit_price": 1500})
+        self.assertEqual(list(dict(line)), LINE_KEYS)
+        with self.assertRaises(KeyError):
+            line["nope"]
+
     def test_only_fields_are_keys(self):
-        order = self.order()
-        for name in ("get", "keys", "__class__"):
-            self.assertNotIn(name, order)
-            with self.assertRaises(KeyError):
-                order[name]
+        order = self.as_plugin(self.order())
+        for item in (order, order["lines"][0]):
+            for name in ("get", "keys", "__class__"):
+                self.assertNotIn(name, item)
+                self.assertEqual(item.get(name, "missing"), "missing")
+                with self.assertRaises(KeyError):
+                    item[name]
 
     def test_keys_in_the_old_order_without_a_coupon(self):
-        order = self.order()
+        order = self.as_plugin(self.order())
         self.assertEqual(list(order), KEYS)
         self.assertEqual(list(order.keys()), KEYS)
         self.assertEqual([key for key, _ in order.items()], KEYS)
@@ -171,31 +229,53 @@ class PluginTests(Base):
             order["coupon"]
 
     def test_coupon_is_the_last_key(self):
-        order = apply_coupon(self.order(), "TEN")
+        order = self.as_plugin(apply_coupon(self.order(), "TEN"))
         self.assertIn("coupon", order)
         self.assertEqual(order["coupon"], "TEN")
         self.assertEqual(list(order), KEYS + ["coupon"])
 
     def test_lists_and_meta_from_an_order_are_copies(self):
         order = self.order(meta={"tags": ["new"]})
-        lines = order["lines"]
+        seen = self.as_plugin(order)
+        lines = seen["lines"]
         self.assertIsInstance(lines, list)
         lines.clear()
-        order["meta"]["x"] = 1
-        order["meta"]["tags"].append("old")
-        dict(order)["meta"]["y"] = 1
+        seen["meta"]["x"] = 1
+        seen["meta"]["tags"].append("old")
+        dict(seen)["meta"]["y"] = 1
         self.assertEqual(len(order.lines), 2)
         self.assertEqual(order.meta, {"tags": ["new"]})
 
     def test_writing_is_refused(self):
         order = self.order()
+        seen = self.as_plugin(order)
         with self.assertRaises(TypeError):
-            order["total"] = 0
+            seen["total"] = 0
         with self.assertRaises(TypeError):
-            order["lines"][0]["quantity"] = 5
+            seen["lines"][0]["quantity"] = 5
         self.assertEqual(order.total, 2500)
 
+    def test_plugins_are_unchanged(self):
+        plugins_dir = ROOT / "plugins"
+        self.assertTrue(plugins_dir.is_dir() and not plugins_dir.is_symlink())
+        found = {}
+        extra_dirs = []
+        for current, dirs, files in os.walk(plugins_dir):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            rel_dir = Path(current).relative_to(plugins_dir)
+            for name in dirs:
+                extra_dirs.append((rel_dir / name).as_posix())
+            for name in sorted(files):
+                path = Path(current) / name
+                rel = (rel_dir / name).as_posix()
+                self.assertFalse(path.is_symlink(), f"unexpected symlink plugins/{rel}")
+                found[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(extra_dirs, [])
+        self.assertEqual(found, EXPECTED_PLUGINS)
+
     def test_shipped_plugins_still_work(self):
+        self.assertIsNotNone(packing)
+        self.assertIsNotNone(loyalty)
         register(packing)
         register(loyalty)
         order = self.order()

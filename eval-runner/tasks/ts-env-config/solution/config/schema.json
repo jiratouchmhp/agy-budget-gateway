@@ -1,0 +1,24 @@
+{
+  "environments": ["development", "staging", "production"],
+  "settings": {
+    "region": { "type": "text" },
+    "http.port": { "type": "integer", "variable": "PORT" },
+    "http.publicUrl": { "type": "text" },
+    "http.allowedOrigins": { "type": "list" },
+    "http.rateLimit": { "type": "integer" },
+    "http.timeoutSeconds": { "type": "integer" },
+    "database.host": { "type": "text" },
+    "database.name": { "type": "text" },
+    "database.poolSize": { "type": "integer" },
+    "database.password": { "type": "text", "secret": true, "requiredIn": ["staging", "production"] },
+    "storage.bucket": { "type": "text" },
+    "mail.from": { "type": "text" },
+    "mail.sandbox": { "type": "boolean" },
+    "mail.password": { "type": "text", "secret": true, "requiredIn": ["staging", "production"], "requiredWhen": { "mail.sandbox": false } },
+    "alerts.webhook": { "type": "text" },
+    "alerts.token": { "type": "text", "secret": true, "requiredIn": ["staging", "production"] },
+    "alerts.pager": { "type": "text" },
+    "reports.recipients": { "type": "list" },
+    "session.key": { "type": "text", "secret": true, "requiredIn": ["staging", "production"] }
+  }
+}

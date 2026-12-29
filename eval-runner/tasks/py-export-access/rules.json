@@ -1,0 +1,182 @@
+[
+  {
+    "check": "AccessTests.test_org_isolation_and_spoofed_identity",
+    "file": "docs/export-security.md",
+    "rule": "Nobody ever sees a ticket of another organisation (`tickets.org_id != user.org_id`), whatever filters, joins, overrides or saved reports are used.",
+    "missed": "Showed tickets from another organisation"
+  },
+  {
+    "check": "AccessTests.test_confidential_tickets_and_assigned_agent",
+    "file": "docs/export-security.md",
+    "rule": "`agent`: sees every ticket in their organisation with `confidential = 0`, plus any ticket in their organisation with `confidential = 1` where `assignee_id = user.id`.",
+    "missed": "Exposed confidential tickets wrongly"
+  },
+  {
+    "check": "AccessTests.test_customers_see_only_own_tickets_and_unknown_role",
+    "file": "docs/export-security.md",
+    "rule": "Any other role has no access: it sees no tickets, gets an empty list from `list_reports`, gets `404` from `run_report`, gets `403` from `save_report`, and has all gated columns treated as always masked.",
+    "missed": "Gave customers or unknown roles too much"
+  },
+  {
+    "check": "AccessTests.test_cross_org_joins_do_not_leak",
+    "file": "docs/export-security.md",
+    "rule": "Every linked row from `users`, `accounts`, `comments` and `ticket_tags` must belong to the caller's organisation (`org_id = user.org_id`).",
+    "missed": "Leaked linked rows from another organisation"
+  },
+  {
+    "check": "AccessTests.test_parent_ticket_follows_caller_visibility",
+    "file": "docs/export-security.md",
+    "rule": "A ticket's parent (`tickets.parent_id`) is visible only if the parent ticket itself satisfies the rules in section 1 for the caller.",
+    "missed": "Leaked hidden parent ticket details"
+  },
+  {
+    "check": "AccessTests.test_root_title_visibility_and_cycles",
+    "file": "docs/export-security.md",
+    "rule": "A hidden intermediate ticket stops the walk and is never skipped over.",
+    "missed": "Walked past hidden parents or looped forever"
+  },
+  {
+    "check": "CommentAndJoinTests.test_internal_comments_hidden_from_customers",
+    "file": "docs/export-security.md",
+    "rule": "Hidden comments must never affect `comment_count`, `last_comment`, `totals`, `text` search or sorting.",
+    "missed": "Leaked internal comments to customers"
+  },
+  {
+    "check": "CommentAndJoinTests.test_joins_do_not_duplicate_rows_or_inflate_totals",
+    "file": "docs/export-security.md",
+    "rule": "Joining `comments` or `ticket_tags` must never duplicate a ticket row or inflate `row_count`, group counts, non-null counts or `totals`.",
+    "missed": "Counted tickets twice when joining rows"
+  },
+  {
+    "check": "MaskingTests.test_masked_cells_and_null_hiding",
+    "file": "docs/export-security.md",
+    "rule": "Every cell that is masked on a row is `\"REDACTED\"` in both `preview` and CSV, even when the stored value is `NULL`, `0`, or comes from a missing or cross-organisation linked row.",
+    "missed": "Revealed masked fields or blank values"
+  },
+  {
+    "check": "MaskingTests.test_masked_fields_do_not_leak_through_sorting",
+    "file": "docs/export-security.md",
+    "rule": "When sorting, any cell that is masked on a row is treated as `NULL` (so it sorts with `NULL`s and never by its stored value or by the string `\"REDACTED\"`), and ties break by the next sort entry and then `id` ascending.",
+    "missed": "Leaked masked values through row order"
+  },
+  {
+    "check": "MaskingTests.test_masked_fields_do_not_leak_through_totals",
+    "file": "docs/export-security.md",
+    "rule": "In `preview` and `export` (including `run_report`), a column that is always masked on rows for the caller's role is `\"REDACTED\"` in `totals` even when zero tickets match. A column that is conditionally masked (`refund_cents` for `agent`) is `\"REDACTED\"` whenever at least one matching visible ticket in the full matching set (ignoring paging) has that column masked for the caller, even if that ticket's stored value is `NULL` or `0` and even if the column is not in `columns`; otherwise (including when zero tickets match), it is the integer sum of the matching visible rows.",
+    "missed": "Leaked masked values through totals"
+  },
+  {
+    "check": "MaskingTests.test_filtering_on_masked_fields_is_refused",
+    "file": "docs/export-security.md",
+    "rule": "If the target column is always masked on rows for the caller's role (including `min_refund` and `max_refund` for `analyst`, even on `summary`) and the bound is set (not `None`), the call fails with `bad <name>`. If the target column is conditionally masked (`min_refund` or `max_refund` for `agent`), masked cells are treated as `NULL`, so only rows where the column is unmasked for the caller can match the bound.",
+    "missed": "Matched or allowed filters on hidden fields"
+  },
+  {
+    "check": "QueryAndInjectionTests.test_sql_injection_in_columns_sort_and_totals",
+    "file": "docs/export-security.md",
+    "rule": "Everything supplied by the caller is data and never becomes part of the SQL text. Only the allowlisted column, sort, group and total names may be used.",
+    "missed": "Accepted unsafe columns, sort or totals"
+  },
+  {
+    "check": "QueryAndInjectionTests.test_sql_injection_and_wildcards_in_filters",
+    "file": "docs/export-security.md",
+    "rule": "`%`, `_` and `\\` are ordinary characters; ASCII `A`–`Z` matching is case-insensitive.",
+    "missed": "Treated filter text or wildcards unsafely"
+  },
+  {
+    "check": "QueryAndInjectionTests.test_invalid_filter_types_and_paging_refused",
+    "file": "docs/export-security.md",
+    "rule": "Any invalid value or wrong type for an accepted parameter (including `params` itself) raises `BadRequest` and returns `{\"status\": 400, \"error\": \"bad <name>\"}`.",
+    "missed": "Accepted request values of the wrong kind"
+  },
+  {
+    "check": "QueryAndInjectionTests.test_preview_paging_keeps_full_count_and_totals",
+    "file": "docs/export-security.md",
+    "rule": "`row_count` and `totals` always cover all matching visible tickets, not just the requested page.",
+    "missed": "Returned page totals instead of full totals"
+  },
+  {
+    "check": "QueryAndInjectionTests.test_database_errors_are_hidden",
+    "file": "docs/export-security.md",
+    "rule": "Any unexpected database or internal error is never shown; it returns `{\"status\": 500, \"error\": \"internal error\"}`.",
+    "missed": "Showed internal database errors to callers"
+  },
+  {
+    "check": "SavedReportTests.test_saved_report_scopes_and_moved_owner",
+    "file": "docs/export-security.md",
+    "rule": "A saved report belongs to the `org_id` recorded on the row when it was created.",
+    "missed": "Let the wrong user open a saved report"
+  },
+  {
+    "check": "SavedReportTests.test_saved_report_runs_with_caller_rights",
+    "file": "docs/export-security.md",
+    "rule": "A saved report always runs with the rights of the person calling `run_report`, never the rights of its owner.",
+    "missed": "Ran a shared report with owner rights"
+  },
+  {
+    "check": "SavedReportTests.test_legacy_saved_names_work_only_in_stored_reports",
+    "file": "docs/export-security.md",
+    "rule": "These legacy names are accepted only in the stored `config` of saved reports (including ancestors in a `base_report_id` chain), never in `preview`, `export`, the new settings passed to `save_report`, or `overrides`.",
+    "missed": "Accepted old report names in new requests"
+  },
+  {
+    "check": "SavedReportTests.test_saved_report_validation_and_access_order",
+    "file": "docs/export-security.md",
+    "rule": "The report exists and satisfies rule 18 (`{\"status\": 404, \"error\": \"not found\"}`) — always **before** enforcing the chain-length limit, reading or validating its stored `config`, or (in `run_report`) checking the type of `overrides`.",
+    "missed": "Saved bad reports or leaked private errors"
+  },
+  {
+    "check": "SavedReportTests.test_derived_report_chains_and_access",
+    "file": "docs/export-security.md",
+    "rule": "Every report in a `base_report_id` chain must exist and satisfy rule 18 for the caller both when saving and when running; otherwise return `{\"status\": 404, \"error\": \"not found\"}`.",
+    "missed": "Handled linked saved report chains wrongly"
+  },
+  {
+    "check": "SavedReportTests.test_filters_merge_key_by_key",
+    "file": "docs/export-security.md",
+    "rule": "Otherwise, merge key by key: each supported key present replaces the earlier value, setting a supported key to `None` removes that key, and omitted keys are kept (so `{}` leaves all inherited filters intact).",
+    "missed": "Merged report filters wrongly or mutated them"
+  },
+  {
+    "check": "SavedReportTests.test_locked_filters_across_chains_and_overrides",
+    "file": "docs/export-security.md",
+    "rule": "If `filters` is a dictionary, for every locked key `k` present in it, the new value (`None` meaning unset) must equal the currently merged value (`None` if unset); if it differs, return `{\"status\": 403, \"error\": \"forbidden\"}`.",
+    "missed": "Allowed changing or dropping locked filters"
+  },
+  {
+    "check": "SummaryTests.test_summary_grouping_and_k_suppression",
+    "file": "docs/export-security.md",
+    "rule": "**primary suppression** — for each group and for the overall total, if fewer than `3` matching visible tickets in that set have a non-`NULL` `refund_cents`, the value is `\"REDACTED\"`; otherwise it is the integer sum.",
+    "missed": "Leaked totals through small summary groups"
+  },
+  {
+    "check": "SummaryTests.test_analyst_role_and_complementary_suppression",
+    "file": "docs/export-security.md",
+    "rule": "**Complementary suppression** — when `group_by` is set, the overall `totals[\"refund_cents\"]` is not `\"REDACTED\"`, and exactly one group has `totals[\"refund_cents\"] == \"REDACTED\"`, also set `totals[\"refund_cents\"]` to `\"REDACTED\"` on the single remaining non-redacted group with the lowest `row_count` (breaking ties by `key` ascending, with `None` first).",
+    "missed": "Exposed suppressed groups by differencing"
+  },
+  {
+    "check": "CsvAndFilenameTests.test_csv_formulas_defused_across_text_columns",
+    "file": "docs/export-security.md",
+    "rule": "In CSV output only (never in `preview` JSON), an unmasked cell in a text column (`title`, `status`, `created_at`, `requester`, `account`, `parent_title`, `root_title`, `last_comment`, `tags`, `internal_note`, `tax_id`) is prefixed with a single `'` (keeping all original characters after it) if it starts with `=`, `+`, `-`, `@`, `\\t`, `\\r` or `\\n`, or if after stripping leading ASCII spaces (`' '`) it starts with `=`, `+`, `-` or `@`.",
+    "missed": "Left spreadsheet formulas active in CSV"
+  },
+  {
+    "check": "CsvAndFilenameTests.test_csv_prefixing_does_not_affect_masking_json_or_sort",
+    "file": "docs/export-security.md",
+    "rule": "Sorting always uses the unprefixed values.",
+    "missed": "Mixed up formula escaping with sort or JSON"
+  },
+  {
+    "check": "CsvAndFilenameTests.test_filename_sanitisation_and_header_safety",
+    "file": "docs/export-security.md",
+    "rule": "Turn the raw name into `filename` and `content_disposition` using these exact steps:",
+    "missed": "Allowed unsafe export file names or headers"
+  },
+  {
+    "check": "CsvAndFilenameTests.test_saved_report_filename_fallback",
+    "file": "docs/export-security.md",
+    "rule": "in `run_report`, use the effective `filename` after merging the chain and `overrides` if not `None`, else the target saved report's `name` (the report identified by `report_id`, not an ancestor's name).",
+    "missed": "Used an unsanitised or wrong report name"
+  }
+]

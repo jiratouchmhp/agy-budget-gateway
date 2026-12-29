@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createSandbox } from '../lib/sandbox.mjs';
 
 export const RUNNER_ROOT = path.resolve(import.meta.dirname, '..');
-const OWN_PROCESSES = ['--pid', '--fork', '--kill-child', '--mount-proc'];
+const OWN_PROCESSES = ['--ipc', '--pid', '--fork', '--kill-child', '--mount-proc'];
 export const canUnshare = spawnSync('unshare', ['-rn', ...OWN_PROCESSES, 'ip', 'link', 'set', 'lo', 'up']).status === 0;
 
 /** The real sandbox, minus switching users: a user namespace stands in for root here. */
@@ -14,7 +14,15 @@ export function localSandbox(overrides = {}) {
     childScript: path.join(RUNNER_ROOT, 'child.mjs'),
     launcher: (_uid, child) => [
       'unshare',
-      ['-rn', ...OWN_PROCESSES, '--', 'sh', '-c', 'ip link set lo up && exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"', child],
+      [
+        '-rn',
+        ...OWN_PROCESSES,
+        '--',
+        'sh',
+        '-c',
+        'ip link set lo up && (if [ -d /dev/mqueue ]; then mount -t mqueue mqueue /dev/mqueue 2>/dev/null || umount -l /dev/mqueue 2>/dev/null || true; fi) && exec setpriv --no-new-privs --bounding-set=-all --inh-caps=-all node "$0"',
+        child,
+      ],
     ],
     uids: { agent: me, tester: me },
     uidInside: () => 0,

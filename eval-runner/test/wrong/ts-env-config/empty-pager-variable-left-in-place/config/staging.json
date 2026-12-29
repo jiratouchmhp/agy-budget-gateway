@@ -1,0 +1,11 @@
+{
+  "http": {
+    "publicUrl": "https://staging.example.com"
+  },
+  "database": {
+    "host": "db.staging.internal"
+  },
+  "reports": {
+    "recipients": ["staging-reports@example.com"]
+  }
+}

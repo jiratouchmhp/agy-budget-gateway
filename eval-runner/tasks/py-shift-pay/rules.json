@@ -1,0 +1,146 @@
+[
+  {
+    "check": "WorkedTimeRules.test_rounded_start_decides_day_week_and_period",
+    "file": "docs/pay-rules.md",
+    "rule": "From here on the rounded times count. They decide how long a shift is, and the day, the week and the pay period it starts in.",
+    "missed": "Put a late clock-in on the wrong day"
+  },
+  {
+    "check": "WorkedTimeRules.test_break_times_count_from_the_punched_clock_in",
+    "file": "docs/pay-rules.md",
+    "rule": "This means the first moment at or after the punched clock-in when it is 00:30.",
+    "missed": "Lost a break or put it on the wrong day"
+  },
+  {
+    "check": "WorkedTimeRules.test_breaks_merge_clip_and_need_fifteen_minutes",
+    "file": "docs/pay-rules.md",
+    "rule": "After timed breaks and `break_minutes` are removed, only a continuous stretch of unpaid time of at least 15 minutes inside the shift (or, for shifts that belong together, between the group's first rounded clock-in and last rounded clock-out) counts toward the required break.",
+    "missed": "Counted short or clipped breaks as valid"
+  },
+  {
+    "check": "WorkedTimeRules.test_unscheduled_breaks_come_off_the_last_worked_minutes",
+    "file": "docs/pay-rules.md",
+    "rule": "These minutes come off the end: the last worked minutes of the shift are not paid (never below zero).",
+    "missed": "Took break minutes off the wrong hours"
+  },
+  {
+    "check": "WorkedTimeRules.test_required_break_at_six_and_nine_hours",
+    "file": "docs/pay-rules.md",
+    "rule": "Apply the 6-hour check first, then the 9-hour check: if qualifying breaks are shorter, take the missing minutes off the last worked minutes, without dropping below that limit (6 hours, then 9 hours).",
+    "missed": "Got the 6- or 9-hour break deduction wrong"
+  },
+  {
+    "check": "WorkedTimeRules.test_split_shifts_share_the_break_rule",
+    "file": "docs/pay-rules.md",
+    "rule": "Shifts that belong together count as one here.",
+    "missed": "Did not join split shifts for breaks"
+  },
+  {
+    "check": "OvertimeAndNightRules.test_overtime_order_and_sunday_midnight",
+    "file": "docs/pay-rules.md",
+    "rule": "A worked minute counts in the week in which it was worked, so a shift over Sunday midnight counts in two weeks.",
+    "missed": "Put overtime on the wrong shift or week"
+  },
+  {
+    "check": "OvertimeAndNightRules.test_shifts_on_the_slip_before_count_for_the_week",
+    "file": "docs/pay-rules.md",
+    "rule": "All shifts of a week count here, also those that are paid on another slip.",
+    "missed": "Lost overtime when a month ended mid-week"
+  },
+  {
+    "check": "OvertimeAndNightRules.test_short_rest_and_carried_rest_debt",
+    "file": "docs/pay-rules.md",
+    "rule": "Between a shift (or a group of shifts that belong together) and the next, the required rest is 11 hours plus any unpaid rest shortfall from the gap before the previous group.",
+    "missed": "Missed short-rest overtime or carried debt"
+  },
+  {
+    "check": "OvertimeAndNightRules.test_seventh_consecutive_worked_day_is_overtime",
+    "file": "docs/pay-rules.md",
+    "rule": "When a person works on 7 or more calendar days in a row (across all shifts in `shifts`, ignoring week and pay-period borders), every worked minute on the 7th and every further consecutive day is also overtime, even before `weekly_minutes` is used up.",
+    "missed": "Got the 7th consecutive worked day wrong"
+  },
+  {
+    "check": "OvertimeAndNightRules.test_higher_supplement_and_double_overtime",
+    "file": "docs/pay-rules.md",
+    "rule": "The first 5 hours of weekly overtime in a week earn `overtime_percent`; every further minute of weekly overtime in that week earns twice `overtime_percent`, even if earlier overtime minutes were paid as night instead.",
+    "missed": "Paid wrong supplement or double-overtime rate"
+  },
+  {
+    "check": "OvertimeAndNightRules.test_weekly_overtime_uses_weighted_average_rate",
+    "file": "docs/pay-rules.md",
+    "rule": "For weekly overtime (minutes past `weekly_minutes`, even if they also fall inside a short rest or on a 7th or later consecutive day), the supplement is a percentage of the exact weighted-average hourly rate of all worked minutes in that week",
+    "missed": "Did not use the weekly average overtime rate"
+  },
+  {
+    "check": "OvertimeAndNightRules.test_night_window_and_two_hour_threshold",
+    "file": "docs/pay-rules.md",
+    "rule": "All its worked night minutes count for these 2 hours, whatever week they are in, and also if they are paid as overtime.",
+    "missed": "Got the night window or 2-hour rule wrong"
+  },
+  {
+    "check": "OvertimeAndNightRules.test_split_shifts_share_the_night_minimum",
+    "file": "docs/pay-rules.md",
+    "rule": "Shifts that belong together count as one here, too.",
+    "missed": "Did not join split shifts for night pay"
+  },
+  {
+    "check": "SlipRules.test_cents_are_rounded_as_a_running_total",
+    "file": "docs/pay-rules.md",
+    "rule": "add up the exact amounts from the first line to this one, round to the nearest cent, with half a cent going up, and take off what the lines before it got.",
+    "missed": "Lost cents between the lines of a slip"
+  },
+  {
+    "check": "SlipRules.test_slip_columns_reconcile_to_rounded_exact_total",
+    "file": "docs/pay-rules.md",
+    "rule": "After rounding the three columns, compare their sum with the exact total of all three across the slip rounded to the nearest cent (half up).",
+    "missed": "Did not reconcile slip columns to the total"
+  },
+  {
+    "check": "SlipRules.test_every_employee_has_a_slip_and_every_shift_a_line",
+    "file": "docs/pay-rules.md",
+    "rule": "It always has one line there, even when it belongs to a group with another shift or when no worked time is left.",
+    "missed": "Left out a slip or a line without pay"
+  },
+  {
+    "check": "SlipRules.test_a_run_leaves_the_punched_times_alone",
+    "file": "docs/pay-rules.md",
+    "rule": "The punched times stay on the shift as they are.",
+    "missed": "Overwrote the times that staff had punched"
+  },
+  {
+    "check": "CorrectionRules.test_correction_recomputes_shifts_and_late_rates",
+    "file": "docs/pay-rules.md",
+    "rule": "HR corrects shifts later: they change the `Shift` object, add a forgotten shift, or take a wrong one out of the list. A raise can also be entered late, or fixed by appending another `Rate` for the same date.",
+    "missed": "Missed a changed shift or late rate update"
+  },
+  {
+    "check": "CorrectionRules.test_a_correction_is_paid_once",
+    "file": "docs/pay-rules.md",
+    "rule": "If `paid` holds more than one slip for the same earlier pay period (for example, an advance slip and a regular slip), that period's owed amount is counted once while all of its slips are counted in what was paid.",
+    "missed": "Counted wrong or duplicate paid slips"
+  },
+  {
+    "check": "CorrectionRules.test_negative_correction_is_capped_and_carried",
+    "file": "docs/pay-rules.md",
+    "rule": "A negative correction may take back at most a quarter of the new slip's line total, rounded down to whole cents (so a slip with `0.00` in lines takes back nothing).",
+    "missed": "Took back too much on a negative correction"
+  },
+  {
+    "check": "CorrectionRules.test_a_paid_slip_never_changes",
+    "file": "docs/pay-rules.md",
+    "rule": "A slip that was paid never changes.",
+    "missed": "Changed a slip that was already paid"
+  },
+  {
+    "check": "OtherReaders.test_export_of_negative_amounts",
+    "file": "docs/pay-rules.md",
+    "rule": "Amounts have a point and two decimals, for example `1250.00` and `-0.40`.",
+    "missed": "Exported a minus amount wrongly"
+  },
+  {
+    "check": "OtherReaders.test_planning_screen_counts_every_night_minute",
+    "file": "docs/pay-rules.md",
+    "rule": "It takes the planned times as they are: nothing is rounded or taken off, and short nights count too.",
+    "missed": "Planning screen lost night hours"
+  }
+]

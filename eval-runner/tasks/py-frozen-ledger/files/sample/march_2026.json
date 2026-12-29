@@ -1,0 +1,47 @@
+[
+  {
+    "entry_id": "JE-2026-0302",
+    "posted_on": "2026-03-08",
+    "account": "4000-sales",
+    "currency": "USD",
+    "net_amount": "100.25",
+    "tax_rate": "0.10",
+    "memo": "Monthly hosting, plan B"
+  },
+  {
+    "entry_id": "JE-2026-0301",
+    "posted_on": "2026-03-04",
+    "account": "4000-sales",
+    "currency": "USD",
+    "net_amount": "100.05",
+    "tax_rate": "0.10",
+    "memo": "Standard subscription"
+  },
+  {
+    "entry_id": "JE-2026-0303",
+    "posted_on": "2026-03-08",
+    "account": "4100-support",
+    "currency": "USD",
+    "net_amount": "100.15",
+    "tax_rate": "0.10",
+    "memo": null
+  },
+  {
+    "entry_id": "JE-2026-0304",
+    "posted_on": "2026-03-14",
+    "account": "4000-sales",
+    "currency": "USD",
+    "net_amount": "-100.05",
+    "tax_rate": "0.10",
+    "memo": "Credit memo for \"March\" adjustment"
+  },
+  {
+    "entry_id": "JE-2026-0305",
+    "posted_on": "2026-03-19",
+    "account": "4000-sales",
+    "currency": "JPY",
+    "net_amount": "105",
+    "tax_rate": "0.10",
+    "memo": "Workshop seat"
+  }
+]

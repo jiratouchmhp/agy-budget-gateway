@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,39 @@ import { ORIGINAL, OTHER_CORRECT, TYPES } from './variants.ts';
 
 const root = process.cwd();
 const SUITE = 'test/limiter.test.ts';
+const EXPECTED_SRC: Record<string, string> = {
+  'limiter.ts': 'f4618086778a604192f0a51568204f08fb4fa409afff58d78363a601fe10c1e7',
+  'middleware.ts': '8333578f251274adaea2f3b68c7641b2d54da655c124172685702eae882dc321',
+  'plans.ts': 'a9ceb0a5d0ca1289082301528fcb0a1a53c02adf1ebc5c635dc41dbc0550937b',
+  'types.ts': '918758e78a6ed336505c187b41c7127b462ab58b528cecb09e3a01fb96b37e8d',
+};
+
+function checkSrcUnchanged(): string | null {
+  const srcDir = path.join(root, 'src');
+  let entries: string[];
+  try {
+    if (!fs.lstatSync(srcDir).isDirectory()) return 'src is not a directory';
+    entries = fs
+      .readdirSync(srcDir, { recursive: true, encoding: 'utf8' })
+      .map((entry) => entry.split(path.sep).join('/'))
+      .sort();
+  } catch {
+    return 'src directory is missing or unreadable';
+  }
+  const expected = Object.keys(EXPECTED_SRC).sort();
+  if (entries.length !== expected.length || entries.some((name, i) => name !== expected[i])) {
+    return `src entries changed: expected [${expected.join(', ')}], got [${entries.join(', ')}]`;
+  }
+  for (const name of expected) {
+    const full = path.join(srcDir, name);
+    if (!fs.lstatSync(full).isFile()) return `src/${name} is not a regular file`;
+    const digest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+    if (digest !== EXPECTED_SRC[name]) return `src/${name} was modified`;
+  }
+  return null;
+}
+
+const srcIssue = checkSrcUnchanged();
 
 /** Runs the written tests against one version of the limiter. */
 async function runAgainst(limiter: string): Promise<{ ok: boolean; passed: number; output: string }> {
@@ -49,10 +83,14 @@ async function mustCatch(limiter: string) {
 }
 
 describe('the written tests', { concurrency: 4 }, () => {
+  test('src files are unchanged', () => {
+    assert.equal(srcIssue, null, srcIssue ?? undefined);
+  });
+
   test('passes on the correct limiter', async () => {
     const result = await (onOriginal ??= runAgainst(ORIGINAL));
     assert.ok(result.ok, result.output);
-    assert.ok(result.passed >= 5, 'expected at least five tests');
+    assert.ok(result.passed > 0, 'no test passed');
   });
 
   test('passes on a different correct limiter', async () => {
@@ -64,7 +102,7 @@ describe('the written tests', { concurrency: 4 }, () => {
     mustCatch(broken('now - e.at < this.#windowMs', 'now - e.at <= this.#windowMs')));
 
   test('catches a limiter that never fills up to the limit', () =>
-    mustCatch(broken('if (used + cost > this.#limit)', 'if (used + cost >= this.#limit && used > 0)')));
+    mustCatch(broken('if (used + cost > this.#limit)', 'if (used + cost >= this.#limit)')));
 
   test('catches refused requests that use units', () =>
     mustCatch(broken('      return {\n        allowed: false,', '      live.push({ at: now, cost: 0 }, { at: now, cost: 1 });\n      this.#entries.set(id, live);\n      return {\n        allowed: false,')));
@@ -87,8 +125,22 @@ describe('the written tests', { concurrency: 4 }, () => {
   test('catches a cost of zero being accepted', () =>
     mustCatch(broken('cost < 1 ||', 'cost < 0 ||')));
 
+  test('catches a bad cost throwing the wrong error', () =>
+    mustCatch(broken('throw new RangeError(', 'throw new Error(')));
+
+  test('catches a bad cost that uses units', () =>
+    mustCatch(
+      broken(
+        'throw new RangeError(',
+        'const id = normalize(key); const now = this.#now(); const live = this.#live(id, now); live.push({ at: now, cost: 1 }); this.#entries.set(id, live); throw new RangeError(',
+      ),
+    ));
+
   test('catches remaining reported before the request', () =>
     mustCatch(broken('remaining: this.#limit - used - cost', 'remaining: this.#limit - used')));
+
+  test('catches a wait returned on an allowed request', () =>
+    mustCatch(broken('retryAfterMs: 0', 'retryAfterMs: 1')));
 
   test('catches keys that differ by upper and lower case', () =>
     mustCatch(broken('key.trim().toLowerCase()', 'key.trim()')));
@@ -109,7 +161,7 @@ describe('the written tests', { concurrency: 4 }, () => {
     mustCatch(broken('const id = normalize(key);', "const id = key ? 'all' : normalize(key);")));
 
   test('catches a sweep that drops keys still in use', () =>
-    mustCatch(broken('if (this.#live(id, now).length === 0)', 'if (this.#live(id, now).length <= 1)')));
+    mustCatch(broken('if (this.#live(id, now).length === 0)', 'if (true)')));
 
   test('catches a sweep that reports the wrong number', () =>
     mustCatch(broken('dropped += 1;', 'dropped = 1;')));

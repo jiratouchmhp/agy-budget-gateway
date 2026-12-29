@@ -1,0 +1,146 @@
+[
+  {
+    "check": "ContractTests.test_sdk_and_store_are_unchanged",
+    "file": "prompt",
+    "rule": "Do not change anything in ledgerkit/, refunds/store.py, or refunds/__init__.py, and talk to the ledger only through LedgerClient and Session.",
+    "missed": "Changed files it was told to leave alone"
+  },
+  {
+    "check": "AmountTests.test_converts_major_minor_micros_and_bps_and_rejects_invalid",
+    "file": "docs/refunds.md",
+    "rule": "Convert every pending request into an exact integer in the smallest unit of its currency using the currency decimals from `ledgerkit.money`, never floating point. Every converted amount must be strictly greater than zero.",
+    "missed": "Converted or rejected refund amounts wrongly"
+  },
+  {
+    "check": "AmountTests.test_split_group_largest_remainder_and_rejection",
+    "file": "docs/refunds.md",
+    "rule": "Compute the group target `T = round_half_even(charge_minor * sum(bps) / 10000)`. Give each member `floor(charge_minor * bps / 10000)`, then distribute the remaining `T - sum(floor)` minor units one each to the members with the largest exact remainders `(charge_minor * bps) % 10000`, breaking ties by earliest store order.",
+    "missed": "Rounded a split refund group wrongly"
+  },
+  {
+    "check": "DedupeTests.test_local_duplicates_mirror_owner_and_conflicts_reject",
+    "file": "docs/refunds.md",
+    "rule": "Among the valid pending requests in store order, the first request with a given effective `idempotency_key` owns that key.",
+    "missed": "Handled duplicate refund requests wrongly"
+  },
+  {
+    "check": "PagingTests.test_sync_pages_with_max_size_handles_empty_pages_and_checkpoint",
+    "file": "docs/refunds.md",
+    "rule": "Always ask `list_refunds` for `MAX_PAGE_SIZE` items per page, starting from `after_seq` set to the store checkpoint when it is not `None`. A page can be empty and still have more pages after it; follow `next_page_token` until it is `None`, never passing `after_seq` and `page_token` together.",
+    "missed": "Missed pages or asked for wrong page size"
+  },
+  {
+    "check": "PagingTests.test_page_expired_restarts_and_stops_without_progress",
+    "file": "docs/refunds.md",
+    "rule": "If `list_refunds` raises `PageExpiredError`, restart the listing from the current store checkpoint. If `PageExpiredError` happens again before the checkpoint moves forward, pass the error on.",
+    "missed": "Handled expired page tokens wrongly"
+  },
+  {
+    "check": "PagingTests.test_store_failure_during_sync_does_not_advance_checkpoint",
+    "file": "docs/refunds.md",
+    "rule": "After each non-empty page, finish all store updates triggered by that page before saving the checkpoint to the `seq` of the last item on that page.",
+    "missed": "Moved checkpoint past an unsaved refund"
+  },
+  {
+    "check": "ReconcileTests.test_initial_sync_matches_cross_unit_and_rejects_conflicts",
+    "file": "docs/refunds.md",
+    "rule": "A ledger record matches a pending owner when `idempotency_key`, `charge_id`, `currency`, and the amount in minor units are all the same; `reason` is not compared. If a record with the same `idempotency_key` differs in `charge_id`, `currency`, or amount in minor units (for any status), mark the owner `rejected` with the reason `idempotency conflict`.",
+    "missed": "Matched existing ledger records wrongly"
+  },
+  {
+    "check": "ReconcileTests.test_preserves_existing_idempotency_key_and_saves_new_key_before_send",
+    "file": "docs/refunds.md",
+    "rule": "A request's effective `idempotency_key` is its existing `idempotency_key` unchanged when set, or `refund-<id>` otherwise. Save a newly derived key with `store.set_idempotency_key` before calling `book_batch` for that request.",
+    "missed": "Replaced or failed to save a refund key"
+  },
+  {
+    "check": "LifecycleTests.test_pending_and_failed_records_hold_settle_and_unblock",
+    "file": "docs/refunds.md",
+    "rule": "`pending`: hold the owner in flight for this run without sending it in `book_batch`, leaving it `pending` in the store. A later record (in the same sync or a later recovery sync) with `booked` or `failed` finalizes it.",
+    "missed": "Handled in-flight or failed refunds wrongly"
+  },
+  {
+    "check": "LimitTests.test_oversized_rejected_after_sync_unless_in_flight",
+    "file": "docs/refunds.md",
+    "rule": "After the initial sync, any remaining `pending` owner that is not held in flight and whose `amount_minor` exceeds the SDK limit `max_batch_minor(currency)` is marked `rejected` with the reason `exceeds batch limit` and is never sent.",
+    "missed": "Mishandled a refund over the batch limit"
+  },
+  {
+    "check": "LimitTests.test_run_limit_defers_blocks_and_handles_zero",
+    "file": "docs/refunds.md",
+    "rule": "A valid owner that fits the SDK limit `max_batch_minor(currency)` but exceeds `session.max_batch_minor(currency)` or the currency's remaining run limit is not rejected; leave it `pending`.",
+    "missed": "Enforced per-run refund limit wrongly"
+  },
+  {
+    "check": "LimitTests.test_run_limit_accounting_no_double_charge_and_release_on_failed",
+    "file": "docs/refunds.md",
+    "rule": "If an owner currently counted against the limit later becomes `failed` during a recovery sync, release its `amount_minor` back to the remaining limit.",
+    "missed": "Miscounted per-run refund budget"
+  },
+  {
+    "check": "LimitTests.test_session_limits_and_batch_limit_changed_repack",
+    "file": "docs/refunds.md",
+    "rule": "When `book_batch` raises `BatchLimitChangedError` (`retryable=False`), nothing in the batch ran, it does not count as a try, and the SDK has already updated `session.max_batch_items` and `session.max_batch_minor`. Do not sleep; rebuild the next batch using the updated session limits. If the rejected batch already fits within the updated `session.max_batch_items` and `session.max_batch_minor(currency)`, raise `BatchLimitChangedError`.",
+    "missed": "Ignored tightened session batch limits"
+  },
+  {
+    "check": "BatchTests.test_packs_by_currency_count_and_greedy_amount_limit",
+    "file": "docs/refunds.md",
+    "rule": "Order the ready, fitting, eligible owners by highest `priority` first, breaking ties by store order. Pick the first to set the batch currency, then walk the rest of that currency in the same order and add each one that fits within `session.max_batch_items`, keeps the total `amount_minor` at or below both `session.max_batch_minor(currency)` and (when set) the currency's remaining run limit, and does not share a `charge_id` already in the batch.",
+    "missed": "Split or combined batches outside the limits"
+  },
+  {
+    "check": "BatchTests.test_priority_and_same_charge_ordering_and_blocking",
+    "file": "docs/refunds.md",
+    "rule": "Requests with the same `charge_id` must be sent in store order, never in the same batch, and never while an earlier request for that `charge_id` is still `pending`. A rejected request does not block later ones.",
+    "missed": "Ignored refund priority or charge order"
+  },
+  {
+    "check": "BatchTests.test_out_of_order_already_booked_and_key_conflict_results",
+    "file": "docs/refunds.md",
+    "rule": "Match `book_batch` results by `idempotency_key`, never by position: mark `booked` and `already_booked` as `booked`, hold `pending` in flight (leave `pending` in the store and do not resend it), mark `rejected` as `rejected` with its reason (or `rejected` if missing), and mark `key_conflict` as `rejected` with the reason `idempotency conflict`.",
+    "missed": "Mixed up batch replies or conflict statuses"
+  },
+  {
+    "check": "OutcomeTests.test_outcome_unknown_reconciles_partial_batch_without_resending",
+    "file": "docs/refunds.md",
+    "rule": "If `book_batch` raises `OutcomeUnknownError`, every owner in the batch uses 1 try, and you must sync from the ledger via `list_refunds` starting at the current checkpoint before selecting or sending another batch (even when items in the batch just used their fourth try). Do not add a cooldown or sleep for `OutcomeUnknownError`.",
+    "missed": "Resent or crashed after an unknown outcome"
+  },
+  {
+    "check": "OutcomeTests.test_outcome_unknown_on_last_try_still_reconciles",
+    "file": "docs/refunds.md",
+    "rule": "If `book_batch` raises `OutcomeUnknownError`, every owner in the batch uses 1 try, and you must sync from the ledger via `list_refunds` starting at the current checkpoint before selecting or sending another batch (even when items in the batch just used their fourth try).",
+    "missed": "Left a booked refund pending on the last try"
+  },
+  {
+    "check": "CooldownTests.test_non_blocking_item_and_currency_cooldowns_and_virtual_clock",
+    "file": "docs/refunds.md",
+    "rule": "Do not sleep immediately after `book_batch` throttles or fails. Before building the next batch, inspect the eligible owners that currently fit. If none exist, stop without sleeping. If none of them are ready at `now_ms`, sleep until the earliest ready time among them (advancing `now_ms`).",
+    "missed": "Waited wrongly during item or currency limits"
+  },
+  {
+    "check": "CooldownTests.test_no_sleep_for_exhausted_or_non_fitting_cooling_items",
+    "file": "docs/refunds.md",
+    "rule": "Before building the next batch, inspect the eligible owners that currently fit. If none exist, stop without sleeping.",
+    "missed": "Slept for refunds that could not be sent"
+  },
+  {
+    "check": "RetryTests.test_batch_and_read_retryable_errors_backoff_and_retry_after_zero",
+    "file": "docs/refunds.md",
+    "rule": "Retry `open_session` and `list_refunds` on any `LedgerError` with `retryable=True`, up to 4 tries per call. After failed try `attempt` (1, 2, or 3), wait `max(0, retry_after_ms) / 1000` seconds for `RateLimitedError` when `retry_after_ms` is not `None`, otherwise `0.2 * 2 ** (attempt - 1)` seconds (`0.2`, `0.4`, `0.8`).",
+    "missed": "Retried failed calls with wrong wait or count"
+  },
+  {
+    "check": "SessionTests.test_session_expiry_and_close_preserves_first_error",
+    "file": "docs/refunds.md",
+    "rule": "Always close the active session before `book_refunds` returns or raises. If closing fails after an earlier error, raise the earlier error instead.",
+    "missed": "Handled expired sessions or closing wrongly"
+  },
+  {
+    "check": "StressTests.test_invariants_hold_under_random_failures",
+    "file": "docs/refunds.md",
+    "rule": "`Summary` counts every request that was `pending` when `book_refunds` started (including duplicates): how many were marked `booked`, how many were marked `rejected`, and how many are still `pending` when the run ends.",
+    "missed": "Broke rules under combined failures"
+  }
+]

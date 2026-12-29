@@ -1,0 +1,25 @@
+{
+  "currency": "USD",
+  "effective_from": "2026-04-01",
+  "accounts": {
+    "private": {
+      "status": "approved",
+      "approved_by": "Finance",
+      "approved_on": "2026-03-04",
+      "grace_days": 5,
+      "monthly_rate_percent": 1.5,
+      "flat_fee_cents": 500,
+      "cap_cents": 5000
+    },
+    "business": {
+      "status": "pending_finance",
+      "approved_by": null,
+      "approved_on": null,
+      "grace_days": null,
+      "monthly_rate_percent": null,
+      "flat_fee_cents": null,
+      "cap_cents": null,
+      "notes": "Late-fee rate, grace period, flat fee, and cap for business accounts are still to be agreed with Finance (ref FIN-418)."
+    }
+  }
+}

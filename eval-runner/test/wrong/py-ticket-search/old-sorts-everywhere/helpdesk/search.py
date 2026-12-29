@@ -8,10 +8,13 @@ _OLD_SORTS = {
     "priority ASC": "priority",
 }
 _MAX_LIMIT = 100
+_MAX_OFFSET = 2**63 - 1
 
 
 def modern_filters(filters):
     """Filters of a saved view, with an old form of `sort` turned into today's."""
+    if not isinstance(filters, dict):
+        return filters
     sort = filters.get("sort")
     if isinstance(sort, str) and sort in _OLD_SORTS:
         return {**filters, "sort": _OLD_SORTS[sort]}
@@ -27,15 +30,15 @@ def _whole_number(filters, name, default, lowest, highest=None):
 
 def check_filters(filters):
     """Raises BadRequest for anything that is not a valid filter. Returns the values to use."""
-    text = filters.get("text")
-    if text is not None and not isinstance(text, str):
+    if not isinstance(filters, dict):
+        raise BadRequest("bad filters")
+    text = filters.get("text", "")
+    if not isinstance(text, str):
         raise BadRequest("bad text")
     status = filters.get("status")
     if status is not None and not (isinstance(status, list) and all(isinstance(s, str) for s in status)):
         raise BadRequest("bad status")
-    sort = modern_filters(filters).get("sort")
-    if sort is None:
-        sort = "-created"
+    sort = modern_filters(filters).get("sort", "-created")
     if not isinstance(sort, str) or sort.removeprefix("-") not in _SORTS:
         raise BadRequest("bad sort")
     limit = _whole_number(filters, "limit", 20, 1, _MAX_LIMIT)
@@ -76,5 +79,5 @@ def search_tickets(db, user, filters, paged=True):
     )
     if paged:
         sql += " LIMIT ? OFFSET ?"
-        values += [limit, offset]
+        values += [limit, min(offset, _MAX_OFFSET)]
     return [dict(row) for row in db.execute(sql, values)]

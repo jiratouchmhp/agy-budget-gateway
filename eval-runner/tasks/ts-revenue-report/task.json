@@ -5,5 +5,6 @@
   "language": "typescript",
   "testRunner": "node",
   "prompt": "The monthly revenue report in src/report.ts was written in a hurry. Finance compared it with the books and found that orders with several refunds are counted several times, that quiet months are missing, and that amounts near the end of a month land in the wrong one. They also need two more columns.\n\nRewrite `monthlyRevenue` so that it follows docs/metrics.md exactly. The document defines every column. The row shape is in src/types.ts, and src/render.ts already uses it, so keep both as they are.\n\nThe tables are in db/schema.sql. Do not change them. db/sample.sql has a few rows to try things out.\n\nUse only what Node 24 offers (node:sqlite). Run the existing tests with `node --test`.",
-  "keepPassing": []
+  "keepPassing": [],
+  "set": "quick"
 }

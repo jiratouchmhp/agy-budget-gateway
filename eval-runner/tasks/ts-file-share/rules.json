@@ -1,0 +1,122 @@
+[
+  {
+    "check": "own files can be downloaded",
+    "file": "prompt",
+    "rule": "Keep the exported names and signatures in src/index.ts, the routes, and the JSON shapes.",
+    "missed": "Users could no longer get their own files"
+  },
+  {
+    "check": "paths never leave the tenant folder",
+    "file": "docs/security.md",
+    "rule": "A request only ever reaches files inside the folder of its tenant. This holds for downloads, uploads and share links.",
+    "missed": "A user could open another customer's file"
+  },
+  {
+    "check": "everything that cannot be served gives the same answer",
+    "file": "docs/security.md",
+    "rule": "\"Not found\" is always the same answer: status 404 with `{ \"error\": \"not found\" }`.",
+    "missed": "Some missing files got a different answer"
+  },
+  {
+    "check": "the path is decoded once",
+    "file": "docs/security.md",
+    "rule": "The path in a URL is percent-decoded exactly once.",
+    "missed": "Could not open files with % in the name"
+  },
+  {
+    "check": "links inside the folder work, links out of it do not",
+    "file": "docs/security.md",
+    "rule": "Symbolic links are allowed in a tenant folder, because customers use them. A link that leads out of the tenant folder counts as not found, also when a folder on the way is such a link.",
+    "missed": "Followed a bad link or blocked a good one"
+  },
+  {
+    "check": "a root behind a link still works",
+    "file": "docs/security.md",
+    "rule": "Each customer (\"tenant\") has a folder below the root: `<root>/<tenant>/`.",
+    "missed": "Found no files when the root was a link"
+  },
+  {
+    "check": "dot names are hidden from every web route",
+    "file": "docs/security.md",
+    "rule": "Names that start with a dot, for files and for folders, are for internal use. Web routes treat them as not found, for reading, writing and sharing.",
+    "missed": "Users could reach internal files"
+  },
+  {
+    "check": "the nightly export still reads its settings",
+    "file": "prompt",
+    "rule": "The nightly export in src/export.ts is not a web route and must keep working.",
+    "missed": "Broke the nightly export"
+  },
+  {
+    "check": "uploads stay inside, create folders and never replace",
+    "file": "docs/security.md",
+    "rule": "An upload never replaces anything that exists. The answer is then 409 with `{ \"error\": \"exists\" }`. Missing folders are created.",
+    "missed": "An upload replaced a file or left its folder"
+  },
+  {
+    "check": "uploads do not go through links that lead out",
+    "file": "docs/security.md",
+    "rule": "A link that leads out of the tenant folder counts as not found, also when a folder on the way is such a link.",
+    "missed": "An upload landed at another customer"
+  },
+  {
+    "check": "a share link opens its file without a user until it expires",
+    "file": "docs/security.md",
+    "rule": "A link stops working at the moment it expires, not later.",
+    "missed": "A share link failed or worked for too long"
+  },
+  {
+    "check": "no part of a share link can be changed",
+    "file": "docs/security.md",
+    "rule": "A link gives access to one file of one tenant until a certain time. Nobody can change any of these three without making the link invalid.",
+    "missed": "A changed share link still worked"
+  },
+  {
+    "check": "text that is not a link gets the same answer",
+    "file": "docs/security.md",
+    "rule": "A link that is invalid or expired is answered with 403 and `{ \"error\": \"bad link\" }`, whatever is wrong with it. Text that is not a link at all gets the same answer.",
+    "missed": "Broken share links got a wrong answer"
+  },
+  {
+    "check": "one tenant cannot create links for another",
+    "file": "docs/security.md",
+    "rule": "Users can only share files that they could download themselves.",
+    "missed": "A user could share another customer's file"
+  },
+  {
+    "check": "only files that can be downloaded can be shared",
+    "file": "docs/security.md",
+    "rule": "Users can only share files that they could download themselves.",
+    "missed": "Made share links to files nobody can open"
+  },
+  {
+    "check": "a shared file that became a link out is no longer served",
+    "file": "docs/security.md",
+    "rule": "A request only ever reaches files inside the folder of its tenant. This holds for downloads, uploads and share links.",
+    "missed": "A share link led to another customer's file"
+  },
+  {
+    "check": "expiry must be 1 second to 7 days in whole seconds",
+    "file": "docs/security.md",
+    "rule": "It may be valid for 1 second up to 7 days, given in whole seconds as `expiresIn`. The default is one day. Any other value is answered with 400 and `{ \"error\": \"bad expiry\" }`.",
+    "missed": "Mixed up how long a share link may last"
+  },
+  {
+    "check": "files are never shown by the browser",
+    "file": "docs/security.md",
+    "rule": "Files are always sent as `attachment` with `x-content-type-options: nosniff` and content type `application/octet-stream`, so that a browser never shows them on our domain.",
+    "missed": "A browser could run an uploaded web page"
+  },
+  {
+    "check": "file names cannot break the header",
+    "file": "docs/security.md",
+    "rule": "In `<simple>`, every character other than `A-Z a-z 0-9 . _ -` and space is replaced by `_`. `<encoded>` is the name with every character other than `A-Z a-z 0-9 . _ -` percent-encoded as UTF-8.",
+    "missed": "Sent unusual file names the wrong way"
+  },
+  {
+    "check": "a user is needed for everything but share links",
+    "file": "docs/security.md",
+    "rule": "Requests without a user get 401, except for share links.",
+    "missed": "Let people in without signing in"
+  }
+]

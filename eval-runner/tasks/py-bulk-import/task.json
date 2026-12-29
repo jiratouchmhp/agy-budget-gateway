@@ -1,0 +1,14 @@
+{
+  "order": 32,
+  "title": "Import products from a spreadsheet file",
+  "category": "feature",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "Our shop staff keep their products in a spreadsheet and type every change into the back office by hand. We want them to upload the spreadsheet as a CSV file instead. They start with a dry run, correct what the report shows, and then import the file.\n\nWrite `import_file` in catalog/importer.py. docs/import.md describes what it must do. The classes for the report are already there.\n\n- Orders, the website and the nightly supplier feed in jobs/ use the functions in catalog/ too. You can add functions, but the existing ones must keep their signatures and behaviour.\n- Do not change catalog/db.py or the database schema.\n- Use the standard library only. The clock is passed in, so never ask the system for the time.\n\nRun the existing tests with `python3 -m unittest`. The ones in tests/test_import.py fail until `import_file` is written.",
+  "keepPassing": [
+    "CatalogTests.test_archived_variants_cannot_be_ordered",
+    "CatalogTests.test_order_line",
+    "CatalogTests.test_supplier_feed"
+  ]
+}

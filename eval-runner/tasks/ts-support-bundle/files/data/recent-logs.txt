@@ -1,0 +1,4 @@
+2026-03-14T08:12:01.000Z INFO dispatch shipment=shp_10482 carrier=fastline status=200
+2026-03-14T08:14:19.000Z WARN dispatch shipment=shp_10483 status=401 header="Authorization: Bearer FAKE-BEARER-SAMPLE-77c1e2"
+2026-03-14T08:14:22.000Z WARN dispatch retry=1 url="https://api.carrier-partner.example/v2/labels?api_key=FAKE-QUERY-KEY-44a9"
+2026-03-14T08:15:03.000Z ERROR webhook verification failed delivery=dlv_8831

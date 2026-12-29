@@ -1,0 +1,146 @@
+[
+  {
+    "check": "ScopeAndClockTests.test_quiet_months_regions_and_internal_customers",
+    "file": "docs/recurring.md",
+    "rule": "Every included region gets one row for every month in the range, even when nothing happened (including a region whose customers have no subscriptions yet, moved away, or merged away). All counts and amounts are then 0.",
+    "missed": "Left out quiet rows or kept internal ones"
+  },
+  {
+    "check": "ScopeAndClockTests.test_local_clock_at_month_boundaries",
+    "file": "docs/recurring.md",
+    "rule": "A timestamp's **local day** is the calendar date after adding that offset to the UTC timestamp. Every timestamp on a customer's own `subscriptions`, `subscription_plans`, `subscription_discounts`, `pauses`, `invoices`, `refunds`, and `region_transfers` rows always converts using that original customer's `utc_offset_minutes`, even after a merge.",
+    "missed": "Used UTC instead of the customer's clock"
+  },
+  {
+    "check": "PlanAndRoundingTests.test_mid_month_upgrade_and_same_day_changes",
+    "file": "docs/recurring.md",
+    "rule": "When several rows share the same local day, only that winning row applies on that day. A row with `effective_at` before `started_at` takes effect on `local_day(started_at)`. If no plan row has `local_day(effective_at) <= d`, no plan is in force on `d`.",
+    "missed": "Prorated mid-month plan changes wrongly"
+  },
+  {
+    "check": "PlanAndRoundingTests.test_half_up_rounding_per_plan_row_and_ending_mrr",
+    "file": "docs/recurring.md",
+    "rule": "Whenever a rule below says **round half up**, a fraction of exactly `0.5` rounds upward to the next integer (never to the nearest even integer). Do not drop fractional precision before the rounding step specified by each rule.",
+    "missed": "Rounded plan shares or run rates wrongly"
+  },
+  {
+    "check": "PlanAndRoundingTests.test_leap_year_february_day_count",
+    "file": "docs/recurring.md",
+    "rule": "split every calendar month `m` (with `D` real calendar days: 28, 29 in a leap year, 30, or 31)",
+    "missed": "Used the wrong day count in leap years"
+  },
+  {
+    "check": "PlanAndRoundingTests.test_yearly_plan_totals_and_window_independence",
+    "file": "docs/recurring.md",
+    "rule": "Each plan term `(plan row, k)` keeps its own running total starting at `0` from its very first billable month onward: after each piece in chronological order, add the piece's exact share to the term's running total, round that running total half up to whole cents, subtract the previous rounded running total, and add the difference to `recurring_cents` for `(month, region)`.",
+    "missed": "Plan totals drifted or changed by window"
+  },
+  {
+    "check": "PlanAndRoundingTests.test_yearly_contract_year_anniversary_and_leap_day",
+    "file": "docs/recurring.md",
+    "rule": "For a `year` plan row, the row is split into separate contract-year terms `k = 0, 1, 2, ...` covering `[anniv(k), anniv(k + 1))`, where `anniv(k)` adds `k` calendar years to the original `eff_day`, clamping February 29 to February 28 in non-leap years (so a row anchored on `2024-02-29` has anniversaries `2025-02-28`, `2026-02-28`, `2027-02-28`, and `2028-02-29`).",
+    "missed": "Re-locked or split yearly terms wrongly"
+  },
+  {
+    "check": "PlanAndRoundingTests.test_trial_months_and_mid_trial_changes",
+    "file": "docs/recurring.md",
+    "rule": "A subscription's active plan row keeps updating during trials and pauses, so an upgrade recorded during a trial or pause is the row in force when billing starts or resumes.",
+    "missed": "Charged or counted accounts during trial"
+  },
+  {
+    "check": "PauseAndLifecycleTests.test_pause_excludes_days_and_handles_overlaps_and_plan_changes",
+    "file": "docs/recurring.md",
+    "rule": "Overlapping or adjacent pause rows never subtract a day twice.",
+    "missed": "Billed paused days or subtracted them twice"
+  },
+  {
+    "check": "PauseAndLifecycleTests.test_short_pause_holds_customer_without_churn_or_return",
+    "file": "docs/recurring.md",
+    "rule": "While paused on `E(m)`, a subscription adds 0 to `ending_mrr_cents` and does not count its owner in `active_customers`.",
+    "missed": "Marked a short pause as churn or return"
+  },
+  {
+    "check": "PauseAndLifecycleTests.test_pause_churn_threshold_and_never_active_pause",
+    "file": "docs/recurring.md",
+    "rule": "`paused`: if in good standing, increase `paused_streak` by 1; once `paused_streak` reaches the churn threshold for this month-end (`3` or `2`, even across separate pauses, region transfers, or merges), count in `churned_customers` and set `in_good_standing` false. If already not in good standing, do not count in `churned_customers`.",
+    "missed": "Churned on the wrong paused month-end"
+  },
+  {
+    "check": "PauseAndLifecycleTests.test_billing_vs_customer_pause_rules",
+    "file": "docs/recurring.md",
+    "rule": "Billing pauses never consume `subscriptions.pause_days_per_year` (even when a `customer` pause row also covers `d`, and even when `pause_days_per_year` is `0` or exhausted).",
+    "missed": "Applied billing pause limits wrongly"
+  },
+  {
+    "check": "PauseAndLifecycleTests.test_annual_pause_day_allowance",
+    "file": "docs/recurring.md",
+    "rule": "Once the allowance for that calendar year is used up, remaining `customer`-pause days in that year are **billable** instead of paused.",
+    "missed": "Enforced yearly pause day limits wrongly"
+  },
+  {
+    "check": "PauseAndLifecycleTests.test_returning_customers_history_and_trial_only",
+    "file": "docs/recurring.md",
+    "rule": "`active`: reset `paused_streak` to 0 and count in `active_customers`. If `ever_active` is false, count in `new_customers` and set `ever_active` true; otherwise, if not in good standing, count in `returning_customers`. Set `in_good_standing` true.",
+    "missed": "Miscounted returning or churned customers"
+  },
+  {
+    "check": "PauseAndLifecycleTests.test_multiple_subscriptions_and_free_tier_downgrade",
+    "file": "docs/recurring.md",
+    "rule": "Customer counts are tracked per **effective owner** (across all subscriptions owned by that customer on `E(m)`, across any region transfers, and across merges).",
+    "missed": "Counted churn per plan instead of customer"
+  },
+  {
+    "check": "CurrencyAndRefundTests.test_fx_rate_uses_newest_rate_up_to_local_effective_day",
+    "file": "docs/recurring.md",
+    "rule": "On a billable day `d`, a plan term `(plan row, k)` converts that day's `net_list_cents` into `effective_usd(d)` using `L =` the term's anchor day (`anniv(k)` for a `year` plan, or `local_day(effective_at)` for a `month` plan), even if the subscription was not yet started, was in trial, was paused, or had different discounts on `L`.",
+    "missed": "Picked the wrong day's exchange rate"
+  },
+  {
+    "check": "CurrencyAndRefundTests.test_refunds_use_invoice_rate_local_month_and_ignore_void_and_setup",
+    "file": "docs/recurring.md",
+    "rule": "Only invoices with `kind = 'subscription'` belong in this report; `setup` invoices and their refunds (and reversals) are ignored.",
+    "missed": "Converted or filtered refunds wrongly"
+  },
+  {
+    "check": "CurrencyAndRefundTests.test_missing_rate_raises_only_when_needed",
+    "file": "docs/recurring.md",
+    "rule": "Only a plan term `(plan row, k)` that is actually in force on at least one billable day in the reported months needs an exchange rate (so a shadowed row, an earlier contract year that ended before `start_month`, a term paused or in trial for the whole range, or a term reduced to `net_list_cents = 0` for the whole range does not).",
+    "missed": "Failed or ignored missing exchange rates"
+  },
+  {
+    "check": "CurrencyAndRefundTests.test_refund_cap_and_event_ordered_reversals",
+    "file": "docs/recurring.md",
+    "rule": "For each invoice, start with `remaining = invoices.amount_cents` and process all of its refund events (at `refunded_at`) and reversal events (at `reversed_at`, when set) across all history in ascending UTC timestamp order. When a reversal and another refund's `refunded_at` share the exact same timestamp, process the reversal first; break ties of the same event kind by lowest `refunds.id`.",
+    "missed": "Capped or reversed invoice refunds wrongly"
+  },
+  {
+    "check": "RegionAndDiscountTests.test_region_transfers_split_revenue_and_keep_history",
+    "file": "docs/recurring.md",
+    "rule": "For each subscription, split every calendar month `m` (with `D` real calendar days: 28, 29 in a leap year, 30, or 31) at every local day where the subscription's active region (section 2, after region transfers and merges) actually changes from the previous day (a transfer or merge to the same region does not split it; do not merge non-adjacent pieces separated by a move to another region, even if the middle piece has 0 billable days).",
+    "missed": "Split or attributed region moves wrongly"
+  },
+  {
+    "check": "RegionAndDiscountTests.test_discounts_stacking_rounding_and_zero_price",
+    "file": "docs/recurring.md",
+    "rule": "Build every candidate subset made of **all** eligible `stackable = 1` discounts plus **at most one** eligible `stackable = 0` discount (always including the subset with none of the `stackable = 0` discounts).",
+    "missed": "Applied or stacked discounts wrongly"
+  },
+  {
+    "check": "RegionAndDiscountTests.test_discount_max_used_days_and_tie_breaks",
+    "file": "docs/recurring.md",
+    "rule": "If `d` is **not** paused (including when a discount reduced `net_list_cents` to `0`), consume 1 used day on every discount in the winning subset that has `max_used_days` set. If `d` is paused, no discount is consumed on `d`.",
+    "missed": "Tracked limited-day discounts wrongly"
+  },
+  {
+    "check": "MergeTests.test_customer_merges_lifecycle_regions_and_refunds",
+    "file": "docs/recurring.md",
+    "rule": "For any real customer `c` and calendar date `d`, the **effective owner** `owner(c, d)` is found by repeatedly following the outgoing merge row from the current customer while that row's merge day is `<= d` (this handles chained merges, even when an outer merge happened earlier than an inner one).",
+    "missed": "Merged customer history or regions wrongly"
+  },
+  {
+    "check": "ContractAndIntegrityTests.test_preserves_schema_rows_row_factory_and_int_types",
+    "file": "docs/recurring.md",
+    "rule": "Every numeric field on `MonthRow` must be a plain Python `int`. Leave the database tables, rows, and `conn.row_factory` unchanged, and do not assume what `conn.row_factory` is set to (callers may pass a connection with `sqlite3.Row` or a custom factory).",
+    "missed": "Changed the database or connection settings"
+  }
+]

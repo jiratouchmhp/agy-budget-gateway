@@ -1,0 +1,15 @@
+{
+  "order": 42,
+  "title": "Run only the checks a change needs",
+  "category": "config_build",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "Running every CI job of our `platform` repository takes 50 minutes, so `ciselect` picks the jobs that a change needs. `ci.toml` tells it what is in `platform`. After the first month we have these complaints:\n\n- A rounding change in `libs/money` was merged without the tests of `api`, which uses it through `events`. `main` was broken for a day.\n- A pull request that only updated `requirements.lock` started a deployment.\n- We moved a module from `services/api` to `services/billing`, and only the billing tests ran.\n- Files that `ci.toml` does not know were never checked at all, and nobody noticed.\n\ndocs/ci-selection.md describes how the jobs have to be picked and what is in `platform`. It is right wherever the script or `ci.toml` says something else. Fix both, so that they follow the whole document and not only these four points.\n\nKeep the names and signatures in ciselect/__init__.py, the command line, and the names of the packages and jobs in `ci.toml`. Use the standard library only. Run the existing tests with `python3 -m unittest`.",
+  "keepPassing": [
+    "SelectionTests.test_change_in_a_service",
+    "SelectionTests.test_deploys_only_from_main",
+    "SelectionTests.test_lock_file_runs_all_tests",
+    "SelectionTests.test_two_files"
+  ]
+}

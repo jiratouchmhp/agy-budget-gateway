@@ -1,0 +1,34 @@
+{
+  "//": "Values for development, and everything that is the same everywhere.",
+  "region": "eu-1",
+  "http": {
+    "port": 8080,
+    "publicUrl": "http://localhost:${http.port}",
+    "allowedOrigins": ["https://status.example.com"],
+    "rateLimit": 120,
+    "timeoutSeconds": 10
+  },
+  "database": {
+    "host": "localhost",
+    "name": "booking",
+    "poolSize": 5,
+    "password": "development"
+  },
+  "storage": {
+    "bucket": "booking-uploads-${region}"
+  },
+  "mail": {
+    "from": "Booking <booking@example.com>",
+    "sandbox": true,
+    "password": "development"
+  },
+  "alerts": {
+    "pager": "oncall@example.com"
+  },
+  "reports": {
+    "recipients": ["finance@example.com"]
+  },
+  "session": {
+    "key": "development"
+  }
+}

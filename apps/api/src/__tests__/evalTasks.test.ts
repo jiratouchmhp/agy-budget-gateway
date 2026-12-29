@@ -82,7 +82,9 @@ describe('ready-made tasks', () => {
     const solutions = new Map(readTasks().map((t) => [t.id, t.solution]));
     for (const task of tasks) {
       const solution = solutions.get(task.taskId) ?? [];
-      expect(solution.length, task.taskId).toBeGreaterThan(0);
+      if (task.jobType !== 'stop_and_ask') {
+        expect(solution.length, task.taskId).toBeGreaterThan(0);
+      }
       const files = new Map([...task.files, ...solution].map((f) => [f.path, f.content]));
       const { hallucinations } = await runDeterministicVerification({
         initialFiles: task.files,

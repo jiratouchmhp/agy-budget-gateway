@@ -1,0 +1,19 @@
+{
+  "http": {
+    "publicUrl": "https://booking.example.com",
+    "allowedOrigins+": ["https://partners.example.com", "https://agents.example.com"]
+  },
+  "database": {
+    "host": "db.production.internal",
+    "poolSize": 40
+  },
+  "storage": {
+    "bucket": "booking-uploads-eu-1"
+  },
+  "mail": {
+    "sandbox": false
+  },
+  "alerts": {
+    "webhook": "https://chat.example.com/hooks/${alerts.token}"
+  }
+}

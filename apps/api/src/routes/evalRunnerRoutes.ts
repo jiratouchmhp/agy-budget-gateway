@@ -6,6 +6,7 @@
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  EVAL_STOPPED_ERROR_CODES,
   EvalRunnerClaimInputSchema,
   EvalRunnerHeartbeatInputSchema,
   EvalRunnerResultInputSchema,
@@ -14,6 +15,7 @@ import {
   type EvalCase,
   type EvalRunnerClaimResponse,
   type EvalRunnerHeartbeatResponse,
+  type EvalRunnerResultInput,
   type EvalTrial,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
@@ -25,7 +27,9 @@ import {
   resolveRunKeyUser,
   revokeTrialKeys,
 } from '../services/evalRunner.js';
-import { hideSecrets, scoreAttempt } from '../services/evalScoring.js';
+import { DIFF_STORAGE_LIMIT, hasUsableSavedDiff, lostChanges, markCutOff } from '../services/evalDiff.js';
+import { scoreAttempt } from '../services/evalScoring.js';
+import { hideAllKeys, hideSecrets, redactDiffForStorage } from '../services/evalSecrets.js';
 import { getAppRateLimiter, sendRateLimitedReply } from '../services/rateLimiter.js';
 import { parseOrReply, type AppServices } from './context.js';
 import {
@@ -98,6 +102,28 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
   const finishIfDone = async (runId: string): Promise<void> => {
     const finished = await repo.finishEvalRunIfDone(runId);
     if (finished) app.log.info(`Evaluation run ${runId} ended: ${finished.status}`);
+    const recheck = await repo.finishEvalRecheckIfDone(runId);
+    if (recheck) {
+      await repo
+        .recordAdminAuditEvent({
+          actorEmail: recheck.actorEmail,
+          actorRole: recheck.actorRole,
+          action: 'eval.run.rechecked',
+          targetType: 'eval_run',
+          targetId: runId,
+          buId: recheck.run.buId,
+          summary: `Tested saved answers again: ${recheck.changed} of ${recheck.total} results changed`,
+          beforeJson: JSON.stringify(recheck.before),
+          afterJson: JSON.stringify(recheck.after),
+          authSource: 'eval_runner',
+        })
+        .catch((err: unknown) => {
+          app.log.warn(
+            `Audit log for re-check ${runId} failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      app.log.info(`Evaluation re-check ${runId} ended: ${recheck.changed}/${recheck.total} changed`);
+    }
   };
 
   /** Gives an attempt back when it could not start. It is retried a limited number of times. */
@@ -114,6 +140,7 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
       status: 'error',
       errorCode,
       failureReason,
+      failureCode: 'platform_error',
     });
     await finishIfDone(trial.runId);
     return { wait: true };
@@ -136,15 +163,16 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     if (claim.state === 'wait') return { wait: true } satisfies EvalRunnerClaimResponse;
 
     const { trial } = claim;
+    const isRecheck = trial.recheckState === 'running';
     const run = await repo.getEvalRun(trial.runId);
     if (!run) return { done: true } satisfies EvalRunnerClaimResponse;
     const [cases, models, runnerInfo, user] = await Promise.all([
       repo.listEvalCases(run.suiteId, { includeHiddenTests: true }),
       repo.listModels(),
       repo.getEvalRunnerInfo(run.runId),
-      resolveRunKeyUser(services, run),
+      isRecheck ? Promise.resolve(null) : resolveRunKeyUser(services, run),
     ]);
-    if (!user) {
+    if (!isRecheck && !user) {
       await repo.cancelEvalRun(run.runId, 'The person who started this run no longer has access.');
       await repo.updateEvalRun(run.runId, {
         statusReason: 'The person who started this run no longer has access.',
@@ -161,28 +189,36 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
       return giveBack(trial, input.workerId, 'task_missing', 'This task was deleted.');
     }
     const model = buildCatalogLookup(models).get(trial.modelId);
-    if (!model || !isModelConnectionComplete(model)) {
+    if (!isRecheck && (!model || !isModelConnectionComplete(model))) {
       return giveBack(trial, input.workerId, 'model_unavailable', 'This model is turned off.');
     }
 
-    let apiKey: string;
-    try {
-      apiKey = await issueTrialKey(services, user, trial.trialId);
-    } catch (err) {
-      app.log.error(
-        `Evaluation key for ${trial.trialId} failed: ${hideSecrets(err instanceof Error ? err.message : String(err))}`,
-      );
-      return giveBack(
-        trial,
-        input.workerId,
-        'key_failed',
-        'The gateway did not issue a key for this attempt.',
-      );
-    }
-    // The run may have been canceled while the key was being made.
-    if (!(await repo.heartbeatEvalTrial(run.runId, trial.trialId, input.workerId))) {
-      await revokeTrialKeys(services, [trial.trialId], 'eval_run_canceled');
-      return { wait: true } satisfies EvalRunnerClaimResponse;
+    let apiKey: string | null = null;
+    let savedDiff: string | null = null;
+    if (isRecheck) {
+      if (!hasUsableSavedDiff(trial.finalDiff)) {
+        return giveBack(trial, input.workerId, 'diff_unusable', 'The saved changes cannot be re-checked.');
+      }
+      savedDiff = trial.finalDiff;
+    } else {
+      try {
+        apiKey = await issueTrialKey(services, user!, trial.trialId);
+      } catch (err) {
+        app.log.error(
+          `Evaluation key for ${trial.trialId} failed: ${hideSecrets(err instanceof Error ? err.message : String(err))}`,
+        );
+        return giveBack(
+          trial,
+          input.workerId,
+          'key_failed',
+          'The gateway did not issue a key for this attempt.',
+        );
+      }
+      // The run may have been canceled while the key was being made.
+      if (!(await repo.heartbeatEvalTrial(run.runId, trial.trialId, input.workerId))) {
+        await revokeTrialKeys(services, [trial.trialId], 'eval_run_canceled');
+        return { wait: true } satisfies EvalRunnerClaimResponse;
+      }
     }
 
     const setting = { modelId: trial.modelId, effort: trial.effort };
@@ -201,19 +237,20 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
           testRunner: evalCase.testRunner,
         },
         apiKey,
+        savedDiff,
         limits: {
           timeoutSec:
             trial.effort === 'xhigh' || trial.effort === 'max' ? LONG_TIMEOUT_SEC : TIMEOUT_SEC,
-          maxCostUsd: runnerInfo?.maxCostPerAttemptUsd ?? run.maxBudgetUsd,
+          maxCostUsd: Math.max(0.01, runnerInfo?.maxCostPerAttemptUsd ?? run.maxBudgetUsd),
           maxOutputBytes: MAX_OUTPUT_BYTES,
         },
         rates: {
-          inputUsdPer1m: model.inputUsdPer1m,
-          cachedInputUsdPer1m: model.cachedInputUsdPer1m,
-          outputUsdPer1m: model.outputUsdPer1m,
-          thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m || model.outputUsdPer1m,
-          longContextThreshold: model.longContextThreshold,
-          longContextMultiplier: model.longContextMultiplier,
+          inputUsdPer1m: model?.inputUsdPer1m ?? 0,
+          cachedInputUsdPer1m: model?.cachedInputUsdPer1m ?? 0,
+          outputUsdPer1m: model?.outputUsdPer1m ?? 0,
+          thinkingOutputUsdPer1m: model ? model.thinkingOutputUsdPer1m || model.outputUsdPer1m : 0,
+          longContextThreshold: model?.longContextThreshold ?? 0,
+          longContextMultiplier: model?.longContextMultiplier ?? 1,
         },
       },
     };
@@ -225,7 +262,7 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     if (!input) return reply;
     const trial = input.spending && (await repo.getEvalTrial(input.trialId));
     const spentUsd =
-      input.spending && trial
+      input.spending && trial && trial.recheckState !== 'running'
         ? computeAttemptCostUsd(
             trial.modelId,
             input.spending,
@@ -250,21 +287,92 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     if (!(await repo.heartbeatEvalTrial(input.runId, input.trialId, input.workerId))) {
       return notHeld();
     }
-    await revokeTrialKeys(services, [input.trialId], 'eval_attempt_finished');
 
     const trial = await repo.getEvalTrial(input.trialId);
-    const evalCase = trial && (await repo.getEvalCase(trial.caseId, { includeHiddenTests: true }));
     if (!trial) return notHeld();
+    const isRecheck = trial.recheckState === 'running';
+    if (!isRecheck) {
+      await revokeTrialKeys(services, [input.trialId], 'eval_attempt_finished');
+    }
+    const evalCase = await repo.getEvalCase(trial.caseId, { includeHiddenTests: true });
     const setting = { modelId: trial.modelId, effort: trial.effort };
+
+    if (isRecheck) {
+      const priorLimit = (EVAL_STOPPED_ERROR_CODES as readonly string[]).includes(
+        trial.errorCode ?? '',
+      )
+        ? (trial.errorCode as 'timeout' | 'spend_limit')
+        : null;
+      const score =
+        input.outcome !== 'infra_error' && evalCase
+          ? await scoreAttempt(
+              setting,
+              evalCase,
+              {
+                ...input,
+                outcome: priorLimit ?? input.outcome,
+                // Always score the server-stored diff so a worker cannot spoof or re-clip it.
+                diff: trial.finalDiff ?? '',
+                finalText: trial.finalOutputText ?? '',
+                observedEfforts: [],
+                servedModels: [],
+                downgraded: false,
+                blocked: false,
+              } satisfies EvalRunnerResultInput,
+              { isRecheck: true, priorChecks: trial.checks ?? null },
+            ).catch((err: unknown) => {
+              app.log.error(
+                `Re-check scoring ${input.trialId} failed: ${err instanceof Error ? err.name : 'error'}`,
+              );
+              return null;
+            })
+          : null;
+      const saved = await repo.saveEvalTrialResult({
+        runId: input.runId,
+        trialId: input.trialId,
+        workerId: input.workerId,
+        ...(score && score.status !== 'error'
+          ? {
+              status: score.status,
+              errorCode: score.errorCode,
+              failureReason: score.failureReason,
+              compilePassed: score.compilePassed,
+              testsPassed: score.testsPassed,
+              testsTotal: score.testsTotal,
+              testsFailedNames: score.testsFailedNames,
+              hallucinationCount: score.hallucinations.length,
+              hallucinations: score.hallucinations,
+              checks: score.checks,
+              failureCode: score.failureCode,
+            }
+          : {
+              status: 'error' as const,
+              errorCode:
+                input.outcome === 'infra_error'
+                  ? /saved changes could not be applied/i.test(input.errorDetail ?? '')
+                    ? 'diff_not_applied'
+                    : 'infra_error'
+                  : (score?.errorCode ?? (evalCase ? 'scoring_failed' : 'task_missing')),
+            }),
+      });
+      if (!saved.saved) return notHeld();
+      await finishIfDone(input.runId);
+      return { ok: true, retrying: saved.retrying };
+    }
+
     const model = buildCatalogLookup(await repo.listModels()).get(trial.modelId);
     const usage = input.usage;
-
+    // Score against the raw diff before `hideSecrets` masks keys.
     const score = evalCase
       ? await scoreAttempt(setting, evalCase, input).catch((err: unknown) => {
           app.log.error(`Scoring ${input.trialId} failed: ${err instanceof Error ? err.name : 'error'}`);
           return null;
         })
       : null;
+    const finalDiff =
+      lostChanges(input) || input.outcome === 'infra_error'
+        ? null
+        : redactDiffForStorage(markCutOff(input.diff, DIFF_STORAGE_LIMIT), evalCase);
     const saved = await repo.saveEvalTrialResult({
       runId: input.runId,
       trialId: input.trialId,
@@ -275,6 +383,8 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
             status: 'error' as const,
             errorCode: evalCase ? 'scoring_failed' : 'task_missing',
             failureReason: evalCase ? 'The result could not be scored.' : 'This task was deleted.',
+            checks: null,
+            failureCode: 'platform_error' as const,
           }),
       servedModel: input.servedModels.at(-1) ?? null,
       observedEfforts: input.observedEfforts,
@@ -286,8 +396,8 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
       thinkingTokens: usage.thinkingTokens,
       costUsd: computeAttemptCostUsd(trial.modelId, input, model),
       latencyMs: input.durationMs,
-      finalDiff: hideSecrets(input.diff) || null,
-      finalOutputText: hideSecrets(input.finalText) || null,
+      finalDiff,
+      finalOutputText: hideAllKeys(input.finalText, evalCase) || null,
     });
     if (!saved.saved) return notHeld();
     await finishIfDone(input.runId);

@@ -1,0 +1,146 @@
+[
+  {
+    "check": "sdk and fixed source files are unchanged",
+    "file": "prompt",
+    "rule": "Do not change anything in sdk/, src/inbox.ts, src/errors.ts, src/types.ts, or src/index.ts.",
+    "missed": "Changed files it was told to leave alone"
+  },
+  {
+    "check": "empty subscription makes one pull and maxMessages zero makes none",
+    "file": "docs/consuming.md",
+    "rule": "When `maxMessages` is `0` (or `signal` is already aborted), make no SDK calls and return an all-zero `Summary`.",
+    "missed": "Failed on an empty queue or zero limit"
+  },
+  {
+    "check": "drains short and empty pulls until hasMore is false",
+    "file": "docs/consuming.md",
+    "rule": "A pull may return fewer messages than requested, or even an empty list, while `hasMore` is still `true`.",
+    "missed": "Stopped reading after a short or empty batch"
+  },
+  {
+    "check": "respects MAX_PULL and maxMessages budget",
+    "file": "docs/consuming.md",
+    "rule": "Never ask `pull` for more than the SDK's maximum pull size, and when `maxMessages` is set, never ask for more than the remaining count.",
+    "missed": "Asked for more messages than allowed"
+  },
+  {
+    "check": "batches acknowledgements up to the SDK limit and matches by receipt",
+    "file": "docs/consuming.md",
+    "rule": "Fill `ack` and `nack` batches in order as far as the SDK's count and byte limits allow, instead of calling the SDK for each message on its own.",
+    "missed": "Confirmed messages wrong or beyond the limit"
+  },
+  {
+    "check": "decodes UTF-8 JSON payloads including primitives and copies attributes",
+    "file": "docs/consuming.md",
+    "rule": "passing a shallow copy of `attributes` so a handler that edits it cannot mutate the delivery object.",
+    "missed": "Mangled a payload or shared its attributes"
+  },
+  {
+    "check": "skips duplicates across pulls and within the same batch without blocking key",
+    "file": "docs/consuming.md",
+    "rule": "A duplicate is already done, so it does not hold back later messages with the same ordering key, even if its lease is already expired or its `ack` later returns `expired` or `not_found`.",
+    "missed": "Ran a duplicate twice or blocked its key"
+  },
+  {
+    "check": "records processed messages in inbox before acknowledging or aborting",
+    "file": "docs/consuming.md",
+    "rule": "call `inbox.markProcessed(delivery.id)` immediately — before checking for a background maintenance error, queueing `ack`, or moving on — so a crash or failed SDK call never causes the handler to run twice.",
+    "missed": "Recorded finished work too late"
+  },
+  {
+    "check": "dead-letters invalid UTF-8 and invalid JSON immediately without blocking key",
+    "file": "docs/consuming.md",
+    "rule": "If decoding or parsing fails, do not call `handler`.",
+    "missed": "Retried or broke on unreadable messages"
+  },
+  {
+    "check": "dead-letters permanent errors and truncates long UTF-8 reasons safely",
+    "file": "docs/consuming.md",
+    "rule": "If the reason exceeds the SDK's dead-letter reason byte limit, drop whole Unicode characters (code points) from the end until it fits. Do not split a multi-byte character or surrogate pair, and do not append `...`.",
+    "missed": "Retried a permanent error or split text"
+  },
+  {
+    "check": "retries temporary errors with capped exponential backoff until maxAttempts",
+    "file": "docs/consuming.md",
+    "rule": "Otherwise compute `delaySeconds` as `baseRetryDelaySeconds * 2 ** (delivery.attempt - 1)`, capped at both `maxRetryDelaySeconds` and the SDK's maximum retry delay,",
+    "missed": "Used the wrong retry delay or attempt limit"
+  },
+  {
+    "check": "blocks later messages of the same key on failure, flushes acks first, and batches nacks",
+    "file": "docs/consuming.md",
+    "rule": "Once a message with a non-null `orderingKey` is nacked or expires before confirmation, that key stays blocked for the rest of the run, including any later messages with the same key received in subsequent `pull` calls.",
+    "missed": "Let later messages pass a failed one"
+  },
+  {
+    "check": "keeps ordering key blocked when deadLetter returns expired or lease expired before start",
+    "file": "docs/consuming.md",
+    "rule": "If `deadLetter` returns `expired` or `not_found`, the message was not removed from the relay: count it as `expired` and block its `orderingKey` (if non-null) for the rest of the run.",
+    "missed": "Unblocked a key after an expired message"
+  },
+  {
+    "check": "extends slow handler leases in seconds and uses rotated receipts and returned deadlines",
+    "file": "docs/consuming.md",
+    "rule": "replace the stored `receipt` with `nextReceipt` and set `leaseUntilMs` to the value returned by the reply (do not compute it by adding to the old deadline).",
+    "missed": "Lost lease or kept old token on renewal"
+  },
+  {
+    "check": "extends waiting messages in batches up to SDK limit and handles partial expiry",
+    "file": "docs/consuming.md",
+    "rule": "Keep leases alive for both deliveries currently running in `handler` and unstarted deliveries waiting in the current `pull` batch.",
+    "missed": "Let waiting messages expire or broke batching"
+  },
+  {
+    "check": "flushes waiting acks and nacks at renewal window instead of extending them",
+    "file": "docs/consuming.md",
+    "rule": "Do not call `extend` on a delivery that is already waiting to be `ack`ed or `nack`ed (flush it instead),",
+    "missed": "Extended finished messages instead of sending"
+  },
+  {
+    "check": "stops extending at maxLeaseUntilMs and handles capped status without looping",
+    "file": "docs/consuming.md",
+    "rule": "If the new `leaseUntilMs >= maxLeaseUntilMs`, stop extending that delivery.",
+    "missed": "Kept renewing a lease past its hard limit"
+  },
+  {
+    "check": "waits for an in-flight extend before finalizing a message",
+    "file": "docs/consuming.md",
+    "rule": "Wait for any in-flight `extend` before finalizing a delivery (`ack`, `nack`, or `deadLetter`), so you always use the latest receipt and know whether the lease expired.",
+    "missed": "Used an old token while renewal was running"
+  },
+  {
+    "check": "retries transient SDK errors without sleeping after the last try",
+    "file": "docs/consuming.md",
+    "rule": "Wait `1000` ms after `RelayUnavailableError`, and `Math.max(0, error.retryAfterMs)` ms after `RateLimitedError`, using `clock`. Do not wait after the last failed try.",
+    "missed": "Mishandled temporary service errors or waits"
+  },
+  {
+    "check": "preserves ordering, deduplication, and summary counts under mixed random trouble",
+    "file": "docs/consuming.md",
+    "rule": "Every delivery returned by `pull` is counted in exactly one field of `Summary`: `processed`, `duplicates`, `retried`, `deferred`, `deadLettered`, or `expired`.",
+    "missed": "Lost order or counts under mixed failures"
+  },
+  {
+    "check": "packs ack, nack, and extend batches within SDK UTF-8 byte limits including rotated receipts",
+    "file": "docs/consuming.md",
+    "rule": "right before adding a new item that would push the waiting batch over the SDK's count or byte limit (leaving that new item to start the next batch), or right after adding an item that fills the batch to the limit,",
+    "missed": "Packed batches over the byte limit"
+  },
+  {
+    "check": "runs distinct keys concurrently while serializing same key and same message id",
+    "file": "docs/consuming.md",
+    "rule": "An unstarted delivery is **ready** only when no earlier unstarted or in-progress delivery in the batch shares its non-null `orderingKey` and no earlier unstarted or in-progress delivery in the batch shares its `id`.",
+    "missed": "Ran matching keys or duplicate ids together"
+  },
+  {
+    "check": "shuts down gracefully on AbortSignal while keeping running leases alive and releasing unstarted ones",
+    "file": "docs/consuming.md",
+    "rule": "Wait for all already-in-progress deliveries to finish, continuing to extend the leases of running handlers until they finish, and finalize them normally.",
+    "missed": "Did not stop cleanly when asked to shut down"
+  },
+  {
+    "check": "extends leases while ack retries, skips already-capped leases, waits for extend on duplicates, and preserves inbox on fatal error",
+    "file": "docs/consuming.md",
+    "rule": "A slow or retrying `ack` or `nack` call must not delay extending active or waiting leases whose renewal window has arrived.",
+    "missed": "Delayed lease renewal or missed edge cleanup"
+  }
+]

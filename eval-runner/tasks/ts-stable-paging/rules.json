@@ -1,0 +1,188 @@
+[
+  {
+    "check": "equal orders follow each other by id, the highest first",
+    "file": "docs/order-list.md",
+    "rule": "Orders that are equal in this are sorted by `id`, the highest first, whatever the sort.",
+    "missed": "Mixed up orders placed at the same moment"
+  },
+  {
+    "check": "orders without a due date come last and none is lost",
+    "file": "docs/order-list.md",
+    "rule": "earliest `dueOn` first, orders without a `dueOn` last",
+    "missed": "Lost the orders without a due date"
+  },
+  {
+    "check": "names are sorted without looking at upper and lower case",
+    "file": "docs/order-list.md",
+    "rule": "names from A to Z, upper and lower case count as the same",
+    "missed": "Skipped names written in lower case"
+  },
+  {
+    "check": "work sort puts unfinished orders before finished ones",
+    "file": "docs/order-list.md",
+    "rule": "unfinished orders (`open`, `paid`) first, by earliest `dueOn` (orders without a `dueOn` last), then highest `totalCents`; then finished orders (`shipped`, `cancelled`), by latest `placedAt`",
+    "missed": "Sorted the work list in the wrong order"
+  },
+  {
+    "check": "going back shows the same pages in the same order",
+    "file": "docs/order-list.md",
+    "rule": "A page reached with `prev` is sorted like every other page.",
+    "missed": "Showed the wrong orders when going back"
+  },
+  {
+    "check": "new and deleted orders do not move the next pages",
+    "file": "docs/order-list.md",
+    "rule": "Somebody who reads a list from the start to the end sees every order exactly once, as long as that order stays in the list and is not changed itself.",
+    "missed": "Skipped orders after others were deleted"
+  },
+  {
+    "check": "a cursor keeps its place when the order next to it changes or goes",
+    "file": "docs/order-list.md",
+    "rule": "It leads to the same place when the orders next to it have been changed or deleted.",
+    "missed": "Lost the place when an order was changed"
+  },
+  {
+    "check": "going back near the start shows the first page",
+    "file": "docs/order-list.md",
+    "rule": "If fewer than `limit` orders are left before the place, the answer is the first page of the list instead.",
+    "missed": "Left the first page half empty"
+  },
+  {
+    "check": "next and prev are null when nothing is there any more",
+    "file": "docs/order-list.md",
+    "rule": "Each of them is `null` when there is no such order at the time of the answer.",
+    "missed": "Offered another page when there was none"
+  },
+  {
+    "check": "an empty page still leads back to the last orders",
+    "file": "docs/order-list.md",
+    "rule": "People get an empty page when the rest of the list was deleted while they were reading. `next` and `prev` follow the same rules there.",
+    "missed": "Gave no correct way back from an empty page"
+  },
+  {
+    "check": "a cursor is all that a request needs, on every server",
+    "file": "docs/order-list.md",
+    "rule": "A cursor is all that a request needs. It carries the sort and the filters of its list, and it works on all our servers, which share the `secret` but no memory.",
+    "missed": "Forgot the sort or the filters on page two"
+  },
+  {
+    "check": "the same sort and filters can be sent again, all or some",
+    "file": "docs/order-list.md",
+    "rule": "The request may still repeat them, all or only some.",
+    "missed": "Refused filters that had not changed"
+  },
+  {
+    "check": "a different sort or filter is refused",
+    "file": "docs/order-list.md",
+    "rule": "If one is not the same as in the cursor, or the cursor does not have it, the answer is status 400.",
+    "missed": "Accepted a cursor with other filters"
+  },
+  {
+    "check": "the start of the period stays the same on all pages",
+    "file": "docs/order-list.md",
+    "rule": "All pages that are reached from there keep this start, so the end of the list does not move while somebody is reading.",
+    "missed": "Moved the start of the period while reading"
+  },
+  {
+    "check": "the same period can be sent again later",
+    "file": "docs/order-list.md",
+    "rule": "`days` counts back from the time of the first page (or the `around` request that started the list).",
+    "missed": "Treated the same period as a different one"
+  },
+  {
+    "check": "branch filter limits a list and blocks staff from other branches",
+    "file": "docs/order-list.md",
+    "rule": "When starting a list without a non-empty cursor, branch staff may only ask for their own branch (or leave `branch` out); passing any other branch (including alongside their own) gets status 403.",
+    "missed": "Handled the branch filter incorrectly"
+  },
+  {
+    "check": "shared branch-filtered cursors respect the caller and keep the filter",
+    "file": "docs/order-list.md",
+    "rule": "Cursors returned in that answer keep the incoming cursor's `branch` filter unchanged, so sending the link back to the head office does not drop the other branches.",
+    "missed": "Changed the branch filter on a shared link"
+  },
+  {
+    "check": "around jumps to an order and shifts at both ends",
+    "file": "docs/order-list.md",
+    "rule": "If fewer orders exist before the target, the window shifts forward to return the first page of up to `limit` orders. If fewer orders exist after the target, the window shifts backward to return the last `limit` orders, or all matching orders if there are fewer than `limit` in total.",
+    "missed": "Put the wrong orders around a target order"
+  },
+  {
+    "check": "around refuses bad requests and hides orders outside the view",
+    "file": "docs/order-list.md",
+    "rule": "Invalid parameters and forbidden `branch` filters are checked before looking up `around`. If the order does not exist, belongs to another shop, is deleted, is outside the caller's branch, or does not match the active filters (`status`, `q`, `days` counted from now, `branch`), the answer is status 404.",
+    "missed": "Did not check or hide the target order"
+  },
+  {
+    "check": "a cursor works for 24 hours from its own answer",
+    "file": "docs/order-list.md",
+    "rule": "It works for 24 hours, counted from the answer it came in.",
+    "missed": "Ended a cursor too early or too late"
+  },
+  {
+    "check": "a cursor also stops working 7 days after its list began",
+    "file": "docs/order-list.md",
+    "rule": "A cursor also stops working 7 days after the request that started the list (the first page or `around` request), even if the answer it came in is less than 24 hours old and even when `days` is not set.",
+    "missed": "Kept a cursor alive past seven days"
+  },
+  {
+    "check": "a cursor does not work for another shop",
+    "file": "docs/order-list.md",
+    "rule": "It only works for the shop it was made for.",
+    "missed": "Accepted a cursor from another shop"
+  },
+  {
+    "check": "what somebody sees depends on who asks",
+    "file": "docs/order-list.md",
+    "rule": "What they see depends on who asks, not on who got the cursor: staff of a branch only ever see the orders of their branch.",
+    "missed": "Showed staff the orders of other branches"
+  },
+  {
+    "check": "changed, made up and broken cursors are refused",
+    "file": "docs/order-list.md",
+    "rule": "Nobody may be able to change a cursor or to make one up. Whatever is wrong with a non-empty cursor, the answer is status 400.",
+    "missed": "Did not refuse a changed or broken cursor"
+  },
+  {
+    "check": "a cursor shows nothing to people who read the logs",
+    "file": "docs/order-list.md",
+    "rule": "Nobody may learn from a cursor what was searched for, or anything about an order.",
+    "missed": "Customer data was readable in the address"
+  },
+  {
+    "check": "the page size has a default, a limit and clear errors",
+    "file": "docs/order-list.md",
+    "rule": "`limit` is the number of orders on a page, 25 when it is left out. More than 100 counts as 100. Anything that is not a whole number above 0 gets status 400.",
+    "missed": "Did not keep to the page size rules"
+  },
+  {
+    "check": "requests with a page number get the same answer as before",
+    "file": "docs/order-list.md",
+    "rule": "A request with a non-empty `page` gets the same answer as today, in every detail: `branch` and `around` are ignored, and `sort=work` is refused with status 400.",
+    "missed": "Changed the answers for the older app"
+  },
+  {
+    "check": "a page never loads the whole list",
+    "file": "docs/order-list.md",
+    "rule": "A request loads at most 1,000 rows from the database, however many orders the shop has.",
+    "missed": "Loaded the whole list for a single page"
+  },
+  {
+    "check": "the orders table is unchanged",
+    "file": "prompt",
+    "rule": "Do not change the table in src/db.ts.",
+    "missed": "Changed the orders table"
+  },
+  {
+    "check": "empty parameters count as left out",
+    "file": "docs/order-list.md",
+    "rule": "Any empty query parameter, including `status=`, `q=`, `days=`, `branch=`, `sort=`, `limit=`, `around=`, `cursor=` and `page=`, counts as left out.",
+    "missed": "Treated an empty field as a real value"
+  },
+  {
+    "check": "orders look the same as before",
+    "file": "docs/order-list.md",
+    "rule": "The orders themselves look the same as before.",
+    "missed": "Changed the fields of an order"
+  }
+]

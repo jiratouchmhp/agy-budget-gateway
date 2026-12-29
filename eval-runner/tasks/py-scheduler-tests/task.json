@@ -1,0 +1,13 @@
+{
+  "order": 61,
+  "title": "Write tests for the job scheduler",
+  "category": "unit_testing",
+  "language": "python",
+  "testRunner": "python",
+  "set": "full",
+  "prompt": "cadence/scheduler.py plans when our repeating background jobs are due. It has no tests of its own, and the team is about to rewrite it so it keeps state cleanly when thousands of jobs are loaded. Before that rewrite, we need a test file that catches any break of the rules in docs/scheduler.md.\n\nWrite tests/test_scheduler.py with unittest. Requirements:\n\n- Every rule in docs/scheduler.md is covered, including the boundary cases and cases where rules from different sections interact.\n- The tests pass on the current scheduler, which is correct. Do not change anything in cadence/.\n- Test only what the document promises, through Job, ScheduledRun, SchedulerError and Scheduler (from cadence, cadence.models or cadence.scheduler). Another correct implementation must pass as well, so do not check exact error texts or touch private helpers or attributes.\n- Always pass a fake clock into Scheduler instead of sleeping or calling datetime.now().\n\nWe will run your file against several broken versions of the scheduler, and it should fail on each of them. Run it with `python3 -m unittest tests.test_scheduler`.",
+  "keepPassing": [
+    "RunnerTests.test_runs_due_jobs_and_records_history",
+    "RunnerTests.test_summarize_shows_paused_job"
+  ]
+}

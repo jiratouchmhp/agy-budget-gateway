@@ -1,0 +1,16 @@
+{
+  "order": 33,
+  "title": "Page through orders while they change",
+  "category": "feature",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "The people in our shops read the order list all day. While they do, new orders come in and colleagues change or delete others. The list uses page numbers, so some orders show up twice and others are never seen.\n\nChange `GET /orders` so that it works with cursors. docs/order-list.md describes how the list has to behave from now on, and what stays the same for older versions of our app.\n\n- Keep the names that src/index.ts exports, and their parameters.\n- Do not change the table in src/db.ts.\n- The clock is passed in, so never read the time yourself.\n- Use only what Node 24 offers. Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "deleted orders are gone from the list",
+    "shows a page of orders",
+    "sorts and filters",
+    "staff of a branch see the orders of their branch",
+    "wrong filters are refused"
+  ]
+}

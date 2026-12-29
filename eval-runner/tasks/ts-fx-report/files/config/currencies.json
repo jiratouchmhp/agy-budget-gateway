@@ -1,0 +1,5 @@
+{
+  "EUR": { "code": "EUR", "symbol": "€", "minorUnits": 2 },
+  "USD": { "code": "USD", "symbol": "$", "minorUnits": 2 },
+  "GBP": { "code": "GBP", "symbol": "£", "minorUnits": 2 }
+}

@@ -1,0 +1,104 @@
+[
+  {
+    "check": "the SDK and the store are unchanged",
+    "file": "prompt",
+    "rule": "Do not change anything in sdk/ or src/store.ts, and do not go around the SDK by calling the transport yourself.",
+    "missed": "Changed files it was told to leave alone"
+  },
+  {
+    "check": "follows page tokens with the largest page size, and closes the session",
+    "file": "docs/sync.md",
+    "rule": "It asks for the largest pages the SDK allows.",
+    "missed": "Missed pages or asked for small ones"
+  },
+  {
+    "check": "an empty page in the middle does not end the sync or move the checkpoint",
+    "file": "docs/sync.md",
+    "rule": "A page can be empty and still have more pages after it.",
+    "missed": "Stopped at an empty page"
+  },
+  {
+    "check": "starts at the checkpoint and does not write the same revision again",
+    "file": "docs/sync.md",
+    "rule": "An entry is only written when its revision is newer than the one in the store.",
+    "missed": "Overwrote entries that were up to date"
+  },
+  {
+    "check": "amounts use the decimals of their currency",
+    "file": "docs/sync.md",
+    "rule": "Amounts are stored in the smallest unit of their currency, as a whole number. Not every currency has two decimals.",
+    "missed": "Stored wrong amounts for some currencies"
+  },
+  {
+    "check": "void entries are removed, pending ones ignored, and both move the checkpoint",
+    "file": "docs/sync.md",
+    "rule": "`void`: removed from the store. An entry we never had needs no removal.",
+    "missed": "Handled cancelled or pending entries wrongly"
+  },
+  {
+    "check": "an old void message does not remove a newer entry",
+    "file": "docs/sync.md",
+    "rule": "An entry is only written when its revision is newer than the one in the store.",
+    "missed": "An old message removed a newer entry"
+  },
+  {
+    "check": "the checkpoint does not move when the store fails",
+    "file": "docs/sync.md",
+    "rule": "If the store fails, the checkpoint must not have moved past entries that were not written.",
+    "missed": "Lost entries after a failed save"
+  },
+  {
+    "check": "waits as long as the error asks for, or longer each time",
+    "file": "docs/sync.md",
+    "rule": "Wait as long as the error asks for, or 200, 400 and 800 ms when it does not say.",
+    "missed": "Waited the wrong time before trying again"
+  },
+  {
+    "check": "gives up after four tries and closes the session",
+    "file": "docs/sync.md",
+    "rule": "A call that fails with a retryable error is tried again, up to 4 tries in total for that call. Wait as long as the error asks for, or 200, 400 and 800 ms when it does not say.",
+    "missed": "Got the number of tries or the wait wrong"
+  },
+  {
+    "check": "every call has its own four tries",
+    "file": "docs/sync.md",
+    "rule": "A call that fails with a retryable error is tried again, up to 4 tries in total for that call.",
+    "missed": "Gave later requests fewer tries"
+  },
+  {
+    "check": "opening the session is retried too",
+    "file": "docs/sync.md",
+    "rule": "This also counts for opening the session.",
+    "missed": "Gave up when it could not connect at once"
+  },
+  {
+    "check": "other errors are passed on at once",
+    "file": "docs/sync.md",
+    "rule": "Other errors are passed on at once.",
+    "missed": "Did not report a refused request at once"
+  },
+  {
+    "check": "an expired page token restarts from the checkpoint",
+    "file": "docs/sync.md",
+    "rule": "Page tokens can expire during a long run. Then start again from the checkpoint.",
+    "missed": "Did not resume where it had stopped"
+  },
+  {
+    "check": "tokens may expire more than once when pages arrive in between",
+    "file": "docs/sync.md",
+    "rule": "Then start again from the checkpoint. If a token expires again before a new page has arrived, pass the error on.",
+    "missed": "Gave up when a page expired a second time"
+  },
+  {
+    "check": "a token that expires again without a new page is an error",
+    "file": "docs/sync.md",
+    "rule": "If a token expires again before a new page has arrived, pass the error on.",
+    "missed": "Kept restarting without getting further"
+  },
+  {
+    "check": "a failing close does not hide the first error",
+    "file": "docs/sync.md",
+    "rule": "If closing fails after an error, the first error is the one to pass on.",
+    "missed": "Hid the real error behind a later one"
+  }
+]

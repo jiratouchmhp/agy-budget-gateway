@@ -8,5 +8,6 @@
   "keepPassing": [
     "downloads a file",
     "uploads and shares a file"
-  ]
+  ],
+  "set": "full"
 }

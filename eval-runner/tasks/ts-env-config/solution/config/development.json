@@ -1,0 +1,6 @@
+{
+  "alerts": {
+    "//": "There is no token on a developer's computer.",
+    "webhook": null
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "handbook",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node src/index.ts",
+    "test": "node --test"
+  }
+}

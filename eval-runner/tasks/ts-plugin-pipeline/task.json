@@ -1,0 +1,14 @@
+{
+  "order": 53,
+  "title": "Move the import pipeline to async plugins",
+  "category": "refactor",
+  "language": "typescript",
+  "testRunner": "node",
+  "set": "full",
+  "prompt": "Our catalog import pipeline runs every plugin with error-first callbacks, one record at a time, with no time limits or cancellation. We are adding plugins that call slow external lookup services, so we need to move the pipeline to async plugins while keeping existing callback plugins working.\n\ndocs/pipeline-v2.md specifies the new contract. Implement `createPipeline` and export it from src/index.ts (along with the types in src/types.ts and error class in src/errors.ts), and update the pipeline so it follows every rule in that document.\n\n- Keep the existing `runImport` and `importCatalog` callback functions and the built-in plugins in src/builtins.ts working with their current signatures and exported names.\n- Use the injected `scheduler` for all timers and timestamps whenever one is provided; do not call `setTimeout`, `clearTimeout`, or `Date.now` directly in pipeline code.\n- Use only what Node 24 offers, with no extra dependencies. Run the existing tests with `node --test`.",
+  "keepPassing": [
+    "calls setup before process and teardown after",
+    "imports valid catalog rows and counts skipped ones",
+    "runs callback plugins in order and skips null results"
+  ]
+}

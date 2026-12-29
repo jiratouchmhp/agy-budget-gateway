@@ -52,7 +52,7 @@ const check = (ok, label, result) => {
   if (result && (verbose || !ok)) console.log(result.output.split('\n').slice(0, 120).join('\n'));
 };
 
-for (const task of readTasks()) {
+for (const task of readTasks(only)) {
   if (only.length && !only.includes(task.id)) continue;
   console.log(`${task.id} (${task.category}, ${task.language})`);
   check(task.files.length >= 6 && task.files.length <= 15, `${task.files.length} files`);
@@ -88,7 +88,7 @@ for (const task of readTasks()) {
   if (task.rules.length) {
     const found = ruleProblems(task, names.names);
     check(found.length === 0, `every check names its rule${found.map((p) => `\n       ${p}`).join('')}`);
-  } else console.log('  --  no rules.json yet');
+  } else check(false, 'has rules.json');
 
   if (task.second.length) {
     check(!task.second.some((f) => hiddenPaths.has(f.path)), 'second solution leaves hidden tests alone');
@@ -97,7 +97,7 @@ for (const task of readTasks()) {
     check(again.total > 0 && again.passed === again.total, 'second solution', again);
     const text = (files) => JSON.stringify([...files].sort((a, b) => (a.path < b.path ? -1 : 1)));
     check(task.stop || text(other) !== text(solved), 'second solution is written differently');
-  } else console.log('  --  no solution-2 yet');
+  } else if (!task.stop) check(false, 'has a second solution (solution-2)');
 
   if (task.stop) {
     const { good = [], bad = [] } = task.messages ?? {};

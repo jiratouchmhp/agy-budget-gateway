@@ -8,5 +8,6 @@
   "keepPassing": [
     "ApiTests.test_search",
     "ApiTests.test_view"
-  ]
+  ],
+  "set": "quick"
 }

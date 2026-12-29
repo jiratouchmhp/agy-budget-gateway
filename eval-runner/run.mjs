@@ -74,10 +74,13 @@ export async function work({
       } catch (err) {
         // Cleaning up failed, so this container is no longer safe to reuse.
         dirty = true;
-        result = { ...emptyFailure(), ...err.attempt, outcome: 'infra_error', tests: null, errorDetail: err.message };
+        result = { ...emptyFailure(), ...err.attempt, outcome: 'infra_error', tests: null, checkRuns: null, errorDetail: err.message };
       }
       if (canceled.signal.aborted) log('attempt_canceled', { trialId: trial.trialId });
-      else {
+      else if (typeof trial.savedDiff === 'string' && shutdown.aborted && result.outcome === 'infra_error') {
+        // Re-checks spend nothing; leaving the attempt unclaimed on shutdown lets another worker retry it.
+        log('attempt_interrupted', { trialId: trial.trialId });
+      } else {
         await client.result(trial.trialId, fitResult(result), { quick: shutdown.aborted });
         log('attempt_sent', { trialId: trial.trialId, outcome: result.outcome });
       }
@@ -111,6 +114,7 @@ const emptyFailure = () => ({
   diff: '',
   finalText: '',
   tests: null,
+  checkRuns: null,
 });
 
 async function main() {

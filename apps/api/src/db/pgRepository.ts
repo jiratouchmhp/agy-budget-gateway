@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
+import { DIFF_STORAGE_LIMIT, SHORTENED_SUFFIX } from '../services/evalDiff.js';
 import {
   normalizeEffortLevels,
   normalizeToolCategory,
@@ -64,6 +65,7 @@ import {
   type EvalCostHistoryRow,
   type EvalExecutionMode,
   type EvalExecutiveVerdict,
+  type EvalGrading,
   type EvalJudgeMode,
   type EvalRun,
   type EvalRunStatus,
@@ -72,6 +74,7 @@ import {
   type EvalSuite,
   type EvalTaskFile,
   type EvalTrial,
+  type EvalTrialChecks,
   type EvalTrialStatus,
   type EvalTrialToolCall,
   type EvalTrialToolResult,
@@ -185,21 +188,28 @@ import {
   EXCLUDE_MODEL_CHECKS_SQL,
   UNREPORTED_TRIAL_COST_SQL,
   type QuietEvalRun,
+  PERMANENT_EVAL_RECHECK_ERROR_CODES,
   PROTECTED_REQUEST_SQL,
+  countEvalStatusRows,
+  countEvalStatuses,
   defaultSourceNameForProvider,
   emptyAttribution,
   evalMaxCostPerAttempt,
   evalSpendAllowsClaim,
+  gradingToSave,
   hiddenTestsToSave,
   listUtcOffsetSteps,
   makeDefaultIdpConfig,
   CredentialInUseError,
   makeDefaultOpsSettings,
   normalizeEvalSettings,
+  parseEvalRecheckMeta,
   sameHash,
   slugify,
   summarizeAttribution,
   toEvalEffort,
+  toEvalFailureCode,
+  toEvalRecheckState,
   toEvalRunnerState,
   utcOffsetCaseSql,
   type ApproveBrokerEnrollmentInput,
@@ -208,6 +218,7 @@ import {
   type AttributionGroup,
   type BrokerEnrollmentRecord,
   type BrokerEnrollmentStatus,
+  type CancelEvalRunResult,
   type ClaimEvalTrialOptions,
   type ClaimEvalTrialResult,
   type ControlPlaneRepository,
@@ -226,7 +237,10 @@ import {
   type DeletedBuLabel,
   type EfficiencySignalRow,
   type EvalCaseReadOptions,
+  type EvalRecheckMeta,
   type EvalRunnerInfo,
+  type EvalTrialRecheckSummary,
+  type FinishedEvalRecheck,
   type EnrolledDeviceRecord,
   type InferenceToolTokenSummary,
   type InsertEvalTrialTurnInput,
@@ -246,6 +260,8 @@ import {
   type SaveEvalTrialResult,
   type SaveEvalTrialResultInput,
   type ScopeAggregate,
+  type StartEvalRecheckInput,
+  type StartEvalRecheckResult,
   type UpdateEvalRunRecordInput,
   type UpdateEvalSuiteRecordInput,
   type UpdateEvalTrialRecordInput,
@@ -1888,6 +1904,10 @@ function mapEvalCaseRow(r: PgRow): EvalCase {
     jobType: jobTypeFromCategory(toNullStr(r.category)),
     hiddenTests: parseJson<EvalTaskFile[]>(r.hidden_tests_json, []),
     testRunner: r.test_runner === 'node' || r.test_runner === 'python' ? r.test_runner : null,
+    grading:
+      r.grading_json === null || r.grading_json === undefined
+        ? null
+        : parseJson<EvalGrading | null>(r.grading_json, null),
   };
 }
 
@@ -1982,10 +2002,16 @@ function mapEvalTrialRow(r: PgRow): EvalTrial {
       r.composite_score === null || r.composite_score === undefined
         ? null
         : toNum(r.composite_score),
-    finalDiff: toNullStr(r.final_diff),
+    finalDiff: r.final_diff === null || r.final_diff === undefined ? null : String(r.final_diff),
     finalOutputText: toNullStr(r.final_output_text),
     failureReason: toNullStr(r.failure_reason),
     explanation: toNullStr(r.explanation),
+    failureCode: toEvalFailureCode(r.failure_code),
+    checks:
+      r.checks_json === null || r.checks_json === undefined
+        ? null
+        : parseJson<EvalTrialChecks | null>(r.checks_json, null),
+    recheckState: toEvalRecheckState(r.recheck_state),
   };
 }
 
@@ -3367,7 +3393,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         baseline_json          JSONB,
         sort_order             INT NOT NULL DEFAULT 0,
         hidden_tests_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
-        test_runner            TEXT
+        test_runner            TEXT,
+        grading_json           JSONB
       );
       ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS schema_columns_json JSONB;
 
@@ -3400,7 +3427,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         runner_execution   TEXT,
         runner_seen_at     TIMESTAMPTZ,
         max_cost_per_attempt_usd DOUBLE PRECISION,
-        status_reason      TEXT
+        status_reason      TEXT,
+        recheck_meta_json  JSONB
       );
 
       CREATE TABLE IF NOT EXISTS eval_trials (
@@ -3448,7 +3476,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         retry_count         INT NOT NULL DEFAULT 0,
         retry_cost_usd      DOUBLE PRECISION NOT NULL DEFAULT 0,
         running_cost_usd    DOUBLE PRECISION,
-        explanation         TEXT
+        explanation         TEXT,
+        failure_code        TEXT,
+        checks_json         JSONB,
+        recheck_state       TEXT,
+        recheck_claimed_by  TEXT,
+        recheck_heartbeat_at TIMESTAMPTZ,
+        recheck_retry_count INT NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS eval_trial_turns (
@@ -3478,6 +3512,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_eval_trials_run_status ON eval_trials (run_id, status);
       ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS hidden_tests_json JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS test_runner TEXT;
+      ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS grading_json JSONB;
       ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS settings_json JSONB;
       ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1;
       ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS harness TEXT NOT NULL DEFAULT 'builtin';
@@ -3489,6 +3524,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS runner_seen_at TIMESTAMPTZ;
       ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS max_cost_per_attempt_usd DOUBLE PRECISION;
       ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS status_reason TEXT;
+      ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS recheck_meta_json JSONB;
       ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS effort TEXT NOT NULL DEFAULT 'default';
       ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS attempt INT NOT NULL DEFAULT 1;
       ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS setting_index INT NOT NULL DEFAULT 0;
@@ -3499,9 +3535,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS retry_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
       ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS running_cost_usd DOUBLE PRECISION;
       ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS explanation TEXT;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS failure_code TEXT;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS checks_json JSONB;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS recheck_state TEXT;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS recheck_claimed_by TEXT;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS recheck_heartbeat_at TIMESTAMPTZ;
+      ALTER TABLE eval_trials ADD COLUMN IF NOT EXISTS recheck_retry_count INT NOT NULL DEFAULT 0;
       ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS effort TEXT;
       DROP INDEX IF EXISTS idx_pg_eval_trials_run_case_model;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_eval_trials_attempt ON eval_trials (run_id, case_id, model_id, effort, attempt);
+      CREATE INDEX IF NOT EXISTS idx_pg_eval_trials_recheck ON eval_trials (run_id, recheck_state) WHERE recheck_state IS NOT NULL;
       UPDATE eval_trials SET status = 'skipped', claimed_by = NULL
       WHERE status IN ('pending', 'running')
         AND run_id IN (SELECT run_id FROM eval_runs WHERE harness = 'builtin');
@@ -12248,11 +12291,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
              case_id, suite_id, title, category, language, execution_mode,
              prompt_text, workspace_files_json, test_code, allowed_packages_json,
              expected_tools_json, schema_columns_json, baseline_json, sort_order,
-               hidden_tests_json, test_runner
+             hidden_tests_json, test_runner, grading_json
            ) VALUES (
              $1, $2, $3, $4, $5, $6,
              $7, $8::jsonb, $9, $10::jsonb,
-             $11::jsonb, $12::jsonb, $13::jsonb, $14, $15::jsonb, $16
+             $11::jsonb, $12::jsonb, $13::jsonb, $14, $15::jsonb, $16, $17::jsonb
            )`,
           [
             caseId,
@@ -12271,6 +12314,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
             c.sortOrder ?? i,
             JSON.stringify(c.hiddenTests ?? []),
             c.testRunner ?? null,
+            c.grading ? JSON.stringify(c.grading) : null,
           ],
         );
       }
@@ -12325,16 +12369,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               ? requestedId
               : `ec-${crypto.randomUUID()}`;
           keptIds.push(caseId);
+          const nextGrading = gradingToSave(c);
+          const savedGrading = savedCases.get(caseId)?.grading ?? null;
+          const grading = nextGrading === undefined ? savedGrading : nextGrading;
           await this.query(
             `INSERT INTO eval_cases (
                case_id, suite_id, title, category, language, execution_mode,
                prompt_text, workspace_files_json, test_code, allowed_packages_json,
                expected_tools_json, schema_columns_json, baseline_json, sort_order,
-               hidden_tests_json, test_runner
+               hidden_tests_json, test_runner, grading_json
              ) VALUES (
                $1, $2, $3, $4, $5, $6,
                $7, $8::jsonb, $9, $10::jsonb,
-               $11::jsonb, $12::jsonb, $13::jsonb, $14, $15::jsonb, $16
+               $11::jsonb, $12::jsonb, $13::jsonb, $14, $15::jsonb, $16, $17::jsonb
              )
              ON CONFLICT (case_id) DO UPDATE SET
                title = EXCLUDED.title,
@@ -12350,7 +12397,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
                baseline_json = EXCLUDED.baseline_json,
                sort_order = EXCLUDED.sort_order,
                hidden_tests_json = EXCLUDED.hidden_tests_json,
-               test_runner = EXCLUDED.test_runner`,
+               test_runner = EXCLUDED.test_runner,
+               grading_json = EXCLUDED.grading_json`,
             [
               caseId,
               suiteId,
@@ -12370,6 +12418,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
                 hiddenTestsToSave(c) ?? savedCases.get(caseId)?.hiddenTests ?? [],
               ),
               c.testRunner !== undefined ? c.testRunner : (savedCases.get(caseId)?.testRunner ?? null),
+              grading ? JSON.stringify(grading) : null,
             ],
           );
         }
@@ -12623,17 +12672,27 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async cancelEvalRun(runId: string, reason = 'Canceled by user'): Promise<EvalRun | null> {
+    return (await this.cancelEvalRunDetailed(runId, reason)).run;
+  }
+
+  public async cancelEvalRunDetailed(
+    runId: string,
+    reason = 'Canceled by user',
+  ): Promise<CancelEvalRunResult> {
     return this.withTransaction(async () => {
       const existingRes = await this.query(
-        'SELECT status FROM eval_runs WHERE run_id = $1 FOR UPDATE',
+        'SELECT status, recheck_meta_json FROM eval_runs WHERE run_id = $1 FOR UPDATE',
         [runId],
       );
       const existing = existingRes.rows[0];
-      if (!existing) return null;
+      if (!existing) return { run: null, kind: 'none' };
 
       const curStatus = toEvalRunStatus(existing.status);
+      if (curStatus === 'completed' && parseEvalRecheckMeta(existing.recheck_meta_json)?.active) {
+        return { run: await this.cancelEvalRecheck(runId), kind: 'recheck' };
+      }
       if (curStatus === 'completed' || curStatus === 'failed' || curStatus === 'canceled') {
-        return this.getEvalRun(runId);
+        return { run: await this.getEvalRun(runId), kind: 'none' };
       }
 
       await this.query(
@@ -12673,7 +12732,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         ],
       );
 
-      return this.getEvalRun(runId);
+      return { run: await this.getEvalRun(runId), kind: 'run' };
     });
   }
 
@@ -12742,7 +12801,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ]);
       const runRow = runRes.rows[0];
       const status = runRow ? toEvalRunStatus(runRow.status) : null;
-      if (!runRow || runRow.harness !== 'agy' || (status !== 'queued' && status !== 'running')) {
+      if (!runRow || runRow.harness !== 'agy') {
+        return { state: 'done', reason: 'inactive', recoveredTrialIds: [] };
+      }
+      if (status === 'completed') {
+        return this.claimNextEvalRecheckTrial(runRow, workerId, options.staleMs);
+      }
+      if (status !== 'queued' && status !== 'running') {
         return { state: 'done', reason: 'inactive', recoveredTrialIds: [] };
       }
 
@@ -12819,7 +12884,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
        WHERE trial_id = $1 AND run_id = $2 AND claimed_by = $3 AND status = 'running'`,
       [trialId, runId, workerId, spentUsd === undefined ? null : Math.max(0, spentUsd)],
     );
-    if ((res.rowCount ?? 0) === 0) return false;
+    if ((res.rowCount ?? 0) > 0) {
+      await this.markEvalRunnerSeen(runId);
+      return true;
+    }
+    // Run outside a transaction like the branch above so `eval_trials` is never held while
+    // updating `eval_runs` (other callers lock `eval_runs` first).
+    const recheckRes = await this.query(
+      `UPDATE eval_trials
+       SET recheck_heartbeat_at = NOW()
+       WHERE trial_id = $1 AND run_id = $2 AND recheck_claimed_by = $3 AND recheck_state = 'running'`,
+      [trialId, runId, workerId],
+    );
+    if ((recheckRes.rowCount ?? 0) === 0) return false;
     await this.markEvalRunnerSeen(runId);
     return true;
   }
@@ -12829,9 +12906,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     await this.query(
       `UPDATE eval_runs
        SET runner_seen_at = NOW(),
-           status_reason = CASE WHEN runner_state = 'stopped' THEN NULL ELSE status_reason END,
-           runner_state = CASE WHEN runner_state = 'stopped' THEN 'running' ELSE runner_state END
-       WHERE run_id = $1 AND status IN ('queued', 'running')`,
+           status_reason = CASE WHEN status IN ('queued', 'running') AND runner_state = 'stopped' THEN NULL ELSE status_reason END,
+           runner_state = CASE WHEN status IN ('queued', 'running') AND runner_state = 'stopped' THEN 'running' ELSE runner_state END
+       WHERE run_id = $1
+         AND (
+           status IN ('queued', 'running')
+           OR (
+             status = 'completed'
+             AND runner_state IN ('starting', 'running')
+             AND COALESCE((recheck_meta_json->>'active')::boolean, false)
+           )
+         )`,
       [runId],
     );
   }
@@ -12846,6 +12931,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `UPDATE eval_trials
        SET status = CASE WHEN retry_count >= $1 THEN 'error' ELSE 'pending' END,
            error_code = CASE WHEN retry_count >= $1 THEN 'worker_lost' ELSE error_code END,
+           failure_code = CASE WHEN retry_count >= $1 THEN 'platform_error' ELSE failure_code END,
            failure_reason = CASE WHEN retry_count >= $1 THEN $2 ELSE failure_reason END,
            retry_count = CASE WHEN retry_count >= $1 THEN retry_count ELSE retry_count + 1 END,
            retry_cost_usd = retry_cost_usd + ${UNREPORTED_TRIAL_COST_SQL},
@@ -12885,6 +12971,41 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       });
       if (recoveredTrialIds) stopped.push({ runId, recoveredTrialIds });
     }
+    const quietRechecks = await this.query(
+      `SELECT run_id, recheck_meta_json FROM eval_runs
+       WHERE harness = 'agy' AND status = 'completed'
+         AND runner_state IN ('starting', 'running')
+         AND recheck_meta_json IS NOT NULL
+         AND COALESCE(runner_seen_at, created_at)
+             < CASE WHEN runner_state = 'running' THEN $1::timestamptz ELSE $2::timestamptz END`,
+      [quietSince, startedBefore],
+    );
+    for (const row of quietRechecks.rows) {
+      if (!parseEvalRecheckMeta(row.recheck_meta_json)?.active) continue;
+      const runId = String(row.run_id);
+      await this.withTransaction(async () => {
+        const lockedRes = await this.query(
+          `SELECT status, runner_state, runner_seen_at, created_at, recheck_meta_json
+           FROM eval_runs WHERE run_id = $1 FOR UPDATE`,
+          [runId],
+        );
+        const locked = lockedRes.rows[0];
+        if (!locked || toEvalRunStatus(locked.status) !== 'completed') return;
+        if (locked.runner_state !== 'starting' && locked.runner_state !== 'running') return;
+        if (!parseEvalRecheckMeta(locked.recheck_meta_json)?.active) return;
+        const seenIso = toNullIso(locked.runner_seen_at) ?? toNullIso(locked.created_at);
+        const cutoff = locked.runner_state === 'running' ? quietSince : startedBefore;
+        if (!seenIso || Date.parse(seenIso) >= Date.parse(cutoff)) return;
+        await this.cancelEvalRecheck(runId);
+      });
+    }
+    await this.query(
+      `UPDATE eval_runs
+       SET runner_state = 'stopped'
+       WHERE harness = 'agy' AND status = 'completed'
+         AND runner_state IN ('starting', 'running')
+         AND NOT COALESCE((recheck_meta_json->>'active')::boolean, false)`,
+    );
     return stopped;
   }
 
@@ -12900,7 +13021,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         [trialId, runId, workerId],
       );
       const held = heldRes.rows[0];
-      if (!held) return { saved: false, retrying: false, trial: null };
+      if (!held) return this.saveEvalRecheckResult(input);
 
       if (input.status === 'error' && toNum(held.retry_count, 0) < EVAL_TRIAL_MAX_RETRIES) {
         // Keep what the lost try cost, so the spend limit still counts it.
@@ -12964,6 +13085,520 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     });
   }
 
+  public async getEvalRecheckMeta(runId: string): Promise<EvalRecheckMeta | null> {
+    const res = await this.query('SELECT recheck_meta_json FROM eval_runs WHERE run_id = $1', [
+      runId,
+    ]);
+    return parseEvalRecheckMeta(res.rows[0]?.recheck_meta_json);
+  }
+
+  public async listEvalTrialRecheckSummaries(runId: string): Promise<EvalTrialRecheckSummary[]> {
+    const res = await this.query(
+      `SELECT trial_id, case_id, status, recheck_state,
+              CASE WHEN final_diff IS NOT NULL
+                        AND char_length(final_diff) < $1
+                        AND right(final_diff, ${SHORTENED_SUFFIX.length}) <> $2
+                   THEN 1 ELSE 0 END AS has_usable_diff,
+              CASE WHEN checks_json IS NOT NULL THEN 1 ELSE 0 END AS has_checks
+       FROM eval_trials
+       WHERE run_id = $3
+       ORDER BY trial_id ASC`,
+      [DIFF_STORAGE_LIMIT, SHORTENED_SUFFIX, runId],
+    );
+    return res.rows.map((r) => ({
+      trialId: String(r.trial_id),
+      caseId: String(r.case_id),
+      status: toEvalTrialStatus(r.status),
+      hasUsableDiff: toNum(r.has_usable_diff, 0) === 1,
+      hasChecks: toNum(r.has_checks, 0) === 1,
+      recheckState: toEvalRecheckState(r.recheck_state),
+    }));
+  }
+
+  public async startEvalRecheck(input: StartEvalRecheckInput): Promise<StartEvalRecheckResult> {
+    return this.withTransaction(async () => {
+      const initRes = await this.query('SELECT suite_id FROM eval_runs WHERE run_id = $1', [
+        input.runId,
+      ]);
+      const initRow = initRes.rows[0];
+      if (!initRow) return { ok: false, reason: 'not_found' };
+      const suiteId = String(initRow.suite_id);
+      const suiteRunsRes = await this.query(
+        'SELECT * FROM eval_runs WHERE suite_id = $1 ORDER BY run_id ASC FOR UPDATE',
+        [suiteId],
+      );
+      const runRow = suiteRunsRes.rows.find((r) => String(r.run_id) === input.runId);
+      if (!runRow) return { ok: false, reason: 'not_found' };
+      if (runRow.harness !== 'agy' || toEvalRunStatus(runRow.status) !== 'completed') {
+        return { ok: false, reason: 'not_eligible' };
+      }
+      const existingMeta = parseEvalRecheckMeta(runRow.recheck_meta_json);
+      const activeRes = await this.query(
+        `SELECT 1 AS ok FROM eval_trials
+         WHERE run_id = $1 AND recheck_state IN ('waiting', 'running')
+         LIMIT 1`,
+        [input.runId],
+      );
+      if (existingMeta?.active || activeRes.rows.length > 0) {
+        return { ok: false, reason: 'already_running' };
+      }
+
+      const summaries = await this.listEvalTrialRecheckSummaries(input.runId);
+      let caseUpdates = input.caseUpdates;
+      let rawTrialIds = input.trialIds;
+      if (input.plan) {
+        const casesRes = await this.query(
+          'SELECT * FROM eval_cases WHERE suite_id = $1 ORDER BY sort_order ASC, case_id ASC',
+          [suiteId],
+        );
+        const computed = input.plan(
+          casesRes.rows.map(mapEvalCaseRow),
+          summaries,
+          existingMeta?.retryTrialIds ?? [],
+        );
+        caseUpdates = computed.caseUpdates;
+        rawTrialIds = computed.trialIds;
+      }
+
+      if (caseUpdates.length > 0 && input.allowCaseUpdates === false) {
+        return { ok: false, reason: 'forbidden_suite_update' };
+      }
+
+      const wanted = new Set(rawTrialIds);
+      const eligible = summaries
+        .filter(
+          (t) =>
+            wanted.has(t.trialId) &&
+            (t.status === 'passed' || t.status === 'failed') &&
+            t.hasUsableDiff,
+        )
+        .map((t) => t.trialId);
+      if (eligible.length === 0) return { ok: false, reason: 'nothing_to_do' };
+
+      if (caseUpdates.length > 0) {
+        const siblings = suiteRunsRes.rows.filter((r) => String(r.run_id) !== input.runId);
+        for (const sib of siblings) {
+          const sibStatus = toEvalRunStatus(sib.status);
+          if (
+            sibStatus === 'queued' ||
+            sibStatus === 'running' ||
+            sibStatus === 'judging' ||
+            (sibStatus === 'completed' && parseEvalRecheckMeta(sib.recheck_meta_json)?.active)
+          ) {
+            return { ok: false, reason: 'suite_in_use' };
+          }
+        }
+
+        for (const update of caseUpdates) {
+          await this.query(
+            `UPDATE eval_cases
+             SET hidden_tests_json = $1::jsonb, grading_json = $2::jsonb, test_runner = COALESCE($3, test_runner)
+             WHERE case_id = $4 AND suite_id = $5`,
+            [
+              JSON.stringify(update.hiddenTests),
+              update.grading ? JSON.stringify(update.grading) : null,
+              update.testRunner,
+              update.caseId,
+              suiteId,
+            ],
+          );
+        }
+
+        const updatedCaseIds = [...new Set(caseUpdates.map((u) => u.caseId))];
+        for (const sib of siblings) {
+          if (sib.harness !== 'agy' || toEvalRunStatus(sib.status) !== 'completed') continue;
+          const sibRunId = String(sib.run_id);
+          const affectedRes = await this.query(
+            `SELECT trial_id FROM eval_trials
+             WHERE run_id = $1 AND status IN ('passed', 'failed')
+               AND final_diff IS NOT NULL
+               AND char_length(final_diff) < $2
+               AND right(final_diff, ${SHORTENED_SUFFIX.length}) <> $3
+               AND case_id = ANY($4::text[])`,
+            [sibRunId, DIFF_STORAGE_LIMIT, SHORTENED_SUFFIX, updatedCaseIds],
+          );
+          const affected = affectedRes.rows.map((r) => String(r.trial_id));
+          if (affected.length === 0) continue;
+          const prev = parseEvalRecheckMeta(sib.recheck_meta_json);
+          const nextSibMeta: EvalRecheckMeta = {
+            active: false,
+            total: prev?.total ?? 0,
+            changed: prev?.changed ?? 0,
+            actorEmail: prev?.actorEmail ?? input.actorEmail,
+            actorRole: prev?.actorRole ?? input.actorRole,
+            before: prev?.before ?? { passed: 0, failed: 0, error: 0, skipped: 0 },
+            retryTrialIds: [...new Set([...(prev?.retryTrialIds ?? []), ...affected])],
+          };
+          await this.query('UPDATE eval_runs SET recheck_meta_json = $1::jsonb WHERE run_id = $2', [
+            JSON.stringify(nextSibMeta),
+            sibRunId,
+          ]);
+        }
+      }
+
+      await this.query(
+        `UPDATE eval_trials
+         SET recheck_state = 'waiting', recheck_claimed_by = NULL,
+             recheck_heartbeat_at = NULL, recheck_retry_count = 0
+         WHERE run_id = $1 AND trial_id = ANY($2::text[]) AND status IN ('passed', 'failed')`,
+        [input.runId, eligible],
+      );
+
+      const meta: EvalRecheckMeta = {
+        active: true,
+        total: eligible.length,
+        changed: 0,
+        actorEmail: input.actorEmail,
+        actorRole: input.actorRole,
+        before: countEvalStatuses(summaries),
+        retryTrialIds: [],
+      };
+      if (input.runnerTokenHash !== undefined) {
+        await this.query(
+          `UPDATE eval_runs
+           SET runner_state = 'starting', runner_seen_at = NOW(), recheck_meta_json = $1::jsonb,
+               runner_token_hash = $2, runner_token_expires_at = $3::timestamptz
+           WHERE run_id = $4`,
+          [
+            JSON.stringify(meta),
+            input.runnerTokenHash,
+            input.runnerTokenExpiresAt ?? null,
+            input.runId,
+          ],
+        );
+      } else {
+        await this.query(
+          `UPDATE eval_runs
+           SET runner_state = 'starting', runner_seen_at = NOW(), recheck_meta_json = $1::jsonb
+           WHERE run_id = $2`,
+          [JSON.stringify(meta), input.runId],
+        );
+      }
+      return { ok: true, queued: eligible.length, run: (await this.getEvalRun(input.runId))! };
+    });
+  }
+
+  public async cancelEvalRecheck(
+    runId: string,
+    options?: { expectedTokenHash?: string },
+  ): Promise<EvalRun | null> {
+    return this.withTransaction(async () => {
+      const rowRes = await this.query(
+        'SELECT harness, recheck_meta_json, runner_token_hash FROM eval_runs WHERE run_id = $1 FOR UPDATE',
+        [runId],
+      );
+      const row = rowRes.rows[0];
+      if (!row) return null;
+      if (options?.expectedTokenHash !== undefined) {
+        const curHash = toNullStr(row.runner_token_hash);
+        if (!curHash || !sameHash(curHash, options.expectedTokenHash)) return null;
+      }
+      const unfinishedRes = await this.query(
+        `SELECT trial_id FROM eval_trials
+         WHERE run_id = $1 AND recheck_state IN ('waiting', 'running')
+         ORDER BY trial_id ASC`,
+        [runId],
+      );
+      const unfinished = unfinishedRes.rows.map((r) => String(r.trial_id));
+      await this.query(
+        `UPDATE eval_trials
+         SET recheck_state = NULL, recheck_claimed_by = NULL,
+             recheck_heartbeat_at = NULL, recheck_retry_count = 0
+         WHERE run_id = $1 AND recheck_state IS NOT NULL`,
+        [runId],
+      );
+      const prev = parseEvalRecheckMeta(row.recheck_meta_json);
+      const retryTrialIds = [...new Set([...(prev?.retryTrialIds ?? []), ...unfinished])];
+      const nextMeta: EvalRecheckMeta | null =
+        retryTrialIds.length > 0
+          ? {
+              active: false,
+              total: prev?.total ?? 0,
+              changed: prev?.changed ?? 0,
+              actorEmail: prev?.actorEmail ?? 'ops-admin@local',
+              actorRole: prev?.actorRole ?? 'org_admin',
+              before: prev?.before ?? { passed: 0, failed: 0, error: 0, skipped: 0 },
+              retryTrialIds,
+            }
+          : null;
+      await this.query(
+        `UPDATE eval_runs
+         SET runner_token_hash = NULL,
+             runner_token_expires_at = NULL,
+             runner_state = CASE WHEN harness = 'agy' THEN 'stopped' ELSE NULL END,
+             recheck_meta_json = $1::jsonb
+         WHERE run_id = $2`,
+        [nextMeta ? JSON.stringify(nextMeta) : null, runId],
+      );
+      return this.getEvalRun(runId);
+    });
+  }
+
+  public async setEvalRecheckExecution(
+    runId: string,
+    expectedTokenHash: string,
+    execution: string | null,
+  ): Promise<boolean> {
+    const res = await this.query(
+      `UPDATE eval_runs
+       SET runner_execution = $1
+       WHERE run_id = $2 AND status = 'completed'
+         AND runner_token_hash = $3
+         AND COALESCE((recheck_meta_json->>'active')::boolean, false)`,
+      [execution, runId, expectedTokenHash],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  public async finishEvalRecheckIfDone(runId: string): Promise<FinishedEvalRecheck | null> {
+    return this.withTransaction(async () => {
+      const rowRes = await this.query(
+        'SELECT harness, status, recheck_meta_json FROM eval_runs WHERE run_id = $1 FOR UPDATE',
+        [runId],
+      );
+      const row = rowRes.rows[0];
+      const meta = parseEvalRecheckMeta(row?.recheck_meta_json);
+      if (!row || row.harness !== 'agy' || toEvalRunStatus(row.status) !== 'completed' || !meta?.active) {
+        return null;
+      }
+      const remainingRes = await this.query(
+        `SELECT 1 AS ok FROM eval_trials
+         WHERE run_id = $1 AND recheck_state IS NOT NULL
+         LIMIT 1`,
+        [runId],
+      );
+      if (remainingRes.rows.length > 0) return null;
+      await this.recomputeEvalRunProgress(runId);
+      const statusRes = await this.query(
+        'SELECT status, COUNT(*)::int AS cnt FROM eval_trials WHERE run_id = $1 GROUP BY status',
+        [runId],
+      );
+      const nextMeta = meta.retryTrialIds.length > 0 ? { ...meta, active: false } : null;
+      await this.query(
+        `UPDATE eval_runs
+         SET runner_token_hash = NULL,
+             runner_token_expires_at = NULL,
+             runner_state = 'stopped',
+             recheck_meta_json = $1::jsonb
+         WHERE run_id = $2`,
+        [nextMeta ? JSON.stringify(nextMeta) : null, runId],
+      );
+      return {
+        run: (await this.getEvalRun(runId))!,
+        total: meta.total,
+        changed: meta.changed,
+        actorEmail: meta.actorEmail,
+        actorRole: meta.actorRole,
+        before: meta.before,
+        after: countEvalStatusRows(statusRes.rows),
+      };
+    });
+  }
+
+  private async claimNextEvalRecheckTrial(
+    runRow: PgRow,
+    workerId: string,
+    staleMs = EVAL_TRIAL_STALE_MS,
+  ): Promise<ClaimEvalTrialResult> {
+    const runId = String(runRow.run_id);
+    const meta = parseEvalRecheckMeta(runRow.recheck_meta_json);
+    if (!meta?.active) return { state: 'done', reason: 'inactive', recoveredTrialIds: [] };
+
+    const staleBefore = new Date(Date.now() - Math.max(1000, staleMs)).toISOString();
+    const abandonedRes = await this.query(
+      `UPDATE eval_trials
+       SET recheck_state = NULL, recheck_claimed_by = NULL,
+           recheck_heartbeat_at = NULL, recheck_retry_count = 0
+       WHERE run_id = $1 AND recheck_state = 'running'
+         AND (recheck_heartbeat_at IS NULL OR recheck_heartbeat_at < $2::timestamptz)
+         AND recheck_retry_count >= $3
+       RETURNING trial_id`,
+      [runId, staleBefore, EVAL_TRIAL_MAX_RETRIES],
+    );
+    const abandoned = abandonedRes.rows.map((r) => String(r.trial_id));
+    if (abandoned.length > 0) {
+      const nextMeta: EvalRecheckMeta = {
+        ...meta,
+        retryTrialIds: [...new Set([...meta.retryTrialIds, ...abandoned])],
+      };
+      await this.query('UPDATE eval_runs SET recheck_meta_json = $1::jsonb WHERE run_id = $2', [
+        JSON.stringify(nextMeta),
+        runId,
+      ]);
+    }
+    await this.query(
+      `UPDATE eval_trials
+       SET recheck_state = 'waiting', recheck_claimed_by = NULL,
+           recheck_heartbeat_at = NULL, recheck_retry_count = recheck_retry_count + 1
+       WHERE run_id = $1 AND recheck_state = 'running'
+         AND (recheck_heartbeat_at IS NULL OR recheck_heartbeat_at < $2::timestamptz)
+         AND recheck_retry_count < $3`,
+      [runId, staleBefore, EVAL_TRIAL_MAX_RETRIES],
+    );
+
+    const countsRes = await this.query(
+      `SELECT COALESCE(SUM(CASE WHEN recheck_state = 'waiting' THEN 1 ELSE 0 END), 0) AS waiting,
+              COALESCE(SUM(CASE WHEN recheck_state = 'running' THEN 1 ELSE 0 END), 0) AS in_flight
+       FROM eval_trials
+       WHERE run_id = $1 AND recheck_state IS NOT NULL`,
+      [runId],
+    );
+    const counts = countsRes.rows[0];
+    const waiting = toNum(counts?.waiting, 0);
+    const inFlight = toNum(counts?.in_flight, 0);
+    if (waiting === 0) {
+      await this.query('UPDATE eval_runs SET runner_seen_at = NOW() WHERE run_id = $1', [runId]);
+      return inFlight > 0
+        ? { state: 'wait', inFlight, recoveredTrialIds: [] }
+        : { state: 'done', reason: 'finished', recoveredTrialIds: [] };
+    }
+
+    const claimedRes = await this.query(
+      `UPDATE eval_trials
+       SET recheck_state = 'running', recheck_claimed_by = $1, recheck_heartbeat_at = NOW()
+       WHERE trial_id = (
+         SELECT t.trial_id
+         FROM eval_trials t
+         LEFT JOIN eval_cases c ON c.case_id = t.case_id
+         WHERE t.run_id = $2 AND t.recheck_state = 'waiting'
+         ORDER BY t.attempt ASC, COALESCE(c.sort_order, 0) ASC, t.case_id ASC,
+                  t.setting_index ASC, t.trial_id ASC
+         LIMIT 1
+       )
+       RETURNING *`,
+      [workerId, runId],
+    );
+    await this.query(
+      `UPDATE eval_runs SET runner_state = 'running', runner_seen_at = NOW() WHERE run_id = $1`,
+      [runId],
+    );
+    return {
+      state: 'claimed',
+      trial: mapEvalTrialRow(claimedRes.rows[0]),
+      inFlight: inFlight + 1,
+      recoveredTrialIds: [],
+    };
+  }
+
+  private async saveEvalRecheckResult(
+    input: SaveEvalTrialResultInput,
+  ): Promise<SaveEvalTrialResult> {
+    const { runId, trialId, workerId } = input;
+    const existingRes = await this.query(
+      `SELECT * FROM eval_trials
+       WHERE trial_id = $1 AND run_id = $2 AND recheck_claimed_by = $3 AND recheck_state = 'running'
+       FOR UPDATE`,
+      [trialId, runId, workerId],
+    );
+    const existingRow = existingRes.rows[0];
+    if (!existingRow) return { saved: false, retrying: false, trial: null };
+
+    if (input.status === 'error') {
+      const isPermanent = Boolean(
+        input.errorCode && PERMANENT_EVAL_RECHECK_ERROR_CODES.has(input.errorCode),
+      );
+      const retryCount = toNum(existingRow.recheck_retry_count, 0);
+      if (!isPermanent && retryCount < EVAL_TRIAL_MAX_RETRIES) {
+        await this.query(
+          `UPDATE eval_trials
+           SET recheck_state = 'waiting', recheck_claimed_by = NULL,
+               recheck_heartbeat_at = NULL, recheck_retry_count = recheck_retry_count + 1
+           WHERE trial_id = $1 AND run_id = $2 AND recheck_claimed_by = $3 AND recheck_state = 'running'`,
+          [trialId, runId, workerId],
+        );
+        return { saved: true, retrying: true, trial: await this.getEvalTrial(trialId) };
+      }
+      await this.query(
+        `UPDATE eval_trials
+         SET recheck_state = NULL, recheck_claimed_by = NULL,
+             recheck_heartbeat_at = NULL, recheck_retry_count = 0
+         WHERE trial_id = $1 AND run_id = $2 AND recheck_claimed_by = $3 AND recheck_state = 'running'`,
+        [trialId, runId, workerId],
+      );
+      if (!isPermanent) {
+        const runRes = await this.query('SELECT recheck_meta_json FROM eval_runs WHERE run_id = $1', [
+          runId,
+        ]);
+        const meta = parseEvalRecheckMeta(runRes.rows[0]?.recheck_meta_json);
+        if (meta?.active) {
+          await this.query('UPDATE eval_runs SET recheck_meta_json = $1::jsonb WHERE run_id = $2', [
+            JSON.stringify({ ...meta, retryTrialIds: [...new Set([...meta.retryTrialIds, trialId])] }),
+            runId,
+          ]);
+        }
+      }
+      return { saved: true, retrying: false, trial: await this.getEvalTrial(trialId) };
+    }
+
+    const cur = mapEvalTrialRow(existingRow);
+    const nextHallucinations = input.hallucinations ?? cur.hallucinations;
+    const nextHallucinationCount =
+      input.hallucinationCount !== undefined
+        ? Math.max(0, Math.round(input.hallucinationCount))
+        : input.hallucinations !== undefined
+          ? nextHallucinations.length
+          : cur.hallucinationCount;
+    const nextCompilePassed =
+      input.compilePassed !== undefined ? input.compilePassed : cur.compilePassed;
+    const nextChecks = input.checks !== undefined ? input.checks : (cur.checks ?? null);
+    const nextFailureCode =
+      input.failureCode !== undefined ? input.failureCode : (cur.failureCode ?? null);
+
+    const updatedRes = await this.query(
+      `UPDATE eval_trials
+       SET status = $1,
+           error_code = $2,
+           failure_reason = $3,
+           compile_passed = $4,
+           tests_passed = $5,
+           tests_total = $6,
+           tests_failed_json = $7::jsonb,
+           hallucination_count = $8,
+           hallucinations_json = $9::jsonb,
+           checks_json = $10::jsonb,
+           failure_code = $11,
+           recheck_state = NULL,
+           recheck_claimed_by = NULL,
+           recheck_heartbeat_at = NULL,
+           recheck_retry_count = 0
+       WHERE trial_id = $12 AND run_id = $13 AND recheck_claimed_by = $14 AND recheck_state = 'running'
+       RETURNING *`,
+      [
+        input.status,
+        input.errorCode !== undefined ? input.errorCode : cur.errorCode,
+        input.failureReason !== undefined ? input.failureReason : cur.failureReason,
+        nextCompilePassed,
+        input.testsPassed !== undefined
+          ? Math.max(0, Math.round(input.testsPassed))
+          : cur.testsPassed,
+        input.testsTotal !== undefined ? Math.max(0, Math.round(input.testsTotal)) : cur.testsTotal,
+        JSON.stringify(input.testsFailedNames ?? cur.testsFailedNames),
+        nextHallucinationCount,
+        JSON.stringify(nextHallucinations),
+        nextChecks !== null ? JSON.stringify(nextChecks) : null,
+        nextFailureCode,
+        trialId,
+        runId,
+        workerId,
+      ],
+    );
+    if (!updatedRes.rows[0]) return { saved: false, retrying: false, trial: null };
+
+    if (cur.status !== input.status) {
+      const runRes = await this.query('SELECT recheck_meta_json FROM eval_runs WHERE run_id = $1', [
+        runId,
+      ]);
+      const meta = parseEvalRecheckMeta(runRes.rows[0]?.recheck_meta_json);
+      if (meta?.active) {
+        await this.query('UPDATE eval_runs SET recheck_meta_json = $1::jsonb WHERE run_id = $2', [
+          JSON.stringify({ ...meta, changed: meta.changed + 1 }),
+          runId,
+        ]);
+      }
+    }
+    return { saved: true, retrying: false, trial: mapEvalTrialRow(updatedRes.rows[0]) };
+  }
+
   public async setEvalRunnerToken(
     runId: string,
     tokenHash: string,
@@ -12983,7 +13618,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const matches = sameHash(toNullStr(row?.runner_token_hash) ?? '', tokenHash);
     return (
       matches &&
-      (row?.status === 'queued' || row?.status === 'running') &&
+      (row?.status === 'queued' ||
+        row?.status === 'running' ||
+        (row?.status === 'completed' &&
+          row?.harness === 'agy' &&
+          parseEvalRecheckMeta(row?.recheck_meta_json)?.active === true)) &&
       expiresAt !== null &&
       Date.parse(expiresAt) > Date.now()
     );
@@ -13106,8 +13745,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            steps_count = $31,
            observed_efforts_json = $32::jsonb,
            tests_failed_json = $33::jsonb,
-           explanation = $34
-       WHERE trial_id = $35
+           explanation = $34,
+           failure_code = $35,
+           checks_json = $36::jsonb,
+           recheck_state = $37
+       WHERE trial_id = $38
        RETURNING *`,
       [
         input.status ?? cur.status,
@@ -13164,6 +13806,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         JSON.stringify(input.observedEfforts ?? cur.observedEfforts),
         JSON.stringify(input.testsFailedNames ?? cur.testsFailedNames),
         input.explanation !== undefined ? input.explanation : cur.explanation,
+        input.failureCode !== undefined ? input.failureCode : (cur.failureCode ?? null),
+        input.checks !== undefined
+          ? input.checks !== null
+            ? JSON.stringify(input.checks)
+            : null
+          : cur.checks !== null && cur.checks !== undefined
+            ? JSON.stringify(cur.checks)
+            : null,
+        input.recheckState !== undefined ? input.recheckState : (cur.recheckState ?? null),
         trialId,
       ],
     );
