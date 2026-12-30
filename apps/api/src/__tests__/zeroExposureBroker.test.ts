@@ -501,7 +501,25 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     });
     expect(agedRotated).not.toBeNull();
 
-    // Replaying the PREVIOUS refresh token outside the 60s grace window revokes the entire family in DB + Redis!
+    // Consume the newly issued token (expiredGraceToken) once so refreshedGrace.refreshToken becomes retired
+    const consumeNextRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/token',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: devKey1,
+          method: 'POST',
+          url: 'https://portal.example.test/api/v1/broker/token',
+        }),
+      },
+      payload: {
+        deviceId: completed.deviceId,
+        refreshToken: expiredGraceToken,
+      },
+    });
+    expect(consumeNextRes.statusCode).toBe(200);
+
+    // Replaying an already-superseded refresh token after its successor was used revokes the entire family in DB + Redis!
     const reuseRes = await built.app.inject({
       method: 'POST',
       url: '/api/v1/broker/token',
@@ -2194,9 +2212,9 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       codeChallenge: pkce.codeChallenge,
     };
 
-    // First 15 requests from the same IP succeed; 16th returns HTTP 429 with Retry-After
+    // First 300 requests from the same IP succeed (office-safe cap); 301st returns HTTP 429 with Retry-After
     let enrollmentId = '';
-    for (let i = 0; i < 15; i += 1) {
+    for (let i = 0; i < 300; i += 1) {
       const res = await built.app.inject({
         method: 'POST',
         url: '/api/v1/broker/device/start',
@@ -2218,7 +2236,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(startBlocked.statusCode).toBe(429);
     expect(startBlocked.json().code).toBe('RATE_LIMITED');
     expect(Number(startBlocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
-    expect(startBlocked.headers['x-ratelimit-limit']).toBe('15');
+    expect(startBlocked.headers['x-ratelimit-limit']).toBe('300');
     expect(startBlocked.headers['x-ratelimit-remaining']).toBe('0');
 
     // A different client IP is isolated and still allowed
@@ -2404,7 +2422,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     // Verify GET /api/v1/broker/me/usage
     const usageRes = await built.app.inject({
       method: 'GET',
-      url: '/api/v1/broker/me/usage',
+      url: '/api/v1/broker/me/usage?details=1',
       headers: {
         authorization: `DPoP ${accessToken}`,
         dpop: await createDpopProof({

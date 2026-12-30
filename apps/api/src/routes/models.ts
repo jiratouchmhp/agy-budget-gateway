@@ -166,6 +166,87 @@ function readNonEmptyStr(val: unknown): string | null {
   return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
 }
 
+function formatSyncFailureTimestampUtc(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  const datePart = new Intl.DateTimeFormat('en-US', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(parsed);
+  const timePart = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'UTC',
+  }).format(parsed);
+  return `${datePart}, ${timePart} UTC`;
+}
+
+function redactSecretUrlForAudit(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const suffix = `${parsed.pathname}${parsed.search}${parsed.hash}`.replace(/\/+$/, '');
+    if (suffix.length < 8) {
+      return `${parsed.origin}/...`;
+    }
+    return `${parsed.origin}/.../${suffix.slice(-4)}`;
+  } catch {
+    return '[REDACTED]';
+  }
+}
+
+function sanitizeOpsSettingAuditValue(key: string, value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  if (/webhook/i.test(key)) {
+    return redactSecretUrlForAudit(value);
+  }
+  if (
+    /(secret|password|apikey|api_key|credential|token)/i.test(key) &&
+    !/(ttl|days|seconds|count|enabled|mode|min|max)/i.test(key)
+  ) {
+    const trimmed = value.trim();
+    if (/^https?:\/\//i.test(trimmed)) {
+      return redactSecretUrlForAudit(trimmed);
+    }
+    return trimmed.length >= 8 ? `...${trimmed.slice(-4)}` : '[REDACTED]';
+  }
+  return value;
+}
+
+function buildOpsSettingsAuditDiff(
+  before: OpsSettings,
+  updated: OpsSettings,
+): {
+  changedFields: string[];
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+} {
+  const beforeRec = before as unknown as Record<string, unknown>;
+  const updatedRec = updated as unknown as Record<string, unknown>;
+  const keys = Array.from(new Set([...Object.keys(beforeRec), ...Object.keys(updatedRec)]))
+    .filter((k) => k !== 'updatedAt' && k !== 'updatedBy')
+    .sort();
+
+  const changedFields: string[] = [];
+  const beforeDiff: Record<string, unknown> = {};
+  const afterDiff: Record<string, unknown> = {};
+
+  for (const key of keys) {
+    const prevNorm = beforeRec[key] === undefined ? null : beforeRec[key];
+    const nextNorm = updatedRec[key] === undefined ? null : updatedRec[key];
+    if (JSON.stringify(prevNorm) === JSON.stringify(nextNorm)) continue;
+    changedFields.push(key);
+    beforeDiff[key] = sanitizeOpsSettingAuditValue(key, prevNorm);
+    afterDiff[key] = sanitizeOpsSettingAuditValue(key, nextNorm);
+  }
+
+  return { changedFields, before: beforeDiff, after: afterDiff };
+}
+
 export function buildEmptyModelArmorFilterState(location: string | null): ModelArmorFilterState {
   const loc = (location ?? '').trim().toLowerCase();
   return {
@@ -5137,6 +5218,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       const latencyMs = Math.max(1, Date.now() - started);
 
       if (res.ok) {
+        const tplJson = (await res.json().catch(() => null)) as unknown;
+        if (tplJson && typeof tplJson === 'object' && !Array.isArray(tplJson)) {
+          const rec = tplJson as Record<string, unknown>;
+          const updateTime = readNonEmptyStr(rec.updateTime ?? rec.update_time);
+          if (updateTime) {
+            await services.budgetEngine.setModelArmorTemplateUpdatedAt(updateTime);
+          }
+        }
         return {
           status: 'healthy',
           latencyMs,
@@ -5528,15 +5617,35 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
       const isStandaloneLocal = idpConfig.activeProvider === 'standalone_local';
       const isLocalIdp = isStandaloneLocal || idpConfig.activeProvider === 'self_serve';
+      const roleManagementMode = idpConfig.roleManagementMode ?? 'platform_managed';
       const lastSyncMs = idpConfig.lastSyncAt ? Date.parse(idpConfig.lastSyncAt) : Number.NaN;
+      const lastSyncFailedMs = idpConfig.lastSyncFailedAt
+        ? Date.parse(idpConfig.lastSyncFailedAt)
+        : Number.NaN;
+      const hasSyncReadFailure =
+        !isLocalIdp &&
+        Number.isFinite(lastSyncFailedMs) &&
+        (!Number.isFinite(lastSyncMs) || lastSyncFailedMs >= lastSyncMs);
       const staleThresholdMs = Math.max(idpConfig.syncIntervalMinutes * 3, 120) * 60_000;
       const idpSyncFresh = Number.isFinite(lastSyncMs) && Date.now() - lastSyncMs <= staleThresholdMs;
       const isJitClaimsOnly = idpConfig.lastSyncMode === 'jit_claims_only';
       const zeroGroupsDiscovered =
-        idpConfig.lastSyncGroupsDiscovered === 0 && !isStandaloneLocal;
+        roleManagementMode !== 'platform_managed' &&
+        !isLocalIdp &&
+        idpConfig.lastSyncMode === 'directory_api_live' &&
+        idpConfig.lastSyncGroupsDiscovered === 0;
       const offboardSkippedReason = (idpConfig.lastOffboardSkippedReason ?? '').trim();
 
       const idpDegradedReasons: string[] = [];
+      if (hasSyncReadFailure && idpConfig.lastSyncFailedAt) {
+        const failedSince = formatSyncFailureTimestampUtc(idpConfig.lastSyncFailedAt);
+        const syncErr = (idpConfig.lastSyncError ?? '').trim();
+        idpDegradedReasons.push(
+          syncErr
+            ? `Directory could not be read since ${failedSince}: ${syncErr}`
+            : `Directory could not be read since ${failedSince}`,
+        );
+      }
       if (isJitClaimsOnly) {
         idpDegradedReasons.push('Directory API unavailable — using sign-in claims only');
       }
@@ -5954,6 +6063,23 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       const rawJson = (await tplRes.json().catch(() => null)) as unknown;
       const parsedFilters = parseModelArmorTemplateFilterConfig(rawJson, resolvedLocation);
 
+      const configuredMatch = SAFE_MODEL_ARMOR_RESOURCE_RE.exec(configuredTemplate);
+      const configuredShortId = configuredMatch?.[3] || configuredTemplate;
+      const isActiveTemplate =
+        !rawQueryTemplate ||
+        rawQueryTemplate === configuredTemplate ||
+        (Boolean(shortTemplateId) &&
+          Boolean(configuredShortId) &&
+          shortTemplateId === configuredShortId &&
+          (!configuredMatch?.[2] || resolvedLocation === configuredMatch[2]));
+      if (isActiveTemplate && rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
+        const rec = rawJson as Record<string, unknown>;
+        const updateTime = readNonEmptyStr(rec.updateTime ?? rec.update_time);
+        if (updateTime) {
+          await services.budgetEngine.setModelArmorTemplateUpdatedAt(updateTime);
+        }
+      }
+
       // Best-effort Cloud DLP inspectTemplate lookup for configured infoTypes
       let dlpResolved = false;
       const inspectTemplatePath = parsedFilters.sdp.inspectTemplate;
@@ -6087,6 +6213,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     ) {
       modelArmorInspectCache.clear();
     }
+    if (
+      updatePayload.modelArmorTemplateId !== undefined &&
+      updatePayload.modelArmorTemplateId !== before.modelArmorTemplateId
+    ) {
+      await services.budgetEngine.setModelArmorTemplateUpdatedAt(null);
+    }
     await services.budgetEngine.syncOpsSettingsToRedis(updated);
     await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
 
@@ -6120,99 +6252,17 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       }
     }
 
+    const settingsDiff = buildOpsSettingsAuditDiff(before, updated);
     await recordAdminAudit(services, req, {
       action: 'ops.settings_update',
       targetType: 'ops_settings',
       targetId: 'global',
-      summary: `Updated Ops guardrails (profile=${updated.deploymentProfile ?? 'enterprise'}, broker=${updated.zeroExposureBrokerEnabled ?? true}, primaryDist=${updated.primaryDistributionChannel ?? 'ide_extension'}, pipeToShell=${updated.allowPipeToShellInstallers ?? false}, modelArmor=${updated.modelArmorMode}, phase1=${updated.allowPhase1StaticKeys}, tz=${updated.defaultResetTimezone})`,
-      before: {
-        modelArmorMode: before.modelArmorMode,
-        modelArmorTemplateId: before.modelArmorTemplateId,
-        allowPhase1StaticKeys: before.allowPhase1StaticKeys,
-        allowManagedVaultApiKeys: before.allowManagedVaultApiKeys,
-        allowPrivateVpcEndpoints: before.allowPrivateVpcEndpoints ?? false,
-        allowedPrivateEndpointHosts: before.allowedPrivateEndpointHosts ?? [],
-        autoDowngradeEnabled: before.autoDowngradeEnabled,
-        defaultDowngradeModelId: before.defaultDowngradeModelId ?? null,
-        defaultFallbackModelIds: before.defaultFallbackModelIds ?? [],
-        failClosedOnRedisError: before.failClosedOnRedisError,
-        defaultResetTimezone: before.defaultResetTimezone,
-        defaultUserMonthlyUsdLimit: before.defaultUserMonthlyUsdLimit,
-        seatBenchmarkUsdPerUser: before.seatBenchmarkUsdPerUser,
-        seatPriceConfirmed: before.seatPriceConfirmed ?? false,
-        billingCycleStartDay: before.billingCycleStartDay ?? 1,
-        cacheTargetPct: before.cacheTargetPct,
-        runawayHourlyUsdThreshold: before.runawayHourlyUsdThreshold,
-        runawayHourlyReqThreshold: before.runawayHourlyReqThreshold,
-        deploymentProfile: before.deploymentProfile,
-        zeroExposureBrokerEnabled: before.zeroExposureBrokerEnabled,
-        brokerAccessTokenTtlSeconds: before.brokerAccessTokenTtlSeconds,
-        brokerRefreshTokenTtlDays: before.brokerRefreshTokenTtlDays,
-        maxDevicesPerUser: before.maxDevicesPerUser,
-        enforceAntigravityClientOnly: before.enforceAntigravityClientOnly,
-        requireCitizenIdDedup: before.requireCitizenIdDedup,
-        distIdeExtensionEnabled: before.distIdeExtensionEnabled,
-        distDesktopInstallerEnabled: before.distDesktopInstallerEnabled,
-        distMdmKitsEnabled: before.distMdmKitsEnabled,
-        distBrowserWorkspaceEnabled: before.distBrowserWorkspaceEnabled,
-        allowPipeToShellInstallers: before.allowPipeToShellInstallers,
-        primaryDistributionChannel: before.primaryDistributionChannel,
-        extensionPublisherId: before.extensionPublisherId,
-        extensionMarketplaceUrl: before.extensionMarketplaceUrl,
-        officialDownloadDomain: before.officialDownloadDomain,
-        hostedCloudIdeUrl: before.hostedCloudIdeUrl,
-        topupAutoApproveMaxUsd: before.topupAutoApproveMaxUsd ?? null,
-        topupBuAdminThresholdUsd: before.topupBuAdminThresholdUsd ?? null,
-        topupOrgAdminThresholdUsd: before.topupOrgAdminThresholdUsd ?? null,
-        allowOrgAdminSelfApproval: before.allowOrgAdminSelfApproval ?? true,
-        evalDefaultMaxBudgetUsd: before.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
-        evalHardMaxBudgetUsd: before.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
-        minClientVersion: before.minClientVersion ?? null,
-      },
-      after: {
-        modelArmorMode: updated.modelArmorMode,
-        modelArmorTemplateId: updated.modelArmorTemplateId,
-        allowPhase1StaticKeys: updated.allowPhase1StaticKeys,
-        allowManagedVaultApiKeys: updated.allowManagedVaultApiKeys,
-        allowPrivateVpcEndpoints: updated.allowPrivateVpcEndpoints ?? false,
-        allowedPrivateEndpointHosts: updated.allowedPrivateEndpointHosts ?? [],
-        autoDowngradeEnabled: updated.autoDowngradeEnabled,
-        defaultDowngradeModelId: updated.defaultDowngradeModelId ?? null,
-        defaultFallbackModelIds: updated.defaultFallbackModelIds ?? [],
-        failClosedOnRedisError: updated.failClosedOnRedisError,
-        defaultResetTimezone: updated.defaultResetTimezone,
-        defaultUserMonthlyUsdLimit: updated.defaultUserMonthlyUsdLimit,
-        seatBenchmarkUsdPerUser: updated.seatBenchmarkUsdPerUser,
-        seatPriceConfirmed: updated.seatPriceConfirmed ?? false,
-        billingCycleStartDay: updated.billingCycleStartDay ?? 1,
-        cacheTargetPct: updated.cacheTargetPct,
-        runawayHourlyUsdThreshold: updated.runawayHourlyUsdThreshold,
-        runawayHourlyReqThreshold: updated.runawayHourlyReqThreshold,
-        deploymentProfile: updated.deploymentProfile,
-        zeroExposureBrokerEnabled: updated.zeroExposureBrokerEnabled,
-        brokerAccessTokenTtlSeconds: updated.brokerAccessTokenTtlSeconds,
-        brokerRefreshTokenTtlDays: updated.brokerRefreshTokenTtlDays,
-        maxDevicesPerUser: updated.maxDevicesPerUser,
-        enforceAntigravityClientOnly: updated.enforceAntigravityClientOnly,
-        requireCitizenIdDedup: updated.requireCitizenIdDedup,
-        distIdeExtensionEnabled: updated.distIdeExtensionEnabled,
-        distDesktopInstallerEnabled: updated.distDesktopInstallerEnabled,
-        distMdmKitsEnabled: updated.distMdmKitsEnabled,
-        distBrowserWorkspaceEnabled: updated.distBrowserWorkspaceEnabled,
-        allowPipeToShellInstallers: updated.allowPipeToShellInstallers,
-        primaryDistributionChannel: updated.primaryDistributionChannel,
-        extensionPublisherId: updated.extensionPublisherId,
-        extensionMarketplaceUrl: updated.extensionMarketplaceUrl,
-        officialDownloadDomain: updated.officialDownloadDomain,
-        hostedCloudIdeUrl: updated.hostedCloudIdeUrl,
-        topupAutoApproveMaxUsd: updated.topupAutoApproveMaxUsd ?? null,
-        topupBuAdminThresholdUsd: updated.topupBuAdminThresholdUsd ?? null,
-        topupOrgAdminThresholdUsd: updated.topupOrgAdminThresholdUsd ?? null,
-        allowOrgAdminSelfApproval: updated.allowOrgAdminSelfApproval ?? true,
-        evalDefaultMaxBudgetUsd: updated.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
-        evalHardMaxBudgetUsd: updated.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
-        minClientVersion: updated.minClientVersion ?? null,
-      },
+      summary:
+        settingsDiff.changedFields.length > 0
+          ? `Updated Ops guardrails (changed: ${settingsDiff.changedFields.join(', ')})`
+          : 'Updated Ops guardrails (no field changes)',
+      before: settingsDiff.before,
+      after: settingsDiff.after,
     });
     return updated;
   };

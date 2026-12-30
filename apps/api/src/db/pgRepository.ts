@@ -34,6 +34,8 @@ import {
   type BillingPeriodClosure,
   type BillingPeriodClosureStatus,
   type BudgetAlertEvent,
+  type BudgetCounterSnapshotEntry,
+  type BudgetCounterSnapshotScopeType,
   type BudgetDecision,
   type BudgetEnforcementMode,
   type BudgetPolicy,
@@ -201,8 +203,11 @@ import {
   listUtcOffsetSteps,
   makeDefaultIdpConfig,
   CredentialInUseError,
+  MAX_CONSUMED_REFRESH_TOKEN_HASHES,
+  dedupeBudgetCounterSnapshots,
   makeDefaultOpsSettings,
   normalizeEvalSettings,
+  parseConsumedRefreshTokenHashes,
   parseEvalRecheckMeta,
   sameHash,
   slugify,
@@ -211,6 +216,7 @@ import {
   toEvalFailureCode,
   toEvalRecheckState,
   toEvalRunnerState,
+  toModelArmorToolResultPiAction,
   utcOffsetCaseSql,
   type ApproveBrokerEnrollmentInput,
   type AttributionAndOutcomes,
@@ -893,6 +899,9 @@ function mapOpsRow(r: PgRow): OpsSettings {
   return {
     modelArmorMode: String(r.model_armor_mode) as OpsSettings['modelArmorMode'],
     modelArmorTemplateId: String(r.model_armor_template_id),
+    modelArmorToolResultPiAction: toModelArmorToolResultPiAction(
+      r.model_armor_tool_result_pi_action,
+    ),
     failClosedOnRedisError: toBool(r.fail_closed_on_redis_error),
     slackWebhookUrl: toNullStr(r.slack_webhook_url),
     teamsWebhookUrl: toNullStr(r.teams_webhook_url),
@@ -1149,6 +1158,8 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
         ? null
         : Math.round(toNum(r.last_sync_groups_discovered)),
     lastOffboardSkippedReason: toNullStr(r.last_offboard_skipped_reason),
+    lastSyncFailedAt: toNullIso(r.last_sync_failed_at),
+    lastSyncError: toNullStr(r.last_sync_error),
     lastLiveTestAt: toNullIso(r.last_live_test_at),
     lastLiveTestStatus: toIdpLiveTestStatus(r.last_live_test_status),
     lastLiveTestSummary: toNullStr(r.last_live_test_summary),
@@ -1213,6 +1224,8 @@ function mapIdpSourceRow(r: PgRow): IdpSourceConfig {
         ? null
         : Math.round(toNum(r.last_sync_groups_discovered)),
     lastOffboardSkippedReason: toNullStr(r.last_offboard_skipped_reason),
+    lastSyncFailedAt: toNullIso(r.last_sync_failed_at),
+    lastSyncError: toNullStr(r.last_sync_error),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
   };
@@ -1274,7 +1287,7 @@ function mapIssuedKeyRow(r: PgRow): IssuedKey {
     keyPrefix: String(r.key_prefix ?? 'sk-agy-****'),
     litellmKeyHash: String(r.litellm_key_hash),
     keyAlias: String(r.key_alias),
-    authPhase: String(r.auth_phase) as AuthPhase,
+    authPhase: toBool(r.is_eval_runner) ? 'eval_runner' : (String(r.auth_phase) as AuthPhase),
     expiresAt: toIso(r.expires_at),
     revokedAt: toNullIso(r.revoked_at),
     revokedReason: toNullStr(r.revoked_reason),
@@ -1478,6 +1491,7 @@ function mapEnrolledDeviceRecordRow(r: PgRow): EnrolledDeviceRecord {
     refreshTokenHash: String(r.refresh_token_hash),
     prevRefreshTokenHash: toNullStr(r.prev_refresh_token_hash),
     prevRefreshRotatedAt: toNullIso(r.prev_refresh_rotated_at),
+    consumedRefreshTokenHashes: parseConsumedRefreshTokenHashes(r.consumed_refresh_hashes_json),
     refreshFamilyId: String(r.refresh_family_id),
     refreshExpiresAt: toIso(r.refresh_expires_at),
     status: (String(r.status ?? 'active') === 'revoked'
@@ -1742,6 +1756,8 @@ function mapAdminApiTokenRow(r: PgRow): AdminApiToken {
     teamId: toNullStr(r.team_id),
     scopes,
     ownerUserId: toNullStr(r.owner_user_id),
+    ownerEmail: toNullStr(r.owner_email),
+    ownerDisplayName: toNullStr(r.owner_display_name),
     expiresAt: toNullIso(r.expires_at),
     lastUsedAt: toNullIso(r.last_used_at),
     status: (String(r.status ?? 'active') === 'revoked'
@@ -2401,6 +2417,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         last_sync_mode                 TEXT,
         last_sync_groups_discovered    INT,
         last_offboard_skipped_reason   TEXT,
+        last_sync_failed_at            TIMESTAMPTZ,
+        last_sync_error                TEXT,
         last_live_test_at              TIMESTAMPTZ,
         last_live_test_status          TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
         last_live_test_summary         TEXT,
@@ -2434,6 +2452,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_mode TEXT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_groups_discovered INT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_offboard_skipped_reason TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_failed_at TIMESTAMPTZ;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_error TEXT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_live_test_at TIMESTAMPTZ;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_live_test_status TEXT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_live_test_summary TEXT;
@@ -2521,6 +2541,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         last_sync_mode                TEXT,
         last_sync_groups_discovered   INT,
         last_offboard_skipped_reason  TEXT,
+        last_sync_failed_at           TIMESTAMPTZ,
+        last_sync_error               TEXT,
         created_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -2537,6 +2559,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_admin_sso_at TIMESTAMPTZ;
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_verified_admin_sso_email TEXT;
       ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS explicit_role_management_mode BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_sync_failed_at TIMESTAMPTZ;
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS last_sync_error TEXT;
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -2762,6 +2786,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         id                                  TEXT PRIMARY KEY,
         model_armor_mode                    TEXT NOT NULL,
         model_armor_template_id             TEXT NOT NULL,
+        model_armor_tool_result_pi_action   TEXT NOT NULL DEFAULT 'leave_out',
         fail_closed_on_redis_error          BOOLEAN NOT NULL DEFAULT TRUE,
         slack_webhook_url                   TEXT,
         teams_webhook_url                   TEXT,
@@ -2826,6 +2851,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_org_admin_self_approval BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS eval_default_max_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 10.0;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS eval_hard_max_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 25.0;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS model_armor_tool_result_pi_action TEXT NOT NULL DEFAULT 'leave_out';
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -2844,12 +2870,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         litellm_key_hash  TEXT NOT NULL UNIQUE,
         key_alias         TEXT NOT NULL,
         auth_phase        TEXT NOT NULL,
+        is_eval_runner    BOOLEAN NOT NULL DEFAULT FALSE,
         expires_at        TIMESTAMPTZ NOT NULL,
         revoked_at        TIMESTAMPTZ,
         revoked_reason    TEXT,
         created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE issued_keys ADD COLUMN IF NOT EXISTS key_prefix TEXT NOT NULL DEFAULT 'sk-agy-****';
+      ALTER TABLE issued_keys ADD COLUMN IF NOT EXISTS is_eval_runner BOOLEAN NOT NULL DEFAULT FALSE;
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -2862,30 +2890,35 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           EXECUTE format('ALTER TABLE issued_keys DROP CONSTRAINT IF EXISTS %I', c_name);
         END LOOP;
       END $$;
+      UPDATE issued_keys
+        SET is_eval_runner = TRUE, auth_phase = 'phase2_broker'
+        WHERE auth_phase = 'eval_runner';
       ALTER TABLE issued_keys ADD CONSTRAINT issued_keys_auth_phase_check
-        CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop', 'eval_runner'));
+        CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop'));
 
       CREATE TABLE IF NOT EXISTS enrolled_devices (
-        device_id               TEXT PRIMARY KEY,
-        user_id                 UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
-        device_name             TEXT NOT NULL,
-        os                      TEXT NOT NULL,
-        arch                    TEXT NOT NULL,
-        client_version          TEXT NOT NULL DEFAULT '',
-        public_jwk_json         TEXT NOT NULL,
-        jwk_thumbprint          TEXT NOT NULL,
-        refresh_token_hash      TEXT NOT NULL,
-        prev_refresh_token_hash TEXT,
-        prev_refresh_rotated_at TIMESTAMPTZ,
-        refresh_family_id       TEXT NOT NULL,
-        refresh_expires_at      TIMESTAMPTZ NOT NULL,
-        status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
-        created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        last_seen_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        revoked_at              TIMESTAMPTZ,
-        revoke_reason           TEXT
+        device_id                    TEXT PRIMARY KEY,
+        user_id                      UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        device_name                  TEXT NOT NULL,
+        os                           TEXT NOT NULL,
+        arch                         TEXT NOT NULL,
+        client_version               TEXT NOT NULL DEFAULT '',
+        public_jwk_json              TEXT NOT NULL,
+        jwk_thumbprint               TEXT NOT NULL,
+        refresh_token_hash           TEXT NOT NULL,
+        prev_refresh_token_hash      TEXT,
+        prev_refresh_rotated_at      TIMESTAMPTZ,
+        consumed_refresh_hashes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        refresh_family_id            TEXT NOT NULL,
+        refresh_expires_at           TIMESTAMPTZ NOT NULL,
+        status                       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+        created_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_seen_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        revoked_at                   TIMESTAMPTZ,
+        revoke_reason                TEXT
       );
       ALTER TABLE enrolled_devices ADD COLUMN IF NOT EXISTS prev_refresh_rotated_at TIMESTAMPTZ;
+      ALTER TABLE enrolled_devices ADD COLUMN IF NOT EXISTS consumed_refresh_hashes_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
       CREATE TABLE IF NOT EXISTS broker_enrollments (
         enrollment_id       TEXT PRIMARY KEY,
@@ -3114,6 +3147,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         acknowledged         BOOLEAN NOT NULL DEFAULT FALSE
       );
 
+      CREATE TABLE IF NOT EXISTS budget_counter_snapshots (
+        redis_key        TEXT PRIMARY KEY,
+        scope_type       TEXT NOT NULL,
+        scope_id         TEXT NOT NULL,
+        period_key       TEXT NOT NULL,
+        spend_micro_usd  BIGINT NOT NULL,
+        updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
       CREATE TABLE IF NOT EXISTS soc_case_triage (
         audit_id        TEXT PRIMARY KEY,
         triage_status   TEXT NOT NULL DEFAULT 'open'
@@ -3335,6 +3377,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_users_status ON users (status);
       CREATE INDEX IF NOT EXISTS idx_pg_users_idp_provider_subject ON users (idp_provider, idp_subject);
       CREATE INDEX IF NOT EXISTS idx_pg_users_lower_email ON users (LOWER(email));
+      CREATE INDEX IF NOT EXISTS idx_users_user_id_text ON users ((user_id::text));
+      CREATE INDEX IF NOT EXISTS idx_user_identities_user_id_text ON user_identities ((user_id::text));
+      CREATE INDEX IF NOT EXISTS idx_user_team_memberships_user_id_text ON user_team_memberships ((user_id::text));
+      CREATE INDEX IF NOT EXISTS idx_pg_budget_counter_snapshots_period ON budget_counter_snapshots (period_key);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_status_created ON topup_requests (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_scope ON topup_requests (scope_type, scope_id);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_status_expires ON topup_requests (status, expires_at);
@@ -3742,6 +3788,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           billing_period_closures,
           commitment_pools,
           model_pricing_history,
+          budget_counter_snapshots,
           budget_alerts,
           finops_anomalies,
           trace_spans,
@@ -6400,6 +6447,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const next: OpsSettings = {
       modelArmorMode: input.modelArmorMode ?? current.modelArmorMode,
       modelArmorTemplateId: input.modelArmorTemplateId ?? current.modelArmorTemplateId,
+      modelArmorToolResultPiAction:
+        input.modelArmorToolResultPiAction !== undefined
+          ? toModelArmorToolResultPiAction(input.modelArmorToolResultPiAction)
+          : (current.modelArmorToolResultPiAction ?? 'leave_out'),
       failClosedOnRedisError: input.failClosedOnRedisError ?? current.failClosedOnRedisError,
       slackWebhookUrl:
         input.slackWebhookUrl !== undefined ? input.slackWebhookUrl : current.slackWebhookUrl,
@@ -6587,8 +6638,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -6644,6 +6695,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          allow_org_admin_self_approval = EXCLUDED.allow_org_admin_self_approval,
          eval_default_max_budget_usd = EXCLUDED.eval_default_max_budget_usd,
          eval_hard_max_budget_usd = EXCLUDED.eval_hard_max_budget_usd,
+         model_armor_tool_result_pi_action = EXCLUDED.model_armor_tool_result_pi_action,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -6703,6 +6755,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
         next.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
         next.updatedBy ?? null,
+        next.modelArmorToolResultPiAction ?? 'leave_out',
       ],
     );
     return mapOpsRow(res.rows[0]);
@@ -7143,7 +7196,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
          last_live_test_at, last_live_test_status, last_live_test_summary,
          account_linking_policy, multi_idp_conflict_policy, cross_source_offboard_policy,
-         role_management_mode, auto_offboard_enabled, updated_at
+         role_management_mode, auto_offboard_enabled, updated_at,
+         last_sync_failed_at, last_sync_error
        ) VALUES (
          'default', $1, $2, $3, $4,
          $5, $6, $7, $8, $9,
@@ -7157,7 +7211,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          $30, $31, $32,
          $33::timestamptz, $34, $35,
          $36, $37, $38,
-         $39, $40, $41::timestamptz
+         $39, $40, $41::timestamptz,
+         $42::timestamptz, $43
        )
        ON CONFLICT (id) DO UPDATE SET
          active_provider = EXCLUDED.active_provider,
@@ -7200,7 +7255,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          cross_source_offboard_policy = EXCLUDED.cross_source_offboard_policy,
          role_management_mode = EXCLUDED.role_management_mode,
          auto_offboard_enabled = EXCLUDED.auto_offboard_enabled,
-         updated_at = EXCLUDED.updated_at
+         updated_at = EXCLUDED.updated_at,
+         last_sync_failed_at = EXCLUDED.last_sync_failed_at,
+         last_sync_error = EXCLUDED.last_sync_error
        RETURNING *`,
       [
         next.activeProvider,
@@ -7244,6 +7301,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.roleManagementMode ?? 'platform_managed',
         next.autoOffboardEnabled,
         next.updatedAt,
+        next.lastSyncFailedAt ?? null,
+        next.lastSyncError ?? null,
       ],
     );
     return mapIdpConfigRow(res.rows[0]);
@@ -7285,7 +7344,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            last_verified_sso_at, last_verified_admin_sso_at, last_verified_admin_sso_email,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
-           role_management_mode, created_at, updated_at
+           role_management_mode, created_at, updated_at, last_sync_failed_at, last_sync_error
          ) VALUES (
            $1, $2, $3, $4, $5, $6,
            $7::jsonb, $8, $9, $10,
@@ -7298,7 +7357,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            $30::timestamptz, $31::timestamptz, $32,
            $33::timestamptz, $34, $35,
            $36::timestamptz, $37, $38, $39,
-           $40, $41::timestamptz, $42::timestamptz
+           $40, $41::timestamptz, $42::timestamptz, $43::timestamptz, $44
          )
          ON CONFLICT (source_id) DO NOTHING`,
         [
@@ -7344,6 +7403,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           cfg.roleManagementMode ?? 'platform_managed',
           now,
           now,
+          cfg.lastSyncFailedAt ?? null,
+          cfg.lastSyncError ?? null,
         ],
       );
       return;
@@ -7393,7 +7454,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            last_verified_admin_sso_email = $27,
            last_live_test_at = $28::timestamptz, last_live_test_status = $29, last_live_test_summary = $30,
            last_sync_at = $31::timestamptz, last_sync_mode = $32, last_sync_groups_discovered = $33,
-           last_offboard_skipped_reason = $34, role_management_mode = $35, updated_at = $36::timestamptz
+           last_offboard_skipped_reason = $34, role_management_mode = $35, updated_at = $36::timestamptz,
+           last_sync_failed_at = $38::timestamptz, last_sync_error = $39
        WHERE source_id = $37`,
       [
         nextName,
@@ -7433,6 +7495,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         cfg.roleManagementMode ?? 'platform_managed',
         now,
         existing.sourceId,
+        cfg.lastSyncFailedAt ?? null,
+        cfg.lastSyncError ?? null,
       ],
     );
   }
@@ -7505,6 +7569,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       lastSyncMode: source.lastSyncMode,
       lastSyncGroupsDiscovered: source.lastSyncGroupsDiscovered,
       lastOffboardSkippedReason: source.lastOffboardSkippedReason,
+      lastSyncFailedAt: source.lastSyncFailedAt ?? null,
+      lastSyncError: source.lastSyncError ?? null,
       lastLiveTestAt: source.lastLiveTestAt,
       lastLiveTestStatus: source.lastLiveTestStatus,
       lastLiveTestSummary: source.lastLiveTestSummary,
@@ -7537,6 +7603,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       lastSyncMode?: string | null;
       lastSyncGroupsDiscovered?: number | null;
       lastOffboardSkippedReason?: string | null;
+      lastSyncFailedAt?: string | null;
+      lastSyncError?: string | null;
     },
   ): Promise<IdpConfig> {
     return this.withTransaction(async () => {
@@ -7663,6 +7731,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           input.lastOffboardSkippedReason !== undefined
             ? input.lastOffboardSkippedReason
             : (current.lastOffboardSkippedReason ?? null),
+        lastSyncFailedAt:
+          input.lastSyncFailedAt !== undefined
+            ? input.lastSyncFailedAt
+            : (current.lastSyncFailedAt ?? null),
+        lastSyncError:
+          input.lastSyncError !== undefined
+            ? input.lastSyncError
+            : (current.lastSyncError ?? null),
         lastLiveTestAt:
           input.lastLiveTestAt !== undefined
             ? input.lastLiveTestAt
@@ -7702,6 +7778,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       lastSyncMode: input.lastSyncMode,
       lastSyncGroupsDiscovered: input.lastSyncGroupsDiscovered,
       lastOffboardSkippedReason: input.lastOffboardSkippedReason,
+      ...(input.lastSyncFailedAt !== undefined
+        ? { lastSyncFailedAt: input.lastSyncFailedAt }
+        : {}),
+      ...(input.lastSyncError !== undefined ? { lastSyncError: input.lastSyncError } : {}),
       ...(input.lastSyncAt !== undefined
         ? { lastSyncAt: input.lastSyncAt }
         : { lastSyncAt: current.lastSyncAt }),
@@ -8089,7 +8169,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
              client_secret_ref = $35, scim_enabled = $36,
              saml_entity_id = $37, saml_sso_url = $38, saml_certificate_pem = $39,
              saml_metadata_url = $40, saml_allow_idp_initiated = $41,
-             updated_at = $42::timestamptz
+             updated_at = $42::timestamptz,
+             last_sync_failed_at = $44::timestamptz, last_sync_error = $45
          WHERE source_id = $43 RETURNING *`,
         [
           patch.name ?? existing.name,
@@ -8147,6 +8228,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           nextSamlAllowIdpInitiated,
           now,
           sourceId,
+          patch.lastSyncFailedAt !== undefined
+            ? patch.lastSyncFailedAt
+            : (existing.lastSyncFailedAt ?? null),
+          patch.lastSyncError !== undefined
+            ? patch.lastSyncError
+            : (existing.lastSyncError ?? null),
         ],
       );
 
@@ -8565,11 +8652,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.userId);
       clauses.push(`k.user_id::text = $${params.length}`);
     }
-    if (filter?.authPhase) {
+    if (filter?.authPhase === 'eval_runner') {
+      clauses.push('k.is_eval_runner = TRUE');
+    } else if (filter?.authPhase) {
       params.push(filter.authPhase);
-      clauses.push(`k.auth_phase = $${params.length}`);
+      clauses.push(`k.auth_phase = $${params.length} AND k.is_eval_runner = FALSE`);
     } else if (!filter?.includeEvaluationKeys) {
-      clauses.push("k.auth_phase <> 'eval_runner'");
+      clauses.push('k.is_eval_runner = FALSE');
     }
     if (filter?.activeOnly) {
       clauses.push('k.revoked_at IS NULL AND k.expires_at > NOW()');
@@ -8601,11 +8690,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(uniqueIds);
       clauses.push(`user_id::text = ANY($${params.length}::text[])`);
     }
-    if (filter?.authPhase) {
+    if (filter?.authPhase === 'eval_runner') {
+      clauses.push('is_eval_runner = TRUE');
+    } else if (filter?.authPhase) {
       params.push(filter.authPhase);
-      clauses.push(`auth_phase = $${params.length}`);
+      clauses.push(`auth_phase = $${params.length} AND is_eval_runner = FALSE`);
     } else {
-      clauses.push("auth_phase <> 'eval_runner'");
+      clauses.push('is_eval_runner = FALSE');
     }
     const res = await this.query(
       `SELECT user_id::text AS user_id, COUNT(*)::int AS cnt
@@ -8624,7 +8715,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const res = await this.query(
       `SELECT COUNT(*)::int AS cnt
        FROM issued_keys
-       WHERE revoked_at IS NULL AND expires_at > NOW() AND auth_phase = 'phase1_portal'`,
+       WHERE revoked_at IS NULL AND expires_at > NOW() AND auth_phase = 'phase1_portal' AND is_eval_runner = FALSE`,
     );
     return Math.round(toNum(res.rows[0]?.cnt, 0));
   }
@@ -8640,7 +8731,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          COALESCE(SUM(CASE WHEN auth_phase = 'phase2_broker' THEN 1 ELSE 0 END), 0)::int AS active_phase2,
          COALESCE(SUM(CASE WHEN expires_at <= NOW() + INTERVAL '7 days' THEN 1 ELSE 0 END), 0)::int AS expiring_7d
        FROM issued_keys
-       WHERE revoked_at IS NULL AND expires_at > NOW() AND auth_phase <> 'eval_runner'`,
+       WHERE revoked_at IS NULL AND expires_at > NOW() AND is_eval_runner = FALSE`,
     );
     const row = res.rows[0];
     return {
@@ -8674,13 +8765,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async createIssuedKey(input: CreateIssuedKeyRecordInput): Promise<IssuedKey> {
     const keyId = input.keyId ?? crypto.randomUUID();
+    const isEvalRunner = input.authPhase === 'eval_runner';
+    const persistedAuthPhase: AuthPhase = isEvalRunner ? 'phase2_broker' : input.authPhase;
     await this.query(
       `INSERT INTO issued_keys (
          key_id, user_id, key_prefix, litellm_key_hash, key_alias,
-         auth_phase, expires_at, revoked_at, revoked_reason, created_at
+         auth_phase, is_eval_runner, expires_at, revoked_at, revoked_reason, created_at
        ) VALUES (
-         $1::uuid, $2::uuid, $3, $4, $5, $6, $7::timestamptz,
-         $8::timestamptz, $9, COALESCE($10::timestamptz, NOW())
+         $1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::timestamptz,
+         $9::timestamptz, $10, COALESCE($11::timestamptz, NOW())
        )`,
       [
         keyId,
@@ -8688,7 +8781,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.keyPrefix,
         input.litellmKeyHash,
         input.keyAlias,
-        input.authPhase,
+        persistedAuthPhase,
+        isEvalRunner,
         input.expiresAt,
         input.revokedAt ?? null,
         input.revokedReason ?? null,
@@ -8724,6 +8818,23 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [revokedAt, reason, userId],
     );
     return res.rows.map(mapIssuedKeyRow);
+  }
+
+  public async deleteIssuedKeysByIds(keyIds: readonly string[]): Promise<number> {
+    const uniqueIds = Array.from(new Set(keyIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return 0;
+    const res = await this.query(
+      'DELETE FROM issued_keys WHERE key_id::text = ANY($1::text[])',
+      [uniqueIds],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  public async deleteInactiveEvalKeys(): Promise<number> {
+    const res = await this.query(
+      'DELETE FROM issued_keys WHERE is_eval_runner = TRUE AND (revoked_at IS NOT NULL OR expires_at <= NOW())',
+    );
+    return res.rowCount ?? 0;
   }
 
   // Plane A FinOps Events
@@ -10545,6 +10656,85 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rowCount ?? 0;
   }
 
+  // Budget Counter Snapshots (Redis restart recovery)
+  public async upsertBudgetCounterSnapshots(
+    entries: readonly Omit<BudgetCounterSnapshotEntry, 'updatedAt'>[],
+  ): Promise<number> {
+    const deduped = dedupeBudgetCounterSnapshots(entries);
+    if (deduped.length === 0) return 0;
+    const chunkSize = 1000;
+    const runChunk = async (
+      chunk: readonly Omit<BudgetCounterSnapshotEntry, 'updatedAt'>[],
+    ): Promise<number> => {
+      const redisKeys = chunk.map((e) => e.redisKey);
+      const scopeTypes = chunk.map((e) => e.scopeType);
+      const scopeIds = chunk.map((e) => e.scopeId);
+      const periodKeys = chunk.map((e) => e.periodKey);
+      const spendMicroUsds = chunk.map((e) => String(e.spendMicroUsd));
+      const res = await this.query(
+        `INSERT INTO budget_counter_snapshots (
+           redis_key, scope_type, scope_id, period_key, spend_micro_usd, updated_at
+         )
+         SELECT t.redis_key, t.scope_type, t.scope_id, t.period_key, t.spend_micro_usd, NOW()
+         FROM UNNEST(
+           $1::text[],
+           $2::text[],
+           $3::text[],
+           $4::text[],
+           $5::bigint[]
+         ) AS t(redis_key, scope_type, scope_id, period_key, spend_micro_usd)
+         ON CONFLICT (redis_key) DO UPDATE SET
+           scope_type = EXCLUDED.scope_type,
+           scope_id = EXCLUDED.scope_id,
+           period_key = EXCLUDED.period_key,
+           spend_micro_usd = GREATEST(budget_counter_snapshots.spend_micro_usd, EXCLUDED.spend_micro_usd),
+           updated_at = NOW()`,
+        [redisKeys, scopeTypes, scopeIds, periodKeys, spendMicroUsds],
+      );
+      return res.rowCount ?? 0;
+    };
+    if (deduped.length <= chunkSize) {
+      return runChunk(deduped);
+    }
+    let upserted = 0;
+    await this.withTransaction(async () => {
+      for (let i = 0; i < deduped.length; i += chunkSize) {
+        upserted += await runChunk(deduped.slice(i, i + chunkSize));
+      }
+    });
+    return upserted;
+  }
+
+  public async listBudgetCounterSnapshots(params: {
+    dayKey: string;
+    monthKey: string;
+  }): Promise<BudgetCounterSnapshotEntry[]> {
+    const res = await this.query(
+      `SELECT redis_key, scope_type, scope_id, period_key, spend_micro_usd, updated_at
+       FROM budget_counter_snapshots
+       WHERE (scope_type = 'user_daily' AND period_key = $1)
+          OR (scope_type <> 'user_daily' AND period_key = $2)
+       ORDER BY redis_key ASC`,
+      [params.dayKey, params.monthKey],
+    );
+    return res.rows.map((r) => ({
+      redisKey: String(r.redis_key),
+      scopeType: String(r.scope_type) as BudgetCounterSnapshotScopeType,
+      scopeId: String(r.scope_id),
+      periodKey: String(r.period_key),
+      spendMicroUsd: Math.round(toNum(r.spend_micro_usd, 0)),
+      updatedAt: toIso(r.updated_at),
+    }));
+  }
+
+  public async pruneBudgetCounterSnapshots(olderThanIso: string): Promise<number> {
+    const res = await this.query(
+      'DELETE FROM budget_counter_snapshots WHERE updated_at < $1::timestamptz',
+      [olderThanIso],
+    );
+    return res.rowCount ?? 0;
+  }
+
   // Plane A (Tools): Antigravity Tool & Agentic Usage Events
   public async insertToolUsageEvent(event: ToolUsageEvent): Promise<void> {
     await this.query(
@@ -11015,6 +11205,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<EnrolledDeviceRecord | null> {
     const nowIso = input.lastSeenAt ?? new Date().toISOString();
     const trimmedClientVersion = input.clientVersion?.trim() || '';
+    const keepPrev = input.keepPrevRefreshTokenHash === true;
     const params: unknown[] = [
       input.newRefreshTokenHash,
       input.newRefreshExpiresAt,
@@ -11031,11 +11222,39 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(input.expectedRefreshTokenHash);
       extraClause = ` AND refresh_token_hash = $${params.length}`;
     }
+    const prevAndConsumedSet = keepPrev
+      ? ''
+      : `consumed_refresh_hashes_json = CASE
+             WHEN prev_refresh_token_hash IS NOT NULL
+               AND prev_refresh_token_hash <> ''
+               AND prev_refresh_token_hash <> refresh_token_hash
+             THEN COALESCE(
+               (
+                 SELECT jsonb_agg(elem ORDER BY ord)
+                 FROM (
+                   SELECT elem, ord
+                   FROM (
+                     SELECT elem, MAX(ord) AS ord
+                     FROM jsonb_array_elements_text(
+                       COALESCE(enrolled_devices.consumed_refresh_hashes_json, '[]'::jsonb)
+                       || jsonb_build_array(prev_refresh_token_hash)
+                     ) WITH ORDINALITY AS t(elem, ord)
+                     GROUP BY elem
+                   ) dedup
+                   ORDER BY ord DESC
+                   LIMIT ${MAX_CONSUMED_REFRESH_TOKEN_HASHES}
+                 ) recent
+               ),
+               '[]'::jsonb
+             )
+             ELSE consumed_refresh_hashes_json
+           END,
+           prev_refresh_token_hash = refresh_token_hash,
+           prev_refresh_rotated_at = $3::timestamptz,
+           `;
     const res = await this.query(
       `UPDATE enrolled_devices
-       SET prev_refresh_token_hash = refresh_token_hash,
-           prev_refresh_rotated_at = $3::timestamptz,
-           refresh_token_hash = $1,
+       SET ${prevAndConsumedSet}refresh_token_hash = $1,
            refresh_expires_at = $2::timestamptz,
            last_seen_at = $3::timestamptz${clientVersionSet}
        WHERE device_id = $4 AND status = 'active'${extraClause}
@@ -11626,21 +11845,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const params: unknown[] = [];
     if (filter?.status) {
       params.push(filter.status);
-      clauses.push(`status = $${params.length}`);
+      clauses.push(`t.status = $${params.length}`);
     }
     if (filter?.ownerUserId) {
       params.push(filter.ownerUserId);
-      clauses.push(`owner_user_id = $${params.length}`);
+      clauses.push(`t.owner_user_id = $${params.length}`);
     }
     if (filter?.buId) {
       params.push(filter.buId);
-      clauses.push(`bu_id = $${params.length}`);
+      clauses.push(`t.bu_id = $${params.length}`);
     }
     if (filter?.search?.trim()) {
       params.push(`%${filter.search.trim().toLowerCase()}%`);
       const p = params.length;
       clauses.push(
-        `(LOWER(name) LIKE $${p} OR LOWER(token_prefix) LIKE $${p} OR LOWER(token_id) LIKE $${p} OR LOWER(role) LIKE $${p})`,
+        `(LOWER(t.name) LIKE $${p} OR LOWER(t.token_prefix) LIKE $${p} OR LOWER(t.token_id) LIKE $${p} OR LOWER(t.role) LIKE $${p})`,
       );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -11653,7 +11872,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       paginationSql = ` LIMIT $${limitP} OFFSET $${offsetP}`;
     }
     const res = await this.query(
-      `SELECT * FROM admin_api_tokens ${where} ORDER BY created_at DESC${paginationSql}`,
+      `SELECT t.*, u.email AS owner_email, u.display_name AS owner_display_name
+       FROM admin_api_tokens t
+       LEFT JOIN users u ON u.user_id::text = t.owner_user_id
+       ${where}
+       ORDER BY t.created_at DESC${paginationSql}`,
       params,
     );
     return res.rows.map(mapAdminApiTokenRow);
@@ -11695,7 +11918,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getAdminApiTokenById(tokenId: string): Promise<AdminApiToken | null> {
-    const res = await this.query('SELECT * FROM admin_api_tokens WHERE token_id = $1', [tokenId]);
+    const res = await this.query(
+      `SELECT t.*, u.email AS owner_email, u.display_name AS owner_display_name
+       FROM admin_api_tokens t
+       LEFT JOIN users u ON u.user_id::text = t.owner_user_id
+       WHERE t.token_id = $1`,
+      [tokenId],
+    );
     return res.rows[0] ? mapAdminApiTokenRow(res.rows[0]) : null;
   }
 
@@ -11728,7 +11957,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.createdAt ?? null,
       ],
     );
-    return mapAdminApiTokenRow(res.rows[0]);
+    return (await this.getAdminApiTokenById(tokenId)) ?? mapAdminApiTokenRow(res.rows[0]);
   }
 
   public async revokeAdminApiToken(tokenId: string): Promise<AdminApiToken | null> {
@@ -11736,14 +11965,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       "UPDATE admin_api_tokens SET status = 'revoked' WHERE token_id = $1 RETURNING *",
       [tokenId],
     );
-    return res.rows[0] ? mapAdminApiTokenRow(res.rows[0]) : null;
+    if (!res.rows[0]) return null;
+    return (await this.getAdminApiTokenById(tokenId)) ?? mapAdminApiTokenRow(res.rows[0]);
   }
 
   public async findActiveAdminApiTokenByHash(hash: string): Promise<AdminApiToken | null> {
     const trimmed = hash.trim();
     if (!trimmed) return null;
     const res = await this.query(
-      "SELECT * FROM admin_api_tokens WHERE status = 'active' AND token_hash = $1 LIMIT 1",
+      `SELECT t.*, u.email AS owner_email, u.display_name AS owner_display_name
+       FROM admin_api_tokens t
+       LEFT JOIN users u ON u.user_id::text = t.owner_user_id
+       WHERE t.status = 'active' AND t.token_hash = $1
+       LIMIT 1`,
       [trimmed],
     );
     const row = res.rows[0];
@@ -12440,6 +12674,24 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async deleteEvalSuite(suiteId: string): Promise<boolean> {
     const res = await this.query('DELETE FROM eval_suites WHERE suite_id = $1', [suiteId]);
     return (res.rowCount ?? 0) > 0;
+  }
+
+  public async listExpiredSocEvalSuites(
+    cutoffIso: string,
+  ): Promise<Array<{ suiteId: string; name: string; expiresAt: string | null }>> {
+    const res = await this.query(
+      `SELECT suite_id, name, expires_at
+       FROM eval_suites
+       WHERE contains_soc_prompt = TRUE
+         AND (created_at < $1::timestamptz OR (expires_at IS NOT NULL AND expires_at <= NOW()))
+       ORDER BY created_at ASC, suite_id ASC`,
+      [cutoffIso],
+    );
+    return res.rows.map((r) => ({
+      suiteId: String(r.suite_id),
+      name: String(r.name),
+      expiresAt: toNullIso(r.expires_at),
+    }));
   }
 
   public async purgeSocEvalSuitesOlderThan(cutoffIso: string): Promise<number> {

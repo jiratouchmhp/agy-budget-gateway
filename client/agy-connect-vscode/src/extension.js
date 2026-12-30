@@ -81,7 +81,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.2.3';
+let PACKAGE_VERSION = '1.2.4';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -116,6 +116,9 @@ const UPDATE_CHECK_TIMEOUT_MS = 8000;
 const UPSTREAM_ALERT_COOLDOWN_MS = 60 * 1000;
 const DEVICE_POLL_INTERVAL_MS = 2500;
 const DEVICE_POLL_MAX_MS = 3 * 60 * 1000;
+const DEVICE_POLL_RETRY_AFTER_DEFAULT_SEC = 5;
+const DEVICE_POLL_RETRY_AFTER_MIN_SEC = 2;
+const DEVICE_POLL_RETRY_AFTER_MAX_SEC = 30;
 const SIBLING_WATCH_INTERVAL_MS = 5000;
 const ROUTING_WATCH_INTERVAL_MS = 3000;
 const PROXY_HANDOVER_WAIT_MS = 6000;
@@ -192,6 +195,7 @@ let externalDaemonHealthy = false;
 let lastAuthError = null;
 let latestUsageSnapshot = null;
 let usageViewProvider = null;
+let usagePanelVisible = false;
 let usageUnsubscribe = null;
 let externalUsageTimer = null;
 let externalAlertEvaluator = new ThresholdAlertEvaluator();
@@ -724,14 +728,18 @@ function syncOtlpTelemetryEnvironment(
  * @param {{ refresh?: boolean, timeoutMs?: number }} [options={}]
  * @returns {Promise<any | null>}
  */
-function fetchExternalDaemonUsage(port, localSecret, { refresh = false, timeoutMs = 4000 } = {}) {
+function fetchExternalDaemonUsage(port, localSecret, { refresh = false, details = false, timeoutMs = 4000 } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return Promise.resolve(null);
   }
   if (typeof localSecret !== 'string' || !localSecret.trim()) {
     return Promise.resolve(null);
   }
-  const reqPath = refresh ? '/_agy_connect/usage?refresh=1' : '/_agy_connect/usage';
+  const qs = new URLSearchParams();
+  if (refresh) qs.set('refresh', '1');
+  if (details) qs.set('details', '1');
+  const qsStr = qs.toString();
+  const reqPath = qsStr ? `/_agy_connect/usage?${qsStr}` : '/_agy_connect/usage';
   return new Promise((resolve) => {
     const req = http.request(
       {
@@ -2851,7 +2859,7 @@ function getJsonBuiltin(targetUrl, extraHeaders = {}, timeoutMs = UPDATE_CHECK_T
           } catch {
             json = null;
           }
-          resolve({ statusCode: res.statusCode || 0, bodyText, json });
+          resolve({ statusCode: res.statusCode || 0, headers: res.headers || {}, bodyText, json });
         });
       },
     );
@@ -3553,6 +3561,17 @@ function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = n
   statusBarItem.show();
 }
 
+function syncUsagePanelVisibility(visible) {
+  usagePanelVisible = Boolean(visible);
+  if (
+    activeProxy &&
+    activeProxy.usageTracker &&
+    typeof activeProxy.usageTracker.setPanelVisible === 'function'
+  ) {
+    activeProxy.usageTracker.setPanelVisible(usagePanelVisible);
+  }
+}
+
 function refreshUsageUi(options = {}) {
   const animate = Boolean(options && options.animate);
   if (usageViewProvider) {
@@ -3767,13 +3786,13 @@ async function pollExternalDaemonOnce(
   creds,
   port,
   homeDir,
-  { refresh = false, animate = false } = {},
+  { refresh = false, details = false, animate = false } = {},
 ) {
   const localSecret = readConfiguredLocalSecret({ homeDir }) || activeLocalSecret;
   if (!localSecret) {
     return null;
   }
-  const snap = await fetchExternalDaemonUsage(port, localSecret, { refresh });
+  const snap = await fetchExternalDaemonUsage(port, localSecret, { refresh, details });
   if (snap) {
     latestUsageSnapshot = snap;
     refreshUsageUi({ animate });
@@ -4410,6 +4429,16 @@ async function ensureLoopbackProxyRunning(
     const cfgNow = getExtensionConfig();
     const overrideIntervalMs =
       cfgNow.usageRefreshSeconds > 0 ? cfgNow.usageRefreshSeconds * 1000 : null;
+    const initiallyVisible = Boolean(
+      usagePanelVisible ||
+        (usageViewProvider &&
+          typeof usageViewProvider.isVisible === 'function' &&
+          usageViewProvider.isVisible()),
+    );
+    usagePanelVisible = initiallyVisible;
+    if (typeof proxy.usageTracker.setPanelVisible === 'function') {
+      proxy.usageTracker.setPanelVisible(initiallyVisible);
+    }
     proxy.usageTracker.startPolling({
       initialDelayMs: INITIAL_USAGE_POLL_DELAY_MS,
       overrideIntervalMs,
@@ -4847,6 +4876,35 @@ async function finalizeEnrolledCredentialsNow(
   return { creds, started };
 }
 
+function resolveDevicePollRetryAfterMs(pollResp, nowMs = Date.now()) {
+  const headers =
+    pollResp && pollResp.headers && typeof pollResp.headers === 'object' ? pollResp.headers : null;
+  let rawHeader = null;
+  if (headers) {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === 'retry-after') {
+        rawHeader = Array.isArray(v) ? v[0] : v;
+        break;
+      }
+    }
+  }
+  let waitSec = parseRetryAfterSeconds(rawHeader, nowMs);
+  if (waitSec === null && rawHeader !== null && rawHeader !== undefined) {
+    const trimmed = String(rawHeader).trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      waitSec = Number.parseFloat(trimmed);
+    }
+  }
+  if (waitSec === null) {
+    waitSec = DEVICE_POLL_RETRY_AFTER_DEFAULT_SEC;
+  }
+  const clampedSec = Math.min(
+    DEVICE_POLL_RETRY_AFTER_MAX_SEC,
+    Math.max(DEVICE_POLL_RETRY_AFTER_MIN_SEC, waitSec),
+  );
+  return Math.round(clampedSec * 1000);
+}
+
 /**
  * Native In-Extension Sign-In (PKCE S256 + ES256 DPoP Device Authorization Flow):
  * 1. Resolves brokerUrl from pre-configured defaults/settings or prompts ONCE for Portal URL.
@@ -4868,6 +4926,7 @@ async function handleSignInFromExtension(context, options = {}) {
   }
   const postJson = typeof options.postJson === 'function' ? options.postJson : postJsonBuiltin;
   const getJson = typeof options.getJson === 'function' ? options.getJson : getJsonBuiltin;
+  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
   const pollIntervalMs =
     typeof options.pollIntervalMs === 'number' && options.pollIntervalMs >= 0
       ? options.pollIntervalMs
@@ -4968,12 +5027,14 @@ async function handleSignInFromExtension(context, options = {}) {
   let sleepTimer = null;
   let resolveSleep = null;
 
-  const sleepCancellable = (ms) =>
-    new Promise((resolve) => {
-      if (cancelled || ms <= 0) {
-        resolve();
-        return;
-      }
+  const sleepCancellable = (ms) => {
+    if (cancelled || ms <= 0) {
+      return Promise.resolve();
+    }
+    if (typeof options.sleepFn === 'function') {
+      return Promise.resolve(options.sleepFn(ms));
+    }
+    return new Promise((resolve) => {
       resolveSleep = resolve;
       sleepTimer = setTimeout(() => {
         sleepTimer = null;
@@ -4984,6 +5045,7 @@ async function handleSignInFromExtension(context, options = {}) {
         sleepTimer.unref();
       }
     });
+  };
 
   const cancelCurrent = () => {
     if (cancelled) return;
@@ -5053,10 +5115,10 @@ async function handleSignInFromExtension(context, options = {}) {
       controlPlaneUrl = new URL(validatedVerification.url).origin;
     }
 
-    const defaultDeadlineMs = Date.now() + maxWaitMs;
+    const defaultDeadlineMs = nowFn() + maxWaitMs;
     const parsedExpMs = startData.expiresAt ? Date.parse(startData.expiresAt) : NaN;
     const pollDeadlineMs =
-      Number.isFinite(parsedExpMs) && parsedExpMs > Date.now()
+      Number.isFinite(parsedExpMs) && parsedExpMs > nowFn()
         ? Math.min(defaultDeadlineMs, parsedExpMs)
         : defaultDeadlineMs;
     const expiresAtIso = new Date(pollDeadlineMs).toISOString();
@@ -5088,7 +5150,7 @@ async function handleSignInFromExtension(context, options = {}) {
     let consecutiveErrors = 0;
 
     while (!cancelled) {
-      if (Date.now() >= pollDeadlineMs) {
+      if (nowFn() >= pollDeadlineMs) {
         throw new Error('Timed out waiting for browser approval. Click Sign In & Connect to try again.');
       }
 
@@ -5116,6 +5178,22 @@ async function handleSignInFromExtension(context, options = {}) {
 
       if (pollResp.statusCode === 404 || pollResp.statusCode === 410) {
         throw new Error('Sign-in session expired before approval. Click Sign In & Connect to try again.');
+      }
+      if (pollResp.statusCode === 429) {
+        const nowMs = nowFn();
+        const remainingMs = pollDeadlineMs - nowMs;
+        if (remainingMs <= 0) {
+          throw new Error(
+            'Timed out waiting for browser approval. Click Sign In & Connect to try again.',
+          );
+        }
+        const retryWaitMs = resolveDevicePollRetryAfterMs(pollResp, nowMs);
+        logMessage(
+          'INFO',
+          `Device sign-in poll rate limited (429); retrying in ${Math.round(retryWaitMs / 1000)}s.`,
+        );
+        await sleepCancellable(Math.min(retryWaitMs, remainingMs));
+        continue;
       }
       if (pollResp.statusCode >= 500) {
         consecutiveErrors += 1;
@@ -5693,11 +5771,11 @@ async function handleOpenUsageMonitor(context, options = {}) {
   }
   // Trigger a non-blocking background refresh if connected
   if (!options || options.refresh !== false) {
-    handleRefreshUsage(context, { force: false }).catch(() => {});
+    handleRefreshUsage(context, { force: false, details: true }).catch(() => {});
   }
 }
 
-async function handleRefreshUsage(context, { force = true, animate = false } = {}) {
+async function handleRefreshUsage(context, { force = true, animate = false, details } = {}) {
   const creds = activeCreds || (await loadStoredCredentials(context));
   if (!creds) {
     latestUsageSnapshot = null;
@@ -5708,12 +5786,16 @@ async function handleRefreshUsage(context, { force = true, animate = false } = {
   if (externalDaemonHealthy) {
     return pollExternalDaemonOnce(context, creds, activePort, activeHomeDir, {
       refresh: force,
+      details: details === true,
       animate,
     });
   }
 
   if (activeProxy && activeProxy.usageTracker) {
-    const snap = await activeProxy.usageTracker.refreshCloud({ force });
+    const snap = await activeProxy.usageTracker.refreshCloud({
+      force,
+      ...(details !== undefined ? { details } : {}),
+    });
     latestUsageSnapshot = snap;
     refreshUsageUi({ animate });
     return snap;
@@ -6864,6 +6946,7 @@ async function activate(context, options = {}) {
   lastAuthError = null;
   terminalRevocationInFlight = null;
   latestUsageSnapshot = null;
+  usagePanelVisible = false;
   activeCreds = null;
   activeLocalSecret = null;
   lastRenderedRepoSlug = null;
@@ -6914,9 +6997,23 @@ async function activate(context, options = {}) {
     onAction: async (msg) => {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'refresh') {
-        await handleRefreshUsage(context, { force: true, animate: true });
+        await handleRefreshUsage(context, { force: true, animate: true, details: true });
       } else if (msg.type === 'viewOpened') {
-        await handleRefreshUsage(context, { force: false });
+        const visibleNow =
+          usageViewProvider && typeof usageViewProvider.isVisible === 'function'
+            ? usageViewProvider.isVisible()
+            : true;
+        syncUsagePanelVisibility(visibleNow);
+        if (visibleNow) {
+          await handleRefreshUsage(context, { force: false, details: true });
+        }
+      } else if (msg.type === 'visibilityChanged') {
+        const visibleNow = Boolean(msg.visible);
+        const becameVisible = visibleNow && !usagePanelVisible;
+        syncUsagePanelVisibility(visibleNow);
+        if (becameVisible) {
+          await handleRefreshUsage(context, { force: false, details: true });
+        }
       } else if (msg.type === 'requestTopUp') {
         await handleRequestTopUp(context);
       } else if (msg.type === 'verifyRoute') {
@@ -7319,6 +7416,7 @@ async function deactivate() {
   activeExtensionContext = null;
   lastAuthError = null;
   latestUsageSnapshot = null;
+  usagePanelVisible = false;
   lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator.reset();
   routingState = createDefaultRoutingState();
@@ -7375,6 +7473,7 @@ module.exports = {
   buildPortalUsageUrl,
   openPortalInBrowser,
   finalizeEnrolledCredentials,
+  resolveDevicePollRetryAfterMs,
   handleSignInFromExtension,
   handleOpenTestTerminal,
   handleCopyTestCommand,

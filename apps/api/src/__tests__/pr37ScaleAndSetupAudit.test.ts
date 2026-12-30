@@ -950,7 +950,7 @@ describe('PR37 Backend 10k-User Scale, DB Indexes & Setup/MDM Hardening', () => 
       .mockResolvedValueOnce({ acquired: false, token: null });
     const lockedTick = await runScheduledIdpSyncTick(built.services, { force: true });
     expect(lockedTick).toBeNull();
-    expect(lockSpy).toHaveBeenCalledWith('idp_auto_sync', 300);
+    expect(lockSpy).toHaveBeenCalledWith('idp_auto_sync', 600);
     expect(syncSpy).not.toHaveBeenCalled();
   });
 

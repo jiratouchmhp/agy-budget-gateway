@@ -88,6 +88,11 @@ locals {
   gateway_requires_invoker_iam = !(var.access_mode == "multi_device" || var.enable_gateway_mtls) && var.argolis_require_invoker_iam
   alert_push_token             = local.gateway_requires_invoker_iam ? sha256(tls_private_key.alert_push_token_seed[0].private_key_pem) : ""
 
+  # Match Control Plane and gateway/custom_auth.py 1-based TRUSTED_PROXY_HOPS semantics
+  # (1 = direct Cloud Run GFE, 2 = Cloud Run behind an additional internal or external ALB).
+  gateway_behind_alb         = var.access_mode == "internal_vpc" || var.enable_gateway_mtls
+  gateway_trusted_proxy_hops = local.gateway_behind_alb ? max(var.trusted_proxy_hops, 2) : var.trusted_proxy_hops
+
   # Email settings, shared by the Control Plane and the hourly checks.
   email_env = {
     SMTP_HOST = var.smtp_host
@@ -535,6 +540,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
       env {
         name  = "MTLS_TRUST_PROXY_HEADERS"
         value = var.enable_gateway_mtls ? "true" : "false"
+      }
+      env {
+        name  = "TRUSTED_PROXY_HOPS"
+        value = tostring(local.gateway_trusted_proxy_hops)
       }
       dynamic "env" {
         for_each = var.enable_gateway_mtls ? [1] : []
@@ -1281,7 +1290,7 @@ resource "google_cloud_run_v2_job" "idp_directory_sync" {
 
     template {
       service_account = var.control_plane_sa_email
-      timeout         = "180s"
+      timeout         = "600s"
       max_retries     = 1
 
       vpc_access {
@@ -1417,6 +1426,10 @@ resource "google_cloud_run_v2_job" "idp_directory_sync" {
         env {
           name  = "REDIS_CA_CERT"
           value = var.redis_server_ca_cert
+        }
+        env {
+          name  = "BQ_FINOPS_TABLE"
+          value = var.finops_table_fqn
         }
       }
     }

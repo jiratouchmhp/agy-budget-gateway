@@ -3132,12 +3132,12 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
             "contents": contents,
         }
         await ma.async_pre_call_hook(_make_user_key_dict(), None, req1, "generate_content")
-        # All uncached items scanned and stored under agy:ma:v1:<sha256> with EX=300
+        # All uncached items scanned and stored under agy:ma:v1:<sha256> with EX=86400
         self.assertEqual(len(ma_calls), 163)
         scanned_texts = [c["payload"]["userPromptData"]["text"] for c in ma_calls]
         self.assertIn("Enterprise coding rules v1", scanned_texts)
         self.assertIn("fresh turn 81 question", scanned_texts)
-        self.assertTrue(all(k.startswith("agy:ma:v1:") and ttl == 300 for k, _, ttl in cache_redis.set_calls))
+        self.assertTrue(all(k.startswith("agy:ma:v1:") and ttl == 86400 for k, _, ttl in cache_redis.set_calls))
 
         # 2. Turn 82 with the SAME 80 prior turns + SAME systemInstruction hits Redis cache ->
         #    ONLY 1 Model Armor API call for the brand-new user turn!

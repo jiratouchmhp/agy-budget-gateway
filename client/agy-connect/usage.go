@@ -26,7 +26,8 @@ const (
 	maxStreamTailBufferBytes   = 64 * 1024 // 64 KB bounded tail buffer
 	maxStreamLineBufferBytes   = 16 * 1024 // 16 KB bounded incremental SSE line buffer
 	defaultIdlePollInterval    = 5 * time.Minute
-	defaultMinPollInterval     = 30 * time.Second
+	defaultMinPollInterval     = 5 * time.Minute
+	defaultDetailPollInterval  = 60 * time.Second
 	defaultPostCallDebounce    = 2 * time.Second
 	defaultCloudStaleThreshold = 10 * time.Minute
 	transientRateLimitTTL      = 15 * time.Second
@@ -183,6 +184,7 @@ type BrokerPersonalUsageResponse struct {
 	Devices          []BrokerEnrolledDevice  `json:"devices"`
 	Links            BrokerUsageLinks        `json:"links"`
 	SyncedAt         string                  `json:"syncedAt"`
+	DetailsLoaded    *bool                   `json:"detailsLoaded,omitempty"`
 }
 
 // resolveSharedPoolNotice extracts an active non-dollar shared guardrail notice from
@@ -348,34 +350,37 @@ type LocalUsageResponse struct {
 }
 
 type cloudRefreshFlight struct {
-	done chan struct{}
-	err  error
+	done           chan struct{}
+	includeDetails bool
+	err            error
 }
 
-// UsageTracker passively taps proxied LLM inference responses and runs an adaptive
-// burn-rate DPoP cloud poller against GET <brokerUrl>/me/usage.
+// UsageTracker passively taps proxied LLM inference responses and runs a throttled
+// DPoP cloud poller against GET <brokerUrl>/me/usage.
 type UsageTracker struct {
-	mu               sync.Mutex
-	tokens           *TokenManager
-	httpClient       *http.Client
-	nowFn            func() time.Time
-	debounceDuration time.Duration
-	idlePollInterval time.Duration
-	minPollInterval  time.Duration
+	mu                 sync.Mutex
+	tokens             *TokenManager
+	httpClient         *http.Client
+	nowFn              func() time.Time
+	debounceDuration   time.Duration
+	idlePollInterval   time.Duration
+	minPollInterval    time.Duration
+	detailPollInterval time.Duration
 
-	startedAt     time.Time
-	session       LocalSessionUsage
-	recentCallTS  []time.Time // timestamps of recent local calls for adaptive burn-rate
-	localReqSeq   atomic.Uint64
-	cloud         *BrokerPersonalUsageResponse
-	lastSyncTime  time.Time
-	lastCloudErr  string
-	inFlightSync  *cloudRefreshFlight
-	pollerRunning bool
-	pollerCancel  context.CancelFunc
-	debounceTimer *time.Timer
-	wakeCh        chan struct{}
-	closed        bool
+	startedAt      time.Time
+	session        LocalSessionUsage
+	recentCallTS   []time.Time // timestamps of recent local calls for adaptive burn-rate
+	localReqSeq    atomic.Uint64
+	cloud          *BrokerPersonalUsageResponse
+	lastSyncTime   time.Time
+	lastDetailSync time.Time
+	lastCloudErr   string
+	inFlightSync   *cloudRefreshFlight
+	pollerRunning  bool
+	pollerCancel   context.CancelFunc
+	debounceTimer  *time.Timer
+	wakeCh         chan struct{}
+	closed         bool
 }
 
 func NewUsageTracker(tokens *TokenManager, httpClient *http.Client) *UsageTracker {
@@ -388,13 +393,14 @@ func NewUsageTracker(tokens *TokenManager, httpClient *http.Client) *UsageTracke
 	}
 	started := nowFn()
 	return &UsageTracker{
-		tokens:           tokens,
-		httpClient:       httpClient,
-		nowFn:            nowFn,
-		debounceDuration: defaultPostCallDebounce,
-		idlePollInterval: defaultIdlePollInterval,
-		minPollInterval:  defaultMinPollInterval,
-		startedAt:        started,
+		tokens:             tokens,
+		httpClient:         httpClient,
+		nowFn:              nowFn,
+		debounceDuration:   defaultPostCallDebounce,
+		idlePollInterval:   defaultIdlePollInterval,
+		minPollInterval:    defaultMinPollInterval,
+		detailPollInterval: defaultDetailPollInterval,
+		startedAt:          started,
 		session: LocalSessionUsage{
 			StartedAt:   started.Format(time.RFC3339),
 			RecentCalls: []LocalCallRecord{},
@@ -453,9 +459,9 @@ func (u *UsageTracker) Close() {
 }
 
 func (u *UsageTracker) pollLoop(ctx context.Context) {
-	// Perform an initial cloud sync shortly after startup so /_agy_connect/usage is warm.
+	// Perform an initial summary cloud sync shortly after startup so /_agy_connect/usage is warm.
 	syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	_ = u.RefreshNow(syncCtx)
+	_ = u.refresh(syncCtx, false, false)
 	cancel()
 
 	for {
@@ -467,13 +473,13 @@ func (u *UsageTracker) pollLoop(ctx context.Context) {
 			return
 		case <-u.wakeCh:
 			timer.Stop()
-			// Recompute wait interval or execute immediate refresh when woken by debounce.
+			// Explicit post-mutation refresh (for example after a budget top-up).
 			rCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
-			_ = u.RefreshNow(rCtx)
+			_ = u.refresh(rCtx, false, true)
 			rCancel()
 		case <-timer.C:
 			rCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
-			_ = u.RefreshNow(rCtx)
+			_ = u.refresh(rCtx, false, false)
 			rCancel()
 		}
 	}
@@ -505,8 +511,23 @@ func (u *UsageTracker) scheduleDebouncedRefreshLocked() {
 	})
 }
 
-// ComputeAdaptivePollInterval returns a dynamic poll interval between 30s and 5m
-// based on remaining budget headroom, recent call burst activity, and burn rate.
+func (u *UsageTracker) effectiveMinPollIntervalLocked() time.Duration {
+	if u.minPollInterval > 0 {
+		return u.minPollInterval
+	}
+	return defaultMinPollInterval
+}
+
+func (u *UsageTracker) effectiveDetailPollIntervalLocked() time.Duration {
+	if u.detailPollInterval > 0 {
+		return u.detailPollInterval
+	}
+	return defaultDetailPollInterval
+}
+
+// ComputeAdaptivePollInterval returns the automatic background poll interval.
+// Background refreshes stay at or above minPollInterval (default 5m) because
+// live budget state is updated from X-AGY-User-* headers on each model answer.
 func (u *UsageTracker) ComputeAdaptivePollInterval() time.Duration {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -515,9 +536,9 @@ func (u *UsageTracker) ComputeAdaptivePollInterval() time.Duration {
 	if idle <= 0 {
 		idle = defaultIdlePollInterval
 	}
-	minInt := u.minPollInterval
-	if minInt <= 0 {
-		minInt = defaultMinPollInterval
+	minInt := u.effectiveMinPollIntervalLocked()
+	if minInt > idle {
+		idle = minInt
 	}
 
 	interval := idle
@@ -621,34 +642,100 @@ func (u *UsageTracker) TriggerDebouncedRefresh() {
 	u.mu.Unlock()
 }
 
-// RefreshNow performs a single-flight DPoP-authenticated GET <brokerUrl>/me/usage fetch.
+// RefreshNow performs an immediate single-flight DPoP-authenticated GET <brokerUrl>/me/usage
+// summary fetch (without ?details=1).
 func (u *UsageTracker) RefreshNow(ctx context.Context) error {
+	return u.refresh(ctx, false, true)
+}
+
+func (u *UsageTracker) refresh(ctx context.Context, includeDetails bool, force bool) error {
 	if u == nil || u.tokens == nil {
 		return errors.New("usage tracker has no token manager")
 	}
 
-	u.mu.Lock()
-	if u.inFlightSync != nil {
-		flight := u.inFlightSync
-		u.mu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.err
-		case <-ctx.Done():
-			return ctx.Err()
+	var flight *cloudRefreshFlight
+	for {
+		u.mu.Lock()
+		if !force {
+			now := u.now()
+			if includeDetails {
+				if !u.lastDetailSync.IsZero() && now.Sub(u.lastDetailSync) < u.effectiveDetailPollIntervalLocked() {
+					u.mu.Unlock()
+					return nil
+				}
+			} else {
+				if !u.lastSyncTime.IsZero() && now.Sub(u.lastSyncTime) < u.effectiveMinPollIntervalLocked() {
+					u.mu.Unlock()
+					return nil
+				}
+			}
 		}
+		if u.inFlightSync != nil {
+			existing := u.inFlightSync
+			u.mu.Unlock()
+			select {
+			case <-existing.done:
+				if existing.err != nil || !includeDetails || existing.includeDetails {
+					return existing.err
+				}
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		flight = &cloudRefreshFlight{
+			done:           make(chan struct{}),
+			includeDetails: includeDetails,
+		}
+		u.inFlightSync = flight
+		u.mu.Unlock()
+		break
 	}
-	flight := &cloudRefreshFlight{done: make(chan struct{})}
-	u.inFlightSync = flight
-	u.mu.Unlock()
 
-	resp, err := fetchBrokerPersonalUsage(ctx, u.tokens, u.httpClient, u.now)
+	resp, err := fetchBrokerPersonalUsage(ctx, u.tokens, u.httpClient, u.now, includeDetails)
 
 	u.mu.Lock()
 	if err == nil && resp != nil {
 		syncTime := u.now()
+		if !includeDetails && u.cloud != nil && resp.DetailsLoaded != nil && !*resp.DetailsLoaded {
+			if len(resp.DailyBurn14d) == 0 && len(u.cloud.DailyBurn14d) > 0 {
+				resp.DailyBurn14d = u.cloud.DailyBurn14d
+			}
+			if len(resp.TopModels) == 0 && len(u.cloud.TopModels) > 0 {
+				resp.TopModels = u.cloud.TopModels
+			}
+			if len(resp.TopTools) == 0 && len(u.cloud.TopTools) > 0 {
+				resp.TopTools = u.cloud.TopTools
+			}
+			if len(resp.RecentRequests) == 0 && len(u.cloud.RecentRequests) > 0 {
+				resp.RecentRequests = u.cloud.RecentRequests
+			}
+			// Preserve previously fetched detailed window counts/tokens/rolling14d when the
+			// server returns a lightweight summary payload (detailsLoaded=false).
+			prev := u.cloud.Windows
+			if resp.Windows.Rolling14d.RequestCount == 0 && prev.Rolling14d.RequestCount > 0 {
+				resp.Windows.Rolling14d = prev.Rolling14d
+			}
+			if resp.Windows.Today.RequestCount == 0 && prev.Today.RequestCount > 0 {
+				kept := prev.Today
+				if resp.Windows.Today.SpendUsd > 0 {
+					kept.SpendUsd = resp.Windows.Today.SpendUsd
+				}
+				resp.Windows.Today = kept
+			}
+			if resp.Windows.Month.RequestCount == 0 && prev.Month.RequestCount > 0 {
+				kept := prev.Month
+				if resp.Windows.Month.SpendUsd > 0 {
+					kept.SpendUsd = resp.Windows.Month.SpendUsd
+				}
+				resp.Windows.Month = kept
+			}
+		}
 		u.cloud = resp
 		u.lastSyncTime = syncTime
+		if includeDetails {
+			u.lastDetailSync = syncTime
+		}
 		u.lastCloudErr = ""
 
 		// Clear sticky local blocked / rate_limited / policy_blocked state when a fresh
@@ -693,13 +780,15 @@ func (u *UsageTracker) RefreshNow(ctx context.Context) error {
 	return err
 }
 
-// fetchBrokerPersonalUsage calls GET <brokerUrl>/me/usage with Bearer agy_bt_ + ES256 DPoP (ath).
-// On HTTP 401, it invalidates the cached RAM token once and retries with a fresh token.
+// fetchBrokerPersonalUsage calls GET <brokerUrl>/me/usage (with optional ?details=1)
+// using Bearer agy_bt_ + ES256 DPoP (ath). On HTTP 401, it invalidates the cached RAM
+// token once and retries with a fresh token.
 func fetchBrokerPersonalUsage(
 	ctx context.Context,
 	tokens *TokenManager,
 	httpClient *http.Client,
 	nowFn func() time.Time,
+	includeDetails bool,
 ) (*BrokerPersonalUsageResponse, error) {
 	if tokens == nil {
 		return nil, errors.New("token manager required")
@@ -716,6 +805,10 @@ func fetchBrokerPersonalUsage(
 		return nil, errors.New("brokerUrl is not configured")
 	}
 	endpoint := brokerURL + "/me/usage"
+	requestURL := endpoint
+	if includeDetails {
+		requestURL += "?details=1"
+	}
 
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -724,12 +817,13 @@ func fetchBrokerPersonalUsage(
 			return nil, fmt.Errorf("acquire broker token: %w", err)
 		}
 
+		// Sign the DPoP proof against the query-free endpoint per RFC 9449 Section 4.2.
 		dpopProof, err := SignDPoPProof(tokens.PrivateKey(), http.MethodGet, endpoint, accessToken, nowFn())
 		if err != nil {
 			return nil, fmt.Errorf("sign DPoP proof for /me/usage: %w", err)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 		if err != nil {
 			return nil, fmt.Errorf("create /me/usage request: %w", err)
 		}
@@ -841,10 +935,14 @@ func (u *UsageTracker) HandleUsageEndpoint(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
-	refreshParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
-	if refreshParam == "1" || refreshParam == "true" {
+	q := r.URL.Query()
+	refreshParam := strings.ToLower(strings.TrimSpace(q.Get("refresh")))
+	detailsParam := strings.ToLower(strings.TrimSpace(q.Get("details")))
+	wantRefresh := refreshParam == "1" || refreshParam == "true"
+	wantDetails := detailsParam == "1" || detailsParam == "true"
+	if wantRefresh || wantDetails {
 		refreshCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		_ = u.RefreshNow(refreshCtx)
+		_ = u.refresh(refreshCtx, wantDetails, wantRefresh)
 		cancel()
 	}
 
@@ -1104,8 +1202,8 @@ func (o *StreamUsageObserver) scanJSONLineIfUsage(line []byte) {
 	}
 }
 
-// Finish finalizes token metrics, updates the ring buffer, discards body bytes,
-// and triggers the 2s debounced cloud refresh if the poller is running.
+// Finish finalizes token metrics, updates the ring buffer, and discards body bytes.
+// Live budget state comes from X-AGY-User-* response headers rather than polling /me/usage after each call.
 func (o *StreamUsageObserver) Finish() {
 	if o == nil || o.finished {
 		return
@@ -1324,8 +1422,6 @@ func (o *StreamUsageObserver) Finish() {
 		}
 	}
 	u.recentCallTS = append(kept, finishedAt)
-
-	u.scheduleDebouncedRefreshLocked()
 	u.mu.Unlock()
 }
 
@@ -1955,6 +2051,7 @@ func cloneStringPtr(p *string) *string {
 type FetchUsageOptions struct {
 	Port         int
 	Refresh      bool
+	Details      bool
 	LocalOnly    bool
 	Timeout      time.Duration
 	HomeDir      string
@@ -2013,7 +2110,7 @@ func FetchUsageSnapshot(ctx context.Context, opts FetchUsageOptions) (*LocalUsag
 	client := opts.HTTPClient
 	localTimeout := opts.Timeout
 	if localTimeout <= 0 {
-		if opts.Refresh {
+		if opts.Refresh || opts.Details {
 			localTimeout = 10 * time.Second
 		} else {
 			localTimeout = 1500 * time.Millisecond
@@ -2027,8 +2124,15 @@ func FetchUsageSnapshot(ctx context.Context, opts FetchUsageOptions) (*LocalUsag
 			baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
 		}
 		endpoint := baseURL + "/_agy_connect/usage"
+		params := url.Values{}
 		if opts.Refresh {
-			endpoint += "?refresh=1"
+			params.Set("refresh", "1")
+		}
+		if opts.Details {
+			params.Set("details", "1")
+		}
+		if encoded := params.Encode(); encoded != "" {
+			endpoint += "?" + encoded
 		}
 
 		localClient := client
@@ -2086,7 +2190,7 @@ func FetchUsageSnapshot(ctx context.Context, opts FetchUsageOptions) (*LocalUsag
 	remoteCtx, cancel := context.WithTimeout(ctx, remoteTimeout)
 	defer cancel()
 
-	cloudResp, err := fetchBrokerPersonalUsage(remoteCtx, tm, remoteClient, nil)
+	cloudResp, err := fetchBrokerPersonalUsage(remoteCtx, tm, remoteClient, nil, opts.Details)
 	if err != nil {
 		return nil, err
 	}

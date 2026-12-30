@@ -1,12 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { IdpRoleManagementMode, IdpSyncResult } from '@agy/shared';
-import { isPostgresUrl, loadConfig, type AppConfig } from './config.js';
+import type { IdpRoleManagementMode, IdpSyncMode } from '@agy/shared';
+import { isPostgresUrl, isStandaloneIdpProvider, loadConfig, type AppConfig } from './config.js';
 import { PgControlPlaneRepository } from './db/pgRepository.js';
 import { SqliteControlPlaneRepository, type ControlPlaneRepository } from './db/repository.js';
+import { BigQueryTelemetryService } from './services/bigqueryTelemetry.js';
 import { BudgetEngine } from './services/budgetEngine.js';
-import { IdpAdapter } from './services/idpAdapter.js';
+import { IdpAdapter, type DetailedIdpSyncResult } from './services/idpAdapter.js';
+import {
+  IDP_AUTO_SYNC_LOCK_JOB,
+  IDP_SYNC_JOB_LOCK_TTL_SECONDS,
+} from './services/idpAutoSyncScheduler.js';
 import {
   IdpDirectorySyncService,
   type IdpDirectorySyncOptions,
@@ -21,8 +26,19 @@ import { LiteLlmClient } from './services/litellmClient.js';
  * (where Cloud Scheduler HTTP OIDC tokens targeting *.run.app receive HTTP 401)
  * or inside strict VPC-SC perimeters.
  */
-export interface IdpSyncJobResult extends IdpSyncResult {
+export interface IdpSyncJobResult extends DetailedIdpSyncResult {
   roleManagementMode: IdpRoleManagementMode;
+  skippedDueToLock?: boolean;
+}
+
+export class IdpDirectoryReadError extends Error {
+  public readonly result: DetailedIdpSyncResult;
+
+  constructor(message: string, result: DetailedIdpSyncResult) {
+    super(message);
+    this.name = 'IdpDirectoryReadError';
+    this.result = result;
+  }
 }
 
 export async function runIdpSyncJob(
@@ -33,7 +49,8 @@ export async function runIdpSyncJob(
   const repo: ControlPlaneRepository = isPostgresUrl(config.databaseUrl)
     ? new PgControlPlaneRepository(config.databaseUrl)
     : new SqliteControlPlaneRepository(config.sqlitePath);
-  const budgetEngine = new BudgetEngine(repo, config);
+  const bqTelemetry = new BigQueryTelemetryService(config);
+  const budgetEngine = new BudgetEngine(repo, config, undefined, bqTelemetry);
 
   try {
     await repo.init();
@@ -42,21 +59,97 @@ export async function runIdpSyncJob(
       repo.getIdpConfig(),
       repo.listIdpSources(),
     ]);
-    const idpAdapter = new IdpAdapter(config, repo);
-    const litellmClient = new LiteLlmClient(config);
-    const directorySyncService = new IdpDirectorySyncService(config, syncOptions);
-    directorySyncService.registerSourceSecretRefs(allSources);
-    const result = await idpAdapter.runDirectorySync(
-      repo,
-      litellmClient,
-      budgetEngine,
-      config,
-      directorySyncService,
-      { syncAllSources: true },
+    const roleManagementMode = idpConfig.roleManagementMode ?? 'platform_managed';
+
+    const lock = await budgetEngine.acquireDistributedLock(
+      IDP_AUTO_SYNC_LOCK_JOB,
+      IDP_SYNC_JOB_LOCK_TTL_SECONDS,
     );
+    if (!lock.acquired) {
+      const skippedMode: IdpSyncMode = isStandaloneIdpProvider(idpConfig.activeProvider)
+        ? 'standalone_local'
+        : idpConfig.lastSyncMode === 'directory_api_live'
+          ? 'directory_api_live'
+          : 'jit_claims_only';
+      return {
+        provider: idpConfig.activeProvider,
+        syncMode: skippedMode,
+        roleManagementMode,
+        syncedAt: new Date().toISOString(),
+        groupsDiscovered: idpConfig.lastSyncGroupsDiscovered ?? 0,
+        usersChecked: 0,
+        usersCreated: 0,
+        usersUpdated: 0,
+        usersOffboarded: 0,
+        keysRevoked: 0,
+        warning: 'Skipped directory sync because another sync run already holds the lock.',
+        actionRequired: null,
+        plannedActions: [],
+        skippedDueToLock: true,
+      };
+    }
+
+    let result: DetailedIdpSyncResult;
+    try {
+      const idpAdapter = new IdpAdapter(config, repo);
+      const litellmClient = new LiteLlmClient(config);
+      const directorySyncService = new IdpDirectorySyncService(config, syncOptions);
+      directorySyncService.registerSourceSecretRefs(allSources);
+      result = await idpAdapter.runDirectorySync(
+        repo,
+        litellmClient,
+        budgetEngine,
+        config,
+        directorySyncService,
+        { syncAllSources: true },
+      );
+    } catch (err) {
+      const nowIso = new Date().toISOString();
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+      try {
+        const primarySource = allSources.find((s) => s.isPrimary) ?? allSources[0] ?? null;
+        if (primarySource && !isStandaloneIdpProvider(primarySource.provider)) {
+          await repo.updateIdpSource(primarySource.sourceId, {
+            lastSyncFailedAt: primarySource.lastSyncFailedAt ?? nowIso,
+            lastSyncError: message,
+          });
+        }
+        if (!isStandaloneIdpProvider(idpConfig.activeProvider)) {
+          await repo.updateIdpConfigSyncDiagnostics({
+            lastSyncMode: idpConfig.lastSyncMode ?? 'jit_claims_only',
+            lastSyncGroupsDiscovered: idpConfig.lastSyncGroupsDiscovered ?? null,
+            lastOffboardSkippedReason: idpConfig.lastOffboardSkippedReason ?? null,
+            lastSyncFailedAt: idpConfig.lastSyncFailedAt ?? nowIso,
+            lastSyncError: message,
+          });
+        }
+      } catch (persistErr) {
+        console.error(
+          JSON.stringify({
+            severity: 'ERROR',
+            event: 'idp_directory_sync_failure_record_error',
+            source: 'cloud_run_job',
+            error: persistErr instanceof Error ? persistErr.message : String(persistErr),
+          }),
+        );
+      }
+      throw err;
+    } finally {
+      await budgetEngine.releaseDistributedLock(IDP_AUTO_SYNC_LOCK_JOB, lock.token);
+    }
+
+    if (result.directoryReadFailed) {
+      throw new IdpDirectoryReadError(
+        result.directoryReadError ||
+          result.warning ||
+          'Enabled identity directory could not be read.',
+        result,
+      );
+    }
+
     return {
       ...result,
-      roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
+      roleManagementMode,
     };
   } finally {
     await budgetEngine.close();
@@ -81,7 +174,9 @@ if (isMainModule()) {
       console.log(
         JSON.stringify({
           severity: 'INFO',
-          event: 'idp_directory_sync_completed',
+          event: result.skippedDueToLock
+            ? 'idp_directory_sync_skipped_locked'
+            : 'idp_directory_sync_completed',
           source: 'cloud_run_job',
           ...result,
           roleManagementMode: result.roleManagementMode,
@@ -96,6 +191,15 @@ if (isMainModule()) {
           event: 'idp_directory_sync_failed',
           source: 'cloud_run_job',
           error: err instanceof Error ? err.message : String(err),
+          ...(err instanceof IdpDirectoryReadError
+            ? {
+                provider: err.result.provider,
+                syncMode: err.result.syncMode,
+                directoryReadFailed: true,
+                usersOffboarded: err.result.usersOffboarded,
+                warning: err.result.warning,
+              }
+            : {}),
         }),
       );
       process.exit(1);

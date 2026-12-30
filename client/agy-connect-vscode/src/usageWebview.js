@@ -49,7 +49,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.2.3';
+let DEFAULT_EXTENSION_VERSION = '1.2.4';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -4142,8 +4142,28 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
 function createUsageViewProvider({ getUsageSnapshot, getUiState, onAction } = {}) {
   let activeView = null;
   let activePanel = null;
+  let lastVisible = false;
   let selectedPeriod = 'today';
   let selectedTab = 'overview';
+
+  function isVisible() {
+    const viewVisible = Boolean(
+      activeView && (activeView.visible !== undefined ? activeView.visible : true),
+    );
+    const panelVisible = Boolean(
+      activePanel && (activePanel.visible !== undefined ? activePanel.visible : true),
+    );
+    return viewVisible || panelVisible;
+  }
+
+  function notifyVisibility() {
+    const next = isVisible();
+    if (next === lastVisible) return;
+    lastVisible = next;
+    if (typeof onAction === 'function') {
+      Promise.resolve(onAction({ type: 'visibilityChanged', visible: next })).catch(() => {});
+    }
+  }
 
   function buildHtml({ animate = false } = {}) {
     const snap = typeof getUsageSnapshot === 'function' ? getUsageSnapshot() : null;
@@ -4203,13 +4223,20 @@ function createUsageViewProvider({ getUsageSnapshot, getUiState, onAction } = {}
     if (typeof webviewView.webview.onDidReceiveMessage === 'function') {
       webviewView.webview.onDidReceiveMessage(handleMessage);
     }
+    if (typeof webviewView.onDidChangeVisibility === 'function') {
+      webviewView.onDidChangeVisibility(() => {
+        notifyVisibility();
+      });
+    }
     if (typeof webviewView.onDidDispose === 'function') {
       webviewView.onDidDispose(() => {
         if (activeView === webviewView) {
           activeView = null;
+          notifyVisibility();
         }
       });
     }
+    notifyVisibility();
     if (typeof onAction === 'function') {
       Promise.resolve(onAction({ type: 'viewOpened' })).catch(() => {});
     }
@@ -4222,14 +4249,21 @@ function createUsageViewProvider({ getUsageSnapshot, getUiState, onAction } = {}
       if (typeof panel.webview.onDidReceiveMessage === 'function') {
         panel.webview.onDidReceiveMessage(handleMessage);
       }
+      if (typeof panel.onDidChangeViewState === 'function') {
+        panel.onDidChangeViewState(() => {
+          notifyVisibility();
+        });
+      }
       if (typeof panel.onDidDispose === 'function') {
         panel.onDidDispose(() => {
           if (activePanel === panel) {
             activePanel = null;
+            notifyVisibility();
           }
         });
       }
     }
+    notifyVisibility();
   }
 
   function getActivePanel() {
@@ -4246,6 +4280,7 @@ function createUsageViewProvider({ getUsageSnapshot, getUiState, onAction } = {}
     }
     activePanel = null;
     activeView = null;
+    notifyVisibility();
   }
 
   return {
@@ -4253,6 +4288,7 @@ function createUsageViewProvider({ getUsageSnapshot, getUiState, onAction } = {}
     refresh,
     setActivePanel,
     getActivePanel,
+    isVisible,
     getSelectedPeriod: () => selectedPeriod,
     getSelectedTab: () => selectedTab,
     dispose,

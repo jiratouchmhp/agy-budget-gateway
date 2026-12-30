@@ -3,6 +3,7 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   isSafeHttpsIssuerUrl,
+  type BudgetPolicy,
   type IdpConfig,
   type IdpGroupMapping,
   type IdpProvider,
@@ -16,12 +17,13 @@ import {
   type Team,
   type User,
   type UserIdentityLink,
+  type UserTeamMembership,
 } from '@agy/shared';
 import { isExternalIdpProvider, isStandaloneIdpProvider, type AppConfig } from '../config.js';
 import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
 import type { ControlPlaneRepository } from '../db/repository.js';
 import type { BudgetEngine } from './budgetEngine.js';
-import { IdpDirectorySyncService } from './idpDirectorySync.js';
+import { IdpDirectorySyncService, type MissingIdpGroup } from './idpDirectorySync.js';
 import type { LiteLlmClient } from './litellmClient.js';
 import { resolveInheritedAllowanceForScope } from './memberAllowanceSync.js';
 import {
@@ -33,14 +35,33 @@ import {
   resolveCanonicalUserForSource,
   resolveEffectiveRoleManagementMode,
   resolveMultiSourceMembershipChange,
+  type CanonicalUserResolutionResult,
 } from './multiIdpUserResolver.js';
 import { offboardUserLifecycle } from './offboardingLifecycle.js';
 import { assertSafePublicHttpsUrlWithDns } from './ssrfGuard.js';
 
-export type { IdpSyncPlannedAction };
+export type { IdpSyncPlannedAction, MissingIdpGroup };
+
+export interface SuddenlyEmptyIdpGroup {
+  groupId: string;
+  groupName: string;
+  previousMemberCount: number;
+}
+
+export const MAX_AUTO_OFFBOARD_PER_RUN = 50;
 
 export interface DetailedIdpSyncResult extends IdpSyncResult {
   plannedActions: IdpSyncPlannedAction[];
+  /** Mapped groups that returned HTTP 404 (not found or deleted in the IdP). */
+  missingGroups?: MissingIdpGroup[];
+  /** Previously populated mapped groups that suddenly returned 0 members in this run. */
+  suddenlyEmptyGroups?: SuddenlyEmptyIdpGroup[];
+  /** Nested group identifiers skipped so they are not imported as user accounts. */
+  skippedNestedGroups?: string[];
+  /** True when at least one enabled directory-syncable source failed to read its directory. */
+  directoryReadFailed?: boolean;
+  /** Concise error summary when `directoryReadFailed === true`. */
+  directoryReadError?: string | null;
 }
 
 export interface RunDirectorySyncOptions {
@@ -180,6 +201,8 @@ function synthesizeFallbackPrimarySource(idpConfig: IdpConfig): IdpSourceConfig 
     lastSyncMode: idpConfig.lastSyncMode ?? null,
     lastSyncGroupsDiscovered: idpConfig.lastSyncGroupsDiscovered ?? null,
     lastOffboardSkippedReason: idpConfig.lastOffboardSkippedReason ?? null,
+    lastSyncFailedAt: idpConfig.lastSyncFailedAt ?? null,
+    lastSyncError: idpConfig.lastSyncError ?? null,
     createdAt: idpConfig.updatedAt,
     updatedAt: idpConfig.updatedAt,
   };
@@ -284,6 +307,118 @@ function upsertIdentityInCache(
     nextList.push(saved);
   }
   identitiesByUserId.set(saved.userId, nextList);
+}
+
+function providerSubjectKey(provider: IdpProvider, subject: string): string {
+  return `${provider}\0${subject.trim()}`;
+}
+
+/**
+ * Matches a Google Cloud Identity group resource name (`groups/<id>`), excluding membership
+ * resource names (`groups/<id>/memberships/<membershipId>`) stored as `idpSubject` for real users.
+ */
+function isCloudIdentityGroupResource(raw: string): boolean {
+  const normalized = raw.trim().toLowerCase();
+  return normalized.startsWith('groups/') && !normalized.includes('/memberships/');
+}
+
+function formatGroupList(
+  items: ReadonlyArray<{ groupId: string; groupName: string; suffix?: string }>,
+  maxShow = 5,
+): string {
+  const shown = items.slice(0, maxShow).map((g) => {
+    const id = g.groupId.trim();
+    const name = g.groupName.trim();
+    const base = !name || name === id ? `'${id}'` : `'${name}' (${id})`;
+    return g.suffix ? `${base} ${g.suffix}` : base;
+  });
+  const remaining = items.length - shown.length;
+  return remaining > 0 ? `${shown.join(', ')} and ${remaining} more` : shown.join(', ');
+}
+
+function areGroupListsEqual(a: readonly string[], b: readonly string[]): boolean {
+  const normA = Array.from(new Set(a.map((g) => g.trim()).filter(Boolean))).sort();
+  const normB = Array.from(new Set(b.map((g) => g.trim()).filter(Boolean))).sort();
+  if (normA.length !== normB.length) return false;
+  for (let i = 0; i < normA.length; i += 1) {
+    if (normA[i] !== normB[i]) return false;
+  }
+  return true;
+}
+
+function userBelongsToAnyGroup(
+  user: User,
+  activeSourceIdentities: readonly UserIdentityLink[],
+  groupIdSetLower: ReadonlySet<string>,
+  sourceMappings: readonly IdpGroupMapping[],
+): boolean {
+  if (groupIdSetLower.size === 0) return false;
+  let sawAnyRecordedGroup = false;
+  for (const ui of activeSourceIdentities) {
+    if (ui.lastGroups.length > 0) {
+      sawAnyRecordedGroup = true;
+      for (const g of ui.lastGroups) {
+        if (groupIdSetLower.has(g.trim().toLowerCase())) {
+          return true;
+        }
+      }
+    }
+  }
+  if (!sawAnyRecordedGroup) {
+    return sourceMappings.some(
+      (m) => m.teamId === user.teamId && groupIdSetLower.has(m.idpGroupId.trim().toLowerCase()),
+    );
+  }
+  return false;
+}
+
+function doIdpSecondaryMembershipsMatch(params: {
+  orgId: string;
+  primaryTeamId: string;
+  currentMemberships: readonly UserTeamMembership[];
+  desiredSecondaries: ReadonlyArray<{
+    buId: string;
+    teamId: string;
+    scopeRole?: User['role'] | null;
+    idpMappingId?: string | null;
+  }>;
+}): boolean {
+  const { orgId, primaryTeamId, currentMemberships, desiredSecondaries } = params;
+  const desiredByTeam = new Map<
+    string,
+    { buId: string; teamId: string; scopeRole?: User['role'] | null; idpMappingId?: string | null }
+  >();
+  for (const d of desiredSecondaries) {
+    if (d.teamId && d.teamId !== primaryTeamId) {
+      desiredByTeam.set(d.teamId, d);
+    }
+  }
+  const currentIdpSecondaries = currentMemberships.filter(
+    (m) => m.membershipType === 'secondary' && m.source === 'idp_group',
+  );
+  if (currentIdpSecondaries.length !== desiredByTeam.size) return false;
+  for (const m of currentIdpSecondaries) {
+    const d = desiredByTeam.get(m.teamId);
+    if (!d) return false;
+    if (
+      m.orgId !== orgId ||
+      m.buId !== d.buId ||
+      (m.scopeRole ?? null) !== (d.scopeRole ?? null) ||
+      (m.idpMappingId ?? null) !== (d.idpMappingId ?? null)
+    ) {
+      return false;
+    }
+  }
+  for (const teamId of desiredByTeam.keys()) {
+    if (
+      currentMemberships.some(
+        (m) => m.teamId === teamId && m.membershipType === 'secondary' && m.source !== 'idp_group',
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -904,6 +1039,8 @@ export class IdpAdapter {
       applyCandidateConfigToSourceAndPolicy(baseSource, baseIdpConfig, effectiveCandidateConfig);
     const sourceIdpConfig = {
       ...idpSourceToConfig(effectiveSource, effectivePolicyConfig),
+      lastSyncFailedAt: effectiveSource.lastSyncFailedAt ?? null,
+      lastSyncError: effectiveSource.lastSyncError ?? null,
       clientSecretRef: effectiveSource.clientSecretRef ?? null,
     };
     const activeProvider = effectiveSource.provider;
@@ -948,11 +1085,55 @@ export class IdpAdapter {
     });
 
     const identitiesByUserId = new Map<string, UserIdentityLink[]>();
+    const identityByProviderSubject = new Map<string, UserIdentityLink>();
     for (const ui of allUserIdentities) {
       const list = identitiesByUserId.get(ui.userId) ?? [];
       list.push(ui);
       identitiesByUserId.set(ui.userId, list);
+      if (ui.idpSubject.trim()) {
+        identityByProviderSubject.set(providerSubjectKey(ui.idpProvider, ui.idpSubject), ui);
+      }
     }
+
+    const userById = new Map<string, User>();
+    const userByEmail = new Map<string, User>();
+    const userByProviderSubject = new Map<string, User>();
+    const upsertUserInCache = (u: User): void => {
+      userById.set(u.userId, u);
+      const emailKey = u.email.trim().toLowerCase();
+      if (emailKey) userByEmail.set(emailKey, u);
+      if (u.idpSubject.trim()) {
+        userByProviderSubject.set(providerSubjectKey(u.idpProvider, u.idpSubject), u);
+      }
+    };
+    for (const u of users) {
+      upsertUserInCache(u);
+    }
+
+    const recordIdentityInCache = (saved: UserIdentityLink): void => {
+      upsertIdentityInCache(identitiesByUserId, saved);
+      for (const item of identitiesByUserId.get(saved.userId) ?? []) {
+        if (item.idpSubject.trim()) {
+          identityByProviderSubject.set(providerSubjectKey(item.idpProvider, item.idpSubject), item);
+        }
+      }
+    };
+
+    // Read-only in-memory view over the freshly loaded users & user_identities snapshots so
+    // canonical user resolution executes in 0 DB round-trips per directory member.
+    const cachedResolveRepo = {
+      getUserIdentityByProviderSubject: async (provider: IdpProvider, subject: string) =>
+        identityByProviderSubject.get(providerSubjectKey(provider, subject)) ?? null,
+      getUser: async (userId: string) => userById.get(userId) ?? null,
+      getUserByIdpSubject: async (provider: IdpProvider, subject: string) =>
+        userByProviderSubject.get(providerSubjectKey(provider, subject)) ?? null,
+      getUserByEmail: async (email: string) =>
+        userByEmail.get(email.trim().toLowerCase()) ?? null,
+      getUserByCitizenIdHash: async (hash: string) => repo.getUserByCitizenIdHash(hash),
+      listUserIdentities: async (userId?: string) =>
+        userId ? [...(identitiesByUserId.get(userId) ?? [])] : [...allUserIdentities],
+      listIdpSources: async () => [...effectiveAllSources],
+    } as unknown as ControlPlaneRepository;
 
     const bootstrapAdminEmail = effectiveConfig.bootstrapAdminEmail.trim().toLowerCase();
     const fallbackPolicy = this.getDefaultUserPolicySpec(effectiveConfig);
@@ -1064,12 +1245,54 @@ export class IdpAdapter {
           lastSeenAt: syncedAt,
         });
         if (updated) {
-          upsertIdentityInCache(identitiesByUserId, updated);
+          recordIdentityInCache(updated);
         }
       }
     };
 
+    const directoryReadFailed = liveResult.readFailed === true;
+    const directoryReadError = directoryReadFailed
+      ? (
+          liveResult.readError?.trim() ||
+          liveResult.warning?.trim() ||
+          'Directory could not be read.'
+        ).slice(0, 500)
+      : null;
+    const missingGroups: MissingIdpGroup[] = liveResult.missingGroups ?? [];
+    const missingGroupIdSet = new Set(missingGroups.map((g) => g.groupId.trim().toLowerCase()));
+    const skippedNestedGroups: string[] = liveResult.skippedNestedGroups ?? [];
+    const skippedNestedGroupEmails = new Set(
+      skippedNestedGroups
+        .map((entry) => entry.trim().toLowerCase())
+        .filter((entry) => entry.includes('@')),
+    );
+    const suddenlyEmptyGroups: SuddenlyEmptyIdpGroup[] = [];
+    const extraWarnings: string[] = [];
+    const bulkSyncTimestampUserIds: string[] = [];
+
     if (liveResult.syncMode === 'directory_api_live') {
+      if (skippedNestedGroups.length > 0) {
+        const matchingExistingGroupUsers = users.filter((u) => {
+          const emailLower = u.email.trim().toLowerCase();
+          return (
+            skippedNestedGroupEmails.has(emailLower) ||
+            isCloudIdentityGroupResource(u.idpSubject)
+          );
+        });
+        if (matchingExistingGroupUsers.length > 0) {
+          const sample = matchingExistingGroupUsers
+            .slice(0, 5)
+            .map((u) => u.email)
+            .join(', ');
+          const note =
+            `Skipped ${skippedNestedGroups.length} nested group entry/entries; ` +
+            `${matchingExistingGroupUsers.length} existing user record(s) matching group addresses ` +
+            `(${sample}${matchingExistingGroupUsers.length > 5 ? ', ...' : ''}) were left unchanged for admin review.`;
+          console.warn(`[IdpAdapter] ${note}`);
+          extraWarnings.push(note);
+        }
+      }
+
       const hasDomainFilter =
         roleManagementMode === 'platform_managed' &&
         ((effectiveSource.allowedDomains?.length ?? 0) > 0 ||
@@ -1082,15 +1305,28 @@ export class IdpAdapter {
         : liveResult.members;
 
       const discoveredByEmail = new Map<string, (typeof liveResult.members)[number]>();
+      const disabledMembers: Array<(typeof liveResult.members)[number]> = [];
+      const enabledMembers: Array<(typeof liveResult.members)[number]> = [];
       for (const member of effectiveMembers) {
         discoveredByEmail.set(member.email.toLowerCase(), member);
+        if (member.accountEnabled) {
+          enabledMembers.push(member);
+        } else {
+          disabledMembers.push(member);
+        }
       }
 
-      // 1. Reconcile all members returned by the live IdP directory
-      for (const member of effectiveMembers) {
+      // Resolve all members against the in-memory snapshot (0 DB calls) so we can identify
+      // disabled and absent leavers accurately and offboard them FIRST before syncing active users.
+      const resolvedDisabledMembers: Array<{
+        member: (typeof liveResult.members)[number];
+        emailLower: string;
+        resolution: CanonicalUserResolutionResult;
+      }> = [];
+      for (const member of disabledMembers) {
         const emailLower = member.email.toLowerCase();
         const resolution = await resolveCanonicalUserForSource({
-          repo,
+          repo: cachedResolveRepo,
           source: effectiveSource,
           idpSubject: member.idpSubject,
           email: emailLower,
@@ -1098,109 +1334,555 @@ export class IdpAdapter {
           accountLinkingPolicy,
           sources: effectiveAllSources,
         });
+        resolvedDisabledMembers.push({ member, emailLower, resolution });
+      }
 
-        if (!member.accountEnabled) {
-          const existing = resolution.user;
-          if (existing) {
-            processedUserIds.add(existing.userId);
-            const userIdLinks = identitiesByUserId.get(existing.userId) ?? [];
-            const offboardEval = evaluateCrossSourceOffboarding({
-              user: existing,
-              absentSource: effectiveSource,
-              allUserIdentities: userIdLinks,
-              allSources: effectiveAllSources,
-              crossSourceOffboardPolicy,
-              explicitlyDisabledInIdp: true,
+      const resolvedEnabledMembers: Array<{
+        member: (typeof liveResult.members)[number];
+        emailLower: string;
+        resolution: CanonicalUserResolutionResult;
+        resolvedMappings: ResolvedGroupMappings | null;
+      }> = [];
+      const matchedEnabledUserIds = new Set<string>();
+      for (const member of enabledMembers) {
+        const emailLower = member.email.toLowerCase();
+        const resolution = await resolveCanonicalUserForSource({
+          repo: cachedResolveRepo,
+          source: effectiveSource,
+          idpSubject: member.idpSubject,
+          email: emailLower,
+          emailVerified: true,
+          accountLinkingPolicy,
+          sources: effectiveAllSources,
+        });
+        const resolvedMappings =
+          roleManagementMode === 'platform_managed'
+            ? null
+            : this.resolveMappingForGroups(
+                activeProvider,
+                member.groupIds,
+                sourceMappings,
+                effectiveSource.sourceId,
+              );
+        if (
+          resolution.user &&
+          (roleManagementMode === 'platform_managed' || resolvedMappings?.primary !== null)
+        ) {
+          matchedEnabledUserIds.add(resolution.user.userId);
+        }
+        resolvedEnabledMembers.push({ member, emailLower, resolution, resolvedMappings });
+      }
+
+      // 1. Process disabled accounts and absent leavers FIRST (before touching unchanged active users)
+      // so a timeout or cancellation during a large directory sync can never leave leavers active.
+      for (const { emailLower, resolution } of resolvedDisabledMembers) {
+        const existing = resolution.user;
+        if (!existing) continue;
+        processedUserIds.add(existing.userId);
+        const userIdLinks = identitiesByUserId.get(existing.userId) ?? [];
+        const offboardEval = evaluateCrossSourceOffboarding({
+          user: existing,
+          absentSource: effectiveSource,
+          allUserIdentities: userIdLinks,
+          allSources: effectiveAllSources,
+          crossSourceOffboardPolicy,
+          explicitlyDisabledInIdp: true,
+        });
+
+        if (offboardEval.decision === 'preserve_admin_status') {
+          pushPlannedAction({
+            email: existing.email,
+            action: 'skip_admin_suspended',
+            fromTeam: existing.teamId,
+            toTeam: existing.teamId,
+            fromRole: existing.role,
+            toRole: existing.role,
+            reason: 'admin_suspension_preserved',
+          });
+          if (!dryRun) {
+            await markSourceIdentitiesStatus(existing.userId, 'disabled_in_idp');
+            bulkSyncTimestampUserIds.push(existing.userId);
+          }
+        } else if (offboardEval.decision === 'unlink_secondary_only') {
+          secondaryIdentitiesUnlinked += 1;
+          pushPlannedAction({
+            email: existing.email,
+            action: 'unlink_secondary_identity',
+            fromTeam: existing.teamId,
+            toTeam: existing.teamId,
+            fromRole: existing.role,
+            toRole: existing.role,
+            reason: offboardEval.reason,
+          });
+          if (!dryRun) {
+            await markSourceIdentitiesStatus(existing.userId, 'disabled_in_idp');
+            const needsPromote = Boolean(
+              offboardEval.promotedAuthoritativeSourceId &&
+                offboardEval.promotedAuthoritativeSourceId !== existing.authoritativeSourceId,
+            );
+            if (offboardEval.promotedAuthoritativeIdentityId) {
+              const promotedId = await repo.updateUserIdentityStatus(
+                offboardEval.promotedAuthoritativeIdentityId,
+                { isAuthoritative: true },
+              );
+              if (promotedId) recordIdentityInCache(promotedId);
+            }
+            if (needsPromote && offboardEval.promotedAuthoritativeSourceId) {
+              const updated = await repo.updateUser(existing.userId, {
+                authoritativeSourceId: offboardEval.promotedAuthoritativeSourceId,
+                lastIdpSyncAt: syncedAt,
+              });
+              if (updated) upsertUserInCache(updated);
+            } else {
+              bulkSyncTimestampUserIds.push(existing.userId);
+            }
+          }
+        } else if (
+          existing.status !== 'offboarded' &&
+          emailLower !== bootstrapAdminEmail &&
+          sourceIdpConfig.autoOffboardEnabled &&
+          canSafelyOffboardUser(existing.userId)
+        ) {
+          // Defer committing disabled-user offboards until the combined circuit-breaker check below
+          // so a misconfigured directory attribute cannot mass-offboard the entire org.
+          pendingDisabledOffboards.push({
+            user: existing,
+            plannedReason: 'idp_account_disabled',
+            revokeReason: 'idp_sync_account_disabled',
+            identityStatus: 'disabled_in_idp',
+          });
+        } else if (!dryRun) {
+          await markSourceIdentitiesStatus(existing.userId, 'disabled_in_idp');
+          bulkSyncTimestampUserIds.push(existing.userId);
+          if (existing.status === 'offboarded' && sourceIdpConfig.autoOffboardEnabled) {
+            keysRevoked += await this.revokeUserVirtualKeys(
+              repo,
+              litellmClient,
+              existing.userId,
+              existing.email,
+              'idp_sync_account_disabled',
+              syncedAt,
+            );
+            await this.revokeUserDevicesAndRedis(
+              repo,
+              budgetEngine,
+              existing,
+              'idp_sync_account_disabled',
+              syncedAt,
+            );
+          }
+        }
+      }
+
+      // Safety gates:
+      // - Directory-reported disabled users ALWAYS proceed to the combined circuit-breaker check
+      //   even if another mapped group failed, returned 404, or truncated.
+      // - Absent-user offboarding pauses on transient group/directory API error, truncation,
+      //   empty directory, or previously-populated mapped group(s) suddenly returning 0 members.
+      // - When a mapped group returns HTTP 404 (not found or deleted), absent-user offboarding
+      //   is skipped ONLY for members of that missing group (unless `forceOffboard === true`),
+      //   and the missing group is named clearly in the warning / offboardSkippedReason / Inbox.
+      // - Combined circuit breaker (disabled + absent) pauses when >25% (>=5 active), >50 users
+      //   in a single run (`MAX_AUTO_OFFBOARD_PER_RUN`), or 100% wipeout (>=2 active).
+      const shouldEvaluateAbsentOffboarding =
+        sourceIdpConfig.autoOffboardEnabled &&
+        !isStandaloneIdpProvider(activeProvider) &&
+        (roleManagementMode === 'platform_managed' ? true : liveResult.groupsDiscovered > 0);
+
+      const activeSourceUsers = users.filter((u) => {
+        if (u.status !== 'active') return false;
+        const userIds = identitiesByUserId.get(u.userId) ?? [];
+        if (userIds.length > 0) {
+          return userIds.some(
+            (ui) =>
+              ui.status === 'active' &&
+              ui.idpProvider === activeProvider &&
+              (ui.sourceId === effectiveSource.sourceId ||
+                (ui.sourceId === null && isSoleOrPrimaryForProvider)),
+          );
+        }
+        if (isStandaloneIdpProvider(u.idpProvider)) return false;
+        return u.idpProvider === activeProvider && isSoleOrPrimaryForProvider;
+      });
+
+      const previousMemberCountByGroupLower = new Map<string, number>();
+      if (roleManagementMode !== 'platform_managed' && liveResult.groupMemberCounts) {
+        for (const u of activeSourceUsers) {
+          const seenGroupsForUser = new Set<string>();
+          for (const ui of findMatchingSourceIdentities(u.userId)) {
+            for (const g of ui.lastGroups) {
+              const key = g.trim().toLowerCase();
+              if (key) seenGroupsForUser.add(key);
+            }
+          }
+          for (const key of seenGroupsForUser) {
+            previousMemberCountByGroupLower.set(
+              key,
+              (previousMemberCountByGroupLower.get(key) ?? 0) + 1,
+            );
+          }
+        }
+
+        const checkedEmptyGroupIds = new Set<string>();
+        for (const mapping of sourceMappings) {
+          const key = mapping.idpGroupId.trim().toLowerCase();
+          if (!key || checkedEmptyGroupIds.has(key) || missingGroupIdSet.has(key)) continue;
+          checkedEmptyGroupIds.add(key);
+          if (!Object.prototype.hasOwnProperty.call(liveResult.groupMemberCounts, mapping.idpGroupId)) {
+            continue;
+          }
+          const currentCount = liveResult.groupMemberCounts[mapping.idpGroupId] ?? 0;
+          const previousMemberCount = previousMemberCountByGroupLower.get(key) ?? 0;
+          if (previousMemberCount >= 2 && currentCount === 0) {
+            suddenlyEmptyGroups.push({
+              groupId: mapping.idpGroupId,
+              groupName: mapping.idpGroupName?.trim() || mapping.idpGroupId,
+              previousMemberCount,
             });
+          }
+        }
+      }
 
-            if (offboardEval.decision === 'preserve_admin_status') {
-              pushPlannedAction({
-                email: existing.email,
-                action: 'skip_admin_suspended',
-                fromTeam: existing.teamId,
-                toTeam: existing.teamId,
-                fromRole: existing.role,
-                toRole: existing.role,
-                reason: 'admin_suspension_preserved',
+      const toUnlinkOnly: Array<{
+        user: User;
+        promotedAuthoritativeSourceId: string | null;
+        promotedAuthoritativeIdentityId: string | null;
+        reason: string;
+      }> = [];
+      const combinedOffboards: Array<{
+        user: User;
+        plannedReason: string;
+        revokeReason: string;
+        identityStatus: 'disabled_in_idp' | 'unlinked';
+      }> = [...pendingDisabledOffboards];
+      const offboardCandidateIds = new Set(combinedOffboards.map((c) => c.user.userId));
+
+      const hasTransientGroupFailure =
+        !liveResult.allMappedGroupsSucceeded || (liveResult.failedGroupsCount ?? 0) > 0;
+      const missingGroupLabel =
+        missingGroups.length > 0 ? formatGroupList(missingGroups) : '';
+      const absentSkipReasons: string[] = [];
+
+      if (shouldEvaluateAbsentOffboarding) {
+        if (hasTransientGroupFailure) {
+          absentSkipReasons.push(
+            roleManagementMode === 'platform_managed'
+              ? 'Auto-offboarding of missing users paused because the directory API returned an API error during sync.'
+              : 'Auto-offboarding of users missing from mapped groups paused because one or more mapped groups returned an API error during sync.',
+          );
+          if (missingGroups.length > 0 && !forceOffboard) {
+            absentSkipReasons.push(
+              `Mapped group(s) returned HTTP 404 (not found or deleted): ${missingGroupLabel}.`,
+            );
+          }
+        } else if (liveResult.truncated) {
+          absentSkipReasons.push(
+            roleManagementMode === 'platform_managed'
+              ? 'Auto-offboarding of missing users paused because directory pagination hit the safety cap (truncated result).'
+              : 'Auto-offboarding of users missing from mapped groups paused because group membership pagination hit the safety cap (truncated result).',
+          );
+        } else if (
+          effectiveMembers.length === 0 &&
+          activeSourceUsers.length > 0 &&
+          !forceOffboard
+        ) {
+          absentSkipReasons.push(
+            `Safety empty-directory guard paused auto-offboarding: ${roleManagementMode === 'platform_managed' ? 'directory' : 'mapped groups'} returned 0 users ` +
+              `while ${activeSourceUsers.length} active synced user(s) exist. Verify directory API permissions or pass forceOffboard=true.`,
+          );
+        } else {
+          const rawAbsentUsers = activeSourceUsers.filter((user) => {
+            if (processedUserIds.has(user.userId)) return false;
+            if (matchedEnabledUserIds.has(user.userId)) return false;
+            const emailLower = user.email.toLowerCase();
+            if (emailLower === bootstrapAdminEmail) return false;
+            if (discoveredByEmail.has(emailLower)) return false;
+            if (skippedNestedGroupEmails.has(emailLower)) return false;
+            if (isCloudIdentityGroupResource(user.idpSubject)) return false;
+            return true;
+          });
+
+          const suddenlyEmptyGroupIdSet = new Set(
+            suddenlyEmptyGroups.map((g) => g.groupId.trim().toLowerCase()),
+          );
+          const emptiedGroupAffectsAbsent =
+            suddenlyEmptyGroups.length > 0 &&
+            !forceOffboard &&
+            rawAbsentUsers.some((user) =>
+              userBelongsToAnyGroup(
+                user,
+                findMatchingSourceIdentities(user.userId),
+                suddenlyEmptyGroupIdSet,
+                sourceMappings,
+              ),
+            );
+
+          if (emptiedGroupAffectsAbsent) {
+            const emptyLabel = formatGroupList(
+              suddenlyEmptyGroups.map((g) => ({
+                groupId: g.groupId,
+                groupName: g.groupName,
+                suffix: `(previously ${g.previousMemberCount})`,
+              })),
+            );
+            absentSkipReasons.push(
+              `Safety guard paused auto-offboarding: mapped group(s) suddenly returned 0 members: ${emptyLabel}. ` +
+                `Review the directory or pass forceOffboard=true.`,
+            );
+          } else {
+            let skippedDueToMissingGroupsCount = 0;
+            const absentUsers =
+              missingGroupIdSet.size > 0 && !forceOffboard
+                ? rawAbsentUsers.filter((user) => {
+                    const inMissingGroup = userBelongsToAnyGroup(
+                      user,
+                      findMatchingSourceIdentities(user.userId),
+                      missingGroupIdSet,
+                      sourceMappings,
+                    );
+                    if (inMissingGroup) {
+                      skippedDueToMissingGroupsCount += 1;
+                      return false;
+                    }
+                    return true;
+                  })
+                : rawAbsentUsers;
+
+            if (missingGroups.length > 0 && !forceOffboard) {
+              absentSkipReasons.push(
+                skippedDueToMissingGroupsCount > 0
+                  ? `Auto-offboarding paused for ${skippedDueToMissingGroupsCount} user(s) because mapped group(s) returned HTTP 404 (not found or deleted): ${missingGroupLabel}.`
+                  : `Mapped group(s) returned HTTP 404 (not found or deleted) and were skipped: ${missingGroupLabel}.`,
+              );
+            }
+
+            const plannedAbsentReason =
+              roleManagementMode === 'platform_managed'
+                ? 'removed_from_idp_directory'
+                : 'removed_from_mapped_groups';
+            const revokeAbsentReason =
+              roleManagementMode === 'platform_managed'
+                ? 'idp_user_removed_from_directory'
+                : 'idp_sync_removed_from_mapped_groups';
+
+            for (const user of absentUsers) {
+              const evalRes = evaluateCrossSourceOffboarding({
+                user,
+                absentSource: effectiveSource,
+                allUserIdentities: identitiesByUserId.get(user.userId) ?? [],
+                allSources: effectiveAllSources,
+                crossSourceOffboardPolicy,
+                explicitlyDisabledInIdp: false,
               });
-              if (!dryRun) {
-                await markSourceIdentitiesStatus(existing.userId, 'disabled_in_idp');
-                await repo.updateUser(existing.userId, { lastIdpSyncAt: syncedAt });
+              if (evalRes.decision === 'preserve_admin_status') {
+                continue;
               }
-            } else if (offboardEval.decision === 'unlink_secondary_only') {
-              secondaryIdentitiesUnlinked += 1;
-              pushPlannedAction({
-                email: existing.email,
-                action: 'unlink_secondary_identity',
-                fromTeam: existing.teamId,
-                toTeam: existing.teamId,
-                fromRole: existing.role,
-                toRole: existing.role,
-                reason: offboardEval.reason,
-              });
-              if (!dryRun) {
-                await markSourceIdentitiesStatus(existing.userId, 'disabled_in_idp');
-                const promotePatch =
-                  offboardEval.promotedAuthoritativeSourceId &&
-                  offboardEval.promotedAuthoritativeSourceId !== existing.authoritativeSourceId
-                    ? { authoritativeSourceId: offboardEval.promotedAuthoritativeSourceId }
-                    : {};
-                if (offboardEval.promotedAuthoritativeIdentityId) {
-                  const promotedId = await repo.updateUserIdentityStatus(
-                    offboardEval.promotedAuthoritativeIdentityId,
-                    { isAuthoritative: true },
-                  );
-                  if (promotedId) upsertIdentityInCache(identitiesByUserId, promotedId);
-                }
-                await repo.updateUser(existing.userId, {
-                  ...promotePatch,
-                  lastIdpSyncAt: syncedAt,
+              if (evalRes.decision === 'unlink_secondary_only') {
+                toUnlinkOnly.push({
+                  user,
+                  promotedAuthoritativeSourceId: evalRes.promotedAuthoritativeSourceId,
+                  promotedAuthoritativeIdentityId: evalRes.promotedAuthoritativeIdentityId,
+                  reason: evalRes.reason,
                 });
-              }
-            } else if (
-              existing.status !== 'offboarded' &&
-              emailLower !== bootstrapAdminEmail &&
-              sourceIdpConfig.autoOffboardEnabled &&
-              canSafelyOffboardUser(existing.userId)
-            ) {
-              // Defer committing disabled-user offboards until Step 2 circuit-breaker check
-              // so a misconfigured directory attribute cannot mass-offboard the entire org.
-              pendingDisabledOffboards.push({
-                user: existing,
-                plannedReason: 'idp_account_disabled',
-                revokeReason: 'idp_sync_account_disabled',
-                identityStatus: 'disabled_in_idp',
-              });
-            } else if (!dryRun) {
-              await markSourceIdentitiesStatus(existing.userId, 'disabled_in_idp');
-              await repo.updateUser(existing.userId, { lastIdpSyncAt: syncedAt });
-              if (existing.status === 'offboarded' && sourceIdpConfig.autoOffboardEnabled) {
-                keysRevoked += await this.revokeUserVirtualKeys(
-                  repo,
-                  litellmClient,
-                  existing.userId,
-                  existing.email,
-                  'idp_sync_account_disabled',
-                  syncedAt,
-                );
-                await this.revokeUserDevicesAndRedis(
-                  repo,
-                  budgetEngine,
-                  existing,
-                  'idp_sync_account_disabled',
-                  syncedAt,
-                );
+              } else if (
+                canSafelyOffboardUser(user.userId) &&
+                !offboardCandidateIds.has(user.userId)
+              ) {
+                offboardCandidateIds.add(user.userId);
+                combinedOffboards.push({
+                  user,
+                  plannedReason: plannedAbsentReason,
+                  revokeReason: revokeAbsentReason,
+                  identityStatus: 'unlinked',
+                });
               }
             }
           }
-          continue;
         }
+      } else if (sourceIdpConfig.autoOffboardEnabled && missingGroups.length > 0 && !forceOffboard) {
+        absentSkipReasons.push(
+          `Mapped group(s) returned HTTP 404 (not found or deleted) and were skipped: ${missingGroupLabel}.`,
+        );
+      }
+
+      if (combinedOffboards.length > 0 || toUnlinkOnly.length > 0) {
+        const offboardRatio =
+          activeSourceUsers.length > 0
+            ? combinedOffboards.length / activeSourceUsers.length
+            : 0;
+        const tripsRatioBreaker = activeSourceUsers.length >= 5 && offboardRatio > 0.25;
+        const tripsCountCapBreaker = combinedOffboards.length > MAX_AUTO_OFFBOARD_PER_RUN;
+        const tripsFullWipeoutBreaker =
+          activeSourceUsers.length >= 2 && combinedOffboards.length >= activeSourceUsers.length;
+
+        if (!forceOffboard && (tripsRatioBreaker || tripsCountCapBreaker || tripsFullWipeoutBreaker)) {
+          if (tripsFullWipeoutBreaker && !tripsRatioBreaker) {
+            absentSkipReasons.push(
+              `Safety circuit breaker paused auto-offboarding: all ${combinedOffboards.length} of ` +
+                `${activeSourceUsers.length} active users (100%) would be offboarded at once. ` +
+                `Inspect directory configuration or pass forceOffboard=true.`,
+            );
+          } else if (tripsRatioBreaker) {
+            absentSkipReasons.push(
+              `Safety circuit breaker paused auto-offboarding: ${combinedOffboards.length} of ` +
+                `${activeSourceUsers.length} active users (${Math.round(offboardRatio * 100)}%) would be offboarded ` +
+                `from ${roleManagementMode === 'platform_managed' ? 'the directory' : 'mapped groups'} ` +
+                `(>25% threshold${tripsCountCapBreaker ? ` and >${MAX_AUTO_OFFBOARD_PER_RUN}-user safety cap` : ''}). ` +
+                `Inspect directory configuration or pass forceOffboard=true.`,
+            );
+          } else {
+            absentSkipReasons.push(
+              `Safety circuit breaker paused auto-offboarding: ${combinedOffboards.length} of ` +
+                `${activeSourceUsers.length} active users would be offboarded in one run ` +
+                `(exceeds the ${MAX_AUTO_OFFBOARD_PER_RUN}-user safety cap). ` +
+                `Inspect directory configuration or pass forceOffboard=true.`,
+            );
+          }
+        } else {
+          for (const item of toUnlinkOnly) {
+            const { user } = item;
+            secondaryIdentitiesUnlinked += 1;
+            pushPlannedAction({
+              email: user.email,
+              action: 'unlink_secondary_identity',
+              fromTeam: user.teamId,
+              toTeam: user.teamId,
+              fromRole: user.role,
+              toRole: user.role,
+              reason: item.reason,
+            });
+            if (!dryRun) {
+              await markSourceIdentitiesStatus(user.userId, 'unlinked');
+              const needsPromote = Boolean(
+                item.promotedAuthoritativeSourceId &&
+                  item.promotedAuthoritativeSourceId !== user.authoritativeSourceId,
+              );
+              if (item.promotedAuthoritativeIdentityId) {
+                const promotedId = await repo.updateUserIdentityStatus(
+                  item.promotedAuthoritativeIdentityId,
+                  { isAuthoritative: true },
+                );
+                if (promotedId) recordIdentityInCache(promotedId);
+              }
+              if (needsPromote && item.promotedAuthoritativeSourceId) {
+                const updated = await repo.updateUser(user.userId, {
+                  authoritativeSourceId: item.promotedAuthoritativeSourceId,
+                  lastIdpSyncAt: syncedAt,
+                });
+                if (updated) upsertUserInCache(updated);
+              } else {
+                bulkSyncTimestampUserIds.push(user.userId);
+              }
+            }
+            processedUserIds.add(user.userId);
+          }
+
+          for (const item of combinedOffboards) {
+            const { user } = item;
+            if (!canSafelyOffboardUser(user.userId)) continue;
+            plannedOffboards += 1;
+            plannedUpdates += 1;
+            pushPlannedAction({
+              email: user.email,
+              action: 'offboard',
+              fromTeam: user.teamId,
+              toTeam: null,
+              fromRole: user.role,
+              toRole: null,
+              reason: item.plannedReason,
+            });
+            if (!dryRun) {
+              const lifecycle = await offboardUserLifecycle({
+                repo,
+                budgetEngine,
+                litellmClient,
+                user,
+                targetStatus: 'offboarded',
+                statusSource: 'idp',
+                reason: item.revokeReason,
+                nowIso: syncedAt,
+                extraUserPatch: { lastIdpSyncAt: syncedAt },
+              });
+              await markSourceIdentitiesStatus(user.userId, item.identityStatus);
+              activeOrgAdminIds.delete(user.userId);
+              upsertUserInCache({ ...user, status: 'offboarded', statusSource: 'idp' });
+              keysRevoked += lifecycle.revokedKeysCount;
+              await this.recordSystemAuditEvent(repo, {
+                action: 'user.idp_offboarded',
+                targetType: 'user',
+                targetId: user.userId,
+                summary: `Auto-offboarded '${user.email}' (${item.revokeReason} in '${effectiveSource.name}'; revoked ${lifecycle.revokedKeysCount} key(s), ${lifecycle.revokedDevicesCount} device(s), ${lifecycle.revokedAdminTokensCount} PAT(s), canceled ${lifecycle.canceledTopupRequestsCount} pending top-up(s))`,
+                before: {
+                  status: user.status,
+                  statusSource: user.statusSource ?? 'idp',
+                },
+                after: {
+                  email: user.email,
+                  reason: item.revokeReason,
+                  offboardedAt: lifecycle.offboardedAt,
+                  sourceId: effectiveSource.sourceId,
+                  sourceName: effectiveSource.name,
+                  keysRevoked: lifecycle.revokedKeysCount,
+                  devicesRevoked: lifecycle.revokedDevicesCount,
+                  revokedAdminTokensCount: lifecycle.revokedAdminTokensCount,
+                  canceledTopupRequestsCount: lifecycle.canceledTopupRequestsCount,
+                },
+              });
+              usersOffboarded += 1;
+              usersUpdated += 1;
+            }
+            processedUserIds.add(user.userId);
+          }
+        }
+      }
+
+      if (absentSkipReasons.length > 0) {
+        offboardSkippedReason = absentSkipReasons.join(' ');
+      }
+
+      // 2. Bulk-load existing user budget policies and secondary memberships once, then reconcile
+      // active directory members, skipping redundant DB writes whenever nothing changed.
+      const userPolicyById = new Map<string, BudgetPolicy>();
+      const existingMembershipsByUser = new Map<string, UserTeamMembership[]>();
+      if (!dryRun && resolvedEnabledMembers.length > 0 && users.length > 0) {
+        const allUserIds = users.map((u) => u.userId);
+        const [policies, membershipsMap] = await Promise.all([
+          repo.listBudgetPoliciesByScopeIds('user', allUserIds),
+          roleManagementMode !== 'platform_managed'
+            ? repo.listMembershipsForUsers(allUserIds)
+            : Promise.resolve(new Map<string, UserTeamMembership[]>()),
+        ]);
+        for (const p of policies) {
+          userPolicyById.set(p.scopeId, p);
+        }
+        for (const [uid, list] of membershipsMap.entries()) {
+          existingMembershipsByUser.set(uid, list);
+        }
+      }
+
+      let anyUserCreatedInPhaseB = false;
+      for (const entry of resolvedEnabledMembers) {
+        const { member, emailLower, resolvedMappings } = entry;
+        const resolution =
+          anyUserCreatedInPhaseB &&
+          (entry.resolution.outcome === 'create_new' || entry.resolution.outcome === 'conflict')
+            ? await resolveCanonicalUserForSource({
+                repo: cachedResolveRepo,
+                source: effectiveSource,
+                idpSubject: member.idpSubject,
+                email: emailLower,
+                emailVerified: true,
+                accountLinkingPolicy,
+                sources: effectiveAllSources,
+              })
+            : entry.resolution;
 
         if (roleManagementMode === 'platform_managed') {
           if (resolution.outcome === 'conflict') {
             conflictsFlagged += 1;
             const conflictDetail =
               `Source "${effectiveSource.name}" could not link "${emailLower}" (${resolution.reason})`;
+            const truncatedDetail = conflictDetail.slice(0, 500);
             pushPlannedAction({
               email: emailLower,
               action: 'conflict_flagged',
@@ -1211,11 +1893,21 @@ export class IdpAdapter {
               reason: resolution.reason,
             });
             if (!dryRun && resolution.existingUser) {
-              await repo.updateUser(resolution.existingUser.userId, {
-                identityConflict: true,
-                identityConflictDetail: conflictDetail.slice(0, 500),
-                lastIdpSyncAt: syncedAt,
-              });
+              const latestExisting =
+                userById.get(resolution.existingUser.userId) ?? resolution.existingUser;
+              if (
+                !latestExisting.identityConflict ||
+                (latestExisting.identityConflictDetail ?? null) !== truncatedDetail
+              ) {
+                const updated = await repo.updateUser(latestExisting.userId, {
+                  identityConflict: true,
+                  identityConflictDetail: truncatedDetail,
+                  lastIdpSyncAt: syncedAt,
+                });
+                if (updated) upsertUserInCache(updated);
+              } else {
+                bulkSyncTimestampUserIds.push(latestExisting.userId);
+              }
             }
             continue;
           }
@@ -1251,6 +1943,8 @@ export class IdpAdapter {
                 identityConflictDetail: null,
                 lastIdpSyncAt: syncedAt,
               });
+              upsertUserInCache(created);
+              anyUserCreatedInPhaseB = true;
               const savedIdentity = await repo.upsertUserIdentity({
                 userId: created.userId,
                 sourceId: effectiveSource.sourceId,
@@ -1263,7 +1957,7 @@ export class IdpAdapter {
                 lastGroups: member.groupIds,
                 lastSeenAt: syncedAt,
               });
-              upsertIdentityInCache(identitiesByUserId, savedIdentity);
+              recordIdentityInCache(savedIdentity);
               const inherited = await resolveInheritedAllowanceForScope(repo, {
                 orgId: created.orgId,
                 buId: created.buId,
@@ -1281,6 +1975,7 @@ export class IdpAdapter {
                 downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
                 updatedBy: 'idp-directory-sync',
               });
+              userPolicyById.set(created.userId, policy);
               if (budgetEngine) {
                 await budgetEngine.syncPolicyToRedis(policy);
                 await budgetEngine.syncUserIdentityToRedis(created);
@@ -1293,7 +1988,10 @@ export class IdpAdapter {
 
           // Existing canonical user in platform_managed mode:
           // NEVER overwrite existing.role, existing.buId, or existing.teamId!
-          const existing = resolution.user!;
+          const existing = userById.get(resolution.user!.userId) ?? resolution.user!;
+          const existingSubjectIdentity =
+            identityByProviderSubject.get(providerSubjectKey(activeProvider, member.idpSubject)) ??
+            null;
           const isNewIdentityLink =
             resolution.outcome === 'linked_by_email' ||
             !resolution.identity ||
@@ -1396,48 +2094,80 @@ export class IdpAdapter {
             const migratingFromLocal =
               isStandaloneIdpProvider(existing.idpProvider) &&
               isExternalIdpProvider(activeProvider);
-            const updated =
-              (await repo.updateUser(existing.userId, {
-                displayName: nextDisplayName,
-                status: nextStatus,
-                ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
-                ...(migratingFromLocal
-                  ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
-                  : {}),
-                authoritativeSourceId: migratingFromLocal
-                  ? effectiveSource.sourceId
-                  : nextAuthoritativeSourceId,
-                lastIdpSyncAt: syncedAt,
-              })) ?? {
-                ...existing,
-                displayName: nextDisplayName,
-                status: nextStatus,
-                ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
-                ...(migratingFromLocal
-                  ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
-                  : {}),
-                authoritativeSourceId: migratingFromLocal
-                  ? effectiveSource.sourceId
-                  : nextAuthoritativeSourceId,
-              };
-            const savedIdentity = await repo.upsertUserIdentity({
-              userId: existing.userId,
-              sourceId: effectiveSource.sourceId,
-              idpProvider: activeProvider,
-              idpSubject: member.idpSubject,
-              externalEmail: emailLower,
-              emailVerified: true,
-              isAuthoritative: migratingFromLocal || incomingIsAuthoritative,
-              status: 'active',
-              lastGroups: member.groupIds,
-              lastSeenAt: syncedAt,
-            });
-            upsertIdentityInCache(identitiesByUserId, savedIdentity);
+            const effectiveNextAuthSourceId = migratingFromLocal
+              ? effectiveSource.sourceId
+              : nextAuthoritativeSourceId;
+            const userRowNeedsUpdate =
+              hasFieldChange ||
+              migratingFromLocal ||
+              (nextStatusSource ?? existing.statusSource) !== existing.statusSource ||
+              (effectiveNextAuthSourceId ?? null) !== (existing.authoritativeSourceId ?? null);
+
+            let updated = existing;
+            if (userRowNeedsUpdate) {
+              updated =
+                (await repo.updateUser(existing.userId, {
+                  displayName: nextDisplayName,
+                  status: nextStatus,
+                  ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+                  ...(migratingFromLocal
+                    ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
+                    : {}),
+                  authoritativeSourceId: effectiveNextAuthSourceId,
+                  lastIdpSyncAt: syncedAt,
+                })) ?? {
+                  ...existing,
+                  displayName: nextDisplayName,
+                  status: nextStatus,
+                  ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+                  ...(migratingFromLocal
+                    ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
+                    : {}),
+                  authoritativeSourceId: effectiveNextAuthSourceId,
+                };
+              upsertUserInCache(updated);
+            } else {
+              bulkSyncTimestampUserIds.push(existing.userId);
+            }
+
+            const desiredIsAuthoritative = migratingFromLocal || incomingIsAuthoritative;
+            const hasDuplicateAuthoritative =
+              desiredIsAuthoritative &&
+              existingSubjectIdentity !== null &&
+              (identitiesByUserId.get(existing.userId) ?? []).some(
+                (id) => id.identityId !== existingSubjectIdentity.identityId && id.isAuthoritative,
+              );
+            const identityRowNeedsUpsert =
+              !existingSubjectIdentity ||
+              existingSubjectIdentity.userId !== existing.userId ||
+              (existingSubjectIdentity.sourceId ?? null) !== effectiveSource.sourceId ||
+              existingSubjectIdentity.externalEmail.trim().toLowerCase() !== emailLower ||
+              existingSubjectIdentity.emailVerified !== true ||
+              existingSubjectIdentity.isAuthoritative !== desiredIsAuthoritative ||
+              existingSubjectIdentity.status !== 'active' ||
+              hasDuplicateAuthoritative ||
+              !areGroupListsEqual(existingSubjectIdentity.lastGroups, member.groupIds);
+
+            if (identityRowNeedsUpsert) {
+              const savedIdentity = await repo.upsertUserIdentity({
+                userId: existing.userId,
+                sourceId: effectiveSource.sourceId,
+                idpProvider: activeProvider,
+                idpSubject: member.idpSubject,
+                externalEmail: emailLower,
+                emailVerified: true,
+                isAuthoritative: desiredIsAuthoritative,
+                status: 'active',
+                lastGroups: member.groupIds,
+                lastSeenAt: syncedAt,
+              });
+              recordIdentityInCache(savedIdentity);
+            }
 
             if (existing.role === 'org_admin' && nextStatus === 'active') {
               activeOrgAdminIds.add(existing.userId);
             }
-            if (!(await repo.getBudgetPolicy('user', existing.userId))) {
+            if (!userPolicyById.has(existing.userId)) {
               const inherited = await resolveInheritedAllowanceForScope(repo, {
                 orgId: updated.orgId,
                 buId: updated.buId,
@@ -1455,6 +2185,7 @@ export class IdpAdapter {
                 downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
                 updatedBy: 'idp-directory-sync',
               });
+              userPolicyById.set(existing.userId, policy);
               if (budgetEngine) {
                 await budgetEngine.syncPolicyToRedis(policy);
               }
@@ -1490,20 +2221,22 @@ export class IdpAdapter {
           continue;
         }
 
-        const resolvedMappings = this.resolveMappingForGroups(
-          activeProvider,
-          member.groupIds,
-          sourceMappings,
-          effectiveSource.sourceId,
-        );
-        const bestMapping = resolvedMappings.primary;
+        const effectiveResolvedMappings =
+          resolvedMappings ??
+          this.resolveMappingForGroups(
+            activeProvider,
+            member.groupIds,
+            sourceMappings,
+            effectiveSource.sourceId,
+          );
+        const bestMapping = effectiveResolvedMappings.primary;
         if (!bestMapping) {
           continue;
         }
-        const secondaryMappings = resolvedMappings.secondaries;
+        const secondaryMappings = effectiveResolvedMappings.secondaries;
         const secondaryTeamIds = secondaryMappings.map((m) => m.teamId);
         const matchedRuleCount = 1 + secondaryMappings.length;
-        const hasAmbiguousTie = resolvedMappings.hasAmbiguousTie;
+        const hasAmbiguousTie = effectiveResolvedMappings.hasAmbiguousTie;
         if (secondaryMappings.length > 0) {
           multiGroupMatches += 1;
         }
@@ -1519,7 +2252,14 @@ export class IdpAdapter {
               }
             : {};
 
-        const targetTeam = teamById.get(bestMapping.teamId) ?? (await repo.getTeam(bestMapping.teamId));
+        let targetTeam = teamById.get(bestMapping.teamId);
+        if (!targetTeam) {
+          const fetchedTeam = await repo.getTeam(bestMapping.teamId);
+          if (fetchedTeam) {
+            teamById.set(fetchedTeam.teamId, fetchedTeam);
+            targetTeam = fetchedTeam;
+          }
+        }
         if (!targetTeam) {
           continue;
         }
@@ -1529,6 +2269,7 @@ export class IdpAdapter {
           const conflictDetail =
             `Source "${effectiveSource.name}" could not link "${emailLower}" ` +
             `(${resolution.reason}; proposed ${bestMapping.assignedRole}/${targetTeam.teamId})`;
+          const truncatedDetail = conflictDetail.slice(0, 500);
           pushPlannedAction({
             email: emailLower,
             action: 'conflict_flagged',
@@ -1540,11 +2281,21 @@ export class IdpAdapter {
             ...multiGroupActionFields,
           });
           if (!dryRun && resolution.existingUser) {
-            await repo.updateUser(resolution.existingUser.userId, {
-              identityConflict: true,
-              identityConflictDetail: conflictDetail.slice(0, 500),
-              lastIdpSyncAt: syncedAt,
-            });
+            const latestExisting =
+              userById.get(resolution.existingUser.userId) ?? resolution.existingUser;
+            if (
+              !latestExisting.identityConflict ||
+              (latestExisting.identityConflictDetail ?? null) !== truncatedDetail
+            ) {
+              const updated = await repo.updateUser(latestExisting.userId, {
+                identityConflict: true,
+                identityConflictDetail: truncatedDetail,
+                lastIdpSyncAt: syncedAt,
+              });
+              if (updated) upsertUserInCache(updated);
+            } else {
+              bulkSyncTimestampUserIds.push(latestExisting.userId);
+            }
           }
           continue;
         }
@@ -1578,6 +2329,8 @@ export class IdpAdapter {
               identityConflictDetail: null,
               lastIdpSyncAt: syncedAt,
             });
+            upsertUserInCache(created);
+            anyUserCreatedInPhaseB = true;
             if (secondaryMappings.length > 0) {
               await repo.syncIdpGroupSecondaryMemberships(
                 created.userId,
@@ -1596,6 +2349,10 @@ export class IdpAdapter {
                   })
                   .filter((x): x is NonNullable<typeof x> => x !== null),
               );
+              existingMembershipsByUser.set(
+                created.userId,
+                await repo.listUserMemberships(created.userId),
+              );
             }
             const savedIdentity = await repo.upsertUserIdentity({
               userId: created.userId,
@@ -1609,7 +2366,7 @@ export class IdpAdapter {
               lastGroups: member.groupIds,
               lastSeenAt: syncedAt,
             });
-            upsertIdentityInCache(identitiesByUserId, savedIdentity);
+            recordIdentityInCache(savedIdentity);
             if (created.role === 'org_admin') {
               activeOrgAdminIds.add(created.userId);
             }
@@ -1630,6 +2387,7 @@ export class IdpAdapter {
               downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
               updatedBy: 'idp-directory-sync',
             });
+            userPolicyById.set(created.userId, policy);
             if (budgetEngine) {
               await budgetEngine.syncPolicyToRedis(policy);
               await budgetEngine.syncUserIdentityToRedis(created);
@@ -1641,7 +2399,10 @@ export class IdpAdapter {
         }
 
         // Existing canonical user (`found_by_identity` or `linked_by_email`)
-        const existing = resolution.user!;
+        const existing = userById.get(resolution.user!.userId) ?? resolution.user!;
+        const existingSubjectIdentity =
+          identityByProviderSubject.get(providerSubjectKey(activeProvider, member.idpSubject)) ??
+          null;
         const isNewIdentityLink =
           resolution.outcome === 'linked_by_email' ||
           !resolution.identity ||
@@ -1714,6 +2475,7 @@ export class IdpAdapter {
           : membershipRes.clearConflict
             ? null
             : (existing.identityConflictDetail ?? null);
+        const truncatedConflictDetail = nextConflictDetail ? nextConflictDetail.slice(0, 500) : null;
 
         const hasFieldChange =
           nextDisplayName !== existing.displayName ||
@@ -1723,7 +2485,7 @@ export class IdpAdapter {
           nextStatus !== existing.status;
         const conflictStateChanged =
           nextConflict !== Boolean(existing.identityConflict) ||
-          nextConflictDetail !== (existing.identityConflictDetail ?? null);
+          truncatedConflictDetail !== (existing.identityConflictDetail ?? null);
 
         if (isNewIdentityLink) {
           identitiesLinked += 1;
@@ -1788,68 +2550,118 @@ export class IdpAdapter {
           const migratingFromLocal =
             isStandaloneIdpProvider(existing.idpProvider) &&
             isExternalIdpProvider(activeProvider);
-          const updatedUser =
-            (await repo.updateUser(existing.userId, {
-              displayName: nextDisplayName,
-              buId: nextBuId,
-              teamId: nextTeamId,
-              role: nextRole,
-              status: nextStatus,
-              ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
-              ...(migratingFromLocal
-                ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
-                : {}),
-              authoritativeSourceId: migratingFromLocal
-                ? effectiveSource.sourceId
-                : membershipRes.nextAuthoritativeSourceId,
-              identityConflict: nextConflict,
-              identityConflictDetail: nextConflictDetail ? nextConflictDetail.slice(0, 500) : null,
-              lastIdpSyncAt: syncedAt,
-            })) ?? {
-              ...existing,
-              displayName: nextDisplayName,
-              buId: nextBuId,
-              teamId: nextTeamId,
-              role: nextRole,
-              status: nextStatus,
-              ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
-              ...(migratingFromLocal
-                ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
-                : {}),
-            };
-          const savedIdentity = await repo.upsertUserIdentity({
-            userId: existing.userId,
-            sourceId: effectiveSource.sourceId,
-            idpProvider: activeProvider,
-            idpSubject: member.idpSubject,
-            externalEmail: emailLower,
-            emailVerified: true,
-            isAuthoritative: migratingFromLocal || membershipRes.incomingIsAuthoritative,
-            status: 'active',
-            lastGroups: member.groupIds,
-            lastSeenAt: syncedAt,
-          });
-          upsertIdentityInCache(identitiesByUserId, savedIdentity);
+          const effectiveNextAuthSourceId = migratingFromLocal
+            ? effectiveSource.sourceId
+            : membershipRes.nextAuthoritativeSourceId;
+          const userRowNeedsUpdate =
+            hasFieldChange ||
+            conflictStateChanged ||
+            migratingFromLocal ||
+            (nextStatusSource ?? existing.statusSource) !== existing.statusSource ||
+            (effectiveNextAuthSourceId ?? null) !== (existing.authoritativeSourceId ?? null);
 
-          // Sync deterministic IdP secondary team memberships (preserving manual secondaries)
-          if (membershipRes.incomingIsAuthoritative) {
-            await repo.syncIdpGroupSecondaryMemberships(
-              existing.userId,
-              updatedUser.orgId,
-              secondaryMappings
-                .map((sm) => {
-                  const st = teamById.get(sm.teamId);
-                  return st
-                    ? {
-                        buId: st.buId,
-                        teamId: st.teamId,
-                        scopeRole: sm.assignedRole,
-                        idpMappingId: sm.mappingId,
-                      }
-                    : null;
-                })
-                .filter((x): x is NonNullable<typeof x> => x !== null),
+          let updatedUser = existing;
+          if (userRowNeedsUpdate) {
+            updatedUser =
+              (await repo.updateUser(existing.userId, {
+                displayName: nextDisplayName,
+                buId: nextBuId,
+                teamId: nextTeamId,
+                role: nextRole,
+                status: nextStatus,
+                ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+                ...(migratingFromLocal
+                  ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
+                  : {}),
+                authoritativeSourceId: effectiveNextAuthSourceId,
+                identityConflict: nextConflict,
+                identityConflictDetail: truncatedConflictDetail,
+                lastIdpSyncAt: syncedAt,
+              })) ?? {
+                ...existing,
+                displayName: nextDisplayName,
+                buId: nextBuId,
+                teamId: nextTeamId,
+                role: nextRole,
+                status: nextStatus,
+                ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+                ...(migratingFromLocal
+                  ? { idpProvider: activeProvider, idpSubject: member.idpSubject }
+                  : {}),
+              };
+            upsertUserInCache(updatedUser);
+          } else {
+            bulkSyncTimestampUserIds.push(existing.userId);
+          }
+
+          const desiredIsAuthoritative = migratingFromLocal || membershipRes.incomingIsAuthoritative;
+          const hasDuplicateAuthoritative =
+            desiredIsAuthoritative &&
+            existingSubjectIdentity !== null &&
+            (identitiesByUserId.get(existing.userId) ?? []).some(
+              (id) => id.identityId !== existingSubjectIdentity.identityId && id.isAuthoritative,
             );
+          const identityRowNeedsUpsert =
+            !existingSubjectIdentity ||
+            existingSubjectIdentity.userId !== existing.userId ||
+            (existingSubjectIdentity.sourceId ?? null) !== effectiveSource.sourceId ||
+            existingSubjectIdentity.externalEmail.trim().toLowerCase() !== emailLower ||
+            existingSubjectIdentity.emailVerified !== true ||
+            existingSubjectIdentity.isAuthoritative !== desiredIsAuthoritative ||
+            existingSubjectIdentity.status !== 'active' ||
+            hasDuplicateAuthoritative ||
+            !areGroupListsEqual(existingSubjectIdentity.lastGroups, member.groupIds);
+
+          if (identityRowNeedsUpsert) {
+            const savedIdentity = await repo.upsertUserIdentity({
+              userId: existing.userId,
+              sourceId: effectiveSource.sourceId,
+              idpProvider: activeProvider,
+              idpSubject: member.idpSubject,
+              externalEmail: emailLower,
+              emailVerified: true,
+              isAuthoritative: desiredIsAuthoritative,
+              status: 'active',
+              lastGroups: member.groupIds,
+              lastSeenAt: syncedAt,
+            });
+            recordIdentityInCache(savedIdentity);
+          }
+
+          // Sync deterministic IdP secondary team memberships only when the desired set changed
+          if (membershipRes.incomingIsAuthoritative) {
+            const desiredSecondaries = secondaryMappings
+              .map((sm) => {
+                const st = teamById.get(sm.teamId);
+                return st
+                  ? {
+                      buId: st.buId,
+                      teamId: st.teamId,
+                      scopeRole: sm.assignedRole,
+                      idpMappingId: sm.mappingId,
+                    }
+                  : null;
+              })
+              .filter((x): x is NonNullable<typeof x> => x !== null);
+            const currentMems = existingMembershipsByUser.get(existing.userId) ?? [];
+            if (
+              !doIdpSecondaryMembershipsMatch({
+                orgId: updatedUser.orgId,
+                primaryTeamId: updatedUser.teamId,
+                currentMemberships: currentMems,
+                desiredSecondaries,
+              })
+            ) {
+              await repo.syncIdpGroupSecondaryMemberships(
+                existing.userId,
+                updatedUser.orgId,
+                desiredSecondaries,
+              );
+              existingMembershipsByUser.set(
+                existing.userId,
+                await repo.listUserMemberships(existing.userId),
+              );
+            }
           }
 
           if (nextRole === 'org_admin' && nextStatus === 'active') {
@@ -1857,7 +2669,7 @@ export class IdpAdapter {
           } else if (existing.role === 'org_admin' && nextRole !== 'org_admin') {
             activeOrgAdminIds.delete(existing.userId);
           }
-          const existingUserPolicy = await repo.getBudgetPolicy('user', existing.userId);
+          const existingUserPolicy = userPolicyById.get(existing.userId) ?? null;
           const teamChanged = nextTeamId !== existing.teamId || nextBuId !== existing.buId;
           if (
             !existingUserPolicy ||
@@ -1884,6 +2696,7 @@ export class IdpAdapter {
                 : {}),
               updatedBy: 'idp-directory-sync',
             });
+            userPolicyById.set(existing.userId, policy);
             if (budgetEngine) {
               await budgetEngine.syncPolicyToRedis(policy);
             }
@@ -1917,239 +2730,9 @@ export class IdpAdapter {
         }
         processedUserIds.add(existing.userId);
       }
-
-      // 2. Auto-offboard / unlink active users managed by THIS source who are disabled or absent from the live directory.
-      // Safety gates: NEVER auto-offboard when any group/directory API call failed, pagination truncated,
-      // directory/mapped-groups returned empty while active synced users exist, >25% of active users
-      // (disabled + absent combined) would be offboarded (>=5 users), or 100% wipeout on >=2 active users.
-      const shouldEvaluateAbsentOffboarding =
-        sourceIdpConfig.autoOffboardEnabled &&
-        !isStandaloneIdpProvider(activeProvider) &&
-        (roleManagementMode === 'platform_managed'
-          ? true
-          : liveResult.groupsDiscovered > 0);
-
-      const activeSourceUsers = users.filter((u) => {
-        if (u.status !== 'active') return false;
-        const userIds = identitiesByUserId.get(u.userId) ?? [];
-        if (userIds.length > 0) {
-          return userIds.some(
-            (ui) =>
-              ui.status === 'active' &&
-              ui.idpProvider === activeProvider &&
-              (ui.sourceId === effectiveSource.sourceId ||
-                (ui.sourceId === null && isSoleOrPrimaryForProvider)),
-          );
-        }
-        if (isStandaloneIdpProvider(u.idpProvider)) return false;
-        return u.idpProvider === activeProvider && isSoleOrPrimaryForProvider;
-      });
-
-      const toUnlinkOnly: Array<{
-        user: User;
-        promotedAuthoritativeSourceId: string | null;
-        promotedAuthoritativeIdentityId: string | null;
-        reason: string;
-      }> = [];
-      const combinedOffboards: Array<{
-        user: User;
-        plannedReason: string;
-        revokeReason: string;
-        identityStatus: 'disabled_in_idp' | 'unlinked';
-      }> = [...pendingDisabledOffboards];
-      const offboardCandidateIds = new Set(combinedOffboards.map((c) => c.user.userId));
-
-      let blockAllOffboardsReason: string | null = null;
-      if (shouldEvaluateAbsentOffboarding) {
-        if (!liveResult.allMappedGroupsSucceeded) {
-          blockAllOffboardsReason =
-            roleManagementMode === 'platform_managed'
-              ? 'Auto-offboarding skipped because the IdP directory API returned an API error during sync.'
-              : 'Auto-offboarding skipped because one or more mapped IdP groups returned an API error during sync.';
-        } else if (liveResult.truncated) {
-          blockAllOffboardsReason =
-            roleManagementMode === 'platform_managed'
-              ? 'Auto-offboarding skipped because IdP directory pagination hit the safety cap (truncated result).'
-              : 'Auto-offboarding skipped because IdP group membership pagination hit the safety cap (truncated result).';
-        } else if (
-          effectiveMembers.length === 0 &&
-          activeSourceUsers.length > 0 &&
-          !forceOffboard
-        ) {
-          blockAllOffboardsReason =
-            `Safety empty-directory guard paused auto-offboarding: ${roleManagementMode === 'platform_managed' ? 'IdP directory' : 'mapped IdP groups'} returned 0 users ` +
-            `while ${activeSourceUsers.length} active synced user(s) exist. Verify directory API permissions or pass forceOffboard=true.`;
-        } else {
-          const absentUsers = activeSourceUsers.filter((user) => {
-            if (processedUserIds.has(user.userId)) return false;
-            const emailLower = user.email.toLowerCase();
-            if (emailLower === bootstrapAdminEmail) return false;
-            if (discoveredByEmail.has(emailLower)) return false;
-            return true;
-          });
-
-          const plannedAbsentReason =
-            roleManagementMode === 'platform_managed'
-              ? 'removed_from_idp_directory'
-              : 'removed_from_mapped_groups';
-          const revokeAbsentReason =
-            roleManagementMode === 'platform_managed'
-              ? 'idp_user_removed_from_directory'
-              : 'idp_sync_removed_from_mapped_groups';
-
-          for (const user of absentUsers) {
-            const evalRes = evaluateCrossSourceOffboarding({
-              user,
-              absentSource: effectiveSource,
-              allUserIdentities: identitiesByUserId.get(user.userId) ?? [],
-              allSources: effectiveAllSources,
-              crossSourceOffboardPolicy,
-              explicitlyDisabledInIdp: false,
-            });
-            if (evalRes.decision === 'preserve_admin_status') {
-              continue;
-            }
-            if (evalRes.decision === 'unlink_secondary_only') {
-              toUnlinkOnly.push({
-                user,
-                promotedAuthoritativeSourceId: evalRes.promotedAuthoritativeSourceId,
-                promotedAuthoritativeIdentityId: evalRes.promotedAuthoritativeIdentityId,
-                reason: evalRes.reason,
-              });
-            } else if (
-              canSafelyOffboardUser(user.userId) &&
-              !offboardCandidateIds.has(user.userId)
-            ) {
-              offboardCandidateIds.add(user.userId);
-              combinedOffboards.push({
-                user,
-                plannedReason: plannedAbsentReason,
-                revokeReason: revokeAbsentReason,
-                identityStatus: 'unlinked',
-              });
-            }
-          }
-        }
-      }
-
-      if (blockAllOffboardsReason) {
-        offboardSkippedReason = blockAllOffboardsReason;
-      } else if (combinedOffboards.length > 0 || toUnlinkOnly.length > 0) {
-        const offboardRatio =
-          activeSourceUsers.length > 0
-            ? combinedOffboards.length / activeSourceUsers.length
-            : 0;
-        const tripsRatioBreaker =
-          activeSourceUsers.length >= 5 && offboardRatio > 0.25;
-        const tripsFullWipeoutBreaker =
-          activeSourceUsers.length >= 2 && combinedOffboards.length >= activeSourceUsers.length;
-
-        if (!forceOffboard && (tripsRatioBreaker || tripsFullWipeoutBreaker)) {
-          offboardSkippedReason =
-            tripsFullWipeoutBreaker && !tripsRatioBreaker
-              ? `Safety circuit breaker paused auto-offboarding: all ${combinedOffboards.length} of ` +
-                `${activeSourceUsers.length} active IdP users (100%) would be offboarded at once. ` +
-                `Inspect directory configuration or pass forceOffboard=true.`
-              : `Safety circuit breaker paused auto-offboarding: ${combinedOffboards.length} of ` +
-                `${activeSourceUsers.length} active IdP users (${Math.round(offboardRatio * 100)}%) would be offboarded ` +
-                `from ${roleManagementMode === 'platform_managed' ? 'the IdP directory' : 'mapped groups'} (>25% threshold). ` +
-                `Inspect directory configuration or pass forceOffboard=true.`;
-        } else {
-          for (const item of toUnlinkOnly) {
-            const { user } = item;
-            secondaryIdentitiesUnlinked += 1;
-            pushPlannedAction({
-              email: user.email,
-              action: 'unlink_secondary_identity',
-              fromTeam: user.teamId,
-              toTeam: user.teamId,
-              fromRole: user.role,
-              toRole: user.role,
-              reason: item.reason,
-            });
-            if (!dryRun) {
-              await markSourceIdentitiesStatus(user.userId, 'unlinked');
-              const promotePatch =
-                item.promotedAuthoritativeSourceId &&
-                item.promotedAuthoritativeSourceId !== user.authoritativeSourceId
-                  ? { authoritativeSourceId: item.promotedAuthoritativeSourceId }
-                  : {};
-              if (item.promotedAuthoritativeIdentityId) {
-                const promotedId = await repo.updateUserIdentityStatus(
-                  item.promotedAuthoritativeIdentityId,
-                  { isAuthoritative: true },
-                );
-                if (promotedId) upsertIdentityInCache(identitiesByUserId, promotedId);
-              }
-              await repo.updateUser(user.userId, {
-                ...promotePatch,
-                lastIdpSyncAt: syncedAt,
-              });
-            }
-            processedUserIds.add(user.userId);
-          }
-
-          for (const item of combinedOffboards) {
-            const { user } = item;
-            if (!canSafelyOffboardUser(user.userId)) continue;
-            plannedOffboards += 1;
-            plannedUpdates += 1;
-            pushPlannedAction({
-              email: user.email,
-              action: 'offboard',
-              fromTeam: user.teamId,
-              toTeam: null,
-              fromRole: user.role,
-              toRole: null,
-              reason: item.plannedReason,
-            });
-            if (!dryRun) {
-              const lifecycle = await offboardUserLifecycle({
-                repo,
-                budgetEngine,
-                litellmClient,
-                user,
-                targetStatus: 'offboarded',
-                statusSource: 'idp',
-                reason: item.revokeReason,
-                nowIso: syncedAt,
-                extraUserPatch: { lastIdpSyncAt: syncedAt },
-              });
-              await markSourceIdentitiesStatus(user.userId, item.identityStatus);
-              activeOrgAdminIds.delete(user.userId);
-              keysRevoked += lifecycle.revokedKeysCount;
-              await this.recordSystemAuditEvent(repo, {
-                action: 'user.idp_offboarded',
-                targetType: 'user',
-                targetId: user.userId,
-                summary: `Auto-offboarded '${user.email}' (${item.revokeReason} in '${effectiveSource.name}'; revoked ${lifecycle.revokedKeysCount} key(s), ${lifecycle.revokedDevicesCount} device(s), ${lifecycle.revokedAdminTokensCount} PAT(s), canceled ${lifecycle.canceledTopupRequestsCount} pending top-up(s))`,
-                before: {
-                  status: user.status,
-                  statusSource: user.statusSource ?? 'idp',
-                },
-                after: {
-                  email: user.email,
-                  reason: item.revokeReason,
-                  offboardedAt: lifecycle.offboardedAt,
-                  sourceId: effectiveSource.sourceId,
-                  sourceName: effectiveSource.name,
-                  keysRevoked: lifecycle.revokedKeysCount,
-                  devicesRevoked: lifecycle.revokedDevicesCount,
-                  revokedAdminTokensCount: lifecycle.revokedAdminTokensCount,
-                  canceledTopupRequestsCount: lifecycle.canceledTopupRequestsCount,
-                },
-              });
-              usersOffboarded += 1;
-              usersUpdated += 1;
-            }
-            processedUserIds.add(user.userId);
-          }
-        }
-      }
     }
 
     // 3. Local revocation & alignment enforcement for all remaining users
-    const bulkSyncTimestampUserIds: string[] = [];
     for (const user of users) {
       if (processedUserIds.has(user.userId)) continue;
 
@@ -2201,8 +2784,9 @@ export class IdpAdapter {
           });
           usersUpdated += 1;
         }
-      } else if (!dryRun) {
-        // No-op sync: queue for bulk SQL timestamp refresh without inflating usersUpdated counter (ACC-05)
+      } else if (!dryRun && !directoryReadFailed) {
+        // No-op sync: queue for bulk SQL timestamp refresh without inflating usersUpdated counter (ACC-05).
+        // Skip refreshing active users' last_idp_sync_at when the directory could not be read.
         bulkSyncTimestampUserIds.push(user.userId);
       }
     }
@@ -2212,28 +2796,60 @@ export class IdpAdapter {
     }
 
     if (!dryRun) {
-      if (hasPersistedSource) {
-        await repo.updateIdpSource(effectiveSource.sourceId, {
-          lastSyncAt: syncedAt,
-          lastSyncMode: liveResult.syncMode,
-          lastSyncGroupsDiscovered: liveResult.groupsDiscovered,
-          lastOffboardSkippedReason: offboardSkippedReason,
-        });
-      }
-      if (effectiveSource.isPrimary || !hasPersistedSource) {
-        await repo.updateIdpConfigSyncDiagnostics({
-          lastSyncMode: liveResult.syncMode,
-          lastSyncGroupsDiscovered: liveResult.groupsDiscovered,
-          lastOffboardSkippedReason: offboardSkippedReason,
-          lastSyncAt: syncedAt,
-        });
+      if (directoryReadFailed) {
+        const nextFailedAt =
+          baseSource.lastSyncFailedAt ??
+          (baseSource.isPrimary ? baseIdpConfig.lastSyncFailedAt : null) ??
+          syncedAt;
+        if (hasPersistedSource) {
+          await repo.updateIdpSource(effectiveSource.sourceId, {
+            // Preserve lastSyncAt so UI & alerts reflect the last successful sync
+            lastSyncMode: liveResult.syncMode,
+            lastSyncGroupsDiscovered: baseSource.lastSyncGroupsDiscovered,
+            lastOffboardSkippedReason: baseSource.lastOffboardSkippedReason,
+            lastSyncFailedAt: nextFailedAt,
+            lastSyncError: directoryReadError,
+          });
+        }
+        if (effectiveSource.isPrimary || !hasPersistedSource) {
+          await repo.updateIdpConfigSyncDiagnostics({
+            lastSyncMode: liveResult.syncMode,
+            lastSyncGroupsDiscovered:
+              baseSource.lastSyncGroupsDiscovered ?? baseIdpConfig.lastSyncGroupsDiscovered ?? null,
+            lastOffboardSkippedReason:
+              baseSource.lastOffboardSkippedReason ?? baseIdpConfig.lastOffboardSkippedReason ?? null,
+            lastSyncFailedAt: nextFailedAt,
+            lastSyncError: directoryReadError,
+          });
+        }
+      } else {
+        if (hasPersistedSource) {
+          await repo.updateIdpSource(effectiveSource.sourceId, {
+            lastSyncAt: syncedAt,
+            lastSyncMode: liveResult.syncMode,
+            lastSyncGroupsDiscovered: liveResult.groupsDiscovered,
+            lastOffboardSkippedReason: offboardSkippedReason,
+            lastSyncFailedAt: null,
+            lastSyncError: null,
+          });
+        }
+        if (effectiveSource.isPrimary || !hasPersistedSource) {
+          await repo.updateIdpConfigSyncDiagnostics({
+            lastSyncMode: liveResult.syncMode,
+            lastSyncGroupsDiscovered: liveResult.groupsDiscovered,
+            lastOffboardSkippedReason: offboardSkippedReason,
+            lastSyncAt: syncedAt,
+            lastSyncFailedAt: null,
+            lastSyncError: null,
+          });
+        }
       }
       if (budgetEngine && !skipFinalRedisSync) {
         await budgetEngine.syncAllUserIdentitiesToRedis();
       }
     }
 
-    const warningParts = [liveResult.warning, offboardSkippedReason].filter(
+    const warningParts = [liveResult.warning, ...extraWarnings, offboardSkippedReason].filter(
       (w): w is string => Boolean(w && w.trim().length > 0),
     );
     const warning = warningParts.length > 0 ? warningParts.join(' ') : null;
@@ -2283,6 +2899,11 @@ export class IdpAdapter {
       multiGroupMatches,
       priorityTieWarnings,
       plannedActions,
+      ...(missingGroups.length > 0 ? { missingGroups } : {}),
+      ...(suddenlyEmptyGroups.length > 0 ? { suddenlyEmptyGroups } : {}),
+      ...(skippedNestedGroups.length > 0 ? { skippedNestedGroups } : {}),
+      directoryReadFailed,
+      directoryReadError,
     };
 
     return { result, perSourceResult };
@@ -2438,6 +3059,10 @@ export class IdpAdapter {
     const warnings: string[] = [];
     const actionRequiredList: string[] = [];
     const offboardSkippedReasons: string[] = [];
+    const allMissingGroups: MissingIdpGroup[] = [];
+    const allSuddenlyEmptyGroups: SuddenlyEmptyIdpGroup[] = [];
+    const allSkippedNestedGroups = new Set<string>();
+    const directoryReadErrors: string[] = [];
 
     let groupsDiscovered = 0;
     let usersCreated = 0;
@@ -2505,6 +3130,22 @@ export class IdpAdapter {
       if (result.offboardSkippedReason) {
         offboardSkippedReasons.push(`[${source.name}] ${result.offboardSkippedReason}`);
       }
+      if (result.missingGroups?.length) {
+        allMissingGroups.push(...result.missingGroups);
+      }
+      if (result.suddenlyEmptyGroups?.length) {
+        allSuddenlyEmptyGroups.push(...result.suddenlyEmptyGroups);
+      }
+      if (result.skippedNestedGroups?.length) {
+        for (const entry of result.skippedNestedGroups) {
+          allSkippedNestedGroups.add(entry);
+        }
+      }
+      if (result.directoryReadFailed) {
+        directoryReadErrors.push(
+          `[${source.name}] ${result.directoryReadError || result.warning || 'Directory could not be read.'}`,
+        );
+      }
       for (const action of result.plannedActions) {
         if (combinedPlannedActions.length < MAX_PLANNED_ACTIONS) {
           combinedPlannedActions.push(action);
@@ -2555,6 +3196,14 @@ export class IdpAdapter {
       priorityTieWarnings,
       perSourceResults,
       plannedActions: combinedPlannedActions,
+      ...(allMissingGroups.length > 0 ? { missingGroups: allMissingGroups } : {}),
+      ...(allSuddenlyEmptyGroups.length > 0 ? { suddenlyEmptyGroups: allSuddenlyEmptyGroups } : {}),
+      ...(allSkippedNestedGroups.size > 0
+        ? { skippedNestedGroups: Array.from(allSkippedNestedGroups) }
+        : {}),
+      directoryReadFailed: directoryReadErrors.length > 0,
+      directoryReadError:
+        directoryReadErrors.length > 0 ? directoryReadErrors.join(' ') : null,
     };
   }
 }

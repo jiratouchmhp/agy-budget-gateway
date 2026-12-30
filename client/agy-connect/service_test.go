@@ -34,6 +34,7 @@ func saveAndRestoreServiceSeams(t *testing.T) {
 	origLookPath := serviceLookPath
 	origStat := serviceStat
 	origGetUID := serviceGetUID
+	origGetenv := serviceGetenv
 	t.Cleanup(func() {
 		systemMacOSLaunchAgentPath = origMacPath
 		systemLinuxSystemdUnitPath = origLinuxPath
@@ -41,6 +42,7 @@ func saveAndRestoreServiceSeams(t *testing.T) {
 		serviceLookPath = origLookPath
 		serviceStat = origStat
 		serviceGetUID = origGetUID
+		serviceGetenv = origGetenv
 	})
 }
 

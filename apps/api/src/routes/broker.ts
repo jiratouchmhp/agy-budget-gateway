@@ -22,17 +22,24 @@ import {
   resolveModelAlias,
   resolveModelEffortLevels,
   type BrokerAllowedModelEntry,
+  type IdpConfig,
+  type IdpSourceConfig,
   type ModelCatalogEntry,
   type ModelRouteSyncStatus,
   type OpsSettings,
   type PaginatedDevicesResponse,
+  type PortalTelemetryHealth,
   type SelfBootstrapResponse,
   type ServiceAccount,
   type Team,
   type User,
 } from '@agy/shared';
 import type { EnrolledDeviceRecord } from '../db/repository.js';
-import { resolveEffectiveExtensionPublisherId } from '../config.js';
+import {
+  isExternalIdpProvider,
+  resolveEffectiveExtensionPublisherId,
+} from '../config.js';
+import { EMPTY_PORTAL_TELEMETRY_HEALTH } from '../services/bigqueryTelemetry.js';
 import {
   BROKER_TOKEN_AUDIENCE,
   BROKER_TOKEN_ISSUER,
@@ -48,11 +55,17 @@ import {
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
+import {
+  MAX_UNSYNCED_DEVICE_AGE_DAYS,
+  providerSupportsAutoOffboarding,
+} from '../services/idpAutoSyncScheduler.js';
 import { readCallerBearer } from '../services/googleOidc.js';
 import type { FetchImpl } from '../services/litellmClient.js';
-import { buildBrokerPersonalUsage } from '../services/personalUsageService.js';
 import {
-  extractClientIp,
+  buildBrokerPersonalUsage,
+  getUtcDayStartDaysAgoIso,
+} from '../services/personalUsageService.js';
+import {
   getAppRateLimiter,
   sendRateLimitedReply,
 } from '../services/rateLimiter.js';
@@ -66,6 +79,8 @@ import {
   recordAdminAudit,
   resolveAllowlistedServiceAccountUser,
   resolvePublicEndpoints,
+  resolveTrustedClientIp,
+  resolveVerifiedOidcBearerUser,
   setAuthenticatedUser,
   type AppServices,
 } from './context.js';
@@ -78,7 +93,6 @@ import {
 const DEVICE_ENROLLMENT_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_APPROVAL_USER_CODE_ATTEMPTS = 5;
 const SELF_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const REFRESH_TOKEN_GRACE_WINDOW_MS = 60 * 1000; // 60s same-device DPoP retry grace (EUX-04)
 const WIF_OIDC_FETCH_TIMEOUT_MS = 8_000;
 const WIF_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -408,12 +422,10 @@ async function signWorkloadBrokerToken(params: {
   return `${BROKER_TOKEN_PREFIX}${compactJwt}`;
 }
 
-function deriveRequestIpPrefix(req: FastifyRequest): string | null {
-  const rawFwd = req.headers['x-forwarded-for'];
-  const firstFwd = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd)?.split(',')[0]?.trim();
-  const rawIp = (firstFwd || req.ip || '').trim();
-  if (!rawIp) return null;
-  const ip = rawIp.startsWith('::ffff:') ? rawIp.slice(7) : rawIp;
+function formatIpPrefix(rawIp: string): string | null {
+  const trimmed = rawIp.trim();
+  if (!trimmed || trimmed === 'unknown') return null;
+  const ip = trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/.exec(ip);
   if (v4) {
     return `${v4[1]}.${v4[2]}.${v4[3]}.0/24`;
@@ -425,6 +437,15 @@ function deriveRequestIpPrefix(req: FastifyRequest): string | null {
     }
   }
   return ip.slice(0, 48);
+}
+
+async function deriveRequestIpPrefix(
+  req: FastifyRequest,
+  services: AppServices,
+  knownClientIp?: string,
+): Promise<string | null> {
+  const rawIp = knownClientIp ?? (await resolveTrustedClientIp(req, services));
+  return formatIpPrefix(rawIp);
 }
 
 /**
@@ -589,41 +610,11 @@ async function resolveRequestAuthenticatedUser(
 
   const bearer = extractBearerToken(req);
   if (bearer && !bearer.startsWith('agy_bt_')) {
-    try {
-      const [idpConfig, idpSources] = await Promise.all([
-        services.repo.getIdpConfig(),
-        services.repo.listIdpSources(),
-      ]);
-      const claims = await services.idpAdapter.verifyOidcToken(
-        bearer,
-        idpConfig,
-        undefined,
-        idpSources,
-      );
-      const sa = resolveAllowlistedServiceAccountUser(services, {
-        email: claims.email,
-        subject: claims.subject,
-        provider: claims.provider,
-        displayName: claims.displayName,
-      });
-      if (sa) return sa;
-      const identityLink = await services.repo.getUserIdentityByProviderSubject(
-        claims.provider,
-        claims.subject,
-      );
-      if (identityLink && identityLink.status === 'active') {
-        const linked = await services.repo.getUser(identityLink.userId);
-        if (linked) return linked;
-      }
-      const bySub = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
-      if (bySub) return bySub;
-      if (claims.email) {
-        const byEmail = await services.repo.getUserByEmail(claims.email);
-        if (byEmail) return byEmail;
-      }
-    } catch {
-      return null;
+    const resolved = await resolveVerifiedOidcBearerUser(bearer, services);
+    if (resolved.user) {
+      return resolved.user;
     }
+    return null;
   }
 
   const iap = getIapIdentity(req);
@@ -736,6 +727,36 @@ async function validateActiveUserAndCohort(
   return { user, team };
 }
 
+async function isExternalUserWithoutAutoOffboarding(
+  services: AppServices,
+  user: Pick<User, 'idpProvider' | 'authoritativeSourceId'>,
+  preloaded?: { idpConfig: IdpConfig; idpSources: IdpSourceConfig[] },
+): Promise<boolean> {
+  let idpConfig: IdpConfig;
+  let idpSources: IdpSourceConfig[];
+  if (preloaded) {
+    idpConfig = preloaded.idpConfig;
+    idpSources = preloaded.idpSources;
+  } else {
+    [idpConfig, idpSources] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
+  }
+  const hasExternalProvider =
+    isExternalIdpProvider(user.idpProvider) ||
+    Boolean(
+      user.authoritativeSourceId &&
+        idpSources.some(
+          (s) => s.sourceId === user.authoritativeSourceId && isExternalIdpProvider(s.provider),
+        ),
+    );
+  if (!hasExternalProvider) {
+    return false;
+  }
+  return !providerSupportsAutoOffboarding(idpConfig, idpSources, user);
+}
+
 async function enrollDeviceAndMintTokens(params: {
   req: FastifyRequest;
   services: AppServices;
@@ -754,7 +775,12 @@ async function enrollDeviceAndMintTokens(params: {
   const refreshToken = `rt_${generateOpaqueToken(36)}`;
   const refreshTokenHash = services.brokerCrypto.hashOpaqueToken(refreshToken);
   const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 14));
-  const refreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
+  const effectiveRefreshTtlDays =
+    refreshTtlDays > MAX_UNSYNCED_DEVICE_AGE_DAYS &&
+    (await isExternalUserWithoutAutoOffboarding(services, user))
+      ? MAX_UNSYNCED_DEVICE_AGE_DAYS
+      : refreshTtlDays;
+  const refreshExpiresAt = new Date(Date.now() + effectiveRefreshTtlDays * 86_400_000).toISOString();
 
   // Serialize maxDevicesPerUser check + oldest-device eviction + createEnrolledDevice atomically
   const { device, evictedDeviceIds } = await withAutoApproveTargetLock(
@@ -900,10 +926,10 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
 
   // 2. Start PKCE + DPoP Device Enrollment (public, per-IP rate-limited)
   app.post('/api/v1/broker/device/start', async (req, reply) => {
+    const clientIp = await resolveTrustedClientIp(req, services);
     const rateLimiter = getAppRateLimiter(app);
     if (rateLimiter) {
-      const clientIp = extractClientIp(req, services.config.trustedProxyHops);
-      const rl = await rateLimiter.consume(`broker-device-start-ip:${clientIp}`, 15, 60);
+      const rl = await rateLimiter.consume(`broker-device-start-ip:${clientIp}`, 300, 60);
       if (!rl.allowed) {
         return sendRateLimitedReply(
           reply,
@@ -932,7 +958,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     const expiresAt = new Date(Date.now() + DEVICE_ENROLLMENT_TTL_MS).toISOString();
-    const requestIpPrefix = deriveRequestIpPrefix(req);
+    const requestIpPrefix = await deriveRequestIpPrefix(req, services, clientIp);
     let enrollment = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const userCode = generateUserCode();
@@ -974,18 +1000,18 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     };
   });
 
-  // 3. Poll Device Enrollment Status (public, per-IP rate-limited)
+  // 3. Poll Device Enrollment Status (public, per-enrollment rate limit + high per-IP backstop)
   app.get<{ Querystring: { enrollmentId?: string } }>(
     '/api/v1/broker/device/poll',
     async (req, reply) => {
       const rateLimiter = getAppRateLimiter(app);
       if (rateLimiter) {
-        const clientIp = extractClientIp(req, services.config.trustedProxyHops);
-        const rl = await rateLimiter.consume(`broker-device-poll-ip:${clientIp}`, 60, 60);
-        if (!rl.allowed) {
+        const clientIp = await resolveTrustedClientIp(req, services);
+        const ipRl = await rateLimiter.consume(`broker-device-poll-ip:${clientIp}`, 3000, 60);
+        if (!ipRl.allowed) {
           return sendRateLimitedReply(
             reply,
-            rl,
+            ipRl,
             'Too many device enrollment poll requests from this IP address. Please retry later.',
           );
         }
@@ -997,6 +1023,21 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           error: 'enrollmentId query parameter is required',
           code: 'MISSING_ENROLLMENT_ID',
         });
+      }
+
+      if (rateLimiter) {
+        const enrollmentRl = await rateLimiter.consume(
+          `broker-device-poll-enrollment:${enrollmentId.slice(0, 128)}`,
+          60,
+          60,
+        );
+        if (!enrollmentRl.allowed) {
+          return sendRateLimitedReply(
+            reply,
+            enrollmentRl,
+            'Too many device enrollment poll requests for this sign-in request. Please retry later.',
+          );
+        }
       }
 
       const enrollment = await services.repo.getBrokerEnrollment(enrollmentId);
@@ -1062,7 +1103,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       }
 
       const requestIpPrefix = enrollment.requestIpPrefix ?? null;
-      const approverIpPrefix = deriveRequestIpPrefix(req);
+      const approverIpPrefix = await deriveRequestIpPrefix(req, services);
       const ipPrefixMismatch = Boolean(
         requestIpPrefix && approverIpPrefix && requestIpPrefix !== approverIpPrefix,
       );
@@ -1084,12 +1125,12 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
 
   // 4. Approve Device Enrollment from Authenticated Browser Session / OIDC / IAP (NEVER unauthenticated)
   // ACC-03 / SEC-04: Strictly requires matching userCode from workstation terminal,
-  // per-IP + per-user rate limits (10 req / 60s), and 5-attempt brute-force lockout!
+  // per-user rate limit (10 req / 60s), office-safe per-IP limit (300 req / 60s), and 5-attempt lockout.
   app.post('/api/v1/broker/device/approve', async (req, reply) => {
+    const clientIp = await resolveTrustedClientIp(req, services);
     const rateLimiter = getAppRateLimiter(app);
     if (rateLimiter) {
-      const clientIp = extractClientIp(req, services.config.trustedProxyHops);
-      const ipRl = await rateLimiter.consume(`broker-device-approve-ip:${clientIp}`, 10, 60);
+      const ipRl = await rateLimiter.consume(`broker-device-approve-ip:${clientIp}`, 300, 60);
       if (!ipRl.allowed) {
         return sendRateLimitedReply(
           reply,
@@ -1202,7 +1243,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
             arch: enrollment.arch,
             failedAttempts,
             requestIpPrefix: enrollment.requestIpPrefix ?? null,
-            approverIpPrefix: deriveRequestIpPrefix(req),
+            approverIpPrefix: await deriveRequestIpPrefix(req, services, clientIp),
             status: 'expired',
           },
         });
@@ -1502,7 +1543,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
   );
 
   // 7. Refresh Short-Lived ES256 Broker Token with Rotating Refresh Token,
-  // 60s Same-Device DPoP Grace Window (EUX-04), Reuse Family Revocation, and Live Allowed Models (GW-07)
+  // Same-Device DPoP Retry Until Successor Is Used, Reuse Family Revocation, and Live Allowed Models (GW-07)
   const revokeFamilyAndReplyReuse = async (
     targetDevice: EnrolledDeviceRecord,
     reason: string,
@@ -1526,13 +1567,13 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     });
   };
 
-  const isWithinSameDeviceGrace = (prevRotatedAt: string | null): boolean => {
-    if (!prevRotatedAt) return false;
-    const rotatedMs = Date.parse(prevRotatedAt);
-    if (!Number.isFinite(rotatedMs)) return false;
-    const elapsedMs = Date.now() - rotatedMs;
-    return elapsedMs >= 0 && elapsedMs <= REFRESH_TOKEN_GRACE_WINDOW_MS;
-  };
+  const matchesConsumedRefreshHash = (
+    targetDevice: EnrolledDeviceRecord,
+    presentedHash: string,
+  ): boolean =>
+    (targetDevice.consumedRefreshTokenHashes ?? []).some((hash) =>
+      services.brokerCrypto.timingSafeEqual(presentedHash, hash),
+    );
 
   const handleTokenRefresh = async (
     req: FastifyRequest,
@@ -1584,13 +1625,18 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       device.jwkThumbprint,
     );
     const presentedHash = services.brokerCrypto.hashOpaqueToken(input.refreshToken);
+    const matchesCurrent = services.brokerCrypto.timingSafeEqual(
+      presentedHash,
+      device.refreshTokenHash,
+    );
     const matchesPrev =
       device.prevRefreshTokenHash !== null &&
       services.brokerCrypto.timingSafeEqual(presentedHash, device.prevRefreshTokenHash);
+    const matchesConsumed = matchesConsumedRefreshHash(device, presentedHash);
 
     if (!sameDeviceKey) {
-      // Wrong device key presenting a rotated refresh token triggers strict family revocation!
-      if (matchesPrev && device.status === 'active') {
+      // Wrong device key presenting a rotated or consumed refresh token triggers strict family revocation.
+      if ((matchesPrev || matchesConsumed) && device.status === 'active') {
         return revokeFamilyAndReplyReuse(device, 'refresh_token_reuse_wrong_device_key', reply);
       }
       return reply.code(401).send({
@@ -1614,18 +1660,21 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     let expectedHashForRotation = presentedHash;
-    if (matchesPrev) {
-      // EUX-04: Allow same-device DPoP retry within 60s of rotation without revoking the family;
-      // outside 60s, enforce strict family revocation.
-      if (!isWithinSameDeviceGrace(device.prevRefreshRotatedAt)) {
+    let keepPrevRefreshTokenHash = false;
+    if (!matchesCurrent) {
+      if (matchesPrev) {
+        // Keep accepting the immediately previous refresh token from the same DPoP-verified
+        // device until its successor is used once, so a dropped reply does not revoke the session.
+        expectedHashForRotation = device.refreshTokenHash;
+        keepPrevRefreshTokenHash = true;
+      } else if (matchesConsumed) {
         return revokeFamilyAndReplyReuse(device, 'refresh_token_reuse_detected', reply);
+      } else {
+        return reply.code(401).send({
+          error: 'Invalid refresh token',
+          code: 'INVALID_REFRESH_TOKEN',
+        });
       }
-      expectedHashForRotation = device.refreshTokenHash;
-    } else if (!services.brokerCrypto.timingSafeEqual(presentedHash, device.refreshTokenHash)) {
-      return reply.code(401).send({
-        error: 'Invalid refresh token',
-        code: 'INVALID_REFRESH_TOKEN',
-      });
     }
 
     const user = await services.repo.getUser(device.userId);
@@ -1635,7 +1684,10 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     // Option A zero-gap idp_only cutover: reject broker token refresh for unlinked local-only
     // users once Platform Auth is disabled, prompting clean SSO re-enrollment while preserving
     // all historical spend & budget records.
-    const idpConfig = await services.repo.getIdpConfig();
+    const [idpConfig, idpSources] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
     const localAuthDisabled =
       services.config.authMode === 'gcp_identity' || idpConfig.bootstrapAdminRetired === true;
     if (localAuthDisabled) {
@@ -1645,6 +1697,27 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           error:
             'Platform password auth has been disabled. Please run `agy-connect login` to sign in with corporate SSO.',
           code: 'LOCAL_AUTH_DISABLED',
+        });
+      }
+    }
+
+    // External providers without directory sync or SCIM require a fresh sign-in after 30 days.
+    const nowMs = Date.now();
+    const createdMs = Date.parse(device.createdAt);
+    let maxEnrollmentExpiresAtMs: number | null = null;
+    if (
+      Number.isFinite(createdMs) &&
+      (await isExternalUserWithoutAutoOffboarding(services, validated.user, {
+        idpConfig,
+        idpSources,
+      }))
+    ) {
+      maxEnrollmentExpiresAtMs = createdMs + MAX_UNSYNCED_DEVICE_AGE_DAYS * 86_400_000;
+      if (nowMs >= maxEnrollmentExpiresAtMs) {
+        return reply.code(401).send({
+          error:
+            'Your sign-in has reached the 30-day limit for this identity provider. Please sign in again with your company account.',
+          code: 'DEVICE_REAUTH_REQUIRED',
         });
       }
     }
@@ -1678,31 +1751,35 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const newRefreshToken = `rt_${generateOpaqueToken(36)}`;
     const newRefreshTokenHash = services.brokerCrypto.hashOpaqueToken(newRefreshToken);
     const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 14));
-    const newRefreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
+    let nextRefreshExpiresAtMs = nowMs + refreshTtlDays * 86_400_000;
+    if (maxEnrollmentExpiresAtMs !== null) {
+      nextRefreshExpiresAtMs = Math.min(nextRefreshExpiresAtMs, maxEnrollmentExpiresAtMs);
+    }
+    const newRefreshExpiresAt = new Date(nextRefreshExpiresAtMs).toISOString();
 
     let rotated = await services.repo.rotateDeviceRefreshToken(device.deviceId, {
       expectedRefreshTokenHash: expectedHashForRotation,
       newRefreshTokenHash,
       newRefreshExpiresAt,
+      keepPrevRefreshTokenHash,
       ...(nextClientVersion ? { clientVersion: nextClientVersion } : {}),
     });
     if (!rotated) {
-      // Handle concurrent same-device refresh race cleanly within 60s grace window
+      // Handle concurrent same-device refresh race while the previous token is still unconsumed.
       const latest = await services.repo.getEnrolledDevice(device.deviceId);
-      if (
-        latest &&
-        latest.status === 'active' &&
-        latest.prevRefreshTokenHash &&
-        services.brokerCrypto.timingSafeEqual(presentedHash, latest.prevRefreshTokenHash)
-      ) {
-        if (isWithinSameDeviceGrace(latest.prevRefreshRotatedAt)) {
+      if (latest && latest.status === 'active') {
+        if (
+          latest.prevRefreshTokenHash &&
+          services.brokerCrypto.timingSafeEqual(presentedHash, latest.prevRefreshTokenHash)
+        ) {
           rotated = await services.repo.rotateDeviceRefreshToken(latest.deviceId, {
             expectedRefreshTokenHash: latest.refreshTokenHash,
             newRefreshTokenHash,
             newRefreshExpiresAt,
+            keepPrevRefreshTokenHash: true,
             ...(nextClientVersion ? { clientVersion: nextClientVersion } : {}),
           });
-        } else {
+        } else if (matchesConsumedRefreshHash(latest, presentedHash)) {
           return revokeFamilyAndReplyReuse(latest, 'refresh_token_reuse_detected', reply);
         }
       }
@@ -2113,43 +2190,60 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
 
   // 8b. Strict Self-Only Personal Usage Summary (ES256 agy_bt_ + RFC 9449 DPoP ath/jkt/jti)
   // Always scoped strictly to verifiedToken.sub; ignores any userId/email query params or IAP SA identity.
-  app.get('/api/v1/broker/me/usage', async (req, reply) => {
-    const authCtx = await authenticateBrokerDpopMeRequest(req, reply, {
-      expectedMethod: 'GET',
-      expectedUrl: '/api/v1/broker/me/usage',
-      rateLimitPrefix: 'broker-me-usage-dev',
-      rateLimitMax: 60,
-      rateLimitMessage:
-        'Too many personal usage polling requests from this device. Please slow down.',
-    });
-    if (!authCtx) return;
+  app.get<{ Querystring: { details?: string | string[] } }>(
+    '/api/v1/broker/me/usage',
+    async (req, reply) => {
+      const authCtx = await authenticateBrokerDpopMeRequest(req, reply, {
+        expectedMethod: 'GET',
+        expectedUrl: '/api/v1/broker/me/usage',
+        rateLimitPrefix: 'broker-me-usage-dev',
+        rateLimitMax: 60,
+        rateLimitMessage:
+          'Too many personal usage polling requests from this device. Please slow down.',
+      });
+      if (!authCtx) return;
 
-    const since30dIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
-    const tz = normalizeTimeZone(authCtx.opsSettings.defaultResetTimezone);
-    const [usage, personalDeepDive] = await Promise.all([
-      buildBrokerPersonalUsage(services, authCtx.user, authCtx.device.deviceId, {
+      const rawDetails = Array.isArray(req.query.details) ? req.query.details[0] : req.query.details;
+      const normalizedDetails = (rawDetails ?? '').trim().toLowerCase();
+      const includeDetails = normalizedDetails === '1' || normalizedDetails === 'true';
+
+      const usagePromise = buildBrokerPersonalUsage(services, authCtx.user, authCtx.device.deviceId, {
         isRelay: isRelayRequest(req),
-      }),
-      (services.bqTelemetry.isFinOpsEnabled || services.bqTelemetry.isToolUsageEnabled
-        ? services.bqTelemetry.getPersonalDeepDive(authCtx.user.userId, since30dIso, undefined, tz)
-        : services.repo.getPersonalDeepDive(authCtx.user.userId, since30dIso, undefined, tz)
-      ).catch(() => null),
-    ]);
+        includeDetails,
+      });
 
-    const telemetryHealth = personalDeepDive?.telemetryHealth ?? {
-      otlpActive: false,
-      lastOtlpAt: null,
-      lastClientVersion: null,
-      lastClientSurface: null,
-      lastRepoSlug: null,
-    };
+      let telemetryHealthPromise: Promise<PortalTelemetryHealth>;
+      if (!includeDetails) {
+        telemetryHealthPromise = Promise.resolve({ ...EMPTY_PORTAL_TELEMETRY_HEALTH });
+      } else if (services.bqTelemetry.isToolUsageEnabled) {
+        const since30dDayIso = getUtcDayStartDaysAgoIso(new Date(), 30);
+        telemetryHealthPromise = services.bqTelemetry
+          .getPersonalTelemetryHealth(authCtx.user.userId, since30dDayIso, {
+            orgId: authCtx.user.orgId,
+            buId: authCtx.user.buId,
+            teamId: authCtx.user.teamId,
+          })
+          .catch(() => ({ ...EMPTY_PORTAL_TELEMETRY_HEALTH }));
+      } else if (services.bqTelemetry.isFinOpsEnabled) {
+        telemetryHealthPromise = Promise.resolve({ ...EMPTY_PORTAL_TELEMETRY_HEALTH });
+      } else {
+        const since30dDayIso = getUtcDayStartDaysAgoIso(new Date(), 30);
+        const tz = normalizeTimeZone(authCtx.opsSettings.defaultResetTimezone);
+        telemetryHealthPromise = services.repo
+          .getPersonalDeepDive(authCtx.user.userId, since30dDayIso, undefined, tz)
+          .then((d) => d.telemetryHealth)
+          .catch(() => ({ ...EMPTY_PORTAL_TELEMETRY_HEALTH }));
+      }
 
-    reply.header('Cache-Control', 'no-store');
-    return {
-      ...usage,
-      telemetryHealth,
-    };
-  });
+      const [usage, telemetryHealth] = await Promise.all([usagePromise, telemetryHealthPromise]);
+
+      reply.header('Cache-Control', 'no-store');
+      return {
+        ...usage,
+        telemetryHealth,
+      };
+    },
+  );
 
   // 8c. Native Broker Top-Up Request (ES256 agy_bt_ + RFC 9449 DPoP ath/jkt/jti)
   app.post('/api/v1/broker/me/topups', async (req, reply) => {

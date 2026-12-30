@@ -23,7 +23,10 @@ export async function runMaintenanceJob(
     ? new PgControlPlaneRepository(config.databaseUrl)
     : new SqliteControlPlaneRepository(config.sqlitePath);
   const litellmClient = new LiteLlmClient(config);
-  const budgetEngine = config.redisUrl ? new BudgetEngine(repo, config) : undefined;
+  const bqTelemetry = new BigQueryTelemetryService(config);
+  const budgetEngine = config.redisUrl
+    ? new BudgetEngine(repo, config, undefined, bqTelemetry)
+    : undefined;
 
   try {
     await repo.init();
@@ -33,7 +36,7 @@ export async function runMaintenanceJob(
     return await runMaintenance({
       config,
       repo,
-      bqTelemetry: new BigQueryTelemetryService(config),
+      bqTelemetry,
       litellmClient,
       budgetEngine,
     });

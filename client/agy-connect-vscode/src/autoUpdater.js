@@ -923,7 +923,7 @@ function createAutoUpdater(options = {}) {
         : options.allowInsecureLocalhost,
     );
     const currentVersion = String(
-      dyn.currentVersion || options.currentVersion || '1.2.3',
+      dyn.currentVersion || options.currentVersion || '1.2.4',
     ).trim();
     const currentBuildHash =
       typeof (dyn.currentBuildHash !== undefined ? dyn.currentBuildHash : options.currentBuildHash) ===

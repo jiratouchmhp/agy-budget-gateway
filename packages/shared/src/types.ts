@@ -247,6 +247,8 @@ export type ModelLiveTestStatus = 'passed' | 'warning' | 'failed';
 
 export type ModelArmorMode = 'enforce_mask' | 'observe_only' | 'disabled';
 
+export type ModelArmorToolResultPiAction = 'leave_out' | 'stop_call';
+
 export type ModelArmorVerdict = 'PASS' | 'MASKED' | 'BLOCKED';
 
 export type ModelArmorInspectionStatus =
@@ -1450,6 +1452,8 @@ export interface CostBreakdown {
 export interface OpsSettings {
   modelArmorMode: ModelArmorMode;
   modelArmorTemplateId: string;
+  /** Action taken when Model Armor flags a tool result for prompt injection (`leave_out` default, or `stop_call`). */
+  modelArmorToolResultPiAction?: ModelArmorToolResultPiAction;
   failClosedOnRedisError: boolean;
   slackWebhookUrl: string | null;
   teamsWebhookUrl: string | null;
@@ -1551,6 +1555,7 @@ export interface OpsSettings {
 export interface UpdateOpsSettingsInput {
   modelArmorMode?: ModelArmorMode;
   modelArmorTemplateId?: string;
+  modelArmorToolResultPiAction?: ModelArmorToolResultPiAction;
   failClosedOnRedisError?: boolean;
   slackWebhookUrl?: string | null;
   teamsWebhookUrl?: string | null;
@@ -1724,6 +1729,8 @@ export interface IdpConfig {
   lastSyncMode?: string | null;
   lastSyncGroupsDiscovered?: number | null;
   lastOffboardSkippedReason?: string | null;
+  lastSyncFailedAt?: string | null;
+  lastSyncError?: string | null;
   lastLiveTestAt?: string | null;
   lastLiveTestStatus?: IdpLiveTestStatus | null;
   lastLiveTestSummary?: string | null;
@@ -1836,6 +1843,8 @@ export interface IdpSourceConfig {
   lastSyncMode: string | null;
   lastSyncGroupsDiscovered: number | null;
   lastOffboardSkippedReason: string | null;
+  lastSyncFailedAt?: string | null;
+  lastSyncError?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -2212,6 +2221,8 @@ export interface IdpSourceStatusItem {
   lastSyncMode: string | null;
   lastSyncGroupsDiscovered: number | null;
   lastOffboardSkippedReason: string | null;
+  lastSyncFailedAt?: string | null;
+  lastSyncError?: string | null;
   autoOffboardEnabled: boolean;
   syncIntervalMinutes: number;
   unmappedUserPolicy: UnmappedUserPolicy;
@@ -2259,6 +2270,8 @@ export interface IdpStatusSummary {
     autoOffboardEnabled: boolean;
     syncIntervalMinutes: number;
     lastOffboardSkippedReason: string | null;
+    lastSyncFailedAt?: string | null;
+    lastSyncError?: string | null;
   };
   lastLiveTest: {
     testedAt: string | null;
@@ -2688,6 +2701,22 @@ export interface OpsHealthSummaryResponse {
 }
 
 export type SystemHealthSummary = OpsHealthSummaryResponse;
+
+export type BudgetCounterSnapshotScopeType =
+  | 'user_daily'
+  | 'user_monthly'
+  | 'team_monthly'
+  | 'bu_monthly'
+  | 'org_monthly';
+
+export interface BudgetCounterSnapshotEntry {
+  redisKey: string;
+  scopeType: BudgetCounterSnapshotScopeType;
+  scopeId: string;
+  periodKey: string;
+  spendMicroUsd: number;
+  updatedAt: string;
+}
 
 export interface BudgetAlertEvent {
   alertId: string;
@@ -5297,6 +5326,8 @@ export interface AdminApiToken {
   teamId?: string | null;
   scopes: string[];
   ownerUserId: string | null;
+  ownerEmail?: string | null;
+  ownerDisplayName?: string | null;
   expiresAt: string | null;
   lastUsedAt: string | null;
   status: AdminApiTokenStatus;

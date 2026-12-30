@@ -1,12 +1,14 @@
-import type { IdpProvider } from '@agy/shared';
+import type { IdpConfig, IdpProvider, IdpSourceConfig, User } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
 import type { DetailedIdpSyncResult } from './idpAdapter.js';
 import { extractOktaBaseUrl } from './idpDirectorySync.js';
 
 const DEFAULT_SYNC_INTERVAL_MINUTES = 15;
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
-const IDP_AUTO_SYNC_LOCK_JOB = 'idp_auto_sync';
-const IDP_AUTO_SYNC_LOCK_TTL_SECONDS = 300;
+export const IDP_AUTO_SYNC_LOCK_JOB = 'idp_auto_sync';
+export const IDP_AUTO_SYNC_LOCK_TTL_SECONDS = 600;
+export const IDP_SYNC_JOB_LOCK_TTL_SECONDS = 600;
+export const MAX_UNSYNCED_DEVICE_AGE_DAYS = 30;
 
 export interface DirectorySyncableProviderContext {
   oidcIssuerUrl?: string | null;
@@ -34,6 +36,94 @@ export function isDirectorySyncableProvider(
     return hasOktaBase && hasOktaCredentials;
   }
   return false;
+}
+
+export type AutoOffboardSourceLike = Pick<
+  IdpSourceConfig,
+  'sourceId' | 'provider' | 'enabled' | 'autoOffboardEnabled'
+> &
+  Partial<
+    Pick<
+      IdpSourceConfig,
+      'isPrimary' | 'oidcIssuerUrl' | 'clientSecretRef' | 'scimEnabled' | 'scimTokenConfigured'
+    >
+  > & {
+    directoryApiMode?: string | null;
+  };
+
+function sourceSupportsAutoOffboarding(source: AutoOffboardSourceLike): boolean {
+  if (!source.enabled) {
+    return false;
+  }
+  if (source.scimEnabled === true && source.scimTokenConfigured === true) {
+    return true;
+  }
+  if (!source.autoOffboardEnabled) {
+    return false;
+  }
+  return isDirectorySyncableProvider(source.provider, {
+    oidcIssuerUrl: source.oidcIssuerUrl,
+    clientSecretRef: source.clientSecretRef,
+    directoryApiMode: source.directoryApiMode,
+  });
+}
+
+/**
+ * Returns true only when automated offboarding is active for the given user (or primary
+ * provider when `user` is omitted):
+ * - Google Cloud Identity / Workspace with directory-sync offboarding enabled,
+ * - Microsoft Entra ID with directory-sync offboarding enabled,
+ * - Okta (`generic_oidc` with Okta issuer and an API token ref or `OKTA_API_TOKEN`) with
+ *   directory-sync offboarding enabled, or
+ * - SCIM 2.0 enabled with a configured bearer token for that source.
+ *
+ * Returns false for SAML, Ping, Keycloak, Auth0 without SCIM, Okta without an API token,
+ * disabled sources, local/self-serve accounts, or sources with `autoOffboardEnabled === false`
+ * (unless SCIM is enabled and configured).
+ */
+export function providerSupportsAutoOffboarding(
+  idpConfig: IdpConfig | null | undefined,
+  sources?: readonly AutoOffboardSourceLike[] | null,
+  user?: Pick<User, 'idpProvider' | 'authoritativeSourceId'> | null,
+): boolean {
+  const sourceList = sources ?? [];
+  if (sourceList.length > 0) {
+    if (user) {
+      const authSourceId = user.authoritativeSourceId?.trim();
+      if (authSourceId) {
+        const direct = sourceList.find((s) => s.sourceId === authSourceId);
+        // Fail closed when a user's authoritative source was deleted or cannot be resolved.
+        return direct ? sourceSupportsAutoOffboarding(direct) : false;
+      }
+      const matchingByProvider = sourceList.filter(
+        (s) => s.enabled && s.provider === user.idpProvider,
+      );
+      if (matchingByProvider.length === 0) {
+        return false;
+      }
+      // Require every enabled source of that provider to support auto-offboarding when the
+      // user has no authoritativeSourceId, so an unsynced secondary source cannot be exempted.
+      return matchingByProvider.every(sourceSupportsAutoOffboarding);
+    }
+    const primaryEnabled =
+      sourceList.find((s) => s.isPrimary && s.enabled) ??
+      sourceList.find((s) => s.enabled) ??
+      null;
+    return primaryEnabled ? sourceSupportsAutoOffboarding(primaryEnabled) : false;
+  }
+
+  if (!idpConfig) {
+    return false;
+  }
+  if (user?.idpProvider && user.idpProvider !== idpConfig.activeProvider) {
+    return false;
+  }
+  if (!idpConfig.autoOffboardEnabled) {
+    return false;
+  }
+  return isDirectorySyncableProvider(idpConfig.activeProvider, {
+    oidcIssuerUrl: idpConfig.oidcIssuerUrl,
+  });
 }
 
 function clampSyncIntervalMinutes(raw: number | null | undefined): number {

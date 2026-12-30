@@ -217,6 +217,12 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
 
     const existing = await services.repo.getUserByEmail(effectiveEmail);
     if (existing) {
+      if (authUser && authUser.role === 'bu_admin' && existing.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: `Business unit administrators can only enroll users within their own business unit ('${authUser.buId}').`,
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
       const existingPolicy = await services.repo.getBudgetPolicy('user', existing.userId);
       const response: SelfEnrollResponse = {
         user: existing,
@@ -234,6 +240,26 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       const autoProvisioned = await tryAutoProvisionIapUser(services, iapIdentity);
       if (autoProvisioned) {
         const policy = await services.repo.getBudgetPolicy('user', autoProvisioned.userId);
+        await recordAdminAudit(services, req, {
+          action: 'user.self_enrolled',
+          targetType: 'user',
+          targetId: autoProvisioned.userId,
+          buId: autoProvisioned.buId,
+          actorEmail: iapIdentity.email.toLowerCase(),
+          actorRole: autoProvisioned.role,
+          authSource: 'iap',
+          summary: `Auto-provisioned user '${autoProvisioned.email}' via IAP self-enroll`,
+          after: {
+            userId: autoProvisioned.userId,
+            email: autoProvisioned.email,
+            displayName: autoProvisioned.displayName,
+            buId: autoProvisioned.buId,
+            teamId: autoProvisioned.teamId,
+            role: autoProvisioned.role,
+            status: autoProvisioned.status,
+            idpProvider: autoProvisioned.idpProvider,
+          },
+        });
         const response: SelfEnrollResponse = {
           user: autoProvisioned,
           policy,
@@ -278,6 +304,13 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       }
     }
 
+    if (authUser && authUser.role === 'bu_admin' && targetTeam.buId !== authUser.buId) {
+      return reply.code(403).send({
+        error: `Business unit administrators can only enroll users into teams within their own business unit ('${authUser.buId}').`,
+        code: 'FORBIDDEN_BU_SCOPE',
+      });
+    }
+
     const displayName = input.displayName ?? deriveDisplayNameFromEmail(effectiveEmail);
     const idpProvider = iapIdentity ? 'gcp_cloud_identity' : idpConfig.activeProvider;
     const idpSubject = iapIdentity
@@ -317,6 +350,32 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       iapIdentity ? `iap-self-enroll:${effectiveEmail}` : 'portal-self-enroll',
     );
     await services.budgetEngine.syncUserIdentityToRedis(createdUser);
+
+    await recordAdminAudit(services, req, {
+      action: 'user.self_enrolled',
+      targetType: 'user',
+      targetId: createdUser.userId,
+      buId: createdUser.buId,
+      ...(authUser
+        ? {}
+        : {
+            actorEmail: iapIdentity ? iapIdentity.email.toLowerCase() : createdUser.email,
+            actorRole: 'developer',
+          }),
+      summary: authUser
+        ? `Enrolled user '${createdUser.email}' into team '${targetTeam.name}' via portal self-enroll`
+        : `Self-enrolled user '${createdUser.email}' into team '${targetTeam.name}'`,
+      after: {
+        userId: createdUser.userId,
+        email: createdUser.email,
+        displayName: createdUser.displayName,
+        buId: createdUser.buId,
+        teamId: createdUser.teamId,
+        role: createdUser.role,
+        status: createdUser.status,
+        idpProvider: createdUser.idpProvider,
+      },
+    });
 
     const response: SelfEnrollResponse = {
       user: createdUser,

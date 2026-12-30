@@ -6,11 +6,11 @@ const { createDpopProof } = require('./dpopCrypto');
 const { createOutboundRequest } = require('./netTransport');
 
 const DEFAULT_IDLE_POLL_MS = 300 * 1000; // 5 minutes
+const BACKGROUND_POLL_MS = DEFAULT_IDLE_POLL_MS; // 5 minutes when usage panel is hidden
+const DETAILS_REFRESH_THROTTLE_MS = 60 * 1000; // 60 seconds throttle for /me/usage?details=1
 const MIN_POLL_MS = 30 * 1000; // 30 seconds
 const MAX_POLL_MS = 300 * 1000; // 5 minutes
 const MIN_OVERRIDE_POLL_MS = 15 * 1000; // 15 seconds floor for user setting override
-const DEBOUNCE_REFRESH_MS = 2 * 1000; // 2 seconds after local LLM call finishes
-const MIN_CLOUD_REFRESH_GAP_MS = 5 * 1000; // avoid redundant non-forced refreshes within 5s
 const DEFAULT_USAGE_TIMEOUT_MS = 15 * 1000;
 const MAX_RECENT_CALLS = 50;
 const MAX_HEAD_BYTES = 4 * 1024; // 4 KiB head capture (Anthropic message_start)
@@ -1536,10 +1536,6 @@ function createUsageTracker(options) {
       ? options.onUnauthorizedAccessToken
       : null;
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
-  const debounceMs =
-    typeof options.debounceMs === 'number' && Number.isFinite(options.debounceMs) && options.debounceMs >= 0
-      ? options.debounceMs
-      : DEBOUNCE_REFRESH_MS;
   const rateLimitTtlMs =
     typeof options.rateLimitTtlMs === 'number' &&
     Number.isFinite(options.rateLimitTtlMs) &&
@@ -1592,11 +1588,13 @@ function createUsageTracker(options) {
 
   let cloudData = null;
   let lastCloudSyncAtMs = null;
+  let lastDetailsSyncAtMs = null;
   let lastCloudError = null;
   let refreshInFlight = null;
+  let refreshInFlightDetails = false;
+  let panelVisible = Boolean(options.panelVisible);
   let pollingActive = false;
   let pollTimer = null;
-  let debounceTimer = null;
   let rateLimitClearTimer = null;
   let stopped = false;
 
@@ -1712,11 +1710,24 @@ function createUsageTracker(options) {
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
     clearRateLimitTimer();
+  }
+
+  function resolveNextPollDelayMs(delayOverrideMs = null) {
+    if (
+      typeof delayOverrideMs === 'number' &&
+      Number.isFinite(delayOverrideMs) &&
+      delayOverrideMs >= 0
+    ) {
+      return delayOverrideMs;
+    }
+    const adaptive = computeAdaptivePollIntervalMs({
+      snapshot: getSnapshot(),
+      nowMs: nowFn(),
+      overrideIntervalMs,
+    });
+    const floorMs = panelVisible ? DETAILS_REFRESH_THROTTLE_MS : BACKGROUND_POLL_MS;
+    return Math.max(floorMs, adaptive);
   }
 
   function scheduleNextPoll(delayOverrideMs = null) {
@@ -1725,14 +1736,7 @@ function createUsageTracker(options) {
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    const delayMs =
-      typeof delayOverrideMs === 'number' && Number.isFinite(delayOverrideMs) && delayOverrideMs >= 0
-        ? delayOverrideMs
-        : computeAdaptivePollIntervalMs({
-            snapshot: getSnapshot(),
-            nowMs: nowFn(),
-            overrideIntervalMs,
-          });
+    const delayMs = resolveNextPollDelayMs(delayOverrideMs);
     pollTimer = setTimeout(() => {
       pollTimer = null;
       if (!pollingActive || stopped) return;
@@ -1751,35 +1755,110 @@ function createUsageTracker(options) {
     }
   }
 
-  function scheduleDebouncedRefresh() {
-    if (stopped) return;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
+  function deriveLimitStatus(utilizationPct, downgradePct = 90, hardStopPct = 100) {
+    if (utilizationPct >= hardStopPct) return 'blocked';
+    if (utilizationPct >= downgradePct) return 'downgraded';
+    if (utilizationPct >= 70) return 'warning';
+    return 'healthy';
+  }
+
+  /**
+   * Applies fresh `X-AGY-User-*` response headers directly onto the in-memory `cloudData.limits`
+   * snapshot (without altering `lastCloudSyncAtMs`) so gauges and status bar stay current
+   * between background polls without firing a post-call `/me/usage` request.
+   */
+  function applyHeaderBudgetToCloud(parsedHeaders) {
+    if (!cloudData || !cloudData.limits || typeof cloudData.limits !== 'object') {
+      return;
     }
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null;
-      if (stopped) return;
-      refreshCloud({ force: true }).catch(() => {
-        // Error recorded in snapshot; never throw unhandled rejection
-      });
-    }, debounceMs);
-    if (typeof debounceTimer.unref === 'function') {
-      debounceTimer.unref();
+    const nextLimits = { ...cloudData.limits };
+    let changed = false;
+
+    const hasDailyHeader =
+      parsedHeaders.userDailySpendUsd !== null ||
+      parsedHeaders.userDailyUncapped ||
+      parsedHeaders.userDailyLimitUsd !== null ||
+      parsedHeaders.userDailyPct !== null;
+    if (hasDailyHeader && nextLimits.daily && typeof nextLimits.daily === 'object') {
+      const daily = { ...nextLimits.daily };
+      if (parsedHeaders.userDailySpendUsd !== null) {
+        daily.spendUsd = parsedHeaders.userDailySpendUsd;
+      }
+      if (parsedHeaders.userDailyUncapped) {
+        daily.uncapped = true;
+        daily.limitUsd = null;
+      } else if (parsedHeaders.userDailyLimitUsd !== null) {
+        daily.uncapped = false;
+        daily.limitUsd = parsedHeaders.userDailyLimitUsd;
+      }
+      if (parsedHeaders.userDailyPct !== null) {
+        daily.utilizationPct = parsedHeaders.userDailyPct;
+      } else if (!daily.uncapped && typeof daily.limitUsd === 'number' && daily.limitUsd > 0) {
+        daily.utilizationPct = roundNumber((daily.spendUsd / daily.limitUsd) * 100, 1);
+      }
+      daily.remainingPct = daily.uncapped
+        ? 100
+        : Math.max(0, roundNumber(100 - daily.utilizationPct, 1));
+      daily.status = daily.uncapped
+        ? 'healthy'
+        : deriveLimitStatus(daily.utilizationPct, daily.downgradePct, daily.hardStopPct);
+      nextLimits.daily = daily;
+      changed = true;
+    }
+
+    const hasMonthlyHeader =
+      parsedHeaders.userSpendUsd !== null ||
+      parsedHeaders.userUncapped ||
+      parsedHeaders.userLimitUsd !== null ||
+      parsedHeaders.userPct !== null;
+    if (hasMonthlyHeader && nextLimits.monthly && typeof nextLimits.monthly === 'object') {
+      const monthly = { ...nextLimits.monthly };
+      if (parsedHeaders.userSpendUsd !== null) {
+        monthly.spendUsd = parsedHeaders.userSpendUsd;
+      }
+      if (parsedHeaders.userUncapped) {
+        monthly.uncapped = true;
+        monthly.limitUsd = null;
+      } else if (parsedHeaders.userLimitUsd !== null) {
+        monthly.uncapped = false;
+        monthly.limitUsd = parsedHeaders.userLimitUsd;
+      }
+      if (parsedHeaders.userPct !== null) {
+        monthly.utilizationPct = parsedHeaders.userPct;
+      } else if (
+        !monthly.uncapped &&
+        typeof monthly.limitUsd === 'number' &&
+        monthly.limitUsd > 0
+      ) {
+        monthly.utilizationPct = roundNumber((monthly.spendUsd / monthly.limitUsd) * 100, 1);
+      }
+      monthly.remainingPct = monthly.uncapped
+        ? 100
+        : Math.max(0, roundNumber(100 - monthly.utilizationPct, 1));
+      monthly.status = monthly.uncapped
+        ? 'healthy'
+        : deriveLimitStatus(monthly.utilizationPct, monthly.downgradePct, monthly.hardStopPct);
+      nextLimits.monthly = monthly;
+      changed = true;
+    }
+
+    if (changed) {
+      cloudData = { ...cloudData, limits: nextLimits };
     }
   }
 
-  async function executeSingleCloudFetch(accessToken, authCtx) {
+  async function executeSingleCloudFetch(accessToken, authCtx, { details = false } = {}) {
     const brokerBase = String(authCtx.brokerUrl || '').trim().replace(/\/+$/, '');
     if (!brokerBase) {
       throw new Error('Missing brokerUrl in auth context');
     }
-    const endpoint = `${brokerBase}/me/usage`;
+    const baseEndpoint = `${brokerBase}/me/usage`;
+    const endpoint = details ? `${baseEndpoint}?details=1` : baseEndpoint;
     const dpopProof = createDpopProof({
       privateJwk: authCtx.privateJwk,
       publicJwk: authCtx.publicJwk,
       method: 'GET',
-      url: endpoint,
+      url: baseEndpoint,
       accessToken,
       nowSec: Math.floor(nowFn() / 1000),
     });
@@ -1796,25 +1875,42 @@ function createUsageTracker(options) {
   }
 
   /**
-   * Fetches authoritative individual usage from `GET <brokerUrl>/me/usage` with ES256 DPoP (`ath`).
-   * @param {{ force?: boolean }} [params={}]
+   * Fetches authoritative individual usage from `GET <brokerUrl>/me/usage` (or `?details=1`
+   * when `details` is requested / the usage panel is visible) with ES256 DPoP (`ath`).
+   * @param {{ force?: boolean, details?: boolean }} [params={}]
    */
-  async function refreshCloud({ force = false } = {}) {
+  async function refreshCloud({ force = false, details } = {}) {
     if (stopped) {
       return getSnapshot();
     }
+    const wantDetails = details !== undefined ? Boolean(details) : panelVisible;
     if (refreshInFlight) {
-      return refreshInFlight;
+      if (!wantDetails || refreshInFlightDetails) {
+        return refreshInFlight;
+      }
+      await refreshInFlight.catch(() => {});
+      if (stopped) {
+        return getSnapshot();
+      }
+      if (refreshInFlight && (!wantDetails || refreshInFlightDetails)) {
+        return refreshInFlight;
+      }
     }
     const nowMs = nowFn();
-    if (
-      !force &&
-      lastCloudSyncAtMs !== null &&
-      nowMs - lastCloudSyncAtMs < MIN_CLOUD_REFRESH_GAP_MS
-    ) {
-      return getSnapshot();
+    if (!force) {
+      if (wantDetails) {
+        if (
+          lastDetailsSyncAtMs !== null &&
+          nowMs - lastDetailsSyncAtMs < DETAILS_REFRESH_THROTTLE_MS
+        ) {
+          return getSnapshot();
+        }
+      } else if (lastCloudSyncAtMs !== null && nowMs - lastCloudSyncAtMs < BACKGROUND_POLL_MS) {
+        return getSnapshot();
+      }
     }
 
+    refreshInFlightDetails = wantDetails;
     refreshInFlight = (async () => {
       try {
         const authCtx = getAuthContext();
@@ -1823,12 +1919,12 @@ function createUsageTracker(options) {
         }
 
         let accessToken = await getAccessToken();
-        let resp = await executeSingleCloudFetch(accessToken, authCtx);
+        let resp = await executeSingleCloudFetch(accessToken, authCtx, { details: wantDetails });
 
         if (resp && resp.statusCode === 401 && onUnauthorizedAccessToken) {
           onUnauthorizedAccessToken(accessToken);
           accessToken = await getAccessToken();
-          resp = await executeSingleCloudFetch(accessToken, authCtx);
+          resp = await executeSingleCloudFetch(accessToken, authCtx, { details: wantDetails });
         }
 
         if (!resp || resp.statusCode !== 200 || !resp.json || typeof resp.json !== 'object') {
@@ -1845,9 +1941,56 @@ function createUsageTracker(options) {
         if (!sanitized) {
           throw new Error('Usage sync returned invalid JSON payload');
         }
+        const detailsOmitted =
+          !wantDetails || (resp.json && resp.json.detailsLoaded === false);
 
+        if (detailsOmitted && cloudData) {
+          const prevUid = cloudData.user && cloudData.user.userId ? cloudData.user.userId : '';
+          const nextUid = sanitized.user && sanitized.user.userId ? sanitized.user.userId : '';
+          if (!prevUid || !nextUid || prevUid === nextUid) {
+            for (const key of ['dailyBurn14d', 'topModels', 'topTools', 'recentRequests']) {
+              const incoming = sanitized[key];
+              if (
+                (incoming === undefined || (Array.isArray(incoming) && incoming.length === 0)) &&
+                cloudData[key] !== undefined
+              ) {
+                sanitized[key] = cloudData[key];
+              }
+            }
+            if (cloudData.windows) {
+              const prevW = cloudData.windows;
+              const nextW = sanitized.windows || {};
+              const mergeWin = (k) => {
+                const p = prevW[k];
+                const n = nextW[k];
+                if (!n) return p;
+                if (!p) return n;
+                const noTokens =
+                  (n.requestCount || 0) === 0 &&
+                  (n.inputTokens || 0) === 0 &&
+                  (n.outputTokens || 0) === 0 &&
+                  (n.cachedInputTokens || 0) === 0;
+                return noTokens ? { ...p, ...n, requestCount: p.requestCount, inputTokens: p.inputTokens, cachedInputTokens: p.cachedInputTokens, outputTokens: p.outputTokens, thinkingTokens: p.thinkingTokens, totalTokens: p.totalTokens } : n;
+              };
+              sanitized.windows = {
+                ...prevW,
+                ...nextW,
+                ...(prevW.today || nextW.today ? { today: mergeWin('today') } : {}),
+                ...(prevW.month || nextW.month ? { month: mergeWin('month') } : {}),
+                ...(prevW.mtd || nextW.mtd ? { mtd: mergeWin('mtd') } : {}),
+                ...(prevW.rolling14d || nextW.rolling14d ? { rolling14d: mergeWin('rolling14d') } : {}),
+                ...(prevW.rolling30d || nextW.rolling30d ? { rolling30d: mergeWin('rolling30d') } : {}),
+              };
+            }
+          }
+        }
+
+        const syncedAtMs = nowFn();
         cloudData = sanitized;
-        lastCloudSyncAtMs = nowFn();
+        lastCloudSyncAtMs = syncedAtMs;
+        if (wantDetails) {
+          lastDetailsSyncAtMs = syncedAtMs;
+        }
         lastCloudError = null;
 
         // Clear sticky local blocked / rate_limited state whenever a newer /me/usage sync
@@ -1902,6 +2045,7 @@ function createUsageTracker(options) {
         lastCloudError = sanitizeErrorText(err instanceof Error ? err.message : String(err));
       } finally {
         refreshInFlight = null;
+        refreshInFlightDetails = false;
       }
 
       emitUpdate();
@@ -1918,7 +2062,7 @@ function createUsageTracker(options) {
    * Creates a zero-delay passive stream observer for a single proxied LLM response.
    * Buffers only up to 4 KiB head + 64 KiB rolling tail while the response streams, extracts
    * numeric usage metadata + `X-AGY-*` headers on completion, discards raw buffers immediately,
-   * updates the 50-entry local ring buffer, and triggers a 2s debounced cloud refresh.
+   * and updates the 50-entry local ring buffer without triggering a post-call cloud refresh.
    *
    * @param {{
    *   requestedModel?: string | null,
@@ -2126,6 +2270,9 @@ function createUsageTracker(options) {
       if (parsedHeaders.userDailyPct !== null) {
         localSession.lastHeaderDailyPct = parsedHeaders.userDailyPct;
       }
+      if (hasAnyUserHeader) {
+        applyHeaderBudgetToCloud(parsedHeaders);
+      }
 
       localSession.requestCount += 1;
       localSession.inputTokens += usage.inputTokens;
@@ -2206,7 +2353,6 @@ function createUsageTracker(options) {
       }
 
       emitUpdate();
-      scheduleDebouncedRefresh();
       return record;
     }
 
@@ -2237,6 +2383,26 @@ function createUsageTracker(options) {
     if (pollingActive && !stopped) {
       scheduleNextPoll();
     }
+  }
+
+  function setPanelVisible(visible) {
+    const next = Boolean(visible);
+    if (next === panelVisible) {
+      return;
+    }
+    panelVisible = next;
+    if (pollingActive && !stopped) {
+      scheduleNextPoll();
+      if (next) {
+        refreshCloud({ force: false, details: true }).catch(() => {
+          // Error recorded in snapshot; never throw unhandled rejection
+        });
+      }
+    }
+  }
+
+  function isPanelVisible() {
+    return panelVisible;
   }
 
   function stopPolling() {
@@ -2294,6 +2460,8 @@ function createUsageTracker(options) {
     startPolling,
     stopPolling,
     setOverrideIntervalMs,
+    setPanelVisible,
+    isPanelVisible,
     subscribe,
     stop,
   };
@@ -2301,9 +2469,10 @@ function createUsageTracker(options) {
 
 module.exports = {
   DEFAULT_IDLE_POLL_MS,
+  BACKGROUND_POLL_MS,
+  DETAILS_REFRESH_THROTTLE_MS,
   MIN_POLL_MS,
   MAX_POLL_MS,
-  DEBOUNCE_REFRESH_MS,
   MAX_RECENT_CALLS,
   MAX_TAIL_BYTES,
   TRANSIENT_RATE_LIMIT_TTL_MS,

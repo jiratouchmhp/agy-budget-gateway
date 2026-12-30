@@ -96,7 +96,7 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
       crypto.createHash('sha256').update(base.buffer).digest('hex'),
     );
     expect(stamped1.extensionBuildHash).toBe(stamped1.baseVsixSha256.slice(0, 16));
-    expect(stamped1.extensionVersion).toBe('1.2.3');
+    expect(stamped1.extensionVersion).toBe('1.2.4');
 
     // Our pure-Node PKZIP parser reads every original entry intact + extension/defaults.json
     const stampedEntries = parseZipEntries(stamped1.buffer);
@@ -327,7 +327,7 @@ describe('vsixStamper (Pure-Node PKZIP Pre-Configured VSIX Stamping)', () => {
 
     // Verify /api/v1/setup/manifest reports the EXACT same sha256, buildHash, version, and sizeBytes
     const manifestJson = manifestRes.json();
-    expect(manifestJson.extensionVersion).toBe('1.2.3');
+    expect(manifestJson.extensionVersion).toBe('1.2.4');
     expect(manifestJson.extensionBuildHash).toBe(unstampedSha.slice(0, 16));
     expect(manifestJson.vsixSha256).toBe(downloadedSha);
     expect(manifestJson.autoUpdateSupported).toBe(true);

@@ -138,6 +138,9 @@ const BQ_MAX_RESULT_PAGES = 200;
 const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
 const BQ_SOC_FINDINGS_CACHE_TTL_MS = 60_000;
 const BQ_BILLING_RECON_CACHE_TTL_MS = 5 * 60 * 1000;
+const BQ_PERSONAL_USAGE_CACHE_TTL_MS = 5 * 60 * 1000;
+const BQ_PERSONAL_HEALTH_CACHE_MAX_ENTRIES = 2_000;
+const BQ_SHARED_PERSONAL_ROLLUP_CACHE_MAX_ENTRIES = 8;
 export const BQ_CACHE_MAX_ENTRIES = 256;
 
 export interface GroupedSocFindingRecord {
@@ -212,8 +215,54 @@ export interface MonthlyUsageRollupRow {
   totalUsd: number;
   requestCount: number;
   activeUsersCount: number;
+  activeDaysCount: number;
   downgradedCount: number;
   blockedCount: number;
+}
+
+export interface UserDailyRollupDay {
+  usageDate: string; // YYYY-MM-DD in requested timeZone
+  requestCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  spendUsd: number;
+  totalLatencyMs: number;
+}
+
+export interface UserDailyRollup {
+  userId: string;
+  /** Per-day totals summed across all models for this user. */
+  byDate: Map<string, UserDailyRollupDay>;
+  /** Compact per-(day, org, bu, team, requestedModel, servedModel) buckets, excluding probes and evals. */
+  buckets: UsageAnalyticsBucketRow[];
+}
+
+export const EMPTY_PORTAL_TELEMETRY_HEALTH: Readonly<PortalTelemetryHealth> = Object.freeze({
+  otlpActive: false,
+  lastOtlpAt: null,
+  lastClientVersion: null,
+  lastClientSurface: null,
+  lastRepoSlug: null,
+});
+
+/**
+ * Rounds an ISO timestamp or Date down to UTC day start (`YYYY-MM-DDT00:00:00.000Z`)
+ * so rolling personal-usage cache keys stay stable across millisecond changes within a day.
+ */
+export function roundIsoToUtcDayStart(isoOrDate: string | Date): string {
+  const ms = typeof isoOrDate === 'string' ? Date.parse(isoOrDate) : isoOrDate.getTime();
+  if (!Number.isFinite(ms)) {
+    return typeof isoOrDate === 'string'
+      ? isoOrDate
+      : `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
+  }
+  return `${new Date(ms).toISOString().slice(0, 10)}T00:00:00.000Z`;
+}
+
+function isQuarterHourUtcBoundary(iso: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:(?:00|15|30|45):00(?:\.000)?Z$/i.test(iso.trim());
 }
 
 export interface BigQueryToolAnalyticsRollup {
@@ -1276,10 +1325,25 @@ export class BigQueryTelemetryService {
     value: BigQueryPersonalDeepDiveResult;
   }>(BQ_CACHE_MAX_ENTRIES);
   private readonly personalDeepDiveInflight = new Map<string, Promise<BigQueryPersonalDeepDiveResult>>();
+  private readonly personalTelemetryHealthCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: PortalTelemetryHealth;
+  }>(BQ_PERSONAL_HEALTH_CACHE_MAX_ENTRIES);
+  private readonly personalTelemetryHealthInflight = new Map<string, Promise<PortalTelemetryHealth>>();
+  private readonly sharedPersonalRollupCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: Map<string, UserDailyRollup>;
+  }>(BQ_SHARED_PERSONAL_ROLLUP_CACHE_MAX_ENTRIES);
+  private readonly sharedPersonalRollupInflight = new Map<
+    string,
+    Promise<Map<string, UserDailyRollup>>
+  >();
   private readonly monthlyRollupCache = new BoundedTtlLruCache<{
     expiresAtMs: number;
     value: MonthlyUsageRollupRow[];
   }>(BQ_CACHE_MAX_ENTRIES);
+  private readonly monthlyRollupInflight = new Map<string, Promise<MonthlyUsageRollupRow[]>>();
+  private _cacheEpoch = 0;
   private readonly attributionOutcomesCache = new BoundedTtlLruCache<{
     expiresAtMs: number;
     value: AttributionAndOutcomes;
@@ -1415,7 +1479,12 @@ export class BigQueryTelemetryService {
     this.cachedToken = null;
   }
 
+  public get cacheEpoch(): number {
+    return this._cacheEpoch;
+  }
+
   public invalidateQueryCaches(): void {
+    this._cacheEpoch += 1;
     this.scopeSummaryCache.clear();
     this.dailySeriesCache.clear();
     this.efficiencySignalCache.clear();
@@ -1438,6 +1507,8 @@ export class BigQueryTelemetryService {
     this.deepDiveCompareCache.clear();
     this.toolDeepDiveCache.clear();
     this.personalDeepDiveCache.clear();
+    this.personalTelemetryHealthCache.clear();
+    this.sharedPersonalRollupCache.clear();
     this.monthlyRollupCache.clear();
     this.attributionOutcomesCache.clear();
     this.socFindingsCache.clear();
@@ -2061,6 +2132,136 @@ export class BigQueryTelemetryService {
   }
 
   /**
+   * Shared 5-minute per-person/day usage rollup across ALL users (with in-flight deduplication).
+   * Lets personal usage detail views serve every developer from one bounded scan every 5 minutes
+   * instead of firing per-user `getUsageAnalyticsBuckets` and `getScopeSpendSummary` queries.
+   */
+  public async getSharedPersonalDailyUsageRollup(params: {
+    monthStartIso: string;
+    since30dDayIso: string;
+    timeZone: string;
+  }): Promise<Map<string, UserDailyRollup>> {
+    if (!this.finopsTable) return new Map();
+    const tz = normalizeIanaTimeZone(params.timeZone);
+    const since30dDayIso = roundIsoToUtcDayStart(params.since30dDayIso);
+    const monthStartIso = isQuarterHourUtcBoundary(params.monthStartIso)
+      ? params.monthStartIso.trim()
+      : roundIsoToUtcDayStart(params.monthStartIso);
+    const effectiveSinceIso = [monthStartIso, since30dDayIso].sort()[0];
+    const cacheKey = JSON.stringify({ monthStartIso, since30dDayIso, tz });
+
+    return this.getOrLoadCached(
+      this.sharedPersonalRollupCache,
+      this.sharedPersonalRollupInflight,
+      cacheKey,
+      async () => {
+        const projectId = this.finopsTable.split('.')[0];
+        const sql = `
+          SELECT
+            FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
+            org_id,
+            bu_id,
+            team_id,
+            user_id,
+            requested_model,
+            served_model,
+            COUNT(*) AS req_count,
+            SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+            SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
+            SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+            SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
+            SUM(COALESCE(estimated_usd, 0)) AS estimated_usd,
+            SUM(IF(COALESCE(latency_ms, 0) > 0, latency_ms, 0)) AS total_latency_ms
+          FROM \`${this.finopsTable}\`
+          WHERE event_ts >= @sinceTs
+            AND NULLIF(user_id, '') IS NOT NULL
+            AND ${EXCLUDE_MODEL_CHECKS_CLAUSES.join(' AND ')}
+          GROUP BY 1, 2, 3, 4, 5, 6, 7
+        `;
+        const rows = await this.runQuery(projectId, sql, [
+          {
+            name: 'sinceTs',
+            parameterType: { type: 'TIMESTAMP' },
+            parameterValue: { value: effectiveSinceIso },
+          },
+          {
+            name: 'tz',
+            parameterType: { type: 'STRING' },
+            parameterValue: { value: tz },
+          },
+        ]);
+
+        const byUser = new Map<string, UserDailyRollup>();
+        for (const r of rows) {
+          const userId = toStr(r.user_id).trim();
+          const usageDate = toStr(r.usage_date).trim();
+          if (!userId || !usageDate) continue;
+          const requestCount = toNum(r.req_count);
+          const inputTokens = toNum(r.input_tokens);
+          const cachedInputTokens = toNum(r.cached_input_tokens);
+          const outputTokens = toNum(r.output_tokens);
+          const thinkingTokens = toNum(r.thinking_tokens);
+          const estimatedUsd = toNum(r.estimated_usd);
+          const totalLatencyMs = toNum(r.total_latency_ms);
+
+          let entry = byUser.get(userId);
+          if (!entry) {
+            entry = { userId, byDate: new Map(), buckets: [] };
+            byUser.set(userId, entry);
+          }
+
+          entry.buckets.push({
+            usageDate,
+            orgId: toStr(r.org_id),
+            buId: toStr(r.bu_id),
+            teamId: toStr(r.team_id),
+            userId,
+            userEmail: '',
+            clientSurface: 'antigravity',
+            requestedModel: toStr(r.requested_model),
+            servedModel: toStr(r.served_model),
+            budgetAction: 'ALLOW',
+            requestCount,
+            inputTokens,
+            cachedInputTokens,
+            outputTokens,
+            thinkingTokens,
+            estimatedUsd,
+            hasSettledCost: true,
+            totalLatencyMs,
+            telemetrySource: 'custom_logs',
+            authMethod: 'gateway_key',
+          });
+
+          const prevDay = entry.byDate.get(usageDate);
+          if (prevDay) {
+            prevDay.requestCount += requestCount;
+            prevDay.inputTokens += inputTokens;
+            prevDay.cachedInputTokens += cachedInputTokens;
+            prevDay.outputTokens += outputTokens;
+            prevDay.thinkingTokens += thinkingTokens;
+            prevDay.spendUsd = round6(prevDay.spendUsd + estimatedUsd);
+            prevDay.totalLatencyMs += totalLatencyMs;
+          } else {
+            entry.byDate.set(usageDate, {
+              usageDate,
+              requestCount,
+              inputTokens,
+              cachedInputTokens,
+              outputTokens,
+              thinkingTokens,
+              spendUsd: round6(estimatedUsd),
+              totalLatencyMs,
+            });
+          }
+        }
+        return byUser;
+      },
+      BQ_PERSONAL_USAGE_CACHE_TTL_MS,
+    );
+  }
+
+  /**
    * Lightweight 90-day day-only heatmap rollup (`GROUP BY usage_date`, <= 90 rows)
    * so Overview/Usage never widen per-user×model×surface buckets across 90 days at 1,000+ users.
    */
@@ -2512,111 +2713,108 @@ export class BigQueryTelemetryService {
     const billingDate =
       daysToShift > 0 ? `DATE_SUB(${localDate}, INTERVAL ${daysToShift} DAY)` : localDate;
     const cacheKey = JSON.stringify({ filter, tz, daysToShift });
-    const nowMs = this.now();
-    const cached = this.monthlyRollupCache.get(cacheKey);
-    if (cached && nowMs < cached.expiresAtMs) {
-      return cached.value;
-    }
+    return this.getOrLoadCached(
+      this.monthlyRollupCache,
+      this.monthlyRollupInflight,
+      cacheKey,
+      async () => {
+        const projectId = this.finopsTable.split('.')[0];
+        const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
+        const params: BqQueryParameter[] = [
+          {
+            name: 'sinceTs',
+            parameterType: { type: 'TIMESTAMP' },
+            parameterValue: { value: filter.sinceIso },
+          },
+          {
+            name: 'tz',
+            parameterType: { type: 'STRING' },
+            parameterValue: { value: tz },
+          },
+        ];
+        if (filter.untilIso) {
+          clauses.push('event_ts < @untilTs');
+          params.push({
+            name: 'untilTs',
+            parameterType: { type: 'TIMESTAMP' },
+            parameterValue: { value: filter.untilIso },
+          });
+        }
+        if (filter.orgId) {
+          clauses.push('org_id = @orgId');
+          params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+        }
+        if (filter.buId) {
+          clauses.push('bu_id = @buId');
+          params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+        }
+        if (filter.teamId) {
+          clauses.push('team_id = @teamId');
+          params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+        }
+        if (filter.userId) {
+          clauses.push('user_id = @userId');
+          params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+        }
+        if (filter.modelId) {
+          clauses.push('(served_model = @modelId OR requested_model = @modelId)');
+          params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
+        }
+        if (filter.clientSurface) {
+          clauses.push(`${APP_KEY_SQL} IN UNNEST(SPLIT(@clientSurface, ','))`);
+          params.push({
+            name: 'clientSurface',
+            parameterType: { type: 'STRING' },
+            parameterValue: { value: clientSurfaceSpellings(filter.clientSurface).join(',') },
+          });
+        }
 
-    const projectId = this.finopsTable.split('.')[0];
-    const clauses: string[] = ['event_ts >= @sinceTs', ...EXCLUDE_MODEL_CHECKS_CLAUSES];
-    const params: BqQueryParameter[] = [
-      {
-        name: 'sinceTs',
-        parameterType: { type: 'TIMESTAMP' },
-        parameterValue: { value: filter.sinceIso },
+        const sql = `
+          SELECT
+            FORMAT_DATE('%Y-%m', ${billingDate}) AS usage_month,
+            SUM(GREATEST(COALESCE(input_tokens, 0) - COALESCE(cached_input_tokens, 0), 0)) AS uncached_input_tokens,
+            SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
+            SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+            SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
+            SUM(COALESCE(estimated_usd, 0)) AS total_usd,
+            COUNT(*) AS req_count,
+            COUNT(DISTINCT NULLIF(user_id, '')) AS active_users_count,
+            COUNT(DISTINCT ${localDate}) AS active_days_count,
+            COUNTIF(budget_action = 'DOWNGRADE') AS downgraded_count,
+            COUNTIF(budget_action = 'BLOCK') AS blocked_count
+          FROM \`${this.finopsTable}\`
+          WHERE ${clauses.join(' AND ')}
+          GROUP BY 1
+          ORDER BY 1 ASC
+        `;
+
+        const rows = await this.runQuery(projectId, sql, params);
+        return rows
+          .filter((r) => Boolean(toStr(r.usage_month)))
+          .map((r) => {
+            const month = toStr(r.usage_month);
+            const uncachedInputTokens = Math.round(toNum(r.uncached_input_tokens));
+            const cachedInputTokens = Math.round(toNum(r.cached_input_tokens));
+            const outputTokens = Math.round(toNum(r.output_tokens));
+            const thinkingTokens = Math.round(toNum(r.thinking_tokens));
+            return {
+              month,
+              date: `${month}-01`,
+              uncachedInputTokens,
+              cachedInputTokens,
+              outputTokens,
+              thinkingTokens,
+              totalTokens: uncachedInputTokens + cachedInputTokens + outputTokens + thinkingTokens,
+              totalUsd: Number(toNum(r.total_usd).toFixed(6)),
+              requestCount: Math.round(toNum(r.req_count)),
+              activeUsersCount: Math.round(toNum(r.active_users_count)),
+              activeDaysCount: Math.round(toNum(r.active_days_count)),
+              downgradedCount: Math.round(toNum(r.downgraded_count)),
+              blockedCount: Math.round(toNum(r.blocked_count)),
+            };
+          });
       },
-      {
-        name: 'tz',
-        parameterType: { type: 'STRING' },
-        parameterValue: { value: tz },
-      },
-    ];
-    if (filter.untilIso) {
-      clauses.push('event_ts < @untilTs');
-      params.push({
-        name: 'untilTs',
-        parameterType: { type: 'TIMESTAMP' },
-        parameterValue: { value: filter.untilIso },
-      });
-    }
-    if (filter.orgId) {
-      clauses.push('org_id = @orgId');
-      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
-    }
-    if (filter.buId) {
-      clauses.push('bu_id = @buId');
-      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
-    }
-    if (filter.teamId) {
-      clauses.push('team_id = @teamId');
-      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
-    }
-    if (filter.userId) {
-      clauses.push('user_id = @userId');
-      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
-    }
-    if (filter.modelId) {
-      clauses.push('(served_model = @modelId OR requested_model = @modelId)');
-      params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
-    }
-    if (filter.clientSurface) {
-      clauses.push(`${APP_KEY_SQL} IN UNNEST(SPLIT(@clientSurface, ','))`);
-      params.push({
-        name: 'clientSurface',
-        parameterType: { type: 'STRING' },
-        parameterValue: { value: clientSurfaceSpellings(filter.clientSurface).join(',') },
-      });
-    }
-
-    const sql = `
-      SELECT
-        FORMAT_DATE('%Y-%m', ${billingDate}) AS usage_month,
-        SUM(GREATEST(COALESCE(input_tokens, 0) - COALESCE(cached_input_tokens, 0), 0)) AS uncached_input_tokens,
-        SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
-        SUM(COALESCE(output_tokens, 0)) AS output_tokens,
-        SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
-        SUM(COALESCE(estimated_usd, 0)) AS total_usd,
-        COUNT(*) AS req_count,
-        COUNT(DISTINCT NULLIF(user_id, '')) AS active_users_count,
-        COUNTIF(budget_action = 'DOWNGRADE') AS downgraded_count,
-        COUNTIF(budget_action = 'BLOCK') AS blocked_count
-      FROM \`${this.finopsTable}\`
-      WHERE ${clauses.join(' AND ')}
-      GROUP BY 1
-      ORDER BY 1 ASC
-    `;
-
-    const rows = await this.runQuery(projectId, sql, params);
-    const result: MonthlyUsageRollupRow[] = rows
-      .filter((r) => Boolean(toStr(r.usage_month)))
-      .map((r) => {
-        const month = toStr(r.usage_month);
-        const uncachedInputTokens = Math.round(toNum(r.uncached_input_tokens));
-        const cachedInputTokens = Math.round(toNum(r.cached_input_tokens));
-        const outputTokens = Math.round(toNum(r.output_tokens));
-        const thinkingTokens = Math.round(toNum(r.thinking_tokens));
-        return {
-          month,
-          date: `${month}-01`,
-          uncachedInputTokens,
-          cachedInputTokens,
-          outputTokens,
-          thinkingTokens,
-          totalTokens: uncachedInputTokens + cachedInputTokens + outputTokens + thinkingTokens,
-          totalUsd: Number(toNum(r.total_usd).toFixed(6)),
-          requestCount: Math.round(toNum(r.req_count)),
-          activeUsersCount: Math.round(toNum(r.active_users_count)),
-          downgradedCount: Math.round(toNum(r.downgraded_count)),
-          blockedCount: Math.round(toNum(r.blocked_count)),
-        };
-      });
-
-    this.monthlyRollupCache.set(cacheKey, {
-      expiresAtMs: this.now() + BQ_SUMMARY_CACHE_TTL_MS,
-      value: result,
-    });
-    return result;
+    );
   }
 
   /**
@@ -8931,6 +9129,97 @@ export class BigQueryTelemetryService {
     );
   }
 
+  private parseTelemetryHealthRow(hr: Record<string, unknown> | undefined): PortalTelemetryHealth {
+    return {
+      otlpActive: Boolean(hr && toBool(hr.otlp_active)),
+      lastOtlpAt: hr && toNullStr(hr.last_otlp_at) ? parseBqTimestamp(hr.last_otlp_at) : null,
+      lastClientVersion: hr ? toNullStr(hr.last_client_version) : null,
+      lastClientSurface:
+        hr && toNullStr(hr.last_client_surface)
+          ? normalizeClientSurface(toStr(hr.last_client_surface))
+          : null,
+      lastRepoSlug: hr ? toNullStr(hr.last_repo_slug) : null,
+    };
+  }
+
+  /**
+   * Lightweight single-query telemetry health lookup from `tool_usage_events` for one user
+   * (day-rounded cache key, 5-minute TTL, in-flight deduplication). Use this instead of
+   * `getPersonalDeepDive` when the caller only needs `telemetryHealth`.
+   */
+  public async getPersonalTelemetryHealth(
+    userId: string,
+    sinceDayIso: string,
+    scope?: { orgId?: string; buId?: string; teamId?: string },
+  ): Promise<PortalTelemetryHealth> {
+    const trimmedUserId = userId.trim();
+    if (!trimmedUserId || !this.toolUsageTable) {
+      return { ...EMPTY_PORTAL_TELEMETRY_HEALTH };
+    }
+    const normalizedSinceIso = roundIsoToUtcDayStart(sinceDayIso);
+    const orgId = scope?.orgId?.trim() || undefined;
+    const buId = scope?.buId?.trim() || undefined;
+    const teamId = scope?.teamId?.trim() || undefined;
+    const cacheKey = JSON.stringify({
+      userId: trimmedUserId,
+      sinceDayIso: normalizedSinceIso,
+      orgId: orgId ?? null,
+      buId: buId ?? null,
+      teamId: teamId ?? null,
+    });
+
+    return this.getOrLoadCached(
+      this.personalTelemetryHealthCache,
+      this.personalTelemetryHealthInflight,
+      cacheKey,
+      async () => {
+        const clauses = ['user_id = @userId', 'event_ts >= @sinceTs'];
+        const params: BqQueryParameter[] = [
+          {
+            name: 'userId',
+            parameterType: { type: 'STRING' },
+            parameterValue: { value: trimmedUserId },
+          },
+          {
+            name: 'sinceTs',
+            parameterType: { type: 'TIMESTAMP' },
+            parameterValue: { value: normalizedSinceIso },
+          },
+        ];
+        if (orgId) {
+          clauses.push('org_id = @orgId');
+          params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: orgId } });
+        }
+        if (buId) {
+          clauses.push('bu_id = @buId');
+          params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: buId } });
+        }
+        if (teamId) {
+          clauses.push('team_id = @teamId');
+          params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: teamId } });
+        }
+        const projectId = this.toolUsageTable.split('.')[0];
+        const sql = `
+          SELECT
+            LOGICAL_OR(telemetry_source = 'client_otlp') AS otlp_active,
+            FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(IF(telemetry_source = 'client_otlp', event_ts, NULL)), 'UTC') AS last_otlp_at,
+            ARRAY_AGG(NULLIF(client_version, '') IGNORE NULLS ORDER BY event_ts DESC LIMIT 1)[SAFE_OFFSET(0)] AS last_client_version,
+            ARRAY_AGG(NULLIF(client_surface, '') IGNORE NULLS ORDER BY event_ts DESC LIMIT 1)[SAFE_OFFSET(0)] AS last_client_surface,
+            ARRAY_AGG(NULLIF(TRIM(repo_slug), '') IGNORE NULLS ORDER BY event_ts DESC LIMIT 1)[SAFE_OFFSET(0)] AS last_repo_slug
+          FROM \`${this.toolUsageTable}\`
+          WHERE ${clauses.join(' AND ')}
+        `;
+        const rows = await this.runQuery(projectId, sql, params).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/unrecognized name|not found/i.test(msg)) return [];
+          throw err;
+        });
+        return this.parseTelemetryHealthRow(rows[0]);
+      },
+      BQ_PERSONAL_USAGE_CACHE_TTL_MS,
+    );
+  }
+
   /**
    * 9. Personal portal deep-dive push-down (`runningTotal`, `cacheHitSeries`, `byRepo`,
    * `byWorkflow`, and `telemetryHealth` from `tool_usage_events`), strictly scoped to `userId`.
@@ -8983,9 +9272,11 @@ export class BigQueryTelemetryService {
     if (!userId.trim() || (!this.finopsTable && !this.toolUsageTable)) return empty;
 
     const tz = normalizeIanaTimeZone(options?.timeZone);
+    const sinceDayIso = roundIsoToUtcDayStart(sinceIso);
+    const querySinceIso = isQuarterHourUtcBoundary(sinceIso) ? sinceIso.trim() : sinceDayIso;
     const cacheKey = JSON.stringify({
       userId,
-      sinceIso,
+      sinceIso: sinceDayIso,
       untilIso: untilIso ?? null,
       tz,
       monthlyCapUsd,
@@ -9002,7 +9293,7 @@ export class BigQueryTelemetryService {
       async () => {
         const finParams: BqQueryParameter[] = [
           { name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: userId.trim() } },
-          { name: 'sinceTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: sinceIso } },
+          { name: 'sinceTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: querySinceIso } },
         ];
         const timeClauses = ['user_id = @userId', 'event_ts >= @sinceTs'];
         if (untilIso) {
@@ -9159,16 +9450,7 @@ export class BigQueryTelemetryService {
             requests: Math.round(toNum(r.req_count)),
           }));
 
-        const hr = healthRows[0];
-        const telemetryHealth: PortalTelemetryHealth = {
-          otlpActive: Boolean(hr && toBool(hr.otlp_active)),
-          lastOtlpAt: hr && toNullStr(hr.last_otlp_at) ? parseBqTimestamp(hr.last_otlp_at) : null,
-          lastClientVersion: hr ? toNullStr(hr.last_client_version) : null,
-          lastClientSurface: hr && toNullStr(hr.last_client_surface)
-            ? normalizeClientSurface(toStr(hr.last_client_surface))
-            : null,
-          lastRepoSlug: hr ? toNullStr(hr.last_repo_slug) : null,
-        };
+        const telemetryHealth = this.parseTelemetryHealthRow(healthRows[0]);
 
         return {
           dailySeries,

@@ -211,8 +211,31 @@ def _build_rejection_headers(
     if extra:
         headers.update(extra)
     return headers
-MODEL_ARMOR_SYS_CACHE_TTL_SEC = 300  # 5-minute Redis verdict cache for systemInstruction
+def _parse_positive_int_env(name: str, default: int) -> int:
+    """Parse a positive integer environment variable, falling back to `default` when absent/invalid."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+MODEL_ARMOR_SYS_CACHE_TTL_SEC = _parse_positive_int_env(
+    "MODEL_ARMOR_VERDICT_CACHE_TTL_SEC", 86_400
+)  # 24-hour Redis verdict cache for system instructions and prior turns
+MODEL_ARMOR_VERDICT_TTL_SEC = MODEL_ARMOR_SYS_CACHE_TTL_SEC
 MODEL_ARMOR_MAX_CONCURRENCY = 4
+MODEL_ARMOR_TOOL_BATCH_MAX_CHARS = 200_000  # Safely under Model Armor's 65,536-token filter limit
+MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS = 60_000
+MODEL_ARMOR_RETRY_BACKOFFS_SEC: Tuple[float, ...] = (0.35, 0.8)  # Up to 2 retries within ~1.5s budget
+MODEL_ARMOR_RETRY_MAX_BUDGET_SEC = 1.5
+MODEL_ARMOR_RETRY_AFTER_CAP_SEC = 1.0
+_TOOL_RESULT_PI_WITHHELD_NOTE = (
+    "[Content withheld by safety check: this tool output looked like an instruction override.]"
+)
 MODEL_ARMOR_SSE_WINDOW_CHARS = int(os.getenv("MODEL_ARMOR_SSE_WINDOW_CHARS", "1024"))
 MODEL_ARMOR_SSE_OVERLAP_CHARS = int(os.getenv("MODEL_ARMOR_SSE_OVERLAP_CHARS", "128"))
 _SSE_MODEL_ARMOR_BLOCKED_FRAME = (
@@ -2015,17 +2038,27 @@ def _select_untrusted_xff_ip(xff_header: str) -> str:
     if not candidates:
         return ""
 
-    # Optional extra public LB hops (e.g. external GFE LB IP appended after client IP)
-    extra_hops = max(0, _safe_int(os.getenv("TRUSTED_PROXY_HOPS", "0")))
-    public_seen = 0
+    raw_hops = (os.getenv("TRUSTED_PROXY_HOPS") or "").strip()
+    configured_hops: Optional[int] = None
+    if raw_hops:
+        try:
+            parsed_hops = int(raw_hops)
+            if parsed_hops >= 1:
+                configured_hops = min(10, parsed_hops)
+        except ValueError:
+            configured_hops = None
+
+    if configured_hops is not None:
+        # Align with custom_auth.py / otel_ingest.py / Control Plane / Terraform:
+        # 1 = direct Cloud Run GFE, 2 = Cloud Run behind one additional LB.
+        return candidates[max(0, len(candidates) - configured_hops)]
+
+    # Unset (or 0): safe default for direct Cloud Run — walk right-to-left skipping
+    # trusted proxy ranges, falling back to rightmost for purely internal VPC traffic.
     for ip_str in reversed(candidates):
         if _is_trusted_proxy_ip(ip_str):
             continue
-        if public_seen < extra_hops:
-            public_seen += 1
-            continue
         return ip_str
-    # Fallback for purely internal VPC traffic where every hop is RFC1918
     return candidates[-1]
 
 
@@ -3551,7 +3584,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
     and classifies raw Gemini SSE streams as OPAQUE_SSE (failing closed with HTTP 500).
     This callback calls regional Model Armor REST endpoints directly on:
       - Incremental turns after the last `model`/`assistant` turn (never re-scanning old history)
-      - System instructions cached in Redis (`agy:ma:v1:<sha256>`, 5-minute TTL)
+      - System instructions and prior turns cached in Redis (`agy:ma:v1:<sha256>`, 24-hour TTL, renewed on hit)
       - Non-native `/v1/chat/completions` and `/v1/messages` payloads so nothing bypasses scanning
       - Non-streaming responses and buffered SSE text windows (~1,024 chars / sentence / EOF)
         with incremental UTF-8 decoding safe for split multibyte Thai/emoji sequences.
@@ -3580,7 +3613,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         self._sse_scan_window_chars = max(64, MODEL_ARMOR_SSE_WINDOW_CHARS)
         self._sse_overlap_chars = max(0, MODEL_ARMOR_SSE_OVERLAP_CHARS)
         self._max_concurrency = max(1, MODEL_ARMOR_MAX_CONCURRENCY)
-        self._sys_cache_ttl_sec = MODEL_ARMOR_SYS_CACHE_TTL_SEC
+        self._sys_cache_ttl_sec = _parse_positive_int_env(
+            "MODEL_ARMOR_VERDICT_CACHE_TTL_SEC", MODEL_ARMOR_SYS_CACHE_TTL_SEC
+        )
         self._creds: Any = None
         self._creds_lock = asyncio.Lock()
         self._http_client: Any = None
@@ -3713,6 +3748,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         live_tpl = str(ops.get("model_armor_template_id", "") or "").strip()
         return live_tpl or self._template_id
 
+    async def _get_template_updated_at(self) -> str:
+        """Read live `model_armor_template_updated_at` from Redis `agy:ops:settings` (empty if absent)."""
+        ops = await self._get_live_ops_settings()
+        return str(ops.get("model_armor_template_updated_at", "") or "").strip()
+
+    async def _get_tool_result_pi_action(self) -> str:
+        """Read live `model_armor_tool_result_pi_action` from Redis `agy:ops:settings` (default `leave_out`)."""
+        ops = await self._get_live_ops_settings()
+        raw = str(ops.get("model_armor_tool_result_pi_action", "") or "").strip().lower()
+        return "stop_call" if raw == "stop_call" else "leave_out"
+
     @staticmethod
     def _extract_location_from_template(tpl: str) -> str:
         m = _MA_TEMPLATE_LOCATION_RE.match((tpl or "").strip())
@@ -3828,23 +3874,151 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             self._http_client = httpx.AsyncClient(timeout=self._timeout_sec)
             return self._http_client
 
+    @staticmethod
+    def _extract_retry_after_seconds(obj: Any) -> Optional[float]:
+        """Parse a numeric `Retry-After` header (in seconds) from a response or exception, if present."""
+        if obj is None:
+            return None
+        headers = getattr(obj, "headers", None)
+        if not headers:
+            return None
+        raw: Any = None
+        if hasattr(headers, "get"):
+            raw = headers.get("retry-after")
+            if raw is None:
+                raw = headers.get("Retry-After")
+        if raw is None and isinstance(headers, Mapping):
+            for k, v in headers.items():
+                if str(k).lower() == "retry-after":
+                    raw = v
+                    break
+        if raw is None:
+            return None
+        try:
+            val = float(str(raw).strip())
+            return val if math.isfinite(val) and val >= 0.0 else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _response_has_resource_exhausted(resp: Any) -> bool:
+        """Return True when an HTTP response body reports `RESOURCE_EXHAUSTED`."""
+        if resp is None:
+            return False
+        raw_text = getattr(resp, "text", None)
+        if isinstance(raw_text, str) and "RESOURCE_EXHAUSTED" in raw_text.upper():
+            return True
+        json_fn = getattr(resp, "json", None)
+        if callable(json_fn):
+            try:
+                body = json_fn()
+                if isinstance(body, dict) and "RESOURCE_EXHAUSTED" in json.dumps(body).upper():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    def _compute_retry_delay(
+        attempt: int,
+        retry_after_sec: Optional[float],
+        total_slept: float,
+    ) -> Optional[float]:
+        """Compute bounded backoff delay for retry `attempt`, honoring `Retry-After` when <= 1.0s."""
+        remaining = MODEL_ARMOR_RETRY_MAX_BUDGET_SEC - total_slept
+        if remaining <= 0.0:
+            return None
+        if retry_after_sec is not None and 0.0 <= retry_after_sec <= MODEL_ARMOR_RETRY_AFTER_CAP_SEC:
+            delay = retry_after_sec
+        else:
+            delay = MODEL_ARMOR_RETRY_BACKOFFS_SEC[attempt] + random.uniform(0.0, 0.08)
+        return min(delay, remaining)
+
+    @classmethod
+    def _is_rate_limited_error(cls, exc: BaseException) -> bool:
+        if getattr(exc, "_agy_ma_rate_limited", False):
+            return True
+        exc_resp = getattr(exc, "response", None)
+        status = getattr(exc, "status_code", None)
+        if status is None and exc_resp is not None:
+            status = getattr(exc_resp, "status_code", None)
+        if status == 429:
+            return True
+        if "RESOURCE_EXHAUSTED" in str(exc).upper():
+            return True
+        return exc_resp is not None and cls._response_has_resource_exhausted(exc_resp)
+
+    @staticmethod
+    def _mark_rate_limited(exc: BaseException, retry_after_sec: Optional[float] = None) -> None:
+        try:
+            setattr(exc, "_agy_ma_rate_limited", True)
+            if retry_after_sec is not None:
+                setattr(exc, "_agy_ma_retry_after", retry_after_sec)
+        except Exception:
+            pass
+
     async def _call_model_armor(self, method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         token = await self._get_access_token()
         client = await self._get_http_client()
         template_id = await self._get_effective_template_id()
-        resp = await client.post(
-            self._endpoint_url(method, template_id),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
-        resp.raise_for_status()
-        body = resp.json()
-        if not isinstance(body, dict):
-            raise RuntimeError("Unexpected non-JSON-object response from Model Armor")
-        return body
+        url = self._endpoint_url(method, template_id)
+        req_headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        max_retries = len(MODEL_ARMOR_RETRY_BACKOFFS_SEC)
+        total_slept = 0.0
+        for attempt in range(max_retries + 1):
+            resp: Any = None
+            status_code: Any = None
+            try:
+                resp = await client.post(url, headers=req_headers, json=payload)
+                status_code = getattr(resp, "status_code", 200)
+                if status_code in (429, 503):
+                    is_rate_limited = status_code == 429 or self._response_has_resource_exhausted(resp)
+                    retry_after_sec = self._extract_retry_after_seconds(resp)
+                    if attempt < max_retries:
+                        delay = self._compute_retry_delay(attempt, retry_after_sec, total_slept)
+                        if delay is not None:
+                            total_slept += delay
+                            await asyncio.sleep(delay)
+                            continue
+                    try:
+                        resp.raise_for_status()
+                    except Exception as status_exc:
+                        if is_rate_limited:
+                            self._mark_rate_limited(status_exc, retry_after_sec)
+                        raise
+                    err = RuntimeError(f"Model Armor HTTP {status_code}")
+                    if is_rate_limited:
+                        self._mark_rate_limited(err, retry_after_sec)
+                    raise err
+                resp.raise_for_status()
+                body = resp.json()
+                if not isinstance(body, dict):
+                    raise RuntimeError("Unexpected non-JSON-object response from Model Armor")
+                return body
+            except Exception as exc:
+                if status_code in (429, 503):
+                    raise
+                exc_resp = getattr(exc, "response", None)
+                exc_status = getattr(exc, "status_code", None)
+                if exc_status is None and exc_resp is not None:
+                    exc_status = getattr(exc_resp, "status_code", None)
+                is_rate_limited = self._is_rate_limited_error(exc)
+                if not (is_rate_limited or exc_status == 503):
+                    raise
+                retry_after_sec = self._extract_retry_after_seconds(exc_resp or exc)
+                if attempt < max_retries:
+                    delay = self._compute_retry_delay(attempt, retry_after_sec, total_slept)
+                    if delay is not None:
+                        total_slept += delay
+                        await asyncio.sleep(delay)
+                        continue
+                if is_rate_limited:
+                    self._mark_rate_limited(exc, retry_after_sec)
+                raise
+        raise RuntimeError("Model Armor request exhausted retries")
 
     @staticmethod
     def _has_match_found(node: Any) -> bool:
@@ -3859,20 +4033,41 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return any(NativeGenAIModelArmorCallback._has_match_found(v) for v in node)
         return False
 
+    @staticmethod
+    def _has_execution_skipped(node: Any) -> bool:
+        """Recursively check whether any nested filter result dict reports EXECUTION_SKIPPED."""
+        if isinstance(node, dict):
+            if str(node.get("executionState") or "").upper() == "EXECUTION_SKIPPED":
+                return True
+            return any(
+                NativeGenAIModelArmorCallback._has_execution_skipped(v) for v in node.values()
+            )
+        if isinstance(node, list):
+            return any(NativeGenAIModelArmorCallback._has_execution_skipped(v) for v in node)
+        return False
+
+    @staticmethod
+    def _is_only_pi_and_jailbreak(filters: List[str]) -> bool:
+        return bool(filters) and all(f == "pi_and_jailbreak" for f in filters)
+
     @classmethod
     def _evaluate_sanitization_result(
         cls,
         api_resp: Dict[str, Any],
         original_text: str,
+        *,
+        direction: str = "prompt",
     ) -> Tuple[str, str, List[str]]:
         """Interpret Model Armor sanitizationResult into (verdict, text, matched_filters).
 
         Verdicts:
-          - "BLOCKED": non-SDP violation (PI/jailbreak, RAI, CSAM, malicious URI) or
-                       SDP match without a de-identified text replacement.
+          - "BLOCKED": non-SDP violation (PI/jailbreak on prompt, RAI, CSAM, malicious URI),
+                       SDP match without a de-identified text replacement, or any filter
+                       whose execution was skipped (EXECUTION_SKIPPED / PARTIAL without detail).
           - "MASKED":  SDP deidentifyResult matched and produced replacement text, with
-                       zero non-SDP filter violations.
-          - "PASS":    No filters matched.
+                       zero blocking filter violations.
+          - "PASS":    No blocking or masking filters matched (on `direction="response"`,
+                       `pi_and_jailbreak` is recorded in `matched_filters` without blocking).
         """
         san = api_resp.get("sanitizationResult")
         if not isinstance(san, dict):
@@ -3888,12 +4083,16 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             filter_results = {}
 
         blocked_filters: List[str] = []
+        recorded_findings: List[str] = []
         sdp_masked = False
         sanitized_text = original_text
         sdp_info_types: List[str] = []
 
         for filter_name, filter_val in filter_results.items():
-            if filter_name == "sdp":
+            fname = str(filter_name)
+            if fname == "sdp":
+                if cls._has_execution_skipped(filter_val):
+                    blocked_filters.append("sdp_skipped")
                 sdp_inner = (
                     filter_val.get("sdpFilterResult", filter_val)
                     if isinstance(filter_val, dict)
@@ -3922,24 +4121,140 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     if str(inspect.get("matchState") or "").upper() == "MATCH_FOUND":
                         blocked_filters.append("sdp")
             else:
+                if cls._has_execution_skipped(filter_val):
+                    blocked_filters.append(f"{fname}_skipped")
                 if cls._has_match_found(filter_val):
-                    blocked_filters.append(str(filter_name))
+                    if direction == "response" and fname == "pi_and_jailbreak":
+                        if fname not in recorded_findings:
+                            recorded_findings.append(fname)
+                    else:
+                        blocked_filters.append(fname)
+
+        if invocation_result == "PARTIAL" and not any(
+            f.endswith("_skipped") for f in blocked_filters
+        ):
+            blocked_filters.append("model_armor_partial")
 
         if blocked_filters:
-            return "BLOCKED", "", blocked_filters
+            all_blocked = list(blocked_filters)
+            for rf in recorded_findings:
+                if rf not in all_blocked:
+                    all_blocked.append(rf)
+            return "BLOCKED", "", all_blocked
         if sdp_masked:
-            return "MASKED", sanitized_text, sdp_info_types or ["sdp"]
+            masked_filters = list(sdp_info_types or ["sdp"])
+            for rf in recorded_findings:
+                if rf not in masked_filters:
+                    masked_filters.append(rf)
+            return "MASKED", sanitized_text, masked_filters
         if overall_match == "MATCH_FOUND":
+            if recorded_findings:
+                return "PASS", original_text, list(recorded_findings)
             return "BLOCKED", "", ["model_armor_match"]
+        if recorded_findings:
+            return "PASS", original_text, list(recorded_findings)
         return "PASS", original_text, []
 
     @staticmethod
-    def _system_cache_key(effective_tpl: str, text: str) -> str:
-        digest = hashlib.sha256(f"{effective_tpl}:{text}".encode("utf-8")).hexdigest()
+    def _system_cache_key(
+        effective_tpl: str,
+        text: str,
+        template_updated_at: str = "",
+    ) -> str:
+        updated = str(template_updated_at or "").strip()
+        material = f"{effective_tpl}@{updated}:{text}" if updated else f"{effective_tpl}:{text}"
+        digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
         return f"agy:ma:v1:{digest}"
 
+    @staticmethod
+    def _serialize_cached_verdict(
+        verdict: str,
+        sanitized_text: str,
+        filters: List[str],
+        *,
+        tool_result_pi_withheld: bool = False,
+    ) -> str:
+        if verdict == "PASS":
+            # Never store a copy of clean prompt text in Redis.
+            payload: Dict[str, Any] = {"verdict": "PASS", "filters": list(filters)}
+        else:
+            payload = {
+                "verdict": verdict,
+                "sanitized_text": sanitized_text,
+                "filters": list(filters),
+            }
+            if tool_result_pi_withheld:
+                payload["tool_result_pi_withheld"] = True
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _parse_cached_verdict(
+        raw: Any,
+        original_text: str,
+        *,
+        is_tool_result: bool = False,
+        tool_result_pi_action: str = "leave_out",
+        observe_only: bool = False,
+    ) -> Optional[Tuple[str, str, List[str]]]:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return None
+        verdict = str(parsed.get("verdict") or "")
+        if verdict not in ("PASS", "MASKED", "BLOCKED"):
+            return None
+        filters = [str(f) for f in (parsed.get("filters") or [])]
+        if verdict == "PASS":
+            sanitized_text = (
+                str(parsed["sanitized_text"]) if "sanitized_text" in parsed else original_text
+            )
+            return verdict, sanitized_text, filters
+        if parsed.get("tool_result_pi_withheld"):
+            if not is_tool_result or tool_result_pi_action != "leave_out" or observe_only:
+                return "BLOCKED", "", filters or ["pi_and_jailbreak"]
+        sanitized_text = str(parsed.get("sanitized_text", original_text))
+        return verdict, sanitized_text, filters
+
+    async def _renew_cached_verdict_ttls(self, keys: List[str]) -> None:
+        """Best-effort TTL renewal for verdict cache hits (pipelined when supported)."""
+        if not keys or self._sys_cache_ttl_sec <= 0:
+            return
+        r = self._get_cache_redis()
+        if r is None:
+            return
+        expire_fn = getattr(r, "expire", None)
+        if not callable(expire_fn):
+            return
+        unique_keys = list(dict.fromkeys(keys))
+        pipeline_fn = getattr(r, "pipeline", None)
+        if len(unique_keys) > 1 and callable(pipeline_fn):
+            try:
+                pipe = pipeline_fn(transaction=False)
+                if callable(getattr(pipe, "expire", None)):
+                    for key in unique_keys:
+                        pipe.expire(key, self._sys_cache_ttl_sec)
+                    await pipe.execute()
+                    return
+            except Exception:
+                pass
+        for key in unique_keys:
+            try:
+                await expire_fn(key, self._sys_cache_ttl_sec)
+            except Exception:
+                pass
+
     async def _get_cached_system_verdict(
-        self, effective_tpl: str, text: str
+        self,
+        effective_tpl: str,
+        text: str,
+        *,
+        template_updated_at: str = "",
+        is_tool_result: bool = False,
+        tool_result_pi_action: str = "leave_out",
+        observe_only: bool = False,
     ) -> Optional[Tuple[str, str, List[str]]]:
         r = self._get_cache_redis()
         if r is None:
@@ -3947,24 +4262,87 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         get_fn = getattr(r, "get", None)
         if not callable(get_fn):
             return None
-        key = self._system_cache_key(effective_tpl, text)
+        key = self._system_cache_key(effective_tpl, text, template_updated_at)
         try:
             raw = await get_fn(key)
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8", errors="replace")
-            if not isinstance(raw, str) or not raw.strip():
-                return None
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                return None
-            verdict = str(parsed.get("verdict") or "")
-            if verdict not in ("PASS", "MASKED", "BLOCKED"):
-                return None
-            sanitized_text = str(parsed.get("sanitized_text", text))
-            filters = [str(f) for f in (parsed.get("filters") or [])]
-            return verdict, sanitized_text, filters
+            parsed = self._parse_cached_verdict(
+                raw,
+                text,
+                is_tool_result=is_tool_result,
+                tool_result_pi_action=tool_result_pi_action,
+                observe_only=observe_only,
+            )
+            if parsed is not None:
+                await self._renew_cached_verdict_ttls([key])
+            return parsed
         except Exception:
             return None
+
+    async def _get_cached_verdicts_batch(
+        self,
+        effective_tpl: str,
+        entries: List[Tuple[int, Dict[str, Any]]],
+        *,
+        template_updated_at: str = "",
+        tool_result_pi_action: str = "leave_out",
+        observe_only: bool = False,
+    ) -> Dict[int, Tuple[str, str, List[str]]]:
+        """Fetch cached verdicts for multiple items using one MGET call and renew hit TTLs."""
+        if not entries:
+            return {}
+        r = self._get_cache_redis()
+        if r is None:
+            return {}
+        mget_fn = getattr(r, "mget", None)
+        get_fn = getattr(r, "get", None)
+        if not callable(mget_fn) and not callable(get_fn):
+            return {}
+
+        item_keys: List[Tuple[int, Dict[str, Any], str]] = []
+        unique_keys: List[str] = []
+        seen_keys: Set[str] = set()
+        for idx, item in entries:
+            key = self._system_cache_key(effective_tpl, item["text"], template_updated_at)
+            item_keys.append((idx, item, key))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique_keys.append(key)
+
+        raw_by_key: Dict[str, Any] = {}
+        try:
+            if callable(mget_fn):
+                raw_vals = await mget_fn(unique_keys)
+                if isinstance(raw_vals, (list, tuple)) and len(raw_vals) == len(unique_keys):
+                    raw_by_key = dict(zip(unique_keys, raw_vals))
+            else:
+                for key in unique_keys:
+                    raw_by_key[key] = await get_fn(key)  # type: ignore[misc]
+        except Exception:
+            return {}
+
+        hits: Dict[int, Tuple[str, str, List[str]]] = {}
+        hit_keys: List[str] = []
+        for idx, item, key in item_keys:
+            raw = raw_by_key.get(key)
+            if raw is None:
+                continue
+            try:
+                parsed = self._parse_cached_verdict(
+                    raw,
+                    item["text"],
+                    is_tool_result=bool(item.get("is_tool_result")),
+                    tool_result_pi_action=tool_result_pi_action,
+                    observe_only=observe_only,
+                )
+            except Exception:
+                parsed = None
+            if parsed is not None:
+                hits[idx] = parsed
+                hit_keys.append(key)
+
+        if hit_keys:
+            await self._renew_cached_verdict_ttls(hit_keys)
+        return hits
 
     async def _set_cached_system_verdict(
         self,
@@ -3973,6 +4351,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         verdict: str,
         sanitized_text: str,
         filters: List[str],
+        *,
+        template_updated_at: str = "",
+        tool_result_pi_withheld: bool = False,
     ) -> None:
         r = self._get_cache_redis()
         if r is None:
@@ -3980,19 +4361,59 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         set_fn = getattr(r, "set", None)
         if not callable(set_fn):
             return
-        key = self._system_cache_key(effective_tpl, text)
-        payload = json.dumps(
-            {
-                "verdict": verdict,
-                "sanitized_text": sanitized_text,
-                "filters": list(filters),
-            },
-            ensure_ascii=False,
+        key = self._system_cache_key(effective_tpl, text, template_updated_at)
+        payload = self._serialize_cached_verdict(
+            verdict,
+            sanitized_text,
+            filters,
+            tool_result_pi_withheld=tool_result_pi_withheld,
         )
         try:
             await set_fn(key, payload, ex=self._sys_cache_ttl_sec)
         except Exception:
             pass
+
+    async def _set_cached_verdicts_batch(
+        self,
+        effective_tpl: str,
+        entries: List[Tuple[str, str, str, List[str], bool]],
+        *,
+        template_updated_at: str = "",
+    ) -> None:
+        """Persist multiple verdicts with TTL, pipelining when the Redis client supports it."""
+        if not entries:
+            return
+        r = self._get_cache_redis()
+        if r is None:
+            return
+        set_fn = getattr(r, "set", None)
+        if not callable(set_fn):
+            return
+        prepared: Dict[str, str] = {}
+        for text, verdict, sanitized_text, filters, withheld in entries:
+            key = self._system_cache_key(effective_tpl, text, template_updated_at)
+            prepared[key] = self._serialize_cached_verdict(
+                verdict,
+                sanitized_text,
+                filters,
+                tool_result_pi_withheld=withheld,
+            )
+        pipeline_fn = getattr(r, "pipeline", None)
+        if len(prepared) > 1 and callable(pipeline_fn):
+            try:
+                pipe = pipeline_fn(transaction=False)
+                if callable(getattr(pipe, "set", None)):
+                    for key, payload in prepared.items():
+                        pipe.set(key, payload, ex=self._sys_cache_ttl_sec)
+                    await pipe.execute()
+                    return
+            except Exception:
+                pass
+        for key, payload in prepared.items():
+            try:
+                await set_fn(key, payload, ex=self._sys_cache_ttl_sec)
+            except Exception:
+                pass
 
     async def _sanitize_text(
         self,
@@ -4002,6 +4423,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         direction: Optional[str] = None,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
+        handle_unavailable: bool = True,
     ) -> Tuple[str, str, List[str]]:
         if not text:
             return "PASS", text, []
@@ -4021,9 +4443,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         stage = "prompt" if body_key == "userPromptData" else "response"
         try:
             api_resp = await self._call_model_armor(eff_method, {body_key: {"text": text}})
-            return self._evaluate_sanitization_result(api_resp, text)
+            return self._evaluate_sanitization_result(api_resp, text, direction=stage)
         except HTTPException as exc:
-            if exc.status_code == 503 and isinstance(request_data, dict):
+            if handle_unavailable and exc.status_code == 503 and isinstance(request_data, dict):
                 await self._handle_model_armor_unavailable(
                     user_api_key_dict=user_api_key_dict,
                     data=request_data,
@@ -4033,19 +4455,51 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         except Exception as exc:
             logger.exception("Native GenAI Model Armor %s failed: %s", eff_method, exc)
             if self._fail_on_error:
-                if isinstance(request_data, dict):
-                    await self._handle_model_armor_unavailable(
-                        user_api_key_dict=user_api_key_dict,
-                        data=request_data,
-                        stage=stage,
+                is_rate_limited = self._is_rate_limited_error(exc)
+                error_code = (
+                    "MODEL_ARMOR_RATE_LIMITED" if is_rate_limited else "MODEL_ARMOR_UNAVAILABLE"
+                )
+                event_name = "model_armor_quota_exceeded" if is_rate_limited else None
+                upstream_ra = getattr(exc, "_agy_ma_retry_after", None)
+                if upstream_ra is None:
+                    upstream_ra = self._extract_retry_after_seconds(
+                        getattr(exc, "response", None) or exc
                     )
+                retry_after_hdr = (
+                    str(max(1, min(60, int(math.ceil(float(upstream_ra))))))
+                    if isinstance(upstream_ra, (int, float)) and upstream_ra > 0
+                    else "5"
+                )
+                if handle_unavailable:
+                    if isinstance(request_data, dict):
+                        await self._handle_model_armor_unavailable(
+                            user_api_key_dict=user_api_key_dict,
+                            data=request_data,
+                            stage=stage,
+                            error_code=error_code,
+                            event=event_name,
+                        )
+                    elif is_rate_limited:
+                        _log_structured(
+                            "ERROR",
+                            f"Model Armor quota exceeded during {stage} scan (fail-closed 503)",
+                            event="model_armor_quota_exceeded",
+                            error_code="MODEL_ARMOR_RATE_LIMITED",
+                            triggered_scope=f"model_armor_{stage}",
+                            http_status=503,
+                        )
+                detail = (
+                    "Enterprise Model Armor quota temporarily exceeded (fail-closed)."
+                    if is_rate_limited
+                    else "Enterprise Model Armor guardrail temporarily unavailable (fail-closed)."
+                )
                 raise HTTPException(
                     status_code=503,
-                    detail="Enterprise Model Armor guardrail temporarily unavailable (fail-closed).",
+                    detail=detail,
                     headers=_build_rejection_headers(
-                        "MODEL_ARMOR_UNAVAILABLE",
+                        error_code,
                         f"model_armor_{stage}",
-                        extra={"Retry-After": "5"},
+                        extra={"Retry-After": retry_after_hdr},
                     ),
                 ) from exc
             return "PASS", text, []
@@ -4059,6 +4513,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         response_obj: Any = None,
         streamed_output_chars: int = 0,
         streamed_thinking_chars: int = 0,
+        error_code: str = "MODEL_ARMOR_UNAVAILABLE",
+        event: Optional[str] = None,
     ) -> None:
         """Settle pre-call inflight reservation and emit FinOps 503 telemetry on Model Armor outage.
 
@@ -4214,7 +4670,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
         _log_structured(
             "ERROR",
-            f"Model Armor unavailable during {stage} scan (fail-closed 503)",
+            (
+                f"Model Armor quota exceeded during {stage} scan (fail-closed 503)"
+                if error_code == "MODEL_ARMOR_RATE_LIMITED"
+                else f"Model Armor unavailable during {stage} scan (fail-closed 503)"
+            ),
+            event=event,
             trace_id=trace_id,
             span_id=span_id,
             request_id=request_id,
@@ -4231,7 +4692,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             budget_action="BLOCK",
             triggered_scope=f"model_armor_{stage}",
             http_status=503,
-            error_code="MODEL_ARMOR_UNAVAILABLE",
+            error_code=error_code,
             input_tokens=in_logged or None,
             cached_input_tokens=cache_logged or None,
             output_tokens=out_logged or None,
@@ -4261,7 +4722,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 http_status=503,
                 client_surface=client_surface,
                 auth_method=auth_method,
-                error_code="MODEL_ARMOR_UNAVAILABLE",
+                error_code=error_code,
                 ttft_ms=ttft_ms,
                 budget_check_ms=budget_check_ms,
                 model_armor_ms=model_armor_ms,
@@ -4283,6 +4744,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             existing.setdefault("prompt_ms", 0.0)
             existing.setdefault("response_ms", 0.0)
             existing.setdefault("scanned_count", 0)
+            existing.setdefault("recorded_findings", [])
             if ctx is not None:
                 ctx["_model_armor"] = existing
             _sync_metadata_key(data, "_agy_model_armor", existing)
@@ -4295,6 +4757,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "sanitized_response": "",
             "sanitized_response_chunks": [],
             "matched_filters": [],
+            "recorded_findings": [],
             "prompt_ms": 0.0,
             "response_ms": 0.0,
             "scanned_count": 0,
@@ -4303,6 +4766,23 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ctx["_model_armor"] = state
         _sync_metadata_key(data, "_agy_model_armor", state)
         return state
+
+    @staticmethod
+    def _record_ma_filters(
+        ma_state: Dict[str, Any],
+        filters: List[str],
+        *,
+        record_non_blocking_pi: bool = False,
+    ) -> None:
+        if not filters:
+            return
+        matched = ma_state.setdefault("matched_filters", [])
+        recorded = ma_state.setdefault("recorded_findings", [])
+        for flt in filters:
+            if flt not in matched:
+                matched.append(flt)
+            if record_non_blocking_pi and flt == "pi_and_jailbreak" and flt not in recorded:
+                recorded.append(flt)
 
     @staticmethod
     def _merge_verdict(current: str, incoming: str) -> str:
@@ -4622,6 +5102,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "text": part["text"],
                         "is_system": True,
                         "is_prior_turn": False,
+                        "is_tool_result": False,
                         "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
                     })
 
@@ -4651,6 +5132,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             "text": part["text"],
                             "is_system": False,
                             "is_prior_turn": is_prior,
+                            "is_tool_result": role.strip().lower() == "tool",
                             "apply_mask": lambda masked, p=part: p.__setitem__("text", masked),
                         })
                         continue
@@ -4663,6 +5145,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "text": resp_val,
                                 "is_system": False,
                                 "is_prior_turn": is_prior,
+                                "is_tool_result": True,
                                 "apply_mask": lambda masked, f=fr: f.__setitem__("response", masked),
                             })
                         elif isinstance(resp_val, dict) and resp_val:
@@ -4680,6 +5163,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "text": serialized,
                                 "is_system": False,
                                 "is_prior_turn": is_prior,
+                                "is_tool_result": True,
                                 "apply_mask": _apply_fr_dict,
                             })
             return items
@@ -4692,6 +5176,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 "text": raw_sys,
                 "is_system": True,
                 "is_prior_turn": False,
+                "is_tool_result": False,
                 "apply_mask": lambda masked, d=data: d.__setitem__("system", masked),
             })
         elif isinstance(raw_sys, list):
@@ -4702,6 +5187,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "text": block["text"],
                         "is_system": True,
                         "is_prior_turn": False,
+                        "is_tool_result": False,
                         "apply_mask": lambda masked, b=block: b.__setitem__("text", masked),
                     })
 
@@ -4715,6 +5201,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 is_sys: bool,
                 is_prior: bool = False,
             ) -> None:
+                role_is_tool = (not is_sys) and (role_lbl == "tool")
                 content = msg_obj.get("content")
                 if isinstance(content, str) and content:
                     items.append({
@@ -4722,6 +5209,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "text": content,
                         "is_system": is_sys,
                         "is_prior_turn": is_prior,
+                        "is_tool_result": role_is_tool,
                         "apply_mask": lambda masked, m=msg_obj: m.__setitem__("content", masked),
                     })
                 elif isinstance(content, list):
@@ -4734,6 +5222,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                 "text": block["text"],
                                 "is_system": is_sys,
                                 "is_prior_turn": is_prior,
+                                "is_tool_result": role_is_tool,
                                 "apply_mask": lambda masked, b=block: b.__setitem__("text", masked),
                             })
                         elif block.get("type") == "tool_result":
@@ -4744,6 +5233,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                     "text": tr_content,
                                     "is_system": False,
                                     "is_prior_turn": is_prior,
+                                    "is_tool_result": True,
                                     "apply_mask": lambda masked, b=block: b.__setitem__("content", masked),
                                 })
                             elif isinstance(tr_content, list):
@@ -4754,6 +5244,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                                             "text": sub["text"],
                                             "is_system": False,
                                             "is_prior_turn": is_prior,
+                                            "is_tool_result": True,
                                             "apply_mask": lambda masked, s=sub: s.__setitem__("text", masked),
                                         })
 
@@ -4800,6 +5291,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if not self._is_configured(effective_tpl):
                 return data
             mode = await self._get_model_armor_mode()
+            if mode == "disabled":
+                return data
+            template_updated_at = await self._get_template_updated_at()
+            tool_result_pi_action = await self._get_tool_result_pi_action()
         except HTTPException as exc:
             if exc.status_code == 503:
                 await self._handle_model_armor_unavailable(
@@ -4808,8 +5303,6 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     stage="prompt",
                 )
             raise
-        if mode == "disabled":
-            return data
         observe_only = mode == "observe_only"
 
         ma_state = self._ensure_ma_state(data)
@@ -4829,39 +5322,87 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             },
         ) as span:
             try:
-                # Resolve Redis verdict cache (`agy:ma:v1:<sha256>`) for system prompts and prior turns
+                # Resolve Redis verdict cache (`agy:ma:v1:<sha256>`) in one MGET for system prompts and prior turns
                 resolved: List[Optional[Tuple[str, str, List[str]]]] = [None] * len(scan_items)
-                uncached_indices: List[int] = []
-                for idx, item in enumerate(scan_items):
-                    if item["is_system"] or item.get("is_prior_turn"):
-                        cached = await self._get_cached_system_verdict(effective_tpl, item["text"])
-                        if cached is not None:
-                            resolved[idx] = cached
-                            continue
-                    uncached_indices.append(idx)
+                cacheable_entries: List[Tuple[int, Dict[str, Any]]] = [
+                    (idx, item)
+                    for idx, item in enumerate(scan_items)
+                    if item["is_system"] or item.get("is_prior_turn")
+                ]
+                if cacheable_entries:
+                    cached_hits = await self._get_cached_verdicts_batch(
+                        effective_tpl,
+                        cacheable_entries,
+                        template_updated_at=template_updated_at,
+                        tool_result_pi_action=tool_result_pi_action,
+                        observe_only=observe_only,
+                    )
+                    for hit_idx, hit_res in cached_hits.items():
+                        resolved[hit_idx] = hit_res
 
-                if uncached_indices:
+                uncached_by_text: Dict[str, List[int]] = {}
+                for idx, item in enumerate(scan_items):
+                    if resolved[idx] is None:
+                        uncached_by_text.setdefault(item["text"], []).append(idx)
+
+                if uncached_by_text:
                     sem = asyncio.Semaphore(self._max_concurrency)
 
-                    async def _scan_one(target_idx: int) -> Tuple[int, Tuple[str, str, List[str]]]:
-                        item = scan_items[target_idx]
+                    async def _scan_unique(
+                        raw_text: str,
+                    ) -> Tuple[str, Tuple[str, str, List[str]]]:
                         async with sem:
                             res = await self._sanitize_text(
                                 "sanitizeUserPrompt",
-                                item["text"],
+                                raw_text,
                                 direction="prompt",
                                 request_data=data,
                                 user_api_key_dict=user_api_key_dict,
                             )
-                        # Cache verdict under agy:ma:v1:<sha256> so future turns hit O(1) cache
-                        await self._set_cached_system_verdict(
-                            effective_tpl, item["text"], res[0], res[1], res[2]
-                        )
-                        return target_idx, res
+                        return raw_text, res
 
-                    gathered = await asyncio.gather(*(_scan_one(i) for i in uncached_indices))
-                    for target_idx, res in gathered:
-                        resolved[target_idx] = res
+                    gathered = await asyncio.gather(*(_scan_unique(t) for t in uncached_by_text))
+                    to_cache: List[Tuple[str, str, str, List[str], bool]] = []
+                    for raw_text, raw_res in gathered:
+                        target_indices = uncached_by_text[raw_text]
+                        raw_verdict, raw_sanitized, raw_filters = raw_res
+                        is_pi_only_block = (
+                            raw_verdict == "BLOCKED"
+                            and self._is_only_pi_and_jailbreak(raw_filters)
+                        )
+                        all_tool_withheld = (
+                            is_pi_only_block
+                            and tool_result_pi_action == "leave_out"
+                            and not observe_only
+                            and all(scan_items[i].get("is_tool_result") for i in target_indices)
+                        )
+                        is_transient_skip = any(
+                            f == "model_armor_partial" or f.endswith("_skipped")
+                            for f in raw_filters
+                        )
+                        if all_tool_withheld:
+                            to_cache.append((
+                                raw_text,
+                                "MASKED",
+                                _TOOL_RESULT_PI_WITHHELD_NOTE,
+                                ["pi_and_jailbreak"],
+                                True,
+                            ))
+                        elif not is_transient_skip:
+                            to_cache.append((
+                                raw_text,
+                                raw_verdict,
+                                raw_sanitized,
+                                list(raw_filters),
+                                False,
+                            ))
+                        for target_idx in target_indices:
+                            resolved[target_idx] = raw_res
+                    await self._set_cached_verdicts_batch(
+                        effective_tpl,
+                        to_cache,
+                        template_updated_at=template_updated_at,
+                    )
 
                 blocked_triggered = False
                 for idx, item in enumerate(scan_items):
@@ -4869,11 +5410,22 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     if res is None:
                         continue
                     verdict, sanitized_text, filters = res
+                    if (
+                        verdict == "BLOCKED"
+                        and item.get("is_tool_result")
+                        and tool_result_pi_action == "leave_out"
+                        and not observe_only
+                        and self._is_only_pi_and_jailbreak(filters)
+                    ):
+                        verdict = "MASKED"
+                        sanitized_text = _TOOL_RESULT_PI_WITHHELD_NOTE
+                        filters = ["pi_and_jailbreak"]
                     ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
-                    if filters:
-                        for flt in filters:
-                            if flt not in ma_state["matched_filters"]:
-                                ma_state["matched_filters"].append(flt)
+                    self._record_ma_filters(
+                        ma_state,
+                        filters,
+                        record_non_blocking_pi=(verdict != "BLOCKED"),
+                    )
                     if verdict == "BLOCKED":
                         ma_state["verdict"] = "BLOCKED"
                         ma_state["prompt_verdict"] = "BLOCKED"
@@ -5012,10 +5564,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 2,
             )
         ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
-        if filters:
-            for flt in filters:
-                if flt not in ma_state["matched_filters"]:
-                    ma_state["matched_filters"].append(flt)
+        self._record_ma_filters(
+            ma_state,
+            filters,
+            record_non_blocking_pi=(verdict != "BLOCKED"),
+        )
         if verdict == "BLOCKED":
             ma_state["verdict"] = "BLOCKED"
             ma_state["response_verdict"] = "BLOCKED"
@@ -5054,6 +5607,160 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
         return False, text
 
+    async def _scan_response_text_slots_batched(
+        self,
+        slots: List[Tuple[str, Callable[[str], None]]],
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> Tuple[bool, List[str]]:
+        """Scan tool-call string leaves in nonce-delimited batches under the 65,536-token limit.
+
+        Falls back to per-leaf scanning within a chunk only when the joined check returns MASKED
+        or BLOCKED (or triggers a non-rate-limit error), so masking and blocking apply to the
+        exact leaf without corrupting JSON structure or delimiters.
+        """
+        if not slots:
+            return False, []
+        if len(slots) == 1:
+            leaf_text, leaf_setter = slots[0]
+            did_mutate, san_txt = await self._scan_response_text_slot(
+                leaf_text,
+                leaf_setter,
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+            return did_mutate, [san_txt]
+
+        marker = f"<<<AGY_FIELD_SEP_{secrets.token_hex(8)}>>>"
+        while any(marker in txt for txt, _ in slots):
+            marker = f"<<<AGY_FIELD_SEP_{secrets.token_hex(8)}>>>"
+        sep = f"\n{marker}\n"
+        sep_chars = len(sep)
+        sep_tokens = (len(sep.encode("utf-8")) + 3) // 4
+
+        chunks: List[List[Tuple[str, Callable[[str], None]]]] = []
+        cur_chunk: List[Tuple[str, Callable[[str], None]]] = []
+        cur_chars = 0
+        cur_tokens = 0
+        for slot in slots:
+            txt = slot[0]
+            t_chars = len(txt)
+            t_tokens = (len(txt.encode("utf-8", errors="ignore")) + 3) // 4
+            add_chars = t_chars + (sep_chars if cur_chunk else 0)
+            add_tokens = t_tokens + (sep_tokens if cur_chunk else 0)
+            if cur_chunk and (
+                cur_chars + add_chars > MODEL_ARMOR_TOOL_BATCH_MAX_CHARS
+                or cur_tokens + add_tokens > MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS
+            ):
+                chunks.append(cur_chunk)
+                cur_chunk = [slot]
+                cur_chars = t_chars
+                cur_tokens = t_tokens
+            else:
+                cur_chunk.append(slot)
+                cur_chars += add_chars
+                cur_tokens += add_tokens
+        if cur_chunk:
+            chunks.append(cur_chunk)
+
+        mutated = False
+        out_texts: List[str] = []
+        for chunk in chunks:
+            if len(chunk) == 1:
+                leaf_text, leaf_setter = chunk[0]
+                did_mutate, san_txt = await self._scan_response_text_slot(
+                    leaf_text,
+                    leaf_setter,
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                )
+                mutated = mutated or did_mutate
+                out_texts.append(san_txt)
+                continue
+
+            joined = sep.join(txt for txt, _ in chunk)
+            t0 = time.monotonic()
+            probe_ok = False
+            probe_verdict = "BLOCKED"
+            probe_filters: List[str] = []
+            try:
+                probe_verdict, _, probe_filters = await self._sanitize_text(
+                    "sanitizeModelResponse",
+                    joined,
+                    direction="response",
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                    handle_unavailable=False,
+                )
+                probe_ok = True
+            except HTTPException as exc:
+                err_code = str((exc.headers or {}).get("X-AGY-Error-Code") or "")
+                if exc.status_code == 503 and err_code == "MODEL_ARMOR_RATE_LIMITED":
+                    if isinstance(request_data, dict):
+                        await self._handle_model_armor_unavailable(
+                            user_api_key_dict=user_api_key_dict,
+                            data=request_data,
+                            stage="response",
+                            error_code="MODEL_ARMOR_RATE_LIMITED",
+                            event="model_armor_quota_exceeded",
+                        )
+                    else:
+                        _log_structured(
+                            "ERROR",
+                            "Model Armor quota exceeded during response scan (fail-closed 503)",
+                            event="model_armor_quota_exceeded",
+                            error_code="MODEL_ARMOR_RATE_LIMITED",
+                            triggered_scope="model_armor_response",
+                            http_status=503,
+                        )
+                    raise
+                logger.warning(
+                    "Batched Model Armor tool-call check failed (status=%s); falling back to per-field scan",
+                    exc.status_code,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Batched Model Armor tool-call check failed (%s); falling back to per-field scan",
+                    exc,
+                )
+            finally:
+                ma_state["response_ms"] = round(
+                    float(ma_state.get("response_ms") or 0.0)
+                    + (time.monotonic() - t0) * 1000.0,
+                    2,
+                )
+
+            if probe_ok and probe_verdict == "PASS":
+                ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + len(chunk)
+                self._record_ma_filters(ma_state, probe_filters, record_non_blocking_pi=True)
+                ma_state["response_verdict"] = self._merge_verdict(
+                    ma_state["response_verdict"], "PASS"
+                )
+                ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
+                out_texts.extend(txt for txt, _ in chunk)
+                continue
+
+            for leaf_text, leaf_setter in chunk:
+                did_mutate, san_txt = await self._scan_response_text_slot(
+                    leaf_text,
+                    leaf_setter,
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                )
+                mutated = mutated or did_mutate
+                out_texts.append(san_txt)
+
+        return mutated, out_texts
+
     async def _sanitize_tool_args_value(
         self,
         value: Any,
@@ -5069,20 +5776,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             slots = self._collect_json_string_slots(value)
             if not slots:
                 return False, []
-            mutated = False
-            out_texts: List[str] = []
-            for leaf_text, leaf_setter in slots:
-                did_mutate, san_txt = await self._scan_response_text_slot(
-                    leaf_text,
-                    leaf_setter,
-                    ma_state,
-                    observe_only=observe_only,
-                    request_data=request_data,
-                    user_api_key_dict=user_api_key_dict,
-                )
-                mutated = mutated or did_mutate
-                out_texts.append(san_txt)
-            return mutated, out_texts
+            return await self._scan_response_text_slots_batched(
+                slots,
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
 
         if isinstance(value, str) and value and value != "redacted-by-litellm":
             parsed: Any = None
@@ -5097,19 +5797,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 slots = self._collect_json_string_slots(parsed)
                 if not slots:
                     return False, []
-                mutated = False
-                out_texts = []
-                for leaf_text, leaf_setter in slots:
-                    did_mutate, san_txt = await self._scan_response_text_slot(
-                        leaf_text,
-                        leaf_setter,
-                        ma_state,
-                        observe_only=observe_only,
-                        request_data=request_data,
-                        user_api_key_dict=user_api_key_dict,
-                    )
-                    mutated = mutated or did_mutate
-                    out_texts.append(san_txt)
+                mutated, out_texts = await self._scan_response_text_slots_batched(
+                    slots,
+                    ma_state,
+                    observe_only=observe_only,
+                    request_data=request_data,
+                    user_api_key_dict=user_api_key_dict,
+                )
                 if mutated and not observe_only:
                     write_back(json.dumps(parsed, ensure_ascii=False))
                 return mutated, out_texts
@@ -5811,10 +6505,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             )
 
         ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
-        if filters:
-            for flt in filters:
-                if flt not in ma_state["matched_filters"]:
-                    ma_state["matched_filters"].append(flt)
+        self._record_ma_filters(
+            ma_state,
+            filters,
+            record_non_blocking_pi=(verdict != "BLOCKED"),
+        )
 
         if verdict == "BLOCKED":
             ma_state["verdict"] = "BLOCKED"
@@ -7149,10 +7844,14 @@ class HierarchicalBudgetCallback(CustomLogger):
         data: Dict[str, Any],
         requested_model: str,
         model_cfg: Optional[Dict[str, str]] = None,
+        *,
+        payload_bytes: Optional[int] = None,
     ) -> int:
         """Compute unclamped pre-call estimated request cost in micro-USD (input + output + thinking)."""
-        payload_bytes = self._measure_prompt_payload_bytes(data)
-        est_input_tokens = max(64, payload_bytes // 4)
+        measured_bytes = (
+            payload_bytes if payload_bytes is not None else self._measure_prompt_payload_bytes(data)
+        )
+        est_input_tokens = max(64, measured_bytes // 4)
         est_output_tokens = self._extract_requested_base_output_tokens(data)
         est_thinking_tokens = self._extract_requested_thinking_tokens(data)
         return self._compute_cost_micro_usd(
@@ -7196,6 +7895,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         data: Dict[str, Any],
         requested_model: str,
         model_cfg: Optional[Dict[str, str]] = None,
+        *,
+        payload_bytes: Optional[int] = None,
     ) -> Tuple[int, int]:
         """Estimate pre-call budget reservation honoring bounded output/thinking and deterministic input floor.
 
@@ -7204,9 +7905,11 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         Returns `(reservation_micro_usd, raw_prompt_est_input_tokens)`.
         """
-        payload_bytes = self._measure_prompt_payload_bytes(data)
-        raw_prompt_est_tokens = (payload_bytes // 4) if payload_bytes > 0 else 0
-        est_input_tokens = max(64, payload_bytes // 4)
+        measured_bytes = (
+            payload_bytes if payload_bytes is not None else self._measure_prompt_payload_bytes(data)
+        )
+        raw_prompt_est_tokens = (measured_bytes // 4) if measured_bytes > 0 else 0
+        est_input_tokens = max(64, measured_bytes // 4)
         est_output_tokens = self._extract_requested_base_output_tokens(data)
         est_thinking_tokens = self._extract_requested_thinking_tokens(data)
         deterministic_input_cost = self._compute_cost_micro_usd(
@@ -8987,6 +9690,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         ops_cfg: Optional[Mapping[str, Any]] = None,
         req_wire_protocol: Optional[str] = None,
         authorized_team_ids: Optional[AbstractSet[str]] = None,
+        payload_bytes: Optional[int] = None,
     ) -> List[str]:
         """Return the models that may answer if `served_model` fails, in order.
 
@@ -9026,6 +9730,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             or self._infer_request_wire_protocol(data, "", served_model_cfg)
             or None
         )
+        fallback_payload_bytes = payload_bytes
         usable: List[str] = []
         seen = {served_model}
         for name in chain:
@@ -9060,10 +9765,16 @@ class HierarchicalBudgetCallback(CustomLogger):
                 target_proto = str(cfg.get("wire_protocol") or "").strip().lower() or None
                 if not self._is_wire_protocol_compatible(effective_req_proto, target_proto):
                     continue
-            if max_cost_usd is not None and (
-                self._estimate_raw_cost_micro_usd(data, model_id, cfg) > max_cost_usd * MICRO_USD
-            ):
-                continue
+            if max_cost_usd is not None:
+                if fallback_payload_bytes is None:
+                    fallback_payload_bytes = self._measure_prompt_payload_bytes(data)
+                if (
+                    self._estimate_raw_cost_micro_usd(
+                        data, model_id, cfg, payload_bytes=fallback_payload_bytes
+                    )
+                    > max_cost_usd * MICRO_USD
+                ):
+                    continue
             usable.append(name)
         # A failed Redis read looks like "no limits", so do not trust the checks above after one.
         return [] if self._is_redis_circuit_open() else usable
@@ -10627,11 +11338,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                 skip_user_scopes=is_eval_key,
             )
 
+            prompt_payload_bytes = self._measure_prompt_payload_bytes(data)
             est_reservation_micro, prompt_est_input_tokens = self._estimate_reservation_micro_usd(
-                data, requested_model, model_cfg
+                data, requested_model, model_cfg, payload_bytes=prompt_payload_bytes
             )
             raw_est_cost_micro = self._estimate_raw_cost_micro_usd(
-                data, requested_model, model_cfg
+                data, requested_model, model_cfg, payload_bytes=prompt_payload_bytes
             )
             effective_est_cost_micro = max(est_reservation_micro, raw_est_cost_micro)
 
@@ -11244,6 +11956,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ops_cfg=ops_cfg,
                     req_wire_protocol=fallback_req_proto,
                     authorized_team_ids=authorized_team_ids,
+                    payload_bytes=prompt_payload_bytes,
                 ),
             )
 

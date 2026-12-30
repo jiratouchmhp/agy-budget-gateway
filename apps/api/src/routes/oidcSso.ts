@@ -372,6 +372,8 @@ function synthesizeFallbackPrimarySource(
     lastLiveTestStatus: idpConfig.lastLiveTestStatus ?? null,
     lastLiveTestSummary: idpConfig.lastLiveTestSummary ?? null,
     lastSyncAt: idpConfig.lastSyncAt,
+    lastSyncFailedAt: idpConfig.lastSyncFailedAt ?? null,
+    lastSyncError: idpConfig.lastSyncError ?? null,
     lastSyncMode: idpConfig.lastSyncMode ?? null,
     lastSyncGroupsDiscovered: idpConfig.lastSyncGroupsDiscovered ?? null,
     lastOffboardSkippedReason: idpConfig.lastOffboardSkippedReason ?? null,

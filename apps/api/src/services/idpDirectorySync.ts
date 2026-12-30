@@ -30,6 +30,12 @@ const TOKEN_CACHE_TTL_MS = 45 * 60 * 1000;
 const SECRET_CACHE_TTL_MS = 5 * 60 * 1000; // 5-minute TTL cache for GCP Secret Manager lookups
 const MAX_DISCOVER_PAGES = 10;
 const MAX_MEMBERSHIP_PAGES = 100;
+const ENTRA_PAGE_SIZE = 999;
+const CLOUD_IDENTITY_PAGE_SIZE = 500;
+const MAX_TRANSIENT_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 250;
+const MAX_RETRY_AFTER_MS = 5_000;
+const RETRYABLE_HTTP_STATUSES = new Set([429, 503]);
 
 const SAFE_ENV_SECRET_REF_RE = /^(?:env:)?([A-Z][A-Z0-9_]{1,127})$/;
 const SAFE_GCP_SECRET_REF_RE =
@@ -320,6 +326,8 @@ export interface IdpDirectorySyncOptions {
   metadataTokenFetcher?: (scope?: string) => Promise<string>;
   saEmailFetcher?: () => Promise<string | null>;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  retryBaseDelayMs?: number;
 }
 
 export interface IdpGroupDiscoverResult {
@@ -328,6 +336,14 @@ export interface IdpGroupDiscoverResult {
   warning: string | null;
   actionRequired: string | null;
   serviceAccountEmail: string | null;
+  readFailed?: boolean;
+  readError?: string | null;
+}
+
+export interface MissingIdpGroup {
+  groupId: string;
+  groupName: string;
+  status: number;
 }
 
 export interface IdpDirectoryMember {
@@ -347,6 +363,18 @@ export interface IdpMappedMembershipsResult {
   warning: string | null;
   actionRequired: string | null;
   serviceAccountEmail: string | null;
+  /** Mapped groups that returned HTTP 404 (not found or deleted in the IdP). */
+  missingGroups?: MissingIdpGroup[];
+  /** Count of mapped groups that failed with a non-404 error. */
+  failedGroupsCount?: number;
+  /** Member counts per mapped groupId for groups queried successfully in this run. */
+  groupMemberCounts?: Record<string, number>;
+  /** True when the directory itself could not be read due to auth, permission, or upstream error. */
+  readFailed?: boolean;
+  /** Concise error summary when `readFailed === true`. */
+  readError?: string | null;
+  /** Nested group emails or resource names skipped so they are not imported as users. */
+  skippedNestedGroups?: string[];
 }
 
 export interface IdpUserGroupsResult {
@@ -467,6 +495,29 @@ function buildEntraActionRequired(): string {
   );
 }
 
+function parseRetryAfterMs(raw: string | null, nowMs: number): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000);
+    }
+    return null;
+  }
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isFinite(targetMs)) return null;
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, targetMs - nowMs));
+}
+
+function formatGroupDisplayLabel(groupId: string, groupName: string): string {
+  const id = groupId.trim();
+  const name = groupName.trim();
+  if (!name || name === id) return `'${id}'`;
+  return `'${name}' (${id})`;
+}
+
 /**
  * Pluggable real external IdP directory sync connector using Node 24 built-in `fetch`.
  * Supports:
@@ -480,6 +531,8 @@ export class IdpDirectorySyncService {
   private readonly customTokenFetcher?: (scope?: string) => Promise<string>;
   private readonly customSaEmailFetcher?: () => Promise<string | null>;
   private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly retryBaseDelayMs: number;
 
   private saEmailResolved = false;
   private cachedSaEmail: string | null = null;
@@ -503,6 +556,42 @@ export class IdpDirectorySyncService {
     this.customTokenFetcher = options.metadataTokenFetcher;
     this.customSaEmailFetcher = options.saEmailFetcher;
     this.now = options.now ?? (() => Date.now());
+    this.sleep =
+      options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.retryBaseDelayMs = Math.max(
+      0,
+      Math.min(MAX_RETRY_AFTER_MS, options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS),
+    );
+  }
+
+  /**
+   * Executes a directory HTTP request with up to 2 short exponential-backoff retries on
+   * HTTP 429 and 503, honoring `Retry-After` headers capped at 5 seconds.
+   */
+  private async fetchWithRetry(
+    url: string,
+    init: Omit<RequestInit, 'signal'>,
+    timeoutMs = API_TIMEOUT_MS,
+  ): Promise<Response> {
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
+      const res = await this.fetchImpl(url, {
+        ...init,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === MAX_TRANSIENT_RETRIES) {
+        return res;
+      }
+      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'), this.now());
+      const backoffMs = Math.min(MAX_RETRY_AFTER_MS, this.retryBaseDelayMs * 2 ** attempt);
+      const delayMs = retryAfterMs ?? backoffMs;
+      if (res.body && typeof res.body.cancel === 'function') {
+        await res.body.cancel().catch(() => {});
+      }
+      if (delayMs > 0) {
+        await this.sleep(delayMs);
+      }
+    }
+    throw new Error('Unreachable retry state');
   }
 
   /**
@@ -726,10 +815,9 @@ export class IdpDirectorySyncService {
           url.searchParams.set('pageToken', pageToken);
         }
 
-        const res = await this.fetchImpl(url.toString(), {
+        const res = await this.fetchWithRetry(url.toString(), {
           method: 'GET',
           headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(API_TIMEOUT_MS),
         });
         if (res.status === 401 || res.status === 403 || res.status === 404) {
           return {
@@ -786,7 +874,7 @@ export class IdpDirectorySyncService {
     idpConfig: IdpDirectoryConfig,
   ): Promise<
     | { ok: true; token: string }
-    | { ok: false; warning: string; actionRequired: string }
+    | { ok: false; warning: string; actionRequired: string; readFailed: boolean }
   > {
     const tenantId = idpConfig.entraTenantId.trim();
     const explicitConfigClientId =
@@ -812,6 +900,7 @@ export class IdpDirectorySyncService {
         ok: false,
         warning: `Microsoft Graph directory sync unavailable: missing ${missing.join(', ')}. Falling back to JIT OIDC claims.`,
         actionRequired: buildEntraActionRequired(),
+        readFailed: Boolean(tenantId && clientId && secretRef),
       };
     }
 
@@ -832,17 +921,17 @@ export class IdpDirectorySyncService {
     });
 
     try {
-      const res = await this.fetchImpl(tokenUrl, {
+      const res = await this.fetchWithRetry(tokenUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
-        signal: AbortSignal.timeout(API_TIMEOUT_MS),
       });
       if (!res.ok) {
         return {
           ok: false,
           warning: `Microsoft Entra ID token request failed with HTTP ${res.status}. Falling back to JIT OIDC claims.`,
           actionRequired: buildEntraActionRequired(),
+          readFailed: true,
         };
       }
       const data = (await res.json()) as { access_token?: string; expires_in?: number };
@@ -852,6 +941,7 @@ export class IdpDirectorySyncService {
           ok: false,
           warning: 'Microsoft Entra ID token response omitted access_token. Falling back to JIT OIDC claims.',
           actionRequired: buildEntraActionRequired(),
+          readFailed: true,
         };
       }
       const ttlMs =
@@ -865,6 +955,7 @@ export class IdpDirectorySyncService {
         ok: false,
         warning: `Microsoft Entra ID token request failed: ${err instanceof Error ? err.message : 'network error'}.`,
         actionRequired: buildEntraActionRequired(),
+        readFailed: true,
       };
     }
   }
@@ -873,7 +964,7 @@ export class IdpDirectorySyncService {
     idpConfig: IdpDirectoryConfig,
   ): Promise<
     | { ok: true; baseUrl: string; token: string }
-    | { ok: false; warning: string; actionRequired: string | null }
+    | { ok: false; warning: string; actionRequired: string | null; readFailed: boolean }
   > {
     const baseUrl = extractOktaBaseUrl(idpConfig.oidcIssuerUrl, idpConfig.directoryApiMode);
     if (!baseUrl) {
@@ -881,6 +972,7 @@ export class IdpDirectorySyncService {
         ok: false,
         warning: 'Issuer URL is not an Okta tenant domain.',
         actionRequired: null,
+        readFailed: false,
       };
     }
     const secretRef = this.resolveSecretRefForConfig(idpConfig);
@@ -890,6 +982,7 @@ export class IdpDirectorySyncService {
         warning:
           'Okta directory API sync requires an Okta SSWS API token configured via clientSecretRef. Falling back to JIT OIDC claims.',
         actionRequired: buildOktaActionRequired(),
+        readFailed: false,
       };
     }
     const resolved = await resolveIdpClientSecret(secretRef, '', {
@@ -906,6 +999,7 @@ export class IdpDirectorySyncService {
           resolved.error ??
           `Okta API token referenced by '${secretRef}' could not be resolved. Falling back to JIT OIDC claims.`,
         actionRequired: buildOktaActionRequired(),
+        readFailed: true,
       };
     }
     return { ok: true, baseUrl, token: resolved.secret };
@@ -922,6 +1016,8 @@ export class IdpDirectorySyncService {
         warning: creds.warning,
         actionRequired: creds.actionRequired,
         serviceAccountEmail: null,
+        readFailed: creds.readFailed,
+        readError: creds.readFailed ? creds.warning : null,
       };
     }
 
@@ -929,30 +1025,35 @@ export class IdpDirectorySyncService {
     let nextUrl = `${creds.baseUrl}/api/v1/groups?limit=200`;
     try {
       for (let page = 0; page < MAX_DISCOVER_PAGES && nextUrl; page += 1) {
-        const res = await this.fetchImpl(nextUrl, {
+        const res = await this.fetchWithRetry(nextUrl, {
           method: 'GET',
           headers: {
             Authorization: `SSWS ${creds.token}`,
             Accept: 'application/json',
           },
-          signal: AbortSignal.timeout(API_TIMEOUT_MS),
         });
         if (res.status === 401 || res.status === 403) {
+          const msg = `Okta /api/v1/groups returned HTTP ${res.status} (verify SSWS API token permissions).`;
           return {
             syncMode: 'jit_claims_only',
             groups: [],
-            warning: `Okta /api/v1/groups returned HTTP ${res.status} (verify SSWS API token permissions).`,
+            warning: msg,
             actionRequired: buildOktaActionRequired(),
             serviceAccountEmail: null,
+            readFailed: true,
+            readError: msg,
           };
         }
         if (!res.ok) {
+          const msg = `Okta /api/v1/groups returned HTTP ${res.status}.`;
           return {
             syncMode: 'jit_claims_only',
             groups: [],
-            warning: `Okta /api/v1/groups returned HTTP ${res.status}.`,
+            warning: msg,
             actionRequired: buildOktaActionRequired(),
             serviceAccountEmail: null,
+            readFailed: true,
+            readError: msg,
           };
         }
         const rows = (await res.json()) as OktaGroupDoc[];
@@ -968,12 +1069,15 @@ export class IdpDirectorySyncService {
         nextUrl = parseOktaNextLink(res.headers.get('link'), creds.baseUrl);
       }
     } catch (err) {
+      const msg = `Okta group discovery failed: ${err instanceof Error ? err.message : 'network error'}.`;
       return {
         syncMode: 'jit_claims_only',
         groups: [],
-        warning: `Okta group discovery failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        warning: msg,
         actionRequired: buildOktaActionRequired(),
         serviceAccountEmail: null,
+        readFailed: true,
+        readError: msg,
       };
     }
 
@@ -983,6 +1087,8 @@ export class IdpDirectorySyncService {
       warning: null,
       actionRequired: null,
       serviceAccountEmail: null,
+      readFailed: false,
+      readError: null,
     };
   }
 
@@ -1000,6 +1106,8 @@ export class IdpDirectorySyncService {
         warning: creds.warning,
         actionRequired: creds.actionRequired,
         serviceAccountEmail: null,
+        readFailed: creds.readFailed,
+        readError: creds.readFailed ? creds.warning : null,
       };
     }
 
@@ -1008,36 +1116,41 @@ export class IdpDirectorySyncService {
 
     try {
       for (let page = 0; page < MAX_MEMBERSHIP_PAGES && nextUrl; page += 1) {
-        const res = await this.fetchImpl(nextUrl, {
+        const res = await this.fetchWithRetry(nextUrl, {
           method: 'GET',
           headers: {
             Authorization: `SSWS ${creds.token}`,
             Accept: 'application/json',
           },
-          signal: AbortSignal.timeout(API_TIMEOUT_MS),
         });
         if (res.status === 401 || res.status === 403) {
+          const msg = `Okta /api/v1/users returned HTTP ${res.status} (verify SSWS API token permissions).`;
           return {
             syncMode: 'jit_claims_only',
             groupsDiscovered: 0,
             members: [],
             allMappedGroupsSucceeded: false,
             truncated: false,
-            warning: `Okta /api/v1/users returned HTTP ${res.status} (verify SSWS API token permissions).`,
+            warning: msg,
             actionRequired: buildOktaActionRequired(),
             serviceAccountEmail: null,
+            readFailed: true,
+            readError: msg,
           };
         }
         if (!res.ok) {
+          const msg = `Okta /api/v1/users returned HTTP ${res.status}.`;
           return {
             syncMode: 'jit_claims_only',
             groupsDiscovered: 0,
             members: [],
             allMappedGroupsSucceeded: false,
             truncated: false,
-            warning: `Okta /api/v1/users returned HTTP ${res.status}.`,
+            warning: msg,
             actionRequired: buildOktaActionRequired(),
             serviceAccountEmail: null,
+            readFailed: true,
+            readError: msg,
           };
         }
 
@@ -1070,15 +1183,18 @@ export class IdpDirectorySyncService {
         nextUrl = parseOktaNextLink(res.headers.get('link'), creds.baseUrl);
       }
     } catch (err) {
+      const msg = `Okta /api/v1/users directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`;
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated: false,
-        warning: `Okta /api/v1/users directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        warning: msg,
         actionRequired: buildOktaActionRequired(),
         serviceAccountEmail: null,
+        readFailed: true,
+        readError: msg,
       };
     }
 
@@ -1094,6 +1210,8 @@ export class IdpDirectorySyncService {
         : null,
       actionRequired: null,
       serviceAccountEmail: null,
+      readFailed: false,
+      readError: null,
     };
   }
 
@@ -1112,11 +1230,15 @@ export class IdpDirectorySyncService {
         warning: creds.warning,
         actionRequired: creds.actionRequired,
         serviceAccountEmail: null,
+        readFailed: creds.readFailed,
+        readError: creds.readFailed ? creds.warning : null,
       };
     }
 
     const memberByEmail = new Map<string, IdpDirectoryMember>();
     const groupWarnings: string[] = [];
+    const missingGroups: MissingIdpGroup[] = [];
+    const groupMemberCounts: Record<string, number> = {};
     let groupsDiscovered = 0;
     let failedGroups = 0;
     let truncated = false;
@@ -1126,27 +1248,40 @@ export class IdpDirectorySyncService {
         let nextUrl = `${creds.baseUrl}/api/v1/groups/${encodeURIComponent(mapping.idpGroupId)}/users?limit=200`;
         let groupListed = false;
         let groupFailed = false;
+        let groupMissing = false;
+        const groupSeenEmails = new Set<string>();
 
         for (let page = 0; page < MAX_MEMBERSHIP_PAGES && nextUrl; page += 1) {
-          const res = await this.fetchImpl(nextUrl, {
+          const res = await this.fetchWithRetry(nextUrl, {
             method: 'GET',
             headers: {
               Authorization: `SSWS ${creds.token}`,
               Accept: 'application/json',
             },
-            signal: AbortSignal.timeout(API_TIMEOUT_MS),
           });
           if (res.status === 401 || res.status === 403) {
+            const msg = `Okta group membership lookup returned HTTP ${res.status} (verify SSWS API token permissions).`;
             return {
               syncMode: 'jit_claims_only',
               groupsDiscovered: 0,
               members: [],
               allMappedGroupsSucceeded: false,
               truncated: false,
-              warning: `Okta group membership lookup returned HTTP ${res.status} (verify SSWS API token permissions).`,
+              warning: msg,
               actionRequired: buildOktaActionRequired(),
               serviceAccountEmail: null,
+              readFailed: true,
+              readError: msg,
             };
+          }
+          if (res.status === 404) {
+            groupMissing = true;
+            const groupName = mapping.idpGroupName?.trim() || mapping.idpGroupId;
+            missingGroups.push({ groupId: mapping.idpGroupId, groupName, status: 404 });
+            groupWarnings.push(
+              `Okta group ${formatGroupDisplayLabel(mapping.idpGroupId, groupName)} returned HTTP 404 (not found or deleted).`,
+            );
+            break;
           }
           if (!res.ok) {
             groupFailed = true;
@@ -1163,6 +1298,7 @@ export class IdpDirectorySyncService {
             if (status === 'STAGED') continue;
             const email = (u.profile?.email || u.profile?.login || '').trim().toLowerCase();
             if (!email || !email.includes('@')) continue;
+            groupSeenEmails.add(email);
             const accountEnabled = mapOktaUserStatusEnabled(status);
             const displayName =
               u.profile?.displayName?.trim() ||
@@ -1189,7 +1325,7 @@ export class IdpDirectorySyncService {
           nextUrl = parseOktaNextLink(res.headers.get('link'), creds.baseUrl);
         }
 
-        if (nextUrl) {
+        if (!groupFailed && !groupMissing && nextUrl) {
           truncated = true;
           groupWarnings.push(
             `Okta group '${mapping.idpGroupId}' exceeded the ${MAX_MEMBERSHIP_PAGES * 200}-member pagination cap; auto-offboarding paused for safety.`,
@@ -1197,35 +1333,61 @@ export class IdpDirectorySyncService {
         }
         if (groupFailed) {
           failedGroups += 1;
-        } else if (groupListed) {
+        } else if (!groupMissing && groupListed) {
           groupsDiscovered += 1;
+          groupMemberCounts[mapping.idpGroupId] = groupSeenEmails.size;
         }
       }
     } catch (err) {
+      const msg = `Okta directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`;
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated: false,
-        warning: `Okta directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        warning: msg,
         actionRequired: buildOktaActionRequired(),
         serviceAccountEmail: null,
+        readFailed: true,
+        readError: msg,
       };
     }
 
     if (groupsDiscovered === 0) {
+      if (missingGroups.length > 0 && failedGroups === 0) {
+        return {
+          syncMode: 'directory_api_live',
+          groupsDiscovered: 0,
+          members: [],
+          allMappedGroupsSucceeded: true,
+          truncated,
+          warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
+          actionRequired: null,
+          serviceAccountEmail: null,
+          missingGroups,
+          failedGroupsCount: 0,
+          groupMemberCounts,
+          readFailed: false,
+          readError: null,
+        };
+      }
+      const msg =
+        groupWarnings.join(' ') || 'None of the configured Okta groups could be queried.';
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated,
-        warning:
-          groupWarnings.join(' ') ||
-          'None of the configured Okta groups could be queried.',
+        warning: msg,
         actionRequired: buildOktaActionRequired(),
         serviceAccountEmail: null,
+        missingGroups,
+        failedGroupsCount: failedGroups,
+        groupMemberCounts,
+        readFailed: true,
+        readError: msg,
       };
     }
 
@@ -1233,11 +1395,17 @@ export class IdpDirectorySyncService {
       syncMode: 'directory_api_live',
       groupsDiscovered,
       members: Array.from(memberByEmail.values()),
-      allMappedGroupsSucceeded: failedGroups === 0 && groupsDiscovered === providerMappings.length,
+      allMappedGroupsSucceeded:
+        failedGroups === 0 && groupsDiscovered + missingGroups.length === providerMappings.length,
       truncated,
       warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
       actionRequired: null,
       serviceAccountEmail: null,
+      missingGroups,
+      failedGroupsCount: failedGroups,
+      groupMemberCounts,
+      readFailed: false,
+      readError: null,
     };
   }
 
@@ -1293,12 +1461,15 @@ export class IdpDirectorySyncService {
       try {
         token = await this.getGoogleCloudIdentityToken();
       } catch (err) {
+        const msg = `Unable to obtain Cloud Identity OAuth2 token from GCE metadata server (${err instanceof Error ? err.message : 'unavailable'}).`;
         return {
           syncMode: 'jit_claims_only',
           groups: [],
-          warning: `Unable to obtain Cloud Identity OAuth2 token from GCE metadata server (${err instanceof Error ? err.message : 'unavailable'}).`,
+          warning: msg,
           actionRequired: buildCloudIdentityActionRequired(saEmail),
           serviceAccountEmail: saEmail,
+          readFailed: true,
+          readError: msg,
         };
       }
 
@@ -1309,32 +1480,37 @@ export class IdpDirectorySyncService {
           const url = new URL(`${CLOUD_IDENTITY_BASE_URL}/groups`);
           url.searchParams.set('parent', `customers/${customerId}`);
           url.searchParams.set('view', 'BASIC');
-          url.searchParams.set('pageSize', '100');
+          url.searchParams.set('pageSize', String(CLOUD_IDENTITY_PAGE_SIZE));
           if (pageToken) {
             url.searchParams.set('pageToken', pageToken);
           }
 
-          const res = await this.fetchImpl(url.toString(), {
+          const res = await this.fetchWithRetry(url.toString(), {
             method: 'GET',
             headers: { Authorization: `Bearer ${token}` },
-            signal: AbortSignal.timeout(API_TIMEOUT_MS),
           });
           if (res.status === 401 || res.status === 403) {
+            const msg = `Cloud Identity Groups API returned HTTP ${res.status} (insufficient Workspace Groups Reader role).`;
             return {
               syncMode: 'jit_claims_only',
               groups: [],
-              warning: `Cloud Identity Groups API returned HTTP ${res.status} (insufficient Workspace Groups Reader role).`,
+              warning: msg,
               actionRequired: buildCloudIdentityActionRequired(saEmail),
               serviceAccountEmail: saEmail,
+              readFailed: true,
+              readError: msg,
             };
           }
           if (!res.ok) {
+            const msg = `Cloud Identity Groups API returned HTTP ${res.status}.`;
             return {
               syncMode: 'jit_claims_only',
               groups: [],
-              warning: `Cloud Identity Groups API returned HTTP ${res.status}.`,
+              warning: msg,
               actionRequired: buildCloudIdentityActionRequired(saEmail),
               serviceAccountEmail: saEmail,
+              readFailed: true,
+              readError: msg,
             };
           }
 
@@ -1357,12 +1533,15 @@ export class IdpDirectorySyncService {
           if (!pageToken) break;
         }
       } catch (err) {
+        const msg = `Cloud Identity Groups API request failed: ${err instanceof Error ? err.message : 'network error'}.`;
         return {
           syncMode: 'jit_claims_only',
           groups: [],
-          warning: `Cloud Identity Groups API request failed: ${err instanceof Error ? err.message : 'network error'}.`,
+          warning: msg,
           actionRequired: buildCloudIdentityActionRequired(saEmail),
           serviceAccountEmail: saEmail,
+          readFailed: true,
+          readError: msg,
         };
       }
 
@@ -1375,6 +1554,8 @@ export class IdpDirectorySyncService {
             `(Google returns an empty list when the service account lacks the Workspace Groups Reader role or no groups exist yet).`,
           actionRequired: buildCloudIdentityActionRequired(saEmail),
           serviceAccountEmail: saEmail,
+          readFailed: false,
+          readError: null,
         };
       }
 
@@ -1384,6 +1565,8 @@ export class IdpDirectorySyncService {
         warning: null,
         actionRequired: null,
         serviceAccountEmail: saEmail,
+        readFailed: false,
+        readError: null,
       };
     }
 
@@ -1396,6 +1579,8 @@ export class IdpDirectorySyncService {
         warning: tokenResult.warning,
         actionRequired: tokenResult.actionRequired,
         serviceAccountEmail: null,
+        readFailed: tokenResult.readFailed,
+        readError: tokenResult.readFailed ? tokenResult.warning : null,
       };
     }
 
@@ -1406,27 +1591,32 @@ export class IdpDirectorySyncService {
         if (!nextUrl.startsWith(`${GRAPH_BASE_URL}/`)) {
           break;
         }
-        const res = await this.fetchImpl(nextUrl, {
+        const res = await this.fetchWithRetry(nextUrl, {
           method: 'GET',
           headers: { Authorization: `Bearer ${tokenResult.token}` },
-          signal: AbortSignal.timeout(API_TIMEOUT_MS),
         });
         if (res.status === 401 || res.status === 403) {
+          const msg = `Microsoft Graph /groups returned HTTP ${res.status} (missing application permissions).`;
           return {
             syncMode: 'jit_claims_only',
             groups: [],
-            warning: `Microsoft Graph /groups returned HTTP ${res.status} (missing application permissions).`,
+            warning: msg,
             actionRequired: buildEntraActionRequired(),
             serviceAccountEmail: null,
+            readFailed: true,
+            readError: msg,
           };
         }
         if (!res.ok) {
+          const msg = `Microsoft Graph /groups returned HTTP ${res.status}.`;
           return {
             syncMode: 'jit_claims_only',
             groups: [],
-            warning: `Microsoft Graph /groups returned HTTP ${res.status}.`,
+            warning: msg,
             actionRequired: buildEntraActionRequired(),
             serviceAccountEmail: null,
+            readFailed: true,
+            readError: msg,
           };
         }
 
@@ -1446,12 +1636,15 @@ export class IdpDirectorySyncService {
         nextUrl = body['@odata.nextLink']?.trim() || '';
       }
     } catch (err) {
+      const msg = `Microsoft Graph group discovery failed: ${err instanceof Error ? err.message : 'network error'}.`;
       return {
         syncMode: 'jit_claims_only',
         groups: [],
-        warning: `Microsoft Graph group discovery failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        warning: msg,
         actionRequired: buildEntraActionRequired(),
         serviceAccountEmail: null,
+        readFailed: true,
+        readError: msg,
       };
     }
 
@@ -1461,6 +1654,8 @@ export class IdpDirectorySyncService {
       warning: null,
       actionRequired: null,
       serviceAccountEmail: null,
+      readFailed: false,
+      readError: null,
     };
   }
 
@@ -1545,44 +1740,51 @@ export class IdpDirectorySyncService {
         warning: tokenResult.warning,
         actionRequired: tokenResult.actionRequired,
         serviceAccountEmail: null,
+        readFailed: tokenResult.readFailed,
+        readError: tokenResult.readFailed ? tokenResult.warning : null,
       };
     }
 
     const memberByEmail = new Map<string, IdpDirectoryMember>();
-    let nextUrl = `${GRAPH_BASE_URL}/users?$select=id,displayName,mail,userPrincipalName,accountEnabled&$top=100`;
+    let nextUrl = `${GRAPH_BASE_URL}/users?$select=id,displayName,mail,userPrincipalName,accountEnabled&$top=${ENTRA_PAGE_SIZE}`;
 
     try {
       for (let page = 0; page < MAX_MEMBERSHIP_PAGES && nextUrl; page += 1) {
         if (!nextUrl.startsWith(`${GRAPH_BASE_URL}/`)) {
           break;
         }
-        const res = await this.fetchImpl(nextUrl, {
+        const res = await this.fetchWithRetry(nextUrl, {
           method: 'GET',
           headers: { Authorization: `Bearer ${tokenResult.token}` },
-          signal: AbortSignal.timeout(API_TIMEOUT_MS),
         });
         if (res.status === 401 || res.status === 403) {
+          const msg = `Microsoft Graph /users returned HTTP ${res.status} (missing Application permission User.Read.All).`;
           return {
             syncMode: 'jit_claims_only',
             groupsDiscovered: 0,
             members: [],
             allMappedGroupsSucceeded: false,
             truncated: false,
-            warning: `Microsoft Graph /users returned HTTP ${res.status} (missing Application permission User.Read.All).`,
+            warning: msg,
             actionRequired: buildEntraActionRequired(),
             serviceAccountEmail: null,
+            readFailed: true,
+            readError: msg,
           };
         }
         if (!res.ok) {
+          const msg = `Microsoft Graph /users returned HTTP ${res.status}.`;
           return {
             syncMode: 'jit_claims_only',
             groupsDiscovered: 0,
             members: [],
             allMappedGroupsSucceeded: false,
             truncated: false,
-            warning: `Microsoft Graph /users returned HTTP ${res.status}.`,
+            warning: msg,
             actionRequired: buildEntraActionRequired(),
             serviceAccountEmail: null,
+            readFailed: true,
+            readError: msg,
           };
         }
 
@@ -1611,15 +1813,18 @@ export class IdpDirectorySyncService {
         nextUrl = body['@odata.nextLink']?.trim() || '';
       }
     } catch (err) {
+      const msg = `Microsoft Graph /users directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`;
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated: false,
-        warning: `Microsoft Graph /users directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        warning: msg,
         actionRequired: buildEntraActionRequired(),
         serviceAccountEmail: null,
+        readFailed: true,
+        readError: msg,
       };
     }
 
@@ -1631,10 +1836,12 @@ export class IdpDirectorySyncService {
       allMappedGroupsSucceeded: true,
       truncated,
       warning: truncated
-        ? `Microsoft Entra ID /users exceeded the ${MAX_MEMBERSHIP_PAGES * 100}-user pagination cap; auto-offboarding paused for safety.`
+        ? `Microsoft Entra ID /users exceeded the ${MAX_MEMBERSHIP_PAGES * ENTRA_PAGE_SIZE}-user pagination cap; auto-offboarding paused for safety.`
         : null,
       actionRequired: null,
       serviceAccountEmail: null,
+      readFailed: false,
+      readError: null,
     };
   }
 
@@ -1675,10 +1882,9 @@ export class IdpDirectorySyncService {
           url.searchParams.set('pageToken', pageToken);
         }
 
-        const res = await this.fetchImpl(url.toString(), {
+        const res = await this.fetchWithRetry(url.toString(), {
           method: 'GET',
           headers: { Authorization: `Bearer ${adminToken}` },
-          signal: AbortSignal.timeout(API_TIMEOUT_MS),
         });
 
         if (res.status === 401 || res.status === 403 || res.status === 404) {
@@ -1753,15 +1959,18 @@ export class IdpDirectorySyncService {
     if (fallbackMappings.length === 0) {
       const discovered = await this.discoverGroups(idpConfig);
       if (discovered.syncMode !== 'directory_api_live' || discovered.groups.length === 0) {
+        const combined = [adminGuidanceNote, discovered.warning].filter(Boolean).join(' ');
         return {
           syncMode: 'jit_claims_only',
           groupsDiscovered: 0,
           members: [],
           allMappedGroupsSucceeded: false,
           truncated: false,
-          warning: [adminGuidanceNote, discovered.warning].filter(Boolean).join(' '),
+          warning: combined,
           actionRequired: discovered.actionRequired ?? buildCloudIdentityActionRequired(saEmail),
           serviceAccountEmail: saEmail,
+          readFailed: true,
+          readError: discovered.readError || discovered.warning || adminGuidanceNote,
         };
       }
       fallbackMappings = discovered.groups.map((g, idx) => ({
@@ -1844,6 +2053,8 @@ export class IdpDirectorySyncService {
               `Connected to Okta directory (${probe.groups.length} groups discovered), but no group-to-team mappings are configured yet.`,
             actionRequired: probe.actionRequired,
             serviceAccountEmail: null,
+            readFailed: probe.readFailed ?? false,
+            readError: probe.readFailed ? (probe.readError ?? probe.warning) : null,
           };
         }
         return this.fetchOktaMappedMemberships(idpConfig, oktaMappings);
@@ -1875,6 +2086,8 @@ export class IdpDirectorySyncService {
           `Connected to ${provider} directory (${probe.groups.length} groups discovered), but no group-to-team mappings are configured yet.`,
         actionRequired: probe.actionRequired,
         serviceAccountEmail: probe.serviceAccountEmail,
+        readFailed: probe.readFailed ?? false,
+        readError: probe.readFailed ? (probe.readError ?? probe.warning) : null,
       };
     }
 
@@ -1909,45 +2122,61 @@ export class IdpDirectorySyncService {
     try {
       token = await this.getGoogleCloudIdentityToken();
     } catch (err) {
+      const msg = `Cloud Identity OAuth2 token unavailable (${err instanceof Error ? err.message : 'metadata unreachable'}).`;
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated: false,
-        warning: `Cloud Identity OAuth2 token unavailable (${err instanceof Error ? err.message : 'metadata unreachable'}).`,
+        warning: msg,
         actionRequired: buildCloudIdentityActionRequired(saEmail),
         serviceAccountEmail: saEmail,
+        readFailed: true,
+        readError: msg,
       };
     }
 
     const memberByEmail = new Map<string, IdpDirectoryMember>();
     const groupWarnings: string[] = [];
+    const missingGroups: MissingIdpGroup[] = [];
+    const groupMemberCounts: Record<string, number> = {};
+    const skippedNestedGroupSet = new Set<string>();
     let groupsDiscovered = 0;
     let failedGroups = 0;
     let truncated = false;
 
     try {
       for (const mapping of providerMappings) {
+        const groupName = mapping.idpGroupName?.trim() || mapping.idpGroupId;
         let groupResourceName = mapping.idpGroupId.trim();
         if (!groupResourceName.startsWith('groups/')) {
           const lookupUrl = `${CLOUD_IDENTITY_BASE_URL}/groups:lookup?groupKey.id=${encodeURIComponent(groupResourceName)}`;
-          const lookupRes = await this.fetchImpl(lookupUrl, {
+          const lookupRes = await this.fetchWithRetry(lookupUrl, {
             method: 'GET',
             headers: { Authorization: `Bearer ${token}` },
-            signal: AbortSignal.timeout(API_TIMEOUT_MS),
           });
           if (lookupRes.status === 401 || lookupRes.status === 403) {
+            const msg = `Cloud Identity groups:lookup returned HTTP ${lookupRes.status} (missing Groups Reader role).`;
             return {
               syncMode: 'jit_claims_only',
               groupsDiscovered: 0,
               members: [],
               allMappedGroupsSucceeded: false,
               truncated: false,
-              warning: `Cloud Identity groups:lookup returned HTTP ${lookupRes.status} (missing Groups Reader role).`,
+              warning: msg,
               actionRequired: buildCloudIdentityActionRequired(saEmail),
               serviceAccountEmail: saEmail,
+              readFailed: true,
+              readError: msg,
             };
+          }
+          if (lookupRes.status === 404) {
+            missingGroups.push({ groupId: mapping.idpGroupId, groupName, status: 404 });
+            groupWarnings.push(
+              `Group ${formatGroupDisplayLabel(mapping.idpGroupId, groupName)} returned HTTP 404 (not found or deleted).`,
+            );
+            continue;
           }
           if (!lookupRes.ok) {
             failedGroups += 1;
@@ -1969,6 +2198,8 @@ export class IdpDirectorySyncService {
         let groupListed = false;
         let useDirectFallback = false;
         let groupFailed = false;
+        let groupMissing = false;
+        const groupSeenEmails = new Set<string>();
 
         for (let page = 0; page < MAX_MEMBERSHIP_PAGES; page += 1) {
           // Prefer transitive memberships to support nested Google Groups; gracefully fall back to direct list.
@@ -1978,32 +2209,52 @@ export class IdpDirectorySyncService {
           if (useDirectFallback) {
             listUrl.searchParams.set('view', 'FULL');
           }
-          listUrl.searchParams.set('pageSize', '100');
+          listUrl.searchParams.set('pageSize', String(CLOUD_IDENTITY_PAGE_SIZE));
           if (pageToken) {
             listUrl.searchParams.set('pageToken', pageToken);
           }
 
-          const listRes = await this.fetchImpl(listUrl.toString(), {
+          const listRes = await this.fetchWithRetry(listUrl.toString(), {
             method: 'GET',
             headers: { Authorization: `Bearer ${token}` },
-            signal: AbortSignal.timeout(API_TIMEOUT_MS),
           });
+          // Non-Enterprise Google Workspace / Cloud Identity editions return HTTP 403 for
+          // searchTransitiveMemberships; fall back to the direct memberships list (same as 400/404/501).
+          if (
+            !listRes.ok &&
+            !useDirectFallback &&
+            page === 0 &&
+            (listRes.status === 400 ||
+              listRes.status === 403 ||
+              listRes.status === 404 ||
+              listRes.status === 501)
+          ) {
+            useDirectFallback = true;
+            page -= 1;
+            continue;
+          }
           if (listRes.status === 401 || listRes.status === 403) {
+            const msg = `Cloud Identity memberships list returned HTTP ${listRes.status} (missing Groups Reader role).`;
             return {
               syncMode: 'jit_claims_only',
               groupsDiscovered: 0,
               members: [],
               allMappedGroupsSucceeded: false,
               truncated: false,
-              warning: `Cloud Identity memberships list returned HTTP ${listRes.status} (missing Groups Reader role).`,
+              warning: msg,
               actionRequired: buildCloudIdentityActionRequired(saEmail),
               serviceAccountEmail: saEmail,
+              readFailed: true,
+              readError: msg,
             };
           }
-          if (!listRes.ok && !useDirectFallback && page === 0 && (listRes.status === 400 || listRes.status === 404 || listRes.status === 501)) {
-            useDirectFallback = true;
-            page -= 1;
-            continue;
+          if (listRes.status === 404) {
+            groupMissing = true;
+            missingGroups.push({ groupId: mapping.idpGroupId, groupName, status: 404 });
+            groupWarnings.push(
+              `Group ${formatGroupDisplayLabel(mapping.idpGroupId, groupName)} returned HTTP 404 (not found or deleted).`,
+            );
+            break;
           }
           if (!listRes.ok) {
             groupFailed = true;
@@ -2019,9 +2270,23 @@ export class IdpDirectorySyncService {
             nextPageToken?: string;
           };
           for (const m of body.memberships ?? []) {
-            if (m.type && m.type.toUpperCase() === 'GROUP') continue;
+            // searchTransitiveMemberships omits `type` and identifies nested groups via `member: "groups/..."`.
+            const memberResource = (m.member ?? '').trim().toLowerCase();
+            if (
+              (m.type && m.type.toUpperCase() === 'GROUP') ||
+              memberResource.startsWith('groups/')
+            ) {
+              const nestedEmail = extractCloudIdentityMemberEmail(m);
+              if (nestedEmail) {
+                skippedNestedGroupSet.add(nestedEmail);
+              } else if (memberResource.startsWith('groups/')) {
+                skippedNestedGroupSet.add(memberResource);
+              }
+              continue;
+            }
             const email = extractCloudIdentityMemberEmail(m);
             if (!email || !email.includes('@')) continue;
+            groupSeenEmails.add(email);
 
             const existing = memberByEmail.get(email);
             const groupTags = [mapping.idpGroupId, groupResourceName];
@@ -2045,43 +2310,74 @@ export class IdpDirectorySyncService {
           pageToken = body.nextPageToken?.trim() || '';
           if (!pageToken) break;
         }
-        if (pageToken) {
+        if (!groupFailed && !groupMissing && pageToken) {
           truncated = true;
           groupWarnings.push(
-            `Group '${mapping.idpGroupId}' exceeded the ${MAX_MEMBERSHIP_PAGES * 100}-member pagination cap; auto-offboarding paused for safety.`,
+            `Group '${mapping.idpGroupId}' exceeded the ${MAX_MEMBERSHIP_PAGES * CLOUD_IDENTITY_PAGE_SIZE}-member pagination cap; auto-offboarding paused for safety.`,
           );
         }
         if (groupFailed) {
           failedGroups += 1;
-        } else if (groupListed) {
+        } else if (!groupMissing && groupListed) {
           groupsDiscovered += 1;
+          groupMemberCounts[mapping.idpGroupId] = groupSeenEmails.size;
         }
       }
     } catch (err) {
+      const msg = `Cloud Identity directory sync request failed: ${err instanceof Error ? err.message : 'network error'}.`;
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated: false,
-        warning: `Cloud Identity directory sync request failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        warning: msg,
         actionRequired: buildCloudIdentityActionRequired(saEmail),
         serviceAccountEmail: saEmail,
+        readFailed: true,
+        readError: msg,
       };
     }
 
+    const skippedNestedGroups = Array.from(skippedNestedGroupSet);
+
     if (groupsDiscovered === 0) {
+      if (missingGroups.length > 0 && failedGroups === 0) {
+        return {
+          syncMode: 'directory_api_live',
+          groupsDiscovered: 0,
+          members: [],
+          allMappedGroupsSucceeded: true,
+          truncated,
+          warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
+          actionRequired: null,
+          serviceAccountEmail: saEmail,
+          missingGroups,
+          failedGroupsCount: 0,
+          groupMemberCounts,
+          skippedNestedGroups,
+          readFailed: false,
+          readError: null,
+        };
+      }
+      const msg =
+        groupWarnings.join(' ') ||
+        'None of the configured Google Cloud Identity groups could be queried.';
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated,
-        warning:
-          groupWarnings.join(' ') ||
-          'None of the configured Google Cloud Identity groups could be queried.',
+        warning: msg,
         actionRequired: buildCloudIdentityActionRequired(saEmail),
         serviceAccountEmail: saEmail,
+        missingGroups,
+        failedGroupsCount: failedGroups,
+        groupMemberCounts,
+        skippedNestedGroups,
+        readFailed: true,
+        readError: msg,
       };
     }
 
@@ -2103,11 +2399,18 @@ export class IdpDirectorySyncService {
       syncMode: 'directory_api_live',
       groupsDiscovered,
       members: Array.from(memberByEmail.values()),
-      allMappedGroupsSucceeded: failedGroups === 0 && groupsDiscovered === providerMappings.length,
+      allMappedGroupsSucceeded:
+        failedGroups === 0 && groupsDiscovered + missingGroups.length === providerMappings.length,
       truncated,
       warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
       actionRequired: null,
       serviceAccountEmail: saEmail,
+      missingGroups,
+      failedGroupsCount: failedGroups,
+      groupMemberCounts,
+      skippedNestedGroups,
+      readFailed: false,
+      readError: null,
     };
   }
 
@@ -2126,43 +2429,60 @@ export class IdpDirectorySyncService {
         warning: tokenResult.warning,
         actionRequired: tokenResult.actionRequired,
         serviceAccountEmail: null,
+        readFailed: tokenResult.readFailed,
+        readError: tokenResult.readFailed ? tokenResult.warning : null,
       };
     }
 
     const memberByEmail = new Map<string, IdpDirectoryMember>();
     const groupWarnings: string[] = [];
+    const missingGroups: MissingIdpGroup[] = [];
+    const groupMemberCounts: Record<string, number> = {};
     let groupsDiscovered = 0;
     let failedGroups = 0;
     let truncated = false;
 
     try {
       for (const mapping of providerMappings) {
+        const groupName = mapping.idpGroupName?.trim() || mapping.idpGroupId;
         let nextUrl =
           `${GRAPH_BASE_URL}/groups/${encodeURIComponent(mapping.idpGroupId)}` +
-          `/transitiveMembers/microsoft.graph.user?$select=id,displayName,mail,userPrincipalName,accountEnabled&$top=100`;
+          `/transitiveMembers/microsoft.graph.user?$select=id,displayName,mail,userPrincipalName,accountEnabled&$top=${ENTRA_PAGE_SIZE}`;
         let groupListed = false;
         let groupFailed = false;
+        let groupMissing = false;
+        const groupSeenEmails = new Set<string>();
 
         for (let page = 0; page < MAX_MEMBERSHIP_PAGES && nextUrl; page += 1) {
           if (!nextUrl.startsWith(`${GRAPH_BASE_URL}/`)) {
             break;
           }
-          const res = await this.fetchImpl(nextUrl, {
+          const res = await this.fetchWithRetry(nextUrl, {
             method: 'GET',
             headers: { Authorization: `Bearer ${tokenResult.token}` },
-            signal: AbortSignal.timeout(API_TIMEOUT_MS),
           });
           if (res.status === 401 || res.status === 403) {
+            const msg = `Microsoft Graph transitiveMembers returned HTTP ${res.status} (missing GroupMember.Read.All / User.Read.All).`;
             return {
               syncMode: 'jit_claims_only',
               groupsDiscovered: 0,
               members: [],
               allMappedGroupsSucceeded: false,
               truncated: false,
-              warning: `Microsoft Graph transitiveMembers returned HTTP ${res.status} (missing GroupMember.Read.All / User.Read.All).`,
+              warning: msg,
               actionRequired: buildEntraActionRequired(),
               serviceAccountEmail: null,
+              readFailed: true,
+              readError: msg,
             };
+          }
+          if (res.status === 404) {
+            groupMissing = true;
+            missingGroups.push({ groupId: mapping.idpGroupId, groupName, status: 404 });
+            groupWarnings.push(
+              `Entra group ${formatGroupDisplayLabel(mapping.idpGroupId, groupName)} returned HTTP 404 (not found or deleted).`,
+            );
+            break;
           }
           if (!res.ok) {
             groupFailed = true;
@@ -2180,6 +2500,7 @@ export class IdpDirectorySyncService {
           for (const u of body.value ?? []) {
             const email = (u.mail || u.userPrincipalName || '').trim().toLowerCase();
             if (!email || !email.includes('@')) continue;
+            groupSeenEmails.add(email);
             const enabled = u.accountEnabled !== false;
             const existing = memberByEmail.get(email);
             if (existing) {
@@ -2201,43 +2522,70 @@ export class IdpDirectorySyncService {
           nextUrl = body['@odata.nextLink']?.trim() || '';
         }
 
-        if (nextUrl) {
+        if (!groupFailed && !groupMissing && nextUrl) {
           truncated = true;
           groupWarnings.push(
-            `Entra group '${mapping.idpGroupId}' exceeded the ${MAX_MEMBERSHIP_PAGES * 100}-member pagination cap; auto-offboarding paused for safety.`,
+            `Entra group '${mapping.idpGroupId}' exceeded the ${MAX_MEMBERSHIP_PAGES * ENTRA_PAGE_SIZE}-member pagination cap; auto-offboarding paused for safety.`,
           );
         }
         if (groupFailed) {
           failedGroups += 1;
-        } else if (groupListed) {
+        } else if (!groupMissing && groupListed) {
           groupsDiscovered += 1;
+          groupMemberCounts[mapping.idpGroupId] = groupSeenEmails.size;
         }
       }
     } catch (err) {
+      const msg = `Microsoft Graph directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`;
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated: false,
-        warning: `Microsoft Graph directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        warning: msg,
         actionRequired: buildEntraActionRequired(),
         serviceAccountEmail: null,
+        readFailed: true,
+        readError: msg,
       };
     }
 
     if (groupsDiscovered === 0) {
+      if (missingGroups.length > 0 && failedGroups === 0) {
+        return {
+          syncMode: 'directory_api_live',
+          groupsDiscovered: 0,
+          members: [],
+          allMappedGroupsSucceeded: true,
+          truncated,
+          warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
+          actionRequired: null,
+          serviceAccountEmail: null,
+          missingGroups,
+          failedGroupsCount: 0,
+          groupMemberCounts,
+          readFailed: false,
+          readError: null,
+        };
+      }
+      const msg =
+        groupWarnings.join(' ') ||
+        'None of the configured Microsoft Entra ID groups could be queried.';
       return {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
         allMappedGroupsSucceeded: false,
         truncated,
-        warning:
-          groupWarnings.join(' ') ||
-          'None of the configured Microsoft Entra ID groups could be queried.',
+        warning: msg,
         actionRequired: buildEntraActionRequired(),
         serviceAccountEmail: null,
+        missingGroups,
+        failedGroupsCount: failedGroups,
+        groupMemberCounts,
+        readFailed: true,
+        readError: msg,
       };
     }
 
@@ -2245,11 +2593,17 @@ export class IdpDirectorySyncService {
       syncMode: 'directory_api_live',
       groupsDiscovered,
       members: Array.from(memberByEmail.values()),
-      allMappedGroupsSucceeded: failedGroups === 0 && groupsDiscovered === providerMappings.length,
+      allMappedGroupsSucceeded:
+        failedGroups === 0 && groupsDiscovered + missingGroups.length === providerMappings.length,
       truncated,
       warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
       actionRequired: null,
       serviceAccountEmail: null,
+      missingGroups,
+      failedGroupsCount: failedGroups,
+      groupMemberCounts,
+      readFailed: false,
+      readError: null,
     };
   }
 

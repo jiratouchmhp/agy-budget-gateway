@@ -361,7 +361,7 @@ func TestProxySingleFlightPreExpiryRefreshAnd401AutoInvalidation(t *testing.T) {
 	var failNextWith401 atomic.Bool
 	var lastSeenToken atomic.Value
 
-	proxySrv, tokenCalls, clock, _, _, localSecret := setupTestProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+	proxySrv, tokenCalls, clock, store, _, localSecret := setupTestProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		lastSeenToken.Store(tok)
 		if failNextWith401.Swap(false) {
@@ -415,12 +415,23 @@ func TestProxySingleFlightPreExpiryRefreshAnd401AutoInvalidation(t *testing.T) {
 		t.Fatalf("expected token to remain cached with >2m remaining, got %d calls", got)
 	}
 
-	// 3. Advance clock by 35s (1m55s remaining < 2m threshold) -> 20 concurrent requests trigger EXACTLY ONE refresh!
+	// 3. Advance clock by 35s (1m55s remaining < 2m threshold, > 5s grace) -> 20 concurrent requests
+	// return immediately with the still-valid token and trigger EXACTLY ONE background refresh.
 	clock.Advance(35 * time.Second)
 	runBurst(20)
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		saved, _ := store.Load()
+		if tokenCalls.Load() == 2 && saved != nil && saved.RefreshToken == "rt-rotated-2" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if got := tokenCalls.Load(); got != 2 {
 		t.Fatalf("expected exactly 1 pre-expiry single-flight refresh (total 2), got %d", got)
 	}
+	// Issue one request after the background refresh completes so lastSeenToken holds token #2.
+	runBurst(1)
 
 	// 4. Upstream HTTP 401 -> proxy auto-invalidates RAM token so the next request refreshes immediately!
 	tokenBefore401, _ := lastSeenToken.Load().(string)

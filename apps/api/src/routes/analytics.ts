@@ -47,7 +47,10 @@ import type {
   UsageAnalyticsBucketRow,
   UsageAttributionSummary,
 } from '../db/repository.js';
-import type { MonthlyUsageRollupRow } from '../services/bigqueryTelemetry.js';
+import {
+  BoundedTtlLruCache,
+  type MonthlyUsageRollupRow,
+} from '../services/bigqueryTelemetry.js';
 import {
   getLocalMidnightIsoInTz,
   getMonthKey,
@@ -233,7 +236,80 @@ function finalizeBreakdown(m: MutableBreakdown): TokenCostBreakdown {
   };
 }
 
+const ANALYTICS_USAGE_CACHE_TTL_MS = 45_000;
+const ANALYTICS_USAGE_CACHE_MAX_ENTRIES = 200;
+
+type ExtendedReconciliation = NonNullable<TokenUsageAnalyticsResponse['reconciliation']> & {
+  note?: string | null;
+  excludedExternalUsd?: number;
+};
+
+type AnalyticsUsageMonthlyPoint = DailyUsagePoint & {
+  month: string;
+  activeUsersCount?: number;
+  activeDaysCount?: number;
+};
+
+type AnalyticsUsageResponsePayload = TokenUsageAnalyticsResponse & {
+  cacheTargetPct: number;
+  from: string;
+  to: string;
+  granularity: 'day' | 'month';
+  monthlySeries: AnalyticsUsageMonthlyPoint[];
+  attribution: UsageAttributionSummary;
+  aiCoeOutcomes: AiCoeOutcomesSummary;
+  forecast: SpendForecast & { statisticalForecast: StatisticalForecast };
+  scope: TokenUsageAnalyticsResponse['scope'] & { uncapped: boolean };
+  summary: TokenUsageAnalyticsResponse['summary'] & { uncapped: boolean };
+  reconciliation?: ExtendedReconciliation;
+};
+
+interface CachedAnalyticsUsageEntry {
+  response: AnalyticsUsageResponsePayload;
+  /** Role/BU/team eligibility per pending top-up requestId; self-approval is applied per viewer. */
+  roleCanDecideByTopUpId: ReadonlyMap<string, boolean>;
+}
+
+type AnalyticsUsageRouteOutcome =
+  | { status: 200; entry: CachedAnalyticsUsageEntry }
+  | { status: 403 | 404; error: string; code: string };
+
+function materializeAnalyticsUsageForViewer(
+  entry: CachedAnalyticsUsageEntry,
+  authUser: User | undefined,
+): AnalyticsUsageResponsePayload {
+  const pending = entry.response.pendingTopups;
+  if (!pending || pending.length === 0) {
+    return entry.response;
+  }
+  const isSelfTopUp = (t: TopUpRequest): boolean => {
+    if (!authUser) return false;
+    if (authUser.userId === t.requesterUserId) return true;
+    if (
+      (authUser.role === 'bu_admin' || authUser.role === 'team_manager') &&
+      t.scopeType === 'user' &&
+      t.scopeId === authUser.userId
+    ) {
+      return true;
+    }
+    return false;
+  };
+  return {
+    ...entry.response,
+    pendingTopups: pending.map((t) => ({
+      ...t,
+      canDecide: Boolean(entry.roleCanDecideByTopUpId.get(t.requestId)) && !isSelfTopUp(t),
+    })),
+  };
+}
+
 export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServices): void {
+  const usageResponseCache = new BoundedTtlLruCache<{
+    expiresAtMs: number;
+    value: CachedAnalyticsUsageEntry;
+  }>(ANALYTICS_USAGE_CACHE_MAX_ENTRIES);
+  const usageResponseInflight = new Map<string, Promise<AnalyticsUsageRouteOutcome>>();
+
   app.get('/api/v1/analytics/usage', async (req, reply) => {
     const query = parseOrReply(UsageAnalyticsQuerySchema, req.query ?? {}, reply);
     if (!query) return;
@@ -260,6 +336,85 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       untilIso,
       previousSinceIso,
     } = resolveUsageWindow(query, now, timeZone, billingCycleStartDay);
+    const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
+    const billingExportTable = (
+      opsSettings.bqBillingExportTable ||
+      services.config.bqBillingExportTable ||
+      ''
+    ).trim();
+
+    const viewerScope = !authUser
+      ? 'anonymous'
+      : authUser.role === 'developer'
+        ? `developer:${authUser.userId}`
+        : authUser.role === 'team_manager'
+          ? `team_manager:${authUser.orgId}:${authUser.buId}:${authUser.teamId}`
+          : authUser.role === 'bu_admin'
+            ? `bu_admin:${authUser.orgId}:${authUser.buId}`
+            : `${authUser.role}:${authUser.orgId}`;
+
+    const cacheKey = JSON.stringify({
+      role: authUser?.role ?? 'anonymous',
+      orgId: authUser?.orgId ?? null,
+      buId:
+        authUser?.role === 'bu_admin' || authUser?.role === 'team_manager'
+          ? authUser.buId
+          : null,
+      teamId: authUser?.role === 'team_manager' ? authUser.teamId : null,
+      userId: authUser?.role === 'developer' ? authUser.userId : null,
+      viewerScope,
+      scope: {
+        scopeType: query.scopeType ?? null,
+        scopeId: query.scopeId ?? null,
+      },
+      period: {
+        range: query.range,
+        month: query.month ?? null,
+        from: query.from ?? null,
+        to: query.to ?? null,
+      },
+      since: sinceIso,
+      until: untilIso,
+      todayDate,
+      provider: query.provider,
+      source: query.source,
+      filters: {
+        modelId: query.modelId || null,
+        clientSurface: query.clientSurface || null,
+        childSearch: query.childSearch?.trim().toLowerCase() ?? '',
+        childSort: query.childSort,
+        childPage: query.childPage,
+        childPageSize: query.childPageSize,
+      },
+      backend: useBigQuery ? 'bigquery' : 'sql',
+      bqEpoch: useBigQuery ? (services.bqTelemetry.cacheEpoch ?? 0) : 0,
+      ops: {
+        updatedAt: opsSettings.updatedAt ?? null,
+        timeZone,
+        billingCycleStartDay,
+        seatBenchmarkUsdPerUser: opsSettings.seatBenchmarkUsdPerUser ?? 30,
+        seatPriceConfirmed: Boolean(opsSettings.seatPriceConfirmed),
+        cacheTargetPct: opsSettings.cacheTargetPct ?? 70,
+        billingExportTable,
+        vertexDirectTable: (
+          opsSettings.bqAgyVertexDirectTable ||
+          services.config.bqAgyVertexDirectTable ||
+          ''
+        ).trim(),
+        vertexAuditTable: (
+          opsSettings.bqAgyVertexAuditTable ||
+          services.config.bqAgyVertexAuditTable ||
+          ''
+        ).trim(),
+      },
+    });
+
+    const cached = usageResponseCache.get(cacheKey);
+    if (cached && now.getTime() < cached.expiresAtMs) {
+      return materializeAnalyticsUsageForViewer(cached.value, authUser);
+    }
+
+    const computeUsageOutcome = async (): Promise<AnalyticsUsageRouteOutcome> => {
     const {
       startDate: monthStartDate,
       nextStartDate: nextMonthStartDate,
@@ -349,7 +504,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
               : (firstUnit?.teams[0]?.users[0]?.userId ?? ''),
     });
     if (!scope.allowed) {
-      return reply.code(403).send({ error: scope.error, code: scope.code });
+      return { status: 403, error: scope.error, code: scope.code };
     }
     const { scopeType } = scope;
     let { scopeId } = scope;
@@ -381,7 +536,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     } else if (scopeType === 'bu') {
       const node = buById.get(scopeId);
       if (!node) {
-        return reply.code(404).send({ error: `Business unit '${scopeId}' not found`, code: 'NOT_FOUND' });
+        return { status: 404, error: `Business unit '${scopeId}' not found`, code: 'NOT_FOUND' };
       }
       scopeName = node.name;
       costCenter = node.costCenter;
@@ -393,7 +548,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     } else if (scopeType === 'team') {
       const node = teamById.get(scopeId);
       if (!node) {
-        return reply.code(404).send({ error: `Team '${scopeId}' not found`, code: 'NOT_FOUND' });
+        return { status: 404, error: `Team '${scopeId}' not found`, code: 'NOT_FOUND' };
       }
       scopeName = node.name;
       costCenter = buById.get(node.buId)?.costCenter ?? null;
@@ -408,7 +563,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     } else {
       const node = userById.get(scopeId);
       if (!node) {
-        return reply.code(404).send({ error: `User '${scopeId}' not found`, code: 'NOT_FOUND' });
+        return { status: 404, error: `User '${scopeId}' not found`, code: 'NOT_FOUND' };
       }
       scopeName = `${node.displayName} (${node.email})`;
       costCenter = buById.get(node.buId)?.costCenter ?? null;
@@ -422,7 +577,6 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       hardStopPctThreshold = node.policy.hardStopPct;
     }
 
-    const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
     const bucketFilter = {
       orgId: scopeType === 'org' ? scopeId : undefined,
       buId: scopeType === 'bu' ? scopeId : undefined,
@@ -440,11 +594,6 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     });
     const scopedActiveUsers = scopedAllUsers.filter((u) => u.status === 'active');
 
-    const billingExportTable = (
-      opsSettings.bqBillingExportTable ||
-      services.config.bqBillingExportTable ||
-      ''
-    ).trim();
     let billingQueryError: string | null = null;
 
     const isHistoricalOutsideUtc7d = rangeEndDate < utc7StartDate;
@@ -473,7 +622,15 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       scopeType === 'org' &&
       !isFilteredNonGcpProvider &&
       !isHistoricalOutsideUtc7d;
+    const useMonthlyRollup = dayKeys.length > 45;
+    const skipPerPersonBuckets =
+      useBigQuery &&
+      useMonthlyRollup &&
+      scopeType !== 'user' &&
+      query.provider === 'all' &&
+      (query.source === 'all' || query.source === 'custom_logs');
     const canReuseUnifiedForRecon =
+      !skipPerPersonBuckets &&
       timeZone === 'UTC' &&
       !query.modelId &&
       !query.clientSurface &&
@@ -484,8 +641,6 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       scopeType === 'org' &&
       (!authUser || (authUser.role !== 'developer' && authUser.role !== 'team_manager'));
 
-    const useMonthlyRollup = dayKeys.length > 45;
-
     // Runs in the database over every request in the period, so there is no limit on their number.
     const attributionFilter = { ...bucketFilter, sinceIso, untilIso };
     const attributionModels =
@@ -494,6 +649,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         : (servedModel: string) => inferProvider(servedModel, catalogById) === query.provider;
     const loadAttributionFromSql = () =>
       services.repo.getAttributionAndOutcomes(attributionFilter, attributionModels);
+
+    let monthlyRollupError: string | null = null;
 
     const [
       unified,
@@ -505,6 +662,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       billingMap,
       reconUnfilteredUtcBuckets,
       bqMonthlyRollup,
+      bqPrevMonthlyRollup,
       attributionAndOutcomes,
     ] = await Promise.all([
       fetchUnifiedTelemetry({
@@ -517,6 +675,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         windowKeys: dayKeys,
         fetchSinceIso,
         fetchUntilIso,
+        skipCustomBuckets: skipPerPersonBuckets,
         hourlySinceIso: sinceIso,
         hourlyUntilIso: untilIso,
         filter: bucketFilter,
@@ -565,14 +724,49 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
             })
         : Promise.resolve(null),
       shouldQueryGcpBilling && !canReuseUnifiedForRecon
-        ? (useBigQuery
+        ? useBigQuery
+          ? skipPerPersonBuckets
             ? services.bqTelemetry
+                .getSpendByModelDay({ orgId: scopeId, sinceIso: utc7SinceIso }, utc7DayKeys, 'UTC', {
+                  catalogById,
+                })
+                .then((series) => {
+                  const rows: UsageAnalyticsBucketRow[] = [];
+                  for (const model of series.models) {
+                    series.days.forEach((dk, idx) => {
+                      const usd = model.dailyUsd[idx] ?? 0;
+                      if (usd <= 0) return;
+                      rows.push({
+                        usageDate: dk,
+                        orgId: scopeId,
+                        buId: '',
+                        teamId: '',
+                        userId: '',
+                        userEmail: '',
+                        clientSurface: 'antigravity',
+                        requestedModel: model.modelId,
+                        servedModel: model.modelId,
+                        budgetAction: 'ALLOW',
+                        requestCount: 0,
+                        inputTokens: 0,
+                        cachedInputTokens: 0,
+                        outputTokens: 0,
+                        thinkingTokens: 0,
+                        estimatedUsd: usd,
+                        hasSettledCost: true,
+                      });
+                    });
+                  }
+                  return rows;
+                })
+                .catch(() => [])
+            : services.bqTelemetry
                 .getUsageAnalyticsBuckets({ orgId: scopeId, sinceIso: utc7SinceIso }, 'UTC')
                 .catch(() => [])
-            : services.repo.getUsageAnalyticsBuckets({
-                orgId: scopeId,
-                sinceIso: utc7SinceIso,
-              }))
+          : services.repo.getUsageAnalyticsBuckets({
+              orgId: scopeId,
+              sinceIso: utc7SinceIso,
+            })
         : Promise.resolve(null),
       useBigQuery &&
       useMonthlyRollup &&
@@ -581,6 +775,19 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         ? services.bqTelemetry
             .getMonthlyUsageRollup(
               { ...bucketFilter, sinceIso, untilIso },
+              timeZone,
+              billingCycleStartDay,
+            )
+            .catch((err) => {
+              monthlyRollupError =
+                err instanceof Error ? err.message : 'BigQuery monthly usage rollup failed';
+              return null;
+            })
+        : Promise.resolve(null),
+      skipPerPersonBuckets
+        ? services.bqTelemetry
+            .getMonthlyUsageRollup(
+              { ...bucketFilter, sinceIso: previousSinceIso, untilIso: sinceIso },
               timeZone,
               billingCycleStartDay,
             )
@@ -673,6 +880,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
             ? 'user'
             : 'surface';
 
+    const activeUsersByMonthFromBuckets = new Map<string, Set<string>>();
+    const activeDaysByMonthFromBuckets = new Map<string, Set<string>>();
     const appSpelling = groupAppSpellings(filteredBuckets);
     let hasFallbackPricing = false;
 
@@ -718,6 +927,13 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       else if (b.budgetAction === 'DOWNGRADE') downgradedCount += b.requestCount;
       else allowCount += b.requestCount;
       if (b.userId) {
+        const bMonthKey = getMonthKey(new Date(`${b.usageDate}T00:00:00Z`), 'UTC', billingCycleStartDay);
+        let mUsers = activeUsersByMonthFromBuckets.get(bMonthKey);
+        if (!mUsers) {
+          mUsers = new Set<string>();
+          activeUsersByMonthFromBuckets.set(bMonthKey, mUsers);
+        }
+        mUsers.add(b.userId);
         activeUsers.add(b.userId);
         userWindowSpend.set(b.userId, (userWindowSpend.get(b.userId) ?? 0) + calc.totalUsd);
         if (b.cachedInputTokens > 0) userCacheHitIds.add(b.userId);
@@ -746,6 +962,16 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       const modelEntry = catalogById.get(resolvedModel) ?? getDefaultModelPricing(resolvedModel);
       if (modelEntry && (modelEntry.tier === 'frontier' || modelEntry.tier === 'pro')) {
         frontierSpendUsd += calc.totalUsd;
+      }
+
+      if (b.requestCount > 0 || calc.totalUsd > 0) {
+        const bMonthKey = getMonthKey(new Date(`${b.usageDate}T00:00:00Z`), 'UTC', billingCycleStartDay);
+        let mDays = activeDaysByMonthFromBuckets.get(bMonthKey);
+        if (!mDays) {
+          mDays = new Set<string>();
+          activeDaysByMonthFromBuckets.set(bMonthKey, mDays);
+        }
+        mDays.add(b.usageDate);
       }
 
       const dayEntry = dailyMap.get(b.usageDate);
@@ -788,8 +1014,63 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       childMap.set(childKey, cEntry);
     }
 
+    let rollupMaxMonthlyActiveUsers = 0;
+    let prevRollupMaxMonthlyActiveUsers = 0;
+    let customRollupRequests = 0;
+    let customRollupTokens = 0;
+    let customRollupSpendUsd = 0;
+    if (skipPerPersonBuckets && bqMonthlyRollup) {
+      // `filteredBuckets` intentionally excluded custom_logs (leaving only optional Direct Vertex buckets).
+      // Add the monthly push-down gateway rollup directly so summary totals include gateway + direct spend.
+      for (const row of bqMonthlyRollup) {
+        summaryTotals.uncachedInputTokens += row.uncachedInputTokens;
+        summaryTotals.cachedInputTokens += row.cachedInputTokens;
+        summaryTotals.totalInputTokens += row.uncachedInputTokens + row.cachedInputTokens;
+        summaryTotals.outputTokens += row.outputTokens;
+        summaryTotals.thinkingTokens += row.thinkingTokens;
+        summaryTotals.totalTokens += row.totalTokens;
+        summaryTotals.totalUsd += row.totalUsd;
+        requestCount += row.requestCount;
+        downgradedCount += row.downgradedCount;
+        blockedCount += row.blockedCount;
+        allowCount += Math.max(0, row.requestCount - row.downgradedCount - row.blockedCount);
+        rollupMaxMonthlyActiveUsers = Math.max(rollupMaxMonthlyActiveUsers, row.activeUsersCount);
+        customRollupRequests += row.requestCount;
+        customRollupTokens += row.totalTokens;
+        customRollupSpendUsd += row.totalUsd;
+        if (row.month === billingMonth && !isHistorical) {
+          mtdSpendUsd += row.totalUsd;
+        }
+      }
+    }
+    if (skipPerPersonBuckets && bqPrevMonthlyRollup) {
+      for (const row of bqPrevMonthlyRollup) {
+        prevSpendUsd += row.totalUsd;
+        prevRequestCount += row.requestCount;
+        prevRollupMaxMonthlyActiveUsers = Math.max(
+          prevRollupMaxMonthlyActiveUsers,
+          row.activeUsersCount,
+        );
+      }
+    }
+
+    const sourceHealth = skipPerPersonBuckets
+      ? unified.sourceHealth.map((sh) => {
+          if (sh.source !== 'custom_logs') return sh;
+          if (monthlyRollupError) {
+            return { ...sh, status: 'degraded' as const, note: monthlyRollupError };
+          }
+          return {
+            ...sh,
+            requests: Math.round(customRollupRequests),
+            totalTokens: Math.round(customRollupTokens),
+            spendUsd: Number(customRollupSpendUsd.toFixed(4)),
+          };
+        })
+      : unified.sourceHealth;
+
     const summaryFinal = finalizeBreakdown(summaryTotals);
-    const activeUsersCount = activeUsers.size;
+    const activeUsersCount = Math.max(activeUsers.size, rollupMaxMonthlyActiveUsers);
 
     const dailySeries: DailyUsagePoint[] = dayKeys.map((dk) => {
       const m = dailyMap.get(dk)!;
@@ -813,9 +1094,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     });
 
     // Build chronological monthly rollup series (backed by BigQuery monthly push-down when span > 45 days)
-    const monthlySeries: Array<
-      DailyUsagePoint & { month: string; activeUsersCount?: number }
-    > = (() => {
+    const monthlySeries: AnalyticsUsageMonthlyPoint[] = (() => {
       const monthOrder: string[] = [];
       const monthAcc = new Map<string, MutableBreakdown & { requestCount: number }>();
       for (const dk of dayKeys) {
@@ -851,6 +1130,33 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         const acc = monthAcc.get(mk)!;
         const f = finalizeBreakdown(acc);
         const bqRow = bqMonthByKey.get(mk);
+        const bucketActiveUsers = activeUsersByMonthFromBuckets.get(mk)?.size ?? 0;
+        const bucketActiveDays = activeDaysByMonthFromBuckets.get(mk)?.size ?? 0;
+        if (bqRow && skipPerPersonBuckets) {
+          // `f` holds only non-gateway buckets (such as Direct Vertex AI PAYG); add them on top of the
+          // monthly gateway rollup instead of skipping the rollup when a month has direct traffic.
+          return {
+            month: mk,
+            date,
+            uncachedInputTokens: bqRow.uncachedInputTokens + f.uncachedInputTokens,
+            cachedInputTokens: bqRow.cachedInputTokens + f.cachedInputTokens,
+            outputTokens: bqRow.outputTokens + f.outputTokens,
+            thinkingTokens: bqRow.thinkingTokens + f.thinkingTokens,
+            totalTokens: bqRow.totalTokens + f.totalTokens,
+            inputCostUsd: f.inputCostUsd,
+            cachedInputCostUsd: f.cachedInputCostUsd,
+            outputCostUsd: f.outputCostUsd,
+            thinkingCostUsd: f.thinkingCostUsd,
+            totalUsd: Number((bqRow.totalUsd + f.totalUsd).toFixed(6)),
+            cacheSavingsUsd: f.cacheSavingsUsd,
+            downgradeSavingsUsd: f.downgradeSavingsUsd,
+            requestCount: bqRow.requestCount + acc.requestCount,
+            activeUsersCount: Math.max(bqRow.activeUsersCount, bucketActiveUsers),
+            ...(typeof bqRow.activeDaysCount === 'number'
+              ? { activeDaysCount: Math.max(bqRow.activeDaysCount, bucketActiveDays) }
+              : {}),
+          };
+        }
         if (bqRow && f.totalUsd === 0 && acc.requestCount === 0) {
           return {
             month: mk,
@@ -869,6 +1175,9 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
             downgradeSavingsUsd: 0,
             requestCount: bqRow.requestCount,
             activeUsersCount: bqRow.activeUsersCount,
+            ...(typeof bqRow.activeDaysCount === 'number'
+              ? { activeDaysCount: bqRow.activeDaysCount }
+              : {}),
           };
         }
         return {
@@ -888,6 +1197,9 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
           downgradeSavingsUsd: f.downgradeSavingsUsd,
           requestCount: acc.requestCount,
           ...(bqRow ? { activeUsersCount: bqRow.activeUsersCount } : {}),
+          ...(bqRow && typeof bqRow.activeDaysCount === 'number'
+            ? { activeDaysCount: bqRow.activeDaysCount }
+            : {}),
         };
       });
     })();
@@ -1201,7 +1513,17 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     // offboarded/test users never push adoption > 100% or corrupt idle-seat counts.
     const scopedActiveUserIds = new Set(scopedActiveUsers.map((u) => u.userId));
     const provisionedUsersCount = scopedActiveUsers.length;
-    const activeProvisionedUsersCount = countProvisionedActive(activeUsers, scopedActiveUserIds);
+    const activeProvisionedUsersFromBuckets = countProvisionedActive(
+      activeUsers,
+      scopedActiveUserIds,
+    );
+    const activeProvisionedUsersCount =
+      skipPerPersonBuckets && rollupMaxMonthlyActiveUsers > 0
+        ? Math.min(
+            provisionedUsersCount,
+            Math.max(activeProvisionedUsersFromBuckets, rollupMaxMonthlyActiveUsers),
+          )
+        : activeProvisionedUsersFromBuckets;
     const activeProvisionedUsers7dCount = countProvisionedActive(activeUsers7d, scopedActiveUserIds);
     const activeProvisionedUsers28dCount = countProvisionedActive(activeUsers28d, scopedActiveUserIds);
     const adoptionRatePct =
@@ -1448,33 +1770,36 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
             : Array.from(buById.keys()),
     );
 
-    const canDecideTopUp = (t: TopUpRequest): boolean => {
+    const roleCanDecideTopUp = (t: TopUpRequest): boolean => {
       if (t.status !== 'pending') return false;
       if (!authUser) return true;
-      if (authUser.userId === t.requesterUserId) return false;
       if (authUser.role === 'org_admin') return true;
       if (authUser.role === 'bu_admin') {
         if (t.scopeType === 'bu') return false;
-        if (t.scopeType === 'user' && t.scopeId === authUser.userId) return false;
         if (t.scopeType === 'team') return teamById.get(t.scopeId)?.buId === authUser.buId;
         return allActiveOrgUsers.find((u) => u.userId === t.scopeId)?.buId === authUser.buId;
       }
       if (authUser.role === 'team_manager') {
         if (t.scopeType === 'bu' || t.scopeType === 'team') return false;
-        if (t.scopeType === 'user' && t.scopeId === authUser.userId) return false;
         return allActiveOrgUsers.find((u) => u.userId === t.scopeId)?.teamId === authUser.teamId;
       }
       return false;
     };
 
-    const scopedPendingTopups: TopUpRequest[] = allPendingTopups
-      .filter((t) => {
-        if (scopeType === 'org') return true;
-        if (t.scopeType === 'bu') return scopedBuIdSet.has(t.scopeId) && scopeType === 'bu';
-        if (t.scopeType === 'team') return scopedTeamIdSet.has(t.scopeId);
-        return scopedUserIdSet.has(t.scopeId);
-      })
-      .map((t) => ({ ...t, canDecide: canDecideTopUp(t) }));
+    const roleCanDecideByTopUpId = new Map<string, boolean>();
+    const allScopedPendingTopups = allPendingTopups.filter((t) => {
+      if (scopeType === 'org') return true;
+      if (t.scopeType === 'bu') return scopedBuIdSet.has(t.scopeId) && scopeType === 'bu';
+      if (t.scopeType === 'team') return scopedTeamIdSet.has(t.scopeId);
+      return scopedUserIdSet.has(t.scopeId);
+    });
+    const scopedPendingTopupsCount = allScopedPendingTopups.length;
+    const scopedPendingTopups: TopUpRequest[] = allScopedPendingTopups
+      .slice(0, 10)
+      .map((t) => {
+        roleCanDecideByTopUpId.set(t.requestId, roleCanDecideTopUp(t));
+        return { ...t, canDecide: false };
+      });
 
     const scopedRecentAlerts = alertsRes.alerts.filter((a) => {
       if (scopeType === 'org') return true;
@@ -1486,10 +1811,6 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
 
     // Org-wide Cloud Billing reconciliation (exact UTC 7-day window, unfiltered org-wide GCP-reconciled models only,
     // excluding gateway_estimated_only external models so they never trigger false RATE_DRIFT_REVIEW)
-    type ExtendedReconciliation = NonNullable<TokenUsageAnalyticsResponse['reconciliation']> & {
-      note?: string | null;
-      excludedExternalUsd?: number;
-    };
     let reconciliation: ExtendedReconciliation | undefined;
     if (scopeType === 'org') {
       let reconStatus: ReconciliationStatus = 'NOT_CONFIGURED';
@@ -1668,31 +1989,23 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       (authUser?.role === 'team_manager' && !query.scopeType) ||
       (authUser?.role === 'developer' && !query.scopeType);
 
-    const prevActiveProvisionedUsersCount = countProvisionedActive(
-      prevActiveUsers,
-      scopedActiveUserIds,
-    );
+    const prevActiveFromBuckets = countProvisionedActive(prevActiveUsers, scopedActiveUserIds);
+    const prevActiveProvisionedUsersCount =
+      skipPerPersonBuckets && prevRollupMaxMonthlyActiveUsers > 0
+        ? Math.min(
+            provisionedUsersCount,
+            Math.max(prevActiveFromBuckets, prevRollupMaxMonthlyActiveUsers),
+          )
+        : prevActiveFromBuckets;
 
-    const response: TokenUsageAnalyticsResponse & {
-      cacheTargetPct: number;
-      from: string;
-      to: string;
-      granularity: 'day' | 'month';
-      monthlySeries: Array<DailyUsagePoint & { month: string; activeUsersCount?: number }>;
-      attribution: UsageAttributionSummary;
-      aiCoeOutcomes: AiCoeOutcomesSummary;
-      forecast: SpendForecast & { statisticalForecast: StatisticalForecast };
-      scope: TokenUsageAnalyticsResponse['scope'] & { uncapped: boolean };
-      summary: TokenUsageAnalyticsResponse['summary'] & { uncapped: boolean };
-      reconciliation?: ExtendedReconciliation;
-    } = {
+    const response: AnalyticsUsageResponsePayload = {
       generatedAt: now.toISOString(),
       timezone: timeZone,
       cacheTargetPct: opsSettings.cacheTargetPct ?? 70,
       source: useBigQuery ? 'bigquery' : 'sql',
       billingModel: unified.billingModel,
       activeSource: unified.activeSource,
-      sourceHealth: unified.sourceHealth,
+      sourceHealth,
       customVsLitellmDriftPct: unified.customVsLitellmDriftPct,
       range: query.range,
       month: query.month ?? null,
@@ -1761,7 +2074,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         nearCapCount: nearCapPeopleCount,
         nearCapPeopleCount,
         nearCapTeamsCount,
-        pendingTopupsCount: scopedPendingTopups.length,
+        pendingTopupsCount: scopedPendingTopupsCount,
       },
       previousPeriod: {
         spendUsd: Number(prevSpendUsd.toFixed(2)),
@@ -1799,7 +2112,32 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
     };
 
-    return response;
+      return { status: 200, entry: { response, roleCanDecideByTopUpId } };
+    };
+
+    let job = usageResponseInflight.get(cacheKey);
+    if (!job) {
+      job = computeUsageOutcome()
+        .then((outcome) => {
+          if (outcome.status === 200) {
+            usageResponseCache.set(cacheKey, {
+              expiresAtMs: Date.now() + ANALYTICS_USAGE_CACHE_TTL_MS,
+              value: outcome.entry,
+            });
+          }
+          return outcome;
+        })
+        .finally(() => {
+          usageResponseInflight.delete(cacheKey);
+        });
+      usageResponseInflight.set(cacheKey, job);
+    }
+
+    const outcome = await job;
+    if (outcome.status !== 200) {
+      return reply.code(outcome.status).send({ error: outcome.error, code: outcome.code });
+    }
+    return materializeAnalyticsUsageForViewer(outcome.entry, authUser);
   });
 
   // Streaming / Full Chargeback CSV Export (zero 1,000-row cap, respects exact filters & RBAC)

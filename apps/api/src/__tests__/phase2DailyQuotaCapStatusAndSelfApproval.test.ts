@@ -642,7 +642,7 @@ describe('Phase 2 — Daily-Only Personal Quotas, Org Admin Self-Approval, Inbox
     const usageHeaders = await createBrokerAuthHeaders(built, dev, 'GET', '/api/v1/broker/me/usage');
     const brokerRes = await built.app.inject({
       method: 'GET',
-      url: '/api/v1/broker/me/usage',
+      url: '/api/v1/broker/me/usage?details=1',
       headers: {
         authorization: usageHeaders.authorization,
         dpop: usageHeaders.dpop,

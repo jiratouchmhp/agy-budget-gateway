@@ -308,6 +308,8 @@ export const ModelLiveTestStatusSchema = z.enum(['passed', 'warning', 'failed'])
 
 export const ModelArmorModeSchema = z.enum(['enforce_mask', 'observe_only', 'disabled']);
 
+export const ModelArmorToolResultPiActionSchema = z.enum(['leave_out', 'stop_call']);
+
 export const ModelArmorVerdictSchema = z.enum(['PASS', 'MASKED', 'BLOCKED']);
 
 export const ModelArmorInspectionStatusSchema = z.enum([
@@ -2864,6 +2866,7 @@ export const PromoteModelLifecycleInputSchema = z
 export const OpsSettingsSchema = z.object({
   modelArmorMode: ModelArmorModeSchema,
   modelArmorTemplateId: z.string().trim().min(1).max(128),
+  modelArmorToolResultPiAction: ModelArmorToolResultPiActionSchema.optional().default('leave_out'),
   failClosedOnRedisError: z.boolean(),
   slackWebhookUrl: z.string().nullable(),
   teamsWebhookUrl: z.string().nullable(),
@@ -2921,6 +2924,7 @@ export const OpsSettingsSchema = z.object({
 export const UpdateOpsSettingsInputSchema = z.object({
   modelArmorMode: ModelArmorModeSchema.optional(),
   modelArmorTemplateId: z.string().trim().min(1).max(128).optional(),
+  modelArmorToolResultPiAction: ModelArmorToolResultPiActionSchema.optional(),
   failClosedOnRedisError: z.boolean().optional(),
   slackWebhookUrl: OptionalNullableUrlSchema.optional(),
   teamsWebhookUrl: OptionalNullableUrlSchema.optional(),
@@ -3131,6 +3135,8 @@ export const IdpConfigSchema = z.object({
   lastSyncMode: z.string().nullable().optional().default(null),
   lastSyncGroupsDiscovered: z.number().int().min(0).nullable().optional().default(null),
   lastOffboardSkippedReason: z.string().nullable().optional().default(null),
+  lastSyncFailedAt: z.string().nullable().optional().default(null),
+  lastSyncError: z.string().nullable().optional().default(null),
   lastLiveTestAt: z.string().nullable().optional().default(null),
   lastLiveTestStatus: IdpLiveTestStatusSchema.nullable().optional().default(null),
   lastLiveTestSummary: z.string().nullable().optional().default(null),
@@ -3233,6 +3239,8 @@ export const IdpSourceConfigSchema = z.object({
   lastSyncMode: z.string().nullable().default(null),
   lastSyncGroupsDiscovered: z.number().int().min(0).nullable().default(null),
   lastOffboardSkippedReason: z.string().nullable().default(null),
+  lastSyncFailedAt: z.string().nullable().optional().default(null),
+  lastSyncError: z.string().nullable().optional().default(null),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -3548,6 +3556,8 @@ export const IdpSourceStatusItemSchema = z.object({
   lastSyncMode: z.string().nullable(),
   lastSyncGroupsDiscovered: z.number().int().min(0).nullable(),
   lastOffboardSkippedReason: z.string().nullable(),
+  lastSyncFailedAt: z.string().nullable().optional().default(null),
+  lastSyncError: z.string().nullable().optional().default(null),
   autoOffboardEnabled: z.boolean(),
   syncIntervalMinutes: z.number().int().min(1).max(1440),
   unmappedUserPolicy: UnmappedUserPolicySchema,
@@ -3595,6 +3605,8 @@ export const IdpStatusSummarySchema = z.object({
     autoOffboardEnabled: z.boolean(),
     syncIntervalMinutes: z.number().int().min(1).max(1440),
     lastOffboardSkippedReason: z.string().nullable(),
+    lastSyncFailedAt: z.string().nullable().optional().default(null),
+    lastSyncError: z.string().nullable().optional().default(null),
   }),
   lastLiveTest: z.object({
     testedAt: z.string().nullable(),
@@ -5730,6 +5742,8 @@ export const AdminApiTokenSchema = z.object({
   teamId: z.string().nullable().optional(),
   scopes: z.array(z.string()),
   ownerUserId: z.string().nullable(),
+  ownerEmail: z.string().nullable().optional(),
+  ownerDisplayName: z.string().nullable().optional(),
   expiresAt: z.string().nullable(),
   lastUsedAt: z.string().nullable(),
   status: AdminApiTokenStatusSchema,

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyReply, FastifyRequest } from 'fastify';
@@ -18,6 +19,7 @@ import {
   type HierarchyTreeResponse,
   type HierarchyTreeTotals,
   type IdpProvider,
+  type IdpSourceConfig,
   type OpsSettings,
   type OrgNode,
   type PortalAuthSource,
@@ -56,8 +58,11 @@ import {
   idpSourceToConfig,
   isEmailDomainAllowedForSource,
   isExplicitPlatformManagedMode,
+  resolveCanonicalUserForSource,
   resolveEffectiveRoleManagementMode,
+  type ResolveCanonicalUserParams,
 } from '../services/multiIdpUserResolver.js';
+import { extractClientIp } from '../services/rateLimiter.js';
 
 export interface AppServices {
   config: AppConfig;
@@ -520,11 +525,288 @@ export function resolveActorEmail(
   return bodyOverride?.trim() || fallback;
 }
 
-function extractAuditClientIp(req: FastifyRequest): string | null {
-  const rawFwd = req.headers['x-forwarded-for'];
-  const firstFwd = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd)?.split(',')[0]?.trim();
-  const raw = (firstFwd || req.ip || '').trim();
-  return raw ? raw.slice(0, 64) : null;
+function timingSafeSecretMatch(presented: string, expected: string): boolean {
+  if (!presented || !expected) return false;
+  const hashA = crypto.createHash('sha256').update(presented, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function extractHeaderBearerToken(req: FastifyRequest): string {
+  const raw = req.headers.authorization;
+  const header = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
+  return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+}
+
+const authenticatedBrokerRelayCache = new WeakMap<FastifyRequest, Promise<boolean>>();
+
+/**
+ * Returns true only when `req` declares `X-AGY-Broker-Relay: true|1` AND authenticates as the
+ * trusted Gateway relay via `X-AGY-Relay-Secret` or an allowlisted OIDC service account Bearer.
+ * Cached per request so rate-limiting, IP extraction, and audit logging share one verification.
+ */
+export function isAuthenticatedBrokerRelay(
+  req: FastifyRequest,
+  services: AppServices,
+): Promise<boolean> {
+  const cached = authenticatedBrokerRelayCache.get(req);
+  if (cached) return cached;
+
+  const check = (async (): Promise<boolean> => {
+    const rawRelay = req.headers['x-agy-broker-relay'];
+    const relayVal = (Array.isArray(rawRelay) ? rawRelay[0] : rawRelay)?.trim().toLowerCase();
+    if (relayVal !== 'true' && relayVal !== '1') {
+      return false;
+    }
+
+    const rawSecretHeader = req.headers['x-agy-relay-secret'];
+    const presentedSecret =
+      (Array.isArray(rawSecretHeader) ? rawSecretHeader[0] : rawSecretHeader)?.trim() ?? '';
+    if (services.config.brokerRelaySecret && presentedSecret) {
+      if (timingSafeSecretMatch(presentedSecret, services.config.brokerRelaySecret)) {
+        return true;
+      }
+    }
+
+    const bearer = extractHeaderBearerToken(req);
+    if (bearer && !bearer.startsWith('agy_bt_') && !bearer.startsWith('pat_agy_')) {
+      try {
+        const [idpConfig, idpSources] = await Promise.all([
+          services.repo.getIdpConfig(),
+          services.repo.listIdpSources(),
+        ]);
+        const claims = await services.idpAdapter.verifyOidcToken(
+          bearer,
+          idpConfig,
+          undefined,
+          idpSources,
+        );
+        const saUser = resolveAllowlistedServiceAccountUser(services, {
+          email: claims.email,
+          subject: claims.subject,
+          provider: claims.provider,
+          displayName: claims.displayName,
+        });
+        if (saUser) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+
+    return false;
+  })();
+
+  authenticatedBrokerRelayCache.set(req, check);
+  return check;
+}
+
+/**
+ * Resolves the trusted caller IP using configured `TRUSTED_PROXY_HOPS`.
+ * When the request came through an authenticated Gateway broker relay, steps one hop further
+ * from the right (`trustedProxyHops + 1`) to read the caller IP forwarded by the Gateway instead
+ * of the Gateway's own egress address appended by Cloud Run.
+ */
+export async function resolveTrustedClientIp(
+  req: FastifyRequest,
+  services: AppServices,
+  knownIsRelay?: boolean,
+): Promise<string> {
+  const baseHops = Math.max(1, Math.floor(services.config.trustedProxyHops ?? 1));
+  const isRelay = knownIsRelay ?? (await isAuthenticatedBrokerRelay(req, services));
+  return extractClientIp(req, isRelay ? baseHops + 1 : baseHops);
+}
+
+export interface OidcBearerResolutionResult {
+  user?: User;
+  errorCode?: string;
+  errorMessage?: string;
+  statusCode?: number;
+}
+
+function decodeVerifiedJwtPayload(token: string): Record<string, unknown> | null {
+  const parts = token.trim().split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies an OIDC Bearer ID token and resolves it to an existing active enterprise user using
+ * the same verified-email and `resolveCanonicalUserForSource` rules as the OIDC SSO callback.
+ * Does not JIT-provision new users.
+ */
+export async function resolveVerifiedOidcBearerUser(
+  bearerToken: string,
+  services: AppServices,
+): Promise<OidcBearerResolutionResult> {
+  const [idpConfig, idpSources] = await Promise.all([
+    services.repo.getIdpConfig(),
+    services.repo.listIdpSources(),
+  ]);
+
+  let claims;
+  try {
+    claims = await services.idpAdapter.verifyOidcToken(
+      bearerToken,
+      idpConfig,
+      undefined,
+      idpSources,
+    );
+  } catch (err) {
+    return {
+      statusCode: 401,
+      errorCode: 'INVALID_OIDC_TOKEN',
+      errorMessage: err instanceof Error ? err.message : 'Invalid OIDC token',
+    };
+  }
+
+  const saUser = resolveAllowlistedServiceAccountUser(services, {
+    email: claims.email,
+    subject: claims.subject,
+    provider: claims.provider,
+    displayName: claims.displayName,
+  });
+  if (saUser) {
+    return { user: saUser };
+  }
+
+  let matchedSource: IdpSourceConfig | undefined;
+  if (claims.sourceId) {
+    matchedSource = idpSources.find((s) => s.sourceId === claims.sourceId);
+    if (!matchedSource || !matchedSource.enabled) {
+      return {
+        statusCode: 401,
+        errorCode: 'INVALID_OIDC_TOKEN',
+        errorMessage: 'OIDC token identity provider source is disabled or not found',
+      };
+    }
+  } else {
+    matchedSource =
+      idpSources.find((s) => s.enabled && s.provider === claims.provider && s.isPrimary) ??
+      idpSources.find((s) => s.enabled && s.provider === claims.provider);
+  }
+
+  const effectiveSource: ResolveCanonicalUserParams['source'] = matchedSource ?? {
+    sourceId: 'idp-primary',
+    name: 'Primary Identity Provider',
+    provider: claims.provider,
+    priority: 10,
+    isPrimary: claims.provider === idpConfig.activeProvider,
+    allowedDomains: [],
+    gcpDomain: claims.provider === 'gcp_cloud_identity' ? (idpConfig.gcpDomain ?? '') : '',
+  };
+
+  // Match oidcSso.ts verified-email semantics: Entra ID v2 ID tokens omit `email_verified`
+  // on verified tenant accounts, so treat omitted as verified for Entra while rejecting `false`.
+  const jwtPayload = decodeVerifiedJwtPayload(bearerToken);
+  const rawEmailVerified = jwtPayload?.email_verified;
+  if (rawEmailVerified === false) {
+    return {
+      statusCode: 401,
+      errorCode: 'EMAIL_UNVERIFIED',
+      errorMessage: 'OIDC token email is marked unverified',
+    };
+  }
+  const tokenIssuer = typeof jwtPayload?.iss === 'string' ? jwtPayload.iss : '';
+  const isEntraTenantIssuer =
+    claims.provider === 'entra_id' ||
+    /^https:\/\/login\.microsoftonline\.com\/[^/]+\/v2\.0\/?$/i.test(tokenIssuer);
+  const emailVerified =
+    rawEmailVerified === true ||
+    (claims.verifiedByJwks && claims.provider === 'gcp_cloud_identity') ||
+    (isEntraTenantIssuer && rawEmailVerified !== false) ||
+    (!claims.verifiedByJwks &&
+      services.config.authMode === 'dev_open' &&
+      !services.config.oidcEnforce);
+
+  const resolution = await resolveCanonicalUserForSource({
+    repo: services.repo,
+    source: effectiveSource,
+    idpSubject: claims.subject,
+    email: claims.email ?? '',
+    emailVerified,
+    accountLinkingPolicy: idpConfig.accountLinkingPolicy ?? 'verified_email',
+    sources: idpSources,
+  });
+
+  if (resolution.outcome === 'conflict') {
+    if (resolution.reason === 'privileged_account_link_denied') {
+      return {
+        statusCode: 403,
+        errorCode: 'ACCOUNT_LINK_DENIED',
+        errorMessage: 'This sign-in provider cannot match an existing privileged account by email',
+      };
+    }
+    if (resolution.reason === 'email_not_verified') {
+      return {
+        statusCode: 401,
+        errorCode: 'EMAIL_UNVERIFIED',
+        errorMessage: 'OIDC token email must be verified to match an existing account',
+      };
+    }
+    if (resolution.reason === 'email_domain_not_allowed') {
+      return {
+        statusCode: 401,
+        errorCode: 'DOMAIN_MISMATCH',
+        errorMessage: 'OIDC token email domain is not allowed for this identity source',
+      };
+    }
+    return {
+      statusCode: 403,
+      errorCode: 'IDENTITY_CONFLICT',
+      errorMessage: 'OIDC identity conflicts with an existing account from another identity provider',
+    };
+  }
+
+  if (
+    resolution.outcome === 'found_by_identity' &&
+    resolution.identity &&
+    resolution.identity.status !== 'active'
+  ) {
+    return {
+      statusCode: 401,
+      errorCode: 'USER_NOT_FOUND',
+      errorMessage: 'No active enterprise user matched the presented OIDC identity',
+    };
+  }
+
+  const authUser =
+    resolution.outcome === 'found_by_identity' || resolution.outcome === 'linked_by_email'
+      ? resolution.user
+      : null;
+
+  if (!authUser) {
+    return {
+      statusCode: 401,
+      errorCode: 'USER_NOT_FOUND',
+      errorMessage: 'No enterprise user matched the presented OIDC identity',
+    };
+  }
+  if (authUser.status !== 'active') {
+    return {
+      statusCode: 403,
+      errorCode: 'USER_INACTIVE',
+      errorMessage: `Access denied: enterprise account is '${authUser.status}'`,
+    };
+  }
+  return { user: authUser };
+}
+
+async function extractAuditClientIp(
+  req: FastifyRequest,
+  services: AppServices,
+): Promise<string | null> {
+  const raw = (await resolveTrustedClientIp(req, services)).trim();
+  if (!raw || raw === 'unknown') return null;
+  return raw.slice(0, 64);
 }
 
 function extractAuditUserAgent(req: FastifyRequest): string | null {
@@ -619,7 +901,7 @@ export async function recordAdminAudit(
     const authUser = getAuthenticatedUser(req);
     const actorEmail = entry.actorEmail?.trim() || resolveActorEmail(req, 'dev-admin@local');
     const actorRole = entry.actorRole?.trim() || authUser?.role || 'org_admin';
-    const clientIp = extractAuditClientIp(req);
+    const clientIp = await extractAuditClientIp(req, services);
     const userAgent = extractAuditUserAgent(req);
     const requestId = extractAuditRequestId(req);
     const authSource =

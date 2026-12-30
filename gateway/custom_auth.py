@@ -1124,13 +1124,32 @@ def _is_trusted_proxy_ip(raw_ip: str) -> bool:
     return False
 
 
+def _read_xff_header(headers: Optional[Mapping[str, str]]) -> str:
+    """Read `X-Forwarded-For` case-insensitively, preserving order across repeated headers."""
+    if not headers:
+        return ""
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        values = [str(v).strip() for v in getlist("x-forwarded-for") if str(v or "").strip()]
+        if values:
+            return ", ".join(values)
+    multi_items = getattr(headers, "multi_items", None)
+    pairs = multi_items() if callable(multi_items) else headers.items()
+    values = [
+        str(v).strip()
+        for k, v in pairs
+        if str(k).strip().lower() == "x-forwarded-for" and str(v or "").strip()
+    ]
+    return ", ".join(values)
+
+
 def _extract_caller_ip(
     request: Any,
     headers: Mapping[str, str],
 ) -> Optional[Any]:
     """Extract normalized caller IP (`IPv4Address`/`IPv6Address`) from X-Forwarded-For or client host."""
     raw_ip = ""
-    xff = str(headers.get("x-forwarded-for") or "").strip()
+    xff = _read_xff_header(headers)
     if xff:
         candidates: List[str] = []
         for raw_tok in xff.split(","):
@@ -1143,23 +1162,34 @@ def _extract_caller_ip(
             except ValueError:
                 continue
         if candidates:
-            try:
-                extra_hops = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "0") or "0"))
-            except ValueError:
-                extra_hops = 0
-            public_seen = 0
-            for ip_str in reversed(candidates):
-                if _is_trusted_proxy_ip(ip_str):
-                    continue
-                if public_seen < extra_hops:
-                    public_seen += 1
-                    continue
-                raw_ip = ip_str
-                break
-            if not raw_ip:
-                raw_ip = candidates[-1]
+            raw_hops = (os.getenv("TRUSTED_PROXY_HOPS") or "").strip()
+            configured_hops: Optional[int] = None
+            if raw_hops:
+                try:
+                    parsed_hops = int(raw_hops)
+                    if parsed_hops >= 1:
+                        configured_hops = min(10, parsed_hops)
+                except ValueError:
+                    configured_hops = None
 
-    if not raw_ip:
+            if configured_hops is not None:
+                # Match Control Plane / Terraform `TRUSTED_PROXY_HOPS` (1 = direct Cloud Run GFE,
+                # 2 = Cloud Run behind one additional external or internal load balancer). Count
+                # strictly from the right across validated entries so spoofed leftmost entries
+                # are ignored and internal load balancer hops do not collapse all callers to one IP.
+                raw_ip = candidates[max(0, len(candidates) - configured_hops)]
+            else:
+                # Unset (or 0): safe default for direct Cloud Run — walk right-to-left skipping
+                # internal proxy ranges and `TRUSTED_PROXY_CIDRS`, falling back to rightmost.
+                for ip_str in reversed(candidates):
+                    if _is_trusted_proxy_ip(ip_str):
+                        continue
+                    raw_ip = ip_str
+                    break
+                if not raw_ip:
+                    raw_ip = candidates[-1]
+
+    if not raw_ip and headers:
         for alt_hdr in ("x-real-ip", "x-envoy-external-address"):
             cand = _strip_ip_port(headers.get(alt_hdr, ""))
             if cand:

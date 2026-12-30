@@ -266,7 +266,12 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     }
 
     let opsSettings: OpsSettings | undefined;
+    let beforeDeploymentProfile: OpsSettings['deploymentProfile'] | undefined;
+    let beforeAllowPhase1StaticKeys: boolean | undefined;
     if (input.deploymentProfile !== undefined) {
+      const beforeOps = await services.repo.getOpsSettings();
+      beforeDeploymentProfile = beforeOps.deploymentProfile;
+      beforeAllowPhase1StaticKeys = beforeOps.allowPhase1StaticKeys;
       opsSettings = await services.repo.upsertOpsSettings({
         deploymentProfile: input.deploymentProfile,
         ...(input.deploymentProfile === 'government_citizen'
@@ -281,6 +286,65 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     const onboardingState = await services.repo.upsertOnboardingState({
       currentStep: Math.max(prev.currentStep, 2),
       stepsCompleted: { ...prev.stepsCompleted, '1': true },
+    });
+
+    await recordAdminAudit(services, req, {
+      action: 'onboarding.idp_save',
+      targetType: 'idp_config',
+      targetId: idpConfig.activeProvider,
+      summary: `Saved onboarding identity provider settings (provider=${idpConfig.activeProvider}, roleMode=${idpConfig.roleManagementMode ?? 'platform_managed'}, autoOffboard=${idpConfig.autoOffboardEnabled}, unmapped=${idpConfig.unmappedUserPolicy})`,
+      before: {
+        activeProvider: beforeIdpConfig.activeProvider,
+        entraTenantId: beforeIdpConfig.entraTenantId,
+        entraClientId: beforeIdpConfig.entraClientId,
+        gcpDomain: beforeIdpConfig.gcpDomain,
+        gcpCustomerId: beforeIdpConfig.gcpCustomerId,
+        oidcIssuerUrl: beforeIdpConfig.oidcIssuerUrl,
+        oidcClientId: beforeIdpConfig.oidcClientId,
+        oidcGroupsClaim: beforeIdpConfig.oidcGroupsClaim,
+        samlEntityId: beforeIdpConfig.samlEntityId ?? null,
+        samlSsoUrl: beforeIdpConfig.samlSsoUrl ?? null,
+        hasSamlCertificate: Boolean(
+          beforeIdpConfig.samlCertificatePem ?? beforeIdpConfig.samlCertPem,
+        ),
+        allowLocalSelfRegistration: beforeIdpConfig.allowLocalSelfRegistration,
+        unmappedUserPolicy: beforeIdpConfig.unmappedUserPolicy,
+        roleManagementMode: beforeIdpConfig.roleManagementMode ?? 'platform_managed',
+        defaultTeamId: beforeIdpConfig.defaultTeamId,
+        syncIntervalMinutes: beforeIdpConfig.syncIntervalMinutes,
+        autoOffboardEnabled: beforeIdpConfig.autoOffboardEnabled,
+        ...(opsSettings
+          ? {
+              deploymentProfile: beforeDeploymentProfile ?? 'enterprise',
+              allowPhase1StaticKeys: beforeAllowPhase1StaticKeys ?? false,
+            }
+          : {}),
+      },
+      after: {
+        activeProvider: idpConfig.activeProvider,
+        entraTenantId: idpConfig.entraTenantId,
+        entraClientId: idpConfig.entraClientId,
+        gcpDomain: idpConfig.gcpDomain,
+        gcpCustomerId: idpConfig.gcpCustomerId,
+        oidcIssuerUrl: idpConfig.oidcIssuerUrl,
+        oidcClientId: idpConfig.oidcClientId,
+        oidcGroupsClaim: idpConfig.oidcGroupsClaim,
+        samlEntityId: idpConfig.samlEntityId ?? null,
+        samlSsoUrl: idpConfig.samlSsoUrl ?? null,
+        hasSamlCertificate: Boolean(idpConfig.samlCertificatePem ?? idpConfig.samlCertPem),
+        allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
+        unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+        roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
+        defaultTeamId: idpConfig.defaultTeamId,
+        syncIntervalMinutes: idpConfig.syncIntervalMinutes,
+        autoOffboardEnabled: idpConfig.autoOffboardEnabled,
+        ...(opsSettings
+          ? {
+              deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
+              allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+            }
+          : {}),
+      },
     });
 
     return {
@@ -523,6 +587,11 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       }
     }
 
+    const [beforeMappings, beforeIdpConfig] = await Promise.all([
+      services.repo.listIdpGroupMappings(),
+      services.repo.getIdpConfig(),
+    ]);
+
     await services.repo.withTransaction(async () => {
       if (input.replaceExisting) {
         await services.repo.deleteAllIdpGroupMappings();
@@ -593,6 +662,36 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       stepsCompleted: { ...prev.stepsCompleted, '3': true },
     });
 
+    const summarizeMapping = (m: (typeof mappings)[number]) => ({
+      idpProvider: m.idpProvider,
+      idpGroupId: m.idpGroupId,
+      idpGroupName: m.idpGroupName,
+      teamId: m.teamId,
+      assignedRole: m.assignedRole,
+      priority: m.priority,
+    });
+    await recordAdminAudit(services, req, {
+      action: 'onboarding.role_mappings_save',
+      targetType: 'idp_config',
+      targetId: idpConfig.activeProvider,
+      summary: `Saved onboarding role mappings (${mappings.length} total, replaceExisting=${Boolean(input.replaceExisting)}, roleMode=${idpConfig.roleManagementMode ?? 'platform_managed'})`,
+      before: {
+        mappingsCount: beforeMappings.length,
+        mappings: beforeMappings.map(summarizeMapping),
+        unmappedUserPolicy: beforeIdpConfig.unmappedUserPolicy,
+        defaultTeamId: beforeIdpConfig.defaultTeamId,
+        roleManagementMode: beforeIdpConfig.roleManagementMode ?? 'platform_managed',
+      },
+      after: {
+        replaceExisting: Boolean(input.replaceExisting),
+        mappingsCount: mappings.length,
+        mappings: mappings.map(summarizeMapping),
+        unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+        defaultTeamId: idpConfig.defaultTeamId,
+        roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
+      },
+    });
+
     return { mappings, idpConfig, onboardingState };
   });
 
@@ -616,6 +715,23 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     const onboardingState = await services.repo.upsertOnboardingState({
       currentStep: 4,
       stepsCompleted: { ...prev.stepsCompleted, '4': true },
+    });
+
+    await recordAdminAudit(services, req, {
+      action: 'onboarding.idp_sync',
+      targetType: 'idp_config',
+      targetId: syncResult.provider,
+      summary: `Ran onboarding directory sync (${syncResult.syncMode}): created=${syncResult.usersCreated}, updated=${syncResult.usersUpdated}, offboarded=${syncResult.usersOffboarded}, keysRevoked=${syncResult.keysRevoked}`,
+      after: {
+        provider: syncResult.provider,
+        syncMode: syncResult.syncMode,
+        groupsDiscovered: syncResult.groupsDiscovered,
+        usersCreated: syncResult.usersCreated,
+        usersUpdated: syncResult.usersUpdated,
+        usersOffboarded: syncResult.usersOffboarded,
+        keysRevoked: syncResult.keysRevoked,
+        offboardSkippedReason: syncResult.offboardSkippedReason ?? null,
+      },
     });
 
     return {
@@ -783,7 +899,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
-    let idpConfig = await services.repo.getIdpConfig();
+    const beforeIdpConfig = await services.repo.getIdpConfig();
+    let idpConfig = beforeIdpConfig;
 
     // ONB-07: Persist citizen OIDC claims & optional SAML 2.0 fields if supplied during Step 4 completion
     const samlCert =
@@ -905,7 +1022,8 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       }
     }
 
-    let opsSettings = await services.repo.getOpsSettings();
+    const beforeOpsSettings = await services.repo.getOpsSettings();
+    let opsSettings = beforeOpsSettings;
     const shouldUpdateOps =
       input.allowPhase1StaticKeys !== undefined ||
       input.deploymentProfile !== undefined ||
@@ -935,18 +1053,63 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       completedBy: authUser?.email ?? 'org-admin',
       completedAt: new Date().toISOString(),
     });
+
+    await recordAdminAudit(services, req, {
+      action: 'onboarding.complete',
+      targetType: 'onboarding',
+      targetId: 'global',
+      summary: `Completed onboarding wizard (provider=${idpConfig.activeProvider}, localAuthEnabled=${!idpConfig.bootstrapAdminRetired}, passwordRotated=${Boolean(input.newAdminPassword)})`,
+      before: {
+        completed: prev.completed,
+        bootstrapAdminRetired: beforeIdpConfig.bootstrapAdminRetired,
+        autoRedirectSso: Boolean(beforeIdpConfig.autoRedirectSso),
+        requireAdminMfa: Boolean(beforeIdpConfig.requireAdminMfa),
+        allowPhase1StaticKeys: beforeOpsSettings.allowPhase1StaticKeys,
+        deploymentProfile: beforeOpsSettings.deploymentProfile ?? 'enterprise',
+        gatewayPublicHost: beforeOpsSettings.gatewayPublicHost,
+        hasSamlCertificate: Boolean(
+          beforeIdpConfig.samlCertificatePem ?? beforeIdpConfig.samlCertPem,
+        ),
+      },
+      after: {
+        completed: true,
+        bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
+        autoRedirectSso: Boolean(idpConfig.autoRedirectSso),
+        requireAdminMfa: Boolean(idpConfig.requireAdminMfa),
+        allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+        deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
+        gatewayPublicHost: opsSettings.gatewayPublicHost,
+        hasSamlCertificate: Boolean(idpConfig.samlCertificatePem ?? idpConfig.samlCertPem),
+        passwordRotated: Boolean(input.newAdminPassword),
+      },
+    });
     return { onboardingState, idpConfig, opsSettings };
   });
 
   // Reset Onboarding so org_admin can re-open the wizard anytime from Ops & Guardrails
   app.post('/api/v1/onboarding/reset', async (req, reply) => {
     if (!assertOrgAdmin(req, reply)) return;
+    const beforeState = await services.repo.getOnboardingState();
     const onboardingState = await services.repo.upsertOnboardingState({
       completed: false,
       currentStep: 1,
       stepsCompleted: {},
       completedBy: null,
       completedAt: null,
+    });
+    await recordAdminAudit(services, req, {
+      action: 'onboarding.reset',
+      targetType: 'onboarding',
+      targetId: 'global',
+      summary: 'Reset onboarding wizard state',
+      before: {
+        completed: beforeState.completed,
+        currentStep: beforeState.currentStep,
+      },
+      after: {
+        completed: false,
+        currentStep: 1,
+      },
     });
     return { onboardingState };
   });

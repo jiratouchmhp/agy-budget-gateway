@@ -31,7 +31,38 @@ var (
 	serviceLookPath = exec.LookPath
 	serviceStat     = os.Stat
 	serviceGetUID   = os.Getuid
+	serviceGetenv   = os.Getenv
 )
+
+var serviceProxyEnvKeys = []string{
+	"HTTPS_PROXY",
+	"HTTP_PROXY",
+	"NO_PROXY",
+	"https_proxy",
+	"http_proxy",
+	"no_proxy",
+	"AGY_CORP_CA_BUNDLE",
+}
+
+func stripEnvControlChars(v string) string {
+	return strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(v)
+}
+
+func collectServiceProxyEnvVars() map[string]string {
+	out := map[string]string{}
+	for _, k := range serviceProxyEnvKeys {
+		v := strings.TrimSpace(stripEnvControlChars(serviceGetenv(k)))
+		if v == "" {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func linuxServiceEnvPath(homeDir string) string {
+	return filepath.Join(NewConfigManager(homeDir).AntigravityConfigDir(), "service.env")
+}
 
 // ServiceInstallResult summarizes background service installation outcome.
 type ServiceInstallResult struct {
@@ -123,6 +154,9 @@ func resolveLaunchAgentEnvVars(homeDir string, port int) map[string]string {
 				envVars[k] = v
 			}
 		}
+		for k, v := range collectServiceProxyEnvVars() {
+			envVars[k] = v
+		}
 		return envVars
 	}
 
@@ -135,26 +169,71 @@ func resolveLaunchAgentEnvVars(homeDir string, port int) map[string]string {
 	if _, secret, err := readLocalGatewayConfig(cfgMgr.GeminiConfigPath()); err == nil && secret != "" {
 		envVars["ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"] = LocalSecretHeaderName + "=" + secret
 	}
+	for k, v := range collectServiceProxyEnvVars() {
+		envVars[k] = v
+	}
 	return envVars
+}
+
+func quoteSystemdEnvValue(v string) string {
+	clean := stripEnvControlChars(v)
+	escaped := strings.ReplaceAll(clean, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	return `"` + escaped + `"`
+}
+
+// RenderSystemdEnvFile formats a private (0600) systemd EnvironmentFile containing proxy and CA variables.
+func RenderSystemdEnvFile(envVars map[string]string) string {
+	keys := make([]string, 0, len(envVars))
+	for k := range envVars {
+		if strings.TrimSpace(k) != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("# Antigravity Connect service proxy and CA environment (mode 0600)\n")
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s=%s\n", k, quoteSystemdEnvValue(envVars[k]))
+	}
+	return b.String()
+}
+
+func formatSystemdEnvFileDirective(envFilePath string) string {
+	clean := strings.TrimSpace(stripEnvControlChars(envFilePath))
+	if clean == "" {
+		return ""
+	}
+	// systemd does not strip surrounding quotes on EnvironmentFile= (quoting breaks the leading '-'
+	// and absolute-path check in systemd-analyze verify); only escape '%' specifiers.
+	escaped := strings.ReplaceAll(clean, `%`, `%%`)
+	return fmt.Sprintf("EnvironmentFile=-%s\n", escaped)
 }
 
 // RenderSystemdUnit produces the Linux user-level systemd unit file.
 func RenderSystemdUnit(binaryPath string, port int) string {
+	return RenderSystemdUnitWithEnvFile(binaryPath, port, "")
+}
+
+// RenderSystemdUnitWithEnvFile produces the Linux user-level systemd unit file with an optional
+// private EnvironmentFile path (never embedding proxy URLs or credentials in the 0644 unit file).
+func RenderSystemdUnitWithEnvFile(binaryPath string, port int, envFilePath string) string {
 	escapedBin := strings.ReplaceAll(binaryPath, `\`, `\\`)
 	escapedBin = strings.ReplaceAll(escapedBin, `"`, `\"`)
+	envLine := formatSystemdEnvFileDirective(envFilePath)
 	return fmt.Sprintf(`[Unit]
 Description=Antigravity Connect Zero-Key-Exposure Local DPoP Proxy
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart="%s" serve --port %d
+%sExecStart="%s" serve --port %d
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
-`, escapedBin, port)
+`, envLine, escapedBin, port)
 }
 
 // RenderWindowsTaskXML produces a Windows Task Scheduler XML definition that runs
@@ -486,14 +565,31 @@ func installLinuxSystemdService(binaryPath string, port int, homeDir string) (*S
 		return res, nil
 	}
 
-	content := RenderSystemdUnit(binaryPath, port)
+	proxyEnv := collectServiceProxyEnvVars()
+	envFilePath := linuxServiceEnvPath(homeDir)
+	unitEnvFile := ""
+	var envWarnings []string
+	if len(proxyEnv) > 0 {
+		envContent := RenderSystemdEnvFile(proxyEnv)
+		if err := writeFileAtomic(envFilePath, []byte(envContent), 0o600, 0o700); err != nil {
+			return nil, fmt.Errorf("write systemd service env file: %w", err)
+		}
+		unitEnvFile = envFilePath
+	} else {
+		if err := os.Remove(envFilePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			envWarnings = append(envWarnings, fmt.Sprintf("could not remove stale %s: %v", envFilePath, err))
+		}
+	}
+
+	content := RenderSystemdUnitWithEnvFile(binaryPath, port, unitEnvFile)
 	if err := writeFileAtomic(unitPath, []byte(content), 0o644, 0o755); err != nil {
 		return nil, fmt.Errorf("write systemd user unit: %w", err)
 	}
 
 	res := &ServiceInstallResult{
-		Manager: "systemd-user",
-		Target:  unitPath,
+		Manager:  "systemd-user",
+		Target:   unitPath,
+		Warnings: envWarnings,
 	}
 	if _, err := serviceLookPath("systemctl"); err != nil {
 		res.Warnings = append(res.Warnings, "systemctl not found; start the proxy manually with `agy-connect serve`")
@@ -525,6 +621,12 @@ func uninstallLinuxSystemdService(homeDir string) ([]string, error) {
 		notes = append(notes, "removed systemd user service "+unitPath)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return notes, fmt.Errorf("remove systemd unit %s: %w", unitPath, err)
+	}
+	envFilePath := linuxServiceEnvPath(homeDir)
+	if err := os.Remove(envFilePath); err == nil {
+		notes = append(notes, "removed systemd service env file "+envFilePath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return notes, fmt.Errorf("remove systemd service env file %s: %w", envFilePath, err)
 	}
 	if _, err := serviceLookPath("systemctl"); err == nil {
 		_, _ = serviceRunCmd("systemctl", "--user", "daemon-reload")

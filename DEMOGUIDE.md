@@ -157,6 +157,17 @@ iam  cloudresourcemanager
 
 Verify Vertex AI Global access for the four default Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`). Also confirm Cloud Run (`>= 8 vCPU` for `pilot`), Cloud SQL, and Memorystore Redis quotas in your target region.
 
+**Model Armor quota and sizing:** The default Model Armor API quota is **1,200 checks per minute (`RequestsPerMinute`) per project** (fail-closed by default, returning HTTP `503` when exhausted). With Release 1 (~4 checks/call over an 8-hour day, ~2.4x peak burst):
+
+| Developers | 150 calls/day (avg / peak checks/min) | 300 calls/day (avg / peak checks/min) |
+| :--- | :--- | :--- |
+| **100** | ~125 / ~300 | ~250 / ~600 |
+| **300** | ~375 / ~900 | ~750 / ~1,800 |
+| **1,000** | ~1,250 / ~3,000 | ~2,500 / ~6,000 |
+| **3,000** | ~3,750 / ~9,000 | ~7,500 / ~18,000 |
+
+For deployments beyond a small pilot, open a Google Cloud Customer Care support case to raise the Model Armor `RequestsPerMinute` quota before rollout (typically 24-48 hours for triage). Keep each Model Armor check at or below its **65,536-token per-check limit**, because larger inputs can skip prompt-injection and safety filters. See [Model Armor quota and sizing](docs/infrastructure.md#model-armor-quota-and-sizing).
+
 For APAC regions without a local Model Armor Regional Endpoint (REP), `setup.sh` and `bootstrap_gcp.sh` map `MODEL_ARMOR_LOCATION` automatically. You can override this anytime with `--model-armor-location`.
 
 | Cloud Run / Data `REGION` | Auto-Mapped `MODEL_ARMOR_LOCATION` | Data Residency Scope |

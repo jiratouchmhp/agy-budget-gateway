@@ -11,6 +11,7 @@ import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.
 import {
   evaluateCrossSourceOffboarding,
   isEmailDomainAllowedForSource,
+  resolveCanonicalUserForSource,
 } from '../services/multiIdpUserResolver.js';
 import {
   offboardUserLifecycle,
@@ -630,6 +631,32 @@ async function applyScimUserStateUpdate(params: {
   return currentUser;
 }
 
+async function doesScimSourceOwnOrLinkUser(
+  services: AppServices,
+  source: IdpSourceConfig,
+  user: User,
+  preloadedSources?: readonly IdpSourceConfig[],
+): Promise<boolean> {
+  const [identities, allSources] = await Promise.all([
+    services.repo.listUserIdentities(user.userId),
+    preloadedSources ? Promise.resolve(preloadedSources) : services.repo.listIdpSources(),
+  ]);
+  const sameProviderCount = allSources.filter((s) => s.provider === source.provider).length;
+  const isSoleOrPrimaryForProvider = source.isPrimary || sameProviderCount <= 1;
+  return (
+    user.authoritativeSourceId === source.sourceId ||
+    identities.some(
+      (ui) =>
+        ui.sourceId === source.sourceId ||
+        (!ui.sourceId && ui.idpProvider === source.provider && isSoleOrPrimaryForProvider),
+    ) ||
+    (!user.authoritativeSourceId &&
+      identities.length === 0 &&
+      user.idpProvider === source.provider &&
+      isSoleOrPrimaryForProvider)
+  );
+}
+
 export function registerScimRoutes(app: FastifyInstance, services: AppServices): void {
   // Support RFC 7644 `application/scim+json` media type sent by Okta, Entra ID & OneLogin
   if (!app.hasContentTypeParser('application/scim+json')) {
@@ -795,25 +822,70 @@ export function registerScimRoutes(app: FastifyInstance, services: AppServices):
     const desiredActive = activeFlag !== false;
     const nowIso = new Date().toISOString();
 
-    // Check for existing user by identity link, provider+subject, or canonical email
-    let existingUser: User | null = null;
-    const existingLink = await services.repo.getUserIdentityByProviderSubject(
-      source.provider,
-      externalId,
-    );
-    if (existingLink) {
-      existingUser = await services.repo.getUser(existingLink.userId);
-    }
-    if (!existingUser) {
-      existingUser = await services.repo.getUserByIdpSubject(source.provider, externalId);
-    }
-    if (!existingUser) {
-      existingUser = await services.repo.getUserByEmail(email);
+    const [idpConfig, allSources] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
+    const resolution = await resolveCanonicalUserForSource({
+      repo: services.repo,
+      source,
+      idpSubject: externalId,
+      email,
+      emailVerified: true,
+      accountLinkingPolicy: idpConfig.accountLinkingPolicy ?? 'verified_email',
+      sources: allSources,
+    });
+
+    if (resolution.outcome === 'conflict') {
+      if (resolution.reason === 'privileged_account_link_denied') {
+        return sendScimError(
+          reply,
+          403,
+          `Identity source '${source.name}' cannot link privileged user '${email}'.`,
+          'mutability',
+        );
+      }
+      if (resolution.reason === 'email_domain_not_allowed') {
+        return sendScimError(
+          reply,
+          403,
+          `Email domain for '${email}' is not permitted by identity source '${source.name}'.`,
+        );
+      }
+      if (resolution.reason === 'email_not_verified') {
+        return sendScimError(
+          reply,
+          403,
+          `A verified email is required to link '${email}' from identity source '${source.name}'.`,
+        );
+      }
+      return sendScimError(
+        reply,
+        409,
+        `Cannot link '${email}' from identity source '${source.name}' due to an identity conflict (${resolution.reason}).`,
+        'uniqueness',
+      );
     }
 
+    const existingUser = resolution.user;
     const baseUrl = deriveBaseScimUrl(req, services);
 
     if (existingUser) {
+      if (
+        resolution.outcome === 'found_by_identity' &&
+        !(await doesScimSourceOwnOrLinkUser(services, source, existingUser, allSources))
+      ) {
+        return sendScimError(
+          reply,
+          403,
+          `SCIM identity source '${source.name}' does not own or link user '${existingUser.userId}'.`,
+          'mutability',
+        );
+      }
+
+      const isAuthoritative =
+        !existingUser.authoritativeSourceId ||
+        existingUser.authoritativeSourceId === source.sourceId;
       await services.repo.upsertUserIdentity({
         userId: existingUser.userId,
         sourceId: source.sourceId,
@@ -821,13 +893,41 @@ export function registerScimRoutes(app: FastifyInstance, services: AppServices):
         idpSubject: externalId,
         externalEmail: email,
         emailVerified: true,
-        isAuthoritative:
-          !existingUser.authoritativeSourceId ||
-          existingUser.authoritativeSourceId === source.sourceId,
+        isAuthoritative,
         status: desiredActive ? 'active' : 'disabled_in_idp',
         lastGroups: [],
         lastSeenAt: nowIso,
       });
+
+      if (resolution.outcome === 'linked_by_email') {
+        await recordAdminAudit(services, req, {
+          action: 'scim.user_linked',
+          targetType: 'user',
+          targetId: existingUser.userId,
+          buId: existingUser.buId,
+          actorEmail: `scim:${source.sourceId}`,
+          actorRole: 'org_admin',
+          authSource: 'scim_bearer',
+          summary: `SCIM 2.0 linked existing user '${existingUser.email}' to identity source '${source.name}' (${resolution.reason})`,
+          before: {
+            userId: existingUser.userId,
+            email: existingUser.email,
+            role: existingUser.role,
+            authoritativeSourceId: existingUser.authoritativeSourceId ?? null,
+          },
+          after: {
+            userId: existingUser.userId,
+            email: existingUser.email,
+            role: existingUser.role,
+            sourceId: source.sourceId,
+            sourceName: source.name,
+            idpProvider: source.provider,
+            idpSubject: externalId,
+            isAuthoritative,
+            linkReason: resolution.reason,
+          },
+        });
+      }
 
       const updated = await applyScimUserStateUpdate({
         services,
@@ -926,6 +1026,15 @@ export function registerScimRoutes(app: FastifyInstance, services: AppServices):
       return sendScimError(reply, 404, `User '${req.params.id}' not found`);
     }
 
+    if (!(await doesScimSourceOwnOrLinkUser(services, source, existing))) {
+      return sendScimError(
+        reply,
+        403,
+        `SCIM identity source '${source.name}' does not own or link user '${existing.userId}'.`,
+        'mutability',
+      );
+    }
+
     const body =
       req.body && typeof req.body === 'object' && !Array.isArray(req.body)
         ? (req.body as ScimUserPayload)
@@ -971,6 +1080,15 @@ export function registerScimRoutes(app: FastifyInstance, services: AppServices):
     const existing = await services.repo.getUser(req.params.id);
     if (!existing) {
       return sendScimError(reply, 404, `User '${req.params.id}' not found`);
+    }
+
+    if (!(await doesScimSourceOwnOrLinkUser(services, source, existing))) {
+      return sendScimError(
+        reply,
+        403,
+        `SCIM identity source '${source.name}' does not own or link user '${existing.userId}'.`,
+        'mutability',
+      );
     }
 
     const body =
@@ -1094,24 +1212,7 @@ export function registerScimRoutes(app: FastifyInstance, services: AppServices):
       return sendScimError(reply, 404, `User '${req.params.id}' not found`);
     }
 
-    const [identities, allSources] = await Promise.all([
-      services.repo.listUserIdentities(existing.userId),
-      services.repo.listIdpSources(),
-    ]);
-    const sameProviderCount = allSources.filter((s) => s.provider === source.provider).length;
-    const isSoleOrPrimaryForProvider = source.isPrimary || sameProviderCount <= 1;
-    const sourceOwnsOrLinksUser =
-      existing.authoritativeSourceId === source.sourceId ||
-      identities.some(
-        (ui) =>
-          ui.sourceId === source.sourceId ||
-          (!ui.sourceId && ui.idpProvider === source.provider && isSoleOrPrimaryForProvider),
-      ) ||
-      (!existing.authoritativeSourceId &&
-        identities.length === 0 &&
-        existing.idpProvider === source.provider &&
-        isSoleOrPrimaryForProvider);
-    if (!sourceOwnsOrLinksUser) {
+    if (!(await doesScimSourceOwnOrLinkUser(services, source, existing))) {
       return sendScimError(
         reply,
         403,

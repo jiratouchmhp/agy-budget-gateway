@@ -19,7 +19,7 @@ const {
   validateTrustedExternalUrl,
 } = require('./uriValidator');
 
-let PACKAGE_VERSION = '1.2.3';
+let PACKAGE_VERSION = '1.2.4';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -32,6 +32,7 @@ try {
 const DEFAULT_PORT = 8787;
 const DEFAULT_CLIENT_VERSION = PACKAGE_VERSION;
 const DEFAULT_REFRESH_LEAD_MS = 2 * 60 * 1000; // 2 minutes
+const DEFAULT_EXPIRY_SAFETY_MARGIN_MS = 5 * 1000; // 5 seconds before exp
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_BROKER_TIMEOUT_MS = 30 * 1000;
 const DEFAULT_PERMANENT_ERROR_BACKOFF_MS = 60 * 1000; // 60 seconds
@@ -62,6 +63,15 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
       portalUrl
         ? `This workstation's enrollment was revoked or expired. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
         : 'This workstation\'s enrollment was revoked or expired. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+  }),
+  DEVICE_REAUTH_REQUIRED: Object.freeze({
+    httpStatus: 401,
+    grpcStatus: 'UNAUTHENTICATED',
+    title: 'Sign in again to continue',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `Your sign-in reached the 30-day limit for your identity provider. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to sign in again.`
+        : 'Your sign-in reached the 30-day limit for your identity provider. Run "Antigravity Connect: Sign In & Connect" to sign in again.',
   }),
   DEVICE_NOT_FOUND: Object.freeze({
     httpStatus: 401,
@@ -988,6 +998,12 @@ class LoopbackProxy {
       : undefined;
     this._refreshLeadMs =
       options.refreshLeadMs !== undefined ? options.refreshLeadMs : DEFAULT_REFRESH_LEAD_MS;
+    this._expirySafetyMarginMs =
+      typeof options.expirySafetyMarginMs === 'number' &&
+      Number.isFinite(options.expirySafetyMarginMs) &&
+      options.expirySafetyMarginMs >= 0
+        ? options.expirySafetyMarginMs
+        : DEFAULT_EXPIRY_SAFETY_MARGIN_MS;
     this._permanentErrorBackoffMs =
       typeof options.permanentErrorBackoffMs === 'number' &&
       Number.isFinite(options.permanentErrorBackoffMs) &&
@@ -1022,6 +1038,8 @@ class LoopbackProxy {
     this._lastClientUserAgent = null;
     this._lastVerifiedRoute = null;
     this._refreshInFlight = null;
+    this._refreshBackgroundHandled = false;
+    this._stopped = false;
     this._server = null;
 
     if (options.usageTracker && typeof options.usageTracker === 'object') {
@@ -1379,6 +1397,9 @@ class LoopbackProxy {
   /**
    * Returns a valid in-RAM `agy_bt_<jwt>` access token, using a single-flight lock to refresh
    * against the token broker before expiry without ever racing refresh-token rotation.
+   * While the current token is still valid (outside the expiry safety margin), returns it
+   * immediately and triggers a deduplicated background renewal so callers never block or fail
+   * on transient broker errors.
    * @returns {Promise<string>}
    */
   async getValidAccessToken() {
@@ -1400,13 +1421,39 @@ class LoopbackProxy {
       throw this._permanentError;
     }
 
-    if (this._refreshInFlight) {
-      return this._refreshInFlight;
+    const safetyMarginMs = Math.min(this._expirySafetyMarginMs, this._refreshLeadMs);
+    const currentToken = this._accessToken;
+    const tokenStillValid = Boolean(
+      currentToken &&
+        this._tokenExpiresAtMs > 0 &&
+        nowMs + safetyMarginMs < this._tokenExpiresAtMs,
+    );
+
+    if (!this._refreshInFlight) {
+      this._refreshBackgroundHandled = false;
+      const refreshPromise = this._executeTokenRefresh().finally(() => {
+        if (this._refreshInFlight === refreshPromise) {
+          this._refreshInFlight = null;
+          this._refreshBackgroundHandled = false;
+        }
+      });
+      this._refreshInFlight = refreshPromise;
     }
 
-    this._refreshInFlight = this._executeTokenRefresh().finally(() => {
-      this._refreshInFlight = null;
-    });
+    if (tokenStillValid) {
+      if (!this._refreshBackgroundHandled) {
+        this._refreshBackgroundHandled = true;
+        this._refreshInFlight.catch((err) => {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `Background broker token refresh failed while current token is still valid: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        });
+      }
+      return currentToken;
+    }
+
     return this._refreshInFlight;
   }
 
@@ -1552,8 +1599,10 @@ class LoopbackProxy {
       }
 
       const hadAuthFailure = Boolean(this._lastErrorCode || this._permanentError);
-      this._accessToken = data.accessToken;
-      this._tokenExpiresAtMs = expMs;
+      if (!this._stopped) {
+        this._accessToken = data.accessToken;
+        this._tokenExpiresAtMs = expMs;
+      }
       this._permanentError = null;
       this._permanentErrorExpiresAtMs = 0;
       this._lastErrorCode = null;
@@ -1645,6 +1694,7 @@ class LoopbackProxy {
    * @returns {Promise<{ host: '127.0.0.1', port: number, url: string }>}
    */
   start() {
+    this._stopped = false;
     if (this._server && this._server.listening) {
       return Promise.resolve({
         host: '127.0.0.1',
@@ -1697,6 +1747,7 @@ class LoopbackProxy {
    * @returns {Promise<void>}
    */
   stop() {
+    this._stopped = true;
     if (this._usageTracker && this._ownsUsageTracker) {
       this._usageTracker.stop();
     }
@@ -1839,9 +1890,14 @@ class LoopbackProxy {
       const queryParams = new URLSearchParams(rawQueryPart);
       const forceRefresh =
         queryParams.get('refresh') === '1' || queryParams.get('refresh') === 'true';
-      if (forceRefresh && this._usageTracker) {
+      const includeDetails =
+        queryParams.get('details') === '1' || queryParams.get('details') === 'true';
+      if ((forceRefresh || includeDetails) && this._usageTracker) {
         try {
-          await this._usageTracker.refreshCloud({ force: true });
+          await this._usageTracker.refreshCloud({
+            force: forceRefresh,
+            ...(queryParams.has('details') ? { details: includeDetails } : {}),
+          });
         } catch {
           // Tracker records lastCloudError and preserves cached/local data
         }
@@ -2377,6 +2433,7 @@ module.exports = {
   DEFAULT_PORT,
   DEFAULT_CLIENT_VERSION,
   DEFAULT_REFRESH_LEAD_MS,
+  DEFAULT_EXPIRY_SAFETY_MARGIN_MS,
   DEFAULT_PERMANENT_ERROR_BACKOFF_MS,
   MIN_CLIENT_VERSION_HEADER,
   PERMANENT_REFRESH_ERRORS,

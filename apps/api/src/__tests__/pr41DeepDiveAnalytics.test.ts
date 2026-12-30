@@ -1506,7 +1506,7 @@ describe('PR #41 Stage 3 — Enriched Portal, Broker, Ops Health SLO & Internal 
 
     const res = await env.app.inject({
       method: 'GET',
-      url: '/api/v1/broker/me/usage',
+      url: '/api/v1/broker/me/usage?details=1',
       headers: {
         authorization: `DPoP ${accessToken}`,
         dpop: dpopProof,

@@ -17,6 +17,8 @@ import {
   usdToMicroUsd,
   type AlertActionTaken,
   type BudgetAlertEvent,
+  type BudgetCounterSnapshotEntry,
+  type BudgetCounterSnapshotScopeType,
   type BudgetDecision,
   type BudgetPolicy,
   type EnforcementScope,
@@ -31,7 +33,7 @@ import {
   type UserTeamMembership,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
-import type { ControlPlaneRepository } from '../db/repository.js';
+import type { ControlPlaneRepository, ScopeSpendRollup } from '../db/repository.js';
 import type { BrokerJwks } from './brokerCrypto.js';
 
 export class BudgetServiceUnavailableError extends Error {
@@ -259,7 +261,7 @@ function emptyLiveRedisSnapshot(): LiveRedisSpendSnapshot {
   };
 }
 
-function parseRedisMicroUsd(raw: string | null | undefined): number {
+export function parseRedisMicroUsd(raw: string | null | undefined): number {
   if (!raw) return 0;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
@@ -848,13 +850,34 @@ export function buildRedisOptions(
 }
 
 export const REDIS_PIPELINE_CHUNK_SIZE = 500;
+export const DAILY_SPEND_TTL_SECONDS = 172_800;
+export const MONTHLY_SPEND_TTL_SECONDS = 3_888_000;
 
-const RELEASE_LOCK_LUA = `
+export const RELEASE_LOCK_LUA = `
 if redis.call("GET", KEYS[1]) == ARGV[1] then
   return redis.call("DEL", KEYS[1])
 end
 return 0
 `;
+
+export const SET_SPEND_IF_HIGHER_LUA = `
+local cur = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
+local next = tonumber(ARGV[1]) or 0
+if next > cur then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
+  return 1
+end
+return 0
+`;
+
+/** Optional durable usage warehouse (e.g., BigQueryTelemetryService) used to rebuild Redis spend on cold start. */
+export interface BudgetUsageWarehouse {
+  readonly isFinOpsEnabled: boolean;
+  getScopeSpendSummary(params: {
+    monthStartIso: string;
+    dayStartIso: string;
+  }): Promise<ScopeSpendRollup>;
+}
 
 /**
  * Atomic 5-Scope Micro-USD Hierarchical Budget Engine.
@@ -932,14 +955,18 @@ export class BudgetEngine {
   private lockChain: Promise<void> = Promise.resolve();
   private _redisConnected = false;
   private _policiesSynced = false;
+  private _spendWarmFailed = false;
   private _lastRedisError: string | null = null;
   private _resyncInFlight: Promise<void> | null = null;
   private lastOrgTimeZone = 'UTC';
+  private modelArmorTemplateUpdatedAt: string | null = null;
+  private _modelArmorTemplateUpdatedAtSynced = true;
 
   constructor(
     private readonly repo: ControlPlaneRepository,
     private readonly config: AppConfig,
     private readonly injectedRedis?: Redis,
+    private readonly usageWarehouse?: BudgetUsageWarehouse | null,
   ) {
     if (config.luaScriptPath && fs.existsSync(config.luaScriptPath)) {
       this.luaSource = fs.readFileSync(config.luaScriptPath, 'utf8');
@@ -1086,11 +1113,13 @@ export class BudgetEngine {
     client.on('close', () => {
       this._redisConnected = false;
       this._policiesSynced = false;
+      this._modelArmorTemplateUpdatedAtSynced = false;
     });
 
     client.on('end', () => {
       this._redisConnected = false;
       this._policiesSynced = false;
+      this._modelArmorTemplateUpdatedAtSynced = false;
     });
 
     client.on('ready', () => {
@@ -1105,6 +1134,7 @@ export class BudgetEngine {
     } catch (err) {
       this._redisConnected = false;
       this._policiesSynced = false;
+      this._modelArmorTemplateUpdatedAtSynced = false;
       this._lastRedisError = err instanceof Error ? err.message : String(err);
       console.error('[BudgetEngine] Initial Redis connect/sync failed:', this._lastRedisError);
       // Keep client instance so ioredis can reconnect and `/healthz` + runtime calls honor failClosedOnRedisError.
@@ -1194,6 +1224,8 @@ export class BudgetEngine {
       this.luaSha = null;
       this._redisConnected = false;
       this._policiesSynced = false;
+      this._spendWarmFailed = false;
+      this._modelArmorTemplateUpdatedAtSynced = false;
       if (typeof client.quit === 'function') {
         await client.quit().catch(() => {
           if (typeof client.disconnect === 'function') {
@@ -1405,9 +1437,11 @@ export class BudgetEngine {
     try {
       await this.syncAllPoliciesToRedisInternal();
       await this.syncAllTeamStatusesToRedisInternal();
-      await this.redis.set('agy:bootstrap:policies_ready', '1');
-      this._policiesSynced = true;
-      this._lastRedisError = null;
+      if (!this._spendWarmFailed) {
+        await this.redis.set('agy:bootstrap:policies_ready', '1');
+        this._policiesSynced = true;
+        this._lastRedisError = null;
+      }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       this._policiesSynced = false;
@@ -1636,9 +1670,10 @@ export class BudgetEngine {
   private async syncOpsSettingsToRedisInternal(ops?: OpsSettings): Promise<void> {
     if (!this.redis) return;
     const settings = ops ?? (await this.repo.getOpsSettings());
-    await this.redis.hset('agy:ops:settings', {
+    const payload: Record<string, string> = {
       model_armor_mode: settings.modelArmorMode,
       model_armor_template_id: settings.modelArmorTemplateId ?? '',
+      model_armor_tool_result_pi_action: settings.modelArmorToolResultPiAction ?? 'leave_out',
       default_reset_timezone: normalizeTimeZone(settings.defaultResetTimezone),
       auto_downgrade_enabled: settings.autoDowngradeEnabled ? 'true' : 'false',
       default_downgrade_model_id: settings.defaultDowngradeModelId ?? '',
@@ -1662,7 +1697,40 @@ export class BudgetEngine {
       billing_cycle_start_day: String(
         normalizeBillingCycleStartDay(settings.billingCycleStartDay ?? 1),
       ),
-    });
+    };
+    // Only write model_armor_template_updated_at when this instance has observed a timestamp
+    // or explicitly cleared it, so fresh replicas and Cloud Run jobs do not overwrite Redis
+    // back to '' and resurrect stale 24h cached verdicts.
+    if (this.modelArmorTemplateUpdatedAt !== null || !this._modelArmorTemplateUpdatedAtSynced) {
+      payload.model_armor_template_updated_at = this.modelArmorTemplateUpdatedAt ?? '';
+    }
+    await this.redis.hset('agy:ops:settings', payload);
+    this._modelArmorTemplateUpdatedAtSynced = true;
+  }
+
+  /**
+   * Records the latest observed Model Armor template update timestamp and publishes it to
+   * `agy:ops:settings` when changed (or after a prior Redis write failed).
+   */
+  public async setModelArmorTemplateUpdatedAt(ts: string | null): Promise<void> {
+    const normalized = ts && ts.trim() ? ts.trim() : null;
+    if (normalized === this.modelArmorTemplateUpdatedAt && this._modelArmorTemplateUpdatedAtSynced) {
+      return;
+    }
+    this.modelArmorTemplateUpdatedAt = normalized;
+    this._modelArmorTemplateUpdatedAtSynced = false;
+    if (!this.redis) return;
+    try {
+      await this.redis.hset('agy:ops:settings', {
+        model_armor_template_updated_at: normalized ?? '',
+      });
+      this._modelArmorTemplateUpdatedAtSynced = true;
+    } catch (err) {
+      console.error(
+        '[BudgetEngine] setModelArmorTemplateUpdatedAt failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
   public async syncOpsSettingsToRedis(ops?: OpsSettings): Promise<void> {
@@ -2514,11 +2582,10 @@ export class BudgetEngine {
   }
 
   /**
-   * Hydrates empty Redis spend counters from durable current-month/day SQL totals using
-   * `SET ... EX <ttl> NX` so cold Memorystore starts/flushes reflect durable spend
-   * without ever overwriting live counters updated by LiteLLM `callbacks.py`.
+   * Returns the active organization timezone and billing cycle start day used to derive
+   * Redis spend period keys.
    */
-  private async getOrgPeriodConfig(): Promise<{
+  public async getOrgPeriodConfig(): Promise<{
     timeZone: string;
     billingCycleStartDay: number;
   }> {
@@ -2535,6 +2602,14 @@ export class BudgetEngine {
     }
   }
 
+  /**
+   * Hydrates Redis spend counters from SQL, optional BigQuery FinOps rollup, and periodic
+   * SQL counter snapshots, merging by maximum per key and writing monotonically via Lua so
+   * warm-up never lowers a live counter updated by LiteLLM `callbacks.py`.
+   *
+   * When BigQuery FinOps is enabled and both BigQuery and the SQL snapshot read fail, throws
+   * so the ready sync does not set `agy:bootstrap:policies_ready = '1'` against empty counters.
+   */
   public async warmRedisSpendFromSql(now: Date = new Date()): Promise<void> {
     if (!this.redis) return;
     const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig();
@@ -2543,69 +2618,283 @@ export class BudgetEngine {
       timeZone,
       billingCycleStartDay,
     );
-    const rollup = await this.repo.getScopeSpendSummary({ monthStartIso, dayStartIso });
 
-    const spendOps: Array<{ key: string; value: string; ttl: number }> = [];
+    const finOpsEnabled = Boolean(this.usageWarehouse?.isFinOpsEnabled);
+    let bqFailed = false;
+    let bqError: string | null = null;
+    let snapFailed = false;
+    let snapError: string | null = null;
 
-    for (const [userId, micro] of rollup.dailyByUser.entries()) {
-      const rounded = Math.round(micro);
-      if (rounded > 0) {
-        spendOps.push({
-          key: `agy:spend:user_daily:${userId}:${dayKey}`,
-          value: String(rounded),
-          ttl: 172_800,
-        });
-      }
-    }
-    for (const [userId, agg] of rollup.monthlyByUser.entries()) {
-      const rounded = Math.round(agg.spendMicroUsd);
-      if (rounded > 0) {
-        spendOps.push({
-          key: `agy:spend:user_monthly:${userId}:${monthKey}`,
-          value: String(rounded),
-          ttl: 3_888_000,
-        });
-      }
-    }
-    for (const [teamId, agg] of rollup.monthlyByTeam.entries()) {
-      const rounded = Math.round(agg.spendMicroUsd);
-      if (rounded > 0) {
-        spendOps.push({
-          key: `agy:spend:team_monthly:${teamId}:${monthKey}`,
-          value: String(rounded),
-          ttl: 3_888_000,
-        });
-      }
-    }
-    for (const [buId, agg] of rollup.monthlyByBu.entries()) {
-      const rounded = Math.round(agg.spendMicroUsd);
-      if (rounded > 0) {
-        spendOps.push({
-          key: `agy:spend:bu_monthly:${buId}:${monthKey}`,
-          value: String(rounded),
-          ttl: 3_888_000,
-        });
-      }
-    }
-    for (const [orgId, agg] of rollup.monthlyByOrg.entries()) {
-      const rounded = Math.round(agg.spendMicroUsd);
-      if (rounded > 0) {
-        spendOps.push({
-          key: `agy:spend:org_monthly:${orgId}:${monthKey}`,
-          value: String(rounded),
-          ttl: 3_888_000,
-        });
-      }
+    const [fromSql, fromBq, fromSnap] = await Promise.all([
+      this.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+      finOpsEnabled && this.usageWarehouse
+        ? this.usageWarehouse
+            .getScopeSpendSummary({ monthStartIso, dayStartIso })
+            .catch((err): ScopeSpendRollup | null => {
+              bqFailed = true;
+              bqError = err instanceof Error ? err.message : String(err);
+              return null;
+            })
+        : Promise.resolve<ScopeSpendRollup | null>(null),
+      this.repo
+        .listBudgetCounterSnapshots({ dayKey, monthKey })
+        .catch((err): BudgetCounterSnapshotEntry[] | null => {
+          snapFailed = true;
+          snapError = err instanceof Error ? err.message : String(err);
+          return null;
+        }),
+    ]);
+
+    if (finOpsEnabled && bqFailed && snapFailed) {
+      this._spendWarmFailed = true;
+      console.error(
+        JSON.stringify({
+          severity: 'ERROR',
+          event: 'budget_spend_warm_failed',
+          dayKey,
+          monthKey,
+          bqError,
+          snapError,
+        }),
+      );
+      throw new Error(
+        `Failed to warm Redis spend counters: BigQuery (${bqError}) and snapshot (${snapError}) both failed`,
+      );
     }
 
-    if (spendOps.length === 0) return;
-    await this.runChunkedPipeline(
-      spendOps,
-      (pipe, op) => {
-        pipe.set(op.key, op.value, 'EX', op.ttl, 'NX');
-        return 1;
-      },
-      'warming spend counters from SQL',
+    if (finOpsEnabled && bqFailed) {
+      console.warn(
+        JSON.stringify({
+          severity: 'WARNING',
+          event: 'budget_spend_warm_bq_fallback',
+          dayKey,
+          monthKey,
+          bqError,
+          snapshotCounters: fromSnap?.length ?? 0,
+        }),
+      );
+    } else if (snapFailed) {
+      console.warn(
+        JSON.stringify({
+          severity: 'WARNING',
+          event: 'budget_spend_warm_snapshot_failed',
+          dayKey,
+          monthKey,
+          snapError,
+          finOpsEnabled,
+        }),
+      );
+    }
+
+    const merged = new Map<
+      string,
+      { micro: number; ttl: number; scopeType: BudgetCounterSnapshotScopeType }
+    >();
+    const upsertMerged = (
+      key: string,
+      rawMicro: number,
+      ttl: number,
+      scopeType: BudgetCounterSnapshotScopeType,
+    ): boolean => {
+      const rounded = Math.round(rawMicro);
+      if (!Number.isFinite(rounded) || rounded <= 0) return false;
+      const prev = merged.get(key);
+      if (!prev) {
+        merged.set(key, { micro: rounded, ttl, scopeType });
+      } else {
+        merged.set(key, {
+          micro: Math.max(prev.micro, rounded),
+          ttl: Math.max(prev.ttl, ttl),
+          scopeType: prev.scopeType,
+        });
+      }
+      return true;
+    };
+
+    const mergeRollup = (rollup: ScopeSpendRollup): number => {
+      let count = 0;
+      for (const [userId, micro] of rollup.dailyByUser.entries()) {
+        if (
+          userId &&
+          upsertMerged(
+            `agy:spend:user_daily:${userId}:${dayKey}`,
+            micro,
+            DAILY_SPEND_TTL_SECONDS,
+            'user_daily',
+          )
+        ) {
+          count += 1;
+        }
+      }
+      for (const [userId, agg] of rollup.monthlyByUser.entries()) {
+        if (
+          userId &&
+          upsertMerged(
+            `agy:spend:user_monthly:${userId}:${monthKey}`,
+            agg.spendMicroUsd,
+            MONTHLY_SPEND_TTL_SECONDS,
+            'user_monthly',
+          )
+        ) {
+          count += 1;
+        }
+      }
+      for (const [teamId, agg] of rollup.monthlyByTeam.entries()) {
+        if (
+          teamId &&
+          upsertMerged(
+            `agy:spend:team_monthly:${teamId}:${monthKey}`,
+            agg.spendMicroUsd,
+            MONTHLY_SPEND_TTL_SECONDS,
+            'team_monthly',
+          )
+        ) {
+          count += 1;
+        }
+      }
+      for (const [buId, agg] of rollup.monthlyByBu.entries()) {
+        if (
+          buId &&
+          upsertMerged(
+            `agy:spend:bu_monthly:${buId}:${monthKey}`,
+            agg.spendMicroUsd,
+            MONTHLY_SPEND_TTL_SECONDS,
+            'bu_monthly',
+          )
+        ) {
+          count += 1;
+        }
+      }
+      for (const [orgId, agg] of rollup.monthlyByOrg.entries()) {
+        if (
+          orgId &&
+          upsertMerged(
+            `agy:spend:org_monthly:${orgId}:${monthKey}`,
+            agg.spendMicroUsd,
+            MONTHLY_SPEND_TTL_SECONDS,
+            'org_monthly',
+          )
+        ) {
+          count += 1;
+        }
+      }
+      return count;
+    };
+
+    const sqlCounters = mergeRollup(fromSql);
+    const bqCounters = fromBq ? mergeRollup(fromBq) : 0;
+    let snapshotCounters = 0;
+    if (fromSnap) {
+      for (const entry of fromSnap) {
+        if (!entry.redisKey || !entry.redisKey.startsWith('agy:spend:')) continue;
+        const expectedPeriod = entry.scopeType === 'user_daily' ? dayKey : monthKey;
+        if (entry.periodKey !== expectedPeriod) continue;
+        const ttl =
+          entry.scopeType === 'user_daily' ? DAILY_SPEND_TTL_SECONDS : MONTHLY_SPEND_TTL_SECONDS;
+        if (upsertMerged(entry.redisKey, entry.spendMicroUsd, ttl, entry.scopeType)) {
+          snapshotCounters += 1;
+        }
+      }
+    }
+
+    const spendOps = Array.from(merged.entries()).map(([key, entry]) => ({
+      key,
+      micro: entry.micro,
+      ttl: entry.ttl,
+      scopeType: entry.scopeType,
+    }));
+
+    let updatedCount = 0;
+    if (spendOps.length > 0) {
+      if (typeof this.redis.eval === 'function') {
+        const samplePipe =
+          typeof this.redis.pipeline === 'function' ? this.redis.pipeline() : null;
+        if (samplePipe && typeof samplePipe.eval === 'function') {
+          let pipe = samplePipe;
+          let ops = 0;
+          const flush = async (): Promise<void> => {
+            if (ops === 0) return;
+            const results = await pipe.exec();
+            if (!results) {
+              throw new Error('Redis pipeline returned null while warming spend counters');
+            }
+            for (const [cmdErr, value] of results) {
+              if (cmdErr) throw cmdErr;
+              if (Number(value) === 1) updatedCount += 1;
+            }
+            pipe = this.redis!.pipeline();
+            ops = 0;
+          };
+          for (const op of spendOps) {
+            pipe.eval(SET_SPEND_IF_HIGHER_LUA, 1, op.key, String(op.micro), String(op.ttl));
+            ops += 1;
+            if (ops >= REDIS_PIPELINE_CHUNK_SIZE) {
+              await flush();
+            }
+          }
+          await flush();
+        } else {
+          for (const op of spendOps) {
+            const res = await this.redis.eval(
+              SET_SPEND_IF_HIGHER_LUA,
+              1,
+              op.key,
+              String(op.micro),
+              String(op.ttl),
+            );
+            if (Number(res) === 1) updatedCount += 1;
+          }
+        }
+      } else if (typeof this.redis.get === 'function' && typeof this.redis.set === 'function') {
+        for (const op of spendOps) {
+          const current = parseRedisMicroUsd(await this.redis.get(op.key));
+          if (op.micro > current) {
+            await this.redis.set(op.key, String(op.micro), 'EX', op.ttl);
+            updatedCount += 1;
+          }
+        }
+      } else if (typeof this.redis.pipeline === 'function') {
+        // Fallback for minimal test mocks exposing only `pipeline().set().exec()`.
+        await this.runChunkedPipeline(
+          spendOps,
+          (pipe, op) => {
+            pipe.set(op.key, String(op.micro), 'EX', op.ttl, 'NX');
+            return 1;
+          },
+          'warming spend counters from SQL',
+        );
+        updatedCount = spendOps.length;
+      }
+    }
+
+    this._spendWarmFailed = false;
+
+    let totalOrgMonthlyMicroUsd = 0;
+    let totalUserMonthlyMicroUsd = 0;
+    let totalUserDailyMicroUsd = 0;
+    for (const op of spendOps) {
+      if (op.scopeType === 'org_monthly') totalOrgMonthlyMicroUsd += op.micro;
+      else if (op.scopeType === 'user_monthly') totalUserMonthlyMicroUsd += op.micro;
+      else if (op.scopeType === 'user_daily') totalUserDailyMicroUsd += op.micro;
+    }
+
+    console.log(
+      JSON.stringify({
+        severity: 'INFO',
+        event: 'budget_spend_warmed',
+        dayKey,
+        monthKey,
+        sqlCounters,
+        bqCounters,
+        snapshotCounters,
+        mergedCounters: spendOps.length,
+        updatedCount,
+        totalOrgMonthlyMicroUsd,
+        totalUserMonthlyMicroUsd,
+        totalUserDailyMicroUsd,
+        bqFailed,
+        snapFailed,
+      }),
     );
   }
 

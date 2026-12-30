@@ -4,11 +4,12 @@ import {
   type AccountLinkingPolicy,
   type CrossSourceOffboardPolicy,
   type IdpConfig,
+  type IdpProvider,
   type IdpSourceConfig,
   type IdpStatusSummary,
   type MultiIdpConflictPolicy,
 } from '@agy/shared';
-import { RefreshCw, TriangleAlert, Users } from 'lucide-react';
+import { CircleAlert, RefreshCw, TriangleAlert, Users } from 'lucide-react';
 import { updateIdpConfig, updateIdpSource, updateMultiIdpPolicies } from '../../api/client';
 import {
   isCircuitBreakerPausedWarning,
@@ -16,9 +17,240 @@ import {
 } from '../people/offboardingMeta';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
+import { Chip } from '../ui/Chip';
 import { FactList } from '../ui/Page';
 import { FoldCard, Notice } from './controls';
 import { useWhen } from './useWhen';
+
+export const AUTO_OFFBOARD_UNSUPPORTED_LABEL = 'Sign in again every 30 days';
+export const AUTO_OFFBOARD_UNSUPPORTED_NOTE =
+  'Automatic removal needs Google, Entra ID, Okta with a token, or SCIM. Devices stay active for at most 30 days between sign-ins.';
+
+const MAX_SYNC_ERROR_CHARS = 240;
+
+export interface AutoOffboardingSourceInput {
+  provider?: IdpProvider | string | null;
+  enabled?: boolean;
+  isPrimary?: boolean;
+  autoOffboardEnabled?: boolean;
+  oidcIssuerUrl?: string | null;
+  tenantOrDomain?: string | null;
+  clientSecretRef?: string | null;
+  directoryApiMode?: string | null;
+  scimEnabled?: boolean;
+  scimTokenConfigured?: boolean;
+  supportsAutoOffboarding?: boolean;
+}
+
+export type AutoOffboardingResolution =
+  | { local: true; supported: false; mode: 'local' }
+  | { local: false; supported: false; mode: 'reauth_30d' }
+  | { local: false; supported: true; mode: 'directory_sync' | 'scim' };
+
+export interface DirectorySyncFailure {
+  failedAt: string | null;
+  error: string | null;
+}
+
+type OptionalAutoOffboarding = { supportsAutoOffboarding?: boolean };
+
+function isLocalProviderName(provider: IdpProvider | string | null | undefined): boolean {
+  const norm = String(provider ?? '').trim().toLowerCase();
+  return !norm || norm === 'standalone_local' || norm === 'self_serve';
+}
+
+/** Returns true when `issuerUrl` is an HTTPS Okta issuer URL matching backend directory sync rules. */
+export function isOktaIssuerUrl(issuerUrl: string | null | undefined): boolean {
+  const trimmed = (issuerUrl ?? '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'okta.com' ||
+      host.endsWith('.okta.com') ||
+      host === 'oktapreview.com' ||
+      host.endsWith('.oktapreview.com') ||
+      host === 'okta-emea.com' ||
+      host.endsWith('.okta-emea.com') ||
+      host === 'okta-gov.com' ||
+      host.endsWith('.okta-gov.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves whether the active external identity provider supports automatic offboarding.
+ * Uses the API's `supportsAutoOffboarding` flag when present, otherwise checks for Google,
+ * Entra ID, Okta with a configured API token reference, or SCIM with a configured token.
+ */
+export function resolveProviderAutoOffboarding(params: {
+  provider?: IdpProvider | string | null;
+  explicit?: boolean;
+  primarySource?: AutoOffboardingSourceInput | null;
+  primaryStatus?: AutoOffboardingSourceInput | null;
+  sources?: readonly AutoOffboardingSourceInput[];
+  config?: AutoOffboardingSourceInput | null;
+}): AutoOffboardingResolution {
+  const primaryActive =
+    params.primarySource &&
+    params.primarySource.enabled !== false &&
+    !isLocalProviderName(params.primarySource.provider)
+      ? params.primarySource
+      : null;
+  const fallbackSource =
+    (params.sources ?? []).find(
+      (s) => s.isPrimary && s.enabled !== false && !isLocalProviderName(s.provider),
+    ) ??
+    (params.sources ?? []).find((s) => s.enabled !== false && !isLocalProviderName(s.provider)) ??
+    null;
+  const candidate = primaryActive ?? fallbackSource;
+  const statusHint =
+    params.primaryStatus && !isLocalProviderName(params.primaryStatus.provider)
+      ? params.primaryStatus
+      : null;
+
+  const effectiveProvider =
+    candidate?.provider ?? statusHint?.provider ?? params.provider ?? params.config?.provider;
+  if (isLocalProviderName(effectiveProvider)) {
+    return { local: true, supported: false, mode: 'local' };
+  }
+
+  const norm = String(effectiveProvider).trim().toLowerCase();
+  const isGoogleOrEntra =
+    norm === 'gcp_cloud_identity' || norm === 'google' || norm === 'entra_id' || norm === 'entra';
+  const issuer =
+    candidate?.oidcIssuerUrl ??
+    params.config?.oidcIssuerUrl ??
+    (candidate?.tenantOrDomain?.startsWith('http') ? candidate.tenantOrDomain : null) ??
+    (statusHint?.tenantOrDomain?.startsWith('http') ? statusHint.tenantOrDomain : null);
+  const hasOktaToken = Boolean(
+    candidate?.clientSecretRef?.trim() || params.config?.clientSecretRef?.trim(),
+  );
+  const isOktaProvider =
+    norm === 'okta' ||
+    isOktaIssuerUrl(issuer) ||
+    (candidate?.directoryApiMode ?? '').trim().toLowerCase() === 'okta';
+  const isSyncable =
+    isGoogleOrEntra || ((norm === 'generic_oidc' || norm === 'okta') && isOktaProvider && hasOktaToken);
+
+  const scimEnabled = candidate?.scimEnabled ?? statusHint?.scimEnabled ?? false;
+  const scimTokenConfigured =
+    candidate?.scimTokenConfigured ?? statusHint?.scimTokenConfigured ?? false;
+  const hasScim = scimEnabled === true && scimTokenConfigured === true;
+
+  const explicit =
+    typeof candidate?.supportsAutoOffboarding === 'boolean'
+      ? candidate.supportsAutoOffboarding
+      : typeof statusHint?.supportsAutoOffboarding === 'boolean'
+        ? statusHint.supportsAutoOffboarding
+        : typeof params.explicit === 'boolean'
+          ? params.explicit
+          : typeof params.config?.supportsAutoOffboarding === 'boolean'
+            ? params.config.supportsAutoOffboarding
+            : undefined;
+
+  if (explicit !== undefined) {
+    return explicit
+      ? {
+          local: false,
+          supported: true,
+          mode: isSyncable || (isOktaProvider && !hasScim) ? 'directory_sync' : 'scim',
+        }
+      : { local: false, supported: false, mode: 'reauth_30d' };
+  }
+  if (isSyncable) {
+    return { local: false, supported: true, mode: 'directory_sync' };
+  }
+  if (hasScim) {
+    return { local: false, supported: true, mode: 'scim' };
+  }
+  return { local: false, supported: false, mode: 'reauth_30d' };
+}
+
+function cleanSyncError(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!trimmed) return null;
+  if (trimmed.length <= MAX_SYNC_ERROR_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_SYNC_ERROR_CHARS - 1).trimEnd()}…`;
+}
+
+function isFailureActive(
+  failedAt: string | null | undefined,
+  lastSyncAt: string | null | undefined,
+): boolean {
+  if (!failedAt) return false;
+  const failedMs = Date.parse(failedAt);
+  if (!Number.isFinite(failedMs)) return false;
+  if (!lastSyncAt) return true;
+  const syncMs = Date.parse(lastSyncAt);
+  if (!Number.isFinite(syncMs)) return true;
+  return failedMs >= syncMs;
+}
+
+/** Returns the active directory sync read failure when newer than the last successful sync. */
+export function resolveDirectorySyncFailure(params: {
+  status: IdpStatusSummary;
+  config: IdpConfig | null;
+  primarySource: IdpSourceConfig | null;
+}): DirectorySyncFailure | null {
+  const { status, config, primarySource } = params;
+  const primaryStatus = primarySource
+    ? status.sources.find((s) => s.sourceId === primarySource.sourceId)
+    : undefined;
+  const primaryLastSyncAt =
+    primarySource?.lastSyncAt ??
+    primaryStatus?.lastSyncAt ??
+    status.directorySync.lastSyncAt ??
+    config?.lastSyncAt ??
+    null;
+
+  const primaryFailedAt =
+    primarySource?.lastSyncFailedAt ?? primaryStatus?.lastSyncFailedAt ?? null;
+  const primaryError = primarySource?.lastSyncError ?? primaryStatus?.lastSyncError ?? null;
+  if (isFailureActive(primaryFailedAt, primarySource?.lastSyncAt ?? primaryStatus?.lastSyncAt ?? null)) {
+    return { failedAt: primaryFailedAt, error: cleanSyncError(primaryError) };
+  }
+
+  if (isFailureActive(status.directorySync.lastSyncFailedAt, primaryLastSyncAt)) {
+    return {
+      failedAt: status.directorySync.lastSyncFailedAt ?? null,
+      error: cleanSyncError(status.directorySync.lastSyncError),
+    };
+  }
+
+  if (isFailureActive(config?.lastSyncFailedAt, primaryLastSyncAt)) {
+    return {
+      failedAt: config?.lastSyncFailedAt ?? null,
+      error: cleanSyncError(config?.lastSyncError),
+    };
+  }
+
+  if (!primaryLastSyncAt) {
+    const bareError = cleanSyncError(
+      primaryError ?? status.directorySync.lastSyncError ?? config?.lastSyncError,
+    );
+    if (bareError) {
+      return { failedAt: null, error: bareError };
+    }
+  }
+
+  for (const source of status.sources) {
+    if (!source.enabled || isLocalProviderName(source.provider)) continue;
+    if (primarySource && source.sourceId === primarySource.sourceId) continue;
+    if (isFailureActive(source.lastSyncFailedAt, source.lastSyncAt)) {
+      return {
+        failedAt: source.lastSyncFailedAt ?? null,
+        error: cleanSyncError(source.lastSyncError),
+      };
+    }
+  }
+
+  return null;
+}
 
 function describeAccountLinkingLabel(policy: AccountLinkingPolicy): string {
   return policy === 'verified_email'
@@ -195,21 +427,70 @@ export function SyncRulesCard({
     : null;
   const canOverridePause = isCircuitBreakerPausedWarning(offboardWarning);
 
+  const primaryStatus = primarySource
+    ? status.sources.find((s) => s.sourceId === primarySource.sourceId)
+    : undefined;
+  const offboarding = resolveProviderAutoOffboarding({
+    provider: primarySource?.provider ?? status.activeProvider,
+    explicit: (status as IdpStatusSummary & OptionalAutoOffboarding).supportsAutoOffboarding,
+    primarySource: primarySource as (IdpSourceConfig & OptionalAutoOffboarding) | null,
+    primaryStatus: primaryStatus as AutoOffboardingSourceInput | undefined,
+    sources: status.sources as AutoOffboardingSourceInput[],
+    config: config as (IdpConfig & OptionalAutoOffboarding) | null,
+  });
+  const showNoAutoOffboard = hasExternalSource && !offboarding.local && !offboarding.supported;
+  const syncFailure = hasExternalSource
+    ? resolveDirectorySyncFailure({ status, config, primarySource })
+    : null;
+  const failureHeadline = syncFailure
+    ? syncFailure.failedAt
+      ? `Directory could not be read since ${when.time(syncFailure.failedAt)}.`
+      : 'Directory could not be read.'
+    : null;
+
+  const foldFinding = !hasExternalSource
+    ? 'Manual management.'
+    : failureHeadline
+      ? failureHeadline
+      : showNoAutoOffboard
+        ? `Offboarding: ${AUTO_OFFBOARD_UNSUPPORTED_LABEL}.`
+        : offboarding.mode === 'scim'
+          ? 'Offboarding managed with SCIM.'
+          : `Every **${interval} min** · auto-offboard ${autoOffboardInput ? 'on' : 'off'}${offboardWarning ? ' · offboarding paused' : ''}.`;
+
   return (
     <>
-      <FoldCard
-        testId="disclosure-sync-settings"
-        icon={RefreshCw}
-        tone={offboardWarning ? 'warn' : 'blue'}
-        title="Sync and offboarding"
-        finding={
-          hasExternalSource
-            ? `Every **${interval} min** · auto-offboard ${autoOffboardInput ? 'on' : 'off'}${offboardWarning ? ' · offboarding paused' : ''}.`
-            : 'Manual management.'
-        }
-        open={open}
-        onToggle={setOpen}
-      >
+      <div data-span="12" data-wide="" className="space-y-3">
+        {syncFailure && failureHeadline ? (
+          <Notice
+            tone="bad"
+            icon={CircleAlert}
+            role="alert"
+            testId="directory-sync-error-banner"
+          >
+            <strong className="font-semibold">{failureHeadline}</strong>
+            <span className="mt-0.5 block break-words text-mid">
+              {syncFailure.error ??
+                'Check directory credentials and permissions, then run a sync.'}
+            </span>
+          </Notice>
+        ) : null}
+        <FoldCard
+          testId="disclosure-sync-settings"
+          icon={RefreshCw}
+          tone={syncFailure ? 'bad' : offboardWarning || showNoAutoOffboard ? 'warn' : 'blue'}
+          title="Sync and offboarding"
+          badge={
+            syncFailure ? (
+              <Chip tone="bad" icon={CircleAlert}>
+                Could not read directory
+              </Chip>
+            ) : undefined
+          }
+          finding={foldFinding}
+          open={open}
+          onToggle={setOpen}
+        >
         {cleanOffboardWarning ? (
           <div className="mb-4">
             <Notice
@@ -245,14 +526,18 @@ export function SyncRulesCard({
               items={[
                 { label: 'Last sync', value: when.ago(status.directorySync.lastSyncAt) },
                 {
-                  label: 'Next sync',
-                  value: status.nextScheduledSyncAt
-                    ? Date.parse(status.nextScheduledSyncAt) > Date.now()
-                      ? when.ago(status.nextScheduledSyncAt)
-                      : 'Due now'
-                    : hasExternalSource
-                      ? `Every ${interval} min`
-                      : 'Manual',
+                  label: showNoAutoOffboard ? 'Offboarding' : 'Next sync',
+                  value: !hasExternalSource
+                    ? 'Manual'
+                    : showNoAutoOffboard
+                      ? AUTO_OFFBOARD_UNSUPPORTED_LABEL
+                      : status.nextScheduledSyncAt
+                        ? Date.parse(status.nextScheduledSyncAt) > Date.now()
+                          ? when.ago(status.nextScheduledSyncAt)
+                          : 'Due now'
+                        : offboarding.mode === 'scim'
+                          ? 'Via SCIM'
+                          : `Every ${interval} min`,
                 },
                 { label: 'Offboarded by IdP', value: countOf(offboarded, 'user', 'users') },
               ]}
@@ -333,6 +618,12 @@ export function SyncRulesCard({
           </section>
         </div>
       </FoldCard>
+        {showNoAutoOffboard ? (
+          <Notice tone="warn" icon={TriangleAlert} testId="sync-no-auto-offboard-note">
+            {AUTO_OFFBOARD_UNSUPPORTED_NOTE}
+          </Notice>
+        ) : null}
+      </div>
 
       <SlideOverDrawer
         open={policiesDrawerOpen}

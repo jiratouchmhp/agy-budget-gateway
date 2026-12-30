@@ -34,6 +34,7 @@ import {
   isExternalIdpSourceConfigured,
   isStandaloneIdpProvider,
 } from '../config.js';
+import { providerSupportsAutoOffboarding } from '../services/idpAutoSyncScheduler.js';
 import type { IdpDirectoryConfig } from '../services/idpDirectorySync.js';
 import {
   buildIdpStatusSummary,
@@ -538,7 +539,36 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
   // Unified Multi-IdP Health, Status & Governance Summary
   app.get('/api/v1/identity/status', async (req) => {
-    return buildIdpStatusSummary(services, req);
+    const [summary, idpConfig, rawSources] = await Promise.all([
+      buildIdpStatusSummary(services, req),
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
+    const rawSourceById = new Map(rawSources.map((s) => [s.sourceId, s]));
+    const supportsAutoOffboarding = providerSupportsAutoOffboarding(idpConfig, rawSources);
+    return {
+      ...summary,
+      supportsAutoOffboarding,
+      sources: summary.sources.map((item) => {
+        const raw = rawSourceById.get(item.sourceId);
+        return {
+          ...item,
+          lastSyncFailedAt: item.lastSyncFailedAt ?? null,
+          lastSyncError: item.lastSyncError ?? null,
+          supportsAutoOffboarding: raw
+            ? providerSupportsAutoOffboarding(idpConfig, [raw])
+            : rawSources.length === 0
+              ? providerSupportsAutoOffboarding(idpConfig)
+              : false,
+        };
+      }),
+      directorySync: {
+        ...summary.directorySync,
+        lastSyncFailedAt: summary.directorySync.lastSyncFailedAt ?? null,
+        lastSyncError: summary.directorySync.lastSyncError ?? null,
+        supportsAutoOffboarding,
+      },
+    };
   });
 
   // Live Pre-Flight Connection Test (OIDC Discovery, JWKS, Credentials, Directory API, Lockout & User Preview)
@@ -601,7 +631,16 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
   // Multi-IdP Source Registry CRUD
   app.get('/api/v1/identity/sources', async () => {
-    const sources = await services.repo.listIdpSources();
+    const [idpConfig, rawSources] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
+    const sources = rawSources.map((source) => ({
+      ...source,
+      lastSyncFailedAt: source.lastSyncFailedAt ?? null,
+      lastSyncError: source.lastSyncError ?? null,
+      supportsAutoOffboarding: providerSupportsAutoOffboarding(idpConfig, [source]),
+    }));
     return { sources };
   });
 
@@ -1052,7 +1091,16 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
 
   // IdP Configuration (Entra ID / GCP Cloud Identity)
   app.get('/api/v1/identity/config', async () => {
-    return services.repo.getIdpConfig();
+    const [idpConfig, sources] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+    ]);
+    return {
+      ...idpConfig,
+      lastSyncFailedAt: idpConfig.lastSyncFailedAt ?? null,
+      lastSyncError: idpConfig.lastSyncError ?? null,
+      supportsAutoOffboarding: providerSupportsAutoOffboarding(idpConfig, sources),
+    };
   });
 
   app.put('/api/v1/identity/config', async (req, reply) => {
@@ -1238,13 +1286,14 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       ),
     );
 
-    const response: RolesMatrixResponse = {
+    const response: RolesMatrixResponse & { supportsAutoOffboarding: boolean } = {
       authPosture,
       roleManagementMode:
         primarySource?.roleManagementMode ?? idpConfig.roleManagementMode ?? 'platform_managed',
       activeProvider: idpConfig.activeProvider,
       autoOffboardEnabled:
         primarySource?.autoOffboardEnabled ?? idpConfig.autoOffboardEnabled,
+      supportsAutoOffboarding: providerSupportsAutoOffboarding(idpConfig, idpSources),
       syncIntervalMinutes,
       currentUserRole,
       scopeLabel,

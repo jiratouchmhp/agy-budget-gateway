@@ -453,7 +453,7 @@ describe('GET /api/v1/broker/me/usage (DPoP Personal Usage API)', () => {
 
     const usageRes = await built.app.inject({
       method: 'GET',
-      url: '/api/v1/broker/me/usage',
+      url: '/api/v1/broker/me/usage?details=1',
       headers: {
         authorization: `Bearer ${primary.accessToken}`,
         dpop: dpopProof,

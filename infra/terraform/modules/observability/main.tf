@@ -595,7 +595,7 @@ resource "google_pubsub_subscription_iam_member" "dlq_subscriber" {
 }
 
 # ------------------------------------------------------------------------------
-# Cloud Monitoring SRE Alert Policies (Gateway 5xx/p99, Control Plane 5xx, Redis, Cloud SQL, DLQ, IdP Sync, Scheduled Checks)
+# Cloud Monitoring SRE Alert Policies (Gateway 5xx/p99, Model Armor Quota, Control Plane 5xx, Redis, Cloud SQL, DLQ, IdP Sync, Scheduled Checks)
 # ------------------------------------------------------------------------------
 locals {
   effective_alert_email    = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
@@ -661,6 +661,35 @@ resource "google_monitoring_alert_policy" "gateway_5xx_spike" {
   documentation {
     mime_type = "text/markdown"
     content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) returned more than 3 HTTP 5xx responses within 5 minutes. Inspect **Gateway → System Health**, Redis Memorystore connectivity (`BUDGET_FAIL_OPEN=false`), and Cloud Logging filtered by `severity>=ERROR`."
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_model_armor_quota" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway Model Armor Quota / Refusal Spike (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Gateway Model Armor rate-limited or quota exhausted"
+    condition_matched_log {
+      filter = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND (jsonPayload.error_code=\"MODEL_ARMOR_RATE_LIMITED\" OR jsonPayload.event=\"model_armor_quota_exceeded\")"
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+    notification_rate_limit {
+      period = "300s"
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) logged a Model Armor rate-limit or quota exhaustion event (`MODEL_ARMOR_RATE_LIMITED` or `model_armor_quota_exceeded`). Google Cloud's default Model Armor limit is 1,200 checks per minute per project; when exhausted with fail-closed checks enabled, requests fail with HTTP 503. Inspect Cloud Logging for `${local.effective_gateway_svc}` and open a Google Cloud Customer Care support case to raise the Model Armor `RequestsPerMinute` quota (see `docs/infrastructure.md#model-armor-quota-and-sizing`)."
   }
 }
 

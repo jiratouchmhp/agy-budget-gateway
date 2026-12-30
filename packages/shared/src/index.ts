@@ -3,6 +3,7 @@ import { DEFAULT_EXTENSION_PUBLISHER_ID } from './schemas.js';
 import type {
   DeploymentProfile,
   DisplayCurrency,
+  ModelArmorToolResultPiAction,
   OpsSettings,
   PrimaryDistributionChannel,
 } from './types.js';
@@ -66,6 +67,7 @@ export * from './evalRanking.js';
 export * from './evalInsights.js';
 
 export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
+  modelArmorToolResultPiAction: ModelArmorToolResultPiAction;
   defaultDowngradeModelId: string | null;
   defaultFallbackModelIds: string[];
   allowPhase1StaticKeys: boolean;
@@ -96,6 +98,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   evalHardMaxBudgetUsd: number;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
+  modelArmorToolResultPiAction: 'leave_out',
   defaultDowngradeModelId: null,
   defaultFallbackModelIds: [],
   allowPhase1StaticKeys: false,

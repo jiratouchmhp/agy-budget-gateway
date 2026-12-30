@@ -4,6 +4,7 @@ import { Activity, Check, Clock, Copy, KeyRound, ShieldAlert, ShieldOff, X } fro
 import { listAdminApiTokensPage, revokeAdminApiToken, type PaginatedAdminApiTokensResponse } from '../../api/client';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
+import { cn } from '../../utils/cn';
 import { formatRoleLabel } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
 import { useToast } from '../ToastProvider';
@@ -30,6 +31,49 @@ const MONTH_MS = 30 * 86_400_000;
 
 const toStatus = (raw: string | undefined): Status => (raw === 'revoked' || raw === 'all' ? raw : 'active');
 const daysText = (days: number) => (days === 0 ? 'Expired' : days === 1 ? '1 day' : `${days.toLocaleString('en-US')} days`);
+
+/** Resolves the display label for an admin API token owner, falling back to user ID or System. */
+export function resolveTokenOwner(
+  token: Pick<AdminApiToken, 'ownerDisplayName' | 'ownerEmail' | 'ownerUserId'>,
+): { primary: string; secondary: string | null; isFallback: boolean } {
+  const displayName = token.ownerDisplayName?.trim() || '';
+  const email = token.ownerEmail?.trim() || '';
+  if (displayName && email) {
+    return { primary: displayName, secondary: email, isFallback: false };
+  }
+  if (displayName) {
+    return { primary: displayName, secondary: null, isFallback: false };
+  }
+  if (email) {
+    return { primary: email, secondary: null, isFallback: false };
+  }
+  const userId = token.ownerUserId?.trim() || '';
+  if (userId) {
+    return { primary: userId, secondary: null, isFallback: true };
+  }
+  return { primary: 'System', secondary: null, isFallback: true };
+}
+
+/** Renders the owner cell for an admin API token row. */
+export function TokenOwnerCell({
+  token,
+}: {
+  token: Pick<AdminApiToken, 'tokenId' | 'ownerDisplayName' | 'ownerEmail' | 'ownerUserId'>;
+}) {
+  const owner = resolveTokenOwner(token);
+  return (
+    <td className="max-w-[220px]" data-testid={`admin-token-owner-${token.tokenId}`}>
+      <p className={cn('truncate', owner.isFallback ? 'text-muted' : 'text-ink')} title={owner.primary}>
+        {owner.primary}
+      </p>
+      {owner.secondary ? (
+        <p className="truncate text-caption text-muted" title={owner.secondary}>
+          {owner.secondary}
+        </p>
+      ) : null}
+    </td>
+  );
+}
 
 function DaysLeftCard({ tokens }: { tokens: readonly AdminApiToken[] }) {
   const dated = tokens
@@ -376,7 +420,7 @@ export function AccessTokensView({
             <Table
               bare
               label="API tokens"
-              minWidth={860}
+              minWidth={980}
               footer={
                 totalCount > place.size || currentPage > 1 ? (
                   <PaginationBar
@@ -394,6 +438,7 @@ export function AccessTokensView({
               <thead>
                 <tr>
                   <Th>Token</Th>
+                  <Th>Owner</Th>
                   <Th>Role and scope</Th>
                   <Th>Scopes</Th>
                   <Th>Expires</Th>
@@ -418,6 +463,7 @@ export function AccessTokensView({
                           </div>
                         </div>
                       </td>
+                      <TokenOwnerCell token={t} />
                       <td className="whitespace-nowrap">
                         <p className="text-ink">{formatRoleLabel(t.role)}</p>
                         <p className="text-caption text-muted">{scopeLabel(t)}</p>

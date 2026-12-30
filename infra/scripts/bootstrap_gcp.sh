@@ -334,6 +334,36 @@ else
   run_ma_gcloud model-armor templates create "${MODEL_ARMOR_TEMPLATE}" "${MA_CREATE_ARGS[@]}"
 fi
 
+# Non-blocking read-only check of the project's Model Armor RequestsPerMinute quota.
+# Uses only Bash 3.2 features (no associative arrays, readarray, or lowercase expansion).
+echo "  Checking Model Armor RequestsPerMinute quota (read-only)..."
+MA_QUOTA_RAW="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud beta quotas info list \
+  --service=modelarmor.googleapis.com \
+  --project="${PROJECT_ID}" \
+  --format="value(quotaId,dimensionsInfos.details.value,metric)" \
+  --quiet </dev/null 2>/dev/null || true)"
+MA_QUOTA_OUTPUT="$(printf '%s\n' "${MA_QUOTA_RAW}" | grep -i "RequestsPerMinute" || true)"
+if [[ -z "${MA_QUOTA_OUTPUT}" ]]; then
+  MA_QUOTA_RAW="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud beta services quota list \
+    --service=modelarmor.googleapis.com \
+    --consumer="projects/${PROJECT_ID}" \
+    --format="value(metric,consumerQuotaLimits.quotaBuckets.effectiveLimit)" \
+    --quiet </dev/null 2>/dev/null || true)"
+  MA_QUOTA_OUTPUT="$(printf '%s\n' "${MA_QUOTA_RAW}" | grep -i "RequestsPerMinute" || true)"
+fi
+if [[ -n "${MA_QUOTA_OUTPUT}" ]]; then
+  echo "  [INFO] Current Model Armor RequestsPerMinute quota entries:"
+  printf '%s\n' "${MA_QUOTA_OUTPUT}" | while IFS= read -r quota_line; do
+    if [[ -n "${quota_line}" ]]; then
+      printf '    - %s\n' "${quota_line}"
+    fi
+  done
+else
+  echo "  [INFO] Could not read Model Armor quota automatically (gcloud beta quotas or the Cloud Quotas API may be unavailable)."
+fi
+echo "  [NOTE] Google's default Model Armor limit is 1,200 checks/minute per project."
+echo "         Companies beyond a small pilot should request a RequestsPerMinute quota increase from Google Cloud Customer Care before rollout (typically 24-48 hours for triage). See docs/infrastructure.md for sizing."
+
 echo "==> [5/5] Seeding Secret Manager secret versions (if absent)..."
 seed_secret() {
   local name="$1"
@@ -413,6 +443,7 @@ Pre-flight 1-time items:
        printf '%s' '<YOUR_OIDC_CLIENT_SECRET>' | gcloud secrets versions add agy-oidc-client-secret-${ENV_NAME} --data-file=- --project=${PROJECT_ID} --quiet
   2. Enable 3P partner models (Anthropic Claude, OpenAI) in Vertex AI Model Garden console.
   3. Enable Data Access audit logs (DATA_READ / DATA_WRITE) for aiplatform.googleapis.com to verify Enterprise Gateway attribution.
+  4. Beyond a small pilot, request a Model Armor RequestsPerMinute quota increase from Google Cloud Customer Care before rollout (default is 1,200 checks/minute per project; typically 24-48 hours for triage).
 
 Next — Exact 3-Step Build & Terraform Deployment (copy-paste ready):
 

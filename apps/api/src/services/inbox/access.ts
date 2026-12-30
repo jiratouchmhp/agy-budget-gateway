@@ -24,8 +24,21 @@ import {
 } from './context.js';
 import { newestTimestamp } from './budgets.js';
 
+function hasActiveDirectoryReadFailure(source: IdpSourceConfig): boolean {
+  if (!source.lastSyncFailedAt) return false;
+  const failedMs = Date.parse(source.lastSyncFailedAt);
+  if (!Number.isFinite(failedMs)) return false;
+  if (!source.lastSyncAt) return true;
+  const syncMs = Date.parse(source.lastSyncAt);
+  if (!Number.isFinite(syncMs)) return true;
+  return failedMs >= syncMs;
+}
+
 function isIdpSourceSyncFailed(source: IdpSourceConfig): boolean {
   if (!source.enabled) return false;
+  if (hasActiveDirectoryReadFailure(source)) {
+    return true;
+  }
   if (source.lastOffboardSkippedReason && source.lastOffboardSkippedReason.trim().length > 0) {
     return true;
   }
@@ -121,25 +134,67 @@ function buildGroupedIdentityConflictsItem(users: readonly User[]): InboxItem {
   };
 }
 
-function buildFailedIdpSourceItem(source: IdpSourceConfig): InboxItem {
-  const isHardFail = source.lastLiveTestStatus === 'failed' ||
-    /fail|error/i.test(source.lastSyncMode ?? '');
-  const title = isHardFail
-    ? `${source.name} directory sync failed`
-    : `${source.name} sync needs attention`;
-  const detail =
-    source.lastLiveTestSummary?.trim() ||
-    source.lastOffboardSkippedReason?.trim() ||
-    'The last directory check did not complete.';
-  const openedAt =
-    source.lastLiveTestAt || source.lastSyncAt || source.updatedAt || source.createdAt;
+function buildFailedIdpSourceItem(
+  ctx: InboxSharedContext,
+  source: IdpSourceConfig,
+): InboxItem {
+  const readFailed = hasActiveDirectoryReadFailure(source);
+  const skipReason = source.lastOffboardSkippedReason?.trim() || '';
+  const isMissingGroup = /HTTP 404|not found or deleted|missing.*group/i.test(skipReason);
+  const isSafetyStop =
+    /safety cap|circuit breaker|>25%|100%|suddenly returned 0 members|empty-directory guard/i.test(
+      skipReason,
+    );
+  const isLiveTestHardFail =
+    source.lastLiveTestStatus === 'failed' || /fail|error/i.test(source.lastSyncMode ?? '');
+
+  let title: string;
+  let detail: string;
+  let urgent: boolean;
+  let openedAt: string;
+
+  if (readFailed) {
+    const since = formatDateTimeShort(source.lastSyncFailedAt!, ctx.timeZone);
+    title = `${source.name}: Directory could not be read since ${since}`;
+    detail =
+      source.lastSyncError?.trim() ||
+      'Check your directory credentials and permissions so departing users are removed on time.';
+    urgent = true;
+    openedAt = source.lastSyncFailedAt!;
+  } else if (isMissingGroup) {
+    title = `${source.name}: Mapped group could not be found`;
+    detail = skipReason;
+    urgent = true;
+    openedAt = source.lastSyncAt || source.updatedAt || source.createdAt;
+  } else if (isSafetyStop) {
+    title = `${source.name}: Automatic offboarding paused by safety limit`;
+    detail = skipReason;
+    urgent = true;
+    openedAt = source.lastSyncAt || source.updatedAt || source.createdAt;
+  } else if (skipReason && !isLiveTestHardFail) {
+    title = `${source.name} sync needs attention`;
+    detail = skipReason;
+    urgent = false;
+    openedAt = source.lastSyncAt || source.updatedAt || source.createdAt;
+  } else {
+    title = isLiveTestHardFail
+      ? `${source.name} directory sync failed`
+      : `${source.name} sync needs attention`;
+    detail =
+      (source.lastLiveTestStatus === 'failed' ? source.lastLiveTestSummary?.trim() : null) ||
+      skipReason ||
+      'The last directory check did not complete.';
+    urgent = isLiveTestHardFail;
+    openedAt =
+      source.lastLiveTestAt || source.lastSyncAt || source.updatedAt || source.createdAt;
+  }
 
   return {
     id: `access:idp:${source.sourceId}`,
     kind: 'access',
     title,
     detail,
-    urgent: isHardFail,
+    urgent,
     scopeType: null,
     scopeId: null,
     scopeName: source.name,
@@ -242,7 +297,7 @@ export async function listAccessItems(
 
     for (const source of idpSources) {
       if (isIdpSourceSyncFailed(source)) {
-        items.push(buildFailedIdpSourceItem(source));
+        items.push(buildFailedIdpSourceItem(ctx, source));
       }
     }
 
@@ -398,13 +453,34 @@ export async function getAccessItemDetail(
     const sourceId = subId.slice('idp:'.length);
     const source = await services.repo.getIdpSource(sourceId);
     if (!source || !isIdpSourceSyncFailed(source)) return null;
-    const item = buildFailedIdpSourceItem(source);
-    return {
-      item,
-      headline: item.title,
-      quote: null,
-      facts: [
-        { label: 'Sign-in source', value: source.name },
+    const item = buildFailedIdpSourceItem(ctx, source);
+    const readFailed = hasActiveDirectoryReadFailure(source);
+    const facts: InboxFact[] = [{ label: 'Sign-in source', value: source.name }];
+    if (readFailed) {
+      facts.push(
+        {
+          label: 'Failing since',
+          value: formatDateTimeShort(source.lastSyncFailedAt!, ctx.timeZone),
+        },
+        {
+          label: 'Last successful sync',
+          value: source.lastSyncAt
+            ? formatDateTimeShort(source.lastSyncAt, ctx.timeZone)
+            : 'Never',
+        },
+        {
+          label: 'Reason',
+          value: source.lastSyncError?.trim() || 'Directory could not be read.',
+        },
+      );
+      if (source.lastOffboardSkippedReason?.trim()) {
+        facts.push({
+          label: 'Offboarding note',
+          value: source.lastOffboardSkippedReason.trim(),
+        });
+      }
+    } else {
+      facts.push(
         {
           label: 'Last check',
           value: source.lastLiveTestAt
@@ -414,7 +490,13 @@ export async function getAccessItemDetail(
               : 'Not recorded',
         },
         { label: 'Details', value: item.detail },
-      ],
+      );
+    }
+    return {
+      item,
+      headline: item.title,
+      quote: null,
+      facts,
       daily: [],
       dailyTitle: null,
       breakdown: [],

@@ -12,7 +12,6 @@ import {
   formatBlockReason,
   getBillingMonthBounds,
   getDefaultModelPricing,
-  microUsdToUsd,
   pickCheapestEconomyModel,
   resolveEffectiveMemberAllowance,
   resolveModelAlias,
@@ -43,6 +42,12 @@ import {
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 import {
+  BoundedTtlLruCache,
+  roundIsoToUtcDayStart,
+  type BigQueryTelemetryService,
+  type UserDailyRollup,
+} from './bigqueryTelemetry.js';
+import {
   computeDailyActiveTopup,
   getDateKeyInTz,
   getMonthKey,
@@ -59,8 +64,110 @@ import {
 
 const RECENT_REQUESTS_LIMIT = 20;
 const RECENT_REQUESTS_FETCH_LIMIT = 40;
+const RECENT_REQUESTS_LOOKBACK_DAYS = 7;
+const PERSONAL_ROLLUP_LOOKBACK_DAYS = 30;
+const PERSONAL_DETAILS_CACHE_TTL_MS = 5 * 60 * 1000;
+const PERSONAL_DETAILS_CACHE_MAX_ENTRIES = 2_000;
 const TOP_MODELS_BROKER_LIMIT = 6;
 const TOP_TOOLS_BROKER_LIMIT = 8;
+
+interface CachedPersonalDetailPayload {
+  userRawTools: ToolUsageEvent[];
+  recentEvents: FinOpsEvent[];
+}
+
+interface PersonalDetailCacheBucket {
+  cache: BoundedTtlLruCache<{ expiresAtMs: number; value: CachedPersonalDetailPayload }>;
+  inflight: Map<string, Promise<CachedPersonalDetailPayload>>;
+}
+
+const personalDetailsCacheByBq = new WeakMap<BigQueryTelemetryService, PersonalDetailCacheBucket>();
+
+function getPersonalDetailCacheBucket(
+  bqTelemetry: BigQueryTelemetryService,
+): PersonalDetailCacheBucket {
+  let bucket = personalDetailsCacheByBq.get(bqTelemetry);
+  if (!bucket) {
+    bucket = {
+      cache: new BoundedTtlLruCache<{ expiresAtMs: number; value: CachedPersonalDetailPayload }>(
+        PERSONAL_DETAILS_CACHE_MAX_ENTRIES,
+      ),
+      inflight: new Map<string, Promise<CachedPersonalDetailPayload>>(),
+    };
+    personalDetailsCacheByBq.set(bqTelemetry, bucket);
+  }
+  return bucket;
+}
+
+interface SharedRollupScopeTotals {
+  dailyByUser: Map<string, number>;
+  monthlyByUser: Map<string, number>;
+  monthlyByTeam: Map<string, number>;
+  monthlyByBu: Map<string, number>;
+  monthlyByOrg: Map<string, number>;
+}
+
+const sharedRollupScopeIndex = new WeakMap<
+  Map<string, UserDailyRollup>,
+  Map<string, SharedRollupScopeTotals>
+>();
+
+function getSharedRollupScopeTotals(
+  rollup: Map<string, UserDailyRollup>,
+  monthStartDate: string,
+  todayKey: string,
+): SharedRollupScopeTotals {
+  let byWindow = sharedRollupScopeIndex.get(rollup);
+  if (!byWindow) {
+    byWindow = new Map();
+    sharedRollupScopeIndex.set(rollup, byWindow);
+  }
+  const windowKey = `${monthStartDate}|${todayKey}`;
+  const existing = byWindow.get(windowKey);
+  if (existing) return existing;
+
+  const totals: SharedRollupScopeTotals = {
+    dailyByUser: new Map(),
+    monthlyByUser: new Map(),
+    monthlyByTeam: new Map(),
+    monthlyByBu: new Map(),
+    monthlyByOrg: new Map(),
+  };
+  for (const userEntry of rollup.values()) {
+    for (const b of userEntry.buckets) {
+      const usd = Number.isFinite(b.estimatedUsd) ? b.estimatedUsd : 0;
+      if (usd === 0) continue;
+      if (b.usageDate === todayKey && b.userId) {
+        totals.dailyByUser.set(b.userId, (totals.dailyByUser.get(b.userId) ?? 0) + usd);
+      }
+      if (b.usageDate >= monthStartDate && b.usageDate <= todayKey) {
+        if (b.userId) {
+          totals.monthlyByUser.set(b.userId, (totals.monthlyByUser.get(b.userId) ?? 0) + usd);
+        }
+        if (b.teamId) {
+          totals.monthlyByTeam.set(b.teamId, (totals.monthlyByTeam.get(b.teamId) ?? 0) + usd);
+        }
+        if (b.buId) {
+          totals.monthlyByBu.set(b.buId, (totals.monthlyByBu.get(b.buId) ?? 0) + usd);
+        }
+        if (b.orgId) {
+          totals.monthlyByOrg.set(b.orgId, (totals.monthlyByOrg.get(b.orgId) ?? 0) + usd);
+        }
+      }
+    }
+  }
+  byWindow.set(windowKey, totals);
+  return totals;
+}
+
+/**
+ * Returns `YYYY-MM-DDT00:00:00.000Z` for `daysAgo` UTC days before `now`.
+ */
+export function getUtcDayStartDaysAgoIso(now: Date = new Date(), daysAgo = 0): string {
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - daysAgo, 0, 0, 0, 0),
+  ).toISOString();
+}
 
 export function isSyntheticProbeModel(model?: string | null): boolean {
   return Boolean(model && model.trim().toLowerCase().startsWith('__agy_probe_'));
@@ -630,31 +737,63 @@ export function mapPersonalRecentRequests(
     .map((ev) => mapRecentRequest(ev, catalogById));
 }
 
+export interface PersonalRecentRequestsOptions {
+  orgId?: string;
+  buId?: string;
+  teamId?: string;
+  sinceIso?: string;
+  now?: Date;
+}
+
 /**
  * Fetches and normalizes the last N real personal inference requests for a single user
  * (excluding synthetic `__agy_probe_*` probes), shared by `/api/v1/broker/me/usage` and `/api/v1/portal/me`.
+ * Always bounds the scan to a UTC day-rounded 7-day lookback and attaches org/BU/team clustering keys
+ * when available so BigQuery skips unrelated partitions and blocks.
  */
 export async function fetchPersonalRecentRequests(
   services: AppServices,
   userId: string,
   limit = RECENT_REQUESTS_LIMIT,
   catalogById?: Map<string, ModelCatalogEntry>,
+  options?: PersonalRecentRequestsOptions,
 ): Promise<PersonalRecentRequestItem[]> {
   const fetchLimit = Math.max(RECENT_REQUESTS_FETCH_LIMIT, limit * 2);
+  const recentSinceIso = options?.sinceIso
+    ? roundIsoToUtcDayStart(options.sinceIso)
+    : getUtcDayStartDaysAgoIso(options?.now ?? new Date(), RECENT_REQUESTS_LOOKBACK_DAYS);
+  const useBq = services.bqTelemetry.isFinOpsEnabled;
+
+  let orgId = options?.orgId?.trim() || undefined;
+  let buId = options?.buId?.trim() || undefined;
+  let teamId = options?.teamId?.trim() || undefined;
+  if (useBq && !orgId && !buId && !teamId) {
+    const userRow = await services.repo.getUser(userId).catch(() => null);
+    if (userRow) {
+      orgId = userRow.orgId?.trim() || undefined;
+      buId = userRow.buId?.trim() || undefined;
+      teamId = userRow.teamId?.trim() || undefined;
+    }
+  }
+
+  const sqlFilter = {
+    ...(buId ? { buId } : {}),
+    ...(teamId ? { teamId } : {}),
+    userId,
+    sinceIso: recentSinceIso,
+    limit: fetchLimit,
+  };
+  const bqFilter = {
+    ...(orgId ? { orgId } : {}),
+    ...sqlFilter,
+  };
+
   const [recentEventsRes, resolvedCatalogById] = await Promise.all([
-    services.bqTelemetry.isFinOpsEnabled
+    useBq
       ? services.bqTelemetry
-          .listFinOpsEvents({ userId, limit: fetchLimit })
-          .catch(() =>
-            services.repo.listFinOpsEvents({
-              userId,
-              limit: fetchLimit,
-            }),
-          )
-      : services.repo.listFinOpsEvents({
-          userId,
-          limit: fetchLimit,
-        }),
+          .listFinOpsEvents(bqFilter)
+          .catch(() => services.repo.listFinOpsEvents(sqlFilter))
+      : services.repo.listFinOpsEvents(sqlFilter),
     catalogById
       ? Promise.resolve(catalogById)
       : services.repo
@@ -845,6 +984,21 @@ export function computePersonalAllowanceMeta(params: {
   };
 }
 
+export interface BuildBrokerPersonalUsageOptions {
+  isRelay?: boolean;
+  now?: Date;
+  /**
+   * When `false`, skips all BigQuery queries (and SQL detail scans for buckets, tools, and recent
+   * requests) and returns the Redis-backed budget snapshot with empty detail arrays and
+   * `detailsLoaded: false`. Defaults to `true` for backwards compatibility.
+   */
+  includeDetails?: boolean;
+}
+
+export type BrokerPersonalUsageWithMetaResponse = BrokerPersonalUsageResponse & {
+  detailsLoaded: boolean;
+};
+
 /**
  * Builds the strict self-only `BrokerPersonalUsageResponse` for an authenticated DPoP device.
  * Strictly O(1) scoped to `user.userId` (zero full-org user scans or cross-user data leakage).
@@ -853,24 +1007,141 @@ export async function buildBrokerPersonalUsage(
   services: AppServices,
   user: User,
   currentDeviceId: string | null,
-  options?: { isRelay?: boolean; now?: Date },
-): Promise<BrokerPersonalUsageResponse> {
+  options?: BuildBrokerPersonalUsageOptions,
+): Promise<BrokerPersonalUsageWithMetaResponse> {
   const now = options?.now ?? new Date();
+  const includeDetails = options?.includeDetails ?? true;
   const opsSettings = await services.repo.getOpsSettings();
   const tz = normalizeTimeZone(opsSettings.defaultResetTimezone);
   const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
   const useBq = services.bqTelemetry.isFinOpsEnabled;
+  const useBqTools = services.bqTelemetry.isToolUsageEnabled;
 
   const {
     dayKey: todayKey,
     monthKey,
     monthStartIso,
-    dayStartIso,
   } = getPeriodKeys(now, tz, billingCycleStartDay);
   const { startDate: monthStartDate } = getBillingMonthBounds(monthKey, billingCycleStartDay);
   const burnDayKeys = getBurnDayKeys(todayKey);
   const fourteenDaysAgoIso = getExactLocalMidnightIsoInTz(burnDayKeys[0], tz);
   const sinceIso = [monthStartIso, fourteenDaysAgoIso].sort()[0];
+  const since30dDayIso = getUtcDayStartDaysAgoIso(now, PERSONAL_ROLLUP_LOOKBACK_DAYS);
+  const recentSince7dIso = getUtcDayStartDaysAgoIso(now, RECENT_REQUESTS_LOOKBACK_DAYS);
+
+  const bqUserScope = {
+    ...(user.orgId ? { orgId: user.orgId } : {}),
+    ...(user.buId ? { buId: user.buId } : {}),
+    ...(user.teamId ? { teamId: user.teamId } : {}),
+  };
+  const sqlUserScope = {
+    ...(user.buId ? { buId: user.buId } : {}),
+    ...(user.teamId ? { teamId: user.teamId } : {}),
+  };
+
+  const loadPersonalDetails = async (): Promise<CachedPersonalDetailPayload> => {
+    const fetchTools = () =>
+      useBqTools
+        ? services.bqTelemetry
+            .listToolUsageEventsForRange({
+              ...bqUserScope,
+              userId: user.userId,
+              sinceIso,
+              eventKind: 'tool_execution',
+              limit: 2000,
+            })
+            .catch(() =>
+              services.repo
+                .listToolUsageEvents({
+                  ...sqlUserScope,
+                  userId: user.userId,
+                  sinceIso,
+                  eventKind: 'tool_execution',
+                  limit: 2000,
+                })
+                .then((r) => r.events)
+                .catch(() => []),
+            )
+        : services.repo
+            .listToolUsageEvents({
+              ...sqlUserScope,
+              userId: user.userId,
+              sinceIso,
+              eventKind: 'tool_execution',
+              limit: 2000,
+            })
+            .then((r) => r.events)
+            .catch(() => []);
+
+    const fetchRecent = () =>
+      (useBq
+        ? services.bqTelemetry
+            .listFinOpsEvents({
+              ...bqUserScope,
+              userId: user.userId,
+              sinceIso: recentSince7dIso,
+              limit: RECENT_REQUESTS_FETCH_LIMIT,
+            })
+            .catch(() =>
+              services.repo.listFinOpsEvents({
+                ...sqlUserScope,
+                userId: user.userId,
+                sinceIso: recentSince7dIso,
+                limit: RECENT_REQUESTS_FETCH_LIMIT,
+              }),
+            )
+        : services.repo.listFinOpsEvents({
+            ...sqlUserScope,
+            userId: user.userId,
+            sinceIso: recentSince7dIso,
+            limit: RECENT_REQUESTS_FETCH_LIMIT,
+          })
+      ).then((r) => r.events);
+
+    const run = async (): Promise<CachedPersonalDetailPayload> => {
+      const [userRawTools, recentEvents] = await Promise.all([fetchTools(), fetchRecent()]);
+      return { userRawTools, recentEvents };
+    };
+
+    // Keep SQL-only mode immediately consistent; cache BigQuery-backed details per person for 5 min.
+    if (!useBq && !useBqTools) {
+      return run();
+    }
+    const bucket = getPersonalDetailCacheBucket(services.bqTelemetry);
+    const cacheKey = JSON.stringify({
+      userId: user.userId,
+      orgId: user.orgId || null,
+      buId: user.buId || null,
+      teamId: user.teamId || null,
+      sinceIso,
+      recentSince7dIso,
+      useBq,
+      useBqTools,
+      bqEpoch: services.bqTelemetry.cacheEpoch ?? 0,
+    });
+    const nowMs = now.getTime();
+    const cached = bucket.cache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAtMs) {
+      return cached.value;
+    }
+    const existing = bucket.inflight.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+    const job = run()
+      .then((value) => {
+        bucket.cache.set(cacheKey, {
+          expiresAtMs: nowMs + PERSONAL_DETAILS_CACHE_TTL_MS,
+          value,
+        });
+        return value;
+      })
+      .finally(() => {
+        bucket.inflight.delete(cacheKey);
+      });
+    bucket.inflight.set(cacheKey, job);
+    return job;
+  };
 
   const [
     userScopeSnaps,
@@ -883,10 +1154,8 @@ export async function buildBrokerPersonalUsage(
     orgPolicyRaw,
     models,
     activeDevices,
-    userBuckets,
-    userRawTools,
-    recentEventsRes,
-    bqScopeRollup,
+    sharedRollup,
+    personalDetails,
   ] = await Promise.all([
     services.budgetEngine.getUserScopeSnapshots(user, undefined, now),
     services.repo.getOrganization(user.orgId),
@@ -898,85 +1167,53 @@ export async function buildBrokerPersonalUsage(
     services.repo.getBudgetPolicy('org', user.orgId),
     services.repo.listModels(),
     services.repo.listActiveDevicesForUser(user.userId),
-    useBq
+    includeDetails && useBq
       ? services.bqTelemetry
-          .getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }, tz)
-          .catch(() =>
-            services.repo.getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }, tz),
-          )
-      : services.repo.getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }, tz),
-    services.bqTelemetry.isToolUsageEnabled
-      ? services.bqTelemetry
-          .listToolUsageEventsForRange({
-            userId: user.userId,
-            sinceIso,
-            eventKind: 'tool_execution',
-            limit: 2000,
+          .getSharedPersonalDailyUsageRollup({
+            monthStartIso,
+            since30dDayIso,
+            timeZone: tz,
           })
-          .catch(() =>
-            services.repo
-              .listToolUsageEvents({
-                userId: user.userId,
-                sinceIso,
-                eventKind: 'tool_execution',
-                limit: 2000,
-              })
-              .then((r) => r.events)
-              .catch(() => []),
-          )
-      : services.repo
-          .listToolUsageEvents({
-            userId: user.userId,
-            sinceIso,
-            eventKind: 'tool_execution',
-            limit: 2000,
-          })
-          .then((r) => r.events)
-          .catch(() => []),
-    useBq
-      ? services.bqTelemetry
-          .listFinOpsEvents({ userId: user.userId, limit: RECENT_REQUESTS_FETCH_LIMIT })
-          .catch(() =>
-            services.repo.listFinOpsEvents({
-              userId: user.userId,
-              limit: RECENT_REQUESTS_FETCH_LIMIT,
-            }),
-          )
-      : services.repo.listFinOpsEvents({
-          userId: user.userId,
-          limit: RECENT_REQUESTS_FETCH_LIMIT,
-        }),
-    useBq
-      ? services.bqTelemetry
-          .getScopeSpendSummary({ monthStartIso, dayStartIso })
           .catch(() => null)
       : Promise.resolve(null),
+    includeDetails
+      ? loadPersonalDetails()
+      : Promise.resolve<CachedPersonalDetailPayload>({ userRawTools: [], recentEvents: [] }),
   ]);
 
+  const userBuckets: UsageAnalyticsBucketRow[] = !includeDetails
+    ? []
+    : sharedRollup !== null
+      ? (sharedRollup.get(user.userId)?.buckets ?? [])
+      : await services.repo
+          .getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }, tz)
+          .catch(() => []);
+
   const catalogById = new Map(models.map((m) => [resolveModelAlias(m.modelId), m]));
-  const aggregated = aggregatePersonalUsageBuckets({
-    buckets: userBuckets,
-    catalogById,
-    todayKey,
-    monthStartDate,
-    burnDayKeys,
-  });
+  const aggregated = includeDetails
+    ? aggregatePersonalUsageBuckets({
+        buckets: userBuckets,
+        catalogById,
+        todayKey,
+        monthStartDate,
+        burnDayKeys,
+      })
+    : null;
 
-  const personalToolStats = computePersonalToolStats(userRawTools);
-  const topTools: BrokerTopToolItem[] = personalToolStats
-    .slice(0, TOP_TOOLS_BROKER_LIMIT)
-    .map((t) => ({
-      toolName: t.toolName,
-      category: t.category,
-      invocations: t.invocations,
-      errorCount: t.errorCount,
-    }));
+  const topTools: BrokerTopToolItem[] = includeDetails
+    ? computePersonalToolStats(personalDetails.userRawTools)
+        .slice(0, TOP_TOOLS_BROKER_LIMIT)
+        .map((t) => ({
+          toolName: t.toolName,
+          category: t.category,
+          invocations: t.invocations,
+          errorCount: t.errorCount,
+        }))
+    : [];
 
-  const recentRequests: BrokerRecentRequestItem[] = mapPersonalRecentRequests(
-    recentEventsRes.events,
-    RECENT_REQUESTS_LIMIT,
-    catalogById,
-  );
+  const recentRequests: BrokerRecentRequestItem[] = includeDetails
+    ? mapPersonalRecentRequests(personalDetails.recentEvents, RECENT_REQUESTS_LIMIT, catalogById)
+    : [];
 
   const userPolicy = userPolicyRaw ?? makeFallbackPolicy('user', user.userId);
   const teamPolicy = teamPolicyRaw ?? makeFallbackPolicy('team', user.teamId);
@@ -989,29 +1226,26 @@ export async function buildBrokerPersonalUsage(
   const buMonthlySnap = userScopeSnaps.find((s) => s.scope === 'bu_monthly');
   const orgMonthlySnap = userScopeSnaps.find((s) => s.scope === 'org_monthly');
 
-  const bqUserDailyUsd = microUsdToUsd(bqScopeRollup?.dailyByUser.get(user.userId) ?? 0);
-  const bqUserMonthlyUsd = microUsdToUsd(
-    bqScopeRollup?.monthlyByUser.get(user.userId)?.spendMicroUsd ?? 0,
-  );
-  const bqTeamMonthlyUsd = microUsdToUsd(
-    bqScopeRollup?.monthlyByTeam.get(user.teamId)?.spendMicroUsd ?? 0,
-  );
-  const bqBuMonthlyUsd = microUsdToUsd(
-    bqScopeRollup?.monthlyByBu.get(user.buId)?.spendMicroUsd ?? 0,
-  );
-  const bqOrgMonthlyUsd = microUsdToUsd(
-    bqScopeRollup?.monthlyByOrg.get(user.orgId)?.spendMicroUsd ?? 0,
-  );
+  const sharedScopeTotals =
+    includeDetails && sharedRollup !== null
+      ? getSharedRollupScopeTotals(sharedRollup, monthStartDate, todayKey)
+      : null;
+
+  const bqUserDailyUsd = sharedScopeTotals?.dailyByUser.get(user.userId) ?? 0;
+  const bqUserMonthlyUsd = sharedScopeTotals?.monthlyByUser.get(user.userId) ?? 0;
+  const bqTeamMonthlyUsd = sharedScopeTotals?.monthlyByTeam.get(user.teamId) ?? 0;
+  const bqBuMonthlyUsd = sharedScopeTotals?.monthlyByBu.get(user.buId) ?? 0;
+  const bqOrgMonthlyUsd = sharedScopeTotals?.monthlyByOrg.get(user.orgId) ?? 0;
 
   const dailySpendUsd = Math.max(
     userDailySnap?.spendAfterUsd ?? 0,
     bqUserDailyUsd,
-    useBq ? aggregated.windows.today.spendUsd : 0,
+    includeDetails && useBq && aggregated ? aggregated.windows.today.spendUsd : 0,
   );
   const monthlySpendUsd = Math.max(
     userMonthlySnap?.spendAfterUsd ?? 0,
     bqUserMonthlyUsd,
-    useBq ? aggregated.windows.month.spendUsd : 0,
+    includeDetails && useBq && aggregated ? aggregated.windows.month.spendUsd : 0,
   );
   const teamMonthlySpendUsd = Math.max(teamMonthlySnap?.spendAfterUsd ?? 0, bqTeamMonthlyUsd);
   const buMonthlySpendUsd = Math.max(buMonthlySnap?.spendAfterUsd ?? 0, bqBuMonthlyUsd);
@@ -1138,6 +1372,20 @@ export async function buildBrokerPersonalUsage(
   const portalUrl = endpoints.controlPlaneHost;
   const topUpUrl = portalUrl ? `${portalUrl}/?mode=portal&action=topup` : '/?mode=portal&action=topup';
 
+  const windows = aggregated
+    ? aggregated.windows
+    : {
+        today: {
+          ...finalizeWindow(createWindowAccumulator()),
+          spendUsd: Number(dailySpendUsd.toFixed(6)),
+        },
+        month: {
+          ...finalizeWindow(createWindowAccumulator()),
+          spendUsd: Number(monthlySpendUsd.toFixed(6)),
+        },
+        rolling14d: finalizeWindow(createWindowAccumulator()),
+      };
+
   return {
     user: {
       userId: user.userId,
@@ -1159,14 +1407,15 @@ export async function buildBrokerPersonalUsage(
       teamMonthly: teamMonthlyScope,
       buMonthly: buMonthlyScope,
     },
-    windows: aggregated.windows,
-    dailyBurn14d: aggregated.dailyBurn14d,
-    topModels: aggregated.topModels,
+    windows,
+    dailyBurn14d: aggregated ? aggregated.dailyBurn14d : [],
+    topModels: aggregated ? aggregated.topModels : [],
     topTools,
     recentRequests,
     devices,
     sharedPoolNotice,
     allowanceMeta,
+    detailsLoaded: includeDetails,
     links: {
       portalUrl,
       topUpUrl,

@@ -265,6 +265,7 @@ export async function revokeTrialKeys(
   if (trialIds.length === 0) return;
   const keys = await services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'eval_runner' });
   const wanted = new Set(trialIds);
+  const revokedKeyIds: string[] = [];
   for (const key of keys) {
     const trialId = /^ops-eval-(.+)-[0-9a-f]{8}$/.exec(key.keyAlias)?.[1];
     if (!trialId || !wanted.has(trialId) || key.createdAt > issuedBefore) continue;
@@ -273,8 +274,19 @@ export async function revokeTrialKeys(
         .deleteKey(key.litellmKeyHash)
         .catch(() => services.litellmClient.deleteKey(key.litellmKeyHash));
       await services.repo.revokeIssuedKey(key.keyId, reason);
+      revokedKeyIds.push(key.keyId);
     } catch {
       console.error(`[evals] Could not revoke the key for attempt ${trialId}. It expires at ${key.expiresAt}.`);
+    }
+  }
+  if (revokedKeyIds.length > 0) {
+    try {
+      await services.repo.deleteIssuedKeysByIds(revokedKeyIds);
+    } catch (err) {
+      console.warn(
+        `[evals] Could not delete ${revokedKeyIds.length} revoked evaluation key row(s); hourly cleanup will retry:`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
 }

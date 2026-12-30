@@ -469,7 +469,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.2.3',
+            '1.2.4',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -702,8 +702,8 @@ describe('loopbackProxy end-to-end', () => {
       assert.equal(otelResp.statusCode, 200);
       assert.equal(otelResp.json.accepted, true);
 
-      // 7. Single-flight refresh lock under 5 concurrent requests after expiry
-      fakeNowMs += 850 * 1000; // Within the 120s pre-expiry lead window (900 - 850 = 50s remaining)
+      // 7. Single-flight refresh lock under 5 concurrent requests after expiry (within 5s safety margin)
+      fakeNowMs += 896 * 1000; // Within the 5s expiry safety margin (900 - 896 = 4s remaining)
       const beforeRefreshCount = refreshCallCount;
       const concurrentResults = await Promise.all(
         Array.from({ length: 5 }, (_, idx) =>
@@ -819,7 +819,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.2.3');
+      assert.equal(result.version, '1.2.4');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -909,7 +909,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.2.3"'));
+      assert.ok(inspected.manifest.includes('Version="1.2.4"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -918,7 +918,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.2.3');
+      assert.equal(inspected.pkg.version, '1.2.4');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -10394,9 +10394,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.2.3, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.2.4, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.2.3');
+    assert.equal(pkg.version, '1.2.4');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -11012,7 +11012,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.2.4',
+            version: '1.2.5',
           }),
           'utf8',
         ),
@@ -11040,7 +11040,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.2.4',
+              extensionVersion: '1.2.5',
               extensionBuildHash: 'build_123_verified',
               minClientVersion: '1.2.2',
               vsixSha256,
@@ -11061,13 +11061,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.2.4',
+          'X-AGY-Min-Client-Version': '1.2.5',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.2.4 required',
-            minClientVersion: '1.2.4',
+            error: 'Upgrade to v1.2.5 required',
+            minClientVersion: '1.2.5',
           }),
         );
         return;
@@ -11117,7 +11117,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.2.4');
+      assert.equal(updater.getState().installedVersion, '1.2.5');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -11125,7 +11125,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.2.4');
+      assert.equal(installedNotifications[0].version, '1.2.5');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -11258,7 +11258,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.4'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.5'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
@@ -11271,7 +11271,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('Antigravity Connect v1.2.4 installed. Reload window to activate.') &&
+              t.msg.includes('Antigravity Connect v1.2.5 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -11283,9 +11283,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.2.4',
+          extensionVersion: '1.2.5',
           extensionBuildHash: 'build_123_verified',
-          minClientVersion: '1.2.4',
+          minClientVersion: '1.2.5',
           vsixSha256,
           artifacts: [
             {
@@ -11336,7 +11336,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.4');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.5');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
@@ -12701,6 +12701,760 @@ describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & h
     assert.ok(html.includes('Model not allowed'));
     assert.ok(html.includes('RATE_LIMIT_CONCURRENCY'));
     assert.equal(html.includes('0 · 0% cache · $0.00'), false, 'Blocked rows must show real reason instead of bare zero-token metadata');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 19. Release 1 (v1.2.4): Usage polling throttle, 429 device poll retry, and
+//     non-blocking background token renewal
+// ---------------------------------------------------------------------------
+describe('v1.2.4 Release 1 scale-safety fixes (#3, #8, #20)', () => {
+  it('#3: updates spend snapshot and status bar from X-AGY-User-* headers with zero post-call /me/usage refresh, and throttles background (5m) vs visible panel ?details=1 (60s)', async () => {
+    assert.equal(usageTracker.DEBOUNCE_REFRESH_MS, undefined);
+    assert.equal(usageTracker.BACKGROUND_POLL_MS, 300_000);
+    assert.equal(usageTracker.DETAILS_REFRESH_THROTTLE_MS, 60_000);
+
+    const kp = dpopCrypto.generateDeviceKeypair();
+    let fakeNowMs = Date.parse('2026-12-30T05:00:00.000Z');
+    const tok = makeStubBrokerAccessToken(Math.floor(fakeNowMs / 1000) + 900, 'r1-usage');
+    const fetchedUrls = [];
+    let returnSummaryOnly = false;
+
+    const tracker = usageTracker.createUsageTracker({
+      getAccessToken: async () => tok,
+      getAuthContext: () => ({
+        brokerUrl: 'https://broker.example.com/api/v1/broker',
+        privateJwk: kp.privateJwk,
+        publicJwk: kp.publicJwk,
+      }),
+      nowFn: () => fakeNowMs,
+      // Even if a caller passes legacy debounceMs, no post-call refresh may fire.
+      debounceMs: 5,
+      fetchJson: async (url, headers) => {
+        fetchedUrls.push(url);
+        dpopCrypto.verifyDpopProofForTest(headers.DPoP, {
+          expectedMethod: 'GET',
+          expectedUrl: 'https://broker.example.com/api/v1/broker/me/usage',
+          expectedThumbprint: kp.jwkThumbprint,
+          expectedAccessToken: tok,
+          nowSec: Math.floor(fakeNowMs / 1000),
+        });
+        const sample = makeSampleCloudUsage();
+        sample.syncedAt = new Date(fakeNowMs).toISOString();
+        if (returnSummaryOnly && !url.includes('details=1')) {
+          delete sample.recentRequests;
+          delete sample.topModels;
+          delete sample.topTools;
+          delete sample.dailyBurn14d;
+          delete sample.windows;
+        }
+        return { statusCode: 200, bodyText: '', json: sample };
+      },
+    });
+
+    const recordedDelays = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    try {
+      // 1. Hidden panel: initial background sync fetches /me/usage without ?details=1
+      await tracker.refreshCloud({ force: false });
+      assert.deepEqual(fetchedUrls, ['https://broker.example.com/api/v1/broker/me/usage']);
+      const initialSyncAt = tracker.getSnapshot().lastCloudSyncAt;
+
+      // 2. Model response with X-AGY-User-* headers updates localSession AND cloud.limits immediately
+      //    without altering lastCloudSyncAt and without scheduling any post-call /me/usage fetch.
+      fakeNowMs += 5_000;
+      const tap = tracker.createStreamTap({
+        requestedModel: 'gemini-4-neon',
+        startedAtMs: fakeNowMs,
+        statusCode: 200,
+        responseHeaders: {
+          'x-agy-served-model': 'gemini-4-neon',
+          'x-agy-budget-action': 'allowed',
+          'x-agy-user-spend-usd': '18.7500',
+          'x-agy-user-limit-usd': 'uncapped',
+          'x-agy-user-pct': '0.0',
+          'x-agy-user-daily-spend-usd': '6.2500',
+          'x-agy-user-daily-pct': '25.0',
+        },
+      });
+      tap.onEnd();
+
+      await new Promise((r) => origSetTimeout(r, 40));
+      assert.equal(fetchedUrls.length, 1, 'Model call must not trigger a post-call /me/usage fetch');
+
+      const afterCall = tracker.getSnapshot();
+      assert.equal(afterCall.lastCloudSyncAt, initialSyncAt);
+      assert.equal(afterCall.localSession.lastHeaderSpendUsd, 18.75);
+      assert.equal(afterCall.localSession.lastHeaderLimitUsd, null);
+      assert.equal(afterCall.localSession.lastHeaderDailySpendUsd, 6.25);
+      assert.equal(afterCall.localSession.lastHeaderDailyPct, 25);
+      assert.equal(afterCall.cloud.limits.daily.spendUsd, 6.25);
+      assert.equal(afterCall.cloud.limits.daily.utilizationPct, 25);
+      assert.equal(afterCall.cloud.limits.monthly.spendUsd, 18.75);
+      assert.equal(afterCall.cloud.limits.monthly.uncapped, true);
+      assert.equal(afterCall.cloud.limits.monthly.limitUsd, null);
+
+      // 3. Status bar reflects updated header spend immediately
+      const origLoad = Module._load;
+      Module._load = function patchedLoad(request, parent, isMain) {
+        if (request === 'vscode') {
+          return {
+            StatusBarAlignment: { Right: 2 },
+            workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
+            window: {},
+            commands: {},
+            env: {},
+            Uri: { parse: (s) => s },
+          };
+        }
+        return origLoad.call(this, request, parent, isMain);
+      };
+      try {
+        delete require.cache[require.resolve('../src/extension.js')];
+        const ext = require('../src/extension.js');
+        const pres = ext.formatStatusBarPresentation({
+          state: 'connected',
+          creds: { deviceId: 'dev-r1', userEmail: 'dev@example.com' },
+          port: 8787,
+          snapshot: afterCall,
+          format: 'detailed',
+          nowMs: fakeNowMs,
+        });
+        assert.ok(pres.text.includes('$6.25'), `Expected status bar to include $6.25, got: ${pres.text}`);
+        assert.ok(pres.text.includes('25%'), `Expected status bar to include 25%, got: ${pres.text}`);
+      } finally {
+        Module._load = origLoad;
+        delete require.cache[require.resolve('../src/extension.js')];
+      }
+
+      // 4. Hidden panel throttles non-forced /me/usage to once every 5 minutes
+      fakeNowMs += 294_000; // 299s since initial sync
+      await tracker.refreshCloud({ force: false });
+      assert.equal(fetchedUrls.length, 1);
+
+      fakeNowMs += 1_000; // 300s since initial sync
+      await tracker.refreshCloud({ force: false });
+      assert.equal(fetchedUrls.length, 2);
+      assert.equal(fetchedUrls[1], 'https://broker.example.com/api/v1/broker/me/usage');
+
+      // 5. Opening the panel for the first time fetches /me/usage?details=1 immediately
+      //    even only 5s after a summary-only sync, and throttles subsequent fetches to 60s.
+      fakeNowMs += 5_000;
+      tracker.setPanelVisible(true);
+      await tracker.refreshCloud({ force: false });
+      assert.equal(fetchedUrls.length, 3);
+      assert.equal(fetchedUrls[2], 'https://broker.example.com/api/v1/broker/me/usage?details=1');
+
+      fakeNowMs += 59_000;
+      await tracker.refreshCloud({ force: false });
+      assert.equal(fetchedUrls.length, 3, 'Details fetch must be throttled within 60s');
+
+      fakeNowMs += 1_000;
+      await tracker.refreshCloud({ force: false });
+      assert.equal(fetchedUrls.length, 4);
+      assert.equal(fetchedUrls[3], 'https://broker.example.com/api/v1/broker/me/usage?details=1');
+
+      // 6. Manual refresh (force: true) bypasses the 60s throttle
+      fakeNowMs += 2_000;
+      await tracker.refreshCloud({ force: true, details: true });
+      assert.equal(fetchedUrls.length, 5);
+      assert.equal(fetchedUrls[4], 'https://broker.example.com/api/v1/broker/me/usage?details=1');
+
+      // 7. Subsequent summary-only response omits detail arrays without wiping cached details
+      returnSummaryOnly = true;
+      tracker.setPanelVisible(false);
+      fakeNowMs += 300_000;
+      const beforeSummary = tracker.getSnapshot();
+      assert.ok(Array.isArray(beforeSummary.cloud.topModels));
+      await tracker.refreshCloud({ force: false });
+      assert.equal(fetchedUrls.length, 6);
+      assert.equal(fetchedUrls[5], 'https://broker.example.com/api/v1/broker/me/usage');
+      const afterSummary = tracker.getSnapshot();
+      assert.deepEqual(afterSummary.cloud.topModels, beforeSummary.cloud.topModels);
+
+      // 8. Polling timer enforces 5m floor when hidden and 60s floor when visible, even with 15s override
+      globalThis.setTimeout = (fn, delay) => {
+        recordedDelays.push(delay);
+        return { fn, delay, unref() {} };
+      };
+      globalThis.clearTimeout = () => {};
+      tracker.setPanelVisible(false);
+      tracker.setOverrideIntervalMs(15_000);
+      tracker.startPolling({ initialDelayMs: 600_000 });
+      tracker.setOverrideIntervalMs(15_000);
+      assert.equal(recordedDelays[recordedDelays.length - 1], 300_000);
+      tracker.setPanelVisible(true);
+      assert.equal(recordedDelays[recordedDelays.length - 1], 60_000);
+      tracker.stopPolling();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      tracker.stop();
+    }
+
+    // 9. UsageViewProvider tracks visibility across sidebar view and editor tab panel
+    const viewActions = [];
+    let fireViewVis = null;
+    let firePanelState = null;
+    let fireViewDispose = null;
+    let firePanelDispose = null;
+    const provider = usageWebview.createUsageViewProvider({
+      getUsageSnapshot: () => ({ ok: true, source: 'local_only', cloud: null, localSession: {} }),
+      getUiState: () => ({ connected: true }),
+      onAction: (msg) => viewActions.push(msg),
+    });
+    assert.equal(provider.isVisible(), false);
+
+    const view = {
+      visible: true,
+      webview: { options: null, html: '', onDidReceiveMessage: () => {} },
+      onDidChangeVisibility: (cb) => {
+        fireViewVis = cb;
+      },
+      onDidDispose: (cb) => {
+        fireViewDispose = cb;
+      },
+    };
+    provider.resolveWebviewView(view);
+    assert.equal(provider.isVisible(), true);
+
+    const panel = {
+      visible: true,
+      webview: { options: null, html: '', onDidReceiveMessage: () => {} },
+      onDidChangeViewState: (cb) => {
+        firePanelState = cb;
+      },
+      onDidDispose: (cb) => {
+        firePanelDispose = cb;
+      },
+      dispose() {},
+    };
+    provider.setActivePanel(panel);
+    view.visible = false;
+    fireViewVis();
+    assert.equal(provider.isVisible(), true, 'Must remain visible while editor panel is visible');
+
+    panel.visible = false;
+    firePanelState();
+    assert.equal(provider.isVisible(), false);
+
+    panel.visible = true;
+    firePanelState();
+    assert.equal(provider.isVisible(), true);
+
+    firePanelDispose();
+    fireViewDispose();
+    assert.equal(provider.isVisible(), false);
+
+    const visEvents = viewActions.filter((a) => a.type === 'visibilityChanged').map((a) => a.visible);
+    assert.deepEqual(visEvents, [true, false, true, false]);
+    provider.dispose();
+  });
+
+  it('#8: waits for clamped Retry-After on HTTP 429 during device sign-in polling and respects expiry and cancellation', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-r1-429-'));
+    const freePort = await allocateFreeLocalPort();
+    const secretMap = new Map();
+    const globalStateMap = new Map();
+    const envCollectionMap = new Map();
+    const statusBar = {
+      text: '',
+      tooltip: '',
+      command: '',
+      backgroundColor: undefined,
+      show() {},
+      dispose() {},
+    };
+    const errorToasts = [];
+
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(v) {
+          this.value = v;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return freePort;
+            if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+            if (key === 'autoRestartAntigravity') return false;
+            return def;
+          },
+        }),
+      },
+      window: {
+        createStatusBarItem: () => statusBar,
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: () => ({ dispose() {} }),
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => undefined,
+        showErrorMessage: async (msg) => {
+          errorToasts.push(msg);
+          return undefined;
+        },
+        showQuickPick: async () => undefined,
+        showInputBox: async () => undefined,
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        executeCommand: async () => undefined,
+      },
+      env: {
+        uriScheme: 'antigravity',
+        openExternal: async () => true,
+        clipboard: { writeText: async () => {} },
+      },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    let realServer = null;
+    try {
+      delete require.cache[require.resolve('../src/extension.js')];
+      const ext = require('../src/extension.js');
+
+      // 1. Direct helper checks (default 5s, clamp [2, 30]s, case-insensitive, HTTP-date)
+      const baseNow = Date.parse('2026-12-30T05:00:00.000Z');
+      assert.equal(ext.resolveDevicePollRetryAfterMs({ statusCode: 429 }, baseNow), 5000);
+      assert.equal(
+        ext.resolveDevicePollRetryAfterMs({ statusCode: 429, headers: { 'Retry-After': 'invalid' } }, baseNow),
+        5000,
+      );
+      assert.equal(
+        ext.resolveDevicePollRetryAfterMs({ statusCode: 429, headers: { 'retry-after': '0' } }, baseNow),
+        2000,
+      );
+      assert.equal(
+        ext.resolveDevicePollRetryAfterMs({ statusCode: 429, headers: { 'retry-after': '1' } }, baseNow),
+        2000,
+      );
+      assert.equal(
+        ext.resolveDevicePollRetryAfterMs({ statusCode: 429, headers: { 'Retry-After': ['7'] } }, baseNow),
+        7000,
+      );
+      assert.equal(
+        ext.resolveDevicePollRetryAfterMs({ statusCode: 429, headers: { 'Retry-After': '120' } }, baseNow),
+        30000,
+      );
+      assert.equal(
+        ext.resolveDevicePollRetryAfterMs(
+          { statusCode: 429, headers: { 'retry-after': new Date(baseNow + 12_000).toUTCString() } },
+          baseNow,
+        ),
+        12000,
+      );
+
+      // Stub broker server for /token after completion
+      let realPollCount = 0;
+      let saw429Resolve = null;
+      const saw429Promise = new Promise((r) => {
+        saw429Resolve = r;
+      });
+      realServer = http.createServer((req, res) => {
+        const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+        req.resume();
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/device/start') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              enrollmentId: 'enr-real-429',
+              userCode: 'ABCD-1234',
+              verificationUrl: `http://127.0.0.1:${realPort}/?mode=approve-device&enrollmentId=enr-real-429`,
+              expiresAt: new Date(Date.now() + 120_000).toISOString(),
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/api/v1/broker/device/poll') {
+          realPollCount += 1;
+          res.writeHead(429, {
+            'Content-Type': 'application/json',
+            'Retry-After': '30',
+          });
+          res.end(JSON.stringify({ error: 'Too many requests', code: 'RATE_LIMITED' }));
+          if (saw429Resolve) {
+            const fn = saw429Resolve;
+            saw429Resolve = null;
+            fn();
+          }
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'r1'),
+              expiresIn: 900,
+              refreshToken: 'rt_r1_429_rot',
+              gatewayUrl: `http://127.0.0.1:${realPort}`,
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      await new Promise((resolve) => realServer.listen(0, '127.0.0.1', resolve));
+      const realPort = realServer.address().port;
+      const brokerUrl = `http://127.0.0.1:${realPort}/api/v1/broker`;
+
+      const mockContext = {
+        subscriptions: [],
+        secrets: {
+          get: async (k) => secretMap.get(k),
+          store: async (k, v) => secretMap.set(k, v),
+          delete: async (k) => secretMap.delete(k),
+        },
+        globalState: {
+          get: (k) => globalStateMap.get(k),
+          update: async (k, v) => globalStateMap.set(k, v),
+        },
+        environmentVariableCollection: {
+          replace: (k, v) => envCollectionMap.set(k, v),
+          delete: (k) => envCollectionMap.delete(k),
+        },
+      };
+      await ext.activate(mockContext, { homeDir });
+
+      // 2. Six consecutive 429s (> 5 error threshold) wait the clamped durations and succeed
+      let fakeNow = Date.parse('2026-12-30T05:00:00.000Z');
+      const retryHeaders = [undefined, '1', '7', '120', '0', '9'];
+      const sleeps = [];
+      let pollIdx = 0;
+      const ok = await ext.handleSignInFromExtension(mockContext, {
+        homeDir,
+        brokerUrl,
+        allowInsecureLocalhost: true,
+        pollIntervalMs: 2500,
+        maxWaitMs: 180_000,
+        nowFn: () => fakeNow,
+        sleepFn: async (ms) => {
+          sleeps.push(ms);
+          fakeNow += ms;
+        },
+        postJson: async (url) => {
+          if (url.endsWith('/device/start')) {
+            return {
+              statusCode: 200,
+              headers: {},
+              json: {
+                enrollmentId: 'enr-429-ok',
+                userCode: 'WXYZ-5678',
+                verificationUrl: `http://127.0.0.1:${realPort}/?mode=approve-device&enrollmentId=enr-429-ok`,
+                expiresAt: new Date(fakeNow + 180_000).toISOString(),
+              },
+            };
+          }
+          return {
+            statusCode: 200,
+            headers: {},
+            json: {
+              deviceId: 'dev-429-ok',
+              refreshToken: 'rt_429_ok',
+              gatewayUrl: `http://127.0.0.1:${realPort}`,
+              userEmail: 'dev@example.com',
+              accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900, 'ok'),
+              expiresIn: 900,
+            },
+          };
+        },
+        getJson: async () => {
+          if (pollIdx < retryHeaders.length) {
+            const h = retryHeaders[pollIdx];
+            pollIdx += 1;
+            return {
+              statusCode: 429,
+              headers: h !== undefined ? { 'Retry-After': h } : {},
+              json: { error: 'Too many requests', code: 'RATE_LIMITED' },
+            };
+          }
+          return {
+            statusCode: 200,
+            headers: {},
+            json: { status: 'approved', exchangeCode: 'exch-429-ok' },
+          };
+        },
+      });
+      assert.equal(ok, true);
+      assert.deepEqual(sleeps, [5000, 2000, 7000, 30000, 2000, 9000]);
+
+      // 3. Respects overall device-code expiry when Retry-After exceeds remaining window
+      errorToasts.length = 0;
+      const expirySleeps = [];
+      let expNow = Date.parse('2026-12-30T06:00:00.000Z');
+      const expiredOk = await ext.handleSignInFromExtension(mockContext, {
+        homeDir,
+        brokerUrl,
+        allowInsecureLocalhost: true,
+        maxWaitMs: 4_000,
+        nowFn: () => expNow,
+        sleepFn: async (ms) => {
+          expirySleeps.push(ms);
+          expNow += ms;
+        },
+        postJson: async () => ({
+          statusCode: 200,
+          headers: {},
+          json: {
+            enrollmentId: 'enr-429-exp',
+            userCode: 'EXP1-2222',
+            verificationUrl: `http://127.0.0.1:${realPort}/?mode=approve-device&enrollmentId=enr-429-exp`,
+            expiresAt: new Date(expNow + 4_000).toISOString(),
+          },
+        }),
+        getJson: async () => ({
+          statusCode: 429,
+          headers: { 'Retry-After': '30' },
+          json: { error: 'Too many requests' },
+        }),
+      });
+      assert.equal(expiredOk, false);
+      assert.deepEqual(expirySleeps, [4000]);
+      assert.ok(errorToasts.some((m) => m.includes('Timed out waiting for browser approval')));
+
+      // 4. Real HTTP 429 with Retry-After: 30 uses getJsonBuiltin headers and cancels cleanly
+      errorToasts.length = 0;
+      const cancelStart = Date.now();
+      let pendingHandle = null;
+      const cancelPromise = ext.handleSignInFromExtension(mockContext, {
+        homeDir,
+        brokerUrl,
+        allowInsecureLocalhost: true,
+        pollIntervalMs: 10,
+        onPendingStarted: (p) => {
+          pendingHandle = p;
+        },
+      });
+      await saw429Promise;
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(realPollCount, 1, 'Must wait on Retry-After: 30 instead of immediately re-polling');
+      pendingHandle.cancel();
+      const cancelledOk = await cancelPromise;
+      assert.equal(cancelledOk, false);
+      assert.equal(errorToasts.length, 0, '429 + cancel must not show an error toast');
+      assert.ok(Date.now() - cancelStart < 2000, 'Cancel must interrupt the 429 wait promptly');
+
+      await ext.deactivate();
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      if (realServer) {
+        await new Promise((resolve) => {
+          realServer.close(resolve);
+          if (typeof realServer.closeAllConnections === 'function') {
+            realServer.closeAllConnections();
+          }
+        });
+      }
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('#20: returns still-valid access token immediately inside refresh window with deduplicated background renewal, swallows transient 503, and blocks within 5s of expiry', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const localSecret = dpopCrypto.generateLocalSecret(24);
+    let fakeNowMs = Date.parse('2026-12-30T05:00:00.000Z');
+    const expMs = fakeNowMs + 900_000; // minute 15
+    const initialToken = makeStubBrokerAccessToken(Math.floor(expMs / 1000), 'init');
+    const refreshedToken = makeStubBrokerAccessToken(Math.floor((expMs + 900_000) / 1000), 'fresh');
+
+    let tokenHits = 0;
+    let tokenMode = '503'; // '503' | 'hang' | 'ok'
+    let releaseHungToken = null;
+    let hungTokenStartedResolve = null;
+    let hungTokenStarted = null;
+    const seenGatewayAuth = [];
+    const warnings = [];
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+
+    const stubServer = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      req.resume();
+      req.on('end', () => {
+        if (req.method === 'POST' && reqUrl.pathname === '/api/v1/broker/token') {
+          tokenHits += 1;
+          if (tokenMode === '503') {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Control plane restarting' }));
+            return;
+          }
+          if (tokenMode === 'hang') {
+            releaseHungToken = (status = 200) => {
+              releaseHungToken = null;
+              if (res.writableEnded || res.destroyed) return;
+              if (status === 200) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    accessToken: refreshedToken,
+                    expiresIn: 900,
+                    refreshToken: 'rt_r1_20_rot',
+                    gatewayUrl: `http://127.0.0.1:${stubPort}`,
+                  }),
+                );
+              } else {
+                res.writeHead(status, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Temporary failure' }));
+              }
+            };
+            if (hungTokenStartedResolve) {
+              const fn = hungTokenStartedResolve;
+              hungTokenStartedResolve = null;
+              fn();
+            }
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              accessToken: refreshedToken,
+              expiresIn: 900,
+              refreshToken: 'rt_r1_20_rot2',
+              gatewayUrl: `http://127.0.0.1:${stubPort}`,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/v1beta/models/gemini-4-neon:generateContent') {
+          seenGatewayAuth.push(req.headers.authorization);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ candidates: [] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise((resolve) => stubServer.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubServer.address().port;
+
+    const proxy = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret,
+      deviceId: 'dev-r1-20',
+      privateJwk: kp.privateJwk,
+      publicJwk: kp.publicJwk,
+      brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+      gatewayUrl: `http://127.0.0.1:${stubPort}`,
+      refreshToken: 'rt_r1_20_init',
+      accessToken: initialToken,
+      accessTokenExpiresAt: expMs,
+      nowFn: () => fakeNowMs,
+      logger: { warn: (m) => warnings.push(m) },
+    });
+
+    const { port: proxyPort } = await proxy.start();
+    try {
+      // 1. At 115s left (inside 2m window) with /token returning 503: model call succeeds with 200
+      fakeNowMs = expMs - 115_000;
+      tokenMode = '503';
+      const call1 = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-neon:generateContent',
+        headers: { 'X-AGY-Local-Secret': localSecret, 'Content-Type': 'application/json' },
+        body: { contents: [] },
+      });
+      assert.equal(call1.statusCode, 200, 'Model call must succeed while token is still valid');
+      assert.equal(seenGatewayAuth[0], `Bearer ${initialToken}`);
+      // Wait for background 503 renewal to finish and verify no unhandledRejection
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(tokenHits, 1);
+      assert.equal(unhandled.length, 0);
+      assert.equal(warnings.length, 1);
+
+      // 2. At 60s left with a hanging /token endpoint: 5 concurrent calls return immediately
+      //    with the existing token and launch only ONE deduplicated background renewal.
+      fakeNowMs = expMs - 60_000;
+      tokenMode = 'hang';
+      hungTokenStarted = new Promise((r) => {
+        hungTokenStartedResolve = r;
+      });
+      const t0 = Date.now();
+      const burst = await Promise.all([
+        proxy.getValidAccessToken(),
+        proxy.getValidAccessToken(),
+        proxy.getValidAccessToken(),
+        proxy.getValidAccessToken(),
+        proxy.getValidAccessToken(),
+      ]);
+      assert.ok(Date.now() - t0 < 500, 'Must not block on hanging background refresh');
+      assert.deepEqual(burst, [initialToken, initialToken, initialToken, initialToken, initialToken]);
+      await hungTokenStarted;
+      assert.equal(tokenHits, 2, 'Concurrent calls must share one background renewal');
+
+      // 3. When clock reaches 4s left (within 5s safety margin), caller blocks on the SAME
+      //    in-flight renewal and gets its 503 rejection if it fails.
+      fakeNowMs = expMs - 4_000;
+      let blockingSettled = false;
+      const blockingPromise = proxy.getValidAccessToken().finally(() => {
+        blockingSettled = true;
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(blockingSettled, false, 'Must block when within 5s of token expiry');
+      assert.equal(tokenHits, 2, 'Blocking caller must await the existing in-flight refresh');
+      releaseHungToken(503);
+      await assert.rejects(blockingPromise, /HTTP 503/);
+      assert.equal(warnings.length, 2, 'Background warning must log once per failed refresh');
+
+      // 4. Proxied call within 5s of expiry returns 502 if renewal fails, and blocks+succeeds once /token recovers
+      tokenMode = '503';
+      const failedCall = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-neon:generateContent',
+        headers: { 'X-AGY-Local-Secret': localSecret, 'Content-Type': 'application/json' },
+        body: { contents: [] },
+      });
+      assert.equal(failedCall.statusCode, 502);
+
+      // 5. Missing/expired token blocks until /token returns fresh token
+      tokenMode = 'ok';
+      fakeNowMs = expMs + 10_000;
+      const renewed = await proxy.getValidAccessToken();
+      assert.equal(renewed, refreshedToken);
+
+      // 6. Background refresh completing after proxy.stop() does not resurrect _accessToken
+      fakeNowMs = expMs + 900_000 - 30_000;
+      tokenMode = 'hang';
+      hungTokenStarted = new Promise((r) => {
+        hungTokenStartedResolve = r;
+      });
+      const stillValid = await proxy.getValidAccessToken();
+      assert.equal(stillValid, refreshedToken);
+      await hungTokenStarted;
+      await proxy.stop();
+      releaseHungToken(200);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(proxy._accessToken, null);
+      assert.equal(unhandled.length, 0);
+    } finally {
+      if (releaseHungToken) releaseHungToken(503);
+      process.removeListener('unhandledRejection', onUnhandled);
+      await proxy.stop();
+      await new Promise((resolve) => {
+        stubServer.close(resolve);
+        if (typeof stubServer.closeAllConnections === 'function') {
+          stubServer.closeAllConnections();
+        }
+      });
+    }
   });
 });
 

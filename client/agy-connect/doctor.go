@@ -473,6 +473,38 @@ func doctorCheckAgyCLI(homeDir string, findAgy func(string) string, getVersion f
 
 const emptyOTLPLogsProbePayload = `{"resourceLogs":[]}`
 
+// verifyLocalServiceGatewayConnectivity reuses doctor's empty-batch OTLP probe strictly
+// through the local loopback service (never directly from the terminal) so login verifies
+// the background daemon can reach the broker and Gateway with its own proxy and CA settings.
+func verifyLocalServiceGatewayConnectivity(
+	ctx context.Context,
+	cfgMgr *ConfigManager,
+	creds *StoredCredentials,
+	port int,
+) error {
+	localBase := fmt.Sprintf("http://127.0.0.1:%d", port)
+	localClient := &http.Client{
+		Timeout:   8 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	defer localClient.CloseIdleConnections()
+
+	check := doctorCheckOTLPTelemetry(ctx, cfgMgr, creds, nil, port, true, localClient, doctorOptions{
+		HomeDir:        cfgMgr.HomeDir,
+		LocalProxyBase: localBase,
+		EnvLookup: func(key string) string {
+			if key == "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT" {
+				return localBase + "/agy-otel"
+			}
+			return ""
+		},
+	})
+	if check.Status == DoctorStatusPass {
+		return nil
+	}
+	return errors.New(check.Message)
+}
+
 func doctorCheckOTLPTelemetry(
 	ctx context.Context,
 	cfgMgr *ConfigManager,

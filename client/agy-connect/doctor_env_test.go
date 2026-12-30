@@ -362,6 +362,9 @@ func TestPortOwnershipVerificationRestartsOrSelectsFallbackPort(t *testing.T) {
 				restarted.Store(true)
 				return &ServiceInstallResult{Manager: "test-svc", Target: "unit", Started: true}, nil
 			},
+			VerifyServiceFn: func(context.Context, *ConfigManager, *StoredCredentials, int) error {
+				return nil
+			},
 			Stdout: &stdout,
 			Stderr: &stderr,
 		})
@@ -409,6 +412,9 @@ func TestPortOwnershipVerificationRestartsOrSelectsFallbackPort(t *testing.T) {
 			InstallSvc: func(_ string, port int, _ string) (*ServiceInstallResult, error) {
 				installedPorts = append(installedPorts, port)
 				return &ServiceInstallResult{Manager: "test-svc", Target: "unit", Started: true}, nil
+			},
+			VerifyServiceFn: func(context.Context, *ConfigManager, *StoredCredentials, int) error {
+				return nil
 			},
 			Stdout: &stdout,
 			Stderr: &stderr,

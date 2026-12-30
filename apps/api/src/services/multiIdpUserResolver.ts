@@ -68,6 +68,8 @@ export function idpSourceToConfig(source: IdpSourceConfig, baseConfig: IdpConfig
     requireAdminMfa: Boolean(baseConfig.requireAdminMfa),
     syncIntervalMinutes: source.syncIntervalMinutes,
     lastSyncAt: source.lastSyncAt,
+    lastSyncFailedAt: source.lastSyncFailedAt ?? null,
+    lastSyncError: source.lastSyncError ?? null,
     lastVerifiedSsoAt: source.lastVerifiedSsoAt ?? baseConfig.lastVerifiedSsoAt ?? null,
     lastVerifiedAdminSsoAt:
       source.lastVerifiedAdminSsoAt ?? baseConfig.lastVerifiedAdminSsoAt ?? null,
@@ -345,6 +347,24 @@ export async function resolveCanonicalUserForSource(
               reason: 'subject_collision_across_sources',
             };
           }
+          const [existingIdentities, allSources] = await Promise.all([
+            repo.listUserIdentities(linkedUser.userId),
+            params.sources ? Promise.resolve(params.sources) : repo.listIdpSources(),
+          ]);
+          const authoritativeSource = resolveAuthoritativeSourceForUser(
+            linkedUser,
+            existingIdentities,
+            allSources,
+          );
+          if (!canLinkPrivilegedUser(linkedUser, source, authoritativeSource)) {
+            return {
+              outcome: 'conflict',
+              user: null,
+              existingUser: linkedUser,
+              identity: existingIdentity,
+              reason: 'privileged_account_link_denied',
+            };
+          }
         }
 
         return {
@@ -360,18 +380,50 @@ export async function resolveCanonicalUserForSource(
     // Fallback lookup on legacy users.(idp_provider, idp_subject)
     const userBySubject = await repo.getUserByIdpSubject(source.provider, trimmedSubject);
     if (userBySubject) {
-      if (
-        accountLinkingPolicy === 'strict_per_source' &&
-        userBySubject.authoritativeSourceId &&
-        userBySubject.authoritativeSourceId !== source.sourceId
-      ) {
-        return {
-          outcome: 'conflict',
-          user: null,
-          existingUser: userBySubject,
-          identity: null,
-          reason: 'strict_per_source_account_linking',
-        };
+      const legacyOwnedByOtherSource =
+        userBySubject.authoritativeSourceId !== null &&
+        userBySubject.authoritativeSourceId !== '' &&
+        userBySubject.authoritativeSourceId !== source.sourceId;
+      if (legacyOwnedByOtherSource) {
+        if (accountLinkingPolicy === 'strict_per_source') {
+          return {
+            outcome: 'conflict',
+            user: null,
+            existingUser: userBySubject,
+            identity: null,
+            reason: 'strict_per_source_account_linking',
+          };
+        }
+        if (
+          normalizedEmail &&
+          userBySubject.email.trim().toLowerCase() !== normalizedEmail
+        ) {
+          return {
+            outcome: 'conflict',
+            user: null,
+            existingUser: userBySubject,
+            identity: null,
+            reason: 'subject_collision_across_sources',
+          };
+        }
+        const [existingIdentities, allSources] = await Promise.all([
+          repo.listUserIdentities(userBySubject.userId),
+          params.sources ? Promise.resolve(params.sources) : repo.listIdpSources(),
+        ]);
+        const authoritativeSource = resolveAuthoritativeSourceForUser(
+          userBySubject,
+          existingIdentities,
+          allSources,
+        );
+        if (!canLinkPrivilegedUser(userBySubject, source, authoritativeSource)) {
+          return {
+            outcome: 'conflict',
+            user: null,
+            existingUser: userBySubject,
+            identity: null,
+            reason: 'privileged_account_link_denied',
+          };
+        }
       }
       return {
         outcome: 'found_by_identity',

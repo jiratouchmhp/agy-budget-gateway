@@ -27,10 +27,8 @@ import {
   type AppServices,
 } from '../routes/context.js';
 import { resolveOidcClientConfig } from '../routes/oidcSso.js';
-import {
-  extractOktaBaseUrl,
-  type IdpDirectoryConfig,
-} from './idpDirectorySync.js';
+import { isDirectorySyncableProvider } from './idpAutoSyncScheduler.js';
+import { type IdpDirectoryConfig } from './idpDirectorySync.js';
 import type { FetchImpl } from './litellmClient.js';
 import {
   idpSourceToConfig,
@@ -1977,6 +1975,8 @@ function synthesizeFallbackPrimarySource(idpConfig: IdpConfig): IdpSourceConfig 
     lastSyncMode: idpConfig.lastSyncMode ?? null,
     lastSyncGroupsDiscovered: idpConfig.lastSyncGroupsDiscovered ?? null,
     lastOffboardSkippedReason: idpConfig.lastOffboardSkippedReason ?? null,
+    lastSyncFailedAt: idpConfig.lastSyncFailedAt ?? null,
+    lastSyncError: idpConfig.lastSyncError ?? null,
     createdAt: idpConfig.updatedAt,
     updatedAt: idpConfig.updatedAt,
   };
@@ -2001,6 +2001,34 @@ function computeSourceTenantOrDomain(source: IdpSourceConfig, services: AppServi
     case 'self_serve':
       return 'Local Control Plane DB';
   }
+}
+
+function hasActiveSyncReadFailure(source: IdpSourceConfig): boolean {
+  if (!source.lastSyncFailedAt) return false;
+  const failedMs = Date.parse(source.lastSyncFailedAt);
+  if (!Number.isFinite(failedMs)) return false;
+  if (!source.lastSyncAt) return true;
+  const syncMs = Date.parse(source.lastSyncAt);
+  if (!Number.isFinite(syncMs)) return true;
+  return failedMs >= syncMs;
+}
+
+function formatSyncFailureTimestampUtc(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  const datePart = new Intl.DateTimeFormat('en-US', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(parsed);
+  const timePart = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'UTC',
+  }).format(parsed);
+  return `${datePart}, ${timePart} UTC`;
 }
 
 function evaluateSourceStatus(params: {
@@ -2101,11 +2129,33 @@ function evaluateSourceStatus(params: {
     };
   }
 
-  if (source.lastOffboardSkippedReason) {
+  if (hasActiveSyncReadFailure(source)) {
+    const failedSince = formatSyncFailureTimestampUtc(source.lastSyncFailedAt!);
     return {
       overallStatus: 'action_required',
-      statusHeadline: 'Directory sync offboarding paused by safety gate',
-      remediation: source.lastOffboardSkippedReason,
+      statusHeadline: `Directory could not be read since ${failedSince}`,
+      remediation:
+        source.lastSyncError?.trim() ||
+        'Check directory credentials and permissions, then run a directory sync.',
+      ssoReady,
+    };
+  }
+
+  if (source.lastOffboardSkippedReason) {
+    const skipReason = source.lastOffboardSkippedReason.trim();
+    const isMissingGroup = /HTTP 404|not found or deleted|missing.*group/i.test(skipReason);
+    const isSafetyStop =
+      /safety cap|circuit breaker|>25%|100%|suddenly returned 0 members|empty-directory guard/i.test(
+        skipReason,
+      );
+    return {
+      overallStatus: 'action_required',
+      statusHeadline: isMissingGroup
+        ? 'A mapped directory group could not be found'
+        : isSafetyStop
+          ? 'Automatic offboarding paused by safety limit'
+          : 'Directory sync offboarding paused by safety gate',
+      remediation: skipReason,
       ssoReady,
     };
   }
@@ -2289,6 +2339,8 @@ export async function buildIdpStatusSummary(
       lastSyncMode: source.lastSyncMode,
       lastSyncGroupsDiscovered: source.lastSyncGroupsDiscovered,
       lastOffboardSkippedReason: source.lastOffboardSkippedReason,
+      lastSyncFailedAt: source.lastSyncFailedAt ?? null,
+      lastSyncError: source.lastSyncError ?? null,
       autoOffboardEnabled: source.autoOffboardEnabled,
       syncIntervalMinutes: source.syncIntervalMinutes,
       unmappedUserPolicy: source.unmappedUserPolicy,
@@ -2316,13 +2368,15 @@ export async function buildIdpStatusSummary(
     ),
   );
   const effectiveLastSyncAt = primarySource.lastSyncAt ?? idpConfig.lastSyncAt ?? null;
-  const hasActiveSyncableExternalSource = enabledSources.some(
-    (s) =>
-      (s.provider === 'gcp_cloud_identity' ||
-        s.provider === 'entra_id' ||
-        (s.provider === 'generic_oidc' && extractOktaBaseUrl(s.tenantOrDomain) !== null)) &&
-      s.overallStatus !== 'not_configured',
-  );
+  const sourceConfigById = new Map(sources.map((s) => [s.sourceId, s]));
+  const hasActiveSyncableExternalSource = enabledSources.some((s) => {
+    if (s.overallStatus === 'not_configured') return false;
+    const raw = sourceConfigById.get(s.sourceId);
+    return isDirectorySyncableProvider(s.provider, {
+      oidcIssuerUrl: raw?.oidcIssuerUrl ?? s.tenantOrDomain,
+      clientSecretRef: raw?.clientSecretRef ?? null,
+    });
+  });
   let nextScheduledSyncAt: string | null = null;
   if (hasActiveSyncableExternalSource) {
     const baseMs = effectiveLastSyncAt ? Date.parse(effectiveLastSyncAt) : Number.NaN;
@@ -2438,6 +2492,9 @@ export async function buildIdpStatusSummary(
       syncIntervalMinutes,
       lastOffboardSkippedReason:
         primarySource.lastOffboardSkippedReason ?? idpConfig.lastOffboardSkippedReason ?? null,
+      lastSyncFailedAt:
+        primarySource.lastSyncFailedAt ?? idpConfig.lastSyncFailedAt ?? null,
+      lastSyncError: primarySource.lastSyncError ?? idpConfig.lastSyncError ?? null,
     },
     lastLiveTest: {
       testedAt: primarySource.lastLiveTestAt ?? idpConfig.lastLiveTestAt ?? null,

@@ -79,6 +79,12 @@ export function SignInPath({
   const primaryBroken = broken.some((s) => s.sourceId === primarySource?.sourceId);
   const interval = status.syncIntervalMinutes ?? status.directorySync.syncIntervalMinutes;
   const lastSync = status.directorySync.lastSyncAt;
+  const lastSyncFailedAt = status.directorySync.lastSyncFailedAt ?? null;
+  const lastSyncError = status.directorySync.lastSyncError ?? null;
+  const syncFailed = Boolean(
+    (lastSyncFailedAt || lastSyncError) &&
+      (!lastSync || (lastSyncFailedAt && Date.parse(lastSyncFailedAt) >= Date.parse(lastSync))),
+  );
   const next = status.nextScheduledSyncAt ? Math.round((Date.parse(status.nextScheduledSyncAt) - Date.now()) / 60_000) : null;
   const paused = Boolean(status.directorySync.lastOffboardSkippedReason);
   const others = sources.filter((s) => s.enabled).length - 1;
@@ -101,8 +107,18 @@ export function SignInPath({
       id: 'sync',
       icon: Users,
       label: 'Directory sync',
-      detail: !hasExternalSource ? 'Not needed' : samlOnly ? 'On sign-in / SCIM' : paused ? 'Offboarding paused' : lastSync ? minutesText(interval) : 'Not run yet',
-      state: !hasExternalSource ? 'off' : samlOnly ? 'ok' : paused || !lastSync ? 'attention' : 'ok',
+      detail: !hasExternalSource
+        ? 'Not needed'
+        : samlOnly
+          ? 'On sign-in / SCIM'
+          : syncFailed
+            ? 'Could not read directory'
+            : paused
+              ? 'Offboarding paused'
+              : lastSync
+                ? minutesText(interval)
+                : 'Not run yet',
+      state: !hasExternalSource ? 'off' : samlOnly ? 'ok' : syncFailed || paused || !lastSync ? 'attention' : 'ok',
     },
     {
       id: 'roles',
@@ -119,9 +135,11 @@ export function SignInPath({
 
   const finding = !hasExternalSource
     ? `**${countOf(status.directorySync.activeUsersCount, 'active user', 'active users')}** using platform sign-in.`
-    : lastSync
-      ? `Last sync ${when.clock(lastSync)}.${next !== null && next > 0 ? ` Next in ${next < 60 ? pluralize(next, 'minute') : pluralize(Math.round(next / 60), 'hour')}.` : ''}`
-      : 'Not synced yet.';
+    : syncFailed
+      ? `Directory could not be read${lastSyncFailedAt ? ` since ${when.clock(lastSyncFailedAt)}` : ''}.${lastSync ? ` Last succeeded ${when.clock(lastSync)}.` : ''}`
+      : lastSync
+        ? `Last sync ${when.clock(lastSync)}.${next !== null && next > 0 ? ` Next in ${next < 60 ? pluralize(next, 'minute') : pluralize(Math.round(next / 60), 'hour')}.` : ''}`
+        : 'Not synced yet.';
 
   return (
     <Card

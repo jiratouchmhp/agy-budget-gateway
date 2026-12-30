@@ -8,6 +8,8 @@ import {
   type User,
   type UserRole,
 } from '@agy/shared';
+import type { ControlPlaneRepository } from '../db/repository.js';
+import { ROLE_PRIVILEGE_RANK } from '../services/multiIdpUserResolver.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
@@ -22,6 +24,170 @@ const BU_ADMIN_ALLOWED_TOKEN_ROLES = new Set<UserRole>([
   'team_manager',
   'developer',
 ]);
+
+export interface AdminTokenOwnerLike {
+  status: User['status'];
+  role: UserRole;
+  buId: string;
+  teamId: string;
+}
+
+export interface AdminTokenGrantLike {
+  role: UserRole;
+  buId: string | null;
+  teamId?: string | null;
+}
+
+/**
+ * Returns true only while `owner` could still mint an admin API token with `token`'s role,
+ * business unit, and team scope. Demoting an admin or moving a BU admin to another unit
+ * immediately invalidates tokens that exceed their current authority.
+ */
+export async function canOwnerHoldAdminToken(
+  owner: AdminTokenOwnerLike,
+  token: AdminTokenGrantLike,
+  repo?: Pick<ControlPlaneRepository, 'getTeam'>,
+): Promise<boolean> {
+  if (owner.status !== 'active') {
+    return false;
+  }
+  if (owner.role === 'org_admin') {
+    return true;
+  }
+  if (owner.role === 'bu_admin') {
+    if (!BU_ADMIN_ALLOWED_TOKEN_ROLES.has(token.role)) {
+      return false;
+    }
+    if (!owner.buId || !token.buId || token.buId !== owner.buId) {
+      return false;
+    }
+    if (token.teamId) {
+      if (!repo) {
+        return false;
+      }
+      const team = await repo.getTeam(token.teamId);
+      if (!team || team.buId !== owner.buId) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+export type ParsedPatScope =
+  | { kind: 'all' }
+  | { kind: 'all_read' }
+  | { kind: 'domain'; domain: string; access: 'read' | 'write' | '*' };
+
+const PAT_SCOPE_ACCESS_RANK: Readonly<Record<'read' | 'write' | '*', number>> = {
+  read: 1,
+  write: 2,
+  '*': 3,
+};
+
+/**
+ * Parses a single Personal Access Token scope string into a normalized domain/access descriptor.
+ * Shared between request authorization (`server.ts`) and token-minting attenuation (`adminTokens.ts`).
+ */
+export function parsePatScope(rawScope: string): ParsedPatScope | null {
+  const scope = rawScope.trim().toLowerCase();
+  if (!scope) return null;
+
+  if (
+    scope === '*' ||
+    scope === '*:*' ||
+    scope === 'admin:*' ||
+    scope === 'admin:write' ||
+    scope === 'admin'
+  ) {
+    return { kind: 'all' };
+  }
+  if (scope === 'admin:read' || scope === 'read:*' || scope === 'read:all' || scope === 'read') {
+    return { kind: 'all_read' };
+  }
+  if (scope === 'write:*' || scope === 'write:all' || scope === 'write') {
+    return { kind: 'all' };
+  }
+
+  let domain = '';
+  let access: 'read' | 'write' | '*' = 'read';
+  const sepIdx = scope.search(/[:_-]/);
+  if (sepIdx > 0) {
+    const left = scope.slice(0, sepIdx);
+    const right = scope.slice(sepIdx + 1);
+    if (left === 'read' || left === 'write') {
+      access = left;
+      domain = right;
+    } else if (right === 'read' || right === 'write' || right === '*') {
+      domain = left;
+      access = right;
+    } else {
+      domain = left;
+      access = '*';
+    }
+  } else {
+    domain = scope;
+    access = '*';
+  }
+
+  if (domain === 'admin' || domain === '*') {
+    return access === 'read' ? { kind: 'all_read' } : { kind: 'all' };
+  }
+  return { kind: 'domain', domain, access };
+}
+
+function isParsedScopeCovered(requested: ParsedPatScope, caller: ParsedPatScope): boolean {
+  if (caller.kind === 'all') {
+    return true;
+  }
+  if (caller.kind === 'all_read') {
+    return (
+      requested.kind === 'all_read' ||
+      (requested.kind === 'domain' && requested.access === 'read')
+    );
+  }
+  if (requested.kind !== 'domain') {
+    return false;
+  }
+  return (
+    requested.domain === caller.domain &&
+    PAT_SCOPE_ACCESS_RANK[requested.access] <= PAT_SCOPE_ACCESS_RANK[caller.access]
+  );
+}
+
+/**
+ * Returns true when `requestedScopes` does not widen past `callerScopes`.
+ * An empty `callerScopes` array inherits the caller's RBAC role without domain narrowing;
+ * a non-empty `callerScopes` array requires a non-empty subset of equal or narrower scopes.
+ */
+export function arePatScopesWithinCaller(
+  requestedScopes: readonly string[],
+  callerScopes: readonly string[],
+): boolean {
+  if (callerScopes.length === 0) {
+    return true;
+  }
+  if (requestedScopes.length === 0) {
+    return false;
+  }
+  const parsedCaller = callerScopes
+    .map(parsePatScope)
+    .filter((entry): entry is ParsedPatScope => entry !== null);
+  if (parsedCaller.length === 0) {
+    return false;
+  }
+  for (const rawRequested of requestedScopes) {
+    const parsedRequested = parsePatScope(rawRequested);
+    if (!parsedRequested) {
+      return false;
+    }
+    if (!parsedCaller.some((entry) => isParsedScopeCovered(parsedRequested, entry))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const ListAdminApiTokensQuerySchema = z.object({
   status: AdminApiTokenStatusSchema.optional(),
@@ -175,6 +341,36 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
       }
     }
 
+    const requestedScopes = input.scopes ?? [];
+    if (req.authContext?.authType === 'api_token') {
+      const callerRole = req.authContext.role ?? auth.authUser?.role;
+      if (callerRole && ROLE_PRIVILEGE_RANK[input.role] > ROLE_PRIVILEGE_RANK[callerRole]) {
+        return reply.code(403).send({
+          error: `API tokens cannot mint a token with higher role '${input.role}'`,
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
+      if (req.authContext.buId && effectiveBuId !== req.authContext.buId) {
+        return reply.code(403).send({
+          error: 'A BU-scoped API token can only mint tokens within the same business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (req.authContext.teamId && effectiveTeamId !== req.authContext.teamId) {
+        return reply.code(403).send({
+          error: 'A team-scoped API token can only mint tokens within the same team',
+          code: 'FORBIDDEN_SCOPE_ESCALATION',
+        });
+      }
+      const callerScopes = req.authContext.scopes ?? [];
+      if (!arePatScopesWithinCaller(requestedScopes, callerScopes)) {
+        return reply.code(403).send({
+          error: 'An API token cannot mint a new token with wider scopes than its own',
+          code: 'FORBIDDEN_SCOPE_ESCALATION',
+        });
+      }
+    }
+
     let expiresAt: string | null = null;
     if (input.expiresAt) {
       const parsedMs = Date.parse(input.expiresAt);
@@ -200,7 +396,7 @@ export function registerAdminTokenRoutes(app: FastifyInstance, services: AppServ
       role: input.role,
       buId: effectiveBuId,
       teamId: effectiveTeamId,
-      scopes: input.scopes ?? [],
+      scopes: requestedScopes,
       ownerUserId:
         auth.authUser && !auth.authUser.userId.startsWith('sa:') && !auth.authUser.userId.startsWith('pat:')
           ? auth.authUser.userId

@@ -1929,6 +1929,9 @@ OTEL_INGEST_RATE_LIMIT_PER_MIN = int(os.getenv("OTEL_INGEST_RATE_LIMIT_PER_MIN",
 OTEL_INGEST_MAX_CONCURRENCY = max(1, int(os.getenv("OTEL_INGEST_MAX_CONCURRENCY", "64")))
 TRACE_FORWARD_MAX_CONCURRENCY = max(1, int(os.getenv("TRACE_FORWARD_MAX_CONCURRENCY", "32")))
 BROKER_RELAY_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_RELAY_RATE_LIMIT_PER_MIN", "600"))
+BROKER_TOKEN_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_TOKEN_RATE_LIMIT_PER_MIN", "3000"))
+BROKER_ENROLL_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_ENROLL_RATE_LIMIT_PER_MIN", "1800"))
+BROKER_USAGE_RATE_LIMIT_PER_MIN = int(os.getenv("BROKER_USAGE_RATE_LIMIT_PER_MIN", "1200"))
 BROKER_RELAY_MAX_CONCURRENCY = max(1, int(os.getenv("BROKER_RELAY_MAX_CONCURRENCY", "64")))
 
 
@@ -2259,14 +2262,37 @@ def _extract_relay_forwarded_for(request: Any, req_headers: Mapping[str, str]) -
             return str(caller_ip)
     except Exception:
         pass
-    raw_xff = str(req_headers.get("x-forwarded-for") or "").strip()
+    getlist = getattr(req_headers, "getlist", None) if req_headers else None
+    if callable(getlist):
+        xff_parts = [str(v).strip() for v in getlist("x-forwarded-for") if str(v or "").strip()]
+        raw_xff = ", ".join(xff_parts)
+    else:
+        raw_xff = ", ".join(
+            str(v).strip()
+            for k, v in (req_headers or {}).items()
+            if str(k).strip().lower() == "x-forwarded-for" and str(v or "").strip()
+        )
     if raw_xff:
-        for tok in reversed(raw_xff.split(",")):
+        candidates: List[str] = []
+        for tok in raw_xff.split(","):
             cleaned = tok.strip().strip('"').strip("'")
+            if cleaned.startswith("[") and "]" in cleaned:
+                cleaned = cleaned[1 : cleaned.index("]")]
+            elif cleaned.count(":") == 1 and cleaned.rsplit(":", 1)[1].isdigit():
+                cleaned = cleaned.rsplit(":", 1)[0]
             try:
-                return str(ipaddress.ip_address(cleaned))
+                ip = ipaddress.ip_address(cleaned)
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                    ip = ip.ipv4_mapped
+                candidates.append(str(ip))
             except ValueError:
                 continue
+        if candidates:
+            try:
+                hops = min(10, max(1, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or "1")))
+            except ValueError:
+                hops = 1
+            return candidates[max(0, len(candidates) - hops)]
     return ""
 
 
@@ -2690,6 +2716,11 @@ class BrokerRelayProxy:
 
         req_headers_raw = getattr(request, "headers", None) or {}
         req_headers = {str(k).strip().lower(): str(v).strip() for k, v in req_headers_raw.items()}
+        getlist = getattr(req_headers_raw, "getlist", None)
+        if callable(getlist):
+            xff_list = [str(v).strip() for v in getlist("x-forwarded-for") if str(v or "").strip()]
+            if xff_list:
+                req_headers["x-forwarded-for"] = ", ".join(xff_list)
         upstream_headers: Dict[str, str] = {
             "X-AGY-Broker-Relay": "true",
         }
@@ -3026,11 +3057,20 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
     router = APIRouter(prefix="/agy-broker", tags=["Antigravity Broker Relay"])
     active_proxy = proxy or _default_broker_relay
 
-    async def _guarded_forward(request: Request, **kwargs: Any) -> Any:
+    async def _guarded_forward(
+        request: Request,
+        *,
+        bucket_prefix: str = "broker",
+        limit_per_min: Optional[int] = None,
+        **kwargs: Any,
+    ) -> Any:
+        effective_limit = (
+            BROKER_RELAY_RATE_LIMIT_PER_MIN if limit_per_min is None else limit_per_min
+        )
         await _enforce_endpoint_rate_limit(
             request,
-            bucket_prefix="broker",
-            limit_per_min=BROKER_RELAY_RATE_LIMIT_PER_MIN,
+            bucket_prefix=bucket_prefix,
+            limit_per_min=effective_limit,
             counter_slot="_broker_rate_counter",
         )
         sem = _get_loop_semaphore("_broker_concurrency_sem", BROKER_RELAY_MAX_CONCURRENCY)
@@ -3133,19 +3173,31 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
     @router.post("/device/start")
     async def relay_broker_device_start(request: Request) -> Any:
         return await _guarded_forward(
-            request, method="POST", upstream_path="/api/v1/broker/device/start"
+            request,
+            bucket_prefix="broker_enroll",
+            limit_per_min=BROKER_ENROLL_RATE_LIMIT_PER_MIN,
+            method="POST",
+            upstream_path="/api/v1/broker/device/start",
         )
 
     @router.get("/device/poll")
     async def relay_broker_device_poll(request: Request) -> Any:
         return await _guarded_forward(
-            request, method="GET", upstream_path="/api/v1/broker/device/poll"
+            request,
+            bucket_prefix="broker_enroll",
+            limit_per_min=BROKER_ENROLL_RATE_LIMIT_PER_MIN,
+            method="GET",
+            upstream_path="/api/v1/broker/device/poll",
         )
 
     @router.post("/device/complete")
     async def relay_broker_device_complete(request: Request) -> Any:
         return await _guarded_forward(
-            request, method="POST", upstream_path="/api/v1/broker/device/complete"
+            request,
+            bucket_prefix="broker_enroll",
+            limit_per_min=BROKER_ENROLL_RATE_LIMIT_PER_MIN,
+            method="POST",
+            upstream_path="/api/v1/broker/device/complete",
         )
 
     @router.post("/device/complete-bootstrap")
@@ -3157,7 +3209,11 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
     @router.post("/token")
     async def relay_broker_token(request: Request) -> Any:
         return await _guarded_forward(
-            request, method="POST", upstream_path="/api/v1/broker/token"
+            request,
+            bucket_prefix="broker_token",
+            limit_per_min=BROKER_TOKEN_RATE_LIMIT_PER_MIN,
+            method="POST",
+            upstream_path="/api/v1/broker/token",
         )
 
     @router.post("/revoke")
@@ -3170,6 +3226,8 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
     async def relay_broker_me_usage(request: Request) -> Any:
         return await _guarded_forward(
             request,
+            bucket_prefix="broker_usage",
+            limit_per_min=BROKER_USAGE_RATE_LIMIT_PER_MIN,
             method="GET",
             upstream_path="/api/v1/broker/me/usage",
             forward_broker_token=True,
@@ -3373,7 +3431,8 @@ def _relay_caller_key(request: Any) -> str:
     try:
         import custom_auth  # type: ignore[import-not-found]
 
-        address = custom_auth._extract_caller_ip(request, request.headers)
+        headers = getattr(request, "headers", None) or {}
+        address = custom_auth._extract_caller_ip(request, headers)
     except Exception as exc:
         logger.warning("Could not read the caller address for SCIM rate limits: %s", exc)
     if isinstance(address, ipaddress.IPv6Address):

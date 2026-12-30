@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -29,8 +28,9 @@ import {
   BudgetServiceUnavailableError,
   buildRedisOptions,
 } from './services/budgetEngine.js';
+import { BudgetSnapshotService } from './services/budgetSnapshot.js';
 import { CloudTraceClient } from './services/cloudTraceClient.js';
-import { IdpAdapter, type VerifiedOidcClaims } from './services/idpAdapter.js';
+import { IdpAdapter } from './services/idpAdapter.js';
 import { startIdpAutoSyncScheduler } from './services/idpAutoSyncScheduler.js';
 import { IdpDirectorySyncService } from './services/idpDirectorySync.js';
 import { EvalRunnerJob } from './services/evalRunnerJob.js';
@@ -51,7 +51,10 @@ import {
 import {
   getAuthenticatedUser,
   getIapIdentity,
+  isAuthenticatedBrokerRelay,
   resolveAllowlistedServiceAccountUser,
+  resolveTrustedClientIp,
+  resolveVerifiedOidcBearerUser,
   setAuthenticatedUser,
   setIapIdentity,
   tryAutoProvisionIapUser,
@@ -61,7 +64,9 @@ import {
 import { registerAccessReviewRoutes } from './routes/accessReviews.js';
 import {
   ADMIN_API_TOKEN_PREFIX,
+  canOwnerHoldAdminToken,
   hashAdminApiToken,
+  parsePatScope,
   registerAdminTokenRoutes,
 } from './routes/adminTokens.js';
 import { registerAlertRoutes } from './routes/alerts.js';
@@ -960,115 +965,26 @@ export function isRouteAllowedByPatScopes(
   }
 
   for (const rawScope of scopes) {
-    const scope = rawScope.trim().toLowerCase();
-    if (!scope) continue;
+    const parsed = parsePatScope(rawScope);
+    if (!parsed) continue;
 
-    if (scope === '*' || scope === '*:*' || scope === 'admin:*' || scope === 'admin:write' || scope === 'admin') {
+    if (parsed.kind === 'all') {
       return true;
     }
-    if (scope === 'admin:read' || scope === 'read:*' || scope === 'read:all' || scope === 'read') {
+    if (parsed.kind === 'all_read') {
       if (isReadMethod) return true;
       continue;
     }
-    if (scope === 'write:*' || scope === 'write:all' || scope === 'write') {
-      return true;
-    }
 
-    let domain = '';
-    let access: 'read' | 'write' | '*' = 'read';
-    const sepIdx = scope.search(/[:_-]/);
-    if (sepIdx > 0) {
-      const left = scope.slice(0, sepIdx);
-      const right = scope.slice(sepIdx + 1);
-      if (left === 'read' || left === 'write') {
-        access = left;
-        domain = right;
-      } else if (right === 'read' || right === 'write' || right === '*') {
-        domain = left;
-        access = right;
-      } else {
-        domain = left;
-        access = '*';
-      }
-    } else {
-      domain = scope;
-      access = '*';
-    }
-
-    if (domain === 'admin' || domain === '*') {
-      if (access === 'read' ? isReadMethod : true) {
-        return true;
-      }
-      continue;
-    }
-
-    const allowedPrefixes = PAT_SCOPE_ROUTE_PREFIXES[domain];
+    const allowedPrefixes = PAT_SCOPE_ROUTE_PREFIXES[parsed.domain];
     if (!allowedPrefixes) continue;
     if (!allowedPrefixes.some((prefix) => pathnameMatchesPrefix(pathname, prefix))) {
       continue;
     }
-    if (access === 'read' && !isReadMethod) {
+    if (parsed.access === 'read' && !isReadMethod) {
       continue;
     }
     return true;
-  }
-
-  return false;
-}
-
-function timingSafeSecretMatch(presented: string, expected: string): boolean {
-  if (!presented || !expected) return false;
-  const hashA = crypto.createHash('sha256').update(presented, 'utf8').digest();
-  const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
-async function isAuthenticatedBrokerRelay(
-  req: FastifyRequest,
-  services: AppServices,
-  config: AppConfig,
-): Promise<boolean> {
-  const rawRelay = req.headers['x-agy-broker-relay'];
-  const relayVal = (Array.isArray(rawRelay) ? rawRelay[0] : rawRelay)?.trim().toLowerCase();
-  if (relayVal !== 'true' && relayVal !== '1') {
-    return false;
-  }
-
-  // 1. Authenticated via shared HMAC relay secret (`X-AGY-Relay-Secret`)
-  const rawSecretHeader = req.headers['x-agy-relay-secret'];
-  const presentedSecret = (Array.isArray(rawSecretHeader) ? rawSecretHeader[0] : rawSecretHeader)?.trim() ?? '';
-  if (config.brokerRelaySecret && presentedSecret) {
-    if (timingSafeSecretMatch(presentedSecret, config.brokerRelaySecret)) {
-      return true;
-    }
-  }
-
-  // 2. Or authenticated via verified Google IAM / OIDC service account Bearer token
-  const bearer = extractBearerToken(req);
-  if (bearer && !bearer.startsWith('agy_bt_') && !bearer.startsWith(ADMIN_API_TOKEN_PREFIX)) {
-    try {
-      const [idpConfig, idpSources] = await Promise.all([
-        services.repo.getIdpConfig(),
-        services.repo.listIdpSources(),
-      ]);
-      const claims = await services.idpAdapter.verifyOidcToken(
-        bearer,
-        idpConfig,
-        undefined,
-        idpSources,
-      );
-      const saUser = resolveAllowlistedServiceAccountUser(services, {
-        email: claims.email,
-        subject: claims.subject,
-        provider: claims.provider,
-        displayName: claims.displayName,
-      });
-      if (saUser) {
-        return true;
-      }
-    } catch {
-      return false;
-    }
   }
 
   return false;
@@ -1104,6 +1020,14 @@ async function authenticateAdminApiToken(
         replied: reply.code(403).send({
           error: 'Admin API token owner account is inactive or no longer exists',
           code: 'USER_INACTIVE',
+        }),
+      };
+    }
+    if (!(await canOwnerHoldAdminToken(ownerUser, apiToken, services.repo))) {
+      return {
+        replied: reply.code(403).send({
+          error: 'Admin API token owner no longer holds the privileges required for this token',
+          code: 'TOKEN_OWNER_PRIVILEGE_REVOKED',
         }),
       };
     }
@@ -1181,63 +1105,7 @@ async function resolveOidcUser(
   bearerToken: string,
   services: AppServices,
 ): Promise<{ user?: User; errorCode?: string; errorMessage?: string; statusCode?: number }> {
-  const [idpConfig, idpSources] = await Promise.all([
-    services.repo.getIdpConfig(),
-    services.repo.listIdpSources(),
-  ]);
-  let claims: VerifiedOidcClaims;
-  try {
-    claims = await services.idpAdapter.verifyOidcToken(
-      bearerToken,
-      idpConfig,
-      undefined,
-      idpSources,
-    );
-  } catch (err) {
-    return {
-      statusCode: 401,
-      errorCode: 'INVALID_OIDC_TOKEN',
-      errorMessage: err instanceof Error ? err.message : 'Invalid OIDC token',
-    };
-  }
-
-  let authUser: User | null = resolveAllowlistedServiceAccountUser(services, {
-    email: claims.email,
-    subject: claims.subject,
-    provider: claims.provider,
-    displayName: claims.displayName,
-  });
-  if (!authUser) {
-    const identityLink = await services.repo.getUserIdentityByProviderSubject(
-      claims.provider,
-      claims.subject,
-    );
-    if (identityLink && identityLink.status === 'active') {
-      authUser = await services.repo.getUser(identityLink.userId);
-    }
-    if (!authUser) {
-      authUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
-    }
-    if (!authUser && claims.email) {
-      authUser = await services.repo.getUserByEmail(claims.email);
-    }
-  }
-
-  if (!authUser) {
-    return {
-      statusCode: 401,
-      errorCode: 'USER_NOT_FOUND',
-      errorMessage: 'No enterprise user matched the presented OIDC identity',
-    };
-  }
-  if (authUser.status !== 'active') {
-    return {
-      statusCode: 403,
-      errorCode: 'USER_INACTIVE',
-      errorMessage: `Access denied: enterprise account is '${authUser.status}'`,
-    };
-  }
-  return { user: authUser };
+  return resolveVerifiedOidcBearerUser(bearerToken, services);
 }
 
 function mapKnownDatabaseError(
@@ -1316,8 +1184,10 @@ export async function buildApp(
     }
   });
 
-  const budgetEngine = new BudgetEngine(repo, config, serviceOverrides.redisClient);
+  const bqTelemetry = serviceOverrides.bqTelemetry ?? new BigQueryTelemetryService(config);
+  const budgetEngine = new BudgetEngine(repo, config, serviceOverrides.redisClient, bqTelemetry);
   await budgetEngine.init();
+  const budgetSnapshot = new BudgetSnapshotService({ repo, budgetEngine });
 
   const rateLimiter = new FixedWindowRateLimiter({
     redis: serviceOverrides.redisClient ?? null,
@@ -1333,7 +1203,6 @@ export async function buildApp(
   const idpDirectorySync =
     serviceOverrides.idpDirectorySync ?? new IdpDirectorySyncService(config);
   const litellmClient = serviceOverrides.litellmClient ?? new LiteLlmClient(config);
-  const bqTelemetry = serviceOverrides.bqTelemetry ?? new BigQueryTelemetryService(config);
   const cloudTraceClient = serviceOverrides.cloudTraceClient ?? new CloudTraceClient();
   const evalRunnerJob = serviceOverrides.evalRunnerJob ?? new EvalRunnerJob(config.evalRunnerJob);
   const gcpProjectIdForLogs =
@@ -1554,15 +1423,45 @@ export async function buildApp(
     const clientIp = extractClientIp(req, config.trustedProxyHops);
 
     if (method === 'GET' && pathname === '/api/v1/broker/me/usage') {
-      const isRelay = await isAuthenticatedBrokerRelay(req, services, config);
-      const limit = isRelay ? 1000 : 120;
-      const res = await rateLimiter.consume(`broker-me-usage-ip:${clientIp}`, limit, 60);
-      if (!res.allowed) {
-        return sendRateLimitedReply(
-          reply,
-          res,
-          'Too many personal usage requests from this IP address. Please retry later.',
-        );
+      const isRelay = await isAuthenticatedBrokerRelay(req, services);
+      const usageIp = await resolveTrustedClientIp(req, services, isRelay);
+      const rawDpop = req.headers.dpop;
+      const hasDpop = Boolean((Array.isArray(rawDpop) ? rawDpop[0] : rawDpop)?.trim());
+      const rawRelayToken = isRelay ? req.headers['x-agy-broker-access-token'] : undefined;
+      const relayCandidate =
+        (Array.isArray(rawRelayToken) ? rawRelayToken[0] : rawRelayToken)
+          ?.trim()
+          .replace(/^(bearer|dpop)\s+/i, '')
+          .trim() ?? '';
+      const rawAuth = req.headers.authorization;
+      const authCandidate =
+        (Array.isArray(rawAuth) ? rawAuth[0] : rawAuth)
+          ?.trim()
+          .replace(/^(bearer|dpop)\s+/i, '')
+          .trim() ?? '';
+      const brokerCandidate =
+        relayCandidate || (authCandidate.startsWith('agy_bt_') ? authCandidate : '');
+      let hasVerifiedBrokerToken = false;
+      if (hasDpop && brokerCandidate.startsWith('agy_bt_')) {
+        try {
+          await brokerCrypto.verifyBrokerAccessToken(brokerCandidate);
+          hasVerifiedBrokerToken = true;
+        } catch {
+          hasVerifiedBrokerToken = false;
+        }
+      }
+      // Verified DPoP broker tokens are governed by the per-device 60/min cap inside routes/broker.ts
+      // so a shared office NAT is not throttled at the unauthenticated per-IP backstop.
+      if (!hasVerifiedBrokerToken) {
+        const limit = isRelay ? 3000 : 120;
+        const res = await rateLimiter.consume(`broker-me-usage-ip:${usageIp}`, limit, 60);
+        if (!res.allowed) {
+          return sendRateLimitedReply(
+            reply,
+            res,
+            'Too many personal usage requests from this IP address. Please retry later.',
+          );
+        }
       }
       return;
     }
@@ -1623,12 +1522,13 @@ export async function buildApp(
           'Too many partner handoff requests from this IP address. Please retry later.',
         );
       }
-    // Note: /api/v1/broker/device/start (15/60s) and /api/v1/broker/device/poll (60/60s)
-    // enforce per-IP rate limiting directly inside routes/broker.ts.
+    // Note: /api/v1/broker/device/start (300/60s per IP) and /api/v1/broker/device/poll
+    // (60/60s per enrollment, 3000/60s per IP) enforce rate limiting directly inside routes/broker.ts.
     } else if (pathname === '/api/v1/broker/me/topups') {
-      const isRelay = await isAuthenticatedBrokerRelay(req, services, config);
+      const isRelay = await isAuthenticatedBrokerRelay(req, services);
+      const topupIp = await resolveTrustedClientIp(req, services, isRelay);
       const limit = isRelay ? 300 : 30;
-      const res = await rateLimiter.consume(`broker-me-topups-ip:${clientIp}`, limit, 60);
+      const res = await rateLimiter.consume(`broker-me-topups-ip:${topupIp}`, limit, 60);
       if (!res.allowed) {
         return sendRateLimitedReply(
           reply,
@@ -2347,10 +2247,19 @@ export async function buildApp(
 
   const idpAutoSync = startIdpAutoSyncScheduler(services);
   const maintenance = startMaintenanceScheduler(services);
+  if (
+    config.nodeEnv !== 'test' &&
+    process.env.DISABLE_BUDGET_SNAPSHOT !== 'true'
+  ) {
+    // Runs independently of DISABLE_IN_PROCESS_MAINTENANCE (which is true in Terraform Cloud Run)
+    // and coordinates across replicas via the Redis lock `agy:lock:budget_snapshot`.
+    budgetSnapshot.start();
+  }
 
   app.addHook('onClose', async () => {
     idpAutoSync.stop();
     maintenance.stop();
+    budgetSnapshot.stop();
     await rateLimiter.close();
     await budgetEngine.close();
     await repo.close();

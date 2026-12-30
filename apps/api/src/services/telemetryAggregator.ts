@@ -113,6 +113,12 @@ export interface UnifiedTelemetryParams {
   includeHeatmap?: boolean;
   /** Set false for callers that do not use the 24-hour demand series. */
   includeHourly?: boolean;
+  /**
+   * Set true when the caller loads custom gateway logs from a monthly BigQuery push-down rollup
+   * (e.g. org/BU/team windows over 45 days) and must skip the per-person `getUsageAnalyticsBuckets` scan.
+   * When true, `source === 'all'` will NOT fall back to LiteLLM buckets so gateway spend is not double-counted.
+   */
+  skipCustomBuckets?: boolean;
   hourlySinceIso: string;
   /** End of the hourly series, not included. */
   hourlyUntilIso?: string;
@@ -269,6 +275,7 @@ export async function fetchUnifiedTelemetry(
     fetchUntilIso,
     includeHeatmap = true,
     includeHourly = true,
+    skipCustomBuckets = false,
     hourlySinceIso,
     hourlyUntilIso,
     filter,
@@ -311,19 +318,21 @@ export async function fetchUnifiedTelemetry(
   let directError: string | null = null;
 
   const [customBucketsRaw, customHeatmapRows, customHourly, litellmRes, directRes] = await Promise.all([
-    (useBigQueryFinOps
-      ? services.bqTelemetry.getUsageAnalyticsBuckets(
-          { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
-          timeZone,
-        )
-      : services.repo.getUsageAnalyticsBuckets(
-          { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
-          timeZone,
-        )
-    ).catch((err) => {
-      customError = err instanceof Error ? err.message : 'Custom gateway logs query failed';
-      return [] as UsageAnalyticsBucketRow[];
-    }),
+    skipCustomBuckets
+      ? Promise.resolve([] as UsageAnalyticsBucketRow[])
+      : (useBigQueryFinOps
+          ? services.bqTelemetry.getUsageAnalyticsBuckets(
+              { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
+              timeZone,
+            )
+          : services.repo.getUsageAnalyticsBuckets(
+              { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
+              timeZone,
+            )
+        ).catch((err) => {
+          customError = err instanceof Error ? err.message : 'Custom gateway logs query failed';
+          return [] as UsageAnalyticsBucketRow[];
+        }),
     useDedicatedBqHeatmap
       ? services.bqTelemetry
           .getDailyHeatmapSummary({ ...filter, sinceIso: heatmapStartIso }, timeZone)
@@ -492,7 +501,7 @@ export async function fetchUnifiedTelemetry(
 
   // Continuous reconciliation drift between Source 1 (Custom Gateway Logs) & Source 2 (LiteLLM Native)
   let customVsLitellmDriftPct: number | null = null;
-  if (allowOrgWideLitellm && services.litellmClient.isRemote && !litellmRes.error) {
+  if (!skipCustomBuckets && allowOrgWideLitellm && services.litellmClient.isRemote && !litellmRes.error) {
     const base = Math.max(customWin.spendUsd, litellmWin.spendUsd);
     if (base > 0) {
       customVsLitellmDriftPct = Number(
@@ -517,8 +526,11 @@ export async function fetchUnifiedTelemetry(
     activeBuckets = directBuckets;
     hourlySeries = directRes.hourly;
   } else {
-    const gatewayBuckets =
-      customBuckets.length > 0 ? customBuckets : litellmBuckets;
+    const gatewayBuckets = skipCustomBuckets
+      ? []
+      : customBuckets.length > 0
+        ? customBuckets
+        : litellmBuckets;
     activeBuckets = [...gatewayBuckets, ...directBuckets];
     hourlySeries = mergeHourlySeries(customHourly, directRes.hourly);
   }

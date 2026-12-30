@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type {
   ModelArmorMode,
   ModelArmorTemplateInspectionResponse,
+  ModelArmorToolResultPiAction,
 } from '@agy/shared';
 import {
   CheckCircle2,
@@ -27,6 +28,14 @@ const MODES: ReadonlyArray<{ id: ModelArmorMode; icon: LucideIcon; label: string
   { id: 'disabled', icon: ShieldOff, label: 'Off', effect: 'Disabled' },
 ];
 
+export const TOOL_RESULT_PI_ACTIONS: ReadonlyArray<{
+  id: ModelArmorToolResultPiAction;
+  label: string;
+}> = [
+  { id: 'leave_out', label: 'Leave the text out' },
+  { id: 'stop_call', label: 'Stop the call' },
+];
+
 export interface ProtectionCardProps extends GuardrailCardProps {
   span?: 4 | 12;
   templateInspection?: ModelArmorTemplateInspectionResponse | null;
@@ -49,8 +58,14 @@ export function ProtectionCard({
   const { pushToast } = useToast();
   const { ask, dialog } = useConfirm();
   const { saving, run } = useSave(onStale);
+  const savedToolResultAction: ModelArmorToolResultPiAction =
+    settings.modelArmorToolResultPiAction === 'stop_call' ? 'stop_call' : 'leave_out';
   const { draft, dirty, set, discard } = useDraft(
-    { modelArmorMode: settings.modelArmorMode, modelArmorTemplateId: settings.modelArmorTemplateId },
+    {
+      modelArmorMode: settings.modelArmorMode,
+      modelArmorTemplateId: settings.modelArmorTemplateId,
+      modelArmorToolResultPiAction: savedToolResultAction,
+    },
     canEdit,
   );
   const on = settings.modelArmorMode !== 'disabled';
@@ -91,7 +106,11 @@ export function ProtectionCard({
       return pushToast({ variant: 'error', title: 'Select or enter a Model Armor template' });
     }
     void run(async () => {
-      const next = await saveSettings(settings, { modelArmorMode: draft.modelArmorMode, modelArmorTemplateId });
+      const next = await saveSettings(settings, {
+        modelArmorMode: draft.modelArmorMode,
+        modelArmorTemplateId,
+        modelArmorToolResultPiAction: draft.modelArmorToolResultPiAction,
+      });
       onSaved(next);
       onRefreshTemplate?.(next.modelArmorTemplateId);
       await refresh();
@@ -239,6 +258,53 @@ export function ProtectionCard({
             <p className="font-code text-small break-all text-ink">{settings.modelArmorTemplateId || 'Not configured'}</p>
           </>
         )}
+      </div>
+
+      <div className="mt-3.5 border-t border-line pt-3.5">
+        <p id="tool-result-pi-action-label" className="ledger-label">
+          When a file or tool output looks like an attack
+        </p>
+        {canEdit ? (
+          <div
+            role="radiogroup"
+            aria-labelledby="tool-result-pi-action-label"
+            data-testid="tool-result-pi-action-group"
+            className="grid grid-cols-1 gap-1 rounded-xl border border-line bg-paper p-1 sm:grid-cols-2"
+          >
+            {TOOL_RESULT_PI_ACTIONS.map((opt) => {
+              const selected = draft.modelArmorToolResultPiAction === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  id={`tool-result-pi-action-${opt.id}`}
+                  data-testid={`tool-result-pi-action-${opt.id}`}
+                  aria-checked={selected}
+                  onClick={() => set({ modelArmorToolResultPiAction: opt.id })}
+                  className={cn(
+                    'min-h-9 rounded-lg border px-2.5 py-1.5 text-center text-small leading-snug transition-[background-color,border-color,color,box-shadow] duration-200',
+                    selected
+                      ? 'border-plot bg-plot-fill font-semibold text-white shadow-[0_1px_2px_rgb(16_24_40/0.14)]'
+                      : 'border-transparent bg-transparent font-medium text-mid hover:bg-card hover:text-ink',
+                  )}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div
+            data-testid="tool-result-pi-action-readonly"
+            className="inline-flex rounded-lg border border-line bg-card px-2.5 py-1.5 text-small font-medium text-ink"
+          >
+            {TOOL_RESULT_PI_ACTIONS.find((opt) => opt.id === savedToolResultAction)?.label}
+          </div>
+        )}
+        <p className="mt-1.5 text-caption text-muted">
+          The person can keep going when text is left out. What a person types directly is still stopped.
+        </p>
       </div>
 
       <SaveBar dirty={canEdit && dirty} saving={saving} label="Save protection" onSave={save} onDiscard={discard} />

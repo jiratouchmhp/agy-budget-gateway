@@ -17,9 +17,11 @@ import {
  */
 
 const MINUTE_MS = 60_000;
+const DAY_MS = 86_400_000;
 const MAINTENANCE_INTERVAL_MS = 60 * MINUTE_MS;
 const MAINTENANCE_OVERDUE_MS = 3 * 60 * MINUTE_MS;
 const DEFAULT_POLL_INTERVAL_MS = MINUTE_MS;
+const BUDGET_SNAPSHOT_RETENTION_DAYS = 45;
 
 const LAST_RUN_REDIS_KEY = 'agy:maintenance:last_run';
 const LAST_RUN_AUDIT_ACTION = 'maintenance.run';
@@ -368,9 +370,55 @@ export async function runMaintenance(
           : Infinity;
       const effectiveRetentionDays = Math.max(
         1,
-        Math.min(promptAuditRetentionDays, deployedRetentionDays),
+        Math.floor(Math.min(promptAuditRetentionDays, deployedRetentionDays)),
       );
-      return services.repo.purgeExpiredSocAuditEvents(effectiveRetentionDays);
+      const cutoffIso = new Date(now.getTime() - effectiveRetentionDays * DAY_MS).toISOString();
+      const purgedAudit = await services.repo.purgeExpiredSocAuditEvents(effectiveRetentionDays);
+      const { expiredSuites, purgedSuites } = await services.repo.withTransaction(async () => {
+        const expired = await services.repo.listExpiredSocEvalSuites(cutoffIso);
+        const purged = await services.repo.purgeSocEvalSuitesOlderThan(cutoffIso);
+        return { expiredSuites: expired, purgedSuites: purged };
+      });
+      if (purgedSuites > 0) {
+        const listed = expiredSuites
+          .slice(0, 20)
+          .map((suite) => `${suite.name} (${suite.suiteId})`)
+          .join(', ');
+        const overflow =
+          expiredSuites.length > 20 ? ` and ${expiredSuites.length - 20} more` : '';
+        await services.repo.recordAdminAuditEvent({
+          eventTs: now.toISOString(),
+          actorEmail: 'system-maintenance',
+          actorRole: 'system',
+          action: 'eval_suite.retention_purged',
+          targetType: 'eval_suite',
+          targetId: expiredSuites.length === 1 ? expiredSuites[0]!.suiteId : 'soc_eval_suites',
+          summary: `Removed ${purgedSuites} expired evaluation ${purgedSuites === 1 ? 'set' : 'sets'} containing security log prompts${listed ? `: ${listed}${overflow}` : ''}.`,
+          afterJson: JSON.stringify({
+            purgedCount: purgedSuites,
+            cutoffIso,
+            effectiveRetentionDays,
+            suites: expiredSuites.map((suite) => ({
+              suiteId: suite.suiteId,
+              name: suite.name,
+              expiresAt: suite.expiresAt,
+            })),
+          }),
+        });
+      }
+      if (purgedAudit > 0 || purgedSuites > 0) {
+        console.log(
+          JSON.stringify({
+            severity: 'INFO',
+            event: 'maintenance_prompt_retention',
+            effectiveRetentionDays,
+            cutoffIso,
+            purgedAudit,
+            purgedSuites,
+          }),
+        );
+      }
+      return purgedAudit + purgedSuites;
     }),
     await runTask('topup_expiry', async () => {
       const expired = await services.repo.expireApprovedTopUps(now);
@@ -381,6 +429,61 @@ export async function runMaintenance(
     }),
     await reconcileModelsAndGateway(services),
   ];
+
+  // Housekeeping: prune old budget counter snapshots and remove revoked/expired evaluation keys
+  // without altering the four-task MaintenanceTaskId summary shape or blocking other tasks.
+  const snapshotCutoffIso = new Date(
+    now.getTime() - BUDGET_SNAPSHOT_RETENTION_DAYS * DAY_MS,
+  ).toISOString();
+  await Promise.all([
+    services.repo
+      .pruneBudgetCounterSnapshots(snapshotCutoffIso)
+      .then((prunedSnapshots) => {
+        if (prunedSnapshots > 0) {
+          console.log(
+            JSON.stringify({
+              severity: 'INFO',
+              event: 'maintenance_budget_snapshots_pruned',
+              prunedSnapshots,
+              olderThanIso: snapshotCutoffIso,
+            }),
+          );
+        }
+      })
+      .catch((err) => {
+        console.error(
+          JSON.stringify({
+            severity: 'ERROR',
+            event: 'maintenance_task_failed',
+            task: 'snapshot_pruning',
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }),
+    services.repo
+      .deleteInactiveEvalKeys()
+      .then((deletedEvalKeys) => {
+        if (deletedEvalKeys > 0) {
+          console.log(
+            JSON.stringify({
+              severity: 'INFO',
+              event: 'maintenance_inactive_eval_keys_deleted',
+              deletedEvalKeys,
+            }),
+          );
+        }
+      })
+      .catch((err) => {
+        console.error(
+          JSON.stringify({
+            severity: 'ERROR',
+            event: 'maintenance_task_failed',
+            task: 'eval_key_cleanup',
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }),
+  ]);
 
   const run: MaintenanceRun = {
     ok: tasks.every((task) => task.ok),

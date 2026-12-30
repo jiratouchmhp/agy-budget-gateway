@@ -243,6 +243,7 @@ class ModelArmorToolCallScanningTests(unittest.IsolatedAsyncioTestCase):
         ma, calls = _make_ma_cb(
             [
                 _ma_pass(),  # part text
+                _ma_mask("masked batch", ["US_SOCIAL_SECURITY_NUMBER", "EMAIL_ADDRESS"]),  # joined tool-call probe
                 _ma_mask("echo [US_SOCIAL_SECURITY_NUMBER]"),  # cmd leaf
                 _ma_mask("email [EMAIL_ADDRESS]", ["EMAIL_ADDRESS"]),  # nested list leaf
             ]
@@ -274,7 +275,7 @@ class ModelArmorToolCallScanningTests(unittest.IsolatedAsyncioTestCase):
             ]
         }
         out = await ma.async_post_call_success_hook(req_data, _make_user_key(), response)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         fc_args = out["candidates"][0]["content"]["parts"][1]["functionCall"]["args"]
         self.assertEqual(fc_args["command"], "echo [US_SOCIAL_SECURITY_NUMBER]")
         self.assertEqual(fc_args["retries"], 3)
@@ -293,7 +294,7 @@ class ModelArmorToolCallScanningTests(unittest.IsolatedAsyncioTestCase):
         }
         req_data = await budget_cb.async_pre_call_hook(_make_user_key(), None, req_data, "generate_content")
 
-        ma, _ = _make_ma_cb([_ma_block("pi_and_jailbreak")])
+        ma, _ = _make_ma_cb([_ma_block("malicious_uris")])
         response = {
             "candidates": [
                 {
@@ -404,7 +405,7 @@ class ModelArmorToolCallScanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req_data["metadata"]["_agy_model_armor"]["verdict"], "MASKED")
 
         # 2. BLOCKED -> HTTP 400
-        ma_blk, _ = _make_ma_cb([_ma_block("pi_and_jailbreak")])
+        ma_blk, _ = _make_ma_cb([_ma_block("rai")])
         anth_blk = {
             "content": [
                 {
@@ -499,7 +500,7 @@ class ModelArmorToolCallScanningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(reassembled_args), {"ssn": "[US_SOCIAL_SECURITY_NUMBER]"})
 
         # D. Anthropic SSE streamed input_json_delta -> BLOCKED raises HTTP 400
-        ma_anth_blk, _ = _make_ma_cb([_ma_block("pi_and_jailbreak")])
+        ma_anth_blk, _ = _make_ma_cb([_ma_block("malicious_uris")])
 
         async def anth_stream():
             events = [

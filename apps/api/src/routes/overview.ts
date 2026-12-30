@@ -25,6 +25,8 @@ import {
   type SpendDistributionBucket,
   type SurfaceUsageRow,
   type TokenCostBreakdown,
+  type TopUpRequest,
+  type User,
 } from '@agy/shared';
 import {
   getDateKeyInTz,
@@ -86,6 +88,58 @@ const SPEND_BUCKET_DEFS: Array<{ id: string; label: string; minUsd: number; maxU
   { id: '100_250', label: '$100–250', minUsd: 100, maxUsd: 250 },
   { id: '250_plus', label: '$250+', minUsd: 250, maxUsd: null },
 ];
+
+async function filterPendingTopUpsForCaller(params: {
+  services: AppServices;
+  authUser: User | undefined;
+  requests: TopUpRequest[];
+  scopedUsers: User[];
+  scopeFilter: { orgId?: string; buId?: string; teamId?: string };
+}): Promise<TopUpRequest[]> {
+  const { services, authUser, requests, scopedUsers, scopeFilter } = params;
+  if (!authUser || requests.length === 0) {
+    return requests;
+  }
+  if (authUser.role === 'developer') {
+    return requests.filter((t) => t.requesterUserId === authUser.userId);
+  }
+  if (authUser.role !== 'team_manager' && authUser.role !== 'bu_admin') {
+    return requests;
+  }
+
+  const usersForScope =
+    authUser.role === 'team_manager' && scopeFilter.teamId === authUser.teamId
+      ? scopedUsers
+      : authUser.role === 'bu_admin' && scopeFilter.buId === authUser.buId && !scopeFilter.teamId
+        ? scopedUsers
+        : await services.repo.listUsers(
+            authUser.role === 'team_manager'
+              ? { teamId: authUser.teamId }
+              : { buId: authUser.buId },
+          );
+  const userById = new Map(usersForScope.map((u) => [u.userId, u]));
+
+  if (authUser.role === 'team_manager') {
+    return requests.filter((t) => {
+      if (t.scopeType === 'bu') return false;
+      if (t.scopeType === 'team') return t.scopeId === authUser.teamId;
+      if (t.scopeType === 'user') return userById.get(t.scopeId)?.teamId === authUser.teamId;
+      return false;
+    });
+  }
+
+  const needsTeams = requests.some((t) => t.scopeType === 'team');
+  const teamBuById = needsTeams
+    ? new Map((await services.repo.listTeams()).map((tm) => [tm.teamId, tm.buId]))
+    : new Map<string, string>();
+
+  return requests.filter((t) => {
+    if (t.scopeType === 'bu') return t.scopeId === authUser.buId;
+    if (t.scopeType === 'team') return teamBuById.get(t.scopeId) === authUser.buId;
+    if (t.scopeType === 'user') return userById.get(t.scopeId)?.buId === authUser.buId;
+    return false;
+  });
+}
 
 export function registerOverviewRoutes(app: FastifyInstance, services: AppServices): void {
   app.get('/api/v1/overview', async (req, reply) => {
@@ -178,7 +232,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       bqRollup,
       catalog,
       alertsRes,
-      pendingTopups,
+      rawPendingTopups,
     ] = await Promise.all([
       services.repo.listUsers({
         buId: scopeFilter.buId,
@@ -207,6 +261,14 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       listMergedBudgetAlerts(services, { limit: 20, authUser }),
       services.repo.listTopUpRequests({ status: 'pending' }),
     ]);
+
+    const pendingTopups = await filterPendingTopUpsForCaller({
+      services,
+      authUser,
+      requests: rawPendingTopups,
+      scopedUsers,
+      scopeFilter,
+    });
 
     const tree = await buildHierarchyTree(services, {
       includeUsers: false,

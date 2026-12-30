@@ -560,30 +560,30 @@ func TestAdaptivePollIntervalScaling(t *testing.T) {
 		t.Fatalf("expected 5m idle interval, got %v", got)
 	}
 
-	// Single recent local call -> <= 60s
+	// Recent local calls stay capped at 5m because live budget state comes from response headers.
 	ut.mu.Lock()
 	ut.recentCallTS = []time.Time{clock.Now()}
 	ut.mu.Unlock()
-	if got := ut.ComputeAdaptivePollInterval(); got != 60*time.Second {
-		t.Fatalf("expected 60s interval after recent call, got %v", got)
+	if got := ut.ComputeAdaptivePollInterval(); got != 5*time.Minute {
+		t.Fatalf("expected 5m interval after recent call, got %v", got)
 	}
 
-	// High utilization (>=90%) -> 30s
+	// High utilization (>=90%) stays capped at 5m in the background poller.
 	ut.mu.Lock()
 	ut.recentCallTS = nil
 	ut.session.LastHeaderPct = floatPtr(92.5)
 	ut.mu.Unlock()
-	if got := ut.ComputeAdaptivePollInterval(); got != 30*time.Second {
-		t.Fatalf("expected 30s interval at 92.5%% utilization, got %v", got)
+	if got := ut.ComputeAdaptivePollInterval(); got != 5*time.Minute {
+		t.Fatalf("expected 5m interval at 92.5%% utilization, got %v", got)
 	}
 
-	// Downgraded action -> 30s
+	// Downgraded action stays capped at 5m in the background poller.
 	ut.mu.Lock()
 	ut.session.LastHeaderPct = floatPtr(40)
 	ut.session.LastBudgetAction = "downgraded"
 	ut.mu.Unlock()
-	if got := ut.ComputeAdaptivePollInterval(); got != 30*time.Second {
-		t.Fatalf("expected 30s interval when downgraded, got %v", got)
+	if got := ut.ComputeAdaptivePollInterval(); got != 5*time.Minute {
+		t.Fatalf("expected 5m interval when downgraded, got %v", got)
 	}
 }
 

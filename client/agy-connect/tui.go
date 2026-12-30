@@ -200,6 +200,7 @@ func cmdUsage(args []string) error {
 		snap, fetchErr := FetchUsageSnapshot(context.Background(), FetchUsageOptions{
 			Port:    *portFlag,
 			Refresh: false,
+			Details: true,
 		})
 		if fetchErr != nil {
 			if errors.Is(fetchErr, ErrCredentialsNotFound) {
@@ -218,6 +219,7 @@ func cmdUsage(args []string) error {
 		snap, fetchErr := FetchUsageSnapshot(context.Background(), FetchUsageOptions{
 			Port:    *portFlag,
 			Refresh: false,
+			Details: true,
 		})
 		if fetchErr != nil {
 			if errors.Is(fetchErr, ErrCredentialsNotFound) {
@@ -268,6 +270,7 @@ func runInteractiveTUI(opts interactiveTUIOptions) error {
 	snap, err := FetchUsageSnapshot(ctx, FetchUsageOptions{
 		Port:    opts.Port,
 		Refresh: false,
+		Details: true,
 	})
 	if err != nil {
 		if errors.Is(err, ErrCredentialsNotFound) {
@@ -317,6 +320,7 @@ func runInteractiveTUI(opts interactiveTUIOptions) error {
 
 	ticker := time.NewTicker(time.Duration(opts.RefreshSec) * time.Second)
 	defer ticker.Stop()
+	lastDirectFetch := time.Now()
 
 	for {
 		select {
@@ -325,14 +329,20 @@ func runInteractiveTUI(opts interactiveTUIOptions) error {
 		case <-resizeCh:
 			redraw()
 		case <-ticker.C:
+			allowDirect := time.Since(lastDirectFetch) >= defaultDetailPollInterval
 			if updated, fetchErr := FetchUsageSnapshot(ctx, FetchUsageOptions{
-				Port:    opts.Port,
-				Refresh: false,
-				Timeout: 3 * time.Second,
+				Port:      opts.Port,
+				Refresh:   false,
+				Details:   true,
+				LocalOnly: !allowDirect,
+				Timeout:   3 * time.Second,
 			}); fetchErr == nil && updated != nil {
 				snap = updated
 				state.StatusNote = ""
-			} else if fetchErr != nil {
+				if allowDirect {
+					lastDirectFetch = time.Now()
+				}
+			} else if allowDirect && fetchErr != nil {
 				state.StatusNote = "refresh error"
 			}
 			redraw()
@@ -370,9 +380,11 @@ func runInteractiveTUI(opts interactiveTUIOptions) error {
 				if updated, fetchErr := FetchUsageSnapshot(ctx, FetchUsageOptions{
 					Port:    opts.Port,
 					Refresh: true,
+					Details: true,
 					Timeout: 10 * time.Second,
 				}); fetchErr == nil && updated != nil {
 					snap = updated
+					lastDirectFetch = time.Now()
 					state.StatusNote = ""
 				} else if fetchErr != nil {
 					state.StatusNote = "sync failed"

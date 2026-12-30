@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { countOf, type RolesMatrixResponse } from '@agy/shared';
-import { Check, Eye, KeyRound, ShieldCheck, Users, UserMinus, UserCog, Settings2, Table2, type LucideIcon } from 'lucide-react';
-import { getRolesMatrix } from '../../api/client';
+import { countOf, type IdpSourceConfig, type RolesMatrixResponse } from '@agy/shared';
+import { Check, Eye, KeyRound, ShieldCheck, TriangleAlert, Users, UserMinus, UserCog, Settings2, Table2, type LucideIcon } from 'lucide-react';
+import { getIdpSources, getRolesMatrix } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
@@ -12,7 +12,12 @@ import { Chip, IconTile } from '../ui/Chip';
 import { FaceStack } from '../ui/Face';
 import { LoadError, Skeleton, linkClass } from '../ui/Page';
 import { Table, Th } from '../ui/Table';
-import { RefreshButton } from './controls';
+import { Notice, RefreshButton } from './controls';
+import {
+  AUTO_OFFBOARD_UNSUPPORTED_LABEL,
+  AUTO_OFFBOARD_UNSUPPORTED_NOTE,
+  resolveProviderAutoOffboarding,
+} from './SyncRulesCard';
 import {
   PERMISSIONS,
   ROLE_ORDER,
@@ -27,6 +32,38 @@ import {
 import { useAccessSummary } from './useAccessSummary';
 
 type RoleEntry = RolesMatrixResponse['roles'][number];
+type RolesMatrixWithSupport = RolesMatrixResponse & { supportsAutoOffboarding?: boolean };
+
+/** Computes the honest offboarding label and whether to show the unsupported-provider note. */
+export function resolveRolesOffboarding(
+  data: Pick<
+    RolesMatrixWithSupport,
+    'activeProvider' | 'autoOffboardEnabled' | 'syncIntervalMinutes' | 'supportsAutoOffboarding'
+  >,
+  sources?: readonly IdpSourceConfig[] | null,
+): { label: string; showUnsupportedNote: boolean } {
+  if (isLocalProvider(data.activeProvider)) {
+    return { label: 'Manual', showUnsupportedNote: false };
+  }
+  const resolved = resolveProviderAutoOffboarding({
+    provider: data.activeProvider,
+    explicit: data.supportsAutoOffboarding,
+    sources: sources ?? undefined,
+  });
+  if (resolved.local) {
+    return { label: 'Manual', showUnsupportedNote: false };
+  }
+  if (!resolved.supported) {
+    return { label: AUTO_OFFBOARD_UNSUPPORTED_LABEL, showUnsupportedNote: true };
+  }
+  if (resolved.mode === 'scim') {
+    return { label: 'Via SCIM', showUnsupportedNote: false };
+  }
+  return {
+    label: data.autoOffboardEnabled ? `Every ${data.syncIntervalMinutes} min` : 'Manual',
+    showUnsupportedNote: false,
+  };
+}
 
 const LEVELS: ReadonlyArray<{ id: PermissionLevel; label: string; color: string }> = [
   { id: 'full', label: 'All', color: 'var(--viz-1)' },
@@ -63,13 +100,25 @@ function Permission({ level, label }: { level: PermissionLevel; label: string })
   );
 }
 
-function Fact({ icon, label, value }: { icon: LucideIcon; label: string; value: string }) {
+function Fact({
+  icon,
+  label,
+  value,
+  testId,
+}: {
+  icon: LucideIcon;
+  label: string;
+  value: string;
+  testId?: string;
+}) {
   return (
     <div className="flex min-w-0 items-center gap-2">
       <IconTile icon={icon} size="sm" />
       <div className="min-w-0">
         <dt className="truncate text-caption text-muted">{label}</dt>
-        <dd className="truncate text-small font-semibold text-ink">{value}</dd>
+        <dd data-testid={testId} title={value} className="truncate text-small font-semibold text-ink">
+          {value}
+        </dd>
       </div>
     </div>
   );
@@ -143,24 +192,100 @@ function RoleCard({
   );
 }
 
+/** Top summary strip showing sign-in provider, role mode, offboarding cadence, and scope. */
+export function RolesPostureStrip({
+  data,
+  sources,
+  busy,
+  canOpenPeople,
+  canOpenSignIn,
+  onRefresh,
+}: {
+  data: RolesMatrixWithSupport;
+  sources?: readonly IdpSourceConfig[] | null;
+  busy: boolean;
+  canOpenPeople: boolean;
+  canOpenSignIn: boolean;
+  onRefresh: () => void;
+}) {
+  const managedHere = data.roleManagementMode === 'platform_managed';
+  const offboarding = resolveRolesOffboarding(data, sources);
+  return (
+    <Card span={12} label="Role provisioning posture" testId="roles-posture-strip">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 lg:flex-nowrap">
+        <dl className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-3 lg:flex-nowrap xl:gap-x-6">
+          <Fact icon={KeyRound} label={describeSignIn(data.authPosture)} value={formatIdpProviderLabel(data.activeProvider)} />
+          <Fact icon={UserCog} label="Roles" value={managedHere ? 'Managed in console' : 'Identity provider groups'} />
+          <Fact
+            icon={UserMinus}
+            label="Offboarding"
+            value={offboarding.label}
+            testId="roles-offboarding-value"
+          />
+          <Fact icon={ShieldCheck} label="Scope" value={data.scopeLabel} />
+        </dl>
+        <div className="flex shrink-0 items-center gap-2">
+          {canOpenPeople ? (
+            <Link to={{ page: 'people' }} data-testid="btn-roles-open-people" className="ledger-btn-secondary">
+              <Users className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+              People
+            </Link>
+          ) : null}
+          {canOpenSignIn ? (
+            <Link to={{ page: 'access' }} data-testid="btn-roles-configure-idp" className="ledger-btn-secondary">
+              <Settings2 className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+              Sign-in
+            </Link>
+          ) : null}
+          <RefreshButton
+            testId="btn-roles-refresh"
+            label="Refresh roles"
+            busy={busy}
+            onClick={onRefresh}
+          />
+        </div>
+      </div>
+      {offboarding.showUnsupportedNote ? (
+        <div className="mt-3">
+          <Notice tone="warn" icon={TriangleAlert} testId="roles-no-auto-offboard-note">
+            {AUTO_OFFBOARD_UNSUPPORTED_NOTE}
+          </Notice>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
 export function AccessRolesView() {
   const { role: sessionRole, can } = useSession();
   const summary = useAccessSummary();
-  const [data, setData] = useState<RolesMatrixResponse | null>(null);
+  const [data, setData] = useState<RolesMatrixWithSupport | null>(null);
+  const [idpSources, setIdpSources] = useState<IdpSourceConfig[] | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const canOpenSignIn = can.canManageIdentityAndSync || can.canViewIdentityReadOnly;
 
   const load = useCallback(async () => {
     setBusy(true);
     setError(null);
     try {
-      setData(await getRolesMatrix());
+      const matrix = (await getRolesMatrix()) as RolesMatrixWithSupport;
+      const isAlwaysSyncable =
+        matrix.activeProvider === 'gcp_cloud_identity' || matrix.activeProvider === 'entra_id';
+      const needsSources =
+        typeof matrix.supportsAutoOffboarding !== 'boolean' &&
+        !isLocalProvider(matrix.activeProvider) &&
+        !(isAlwaysSyncable && matrix.autoOffboardEnabled) &&
+        canOpenSignIn;
+      const fetched = needsSources ? await getIdpSources().catch(() => null) : null;
+      setIdpSources(fetched);
+      setData(matrix);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load roles and permissions.');
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [canOpenSignIn]);
 
   useEffect(() => {
     void load();
@@ -185,50 +310,23 @@ export function AccessRolesView() {
 
   const myRole = data.currentUserRole ?? sessionRole;
   const managedHere = data.roleManagementMode === 'platform_managed';
-  const removesByItself = data.autoOffboardEnabled && !isLocalProvider(data.activeProvider);
   const canOpenPeople = sessionRole !== 'security_auditor';
   const peopleIn = new Map((summary.data?.roles ?? []).map((r) => [r.role, r.people.map((p) => ({ name: p.displayName }))]));
 
   return (
     <div className="space-y-[18px]" data-testid="roles-permissions-page">
       <Grid>
-        <Card span={12} label="Role provisioning posture" testId="roles-posture-strip">
-          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 lg:flex-nowrap">
-            <dl className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-3 lg:flex-nowrap xl:gap-x-6">
-              <Fact icon={KeyRound} label={describeSignIn(data.authPosture)} value={formatIdpProviderLabel(data.activeProvider)} />
-              <Fact icon={UserCog} label="Roles" value={managedHere ? 'Managed in console' : 'Identity provider groups'} />
-              <Fact
-                icon={UserMinus}
-                label="Offboarding"
-                value={removesByItself ? `Every ${data.syncIntervalMinutes} min` : 'Manual'}
-              />
-              <Fact icon={ShieldCheck} label="Scope" value={data.scopeLabel} />
-            </dl>
-            <div className="flex shrink-0 items-center gap-2">
-              {canOpenPeople ? (
-                <Link to={{ page: 'people' }} data-testid="btn-roles-open-people" className="ledger-btn-secondary">
-                  <Users className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                  People
-                </Link>
-              ) : null}
-              {can.canManageIdentityAndSync || can.canViewIdentityReadOnly ? (
-                <Link to={{ page: 'access' }} data-testid="btn-roles-configure-idp" className="ledger-btn-secondary">
-                  <Settings2 className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                  Sign-in
-                </Link>
-              ) : null}
-              <RefreshButton
-                testId="btn-roles-refresh"
-                label="Refresh roles"
-                busy={busy}
-                onClick={() => {
-                  void load();
-                  summary.reload();
-                }}
-              />
-            </div>
-          </div>
-        </Card>
+        <RolesPostureStrip
+          data={data}
+          sources={idpSources}
+          busy={busy}
+          canOpenPeople={canOpenPeople}
+          canOpenSignIn={can.canManageIdentityAndSync || can.canViewIdentityReadOnly}
+          onRefresh={() => {
+            void load();
+            summary.reload();
+          }}
+        />
       </Grid>
 
       <div data-testid="roles-summary-table" role="group" aria-label="Roles">

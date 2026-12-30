@@ -18,13 +18,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.2.3"
+var Version = "1.2.4"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
@@ -377,6 +378,7 @@ type enrollmentOptions struct {
 	InstallSvc        func(binaryPath string, port int, homeDir string) (*ServiceInstallResult, error)
 	FetchHealthFn     func(port int) (*HealthResponse, error)
 	FindFreePortFn    func(startPort int) (int, error)
+	VerifyServiceFn   func(ctx context.Context, cfgMgr *ConfigManager, creds *StoredCredentials, port int) error
 	HealthWaitTimeout time.Duration
 	Stdout            io.Writer
 	Stderr            io.Writer
@@ -638,6 +640,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		svcRes, svcErr := installSvc("", targetPort, homeDir)
 		needFallbackPort := false
 		foreignDeviceID := ""
+		serviceReady := false
 
 		if svcErr != nil {
 			fmt.Fprintf(stderr, "[WARN] Background service setup failed: %v\n", svcErr)
@@ -655,6 +658,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 			if svcRes.Started {
 				h, matched := waitForLocalHealthDevice(targetPort, creds.DeviceID, healthWaitTimeout, fetchHealth)
 				if matched {
+					serviceReady = true
 					fmt.Fprintf(stdout, "[OK] Local DPoP proxy is healthy at http://127.0.0.1:%d (device=%s)\n", targetPort, creds.DeviceID)
 				} else if h != nil && h.DeviceID != "" && h.DeviceID != creds.DeviceID {
 					needFallbackPort = true
@@ -694,11 +698,25 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 					fmt.Fprintf(stdout, "[OK] Reconfigured %s service for http://127.0.0.1:%d\n", svcRes2.Manager, targetPort)
 					if svcRes2.Started {
 						if _, matched := waitForLocalHealthDevice(targetPort, creds.DeviceID, healthWaitTimeout, fetchHealth); matched {
+							serviceReady = true
 							fmt.Fprintf(stdout, "[OK] Local DPoP proxy is healthy at http://127.0.0.1:%d (device=%s)\n", targetPort, creds.DeviceID)
 						}
 					}
 				}
 			}
+		}
+
+		if serviceReady {
+			verifySvc := opts.VerifyServiceFn
+			if verifySvc == nil {
+				verifySvc = verifyLocalServiceGatewayConnectivity
+			}
+			if verifyErr := verifySvc(ctx, cfgMgr, creds, targetPort); verifyErr != nil {
+				fmt.Fprintf(stderr, "[ERROR] Local service could not reach the Gateway: %v\n", verifyErr)
+				fmt.Fprintf(stderr, "        Run 'agy-connect doctor' and check your proxy settings.\n")
+				return fmt.Errorf("local service could not reach the Gateway; run 'agy-connect doctor' and check your proxy settings: %w", verifyErr)
+			}
+			fmt.Fprintf(stdout, "[OK] Verified Gateway connectivity through local service at http://127.0.0.1:%d\n", targetPort)
 		}
 	}
 
@@ -814,6 +832,21 @@ func runInteractiveDeviceEnrollment(
 		}
 		var pollResp devicePollResponse
 		if err := getJSON(ctx, httpClient, pollBase, &pollResp); err != nil {
+			var statusErr *httpStatusError
+			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusTooManyRequests {
+				wait := parseDevicePollRetryAfter(statusErr.RetryAfter, time.Now())
+				rem := time.Until(pollDeadline)
+				if rem <= 0 {
+					return nil, errors.New("timed out waiting for device enrollment approval (3m limit)")
+				}
+				if wait > rem {
+					wait = rem
+				}
+				if sleepErr := devicePollSleepFn(ctx, wait); sleepErr != nil {
+					return nil, fmt.Errorf("poll device approval cancelled: %w", sleepErr)
+				}
+				continue
+			}
 			return nil, fmt.Errorf("poll device approval: %w", err)
 		}
 		switch strings.ToLower(strings.TrimSpace(pollResp.Status)) {
@@ -822,7 +855,9 @@ func runInteractiveDeviceEnrollment(
 		case "expired":
 			return nil, errors.New("device enrollment expired before approval; re-run `agy-connect login`")
 		case "pending", "":
-			time.Sleep(2 * time.Second)
+			if sleepErr := devicePollSleepFn(ctx, defaultDevicePollInterval); sleepErr != nil {
+				return nil, fmt.Errorf("poll device approval cancelled: %w", sleepErr)
+			}
 			continue
 		default:
 			return nil, fmt.Errorf("unexpected enrollment poll status: %q", pollResp.Status)
@@ -1037,11 +1072,12 @@ func cmdStatus(args []string) error {
 	}
 
 	if rep.ServiceHealthy {
-		uCtx, uCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		uCtx, uCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		uSnap, uErr := FetchUsageSnapshot(uCtx, FetchUsageOptions{
 			Port:        port,
+			Details:     true,
 			LocalOnly:   true,
-			Timeout:     500 * time.Millisecond,
+			Timeout:     2 * time.Second,
 			HomeDir:     homeDir,
 			Credentials: creds,
 		})
@@ -1366,6 +1402,68 @@ func postJSON(ctx context.Context, client *http.Client, endpoint string, body an
 	return nil
 }
 
+const (
+	defaultDevicePollInterval   = 2 * time.Second
+	defaultDevicePollRetryAfter = 5 * time.Second
+	minDevicePollRetryAfter     = 2 * time.Second
+	maxDevicePollRetryAfter     = 30 * time.Second
+)
+
+// Package-level seam for deterministic unit testing of device poll backoff sleeps.
+var devicePollSleepFn = sleepWithContext
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func clampDevicePollRetryAfter(d time.Duration) time.Duration {
+	if d < minDevicePollRetryAfter {
+		return minDevicePollRetryAfter
+	}
+	if d > maxDevicePollRetryAfter {
+		return maxDevicePollRetryAfter
+	}
+	return d
+}
+
+func parseDevicePollRetryAfter(raw string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultDevicePollRetryAfter
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs < 0 {
+			return defaultDevicePollRetryAfter
+		}
+		return clampDevicePollRetryAfter(time.Duration(secs) * time.Second)
+	}
+	if secs := parseRetryAfterSec(trimmed, now); secs > 0 {
+		return clampDevicePollRetryAfter(time.Duration(secs) * time.Second)
+	}
+	return defaultDevicePollRetryAfter
+}
+
+type httpStatusError struct {
+	StatusCode int
+	Endpoint   string
+	Body       string
+	RetryAfter string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d from %s: %s", e.StatusCode, e.Endpoint, e.Body)
+}
+
 func getJSON(ctx context.Context, client *http.Client, endpoint string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -1384,7 +1482,12 @@ func getJSON(ctx context.Context, client *http.Client, endpoint string, out any)
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, endpoint, strings.TrimSpace(string(respBytes)))
+		return &httpStatusError{
+			StatusCode: resp.StatusCode,
+			Endpoint:   endpoint,
+			Body:       strings.TrimSpace(string(respBytes)),
+			RetryAfter: resp.Header.Get("Retry-After"),
+		}
 	}
 	if out != nil {
 		if err := json.Unmarshal(respBytes, out); err != nil {

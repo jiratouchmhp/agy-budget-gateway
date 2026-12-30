@@ -26,6 +26,7 @@ import (
 const (
 	DefaultListenPort            = 8787
 	DefaultRefreshLeadTime       = 2 * time.Minute
+	DefaultTokenExpiryGrace      = 5 * time.Second
 	DefaultPermanentErrorBackoff = 60 * time.Second
 	MaxProxyRequestBodySize      = 64 * 1024 * 1024 // 64 MiB
 	MinClientVersionHeader       = "X-AGY-Min-Client-Version"
@@ -94,6 +95,7 @@ type TokenManager struct {
 	httpClient       *http.Client
 	nowFn            func() time.Time
 	refreshBefore    time.Duration
+	expiryGrace      time.Duration
 	permanentBackoff time.Duration
 	configMgr        *ConfigManager
 	lockPath         string
@@ -147,6 +149,7 @@ func NewTokenManager(store SecretStore, creds *StoredCredentials, httpClient *ht
 		httpClient:       httpClient,
 		nowFn:            func() time.Time { return time.Now().UTC() },
 		refreshBefore:    DefaultRefreshLeadTime,
+		expiryGrace:      DefaultTokenExpiryGrace,
 		permanentBackoff: DefaultPermanentErrorBackoff,
 		lockPath:         resolveTokenManagerLockPath(store),
 	}, nil
@@ -287,8 +290,43 @@ func (m *TokenManager) resolvePortalURLUnlocked() string {
 	return strings.TrimRight(strings.TrimSpace(m.creds.GatewayURL), "/")
 }
 
-// GetToken returns a valid in-RAM `agy_bt_<jwt>` access token, executing a single-flight
-// refresh against POST <brokerUrl>/token when absent or within 2 minutes of expiry.
+type refreshParams struct {
+	brokerURL      string
+	deviceID       string
+	refreshToken   string
+	portalURL      string
+	lockPath       string
+	refreshLead    time.Duration
+	invalidatedTok string
+}
+
+func (m *TokenManager) effectiveExpiryGraceLocked() time.Duration {
+	if m.expiryGrace > 0 {
+		return m.expiryGrace
+	}
+	return DefaultTokenExpiryGrace
+}
+
+func (m *TokenManager) startRefreshLocked() *refreshCall {
+	call := &refreshCall{done: make(chan struct{})}
+	m.inFlight = call
+	params := refreshParams{
+		brokerURL:      m.creds.BrokerURL,
+		deviceID:       m.creds.DeviceID,
+		refreshToken:   m.creds.RefreshToken,
+		portalURL:      m.resolvePortalURLUnlocked(),
+		lockPath:       m.lockPath,
+		refreshLead:    m.refreshBefore,
+		invalidatedTok: m.lastInvalidatedToken,
+	}
+	go m.runRefresh(call, params)
+	return call
+}
+
+// GetToken returns a valid in-RAM `agy_bt_<jwt>` access token. While more than 5 seconds
+// remain before expiry inside the 2-minute refresh window, it returns the current token
+// immediately and triggers a single deduplicated background renewal against POST <brokerUrl>/token.
+// It blocks waiting for renewal only when the token is missing or has 5 seconds or less left.
 func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 	m.mu.Lock()
 	now := m.now()
@@ -302,27 +340,36 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 		m.mu.Unlock()
 		return "", cachedErr
 	}
-	if m.inFlight != nil {
-		call := m.inFlight
-		m.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.token, call.err
-		case <-ctx.Done():
-			return "", ctx.Err()
+	if m.accessToken != "" && now.Add(m.effectiveExpiryGraceLocked()).Before(m.expiresAt) {
+		tok := m.accessToken
+		if m.inFlight == nil {
+			m.startRefreshLocked()
 		}
+		m.mu.Unlock()
+		return tok, nil
 	}
-
-	call := &refreshCall{done: make(chan struct{})}
-	m.inFlight = call
-	brokerURL := m.creds.BrokerURL
-	deviceID := m.creds.DeviceID
-	refreshToken := m.creds.RefreshToken
-	portalURL := m.resolvePortalURLUnlocked()
-	lockPath := m.lockPath
-	refreshLead := m.refreshBefore
-	invalidatedTok := m.lastInvalidatedToken
+	call := m.inFlight
+	if call == nil {
+		call = m.startRefreshLocked()
+	}
 	m.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.token, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
+	brokerURL := params.brokerURL
+	deviceID := params.deviceID
+	refreshToken := params.refreshToken
+	portalURL := params.portalURL
+	lockPath := params.lockPath
+	refreshLead := params.refreshLead
+	invalidatedTok := params.invalidatedTok
 
 	// Run refresh with bounded context so one cancelled caller cannot starve waiting callers.
 	refreshCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -340,7 +387,7 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 		m.inFlight = nil
 		close(call.done)
 		m.mu.Unlock()
-		return "", lockErr
+		return
 	}
 	defer unlockFile()
 
@@ -361,9 +408,8 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 			}
 
 			nowCheck := m.now()
-			reusable := strings.TrimSpace(fresh.AccessToken) != "" &&
-				strings.TrimSpace(fresh.AccessToken) != invalidatedTok &&
-				!fresh.AccessTokenExpired(refreshLead, nowCheck)
+			trimmedAccess := strings.TrimSpace(fresh.AccessToken)
+			unexpired := trimmedAccess != "" && !fresh.AccessTokenExpired(refreshLead, nowCheck)
 
 			m.mu.Lock()
 			if fresh.RefreshToken != "" {
@@ -385,9 +431,10 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 				m.creds.AccessToken = fresh.AccessToken
 				m.creds.AccessTokenExpiresAt = fresh.AccessTokenExpiresAt
 			}
+			reusable := unexpired && trimmedAccess != invalidatedTok && trimmedAccess != m.lastInvalidatedToken
 			if reusable {
 				exp, _ := fresh.ResolvedAccessTokenExpiry()
-				m.accessToken = strings.TrimSpace(fresh.AccessToken)
+				m.accessToken = trimmedAccess
 				m.expiresAt = exp
 				m.lastInvalidatedToken = ""
 				m.lastErrorCode = ""
@@ -398,7 +445,7 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 				m.inFlight = nil
 				close(call.done)
 				m.mu.Unlock()
-				return call.token, nil
+				return
 			}
 			m.mu.Unlock()
 		}
@@ -454,17 +501,16 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 		if credsToPersist != nil {
 			_ = m.store.Save(credsToPersist)
 		}
+		if len(allowedModels) > 0 && cfgMgr != nil {
+			_, _ = cfgMgr.SyncAllowedModels(allowedModels)
+		}
 
 		m.mu.Lock()
 		call.token = resp.AccessToken
 		m.inFlight = nil
 		close(call.done)
 		m.mu.Unlock()
-
-		if len(allowedModels) > 0 && cfgMgr != nil {
-			_, _ = cfgMgr.SyncAllowedModels(allowedModels)
-		}
-		return call.token, nil
+		return
 	}
 
 	m.mu.Lock()
@@ -489,7 +535,6 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 	m.inFlight = nil
 	close(call.done)
 	m.mu.Unlock()
-	return "", err
 }
 
 func (m *TokenManager) executeTokenRefresh(
@@ -664,6 +709,15 @@ func classifyBrokerRefreshError(httpStatus int, rawBody []byte, portalURL string
 			GRPCStatus:      "UNAUTHENTICATED",
 			Code:            code,
 			Message:         "This workstation enrollment was revoked or expired. Run 'agy-connect login' or open a new enrollment link to reconnect." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "DEVICE_REAUTH_REQUIRED":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusUnauthorized,
+			GRPCStatus:      "UNAUTHENTICATED",
+			Code:            code,
+			Message:         "Your sign-in reached the 30-day limit for your identity provider. Run 'agy-connect login' to sign in again." + portalHint,
 			ControlPlaneURL: portalURL,
 			Permanent:       true,
 		}
