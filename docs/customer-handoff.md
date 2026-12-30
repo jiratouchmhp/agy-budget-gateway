@@ -46,16 +46,38 @@ Google Cloud Model Armor runs Regional Endpoints (REPs) in a subset of GCP regio
 
 ## 2. Monthly GCP Infrastructure Cost Estimate
 
-These estimates cover always-on gateway and governance infrastructure using on-demand list pricing in `asia-southeast1` and `us-central1`. **Vertex AI model token charges are separate** and depend on developer usage and context cache hit rates.
+These estimates cover always-on gateway and governance infrastructure using on-demand list pricing in `asia-southeast1` and `us-central1`. **Vertex AI model token charges and Google Cloud Model Armor inspection are billed separately** and depend on developer usage, inspected text volume, and cache hit rates.
 
 | Component | `pilot` (Zonal / Trial) | `ha_prod` (Regional HA) | Notes |
 | :--- | :---: | :---: | :--- |
-| Cloud Run — LiteLLM Gateway (`4 vCPU`, `8 GiB`, min 1, `cpu_idle=false`) + OTel sidecar | ~$220–$300 / mo | ~$300–$600+ / mo | Scales up to 20 instances under heavy concurrent SSE traffic |
-| Cloud Run — Control Plane (`2 vCPU`, `2 GiB`, min 1) | ~$55–$90 / mo | ~$90–$180 / mo | Serves Admin Console, **My usage** portal, and API |
+| Cloud Run — LiteLLM Gateway (`4 vCPU`, `8 GiB`, `cpu_idle=false`) + OTel sidecar | ~$220–$300 / mo (min 1) | ~$440–$600+ / mo (min 2) | Scales up to 20 instances under heavy concurrent SSE traffic. Each extra warm Gateway instance adds roughly $220–$300/month. |
+| Cloud Run — Control Plane (`2 vCPU`, `2 GiB`) | ~$55–$90 / mo (min 1) | ~$90–$180 / mo (min 2) | Serves Admin Console, **My usage** portal, and API |
 | Cloud SQL PostgreSQL 16 | ~$110–$140 / mo (`ZONAL`, `db-custom-2-7680`) | ~$450–$560 / mo (`REGIONAL`, `db-custom-4-15360`) | Includes SSD storage and PITR backups |
 | Memorystore for Redis 7.2 | ~$35–$45 / mo (`BASIC`, 1 GiB) | ~$240–$300 / mo (`STANDARD_HA`, 4 GiB) | Sub-millisecond 5-scope Lua ledger |
-| Cloud NAT, Secret Manager, Cloud KMS, BigQuery, Pub/Sub, Model Armor | ~$30–$60 / mo | ~$80–$200 / mo | Model Armor and Cloud DLP scale with inspected token volume |
-| **Estimated Infrastructure Total (excl. LLM tokens)** | **~$450–$650 / mo** | **~$1,200–$1,800 / mo** | Committed Use Discounts (CUDs) reduce steady-state Cloud SQL/Run spend |
+| Cloud NAT, Secret Manager, Cloud KMS, BigQuery, Pub/Sub | ~$30–$60 / mo | ~$80–$200 / mo | BigQuery query and storage spend grows with team size and retention; excludes Model Armor |
+| Google Cloud Model Armor | Variable (see below) | Variable (~$660–$5,000 / mo at 1,000 devs) | `calls/month x 2,000 to 15,000 tokens x $0.10 per million` (see table below) |
+| **Estimated Base Infrastructure Total (excl. LLM tokens & Model Armor)** | **~$450–$650 / mo** | **~$1,300–$1,850+ / mo** | Baseline with 2 warm Gateways and 2 warm Control Planes; add ~$220–$300/month per extra warm Gateway. Committed Use Discounts (CUDs) reduce steady-state Cloud SQL/Run spend. |
+
+### Model Armor cost estimate
+
+Model Armor is billed per inspected token, so at enterprise scale it can exceed the fixed infrastructure total above. Estimate it with:
+
+`calls/month x 2,000 to 15,000 tokens x $0.10 per million`
+
+Assuming 22 workdays per month:
+
+| Team size | Calls / dev / day | Calls / month | Typical Model Armor range |
+| :--- | :---: | :---: | :---: |
+| 100 developers | 150 | ~330,000 | ~$65–$500 / mo |
+| 1,000 developers | 150 | ~3.3 million | ~$660–$5,000 / mo |
+| 1,000 developers | 300 | ~6.6 million | ~$1,320–$10,000 / mo |
+| 3,000 developers | 300 | ~19.8 million | ~$3,960–$30,000 / mo |
+
+Short chats stay near the low end (around 2,000 inspected tokens per call), while long multi-turn coding sessions without cache hits reach up to roughly 15,000 tokens per call. The Gateway keeps a **24-hour Redis verdict cache** (`MODEL_ARMOR_VERDICT_CACHE_TTL_SEC`, default `86400`, renewed on every hit, storing verdicts only for clean text and keyed to the template's last-change time), which cuts repeat checks on unchanged system instructions and earlier turns during long chats (in testing, roughly 55% to 80% fewer repeat-checked tokens on long sessions compared with the earlier 5-minute TTL). Paired Cloud DLP (Sensitive Data Protection) inspection scales with inspected volume as well; check current regional list prices before finalizing budgets, and request a quota increase above 1,200 checks/minute before rolling out to 300+ developers (see [Model Armor quota and sizing](infrastructure.md#model-armor-quota-and-sizing)).
+
+### Warm Gateway scaling cost (`ha_prod`)
+
+Each extra always-on warm Gateway instance (`4 vCPU`, `8 GiB`, `cpu_idle=false`) in `ha_prod` adds roughly **`$220–$300/month`** (for example, raising `gateway_min_instances` from 1 to 2 adds ~$220–$300/month, and raising from 2 to 3 adds another ~$220–$300/month). Each instance serves up to 80 concurrent requests, and Cloud Run starts scaling out around 60% utilization (roughly 48 concurrent requests). When raising `gateway_max_instances`, stay within Cloud SQL's connection limit; see [Sizing profiles (`pilot` vs `ha_prod`)](infrastructure.md#sizing-profiles-pilot-vs-ha_prod).
 
 For short workshops or customer demos, run `make destroy ENV=pilot` afterward so idle Cloud SQL, Redis, and Cloud Run charges stop right away.
 
@@ -155,3 +177,4 @@ make destroy ENV=pilot
 - [Citizen Programs](citizen-programs.md): Public-sector, ThaID federation, and Partner Portal deployments.
 - [Infrastructure and Security](infrastructure.md): Architecture, IAM boundaries, and Redis Lua enforcement.
 - [Day-2 Operations](operations.md): Budget operations, BigQuery SQL, and troubleshooting.
+- [SIEM Forwarding (Splunk and Google SecOps)](siem-forwarding.md): Cloud Logging filters, Pub/Sub routing, and the built-in blocked-attack alert.

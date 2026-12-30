@@ -39,6 +39,12 @@ export function workedPercent(total: number, failed: number): string {
 
 const FAILED_WARN_SHARE = 0.02;
 
+export interface HealthUsageRowGap {
+  today: number;
+  last7Days: number;
+  status: 'ok' | 'degraded' | 'unknown';
+}
+
 /** The one-line answer at the top of System health. Real faults first, then missing rights, then how it goes. */
 export function describeHealth(input: {
   checks: readonly Check[];
@@ -48,6 +54,7 @@ export function describeHealth(input: {
   expiredKeys: number;
   requests: number;
   failed: number;
+  usageRowGap?: HealthUsageRowGap | null;
 }): HealthAnswer {
   const isLocal = isLocalSetup(input.checks);
   const having = (status: Status) => input.checks.filter((c) => shownStatus(c, isLocal) === status);
@@ -90,6 +97,17 @@ export function describeHealth(input: {
       about: 'requests',
       title: `${input.failed.toLocaleString('en-US')} of ${countOf(input.requests, 'request', 'requests')} failed`,
       detail: 'All services are currently responding. See the 24-hour timeline below for failure windows.',
+    };
+  }
+  if (input.usageRowGap?.status === 'degraded' && input.usageRowGap.last7Days > 0) {
+    const dropped7d = input.usageRowGap.last7Days;
+    const droppedToday = input.usageRowGap.today;
+    const todayNote = droppedToday > 0 ? ` (${droppedToday.toLocaleString('en-US')} today)` : '';
+    return {
+      tone: 'warn',
+      about: null,
+      title: 'Usage recording needs attention',
+      detail: `${countOf(dropped7d, 'usage row could', 'usage rows could')} not be saved to BigQuery in the last 7 days${todayNote}. Review the usage recording gap below to restore missing rows.`,
     };
   }
 

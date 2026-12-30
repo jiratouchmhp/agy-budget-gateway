@@ -53,7 +53,8 @@ export async function runIdpSyncJob(
   const budgetEngine = new BudgetEngine(repo, config, undefined, bqTelemetry);
 
   try {
-    await repo.init();
+    const skipSchemaInit = process.env.SKIP_SCHEMA_INIT?.trim().toLowerCase() !== 'false';
+    await repo.init({ skipSchemaInit });
     await budgetEngine.init();
     const [idpConfig, allSources] = await Promise.all([
       repo.getIdpConfig(),

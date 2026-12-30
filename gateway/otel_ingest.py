@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import gzip
 import hashlib
@@ -34,6 +35,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 import uuid
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
@@ -109,6 +111,341 @@ except ImportError:  # pragma: no cover
     trace_service_pb2 = None  # type: ignore[assignment]
 
 logger = logging.getLogger("agy.gateway.otel_ingest")
+
+_structured_logger = logging.getLogger("agy.gateway.structured")
+if not _structured_logger.handlers:
+    _structured_handler = logging.StreamHandler(sys.stdout)
+    _structured_handler.setFormatter(logging.Formatter("%(message)s"))
+    _structured_logger.addHandler(_structured_handler)
+    _structured_logger.setLevel(logging.INFO)
+    _structured_logger.propagate = False
+
+_PROCESS_SHARED_STATE: Dict[str, Any] = sys.__dict__.setdefault(
+    "_agy_gateway_process_shared_state",
+    {},
+)
+_BQ_EXECUTOR_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
+    "bq_executor_lock",
+    threading.Lock(),
+)
+BQ_WRITE_EXECUTOR_MAX_WORKERS = 4
+BQ_WRITE_MAX_IN_FLIGHT = 128
+BQ_WRITE_TIMEOUT_SEC = 10.0
+
+RELAY_RETRYABLE_STATUS_CODES = frozenset({500, 502, 503, 504})
+RELAY_RETRY_BACKOFF_SEC = 0.2
+RELAY_ERROR_SNIPPET_MAX_CHARS = 300
+RELAY_ERROR_READ_MAX_BYTES = 4096
+_SAFE_RELAY_RETRY_POST_PATHS = frozenset({
+    "/api/v1/broker/token",
+    "/api/v1/broker/token/refresh",
+    "/agy-broker/token",
+})
+
+
+def _log_structured(severity: str, message: str, **fields: Any) -> None:
+    """Emit a single-line JSON structured log matching `callbacks._log_structured`."""
+    payload: Dict[str, Any] = {
+        "severity": str(severity or "INFO").upper(),
+        "message": message,
+        "component": "agy-litellm-gateway",
+    }
+    for k, v in fields.items():
+        if v is not None:
+            payload[k] = v
+    try:
+        _structured_logger.info(json.dumps(payload, default=str, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _get_bq_write_executor() -> ThreadPoolExecutor:
+    """Return the process-shared bounded BigQuery write pool (shared with `callbacks.py`)."""
+    with _BQ_EXECUTOR_LOCK:
+        executor = _PROCESS_SHARED_STATE.get("bq_write_executor")
+        if executor is None or getattr(executor, "_shutdown", False):
+            executor = ThreadPoolExecutor(
+                max_workers=BQ_WRITE_EXECUTOR_MAX_WORKERS,
+                thread_name_prefix="agy-bq",
+            )
+            _PROCESS_SHARED_STATE["bq_write_executor"] = executor
+        return executor
+
+
+def _get_bq_write_semaphore() -> threading.Semaphore:
+    """Return the process-shared in-flight semaphore bounding queued BigQuery writes."""
+    with _BQ_EXECUTOR_LOCK:
+        sem = _PROCESS_SHARED_STATE.get("bq_write_semaphore")
+        if sem is None:
+            sem = threading.Semaphore(BQ_WRITE_MAX_IN_FLIGHT)
+            _PROCESS_SHARED_STATE["bq_write_semaphore"] = sem
+        return sem
+
+
+def _consume_future_exception(fut: Any) -> None:
+    try:
+        if not fut.cancelled():
+            fut.exception()
+    except BaseException:
+        pass
+
+
+async def _run_in_bq_executor(
+    fn: Callable[[], Any],
+    *,
+    timeout_sec: Optional[float] = None,
+) -> Any:
+    """Run a blocking OTLP BigQuery insert on the isolated bounded pool with a deadline."""
+    sem = _get_bq_write_semaphore()
+    if not sem.acquire(blocking=False):
+        raise asyncio.TimeoutError(
+            f"BigQuery write queue full ({BQ_WRITE_MAX_IN_FLIGHT} in-flight)"
+        )
+    fn_slot: List[Optional[Callable[[], Any]]] = [fn]
+    del fn
+    state_lock = threading.Lock()
+    started = False
+    cancelled = False
+    released = False
+
+    def _release_once() -> None:
+        nonlocal released
+        with state_lock:
+            if released:
+                return
+            released = True
+        sem.release()
+
+    def _guarded() -> Any:
+        nonlocal started
+        with state_lock:
+            if cancelled:
+                target_fn = None
+            else:
+                started = True
+                target_fn = fn_slot[0]
+                fn_slot[0] = None
+        try:
+            if target_fn is None:
+                return None
+            return target_fn()
+        finally:
+            target_fn = None
+            _release_once()
+
+    loop = asyncio.get_running_loop()
+    try:
+        fut = loop.run_in_executor(_get_bq_write_executor(), _guarded)
+    except BaseException:
+        fn_slot[0] = None
+        _release_once()
+        raise
+    fut.add_done_callback(_consume_future_exception)
+    eff_timeout = float(BQ_WRITE_TIMEOUT_SEC if timeout_sec is None else timeout_sec)
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=eff_timeout)
+    except BaseException:
+        with state_lock:
+            cancelled = True
+            if not started:
+                fn_slot[0] = None
+        raise
+
+
+def _bq_insert_rows_json(
+    client: Any,
+    table: str,
+    rows: List[Dict[str, Any]],
+    *,
+    timeout_sec: Optional[float] = None,
+) -> Any:
+    """Call `client.insert_rows_json` with bounded timeout and retry deadline when supported."""
+    eff_timeout = float(BQ_WRITE_TIMEOUT_SEC if timeout_sec is None else timeout_sec)
+    insert_fn = client.insert_rows_json
+    kwargs: Dict[str, Any] = {}
+    try:
+        params = inspect.signature(insert_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "timeout" in params:
+        kwargs["timeout"] = eff_timeout
+    if "retry" in params:
+        retry_obj = None
+        param_default = params["retry"].default
+        if param_default is not inspect.Parameter.empty and callable(
+            getattr(param_default, "with_deadline", None)
+        ):
+            retry_obj = param_default.with_deadline(eff_timeout)
+        else:
+            bq_retry_mod = getattr(bigquery, "retry", None) if bigquery is not None else None
+            default_retry = getattr(bq_retry_mod, "DEFAULT_RETRY", None)
+            if default_retry is not None and callable(
+                getattr(default_retry, "with_deadline", None)
+            ):
+                retry_obj = default_retry.with_deadline(eff_timeout)
+            else:
+                try:
+                    from google.api_core import retry as _api_core_retry  # type: ignore[import-not-found]
+
+                    retry_obj = _api_core_retry.Retry(
+                        initial=0.25,
+                        maximum=2.0,
+                        multiplier=2.0,
+                        deadline=eff_timeout,
+                    )
+                except Exception:
+                    retry_obj = None
+        if retry_obj is not None:
+            kwargs["retry"] = retry_obj
+    return insert_fn(table, rows, **kwargs)
+
+
+def _is_safe_relay_retry(method: str, upstream_path: str) -> bool:
+    """Return True only for idempotent/safe relay calls allowed one retry on 5xx/network errors."""
+    eff_method = str(method or "").strip().upper()
+    if eff_method in ("GET", "HEAD"):
+        return True
+    if eff_method == "POST":
+        path = str(upstream_path or "").split("?", 1)[0].rstrip("/") or "/"
+        if path in _SAFE_RELAY_RETRY_POST_PATHS:
+            return True
+        if path == "/agy-otel" or path.startswith("/agy-otel/"):
+            return True
+        if path == "/api/v1/internal/telemetry/ingest":
+            return True
+    return False
+
+
+def _is_pre_request_connect_exception(exc: Exception) -> bool:
+    """Return True only for errors raised before an HTTP request is transmitted."""
+    if httpx is not None:
+        for cls_name in ("ConnectError", "ConnectTimeout"):
+            err_cls = getattr(httpx, cls_name, None)
+            if isinstance(err_cls, type) and isinstance(exc, err_cls):
+                return True
+    return isinstance(exc, (ConnectionRefusedError, socket.gaierror))
+
+
+def _is_transient_relay_exception(exc: Exception) -> bool:
+    """Return True for transient transport/connection/timeout errors from the relay HTTP client."""
+    if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError, OSError)):
+        return True
+    if httpx is not None:
+        for cls_name in ("TransportError", "TimeoutException"):
+            err_cls = getattr(httpx, cls_name, None)
+            if isinstance(err_cls, type) and isinstance(exc, err_cls):
+                return True
+    return False
+
+
+async def _read_bounded_stream_bytes(
+    resp: Any,
+    *,
+    max_bytes: int = RELAY_ERROR_READ_MAX_BYTES,
+) -> Optional[bytes]:
+    """Read at most `max_bytes` from a streaming response without buffering unbounded bodies."""
+    aiter_fn = getattr(resp, "aiter_bytes", None)
+    if callable(aiter_fn):
+        buf = bytearray()
+        try:
+            sig = inspect.signature(aiter_fn)
+            stream = aiter_fn(chunk_size=max_bytes) if "chunk_size" in sig.parameters else aiter_fn()
+        except (TypeError, ValueError):
+            stream = aiter_fn(chunk_size=max_bytes)
+        try:
+            async for chunk in stream:
+                if not chunk:
+                    continue
+                remaining = max_bytes - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(bytes(chunk)[:remaining])
+                if len(buf) >= max_bytes:
+                    break
+        finally:
+            stream_aclose = getattr(stream, "aclose", None)
+            if callable(stream_aclose):
+                try:
+                    await stream_aclose()
+                except Exception:
+                    pass
+        return bytes(buf)
+    aread_fn = getattr(resp, "aread", None)
+    if callable(aread_fn):
+        return bytes(await aread_fn())[:max_bytes]
+    return None
+
+
+def _is_dpop_replay_response(resp: Any, *, raw_bytes: Optional[bytes] = None) -> bool:
+    """Return True if an upstream 401 response indicates a single-use DPoP jti replay."""
+    if int(getattr(resp, "status_code", 0) or 0) != 401:
+        return False
+    headers = getattr(resp, "headers", None) or {}
+    for k, v in headers.items():
+        if str(k).strip().lower() == "www-authenticate" and "DPOP_REPLAY" in str(v).upper():
+            return True
+    if raw_bytes is not None:
+        text = raw_bytes[:RELAY_ERROR_READ_MAX_BYTES].decode("utf-8", errors="replace")
+    else:
+        try:
+            raw = getattr(resp, "content", None)
+            if isinstance(raw, (bytes, bytearray)):
+                text = bytes(raw[:RELAY_ERROR_READ_MAX_BYTES]).decode("utf-8", errors="replace")
+            else:
+                text = str(getattr(resp, "text", "") or "")[:RELAY_ERROR_READ_MAX_BYTES]
+        except Exception:
+            text = ""
+    return "DPOP_REPLAY" in text.upper()
+
+
+def _extract_relay_response_snippet(
+    resp: Any,
+    *,
+    raw_bytes: Optional[bytes] = None,
+    max_chars: int = RELAY_ERROR_SNIPPET_MAX_CHARS,
+) -> str:
+    """Return a whitespace-collapsed, length-bounded snippet of an upstream error response."""
+    if raw_bytes is not None:
+        text = raw_bytes[: max_chars * 4].decode("utf-8", errors="replace")
+    else:
+        try:
+            raw = getattr(resp, "content", None)
+            if isinstance(raw, (bytes, bytearray)):
+                text = bytes(raw[: max_chars * 4]).decode("utf-8", errors="replace")
+            else:
+                text = str(getattr(resp, "text", "") or "")
+        except Exception:
+            text = ""
+    return " ".join(text.split())[:max_chars]
+
+
+def _log_relay_upstream_failed(
+    *,
+    severity: str,
+    method: str,
+    path: str,
+    status_code: Optional[int],
+    reason: str,
+    retrying: bool,
+    attempt: int,
+    http_status: Optional[int] = None,
+) -> None:
+    """Emit a structured log line recording an upstream relay 5xx or transport failure."""
+    snippet = " ".join(str(reason or "").split())[:RELAY_ERROR_SNIPPET_MAX_CHARS]
+    status_label = f"HTTP {status_code}" if status_code is not None else "connection error"
+    action_label = "; retrying once" if retrying else ""
+    _log_structured(
+        severity,
+        f"Relay upstream {method} {path} failed ({status_label}){action_label}",
+        event="relay_upstream_failed",
+        method=method,
+        path=path,
+        status_code=status_code,
+        http_status=http_status,
+        reason=snippet,
+        retrying=retrying,
+        attempt=attempt,
+    )
 
 MAX_OTLP_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB cap (compressed & decompressed)
 MAX_RECORDS_PER_BATCH = 512
@@ -1870,7 +2207,7 @@ class OtlpToolIngestSink:
             client = self._get_bq_client()
             if not client:
                 return 0
-            errors = client.insert_rows_json(table, rows)
+            errors = _bq_insert_rows_json(client, table, rows)
             if errors:
                 logger.warning("BigQuery tool_usage_events insert errors: %s", errors[:3])
                 return max(0, len(rows) - len(errors))
@@ -2038,10 +2375,9 @@ def build_otel_router(
                     if callable(getattr(active_sink, "is_configured", None))
                     else True
                 )
-                loop = asyncio.get_running_loop()
                 try:
-                    accepted = await loop.run_in_executor(
-                        None, lambda: active_sink.insert_rows_sync(rows)
+                    accepted = await _run_in_bq_executor(
+                        lambda: active_sink.insert_rows_sync(rows)
                     )
                 except Exception as exc:
                     logger.warning("BigQuery insert failed on /agy-otel/v1/logs: %s", exc)
@@ -2119,10 +2455,9 @@ def build_otel_router(
                 attribution=header_attribution,
             )
             if rows:
-                loop = asyncio.get_running_loop()
                 try:
-                    await loop.run_in_executor(
-                        None, lambda: active_sink.insert_rows_sync(rows)
+                    await _run_in_bq_executor(
+                        lambda: active_sink.insert_rows_sync(rows)
                     )
                 except Exception as exc:
                     logger.warning("Non-fatal OTLP metrics tool row insert failed: %s", exc)
@@ -2163,10 +2498,9 @@ def build_otel_router(
                     attribution=header_attribution,
                 )
                 if span_rows:
-                    loop = asyncio.get_running_loop()
                     try:
-                        await loop.run_in_executor(
-                            None, lambda: active_sink.insert_rows_sync(span_rows)
+                        await _run_in_bq_executor(
+                            lambda: active_sink.insert_rows_sync(span_rows)
                         )
                     except Exception as exc:
                         logger.warning("Non-fatal OTLP trace tool row insert failed: %s", exc)
@@ -2767,6 +3101,12 @@ class BrokerRelayProxy:
 
         client = self._get_http_client()
         effective_stream_binary = stream_binary and eff_method != "HEAD"
+        has_dpop = bool(req_headers.get("dpop")) or any(
+            str(k).strip().lower() == "dpop" and str(v or "").strip()
+            for k, v in (extra_request_headers or {}).items()
+        )
+        can_retry_safe = _is_safe_relay_retry(eff_method, upstream_path)
+        can_retry_status = can_retry_safe and not has_dpop
 
         # Stream large binary artifacts (.vsix, .deb, .rpm, .pkg, .msi, native binaries)
         # without buffering whole payloads in Gateway RAM when the HTTP client supports streaming.
@@ -2797,26 +3137,80 @@ class BrokerRelayProxy:
                     pass
                 return await client.send(built_req, **send_kwargs)
 
+            stream_retried = False
+            stream_initial_5xx_status: Optional[int] = None
             try:
-                resp = await _send_stream_once()
+                try:
+                    resp = await _send_stream_once()
+                except HTTPException:
+                    raise
+                except Exception as first_exc:
+                    can_retry_exc = can_retry_safe and (
+                        _is_pre_request_connect_exception(first_exc)
+                        if has_dpop
+                        else _is_transient_relay_exception(first_exc)
+                    )
+                    if can_retry_exc:
+                        _log_relay_upstream_failed(
+                            severity="WARNING",
+                            method=eff_method,
+                            path=upstream_path,
+                            status_code=None,
+                            reason=f"{type(first_exc).__name__}: {first_exc}",
+                            retrying=True,
+                            attempt=1,
+                        )
+                        if RELAY_RETRY_BACKOFF_SEC > 0:
+                            await asyncio.sleep(RELAY_RETRY_BACKOFF_SEC)
+                        stream_retried = True
+                        resp = await _send_stream_once()
+                    else:
+                        raise
+
                 resp_status_init = int(getattr(resp, "status_code", 200) or 200)
                 resp_hdrs_init = {
                     str(k).strip().lower(): str(v).strip()
                     for k, v in (getattr(resp, "headers", None) or {}).items()
                 }
                 resp_ct_init = resp_hdrs_init.get("content-type", "").split(";", 1)[0].strip().lower()
+                stream_is_iap = resp_hdrs_init.get("x-goog-iap-generated-response", "").lower() == "true"
                 stream_auth_retry = (
-                    resp_hdrs_init.get("x-goog-iap-generated-response", "").lower() == "true"
-                    or resp_status_init == 503
+                    stream_is_iap
+                    or (resp_status_init == 503 and can_retry_status)
                     or (
-                        resp_status_init == 401
+                        not has_dpop
+                        and resp_status_init == 401
                         and resp_ct_init not in ("application/json", "application/scim+json")
                     )
                 )
-                if used_gateway_iam and stream_auth_retry:
+                if not stream_retried and used_gateway_iam and stream_auth_retry:
+                    raw_first: Optional[bytes] = None
                     aclose_first = getattr(resp, "aclose", None)
-                    if callable(aclose_first):
-                        await aclose_first()
+                    try:
+                        if resp_status_init in RELAY_RETRYABLE_STATUS_CODES:
+                            raw_first = await _read_bounded_stream_bytes(resp)
+                    except Exception:
+                        raw_first = None
+                    finally:
+                        if callable(aclose_first):
+                            try:
+                                await aclose_first()
+                            except Exception:
+                                pass
+                    if resp_status_init in RELAY_RETRYABLE_STATUS_CODES:
+                        _log_relay_upstream_failed(
+                            severity="WARNING",
+                            method=eff_method,
+                            path=upstream_path,
+                            status_code=resp_status_init,
+                            reason=_extract_relay_response_snippet(
+                                resp, raw_bytes=b"" if raw_first is None else raw_first
+                            ),
+                            retrying=True,
+                            attempt=1,
+                        )
+                    if resp_status_init >= 500:
+                        stream_initial_5xx_status = resp_status_init
                     await self._attach_upstream_auth(
                         upstream_headers,
                         base_url=base_url,
@@ -2827,10 +3221,54 @@ class BrokerRelayProxy:
                         req_headers=req_headers,
                         force_refresh=True,
                     )
+                    stream_retried = True
+                    resp = await _send_stream_once()
+                elif (
+                    not stream_retried
+                    and can_retry_status
+                    and resp_status_init in RELAY_RETRYABLE_STATUS_CODES
+                ):
+                    raw_first = None
+                    aclose_first = getattr(resp, "aclose", None)
+                    try:
+                        raw_first = await _read_bounded_stream_bytes(resp)
+                    except Exception:
+                        raw_first = None
+                    finally:
+                        if callable(aclose_first):
+                            try:
+                                await aclose_first()
+                            except Exception:
+                                pass
+                    _log_relay_upstream_failed(
+                        severity="WARNING",
+                        method=eff_method,
+                        path=upstream_path,
+                        status_code=resp_status_init,
+                        reason=_extract_relay_response_snippet(
+                            resp, raw_bytes=b"" if raw_first is None else raw_first
+                        ),
+                        retrying=True,
+                        attempt=1,
+                    )
+                    stream_initial_5xx_status = resp_status_init
+                    if RELAY_RETRY_BACKOFF_SEC > 0:
+                        await asyncio.sleep(RELAY_RETRY_BACKOFF_SEC)
+                    stream_retried = True
                     resp = await _send_stream_once()
             except HTTPException:
                 raise
             except Exception as exc:
+                _log_relay_upstream_failed(
+                    severity="ERROR",
+                    method=eff_method,
+                    path=upstream_path,
+                    status_code=None,
+                    http_status=502,
+                    reason=f"{type(exc).__name__}: {exc}",
+                    retrying=False,
+                    attempt=2 if stream_retried else 1,
+                )
                 logger.warning("Broker relay streaming upstream %s %s failed: %s", eff_method, upstream_path, exc)
                 raise HTTPException(
                     status_code=502,
@@ -2875,6 +3313,20 @@ class BrokerRelayProxy:
                 if len(err_bytes) > MAX_BROKER_RELAY_BODY_BYTES:
                     err_bytes = err_bytes[:MAX_BROKER_RELAY_BODY_BYTES]
                     out_headers.pop("content-length", None)
+                if status_code >= 500 or (
+                    stream_retried
+                    and stream_initial_5xx_status is not None
+                    and _is_dpop_replay_response(resp, raw_bytes=err_bytes)
+                ):
+                    _log_relay_upstream_failed(
+                        severity="ERROR",
+                        method=eff_method,
+                        path=upstream_path,
+                        status_code=status_code,
+                        reason=_extract_relay_response_snippet(resp, raw_bytes=err_bytes),
+                        retrying=False,
+                        attempt=2 if stream_retried else 1,
+                    )
                 if Response is not None:
                     return Response(
                         content=err_bytes,
@@ -2947,28 +3399,74 @@ class BrokerRelayProxy:
         except (TypeError, ValueError):
             pass
 
+        retried = False
+        initial_5xx_status: Optional[int] = None
         try:
-            resp = await client.request(
-                eff_method,
-                target_url,
-                **request_kwargs,
-            )
+            try:
+                resp = await client.request(
+                    eff_method,
+                    target_url,
+                    **request_kwargs,
+                )
+            except HTTPException:
+                raise
+            except Exception as first_exc:
+                can_retry_exc = can_retry_safe and (
+                    _is_pre_request_connect_exception(first_exc)
+                    if has_dpop
+                    else _is_transient_relay_exception(first_exc)
+                )
+                if can_retry_exc:
+                    _log_relay_upstream_failed(
+                        severity="WARNING",
+                        method=eff_method,
+                        path=upstream_path,
+                        status_code=None,
+                        reason=f"{type(first_exc).__name__}: {first_exc}",
+                        retrying=True,
+                        attempt=1,
+                    )
+                    if RELAY_RETRY_BACKOFF_SEC > 0:
+                        await asyncio.sleep(RELAY_RETRY_BACKOFF_SEC)
+                    retried = True
+                    resp = await client.request(
+                        eff_method,
+                        target_url,
+                        **request_kwargs,
+                    )
+                else:
+                    raise
+
             init_status = int(getattr(resp, "status_code", 200) or 200)
             init_hdrs = {
                 str(k).strip().lower(): str(v).strip()
                 for k, v in (getattr(resp, "headers", None) or {}).items()
             }
             init_ct = init_hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+            is_iap_generated = init_hdrs.get("x-goog-iap-generated-response", "").lower() == "true"
             is_iap_or_infra_auth_retry = (
-                init_hdrs.get("x-goog-iap-generated-response", "").lower() == "true"
-                or init_status == 503
+                is_iap_generated
+                or (init_status == 503 and can_retry_status)
                 or (
-                    init_status == 401
+                    not has_dpop
+                    and init_status == 401
                     and init_ct not in ("application/json", "application/scim+json")
                 )
             )
-            if used_gateway_iam and is_iap_or_infra_auth_retry:
-                # Single retry with force-refreshed IAM/IAP token on 401/503/IAP rejection
+            if not retried and used_gateway_iam and is_iap_or_infra_auth_retry:
+                if init_status in RELAY_RETRYABLE_STATUS_CODES:
+                    _log_relay_upstream_failed(
+                        severity="WARNING",
+                        method=eff_method,
+                        path=upstream_path,
+                        status_code=init_status,
+                        reason=_extract_relay_response_snippet(resp),
+                        retrying=True,
+                        attempt=1,
+                    )
+                if init_status >= 500:
+                    initial_5xx_status = init_status
+                # Single retry with force-refreshed IAM/IAP token on IAP/infra rejection
                 await self._attach_upstream_auth(
                     upstream_headers,
                     base_url=base_url,
@@ -2980,6 +3478,30 @@ class BrokerRelayProxy:
                     force_refresh=True,
                 )
                 request_kwargs["headers"] = upstream_headers
+                retried = True
+                resp = await client.request(
+                    eff_method,
+                    target_url,
+                    **request_kwargs,
+                )
+            elif (
+                not retried
+                and can_retry_status
+                and init_status in RELAY_RETRYABLE_STATUS_CODES
+            ):
+                _log_relay_upstream_failed(
+                    severity="WARNING",
+                    method=eff_method,
+                    path=upstream_path,
+                    status_code=init_status,
+                    reason=_extract_relay_response_snippet(resp),
+                    retrying=True,
+                    attempt=1,
+                )
+                initial_5xx_status = init_status
+                if RELAY_RETRY_BACKOFF_SEC > 0:
+                    await asyncio.sleep(RELAY_RETRY_BACKOFF_SEC)
+                retried = True
                 resp = await client.request(
                     eff_method,
                     target_url,
@@ -2988,6 +3510,16 @@ class BrokerRelayProxy:
         except HTTPException:
             raise
         except Exception as exc:
+            _log_relay_upstream_failed(
+                severity="ERROR",
+                method=eff_method,
+                path=upstream_path,
+                status_code=None,
+                http_status=502,
+                reason=f"{type(exc).__name__}: {exc}",
+                retrying=False,
+                attempt=2 if retried else 1,
+            )
             logger.warning("Broker relay upstream %s %s failed: %s", eff_method, upstream_path, exc)
             raise HTTPException(
                 status_code=502,
@@ -2999,6 +3531,24 @@ class BrokerRelayProxy:
             str(k).strip().lower(): str(v).strip() for k, v in resp_headers_raw.items()
         }
         status_code = int(getattr(resp, "status_code", 200) or 200)
+        resp_is_iap = resp_headers_lower.get("x-goog-iap-generated-response", "").lower() == "true"
+        if not resp_is_iap and (
+            status_code >= 500
+            or (
+                retried
+                and initial_5xx_status is not None
+                and _is_dpop_replay_response(resp)
+            )
+        ):
+            _log_relay_upstream_failed(
+                severity="ERROR",
+                method=eff_method,
+                path=upstream_path,
+                status_code=status_code,
+                reason=_extract_relay_response_snippet(resp),
+                retrying=False,
+                attempt=2 if retried else 1,
+            )
         if resp_headers_lower.get("x-goog-iap-generated-response", "").lower() == "true":
             logger.error(
                 "IAP refused broker relay credential for %s %s (HTTP %s)",

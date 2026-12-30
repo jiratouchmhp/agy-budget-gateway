@@ -187,3 +187,19 @@ general_settings:
     mode: "auto"
   # Return HTTP 429 on budget exhaustion so Antigravity surfaces standard quota messaging
   budget_exceeded_status_code: 429
+  # Cap each LiteLLM worker's Prisma Postgres pool at 5 (down from default 10) so
+  # 20 instances x 2 workers x 5 = 200 connections, leaving headroom for the Control
+  # Plane under Cloud SQL's default max_connections limit.
+  database_connection_pool_limit: 5
+  # Retain per-call LiteLLM_SpendLogs rows for 7 days so the shared Cloud SQL disk cannot
+  # fill up (long-term per-call usage lives in BigQuery). Daily rollup tables read by the
+  # console (/user/daily/activity/aggregated, /team/list) are NOT pruned by this setting
+  # and continue filling normally.
+  # 2,000 rows per DELETE x up to 750 batches = 1.5M rows/run (every 4h = up to 9M/day),
+  # well above 900k rows/day (3,000 devs x 300 calls/day) without long Postgres locks.
+  # Existing deployments with a legacy backlog should run a one-time TRUNCATE or batched
+  # DELETE of LiteLLM_SpendLogs (see docs/operations.md).
+  maximum_spend_logs_retention_period: "7d"
+  maximum_spend_logs_retention_interval: "4h"
+  maximum_spend_logs_cleanup_batch_size: 2000
+  maximum_spend_logs_cleanup_max_batches: 750

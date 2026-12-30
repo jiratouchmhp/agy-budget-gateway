@@ -135,6 +135,54 @@ import {
 import { resolveOidcClientConfig, resolveOidcClientConfigForSource } from './oidcSso.js';
 import { resolveScimBaseUrl } from './scim.js';
 
+export const BQ_DROPPED_ROWS_KEY_PREFIX = 'agy:metrics:bq_dropped_rows:';
+const USAGE_ROW_GAP_WINDOW_DAYS = 7;
+
+export interface UsageRowGapSummary {
+  today: number;
+  last7Days: number;
+  status: 'ok' | 'degraded' | 'unknown';
+}
+
+export function getLast7UtcDateKeys(now: Date = new Date()): string[] {
+  const baseMs = now.getTime();
+  const keys: string[] = [];
+  for (let i = 0; i < USAGE_ROW_GAP_WINDOW_DAYS; i += 1) {
+    keys.push(new Date(baseMs - i * 86_400_000).toISOString().slice(0, 10));
+  }
+  return keys;
+}
+
+export async function readUsageRowGap(
+  budgetEngine: Pick<AppServices['budgetEngine'], 'getSharedRedisClient'>,
+  now: Date = new Date(),
+): Promise<UsageRowGapSummary> {
+  const redis = budgetEngine.getSharedRedisClient();
+  if (!redis) {
+    return { today: 0, last7Days: 0, status: 'unknown' };
+  }
+  const keys = getLast7UtcDateKeys(now).map((day) => `${BQ_DROPPED_ROWS_KEY_PREFIX}${day}`);
+  try {
+    const values = await redis.mget(...keys);
+    let today = 0;
+    let last7Days = 0;
+    for (let i = 0; i < keys.length; i += 1) {
+      const raw = values[i];
+      const parsed = typeof raw === 'string' && raw.trim() !== '' ? Number.parseInt(raw, 10) : 0;
+      const count = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+      if (i === 0) today = count;
+      last7Days += count;
+    }
+    return { today, last7Days, status: last7Days > 0 ? 'degraded' : 'ok' };
+  } catch (err) {
+    console.warn(
+      '[health-summary] Failed to read BigQuery dropped usage row counters:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return { today: 0, last7Days: 0, status: 'unknown' };
+  }
+}
+
 const MALICIOUS_URI_SUPPORTED_REGIONS: ReadonlySet<string> = new Set([
   'us-central1',
   'us-east1',
@@ -5149,6 +5197,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     modelArmorProbe: ModelArmorProbeResult;
     lastMaintenanceRun: MaintenanceRun | null;
     bqSlo24h: ExtendedGatewaySloSummary | null;
+    usageRowGap: UsageRowGapSummary;
   }
 
   let healthProbesCache: CachedHealthProbes | null = null;
@@ -5376,6 +5425,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           modelArmorProbe,
           lastMaintenanceRun,
           bqSlo24h,
+          usageRowGap,
         ] = await Promise.all([
           timed(() => services.repo.ping(2_500).catch(() => false)),
           timed(() => services.budgetEngine.ping(2_500).catch(() => false)),
@@ -5436,6 +5486,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
                 authMethodCounts: {},
               }))
             : Promise.resolve(null),
+          readUsageRowGap(services.budgetEngine),
         ]);
         const doneMs = Date.now();
         return {
@@ -5452,6 +5503,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           modelArmorProbe,
           lastMaintenanceRun,
           bqSlo24h,
+          usageRowGap,
         };
       };
 
@@ -5508,6 +5560,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         bqSocProbe,
         cloudTraceProbe,
         modelArmorProbe,
+        usageRowGap,
       } = probes;
       const slo24h: ExtendedGatewaySloSummary = probes.bqSlo24h ?? localSlo24h!;
 
@@ -5758,10 +5811,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             c.status === 'down' ||
             (c.status === 'needs_access' && c.workedLast24h === false),
         ) ||
-        slo24h.error5xxCount > 0;
+        slo24h.error5xxCount > 0 ||
+        usageRowGap.last7Days > 0;
 
       const response: Omit<OpsHealthSummaryResponse, 'slo24h'> & {
         slo24h: ExtendedGatewaySloSummary;
+        usageRowGap: UsageRowGapSummary;
+        bqDroppedRowsToday: number;
+        bqDroppedRows7d: number;
       } = {
         generatedAt: probes.generatedAt,
         overallStatus: criticalDown ? 'down' : anyDegraded ? 'degraded' : 'healthy',
@@ -5777,6 +5834,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         },
         lastIdpSyncAt: idpConfig.lastSyncAt,
         expiringCredentials: credScan.expiringCredentials,
+        usageRowGap,
+        bqDroppedRowsToday: usageRowGap.today,
+        bqDroppedRows7d: usageRowGap.last7Days,
       };
       return response;
     },

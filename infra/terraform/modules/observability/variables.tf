@@ -121,7 +121,7 @@ variable "enable_console_soc_audit_viewer" {
 }
 
 variable "enable_monitoring_alerts" {
-  description = "When true, creates production Cloud Monitoring SRE alert policies for Gateway 5xx, Control Plane 5xx, Pub/Sub DLQ backlog, and IdP Sync Job failures."
+  description = "When true, creates production Cloud Monitoring SRE alert policies (and the Gateway 429 overload log-based metric) for Gateway and Control Plane 5xx ratio/count, Gateway 429 overload, dropped BigQuery usage rows, Model Armor quota and blocked requests, latency, BigQuery daily scan volume, Redis memory, Cloud SQL CPU/disk, Pub/Sub DLQ backlog, and IdP Sync / scheduled checks failures or missed runs."
   type        = bool
   default     = true
 }
@@ -148,6 +148,12 @@ variable "idp_sync_job_name" {
   description = "Cloud Run IdP directory sync job name monitored by IdP Sync Job failure alert policy."
   type        = string
   default     = ""
+}
+
+variable "enable_idp_sync_job" {
+  description = "When true (together with enable_monitoring_alerts), creates Cloud Monitoring alert policies for IdP directory sync job failures and missed runs. Should match whether the IdP directory sync Cloud Run job is deployed."
+  type        = bool
+  default     = true
 }
 
 variable "alert_webhook_channel_url" {

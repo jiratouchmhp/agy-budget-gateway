@@ -114,7 +114,7 @@ const harnesses: DriverHarness[] = [
         repo,
         reinit: async () => {
           const second = new PgControlPlaneRepository(scopedUrl.toString());
-          await second.init();
+          await second.init({ skipIfVersionMatches: false });
           await second.close();
         },
         execRaw: async (sql, params = []) => {

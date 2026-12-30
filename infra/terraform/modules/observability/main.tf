@@ -611,7 +611,7 @@ resource "google_pubsub_subscription_iam_member" "dlq_subscriber" {
 }
 
 # ------------------------------------------------------------------------------
-# Cloud Monitoring SRE Alert Policies (Gateway 5xx/p99, Model Armor Quota, Control Plane 5xx, Redis, Cloud SQL, DLQ, IdP Sync, Scheduled Checks)
+# Cloud Monitoring SRE Alert Policies (Gateway/CP 5xx ratio+count, 429 overload, BQ drops, Model Armor quota/blocks, p99, BQ scan, Redis, Cloud SQL, DLQ, IdP Sync & Scheduled Checks)
 # ------------------------------------------------------------------------------
 locals {
   effective_alert_email        = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
@@ -652,16 +652,40 @@ resource "google_monitoring_alert_policy" "gateway_5xx_spike" {
   count        = var.enable_monitoring_alerts ? 1 : 0
   project      = var.project_id
   display_name = "AGY Gateway HTTP 5xx / Fail-Closed Spike (${var.environment})"
-  combiner     = "OR"
+  combiner     = "AND"
   enabled      = true
 
   conditions {
-    display_name = "Gateway 5xx count > 3 in 5m"
+    display_name = "Gateway 5xx ratio > 2% in 5m"
+    condition_threshold {
+      filter             = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/request_count\" AND metric.labels.response_code_class = \"5xx\""
+      denominator_filter = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/request_count\""
+      duration           = "0s"
+      comparison         = "COMPARISON_GT"
+      threshold_value    = 0.02
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      denominator_aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  conditions {
+    display_name = "Gateway 5xx count >= 10 in 5m"
     condition_threshold {
       filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/request_count\" AND metric.labels.response_code_class = \"5xx\""
       duration        = "0s"
       comparison      = "COMPARISON_GT"
-      threshold_value = 3
+      threshold_value = 9
       aggregations {
         alignment_period     = "300s"
         per_series_aligner   = "ALIGN_SUM"
@@ -677,7 +701,114 @@ resource "google_monitoring_alert_policy" "gateway_5xx_spike" {
 
   documentation {
     mime_type = "text/markdown"
-    content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) returned more than 3 HTTP 5xx responses within 5 minutes. Inspect **Gateway → System Health**, Redis Memorystore connectivity (`BUDGET_FAIL_OPEN=false`), and Cloud Logging filtered by `severity>=ERROR`."
+    content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) returned more than 2% HTTP 5xx responses and at least 10 HTTP 5xx responses within 5 minutes. Inspect **System health**, Redis Memorystore connectivity (`BUDGET_FAIL_OPEN=false`), Model Armor availability, and Cloud Logging filtered by `severity>=ERROR`."
+  }
+}
+
+resource "google_logging_metric" "gateway_overload_429" {
+  count       = var.enable_monitoring_alerts ? 1 : 0
+  project     = var.project_id
+  name        = "agy_gateway_overload_429_${var.environment}"
+  description = "Counts Cloud Run HTTP 429 responses on ${local.effective_gateway_svc} aborted because no instance was available (excludes normal user budget-cap 429 responses)."
+  filter      = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND logName = \"projects/${var.project_id}/logs/run.googleapis.com%2Frequests\" AND httpRequest.status = 429 AND textPayload : \"no available instance\""
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_overload_429" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway HTTP 429 Overload / No Available Instance (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Gateway Cloud Run no-available-instance 429 count >= 10 in 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"logging.googleapis.com/user/${google_logging_metric.gateway_overload_429[0].name}\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 9
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Cloud Run aborted at least 10 requests to `${local.effective_gateway_svc}` with HTTP 429 (`no available instance`) within 5 minutes. Normal user budget-cap 429 responses are excluded from this alert. Raise `gateway_max_instances`, `gateway_min_instances`, or `gateway_max_concurrency` in `environments/${var.environment}/overrides.tfvars`, and raise `cloud_sql_max_connections` if the higher ceiling exceeds the Cloud SQL connection limit."
+  }
+
+  depends_on = [google_logging_metric.gateway_overload_429]
+}
+
+resource "google_monitoring_alert_policy" "gateway_bq_usage_row_dropped" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway BigQuery Usage Row Dropped (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Gateway dropped a BigQuery usage row"
+    condition_matched_log {
+      filter = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND jsonPayload.event=\"bq_usage_row_dropped\""
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+    notification_rate_limit {
+      period = "300s"
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) dropped one or more BigQuery usage rows (`jsonPayload.event=\"bq_usage_row_dropped\"`). Redis budgets were still charged, so reports will drift until repaired. Inspect Cloud Logging for BigQuery schema or IAM errors, fix the write failure, and backfill missing rows from those `bq_usage_row_dropped` logs with `infra/scripts/backfill_usage_from_logs.py` (see `docs/operations.md`)."
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_model_armor_blocked" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway Model Armor Blocked Request (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Model Armor blocked a prompt or response"
+    condition_matched_log {
+      filter = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND jsonPayload.component=\"agy-litellm-gateway\" AND jsonPayload.model_armor_verdict=\"BLOCKED\""
+    }
+  }
+
+  alert_strategy {
+    auto_close = "3600s"
+    notification_rate_limit {
+      period = "3600s"
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Model Armor blocked one or more prompts or responses on `${local.effective_gateway_svc}` (`jsonPayload.component=\"agy-litellm-gateway\" AND jsonPayload.model_armor_verdict=\"BLOCKED\"`). Raw prompt text is never written to this log entry. Notifications are capped at one per hour. Review the urgent item in the Admin Console **Inbox** or forward these entries to your SIEM (see `docs/siem-forwarding.md`)."
   }
 }
 
@@ -714,16 +845,40 @@ resource "google_monitoring_alert_policy" "control_plane_5xx_spike" {
   count        = var.enable_monitoring_alerts ? 1 : 0
   project      = var.project_id
   display_name = "AGY Control Plane HTTP 5xx Spike (${var.environment})"
-  combiner     = "OR"
+  combiner     = "AND"
   enabled      = true
 
   conditions {
-    display_name = "Control Plane 5xx count > 3 in 5m"
+    display_name = "Control Plane 5xx ratio > 2% in 5m"
+    condition_threshold {
+      filter             = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_cp_svc}\" AND metric.type = \"run.googleapis.com/request_count\" AND metric.labels.response_code_class = \"5xx\""
+      denominator_filter = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_cp_svc}\" AND metric.type = \"run.googleapis.com/request_count\""
+      duration           = "0s"
+      comparison         = "COMPARISON_GT"
+      threshold_value    = 0.02
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      denominator_aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  conditions {
+    display_name = "Control Plane 5xx count >= 10 in 5m"
     condition_threshold {
       filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_cp_svc}\" AND metric.type = \"run.googleapis.com/request_count\" AND metric.labels.response_code_class = \"5xx\""
       duration        = "0s"
       comparison      = "COMPARISON_GT"
-      threshold_value = 3
+      threshold_value = 9
       aggregations {
         alignment_period     = "300s"
         per_series_aligner   = "ALIGN_SUM"
@@ -739,7 +894,7 @@ resource "google_monitoring_alert_policy" "control_plane_5xx_spike" {
 
   documentation {
     mime_type = "text/markdown"
-    content   = "Antigravity Control Plane (`${local.effective_cp_svc}`) returned more than 3 HTTP 5xx responses within 5 minutes. Check Cloud SQL PostgreSQL connectivity, Redis TLS auth, and Control Plane structured Cloud Logs."
+    content   = "Antigravity Control Plane (`${local.effective_cp_svc}`) returned more than 2% HTTP 5xx responses and at least 10 HTTP 5xx responses within 5 minutes. Check Cloud SQL PostgreSQL connectivity, Redis TLS auth, and Control Plane structured Cloud Logs."
   }
 }
 
@@ -777,7 +932,7 @@ resource "google_monitoring_alert_policy" "budget_alerts_dlq" {
 }
 
 resource "google_monitoring_alert_policy" "idp_sync_job_failure" {
-  count        = var.enable_monitoring_alerts ? 1 : 0
+  count        = var.enable_monitoring_alerts && var.enable_idp_sync_job ? 1 : 0
   project      = var.project_id
   display_name = "AGY IdP Directory Sync Job Failure (${var.environment})"
   combiner     = "OR"
@@ -806,6 +961,37 @@ resource "google_monitoring_alert_policy" "idp_sync_job_failure" {
   documentation {
     mime_type = "text/markdown"
     content   = "Scheduled IdP directory sync job (`${local.effective_idp_sync_job}`) failed. Offboarded users may not be automatically revoked until resolved. Check Cloud Run Job execution logs and Cloud Identity / Entra credentials."
+  }
+}
+
+resource "google_monitoring_alert_policy" "idp_sync_job_missing" {
+  count        = var.enable_monitoring_alerts && var.enable_idp_sync_job ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY IdP Directory Sync Job Missing (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "No successful IdP directory sync run for 1h"
+    condition_absent {
+      filter   = "resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"${local.effective_idp_sync_job}\" AND metric.type = \"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result = \"succeeded\""
+      duration = "3600s"
+      aggregations {
+        alignment_period     = "900s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "No successful execution of `${local.effective_idp_sync_job}` was recorded for 1 hour (scheduled every 15 minutes). Offboarded users may not be revoked while sync is stalled. Check Cloud Scheduler `agy-idp-directory-sync-${var.environment}` and **System health**. Note: Cloud Monitoring metric-absence alerts start tracking after the first completed run of the job."
   }
 }
 
@@ -839,6 +1025,37 @@ resource "google_monitoring_alert_policy" "maintenance_job_failure" {
   documentation {
     mime_type = "text/markdown"
     content   = "The hourly checks (`${var.maintenance_job_name}`) did not finish. Unusual spend may go unnoticed, or old prompt records may stay longer than allowed. Search the job's logs for `maintenance_task_failed` to see which check failed and why."
+  }
+}
+
+resource "google_monitoring_alert_policy" "maintenance_job_missing" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Scheduled Checks Job Missing (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "No successful hourly checks run for 3h"
+    condition_absent {
+      filter   = "resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"${var.maintenance_job_name}\" AND metric.type = \"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result = \"succeeded\""
+      duration = "10800s"
+      aggregations {
+        alignment_period     = "3600s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "No successful execution of `${var.maintenance_job_name}` was recorded for 3 hours (scheduled hourly at :05 UTC). Unusual spend may go unnoticed, and old prompt records may stay past retention. Check Cloud Scheduler `agy-maintenance-${var.environment}` and **System health**. Note: Cloud Monitoring metric-absence alerts start tracking after the first completed run of the job."
   }
 }
 
@@ -937,7 +1154,7 @@ resource "google_monitoring_alert_policy" "cloud_sql_disk_high" {
 
   documentation {
     mime_type = "text/markdown"
-    content   = "Cloud SQL PostgreSQL instance (`${local.effective_sql_instance}`) exceeded 85% disk utilization for 5 minutes. Verify storage auto-increase, WAL retention, and audit log table growth."
+    content   = "Cloud SQL PostgreSQL instance (`${local.effective_sql_instance}`) exceeded 85% disk utilization for 5 minutes. Verify storage auto-increase (`sql_disk_autoresize_limit_gb`), WAL retention, Control Plane audit log growth, and LiteLLM's `LiteLLM_SpendLogs` table in the `litellm` database (see `LiteLLM_SpendLogs` retention and one-time cleanup in `docs/operations.md`)."
   }
 }
 

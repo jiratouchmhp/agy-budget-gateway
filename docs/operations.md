@@ -623,6 +623,33 @@ gcloud logging read \
   --project="my-gcp-project" --limit=50
 ```
 
+To forward blocked Model Armor events and admin audit changes to Splunk or Google SecOps, see [SIEM Forwarding](siem-forwarding.md).
+
+### Backfilling dropped BigQuery usage rows
+
+The Gateway writes BigQuery usage rows on a dedicated bounded worker pool with a 10-second timeout so a slow BigQuery response cannot stall inference or Model Armor token refresh. If BigQuery refuses a row (for example, because of a missing column after an upgrade or a lost IAM permission) or times out past 10 seconds, the Gateway drops the streaming write, increments `agy:metrics:bq_dropped_rows:<YYYY-MM-DD>` in Redis (30-day TTL), and emits a structured `ERROR` JSON log entry with `event: "bq_usage_row_dropped"`, `table: "inference_usage_events"`, and the full `row` payload (usage metadata, tokens, and cost only — never prompt or response text). Redis budgets are still charged, and LiteLLM's own daily totals still update (viewable under **Costs → Unified PAYG** using the **LiteLLM Native** source).
+
+When **System health** (`/health`) reports dropped BigQuery usage rows (or the dropped-rows Cloud Monitoring alert fires), restore the missing rows from those `bq_usage_row_dropped` Cloud Logging entries:
+
+1. **Fix the write failure first.** Check Gateway Cloud Logging entries for BigQuery errors, confirm `agy-gateway-sa-<ENV>` still has `roles/bigquery.dataEditor` on `ag_finops`, and confirm `ag_finops.inference_usage_events` has every expected column for your deployed release.
+2. **Export the outage window and run a dry run.** `infra/scripts/backfill_usage_from_logs.py` reads exported JSON or JSONL log entries matching `event == "bq_usage_row_dropped"`, deduplicates them, and inserts only rows whose `request_id` is missing from `ag_finops.inference_usage_events` (without recharging Redis budgets):
+
+   ```bash
+   # Export dropped-row log entries for the outage window:
+   gcloud logging read \
+     'jsonPayload.event="bq_usage_row_dropped" AND jsonPayload.table="inference_usage_events" AND timestamp>="2026-12-30T00:00:00Z" AND timestamp<="2026-12-30T02:00:00Z"' \
+     --project="my-gcp-project" --format="json" > /tmp/dropped-usage.json
+
+   # Dry-run first (or pass --out-jsonl /tmp/dropped-rows.ndjson for `bq load`):
+   python3 infra/scripts/backfill_usage_from_logs.py --dry-run /tmp/dropped-usage.json
+
+   # Insert missing rows directly into BigQuery:
+   python3 infra/scripts/backfill_usage_from_logs.py \
+     --table="my-gcp-project.ag_finops.inference_usage_events" /tmp/dropped-usage.json
+   ```
+
+3. **Verify and clean up.** Remove `/tmp/dropped-usage.json` once finished, then re-check **Costs → Unified PAYG** (`Logs ↔ LiteLLM` drift). (The System health 7-day counter clears automatically once 7 days pass with no new drops.)
+
 ### Cloud Trace waterfalls, System Health, and SRE alerts
 
 `agy-litellm-gateway-<env>` runs with `OTEL_TRACES_SAMPLER=always_on` (`gateway_otel_traces_sampler`) and propagates W3C `traceparent` and `X-Cloud-Trace-Context`. It emits `agy.model_armor.prompt`, `agy.budget.check`, and `agy.model_armor.response` spans even on `429`, `403`, `400`, and `90%` downgrade requests. Both services emit correlated JSON logs (`severity`, `logging.googleapis.com/trace`, `logging.googleapis.com/spanId`; `200` `/healthz` probes are suppressed).
@@ -633,7 +660,7 @@ Click any row in **Costs → Requests** to open the 3-tier Trace Waterfall (`GET
 2. **`bigquery_measured`:** Persisted stage timings (`budget_check_ms`, `model_armor_ms`, `ttft_ms`, `latency_ms`) once Cloud Trace ages out.
 3. **`bigquery_estimated`:** Labeled fallback for pre-migration rows.
 
-Open **System health** (`/health`, `GET /api/v1/ops/health-summary`) for live dependency pings and 24h SLO metrics, and **Identity and access → Devices / Keys** (`GET /api/v1/broker/devices`, `GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) for device and key audits. Terraform (`enable_monitoring_alerts = true`) creates 10 Cloud Monitoring alerts: errors in the Gateway and the Control Plane, Model Armor quota refusals, slow Gateway answers, Redis memory, Cloud SQL CPU and disk, budget alerts that could not be delivered, and failures of the directory sync and the hourly checks. They go to `alert_notification_email` (or `admin_user_email`).
+Open **System health** (`/health`, `GET /api/v1/ops/health-summary`) for live dependency pings, 24h SLO metrics, and any BigQuery usage row gap, and **Identity and access → Devices / Keys** (`GET /api/v1/broker/devices`, `GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) for device and key audits. Terraform (`enable_monitoring_alerts = true`) creates Cloud Monitoring alerts covering Gateway and Control Plane errors and error-rate spikes, Model Armor quota refusals, blocked prompts and responses (at most once per hour; see [SIEM Forwarding](siem-forwarding.md)), dropped BigQuery usage rows, daily BigQuery scanned bytes, slow Gateway answers, Redis memory, Cloud SQL CPU and disk, budget alerts that could not be delivered, and failures or missed runs of the directory sync and hourly checks. They go to `alert_notification_email` (or `admin_user_email`) and, if set, `alert_webhook_channel_url`.
 
 ### Dual-layer tool-level telemetry
 
@@ -680,6 +707,48 @@ Every inference response (including HTTP `429`) carries `X-AGY-User-Spend-Usd`, 
 
 To roll back a failed upgrade, restore a Cloud SQL backup or PITR clone, or rotate the database password, see [Rollback, Restore, and Password Rotation](rollback.md).
 
+### `LiteLLM_SpendLogs` retention and one-time cleanup
+
+In addition to BigQuery `ag_finops`, LiteLLM writes one row per call to `"LiteLLM_SpendLogs"` in the `litellm` database on `agy-budget-pg-<ENV>`. Both `litellm` and `agy_control_plane` share that Cloud SQL instance and its default `250` GiB auto-resize cap (`sql_disk_autoresize_limit_gb`). At roughly 2 to 4 KiB per row, an uncleaned table fills 250 GiB in about 20 to 36 months at 1,000 developers (150 calls/day), 10 to 18 months at 300 calls/day, or 3 to 6 months at 3,000 developers (300 calls/day). The Cloud Monitoring disk alert fires at 85%, leaving roughly 37 GiB.
+
+`gateway/config.yaml` keeps **7 days** of rows (`maximum_spend_logs_retention_period: "7d"`), runs cleanup every **4 hours** (`maximum_spend_logs_retention_interval: "4h"`), and deletes up to **2,000 rows per batch** across **750 batches** (`maximum_spend_logs_cleanup_batch_size: 2000`, `maximum_spend_logs_cleanup_max_batches: 750` — up to 1.5M rows/run, or 9M rows/day, well above 3,000 developers x 300 calls/day and above LiteLLM's default of 500 batches x 1,000 rows = 500,000 rows per run). Retention is preferred over `disable_spend_logs: true` so LiteLLM's separate daily rollup tables (used by the **LiteLLM Native** source and drift checks) keep updating.
+
+**One-time cleanup for upgraded installs:** If an older deployment already accumulated a large backlog, automatic cleanup can take several days to catch up. Take an on-demand Cloud SQL backup first, raise `sql_disk_autoresize_limit_gb` in `environments/<env>/overrides.tfvars` if you are already near 85% disk usage (so WAL has room during deletes), then connect to the `litellm` database on `agy-budget-pg-<ENV>` as `agy` (via your private VPC jump host / IAP tunnel or Cloud SQL Auth Proxy) and run:
+
+```sql
+-- 1. Check current table size and backlog older than 7 days:
+SELECT
+  COUNT(*) AS total_rows,
+  COUNT(*) FILTER (WHERE "startTime" < NOW() - INTERVAL '7 days') AS rows_older_than_7d,
+  pg_size_pretty(pg_total_relation_size('"LiteLLM_SpendLogs"')) AS total_size
+FROM "LiteLLM_SpendLogs";
+
+-- 2. Delete rows older than 7 days in 10,000-row batches (run outside BEGIN/COMMIT
+--    so each batch commits and avoids long locks or large WAL spikes):
+DO $$
+DECLARE
+  deleted_count integer;
+BEGIN
+  LOOP
+    DELETE FROM "LiteLLM_SpendLogs"
+    WHERE ctid IN (
+      SELECT ctid
+      FROM "LiteLLM_SpendLogs"
+      WHERE "startTime" < NOW() - INTERVAL '7 days'
+      LIMIT 10000
+    );
+    GET DIAGNOSTICS deleted_count = ROW_COUNT;
+    COMMIT;
+    EXIT WHEN deleted_count = 0;
+  END LOOP;
+END $$;
+
+-- 3. Mark dead space reusable without taking an exclusive table lock:
+VACUUM (ANALYZE) "LiteLLM_SpendLogs";
+```
+
+Deleting from `"LiteLLM_SpendLogs"` does not touch BigQuery `ag_finops.inference_usage_events` or LiteLLM's separate daily total tables. `VACUUM (ANALYZE)` returns space for PostgreSQL to reuse (it stops disk growth without shrinking the allocated Cloud SQL volume).
+
 ### Troubleshooting
 
 | Symptom | Likely Cause | Fix |
@@ -695,6 +764,8 @@ To roll back a failed upgrade, restore a Cloud SQL backup or PITR clone, or rota
 | `/agy-broker/*` returns `502` or `503` | `CONTROL_PLANE_INTERNAL_URL` missing on Gateway, or `agy-gateway-sa-<env>` lacks invoker/IAP roles | Verify Gateway env vars and Control Plane IAM/IAP bindings in `modules/cloud_run`, then test `curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"`. |
 | No alert emails | No mail server set up, no recipients saved, or alerts are not collected | Read **Alert delivery** in **System health**, then follow [Set up alert emails](#set-up-alert-emails) or [How alerts travel](#how-alerts-travel). |
 | **Scheduled checks** warns in System Health | The hourly job is missing, paused, or failing | Follow [See whether the scheduled checks are running](#see-whether-the-scheduled-checks-are-running). |
+| **System health** reports dropped BigQuery usage rows | BigQuery rejected rows (missing column or IAM change) or timed out past the 10-second write timeout | Fix the BigQuery error, then export `bq_usage_row_dropped` logs and run `infra/scripts/backfill_usage_from_logs.py` (see [Backfilling dropped BigQuery usage rows](#backfilling-dropped-bigquery-usage-rows)). |
+| Cloud SQL disk alert (`> 85%`) | Uncleaned `"LiteLLM_SpendLogs"` backlog on an upgraded install, WAL retention, or audit log growth | Inspect `"LiteLLM_SpendLogs"` size and run the batched cleanup (see [`LiteLLM_SpendLogs` retention and one-time cleanup](#litellm_spendlogs-retention-and-one-time-cleanup)); raise `sql_disk_autoresize_limit_gb` if near the cap. |
 | Control Plane API `401` | Expired `agy_session` cookie, missing Bearer JWT under `OIDC_ENFORCE=true`, or missing IAP headers | Sign in again via SSO or `/api/v1/auth/login`; verify `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, or `TRUST_IAP_HEADERS=true`. |
 | Admin Console `302` or `403` | Missing from `iap_access_members`, unmapped IdP group under `deny` (`UNMAPPED_IDP_GROUP`), retired bootstrap password (`BOOTSTRAP_ADMIN_RETIRED`), `FORBIDDEN_ROLE`, or `USER_INACTIVE` | Add principal to `iap_access_members` and redeploy (`--skip-build`); add user to mapped group; use SSO once bootstrap is retired; verify role/status. |
 | Directory sync reports `jit_claims_only` or 0 groups | Missing Google Admin **Groups Reader** on `agy-control-plane-sa-<env>`, unset `gcpCustomerId`, missing Entra consent (`GroupMember.Read.All` / `User.Read.All`), placeholder secret, or `generic_oidc` active | Call `GET /api/v1/identity/discover-groups` and follow `warning` / `actionRequired`; grant directory roles and upload the real client secret. |
@@ -719,3 +790,4 @@ To roll back a failed upgrade, restore a Cloud SQL backup or PITR clone, or rota
 - [Admin and Developer Onboarding](onboarding.md): Day-1 IdP setup, Setup Wizard, cross-OS workstation enrollment, and MDM kits.
 - [Customer Handoff and APAC Replication](customer-handoff.md): PAYG vs. WIF FAQ, APAC residency matrix, monthly GCP costs, and IT pre-flight checklist.
 - [Rollback, Restore, and Password Rotation](rollback.md): Pinned `@sha256` image rollbacks, `v1.1.0` evaluation-key SQL note, Cloud SQL restore/PITR, and database password rotation.
+- [SIEM Forwarding (Splunk and Google SecOps)](siem-forwarding.md): Cloud Logging sink filters, Pub/Sub routing, and the built-in blocked-attack alert.

@@ -270,6 +270,17 @@ variable "sql_disk_autoresize_limit_gb" {
   }
 }
 
+variable "cloud_sql_max_connections" {
+  description = "Explicit PostgreSQL max_connections database flag applied to Cloud SQL (and the optional DR replica). Defaults to 600 for the ha_prod tier (db-custom-4-15360) to cover gateway_max_instances * litellm_workers * 5 + control_plane_max_instances * 20 plus headroom for rolling deploys, scheduled jobs, and reserved connections (deploy.sh sets 400 for pilot). Changing this flag restarts Cloud SQL briefly."
+  type        = number
+  default     = 600
+
+  validation {
+    condition     = var.cloud_sql_max_connections >= 14 && var.cloud_sql_max_connections <= 262142 && floor(var.cloud_sql_max_connections) == var.cloud_sql_max_connections
+    error_message = "cloud_sql_max_connections must be a whole number between 14 and 262142."
+  }
+}
+
 variable "sql_encryption_key_name" {
   description = "Optional Cloud KMS CryptoKey resource ID for Cloud SQL CMEK encryption at rest (leave empty for Google-managed encryption)."
   type        = string
@@ -368,9 +379,9 @@ variable "trusted_proxy_hops" {
 # Cloud Run Scaling, Resources & Gateway Workers
 # ------------------------------------------------------------------------------
 variable "gateway_min_instances" {
-  description = "Minimum Cloud Run instance count for the LiteLLM Enterprise Gateway."
+  description = "Minimum warm Cloud Run instance count for the LiteLLM Enterprise Gateway. Defaults to 2 for ha_prod redundancy (deploy.sh and terraform.tfvars.example set 1 for pilot; each extra warm 4 vCPU / 8 GiB Gateway instance adds roughly 220 to 300 USD/month)."
   type        = number
-  default     = 1
+  default     = 2
 
   validation {
     condition     = var.gateway_min_instances >= 0
@@ -424,9 +435,9 @@ variable "litellm_workers" {
 }
 
 variable "control_plane_min_instances" {
-  description = "Minimum Cloud Run instance count for the Control Plane API & Admin Console."
+  description = "Minimum warm Cloud Run instance count for the Control Plane API & Admin Console. Defaults to 2 for ha_prod redundancy (deploy.sh and terraform.tfvars.example set 1 for pilot)."
   type        = number
-  default     = 1
+  default     = 2
 
   validation {
     condition     = var.control_plane_min_instances >= 0
@@ -680,7 +691,7 @@ variable "allow_phase1_static_keys" {
 }
 
 variable "enable_monitoring_alerts" {
-  description = "When true (default), creates Cloud Monitoring SRE alert policies for Gateway 5xx, Control Plane 5xx, Pub/Sub DLQ backlog, and IdP Directory Sync / hourly checks job failures."
+  description = "When true (default), creates Cloud Monitoring SRE alert policies for Gateway and Control Plane 5xx error ratio/count, Gateway 429 overload, dropped BigQuery usage rows, Model Armor quota and blocked requests, latency, BigQuery daily scan volume, Redis memory, Cloud SQL CPU/disk, Pub/Sub DLQ backlog, and IdP Directory Sync / hourly checks failures or missed runs."
   type        = bool
   default     = true
 }

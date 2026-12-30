@@ -16,6 +16,11 @@ resource "google_sql_database_instance" "agy_pg" {
     disk_autoresize       = true
     disk_autoresize_limit = var.sql_disk_autoresize_limit_gb
 
+    database_flags {
+      name  = "max_connections"
+      value = tostring(var.cloud_sql_max_connections)
+    }
+
     ip_configuration {
       ipv4_enabled                                  = false
       private_network                               = var.psa_network_id
@@ -72,6 +77,12 @@ resource "google_sql_database_instance" "control_plane_dr_replica" {
     availability_type     = "ZONAL"
     disk_autoresize       = true
     disk_autoresize_limit = var.sql_disk_autoresize_limit_gb
+
+    # PostgreSQL hot standby requires replica max_connections >= primary max_connections.
+    database_flags {
+      name  = "max_connections"
+      value = tostring(var.cloud_sql_max_connections)
+    }
 
     ip_configuration {
       ipv4_enabled                                  = false

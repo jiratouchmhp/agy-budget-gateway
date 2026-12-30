@@ -640,20 +640,42 @@ if [[ "${SIZING}" == "ha_prod" ]]; then
   PG_AVAILABILITY_TYPE="REGIONAL"
   PG_TIER="db-custom-4-15360"
   PG_DELETION_PROTECTION="true"
+  CLOUD_SQL_MAX_CONNECTIONS="${CLOUD_SQL_MAX_CONNECTIONS:-600}"
   REDIS_TIER="STANDARD_HA"
   REDIS_MEMORY_SIZE_GB="4"
   REDIS_ENABLE_RDB_PERSISTENCE="${REDIS_ENABLE_RDB_PERSISTENCE:-true}"
+  GATEWAY_MIN_INSTANCES="${GATEWAY_MIN_INSTANCES:-2}"
+  CONTROL_PLANE_MIN_INSTANCES="${CONTROL_PLANE_MIN_INSTANCES:-2}"
   BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION:-true}"
   PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS:-90}"
 else
   PG_AVAILABILITY_TYPE="ZONAL"
   PG_TIER="db-custom-2-7680"
   PG_DELETION_PROTECTION="false"
+  CLOUD_SQL_MAX_CONNECTIONS="${CLOUD_SQL_MAX_CONNECTIONS:-400}"
   REDIS_TIER="BASIC"
   REDIS_MEMORY_SIZE_GB="1"
   REDIS_ENABLE_RDB_PERSISTENCE="${REDIS_ENABLE_RDB_PERSISTENCE:-false}"
+  GATEWAY_MIN_INSTANCES="${GATEWAY_MIN_INSTANCES:-1}"
+  CONTROL_PLANE_MIN_INSTANCES="${CONTROL_PLANE_MIN_INSTANCES:-1}"
   BQ_DELETION_PROTECTION="${BQ_DELETION_PROTECTION:-false}"
   PROMPT_AUDIT_RETENTION_DAYS="${PROMPT_AUDIT_RETENTION_DAYS:-30}"
+fi
+
+if [[ ! "${CLOUD_SQL_MAX_CONNECTIONS}" =~ ^[0-9]+$ ]] || (( 10#${CLOUD_SQL_MAX_CONNECTIONS} < 14 || 10#${CLOUD_SQL_MAX_CONNECTIONS} > 262142 )); then
+  echo "ERROR: CLOUD_SQL_MAX_CONNECTIONS must be an integer between 14 and 262142 (got '${CLOUD_SQL_MAX_CONNECTIONS}')." >&2
+  exit 1
+fi
+CLOUD_SQL_MAX_CONNECTIONS=$((10#${CLOUD_SQL_MAX_CONNECTIONS}))
+
+if [[ ! "${GATEWAY_MIN_INSTANCES}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: GATEWAY_MIN_INSTANCES must be a non-negative integer (got '${GATEWAY_MIN_INSTANCES}')." >&2
+  exit 1
+fi
+
+if [[ ! "${CONTROL_PLANE_MIN_INSTANCES}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: CONTROL_PLANE_MIN_INSTANCES must be a non-negative integer (got '${CONTROL_PLANE_MIN_INSTANCES}')." >&2
+  exit 1
 fi
 
 if [[ "${REDIS_ENABLE_RDB_PERSISTENCE}" != "true" && "${REDIS_ENABLE_RDB_PERSISTENCE}" != "false" ]]; then
@@ -1409,9 +1431,12 @@ enable_scim_relay                   = ${ENABLE_SCIM_RELAY}
 pg_availability_type             = "${PG_AVAILABILITY_TYPE}"
 pg_tier                          = "${PG_TIER}"
 pg_deletion_protection           = ${PG_DELETION_PROTECTION}
+cloud_sql_max_connections        = ${CLOUD_SQL_MAX_CONNECTIONS}
 redis_tier                       = "${REDIS_TIER}"
 redis_memory_size_gb             = ${REDIS_MEMORY_SIZE_GB}
 redis_enable_rdb_persistence     = ${REDIS_ENABLE_RDB_PERSISTENCE}
+gateway_min_instances            = ${GATEWAY_MIN_INSTANCES}
+control_plane_min_instances      = ${CONTROL_PLANE_MIN_INSTANCES}
 argolis_require_invoker_iam      = true
 internal_alb_ssl_certificate_id  = "${INTERNAL_ALB_SSL_CERT_ID}"
 create_self_signed_internal_cert = ${CREATE_SELF_SIGNED_CERT}

@@ -29,7 +29,8 @@ export async function runMaintenanceJob(
     : undefined;
 
   try {
-    await repo.init();
+    const skipSchemaInit = process.env.SKIP_SCHEMA_INIT?.trim().toLowerCase() !== 'false';
+    await repo.init({ skipSchemaInit });
     if (budgetEngine) {
       await budgetEngine.init();
     }

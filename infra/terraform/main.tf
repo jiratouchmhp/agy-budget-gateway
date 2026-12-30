@@ -37,6 +37,7 @@ locals {
 
   effective_enable_internal_alb = var.enable_internal_alb != null ? var.enable_internal_alb : (var.access_mode == "internal_vpc" || (var.enable_gateway_mtls && var.mtls_alb_scheme == "internal"))
   effective_enable_cp_iap       = coalesce(var.enable_control_plane_iap, false)
+  enable_idp_sync_job           = var.access_mode == "multi_device" || local.effective_enable_cp_iap
   effective_allow_phase1_keys   = var.allow_phase1_static_keys != null ? var.allow_phase1_static_keys : !var.enable_gateway_mtls
 
   mtls_trust_anchor_resolved_path = var.mtls_trust_anchor_pem_file == "" ? "" : (
@@ -68,12 +69,33 @@ locals {
 
   effective_gateway_public_url       = var.gateway_public_url != "" ? var.gateway_public_url : local.default_gateway_url
   effective_control_plane_public_url = var.control_plane_public_url != "" ? var.control_plane_public_url : local.default_cp_url
+
+  # Worst-case steady-state Cloud SQL connection demand:
+  #   Gateway:       gateway_max_instances * litellm_workers * 5 (database_connection_pool_limit in gateway/config.yaml)
+  #   Control Plane: control_plane_max_instances * 20 (pg Pool max in apps/api/src/db/pgRepository.ts)
+  gateway_db_pool_limit      = 5
+  control_plane_db_pool_size = 20
+  required_sql_connections = (
+    var.gateway_max_instances * var.litellm_workers * local.gateway_db_pool_limit +
+    var.control_plane_max_instances * local.control_plane_db_pool_size
+  )
 }
 
 check "eval_runner_reaches_gateway" {
   assert {
     condition     = !local.eval_runner_wanted || local.enable_eval_runner
     error_message = "eval_runner_image is set, but the evaluation runner was left out. It needs access_mode = \"multi_device\" and enable_gateway_mtls = false, because it cannot reach a private Gateway."
+  }
+}
+
+# Hard-fail plan/apply when the Cloud SQL max_connections flag is smaller than the
+# worst-case steady-state connection demand across Gateway and Control Plane.
+resource "terraform_data" "cloud_sql_connection_budget" {
+  lifecycle {
+    precondition {
+      condition     = var.cloud_sql_max_connections >= local.required_sql_connections
+      error_message = "cloud_sql_max_connections (${var.cloud_sql_max_connections}) is lower than the ${local.required_sql_connections} database connections required by gateway_max_instances (${var.gateway_max_instances}) * litellm_workers (${var.litellm_workers}) * ${local.gateway_db_pool_limit} + control_plane_max_instances (${var.control_plane_max_instances}) * ${local.control_plane_db_pool_size}. Raise cloud_sql_max_connections (leave headroom for scheduled jobs and rolling deploys) or lower max instances / workers before applying."
+    }
   }
 }
 
@@ -138,6 +160,7 @@ module "data" {
   sql_transaction_log_retention_days = var.sql_transaction_log_retention_days
   sql_enable_query_insights          = var.sql_enable_query_insights
   sql_disk_autoresize_limit_gb       = var.sql_disk_autoresize_limit_gb
+  cloud_sql_max_connections          = var.cloud_sql_max_connections
   sql_encryption_key_name            = var.sql_encryption_key_name
   enable_sql_dr_replica              = var.enable_sql_dr_replica
   sql_dr_replica_region              = var.sql_dr_replica_region
@@ -173,6 +196,7 @@ module "observability" {
   gateway_service_name             = local.gateway_service_name
   control_plane_service_name       = local.control_plane_service_name
   idp_sync_job_name                = "agy-idp-directory-sync-job-${var.environment}"
+  enable_idp_sync_job              = local.enable_idp_sync_job
   maintenance_job_name             = module.cloud_run.maintenance_job_name
 
   # Not a cycle: the Cloud Run services use the topic, and only the subscription uses the Gateway address.

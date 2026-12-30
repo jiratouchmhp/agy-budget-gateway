@@ -195,31 +195,29 @@ export function registerBudgetLimitRoutes(app: FastifyInstance, services: AppSer
           p.scopeType !== 'org' && sameRule(ruleOf(p), before),
       );
       const savedPolicies = await services.repo.withTransaction(async () => {
-        const savedList: BudgetPolicy[] = [];
-        for (const p of targets) {
-          savedList.push(
-            await services.repo.upsertBudgetPolicy(p.scopeType, p.scopeId, {
-              monthlyUsdLimit: p.monthlyUsdLimit,
-              monthlyUncapped: p.monthlyUncapped,
+        const updated = [
+          ...(await services.repo.bulkUpdateBudgetPolicyThresholds([...targets, orgPolicy], {
+            ...after,
+            updatedBy,
+          })),
+        ];
+        if (!updated.some((p) => p.scopeType === 'org' && p.scopeId === orgPolicy.scopeId)) {
+          updated.push(
+            await services.repo.upsertBudgetPolicy(orgPolicy.scopeType, orgPolicy.scopeId, {
+              monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
+              monthlyUncapped: orgPolicy.monthlyUncapped,
               ...after,
-              // The second reminder stays where it was, as long as it still fits between the other two.
-              alertPct2: Math.min(after.downgradePct, Math.max(after.alertPct1, p.alertPct2)),
+              alertPct2: Math.min(after.downgradePct, Math.max(after.alertPct1, orgPolicy.alertPct2)),
               updatedBy,
             }),
           );
-          changed[COUNT_KEY[p.scopeType]] += 1;
         }
-        savedList.push(
-          await services.repo.upsertBudgetPolicy(orgPolicy.scopeType, orgPolicy.scopeId, {
-            monthlyUsdLimit: orgPolicy.monthlyUsdLimit,
-            monthlyUncapped: orgPolicy.monthlyUncapped,
-            ...after,
-            alertPct2: Math.min(after.downgradePct, Math.max(after.alertPct1, orgPolicy.alertPct2)),
-            updatedBy,
-          }),
-        );
-        return savedList;
+        return updated;
       });
+      for (const p of savedPolicies) {
+        if (p.scopeType === 'org') continue;
+        changed[COUNT_KEY[p.scopeType]] += 1;
+      }
       const REDIS_BATCH = 25;
       for (let i = 0; i < savedPolicies.length; i += REDIS_BATCH) {
         await Promise.all(

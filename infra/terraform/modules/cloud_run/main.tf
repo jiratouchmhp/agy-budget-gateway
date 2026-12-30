@@ -1438,6 +1438,7 @@ resource "google_cloud_run_v2_job" "idp_directory_sync" {
   depends_on = [
     google_secret_manager_secret_version.redis_auth,
     google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+    google_cloud_run_v2_service.control_plane,
   ]
 }
 
@@ -2289,6 +2290,7 @@ resource "google_cloud_run_v2_job" "maintenance" {
     google_secret_manager_secret_version.redis_auth,
     google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
     google_secret_manager_secret_iam_member.email_secrets_control_plane_accessor,
+    google_cloud_run_v2_service.control_plane,
   ]
 }
 

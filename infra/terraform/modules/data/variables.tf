@@ -108,6 +108,17 @@ variable "sql_disk_autoresize_limit_gb" {
   }
 }
 
+variable "cloud_sql_max_connections" {
+  description = "Explicit PostgreSQL max_connections database flag applied to the primary Cloud SQL instance and optional DR replica (defaults to 600 for ha_prod). Changing this flag briefly restarts the instance."
+  type        = number
+  default     = 600
+
+  validation {
+    condition     = var.cloud_sql_max_connections >= 14 && var.cloud_sql_max_connections <= 262142 && floor(var.cloud_sql_max_connections) == var.cloud_sql_max_connections
+    error_message = "cloud_sql_max_connections must be a whole number between 14 and 262142."
+  }
+}
+
 variable "sql_encryption_key_name" {
   description = "Optional Cloud KMS CryptoKey resource ID for Cloud SQL CMEK encryption at rest (leave empty for Google-managed encryption)."
   type        = string

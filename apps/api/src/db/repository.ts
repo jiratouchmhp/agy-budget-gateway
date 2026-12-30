@@ -1497,9 +1497,45 @@ export interface InsertEvalTrialTurnInput {
   modelArmorVerdict?: string | null;
 }
 
+export interface RepositoryInitOptions {
+  /** Skip DDL when `agy_schema_meta` already matches the current schema version (default: `true`). */
+  skipIfVersionMatches?: boolean;
+  /**
+   * Skip schema DDL when core tables already exist (used by scheduled jobs).
+   * Still verifies connectivity and initializes the schema when the database is empty.
+   */
+  skipSchemaInit?: boolean;
+  /** Per-attempt PostgreSQL `SET LOCAL lock_timeout` in milliseconds (default: `2000`). */
+  lockTimeoutMs?: number;
+  /**
+   * Backoff delays in milliseconds between retries after PostgreSQL lock timeout (`55P03`).
+   * Total attempts equal `retryDelaysMs.length + 1` (default: `[500, 1000, 2000, 4000]`).
+   */
+  retryDelaysMs?: readonly number[];
+}
+
+export interface BulkDefaultAllowanceUpdateItem {
+  scopeId: string;
+  monthlyUsdLimit: number;
+  monthlyUncapped: boolean;
+  dailyUsdLimit: number | null;
+}
+
+export interface BulkBudgetThresholdTarget {
+  scopeType: ScopeType;
+  scopeId: string;
+}
+
+export interface BulkBudgetThresholdUpdateInput {
+  alertPct1: number;
+  downgradePct: number;
+  hardStopPct: number;
+  updatedBy: string;
+}
+
 export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
-  init(): Promise<void>;
+  init(opts?: RepositoryInitOptions): Promise<void>;
   close(): Promise<void>;
   ping(timeoutMs?: number): Promise<boolean>;
   withBootstrapLock<T>(fn: () => Promise<T>): Promise<T>;
@@ -1659,6 +1695,14 @@ export interface ControlPlaneRepository {
     scopeId: string,
     input: UpsertBudgetPolicyInput & { policyId?: string },
   ): Promise<BudgetPolicy>;
+  bulkUpdateDefaultAllowances(
+    items: readonly BulkDefaultAllowanceUpdateItem[],
+    updatedBy: string,
+  ): Promise<BudgetPolicy[]>;
+  bulkUpdateBudgetPolicyThresholds(
+    targets: readonly BulkBudgetThresholdTarget[],
+    input: BulkBudgetThresholdUpdateInput,
+  ): Promise<BudgetPolicy[]>;
   deleteBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<boolean>;
   lockBudgetPolicyScope(scopeType: ScopeType, scopeId: string): Promise<void>;
   applyTopUpToPolicy(
@@ -4482,7 +4526,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return this.db;
   }
 
-  public async init(): Promise<void> {
+  public async init(_opts?: RepositoryInitOptions): Promise<void> {
     if (this.db) return;
     if (this.dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
@@ -8799,6 +8843,181 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       );
 
     return (await this.getBudgetPolicy(scopeType, scopeId))!;
+  }
+
+  public async bulkUpdateDefaultAllowances(
+    items: readonly BulkDefaultAllowanceUpdateItem[],
+    updatedBy: string,
+  ): Promise<BudgetPolicy[]> {
+    const deduped = new Map<string, BulkDefaultAllowanceUpdateItem>();
+    for (const item of items) {
+      deduped.set(item.scopeId, item);
+    }
+    const unique = Array.from(deduped.values());
+    if (unique.length === 0) return [];
+
+    const actor = updatedBy || 'ops-admin';
+    const now = new Date().toISOString();
+    const first = unique[0]!;
+    const allUniform = unique.every(
+      (item) =>
+        item.monthlyUsdLimit === first.monthlyUsdLimit &&
+        item.monthlyUncapped === first.monthlyUncapped &&
+        item.dailyUsdLimit === first.dailyUsdLimit,
+    );
+
+    const run = async (): Promise<BudgetPolicy[]> => {
+      const db = this.conn();
+      const byScopeId = new Map<string, BudgetPolicy>();
+      const chunkSize = 400;
+
+      if (allUniform) {
+        for (let i = 0; i < unique.length; i += chunkSize) {
+          const chunkIds = unique.slice(i, i + chunkSize).map((item) => item.scopeId);
+          const placeholders = chunkIds.map(() => '?').join(', ');
+          const rows = db
+            .prepare(
+              `UPDATE budget_policies
+               SET monthly_usd_limit = ?,
+                   monthly_uncapped = ?,
+                   daily_usd_limit = ?,
+                   allowance_source = 'inherited',
+                   updated_by = ?,
+                   updated_at = ?
+               WHERE scope_type = 'user'
+                 AND scope_id IN (${placeholders})
+               RETURNING *`,
+            )
+            .all(
+              first.monthlyUsdLimit,
+              first.monthlyUncapped ? 1 : 0,
+              first.dailyUsdLimit,
+              actor,
+              now,
+              ...chunkIds,
+            ) as SqlRow[];
+          for (const row of rows) {
+            const mapped = mapPolicyRow(row);
+            byScopeId.set(mapped.scopeId, mapped);
+          }
+        }
+      }
+
+      const remaining = allUniform ? unique.filter((item) => !byScopeId.has(item.scopeId)) : unique;
+      if (remaining.length > 0) {
+        const defaultDowngradeMapJson = JSON.stringify({ ...DEFAULT_DOWNGRADE_MAP });
+        const upsertStmt = db.prepare(
+          `INSERT INTO budget_policies (
+             policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
+             alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
+             temp_topup_usd, temp_topup_expires_at, active_topup_grants_json, reset_timezone,
+             enforcement_mode, allowance_source, updated_by, updated_at
+           ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, '[]', 'UTC', 'enforce', 'inherited', ?, ?)
+           ON CONFLICT(scope_type, scope_id) DO UPDATE SET
+             monthly_usd_limit = excluded.monthly_usd_limit,
+             monthly_uncapped = excluded.monthly_uncapped,
+             daily_usd_limit = excluded.daily_usd_limit,
+             allowance_source = 'inherited',
+             updated_by = excluded.updated_by,
+             updated_at = excluded.updated_at
+           RETURNING *`,
+        );
+        for (const item of remaining) {
+          const row = upsertStmt.get(
+            crypto.randomUUID(),
+            item.scopeId,
+            item.monthlyUsdLimit,
+            item.monthlyUncapped ? 1 : 0,
+            item.dailyUsdLimit,
+            DEFAULT_BUDGET_THRESHOLDS.alertPct1,
+            DEFAULT_BUDGET_THRESHOLDS.alertPct2,
+            DEFAULT_BUDGET_THRESHOLDS.downgradePct,
+            DEFAULT_BUDGET_THRESHOLDS.hardStopPct,
+            defaultDowngradeMapJson,
+            actor,
+            now,
+          ) as SqlRow | undefined;
+          if (row) {
+            const mapped = mapPolicyRow(row);
+            byScopeId.set(mapped.scopeId, mapped);
+          }
+        }
+      }
+
+      return unique
+        .map((item) => byScopeId.get(item.scopeId))
+        .filter((policy): policy is BudgetPolicy => Boolean(policy));
+    };
+
+    return this.txStore.getStore() ? run() : this.withTransaction(run);
+  }
+
+  public async bulkUpdateBudgetPolicyThresholds(
+    targets: readonly BulkBudgetThresholdTarget[],
+    input: BulkBudgetThresholdUpdateInput,
+  ): Promise<BudgetPolicy[]> {
+    const deduped = new Map<string, BulkBudgetThresholdTarget>();
+    for (const target of targets) {
+      deduped.set(`${target.scopeType}:${target.scopeId}`, target);
+    }
+    const unique = Array.from(deduped.values());
+    if (unique.length === 0) return [];
+
+    const actor = input.updatedBy || 'ops-admin';
+    const now = new Date().toISOString();
+    const idsByScope = new Map<ScopeType, string[]>();
+    for (const target of unique) {
+      const list = idsByScope.get(target.scopeType) ?? [];
+      list.push(target.scopeId);
+      idsByScope.set(target.scopeType, list);
+    }
+
+    const run = async (): Promise<BudgetPolicy[]> => {
+      const db = this.conn();
+      const byKey = new Map<string, BudgetPolicy>();
+      const chunkSize = 400;
+
+      for (const [scopeType, scopeIds] of idsByScope.entries()) {
+        for (let i = 0; i < scopeIds.length; i += chunkSize) {
+          const chunk = scopeIds.slice(i, i + chunkSize);
+          const placeholders = chunk.map(() => '?').join(', ');
+          const rows = db
+            .prepare(
+              `UPDATE budget_policies
+               SET alert_pct_1 = ?,
+                   alert_pct_2 = MIN(?, MAX(?, alert_pct_2)),
+                   downgrade_pct = ?,
+                   hard_stop_pct = ?,
+                   updated_by = ?,
+                   updated_at = ?
+               WHERE scope_type = ?
+                 AND scope_id IN (${placeholders})
+               RETURNING *`,
+            )
+            .all(
+              input.alertPct1,
+              input.downgradePct,
+              input.alertPct1,
+              input.downgradePct,
+              input.hardStopPct,
+              actor,
+              now,
+              scopeType,
+              ...chunk,
+            ) as SqlRow[];
+          for (const row of rows) {
+            const mapped = mapPolicyRow(row);
+            byKey.set(`${mapped.scopeType}:${mapped.scopeId}`, mapped);
+          }
+        }
+      }
+
+      return unique
+        .map((target) => byKey.get(`${target.scopeType}:${target.scopeId}`))
+        .filter((policy): policy is BudgetPolicy => Boolean(policy));
+    };
+
+    return this.txStore.getStore() ? run() : this.withTransaction(run);
   }
 
   public async deleteBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<boolean> {

@@ -449,22 +449,17 @@ export async function syncInheritedMemberAllowances(
     };
   }
 
-  const savedPolicies = await services.repo.withTransaction(async () => {
-    const saved: BudgetPolicy[] = [];
-    for (const item of updatesToApply) {
-      saved.push(
-        await services.repo.upsertBudgetPolicy('user', item.user.userId, {
-          monthlyUsdLimit: item.nextMonthlyUsdLimit,
-          monthlyUncapped: item.nextMonthlyUncapped,
-          dailyUsdLimit: item.nextDailyUsdLimit,
-          allowanceSource: 'inherited',
-          ...(item.existingPolicy ? {} : { downgradeMap: { ...DEFAULT_DOWNGRADE_MAP } }),
-          updatedBy: opts.updatedBy,
-        }),
-      );
-    }
-    return saved;
-  });
+  const savedPolicies = await services.repo.withTransaction(() =>
+    services.repo.bulkUpdateDefaultAllowances(
+      updatesToApply.map((item) => ({
+        scopeId: item.user.userId,
+        monthlyUsdLimit: item.nextMonthlyUsdLimit,
+        monthlyUncapped: item.nextMonthlyUncapped,
+        dailyUsdLimit: item.nextDailyUsdLimit,
+      })),
+      opts.updatedBy,
+    ),
+  );
 
   let syncedRedisCount = 0;
   for (let i = 0; i < savedPolicies.length; i += REDIS_SYNC_BATCH_SIZE) {

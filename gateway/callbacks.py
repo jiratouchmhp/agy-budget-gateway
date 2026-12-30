@@ -36,10 +36,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime as dt
 import fnmatch
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -174,6 +176,128 @@ _FINOPS_EMIT_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
     "finops_emit_lock",
     threading.Lock(),
 )
+_BQ_EXECUTOR_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
+    "bq_executor_lock",
+    threading.Lock(),
+)
+_AUTH_EXECUTOR_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
+    "auth_executor_lock",
+    threading.Lock(),
+)
+BQ_WRITE_EXECUTOR_MAX_WORKERS = 4
+BQ_WRITE_MAX_IN_FLIGHT = 128
+BQ_WRITE_TIMEOUT_SEC = 10.0
+BQ_DROPPED_ROWS_KEY_PREFIX = "agy:metrics:bq_dropped_rows"
+BQ_DROPPED_ROWS_TTL_SEC = 30 * 86400
+MODEL_ARMOR_TOKEN_REFRESH_LEAD_SEC = 300.0
+MODEL_ARMOR_TOKEN_REFRESH_BACKOFF_BASE_SEC = 5.0
+MODEL_ARMOR_TOKEN_REFRESH_BACKOFF_MAX_SEC = 60.0
+_FINOPS_FORBIDDEN_CONTENT_KEYS = frozenset({
+    "redacted_prompt_json",
+    "redacted_response_text",
+    "messages",
+    "contents",
+    "prompt",
+    "response",
+})
+
+
+def _get_bq_write_executor() -> ThreadPoolExecutor:
+    """Return the process-shared bounded ThreadPoolExecutor for BigQuery writes.
+
+    Stored in `_PROCESS_SHARED_STATE` so LiteLLM's multiple `exec_module` loads (and
+    `otel_ingest.py`) share one 4-thread pool, keeping slow or hung BigQuery calls
+    isolated from the asyncio default executor and Model Armor token refreshes.
+    """
+    with _BQ_EXECUTOR_LOCK:
+        executor = _PROCESS_SHARED_STATE.get("bq_write_executor")
+        if executor is None or getattr(executor, "_shutdown", False):
+            executor = ThreadPoolExecutor(
+                max_workers=BQ_WRITE_EXECUTOR_MAX_WORKERS,
+                thread_name_prefix="agy-bq",
+            )
+            _PROCESS_SHARED_STATE["bq_write_executor"] = executor
+        return executor
+
+
+def _get_bq_write_semaphore() -> threading.Semaphore:
+    """Return the process-shared in-flight semaphore bounding queued BigQuery writes."""
+    with _BQ_EXECUTOR_LOCK:
+        sem = _PROCESS_SHARED_STATE.get("bq_write_semaphore")
+        if sem is None:
+            sem = threading.Semaphore(BQ_WRITE_MAX_IN_FLIGHT)
+            _PROCESS_SHARED_STATE["bq_write_semaphore"] = sem
+        return sem
+
+
+def _get_auth_refresh_executor() -> ThreadPoolExecutor:
+    """Return the process-shared single-thread executor for Model Armor OAuth refreshes."""
+    with _AUTH_EXECUTOR_LOCK:
+        executor = _PROCESS_SHARED_STATE.get("auth_refresh_executor")
+        if executor is None or getattr(executor, "_shutdown", False):
+            executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="agy-ma-auth",
+            )
+            _PROCESS_SHARED_STATE["auth_refresh_executor"] = executor
+        return executor
+
+
+def _consume_future_exception(fut: Any) -> None:
+    """Retrieve any exception on an abandoned shielded future to silence loop warnings."""
+    try:
+        if not fut.cancelled():
+            fut.exception()
+    except BaseException:
+        pass
+
+
+def _bq_insert_rows_json(
+    client: Any,
+    table: str,
+    rows: List[Dict[str, Any]],
+    *,
+    timeout_sec: Optional[float] = None,
+) -> Any:
+    """Call `client.insert_rows_json` with bounded timeout and retry deadline when supported."""
+    eff_timeout = float(BQ_WRITE_TIMEOUT_SEC if timeout_sec is None else timeout_sec)
+    insert_fn = client.insert_rows_json
+    kwargs: Dict[str, Any] = {}
+    try:
+        params = inspect.signature(insert_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "timeout" in params:
+        kwargs["timeout"] = eff_timeout
+    if "retry" in params:
+        retry_obj = None
+        param_default = params["retry"].default
+        if param_default is not inspect.Parameter.empty and callable(
+            getattr(param_default, "with_deadline", None)
+        ):
+            retry_obj = param_default.with_deadline(eff_timeout)
+        else:
+            bq_retry_mod = getattr(bigquery, "retry", None) if bigquery is not None else None
+            default_retry = getattr(bq_retry_mod, "DEFAULT_RETRY", None)
+            if default_retry is not None and callable(
+                getattr(default_retry, "with_deadline", None)
+            ):
+                retry_obj = default_retry.with_deadline(eff_timeout)
+            else:
+                try:
+                    from google.api_core import retry as _api_core_retry  # type: ignore[import-not-found]
+
+                    retry_obj = _api_core_retry.Retry(
+                        initial=0.25,
+                        maximum=2.0,
+                        multiplier=2.0,
+                        deadline=eff_timeout,
+                    )
+                except Exception:
+                    retry_obj = None
+        if retry_obj is not None:
+            kwargs["retry"] = retry_obj
+    return insert_fn(table, rows, **kwargs)
 _ACTIVE_CONTEXT_TTL_SEC = 7200.0
 _ACTIVE_CONTEXT_MAX_ENTRIES = 16384
 
@@ -4221,6 +4345,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         )
         self._creds: Any = None
         self._creds_lock = asyncio.Lock()
+        self._token_refresh_task: Optional[asyncio.Task[Any]] = None
+        self._token_refresh_lead_sec: float = MODEL_ARMOR_TOKEN_REFRESH_LEAD_SEC
+        self._token_refresh_failures: int = 0
+        self._token_refresh_next_retry_monotonic: float = 0.0
         self._http_client: Any = None
         self._http_lock = asyncio.Lock()
         self._redis: Any = None
@@ -4233,6 +4361,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
     async def shutdown(self) -> None:
         """Close the Model Armor httpx.AsyncClient cleanly on worker shutdown."""
+        refresh_task = self._token_refresh_task
+        self._token_refresh_task = None
+        if refresh_task is not None and not refresh_task.done():
+            refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await refresh_task
         client = self._http_client
         self._http_client = None
         if client is not None and not getattr(client, "is_closed", False):
@@ -4443,14 +4577,109 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             data, call_type
         )
 
+    @staticmethod
+    def _creds_seconds_until_expiry(creds: Any) -> Optional[float]:
+        """Return seconds remaining until `creds.expiry` (handles naive or aware UTC datetimes)."""
+        expiry = getattr(creds, "expiry", None)
+        if expiry is None:
+            return None
+        if isinstance(expiry, dt.datetime):
+            expiry_utc = (
+                expiry.replace(tzinfo=dt.timezone.utc)
+                if expiry.tzinfo is None
+                else expiry.astimezone(dt.timezone.utc)
+            )
+            return (expiry_utc - dt.datetime.now(dt.timezone.utc)).total_seconds()
+        if isinstance(expiry, (int, float)):
+            return float(expiry) - time.time()
+        return None
+
+    def _schedule_background_token_refresh(self) -> None:
+        """Start at most one background OAuth refresh task without blocking callers."""
+        existing = self._token_refresh_task
+        if existing is not None and not existing.done():
+            return
+        if time.monotonic() < self._token_refresh_next_retry_monotonic:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(
+            self._refresh_access_token_background(),
+            name="agy-ma-token-refresh",
+        )
+        self._token_refresh_task = task
+
+        def _clear(done_task: asyncio.Task[Any]) -> None:
+            if self._token_refresh_task is done_task:
+                self._token_refresh_task = None
+
+        task.add_done_callback(_clear)
+
+    async def _refresh_access_token_background(self) -> None:
+        """Refresh Model Armor ADC credentials on the dedicated auth executor before expiry."""
+        try:
+            async with self._creds_lock:
+                creds = self._creds
+                if creds is None or GoogleAuthRequest is None:
+                    return
+                remaining = self._creds_seconds_until_expiry(creds)
+                is_valid = bool(getattr(creds, "valid", False)) and not bool(
+                    getattr(creds, "expired", True)
+                )
+                if is_valid and remaining is not None and remaining > self._token_refresh_lead_sec:
+                    self._token_refresh_failures = 0
+                    self._token_refresh_next_retry_monotonic = 0.0
+                    return
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(
+                    _get_auth_refresh_executor(),
+                    lambda: creds.refresh(GoogleAuthRequest()),
+                )
+                self._token_refresh_failures = 0
+                self._token_refresh_next_retry_monotonic = 0.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._token_refresh_failures += 1
+            delay = min(
+                MODEL_ARMOR_TOKEN_REFRESH_BACKOFF_MAX_SEC,
+                MODEL_ARMOR_TOKEN_REFRESH_BACKOFF_BASE_SEC
+                * (2 ** (self._token_refresh_failures - 1)),
+            )
+            self._token_refresh_next_retry_monotonic = time.monotonic() + delay
+            logger.warning(
+                "Background Model Armor OAuth token refresh failed (attempt %d, backoff %.0fs): %s",
+                self._token_refresh_failures,
+                delay,
+                exc,
+            )
+
     async def _get_access_token(self) -> str:
+        # Fast path: serve a valid cached token without waiting behind an in-flight background
+        # refresh, and kick off early renewal once `<= _token_refresh_lead_sec` (default 300s) remain.
+        cached_creds = self._creds
+        if (
+            cached_creds is not None
+            and getattr(cached_creds, "valid", False)
+            and not getattr(cached_creds, "expired", True)
+        ):
+            cached_token = getattr(cached_creds, "token", None)
+            if cached_token:
+                remaining = self._creds_seconds_until_expiry(cached_creds)
+                if remaining is not None and remaining <= self._token_refresh_lead_sec:
+                    self._schedule_background_token_refresh()
+                return str(cached_token)
+
         async with self._creds_lock:
+            auth_executor = _get_auth_refresh_executor()
             if self._creds is None:
                 if google is None:
                     raise RuntimeError("google-auth package is not installed")
                 loop = asyncio.get_running_loop()
                 creds, _ = await loop.run_in_executor(
-                    None,
+                    auth_executor,
                     lambda: google.auth.default(
                         scopes=["https://www.googleapis.com/auth/cloud-platform"]
                     ),
@@ -4460,7 +4689,16 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if GoogleAuthRequest is None:
                     raise RuntimeError("google.auth.transport.requests is not available")
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, lambda: self._creds.refresh(GoogleAuthRequest()))
+                creds_ref = self._creds
+                await loop.run_in_executor(
+                    auth_executor, lambda: creds_ref.refresh(GoogleAuthRequest())
+                )
+                self._token_refresh_failures = 0
+                self._token_refresh_next_retry_monotonic = 0.0
+            else:
+                remaining = self._creds_seconds_until_expiry(self._creds)
+                if remaining is not None and remaining <= self._token_refresh_lead_sec:
+                    self._schedule_background_token_refresh()
             token = getattr(self._creds, "token", None)
             if not token:
                 raise RuntimeError("Unable to obtain GCP access token for Model Armor")
@@ -5320,33 +5558,30 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if budget_cb is None or not budget_cb._has_finops_sink():
             return
 
-        budget_cb._enqueue_telemetry(
-            lambda: budget_cb._emit_finops_row(
-                request_id=request_id,
-                trace_id=trace_id,
-                hierarchy=hierarchy,
-                requested_model=requested_model,
-                served_model=served_model,
-                budget_action="BLOCK",
-                triggered_scope=f"model_armor_{stage}",
-                tokens=actual_tokens,
-                cost_usd=cost_usd_logged,
-                latency_ms=latency_ms,
-                http_status=503,
-                client_surface=client_surface,
-                auth_method=auth_method,
-                error_code=error_code,
-                ttft_ms=ttft_ms,
-                budget_check_ms=budget_check_ms,
-                model_armor_ms=model_armor_ms,
-                repo_slug=repo_slug,
-                project_tag=project_tag,
-                workflow_type=workflow_type,
-                conversation_id=conversation_id,
-                effort=effort,
-            ),
+        budget_cb._enqueue_finops_row(
+            request_id=request_id,
+            trace_id=trace_id,
+            hierarchy=hierarchy,
+            requested_model=requested_model,
+            served_model=served_model,
+            budget_action="BLOCK",
+            triggered_scope=f"model_armor_{stage}",
+            tokens=actual_tokens,
+            cost_usd=cost_usd_logged,
+            latency_ms=latency_ms,
+            http_status=503,
+            client_surface=client_surface,
+            auth_method=auth_method,
+            error_code=error_code,
+            ttft_ms=ttft_ms,
+            budget_check_ms=budget_check_ms,
+            model_armor_ms=model_armor_ms,
+            repo_slug=repo_slug,
+            project_tag=project_tag,
+            workflow_type=workflow_type,
+            conversation_id=conversation_id,
+            effort=effort,
             label="BigQuery FinOps insert on Model Armor 503",
-            client=budget_cb._bq_client or "local_relay",
             has_cost=cost_usd_logged > 0,
         )
 
@@ -5646,35 +5881,32 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return
 
         if should_emit_finops and budget_cb._has_finops_sink():
-            budget_cb._enqueue_telemetry(
-                lambda: budget_cb._emit_finops_row(
-                    request_id=request_id,
-                    trace_id=trace_id,
-                    hierarchy=hierarchy,
-                    requested_model=requested_model,
-                    served_model=served_model,
-                    budget_action="BLOCK",
-                    triggered_scope=f"model_armor_{stage}",
-                    tokens=actual_tokens,
-                    cost_usd=cost_usd_logged,
-                    latency_ms=latency_ms,
-                    http_status=400,
-                    client_surface=client_surface,
-                    auth_method=auth_method,
-                    error_code=error_code,
-                    ttft_ms=ttft_ms,
-                    budget_check_ms=budget_check_ms,
-                    model_armor_ms=model_armor_ms,
-                    declared_tool_count=declared_tool_count or None,
-                    tool_schema_est_tokens=tool_schema_est_tokens or None,
-                    repo_slug=repo_slug,
-                    project_tag=project_tag,
-                    workflow_type=workflow_type,
-                    conversation_id=conversation_id,
-                    effort=effort,
-                ),
+            budget_cb._enqueue_finops_row(
+                request_id=request_id,
+                trace_id=trace_id,
+                hierarchy=hierarchy,
+                requested_model=requested_model,
+                served_model=served_model,
+                budget_action="BLOCK",
+                triggered_scope=f"model_armor_{stage}",
+                tokens=actual_tokens,
+                cost_usd=cost_usd_logged,
+                latency_ms=latency_ms,
+                http_status=400,
+                client_surface=client_surface,
+                auth_method=auth_method,
+                error_code=error_code,
+                ttft_ms=ttft_ms,
+                budget_check_ms=budget_check_ms,
+                model_armor_ms=model_armor_ms,
+                declared_tool_count=declared_tool_count or None,
+                tool_schema_est_tokens=tool_schema_est_tokens or None,
+                repo_slug=repo_slug,
+                project_tag=project_tag,
+                workflow_type=workflow_type,
+                conversation_id=conversation_id,
+                effort=effort,
                 label="BigQuery FinOps insert on Model Armor BLOCK",
-                client=budget_cb._bq_client or "local_relay",
                 has_cost=cost_usd_logged > 0,
             )
         if stage == "response" and request_tool_results and budget_cb._has_tool_sink():
@@ -7893,6 +8125,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             if (bigquery and (self._bq_finops_table or self._bq_soc_table or self._bq_tool_usage_table))
             else None
         )
+        self._bq_write_timeout_sec: float = BQ_WRITE_TIMEOUT_SEC
         self._est_reservation_micro_usd = int(
             os.getenv("BUDGET_EST_RESERVATION_MICRO_USD", "250000")
         )  # Legacy fallback constant; active reservations are dynamically sized per payload
@@ -7927,6 +8160,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._telemetry_queue_loop: Optional[asyncio.AbstractEventLoop] = None
         self._telemetry_worker: Optional[asyncio.Task[Any]] = None
         self._telemetry_dropped: int = 0
+        self._bq_dropped_counter_task: Optional[asyncio.Task[Any]] = None
         self._force_async_telemetry: bool = False
         # GW-08: Settlement retry jitter base delay (seconds) & bounded background backoff
         self._settle_retry_base_delay_sec: float = 0.05
@@ -8301,37 +8535,34 @@ class HierarchicalBudgetCallback(CustomLogger):
                         declared_count = int(ctx.get("declared_tool_count") or 0)
                         schema_tokens = int(ctx.get("tool_schema_est_tokens") or 0)
                         wd_cost_usd = cost_micro / MICRO_USD
-                        self._enqueue_telemetry(
-                            lambda: self._emit_finops_row(
-                                request_id=str(ctx.get("request_id") or ""),
-                                trace_id=trace_id,
-                                hierarchy=hierarchy,
-                                requested_model=str(ctx.get("requested_model") or served_model),
-                                served_model=served_model,
-                                budget_action=str(ctx.get("budget_action") or "ALLOW"),
-                                triggered_scope=str(ctx.get("triggered_scope") or ""),
-                                tokens=wd_tokens,
-                                cost_usd=wd_cost_usd,
-                                latency_ms=latency_ms,
-                                http_status=wd_http_status,
-                                client_surface=str(ctx.get("client_surface") or "antigravity"),
-                                auth_method=str(ctx.get("auth_method") or "virtual_key"),
-                                error_code=wd_error_code,
-                                ttft_ms=ctx.get("ttft_ms"),
-                                budget_check_ms=ctx.get("budget_check_ms"),
-                                model_armor_ms=ma_ms,
-                                tool_call_count=len(proposed_tools),
-                                tool_names=proposed_tool_names,
-                                declared_tool_count=declared_count or None,
-                                tool_schema_est_tokens=schema_tokens or None,
-                                repo_slug=ctx.get("repo_slug"),
-                                project_tag=ctx.get("project_tag"),
-                                workflow_type=ctx.get("workflow_type"),
-                                conversation_id=ctx.get("conversation_id"),
-                                effort=ctx.get("effort"),
-                            ),
+                        self._enqueue_finops_row(
+                            request_id=str(ctx.get("request_id") or ""),
+                            trace_id=trace_id,
+                            hierarchy=hierarchy,
+                            requested_model=str(ctx.get("requested_model") or served_model),
+                            served_model=served_model,
+                            budget_action=str(ctx.get("budget_action") or "ALLOW"),
+                            triggered_scope=str(ctx.get("triggered_scope") or ""),
+                            tokens=wd_tokens,
+                            cost_usd=wd_cost_usd,
+                            latency_ms=latency_ms,
+                            http_status=wd_http_status,
+                            client_surface=str(ctx.get("client_surface") or "antigravity"),
+                            auth_method=str(ctx.get("auth_method") or "virtual_key"),
+                            error_code=wd_error_code,
+                            ttft_ms=ctx.get("ttft_ms"),
+                            budget_check_ms=ctx.get("budget_check_ms"),
+                            model_armor_ms=ma_ms,
+                            tool_call_count=len(proposed_tools),
+                            tool_names=proposed_tool_names,
+                            declared_tool_count=declared_count or None,
+                            tool_schema_est_tokens=schema_tokens or None,
+                            repo_slug=ctx.get("repo_slug"),
+                            project_tag=ctx.get("project_tag"),
+                            workflow_type=ctx.get("workflow_type"),
+                            conversation_id=ctx.get("conversation_id"),
+                            effort=ctx.get("effort"),
                             label="BigQuery FinOps insert on stream watchdog",
-                            client=self._bq_client or "local_relay",
                             has_cost=cost_micro > 0,
                         )
             except asyncio.CancelledError:
@@ -8518,16 +8749,201 @@ class HierarchicalBudgetCallback(CustomLogger):
             )
         return self._telemetry_queue
 
-    async def _telemetry_worker_loop(self, queue: asyncio.Queue[Any]) -> None:
+    async def _run_in_bq_executor(
+        self,
+        fn: Callable[[], Any],
+        *,
+        timeout_sec: Optional[float] = None,
+    ) -> Any:
+        """Run a blocking BigQuery/telemetry callable on the dedicated bounded pool with deadline."""
+        sem = _get_bq_write_semaphore()
+        if not sem.acquire(blocking=False):
+            raise asyncio.TimeoutError(
+                f"BigQuery write queue full ({BQ_WRITE_MAX_IN_FLIGHT} in-flight)"
+            )
+        fn_slot: List[Optional[Callable[[], Any]]] = [fn]
+        del fn
+        state_lock = threading.Lock()
+        started = False
+        cancelled = False
+        released = False
+
+        def _release_once() -> None:
+            nonlocal released
+            with state_lock:
+                if released:
+                    return
+                released = True
+            sem.release()
+
+        def _guarded() -> Any:
+            nonlocal started
+            with state_lock:
+                if cancelled:
+                    target_fn = None
+                else:
+                    started = True
+                    target_fn = fn_slot[0]
+                    fn_slot[0] = None
+            try:
+                if target_fn is None:
+                    return None
+                return target_fn()
+            finally:
+                target_fn = None
+                _release_once()
+
         loop = asyncio.get_running_loop()
+        effective_timeout = (
+            self._bq_write_timeout_sec if timeout_sec is None else float(timeout_sec)
+        )
+        try:
+            fut = loop.run_in_executor(_get_bq_write_executor(), _guarded)
+        except BaseException:
+            fn_slot[0] = None
+            _release_once()
+            raise
+        fut.add_done_callback(_consume_future_exception)
+        try:
+            return await asyncio.wait_for(asyncio.shield(fut), timeout=effective_timeout)
+        except BaseException:
+            with state_lock:
+                cancelled = True
+                if not started:
+                    fn_slot[0] = None
+            raise
+
+    @staticmethod
+    def _was_drop_recorded(drop_state: Dict[str, Any]) -> bool:
+        with _FINOPS_EMIT_LOCK:
+            return bool(drop_state.get("recorded"))
+
+    async def _increment_bq_dropped_rows_counter(
+        self, event_ts: Optional[str] = None
+    ) -> None:
+        """Increment `agy:metrics:bq_dropped_rows:{YYYY-MM-DD}` with a 30-day TTL."""
+        if self._is_redis_circuit_open():
+            return
+        redis_client = self._redis
+        if redis_client is None:
+            if not (os.getenv("REDIS_HOST") or "").strip():
+                return
+            try:
+                redis_client = await self._get_redis()
+            except Exception:
+                return
+        day_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        if isinstance(event_ts, str) and len(event_ts) >= 10:
+            candidate = event_ts[:10]
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", candidate):
+                day_str = candidate
+        key = f"{BQ_DROPPED_ROWS_KEY_PREFIX}:{day_str}"
+        try:
+            pipe_fn = getattr(redis_client, "pipeline", None)
+            if callable(pipe_fn):
+                pipe = pipe_fn(transaction=True)
+                pipe.incr(key)
+                pipe.expire(key, BQ_DROPPED_ROWS_TTL_SEC)
+                await pipe.execute()
+                return
+            incr_fn = getattr(redis_client, "incr", None)
+            if callable(incr_fn):
+                await incr_fn(key)
+                expire_fn = getattr(redis_client, "expire", None)
+                if callable(expire_fn):
+                    await expire_fn(key, BQ_DROPPED_ROWS_TTL_SEC)
+        except Exception as exc:
+            self._trip_redis_circuit(exc)
+            logger.debug("Non-fatal Redis bq_dropped_rows counter increment failed: %s", exc)
+
+    def _record_bq_usage_row_dropped(
+        self,
+        row: Mapping[str, Any],
+        error: Any,
+        *,
+        drop_state: Optional[Dict[str, Any]] = None,
+        schedule_redis: bool = True,
+    ) -> bool:
+        """Emit a structured ERROR line for a dropped `inference_usage_events` row (metadata only)."""
+        if drop_state is not None:
+            with _FINOPS_EMIT_LOCK:
+                if drop_state.get("recorded"):
+                    return False
+                drop_state["recorded"] = True
+        safe_row = {
+            k: v for k, v in row.items() if k not in _FINOPS_FORBIDDEN_CONTENT_KEYS
+        }
+        event_id = str(safe_row.get("event_id") or safe_row.get("request_id") or "").strip()
+        _log_structured(
+            "ERROR",
+            "BigQuery usage row dropped",
+            trace_id=str(safe_row.get("trace_id") or ""),
+            event="bq_usage_row_dropped",
+            table="inference_usage_events",
+            table_fqn=self._bq_finops_table or None,
+            event_id=event_id or None,
+            request_id=safe_row.get("request_id"),
+            error=str(error)[:1000],
+            row=safe_row,
+        )
+        if schedule_redis and not self._is_redis_circuit_open():
+            existing_task = getattr(self, "_bq_dropped_counter_task", None)
+            if existing_task is None or existing_task.done():
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    task = loop.create_task(
+                        self._increment_bq_dropped_rows_counter(safe_row.get("event_ts"))
+                    )
+                    self._bq_dropped_counter_task = task
+                    self._bg_tasks.add(task)
+
+                    def _clear_counter_task(done_task: asyncio.Task[Any]) -> None:
+                        self._bg_tasks.discard(done_task)
+                        if getattr(self, "_bq_dropped_counter_task", None) is done_task:
+                            self._bq_dropped_counter_task = None
+
+                    task.add_done_callback(_clear_counter_task)
+        return True
+
+    async def _telemetry_worker_loop(self, queue: asyncio.Queue[Any]) -> None:
         while True:
             item = await queue.get()
             label, fn = item[0], item[1]
+            drop_info = item[3] if len(item) >= 4 else None
             try:
-                await loop.run_in_executor(None, fn)
+                await self._run_in_bq_executor(fn)
+            except asyncio.TimeoutError as exc:
+                err_msg = (
+                    str(exc)
+                    or f"BigQuery insert timed out after {self._bq_write_timeout_sec:.1f}s"
+                )
+                if drop_info is not None:
+                    self._record_bq_usage_row_dropped(
+                        drop_info[0],
+                        err_msg,
+                        drop_state=drop_info[1],
+                        schedule_redis=False,
+                    )
+                logger.warning("Non-fatal background telemetry timed out (%s): %s", label, err_msg)
             except Exception as exc:
+                if drop_info is not None:
+                    self._record_bq_usage_row_dropped(
+                        drop_info[0],
+                        exc,
+                        drop_state=drop_info[1],
+                        schedule_redis=False,
+                    )
                 logger.warning("Non-fatal background telemetry error (%s): %s", label, exc)
             finally:
+                if (
+                    drop_info is not None
+                    and self._was_drop_recorded(drop_info[1])
+                    and not self._is_redis_circuit_open()
+                ):
+                    await self._increment_bq_dropped_rows_counter(drop_info[0].get("event_ts"))
                 queue.task_done()
 
     def _enqueue_telemetry(
@@ -8537,6 +8953,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         label: str,
         client: Any = None,
         has_cost: bool = False,
+        drop_info: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None,
     ) -> None:
         """Schedule a non-blocking BQ/PubSub write on the bounded Queue (or inline fallback in tests).
 
@@ -8546,12 +8963,17 @@ class HierarchicalBudgetCallback(CustomLogger):
         if self._should_use_async_telemetry_queue(client):
             queue = self._ensure_telemetry_worker()
             if queue is not None:
-                entry = (label, fn, bool(has_cost))
+                entry: Tuple[Any, ...] = (
+                    (label, fn, bool(has_cost), drop_info)
+                    if drop_info is not None
+                    else (label, fn, bool(has_cost))
+                )
                 try:
                     queue.put_nowait(entry)
                     return
                 except asyncio.QueueFull:
                     dropped_label = label
+                    dropped_entry: Optional[Tuple[Any, ...]] = entry
                     if has_cost:
                         buffered: List[Any] = []
                         while True:
@@ -8571,12 +8993,31 @@ class HierarchicalBudgetCallback(CustomLogger):
                         if evict_idx is not None:
                             evicted = buffered.pop(evict_idx)
                             dropped_label = str(evicted[0]) if isinstance(evicted, tuple) and evicted else "zero-cost"
+                            dropped_entry = evicted if isinstance(evicted, tuple) else None
                             buffered.append(entry)
                         for it in buffered:
                             try:
                                 queue.put_nowait(it)
                             except asyncio.QueueFull:
                                 self._telemetry_dropped += 1
+                                if isinstance(it, tuple) and len(it) >= 4 and it[3] is not None:
+                                    self._record_bq_usage_row_dropped(
+                                        it[3][0],
+                                        f"Telemetry queue full (maxsize={self._telemetry_queue_maxsize})",
+                                        drop_state=it[3][1],
+                                        schedule_redis=True,
+                                    )
+                    if (
+                        isinstance(dropped_entry, tuple)
+                        and len(dropped_entry) >= 4
+                        and dropped_entry[3] is not None
+                    ):
+                        self._record_bq_usage_row_dropped(
+                            dropped_entry[3][0],
+                            f"Telemetry queue full (maxsize={self._telemetry_queue_maxsize})",
+                            drop_state=dropped_entry[3][1],
+                            schedule_redis=True,
+                        )
                     self._telemetry_dropped += 1
                     if self._telemetry_dropped == 1 or self._telemetry_dropped % 100 == 0:
                         logger.warning(
@@ -11141,36 +11582,33 @@ class HierarchicalBudgetCallback(CustomLogger):
         )
         if not self._has_finops_sink():
             return
-        self._enqueue_telemetry(
-            lambda: self._emit_finops_row(
-                request_id=request_id,
-                trace_id=trace_id,
-                hierarchy=hierarchy,
-                requested_model=requested_model,
-                served_model=eff_served,
-                budget_action=budget_action,
-                triggered_scope=triggered_scope,
-                tokens=tokens,
-                cost_usd=cost_usd,
-                latency_ms=latency_ms,
-                http_status=http_status,
-                client_surface=client_surface,
-                auth_method=auth_method,
-                error_code=error_code,
-                budget_check_ms=budget_check_ms,
-                model_armor_ms=model_armor_ms,
-                tool_call_count=tool_call_count,
-                tool_names=tool_names,
-                declared_tool_count=declared_tool_count,
-                tool_schema_est_tokens=tool_schema_est_tokens,
-                repo_slug=repo_slug,
-                project_tag=project_tag,
-                workflow_type=workflow_type,
-                conversation_id=conversation_id,
-                effort=effort,
-            ),
+        self._enqueue_finops_row(
+            request_id=request_id,
+            trace_id=trace_id,
+            hierarchy=hierarchy,
+            requested_model=requested_model,
+            served_model=eff_served,
+            budget_action=budget_action,
+            triggered_scope=triggered_scope,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            latency_ms=latency_ms,
+            http_status=http_status,
+            client_surface=client_surface,
+            auth_method=auth_method,
+            error_code=error_code,
+            budget_check_ms=budget_check_ms,
+            model_armor_ms=model_armor_ms,
+            tool_call_count=tool_call_count,
+            tool_names=tool_names,
+            declared_tool_count=declared_tool_count,
+            tool_schema_est_tokens=tool_schema_est_tokens,
+            repo_slug=repo_slug,
+            project_tag=project_tag,
+            workflow_type=workflow_type,
+            conversation_id=conversation_id,
+            effort=effort,
             label=f"BigQuery FinOps insert on {error_code} path",
-            client=self._bq_client or "local_relay",
             has_cost=cost_usd > 0,
         )
 
@@ -14147,7 +14585,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return False
         return False
 
-    def _emit_finops_row(
+    def _build_finops_row(
         self,
         *,
         request_id: str,
@@ -14176,13 +14614,13 @@ class HierarchicalBudgetCallback(CustomLogger):
         workflow_type: Optional[str] = None,
         conversation_id: Optional[str] = None,
         effort: Optional[str] = None,
-    ) -> None:
+    ) -> Optional[Tuple[bool, Dict[str, Any]]]:
         has_bq = bool(self._bq_client and self._bq_finops_table)
         use_local_relay = (not self._bq_finops_table) and bool(
             (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip()
         )
         if not has_bq and not use_local_relay:
-            return
+            return None
         in_tok, cache_tok, out_tok, think_tok = tokens
         clean_tool_names = [str(n)[:128] for n in (tool_names or []) if str(n).strip()][:50]
         row = {
@@ -14221,31 +14659,165 @@ class HierarchicalBudgetCallback(CustomLogger):
             "tool_schema_est_tokens": tool_schema_est_tokens,
             "effort": effort,
         }
+        return has_bq, row
+
+    def _emit_finops_row(self, **kwargs: Any) -> None:
+        built = self._build_finops_row(**kwargs)
+        if built is None:
+            return
+        has_bq, row = built
         if has_bq:
             self._insert_finops_row(row)
         else:
             self._relay_local_telemetry_rows(finops_events=[row])
 
-    def _insert_finops_row(self, row: Dict[str, Any]) -> None:
+    def _enqueue_finops_row(
+        self,
+        *,
+        label: str,
+        has_cost: bool = False,
+        **row_kwargs: Any,
+    ) -> None:
+        """Build a FinOps row and enqueue it so timeouts/errors/evictions are recorded for backfill."""
+        built = self._build_finops_row(**row_kwargs)
+        if built is None:
+            return
+        has_bq, row = built
+        if not has_bq:
+            self._enqueue_telemetry(
+                lambda: self._relay_local_telemetry_rows(finops_events=[row]),
+                label=label,
+                client="local_relay",
+                has_cost=has_cost,
+            )
+            return
+        use_async_queue = self._should_use_async_telemetry_queue(self._bq_client)
+        if use_async_queue:
+            drop_state: Dict[str, Any] = {"recorded": False}
+            self._enqueue_telemetry(
+                lambda: self._insert_finops_row(
+                    row, drop_state=drop_state, schedule_redis=False
+                ),
+                label=label,
+                client=self._bq_client,
+                has_cost=has_cost,
+                drop_info=(row, drop_state),
+            )
+        else:
+            self._enqueue_telemetry(
+                lambda: self._insert_finops_row(row, schedule_redis=True),
+                label=label,
+                client=self._bq_client,
+                has_cost=has_cost,
+            )
+
+    async def _write_finops_row_async(
+        self,
+        *,
+        label: str,
+        log_exception: bool = False,
+        **row_kwargs: Any,
+    ) -> None:
+        """Write one FinOps row on the isolated BQ executor with a 10s deadline and drop tracking."""
+        built = self._build_finops_row(**row_kwargs)
+        if built is None:
+            return
+        has_bq, row = built
+        if not has_bq:
+            try:
+                await self._run_in_bq_executor(
+                    lambda: self._relay_local_telemetry_rows(finops_events=[row])
+                )
+            except Exception as exc:
+                if log_exception:
+                    logger.exception("%s: %s", label, exc)
+                else:
+                    logger.warning("%s: %s", label, exc)
+            return
+
+        drop_state: Dict[str, Any] = {"recorded": False}
+        try:
+            await self._run_in_bq_executor(
+                lambda: self._insert_finops_row(
+                    row, drop_state=drop_state, schedule_redis=False
+                )
+            )
+        except asyncio.TimeoutError as exc:
+            err_msg = (
+                str(exc)
+                or f"BigQuery insert timed out after {self._bq_write_timeout_sec:.1f}s"
+            )
+            self._record_bq_usage_row_dropped(
+                row, err_msg, drop_state=drop_state, schedule_redis=False
+            )
+            if log_exception:
+                logger.error("%s timed out: %s", label, err_msg)
+            else:
+                logger.warning("%s timed out: %s", label, err_msg)
+        except Exception as exc:
+            self._record_bq_usage_row_dropped(
+                row, exc, drop_state=drop_state, schedule_redis=False
+            )
+            if log_exception:
+                logger.exception("%s: %s", label, exc)
+            else:
+                logger.warning("%s: %s", label, exc)
+        if self._was_drop_recorded(drop_state):
+            await self._increment_bq_dropped_rows_counter(row.get("event_ts"))
+
+    def _insert_finops_row(
+        self,
+        row: Dict[str, Any],
+        *,
+        drop_state: Optional[Dict[str, Any]] = None,
+        schedule_redis: bool = True,
+    ) -> bool:
         """Insert one usage row, without `effort` while the table has no such column.
 
         BigQuery refuses the whole row for one unknown field, which would lose the usage.
+        Returns True when accepted by BigQuery, False when refused with row errors.
         """
         without_effort = {k: v for k, v in row.items() if k != "effort"}
-        if time.monotonic() < self._bq_effort_missing_until:
-            row = without_effort
-        errors = self._bq_client.insert_rows_json(self._bq_finops_table, [row])
-        if errors and "effort" in row and _NO_EFFORT_COLUMN_RE.search(str(errors)):
-            self._bq_effort_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
-            if not self._bq_effort_missing_logged:
-                self._bq_effort_missing_logged = True
-                logger.warning(
-                    "The usage table has no `effort` column; writing usage without it. "
-                    "Run the deploy script to add the column."
+        target_row = (
+            without_effort if time.monotonic() < self._bq_effort_missing_until else row
+        )
+        try:
+            errors = _bq_insert_rows_json(
+                self._bq_client,
+                self._bq_finops_table,
+                [target_row],
+                timeout_sec=self._bq_write_timeout_sec,
+            )
+            if errors and "effort" in target_row and _NO_EFFORT_COLUMN_RE.search(str(errors)):
+                self._bq_effort_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
+                if not self._bq_effort_missing_logged:
+                    self._bq_effort_missing_logged = True
+                    logger.warning(
+                        "The usage table has no `effort` column; writing usage without it. "
+                        "Run the deploy script to add the column."
+                    )
+                target_row = without_effort
+                errors = _bq_insert_rows_json(
+                    self._bq_client,
+                    self._bq_finops_table,
+                    [without_effort],
+                    timeout_sec=self._bq_write_timeout_sec,
                 )
-            errors = self._bq_client.insert_rows_json(self._bq_finops_table, [without_effort])
+        except Exception as exc:
+            self._record_bq_usage_row_dropped(
+                target_row, exc, drop_state=drop_state, schedule_redis=schedule_redis
+            )
+            raise
         if errors:
             logger.warning("BigQuery FinOps insert errors: %s", errors)
+            self._record_bq_usage_row_dropped(
+                target_row,
+                f"BigQuery insert_rows_json errors: {errors}",
+                drop_state=drop_state,
+                schedule_redis=schedule_redis,
+            )
+            return False
+        return True
 
     def _emit_tool_usage_rows(
         self,
@@ -14381,7 +14953,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             })
 
         if has_bq:
-            errors = self._bq_client.insert_rows_json(table, rows)
+            errors = _bq_insert_rows_json(
+                self._bq_client, table, rows, timeout_sec=self._bq_write_timeout_sec
+            )
             if errors:
                 logger.warning("BigQuery gateway_wire tool_usage_events insert errors: %s", errors[:3])
         else:
@@ -14437,7 +15011,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         without_markers = {k: v for k, v in row.items() if k not in _SOC_AUDIT_MARKER_FIELDS}
         if time.monotonic() < self._bq_soc_markers_missing_until:
             row = without_markers
-        errors = self._bq_client.insert_rows_json(self._bq_soc_table, [row])
+        errors = _bq_insert_rows_json(
+            self._bq_client,
+            self._bq_soc_table,
+            [row],
+            timeout_sec=self._bq_write_timeout_sec,
+        )
         if (
             errors
             and any(field in row for field in _SOC_AUDIT_MARKER_FIELDS)
@@ -14450,7 +15029,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                     "The prompt audit table lacks `is_test`/`is_eval`/`test_actor_email` columns; "
                     "writing audit rows without them. Run the deploy script to add the columns."
                 )
-            errors = self._bq_client.insert_rows_json(self._bq_soc_table, [without_markers])
+            errors = _bq_insert_rows_json(
+                self._bq_client,
+                self._bq_soc_table,
+                [without_markers],
+                timeout_sec=self._bq_write_timeout_sec,
+            )
         if errors:
             logger.warning("BigQuery SOC audit insert errors: %s", errors)
 
@@ -14837,49 +15421,43 @@ class HierarchicalBudgetCallback(CustomLogger):
         ttft_ms = ctx.get("ttft_ms")
         model_armor_ms = self._extract_model_armor_ms(kwargs, ctx=ctx)
         client_ip_hash = ctx.get("client_ip_hash") or _extract_client_ip_hash(kwargs)
-        loop = asyncio.get_running_loop()
 
         # Sink 2: Plane A — Metadata-only FinOps record
-        try:
-            await loop.run_in_executor(
-                None,
-                lambda: self._emit_finops_row(
-                    request_id=ctx["request_id"],
-                    trace_id=trace_id,
-                    hierarchy=ctx["hierarchy"],
-                    requested_model=ctx["requested_model"],
-                    served_model=served_model,
-                    budget_action=ctx["budget_action"],
-                    triggered_scope=ctx["triggered_scope"],
-                    tokens=(in_tok, cache_tok, reported_out_tok, think_tok),
-                    cost_usd=cost_micro / MICRO_USD,
-                    latency_ms=latency_ms,
-                    http_status=finops_http_status,
-                    client_surface=str(ctx.get("client_surface") or "antigravity"),
-                    auth_method=auth_method,
-                    error_code=finops_error_code,
-                    ttft_ms=ttft_ms,
-                    budget_check_ms=budget_check_ms,
-                    model_armor_ms=model_armor_ms,
-                    tool_call_count=len(proposed_tools),
-                    tool_names=proposed_tool_names,
-                    declared_tool_count=declared_tool_count or None,
-                    tool_schema_est_tokens=tool_schema_est_tokens or None,
-                    repo_slug=repo_slug,
-                    project_tag=project_tag,
-                    workflow_type=workflow_type,
-                    conversation_id=conversation_id,
-                    effort=ctx.get("effort"),
-                ),
-            )
-        except Exception as exc:
-            logger.exception("BigQuery FinOps audit insert failed: %s", exc)
+        await self._write_finops_row_async(
+            label="BigQuery FinOps audit insert failed",
+            log_exception=True,
+            request_id=ctx["request_id"],
+            trace_id=trace_id,
+            hierarchy=ctx["hierarchy"],
+            requested_model=ctx["requested_model"],
+            served_model=served_model,
+            budget_action=ctx["budget_action"],
+            triggered_scope=ctx["triggered_scope"],
+            tokens=(in_tok, cache_tok, reported_out_tok, think_tok),
+            cost_usd=cost_micro / MICRO_USD,
+            latency_ms=latency_ms,
+            http_status=finops_http_status,
+            client_surface=str(ctx.get("client_surface") or "antigravity"),
+            auth_method=auth_method,
+            error_code=finops_error_code,
+            ttft_ms=ttft_ms,
+            budget_check_ms=budget_check_ms,
+            model_armor_ms=model_armor_ms,
+            tool_call_count=len(proposed_tools),
+            tool_names=proposed_tool_names,
+            declared_tool_count=declared_tool_count or None,
+            tool_schema_est_tokens=tool_schema_est_tokens or None,
+            repo_slug=repo_slug,
+            project_tag=project_tag,
+            workflow_type=workflow_type,
+            conversation_id=conversation_id,
+            effort=ctx.get("effort"),
+        )
 
         # Sink 2b: Plane A — Layer 1 (`gateway_wire`) metadata-only tool usage rows
         if proposed_tools or request_tool_results:
             try:
-                await loop.run_in_executor(
-                    None,
+                await self._run_in_bq_executor(
                     lambda: self._emit_tool_usage_rows(
                         request_id=ctx["request_id"],
                         trace_id=trace_id,
@@ -14981,8 +15559,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         audit_test_actor_email = ctx.get("audit_test_actor_email")
 
         try:
-            await loop.run_in_executor(
-                None,
+            await self._run_in_bq_executor(
                 lambda: self._emit_soc_audit_row(
                     request_id=ctx["request_id"],
                     trace_id=trace_id,
@@ -15081,37 +15658,32 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         if not self._has_finops_sink():
             return
-        loop = asyncio.get_running_loop()
-        try:
-            await loop.run_in_executor(
-                None,
-                lambda: self._emit_finops_row(
-                    request_id=ctx["request_id"],
-                    trace_id=trace_id,
-                    hierarchy=ctx["hierarchy"],
-                    requested_model=ctx["requested_model"],
-                    served_model=ctx["served_model"],
-                    budget_action=ctx["budget_action"],
-                    triggered_scope=ctx["triggered_scope"],
-                    tokens=partial_tokens,
-                    cost_usd=partial_cost_micro / MICRO_USD,
-                    latency_ms=latency_ms,
-                    http_status=http_status,
-                    client_surface=str(ctx.get("client_surface") or "antigravity"),
-                    auth_method=auth_method,
-                    error_code=error_code,
-                    ttft_ms=ttft_ms,
-                    budget_check_ms=budget_check_ms,
-                    model_armor_ms=model_armor_ms,
-                    repo_slug=ctx.get("repo_slug"),
-                    project_tag=ctx.get("project_tag"),
-                    workflow_type=ctx.get("workflow_type"),
-                    conversation_id=ctx.get("conversation_id"),
-                    effort=ctx.get("effort"),
-                ),
-            )
-        except Exception as bq_exc:
-            logger.warning("Non-fatal BigQuery FinOps insert error on failure path: %s", bq_exc)
+        await self._write_finops_row_async(
+            label="Non-fatal BigQuery FinOps insert error on failure path",
+            log_exception=False,
+            request_id=ctx["request_id"],
+            trace_id=trace_id,
+            hierarchy=ctx["hierarchy"],
+            requested_model=ctx["requested_model"],
+            served_model=ctx["served_model"],
+            budget_action=ctx["budget_action"],
+            triggered_scope=ctx["triggered_scope"],
+            tokens=partial_tokens,
+            cost_usd=partial_cost_micro / MICRO_USD,
+            latency_ms=latency_ms,
+            http_status=http_status,
+            client_surface=str(ctx.get("client_surface") or "antigravity"),
+            auth_method=auth_method,
+            error_code=error_code,
+            ttft_ms=ttft_ms,
+            budget_check_ms=budget_check_ms,
+            model_armor_ms=model_armor_ms,
+            repo_slug=ctx.get("repo_slug"),
+            project_tag=ctx.get("project_tag"),
+            workflow_type=ctx.get("workflow_type"),
+            conversation_id=ctx.get("conversation_id"),
+            effort=ctx.get("effort"),
+        )
 
 
 # Warn loudly at startup if CLIENT_IP_HASH_SALT is default in production

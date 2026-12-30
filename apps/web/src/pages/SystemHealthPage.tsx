@@ -11,6 +11,7 @@ import {
   BellRing,
   Check,
   FlaskConical,
+  Info,
   Mail,
   MessagesSquare,
   OctagonAlert,
@@ -55,6 +56,128 @@ export const AUTO_REFRESH_MS = 30_000;
 
 export interface AlertChannelsHealthResponse {
   channels: AlertChannelHealthSummary[];
+}
+
+export interface UsageRowGapSummary {
+  today: number;
+  last7Days: number;
+  status: 'ok' | 'degraded' | 'unknown';
+}
+
+type HealthSummaryWithUsageGap = ExtendedOpsHealthSummaryResponse & {
+  usageRowGap?: UsageRowGapSummary;
+  bqDroppedRowsToday?: number;
+  bqDroppedRows7d?: number;
+};
+
+/** Reads the 7-day BigQuery dropped usage row summary when returned by the health endpoint. */
+export function resolveUsageRowGap(
+  summary: ExtendedOpsHealthSummaryResponse | null | undefined,
+): UsageRowGapSummary | null {
+  if (!summary) return null;
+  const extended = summary as HealthSummaryWithUsageGap;
+  if (extended.usageRowGap) {
+    const today = Math.max(0, Math.floor(Number(extended.usageRowGap.today) || 0));
+    const last7Days = Math.max(0, Math.floor(Number(extended.usageRowGap.last7Days) || 0));
+    const status =
+      extended.usageRowGap.status === 'unknown'
+        ? 'unknown'
+        : last7Days > 0
+          ? 'degraded'
+          : 'ok';
+    return { today, last7Days, status };
+  }
+  if (typeof extended.bqDroppedRows7d === 'number' || typeof extended.bqDroppedRowsToday === 'number') {
+    const today = Math.max(0, Math.floor(Number(extended.bqDroppedRowsToday) || 0));
+    const last7Days = Math.max(0, Math.floor(Number(extended.bqDroppedRows7d) || 0));
+    return { today, last7Days, status: last7Days > 0 ? 'degraded' : 'ok' };
+  }
+  return null;
+}
+
+/** Shows whether any usage rows could not be saved to BigQuery in the last 7 days. */
+export function UsageRowGapCard({
+  gap,
+  canOpenSettings,
+}: {
+  gap: UsageRowGapSummary | null | undefined;
+  canOpenSettings: boolean;
+}) {
+  if (!gap) return null;
+
+  const formatted7d = gap.last7Days.toLocaleString('en-US');
+  const formattedToday = gap.today.toLocaleString('en-US');
+
+  if (gap.status === 'unknown') {
+    return (
+      <Card
+        span={12}
+        wide
+        icon={Info}
+        tone="plain"
+        title="Usage recording"
+        finding="Could not read the dropped-row counter because the budget cache is not connected."
+        info="Checks whether any completed usage rows could not be written to BigQuery during the last 7 days. This counter requires a live budget cache connection."
+        testId="health-usage-row-gap-card"
+        action={<Chip tone="plain">Unavailable</Chip>}
+      />
+    );
+  }
+
+  if (gap.status === 'ok') {
+    return (
+      <Card
+        span={12}
+        wide
+        icon={Check}
+        tone="good"
+        title="Usage recording"
+        finding="No usage rows were dropped before saving to BigQuery in the last 7 days."
+        info="Checks whether any completed usage rows could not be written to BigQuery during the last 7 days."
+        testId="health-usage-row-gap-card"
+        action={<Chip tone="good">No gap</Chip>}
+      />
+    );
+  }
+
+  const finding =
+    gap.last7Days === 1
+      ? '1 usage row could not be saved to BigQuery in the last 7 days. Run the log repair script to restore it.'
+      : `${formatted7d} usage rows could not be saved to BigQuery in the last 7 days. Run the log repair script to restore them.`;
+
+  return (
+    <Card
+      span={12}
+      wide
+      icon={TriangleAlert}
+      tone="warn"
+      title="Usage recording gap"
+      finding={finding}
+      info="Counts usage rows that BigQuery rejected or could not store in the last 7 days. Completed calls remain in the gateway logs so they can be restored."
+      testId="health-usage-row-gap-card"
+      className="border-warn/30"
+      action={
+        <div className="flex flex-wrap items-center gap-2">
+          <Chip tone="warn">{gap.today > 0 ? `${formattedToday} today` : `${formatted7d} in 7 days`}</Chip>
+          {canOpenSettings ? (
+            <Link to={{ page: 'settings', view: 'data' }} className={linkClass}>
+              Usage data settings
+            </Link>
+          ) : null}
+        </div>
+      }
+    >
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl bg-warn-soft px-3.5 py-2.5 text-small text-warn">
+        <p className="min-w-0 flex-1">
+          Run <code className="font-mono text-caption">infra/scripts/backfill_usage_from_logs.py</code> on exported
+          gateway logs to restore missing rows.
+        </p>
+        <span className="font-mono-tabular shrink-0 text-caption font-semibold">
+          {`${formattedToday} today · ${formatted7d} in 7 days`}
+        </span>
+      </div>
+    </Card>
+  );
 }
 
 const ALERT_CHANNEL_ORDER: readonly string[] = ['email', 'slack', 'teams', 'pagerduty'];
@@ -361,6 +484,7 @@ export function SystemHealthPage() {
   );
 
   const summary = summaryLoad.data;
+  const usageRowGap = resolveUsageRowGap(summary);
   const alertChannels =
     alertChannelsLoad.data?.channels ??
     (summary as (ExtendedOpsHealthSummaryResponse & { alertChannels?: AlertChannelHealthSummary[] }) | null)
@@ -414,6 +538,7 @@ export function SystemHealthPage() {
             : (summary.expiringCredentials ?? []).filter((c) => c.expired).length,
           requests: requests24h,
           failed: overall24h.failed,
+          usageRowGap,
         })
       : null;
   const aboutService = answer && visibleComponents.some((c) => c.id === answer.about) ? answer.about : null;
@@ -490,6 +615,9 @@ export function SystemHealthPage() {
           <Grid>
             <RequestPathCard summary={summary} requests={requests24h} isLocal={isLocal} checking={checking} onRunChecks={() => setRound((n) => n + 1)} />
             <KeyWarningsCard summary={summary} timeZone={timeZone} />
+            {usageRowGap && usageRowGap.status === 'degraded' && usageRowGap.last7Days > 0 ? (
+              <UsageRowGapCard gap={usageRowGap} canOpenSettings={canOpenSettings} />
+            ) : null}
 
             {canLoadReliability ? (
               <>
@@ -551,6 +679,9 @@ export function SystemHealthPage() {
             ) : null}
 
             <ServicesCard components={visibleComponents} isLocal={isLocal} timeZone={timeZone} openId={route.params.item ?? null} onOpen={openService} />
+            {usageRowGap && !(usageRowGap.status === 'degraded' && usageRowGap.last7Days > 0) ? (
+              <UsageRowGapCard gap={usageRowGap} canOpenSettings={canOpenSettings} />
+            ) : null}
             <AlertChannelsCard channels={alertChannels} timeZone={timeZone} canOpenSettings={canOpenSettings} />
           </Grid>
         </>

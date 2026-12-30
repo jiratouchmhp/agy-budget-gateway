@@ -241,6 +241,9 @@ import {
   type AttributionGroup,
   type BrokerEnrollmentRecord,
   type BrokerEnrollmentStatus,
+  type BulkBudgetThresholdTarget,
+  type BulkBudgetThresholdUpdateInput,
+  type BulkDefaultAllowanceUpdateItem,
   type CancelEvalRunResult,
   type ClaimEvalTrialOptions,
   type ClaimEvalTrialResult,
@@ -282,6 +285,7 @@ import {
   type RawRunawayBurstRow,
   type RecordIdpLiveTestResultInput,
   type RecordIdpSourceSsoVerificationInput,
+  type RepositoryInitOptions,
   type RotateDeviceRefreshTokenInput,
   type RunawayBurstThresholdOptions,
   type SaveEvalTrialResult,
@@ -2184,12 +2188,31 @@ export function buildPgPoolConfig(
   return {
     connectionString,
     ...(sslConfig ? { ssl: sslConfig } : {}),
+    // Sizing note (#86 / db5): 20 connections per Control Plane instance (5 max instances = 100
+    // peak connections). Keep paired with the Gateway's `database_connection_pool_limit` in
+    // `gateway/config.yaml` and explicit Cloud SQL `max_connections` in Terraform so combined
+    // usage (including rolling-deploy overlap) stays under the database limit.
     max: 20,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
     statement_timeout: 15_000,
     query_timeout: 20_000,
   };
+}
+
+export const PG_SCHEMA_META_TABLE = 'agy_schema_meta';
+export const DEFAULT_PG_INIT_LOCK_TIMEOUT_MS = 2_000;
+export const DEFAULT_PG_INIT_RETRY_DELAYS_MS: readonly number[] = [500, 1_000, 2_000, 4_000];
+
+export function computePgSchemaVersion(ddl: string): string {
+  const normalized = ddl.replace(/\s+/g, ' ').trim();
+  return `pg-v1-${crypto.createHash('sha256').update(normalized).digest('hex')}`;
+}
+
+function getPgErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
 }
 
 /**
@@ -2281,17 +2304,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     }
   }
 
-  public async init(): Promise<void> {
-    await this.withBootstrapLock(async () => {
-      const preMigrationAllowanceColRes = await this.query(
-        `SELECT 1 AS ok
-         FROM information_schema.columns
-         WHERE table_schema = current_schema()
-           AND table_name = 'budget_policies'
-           AND column_name = 'allowance_source'`,
-      );
-      const addedAllowanceSourceCol = preMigrationAllowanceColRes.rows.length === 0;
-      const ddl = `
+  private static buildSchemaDdl(): string {
+    return `
       CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
       CREATE TABLE IF NOT EXISTS organizations (
@@ -3701,13 +3715,106 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           finished_at = COALESCE(finished_at, NOW())
       WHERE harness = 'builtin' AND status IN ('queued', 'running', 'judging');
       CREATE INDEX IF NOT EXISTS idx_pg_eval_trial_turns_trial_idx ON eval_trial_turns (trial_id, turn_index ASC);
+
+      CREATE TABLE IF NOT EXISTS ${PG_SCHEMA_META_TABLE} (
+        id             TEXT PRIMARY KEY,
+        schema_version TEXT NOT NULL,
+        updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
     `;
-      const lockClient = this.bootstrapLockClient.getStore();
-      if (lockClient) {
-        await lockClient.query(ddl);
-      } else {
-        await this.pool.query(ddl);
+  }
+
+  public static readonly CURRENT_SCHEMA_VERSION: string = computePgSchemaVersion(
+    PgControlPlaneRepository.buildSchemaDdl(),
+  );
+
+  private async readSchemaState(
+    client?: PoolClient,
+  ): Promise<{ hasOrganizations: boolean; hasMeta: boolean; version: string | null }> {
+    const exec = (sql: string, params?: unknown[]) =>
+      client ? client.query<PgRow>(sql, params) : this.pool.query<PgRow>(sql, params);
+    const existsRes = await exec(
+      `SELECT
+         to_regclass(format('%I.%I', current_schema(), 'organizations')) IS NOT NULL AS has_orgs,
+         to_regclass(format('%I.%I', current_schema(), $1::text)) IS NOT NULL AS has_meta`,
+      [PG_SCHEMA_META_TABLE],
+    );
+    const hasOrganizations = toBool(existsRes.rows[0]?.has_orgs);
+    const hasMeta = toBool(existsRes.rows[0]?.has_meta);
+    if (!hasMeta) {
+      return { hasOrganizations, hasMeta, version: null };
+    }
+    try {
+      const verRes = await exec(
+        `SELECT schema_version FROM ${PG_SCHEMA_META_TABLE} WHERE id = 'default' LIMIT 1`,
+      );
+      const raw = verRes.rows[0]?.schema_version;
+      return {
+        hasOrganizations,
+        hasMeta,
+        version: typeof raw === 'string' && raw.trim() ? raw.trim() : null,
+      };
+    } catch (err) {
+      if (getPgErrorCode(err) === '42P01') {
+        return { hasOrganizations, hasMeta: false, version: null };
       }
+      throw err;
+    }
+  }
+
+  private shouldSkipSchemaInit(
+    state: { hasOrganizations: boolean; hasMeta: boolean; version: string | null },
+    opts: { skipSchemaInit: boolean; skipIfVersionMatches: boolean; targetVersion: string },
+  ): boolean {
+    if (opts.skipSchemaInit && state.hasOrganizations) {
+      if (state.version === opts.targetVersion) {
+        return true;
+      }
+      console.warn(
+        `[PgControlPlaneRepository] Running schema init despite skipSchemaInit=true because schema version differs; recorded=${state.version ?? 'none'}, expected=${opts.targetVersion}.`,
+      );
+      return false;
+    }
+    return opts.skipIfVersionMatches && state.version === opts.targetVersion;
+  }
+
+  public async init(opts?: RepositoryInitOptions): Promise<void> {
+    const skipSchemaInit =
+      opts?.skipSchemaInit ?? process.env.SKIP_SCHEMA_INIT?.trim().toLowerCase() === 'true';
+    const skipIfVersionMatches = opts?.skipIfVersionMatches ?? true;
+    const rawLockTimeout = opts?.lockTimeoutMs ?? DEFAULT_PG_INIT_LOCK_TIMEOUT_MS;
+    const lockTimeoutMs =
+      Number.isFinite(rawLockTimeout) && rawLockTimeout > 0
+        ? Math.max(10, Math.floor(rawLockTimeout))
+        : DEFAULT_PG_INIT_LOCK_TIMEOUT_MS;
+    const retryDelaysMs = opts?.retryDelaysMs ?? DEFAULT_PG_INIT_RETRY_DELAYS_MS;
+    const maxAttempts = retryDelaysMs.length + 1;
+    const targetVersion = PgControlPlaneRepository.CURRENT_SCHEMA_VERSION;
+    const skipOpts = { skipSchemaInit, skipIfVersionMatches, targetVersion };
+
+    const outerTx = this.txClient.getStore();
+    const outerBootstrap = this.bootstrapLockClient.getStore();
+    if (skipSchemaInit || skipIfVersionMatches) {
+      const initialState = await this.readSchemaState(outerTx ?? outerBootstrap);
+      if (this.shouldSkipSchemaInit(initialState, skipOpts)) {
+        return;
+      }
+    }
+
+    const ddl = PgControlPlaneRepository.buildSchemaDdl();
+
+    const runSchemaAttempt = async (client: PoolClient, manageTx: boolean): Promise<void> => {
+      const runBody = async (): Promise<void> => {
+        await client.query(`SET LOCAL lock_timeout = '${lockTimeoutMs}ms'`);
+        const preMigrationAllowanceColRes = await client.query<PgRow>(
+          `SELECT 1 AS ok
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
+             AND table_name = 'budget_policies'
+             AND column_name = 'allowance_source'`,
+        );
+        const addedAllowanceSourceCol = preMigrationAllowanceColRes.rows.length === 0;
+        await client.query(ddl);
 
       // Backfill primary `idp_sources` row from existing `idp_config` if `idp_sources` is empty
       const sourceCountRes = await this.query('SELECT COUNT(*)::int AS cnt FROM idp_sources');
@@ -3865,6 +3972,62 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               [userPol.policyId],
             );
           }
+        }
+      }
+
+        await client.query(
+          `INSERT INTO ${PG_SCHEMA_META_TABLE} (id, schema_version, updated_at)
+           VALUES ('default', $1, NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             schema_version = EXCLUDED.schema_version,
+             updated_at = NOW()`,
+          [targetVersion],
+        );
+      };
+
+      if (!manageTx) {
+        await runBody();
+        return;
+      }
+      await client.query('BEGIN');
+      try {
+        await this.txClient.run(client, runBody);
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      }
+    };
+
+    await this.withBootstrapLock(async () => {
+      const lockClient = this.bootstrapLockClient.getStore()!;
+      const activeTx = this.txClient.getStore();
+      if (skipSchemaInit || skipIfVersionMatches) {
+        const lockedState = await this.readSchemaState(activeTx ?? lockClient);
+        if (this.shouldSkipSchemaInit(lockedState, skipOpts)) {
+          return;
+        }
+      }
+
+      const client = activeTx ?? lockClient;
+      const manageTx = !activeTx;
+      const attempts = manageTx ? maxAttempts : 1;
+      for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        try {
+          await runSchemaAttempt(client, manageTx);
+          return;
+        } catch (err) {
+          if (getPgErrorCode(err) === '55P03' && attempt < attempts) {
+            const delayMs = Math.max(0, retryDelaysMs[attempt - 1] ?? 0);
+            console.warn(
+              `[PgControlPlaneRepository] Schema init lock timeout (55P03) on attempt ${attempt}/${attempts}; retrying in ${delayMs}ms.`,
+            );
+            if (delayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
+            }
+            continue;
+          }
+          throw err;
         }
       }
     });
@@ -6043,6 +6206,158 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ],
     );
     return mapPolicyRow(res.rows[0]);
+  }
+
+  public async bulkUpdateDefaultAllowances(
+    items: readonly BulkDefaultAllowanceUpdateItem[],
+    updatedBy: string,
+  ): Promise<BudgetPolicy[]> {
+    const deduped = new Map<string, BulkDefaultAllowanceUpdateItem>();
+    for (const item of items) {
+      deduped.set(item.scopeId, item);
+    }
+    const unique = Array.from(deduped.values());
+    if (unique.length === 0) return [];
+
+    const actor = updatedBy || 'ops-admin';
+    const first = unique[0]!;
+    const allUniform = unique.every(
+      (item) =>
+        item.monthlyUsdLimit === first.monthlyUsdLimit &&
+        item.monthlyUncapped === first.monthlyUncapped &&
+        item.dailyUsdLimit === first.dailyUsdLimit,
+    );
+
+    const run = async (): Promise<BudgetPolicy[]> => {
+      const byScopeId = new Map<string, BudgetPolicy>();
+
+      if (allUniform) {
+        const sortedIds = unique.map((item) => item.scopeId).sort();
+        const updateRes = await this.query(
+          `UPDATE budget_policies
+           SET monthly_usd_limit = $2,
+               monthly_uncapped = $3,
+               daily_usd_limit = $4,
+               allowance_source = 'inherited',
+               updated_by = $5,
+               updated_at = NOW()
+           WHERE scope_type = 'user'
+             AND scope_id = ANY($1::text[])
+           RETURNING *`,
+          [sortedIds, first.monthlyUsdLimit, first.monthlyUncapped, first.dailyUsdLimit, actor],
+        );
+        for (const row of updateRes.rows) {
+          const mapped = mapPolicyRow(row);
+          byScopeId.set(mapped.scopeId, mapped);
+        }
+      }
+
+      const remaining = allUniform ? unique.filter((item) => !byScopeId.has(item.scopeId)) : unique;
+      if (remaining.length > 0) {
+        const sortedRemaining = [...remaining].sort((a, b) =>
+          a.scopeId < b.scopeId ? -1 : a.scopeId > b.scopeId ? 1 : 0,
+        );
+        const upsertRes = await this.query(
+          `INSERT INTO budget_policies (
+             policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
+             alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
+             temp_topup_usd, temp_topup_expires_at, active_topup_grants_json, reset_timezone,
+             enforcement_mode, allowance_source, updated_by, updated_at
+           )
+           SELECT
+             u.policy_id, 'user', u.scope_id, u.monthly_usd_limit, u.monthly_uncapped, u.daily_usd_limit,
+             $7, $8, $9, $10, $11::jsonb,
+             0, NULL, '[]'::jsonb, 'UTC',
+             'enforce', 'inherited', $6, NOW()
+           FROM unnest(
+             $1::uuid[],
+             $2::text[],
+             $3::numeric[],
+             $4::boolean[],
+             $5::numeric[]
+           ) AS u(policy_id, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit)
+           ON CONFLICT (scope_type, scope_id) DO UPDATE SET
+             monthly_usd_limit = EXCLUDED.monthly_usd_limit,
+             monthly_uncapped = EXCLUDED.monthly_uncapped,
+             daily_usd_limit = EXCLUDED.daily_usd_limit,
+             allowance_source = 'inherited',
+             updated_by = EXCLUDED.updated_by,
+             updated_at = NOW()
+           RETURNING *`,
+          [
+            sortedRemaining.map(() => crypto.randomUUID()),
+            sortedRemaining.map((item) => item.scopeId),
+            sortedRemaining.map((item) => item.monthlyUsdLimit),
+            sortedRemaining.map((item) => item.monthlyUncapped),
+            sortedRemaining.map((item) => item.dailyUsdLimit),
+            actor,
+            DEFAULT_BUDGET_THRESHOLDS.alertPct1,
+            DEFAULT_BUDGET_THRESHOLDS.alertPct2,
+            DEFAULT_BUDGET_THRESHOLDS.downgradePct,
+            DEFAULT_BUDGET_THRESHOLDS.hardStopPct,
+            JSON.stringify({ ...DEFAULT_DOWNGRADE_MAP }),
+          ],
+        );
+        for (const row of upsertRes.rows) {
+          const mapped = mapPolicyRow(row);
+          byScopeId.set(mapped.scopeId, mapped);
+        }
+      }
+
+      return unique
+        .map((item) => byScopeId.get(item.scopeId))
+        .filter((policy): policy is BudgetPolicy => Boolean(policy));
+    };
+
+    return this.txClient.getStore() ? run() : this.withTransaction(run);
+  }
+
+  public async bulkUpdateBudgetPolicyThresholds(
+    targets: readonly BulkBudgetThresholdTarget[],
+    input: BulkBudgetThresholdUpdateInput,
+  ): Promise<BudgetPolicy[]> {
+    const deduped = new Map<string, BulkBudgetThresholdTarget>();
+    for (const target of targets) {
+      deduped.set(`${target.scopeType}:${target.scopeId}`, target);
+    }
+    const unique = Array.from(deduped.values());
+    if (unique.length === 0) return [];
+
+    const actor = input.updatedBy || 'ops-admin';
+    const sorted = [...unique].sort((a, b) => {
+      const ka = `${a.scopeType}:${a.scopeId}`;
+      const kb = `${b.scopeType}:${b.scopeId}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    const res = await this.query(
+      `UPDATE budget_policies AS bp
+       SET alert_pct_1 = $3::int,
+           alert_pct_2 = LEAST($4::int, GREATEST($3::int, bp.alert_pct_2)),
+           downgrade_pct = $4::int,
+           hard_stop_pct = $5::int,
+           updated_by = $6,
+           updated_at = NOW()
+       FROM unnest($1::text[], $2::text[]) AS t(scope_type, scope_id)
+       WHERE bp.scope_type = t.scope_type
+         AND bp.scope_id = t.scope_id
+       RETURNING bp.*`,
+      [
+        sorted.map((t) => t.scopeType),
+        sorted.map((t) => t.scopeId),
+        input.alertPct1,
+        input.downgradePct,
+        input.hardStopPct,
+        actor,
+      ],
+    );
+    const byKey = new Map<string, BudgetPolicy>();
+    for (const row of res.rows) {
+      const mapped = mapPolicyRow(row);
+      byKey.set(`${mapped.scopeType}:${mapped.scopeId}`, mapped);
+    }
+    return unique
+      .map((target) => byKey.get(`${target.scopeType}:${target.scopeId}`))
+      .filter((policy): policy is BudgetPolicy => Boolean(policy));
   }
 
   public async deleteBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<boolean> {
@@ -14893,3 +15208,5 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows.map(mapEvalTrialTurnRow);
   }
 }
+
+export const CURRENT_SCHEMA_VERSION = PgControlPlaneRepository.CURRENT_SCHEMA_VERSION;

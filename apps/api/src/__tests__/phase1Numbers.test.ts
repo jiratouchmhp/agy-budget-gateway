@@ -1300,7 +1300,7 @@ describe.skipIf(!postgresUrl)('PostgreSQL gives the same answers as SQLite', () 
       await postgres.init();
       await postgres.upsertOpsSettings({ seatBenchmarkUsdPerUser: 45 });
       await raw.query('ALTER TABLE ops_settings DROP COLUMN seat_price_confirmed');
-      await postgres.init();
+      await postgres.init({ skipIfVersionMatches: false });
       expect(await postgres.getOpsSettings()).toMatchObject({
         seatPriceConfirmed: false,
         seatBenchmarkUsdPerUser: 45,
