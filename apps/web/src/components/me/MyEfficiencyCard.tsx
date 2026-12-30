@@ -114,12 +114,19 @@ export function MyEfficiencyCard({
   );
 
   const hasActiveCacheDays = cacheHitSeries.some((p) => p.requests > 0);
-  const personalAvg = computeSeriesCacheAvg(cacheHitSeries, personalCacheHitRatePct);
+  const hasAuthoritativeRate =
+    typeof personalCacheHitRatePct === 'number' && Number.isFinite(personalCacheHitRatePct);
+  const personalAvg = hasAuthoritativeRate
+    ? personalCacheHitRatePct
+    : computeSeriesCacheAvg(cacheHitSeries, personalCacheHitRatePct);
   const teamAvg =
     typeof teamAvgCacheHitPct === 'number' && Number.isFinite(teamAvgCacheHitPct)
       ? teamAvgCacheHitPct
       : null;
-  const delta = personalAvg !== null && teamAvg !== null ? Math.round(personalAvg - teamAvg) : null;
+  const delta =
+    personalAvg !== null && teamAvg !== null
+      ? Math.round(personalAvg) - Math.round(teamAvg)
+      : null;
 
   let finding: string | null = null;
   if (personalAvg !== null && hasActiveCacheDays) {

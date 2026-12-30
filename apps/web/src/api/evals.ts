@@ -7,12 +7,14 @@ import type {
   CreateEvalRunInput,
   CreateEvalSuiteInput,
   DraftEvalTaskInput,
+  EvalCase,
   EvalLogCandidate,
   EvalOverviewResponse,
   EvalRun,
   EvalRunDetail,
   EvalRunStatus,
   EvalSuite,
+  EvalTrial,
   ModelCatalogEntry,
   UpdateEvalSuiteInput,
   ValidateEvalTaskInput,
@@ -20,11 +22,31 @@ import type {
 } from '@agy/shared';
 import { ApiError, requestJson, toQueryString } from './client';
 
+/** Optional metadata present on cases when full files are omitted from lightweight responses. */
+export interface LightweightEvalCaseFields {
+  workspaceFileCount?: number;
+  hasTestCode?: boolean;
+  filesOmitted?: boolean;
+}
+
+/** Single evaluation attempt payload fetched on demand via `GET /api/v1/evals/runs/:runId/trials/:trialId`. */
+export type EvalTrialDetail = EvalTrial & {
+  case?: EvalCase | null;
+};
+
+/** Full redacted starter task set returned by `GET /api/v1/evals/starter-tasks`. */
+export interface EvalStarterTasksResponse {
+  starterSuiteName: string;
+  starterKitCaseCount: number;
+  starterKitCases: CreateEvalCaseInput[];
+}
+
 /** Extended overview payload returned by `GET /api/v1/evals/overview`. */
 export interface EvalOverviewApiResponse extends EvalOverviewResponse {
   gatewayReady?: boolean;
   socReplayAvailable?: boolean;
-  starterKitCases?: CreateEvalCaseInput[];
+  starterSuiteName?: string;
+  starterKitCases?: Array<CreateEvalCaseInput & LightweightEvalCaseFields>;
   activeModels?: ModelCatalogEntry[];
   defaultJudgeModelId?: string | null;
 }
@@ -102,6 +124,11 @@ function unwrapRunDetail(data: unknown): EvalRunDetail {
 /** Loads overview status, org eval spend defaults, starter kit, saved suites, recent runs, and latest run detail. */
 export async function getEvalOverview(signal?: AbortSignal): Promise<EvalOverviewApiResponse> {
   return requestJson<EvalOverviewApiResponse>('/api/v1/evals/overview', { signal });
+}
+
+/** Loads the full redacted starter task set (including workspace files) on demand. */
+export async function getEvalStarterTasks(signal?: AbortSignal): Promise<EvalStarterTasksResponse> {
+  return requestJson<EvalStarterTasksResponse>('/api/v1/evals/starter-tasks', { signal });
 }
 
 /** Loads real developer log candidates (telemetry profiles or audited redacted SOC prompts). */
@@ -276,6 +303,196 @@ export async function getEvalRunDetail(
     signal,
   });
   return unwrapRunDetail(raw);
+}
+
+/** Loads the full redacted diff, output text, turns, and task files for a single evaluation attempt on demand. */
+export async function fetchEvalTrialDetail(
+  runId: string,
+  trialId: string,
+  options?: { includeTurns?: boolean; signal?: AbortSignal },
+): Promise<EvalTrialDetail> {
+  const qs = toQueryString({
+    includeTurns: options?.includeTurns === undefined ? undefined : options.includeTurns ? '1' : '0',
+  });
+  const raw = await requestJson<unknown>(
+    `/api/v1/evals/runs/${encodeURIComponent(runId)}/trials/${encodeURIComponent(trialId)}${qs}`,
+    { signal: options?.signal },
+  );
+  const rec = asRecord(raw);
+  const trial = rec && asRecord(rec.trial) ? (rec.trial as EvalTrialDetail) : (raw as EvalTrialDetail);
+  return {
+    ...trial,
+    payloadLoaded: trial.payloadLoaded ?? true,
+    diffOmitted: trial.diffOmitted ?? false,
+  };
+}
+
+/** True when a case came from a lightweight response whose workspace files or test code were stripped. */
+export function caseFilesOmitted(
+  evalCase:
+    | (LightweightEvalCaseFields & {
+        workspaceFiles?: readonly unknown[];
+        testCode?: string | null;
+      })
+    | null
+    | undefined,
+): boolean {
+  if (!evalCase) return false;
+  if (evalCase.filesOmitted === true) return true;
+  if ((evalCase.workspaceFileCount ?? 0) > 0 && (evalCase.workspaceFiles?.length ?? 0) === 0) {
+    return true;
+  }
+  if (evalCase.hasTestCode === true && !evalCase.testCode) return true;
+  return false;
+}
+
+/** True when a suite does not yet hold full cases and should be fetched via `getEvalSuite`. */
+export function suiteNeedsFullCases(suite: EvalSuite | null | undefined): boolean {
+  if (!suite?.cases) return true;
+  return suite.cases.some((c) => caseFilesOmitted(c as EvalCase & LightweightEvalCaseFields));
+}
+
+function isTerminalTrialStatus(status: EvalTrial['status']): boolean {
+  return status === 'passed' || status === 'failed' || status === 'error';
+}
+
+/**
+ * True when a finished attempt is missing its full diff/output/turns payload and should be fetched
+ * on demand via `fetchEvalTrialDetail`. Legacy or preloaded trials without `payloadLoaded`/`diffOmitted`
+ * flags return `false` so they render immediately without fetching.
+ */
+export function isTrialPayloadMissing(trial: EvalTrial | null | undefined): boolean {
+  if (!trial || !isTerminalTrialStatus(trial.status)) return false;
+  if (trial.payloadLoaded === true) return false;
+  if (trial.payloadLoaded === false) return true;
+  if (trial.diffOmitted === true) return true;
+  if (trial.hasDiff === true && !trial.finalDiff) return true;
+  return false;
+}
+
+/** Applies a freshly fetched attempt detail onto an existing trial row while keeping any saved explanation. */
+export function applyLoadedEvalTrial(base: EvalTrial, loaded: EvalTrialDetail): EvalTrial {
+  const { case: _loadedCase, ...trialFields } = loaded;
+  return {
+    ...base,
+    ...trialFields,
+    explanation: base.explanation ?? trialFields.explanation ?? null,
+    hasDiff: trialFields.hasDiff ?? Boolean(trialFields.finalDiff),
+    hasFiles: trialFields.hasFiles ?? base.hasFiles,
+    diffOmitted: false,
+    payloadLoaded: true,
+  };
+}
+
+/** Reuses a previously cached payload on a refreshed lightweight trial when execution metrics still match. */
+export function mergeCachedEvalTrialPayload(base: EvalTrial, cached: EvalTrialDetail): EvalTrial {
+  if (!isTrialPayloadMissing(base)) return base;
+  if (!isTerminalTrialStatus(cached.status)) return base;
+  if (base.runId !== cached.runId || base.trialId !== cached.trialId) return base;
+  if (base.latencyMs !== cached.latencyMs || base.outputTokens !== cached.outputTokens) return base;
+  return {
+    ...base,
+    finalDiff: cached.finalDiff,
+    finalOutputText: cached.finalOutputText,
+    ...(cached.turns !== undefined ? { turns: cached.turns } : {}),
+    explanation: base.explanation ?? cached.explanation ?? null,
+    hasDiff: cached.hasDiff ?? Boolean(cached.finalDiff),
+    hasFiles: cached.hasFiles ?? base.hasFiles,
+    diffOmitted: false,
+    payloadLoaded: true,
+  };
+}
+
+export interface TrialDetailCache {
+  peek: (runId: string, trialId: string) => EvalTrialDetail | null;
+  load: (runId: string, trialId: string) => Promise<EvalTrialDetail>;
+  patchExplanation: (runId: string, trialId: string, explanation: string) => void;
+  applyToRun: (detail: EvalRunDetail, loaded?: EvalTrialDetail) => EvalRunDetail;
+}
+
+/** Bounded LRU cache with in-flight deduplication for on-demand attempt detail fetches. */
+export function createTrialDetailCache(
+  fetcher: (runId: string, trialId: string) => Promise<EvalTrialDetail> = fetchEvalTrialDetail,
+  maxEntries = 200,
+): TrialDetailCache {
+  const entries = new Map<string, EvalTrialDetail>();
+  const inFlight = new Map<string, Promise<EvalTrialDetail>>();
+  const keyOf = (runId: string, trialId: string) => `${runId}:${trialId}`;
+
+  const remember = (key: string, value: EvalTrialDetail) => {
+    entries.delete(key);
+    entries.set(key, value);
+    if (entries.size > maxEntries) {
+      const oldest = entries.keys().next().value;
+      if (oldest !== undefined) entries.delete(oldest);
+    }
+  };
+
+  return {
+    peek(runId, trialId) {
+      return entries.get(keyOf(runId, trialId)) ?? null;
+    },
+    async load(runId, trialId) {
+      const key = keyOf(runId, trialId);
+      const cached = entries.get(key);
+      if (cached) {
+        remember(key, cached);
+        return cached;
+      }
+      const pending = inFlight.get(key);
+      if (pending) return pending;
+      const promise = fetcher(runId, trialId)
+        .then((detail) => {
+          const normalized: EvalTrialDetail = {
+            ...detail,
+            payloadLoaded: true,
+            diffOmitted: false,
+          };
+          remember(key, normalized);
+          return normalized;
+        })
+        .finally(() => {
+          inFlight.delete(key);
+        });
+      inFlight.set(key, promise);
+      return promise;
+    },
+    patchExplanation(runId, trialId, explanation) {
+      const key = keyOf(runId, trialId);
+      const cached = entries.get(key);
+      if (cached) remember(key, { ...cached, explanation });
+    },
+    applyToRun(detail, loaded) {
+      let trialsChanged = false;
+      const trials = detail.trials.map((trial) => {
+        if (loaded && loaded.runId === detail.runId && loaded.trialId === trial.trialId) {
+          trialsChanged = true;
+          return applyLoadedEvalTrial(trial, loaded);
+        }
+        const cached = entries.get(keyOf(detail.runId, trial.trialId));
+        if (!cached) return trial;
+        const merged = mergeCachedEvalTrialPayload(trial, cached);
+        if (merged !== trial) trialsChanged = true;
+        return merged;
+      });
+
+      let casesChanged = false;
+      let cases = detail.cases;
+      if (loaded?.case && loaded.runId === detail.runId) {
+        const loadedCase = loaded.case;
+        cases = detail.cases.map((c) => {
+          if (c.caseId === loadedCase.caseId) {
+            casesChanged = true;
+            return loadedCase;
+          }
+          return c;
+        });
+      }
+
+      if (!trialsChanged && !casesChanged) return detail;
+      return { ...detail, trials, cases };
+    },
+  };
 }
 
 export async function cancelEvalRun(runId: string, reason?: string): Promise<EvalRun> {

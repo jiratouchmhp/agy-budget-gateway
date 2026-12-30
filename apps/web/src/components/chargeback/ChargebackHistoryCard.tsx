@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react';
 import type { CompareScopesResponse, HierarchyTreeResponse } from '@agy/shared';
 import { Layers, TrendingDown, TrendingUp } from 'lucide-react';
 import { getDeepDiveCompare } from '../../api/deepDive';
+import { getTelemetryUnavailableState, type TelemetryHealthLike } from '../costs/costsUtils';
+import { UsageUnavailableBanner } from '../costs/parts';
 import { formatMonthAndYear } from '../finops/finopsFormat';
 import { Figure, Loaded } from '../finops/parts';
 import { useRequest } from '../finops/useRequest';
@@ -289,6 +291,8 @@ export function ChargebackHistoryCard({
     ),
   );
 
+  const historyHealth = getTelemetryUnavailableState(request.data as TelemetryHealthLike | null);
+
   const history = useMemo(
     () =>
       request.data
@@ -302,7 +306,7 @@ export function ChargebackHistoryCard({
   );
 
   const finding = useMemo(() => {
-    if (!history || history.totalSpendUsd <= 0) return null;
+    if (historyHealth.unavailable || !history || history.totalSpendUsd <= 0) return null;
     const mom = history.overallMom;
     if (mom && mom.deltaPct !== null) {
       const dir = mom.deltaUsd >= 0 ? 'up' : 'down';
@@ -310,7 +314,7 @@ export function ChargebackHistoryCard({
       return `**${formatMoney(history.totalSpendUsd)}** across the last ${months} months; ${mom.latestLabel}${history.lastIsPartial ? ' (in progress)' : ''} is **${dir} ${pct}%** vs. ${mom.prevLabel}.`;
     }
     return `**${formatMoney(history.totalSpendUsd)}** billed across the last ${months} months (**${formatMoney(history.avgMonthlyUsd)}** monthly average).`;
-  }, [history, months]);
+  }, [historyHealth.unavailable, history, months]);
 
   return (
     <Card
@@ -351,6 +355,13 @@ export function ChargebackHistoryCard({
             size="sm"
             title="No multi-month spend history yet"
             detail="Monthly chargeback trends appear here as billing periods accumulate."
+          />
+        ) : historyHealth.unavailable ? (
+          <UsageUnavailableBanner
+            title={historyHealth.title}
+            detail={historyHealth.detail}
+            onRetry={request.reload}
+            testId="chargeback-history-unavailable"
           />
         ) : (
         <Loaded request={request} what="Chargeback history" height={276}>

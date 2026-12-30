@@ -32,6 +32,7 @@ import {
   isEvalClientSurface,
   isModelConnectionComplete,
   isModelVisibleToUser,
+  redactEvalCase,
   resolveModelAlias,
   resolveModelEffortLevels,
   type CreateEvalCaseInput,
@@ -68,6 +69,7 @@ import {
   buildEvalRunDetail,
   buildModelsMetaMap,
   computeEvalTurnCostUsd,
+  enrichEvalTrial,
   hashRunToken,
   planEvalRecheck,
   redactTrialSecrets,
@@ -75,6 +77,7 @@ import {
   settleQuietRuns,
   startEvalRecheckRunner,
   startEvalRunner,
+  toLightweightEvalCase,
   withEphemeralEvalKey,
 } from '../services/evalRunner.js';
 import { hideAllKeys, taskSecretValues } from '../services/evalSecrets.js';
@@ -85,6 +88,7 @@ import {
   redactStarterTask,
   restoreStarterTests,
   validateTaskHarness,
+  type StarterTask,
 } from '../services/evalStarterKit.js';
 import { normalizeVirtualPath } from '../services/evalWorkspace.js';
 import { isNonChatSpecializedModel } from '../services/modelOnboardingService.js';
@@ -149,10 +153,27 @@ const DraftTaskRouteInputSchema = z.object({
     .optional(),
 });
 
+const OverviewQuerySchema = z.object({
+  includePayloads: BooleanQueryFlag.optional().default(false),
+  includeFiles: BooleanQueryFlag.optional().default(false),
+  includeStarterFiles: BooleanQueryFlag.optional().default(false),
+});
+
 const ListSuitesQuerySchema = z.object({
   sourceMode: EvalSourceModeSchema.optional(),
+  includeFiles: BooleanQueryFlag.optional().default(false),
   limit: z.coerce.number().int().min(1).max(200).default(100),
   offset: z.coerce.number().int().min(0).default(0),
+});
+
+const RunDetailQuerySchema = z.object({
+  includePayloads: BooleanQueryFlag.optional().default(false),
+  includeTurns: BooleanQueryFlag.optional(),
+  includeFiles: BooleanQueryFlag.optional(),
+});
+
+const TrialDetailQuerySchema = z.object({
+  includeTurns: BooleanQueryFlag.optional().default(true),
 });
 
 const ListRunsQuerySchema = z.object({
@@ -382,10 +403,42 @@ function externalModels(
   );
 }
 
+function toLightweightStarterTask(task: StarterTask): StarterTask & {
+  workspaceFileCount: number;
+  hasTestCode: boolean;
+  filesOmitted: boolean;
+} {
+  const workspaceFileCount = task.workspaceFiles?.length ?? 0;
+  const hasTestCode = Boolean(task.testCode?.trim());
+  return {
+    ...task,
+    workspaceFiles: [],
+    testCode: null,
+    workspaceFileCount,
+    hasTestCode,
+    filesOmitted: workspaceFileCount > 0 || hasTestCode,
+  };
+}
+
+function toLightweightEvalSuite(suite: EvalSuite): EvalSuite {
+  if (!suite.cases) return suite;
+  return {
+    ...suite,
+    caseCount: suite.caseCount ?? suite.cases.length,
+    cases: suite.cases.map(toLightweightEvalCase),
+  };
+}
+
+const STARTER_TASKS_BY_ID = new Map<string, StarterTask>(
+  STARTER_TASKS.map((t) => [t.caseId, t]),
+);
+
 /**
  * A browser never has hidden tests, only their count and the task's ID. This
  * puts them back from the ready-made tasks or from a saved task the caller may
- * read. Every copy gets a new ID. Returns null after replying with an error.
+ * read. It also restores starter workspace files when a lightweight starter task
+ * is submitted without file contents. Every copy gets a new ID. Returns null
+ * after replying with an error.
  */
 async function restoreHiddenTests(
   services: AppServices,
@@ -396,7 +449,21 @@ async function restoreHiddenTests(
 ): Promise<{ cases: CreateEvalCaseInput[]; copiesSocPrompt: boolean } | null> {
   const restored: CreateEvalCaseInput[] = [];
   let copiesSocPrompt = false;
-  for (const input of restoreStarterTests(cases)) {
+  const casesWithStarterFiles = cases.map((input) => {
+    if (!input.caseId) return input;
+    const starter = STARTER_TASKS_BY_ID.get(input.caseId);
+    if (!starter) return input;
+    const needsWorkspace =
+      (input.workspaceFiles?.length ?? 0) === 0 && (starter.workspaceFiles?.length ?? 0) > 0;
+    const needsTestCode = !input.testCode && Boolean(starter.testCode);
+    if (!needsWorkspace && !needsTestCode) return input;
+    return {
+      ...input,
+      ...(needsWorkspace ? { workspaceFiles: starter.workspaceFiles } : {}),
+      ...(needsTestCode ? { testCode: starter.testCode } : {}),
+    };
+  });
+  for (const input of restoreStarterTests(casesWithStarterFiles)) {
     if (input.hiddenTests?.length || !input.hiddenTestCount) {
       restored.push(input);
       continue;
@@ -763,17 +830,22 @@ function buildTelemetryCandidatesFromEventsFallback(
 // ---------------------------------------------------------------------------
 
 export function registerEvalRoutes(app: FastifyInstance, services: AppServices): void {
-  // 1. Overview (canViewModelEvaluations)
+  // 1. Overview (canViewModelEvaluations; lightweight by default — pass ?includePayloads=1 or ?includeFiles=1 for full contents)
   app.get('/api/v1/evals/overview', async (req, reply) => {
     const access = enforceEvalPermission(req, reply, 'view', 'GET /api/v1/evals/overview');
     if (!access) return;
+
+    const query = parseOrReply(OverviewQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const includeFiles = query.includeFiles || query.includePayloads;
+    const includeStarterFiles = query.includeStarterFiles || includeFiles;
 
     await settleQuietRuns(services);
     const buScope =
       access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
         ? (access.authUser.buId ?? undefined)
         : undefined;
-    const [opsSettings, catalogModels, suites, recentRuns] = await Promise.all([
+    const [opsSettings, catalogModels, rawSuites, recentRuns] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.listModels(),
       services.repo.listEvalSuites({
@@ -800,12 +872,20 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     const activeModels = filterEligibleActiveModels(catalogModels, access.authUser);
     const defaultJudgeModelId = activeModels[0]?.modelId ?? null;
     const latestRunDetail = recentRuns[0]
-      ? await buildEvalRunDetail(services, recentRuns[0].runId, { includeTurns: true })
+      ? await buildEvalRunDetail(services, recentRuns[0].runId, {
+          includePayloads: query.includePayloads,
+          includeTurns: query.includePayloads,
+          includeCaseFiles: includeFiles,
+        })
       : null;
 
     const gatewayReady = services.litellmClient.isRemote;
     const socEnabled = services.bqTelemetry.isSocEnabled;
     const socReplayAvailable = Boolean(access.canUseSocLogs && socEnabled);
+    const suites = includeFiles ? rawSuites : rawSuites.map(toLightweightEvalSuite);
+    const starterKitCases = includeStarterFiles
+      ? STARTER_TASKS.map(redactStarterTask)
+      : STARTER_TASKS.map((t) => toLightweightStarterTask(redactStarterTask(t)));
 
     return {
       gatewayReady,
@@ -821,12 +901,24 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       costHistory,
       starterSuiteName: STARTER_SUITE_NAME,
       starterKitCaseCount: STARTER_TASKS.length,
-      starterKitCases: STARTER_TASKS.map(redactStarterTask),
+      starterKitCases,
       activeModels,
       defaultJudgeModelId,
       suites,
       recentRuns,
       latestRunDetail,
+    };
+  });
+
+  // 1b. Full redacted starter tasks (fetched on demand when opening the run launcher)
+  app.get('/api/v1/evals/starter-tasks', async (req, reply) => {
+    const access = enforceEvalPermission(req, reply, 'view', 'GET /api/v1/evals/starter-tasks');
+    if (!access) return;
+
+    return {
+      starterSuiteName: STARTER_SUITE_NAME,
+      starterKitCaseCount: STARTER_TASKS.length,
+      starterKitCases: STARTER_TASKS.map(redactStarterTask),
     };
   });
 
@@ -1288,13 +1380,14 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
         ? (access.authUser.buId ?? undefined)
         : undefined;
-    const suites = await services.repo.listEvalSuites({
+    const rawSuites = await services.repo.listEvalSuites({
       includeSoc: access.canUseSocLogs,
       buId: buScope,
       sourceMode: query.sourceMode,
       limit: query.limit,
       offset: query.offset,
     });
+    const suites = query.includeFiles ? rawSuites : rawSuites.map(toLightweightEvalSuite);
 
     return {
       suites,
@@ -1696,14 +1789,24 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         runId: createdRun.runId,
       });
     }
-    const detail = await buildEvalRunDetail(services, createdRun.runId, { includeTurns: true });
+    const detail = await buildEvalRunDetail(services, createdRun.runId, {
+      includePayloads: false,
+      includeTurns: false,
+      includeCaseFiles: false,
+    });
     return reply.code(201).send(detail ?? createdRun);
   });
 
-  // 6c. Get Evaluation Run Detail (leaderboard, verdict, cases, trials, turns)
+  // 6c. Get Evaluation Run Detail (lightweight by default; pass ?includePayloads=1 for full diffs, turns, and task files)
   app.get<{ Params: { runId: string } }>('/api/v1/evals/runs/:runId', async (req, reply) => {
     const access = enforceEvalPermission(req, reply, 'view', 'GET /api/v1/evals/runs/:runId');
     if (!access) return;
+
+    const query = parseOrReply(RunDetailQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const includePayloads = query.includePayloads;
+    const includeTurns = query.includeTurns ?? includePayloads;
+    const includeCaseFiles = query.includeFiles ?? includePayloads;
 
     await settleQuietRuns(services);
     const run = await services.repo.getEvalRun(req.params.runId);
@@ -1721,7 +1824,12 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    const detail = await buildEvalRunDetail(services, run.runId, { includeTurns: true, suite });
+    const detail = await buildEvalRunDetail(services, run.runId, {
+      includePayloads,
+      includeTurns,
+      includeCaseFiles,
+      suite,
+    });
     if (!detail) {
       return reply.code(404).send({
         error: `Evaluation run '${req.params.runId}' not found`,
@@ -1730,6 +1838,62 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     }
     return detail;
   });
+
+  // 6c2. Get Single Evaluation Trial with full diff, output text, turns, and redacted task files
+  app.get<{ Params: { runId: string; trialId: string } }>(
+    '/api/v1/evals/runs/:runId/trials/:trialId',
+    async (req, reply) => {
+      const access = enforceEvalPermission(
+        req,
+        reply,
+        'view',
+        'GET /api/v1/evals/runs/:runId/trials/:trialId',
+      );
+      if (!access) return;
+
+      const query = parseOrReply(TrialDetailQuerySchema, req.query ?? {}, reply);
+      if (!query) return;
+
+      const run = await services.repo.getEvalRun(req.params.runId);
+      if (!run) {
+        return reply.code(404).send({
+          error: `Evaluation run '${req.params.runId}' not found`,
+          code: 'EVAL_RUN_NOT_FOUND',
+        });
+      }
+      const suite = await services.repo.getEvalSuite(run.suiteId, { includeHiddenTests: true });
+      if (!canViewRun(run, suite, access.authUser)) {
+        return reply.code(403).send({
+          error: 'You do not have permission to view this evaluation run.',
+          code: 'FORBIDDEN',
+        });
+      }
+
+      const trial = await services.repo.getEvalTrialById(req.params.trialId, {
+        includeTurns: query.includeTurns,
+      });
+      if (!trial || trial.runId !== run.runId) {
+        return reply.code(404).send({
+          error: `Attempt '${req.params.trialId}' not found`,
+          code: 'EVAL_TRIAL_NOT_FOUND',
+        });
+      }
+
+      const loadedCase =
+        suite?.cases?.find((c) => c.caseId === trial.caseId) ??
+        (await services.repo.getEvalCase(trial.caseId, { includeHiddenTests: true }));
+      const rawCase = loadedCase && loadedCase.suiteId === run.suiteId ? loadedCase : null;
+      const enrichedTrial = enrichEvalTrial(trial, rawCase, {
+        includePayload: true,
+        includeTurns: query.includeTurns,
+      });
+
+      return {
+        ...enrichedTrial,
+        case: rawCase ? redactEvalCase(rawCase) : null,
+      };
+    },
+  );
 
   // 6d. Start the runner again for a run that still has attempts left
   app.post<{ Params: { runId: string } }>(
@@ -1765,7 +1929,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       if (!services.evalRunnerJob.isConfigured) return reply.code(503).send(RUNNER_REQUIRED);
 
       // A new token stops the workers that hold the old one, so leave a live run alone.
-      const trials = await services.repo.listEvalTrials(run.runId);
+      const trials = await services.repo.listEvalTrials(run.runId, {
+        includePayload: false,
+        includeTurns: false,
+      });
       const activeSince = Date.now() - ACTIVE_HEARTBEAT_MS;
       const isActive =
         run.status === 'running' &&
@@ -1805,7 +1972,11 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           runId: run.runId,
         });
       }
-      return buildEvalRunDetail(services, run.runId, { includeTurns: true });
+      return buildEvalRunDetail(services, run.runId, {
+        includePayloads: false,
+        includeTurns: false,
+        includeCaseFiles: false,
+      });
     },
   );
 
@@ -1923,7 +2094,11 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
           runId: run.runId,
         });
       }
-      return buildEvalRunDetail(services, run.runId, { includeTurns: true });
+      return buildEvalRunDetail(services, run.runId, {
+        includePayloads: false,
+        includeTurns: false,
+        includeCaseFiles: false,
+      });
     },
   );
 
@@ -1986,7 +2161,11 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
 
-      const detail = await buildEvalRunDetail(services, run.runId, { includeTurns: true });
+      const detail = await buildEvalRunDetail(services, run.runId, {
+        includePayloads: false,
+        includeTurns: false,
+        includeCaseFiles: false,
+      });
       return {
         run: detail,
         hasMore: false,

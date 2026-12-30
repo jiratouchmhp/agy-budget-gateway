@@ -36,11 +36,12 @@ import {
 import {
   buildModelNameLookup,
   formatWorkflowLabel,
+  getTelemetryUnavailableState,
   periodQueryParams,
   type ProviderFilter,
 } from './costsUtils';
 import { useSeries, type SeriesFilterOptions } from './hooks';
-import { FilterPill } from './parts';
+import { FilterPill, UsageUnavailableBanner } from './parts';
 
 interface CostsDeepDiveViewProps {
   scope: SelectedScope;
@@ -311,6 +312,7 @@ export function CostsDeepDiveView({
   const efficiency = useRequest(JSON.stringify(efficiencyQuery), (signal) =>
     getFinOpsEfficiency(efficiencyQuery, { signal }),
   );
+  const efficiencyHealth = getTelemetryUnavailableState(efficiency.data);
   const anomalies = useRequest(`${scopeType}:${scopeId}`, (signal) =>
     listFinOpsAnomalies({ scopeType, scopeId, status: 'all', limit: 100 }, { signal }),
   );
@@ -464,6 +466,23 @@ export function CostsDeepDiveView({
         <h2 id="deep-dive-anomalies-heading" className="text-lead font-semibold text-secondary-ink">
           Anomalies and spend bursts
         </h2>
+        {efficiencyHealth.unavailable ? (
+          <UsageUnavailableBanner
+            title={efficiencyHealth.title}
+            detail={efficiencyHealth.detail}
+            onRetry={efficiency.reload}
+            testId="costs-deep-dive-unavailable"
+          />
+        ) : (
+        <>
+        {efficiencyHealth.partial ? (
+          <UsageUnavailableBanner
+            title={efficiencyHealth.title}
+            detail={efficiencyHealth.detail}
+            onRetry={efficiency.reload}
+            testId="costs-deep-dive-degraded"
+          />
+        ) : null}
         <Grid>
           {efficiency.data ? (
             <>
@@ -508,6 +527,8 @@ export function CostsDeepDiveView({
             </Card>
           )}
         </Grid>
+        </>
+        )}
       </section>
 
       <TraceWaterfallDrawer traceId={selectedTraceId} onClose={closeTrace} />

@@ -78,7 +78,21 @@ export interface EffectiveDowngradeResolution {
 export interface EffectiveFailoverResolution {
   chain: string[];
   isCustom: boolean;
+  isBuiltIn?: boolean;
 }
+
+/** Antigravity sends requests in Google GenAI format for every model, including partner models. */
+export const ANTIGRAVITY_REQUEST_PROTOCOL: ModelWireProtocol = 'genai';
+
+/** Copy shown when a routing target cannot be used for Antigravity calls. */
+export const NOT_USED_FOR_ANTIGRAVITY_LABEL = 'Not used for Antigravity calls';
+
+/** Built-in gateway failover chains from `gateway/config.yaml` when neither custom nor global backups are set. */
+export const BUILTIN_FALLBACK_CHAINS: Readonly<Record<string, readonly string[]>> = {
+  'gemini-4-argon': ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'],
+  'gemini-4-carbon': ['gemini-4-neon', 'gemini-4-hydrogen'],
+  'gemini-4-neon': ['gemini-4-hydrogen'],
+};
 
 const TIER_RANK_CHEAPEST: Record<ModelTier, number> = {
   flash_lite: 0,
@@ -103,20 +117,34 @@ function inferWireProtocol(provider: ModelProvider): ModelWireProtocol {
 }
 
 /**
- * Matches gateway `_is_wire_protocol_compatible`:
+ * Matches gateway `_is_wire_protocol_compatible(req_proto, target_proto)`:
  * - Native Google (`genai`) requires a `genai` target
  * - Native Anthropic (`anthropic`) requires an `anthropic` target
  * - OpenAI-compatible (`openai`) translates across providers via LiteLLM
+ *
+ * Note: the Gateway checks the format of the incoming request, not the requested model's own format.
  */
 export function isWireProtocolCompatible(
-  sourceProto: ModelWireProtocol | null | undefined,
+  requestProto: ModelWireProtocol | null | undefined,
   targetProto: ModelWireProtocol | null | undefined,
 ): boolean {
-  if (!sourceProto || !targetProto || sourceProto === targetProto) return true;
-  if (sourceProto === 'openai') return true;
-  if (sourceProto === 'genai') return targetProto === 'genai';
-  if (sourceProto === 'anthropic') return targetProto === 'anthropic';
-  return sourceProto === targetProto;
+  if (!requestProto || !targetProto || requestProto === targetProto) return true;
+  if (requestProto === 'openai') return true;
+  if (requestProto === 'genai') return targetProto === 'genai';
+  if (requestProto === 'anthropic') return targetProto === 'anthropic';
+  return requestProto === targetProto;
+}
+
+/**
+ * True when the Gateway will use `target` as a backup or downgrade for an Antigravity call.
+ * Antigravity sends every request (including Claude, GPT, and Grok) in Google `genai` format,
+ * so only `genai` (Gemini) targets pass `_is_wire_protocol_compatible('genai', target_proto)`.
+ */
+export function isUsableForAntigravity(
+  target: Pick<RoutingModelInfo, 'wireProtocol'> | null | undefined,
+): boolean {
+  if (!target) return false;
+  return isWireProtocolCompatible(ANTIGRAVITY_REQUEST_PROTOCOL, target.wireProtocol);
 }
 
 export function normalizeRoutingModels(
@@ -196,26 +224,36 @@ export function createRoutingDraft(
   };
 }
 
-/** Picks the lowest-cost active Flash or Flash-Lite model (falling back to cheapest active model). */
+/**
+ * Picks the lowest-cost active Flash or Flash-Lite model usable for Antigravity calls (Gemini first),
+ * falling back to the cheapest active Gemini model, then cheapest active model if none are Gemini.
+ */
 export function pickCheapestFlashModelId(models: readonly RoutingModelInfo[]): string | null {
   const eligible = models.filter((m) => m.selectable);
   if (eligible.length === 0) return null;
+  const gemini = eligible.filter(isUsableForAntigravity);
+  const candidates = gemini.length > 0 ? gemini : eligible;
   const compare = (a: RoutingModelInfo, b: RoutingModelInfo) =>
     a.outputUsdPer1m - b.outputUsdPer1m ||
     a.inputUsdPer1m - b.inputUsdPer1m ||
     TIER_RANK_CHEAPEST[a.tier] - TIER_RANK_CHEAPEST[b.tier] ||
     compareModelsNewestFirst(a, b);
-  const flashModels = eligible.filter((m) => m.tier === 'flash_lite' || m.tier === 'flash');
-  const pool = flashModels.length > 0 ? flashModels : eligible;
+  const flashModels = candidates.filter((m) => m.tier === 'flash_lite' || m.tier === 'flash');
+  const pool = flashModels.length > 0 ? flashModels : candidates;
   return [...pool].sort(compare)[0]?.modelId ?? null;
 }
 
-/** Populates up to 3 active routable models ordered balanced (Pro) -> economy (Flash -> Flash-Lite). */
+/**
+ * Populates up to 3 active routable models preferring Antigravity-usable Gemini models first,
+ * ordered cleanly by tier and cost: balanced (Pro) -> economy (Flash -> Flash-Lite) -> Frontier.
+ */
 export function buildRecommendedFailoverChain(models: readonly RoutingModelInfo[]): string[] {
   const eligible = models.filter((m) => m.selectable);
   if (eligible.length === 0) return [];
+  const gemini = eligible.filter(isUsableForAntigravity);
+  const pool = gemini.length > 0 ? gemini : eligible;
 
-  const sorted = [...eligible].sort(
+  const sorted = [...pool].sort(
     (a, b) =>
       TIER_RANK_RECOMMENDED_FAILOVER[a.tier] - TIER_RANK_RECOMMENDED_FAILOVER[b.tier] ||
       a.outputUsdPer1m - b.outputUsdPer1m ||
@@ -271,12 +309,13 @@ export function computeCostSavingsPct(
 export function compatibleTargetModels(
   source: RoutingModelInfo,
   allModels: readonly RoutingModelInfo[],
+  requestProtocol: ModelWireProtocol = ANTIGRAVITY_REQUEST_PROTOCOL,
 ): RoutingModelInfo[] {
   return allModels.filter(
     (m) =>
       m.selectable &&
       m.modelId !== source.modelId &&
-      isWireProtocolCompatible(source.wireProtocol, m.wireProtocol),
+      isWireProtocolCompatible(requestProtocol, m.wireProtocol),
   );
 }
 
@@ -308,7 +347,7 @@ export function resolveEffectiveDowngradeForRow(
   if (savingsPct === null) {
     return { targetId: null, source: 'economy_floor', savingsPct: null };
   }
-  if (!isWireProtocolCompatible(model.wireProtocol, target.wireProtocol)) {
+  if (!isUsableForAntigravity(target)) {
     return { targetId: null, source: 'protocol_mismatch', savingsPct: null };
   }
   return { targetId: candidateId, source: override ? 'custom' : 'global', savingsPct };
@@ -317,6 +356,7 @@ export function resolveEffectiveDowngradeForRow(
 export function resolveEffectiveFailoverForRow(
   model: RoutingModelInfo,
   draft: RoutingDraft,
+  modelById?: ReadonlyMap<string, RoutingModelInfo>,
 ): EffectiveFailoverResolution {
   const custom = (draft.overrides[model.modelId]?.fallbackModelIds ?? []).filter(
     (id) => id !== model.modelId,
@@ -324,10 +364,19 @@ export function resolveEffectiveFailoverForRow(
   if (custom.length > 0) {
     return { chain: custom, isCustom: true };
   }
-  return {
-    chain: draft.defaultFallbackModelIds.filter((id) => id !== model.modelId),
-    isCustom: false,
-  };
+  if (draft.defaultFallbackModelIds.length > 0) {
+    return {
+      chain: draft.defaultFallbackModelIds.filter((id) => id !== model.modelId),
+      isCustom: false,
+    };
+  }
+  const builtIn = (BUILTIN_FALLBACK_CHAINS[model.modelId] ?? []).filter(
+    (id) => id !== model.modelId && (!modelById || Boolean(modelById.get(id)?.selectable)),
+  );
+  if (builtIn.length > 0) {
+    return { chain: builtIn, isCustom: false, isBuiltIn: true };
+  }
+  return { chain: [], isCustom: false };
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
@@ -717,8 +766,24 @@ export function ModelRoutingView({
     return <LoadError what="Routing & fallbacks" detail={error} onRetry={() => void load()} />;
   }
 
-  const availableGlobalFailoverChoices = routableModels.filter(
+  const orderedGlobalChoices = [...routableModels].sort(
+    (a, b) => Number(isUsableForAntigravity(b)) - Number(isUsableForAntigravity(a)),
+  );
+  const availableGlobalFailoverChoices = orderedGlobalChoices.filter(
     (m) => !draft.defaultFallbackModelIds.includes(m.modelId),
+  );
+  const globalDowngradeUnusable = Boolean(
+    draft.autoDowngradeEnabled &&
+      selectedGlobalDowngrade &&
+      !isUsableForAntigravity(selectedGlobalDowngrade),
+  );
+  const globalFailoverHasUsable = draft.defaultFallbackModelIds.some((id) =>
+    isUsableForAntigravity(modelById.get(id)),
+  );
+  const hasAnyBuiltInFallback = routableModels.some((m) =>
+    (BUILTIN_FALLBACK_CHAINS[m.modelId] ?? []).some(
+      (id) => id !== m.modelId && Boolean(modelById.get(id)?.selectable),
+    ),
   );
 
   return (
@@ -855,7 +920,15 @@ export function ModelRoutingView({
               </span>
               <ArrowRight className="size-3 shrink-0 text-muted" aria-hidden="true" />
               {draft.autoDowngradeEnabled ? (
-                <span className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-subtle px-2 py-1 text-caption font-semibold whitespace-nowrap text-plot">
+                <span
+                  title={globalDowngradeUnusable ? NOT_USED_FOR_ANTIGRAVITY_LABEL : undefined}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-caption font-semibold whitespace-nowrap',
+                    globalDowngradeUnusable
+                      ? 'border-dashed border-line bg-well text-muted'
+                      : 'border-accent-border bg-accent-subtle text-plot',
+                  )}
+                >
                   {selectedGlobalDowngrade ? (
                     <ModelVendorIcon
                       provider={selectedGlobalDowngrade.provider}
@@ -899,9 +972,10 @@ export function ModelRoutingView({
                         draft.defaultDowngradeModelId}
                     </option>
                   ) : null}
-                  {routableModels.map((m) => (
+                  {orderedGlobalChoices.map((m) => (
                     <option key={m.modelId} value={m.modelId}>
                       {m.displayName} · {formatTierLabel(m.tier)} · {modelPriceSummary(m)}
+                      {isUsableForAntigravity(m) ? '' : ` · ${NOT_USED_FOR_ANTIGRAVITY_LABEL}`}
                     </option>
                   ))}
                 </select>
@@ -918,6 +992,11 @@ export function ModelRoutingView({
                   </button>
                 ) : null}
               </div>
+              {globalDowngradeUnusable ? (
+                <p data-testid="routing-global-downgrade-warning" className="text-caption text-warn">
+                  {NOT_USED_FOR_ANTIGRAVITY_LABEL}. Choose a Gemini target for Antigravity.
+                </p>
+              ) : null}
               <p className="text-caption text-muted">
                 Applies to every active model unless customized below. Economy models stay as-is.
               </p>
@@ -960,17 +1039,29 @@ export function ModelRoutingView({
               {draft.defaultFallbackModelIds.length > 0 ? (
                 draft.defaultFallbackModelIds.map((id, index) => {
                   const item = modelById.get(id);
+                  const usable = isUsableForAntigravity(item);
                   return (
                     <Fragment key={id}>
                       <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
-                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-card px-2 py-0.5 text-small font-medium text-ink">
+                      <span
+                        data-antigravity-usable={usable ? 'true' : 'false'}
+                        title={usable ? undefined : NOT_USED_FOR_ANTIGRAVITY_LABEL}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-small font-medium',
+                          usable
+                            ? 'border-line bg-card text-ink'
+                            : 'border-dashed border-line bg-well text-muted opacity-65',
+                        )}
+                      >
                         <span className="font-mono-tabular text-caption text-muted">{index + 1}.</span>
                         <ModelVendorIcon
                           provider={item?.provider ?? 'custom_openai'}
                           modelId={id}
                           size={13}
                         />
-                        <span>{item?.displayName ?? id}</span>
+                        <span className={cn(!usable && 'line-through decoration-muted/60')}>
+                          {item?.displayName ?? id}
+                        </span>
                       </span>
                     </Fragment>
                   );
@@ -978,7 +1069,9 @@ export function ModelRoutingView({
               ) : (
                 <>
                   <ArrowRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
-                  <span className="text-small text-muted">No global backup models set</span>
+                  <span className="text-small text-muted">
+                    {hasAnyBuiltInFallback ? 'Using built-in Gemini backups' : 'No global backup models set'}
+                  </span>
                 </>
               )}
             </div>
@@ -992,18 +1085,32 @@ export function ModelRoutingView({
                 {draft.defaultFallbackModelIds.map((id, i) => {
                   const m = modelById.get(id);
                   const label = m?.displayName ?? id;
+                  const usable = isUsableForAntigravity(m);
                   return (
                     <li
                       key={id}
                       data-testid={`global-failover-item-${id}`}
-                      className="flex items-center gap-2.5 px-3 py-2 text-small"
+                      data-antigravity-usable={usable ? 'true' : 'false'}
+                      className={cn(
+                        'flex items-center gap-2.5 px-3 py-2 text-small',
+                        !usable && 'bg-paper/60 text-muted',
+                      )}
                     >
                       <span className="w-4 font-mono-tabular text-caption font-semibold text-muted">
                         {i + 1}
                       </span>
                       <VendorMark provider={m?.provider ?? 'custom_openai'} size={24} />
-                      <span className="min-w-0 flex-1 truncate font-medium text-ink">{label}</span>
-                      {m ? (
+                      <span
+                        className={cn(
+                          'min-w-0 flex-1 truncate font-medium',
+                          usable ? 'text-ink' : 'text-muted',
+                        )}
+                      >
+                        {label}
+                      </span>
+                      {!usable ? (
+                        <Chip tone="plain">{NOT_USED_FOR_ANTIGRAVITY_LABEL}</Chip>
+                      ) : m ? (
                         <span className="hidden font-mono-tabular text-caption text-muted sm:inline">
                           {formatTierLabel(m.tier)} · {modelPriceSummary(m)}
                         </span>
@@ -1074,12 +1181,18 @@ export function ModelRoutingView({
                   {availableGlobalFailoverChoices.map((m) => (
                     <option key={m.modelId} value={m.modelId}>
                       {m.displayName} · {formatTierLabel(m.tier)} · {modelPriceSummary(m)}
+                      {isUsableForAntigravity(m) ? '' : ` · ${NOT_USED_FOR_ANTIGRAVITY_LABEL}`}
                     </option>
                   ))}
                 </select>
               ) : null}
+              {draft.defaultFallbackModelIds.length > 0 && !globalFailoverHasUsable ? (
+                <p data-testid="routing-global-failover-warning" className="text-caption text-warn">
+                  No usable backup for Antigravity calls. Add a Gemini model.
+                </p>
+              ) : null}
               <p className="text-caption text-muted">
-                Tried automatically in order when any model hits a rate limit or upstream error.
+                Tried automatically in order when any model hits a rate limit or upstream error. Antigravity calls only use Gemini backups.
               </p>
             </div>
           </div>
@@ -1138,7 +1251,11 @@ export function ModelRoutingView({
                   fallbackModelIds: [],
                 };
                 const effectiveDg = resolveEffectiveDowngradeForRow(m, draft, modelById);
-                const effectiveFb = resolveEffectiveFailoverForRow(m, draft);
+                const effectiveFb = resolveEffectiveFailoverForRow(m, draft, modelById);
+                const usableFailoverCount = effectiveFb.chain.filter((id) =>
+                  isUsableForAntigravity(modelById.get(id)),
+                ).length;
+                const hasUnusableFailover = effectiveFb.chain.length > usableFailoverCount;
                 const compatible = compatibleTargetModels(m, routableModels);
                 const currentCustomDg =
                   ov.downgradeTargetModelId && ov.downgradeTargetModelId !== NO_DOWNGRADE_SENTINEL
@@ -1205,6 +1322,9 @@ export function ModelRoutingView({
                               {missingCustomDg ? (
                                 <option value={missingCustomDg}>
                                   {modelById.get(missingCustomDg)?.displayName ?? missingCustomDg}
+                                  {isUsableForAntigravity(modelById.get(missingCustomDg))
+                                    ? ''
+                                    : ` · ${NOT_USED_FOR_ANTIGRAVITY_LABEL}`}
                                 </option>
                               ) : null}
                               {compatible.map((candidate) => {
@@ -1249,16 +1369,19 @@ export function ModelRoutingView({
                             ) : effectiveDg.source === 'off' ? (
                               <span className="text-caption text-muted">Auto-downgrade is off</span>
                             ) : effectiveDg.source === 'protocol_mismatch' ? (
-                              <span className="text-caption text-warn">
-                                Incompatible format — choose a matching target
+                              <span
+                                data-testid={`row-downgrade-warning-${m.modelId}`}
+                                className="text-caption text-warn"
+                              >
+                                {NOT_USED_FOR_ANTIGRAVITY_LABEL}. Choose a Gemini target.
                               </span>
                             ) : m.tier === 'flash' || m.tier === 'flash_lite' ? (
                               <span className="text-caption text-muted">
-                                Economy model — stays as-is
+                                Economy model, stays as-is
                               </span>
                             ) : (
                               <span className="text-caption text-muted">
-                                Already lower cost — stays as-is
+                                Already lower cost, stays as-is
                               </span>
                             )}
                           </div>
@@ -1267,37 +1390,71 @@ export function ModelRoutingView({
 
                       {/* Column 3: Error failover (429 / 5xx) */}
                       <td className="align-top">
-                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                          <span data-testid={`row-failover-source-${m.modelId}`}>
-                            <Chip tone={effectiveFb.isCustom ? 'blue' : 'plain'}>
-                              {effectiveFb.isCustom ? 'Custom' : 'Global'}
-                            </Chip>
-                          </span>
-                          {effectiveFb.chain.length > 0 ? (
-                            effectiveFb.chain.map((targetId, idx) => {
-                              const target = modelById.get(targetId);
-                              return (
-                                <Fragment key={targetId}>
-                                  {idx > 0 ? (
-                                    <ArrowRight
-                                      className="size-3 shrink-0 text-muted"
-                                      aria-hidden="true"
-                                    />
-                                  ) : null}
-                                  <span className="inline-flex items-center gap-1 rounded-md border border-line bg-paper px-2 py-0.5 text-caption font-medium whitespace-nowrap text-ink">
-                                    <ModelVendorIcon
-                                      provider={target?.provider ?? 'custom_openai'}
-                                      modelId={targetId}
-                                      size={12}
-                                    />
-                                    <span>{target?.displayName ?? targetId}</span>
-                                  </span>
-                                </Fragment>
-                              );
-                            })
-                          ) : (
-                            <span className="text-caption text-muted">No backups</span>
-                          )}
+                        <div className="space-y-1">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span data-testid={`row-failover-source-${m.modelId}`}>
+                              <Chip tone={effectiveFb.isCustom ? 'blue' : 'plain'}>
+                                {effectiveFb.isCustom
+                                  ? 'Custom'
+                                  : effectiveFb.isBuiltIn
+                                    ? 'Built-in'
+                                    : 'Global'}
+                              </Chip>
+                            </span>
+                            {effectiveFb.chain.length > 0 ? (
+                              effectiveFb.chain.map((targetId, idx) => {
+                                const target = modelById.get(targetId);
+                                const usable = isUsableForAntigravity(target);
+                                const name = target?.displayName ?? targetId;
+                                return (
+                                  <Fragment key={targetId}>
+                                    {idx > 0 ? (
+                                      <ArrowRight
+                                        className="size-3 shrink-0 text-muted"
+                                        aria-hidden="true"
+                                      />
+                                    ) : null}
+                                    <span
+                                      data-antigravity-usable={usable ? 'true' : 'false'}
+                                      title={usable ? undefined : NOT_USED_FOR_ANTIGRAVITY_LABEL}
+                                      aria-label={
+                                        usable ? name : `${name}, ${NOT_USED_FOR_ANTIGRAVITY_LABEL}`
+                                      }
+                                      className={cn(
+                                        'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-caption font-medium whitespace-nowrap',
+                                        usable
+                                          ? 'border-line bg-paper text-ink'
+                                          : 'border-dashed border-line bg-well text-muted opacity-60',
+                                      )}
+                                    >
+                                      <ModelVendorIcon
+                                        provider={target?.provider ?? 'custom_openai'}
+                                        modelId={targetId}
+                                        size={12}
+                                      />
+                                      <span className={cn(!usable && 'line-through decoration-muted/60')}>
+                                        {name}
+                                      </span>
+                                    </span>
+                                  </Fragment>
+                                );
+                              })
+                            ) : (
+                              <span className="text-caption text-muted">No usable backup</span>
+                            )}
+                          </div>
+                          {effectiveFb.chain.length > 0 && usableFailoverCount === 0 ? (
+                            <p
+                              data-testid={`row-failover-none-${m.modelId}`}
+                              className="text-caption text-warn"
+                            >
+                              No usable backup. {NOT_USED_FOR_ANTIGRAVITY_LABEL}.
+                            </p>
+                          ) : hasUnusableFailover ? (
+                            <p className="text-caption text-muted">
+                              {NOT_USED_FOR_ANTIGRAVITY_LABEL} (greyed-out models).
+                            </p>
+                          ) : null}
                         </div>
                       </td>
 
@@ -1390,10 +1547,14 @@ export function ModelRoutingView({
                                 {ov.fallbackModelIds.map((targetId, idx) => {
                                   const target = modelById.get(targetId);
                                   const label = target?.displayName ?? targetId;
+                                  const usable = isUsableForAntigravity(target);
                                   return (
                                     <li
                                       key={targetId}
-                                      className="flex items-center gap-2 px-3 py-1.5 text-small"
+                                      className={cn(
+                                        'flex items-center gap-2 px-3 py-1.5 text-small',
+                                        !usable && 'text-muted',
+                                      )}
                                     >
                                       <span className="w-4 font-mono-tabular text-caption text-muted">
                                         {idx + 1}
@@ -1402,9 +1563,17 @@ export function ModelRoutingView({
                                         provider={target?.provider ?? 'custom_openai'}
                                         size={22}
                                       />
-                                      <span className="min-w-0 flex-1 truncate font-medium text-ink">
+                                      <span
+                                        className={cn(
+                                          'min-w-0 flex-1 truncate font-medium',
+                                          usable ? 'text-ink' : 'text-muted',
+                                        )}
+                                      >
                                         {label}
                                       </span>
+                                      {!usable ? (
+                                        <Chip tone="plain">{NOT_USED_FOR_ANTIGRAVITY_LABEL}</Chip>
+                                      ) : null}
                                       <button
                                         type="button"
                                         aria-label={`Move ${label} up`}
@@ -1443,8 +1612,9 @@ export function ModelRoutingView({
                               </ol>
                             ) : (
                               <p className="text-caption text-muted">
-                                Currently inheriting the global chain. Add a backup model below to
-                                override for {m.displayName}.
+                                {effectiveFb.isBuiltIn
+                                  ? `Currently using the built-in Gemini backups. Add a backup model below to override for ${m.displayName}.`
+                                  : `Currently inheriting the global chain. Add a backup model below to override for ${m.displayName}.`}
                               </p>
                             )}
 

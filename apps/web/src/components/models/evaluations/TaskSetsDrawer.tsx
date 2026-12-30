@@ -16,6 +16,7 @@ export function TaskSetsDrawer({
   open,
   suites,
   canRun,
+  loadingSuiteId = null,
   onClose,
   onRun,
   onDelete,
@@ -23,6 +24,8 @@ export function TaskSetsDrawer({
   open: boolean;
   suites: readonly EvalSuite[];
   canRun: boolean;
+  /** Suite currently fetching its full task files before opening the launcher. */
+  loadingSuiteId?: string | null;
   onClose: () => void;
   /** Null starts with the starter tasks. */
   onRun: (suite: EvalSuite | null) => void;
@@ -38,9 +41,15 @@ export function TaskSetsDrawer({
       testId="eval-suites-drawer"
       footer={
         canRun ? (
-          <button type="button" onClick={() => onRun(null)} className="ledger-btn-primary">
+          <button
+            type="button"
+            disabled={loadingSuiteId !== null}
+            aria-busy={loadingSuiteId === '__starter__'}
+            onClick={() => onRun(null)}
+            className="ledger-btn-primary"
+          >
             <Plus className="size-3.5" aria-hidden="true" />
-            New evaluation
+            {loadingSuiteId === '__starter__' ? 'Loading…' : 'New evaluation'}
           </button>
         ) : null
       }
@@ -61,13 +70,20 @@ export function TaskSetsDrawer({
                   <Chip tone={suite.containsSocPrompt ? 'warn' : 'plain'}>{SOURCE[suite.sourceMode]}</Chip>
                 </p>
                 <p className="mt-1 text-caption text-muted">
-                  {pluralize(suite.cases?.length ?? suite.caseCount ?? 0, 'task')} · Saved {formatShortDate(suite.updatedAt)}
+                  {pluralize(suite.cases?.length || suite.caseCount || 0, 'task')} · Saved {formatShortDate(suite.updatedAt)}
                 </p>
               </div>
               {canRun ? (
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <button type="button" onClick={() => onRun(suite)} className="ledger-btn-secondary ledger-btn-sm">
-                    Run
+                  <button
+                    type="button"
+                    data-testid={`btn-run-suite-${suite.suiteId}`}
+                    disabled={loadingSuiteId !== null}
+                    aria-busy={loadingSuiteId === suite.suiteId}
+                    onClick={() => onRun(suite)}
+                    className="ledger-btn-secondary ledger-btn-sm"
+                  >
+                    {loadingSuiteId === suite.suiteId ? 'Loading…' : 'Run'}
                   </button>
                   <button
                     type="button"

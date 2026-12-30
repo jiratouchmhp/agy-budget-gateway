@@ -8,6 +8,7 @@ import {
   type HierarchyTreeResponse,
   type ModelCatalogEntry,
   type ModelProvider,
+  type TelemetrySourceHealth,
   type TelemetrySourceId,
   type ToolCategory,
   type ToolExecutionStatus,
@@ -461,6 +462,247 @@ export function resolveModelDisplayName(
     .replace(/^vertex_ai\//i, '')
     .replace(/[-_]+/g, ' ')
     .replace(/\b([a-z])/g, (m) => m.toUpperCase());
+}
+
+export const DEFAULT_USAGE_UNAVAILABLE_MESSAGE =
+  'Usage numbers could not be loaded right now.';
+
+export const DEFAULT_USAGE_UNAVAILABLE_DETAIL =
+  'Totals are hidden while usage data is unavailable. Please try again in a moment.';
+
+export const PARTIAL_USAGE_UNAVAILABLE_DETAIL =
+  'Some breakdown details are temporarily unavailable and may be incomplete.';
+
+export interface TelemetryHealthLike {
+  dataUnavailable?: boolean | null;
+  degraded?: boolean | null;
+  dataUnavailableReason?: string | null;
+  activeSource?: string | null;
+  sourceHealth?: readonly TelemetrySourceHealth[] | string | null;
+}
+
+export interface TelemetryUnavailableState {
+  unavailable: boolean;
+  partial: boolean;
+  title: string;
+  detail: string;
+}
+
+function resolveUnavailableDetail(reason: string | null | undefined, partial: boolean): string {
+  if (partial) return PARTIAL_USAGE_UNAVAILABLE_DETAIL;
+  const trimmed = typeof reason === 'string' ? reason.trim() : '';
+  if (
+    trimmed &&
+    trimmed !== DEFAULT_USAGE_UNAVAILABLE_MESSAGE &&
+    trimmed !== `${DEFAULT_USAGE_UNAVAILABLE_MESSAGE} Please try again.`
+  ) {
+    return trimmed;
+  }
+  return DEFAULT_USAGE_UNAVAILABLE_DETAIL;
+}
+
+/**
+ * Classifies analytics responses into healthy, partially degraded, or unavailable so the UI
+ * never displays misleading zero totals when the primary usage store fails.
+ */
+export function getTelemetryUnavailableState(
+  payload: TelemetryHealthLike | null | undefined,
+): TelemetryUnavailableState {
+  if (!payload) {
+    return { unavailable: false, partial: false, title: '', detail: '' };
+  }
+  if (payload.dataUnavailable === true) {
+    return {
+      unavailable: true,
+      partial: false,
+      title: DEFAULT_USAGE_UNAVAILABLE_MESSAGE,
+      detail: resolveUnavailableDetail(payload.dataUnavailableReason, false),
+    };
+  }
+  if (payload.degraded === true) {
+    const partial = payload.dataUnavailable === false;
+    return {
+      unavailable: !partial,
+      partial,
+      title: DEFAULT_USAGE_UNAVAILABLE_MESSAGE,
+      detail: resolveUnavailableDetail(payload.dataUnavailableReason, partial),
+    };
+  }
+  if (payload.dataUnavailable === undefined && payload.degraded === undefined) {
+    if (payload.sourceHealth === 'degraded') {
+      return {
+        unavailable: true,
+        partial: false,
+        title: DEFAULT_USAGE_UNAVAILABLE_MESSAGE,
+        detail: resolveUnavailableDetail(payload.dataUnavailableReason, false),
+      };
+    }
+    if (Array.isArray(payload.sourceHealth)) {
+      const active = payload.activeSource;
+      const primaryDegraded =
+        active === 'litellm'
+          ? payload.sourceHealth.some((s) => s.source === 'litellm' && s.status === 'degraded')
+          : active === 'antigravity_direct'
+            ? payload.sourceHealth.some(
+                (s) => s.source === 'antigravity_direct' && s.status === 'degraded',
+              )
+            : payload.sourceHealth.some(
+                (s) =>
+                  (s.source === 'custom_logs' || s.source === 'antigravity_direct') &&
+                  s.status === 'degraded',
+              );
+      if (primaryDegraded) {
+        return {
+          unavailable: true,
+          partial: false,
+          title: DEFAULT_USAGE_UNAVAILABLE_MESSAGE,
+          detail: resolveUnavailableDetail(payload.dataUnavailableReason, false),
+        };
+      }
+    }
+  }
+  return { unavailable: false, partial: false, title: '', detail: '' };
+}
+
+function sanitizeDownloadFilename(raw: string, fallback: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[\r\n\0/\\]/g, '')
+    .replace(/^"+|"+$/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
+export function parseContentDispositionFilename(
+  header: string | null | undefined,
+  fallback: string,
+): string {
+  if (!header) return fallback;
+  const starMatch = header.match(/filename\*\s*=\s*(?:UTF-8'')?([^;\n]+)/i);
+  if (starMatch?.[1]) {
+    try {
+      return sanitizeDownloadFilename(decodeURIComponent(starMatch[1].trim()), fallback);
+    } catch {
+      return sanitizeDownloadFilename(starMatch[1], fallback);
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\n]+)/i);
+  const candidate = plainMatch?.[1] ?? plainMatch?.[2];
+  return candidate ? sanitizeDownloadFilename(candidate, fallback) : fallback;
+}
+
+function extractErrorMessageFromBody(text: string, status: number): string {
+  if (text.trim()) {
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+      if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+    } catch {
+      // Fall through to status-based plain message below.
+    }
+  }
+  if (status === 503) {
+    return `${DEFAULT_USAGE_UNAVAILABLE_MESSAGE} Please try again.`;
+  }
+  return 'The export could not be downloaded. Please try again.';
+}
+
+/**
+ * Fetches an export endpoint with credentials, surfacing HTTP 503 and JSON error payloads
+ * inline instead of silently saving an error body or empty file.
+ */
+export async function downloadExportFile(
+  url: string,
+  fallbackFilename: string,
+  options?: { openInNewTab?: boolean },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  // Open the blank tab synchronously while user activation is active so slow exports
+  // are not silently blocked by popup blockers after awaiting fetch().
+  let pendingWin: Window | null = null;
+  if (
+    options?.openInNewTab &&
+    typeof window !== 'undefined' &&
+    typeof window.open === 'function'
+  ) {
+    pendingWin = window.open('', '_blank');
+    if (pendingWin) {
+      try {
+        pendingWin.opener = null;
+      } catch {
+        // Ignore cross-origin/readonly opener restrictions.
+      }
+    } else {
+      return {
+        ok: false,
+        error: 'Your browser blocked the new tab. Allow pop-ups for this site and try again.',
+      };
+    }
+  }
+  const closePending = () => {
+    if (pendingWin && !pendingWin.closed) {
+      try {
+        pendingWin.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  };
+
+  let res: Response;
+  try {
+    res = await fetch(url, { credentials: 'include' });
+  } catch {
+    closePending();
+    return {
+      ok: false,
+      error: 'The export could not be downloaded right now. Please try again.',
+    };
+  }
+
+  if (!res.ok) {
+    closePending();
+    const text = await res.text().catch(() => '');
+    return { ok: false, error: extractErrorMessageFromBody(text, res.status) };
+  }
+
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+  if (!options?.openInNewTab && contentType.includes('application/json')) {
+    closePending();
+    const text = await res.text().catch(() => '');
+    return { ok: false, error: extractErrorMessageFromBody(text, res.status) };
+  }
+
+  const blob = await res.blob();
+  if (blob.size === 0) {
+    closePending();
+    return { ok: false, error: 'The export returned no data. Please try again.' };
+  }
+
+  const filename = parseContentDispositionFilename(
+    res.headers.get('content-disposition'),
+    fallbackFilename,
+  );
+  const blobUrl = URL.createObjectURL(blob);
+  if (pendingWin && !pendingWin.closed) {
+    pendingWin.location.href = blobUrl;
+  } else {
+    const anchor = document.createElement('a');
+    anchor.href = blobUrl;
+    anchor.rel = 'noopener noreferrer';
+    if (options?.openInNewTab) {
+      anchor.target = '_blank';
+    } else {
+      anchor.download = filename;
+    }
+    anchor.style.display = 'none';
+    document.body?.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+  }
+  return { ok: true };
 }
 
 /** Extracts query parameters for `getSeries` and `/api/v1/analytics/deep-dive/*` from a `SelectedPeriod`. */

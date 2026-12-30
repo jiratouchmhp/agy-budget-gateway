@@ -1,12 +1,82 @@
 import type { ReactNode } from 'react';
-import { Ban, Check, CircleSlash, Clock, Search, ShieldAlert, Shuffle, TriangleAlert, X, type LucideIcon } from 'lucide-react';
+import { Ban, Check, CircleSlash, Clock, RotateCw, Search, ShieldAlert, Shuffle, TriangleAlert, X, type LucideIcon } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { formatMoney } from '../viz';
 import { CapMeter } from '../ui/Bars';
-import { Chip } from '../ui/Chip';
+import { Chip, IconTile } from '../ui/Chip';
 import type { Tone } from '../ui/tones';
 import type { Limits } from './periods';
-import { formatShare } from './costsUtils';
+import {
+  DEFAULT_USAGE_UNAVAILABLE_DETAIL,
+  DEFAULT_USAGE_UNAVAILABLE_MESSAGE,
+  formatShare,
+} from './costsUtils';
+
+/** Shown instead of misleading zero totals when the primary usage store fails or is degraded. */
+export function UsageUnavailableBanner({
+  title = DEFAULT_USAGE_UNAVAILABLE_MESSAGE,
+  detail = DEFAULT_USAGE_UNAVAILABLE_DETAIL,
+  onRetry,
+  testId = 'usage-data-unavailable',
+  className,
+}: {
+  title?: string;
+  detail?: string | null;
+  onRetry?: () => void;
+  testId?: string;
+  className?: string;
+}) {
+  return (
+    <div
+      role="alert"
+      data-testid={testId}
+      className={cn(
+        'flex flex-wrap items-center gap-3 rounded-xl border border-status-alert-border bg-warn-soft/50 px-4 py-3.5',
+        className,
+      )}
+    >
+      <IconTile icon={TriangleAlert} tone="warn" />
+      <div className="min-w-0 flex-1 basis-48">
+        <p className="text-body font-semibold text-ink">{title}</p>
+        {detail ? <p className="mt-0.5 text-small text-mid">{detail}</p> : null}
+      </div>
+      {onRetry ? (
+        <button type="button" onClick={onRetry} className="ledger-btn-secondary">
+          <RotateCw className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+          Try again
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Inline error shown when a CSV, FOCUS, or report download returns an error status. */
+export function ExportErrorBanner({
+  message,
+  onDismiss,
+  testId = 'export-error-banner',
+}: {
+  message: string;
+  onDismiss: () => void;
+  testId?: string;
+}) {
+  return (
+    <div
+      role="alert"
+      data-testid={testId}
+      className="flex flex-wrap items-center gap-3 rounded-xl border border-status-blocked-border bg-bad-soft/40 px-4 py-3"
+    >
+      <IconTile icon={TriangleAlert} tone="bad" size="sm" />
+      <div className="min-w-0 flex-1 basis-48">
+        <p className="text-small font-semibold text-ink">Export could not be downloaded.</p>
+        <p className="mt-0.5 text-small text-mid">{message}</p>
+      </div>
+      <button type="button" onClick={onDismiss} className="ledger-btn-secondary ledger-btn-sm">
+        Dismiss
+      </button>
+    </div>
+  );
+}
 
 export function SearchBox({
   label,

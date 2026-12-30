@@ -780,7 +780,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         utilizationPct,
         dailyUtilizationPct,
         status: monthlyStatus,
-        requestCount: 0,
+        requestCount: personalReqsMtd,
         downgradedCount: 0,
         blockedCount: 0,
       };
@@ -1057,6 +1057,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             : opsSettings.allowPhase1StaticKeys,
         mtlsEnabled: services.config.mtlsEnabled,
         effectiveAllowedModels,
+        personalReqsMtd,
         coaching,
         recentRequests,
         keys,

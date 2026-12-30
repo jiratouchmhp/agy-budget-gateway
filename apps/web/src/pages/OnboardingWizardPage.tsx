@@ -12,7 +12,7 @@ import { STEPS, isStandaloneProvider, type WizardStep } from '../components/setu
 import { useBudgetStep } from '../components/setup/useBudgetStep';
 import { usePeopleStep } from '../components/setup/usePeopleStep';
 import { useRolesStep } from '../components/setup/useRolesStep';
-import { useSignInStep } from '../components/setup/useSignInStep';
+import { useSignInStep, type SignInForm } from '../components/setup/useSignInStep';
 import { ThemeSegmentedToggle } from '../components/ThemeProvider';
 import { useToast } from '../components/ToastProvider';
 import { Callout } from '../components/ui/Callout';
@@ -22,6 +22,34 @@ import { useSession } from '../session';
 import { formatDisplayCurrency, formatIdpProviderLabel, pluralize } from '../utils/format';
 
 const FORM_ID = 'setup-form';
+
+/** Returns a plain-English reason when required sign-in provider details are missing. */
+export function getIncompleteSignInReason(
+  form: Pick<SignInForm, 'activeProvider' | 'entraTenantId' | 'entraClientId'>,
+): string | null {
+  if (form.activeProvider === 'entra_id') {
+    const missingTenant = !form.entraTenantId.trim();
+    const missingClient = !form.entraClientId.trim();
+    if (missingTenant && missingClient) {
+      return 'Enter the Microsoft Entra ID tenant ID and application client ID before continuing.';
+    }
+    if (missingTenant) {
+      return 'Enter the Microsoft Entra ID tenant ID before continuing.';
+    }
+    if (missingClient) {
+      return 'Enter the Microsoft Entra ID application client ID before continuing.';
+    }
+  }
+  return null;
+}
+
+/** True only when sign-in step 1 was saved and all required fields for the chosen provider are filled. */
+export function isSignInStepComplete(
+  savedDone: boolean,
+  form: Pick<SignInForm, 'activeProvider' | 'entraTenantId' | 'entraClientId'>,
+): boolean {
+  return savedDone && getIncompleteSignInReason(form) === null;
+}
 
 const originOf = (address: string | null | undefined): string => {
   try {
@@ -66,6 +94,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
   });
   const { form } = signIn;
   const local = isStandaloneProvider(form.activeProvider);
+  const signInIncompleteReason = getIncompleteSignInReason(form);
   const roles = useRolesStep({ activeProvider: form.activeProvider, teams, setProblem });
   showGroups.current = roles.showGroups;
   const budgets = useBudgetStep({ setProblem });
@@ -129,6 +158,10 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
   }
 
   async function saveSignIn() {
+    if (signInIncompleteReason) {
+      setProblem(signInIncompleteReason);
+      return;
+    }
     const done = await signIn.save(roles.mode);
     if (!done) return;
     setStepsDone(done);
@@ -173,10 +206,28 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
   const finishedBefore = Boolean(status?.completed);
   const summary = status?.hierarchySummary;
   const activePeople = summary?.activeUserCount ?? 0;
+  const step1Saved = finishedBefore || Boolean(stepsDone['1']);
+  const step1Done = isSignInStepComplete(step1Saved, form);
+  const savedSignInIncompleteReason = status?.idpConfig
+    ? getIncompleteSignInReason({
+        activeProvider: status.idpConfig.activeProvider,
+        entraTenantId: status.idpConfig.entraTenantId ?? '',
+        entraClientId: status.idpConfig.entraClientId ?? '',
+      })
+    : null;
   const steps = {
-    done: Object.fromEntries(STEPS.map((s) => [s.step, finishedBefore || Boolean(stepsDone[String(s.step)])])) as Record<WizardStep, boolean>,
+    done: {
+      1: step1Done,
+      2: finishedBefore || Boolean(stepsDone['2']),
+      3: finishedBefore || Boolean(stepsDone['3']),
+      4: finishedBefore || Boolean(stepsDone['4']),
+    } satisfies Record<WizardStep, boolean>,
     summary: {
-      1: local ? 'Platform sign-in' : formatIdpProviderLabel(form.activeProvider),
+      1: local
+        ? 'Platform sign-in'
+        : signInIncompleteReason
+          ? 'Not connected yet'
+          : formatIdpProviderLabel(form.activeProvider),
       2: `${formatDisplayCurrency(Number(budgets.form.orgCap) || 0, { decimals: 0 })}/mo, ${pluralize(budgets.teams.length, 'team')}`,
       3: !local && roles.mode === 'idp_group_mapped' ? `${pluralize(roles.rules.length, 'group rule')}` : 'Managed in console',
       4: `${pluralize(activePeople, 'user')}`,
@@ -239,21 +290,28 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
               <Skeleton className="h-[260px] rounded-2xl" />
             </div>
           ) : step === 1 ? (
-            <SetupStepIdp
-              formId={FORM_ID}
-              authMode={authMode}
-              localAuthEnabled={localAuthEnabled}
-              iapProtected={iapProtected}
-              signIn={signIn}
-              onCitizenPreset={citizenPreset}
-              serviceAccountEmail={
-                signIn.testResult?.controlPlaneServiceAccountEmail ?? status.capabilities?.controlPlaneServiceAccountEmail ?? null
-              }
-              redirectUri={`${origin}/api/v1/auth/oidc/callback`}
-              origin={origin}
-              allowedDomains={status.capabilities?.selfServeAllowedDomains ?? []}
-              onSave={() => void saveSignIn()}
-            />
+            <>
+              {step1Saved && savedSignInIncompleteReason && signInIncompleteReason ? (
+                <Callout tone="warn" testId="onboarding-signin-incomplete-notice" title="Not connected yet">
+                  <p>{signInIncompleteReason}</p>
+                </Callout>
+              ) : null}
+              <SetupStepIdp
+                formId={FORM_ID}
+                authMode={authMode}
+                localAuthEnabled={localAuthEnabled}
+                iapProtected={iapProtected}
+                signIn={signIn}
+                onCitizenPreset={citizenPreset}
+                serviceAccountEmail={
+                  signIn.testResult?.controlPlaneServiceAccountEmail ?? status.capabilities?.controlPlaneServiceAccountEmail ?? null
+                }
+                redirectUri={`${origin}/api/v1/auth/oidc/callback`}
+                origin={origin}
+                allowedDomains={status.capabilities?.selfServeAllowedDomains ?? []}
+                onSave={() => void saveSignIn()}
+              />
+            </>
           ) : step === 2 ? (
             <SetupStepBilling formId={FORM_ID} budgets={budgets} adminEmail={adminEmail} onSave={() => void saveBudgets()} />
           ) : step === 3 ? (

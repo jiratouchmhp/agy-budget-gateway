@@ -469,7 +469,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.2.4',
+            '1.2.5',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -819,7 +819,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.2.4');
+      assert.equal(result.version, '1.2.5');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -909,7 +909,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.2.4"'));
+      assert.ok(inspected.manifest.includes('Version="1.2.5"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -918,7 +918,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.2.4');
+      assert.equal(inspected.pkg.version, '1.2.5');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -10394,9 +10394,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.2.4, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.2.5, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.2.4');
+    assert.equal(pkg.version, '1.2.5');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -11012,7 +11012,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.2.5',
+            version: '1.3.0',
           }),
           'utf8',
         ),
@@ -11040,7 +11040,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.2.5',
+              extensionVersion: '1.3.0',
               extensionBuildHash: 'build_123_verified',
               minClientVersion: '1.2.2',
               vsixSha256,
@@ -11061,13 +11061,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.2.5',
+          'X-AGY-Min-Client-Version': '1.3.0',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.2.5 required',
-            minClientVersion: '1.2.5',
+            error: 'Upgrade to v1.3.0 required',
+            minClientVersion: '1.3.0',
           }),
         );
         return;
@@ -11117,7 +11117,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.2.5');
+      assert.equal(updater.getState().installedVersion, '1.3.0');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -11125,7 +11125,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.2.5');
+      assert.equal(installedNotifications[0].version, '1.3.0');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -11258,7 +11258,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.2.5'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.3.0'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
@@ -11271,7 +11271,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('Antigravity Connect v1.2.5 installed. Reload window to activate.') &&
+              t.msg.includes('Antigravity Connect v1.3.0 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -11283,9 +11283,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.2.5',
+          extensionVersion: '1.3.0',
           extensionBuildHash: 'build_123_verified',
-          minClientVersion: '1.2.5',
+          minClientVersion: '1.3.0',
           vsixSha256,
           artifacts: [
             {
@@ -11336,7 +11336,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.2.5');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.3.0');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
@@ -13454,6 +13454,153 @@ describe('v1.2.4 Release 1 scale-safety fixes (#3, #8, #20)', () => {
           stubServer.closeAllConnections();
         }
       });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 20. Release 2 (v1.2.5): Repository name fallback when there is no Git remote (#41)
+// ---------------------------------------------------------------------------
+describe('v1.2.5 Release 2 repository name fallback (#41)', () => {
+  it('falls back to sanitized project tag or folder name when no origin remote exists', () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-r2-fallback-'));
+    const origHome = process.env.HOME;
+    try {
+      const plainDir = path.join(sandbox, 'local-service');
+      fs.mkdirSync(plainDir, { recursive: true });
+
+      let currentFolder = plainDir;
+      let configuredProjectTag = '';
+      let sendAttribution = true;
+      let fakeNow = Date.parse('2026-12-30T00:00:00Z');
+
+      const resolver = workspaceAttribution.createWorkspaceAttributionResolver({
+        getWorkspaceFolder: () => currentFolder,
+        getConfig: () => ({
+          sendWorkspaceAttribution: sendAttribution,
+          projectTag: configuredProjectTag,
+        }),
+        getAppName: () => 'Antigravity IDE',
+        cacheTtlMs: 30_000,
+        nowFn: () => fakeNow,
+      });
+
+      // Plain non-git folder without project tag uses folder basename
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'local-service');
+      assert.equal(resolver.getAttribution().repoSlug, 'local-service');
+
+      // Spaces collapse to hyphens and disallowed characters are stripped
+      const messyDir = path.join(sandbox, 'My   Cool App (v2)!');
+      fs.mkdirSync(messyDir, { recursive: true });
+      currentFolder = messyDir;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'My-Cool-App-v2');
+
+      // Punctuation-only folder omits X-AGY-Repo
+      const invalidDir = path.join(sandbox, '!!! @@@');
+      fs.mkdirSync(invalidDir, { recursive: true });
+      currentFolder = invalidDir;
+      assert.equal('X-AGY-Repo' in resolver.getHeaders(), false);
+
+      // .agy-project takes priority over folder name and maps ':' to '-'
+      const taggedDir = path.join(sandbox, 'tagged-folder');
+      fs.mkdirSync(taggedDir, { recursive: true });
+      fs.writeFileSync(path.join(taggedDir, '.agy-project'), 'payments:core-2026\n');
+      currentFolder = taggedDir;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'payments-core-2026');
+      assert.equal(resolver.getHeaders()['X-AGY-Project'], 'payments:core-2026');
+
+      // Configured projectTag overrides .agy-project immediately without waiting for TTL
+      configuredProjectTag = 'finops:tier-1';
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'finops-tier-1');
+      assert.equal(resolver.getHeaders()['X-AGY-Project'], 'finops:tier-1');
+
+      // Configured projectTag also supplies fallback when no workspace folder is open
+      currentFolder = null;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'finops-tier-1');
+
+      // Reset configured projectTag; git repo without origin remote uses gitRoot basename from nested subfolder
+      configuredProjectTag = '';
+      const localRepo = path.join(sandbox, 'local-only-repo');
+      const nestedSrc = path.join(localRepo, 'packages', 'api', 'src');
+      fs.mkdirSync(nestedSrc, { recursive: true });
+      fs.mkdirSync(path.join(localRepo, '.git'), { recursive: true });
+      const gitConfigPath = path.join(localRepo, '.git', 'config');
+      fs.writeFileSync(
+        gitConfigPath,
+        '[core]\n\trepositoryformatversion = 0\n[remote "upstream"]\n\turl = git@github.com:other/upstream.git\n',
+      );
+      currentFolder = nestedSrc;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'local-only-repo');
+
+      // Adding an origin remote later is picked up after the 30s cache TTL expires
+      fs.writeFileSync(
+        gitConfigPath,
+        '[remote "origin"]\n\turl = https://github.com/acme/local-only-repo.git\n',
+      );
+      fakeNow += 15_000;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'local-only-repo');
+      fakeNow += 16_000;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'acme/local-only-repo');
+
+      // Origin remote wins over configured projectTag
+      configuredProjectTag = 'finops:override';
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'acme/local-only-repo');
+      configuredProjectTag = '';
+
+      // Git repo without origin remote and with .agy-project prefers project tag
+      const localTaggedRepo = path.join(sandbox, 'local-tagged-repo');
+      const localTaggedSub = path.join(localTaggedRepo, 'src');
+      fs.mkdirSync(localTaggedSub, { recursive: true });
+      fs.mkdirSync(path.join(localTaggedRepo, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(localTaggedRepo, '.agy-project'), 'team:checkout\n');
+      currentFolder = localTaggedSub;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'team-checkout');
+
+      // Skips empty, root, dot, drive root, /tmp, and bare home directory
+      const fakeHome = path.join(sandbox, 'sample-home-dir');
+      const homeChild = path.join(fakeHome, 'my-project');
+      fs.mkdirSync(homeChild, { recursive: true });
+      process.env.HOME = fakeHome;
+
+      for (const skipped of [
+        null,
+        '',
+        '/',
+        '.',
+        '..',
+        './',
+        '../',
+        'C:',
+        'C:\\',
+        'C:/',
+        '/tmp',
+        '/tmp/',
+        os.tmpdir(),
+        fakeHome,
+      ]) {
+        currentFolder = skipped;
+        assert.equal(
+          'X-AGY-Repo' in resolver.getHeaders(),
+          false,
+          `Expected X-AGY-Repo omitted for ${JSON.stringify(skipped)}`,
+        );
+      }
+
+      // A project directory inside the home directory still produces its basename
+      currentFolder = homeChild;
+      assert.equal(resolver.getHeaders()['X-AGY-Repo'], 'my-project');
+
+      // Disabling sendWorkspaceAttribution sends no headers even when fallback applies
+      sendAttribution = false;
+      assert.deepEqual(resolver.getHeaders(), {});
+      assert.equal(resolver.getAttribution().repoSlug, null);
+    } finally {
+      if (origHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = origHome;
+      }
+      fs.rmSync(sandbox, { recursive: true, force: true });
     }
   });
 });

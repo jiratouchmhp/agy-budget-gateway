@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   EVAL_CHECKS,
   EVAL_CHECK_LABELS,
@@ -15,13 +15,20 @@ import {
   type HallucinationCategory,
   type SettingResult,
 } from '@agy/shared';
-import { ChevronLeft, ChevronRight, MessageCircleQuestion, ShieldAlert } from 'lucide-react';
-import { explainEvalTrial } from '../../api/evals';
+import { ChevronLeft, ChevronRight, Loader2, MessageCircleQuestion, ShieldAlert } from 'lucide-react';
+import {
+  applyLoadedEvalTrial,
+  explainEvalTrial,
+  fetchEvalTrialDetail,
+  isTrialPayloadMissing,
+  type EvalTrialDetail,
+} from '../../api/evals';
 import { cn } from '../../utils/cn';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { useToast } from '../ToastProvider';
 import { Chip } from '../ui/Chip';
 import { Segmented } from '../ui/KpiTabs';
+import { LoadError, Skeleton } from '../ui/Page';
 import type { Tone } from '../ui/tones';
 import { DiffView } from './evaluations/DiffView';
 import { duration, steps, tokens, usd, type EvalView } from './evaluations/evalModel';
@@ -45,6 +52,10 @@ export interface EvalTrialAuditDrawerProps {
   onClose: () => void;
   canExplain: boolean;
   onExplained: (trialId: string, explanation: string) => void;
+  /** Optional shared cached loader for lightweight attempts; falls back to a drawer-local cached fetch. */
+  onLoadTrial?: (runId: string, trialId: string) => Promise<EvalTrialDetail>;
+  /** Optional pre-populated payload load errors keyed by trial ID (useful for testing). */
+  initialLoadErrors?: Readonly<Record<string, string>>;
 }
 
 const INVENTED: Record<HallucinationCategory, string> = {
@@ -125,15 +136,79 @@ export function startingPair(
 
 /** The same task solved by two settings, side by side. */
 export function EvalTrialAuditDrawer(props: EvalTrialAuditDrawerProps) {
-  return props.start ? <Audit {...props} start={props.start} /> : null;
+  // Keeps standalone drawer reopens instant when no shared `onLoadTrial` cache is supplied.
+  const [cachedTrials, setCachedTrials] = useState<Record<string, EvalTrialDetail>>({});
+  const cachedTrialsRef = useRef(cachedTrials);
+  cachedTrialsRef.current = cachedTrials;
+  const inFlightRef = useRef(new Map<string, Promise<EvalTrialDetail>>());
+
+  const loadTrial = useCallback(
+    (runId: string, trialId: string): Promise<EvalTrialDetail> => {
+      if (props.onLoadTrial) return props.onLoadTrial(runId, trialId);
+      const key = `${runId}:${trialId}`;
+      const existing = cachedTrialsRef.current[key];
+      if (existing) return Promise.resolve(existing);
+      const pending = inFlightRef.current.get(key);
+      if (pending) return pending;
+      const promise = fetchEvalTrialDetail(runId, trialId)
+        .then((detail) => {
+          setCachedTrials((prev) => ({ ...prev, [key]: detail }));
+          return detail;
+        })
+        .finally(() => {
+          inFlightRef.current.delete(key);
+        });
+      inFlightRef.current.set(key, promise);
+      return promise;
+    },
+    [props.onLoadTrial],
+  );
+
+  return props.start ? (
+    <Audit {...props} start={props.start} cachedTrials={cachedTrials} loadTrial={loadTrial} />
+  ) : null;
 }
 
-function Audit({ run, view, start, onClose, canExplain, onExplained }: EvalTrialAuditDrawerProps & { start: AuditStart }) {
+function Audit({
+  run,
+  view,
+  start,
+  onClose,
+  canExplain,
+  onExplained,
+  cachedTrials,
+  loadTrial,
+  initialLoadErrors,
+}: EvalTrialAuditDrawerProps & {
+  start: AuditStart;
+  cachedTrials: Readonly<Record<string, EvalTrialDetail>>;
+  loadTrial: (runId: string, trialId: string) => Promise<EvalTrialDetail>;
+}) {
   const first = useMemo(() => startingPair(view, run, start), [start]); // eslint-disable-line react-hooks/exhaustive-deps
   const [caseId, setCaseId] = useState(first.caseId);
   const [left, setLeft] = useState(first.left);
   const [right, setRight] = useState(first.right);
   const [attempt, setAttempt] = useState(first.attempt);
+  const initialErrorsRef = useRef(initialLoadErrors);
+  initialErrorsRef.current = initialLoadErrors;
+  const [loadErrors, setLoadErrors] = useState<Record<string, string>>(() => ({
+    ...(initialLoadErrors ?? {}),
+  }));
+  const [loadingKeys, setLoadingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const mountedRef = useRef(true);
+  const requestingRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setLoadErrors({ ...(initialErrorsRef.current ?? {}) });
+  }, [run.runId]);
+
   const show = (pair: typeof first) => {
     setCaseId(pair.caseId);
     setLeft(pair.left);
@@ -142,15 +217,75 @@ function Audit({ run, view, start, onClose, canExplain, onExplained }: EvalTrial
   };
   useEffect(() => show(first), [first]);
 
-  const task = run.cases.find((c) => c.caseId === caseId) ?? null;
-  const attempts = Math.max(1, ...run.trials.filter((t) => t.caseId === caseId).map((t) => t.attempt));
-  const find = (key: string) =>
+  const baseFind = (key: string) =>
     run.trials.find((t) => t.caseId === caseId && t.attempt === Number(attempt) && settingKey(t) === key) ?? null;
+  const hydrate = (trial: EvalTrial | null): EvalTrial | null => {
+    if (!trial) return null;
+    const cached = cachedTrials[`${run.runId}:${trial.trialId}`];
+    return cached && isTrialPayloadMissing(trial) ? applyLoadedEvalTrial(trial, cached) : trial;
+  };
+  const leftTrial = hydrate(baseFind(left));
+  const single = view.all.length < 2;
+  const rightTrial = single ? null : hydrate(baseFind(right));
+
+  const requestTrial = useCallback(
+    (trialId: string) => {
+      const key = `${run.runId}:${trialId}`;
+      if (requestingRef.current.has(key)) return;
+      requestingRef.current.add(key);
+      setLoadingKeys((prev) => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      setLoadErrors((prev) => {
+        if (!(trialId in prev)) return prev;
+        const { [trialId]: _removed, ...rest } = prev;
+        return rest;
+      });
+      void loadTrial(run.runId, trialId)
+        .catch((err) => {
+          if (!mountedRef.current) return;
+          const message = err instanceof Error ? err.message : 'Please try again.';
+          setLoadErrors((prev) => ({ ...prev, [trialId]: message }));
+        })
+        .finally(() => {
+          requestingRef.current.delete(key);
+          if (!mountedRef.current) return;
+          setLoadingKeys((prev) => {
+            if (!prev.has(key)) return prev;
+            const next = new Set(prev);
+            next.delete(key);
+            return next;
+          });
+        });
+    },
+    [run.runId, loadTrial],
+  );
+
+  useEffect(() => {
+    const visible = [leftTrial, rightTrial];
+    const seen = new Set<string>();
+    for (const trial of visible) {
+      if (!trial || seen.has(trial.trialId)) continue;
+      seen.add(trial.trialId);
+      if (isTrialPayloadMissing(trial) && !loadErrors[trial.trialId]) {
+        requestTrial(trial.trialId);
+      }
+    }
+  }, [leftTrial, rightTrial, loadErrors, requestTrial]);
+
+  const baseTask = run.cases.find((c) => c.caseId === caseId) ?? null;
+  const cachedTask =
+    (leftTrial && cachedTrials[`${run.runId}:${leftTrial.trialId}`]?.case) ||
+    (rightTrial && cachedTrials[`${run.runId}:${rightTrial.trialId}`]?.case) ||
+    null;
+  const task = cachedTask && cachedTask.caseId === caseId ? cachedTask : baseTask;
+  const attempts = Math.max(1, ...run.trials.filter((t) => t.caseId === caseId).map((t) => t.attempt));
   const tested = !task || isTestedCase(task, run.harness);
   const stop = task !== null && isStopTask(task);
-  const single = view.all.length < 2;
   const list = start.trialIds ?? [];
-  const at = list.indexOf(find(left)?.trialId ?? '');
+  const at = list.indexOf(leftTrial?.trialId ?? '');
   const step = (by: 1 | -1) => {
     const next = at < 0 ? 0 : (at + by + list.length) % list.length;
     show(startingPair(view, run, { trialId: list[next] }));
@@ -218,9 +353,45 @@ function Audit({ run, view, start, onClose, canExplain, onExplained }: EvalTrial
           </details>
         ) : null}
         <div className={cn('grid grid-cols-1 gap-4', !single && 'lg:grid-cols-2')}>
-          <Side side="left" view={view} chosen={left} onChoose={setLeft} trial={find(left)} tested={tested} stop={stop} canExplain={canExplain} onExplained={onExplained} />
+          <Side
+            side="left"
+            view={view}
+            chosen={left}
+            onChoose={setLeft}
+            trial={leftTrial}
+            tested={tested}
+            stop={stop}
+            canExplain={canExplain}
+            onExplained={onExplained}
+            payloadLoading={
+              Boolean(
+                leftTrial && isTrialPayloadMissing(leftTrial) && !loadErrors[leftTrial.trialId],
+              ) || Boolean(leftTrial && loadingKeys.has(`${run.runId}:${leftTrial.trialId}`))
+            }
+            payloadError={leftTrial ? (loadErrors[leftTrial.trialId] ?? null) : null}
+            onRetryLoad={leftTrial ? () => requestTrial(leftTrial.trialId) : undefined}
+          />
           {single ? null : (
-            <Side side="right" view={view} chosen={right} onChoose={setRight} trial={find(right)} tested={tested} stop={stop} canExplain={canExplain} onExplained={onExplained} />
+            <Side
+              side="right"
+              view={view}
+              chosen={right}
+              onChoose={setRight}
+              trial={rightTrial}
+              tested={tested}
+              stop={stop}
+              canExplain={canExplain}
+              onExplained={onExplained}
+              payloadLoading={
+                Boolean(
+                  rightTrial &&
+                    isTrialPayloadMissing(rightTrial) &&
+                    !loadErrors[rightTrial.trialId],
+                ) || Boolean(rightTrial && loadingKeys.has(`${run.runId}:${rightTrial.trialId}`))
+              }
+              payloadError={rightTrial ? (loadErrors[rightTrial.trialId] ?? null) : null}
+              onRetryLoad={rightTrial ? () => requestTrial(rightTrial.trialId) : undefined}
+            />
           )}
         </div>
       </div>
@@ -238,6 +409,9 @@ function Side({
   stop,
   canExplain,
   onExplained,
+  payloadLoading,
+  payloadError,
+  onRetryLoad,
 }: {
   side: 'left' | 'right';
   view: EvalView;
@@ -249,6 +423,9 @@ function Side({
   stop: boolean;
   canExplain: boolean;
   onExplained: (trialId: string, explanation: string) => void;
+  payloadLoading: boolean;
+  payloadError: string | null;
+  onRetryLoad?: () => void;
 }) {
   const { pushToast } = useToast();
   const [asking, setAsking] = useState(false);
@@ -366,23 +543,45 @@ function Side({
             </div>
           ) : null}
 
-          {trial.finalOutputText && (stop || trial.finalDiff) ? (
-            <details open={stop} className="rounded-xl border border-line bg-paper">
-              <summary className="cursor-pointer px-3.5 py-2.5 text-small font-medium text-ink">What it said at the end</summary>
-              <p className="max-h-72 overflow-y-auto border-t border-line px-3.5 py-3 text-small break-words whitespace-pre-wrap text-mid">{trial.finalOutputText}</p>
-            </details>
-          ) : null}
-
-          {trial.finalDiff ? (
-            <DiffView diff={trial.finalDiff} label={`Code change by ${name}`} />
-          ) : trial.finalOutputText && !stop ? (
-            <pre className="max-h-[460px] overflow-auto rounded-xl border border-line bg-paper p-3 text-caption leading-5 whitespace-pre-wrap text-ink">
-              {trial.finalOutputText}
-            </pre>
+          {payloadLoading ? (
+            <div
+              data-testid={`eval-audit-loading-${side}`}
+              role="status"
+              aria-live="polite"
+              className="space-y-2.5 rounded-xl border border-line bg-paper p-4"
+            >
+              <div className="flex items-center gap-2 text-small text-mid">
+                <Loader2 className="size-4 shrink-0 animate-spin text-plot" aria-hidden="true" />
+                <span>Loading attempt details…</span>
+              </div>
+              <Skeleton className="h-4 w-3/4" />
+              <Skeleton className="h-24 w-full" />
+            </div>
+          ) : payloadError ? (
+            <div data-testid={`eval-audit-error-${side}`}>
+              <LoadError what="Attempt details" detail={payloadError} onRetry={onRetryLoad} />
+            </div>
           ) : (
-            <p className="rounded-xl border border-dashed border-line-strong px-4 py-6 text-center text-small text-muted">
-              It did not change any file.
-            </p>
+            <>
+              {trial.finalOutputText && (stop || trial.finalDiff) ? (
+                <details open={stop} className="rounded-xl border border-line bg-paper">
+                  <summary className="cursor-pointer px-3.5 py-2.5 text-small font-medium text-ink">What it said at the end</summary>
+                  <p className="max-h-72 overflow-y-auto border-t border-line px-3.5 py-3 text-small break-words whitespace-pre-wrap text-mid">{trial.finalOutputText}</p>
+                </details>
+              ) : null}
+
+              {trial.finalDiff ? (
+                <DiffView diff={trial.finalDiff} label={`Code change by ${name}`} />
+              ) : trial.finalOutputText && !stop ? (
+                <pre className="max-h-[460px] overflow-auto rounded-xl border border-line bg-paper p-3 text-caption leading-5 whitespace-pre-wrap text-ink">
+                  {trial.finalOutputText}
+                </pre>
+              ) : (
+                <p className="rounded-xl border border-dashed border-line-strong px-4 py-6 text-center text-small text-muted">
+                  It did not change any file.
+                </p>
+              )}
+            </>
           )}
         </>
       ) : (

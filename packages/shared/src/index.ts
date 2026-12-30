@@ -1,3 +1,9 @@
+import { z } from 'zod';
+import {
+  EvalOverviewResponseSchema as BaseEvalOverviewResponseSchema,
+  EvalRunDetailSchema as BaseEvalRunDetailSchema,
+  EvalTrialSchema as BaseEvalTrialSchema,
+} from './evals.js';
 import { DEFAULT_OPS_SETTINGS as BASE_DEFAULT_OPS_SETTINGS } from './pricing.js';
 import { DEFAULT_EXTENSION_PUBLISHER_ID } from './schemas.js';
 import type {
@@ -63,6 +69,29 @@ export * from './modelVisibility.js';
 export * from './finopsEngine.js';
 export * from './toolAnalyticsEngine.js';
 export * from './evals.js';
+export const EvalTrialSchema = BaseEvalTrialSchema.extend({
+  /** True when the saved trial has a non-empty diff. */
+  hasDiff: z.boolean().optional(),
+  /** True when the saved diff contains file-level diff headers. */
+  hasFiles: z.boolean().optional(),
+  /** True when a non-empty diff was omitted from a lightweight list payload. */
+  diffOmitted: z.boolean().optional(),
+  /** True when the full diff, output text, and requested turns are included. */
+  payloadLoaded: z.boolean().optional(),
+});
+export type EvalTrial = z.infer<typeof EvalTrialSchema>;
+
+export const EvalRunDetailSchema = BaseEvalRunDetailSchema.extend({
+  trials: z.array(EvalTrialSchema),
+  /** True when trial payloads were omitted and should be fetched on demand. */
+  isLightweight: z.boolean().optional(),
+});
+export type EvalRunDetail = z.infer<typeof EvalRunDetailSchema>;
+
+export const EvalOverviewResponseSchema = BaseEvalOverviewResponseSchema.extend({
+  latestRunDetail: EvalRunDetailSchema.nullable(),
+});
+export type EvalOverviewResponse = z.infer<typeof EvalOverviewResponseSchema>;
 export * from './evalRanking.js';
 export * from './evalInsights.js';
 

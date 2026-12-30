@@ -4,6 +4,8 @@ import { CalendarClock, Handshake, Percent, Plus, Tags, Trash2 } from 'lucide-re
 import type { EnrichedCommitmentPool, EnrichedRateCardEntry, ListCommitmentsResponse } from '../../api/client';
 import { cn } from '../../utils/cn';
 import { formatModelRate, formatPercent } from '../../utils/format';
+import { getTelemetryUnavailableState, type TelemetryHealthLike } from '../costs/costsUtils';
+import { UsageUnavailableBanner } from '../costs/parts';
 import { formatHumanDate, getTodayDateKeyInTz } from '../finops/finopsFormat';
 import { Figure, Loaded } from '../finops/parts';
 import type { Request } from '../finops/useRequest';
@@ -14,6 +16,7 @@ import { Chip } from '../ui/Chip';
 import { EmptyArt } from '../ui/EmptyArt';
 import type { Tone } from '../ui/tones';
 import { StepsChart, formatMoney, formatPercentWhole, type ChartStep } from '../viz';
+import { formatChargebackMoney, type ChargebackCurrencyOverride } from './costCentres';
 
 const TYPES: Record<CommitmentType, string> = {
   gcp_cud: 'Committed use discount',
@@ -63,7 +66,9 @@ export interface ContractBurnDown {
 export function computeDiscountWaterfall(
   report: ChargebackReportResponse,
   commitments: ListCommitmentsResponse | null,
+  currencyOverride?: ChargebackCurrencyOverride | null,
 ): DiscountWaterfallSummary {
+  const fmt = (usd: number) => formatChargebackMoney(usd, currencyOverride);
   const settledSpendUsd = Math.max(0, report.summary.totalActualSpendUsd);
   const cacheSavingsUsd = report.costCenterRows.reduce(
     (sum, r) => sum + Math.max(0, r.cacheSavingsUsd ?? 0),
@@ -125,7 +130,7 @@ export function computeDiscountWaterfall(
       kind: 'total',
       color: 'var(--viz-1)',
     });
-    stepNotes.contracted = `Spend after contracted rate cards (${formatMoney(contractedCostUsd)}).`;
+    stepNotes.contracted = `Spend after contracted rate cards (${fmt(contractedCostUsd)}).`;
 
     if (cacheSavingsUsd > 0.005) {
       steps.push({
@@ -169,7 +174,7 @@ export function computeDiscountWaterfall(
     });
     stepNotes.effective =
       totalSavedUsd > 0.005
-        ? `Net effective spend is ${formatPercent(effectiveDiscountPct)} below gross list cost (${formatMoney(totalSavedUsd)} saved).`
+        ? `Net effective spend is ${formatPercent(effectiveDiscountPct)} below gross list cost (${fmt(totalSavedUsd)} saved).`
         : `Net effective spend equals list cost; add rate cards or commitment pools to capture enterprise discounts.`;
   }
 
@@ -196,7 +201,9 @@ export function computeCommitmentCoverage(
   report: ChargebackReportResponse,
   commitments: ListCommitmentsResponse | null,
   scopeType: 'org' | 'bu' | 'team',
+  currencyOverride?: ChargebackCurrencyOverride | null,
 ): CommitmentCoverageSummary {
+  const fmt = (usd: number) => formatChargebackMoney(usd, currencyOverride);
   const totalUsd = Math.max(0, report.summary.totalActualSpendUsd);
   const preview = report.focusPreview ?? [];
   const allRowsInPreview =
@@ -251,21 +258,21 @@ export function computeCommitmentCoverage(
       label: 'Committed',
       value: committedUsd,
       color: 'var(--viz-1)',
-      display: `${formatMoney(committedUsd)} (${formatPercentWhole(committedPct)})`,
+      display: `${fmt(committedUsd)} (${formatPercentWhole(committedPct)})`,
     },
     {
       id: 'negotiated',
       label: 'Negotiated',
       value: negotiatedUsd,
       color: 'var(--viz-2)',
-      display: `${formatMoney(negotiatedUsd)} (${formatPercentWhole(negotiatedPct)})`,
+      display: `${fmt(negotiatedUsd)} (${formatPercentWhole(negotiatedPct)})`,
     },
     {
       id: 'on-demand',
       label: 'On-demand',
       value: onDemandUsd,
       color: 'var(--viz-0)',
-      display: `${formatMoney(onDemandUsd)} (${formatPercentWhole(onDemandPct)})`,
+      display: `${fmt(onDemandUsd)} (${formatPercentWhole(onDemandPct)})`,
     },
   ];
 
@@ -340,23 +347,26 @@ export function DiscountCoverageCard({
   scopeType,
   mayEditCommitments,
   onAddCommitment,
+  currencyOverride,
 }: {
   report: ChargebackReportResponse;
   commitments: Request<ListCommitmentsResponse>;
   scopeType: 'org' | 'bu' | 'team';
   mayEditCommitments?: boolean;
   onAddCommitment?: () => void;
+  currencyOverride?: ChargebackCurrencyOverride | null;
 }) {
   const [selectedStep, setSelectedStep] = useState<number | null>(null);
   const today = getTodayDateKeyInTz(report.timezone);
+  const fmt = (usd: number) => formatChargebackMoney(usd, currencyOverride);
 
   const waterfall = useMemo(
-    () => computeDiscountWaterfall(report, commitments.data),
-    [report, commitments.data],
+    () => computeDiscountWaterfall(report, commitments.data, currencyOverride),
+    [report, commitments.data, currencyOverride],
   );
   const coverage = useMemo(
-    () => computeCommitmentCoverage(report, commitments.data, scopeType),
-    [report, commitments.data, scopeType],
+    () => computeCommitmentCoverage(report, commitments.data, scopeType, currencyOverride),
+    [report, commitments.data, scopeType, currencyOverride],
   );
 
   const activePools = useMemo(
@@ -368,8 +378,8 @@ export function DiscountCoverageCard({
     waterfall.listCostUsd <= 0
       ? null
       : waterfall.totalSavedUsd > 0.005
-        ? `Effective cost is **${formatMoney(waterfall.effectiveCostUsd)}** — **${formatPercentWhole(waterfall.effectiveDiscountPct)}** below **${formatMoney(waterfall.listCostUsd)}** list cost.`
-        : `Effective cost matches **${formatMoney(waterfall.effectiveCostUsd)}** list cost (no active rate-card or commitment discounts).`;
+        ? `Effective cost is **${fmt(waterfall.effectiveCostUsd)}**, which is **${formatPercentWhole(waterfall.effectiveDiscountPct)}** below **${fmt(waterfall.listCostUsd)}** list cost.`
+        : `Effective cost matches **${fmt(waterfall.effectiveCostUsd)}** list cost (no active rate-card or commitment discounts).`;
 
   const inspectedStep = selectedStep !== null ? waterfall.steps[selectedStep] : null;
 
@@ -406,6 +416,7 @@ export function DiscountCoverageCard({
             <StepsChart
               label="List to contracted to effective cost discount waterfall"
               steps={waterfall.steps}
+              format={fmt}
               selected={selectedStep}
               onSelect={(_step, idx) => setSelectedStep((prev) => (prev === idx ? null : idx))}
             />
@@ -413,7 +424,7 @@ export function DiscountCoverageCard({
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-paper/70 px-3 py-2 text-caption text-mid">
                 <span>
                   <strong className="font-semibold text-ink">{inspectedStep.label}:</strong>{' '}
-                  {waterfall.stepNotes[inspectedStep.id] ?? formatMoney(Math.abs(inspectedStep.value))}
+                  {waterfall.stepNotes[inspectedStep.id] ?? fmt(Math.abs(inspectedStep.value))}
                 </span>
                 <button
                   type="button"
@@ -467,7 +478,7 @@ export function DiscountCoverageCard({
             <div className="grid grid-cols-2 gap-2.5">
               <Figure
                 label="Total saved"
-                value={formatMoney(waterfall.totalSavedUsd)}
+                value={fmt(waterfall.totalSavedUsd)}
                 tone={waterfall.totalSavedUsd > 0.005 ? 'good' : 'plain'}
               />
               <Figure
@@ -559,8 +570,9 @@ export function CommitmentsCard({
   onAdd: () => void;
   onRemove: (pool: EnrichedCommitmentPool) => void;
 }) {
+  const health = getTelemetryUnavailableState(request.data as TelemetryHealthLike | null);
   const s = request.data?.summary;
-  const any = (request.data?.commitments ?? []).length > 0;
+  const any = !health.unavailable && (request.data?.commitments ?? []).length > 0;
   const today = getTodayDateKeyInTz();
   return (
     <Card
@@ -579,6 +591,14 @@ export function CommitmentsCard({
       }
       testId="commitments-rate-cards-section"
     >
+      {health.unavailable ? (
+        <UsageUnavailableBanner
+          title={health.title}
+          detail={health.detail}
+          onRetry={request.reload}
+          testId="chargeback-commitments-unavailable"
+        />
+      ) : (
       <Loaded request={request} what="Commitments" height={200}>
         {({ commitments, summary }) =>
           (commitments ?? []).length === 0 ? (
@@ -652,6 +672,7 @@ export function CommitmentsCard({
           )
         }
       </Loaded>
+      )}
     </Card>
   );
 }

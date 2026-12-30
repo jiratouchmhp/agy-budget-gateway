@@ -519,6 +519,34 @@ variable "bq_finops_retention_days" {
   }
 }
 
+variable "enable_bq_daily_quota" {
+  description = "When true, sets a project-level BigQuery on-demand daily query scan quota override (QueryUsagePerDay) capped at bq_daily_query_quota_mib. Opt-in (false by default) so existing deployments or shared GCP projects are not affected unexpectedly; import any existing override before enabling."
+  type        = bool
+  default     = false
+}
+
+variable "bq_daily_query_quota_mib" {
+  description = "Project-level daily BigQuery on-demand query scan quota in MiB when enable_bq_daily_quota is true (default 10485760 MiB = 10 TiB/day; Google Cloud default is 200 TiB/day)."
+  type        = number
+  default     = 10485760
+
+  validation {
+    condition     = var.bq_daily_query_quota_mib >= 1024 && floor(var.bq_daily_query_quota_mib) == var.bq_daily_query_quota_mib
+    error_message = "bq_daily_query_quota_mib must be a whole number of at least 1024 MiB (1 GiB/day)."
+  }
+}
+
+variable "bq_daily_scanned_alert_mib" {
+  description = "Optional 24-hour Cloud Monitoring alert threshold in MiB for bigquery.googleapis.com/query/scanned_bytes_billed (0 defaults to 80% of bq_daily_query_quota_mib)."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.bq_daily_scanned_alert_mib >= 0 && floor(var.bq_daily_scanned_alert_mib) == var.bq_daily_scanned_alert_mib
+    error_message = "bq_daily_scanned_alert_mib must be a non-negative whole number."
+  }
+}
+
 variable "gateway_p99_latency_threshold_ms" {
   description = "Cloud Monitoring alert threshold in milliseconds for Gateway Cloud Run p99 request latency (reflects full SSE stream lifetime, not TTFB; defaults to 60000 ms for long agentic streams)."
   type        = number

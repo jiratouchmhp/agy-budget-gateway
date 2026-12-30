@@ -124,6 +124,8 @@ export interface FindingFilter {
   buId?: string;
   teamId?: string;
   userEmail?: string;
+  includeTest?: boolean;
+  includeEval?: boolean;
 }
 
 export interface FindingGroupRow {
@@ -694,6 +696,9 @@ export function findingsQuery(
     const clauses = [`event_ts >= ${addParam(filter.sinceIso, 'timestamp')}`];
     if (filter.untilIso) clauses.push(`event_ts < ${addParam(filter.untilIso, 'timestamp')}`);
     clauses.push(`model_armor_verdict IN ('MASKED', 'BLOCKED')`);
+    // FALSE is valid across SQLite (3.23+, where FALSE = 0), PostgreSQL, and BigQuery.
+    if (!filter.includeTest) clauses.push('COALESCE(is_test, FALSE) = FALSE');
+    if (!filter.includeEval) clauses.push('COALESCE(is_eval, FALSE) = FALSE');
     if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
     if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
     if (filter.userEmail) {

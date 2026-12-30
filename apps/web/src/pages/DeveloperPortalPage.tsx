@@ -44,6 +44,57 @@ import {
 
 export { parseConnectLaunchIntent, stripTransientConnectSearch, type ConnectLaunchIntent };
 
+const DAY_MS = 86_400_000;
+
+/** Counts elapsed days (inclusive of today) in the current billing month for `timeZone`. */
+export function computeElapsedDaysInBillingMonth(
+  timeZone: string,
+  billingCycleStartDay = 1,
+  now: Date = new Date(),
+): number {
+  const startDay = Number.isFinite(billingCycleStartDay)
+    ? Math.min(28, Math.max(1, Math.floor(billingCycleStartDay)))
+    : 1;
+  const safeTz = (timeZone && timeZone.trim()) || 'UTC';
+  let year = now.getUTCFullYear();
+  let month = now.getUTCMonth() + 1;
+  let day = now.getUTCDate();
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: safeTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const y = Number(parts.find((p) => p.type === 'year')?.value);
+    const m = Number(parts.find((p) => p.type === 'month')?.value);
+    const d = Number(parts.find((p) => p.type === 'day')?.value);
+    if (Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(d)) {
+      year = y;
+      month = m;
+      day = d;
+    }
+  } catch {
+    // Fall back to UTC date parts when timeZone is unrecognized.
+  }
+  const todayUtcMs = Date.UTC(year, month - 1, day);
+  const cycleStartUtcMs =
+    day >= startDay ? Date.UTC(year, month - 1, startDay) : Date.UTC(year, month - 2, startDay);
+  return Math.max(1, Math.round((todayUtcMs - cycleStartUtcMs) / DAY_MS) + 1);
+}
+
+/** Computes the month-to-date daily average from spend divided by elapsed days in the billing month. */
+export function computeMonthDailyAvgUsd(params: {
+  monthlySpendUsd: number;
+  elapsedDays: number;
+  hasUsage?: boolean;
+}): number | null {
+  const spend = Number.isFinite(params.monthlySpendUsd) ? Math.max(0, params.monthlySpendUsd) : 0;
+  const days = Number.isFinite(params.elapsedDays) ? Math.max(1, Math.floor(params.elapsedDays)) : 1;
+  if (spend <= 0 && !params.hasUsage) return null;
+  return spend / days;
+}
+
 /** My usage: pure personal spend, budgets, models, tokens, efficiency, and recent requests. In English and Thai. */
 export function DeveloperPortalPage() {
   const { route, navigate, setParams } = useRoute();
@@ -192,13 +243,15 @@ export function DeveloperPortalPage() {
     const shared = { copy, format };
     const activePeriodRange = me.periodRange ?? period.portalRange;
     const burnDays = coaching?.dailyBurn14d ?? [];
-    const priorActiveBurn = burnDays.slice(0, -1).filter((d) => d.spendUsd > 0);
-    const activeBurn = burnDays.filter((d) => d.spendUsd > 0 || d.requests > 0);
-    const burnBasis = priorActiveBurn.length > 0 ? priorActiveBurn : activeBurn;
-    const dailyAvgUsd =
-      burnBasis.length > 0
-        ? burnBasis.reduce((sum, d) => sum + d.spendUsd, 0) / burnBasis.length
-        : null;
+    const elapsedDays =
+      activePeriodRange === 'mtd' && (me.runningTotal?.days.length ?? 0) > 0
+        ? me.runningTotal!.days.length
+        : computeElapsedDaysInBillingMonth(timeZone, capabilities.billingCycleStartDay);
+    const dailyAvgUsd = computeMonthDailyAvgUsd({
+      monthlySpendUsd: user.monthlySpendUsd,
+      elapsedDays,
+      hasUsage: typeof me.personalReqsMtd === 'number' && me.personalReqsMtd > 0,
+    });
 
     return (
       <div key={user.userId} className="space-y-[18px]">

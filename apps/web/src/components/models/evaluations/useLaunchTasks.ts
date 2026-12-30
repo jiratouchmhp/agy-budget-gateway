@@ -58,11 +58,17 @@ export function useLaunchTasks({
 
   /** The overview lists most saved sets without their tasks. */
   function loaded(suiteId: string): EvalSuite | null {
+    const isFull = (cases: EvalSuite['cases']) =>
+      Boolean(cases?.length) &&
+      !cases!.some((c) => (c as { filesOmitted?: boolean }).filesOmitted);
+    const fromSuites = overview.suites.find((s) => s.suiteId === suiteId && isFull(s.cases));
+    if (fromSuites) return fromSuites;
     const latest = overview.latestRunDetail;
-    return (
-      overview.suites.find((s) => s.suiteId === suiteId && s.cases?.length) ??
-      (latest?.suiteId === suiteId ? { ...latest.suite, cases: latest.cases } : null)
-    );
+    const latestLight = Boolean((latest as { isLightweight?: boolean } | null)?.isLightweight);
+    if (latest?.suiteId === suiteId && !latestLight && isFull(latest.cases)) {
+      return { ...latest.suite, cases: latest.cases };
+    }
+    return null;
   }
 
   /** A saved set that equals a ready-made one opens as that, so the run gets its newest hidden tests. */

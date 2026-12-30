@@ -28,10 +28,12 @@ import {
   fetchTopSpendersWithPeriod,
   formatShare,
   formatTokenCount,
+  getTelemetryUnavailableState,
   periodQueryParams,
+  type TelemetryHealthLike,
 } from './costsUtils';
 import { useAddressSearch, useSeries } from './hooks';
-import { CapCell, FilterPill, FilterSelect, SearchBox } from './parts';
+import { CapCell, FilterPill, FilterSelect, SearchBox, UsageUnavailableBanner } from './parts';
 import type { Limits } from './periods';
 
 type PeopleSort = NonNullable<TopSpendersParams['sortBy']>;
@@ -208,9 +210,10 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
     onResolvedScopeName,
   ]);
 
+  const telemetry = getTelemetryUnavailableState(data as TelemetryHealthLike | null);
   const oneDay = !month && !isCustomRange && range === '1d';
   const seriesFilters = useMemo(() => ({ source }), [source]);
-  const spread = useSeries(data ? ['people_spread'] : [], scope, period, undefined, seriesFilters);
+  const spread = useSeries(data && !telemetry.unavailable ? ['people_spread'] : [], scope, period, undefined, seriesFilters);
   const spreadData = spread.data?.peopleSpread;
 
   const selectedBinIndex = useMemo(() => {
@@ -261,7 +264,7 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
 
   const ids = useMemo(() => visibleItems.map((r) => r.userId), [visibleItems]);
   const daily = useSeries(
-    !oneDay && ids.length > 0 ? ['spend_by_person'] : [],
+    !oneDay && !telemetry.unavailable && ids.length > 0 ? ['spend_by_person'] : [],
     scope,
     period,
     ids,
@@ -299,6 +302,19 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
     );
   }
 
+  if (telemetry.unavailable) {
+    return (
+      <div className="space-y-[18px]" data-testid="costs-people">
+        <UsageUnavailableBanner
+          title={telemetry.title}
+          detail={telemetry.detail}
+          onRetry={retry}
+          testId="costs-people-unavailable"
+        />
+      </div>
+    );
+  }
+
   const topItems = (spreadData?.top ?? []).slice(0, TOP);
   const place = `${scope.label}, ${period.label.toLowerCase()}`;
   const sparsePeople = data.total <= 1 || (spreadData !== undefined && spreadData.activeCount <= 1);
@@ -309,6 +325,14 @@ export function CostsPeopleView({ scope, period, source, onResolvedScopeName }: 
   return (
     <div className="space-y-[18px]" data-testid="costs-people">
       {error ? <LoadError what="Latest list of people" detail={error} onRetry={retry} /> : null}
+      {telemetry.partial ? (
+        <UsageUnavailableBanner
+          title={telemetry.title}
+          detail={telemetry.detail}
+          onRetry={retry}
+          testId="costs-people-degraded"
+        />
+      ) : null}
 
       <Grid>
         {!sparsePeople ? (

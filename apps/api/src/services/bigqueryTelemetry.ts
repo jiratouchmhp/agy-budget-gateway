@@ -133,21 +133,29 @@ const GCP_METADATA_TOKEN_URL =
 const TOKEN_CACHE_TTL_MS = 45 * 60 * 1000; // 45 minutes
 const METADATA_TIMEOUT_MS = 5_000;
 const BQ_QUERY_TIMEOUT_MS = 25_000;
+const BQ_CANCEL_TIMEOUT_MS = 5_000;
 const BQ_MAX_POLL_ATTEMPTS = 12;
 const BQ_MAX_RESULT_PAGES = 200;
 const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
-const BQ_SOC_FINDINGS_CACHE_TTL_MS = 60_000;
+const BQ_SOC_FINDINGS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes (300s)
 const BQ_BILLING_RECON_CACHE_TTL_MS = 5 * 60 * 1000;
 const BQ_PERSONAL_USAGE_CACHE_TTL_MS = 5 * 60 * 1000;
 const BQ_PERSONAL_HEALTH_CACHE_MAX_ENTRIES = 2_000;
 const BQ_SHARED_PERSONAL_ROLLUP_CACHE_MAX_ENTRIES = 8;
 export const BQ_CACHE_MAX_ENTRIES = 256;
+/** Default per-query billing cap for usage/FinOps tables (250 GiB, safely above 24-month scans at 3,000 developers). */
+export const DEFAULT_BQ_MAX_BYTES_BILLED_USAGE = 250 * 1024 ** 3;
+/** Default per-query billing cap for Plane B prompt audit tables (100 GiB). */
+export const DEFAULT_BQ_MAX_BYTES_BILLED_AUDIT = 100 * 1024 ** 3;
 
 export interface GroupedSocFindingRecord {
   auditId: string;
   eventTs: string;
   servedModel: string;
   modelArmorVerdict: ModelArmorVerdict;
+  isTest?: boolean;
+  isEval?: boolean;
+  testActorEmail?: string | null;
 }
 
 export interface GroupedSocFindingBucket {
@@ -156,9 +164,12 @@ export interface GroupedSocFindingBucket {
   teamId: string;
   findingCode: string;
   totalCount: number;
+  blockedCount?: number;
+  maskedCount?: number;
   latestEventTs: string;
   hasBlocked: boolean;
   auditIds: string[];
+  blockedAuditIds?: string[];
   records: GroupedSocFindingRecord[];
 }
 
@@ -795,10 +806,88 @@ export function normalizeIanaTimeZone(raw?: string | null): string {
 
 export type FetchImpl = typeof fetch;
 
+export type BqQueryKind = 'usage' | 'audit';
+
+export interface BqQueryOptions {
+  kind?: BqQueryKind;
+  surface?: string;
+  maximumBytesBilled?: number;
+}
+
+export interface SocAuditLookupOptions {
+  /** ISO date or timestamp of the target record; constrains BigQuery scan to a narrow UTC day window. */
+  eventTs?: string;
+  /** Optional business unit cluster hint (`bu_id`). */
+  buId?: string;
+  /** Optional user email cluster hint (`user_email`). */
+  userEmail?: string;
+  /** When false, omits `redacted_prompt_json` and `redacted_response_text` from SQL. Defaults to true. */
+  includeText?: boolean;
+}
+
 export interface BigQueryTelemetryOptions {
   fetchImpl?: FetchImpl;
   tokenFetcher?: () => Promise<string>;
   now?: () => number;
+  maxBytesBilledUsage?: number;
+  maxBytesBilledAudit?: number;
+}
+
+function normalizePositiveBytes(value: number | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(value));
+}
+
+function resolveMaxBytesBilled(envValue: string | undefined, fallback: number): number {
+  const raw = (envValue ?? '').trim();
+  if (!raw) return fallback;
+  return normalizePositiveBytes(Number(raw)) ?? fallback;
+}
+
+/** Sanitizes a BigQuery job label value to lowercase `[a-z0-9_-]`, capped at 63 characters. */
+export function sanitizeBqLabelValue(raw: string, fallback = 'unknown'): string {
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 63);
+  return normalized || fallback;
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === 'TimeoutError' || err.name === 'AbortError' || /\btimed?\s*out\b/i.test(err.message);
+}
+
+/**
+ * Returns the UTC day partition bounds `[eventDayStart, eventDayEnd)` for an ISO date or timestamp.
+ * When `midnightMarginMs` is positive, expands past midnight only if `iso` falls within that margin
+ * of a UTC day boundary (useful for cross-table trace correlation).
+ */
+function buildUtcDayBounds(
+  iso: string | undefined,
+  midnightMarginMs = 0,
+): { fromIso: string; toIso: string } | null {
+  const trimmed = (iso ?? '').trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  const dayStartMs = Date.parse(`${new Date(ms).toISOString().slice(0, 10)}T00:00:00.000Z`);
+  if (!Number.isFinite(dayStartMs)) return null;
+  const dayEndMs = dayStartMs + 86_400_000;
+  const fromMs =
+    midnightMarginMs > 0 && ms - dayStartMs < midnightMarginMs
+      ? Math.min(dayStartMs, ms - midnightMarginMs)
+      : dayStartMs;
+  const toMs =
+    midnightMarginMs > 0 && dayEndMs - ms < midnightMarginMs
+      ? Math.max(dayEndMs, ms + midnightMarginMs)
+      : dayEndMs;
+  return {
+    fromIso: new Date(fromMs).toISOString(),
+    toIso: new Date(toMs).toISOString(),
+  };
 }
 
 interface BqQueryParameter {
@@ -1209,6 +1298,8 @@ export class BigQueryTelemetryService {
   private readonly fetchImpl: FetchImpl;
   private readonly tokenFetcher?: () => Promise<string>;
   private readonly now: () => number;
+  private readonly maxBytesBilledUsageOverride?: number;
+  private readonly maxBytesBilledAuditOverride?: number;
   private readonly finopsTable: string;
   private readonly toolUsageTable: string;
   private readonly toolUsageUnifiedView: string;
@@ -1349,11 +1440,13 @@ export class BigQueryTelemetryService {
     value: AttributionAndOutcomes;
   }>(BQ_CACHE_MAX_ENTRIES);
   private effortMissingUntilMs = 0;
+  private socTestColumnsMissingUntilMs = 0;
   private readonly seriesCache = new BoundedTtlLruCache<{
     expiresAtMs: number;
     value: Promise<Array<Record<string, unknown>>>;
   }>(BQ_CACHE_MAX_ENTRIES);
   private readonly socFindingsCache = new BoundedTtlLruCache<{
+    cachedAtMs: number;
     expiresAtMs: number;
     value: GroupedSocFindingBucket[];
   }>(BQ_CACHE_MAX_ENTRIES);
@@ -1379,6 +1472,8 @@ export class BigQueryTelemetryService {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.tokenFetcher = options.tokenFetcher;
     this.now = options.now ?? (() => Date.now());
+    this.maxBytesBilledUsageOverride = normalizePositiveBytes(options.maxBytesBilledUsage);
+    this.maxBytesBilledAuditOverride = normalizePositiveBytes(options.maxBytesBilledAudit);
 
     this.finopsTable = this.validateOptionalTable(config.bqFinopsTable, 'BQ_FINOPS_TABLE');
     const derivedTools =
@@ -1481,6 +1576,10 @@ export class BigQueryTelemetryService {
 
   public get cacheEpoch(): number {
     return this._cacheEpoch;
+  }
+
+  public invalidateSecurityInboxCache(): void {
+    this.socFindingsCache.clear();
   }
 
   public invalidateQueryCaches(): void {
@@ -1725,11 +1824,82 @@ export class BigQueryTelemetryService {
     return payload;
   }
 
+  private getMaxBytesBilledUsage(): number {
+    return (
+      this.maxBytesBilledUsageOverride ??
+      resolveMaxBytesBilled(process.env.BQ_MAX_BYTES_BILLED_USAGE, DEFAULT_BQ_MAX_BYTES_BILLED_USAGE)
+    );
+  }
+
+  private getMaxBytesBilledAudit(): number {
+    return (
+      this.maxBytesBilledAuditOverride ??
+      resolveMaxBytesBilled(process.env.BQ_MAX_BYTES_BILLED_AUDIT, DEFAULT_BQ_MAX_BYTES_BILLED_AUDIT)
+    );
+  }
+
+  private inferQuerySurface(sql: string, kind: BqQueryKind): string {
+    if (this.socTable && sql.includes(`\`${this.socTable}\``)) return 'audit';
+    if (
+      (this.toolUsageTable && sql.includes(`\`${this.toolUsageTable}\``)) ||
+      (this.toolUsageUnifiedView && sql.includes(`\`${this.toolUsageUnifiedView}\``))
+    ) {
+      return 'tools';
+    }
+    if (this.defaultBillingTable && sql.includes(`\`${this.defaultBillingTable}\``)) return 'billing';
+    if (
+      (this.defaultVertexDirectTable && sql.includes(`\`${this.defaultVertexDirectTable}\``)) ||
+      (this.defaultVertexAuditTable && sql.includes(`\`${this.defaultVertexAuditTable}\``))
+    ) {
+      return 'vertex_direct';
+    }
+    if (this.finopsTable && sql.includes(`\`${this.finopsTable}\``)) return 'usage';
+    return kind === 'audit' ? 'audit' : 'usage';
+  }
+
+  private async cancelQueryJob(
+    projectId: string,
+    jobId: string,
+    location?: string,
+  ): Promise<void> {
+    try {
+      const token = await this.getAccessToken();
+      const cancelUrl = new URL(
+        `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/cancel`,
+      );
+      if (location) {
+        cancelUrl.searchParams.set('location', location);
+      }
+      const res = await this.fetchImpl(cancelUrl.toString(), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+        signal: AbortSignal.timeout(BQ_CANCEL_TIMEOUT_MS),
+      });
+      await res.text().catch(() => '');
+    } catch {
+      // Best-effort cancellation only; never swallow the original timeout error.
+    }
+  }
+
   private async runQuery(
     projectId: string,
     sql: string,
     queryParameters: BqQueryParameter[] = [],
+    options?: BqQueryOptions,
   ): Promise<Array<Record<string, unknown>>> {
+    const kind: BqQueryKind =
+      options?.kind ?? (this.socTable && sql.includes(`\`${this.socTable}\``) ? 'audit' : 'usage');
+    const maxBytesBilled =
+      normalizePositiveBytes(options?.maximumBytesBilled) ??
+      (kind === 'audit' ? this.getMaxBytesBilledAudit() : this.getMaxBytesBilledUsage());
+    const surface = sanitizeBqLabelValue(
+      options?.surface ?? this.inferQuerySurface(sql, kind),
+      kind === 'audit' ? 'audit' : 'usage',
+    );
     const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(projectId)}/queries`;
     const body = JSON.stringify({
       query: sql,
@@ -1737,6 +1907,11 @@ export class BigQueryTelemetryService {
       parameterMode: 'NAMED',
       queryParameters,
       timeoutMs: 15_000,
+      maximumBytesBilled: String(maxBytesBilled),
+      labels: {
+        app: 'agy-finops',
+        surface,
+      },
     });
 
     let payload = await this.fetchBqJson(url, { method: 'POST', body });
@@ -1751,6 +1926,7 @@ export class BigQueryTelemetryService {
         throw new Error('BigQuery query did not complete and returned no jobId for polling');
       }
       if (pollCount >= BQ_MAX_POLL_ATTEMPTS) {
+        await this.cancelQueryJob(jobProjectId, jobId, jobLocation);
         throw new Error(`BigQuery query job '${jobId}' did not complete within polling window`);
       }
       pollCount += 1;
@@ -1761,7 +1937,14 @@ export class BigQueryTelemetryService {
       if (jobLocation) {
         pollUrl.searchParams.set('location', jobLocation);
       }
-      payload = await this.fetchBqJson(pollUrl.toString(), { method: 'GET' });
+      try {
+        payload = await this.fetchBqJson(pollUrl.toString(), { method: 'GET' });
+      } catch (err) {
+        if (isTimeoutError(err)) {
+          await this.cancelQueryJob(jobProjectId, jobId, jobLocation);
+        }
+        throw err;
+      }
     }
 
     const schemaFields = payload.schema?.fields;
@@ -1775,6 +1958,7 @@ export class BigQueryTelemetryService {
         throw new Error('BigQuery returned a pageToken without a jobId');
       }
       if (pagesFetched >= BQ_MAX_RESULT_PAGES) {
+        await this.cancelQueryJob(jobProjectId, jobId, jobLocation);
         throw new Error(
           `BigQuery query exceeded safety limit of ${BQ_MAX_RESULT_PAGES} result pages`,
         );
@@ -1786,7 +1970,15 @@ export class BigQueryTelemetryService {
       if (jobLocation) {
         pageUrl.searchParams.set('location', jobLocation);
       }
-      const nextPayload = await this.fetchBqJson(pageUrl.toString(), { method: 'GET' });
+      let nextPayload: BqQueryResponse;
+      try {
+        nextPayload = await this.fetchBqJson(pageUrl.toString(), { method: 'GET' });
+      } catch (err) {
+        if (isTimeoutError(err)) {
+          await this.cancelQueryJob(jobProjectId, jobId, jobLocation);
+        }
+        throw err;
+      }
       allRows.push(...parseBqRows(nextPayload, schemaFields));
       pageToken = nextPayload.pageToken?.trim() || '';
       pagesFetched += 1;
@@ -1803,17 +1995,44 @@ export class BigQueryTelemetryService {
     projectId: string,
     buildSql: (effort: string) => string,
     params: BqQueryParameter[],
+    options?: BqQueryOptions,
   ): Promise<Array<Record<string, unknown>>> {
     const withoutEffort = () =>
-      this.runQuery(projectId, buildSql('CAST(NULL AS STRING) AS effort'), params);
+      this.runQuery(projectId, buildSql('CAST(NULL AS STRING) AS effort'), params, options);
     if (this.now() < this.effortMissingUntilMs) return withoutEffort();
     try {
-      return await this.runQuery(projectId, buildSql('effort'), params);
+      return await this.runQuery(projectId, buildSql('effort'), params, options);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (!/unrecognized name:?\s*`?effort\b/i.test(message)) throw err;
       this.effortMissingUntilMs = this.now() + EFFORT_COLUMN_RECHECK_MS;
       return withoutEffort();
+    }
+  }
+
+  /**
+   * Runs a Plane B SOC audit query using optional `is_test`, `is_eval`, and `test_actor_email`
+   * columns. Older BigQuery tables without those columns fall back to FALSE/NULL and are
+   * rechecked after ten minutes (matching `runEffortQuery`).
+   */
+  private async runSocQuery(
+    projectId: string,
+    buildSql: (hasTestColumns: boolean) => string,
+    params: BqQueryParameter[],
+    options?: BqQueryOptions,
+  ): Promise<Array<Record<string, unknown>>> {
+    const queryOptions: BqQueryOptions = { ...options, kind: 'audit' };
+    const withoutTestCols = () => this.runQuery(projectId, buildSql(false), params, queryOptions);
+    if (this.now() < this.socTestColumnsMissingUntilMs) return withoutTestCols();
+    try {
+      return await this.runQuery(projectId, buildSql(true), params, queryOptions);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/unrecognized name:?\s*`?(?:is_test|is_eval|test_actor_email)\b/i.test(message)) {
+        throw err;
+      }
+      this.socTestColumnsMissingUntilMs = this.now() + EFFORT_COLUMN_RECHECK_MS;
+      return withoutTestCols();
     }
   }
 
@@ -1844,6 +2063,7 @@ export class BigQueryTelemetryService {
           parameterValue: { value: filter.sinceIso },
         },
       ],
+      { surface: 'eval_most_used' },
     );
     return pickMostUsedSetting(
       rows.map((r) => ({
@@ -3643,7 +3863,7 @@ export class BigQueryTelemetryService {
       LIMIT @limit OFFSET @offset
     `;
 
-    const rows = await this.runEffortQuery(projectId, sql, params);
+    const rows = await this.runEffortQuery(projectId, sql, params, { surface: 'finops_events' });
     const total = rows.length > 0 ? toNum(rows[0]._total_count, rows.length) : 0;
 
     const events: FinOpsEvent[] = rows.map((r) => {
@@ -3764,13 +3984,18 @@ export class BigQueryTelemetryService {
       ORDER BY event_ts DESC
       LIMIT 1
     `;
-    const rows = await this.runEffortQuery(projectId, sql, [
-      {
-        name: 'traceId',
-        parameterType: { type: 'STRING' },
-        parameterValue: { value: traceId.trim() },
-      },
-    ]);
+    const rows = await this.runEffortQuery(
+      projectId,
+      sql,
+      [
+        {
+          name: 'traceId',
+          parameterType: { type: 'STRING' },
+          parameterValue: { value: traceId.trim() },
+        },
+      ],
+      { surface: 'finops_trace' },
+    );
     if (rows.length === 0) return null;
     const r = rows[0];
     const requestId = toStr(r.request_id);
@@ -3829,46 +4054,61 @@ export class BigQueryTelemetryService {
     };
   }
 
-  public async getSocAuditByTraceId(traceId: string): Promise<SocAuditEvent | null> {
-    if (!this.socTable || !traceId.trim()) return null;
-    const projectId = this.socTable.split('.')[0];
-    const sql = `
-      SELECT
-        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
-        request_id,
-        COALESCE(trace_id, '') AS trace_id,
-        user_email,
-        bu_id,
-        team_id,
-        served_model,
-        COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
-        detected_findings,
-        COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
-        COALESCE(redacted_response_text, '') AS redacted_response_text,
-        client_ip_hash
-      FROM \`${this.socTable}\`
-      WHERE trace_id = @traceId OR request_id = @traceId
-      ORDER BY event_ts DESC
-      LIMIT 1
-    `;
-    const rows = await this.runQuery(projectId, sql, [
-      {
-        name: 'traceId',
+  private appendSocLookupHintClauses(
+    clauses: string[],
+    params: BqQueryParameter[],
+    options?: SocAuditLookupOptions,
+    midnightMarginMs = 0,
+  ): void {
+    const dayBounds = buildUtcDayBounds(options?.eventTs, midnightMarginMs);
+    if (dayBounds) {
+      clauses.push('event_ts >= @eventDayStart', 'event_ts < @eventDayEnd');
+      params.push(
+        {
+          name: 'eventDayStart',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: dayBounds.fromIso },
+        },
+        {
+          name: 'eventDayEnd',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: dayBounds.toIso },
+        },
+      );
+    }
+    const buId = options?.buId?.trim();
+    if (buId) {
+      clauses.push('bu_id = @buId');
+      params.push({
+        name: 'buId',
         parameterType: { type: 'STRING' },
-        parameterValue: { value: traceId.trim() },
-      },
-    ]);
-    if (rows.length === 0) return null;
-    const r = rows[0];
+        parameterValue: { value: buId },
+      });
+    }
+    const userEmail = options?.userEmail?.trim();
+    if (userEmail) {
+      clauses.push('user_email = @userEmail');
+      params.push({
+        name: 'userEmail',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: userEmail },
+      });
+    }
+  }
+
+  private mapBqSocAuditRow(
+    r: Record<string, unknown>,
+    options: { includeText: boolean; fallbackTraceId?: string },
+  ): SocAuditEvent {
     const requestId = toStr(r.request_id);
     const verdict = toStr(r.model_armor_verdict, 'PASS') as ModelArmorVerdict;
-    const redactedPromptJson = toStr(r.redacted_prompt_json, '[]');
-    const redactedResponseText = toStr(r.redacted_response_text, '');
+    const rawPromptJson = toStr(r.redacted_prompt_json, '[]');
+    const rawResponseText = toStr(r.redacted_response_text, '');
     const storedFindings = parseStoredSocFindings(r.detected_findings);
     return {
       auditId: `aud-${requestId}`,
       requestId,
-      traceId: toStr(r.trace_id) || traceId.trim(),
+      traceId: toStr(r.trace_id) || options.fallbackTraceId || '',
       eventTs: parseBqTimestamp(r.event_ts),
       userEmail: toStr(r.user_email),
       buId: toStr(r.bu_id),
@@ -3876,19 +4116,41 @@ export class BigQueryTelemetryService {
       servedModel: toStr(r.served_model),
       modelArmorVerdict: verdict,
       detectedFindings:
-        storedFindings ?? inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
-      redactedPromptJson,
-      redactedResponseText,
+        storedFindings ?? inferSocFindings(verdict, rawPromptJson, rawResponseText),
+      redactedPromptJson: options.includeText ? rawPromptJson : '[]',
+      redactedResponseText: options.includeText ? rawResponseText : '',
       clientIpHash: toNullStr(r.client_ip_hash),
+      isTest: toBool(r.is_test),
+      isEval: toBool(r.is_eval),
+      testActorEmail: toNullStr(r.test_actor_email),
     };
   }
 
-  public async getSocAuditEventById(auditId: string): Promise<SocAuditEvent | null> {
-    if (!this.socTable || !auditId.trim()) return null;
-    const rawId = auditId.trim();
-    const requestId = rawId.startsWith('aud-') ? rawId.slice(4) : rawId;
+  public async getSocAuditByTraceId(
+    traceId: string,
+    options?: SocAuditLookupOptions,
+  ): Promise<SocAuditEvent | null> {
+    if (!this.socTable || !traceId.trim()) return null;
+    const trimmedTraceId = traceId.trim();
+    const includeText = options?.includeText !== false;
     const projectId = this.socTable.split('.')[0];
-    const sql = `
+    const clauses = ['(trace_id = @traceId OR request_id = @traceId)'];
+    const params: BqQueryParameter[] = [
+      {
+        name: 'traceId',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: trimmedTraceId },
+      },
+    ];
+    this.appendSocLookupHintClauses(clauses, params, options, 10 * 60_000);
+    const textCols = includeText
+      ? `,
+        COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
+        COALESCE(redacted_response_text, '') AS redacted_response_text`
+      : '';
+    const rows = await this.runSocQuery(
+      projectId,
+      (hasTestColumns) => `
       SELECT
         FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
         request_id,
@@ -3898,45 +4160,69 @@ export class BigQueryTelemetryService {
         team_id,
         served_model,
         COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
-        detected_findings,
-        COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
-        COALESCE(redacted_response_text, '') AS redacted_response_text,
-        client_ip_hash
+        detected_findings${textCols},
+        client_ip_hash,
+        ${hasTestColumns ? 'COALESCE(is_test, FALSE) AS is_test, COALESCE(is_eval, FALSE) AS is_eval, test_actor_email' : 'FALSE AS is_test, FALSE AS is_eval, CAST(NULL AS STRING) AS test_actor_email'}
       FROM \`${this.socTable}\`
-      WHERE request_id = @requestId
+      WHERE ${clauses.join(' AND ')}
       ORDER BY event_ts DESC
       LIMIT 1
-    `;
-    const rows = await this.runQuery(projectId, sql, [
+    `,
+      params,
+      { surface: 'audit_soc_trace' },
+    );
+    if (rows.length === 0) return null;
+    return this.mapBqSocAuditRow(rows[0], { includeText, fallbackTraceId: trimmedTraceId });
+  }
+
+  public async getSocAuditEventById(
+    auditId: string,
+    options?: SocAuditLookupOptions,
+  ): Promise<SocAuditEvent | null> {
+    if (!this.socTable || !auditId.trim()) return null;
+    const rawId = auditId.trim();
+    const requestId = rawId.startsWith('aud-') ? rawId.slice(4) : rawId;
+    const includeText = options?.includeText !== false;
+    const projectId = this.socTable.split('.')[0];
+    const clauses = ['request_id = @requestId'];
+    const params: BqQueryParameter[] = [
       {
         name: 'requestId',
         parameterType: { type: 'STRING' },
         parameterValue: { value: requestId },
       },
-    ]);
+    ];
+    this.appendSocLookupHintClauses(clauses, params, options);
+    const textCols = includeText
+      ? `,
+        COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
+        COALESCE(redacted_response_text, '') AS redacted_response_text`
+      : '';
+    const rows = await this.runSocQuery(
+      projectId,
+      (hasTestColumns) => `
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
+        request_id,
+        COALESCE(trace_id, '') AS trace_id,
+        user_email,
+        bu_id,
+        team_id,
+        served_model,
+        COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+        detected_findings${textCols},
+        client_ip_hash,
+        ${hasTestColumns ? 'COALESCE(is_test, FALSE) AS is_test, COALESCE(is_eval, FALSE) AS is_eval, test_actor_email' : 'FALSE AS is_test, FALSE AS is_eval, CAST(NULL AS STRING) AS test_actor_email'}
+      FROM \`${this.socTable}\`
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY event_ts DESC
+      LIMIT 1
+    `,
+      params,
+      { surface: includeText ? 'audit_soc_detail' : 'audit_soc_metadata' },
+    );
     if (rows.length === 0) return null;
-    const r = rows[0];
-    const reqId = toStr(r.request_id);
-    const verdict = toStr(r.model_armor_verdict, 'PASS') as ModelArmorVerdict;
-    const redactedPromptJson = toStr(r.redacted_prompt_json, '[]');
-    const redactedResponseText = toStr(r.redacted_response_text, '');
-    const storedFindings = parseStoredSocFindings(r.detected_findings);
-    return {
-      auditId: `aud-${reqId}`,
-      requestId: reqId,
-      traceId: toStr(r.trace_id),
-      eventTs: parseBqTimestamp(r.event_ts),
-      userEmail: toStr(r.user_email),
-      buId: toStr(r.bu_id),
-      teamId: toStr(r.team_id),
-      servedModel: toStr(r.served_model),
-      modelArmorVerdict: verdict,
-      detectedFindings:
-        storedFindings ?? inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
-      redactedPromptJson,
-      redactedResponseText,
-      clientIpHash: toNullStr(r.client_ip_hash),
-    };
+    return this.mapBqSocAuditRow(rows[0], { includeText });
   }
 
   public async listSocAuditEvents(filter?: {
@@ -3953,10 +4239,15 @@ export class BigQueryTelemetryService {
     maxLimit?: number;
     exportMode?: boolean;
     offset?: number;
+    /** When true, also selects prompt/response text columns (defaults to false to avoid full-column scans). */
+    includeText?: boolean;
     includeFullBody?: boolean;
+    includeTest?: boolean;
+    includeEval?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }> {
     if (!this.socTable) return { events: [], total: 0 };
     const projectId = this.socTable.split('.')[0];
+    const includeText = filter?.includeText === true || filter?.includeFullBody === true;
     const clauses: string[] = [];
     const params: BqQueryParameter[] = [];
 
@@ -4003,7 +4294,9 @@ export class BigQueryTelemetryService {
     }
     if (filter?.search) {
       clauses.push(
-        '(LOWER(user_email) LIKE @search OR LOWER(served_model) LIKE @search OR LOWER(COALESCE(redacted_prompt_json, "")) LIKE @search OR LOWER(COALESCE(detected_findings, "")) LIKE @search OR LOWER(COALESCE(trace_id, "")) LIKE @search)',
+        includeText
+          ? '(LOWER(user_email) LIKE @search OR LOWER(served_model) LIKE @search OR LOWER(COALESCE(redacted_prompt_json, "")) LIKE @search OR LOWER(COALESCE(detected_findings, "")) LIKE @search OR LOWER(COALESCE(trace_id, "")) LIKE @search)'
+          : '(LOWER(user_email) LIKE @search OR LOWER(served_model) LIKE @search OR LOWER(COALESCE(detected_findings, "")) LIKE @search OR LOWER(COALESCE(trace_id, "")) LIKE @search OR LOWER(request_id) LIKE @search)',
       );
       params.push({
         name: 'search',
@@ -4019,7 +4312,6 @@ export class BigQueryTelemetryService {
         : 500;
     const limit = Math.min(maxCap, Math.max(1, filter?.limit ?? 100));
     const offset = Math.max(0, filter?.offset ?? 0);
-    const includeFullBody = filter?.includeFullBody === true;
     params.push({
       name: 'limit',
       parameterType: { type: 'INT64' },
@@ -4031,25 +4323,8 @@ export class BigQueryTelemetryService {
       parameterValue: { value: String(offset) },
     });
 
-    const promptExpr = includeFullBody
-      ? `COALESCE(redacted_prompt_json, '[]')`
-      : `SUBSTR(COALESCE(redacted_prompt_json, '[]'), 1, 512)`;
-    const responseExpr = includeFullBody
-      ? `COALESCE(redacted_response_text, '')`
-      : `SUBSTR(COALESCE(redacted_response_text, ''), 1, 512)`;
-
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const sql = `
-      SELECT
-        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
-        request_id,
-        COALESCE(trace_id, '') AS trace_id,
-        user_email,
-        bu_id,
-        team_id,
-        served_model,
-        COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
-        COALESCE(
+    const findingsExpr = includeText
+      ? `COALESCE(
           NULLIF(detected_findings, ''),
           CASE
             WHEN COALESCE(model_armor_verdict, 'PASS') = 'PASS' THEN NULL
@@ -4063,61 +4338,74 @@ export class BigQueryTelemetryService {
               ]) AS tag WHERE tag IS NOT NULL
             ), ',')
           END
-        ) AS detected_findings,
-        ${promptExpr} AS redacted_prompt_json,
-        ${responseExpr} AS redacted_response_text,
+        ) AS detected_findings`
+      : 'detected_findings';
+    const textCols = includeText
+      ? `,
+        COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
+        COALESCE(redacted_response_text, '') AS redacted_response_text`
+      : '';
+
+    const rows = await this.runSocQuery(
+      projectId,
+      (hasTestColumns) => {
+        const activeClauses = [...clauses];
+        if (hasTestColumns && filter?.includeTest === false) {
+          activeClauses.push('COALESCE(is_test, FALSE) = FALSE');
+        }
+        if (hasTestColumns && filter?.includeEval === false) {
+          activeClauses.push('COALESCE(is_eval, FALSE) = FALSE');
+        }
+        const where = activeClauses.length > 0 ? `WHERE ${activeClauses.join(' AND ')}` : '';
+        return `
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
+        request_id,
+        COALESCE(trace_id, '') AS trace_id,
+        user_email,
+        bu_id,
+        team_id,
+        served_model,
+        COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+        ${findingsExpr}${textCols},
         client_ip_hash,
+        ${hasTestColumns ? 'COALESCE(is_test, FALSE) AS is_test, COALESCE(is_eval, FALSE) AS is_eval, test_actor_email' : 'FALSE AS is_test, FALSE AS is_eval, CAST(NULL AS STRING) AS test_actor_email'},
         COUNT(*) OVER() AS _total_count
       FROM \`${this.socTable}\`
       ${where}
       ORDER BY event_ts DESC
       LIMIT @limit OFFSET @offset
     `;
-
-    const rows = await this.runQuery(projectId, sql, params);
+      },
+      params,
+      { surface: 'audit_soc_list' },
+    );
     const total = rows.length > 0 ? toNum(rows[0]._total_count, rows.length) : 0;
-
-    const events: SocAuditEvent[] = rows.map((r) => {
-      const requestId = toStr(r.request_id);
-      const verdict = toStr(r.model_armor_verdict, 'PASS') as ModelArmorVerdict;
-      const redactedPromptJson = toStr(r.redacted_prompt_json, '[]');
-      const redactedResponseText = toStr(r.redacted_response_text, '');
-      const storedFindings = parseStoredSocFindings(r.detected_findings);
-      return {
-        auditId: `aud-${requestId}`,
-        requestId,
-        traceId: toStr(r.trace_id),
-        eventTs: parseBqTimestamp(r.event_ts),
-        userEmail: toStr(r.user_email),
-        buId: toStr(r.bu_id),
-        teamId: toStr(r.team_id),
-        servedModel: toStr(r.served_model),
-        modelArmorVerdict: verdict,
-        detectedFindings:
-          storedFindings ?? inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
-        redactedPromptJson,
-        redactedResponseText,
-        clientIpHash: toNullStr(r.client_ip_hash),
-      };
-    });
+    const events: SocAuditEvent[] = rows.map((r) => this.mapBqSocAuditRow(r, { includeText }));
 
     return { events, total };
   }
 
   /**
    * One grouped, 7-day partition-limited metadata-only query for Inbox security findings,
-   * cached for 60 seconds. Never selects or returns prompt or response text.
+   * cached for 5 minutes (300s) with in-flight deduplication and a UTC day-bucketed key.
+   * Never references prompt or response text columns in SQL. Excludes test and eval rows by default.
    */
   public async getGroupedSocFindingsLast7Days(options?: {
     buId?: string;
     now?: Date;
+    includeTest?: boolean;
+    includeEval?: boolean;
   }): Promise<GroupedSocFindingBucket[]> {
     if (!this.socTable) return [];
     const buId = options?.buId?.trim() || '';
-    const cacheKey = buId || '__all__';
+    const includeTest = options?.includeTest === true;
+    const includeEval = options?.includeEval === true;
     const nowMs = options?.now ? options.now.getTime() : this.now();
+    const dayBucket = new Date(nowMs).toISOString().slice(0, 10);
+    const cacheKey = `${buId || '__all__'}|t${includeTest ? '1' : '0'}|e${includeEval ? '1' : '0'}|${dayBucket}`;
     const cached = this.socFindingsCache.get(cacheKey);
-    if (cached && nowMs < cached.expiresAtMs) {
+    if (cached && nowMs >= cached.cachedAtMs && nowMs < cached.expiresAtMs) {
       return cached.value;
     }
     const existingInflight = this.socFindingsInflight.get(cacheKey);
@@ -4125,12 +4413,13 @@ export class BigQueryTelemetryService {
       return existingInflight;
     }
 
-    const sinceIso = new Date(nowMs - 7 * 86_400_000).toISOString();
+    const minuteBucketMs = Math.floor(nowMs / 60_000) * 60_000;
+    const sinceIso = new Date(minuteBucketMs - 7 * 86_400_000).toISOString();
     const job = (async (): Promise<GroupedSocFindingBucket[]> => {
       const projectId = this.socTable.split('.')[0];
-      const clauses: string[] = [
+      const baseClauses: string[] = [
         'event_ts >= @sinceTs',
-        "COALESCE(model_armor_verdict, 'PASS') != 'PASS'",
+        "model_armor_verdict IN ('MASKED', 'BLOCKED')",
       ];
       const params: BqQueryParameter[] = [
         {
@@ -4140,7 +4429,7 @@ export class BigQueryTelemetryService {
         },
       ];
       if (buId) {
-        clauses.push('bu_id = @buId');
+        baseClauses.push('bu_id = @buId');
         params.push({
           name: 'buId',
           parameterType: { type: 'STRING' },
@@ -4148,7 +4437,17 @@ export class BigQueryTelemetryService {
         });
       }
 
-      const sql = `
+      const rows = await this.runSocQuery(
+        projectId,
+        (hasTestColumns) => {
+          const activeClauses = [...baseClauses];
+          if (hasTestColumns && !includeTest) {
+            activeClauses.push('COALESCE(is_test, FALSE) = FALSE');
+          }
+          if (hasTestColumns && !includeEval) {
+            activeClauses.push('COALESCE(is_eval, FALSE) = FALSE');
+          }
+          return `
         WITH recent AS (
           SELECT
             CONCAT('aud-', request_id) AS audit_id,
@@ -4157,23 +4456,14 @@ export class BigQueryTelemetryService {
             COALESCE(bu_id, '') AS bu_id,
             COALESCE(team_id, '') AS team_id,
             COALESCE(served_model, '') AS served_model,
-            COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+            model_armor_verdict,
+            ${hasTestColumns ? 'COALESCE(is_test, FALSE) AS is_test, COALESCE(is_eval, FALSE) AS is_eval, test_actor_email,' : 'FALSE AS is_test, FALSE AS is_eval, CAST(NULL AS STRING) AS test_actor_email,'}
             COALESCE(
               NULLIF(TRIM(SPLIT(REGEXP_REPLACE(COALESCE(detected_findings, ''), r'[\\[\\]"\\s]', ''), ',')[SAFE_OFFSET(0)]), ''),
-              CASE
-                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)PROMPT_INJECTION|PI_AND_JAILBREAK') THEN 'PROMPT_INJECTION'
-                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)PRIVATE_KEY_REDACTED') THEN 'PRIVATE_KEY_BLOCK'
-                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)API_KEY_REDACTED|GCP_API_KEY|AUTH_TOKEN') THEN 'API_KEY_SECRET'
-                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)CREDIT_CARD_REDACTED|CREDIT_CARD_NUMBER') THEN 'CREDIT_CARD'
-                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)SSN_REDACTED|US_SOCIAL_SECURITY_NUMBER') THEN 'US_SSN'
-                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)EMAIL_REDACTED|EMAIL_ADDRESS') THEN 'EMAIL_ADDRESS'
-                WHEN REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)PHONE_REDACTED|PHONE_NUMBER') THEN 'PHONE_NUMBER'
-                WHEN COALESCE(model_armor_verdict, 'PASS') = 'BLOCKED' THEN 'MODEL_ARMOR_POLICY'
-                ELSE 'MODEL_ARMOR_SDP'
-              END
+              IF(model_armor_verdict = 'BLOCKED', 'MODEL_ARMOR_POLICY', 'MODEL_ARMOR_SDP')
             ) AS finding_code
           FROM \`${this.socTable}\`
-          WHERE ${clauses.join(' AND ')}
+          WHERE ${activeClauses.join(' AND ')}
         )
         SELECT
           user_email,
@@ -4181,16 +4471,22 @@ export class BigQueryTelemetryService {
           ANY_VALUE(team_id) AS team_id,
           finding_code,
           COUNT(*) AS total_count,
+          COUNTIF(model_armor_verdict = 'BLOCKED') AS blocked_count,
+          COUNTIF(model_armor_verdict != 'BLOCKED') AS masked_count,
           FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(event_ts), 'UTC') AS latest_event_ts,
           LOGICAL_OR(model_armor_verdict = 'BLOCKED') AS has_blocked,
           TO_JSON_STRING(ARRAY_AGG(audit_id ORDER BY event_ts DESC LIMIT 500)) AS audit_ids_json,
+          TO_JSON_STRING(ARRAY_AGG(IF(model_armor_verdict = 'BLOCKED', audit_id, NULL) IGNORE NULLS ORDER BY event_ts DESC LIMIT 500)) AS blocked_audit_ids_json,
           TO_JSON_STRING(
             ARRAY_AGG(
               STRUCT(
                 audit_id AS auditId,
                 FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS eventTs,
                 served_model AS servedModel,
-                model_armor_verdict AS modelArmorVerdict
+                model_armor_verdict AS modelArmorVerdict,
+                is_test AS isTest,
+                is_eval AS isEval,
+                test_actor_email AS testActorEmail
               )
               ORDER BY event_ts DESC
               LIMIT 200
@@ -4202,8 +4498,10 @@ export class BigQueryTelemetryService {
         ORDER BY has_blocked DESC, MAX(event_ts) DESC
         LIMIT 500
       `;
-
-      const rows = await this.runQuery(projectId, sql, params);
+        },
+        params,
+        { surface: 'inbox_security' },
+      );
       const mergedByKey = new Map<string, GroupedSocFindingBucket>();
       for (const r of rows) {
         const userEmail = toStr(r.user_email).trim().toLowerCase();
@@ -4216,6 +4514,17 @@ export class BigQueryTelemetryService {
           }
         } catch {
           auditIds = [];
+        }
+        let blockedAuditIds: string[] | undefined;
+        if (r.blocked_audit_ids_json !== undefined && r.blocked_audit_ids_json !== null) {
+          try {
+            const parsed = JSON.parse(toStr(r.blocked_audit_ids_json, '[]')) as unknown;
+            if (Array.isArray(parsed)) {
+              blockedAuditIds = parsed.map((id) => String(id ?? '').trim()).filter(Boolean);
+            }
+          } catch {
+            blockedAuditIds = [];
+          }
         }
         let records: GroupedSocFindingRecord[] = [];
         try {
@@ -4231,6 +4540,15 @@ export class BigQueryTelemetryService {
                   item.modelArmorVerdict ?? item.model_armor_verdict,
                   'MASKED',
                 ) as ModelArmorVerdict,
+                ...(item.isTest !== undefined || item.is_test !== undefined
+                  ? { isTest: toBool(item.isTest ?? item.is_test) }
+                  : {}),
+                ...(item.isEval !== undefined || item.is_eval !== undefined
+                  ? { isEval: toBool(item.isEval ?? item.is_eval) }
+                  : {}),
+                ...(item.testActorEmail !== undefined || item.test_actor_email !== undefined
+                  ? { testActorEmail: toNullStr(item.testActorEmail ?? item.test_actor_email) }
+                  : {}),
               }))
               .filter((rec) => Boolean(rec.auditId));
           }
@@ -4242,6 +4560,14 @@ export class BigQueryTelemetryService {
         }
         const findingCode = normalizeSecurityFindingCode(toStr(r.finding_code));
         const rowCount = Math.max(auditIds.length, Math.round(toNum(r.total_count)));
+        const rowBlockedCount =
+          r.blocked_count !== undefined && r.blocked_count !== null
+            ? Math.max(0, Math.round(toNum(r.blocked_count)))
+            : undefined;
+        const rowMaskedCount =
+          r.masked_count !== undefined && r.masked_count !== null
+            ? Math.max(0, Math.round(toNum(r.masked_count)))
+            : undefined;
         const rowLatestTs = parseBqTimestamp(r.latest_event_ts);
         const rowHasBlocked = toBool(r.has_blocked);
         const rowBuId = toStr(r.bu_id);
@@ -4256,13 +4582,20 @@ export class BigQueryTelemetryService {
             teamId: rowTeamId,
             findingCode,
             totalCount: rowCount,
+            ...(rowBlockedCount !== undefined ? { blockedCount: rowBlockedCount } : {}),
+            ...(rowMaskedCount !== undefined ? { maskedCount: rowMaskedCount } : {}),
             latestEventTs: rowLatestTs,
             hasBlocked: rowHasBlocked,
             auditIds,
+            ...(blockedAuditIds !== undefined ? { blockedAuditIds } : {}),
             records,
           });
         } else {
           const mergedAuditIds = Array.from(new Set([...existing.auditIds, ...auditIds])).slice(0, 500);
+          const mergedBlockedAuditIds =
+            existing.blockedAuditIds !== undefined || blockedAuditIds !== undefined
+              ? Array.from(new Set([...(existing.blockedAuditIds ?? []), ...(blockedAuditIds ?? [])])).slice(0, 500)
+              : undefined;
           const recordsById = new Map<string, GroupedSocFindingRecord>();
           for (const rec of existing.records) recordsById.set(rec.auditId, rec);
           for (const rec of records) {
@@ -4275,15 +4608,26 @@ export class BigQueryTelemetryService {
             Date.parse(rowLatestTs) > Date.parse(existing.latestEventTs)
               ? rowLatestTs
               : existing.latestEventTs;
+          const mergedBlockedCount =
+            existing.blockedCount !== undefined || rowBlockedCount !== undefined
+              ? (existing.blockedCount ?? 0) + (rowBlockedCount ?? 0)
+              : undefined;
+          const mergedMaskedCount =
+            existing.maskedCount !== undefined || rowMaskedCount !== undefined
+              ? (existing.maskedCount ?? 0) + (rowMaskedCount ?? 0)
+              : undefined;
           mergedByKey.set(bucketKey, {
             userEmail,
             buId: existing.buId || rowBuId,
             teamId: existing.teamId || rowTeamId,
             findingCode,
             totalCount: Math.max(mergedAuditIds.length, existing.totalCount + rowCount),
+            ...(mergedBlockedCount !== undefined ? { blockedCount: mergedBlockedCount } : {}),
+            ...(mergedMaskedCount !== undefined ? { maskedCount: mergedMaskedCount } : {}),
             latestEventTs,
             hasBlocked: existing.hasBlocked || rowHasBlocked,
             auditIds: mergedAuditIds,
+            ...(mergedBlockedAuditIds !== undefined ? { blockedAuditIds: mergedBlockedAuditIds } : {}),
             records: mergedRecords,
           });
         }
@@ -4294,8 +4638,10 @@ export class BigQueryTelemetryService {
         return Date.parse(b.latestEventTs) - Date.parse(a.latestEventTs);
       });
 
+      const completedAtMs = options?.now ? nowMs : this.now();
       this.socFindingsCache.set(cacheKey, {
-        expiresAtMs: this.now() + BQ_SOC_FINDINGS_CACHE_TTL_MS,
+        cachedAtMs: nowMs,
+        expiresAtMs: completedAtMs + BQ_SOC_FINDINGS_CACHE_TTL_MS,
         value: buckets,
       });
       return buckets;
@@ -4308,7 +4654,11 @@ export class BigQueryTelemetryService {
   }
 
   /** Runs one chart query. The same question within the cache time is asked only once. */
-  private runSeries(table: string, query: SeriesQuery): Promise<Array<Record<string, unknown>>> {
+  private runSeries(
+    table: string,
+    query: SeriesQuery,
+    options?: BqQueryOptions,
+  ): Promise<Array<Record<string, unknown>>> {
     const nowMs = this.now();
     const cacheKey = JSON.stringify([query.sql, query.params.map((p) => p.value)]);
     const cached = this.seriesCache.get(cacheKey);
@@ -4324,6 +4674,7 @@ export class BigQueryTelemetryService {
         parameterType: { type: p.type === 'timestamp' ? 'TIMESTAMP' : 'STRING' },
         parameterValue: { value: p.value },
       })),
+      options,
     );
     this.seriesCache.set(cacheKey, { expiresAtMs: nowMs + BQ_SUMMARY_CACHE_TTL_MS, value });
     value.catch(() => this.seriesCache.delete(cacheKey));
@@ -4354,7 +4705,7 @@ export class BigQueryTelemetryService {
          FROM ${table}
          WHERE ${bqSeriesUsageClauses(filter, addParam)}${groups ? `\n         GROUP BY ${groups}` : ''}`;
     });
-    return toSpendGroups(await this.runSeries(this.finopsTable, query));
+    return toSpendGroups(await this.runSeries(this.finopsTable, query, { surface: 'series_spend' }));
   }
 
   public async getOutcomeGroups(
@@ -4396,7 +4747,9 @@ export class BigQueryTelemetryService {
        ) requests
        GROUP BY bucket`;
     });
-    return toOutcomeGroups(await this.runSeries(this.finopsTable, query));
+    return toOutcomeGroups(
+      await this.runSeries(this.finopsTable, query, { surface: 'series_outcomes' }),
+    );
   }
 
   public async getWeekHours(
@@ -4417,7 +4770,7 @@ export class BigQueryTelemetryService {
          WHERE ${bqSeriesUsageClauses(filter, addParam)}
          GROUP BY 1, 2`,
     );
-    const rows = await this.runSeries(this.finopsTable, query);
+    const rows = await this.runSeries(this.finopsTable, query, { surface: 'series_week_hours' });
     return rows.map((r) => ({
       weekday: toNum(r.week_day),
       hour: toNum(r.hr),
@@ -4703,12 +5056,26 @@ export class BigQueryTelemetryService {
   ): Promise<FindingGroupRow[]> {
     if (!this.socTable) return [];
     const table = `\`${this.socTable}\``;
-    return toFindingGroups(
-      await this.runSeries(
-        this.socTable,
-        findingsQuery(BIGQUERY_SERIES, table, 'detected_findings', filter, timeZone),
-      ),
-    );
+    const runWith = (effective: FindingFilter) =>
+      this.runSeries(
+        this.socTable!,
+        findingsQuery(BIGQUERY_SERIES, table, 'detected_findings', effective, timeZone),
+        { kind: 'audit', surface: 'audit_soc_findings' },
+      );
+    const legacyFilter: FindingFilter = { ...filter, includeTest: true, includeEval: true };
+    if (this.now() < this.socTestColumnsMissingUntilMs) {
+      return toFindingGroups(await runWith(legacyFilter));
+    }
+    try {
+      return toFindingGroups(await runWith(filter));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/unrecognized name|not found inside/i.test(msg) && /\b(is_test|is_eval)\b/i.test(msg)) {
+        this.socTestColumnsMissingUntilMs = this.now() + EFFORT_COLUMN_RECHECK_MS;
+        return toFindingGroups(await runWith(legacyFilter));
+      }
+      throw err;
+    }
   }
 
   /**
@@ -5233,14 +5600,19 @@ export class BigQueryTelemetryService {
       WHERE event_ts < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @retentionDays DAY)
     `;
     try {
-      await this.runQuery(projectId, sql, [
-        {
-          name: 'retentionDays',
-          parameterType: { type: 'INT64' },
-          parameterValue: { value: String(safeDays) },
-        },
-      ]);
-      this.socFindingsCache.clear();
+      await this.runQuery(
+        projectId,
+        sql,
+        [
+          {
+            name: 'retentionDays',
+            parameterType: { type: 'INT64' },
+            parameterValue: { value: String(safeDays) },
+          },
+        ],
+        { kind: 'audit', surface: 'audit_soc_purge' },
+      );
+      this.invalidateSecurityInboxCache();
       return { purged: true };
     } catch (err) {
       return {
@@ -5270,7 +5642,10 @@ export class BigQueryTelemetryService {
 
     const projectId = trimmed.split('.')[0];
     try {
-      const rows = await this.runQuery(projectId, `SELECT 1 AS ok FROM \`${trimmed}\` LIMIT 1`);
+      const rows = await this.runQuery(projectId, `SELECT 1 AS ok FROM \`${trimmed}\` LIMIT 1`, [], {
+        kind: trimmed === this.socTable ? 'audit' : 'usage',
+        surface: 'table_access',
+      });
       return {
         ok: true,
         tableFqn: trimmed,

@@ -2152,17 +2152,22 @@ export async function getOpsHealthSummary(
   return requestJson<ExtendedOpsHealthSummaryResponse>(`/api/v1/ops/health-summary${qs}`);
 }
 
+export type ModelArmorTemplateInspection = ModelArmorTemplateInspectionResponse & {
+  liveVerified?: boolean;
+  reason?: string | null;
+};
+
 export async function getModelArmorTemplate(opts?: {
   templateId?: string;
   includeList?: boolean;
   force?: boolean;
-}): Promise<ModelArmorTemplateInspectionResponse> {
+}): Promise<ModelArmorTemplateInspection> {
   const qs = toQueryString({
     templateId: opts?.templateId?.trim() || undefined,
     includeList: opts?.includeList ? '1' : undefined,
     force: opts?.force ? '1' : undefined,
   });
-  return requestJson<ModelArmorTemplateInspectionResponse>(
+  return requestJson<ModelArmorTemplateInspection>(
     `/api/v1/ops/model-armor/template${qs}`,
   );
 }
@@ -2385,6 +2390,8 @@ export async function getSocLogsPage(params?: {
   limit?: number;
   page?: number;
   includeFullBody?: boolean;
+  includeTest?: boolean;
+  includeEval?: boolean;
 }): Promise<{ events: SocAuditEvent[]; total: number; page: number; limit: number }> {
   const limit = params?.limit ?? 50;
   const page = params?.page ?? 1;
@@ -2398,6 +2405,8 @@ export async function getSocLogsPage(params?: {
     limit,
     page,
     includeFullBody: params?.includeFullBody ? 'true' : undefined,
+    includeTest: params?.includeTest === undefined ? undefined : String(params.includeTest),
+    includeEval: params?.includeEval === undefined ? undefined : String(params.includeEval),
   });
   const data = await requestJson<{ events?: SocAuditEvent[]; total?: number; page?: number; limit?: number }>(
     `/api/v1/logs/soc${qs}`,
@@ -2423,16 +2432,36 @@ export async function getSocLogs(params?: {
   return res.events;
 }
 
-export async function getSocLogDetail(auditId: string): Promise<SocAuditEvent> {
-  return requestJson<SocAuditEvent>(`/api/v1/logs/soc/${encodeURIComponent(auditId)}`);
+export interface SocAuditLookupHints {
+  eventTs?: string | null;
+  buId?: string | null;
+  userEmail?: string | null;
+}
+
+function socLookupQueryString(hints?: SocAuditLookupHints): string {
+  return toQueryString({
+    eventTs: hints?.eventTs?.trim() || undefined,
+    buId: hints?.buId?.trim() || undefined,
+    userEmail: hints?.userEmail?.trim() || undefined,
+  });
+}
+
+export async function getSocLogDetail(
+  auditId: string,
+  hints?: SocAuditLookupHints,
+): Promise<SocAuditEvent> {
+  return requestJson<SocAuditEvent>(
+    `/api/v1/logs/soc/${encodeURIComponent(auditId)}${socLookupQueryString(hints)}`,
+  );
 }
 
 export async function updateSocTriage(
   auditId: string,
   input: UpsertSocCaseTriageInput,
+  hints?: SocAuditLookupHints,
 ): Promise<SocCaseTriage> {
   const res = await requestJson<{ triage?: SocCaseTriage } & SocCaseTriage>(
-    `/api/v1/logs/soc/${encodeURIComponent(auditId)}/triage`,
+    `/api/v1/logs/soc/${encodeURIComponent(auditId)}/triage${socLookupQueryString(hints)}`,
     {
       method: 'PATCH',
       body: JSON.stringify(input),
@@ -2490,6 +2519,8 @@ export interface SocAuditExportParams {
   search?: string;
   from?: string;
   to?: string;
+  includeTest?: boolean;
+  includeEval?: boolean;
 }
 
 export function exportSocAuditUrl(params?: SocAuditExportParams): string {
@@ -2500,6 +2531,8 @@ export function exportSocAuditUrl(params?: SocAuditExportParams): string {
     search: params?.search,
     from: params?.from,
     to: params?.to,
+    includeTest: params?.includeTest === undefined ? undefined : String(params.includeTest),
+    includeEval: params?.includeEval === undefined ? undefined : String(params.includeEval),
   });
   return `/api/v1/logs/soc/export.json${qs}`;
 }

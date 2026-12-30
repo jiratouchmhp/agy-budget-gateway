@@ -2243,7 +2243,7 @@ def _resolve_broker_relay_secret() -> str:
     if explicit and not re.match(r"(?i)^placeholder[-_]", explicit):
         return explicit
     master_key = _get_expected_master_key()
-    if not master_key:
+    if not master_key or re.match(r"(?i)^placeholder[-_]", master_key):
         return ""
     return hmac.new(
         master_key.encode("utf-8"),

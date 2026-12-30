@@ -5,7 +5,8 @@ import { sendFinOpsDigest } from '../../api/client';
 import { Link } from '../../router';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
-import { formatUsdSubtitle } from '../../utils/format';
+import { getTelemetryUnavailableState, type TelemetryHealthLike } from '../costs/costsUtils';
+import { UsageUnavailableBanner } from '../costs/parts';
 import { formatHumanDate, sanitizePlainText } from '../finops/finopsFormat';
 import { Loaded } from '../finops/parts';
 import type { Request } from '../finops/useRequest';
@@ -15,7 +16,11 @@ import { CapMeter } from '../ui/Bars';
 import { Card } from '../ui/Card';
 import { EmptyArt } from '../ui/EmptyArt';
 import { Table, Th } from '../ui/Table';
-import { formatMoney } from '../viz';
+import {
+  formatChargebackMoney,
+  formatChargebackUsdSubtitle,
+  type ChargebackCurrencyOverride,
+} from './costCentres';
 
 type Channel = 'all' | 'slack' | 'teams';
 
@@ -27,6 +32,7 @@ export function SummaryMessageCard({
   target,
   month,
   finished,
+  currencyOverride,
 }: {
   request: Request<FinOpsDigestPayload>;
   report: ChargebackReportResponse;
@@ -35,6 +41,7 @@ export function SummaryMessageCard({
   month: string | null;
   /** The month is over, so its spend is final. */
   finished: boolean;
+  currencyOverride?: ChargebackCurrencyOverride | null;
 }) {
   const { can, role } = useSession();
   const { pushToast } = useToast();
@@ -42,6 +49,8 @@ export function SummaryMessageCard({
   const [sending, setSending] = useState(false);
   const [open, setOpen] = useState(false);
   const digest = request.data;
+  const digestHealth = getTelemetryUnavailableState(digest as TelemetryHealthLike | null);
+  const fmt = (usd: number) => formatChargebackMoney(usd, currencyOverride);
   const ready = Boolean(digest?.slackConfigured || digest?.teamsConfigured);
   const kept = digest ? digest.cacheSavingsUsd + digest.downgradeSavingsUsd : 0;
 
@@ -71,11 +80,15 @@ export function SummaryMessageCard({
       flush
       icon={MessageSquareText}
       title="Stakeholder digest"
-      finding={digest ? `Spend **${formatMoney(digest.mtdSpendUsd)}**, saved **${formatMoney(kept)}**.` : null}
+      finding={
+        digest && !digestHealth.unavailable
+          ? `Spend **${fmt(digest.mtdSpendUsd)}**, saved **${fmt(kept)}**.`
+          : null
+      }
       info="A concise summary of spend and savings for finance or engineering channels in Slack or Teams."
       action={
         <span className="flex flex-wrap items-center gap-2">
-          {!digest ? null : !ready ? (
+          {!digest || digestHealth.unavailable ? null : !ready ? (
             can.canManageSettingsAndGuardrails ? (
               <Link to={{ page: 'settings', view: 'notifications' }} className="ledger-btn-secondary ledger-btn-sm">
                 Configure Slack or Teams
@@ -106,7 +119,16 @@ export function SummaryMessageCard({
       }
       testId="finops-digest-section"
     >
-      {!open ? null : (
+      {digestHealth.unavailable ? (
+        <div className="px-[18px] pb-[18px]">
+          <UsageUnavailableBanner
+            title={digestHealth.title}
+            detail={digestHealth.detail}
+            onRetry={request.reload}
+            testId="chargeback-digest-unavailable"
+          />
+        </div>
+      ) : !open ? null : (
         <div className="px-[18px] pb-[18px]">
           <Loaded request={request} what="Summary" height={170}>
             {(d) => {
@@ -122,17 +144,17 @@ export function SummaryMessageCard({
                     </p>
                     <div className="mt-2 grid gap-x-8 gap-y-2 md:grid-cols-2">
                       <p>
-                        Spend <strong>{formatMoney(d.mtdSpendUsd)}</strong>
-                        {d.effectiveBudgetUsd ? ` of ${formatMoney(d.effectiveBudgetUsd)}` : ''}
+                        Spend <strong>{fmt(d.mtdSpendUsd)}</strong>
+                        {d.effectiveBudgetUsd ? ` of ${fmt(d.effectiveBudgetUsd)}` : ''}
                         {!finished && d.projectedEomUsd > 0 ? (
                           <>
-                            , projected <strong>{formatMoney(d.projectedEomUsd)}</strong> at month-end
+                            , projected <strong>{fmt(d.projectedEomUsd)}</strong> at month-end
                           </>
                         ) : null}
                       </p>
                       <p>
-                        Saved <strong>{formatMoney(savedTotal)}</strong>
-                        {savedTotal > 0 ? `: ${formatMoney(d.cacheSavingsUsd)} from prompt caching, ${formatMoney(d.downgradeSavingsUsd)} from economy model downgrades` : ''}
+                        Saved <strong>{fmt(savedTotal)}</strong>
+                        {savedTotal > 0 ? `: ${fmt(d.cacheSavingsUsd)} from prompt caching, ${fmt(d.downgradeSavingsUsd)} from economy model downgrades` : ''}
                       </p>
                       <p>
                         <strong>{d.activeUsersCount.toLocaleString('en-US')}</strong> of {d.provisionedUsersCount.toLocaleString('en-US')} users active
@@ -153,9 +175,18 @@ export function SummaryMessageCard({
 }
 
 /** The first lines of the FOCUS export, for people who want to check the format before they download it. */
-export function FocusCard({ report }: { report: ChargebackReportResponse }) {
+export function FocusCard({
+  report,
+  currencyOverride,
+}: {
+  report: ChargebackReportResponse;
+  currencyOverride?: ChargebackCurrencyOverride | null;
+}) {
   const [open, setOpen] = useState(false);
   const rows = report.focusPreview ?? [];
+  const fmt = (usd: number) => formatChargebackMoney(usd, currencyOverride);
+  const usdTip = (usd: number | null | undefined, decimals?: number) =>
+    formatChargebackUsdSubtitle(usd, currencyOverride, decimals) ?? undefined;
   return (
     <Card
       flush
@@ -192,11 +223,11 @@ export function FocusCard({ report }: { report: ChargebackReportResponse }) {
                 <td className="text-ink">{r.SubAccountName}</td>
                 <td className="font-code text-caption text-mid">{r.SkuPriceId}</td>
                 <td className="text-right font-mono-tabular text-mid">{r.PricingQuantity.toFixed(4)}</td>
-                <td title={formatUsdSubtitle(r.ListCost, 4) ?? undefined} className="text-right font-mono-tabular text-muted">
-                  {formatMoney(r.ListCost)}
+                <td title={usdTip(r.ListCost, 4)} className="text-right font-mono-tabular text-muted">
+                  {fmt(r.ListCost)}
                 </td>
-                <td title={formatUsdSubtitle(r.EffectiveCost, 4) ?? undefined} className="text-right font-mono-tabular font-semibold text-ink">
-                  {formatMoney(r.EffectiveCost)}
+                <td title={usdTip(r.EffectiveCost, 4)} className="text-right font-mono-tabular font-semibold text-ink">
+                  {fmt(r.EffectiveCost)}
                 </td>
               </tr>
             ))}

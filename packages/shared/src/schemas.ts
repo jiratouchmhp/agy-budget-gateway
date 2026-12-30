@@ -2172,6 +2172,8 @@ export const UserNodeSchema = UserSchema.omit({ status: true })
   .extend({
     userStatus: UserStatusSchema,
     activeKeyCount: z.number().int().min(0),
+    activeDeviceCount: z.number().int().min(0).optional(),
+    hasActiveWorkstation: z.boolean().optional(),
     linkedIdentitiesCount: z.number().int().min(0).optional(),
     linkedProviders: z.array(IdpProviderSchema).optional(),
     authoritativeSourceName: z.string().nullable().optional(),
@@ -3030,6 +3032,7 @@ export const TopUpRequestSchema = z.object({
   justification: z.string(),
   status: TopUpStatusSchema,
   approverEmail: z.string().nullable(),
+  approverName: z.string().nullable().optional(),
   decisionNote: z.string().nullable(),
   decidedAt: z.string().nullable(),
   expiresAt: z.string().nullable(),
@@ -4048,6 +4051,9 @@ export const SocAuditEventSchema = z.object({
   redactedResponseText: z.string(),
   clientIpHash: z.string().nullable(),
   triage: SocCaseTriageSchema.nullable().optional(),
+  isTest: z.boolean().optional(),
+  isEval: z.boolean().optional(),
+  testActorEmail: z.string().nullable().optional(),
 });
 
 export const TraceSpanSchema = z.object({
@@ -4286,6 +4292,8 @@ export const SocLogsQuerySchema = z.object({
     .enum(['true', 'false'])
     .transform((v) => v === 'true')
     .optional(),
+  includeTest: OptionalQueryBooleanSchema,
+  includeEval: OptionalQueryBooleanSchema,
 });
 
 export const AdminAuditLogsQuerySchema = z.object({
@@ -5691,6 +5699,40 @@ export const CreateCommitmentPoolInputSchema = z.object({
 
 export const CreateCommitmentPoolSchema = CreateCommitmentPoolInputSchema;
 
+export const AllocationHealthSchema = z.enum(['under_utilized', 'balanced', 'constrained']);
+
+export const PeriodChargebackCostCenterRowSchema = z.object({
+  costCenter: z.string(),
+  buIds: z.array(z.string()),
+  buNames: z.array(z.string()),
+  allocatedBudgetUsd: z.number(),
+  effectiveBudgetUsd: z.number(),
+  actualSpendUsd: z.number(),
+  varianceUsd: z.number(),
+  utilizationPct: z.number().nullable(),
+  allocationHealth: AllocationHealthSchema,
+  topUpsGrantedUsd: z.number().optional(),
+  provisionedUsers: z.number().int().min(0).optional(),
+  activeUsers: z.number().int().min(0).optional(),
+  variancePct: z.number().nullable().optional(),
+  paygVsSeatsSavingsUsd: z.number().nullable().optional(),
+  cacheSavingsUsd: z.number().optional(),
+  downgradeSavingsUsd: z.number().optional(),
+});
+
+export const BillingPeriodClosureSnapshotSchema = z.object({
+  costCenters: z.array(PeriodChargebackCostCenterRowSchema),
+  totalSpendUsd: z.number(),
+  totalBudgetUsd: z.number(),
+  totalAllocatedBudgetUsd: z.number().optional(),
+  totalTopUpsGrantedUsd: z.number().optional(),
+  unattributedSpendUsd: z.number().optional(),
+  displayCurrency: DisplayCurrencySchema.optional(),
+  exchangeRateToUsd: z.number().positive().optional(),
+  periodStart: z.string().optional(),
+  periodEnd: z.string().optional(),
+});
+
 export const BillingPeriodClosureStatusSchema = z.enum(['open', 'locked']);
 
 export const BillingPeriodClosureSchema = z.object({
@@ -5704,6 +5746,7 @@ export const BillingPeriodClosureSchema = z.object({
   exportSha256: z.string().nullable(),
   lockedBy: z.string().nullable(),
   lockedAt: z.string().nullable(),
+  snapshot: BillingPeriodClosureSnapshotSchema.nullable().optional(),
   updatedAt: z.string(),
 });
 
@@ -5727,6 +5770,7 @@ export const UpsertBillingPeriodClosureInputSchema = z.object({
     .optional(),
   lockedBy: z.string().trim().max(120).nullable().optional(),
   lockedAt: OptionalNullableIsoDatetimeSchema.optional(),
+  snapshot: BillingPeriodClosureSnapshotSchema.nullable().optional(),
 });
 
 export const UpsertBillingPeriodClosureSchema = UpsertBillingPeriodClosureInputSchema;
@@ -5958,6 +6002,10 @@ export const LiveCapUserEntrySchema = z.object({
   lastBlockReason: z.string().nullable(),
   pendingRequestId: z.string().nullable(),
   pendingRequestedUsd: z.number().positive().nullable(),
+  limitingScopeName: z.string().nullable().optional(),
+  limitingScopePct: z.number().min(0).nullable().optional(),
+  personalUtilizationPct: z.number().min(0).nullable().optional(),
+  personalStatus: BudgetStatusSchema.optional(),
 });
 
 export const LiveCapPoolEntrySchema = z.object({
@@ -5974,6 +6022,7 @@ export const LiveCapPoolEntrySchema = z.object({
   activeTopupUsd: z.number().min(0),
   topupExpiresAt: z.string().nullable(),
   affectedUserCount: z.number().int().min(0),
+  memberCount: z.number().int().min(0).optional(),
   pendingRequestId: z.string().nullable(),
   pendingRequestedUsd: z.number().positive().nullable(),
 });
@@ -5985,6 +6034,12 @@ export const LiveCapStatusCountsSchema = z.object({
   constrainedPools: z.number().int().min(0),
   pendingRequests: z.number().int().min(0),
   totalActiveUsers: z.number().int().min(0),
+  personalNearCapCount: z.number().int().min(0).optional(),
+  personalDowngradedCount: z.number().int().min(0).optional(),
+  personalAtCapCount: z.number().int().min(0).optional(),
+  sharedPoolsNearCapCount: z.number().int().min(0).optional(),
+  sharedPoolsDowngradedCount: z.number().int().min(0).optional(),
+  sharedPoolsAtCapCount: z.number().int().min(0).optional(),
 });
 
 export const LiveCapStatusResponseSchema = z.object({
@@ -5992,4 +6047,5 @@ export const LiveCapStatusResponseSchema = z.object({
   counts: LiveCapStatusCountsSchema,
   users: z.array(LiveCapUserEntrySchema),
   pools: z.array(LiveCapPoolEntrySchema),
+  sharedPools: z.array(LiveCapPoolEntrySchema).optional(),
 });

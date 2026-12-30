@@ -1,7 +1,7 @@
-import { startTransition, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { startTransition, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Info, Share2, TriangleAlert } from 'lucide-react';
-import { describeMonth, type HomeSummaryResponse, type MonthSummaryResult, type ScopeType, type SeriesKind } from '@agy/shared';
-import { buildExecutiveReportUrl, getPaginatedUsers } from '../api/client';
+import { describeMonth, type HomeSummaryResponse, type MonthSummaryResult, type ScopeType, type SeriesKind, type UserRole } from '@agy/shared';
+import { buildExecutiveReportUrl, getPaginatedUsers, getUsageAnalytics } from '../api/client';
 import { getHomeSummary } from '../api/home';
 import { getInbox } from '../api/inbox';
 import { getSeries } from '../api/series';
@@ -24,6 +24,47 @@ import { canOpenPage } from '../routes';
 import { useSession } from '../session';
 
 const SCOPES = new Set<string>(['org', 'bu', 'team', 'user']);
+
+/**
+ * Resolves the exact `(scopeType, scopeId)` that `ExecutiveCompareCard` requests for its 12-month
+ * trajectory so `HomePage` can warm the server cache in parallel with the monthly summary.
+ */
+export function resolveHomeTrajectoryScope(
+  urlScopeType: ScopeType | undefined,
+  urlScopeId: string | undefined,
+  session: {
+    role: UserRole | null;
+    buId: string | null;
+    teamId: string | null;
+    userId: string | null;
+    tree: { organizations: ReadonlyArray<{ orgId: string }> } | null;
+    whoAmI?: { user?: { orgId?: string | null } | null } | null;
+  },
+): { scopeType: ScopeType; scopeId: string } | null {
+  const hasUrl = Boolean(urlScopeType && urlScopeId);
+  if (session.role === 'developer') {
+    return session.userId ? { scopeType: 'user', scopeId: session.userId } : null;
+  }
+  if (session.role === 'team_manager') {
+    if (hasUrl && urlScopeType === 'user' && urlScopeId) {
+      return { scopeType: 'user', scopeId: urlScopeId };
+    }
+    if (hasUrl && urlScopeType === 'team' && urlScopeId !== session.teamId) return null;
+    return session.teamId ? { scopeType: 'team', scopeId: session.teamId } : null;
+  }
+  if (session.role === 'bu_admin') {
+    if (hasUrl && (urlScopeType === 'team' || urlScopeType === 'user') && urlScopeId) {
+      return { scopeType: urlScopeType, scopeId: urlScopeId };
+    }
+    if (hasUrl && urlScopeType === 'bu' && urlScopeId !== session.buId) return null;
+    return session.buId ? { scopeType: 'bu', scopeId: session.buId } : null;
+  }
+  if (hasUrl && urlScopeType && urlScopeId) {
+    return { scopeType: urlScopeType, scopeId: urlScopeId };
+  }
+  const orgId = session.whoAmI?.user?.orgId || session.tree?.organizations[0]?.orgId;
+  return orgId ? { scopeType: 'org', scopeId: orgId } : null;
+}
 
 /** The sentence under the headline with its amounts in bold. The first one carries the exact total for checks. */
 function withTotals(summary: MonthSummaryResult, spentUsd: number): ReactNode {
@@ -101,6 +142,27 @@ export function HomePage() {
   );
   const home = summaryLoad.data;
   const inbox = useLoad('inbox', (signal) => getInbox({ pageSize: ATTENTION_ROWS }, signal), 'Unable to load inbox items.');
+
+  const trajectoryScope = resolveHomeTrajectoryScope(scopeType, scopeId, session);
+  const trajectoryScopeType = trajectoryScope?.scopeType;
+  const trajectoryScopeId = trajectoryScope?.scopeId;
+  const loadedScopeKeyRef = useRef<string | null>(null);
+  loadedScopeKeyRef.current = home ? `${home.scope.scopeType}:${home.scope.scopeId}` : null;
+
+  // Start the 12-month usage query alongside the monthly summary instead of waiting until after
+  // Home resolves and renders `ExecutiveCompareCard`.
+  useEffect(() => {
+    if (!trajectoryScopeType || !trajectoryScopeId) return;
+    if (loadedScopeKeyRef.current === `${trajectoryScopeType}:${trajectoryScopeId}`) return;
+    const controller = new AbortController();
+    void getUsageAnalytics(
+      { scopeType: trajectoryScopeType, scopeId: trajectoryScopeId, range: '12m' },
+      { signal: controller.signal },
+    ).catch(() => {
+      // ExecutiveCompareCard issues the visible request and surfaces any load error inline.
+    });
+    return () => controller.abort();
+  }, [trajectoryScopeType, trajectoryScopeId]);
 
   // The headline and the first chart are painted before the other cards are drawn.
   const [showRest, setShowRest] = useState(false);

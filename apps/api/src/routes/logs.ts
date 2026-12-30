@@ -26,6 +26,39 @@ import { isValidW3cTraceId } from '../services/cloudTraceClient.js';
 
 const MAX_LOG_EXPORT_ROWS = 25_000;
 
+const ISO_DATE_OR_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2}))?$/i;
+
+const SocAuditLookupQuerySchema = z.object({
+  eventTs: z
+    .union([
+      z.literal(''),
+      z
+        .string()
+        .trim()
+        .max(64)
+        .refine(
+          (v) => ISO_DATE_OR_TIMESTAMP_RE.test(v) && Number.isFinite(Date.parse(v)),
+          'Must be a valid ISO-8601 date or timestamp',
+        ),
+    ])
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  buId: z
+    .string()
+    .trim()
+    .max(128)
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  userEmail: z
+    .string()
+    .trim()
+    .max(320)
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  reason: z.string().trim().max(500).optional(),
+});
+
 function extractSocAccessReason(req: FastifyRequest): string | null {
   const rawHeader = req.headers['x-agy-access-reason'];
   const headerVal = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim() ?? '';
@@ -670,6 +703,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const res = services.bqTelemetry.isSocEnabled
       ? await services.bqTelemetry.listSocAuditEvents({
           ...effectiveFilter,
+          includeText: effectiveFilter.includeFullBody,
           maxLimit: MAX_LOG_EXPORT_ROWS,
           exportMode: true,
           triage: await readTriageIds(
@@ -743,6 +777,7 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const res = services.bqTelemetry.isSocEnabled
       ? await services.bqTelemetry.listSocAuditEvents({
           ...effectiveFilter,
+          includeText: effectiveFilter.includeFullBody,
           maxLimit: MAX_LOG_EXPORT_ROWS,
           exportMode: true,
           triage: await readTriageIds(
@@ -769,6 +804,9 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       redactedPromptJson: ev.redactedPromptJson,
       redactedResponseText: ev.redactedResponseText,
       clientIpHash: ev.clientIpHash,
+      isTest: ev.isTest ?? false,
+      isEval: ev.isEval ?? false,
+      testActorEmail: ev.testActorEmail ?? null,
       triage: triageMap.get(ev.auditId) ?? null,
     }));
 
@@ -885,9 +923,22 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const roleCheck = enforceSocOrAuditRole(req, reply, 'GET /api/v1/logs/soc/:auditId');
     if (!roleCheck.allowed) return;
 
+    const hints = parseOrReply(SocAuditLookupQuerySchema, req.query ?? {}, reply);
+    if (!hints) return;
+
     const authUser = roleCheck.authUser;
+    if (authUser?.role === 'bu_admin' && hints.buId && hints.buId !== authUser.buId) {
+      return reply.code(403).send({
+        error: 'BU admins can only inspect SOC records within their own business unit',
+        code: 'FORBIDDEN_BU_SCOPE',
+      });
+    }
     const record = services.bqTelemetry.isSocEnabled
-      ? await services.bqTelemetry.getSocAuditEventById(req.params.auditId)
+      ? await services.bqTelemetry.getSocAuditEventById(req.params.auditId, {
+          eventTs: hints.eventTs,
+          buId: authUser?.role === 'bu_admin' ? authUser.buId : hints.buId,
+          userEmail: hints.userEmail,
+        })
       : await services.repo.getSocAuditEventById(req.params.auditId);
     if (!record) {
       return reply.code(404).send({ error: 'SOC audit record not found', code: 'NOT_FOUND' });
@@ -928,12 +979,26 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       const roleCheck = enforceSocOrAuditRole(req, reply, 'PATCH /api/v1/logs/soc/:auditId/triage');
       if (!roleCheck.allowed) return;
 
+      const hints = parseOrReply(SocAuditLookupQuerySchema, req.query ?? {}, reply);
+      if (!hints) return;
+
       const input = parseOrReply(UpsertSocCaseTriageInputSchema, req.body ?? {}, reply);
       if (!input) return;
 
       const authUser = roleCheck.authUser;
+      if (authUser?.role === 'bu_admin' && hints.buId && hints.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only triage SOC records within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
       const record = services.bqTelemetry.isSocEnabled
-        ? await services.bqTelemetry.getSocAuditEventById(req.params.auditId)
+        ? await services.bqTelemetry.getSocAuditEventById(req.params.auditId, {
+            eventTs: hints.eventTs,
+            buId: authUser?.role === 'bu_admin' ? authUser.buId : hints.buId,
+            userEmail: hints.userEmail,
+            includeText: false,
+          })
         : await services.repo.getSocAuditEventById(req.params.auditId);
       if (!record) {
         return reply.code(404).send({ error: 'SOC audit record not found', code: 'NOT_FOUND' });
@@ -1251,7 +1316,12 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     if (bqEvent) {
       const socEvent = services.bqTelemetry.isSocEnabled
         ? await services.bqTelemetry
-            .getSocAuditByTraceId(resolvedTraceId)
+            .getSocAuditByTraceId(resolvedTraceId, {
+              eventTs: bqEvent.eventTs,
+              buId: bqEvent.buId || undefined,
+              userEmail: bqEvent.userEmail || undefined,
+              includeText: false,
+            })
             .catch(() => null)
         : null;
       const { spans: baseSpans, source } = buildBigQueryTraceSpans(bqEvent, socEvent);

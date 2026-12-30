@@ -13,8 +13,14 @@ import type { ChildSort } from './BreakdownTables';
 import { CostChartCard, parseCostChart, type CostChart } from './CostChartCard';
 import { CostsBreakdownTable, type BreakdownTab } from './CostsBreakdownTable';
 import { AppsCard, HoursCard, TokenCostCard, VendorsCard, WhoUsedItCard } from './OverviewCards';
-import { fetchUsageAnalyticsWithPeriod, periodQueryParams, type ProviderFilter } from './costsUtils';
+import {
+  fetchUsageAnalyticsWithPeriod,
+  getTelemetryUnavailableState,
+  periodQueryParams,
+  type ProviderFilter,
+} from './costsUtils';
 import { useAddressSearch, useSeries, type SeriesFilterOptions } from './hooks';
+import { UsageUnavailableBanner } from './parts';
 import { isThisMonth, limitsOf } from './periods';
 
 interface CostsOverviewViewProps {
@@ -100,8 +106,9 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
     return () => controller.abort();
   }, [scopeType, scopeId, range, month, from, to, isCustomRange, provider, source, app, query, sort, page, attempt, onResolvedScopeName]);
 
+  const telemetry = getTelemetryUnavailableState(data);
   const filtered = provider !== 'all' || source !== 'all' || app !== null;
-  const ready = data !== null && data.scope.scopeId === scopeId;
+  const ready = data !== null && data.scope.scopeId === scopeId && !telemetry.unavailable;
 
   const kinds: SeriesKind[] =
     scopeType === 'user'
@@ -163,7 +170,7 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
       className={cn('space-y-[18px] transition-opacity duration-200', loading && 'opacity-70')}
       aria-busy={loading}
       data-testid="costs-overview"
-      data-total-usd={data.summary.totalUsd}
+      data-total-usd={telemetry.unavailable ? undefined : data.summary.totalUsd}
     >
       {error ? <LoadError what="Latest cost summary" detail={error} onRetry={retry} /> : null}
 
@@ -202,6 +209,23 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
         </nav>
       ) : null}
 
+      {telemetry.unavailable ? (
+        <UsageUnavailableBanner
+          title={telemetry.title}
+          detail={telemetry.detail}
+          onRetry={retry}
+          testId="costs-usage-unavailable"
+        />
+      ) : (
+      <>
+      {telemetry.partial ? (
+        <UsageUnavailableBanner
+          title={telemetry.title}
+          detail={telemetry.detail}
+          onRetry={retry}
+          testId="costs-usage-degraded"
+        />
+      ) : null}
       <Grid>
         <CostChartCard
           data={data}
@@ -257,6 +281,8 @@ export function CostsOverviewView({ scope, period, provider, source, app, canVie
         />
         <DailyActivityCard data={data} period={period} />
       </Grid>
+      </>
+      )}
     </div>
   );
 }

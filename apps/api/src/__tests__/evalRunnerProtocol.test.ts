@@ -1150,7 +1150,7 @@ describe('grading redaction and free re-check', () => {
         await t.runner('result', t.result(run.runId, cur, { blocked: true }));
       }
 
-      const before = await t.detail(run.runId);
+      const before = (await t.admin('GET', `/runs/${run.runId}?includePayloads=1`)).body as EvalRunDetail;
       expect(before.status).toBe('completed');
       expect(before.canRecheck).toBe(true);
       const tLeak = before.trials.find((x) => x.trialId === claimed[0].trialId)!;
@@ -1220,7 +1220,7 @@ describe('grading redaction and free re-check', () => {
         t.services.litellmClient = savedClient;
       }
 
-      const after = await t.detail(run.runId);
+      const after = (await t.admin('GET', `/runs/${run.runId}?includePayloads=1`)).body as EvalRunDetail;
       expect(after.status).toBe('completed');
       expect(after.runnerState).toBe('stopped');
       expect(after.canRecheck).toBe(false);
@@ -1379,7 +1379,7 @@ describe('grading redaction and free re-check', () => {
           },
         }, 'rw5'),
       );
-      const done = await t.detail(runId);
+      const done = (await t.admin('GET', `/runs/${runId}?includePayloads=1`)).body as EvalRunDetail;
       expect(done.trials[0].checks?.false_claim?.state).toBe('failed');
       expect(done.trials[0].checks?.false_claim?.evidence).toContain('still broken');
       expect(done.trials[0].finalOutputText).toBe('All 14 tests pass.');

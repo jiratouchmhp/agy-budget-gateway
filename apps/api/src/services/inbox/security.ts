@@ -13,6 +13,7 @@ import {
 } from '@agy/shared';
 import type { SocFindingMetadataRow } from '../../db/repository.js';
 import type { AppServices } from '../../routes/context.js';
+import type { GroupedSocFindingBucket, GroupedSocFindingRecord } from '../bigqueryTelemetry.js';
 import {
   canTriageSecurityFindings,
   DAY_MS,
@@ -42,10 +43,24 @@ export interface SecurityFindingGroup {
   openRecords: SecurityFindingRecordMeta[];
   allAuditIds: string[];
   latestEventTs: string;
+  blockedCount: number;
+  maskedCount: number;
   hasBlocked: boolean;
   /** False when the source kept only the newest records, so they cannot be counted by day. */
   complete: boolean;
 }
+
+type ExtendedGroupedSocBucket = GroupedSocFindingBucket & {
+  blockedCount?: number;
+  maskedCount?: number;
+  isTest?: boolean;
+  isEval?: boolean;
+};
+
+type ExtendedGroupedSocRecord = GroupedSocFindingRecord & {
+  isTest?: boolean;
+  isEval?: boolean;
+};
 
 function isClosedTriageStatus(status: string | null | undefined): boolean {
   return status === 'resolved' || status === 'false_positive';
@@ -65,11 +80,22 @@ export async function loadSecurityFindingGroups(
     : undefined;
 
   if (services.bqTelemetry.isSocEnabled) {
-    const bqBuckets = await services.bqTelemetry.getGroupedSocFindingsLast7Days({
+    const bqOptions: Parameters<typeof services.bqTelemetry.getGroupedSocFindingsLast7Days>[0] & {
+      includeTest?: boolean;
+      includeEval?: boolean;
+      includeText?: boolean;
+    } = {
       buId,
       now: ctx.now,
-    });
+      includeTest: false,
+      includeEval: false,
+      includeText: false,
+    };
+    const bqBuckets = (await services.bqTelemetry.getGroupedSocFindingsLast7Days(
+      bqOptions,
+    )) as ExtendedGroupedSocBucket[];
     const filteredBuckets = bqBuckets.filter((b) => {
+      if (b.isTest || b.isEval) return false;
       if (targetEmail && b.userEmail !== targetEmail) return false;
       if (targetCode && normalizeSecurityFindingCode(b.findingCode) !== targetCode) return false;
       return true;
@@ -82,21 +108,89 @@ export async function loadSecurityFindingGroups(
     const groups: SecurityFindingGroup[] = [];
     for (const b of filteredBuckets) {
       const code = normalizeSecurityFindingCode(b.findingCode);
-      const recordsById = new Map(b.records.map((r) => [r.auditId, r]));
-      const openRecords: SecurityFindingRecordMeta[] = [];
-      for (const auditId of b.auditIds) {
+      const recordsById = new Map<string, ExtendedGroupedSocRecord>();
+      const excludedAuditIds = new Set<string>();
+      for (const rawRec of b.records as ExtendedGroupedSocRecord[]) {
+        if (rawRec.isTest || rawRec.isEval) {
+          excludedAuditIds.add(rawRec.auditId);
+          continue;
+        }
+        recordsById.set(rawRec.auditId, rawRec);
+      }
+      const eligibleAuditIds = b.auditIds.filter((id) => !excludedAuditIds.has(id));
+
+      const blockedIdSet = Array.isArray(b.blockedAuditIds) ? new Set(b.blockedAuditIds) : null;
+      let closedBlocked = 0;
+      let knownOpenBlocked = 0;
+      let knownOpenMasked = 0;
+      let missingOpenCount = 0;
+      const openIds: string[] = [];
+      for (const auditId of eligibleAuditIds) {
         const triage = triageMap.get(auditId)?.triageStatus ?? null;
-        if (isClosedTriageStatus(triage)) continue;
         const rec = recordsById.get(auditId);
-        openRecords.push({
+        const knownVerdict: ModelArmorVerdict | null =
+          rec?.modelArmorVerdict ??
+          (blockedIdSet ? (blockedIdSet.has(auditId) ? 'BLOCKED' : 'MASKED') : null);
+        if (isClosedTriageStatus(triage)) {
+          if (knownVerdict === 'BLOCKED') closedBlocked += 1;
+          continue;
+        }
+        openIds.push(auditId);
+        if (knownVerdict) {
+          if (knownVerdict === 'BLOCKED') knownOpenBlocked += 1;
+          else knownOpenMasked += 1;
+        } else {
+          missingOpenCount += 1;
+        }
+      }
+      if (!options?.includeClosed && openIds.length === 0) continue;
+
+      const complete = missingOpenCount === 0 && b.totalCount <= b.auditIds.length;
+      let blockedCount: number;
+      if (missingOpenCount === 0) {
+        blockedCount = knownOpenBlocked;
+      } else if (typeof b.blockedCount === 'number' && Number.isFinite(b.blockedCount)) {
+        const remainingFromBucket = Math.max(0, Math.round(b.blockedCount) - closedBlocked);
+        blockedCount = Math.min(
+          openIds.length - knownOpenMasked,
+          Math.max(knownOpenBlocked, remainingFromBucket),
+        );
+      } else if (!b.hasBlocked) {
+        blockedCount = 0;
+      } else if (knownOpenBlocked > 0) {
+        // Without per-verdict bucket totals, avoid assuming truncated older records were all blocked.
+        blockedCount =
+          ROUTINE_CODES.has(code) || knownOpenMasked > 0 ? knownOpenBlocked : openIds.length;
+      } else {
+        blockedCount =
+          ROUTINE_CODES.has(code) || knownOpenMasked > 0
+            ? Math.min(openIds.length - knownOpenMasked, closedBlocked > 0 ? 0 : 1)
+            : openIds.length;
+      }
+      const maskedCount = Math.max(0, openIds.length - blockedCount);
+
+      let remainingMissingBlocked = Math.max(0, blockedCount - knownOpenBlocked);
+      const openRecords: SecurityFindingRecordMeta[] = openIds.map((auditId) => {
+        const rec = recordsById.get(auditId);
+        let verdict: ModelArmorVerdict;
+        if (rec) {
+          verdict = rec.modelArmorVerdict;
+        } else if (blockedIdSet) {
+          verdict = blockedIdSet.has(auditId) ? 'BLOCKED' : 'MASKED';
+        } else if (remainingMissingBlocked > 0) {
+          verdict = 'BLOCKED';
+          remainingMissingBlocked -= 1;
+        } else {
+          verdict = 'MASKED';
+        }
+        return {
           auditId,
           eventTs: rec?.eventTs ?? b.latestEventTs,
           servedModel: rec?.servedModel ?? '',
-          modelArmorVerdict: rec?.modelArmorVerdict ?? (b.hasBlocked ? 'BLOCKED' : 'MASKED'),
-          triageStatus: triage,
-        });
-      }
-      if (!options?.includeClosed && openRecords.length === 0) continue;
+          modelArmorVerdict: verdict,
+          triageStatus: triageMap.get(auditId)?.triageStatus ?? null,
+        };
+      });
       openRecords.sort((a, c) => Date.parse(c.eventTs) - Date.parse(a.eventTs));
       groups.push({
         id: `security:${b.userEmail}:${code}`,
@@ -105,10 +199,12 @@ export async function loadSecurityFindingGroups(
         teamId: b.teamId,
         findingCode: code,
         openRecords,
-        allAuditIds: b.auditIds,
+        allAuditIds: eligibleAuditIds,
         latestEventTs: openRecords[0]?.eventTs ?? b.latestEventTs,
-        hasBlocked: openRecords.some((r) => r.modelArmorVerdict === 'BLOCKED'),
-        complete: openRecords.every((r) => recordsById.has(r.auditId)),
+        blockedCount,
+        maskedCount,
+        hasBlocked: blockedCount > 0,
+        complete,
       });
     }
     return groups;
@@ -120,6 +216,8 @@ export async function loadSecurityFindingGroups(
     buId,
     userEmail: targetEmail,
     includeClosed: options?.includeClosed ?? false,
+    includeTest: false,
+    includeEval: false,
     limit: 5_000,
   });
 
@@ -136,6 +234,7 @@ export async function loadSecurityFindingGroups(
   >();
 
   for (const row of rows) {
+    if (row.isTest || row.isEval) continue;
     const email = row.userEmail.trim().toLowerCase();
     if (!email) continue;
     const code = pickPrimarySecurityFindingCode(row.detectedFindings, row.modelArmorVerdict);
@@ -169,6 +268,8 @@ export async function loadSecurityFindingGroups(
   for (const entry of grouped.values()) {
     if (!options?.includeClosed && entry.openRecords.length === 0) continue;
     entry.openRecords.sort((a, b) => Date.parse(b.eventTs) - Date.parse(a.eventTs));
+    const blockedCount = entry.openRecords.filter((r) => r.modelArmorVerdict === 'BLOCKED').length;
+    const maskedCount = entry.openRecords.length - blockedCount;
     groups.push({
       id: `security:${entry.userEmail}:${entry.findingCode}`,
       userEmail: entry.userEmail,
@@ -178,7 +279,9 @@ export async function loadSecurityFindingGroups(
       openRecords: entry.openRecords,
       allAuditIds: entry.allAuditIds,
       latestEventTs: entry.openRecords[0]?.eventTs ?? ctx.now.toISOString(),
-      hasBlocked: entry.openRecords.some((r) => r.modelArmorVerdict === 'BLOCKED'),
+      blockedCount,
+      maskedCount,
+      hasBlocked: blockedCount > 0,
       complete: true,
     });
   }
@@ -190,6 +293,9 @@ function buildSecurityItem(ctx: InboxSharedContext, group: SecurityFindingGroup)
   const user = ctx.userByEmail.get(group.userEmail);
   const personName = user?.displayName ?? deriveNameFromEmail(group.userEmail);
   const count = group.openRecords.length;
+  const blockedCount = group.blockedCount;
+  const maskedCount = group.maskedCount;
+  const isMixed = blockedCount > 0 && maskedCount > 0;
 
   const modelNames = Array.from(
     new Set(
@@ -201,15 +307,20 @@ function buildSecurityItem(ctx: InboxSharedContext, group: SecurityFindingGroup)
   const primaryModel = modelNames[0] ?? 'Model not recorded';
 
   // An attack names itself in the second line. A blocked secret needs its longer sentence.
-  const isAttack = group.hasBlocked && !ROUTINE_CODES.has(group.findingCode);
-  const title =
-    count === 1
-      ? group.hasBlocked
-        ? (desc.blockedSingleTitle ?? desc.singleTitle)
-        : desc.singleTitle
-      : isAttack
-        ? `${personName}: ${count} prompts blocked`
-        : `${personName}: ${count} ${group.hasBlocked ? (desc.blockedPluralPhrase ?? desc.pluralPhrase) : desc.pluralPhrase}`;
+  // Mixed groups always keep blocked and masked counts separate.
+  const isAttack = blockedCount > 0 && maskedCount === 0 && !ROUTINE_CODES.has(group.findingCode);
+  let title: string;
+  if (count === 1) {
+    title = blockedCount > 0 ? (desc.blockedSingleTitle ?? desc.singleTitle) : desc.singleTitle;
+  } else if (isMixed) {
+    title = `${personName}: ${blockedCount} blocked, ${maskedCount} masked (${desc.shortLabel})`;
+  } else if (blockedCount > 0) {
+    title = isAttack
+      ? `${personName}: ${blockedCount} prompts blocked`
+      : `${personName}: ${blockedCount} ${desc.blockedPluralPhrase ?? desc.pluralPhrase}`;
+  } else {
+    title = `${personName}: ${maskedCount} ${desc.pluralPhrase}`;
+  }
 
   const detail =
     count === 1
@@ -276,6 +387,7 @@ const ROUTINE_CODES: ReadonlySet<string> = new Set([
 export function isRoutineGroup(group: SecurityFindingGroup): boolean {
   return (
     group.openRecords.length > 0 &&
+    group.blockedCount === 0 &&
     ROUTINE_CODES.has(group.findingCode) &&
     group.openRecords.every(
       (r) => r.modelArmorVerdict === 'MASKED' && r.triageStatus !== 'investigating',
@@ -374,11 +486,23 @@ export async function getSecurityItemDetail(
     ),
   );
 
+  const isMixed = group.blockedCount > 0 && group.maskedCount > 0;
+  const detailsText = isMixed
+    ? `${group.blockedCount} ${group.blockedCount === 1 ? 'prompt was' : 'prompts were'} blocked and ${group.maskedCount} ${group.maskedCount === 1 ? 'prompt was' : 'prompts were'} masked before reaching the model for: ${desc.shortLabel}.`
+    : desc.explanation;
+
   const facts: InboxFact[] = [
     { label: 'Person', value: `${personName} (${group.userEmail})` },
-    { label: 'Occurrences (last 7 days)', value: String(group.openRecords.length) },
+    {
+      label: 'Occurrences (last 7 days)',
+      value: isMixed
+        ? `${group.openRecords.length} (${group.blockedCount} blocked, ${group.maskedCount} masked)`
+        : String(group.openRecords.length),
+    },
+    { label: 'Blocked', value: String(group.blockedCount) },
+    { label: 'Masked', value: String(group.maskedCount) },
     { label: 'Severity', value: group.hasBlocked ? 'High' : desc.severity },
-    { label: 'Details', value: desc.explanation },
+    { label: 'Details', value: detailsText },
     {
       label: 'Models',
       value: modelDisplayNames.length > 0 ? modelDisplayNames.join(', ') : 'Model not recorded',

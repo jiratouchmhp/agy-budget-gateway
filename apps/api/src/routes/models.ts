@@ -5764,10 +5764,15 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     },
   );
 
+  type ModelArmorTemplateInspectionWithVerification = ModelArmorTemplateInspectionResponse & {
+    liveVerified: boolean;
+    reason: string | null;
+  };
+
   const MODEL_ARMOR_INSPECT_CACHE_TTL_MS = 60_000;
   const modelArmorInspectCache = new Map<
     string,
-    { expiresAtMs: number; value: ModelArmorTemplateInspectionResponse }
+    { expiresAtMs: number; value: ModelArmorTemplateInspectionWithVerification }
   >();
 
   const resolveModelArmorAccessToken = async (
@@ -5941,12 +5946,21 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
     const cacheAndReturn = (
       result: ModelArmorTemplateInspectionResponse,
-    ): ModelArmorTemplateInspectionResponse => {
+    ): ModelArmorTemplateInspectionWithVerification => {
+      const liveVerified = result.status === 'live';
+      const reason = liveVerified
+        ? null
+        : result.note?.trim() || 'Model Armor template could not be verified.';
+      const enriched: ModelArmorTemplateInspectionWithVerification = {
+        ...result,
+        liveVerified,
+        reason,
+      };
       modelArmorInspectCache.set(cacheKey, {
         expiresAtMs: Date.now() + MODEL_ARMOR_INSPECT_CACHE_TTL_MS,
-        value: result,
+        value: enriched,
       });
-      return result;
+      return enriched;
     };
 
     const modelArmorDisabled =

@@ -177,13 +177,14 @@ func TestAttributionEnvDetectionAndOverrides(t *testing.T) {
 	clearAttributionCache()
 	emptyDir := t.TempDir()
 
-	// Default non-CI environment
+	// Default non-CI environment outside a git repo falls back to the folder basename (#41).
 	h := ResolveAttributionHeaders(emptyDir, true)
 	if h[AttributionWorkflowHeader] != "interactive_ide" || h[AttributionClientSurfaceHeader] != "agy-cli" {
 		t.Fatalf("unexpected defaults: %+v", h)
 	}
-	if _, hasRepo := h[AttributionRepoHeader]; hasRepo {
-		t.Fatalf("expected no repo header outside git repo, got %+v", h)
+	wantFallback := filepath.Base(emptyDir)
+	if h[AttributionRepoHeader] != wantFallback {
+		t.Fatalf("X-AGY-Repo = %q, want folder fallback %q", h[AttributionRepoHeader], wantFallback)
 	}
 
 	// Each CI variable triggers ci_agent
@@ -221,7 +222,9 @@ func TestAttributionEnvDetectionAndOverrides(t *testing.T) {
 		t.Fatalf("unexpected env overrides: %+v", overridden)
 	}
 
-	// Invalid AGY_PROJECT_TAG / AGY_REPO_SLUG / AGY_WORKFLOW_TYPE are rejected cleanly
+	// Invalid AGY_PROJECT_TAG / AGY_REPO_SLUG / AGY_WORKFLOW_TYPE are rejected cleanly.
+	// Outside a git repo, an invalid AGY_REPO_SLUG is discarded and falls back to the folder basename
+	// (or is omitted when the directory is skipped such as /tmp).
 	clearAttributionCIEnv(t)
 	t.Setenv("AGY_PROJECT_TAG", "bad project tag with spaces!")
 	t.Setenv("AGY_REPO_SLUG", "../traversal")
@@ -231,10 +234,163 @@ func TestAttributionEnvDetectionAndOverrides(t *testing.T) {
 	if _, ok := sanitized[AttributionProjectHeader]; ok {
 		t.Fatalf("invalid project tag should be omitted: %+v", sanitized)
 	}
-	if _, ok := sanitized[AttributionRepoHeader]; ok {
-		t.Fatalf("traversal repo slug should be omitted: %+v", sanitized)
+	if sanitized[AttributionRepoHeader] != wantFallback || strings.Contains(sanitized[AttributionRepoHeader], "..") {
+		t.Fatalf("traversal repo slug should be rejected and fall back to %q, got %+v", wantFallback, sanitized)
 	}
 	if sanitized[AttributionWorkflowHeader] != "interactive_ide" || sanitized[AttributionClientSurfaceHeader] != "agy-cli" {
 		t.Fatalf("invalid overrides should fall back to defaults: %+v", sanitized)
+	}
+	if tmpHdrs := ResolveAttributionHeaders("/tmp", true); tmpHdrs[AttributionRepoHeader] != "" {
+		t.Fatalf("traversal repo slug in skipped dir should omit X-AGY-Repo, got %+v", tmpHdrs)
+	}
+}
+
+func TestAttributionRepoNameFallback(t *testing.T) {
+	clearAttributionCIEnv(t)
+	clearAttributionCache()
+	origNow := attributionNowFn
+	t.Cleanup(func() {
+		attributionNowFn = origNow
+		clearAttributionCache()
+	})
+
+	clock := &testClock{now: time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)}
+	attributionNowFn = clock.Now
+
+	sandbox := t.TempDir()
+
+	// 1. Plain non-git folder uses sanitized basename.
+	plainDir := filepath.Join(sandbox, "local-service")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatalf("mkdir plainDir: %v", err)
+	}
+	if got := ResolveAttributionHeaders(plainDir, true)[AttributionRepoHeader]; got != "local-service" {
+		t.Fatalf("plain folder X-AGY-Repo = %q, want local-service", got)
+	}
+
+	// 2. Spaces become hyphens and disallowed characters are stripped; punctuation-only is omitted.
+	messyDir := filepath.Join(sandbox, "My   Cool App (v2)!")
+	if err := os.MkdirAll(messyDir, 0o755); err != nil {
+		t.Fatalf("mkdir messyDir: %v", err)
+	}
+	if got := ResolveAttributionHeaders(messyDir, true)[AttributionRepoHeader]; got != "My-Cool-App-v2" {
+		t.Fatalf("messy folder X-AGY-Repo = %q, want My-Cool-App-v2", got)
+	}
+
+	invalidDir := filepath.Join(sandbox, "!!! @@@")
+	if err := os.MkdirAll(invalidDir, 0o755); err != nil {
+		t.Fatalf("mkdir invalidDir: %v", err)
+	}
+	if got, ok := ResolveAttributionHeaders(invalidDir, true)[AttributionRepoHeader]; ok {
+		t.Fatalf("expected X-AGY-Repo omitted for disallowed-only folder, got %q", got)
+	}
+
+	// 3. .agy-project takes priority over folder name and maps ':' to '-'.
+	taggedDir := filepath.Join(sandbox, "tagged-folder")
+	if err := os.MkdirAll(taggedDir, 0o755); err != nil {
+		t.Fatalf("mkdir taggedDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(taggedDir, ".agy-project"), []byte("finops:billing-v2\n"), 0o644); err != nil {
+		t.Fatalf("write .agy-project: %v", err)
+	}
+	taggedHdrs := ResolveAttributionHeaders(taggedDir, true)
+	if taggedHdrs[AttributionRepoHeader] != "finops-billing-v2" {
+		t.Fatalf(".agy-project fallback X-AGY-Repo = %q, want finops-billing-v2", taggedHdrs[AttributionRepoHeader])
+	}
+	if taggedHdrs[AttributionProjectHeader] != "finops:billing-v2" {
+		t.Fatalf("X-AGY-Project = %q, want finops:billing-v2", taggedHdrs[AttributionProjectHeader])
+	}
+
+	// 4. AGY_PROJECT_TAG overrides .agy-project and folder name immediately; AGY_REPO_SLUG wins over both.
+	t.Setenv("AGY_PROJECT_TAG", "team:payments")
+	if got := ResolveAttributionHeaders(taggedDir, true)[AttributionRepoHeader]; got != "team-payments" {
+		t.Fatalf("AGY_PROJECT_TAG fallback X-AGY-Repo = %q, want team-payments", got)
+	}
+	t.Setenv("AGY_REPO_SLUG", "acme/explicit-override")
+	if got := ResolveAttributionHeaders(taggedDir, true)[AttributionRepoHeader]; got != "acme/explicit-override" {
+		t.Fatalf("AGY_REPO_SLUG override X-AGY-Repo = %q, want acme/explicit-override", got)
+	}
+	t.Setenv("AGY_REPO_SLUG", "")
+	t.Setenv("AGY_PROJECT_TAG", "")
+
+	// 5. Git repo without origin remote uses gitRoot basename even from a nested subfolder.
+	localRepo := filepath.Join(sandbox, "local-only-repo")
+	nested := filepath.Join(localRepo, "src", "internal")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(localRepo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	gitCfgPath := filepath.Join(localRepo, ".git", "config")
+	if err := os.WriteFile(gitCfgPath, []byte("[core]\n\trepositoryformatversion = 0\n[remote \"upstream\"]\n\turl = git@github.com:other/upstream.git\n"), 0o644); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+	if got := ResolveAttributionHeaders(nested, true)[AttributionRepoHeader]; got != "local-only-repo" {
+		t.Fatalf("local git repo subfolder X-AGY-Repo = %q, want local-only-repo", got)
+	}
+
+	// 6. Adding an origin remote is picked up after the 30s cache TTL expires.
+	if err := os.WriteFile(gitCfgPath, []byte("[remote \"origin\"]\n\turl = https://github.com/acme/local-only-repo.git\n"), 0o644); err != nil {
+		t.Fatalf("update .git/config: %v", err)
+	}
+	clock.Advance(15 * time.Second)
+	if got := ResolveAttributionHeaders(nested, true)[AttributionRepoHeader]; got != "local-only-repo" {
+		t.Fatalf("expected cached fallback within TTL, got %q", got)
+	}
+	clock.Advance(16 * time.Second)
+	if got := ResolveAttributionHeaders(nested, true)[AttributionRepoHeader]; got != "acme/local-only-repo" {
+		t.Fatalf("expected origin remote after TTL, got %q", got)
+	}
+
+	// 7. Git repo without origin remote and with .agy-project prefers project tag over gitRoot basename.
+	localTaggedRepo := filepath.Join(sandbox, "local-tagged-repo")
+	localTaggedSub := filepath.Join(localTaggedRepo, "cmd")
+	if err := os.MkdirAll(localTaggedSub, 0o755); err != nil {
+		t.Fatalf("mkdir localTaggedSub: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(localTaggedRepo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localTaggedRepo, ".agy-project"), []byte("team:checkout\n"), 0o644); err != nil {
+		t.Fatalf("write .agy-project: %v", err)
+	}
+	if got := ResolveAttributionHeaders(localTaggedSub, true)[AttributionRepoHeader]; got != "team-checkout" {
+		t.Fatalf("local tagged git repo X-AGY-Repo = %q, want team-checkout", got)
+	}
+
+	// 8. Skipped directories omit X-AGY-Repo, while subdirectories of home keep their basename.
+	fakeHome := filepath.Join(sandbox, "sample-home-dir")
+	homeChild := filepath.Join(fakeHome, "my-project")
+	if err := os.MkdirAll(homeChild, 0o755); err != nil {
+		t.Fatalf("mkdir homeChild: %v", err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	for _, skipped := range []string{
+		"/",
+		".",
+		"..",
+		"./",
+		"../",
+		"C:",
+		`C:\`,
+		"C:/",
+		"/tmp",
+		"/tmp/",
+		os.TempDir(),
+		fakeHome,
+	} {
+		if got, ok := ResolveAttributionHeaders(skipped, true)[AttributionRepoHeader]; ok {
+			t.Fatalf("expected X-AGY-Repo omitted for %q, got %q", skipped, got)
+		}
+	}
+	if got := ResolveAttributionHeaders(homeChild, true)[AttributionRepoHeader]; got != "my-project" {
+		t.Fatalf("home child X-AGY-Repo = %q, want my-project", got)
+	}
+
+	// 9. Disabled returns empty map even when fallback applies.
+	if disabled := ResolveAttributionHeaders(homeChild, false); len(disabled) != 0 {
+		t.Fatalf("expected empty map when disabled, got %+v", disabled)
 	}
 }

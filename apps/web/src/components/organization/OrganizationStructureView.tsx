@@ -453,12 +453,12 @@ export function OrganizationStructureView({
               data-testid={`org-card-${org.orgId}`}
               className="overflow-hidden rounded-2xl border border-line bg-card shadow-[var(--elevation-card)]"
             >
-              <div className="flex flex-wrap items-start justify-between gap-3 px-5 py-4">
-                <div className="flex min-w-0 flex-1 items-start gap-3.5">
+              <div className="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-start sm:justify-between sm:flex-wrap sm:px-5">
+                <div className="flex w-full min-w-0 items-start gap-3.5 sm:w-auto sm:min-w-[240px] sm:flex-1">
                   <IconTile icon={Building2} tone="blue" size="md" />
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="truncate text-lead font-semibold text-secondary-ink">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <h2 className="min-w-0 max-w-full break-words text-lead font-semibold text-secondary-ink sm:truncate">
                         {org.name}
                       </h2>
                       {org.costCenter ? (
@@ -476,7 +476,7 @@ export function OrganizationStructureView({
                 </div>
 
                 {canManageOrgAndBus ? (
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <div className="flex w-full shrink-0 flex-wrap items-center gap-1.5 sm:w-auto">
                     <button
                       type="button"
                       data-testid={`org-edit-btn-${org.orgId}`}
@@ -683,8 +683,8 @@ export function OrganizationStructureView({
                       )}
                     >
                       {/* BU Header */}
-                      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:flex-wrap">
+                        <div className="flex w-full min-w-0 items-start gap-2.5 sm:w-auto sm:min-w-[220px] sm:flex-1">
                           <button
                             type="button"
                             onClick={() => toggleBu(bu.buId)}
@@ -706,13 +706,13 @@ export function OrganizationStructureView({
                           <IconTile icon={Layers} tone={bu.active ? 'blue' : 'plain'} size="sm" />
 
                           <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
                               <span
                                 className="size-2 shrink-0 rounded-full"
                                 style={{ backgroundColor: colorFor('unit', bu.buId) }}
                                 aria-hidden="true"
                               />
-                              <h3 className="truncate text-body font-semibold text-secondary-ink">
+                              <h3 className="min-w-0 max-w-full break-words text-body font-semibold text-secondary-ink sm:truncate">
                                 {bu.name}
                               </h3>
                               {bu.costCenter ? (
@@ -749,7 +749,7 @@ export function OrganizationStructureView({
                         </div>
 
                         {/* Direct visible BU actions */}
-                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <div className="flex w-full shrink-0 flex-wrap items-center gap-1.5 sm:w-auto">
                           <Link
                             to={{ page: 'budgets' }}
                             data-testid={`bu-view-budget-${bu.buId}`}
@@ -886,9 +886,9 @@ export function OrganizationStructureView({
                                     highlightedId === tm.teamId && 'bg-accent-subtle/40',
                                   )}
                                 >
-                                  <div className="flex flex-wrap items-center justify-between gap-3">
-                                    <div className="min-w-0 flex-1">
-                                      <div className="flex flex-wrap items-center gap-2">
+                                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:flex-wrap">
+                                    <div className="w-full min-w-0 sm:w-auto sm:min-w-[200px] sm:flex-1">
+                                      <div className="flex min-w-0 flex-wrap items-center gap-2">
                                         <span
                                           className={cn(
                                             'size-2 shrink-0 rounded-full',
@@ -896,7 +896,7 @@ export function OrganizationStructureView({
                                           )}
                                           aria-hidden="true"
                                         />
-                                        <span className="truncate text-body font-medium text-ink">
+                                        <span className="min-w-0 max-w-full break-words text-body font-medium text-ink sm:truncate">
                                           {tm.name}
                                         </span>
                                         {tm.active ? (
@@ -933,9 +933,8 @@ export function OrganizationStructureView({
                                     </div>
 
                                     {/* Direct Team action buttons */}
-                                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                                      {canManageTeamInBu(tm.buId) ? (
-                                        <>
+                                    {canManageTeamInBu(tm.buId) ? (
+                                      <div className="flex w-full shrink-0 flex-wrap items-center gap-1.5 sm:w-auto">
                                           <button
                                             type="button"
                                             data-testid={`team-members-btn-${tm.teamId}`}
@@ -1003,9 +1002,8 @@ export function OrganizationStructureView({
                                             />
                                             Delete
                                           </button>
-                                        </>
-                                      ) : null}
-                                    </div>
+                                      </div>
+                                    ) : null}
                                   </div>
 
                                   {/* Compact member preview chips & cross-links */}

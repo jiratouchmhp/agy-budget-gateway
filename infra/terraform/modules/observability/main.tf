@@ -494,7 +494,23 @@ resource "google_bigquery_table" "prompt_audit_events" {
     { name = "redacted_prompt_json", type = "STRING", mode = "NULLABLE", description = "Written ONLY after Model Armor SDP sanitization" },
     { name = "redacted_response_text", type = "STRING", mode = "NULLABLE", description = "Written ONLY after Model Armor SDP sanitization" },
     { name = "client_ip_hash", type = "STRING", mode = "NULLABLE" },
+    { name = "is_test", type = "BOOL", mode = "NULLABLE", description = "True when recorded from a policy simulator or verification test request" },
+    { name = "is_eval", type = "BOOL", mode = "NULLABLE", description = "True when recorded from an automated evaluation runner" },
+    { name = "test_actor_email", type = "STRING", mode = "NULLABLE", description = "Administrator email that triggered a simulated test request" },
   ])
+}
+
+# Caps project-level on-demand BigQuery bytes scanned per day (default 10 TiB/day vs. 200 TiB/day GCP default).
+# Uses google-beta because google_service_usage_consumer_quota_override is a beta resource in the provider.
+resource "google_service_usage_consumer_quota_override" "bq_daily_query_quota" {
+  provider       = google-beta
+  count          = var.enable_bq_daily_quota ? 1 : 0
+  project        = var.project_id
+  service        = "bigquery.googleapis.com"
+  metric         = urlencode("bigquery.googleapis.com/quota/query/usage")
+  limit          = urlencode("/d/project")
+  override_value = tostring(var.bq_daily_query_quota_mib)
+  force          = true
 }
 
 # ------------------------------------------------------------------------------
@@ -598,13 +614,14 @@ resource "google_pubsub_subscription_iam_member" "dlq_subscriber" {
 # Cloud Monitoring SRE Alert Policies (Gateway 5xx/p99, Model Armor Quota, Control Plane 5xx, Redis, Cloud SQL, DLQ, IdP Sync, Scheduled Checks)
 # ------------------------------------------------------------------------------
 locals {
-  effective_alert_email    = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
-  effective_alert_webhook  = trimspace(var.alert_webhook_channel_url)
-  effective_gateway_svc    = var.gateway_service_name != "" ? var.gateway_service_name : "agy-litellm-gateway-${var.environment}"
-  effective_cp_svc         = var.control_plane_service_name != "" ? var.control_plane_service_name : "agy-control-plane-${var.environment}"
-  effective_idp_sync_job   = var.idp_sync_job_name != "" ? var.idp_sync_job_name : "agy-idp-directory-sync-job-${var.environment}"
-  effective_redis_instance = var.redis_instance_name != "" ? var.redis_instance_name : "agy-budget-redis-${var.environment}"
-  effective_sql_instance   = var.cloud_sql_instance_name != "" ? var.cloud_sql_instance_name : "agy-budget-pg-${var.environment}"
+  effective_alert_email        = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
+  effective_alert_webhook      = trimspace(var.alert_webhook_channel_url)
+  effective_gateway_svc        = var.gateway_service_name != "" ? var.gateway_service_name : "agy-litellm-gateway-${var.environment}"
+  effective_cp_svc             = var.control_plane_service_name != "" ? var.control_plane_service_name : "agy-control-plane-${var.environment}"
+  effective_idp_sync_job       = var.idp_sync_job_name != "" ? var.idp_sync_job_name : "agy-idp-directory-sync-job-${var.environment}"
+  effective_redis_instance     = var.redis_instance_name != "" ? var.redis_instance_name : "agy-budget-redis-${var.environment}"
+  effective_sql_instance       = var.cloud_sql_instance_name != "" ? var.cloud_sql_instance_name : "agy-budget-pg-${var.environment}"
+  effective_bq_daily_alert_mib = var.bq_daily_scanned_alert_mib > 0 ? var.bq_daily_scanned_alert_mib : max(1024, floor(var.bq_daily_query_quota_mib * 0.8))
   monitoring_channels = concat(
     var.enable_monitoring_alerts && local.effective_alert_email != "" ? [google_monitoring_notification_channel.ops_email[0].id] : [],
     var.enable_monitoring_alerts && local.effective_alert_webhook != "" ? [google_monitoring_notification_channel.webhook[0].id] : [],
@@ -954,5 +971,38 @@ resource "google_monitoring_alert_policy" "gateway_p99_latency_high" {
   documentation {
     mime_type = "text/markdown"
     content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) Cloud Run p99 request duration exceeded ${var.gateway_p99_latency_threshold_ms} ms for 5 minutes. Note: `run.googleapis.com/request_latencies` measures total HTTP/SSE stream lifetime (including multi-turn agentic token streaming), not time-to-first-token (TTFB). Inspect `ttft_ms`, `budget_check_ms`, and `model_armor_ms` in `ag_finops.inference_usage_events` and Cloud Trace to distinguish slow upstream responses from long healthy streams."
+  }
+}
+
+resource "google_monitoring_alert_policy" "bq_daily_scanned_bytes_high" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY BigQuery Daily Scanned Bytes High (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "BigQuery billed scanned bytes > ${local.effective_bq_daily_alert_mib} MiB in 24h"
+    condition_threshold {
+      filter          = "resource.type = \"bigquery_project\" AND metric.type = \"bigquery.googleapis.com/query/scanned_bytes_billed\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = local.effective_bq_daily_alert_mib * 1048576
+      aggregations {
+        alignment_period     = "86400s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "BigQuery on-demand billed bytes exceeded ${local.effective_bq_daily_alert_mib} MiB over 24 hours in project `${var.project_id}` (daily project quota cap: ${var.bq_daily_query_quota_mib} MiB when enabled). Group `INFORMATION_SCHEMA.JOBS_BY_PROJECT` by `labels.surface` where `labels.app = 'agy-finops'` to identify which console route is driving scan volume."
   }
 }

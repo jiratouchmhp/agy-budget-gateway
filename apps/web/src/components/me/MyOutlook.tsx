@@ -18,6 +18,28 @@ export function limitName(id: MyLimitId, tp: PortalCopy['portal']): string {
   return { day: tp.scopeNameUserDaily, month: tp.scopeNameUserMonthly, team: tp.scopeNameTeamMonthly, unit: tp.scopeNameBuMonthly }[id];
 }
 
+/** Resolves the real month-to-date request count across all models, preferring the server total. */
+export function resolvePersonalMonthRequests(me: PortalMeResponse): number {
+  if (typeof me.personalReqsMtd === 'number' && Number.isFinite(me.personalReqsMtd)) {
+    return Math.max(0, Math.round(me.personalReqsMtd));
+  }
+  const topModelRequests = (me.coaching?.topModels ?? []).reduce(
+    (sum, m) => sum + (Number.isFinite(m.requests) ? Math.max(0, m.requests) : 0),
+    0,
+  );
+  const isMtdSeries = !me.periodRange || me.periodRange === 'mtd';
+  if (isMtdSeries && Array.isArray(me.cacheHitSeries) && me.cacheHitSeries.length > 0) {
+    const seriesRequests = me.cacheHitSeries.reduce(
+      (sum, pt) => sum + (Number.isFinite(pt.requests) ? Math.max(0, pt.requests) : 0),
+      0,
+    );
+    if (seriesRequests >= topModelRequests) {
+      return Math.round(seriesRequests);
+    }
+  }
+  return Math.round(topModelRequests);
+}
+
 function sharedPoolBannerText(notice: SharedPoolNotice, tp: PortalCopy['portal']): string {
   const scopeLabel =
     notice.scope === 'team'
@@ -55,7 +77,9 @@ export function MyOutlook({
   const notice = sharedPoolNotice !== undefined ? sharedPoolNotice : readSharedPoolNotice(me);
   const day = limits.find((l) => l.id === 'day');
   const month = limits.find((l) => l.id === 'month');
-  const dailyOnly = month?.capUsd == null;
+  const hasDailyCap = day?.capUsd != null;
+  const hasMonthlyCap = month?.capUsd != null;
+  const dailyOnly = !hasMonthlyCap && hasDailyCap;
   const activeLimits = dailyOnly && day ? [day] : limits;
   const found = describeMyLimits(activeLimits);
   const fullest = found?.fullest;
@@ -63,12 +87,12 @@ export function MyOutlook({
   const requests = (coaching?.dailyBurn14d ?? []).reduce((sum, d) => sum + d.requests, 0);
   const monthEnd = coaching?.projectedEomUsd ?? 0;
   const countText = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? tp.dayTooltipRequest : tp.dayTooltipRequests}`;
-  const monthRequests = (coaching?.topModels ?? []).reduce((sum, m) => sum + m.requests, 0);
+  const monthRequests = resolvePersonalMonthRequests(me);
   const pace: string[] = [];
-  if (dailyOnly) {
-    pace.push(fill(tp.resetsDailyNote, { tz: reset.timeZone }) + '.');
+  if (!hasMonthlyCap) {
+    if (hasDailyCap) pace.push(fill(tp.resetsDailyNote, { tz: reset.timeZone }) + '.');
     if (monthRequests > 0) pace.push(fill(tp.outlookFewRequests, { n: countText(monthRequests) }));
-    else if (requests === 0) pace.push(tp.outlookNoRequests);
+    else if (requests === 0 || me.personalReqsMtd === 0) pace.push(tp.outlookNoRequests);
   } else {
     if (user.monthlySpendUsd >= FORECAST_FROM_USD && monthEnd > 0) {
       pace.push(
@@ -77,7 +101,7 @@ export function MyOutlook({
           : fill(tp.outlookPace, { end: format.money(monthEnd), cap: format.money(month.capUsd) }),
       );
     } else if (monthRequests > 0) pace.push(fill(tp.outlookFewRequests, { n: countText(monthRequests) }));
-    else if (requests === 0) pace.push(tp.outlookNoRequests);
+    else if (requests === 0 || me.personalReqsMtd === 0) pace.push(tp.outlookNoRequests);
     if (coaching?.projectedCrossingDate) {
       const lead = coaching.projectedCrossingKind === 'hard_stop' ? tp.reachesCapAround : tp.cheaperModelsAround;
       pace.push(`${lead} **${format.day(coaching.projectedCrossingDate)}**${format.locale === 'th' ? '' : '.'}`);

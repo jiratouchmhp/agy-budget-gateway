@@ -1,8 +1,8 @@
 import type {
   ModelArmorFilterState,
   ModelArmorRaiFilter,
-  ModelArmorTemplateInspectionResponse,
 } from '@agy/shared';
+import type { ModelArmorTemplateInspection } from '../../api/client';
 import {
   FileLock2,
   Link2Off,
@@ -18,11 +18,20 @@ import { RefreshButton } from '../ui/FilterBar';
 import { LoadError, Skeleton } from '../ui/Page';
 
 export interface ModelArmorFiltersCardProps {
-  inspection: ModelArmorTemplateInspectionResponse | null;
+  inspection: ModelArmorTemplateInspection | null;
   loading: boolean;
   error: string | null;
   protectionOff: boolean;
   onRefresh: () => void;
+}
+
+/** True only when the live Model Armor check succeeded against a configured template. */
+export function isModelArmorLiveVerified(
+  inspection: ModelArmorTemplateInspection | null | undefined,
+): boolean {
+  if (!inspection || inspection.status !== 'live') return false;
+  if (inspection.liveVerified === false) return false;
+  return Boolean(inspection.templateId?.trim());
 }
 
 const CANONICAL_RAI_CATEGORIES: ReadonlyArray<{
@@ -148,17 +157,19 @@ export function ModelArmorFiltersCard({
   protectionOff,
   onRefresh,
 }: ModelArmorFiltersCardProps) {
-  const counts = inspection?.status === 'live' ? countEnabledModelArmorFilters(inspection) : null;
-  const raiRows = inspection?.status === 'live' ? buildRaiDisplayRows(inspection.raiFilters) : [];
+  const isLive = isModelArmorLiveVerified(inspection);
+  const issueReason = inspection?.reason?.trim() || inspection?.note?.trim() || null;
+  const counts = isLive && inspection ? countEnabledModelArmorFilters(inspection) : null;
+  const raiRows = isLive && inspection ? buildRaiDisplayRows(inspection.raiFilters) : [];
   const activeRaiCount = raiRows.filter((r) => r.enabled).length;
 
   const finding = protectionOff
     ? 'Prompt protection is disabled; template filters are not enforced.'
-    : inspection?.status === 'live' && counts
+    : isLive && inspection && counts
       ? `**${counts.enabled} of ${counts.total}** filter groups active on **${inspection.templateId ?? 'configured template'}**${inspection.location ? ` (${inspection.location})` : ''}.`
       : inspection?.status === 'local_dev'
         ? 'Local screening rules active; live Cloud template inspection connects on Cloud Run.'
-        : inspection?.status === 'needs_access'
+        : inspection?.status === 'needs_access' || (inspection?.status === 'live' && !isLive)
           ? 'Could not inspect live Model Armor template rules.'
           : inspection?.status === 'unconfigured'
             ? 'Select or enter a Model Armor template above to inspect its filters.'
@@ -190,9 +201,9 @@ export function ModelArmorFiltersCard({
       tone={
         protectionOff
           ? 'bad'
-          : inspection?.status === 'live'
+          : isLive
             ? 'blue'
-            : inspection?.status === 'needs_access'
+            : inspection?.status === 'needs_access' || (inspection?.status === 'live' && !isLive)
               ? 'warn'
               : 'plain'
       }
@@ -202,7 +213,7 @@ export function ModelArmorFiltersCard({
       testId="model-armor-filters-card"
       action={
         <div className="flex flex-wrap items-center gap-1.5">
-          {inspection?.status === 'live' && inspection.latencyMs !== null ? (
+          {isLive && inspection && inspection.latencyMs !== null ? (
             <Chip tone="good">
               Live · {inspection.latencyMs}ms
             </Chip>
@@ -210,6 +221,8 @@ export function ModelArmorFiltersCard({
             <Chip tone="plain">Local mode</Chip>
           ) : inspection?.status === 'needs_access' ? (
             <Chip tone="warn">Access needed</Chip>
+          ) : inspection?.status === 'live' && !isLive && !protectionOff ? (
+            <Chip tone="warn">Not verified</Chip>
           ) : inspection?.status === 'unconfigured' && !protectionOff ? (
             <Chip tone="warn">Not configured</Chip>
           ) : null}
@@ -248,7 +261,7 @@ export function ModelArmorFiltersCard({
             scene="shield"
             title="No template inspected yet"
             detail={
-              inspection?.note ??
+              issueReason ??
               'Choose an active Model Armor template in Prompt protection to view its live filter configuration here.'
             }
           />
@@ -260,19 +273,19 @@ export function ModelArmorFiltersCard({
             scene="shield"
             title="Live Google Cloud template inspection unavailable locally"
             detail={
-              inspection.note ??
+              issueReason ??
               'Running without Google Cloud credentials. Local prompt screening remains active; live Model Armor filter details load automatically on Cloud Run.'
             }
           />
         </div>
-      ) : inspection.status === 'needs_access' ? (
+      ) : inspection.status === 'needs_access' || !isLive ? (
         <div className="rounded-xl border border-line bg-paper/40 py-2" data-testid="model-armor-state-access">
           <EmptyArt
             size="sm"
             scene="warn"
             title="Could not read Model Armor template"
             detail={
-              inspection.note ??
+              issueReason ??
               'Verify the console service account has Model Armor Viewer access on the template project.'
             }
             action={

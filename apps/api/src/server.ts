@@ -42,6 +42,7 @@ import {
   sendRateLimitedReply,
   setAppRateLimiter,
 } from './services/rateLimiter.js';
+import { bumpFinopsCacheEpoch } from './services/telemetryAggregator.js';
 import {
   SESSION_COOKIE_NAME,
   parseCookieHeader,
@@ -1359,6 +1360,18 @@ export async function buildApp(
   });
   app.addHook('onResponse', async (req, reply) => {
     const pathname = (req.url || '').split('?')[0];
+    if (
+      reply.statusCode >= 200 &&
+      reply.statusCode < 400 &&
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      req.method !== 'OPTIONS' &&
+      /^\/api\/v1\/(?:budgets|topups|hierarchy|users|teams|bus|organizations|orgs|models|finops|broker\/me\/topups|idp\/sync|identity\/sync)(?:\/|$)/.test(
+        pathname,
+      )
+    ) {
+      bumpFinopsCacheEpoch(services);
+    }
     if (HEALTH_PROBE_PATHS.has(pathname) && reply.statusCode < 400) {
       return;
     }

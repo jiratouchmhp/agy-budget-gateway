@@ -120,6 +120,7 @@ export function isTestedCase(
     hiddenTestCount?: number;
     hiddenTests?: readonly unknown[];
     testCode?: string | null;
+    hasTestCode?: boolean;
   },
   harness: Harness = 'agy',
 ): boolean {
@@ -127,6 +128,7 @@ export function isTestedCase(
     harness === 'builtin' ||
     (evalCase.hiddenTestCount ?? 0) > 0 ||
     (evalCase.hiddenTests?.length ?? 0) > 0 ||
+    Boolean(evalCase.hasTestCode) ||
     Boolean(evalCase.testCode?.trim())
   );
 }
@@ -304,7 +306,13 @@ export function buildUntestedResults(
         displayName: info?.displayName || modelId,
         provider: info?.provider || 'unknown',
         attempts: own.length,
-        answered: own.filter((t) => t.status === 'passed' || t.finalOutputText?.trim() || t.finalDiff?.trim()).length,
+        answered: own.filter(
+          (t) =>
+            t.status === 'passed' ||
+            t.finalOutputText?.trim() ||
+            t.finalDiff?.trim() ||
+            Boolean((t as { hasDiff?: boolean }).hasDiff),
+        ).length,
         costPerTaskUsd: average(own.reduce((sum, t) => sum + positive(t.costUsd), 0), own.length),
         timePerTaskMs: average(own.reduce((sum, t) => sum + positive(t.latencyMs), 0), own.length),
       };

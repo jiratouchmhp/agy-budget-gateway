@@ -1,26 +1,55 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { describeSecurityFinding, type ModelCatalogEntry, type SocAuditEvent, type SocCaseTriage, type SocTriageStatus } from '@agy/shared';
 import { ExternalLink } from 'lucide-react';
-import { getSocLogDetail, updateSocTriage } from '../../api/client';
+import { getSocLogDetail, updateSocTriage, type SocAuditLookupHints } from '../../api/client';
 import { useSession } from '../../session';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { ModelArmorVerdictTag } from '../StatusTag';
 import { useToast } from '../ToastProvider';
 import { TraceWaterfallDrawer } from '../TraceWaterfallDrawer';
 import { formatHumanDateTime } from '../finops/finopsFormat';
+import { Chip } from '../ui/Chip';
 import { FactList, LoadError, Skeleton } from '../ui/Page';
 import { HighlightedRedactedText, buildModelNameMap, resolveFriendlyModelName } from './auditUtils';
-import { TRIAGE_OPTIONS, describeFindingEvent, triageLabel } from './securityText';
+import { TRIAGE_OPTIONS, auditOriginBadges, describeFindingEvent, triageLabel } from './securityText';
+
+/** Neutral origin chips and calm note shown in the finding drawer for simulator tests and evaluations. */
+export function SecurityFindingOriginNotice({
+  item,
+}: {
+  item: Pick<SocAuditEvent, 'isTest' | 'isEval' | 'testActorEmail'>;
+}) {
+  const originBadges = auditOriginBadges(item);
+  if (originBadges.length === 0) return null;
+  return (
+    <div className="space-y-1.5" data-testid="audit-finding-origin-badges">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {originBadges.map((badge) => (
+          <Chip key={badge.kind} tone="plain" title={badge.label}>
+            {badge.label}
+          </Chip>
+        ))}
+      </div>
+      <p className="text-caption text-muted">
+        {item.isTest
+          ? 'This record came from a policy simulator test call. It is labeled as a test and excluded from Inbox alerts and open case counts.'
+          : 'This record came from an automated evaluation run. It is labeled as an evaluation and excluded from Inbox alerts and open case counts.'}
+      </p>
+    </div>
+  );
+}
 
 /** Everything about one finding, with the redacted text and the review. Opens from `?item=`. */
 export function SecurityFindingDrawer({
   auditId,
+  hints,
   models,
   timeZone,
   onClose,
   onSaved,
 }: {
   auditId: string | null;
+  hints?: SocAuditLookupHints;
   models: readonly ModelCatalogEntry[];
   timeZone: string;
   onClose: () => void;
@@ -38,6 +67,8 @@ export function SecurityFindingDrawer({
   const [draftNote, setDraftNote] = useState('');
   const [savingTriage, setSavingTriage] = useState(false);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+  const hintsRef = useRef<SocAuditLookupHints | undefined>(hints);
+  hintsRef.current = hints;
   const canTriage = can.canTriageSocAudit;
   const modelNames = buildModelNameMap(models);
 
@@ -52,7 +83,7 @@ export function SecurityFindingDrawer({
     let active = true;
     setDetailLoading(true);
     setDetailError(null);
-    getSocLogDetail(auditId)
+    getSocLogDetail(auditId, hintsRef.current)
       .then((full) => {
         if (!active) return;
         setDetail(full);
@@ -79,12 +110,20 @@ export function SecurityFindingDrawer({
     if (!detail || !canTriage) return;
     setSavingTriage(true);
     try {
-      const updated = await updateSocTriage(detail.auditId, {
-        triageStatus: draftStatus,
-        assigneeEmail: draftAssignee.trim() || null,
-        ticketUrl: draftTicketUrl.trim() || null,
-        resolutionNote: draftNote.trim() || null,
-      });
+      const updated = await updateSocTriage(
+        detail.auditId,
+        {
+          triageStatus: draftStatus,
+          assigneeEmail: draftAssignee.trim() || null,
+          ticketUrl: draftTicketUrl.trim() || null,
+          resolutionNote: draftNote.trim() || null,
+        },
+        {
+          eventTs: detail.eventTs || hintsRef.current?.eventTs,
+          buId: detail.buId ?? hintsRef.current?.buId,
+          userEmail: detail.userEmail || hintsRef.current?.userEmail,
+        },
+      );
       setDetail((prev) => (prev ? { ...prev, triage: updated } : prev));
       onSaved(detail.auditId, updated);
       pushToast({
@@ -104,6 +143,7 @@ export function SecurityFindingDrawer({
   }
 
   const detailHeadline = detail ? describeFindingEvent(detail) : null;
+  const originBadges = detail ? auditOriginBadges(detail) : [];
 
   return (
     <>
@@ -133,12 +173,17 @@ export function SecurityFindingDrawer({
           />
         ) : detail && detailHeadline ? (
           <div className="space-y-6">
+            <SecurityFindingOriginNotice item={detail} />
+
             <p className="text-body text-mid">{detailHeadline.explanation}</p>
 
             <FactList
               items={[
                 { label: 'User', value: <span title={detail.userEmail}>{detail.userName ?? detail.userEmail}</span> },
                 ...(detail.userName ? [{ label: 'Email', value: detail.userEmail }] : []),
+                ...(originBadges.length > 0
+                  ? [{ label: 'Call type', value: originBadges.map((badge) => badge.label).join(', ') }]
+                  : []),
                 { label: 'Model', value: resolveFriendlyModelName(detail.servedModel, modelNames) },
                 { label: 'Outcome', value: <ModelArmorVerdictTag verdict={detail.modelArmorVerdict} /> },
                 { label: 'Time', value: formatHumanDateTime(detail.eventTs, timeZone) },

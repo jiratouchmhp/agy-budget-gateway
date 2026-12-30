@@ -581,7 +581,10 @@ CREATE TABLE IF NOT EXISTS soc_audit_events (
     detected_findings_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
     redacted_prompt_json    TEXT NOT NULL,
     redacted_response_text  TEXT NOT NULL,
-    client_ip_hash          TEXT
+    client_ip_hash          TEXT,
+    is_test                 BOOLEAN NOT NULL DEFAULT FALSE,
+    is_eval                 BOOLEAN NOT NULL DEFAULT FALSE,
+    test_actor_email        TEXT
 );
 
 -- 9b. Plane B: SOC Prompt Audit Case Triage Workflow
@@ -728,6 +731,7 @@ CREATE TABLE IF NOT EXISTS billing_period_closures (
     total_budget_usd  NUMERIC(14, 4) NOT NULL DEFAULT 0,
     dispute_notes     TEXT,
     export_sha256     TEXT,
+    snapshot_json     TEXT,
     locked_by         TEXT,
     locked_at         TIMESTAMPTZ,
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -794,6 +798,9 @@ CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_scope_ts ON tool_usage_events (org_
 CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_call_id ON tool_usage_events (tool_call_id);
 CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_trace ON tool_usage_events (trace_id);
 CREATE INDEX IF NOT EXISTS idx_pg_soc_ts ON soc_audit_events (event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_soc_real_ts ON soc_audit_events (event_ts DESC) WHERE is_test = FALSE AND is_eval = FALSE;
+CREATE INDEX IF NOT EXISTS idx_pg_topups_requester_created ON topup_requests (requester_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_topups_scope_decided ON topup_requests (scope_type, scope_id, status, decided_at DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_ts ON admin_audit_events (event_ts DESC);

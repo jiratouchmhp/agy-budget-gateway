@@ -21,6 +21,8 @@ import { getDeepDiveCohorts, getDeepDiveCompare } from '../../api/deepDive';
 import { Link } from '../../router';
 import { cn } from '../../utils/cn';
 import { useSession } from '../../session';
+import { getTelemetryUnavailableState } from '../costs/costsUtils';
+import { UsageUnavailableBanner } from '../costs/parts';
 import { Card } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { SERIES_COLORS, colorFor, useColorVersion } from '../ui/colors';
@@ -227,7 +229,11 @@ export function buildTrajectoryMonths(
             requestCount: agg.requestCount,
           }));
 
-  const sliced = rawMonths.slice(-windowSize);
+  const selectedMonth = YM_RE.test(home.billingMonth) ? home.billingMonth : null;
+  const eligibleMonths = selectedMonth
+    ? rawMonths.filter((m) => !YM_RE.test(m.month) || m.month <= selectedMonth)
+    : rawMonths;
+  const sliced = eligibleMonths.slice(-windowSize);
   const shortLabels = formatMonthAxisLabels(sliced.map((m) => m.month));
 
   return sliced.map((row, idx) => {
@@ -267,7 +273,7 @@ export function computeTrajectoryMetrics(
   const n = points.length;
   const windowTotalUsd = points.reduce((sum, p) => sum + p.spendUsd, 0);
   const activeSpendMonths = points.filter((p) => p.spendUsd > 0).length;
-  const avgMonthlyUsd = n > 0 ? windowTotalUsd / n : 0;
+  const avgMonthlyUsd = activeSpendMonths > 0 ? windowTotalUsd / activeSpendMonths : 0;
 
   const latest = n > 0 ? points[n - 1] : null;
   const prev = n > 1 ? points[n - 2] : null;
@@ -692,6 +698,10 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
   );
 
   const trajectoryWindow: 6 | 12 = mode === '12m' ? 12 : 6;
+  const trajectoryHealth = useMemo(
+    () => getTelemetryUnavailableState(trajectoryLoad.data?.usage),
+    [trajectoryLoad.data?.usage],
+  );
   const trajectoryPoints = useMemo(
     () =>
       trajectoryLoad.data
@@ -817,7 +827,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
       }
       return `Comparing **${compareLoad.data.scorecards.length}** ${unitNounPlural} side by side.`;
     }
-    if (trajectoryMetrics.annualizedRunRateUsd > 0) {
+    if (!trajectoryHealth.unavailable && trajectoryMetrics.annualizedRunRateUsd > 0) {
       const paceText =
         trajectoryMetrics.momDeltaPct !== null
           ? `, ${formatSignedPct(trajectoryMetrics.momDeltaPct)} month-over-month (${trajectoryMetrics.momBasis.toLowerCase()})`
@@ -825,7 +835,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
       return `Annualized run-rate is **${formatMoney(trajectoryMetrics.annualizedRunRateUsd)}**${paceText}.`;
     }
     return `Monthly spend and ${isPerson ? 'active days' : 'active user'} trajectory over the last ${trajectoryWindow} months.`;
-  }, [mode, compareLoad.data, unitNounPlural, trajectoryMetrics, isPerson, trajectoryWindow]);
+  }, [mode, compareLoad.data, unitNounPlural, trajectoryHealth.unavailable, trajectoryMetrics, isPerson, trajectoryWindow]);
 
   const showSingleScopeNote =
     tree !== null &&
@@ -877,7 +887,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
       info={
         mode === 'compare'
           ? `Compares up to ${MAX_COMPARE_SCOPES} ${unitNounPlural} side by side. Pace ratio compares budget utilization against elapsed time (1.00× is on budget pace). Select any row to drill into that ${unitNounSingular}.`
-          : 'Bars show settled monthly spend (left axis) and the line tracks distinct active users per month (right axis). Annualized run-rate scales the projected current month-end spend by 12.'
+          : 'Bars show settled monthly spend (left axis) and the line tracks distinct active users per month (right axis). Annualized run-rate multiplies the selected month (or projected current month-end spend) by 12.'
       }
       action={
         <Segmented
@@ -907,6 +917,13 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
               </div>
               <Skeleton className="h-[276px] w-full rounded-xl" />
             </div>
+          ) : trajectoryHealth.unavailable ? (
+            <UsageUnavailableBanner
+              title={trajectoryHealth.title}
+              detail={trajectoryHealth.detail}
+              onRetry={trajectoryLoad.reload}
+              testId="exec-trajectory-unavailable"
+            />
           ) : !hasTrajectoryData ? (
             <EmptyArt
               size="sm"
@@ -959,7 +976,7 @@ export function ExecutiveCompareCard({ home }: { home: HomeSummaryResponse }) {
                     <CountUp value={trajectoryMetrics.windowTotalUsd} format={formatMoney} />
                   </p>
                   <p className="mt-0.5 font-mono-tabular text-caption text-muted">
-                    Avg {formatMoney(trajectoryMetrics.avgMonthlyUsd)}/mo
+                    Avg. active month {formatMoney(trajectoryMetrics.avgMonthlyUsd)}
                   </p>
                 </div>
 

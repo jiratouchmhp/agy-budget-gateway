@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -26,9 +27,13 @@ const (
 )
 
 var (
-	repoSlugRE      = regexp.MustCompile(`^[a-zA-Z0-9._/-]{1,128}$`)
-	projectTagRE    = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,64}$`)
-	clientSurfaceRE = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,48}$`)
+	repoSlugRE           = regexp.MustCompile(`^[a-zA-Z0-9._/-]{1,128}$`)
+	projectTagRE         = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,64}$`)
+	clientSurfaceRE      = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,48}$`)
+	whitespaceRunRE      = regexp.MustCompile(`\s+`)
+	fallbackDisallowedRE = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	multiDashRE          = regexp.MustCompile(`-+`)
+	windowsDriveRootRE   = regexp.MustCompile(`^[a-zA-Z]:[\\/]*$`)
 
 	allowedWorkflowTypes = map[string]struct{}{
 		"interactive_ide":     {},
@@ -49,6 +54,7 @@ var (
 type cachedDirAttribution struct {
 	repoSlug   string
 	projectTag string
+	gitRoot    string
 	expiresAt  time.Time
 }
 
@@ -73,16 +79,26 @@ func ResolveAttributionHeaders(workDir string, enabled bool) map[string]string {
 		return map[string]string{}
 	}
 
-	dirRepo, dirProject := resolveCachedDirAttribution(workDir)
+	dirRepo, dirProject, gitRoot, resolvedDir := resolveCachedDirAttribution(workDir)
+
+	projectTag := SanitizeProjectTag(os.Getenv("AGY_PROJECT_TAG"))
+	if projectTag == "" {
+		projectTag = dirProject
+	}
 
 	repoSlug := SanitizeRepoSlug(os.Getenv("AGY_REPO_SLUG"))
 	if repoSlug == "" {
 		repoSlug = dirRepo
 	}
-
-	projectTag := SanitizeProjectTag(os.Getenv("AGY_PROJECT_TAG"))
-	if projectTag == "" {
-		projectTag = dirProject
+	if repoSlug == "" {
+		repoSlug = fallbackRepoSlugFromProjectTag(projectTag)
+	}
+	if repoSlug == "" {
+		fallbackDir := gitRoot
+		if fallbackDir == "" {
+			fallbackDir = resolvedDir
+		}
+		repoSlug = fallbackRepoSlugFromDir(fallbackDir)
 	}
 
 	headers := map[string]string{
@@ -243,26 +259,111 @@ func ParseGitRemoteSlug(rawURL string) string {
 	return SanitizeRepoSlug(repoPath)
 }
 
-func resolveCachedDirAttribution(workDir string) (repoSlug string, projectTag string) {
+func isDotOrSlashOnly(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	trimmedSlashes := strings.TrimRight(raw, `/\`)
+	return trimmedSlashes == "" || trimmedSlashes == "." || trimmedSlashes == ".."
+}
+
+func isWindowsDriveRoot(raw string) bool {
+	return windowsDriveRootRE.MatchString(raw)
+}
+
+func isNonWorkspaceRootOrDrive(raw string) bool {
+	return isDotOrSlashOnly(raw) || isWindowsDriveRoot(raw)
+}
+
+func attributionPathsEqual(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func fallbackRepoSlugFromProjectTag(projectTag string) string {
+	trimmed := strings.TrimSpace(projectTag)
+	if trimmed == "" {
+		return ""
+	}
+	return SanitizeRepoSlug(strings.ReplaceAll(trimmed, ":", "-"))
+}
+
+func sanitizeFallbackFolderName(rawName string) string {
+	trimmed := strings.TrimSpace(rawName)
+	if trimmed == "" || containsControlChars(trimmed) || trimmed == "." || trimmed == ".." || isWindowsDriveRoot(trimmed) {
+		return ""
+	}
+	normalized := whitespaceRunRE.ReplaceAllString(trimmed, "-")
+	normalized = fallbackDisallowedRE.ReplaceAllString(normalized, "")
+	normalized = multiDashRE.ReplaceAllString(normalized, "-")
+	normalized = strings.Trim(normalized, "-")
+	if normalized == "" {
+		return ""
+	}
+	return SanitizeRepoSlug(normalized)
+}
+
+func fallbackRepoSlugFromDir(dirPath string) string {
+	trimmed := strings.TrimSpace(dirPath)
+	if trimmed == "" || containsControlChars(trimmed) || isNonWorkspaceRootOrDrive(trimmed) {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || filepath.Dir(cleaned) == cleaned {
+		return ""
+	}
+
+	slashNorm := strings.TrimRight(trimmed, `/\`)
+	if slashNorm == "" {
+		slashNorm = "/"
+	}
+	if slashNorm == "/tmp" || slashNorm == "/private/tmp" {
+		return ""
+	}
+
+	excluded := []string{"/tmp", "/private/tmp"}
+	if homeDir, err := os.UserHomeDir(); err == nil && strings.TrimSpace(homeDir) != "" {
+		excluded = append(excluded, filepath.Clean(homeDir))
+	}
+	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
+		excluded = append(excluded, filepath.Clean(tmpDir))
+	}
+	for _, ex := range excluded {
+		if attributionPathsEqual(cleaned, filepath.Clean(ex)) {
+			return ""
+		}
+	}
+
+	return sanitizeFallbackFolderName(filepath.Base(cleaned))
+}
+
+func resolveCachedDirAttribution(workDir string) (repoSlug string, projectTag string, gitRoot string, resolvedDir string) {
 	dir := strings.TrimSpace(workDir)
 	if dir == "" {
 		var err error
 		dir, err = os.Getwd()
 		if err != nil || strings.TrimSpace(dir) == "" {
-			return "", ""
+			return "", "", "", ""
 		}
+	} else if isNonWorkspaceRootOrDrive(dir) || containsControlChars(dir) {
+		return "", "", "", ""
 	}
 	dir = filepath.Clean(dir)
+	if dir == "" || isNonWorkspaceRootOrDrive(dir) || containsControlChars(dir) {
+		return "", "", "", ""
+	}
 
 	now := attributionNowFn()
 	attributionCacheMu.Lock()
 	if entry, ok := attributionCache[dir]; ok && now.Before(entry.expiresAt) {
 		attributionCacheMu.Unlock()
-		return entry.repoSlug, entry.projectTag
+		return entry.repoSlug, entry.projectTag, entry.gitRoot, dir
 	}
 	attributionCacheMu.Unlock()
 
-	repo, proj := discoverDirAttributionUncached(dir)
+	repo, proj, root := discoverDirAttributionUncached(dir)
 
 	attributionCacheMu.Lock()
 	// Bound cache size defensively for long-running daemons.
@@ -279,14 +380,15 @@ func resolveCachedDirAttribution(workDir string) (repoSlug string, projectTag st
 	attributionCache[dir] = cachedDirAttribution{
 		repoSlug:   repo,
 		projectTag: proj,
+		gitRoot:    root,
 		expiresAt:  now.Add(attributionCacheTTL),
 	}
 	attributionCacheMu.Unlock()
 
-	return repo, proj
+	return repo, proj, root, dir
 }
 
-func discoverDirAttributionUncached(startDir string) (repoSlug string, projectTag string) {
+func discoverDirAttributionUncached(startDir string) (repoSlug string, projectTag string, gitRoot string) {
 	cur := filepath.Clean(startDir)
 	for depth := 0; depth < maxGitSearchDepth; depth++ {
 		if projectTag == "" {
@@ -296,6 +398,9 @@ func discoverDirAttributionUncached(startDir string) (repoSlug string, projectTa
 		}
 		if repoSlug == "" {
 			if cfgPaths := resolveGitConfigPaths(cur); len(cfgPaths) > 0 {
+				if gitRoot == "" {
+					gitRoot = cur
+				}
 				for _, cfgPath := range cfgPaths {
 					if rawURL := parseGitOriginURLFromFile(cfgPath); rawURL != "" {
 						if slug := ParseGitRemoteSlug(rawURL); slug != "" {
@@ -318,7 +423,7 @@ func discoverDirAttributionUncached(startDir string) (repoSlug string, projectTa
 		}
 		cur = parent
 	}
-	return repoSlug, projectTag
+	return repoSlug, projectTag, gitRoot
 }
 
 func resolveGitConfigPaths(dir string) []string {

@@ -17,6 +17,7 @@ import {
   TELEMETRY_SOURCE_OPTIONS,
   buildProviderFilterOptions,
   computePeriodIsoBounds,
+  downloadExportFile,
   formatClientSurfaceLabel,
   getTodayUtcYmd,
   parseProviderFilter,
@@ -25,7 +26,7 @@ import {
   resolveRequestResultFilter,
   telemetrySourceLabel,
 } from '../components/costs/costsUtils';
-import { FilterPill } from '../components/costs/parts';
+import { ExportErrorBanner, FilterPill } from '../components/costs/parts';
 import { MenuButton, type MenuItem } from '../components/ui/Menu';
 import { LoadError, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
@@ -48,7 +49,29 @@ export function CostsPage() {
 
   const [resolvedScopeName, setResolvedScopeName] = useState<string | null>(null);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const modelsFetchedRef = useRef(false);
+
+  const handleExport = useCallback(
+    async (url: string, fallbackFilename: string, openInNewTab?: boolean) => {
+      setExportError(null);
+      setExporting(true);
+      try {
+        const result = await downloadExportFile(url, fallbackFilename, { openInNewTab });
+        if (!result.ok) {
+          setExportError(result.error);
+        }
+      } finally {
+        setExporting(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setExportError(null);
+  }, [scope?.scopeType, scope?.scopeId, period.range, period.month, period.from, period.to, view]);
 
   const handleResolvedScopeName = useCallback((name: string | null) => {
     setResolvedScopeName(name);
@@ -113,56 +136,62 @@ export function CostsPage() {
     const to = period.isCustomRange ? (period.to ?? undefined) : undefined;
     const reqFilter = resolveRequestResultFilter(route.params.status);
 
+    const usageCsvUrl = buildUsageExportCsvUrl({
+      scopeType,
+      scopeId,
+      range,
+      month,
+      from,
+      to,
+      source: telemetrySource === 'all' ? undefined : telemetrySource,
+      provider: provider === 'all' ? undefined : provider,
+      clientSurface: app ?? undefined,
+    });
+    const peopleCsvUrl = buildTopSpendersCsvUrl({
+      scopeType,
+      scopeId,
+      range,
+      month,
+      from,
+      to,
+      source: telemetrySource === 'all' ? undefined : telemetrySource,
+      search: view === 'people' ? route.params.q || undefined : undefined,
+    });
     const items: MenuItem[] = [
       {
         id: 'usage-csv',
         label: 'Usage summary (CSV)',
         hint: 'Daily spend, tokens, and breakdown for this scope',
-        href: buildUsageExportCsvUrl({
-          scopeType,
-          scopeId,
-          range,
-          month,
-          from,
-          to,
-          source: telemetrySource === 'all' ? undefined : telemetrySource,
-          provider: provider === 'all' ? undefined : provider,
-          clientSurface: app ?? undefined,
-        }),
+        disabled: exporting,
+        onSelect: () => void handleExport(usageCsvUrl, 'usage-summary.csv'),
       },
       {
         id: 'people-csv',
         label: 'User spend (CSV)',
         hint: 'Users in this scope ranked by spend',
-        href: buildTopSpendersCsvUrl({
-          scopeType,
-          scopeId,
-          range,
-          month,
-          from,
-          to,
-          source: telemetrySource === 'all' ? undefined : telemetrySource,
-          search: view === 'people' ? route.params.q || undefined : undefined,
-        }),
+        disabled: exporting,
+        onSelect: () => void handleExport(peopleCsvUrl, 'user-spend.csv'),
       },
     ];
 
     if (can.canViewFinopsAndToolAudit) {
+      const requestsCsvUrl = buildFinOpsExportCsvUrl({
+        buId: scopeType === 'bu' ? scopeId : undefined,
+        teamId: scopeType === 'team' ? scopeId : undefined,
+        userId: scopeType === 'user' ? scopeId : undefined,
+        from: requestBounds.from,
+        to: requestBounds.to,
+        modelId: view === 'requests' ? route.params.kind || undefined : undefined,
+        budgetAction: view === 'requests' ? reqFilter.budgetAction : undefined,
+        httpStatusClass: view === 'requests' ? reqFilter.httpStatusClass : undefined,
+        search: view === 'requests' ? route.params.q || undefined : undefined,
+      });
       items.push({
         id: 'requests-csv',
         label: 'Request log (CSV)',
         hint: 'Individual request metadata matching your filters',
-        href: buildFinOpsExportCsvUrl({
-          buId: scopeType === 'bu' ? scopeId : undefined,
-          teamId: scopeType === 'team' ? scopeId : undefined,
-          userId: scopeType === 'user' ? scopeId : undefined,
-          from: requestBounds.from,
-          to: requestBounds.to,
-          modelId: view === 'requests' ? route.params.kind || undefined : undefined,
-          budgetAction: view === 'requests' ? reqFilter.budgetAction : undefined,
-          httpStatusClass: view === 'requests' ? reqFilter.httpStatusClass : undefined,
-          search: view === 'requests' ? route.params.q || undefined : undefined,
-        }),
+        disabled: exporting,
+        onSelect: () => void handleExport(requestsCsvUrl, 'request-log.csv'),
       });
     }
 
@@ -173,19 +202,21 @@ export function CostsPage() {
         access.role === 'finops_viewer') &&
       scopeType !== 'user';
     if (canOpenExecutiveReport) {
+      const reportUrl = buildExecutiveReportUrl({
+        scopeType,
+        scopeId,
+        range,
+        month,
+        from,
+        to,
+        format: 'html',
+      });
       items.push({
         id: 'executive-report',
         label: 'Executive report',
         hint: 'Printable summary for leadership review',
-        href: buildExecutiveReportUrl({
-          scopeType,
-          scopeId,
-          range,
-          month,
-          from,
-          to,
-          format: 'html',
-        }),
+        disabled: exporting,
+        onSelect: () => void handleExport(reportUrl, 'executive-report.html', true),
       });
     }
 
@@ -209,6 +240,8 @@ export function CostsPage() {
     can.canViewFinopsAndToolAudit,
     requestBounds.from,
     requestBounds.to,
+    exporting,
+    handleExport,
   ]);
 
   const filterMenuItems = useMemo<MenuItem[]>(() => {
@@ -305,6 +338,14 @@ export function CostsPage() {
           to: route.params.to,
         }}
       />
+
+      {exportError ? (
+        <ExportErrorBanner
+          message={exportError}
+          onDismiss={() => setExportError(null)}
+          testId="costs-export-error"
+        />
+      ) : null}
 
       {pills.length > 0 ? <div className="flex flex-wrap items-center gap-2">{pills}</div> : null}
 

@@ -25,6 +25,7 @@ import {
   pickCheapestEconomyModel,
   resolveModelAlias,
   type AllocationHealth,
+  type BillingPeriodClosureSnapshot,
   type ChargebackReportResponse,
   type CommitmentPool,
   type CostCenterBvaRow,
@@ -38,10 +39,12 @@ import {
   type ModelEfficiencyRow,
   type ModelPricingHistoryEntry,
   type ModelProvider,
+  type PeriodChargebackCostCenterRow,
   type RunawayBurstEvent,
   type RunawayTriggerReason,
   type ScopeType,
   type SendDigestResponse,
+  type TelemetrySourceHealth,
   type UnitEconomicsDailyPoint,
   type UsageTimeRange,
   type WhatIfBaseline,
@@ -56,9 +59,17 @@ import {
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
 import {
+  ANALYTICS_RESPONSE_CACHE_MAX_ENTRIES,
+  ANALYTICS_RESPONSE_CACHE_TTL_MS,
+  DEFAULT_DATA_UNAVAILABLE_REASON,
+  buildAnalyticsViewerKey,
+  createScopedResponseCache,
   fetchUnifiedTelemetry,
+  getFinopsCacheEpoch,
   longContextUse,
+  resolveSingleBillingMonthForWindow,
   resolveUsageWindow,
+  selectClosedSnapshotRowsForScope,
 } from '../services/telemetryAggregator.js';
 import { assertSafeModelApiBaseWithDns } from '../services/modelOnboardingService.js';
 import {
@@ -676,6 +687,111 @@ export function buildFocus12RecordsFromBuckets(params: {
   );
 }
 
+/** Builds summary FOCUS 1.2 records from a saved closed-period chargeback snapshot. */
+export function buildFocus12RecordsFromSnapshot(params: {
+  rows: readonly PeriodChargebackCostCenterRow[];
+  unattributedSpendUsd: number;
+  billingMonth: string;
+  billingPeriodStart: string;
+  billingPeriodEnd: string;
+  orgId: string;
+  orgName: string;
+  lockedCurrency: DisplayCurrency;
+  lockedFxRate: number;
+}): EnterpriseFocus12Record[] {
+  const {
+    rows,
+    unattributedSpendUsd,
+    billingMonth,
+    billingPeriodStart,
+    billingPeriodEnd,
+    orgId,
+    orgName,
+    lockedCurrency,
+    lockedFxRate,
+  } = params;
+  const records: EnterpriseFocus12Record[] = [];
+  for (const row of rows) {
+    const cost = Number(Math.max(0, row.actualSpendUsd).toFixed(6));
+    records.push({
+      BillingPeriodStart: billingPeriodStart,
+      BillingPeriodEnd: billingPeriodEnd,
+      ChargePeriodStart: billingPeriodStart,
+      ChargePeriodEnd: billingPeriodEnd,
+      ChargeCategory: 'Usage',
+      ChargeFrequency: 'Usage-Based',
+      BillingAccountId: orgId,
+      BillingAccountName: orgName,
+      SubAccountId: row.buIds.length === 1 ? row.buIds[0] : row.costCenter,
+      SubAccountName: row.buNames.join(', ') || row.costCenter,
+      ProviderName: 'Google Cloud',
+      PublisherName: 'Google',
+      ServiceCategory: 'AI and Machine Learning',
+      ServiceName: 'Vertex AI / Antigravity PAYG',
+      SkuId: 'closed-period-snapshot',
+      SkuPriceId: 'closed-period-snapshot:cost-center',
+      PricingCategory: 'Standard',
+      PricingUnit: 'USD' as Focus12Record['PricingUnit'],
+      PricingQuantity: cost,
+      ListUnitPrice: 1,
+      ListCost: cost,
+      ContractedCost: cost,
+      EffectiveCost: cost,
+      BilledCost: cost,
+      BillingCurrency: 'USD',
+      Tags: JSON.stringify({
+        cost_center: row.costCenter,
+        bu_ids: row.buIds,
+        bu_names: row.buNames,
+        allocated_budget_usd: row.allocatedBudgetUsd,
+        effective_budget_usd: row.effectiveBudgetUsd,
+        snapshot_used: true,
+        billing_month: billingMonth,
+        locked_currency: lockedCurrency,
+        locked_fx_rate: lockedFxRate,
+      }),
+    });
+  }
+  if (unattributedSpendUsd > 0) {
+    const cost = Number(unattributedSpendUsd.toFixed(6));
+    records.push({
+      BillingPeriodStart: billingPeriodStart,
+      BillingPeriodEnd: billingPeriodEnd,
+      ChargePeriodStart: billingPeriodStart,
+      ChargePeriodEnd: billingPeriodEnd,
+      ChargeCategory: 'Usage',
+      ChargeFrequency: 'Usage-Based',
+      BillingAccountId: orgId,
+      BillingAccountName: orgName,
+      SubAccountId: 'UNASSIGNED',
+      SubAccountName: 'Unattributed Spend',
+      ProviderName: 'Google Cloud',
+      PublisherName: 'Google',
+      ServiceCategory: 'AI and Machine Learning',
+      ServiceName: 'Vertex AI / Antigravity PAYG',
+      SkuId: 'closed-period-snapshot',
+      SkuPriceId: 'closed-period-snapshot:unattributed',
+      PricingCategory: 'Standard',
+      PricingUnit: 'USD' as Focus12Record['PricingUnit'],
+      PricingQuantity: cost,
+      ListUnitPrice: 1,
+      ListCost: cost,
+      ContractedCost: cost,
+      EffectiveCost: cost,
+      BilledCost: cost,
+      BillingCurrency: 'USD',
+      Tags: JSON.stringify({
+        cost_center: 'UNASSIGNED',
+        snapshot_used: true,
+        billing_month: billingMonth,
+        locked_currency: lockedCurrency,
+        locked_fx_rate: lockedFxRate,
+      }),
+    });
+  }
+  return records.sort((a, b) => b.EffectiveCost - a.EffectiveCost);
+}
+
 /** A model's part of all requests and of all spend in the period before this one. */
 interface PreviousModelShare {
   modelId: string;
@@ -686,7 +802,45 @@ interface PreviousModelShare {
   spendSharePct: number;
 }
 
+type EfficiencyResponsePayload = FinOpsEfficiencyResponse & {
+  previousModelShares: PreviousModelShare[];
+  previousPeriod: { from: string; to: string } | null;
+};
+
+type EfficiencyRouteOutcome =
+  | { status: 200; body: EfficiencyResponsePayload }
+  | { status: 403 | 404; error: string; code: string };
+
+type ChargebackResponsePayload = ChargebackReportResponse & {
+  isClosedSnapshot: boolean;
+  budgetsReflectCurrentConfig: boolean;
+  summary: ChargebackReportResponse['summary'] & {
+    orgCapUsd: number | null;
+    orgRemainingUsd: number | null;
+  };
+};
+
+type DigestResponsePayload = FinOpsDigestPayload & {
+  degraded: boolean;
+  dataUnavailable: boolean;
+  dataUnavailableReason: string | null;
+  sourceHealth: TelemetrySourceHealth[];
+};
+
 export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices): void {
+  const efficiencyCache = createScopedResponseCache<EfficiencyRouteOutcome>(
+    ANALYTICS_RESPONSE_CACHE_MAX_ENTRIES,
+    ANALYTICS_RESPONSE_CACHE_TTL_MS,
+  );
+  const chargebackCache = createScopedResponseCache<ChargebackResponsePayload>(
+    ANALYTICS_RESPONSE_CACHE_MAX_ENTRIES,
+    ANALYTICS_RESPONSE_CACHE_TTL_MS,
+  );
+  const digestCache = createScopedResponseCache<DigestResponsePayload>(
+    ANALYTICS_RESPONSE_CACHE_MAX_ENTRIES,
+    ANALYTICS_RESPONSE_CACHE_TTL_MS,
+  );
+
   // -------------------------------------------------------------------------
   // 1. GET /api/v1/analytics/efficiency — Waste, Unit Economics, Pareto, Runaway & What-If Baseline
   // -------------------------------------------------------------------------
@@ -698,11 +852,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const now = new Date();
     const opsSettings = await services.repo.getOpsSettings();
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
     const cacheTargetPct = opsSettings.cacheTargetPct ?? 70;
     const runawayUsdThreshold = opsSettings.runawayHourlyUsdThreshold ?? 15;
     const runawayReqThreshold = opsSettings.runawayHourlyReqThreshold ?? 30;
 
     const {
+      todayKey,
       sinceIso,
       untilIso,
       dayKeys,
@@ -710,12 +866,53 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       previousKeys,
       rangeStartDate,
       rangeEndDate,
-    } = resolveUsageWindow(
-      query,
-      now,
-      timeZone,
-      normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
-    );
+    } = resolveUsageWindow(query, now, timeZone, billingCycleStartDay);
+    const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
+    const cacheKey = JSON.stringify({
+      ...buildAnalyticsViewerKey(authUser),
+      scope: { scopeType: query.scopeType ?? null, scopeId: query.scopeId ?? null },
+      period: {
+        range: query.range,
+        month: query.month ?? null,
+        from: query.from ?? null,
+        to: query.to ?? null,
+      },
+      since: sinceIso,
+      until: untilIso,
+      todayKey,
+      source: query.source,
+      provider: query.provider,
+      modelId: query.modelId || null,
+      clientSurface: query.clientSurface || null,
+      backend: useBigQuery ? 'bigquery' : 'sql',
+      bqEpoch: useBigQuery ? (services.bqTelemetry.cacheEpoch ?? 0) : 0,
+      finopsEpoch: getFinopsCacheEpoch(services),
+      ops: {
+        updatedAt: opsSettings.updatedAt ?? null,
+        timeZone,
+        billingCycleStartDay,
+        cacheTargetPct,
+        runawayUsdThreshold,
+        runawayReqThreshold,
+        displayCurrency: opsSettings.displayCurrency ?? 'USD',
+        exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+        defaultDowngradeModelId: opsSettings.defaultDowngradeModelId ?? null,
+        vertexDirectTable: (
+          opsSettings.bqAgyVertexDirectTable ||
+          services.config.bqAgyVertexDirectTable ||
+          ''
+        ).trim(),
+        vertexAuditTable: (
+          opsSettings.bqAgyVertexAuditTable ||
+          services.config.bqAgyVertexAuditTable ||
+          ''
+        ).trim(),
+      },
+    });
+
+    const outcome = await efficiencyCache.getOrLoad(
+      cacheKey,
+      async (): Promise<EfficiencyRouteOutcome> => {
     const fetchSinceIso = [sinceIso, previousSinceIso].sort()[0];
     const thirtyDaysAgoIso = new Date(now.getTime() - 30 * 86_400_000).toISOString();
 
@@ -755,17 +952,19 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         scopeId = authUser.teamId;
         clamped = true;
       } else if (scopeType === 'team' && scopeId !== authUser.teamId) {
-        return reply.code(403).send({
+        return {
+          status: 403,
           error: 'Team managers can only inspect efficiency analytics for their own team',
           code: 'FORBIDDEN_TEAM_SCOPE',
-        });
+        };
       } else if (scopeType === 'user') {
         const target = userById.get(scopeId);
         if (!target || target.teamId !== authUser.teamId) {
-          return reply.code(403).send({
+          return {
+            status: 403,
             error: 'Team managers can only inspect members of their own team',
             code: 'FORBIDDEN_TEAM_SCOPE',
-          });
+          };
         }
       }
     } else if (authUser?.role === 'bu_admin') {
@@ -774,20 +973,23 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         scopeId = authUser.buId;
         clamped = true;
       } else if (scopeType === 'bu' && scopeId !== authUser.buId) {
-        return reply.code(403).send({
+        return {
+          status: 403,
           error: 'BU admins can only inspect efficiency analytics for their own business unit',
           code: 'FORBIDDEN_BU_SCOPE',
-        });
+        };
       } else if (scopeType === 'team' && teamById.get(scopeId)?.buId !== authUser.buId) {
-        return reply.code(403).send({
+        return {
+          status: 403,
           error: 'BU admins can only inspect teams within their business unit',
           code: 'FORBIDDEN_BU_SCOPE',
-        });
+        };
       } else if (scopeType === 'user' && userById.get(scopeId)?.buId !== authUser.buId) {
-        return reply.code(403).send({
+        return {
+          status: 403,
           error: 'BU admins can only inspect users within their business unit',
           code: 'FORBIDDEN_BU_SCOPE',
-        });
+        };
       }
     } else if (!query.scopeId) {
       if (scopeType === 'org') scopeId = primaryOrg?.orgId ?? 'org-enterprise';
@@ -804,15 +1006,15 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       }
     } else if (scopeType === 'bu') {
       const node = buById.get(scopeId);
-      if (!node) return reply.code(404).send({ error: `Business unit '${scopeId}' not found`, code: 'NOT_FOUND' });
+      if (!node) return { status: 404, error: `Business unit '${scopeId}' not found`, code: 'NOT_FOUND' };
       scopeName = node.name;
     } else if (scopeType === 'team') {
       const node = teamById.get(scopeId);
-      if (!node) return reply.code(404).send({ error: `Team '${scopeId}' not found`, code: 'NOT_FOUND' });
+      if (!node) return { status: 404, error: `Team '${scopeId}' not found`, code: 'NOT_FOUND' };
       scopeName = node.name;
     } else {
       const node = userById.get(scopeId);
-      if (!node) return reply.code(404).send({ error: `User '${scopeId}' not found`, code: 'NOT_FOUND' });
+      if (!node) return { status: 404, error: `User '${scopeId}' not found`, code: 'NOT_FOUND' };
       scopeName = `${node.displayName} (${node.email})`;
     }
 
@@ -833,7 +1035,8 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       clientSurface: query.clientSurface || undefined,
     };
 
-    const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
+    let signalsFailed = false;
+    let burstsFailed = false;
     const signalFilter = { ...bucketFilter, sinceIso, untilIso };
     // The last 14 days of the period, which for a finished month end with that month.
     const burstEndMs = Math.min(now.getTime(), Date.parse(untilIso));
@@ -862,7 +1065,10 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         now,
       }),
       useBigQuery
-        ? services.bqTelemetry.getEfficiencyAndFrictionSignals(signalFilter).catch(() => [])
+        ? services.bqTelemetry.getEfficiencyAndFrictionSignals(signalFilter).catch(() => {
+            signalsFailed = true;
+            return [];
+          })
         : services.repo.getEfficiencyAndFrictionSignals(signalFilter),
       useBigQuery
         ? services.bqTelemetry
@@ -871,7 +1077,10 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
               minHourlyRequests: runawayReqThreshold,
               limit: 20,
             })
-            .catch(() => [])
+            .catch(() => {
+              burstsFailed = true;
+              return [];
+            })
         : services.repo.getRunawayBurstOutliers(burstFilter, {
             minHourlyUsd: runawayUsdThreshold,
             minHourlyRequests: runawayReqThreshold,
@@ -1528,10 +1737,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         spendSharePct: share(prevModelUsd.get(modelId) ?? 0, prevTotalUsd),
       }));
 
-    const response: FinOpsEfficiencyResponse & {
-      previousModelShares: PreviousModelShare[];
-      previousPeriod: { from: string; to: string } | null;
-    } = {
+    const response: EfficiencyResponsePayload = {
       previousModelShares,
       previousPeriod:
         previousKeys.length > 0
@@ -1570,10 +1776,24 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       varianceAttribution,
       recommendations,
       whatIfBaseline,
+      degraded: unified.degraded || signalsFailed || burstsFailed,
+      dataUnavailable: unified.dataUnavailable,
+      dataUnavailableReason: unified.dataUnavailableReason,
+      sourceHealth: unified.sourceHealth,
       ...(hasFallbackPricing ? { hasFallbackPricing: true } : {}),
     };
 
-    return response;
+    return { status: 200, body: response };
+      },
+      {
+        shouldCache: (res) =>
+          res.status === 200 && !res.body.degraded && !res.body.dataUnavailable,
+      },
+    );
+    if (outcome.status !== 200) {
+      return reply.code(outcome.status).send({ error: outcome.error, code: outcome.code });
+    }
+    return outcome.body;
   });
 
   // -------------------------------------------------------------------------
@@ -1589,6 +1809,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
     const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
     const {
+      todayKey,
       sinceIso,
       untilIso,
       dayKeys,
@@ -1598,24 +1819,81 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       billingPeriodEnd,
     } = resolveBillingWindow(query, now, timeZone, billingCycleStartDay);
 
-    const [tree, catalog, allOrgUsers, pricingHistory, commitmentPools, deletedBuLabels] =
-      await Promise.all([
-        buildHierarchyTree(services, { includeUsers: false, authUser }),
-        services.repo.listModels(),
-        services.repo.listUsers(),
-        services.repo.listModelPricingHistory(),
-        services.repo.listCommitmentPools({ status: 'active' }),
-        services.repo.listDeletedBuLabels(),
-      ]);
-    const allActiveOrgUsers = allOrgUsers.filter((u) => u.status === 'active');
+    const currentBillingMonth = getMonthKey(now, timeZone, billingCycleStartDay);
+    const singleMonth = resolveSingleBillingMonthForWindow({
+      range: query.range,
+      month: query.month,
+      rangeStartDate,
+      rangeEndDate,
+      currentBillingMonth,
+      billingCycleStartDay,
+    });
+    const closure = singleMonth
+      ? await services.repo.getBillingPeriodClosure(singleMonth.billingMonth)
+      : null;
+    const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
+    const cacheKey = JSON.stringify({
+      ...buildAnalyticsViewerKey(authUser),
+      scope: { scopeType: query.scopeType ?? null, scopeId: query.scopeId ?? null },
+      period: {
+        range: query.range,
+        month: query.month ?? null,
+        from: query.from ?? null,
+        to: query.to ?? null,
+      },
+      since: sinceIso,
+      until: untilIso,
+      todayKey,
+      billingMonth: singleMonth?.billingMonth ?? null,
+      closureStatus: closure?.status ?? 'open',
+      closureUpdatedAt: closure?.updatedAt ?? null,
+      closureHasSnapshot: Boolean(closure?.snapshot),
+      source: query.source,
+      provider: query.provider,
+      backend: useBigQuery ? 'bigquery' : 'sql',
+      bqEpoch: useBigQuery ? (services.bqTelemetry.cacheEpoch ?? 0) : 0,
+      finopsEpoch: getFinopsCacheEpoch(services),
+      ops: {
+        updatedAt: opsSettings.updatedAt ?? null,
+        timeZone,
+        billingCycleStartDay,
+        seatBenchmarkUsdPerUser: opsSettings.seatBenchmarkUsdPerUser ?? 30,
+        seatPriceConfirmed: Boolean(opsSettings.seatPriceConfirmed),
+        displayCurrency: opsSettings.displayCurrency ?? 'USD',
+        exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+        vertexDirectTable: (
+          opsSettings.bqAgyVertexDirectTable ||
+          services.config.bqAgyVertexDirectTable ||
+          ''
+        ).trim(),
+        vertexAuditTable: (
+          opsSettings.bqAgyVertexAuditTable ||
+          services.config.bqAgyVertexAuditTable ||
+          ''
+        ).trim(),
+      },
+    });
 
-    const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
+    return chargebackCache.getOrLoad(
+      cacheKey,
+      async (): Promise<ChargebackResponsePayload> => {
+    const isLocked = closure?.status === 'locked';
+    const lockedDisplayCurrency: DisplayCurrency | null = isLocked
+      ? (closure.frozenCurrency ?? closure.snapshot?.displayCurrency ?? null)
+      : null;
+    const lockedExchangeRate: number | null = isLocked
+      ? (closure.frozenFxRate ?? closure.snapshot?.exchangeRateToUsd ?? null)
+      : null;
+    const canTrySnapshot =
+      isLocked &&
+      Boolean(closure?.snapshot) &&
+      query.source === 'all' &&
+      query.provider === 'all';
+
+    const tree = await buildHierarchyTree(services, { includeUsers: false, authUser });
     const primaryOrg = tree.organizations[0];
     const buById = new Map(
       tree.organizations.flatMap((o) => o.businessUnits.map((b) => [b.buId, b] as const)),
-    );
-    const deletedBuById = new Map(
-      deletedBuLabels.map((d) => [d.buId, d] as const),
     );
     const teamById = new Map(
       tree.organizations.flatMap((o) =>
@@ -1636,6 +1914,149 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         scopeId = authUser.buId;
       }
     }
+
+    const scopeName =
+      scopeType === 'team'
+        ? (teamById.get(scopeId)?.name ?? scopeId)
+        : scopeType === 'bu'
+          ? (buById.get(scopeId)?.name ?? scopeId)
+          : (primaryOrg?.name ?? 'Enterprise Organization');
+
+    const snapshotSelection =
+      canTrySnapshot && closure?.snapshot
+        ? selectClosedSnapshotRowsForScope(closure.snapshot, scopeType, scopeId)
+        : null;
+
+    if (canTrySnapshot && closure?.snapshot && snapshotSelection?.eligible && singleMonth) {
+      const snap: BillingPeriodClosureSnapshot = closure.snapshot;
+      let sumAllocated = 0;
+      let sumTopups = 0;
+      let sumEffective = 0;
+      let sumActual = 0;
+      let strandedBudgetUsd = 0;
+      let underUtilizedCount = 0;
+      let constrainedCount = 0;
+
+      const snapshotCostCenterRows: CostCenterBvaRow[] = snapshotSelection.rows
+        .map((row) => {
+          const topUpsGrantedUsd = row.topUpsGrantedUsd ?? 0;
+          sumAllocated += row.allocatedBudgetUsd;
+          sumTopups += topUpsGrantedUsd;
+          sumEffective += row.effectiveBudgetUsd;
+          sumActual += row.actualSpendUsd;
+
+          if (row.allocationHealth === 'constrained') {
+            constrainedCount += 1;
+          } else if (row.allocationHealth === 'under_utilized') {
+            underUtilizedCount += 1;
+            strandedBudgetUsd += Math.max(0, row.effectiveBudgetUsd - row.actualSpendUsd);
+          }
+
+          const variancePct =
+            row.variancePct !== undefined
+              ? row.variancePct
+              : row.effectiveBudgetUsd > 0
+                ? Number(((row.varianceUsd / row.effectiveBudgetUsd) * 100).toFixed(1))
+                : null;
+
+          return {
+            costCenter: row.costCenter,
+            buIds: [...row.buIds],
+            buNames: [...row.buNames],
+            provisionedUsers: row.provisionedUsers ?? 0,
+            activeUsers: row.activeUsers ?? 0,
+            allocatedBudgetUsd: Number(row.allocatedBudgetUsd.toFixed(2)),
+            topUpsGrantedUsd: Number(topUpsGrantedUsd.toFixed(2)),
+            effectiveBudgetUsd: Number(row.effectiveBudgetUsd.toFixed(2)),
+            actualSpendUsd: Number(row.actualSpendUsd.toFixed(4)),
+            varianceUsd: Number(row.varianceUsd.toFixed(2)),
+            variancePct,
+            utilizationPct: row.utilizationPct,
+            allocationHealth: row.allocationHealth,
+            paygVsSeatsSavingsUsd: row.paygVsSeatsSavingsUsd ?? null,
+            cacheSavingsUsd: Number((row.cacheSavingsUsd ?? 0).toFixed(2)),
+            downgradeSavingsUsd: Number((row.downgradeSavingsUsd ?? 0).toFixed(2)),
+          };
+        })
+        .sort(
+          (a, b) =>
+            b.actualSpendUsd - a.actualSpendUsd || b.effectiveBudgetUsd - a.effectiveBudgetUsd,
+        );
+
+      const unallocatedDirectVertexUsd =
+        scopeType === 'org' ? Number((snap.unattributedSpendUsd ?? 0).toFixed(4)) : 0;
+      const totalAllocated =
+        scopeType === 'org' && snap.totalAllocatedBudgetUsd !== undefined
+          ? snap.totalAllocatedBudgetUsd
+          : sumAllocated;
+      const totalTopups =
+        scopeType === 'org' && snap.totalTopUpsGrantedUsd !== undefined
+          ? snap.totalTopUpsGrantedUsd
+          : sumTopups;
+      const totalEffective = scopeType === 'org' ? snap.totalBudgetUsd : sumEffective;
+      const totalActual =
+        scopeType === 'org' ? snap.totalSpendUsd : sumActual;
+
+      const snapshotFocusRows = buildFocus12RecordsFromSnapshot({
+        rows: snapshotSelection.rows,
+        unattributedSpendUsd: unallocatedDirectVertexUsd,
+        billingMonth: singleMonth.billingMonth,
+        billingPeriodStart,
+        billingPeriodEnd,
+        orgId: primaryOrg?.orgId ?? 'org-enterprise',
+        orgName: primaryOrg?.name ?? 'Enterprise Organization',
+        lockedCurrency: lockedDisplayCurrency ?? 'USD',
+        lockedFxRate: lockedExchangeRate ?? 1,
+      });
+
+      return {
+        generatedAt: now.toISOString(),
+        timezone: timeZone,
+        billingPeriodStart,
+        billingPeriodEnd,
+        range: query.range,
+        month: query.month ?? null,
+        scope: { scopeType, scopeId, scopeName },
+        summary: {
+          totalAllocatedBudgetUsd: Number(totalAllocated.toFixed(2)),
+          totalTopUpsGrantedUsd: Number(totalTopups.toFixed(2)),
+          totalEffectiveBudgetUsd: Number(totalEffective.toFixed(2)),
+          totalActualSpendUsd: Number(totalActual.toFixed(4)),
+          netVarianceUsd: Number((totalActual - totalEffective).toFixed(2)),
+          strandedBudgetUsd: Number(strandedBudgetUsd.toFixed(2)),
+          underUtilizedCount,
+          constrainedCount,
+          unallocatedDirectVertexUsd,
+          totalFocusRows: snapshotFocusRows.length,
+          orgCapUsd: null,
+          orgRemainingUsd: null,
+        },
+        costCenterRows: snapshotCostCenterRows,
+        focusPreview: snapshotFocusRows.slice(0, 20) as unknown as Focus12Record[],
+        lockedDisplayCurrency,
+        lockedExchangeRate,
+        snapshotUsed: true,
+        isClosedSnapshot: true,
+        budgetsReflectCurrentConfig: false,
+        degraded: false,
+        dataUnavailable: false,
+        dataUnavailableReason: null,
+      };
+    }
+
+    const [catalog, allOrgUsers, pricingHistory, commitmentPools, deletedBuLabels] =
+      await Promise.all([
+        services.repo.listModels(),
+        services.repo.listUsers(),
+        services.repo.listModelPricingHistory(),
+        services.repo.listCommitmentPools({ status: 'active' }),
+        services.repo.listDeletedBuLabels(),
+      ]);
+
+    const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
+    const deletedBuById = new Map(
+      deletedBuLabels.map((d) => [d.buId, d] as const),
+    );
 
     const visibleBus =
       scopeType === 'bu'
@@ -1979,7 +2400,26 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       commitmentPools,
     });
 
-    const response: ChargebackReportResponse = {
+    let orgCapUsd: number | null = null;
+    let orgRemainingUsd: number | null = null;
+    if (scopeType === 'org') {
+      const sumOfRemaining = totalEffective - totalActual;
+      const hasUncappedVisibleBu = visibleBus.some((b) => Boolean(b.policy.monthlyUncapped));
+      if (primaryOrg && !primaryOrg.policy.monthlyUncapped && primaryOrg.effectiveLimitUsd > 0) {
+        orgCapUsd = Number(primaryOrg.effectiveLimitUsd.toFixed(2));
+        const orgRemaining = primaryOrg.effectiveLimitUsd - totalActual;
+        orgRemainingUsd = Number(
+          (totalEffective > 0 && !hasUncappedVisibleBu
+            ? Math.min(sumOfRemaining, orgRemaining)
+            : orgRemaining
+          ).toFixed(2),
+        );
+      } else if (totalEffective > 0 && !hasUncappedVisibleBu) {
+        orgRemainingUsd = Number(sumOfRemaining.toFixed(2));
+      }
+    }
+
+    const response: ChargebackResponsePayload = {
       generatedAt: now.toISOString(),
       timezone: timeZone,
       billingPeriodStart,
@@ -1989,12 +2429,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       scope: {
         scopeType,
         scopeId,
-        scopeName:
-          scopeType === 'team'
-            ? (teamById.get(scopeId)?.name ?? scopeId)
-            : scopeType === 'bu'
-              ? (buById.get(scopeId)?.name ?? scopeId)
-              : (primaryOrg?.name ?? 'Enterprise Organization'),
+        scopeName,
       },
       summary: {
         totalAllocatedBudgetUsd: Number(totalAllocated.toFixed(2)),
@@ -2007,14 +2442,30 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         constrainedCount,
         unallocatedDirectVertexUsd: Number(unallocatedDirectVertexUsd.toFixed(4)),
         totalFocusRows: allFocusRows.length,
+        orgCapUsd,
+        orgRemainingUsd,
         ...(chargebackHasFallbackPricing ? { hasFallbackPricing: true } : {}),
       },
       costCenterRows,
       focusPreview: allFocusRows.slice(0, 20) as unknown as Focus12Record[],
+      lockedDisplayCurrency,
+      lockedExchangeRate,
+      snapshotUsed: false,
+      isClosedSnapshot: false,
+      budgetsReflectCurrentConfig: Boolean(singleMonth?.isPastMonth),
+      degraded: unified.degraded,
+      dataUnavailable: unified.dataUnavailable,
+      dataUnavailableReason: unified.dataUnavailableReason,
+      sourceHealth: unified.sourceHealth,
       ...(chargebackHasFallbackPricing ? { hasFallbackPricing: true } : {}),
     };
 
     return response;
+      },
+      {
+        shouldCache: (res) => !res.degraded && !res.dataUnavailable,
+      },
+    );
   });
 
   // -------------------------------------------------------------------------
@@ -2118,6 +2569,69 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       now,
     });
 
+    if (unified.dataUnavailable) {
+      const currentBillingMonth = getMonthKey(now, timeZone, billingCycleStartDay);
+      const singleMonth = resolveSingleBillingMonthForWindow({
+        range: query.range,
+        month: query.month,
+        rangeStartDate,
+        rangeEndDate,
+        currentBillingMonth,
+        billingCycleStartDay,
+      });
+      const canUseSnapshot =
+        Boolean(singleMonth) && query.source === 'all' && query.provider === 'all';
+      const closure =
+        canUseSnapshot && singleMonth
+          ? await services.repo.getBillingPeriodClosure(singleMonth.billingMonth)
+          : null;
+      const selected =
+        closure?.status === 'locked' && closure.snapshot
+          ? selectClosedSnapshotRowsForScope(closure.snapshot, scopeType, scopeId)
+          : null;
+      if (closure?.status === 'locked' && closure.snapshot && selected?.eligible && singleMonth) {
+        const snapshotRecords = buildFocus12RecordsFromSnapshot({
+          rows: selected.rows,
+          unattributedSpendUsd:
+            scopeType === 'org' ? (closure.snapshot.unattributedSpendUsd ?? 0) : 0,
+          billingMonth: singleMonth.billingMonth,
+          billingPeriodStart,
+          billingPeriodEnd,
+          orgId: primaryOrg?.orgId ?? 'org-enterprise',
+          orgName: primaryOrg?.name ?? 'Enterprise Organization',
+          lockedCurrency: closure.frozenCurrency ?? closure.snapshot.displayCurrency ?? 'USD',
+          lockedFxRate: closure.frozenFxRate ?? closure.snapshot.exchangeRateToUsd ?? 1,
+        });
+        const csv = buildFocus12Csv(snapshotRecords as unknown as Focus12Record[]);
+        const periodSlug = query.month || query.range;
+        await recordAdminAudit(services, req, {
+          action: 'logs.export',
+          targetType: 'focus_csv',
+          targetId: `${scopeType}:${scopeId}`,
+          summary: `Exported closed-period snapshot FOCUS 1.2 CSV (${scopeType}:${scopeId}, ${snapshotRecords.length} rows)`,
+          after: {
+            scopeType,
+            scopeId,
+            rows: snapshotRecords.length,
+            periodSlug,
+            snapshotUsed: true,
+          },
+        });
+        return reply
+          .header('Content-Type', 'text/csv; charset=utf-8')
+          .header(
+            'Content-Disposition',
+            `attachment; filename="agy-focus-1.2-${scopeType}-${periodSlug}.csv"`,
+          )
+          .header('X-Agy-Snapshot-Used', 'true')
+          .send(csv);
+      }
+      return reply.code(503).send({
+        error: unified.dataUnavailableReason ?? DEFAULT_DATA_UNAVAILABLE_REASON,
+        code: 'DATA_UNAVAILABLE',
+      });
+    }
+
     const nonProbeFocusBuckets = unified.activeBuckets.filter((b) => !isEphemeralProbeBucket(b));
     const scopedFocusBuckets =
       scopeType === 'team'
@@ -2170,7 +2684,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     month?: string;
     from?: string;
     to?: string;
-  }): Promise<FinOpsDigestPayload> {
+  }): Promise<DigestResponsePayload> {
     const now = new Date();
     const opsSettings = await services.repo.getOpsSettings();
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
@@ -2194,6 +2708,51 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       rangeStartDate,
       rangeEndDate,
     } = resolveUsageWindow(params, now, timeZone, billingCycleStartDay);
+    const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
+    const cacheKey = JSON.stringify({
+      ...buildAnalyticsViewerKey(params.authUser),
+      scope: { scopeType: params.scopeType ?? null, scopeId: params.scopeId ?? null },
+      period: {
+        range: params.range,
+        month: params.month ?? null,
+        from: params.from ?? null,
+        to: params.to ?? null,
+      },
+      since: sinceIso,
+      until: untilIso,
+      todayDate,
+      backend: useBigQuery ? 'bigquery' : 'sql',
+      bqEpoch: useBigQuery ? (services.bqTelemetry.cacheEpoch ?? 0) : 0,
+      finopsEpoch: getFinopsCacheEpoch(services),
+      ops: {
+        updatedAt: opsSettings.updatedAt ?? null,
+        timeZone,
+        billingCycleStartDay,
+        cacheTargetPct: opsSettings.cacheTargetPct ?? 70,
+        runawayHourlyUsdThreshold: opsSettings.runawayHourlyUsdThreshold ?? 15,
+        runawayHourlyReqThreshold: opsSettings.runawayHourlyReqThreshold ?? 30,
+        displayCurrency: opsSettings.displayCurrency ?? 'USD',
+        exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+        seatBenchmarkUsdPerUser: opsSettings.seatBenchmarkUsdPerUser ?? 30,
+        seatPriceConfirmed: Boolean(opsSettings.seatPriceConfirmed),
+        slackConfigured: Boolean(opsSettings.slackWebhookUrl?.trim()),
+        teamsConfigured: Boolean(opsSettings.teamsWebhookUrl?.trim()),
+        vertexDirectTable: (
+          opsSettings.bqAgyVertexDirectTable ||
+          services.config.bqAgyVertexDirectTable ||
+          ''
+        ).trim(),
+        vertexAuditTable: (
+          opsSettings.bqAgyVertexAuditTable ||
+          services.config.bqAgyVertexAuditTable ||
+          ''
+        ).trim(),
+      },
+    });
+
+    return digestCache.getOrLoad(
+      cacheKey,
+      async (): Promise<DigestResponsePayload> => {
     const forecastSinceIso = getLocalMidnightIsoInTz(
       addDaysToDateKey(todayDate, -FORECAST_HISTORY_DAYS),
       timeZone,
@@ -2272,6 +2831,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       teamId: scopeType === 'team' ? scopeId : undefined,
     };
 
+    let burstsFailed = false;
     const [unified, bursts] = await Promise.all([
       fetchUnifiedTelemetry({
         services,
@@ -2291,7 +2851,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         allowOrgWideLitellm: false,
         now,
       }),
-      services.bqTelemetry.isFinOpsEnabled
+      useBigQuery
         ? services.bqTelemetry
             .getRunawayBurstOutliers(
               { ...filter, sinceIso, untilIso },
@@ -2301,7 +2861,10 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
                 limit: 10,
               },
             )
-            .catch(() => [])
+            .catch(() => {
+              burstsFailed = true;
+              return [];
+            })
         : services.repo.getRunawayBurstOutliers(
             { ...filter, sinceIso, untilIso },
             {
@@ -2485,7 +3048,16 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       topRecommendation,
       slackConfigured: Boolean(opsSettings.slackWebhookUrl?.trim()),
       teamsConfigured: Boolean(opsSettings.teamsWebhookUrl?.trim()),
+      degraded: unified.degraded || burstsFailed,
+      dataUnavailable: unified.dataUnavailable,
+      dataUnavailableReason: unified.dataUnavailableReason,
+      sourceHealth: unified.sourceHealth,
     };
+      },
+      {
+        shouldCache: (res) => !res.degraded && !res.dataUnavailable,
+      },
+    );
   }
 
   app.get('/api/v1/analytics/digest/preview', async (req, reply) => {
@@ -2556,8 +3128,26 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       }
     }
 
+    if (digest.dataUnavailable) {
+      return reply.code(503).send({
+        error: digest.dataUnavailableReason ?? DEFAULT_DATA_UNAVAILABLE_REASON,
+        code: 'DATA_UNAVAILABLE',
+      });
+    }
+
+    const digestClosure = input.month
+      ? await services.repo.getBillingPeriodClosure(input.month)
+      : null;
+    const digestCurrency =
+      digestClosure?.status === 'locked'
+        ? digestClosure.frozenCurrency
+        : opsSettings.displayCurrency;
+    const digestFxRate =
+      digestClosure?.status === 'locked'
+        ? digestClosure.frozenFxRate
+        : opsSettings.exchangeRateToUsd;
     const fmtMoney = (usd: number, decimals = 2) =>
-      formatDigestMoney(usd, opsSettings.displayCurrency, opsSettings.exchangeRateToUsd, decimals);
+      formatDigestMoney(usd, digestCurrency, digestFxRate, decimals);
 
     const summaryLines = [
       `*Antigravity FinOps Digest — ${digest.scopeName}* (${digest.periodLabel})`,

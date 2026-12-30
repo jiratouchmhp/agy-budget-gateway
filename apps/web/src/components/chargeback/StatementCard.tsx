@@ -4,7 +4,7 @@ import { ArrowRight, ChevronRight, Download, ReceiptText } from 'lucide-react';
 import { getSeries } from '../../api/series';
 import { Link } from '../../router';
 import { cn } from '../../utils/cn';
-import { formatPercent, formatUsdSubtitle, pluralize } from '../../utils/format';
+import { formatPercent, pluralize } from '../../utils/format';
 import { formatHumanDate } from '../finops/finopsFormat';
 import { BarList } from '../ui/Bars';
 import { Card } from '../ui/Card';
@@ -14,8 +14,14 @@ import { EmptyArt } from '../ui/EmptyArt';
 import { Skeleton, linkClass } from '../ui/Page';
 import { SearchBox } from '../ui/SearchBox';
 import { Table, Th } from '../ui/Table';
-import { formatMoney, formatPercentWhole } from '../viz';
-import type { CostCentre } from './costCentres';
+import { formatPercentWhole } from '../viz';
+import {
+  formatChargebackMoney,
+  formatChargebackUsdSubtitle,
+  type ChargebackCurrencyOverride,
+  type ChargebackReportWithMeta,
+  type CostCentre,
+} from './costCentres';
 
 const right = 'text-right whitespace-nowrap font-mono-tabular';
 
@@ -214,10 +220,12 @@ export function StatementCard({
   mayAdjust,
   canRebalance = false,
   downloadHref,
+  onDownload,
   series,
   tree,
   target,
   month,
+  currencyOverride,
 }: {
   rows: readonly CostCentre[];
   report: ChargebackReportResponse;
@@ -226,10 +234,12 @@ export function StatementCard({
   /** When true, surfaces a direct link to rebalance budgets in `/budgets`. */
   canRebalance?: boolean;
   downloadHref?: string;
+  onDownload?: () => void;
   series?: SeriesResponse | null;
   tree?: HierarchyTreeResponse | null;
   target?: { scopeType: 'org' | 'bu' | 'team'; scopeId: string };
   month?: string | null;
+  currencyOverride?: ChargebackCurrencyOverride | null;
 }) {
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<{ key: StatementSortKey; dir: StatementSortDirection } | null>(null);
@@ -341,6 +351,12 @@ export function StatementCard({
     });
   };
 
+  const budgetsReflectCurrentConfig = Boolean(
+    (report as ChargebackReportWithMeta).budgetsReflectCurrentConfig,
+  );
+  const fmt = (usd: number) => formatChargebackMoney(usd, currencyOverride);
+  const usdTip = (usd: number | null | undefined, decimals?: number) =>
+    formatChargebackUsdSubtitle(usd, currencyOverride, decimals) ?? undefined;
   const spent = report.summary.totalActualSpendUsd > 0 || rows.some((r) => r.row.activeUsers > 0);
   const seats = spent && rows.some((r) => typeof r.row.paygVsSeatsSavingsUsd === 'number');
   const likely = !finished && rows.some((r) => r.likelyUsd !== null);
@@ -353,7 +369,7 @@ export function StatementCard({
       icon={ReceiptText}
       title="Cost center statement"
       finding={`${formatHumanDate(report.billingPeriodStart, report.timezone)}–${formatHumanDate(last, report.timezone)}`}
-      info={`Billing dates use ${report.timezone}. Top-ups reflect approved temporary increases this month. Select a row to inspect teams and models.`}
+      info={`Billing dates use ${report.timezone}. Top-ups reflect approved temporary increases this month. Select a row to inspect teams and models.${budgetsReflectCurrentConfig ? ' Budgets reflect current limits because this past month is still open.' : ''}`}
       action={
         <span className="flex flex-wrap items-center gap-2">
           {canRebalance ? (
@@ -362,11 +378,18 @@ export function StatementCard({
               <ArrowRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
             </Link>
           ) : null}
-          {downloadHref && rows.length > 0 ? (
-            <a href={downloadHref} download className="ledger-btn-secondary ledger-btn-sm">
-              <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-              Download
-            </a>
+          {(onDownload || downloadHref) && rows.length > 0 ? (
+            onDownload ? (
+              <button type="button" onClick={onDownload} className="ledger-btn-secondary ledger-btn-sm">
+                <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Download
+              </button>
+            ) : (
+              <a href={downloadHref} download className="ledger-btn-secondary ledger-btn-sm">
+                <Download className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                Download
+              </a>
+            )
           ) : null}
         </span>
       }
@@ -434,7 +457,7 @@ export function StatementCard({
                     Cost center
                   </Th>
                   <Th align="right" sorted={sortedDir('budget')} onSort={() => toggleSort('budget')}>
-                    Budget
+                    {budgetsReflectCurrentConfig ? 'Budget (as set today)' : 'Budget'}
                   </Th>
                   <Th align="right">Top-ups</Th>
                   <Th align="right" sorted={sortedDir('spent')} onSort={() => toggleSort('spent')}>
@@ -504,14 +527,14 @@ export function StatementCard({
                             </span>
                           </span>
                         </td>
-                        <td title={formatUsdSubtitle(row.allocatedBudgetUsd, 0) ?? undefined} className={cn(right, 'text-ink')}>
-                          {r.budgetUsd === null ? <span className="text-muted">Uncapped</span> : formatMoney(row.allocatedBudgetUsd)}
+                        <td title={usdTip(row.allocatedBudgetUsd, 0)} className={cn(right, 'text-ink')}>
+                          {r.budgetUsd === null ? <span className="text-muted">Uncapped</span> : fmt(row.allocatedBudgetUsd)}
                         </td>
-                        <td title={formatUsdSubtitle(row.topUpsGrantedUsd, 0) ?? undefined} className={cn(right, 'text-mid')}>
-                          {row.topUpsGrantedUsd > 0 ? `+${formatMoney(row.topUpsGrantedUsd)}` : <span className="text-muted">—</span>}
+                        <td title={usdTip(row.topUpsGrantedUsd, 0)} className={cn(right, 'text-mid')}>
+                          {row.topUpsGrantedUsd > 0 ? `+${fmt(row.topUpsGrantedUsd)}` : <span className="text-muted">—</span>}
                         </td>
-                        <td title={formatUsdSubtitle(row.actualSpendUsd, 2) ?? undefined} className={right}>
-                          <span className="font-semibold text-ink">{formatMoney(row.actualSpendUsd)}</span>
+                        <td title={usdTip(row.actualSpendUsd, 2)} className={right}>
+                          <span className="font-semibold text-ink">{fmt(row.actualSpendUsd)}</span>
                           {row.utilizationPct !== null ? (
                             <span className="block text-caption text-muted">
                               {row.utilizationPct < 1
@@ -528,24 +551,24 @@ export function StatementCard({
                                 —
                               </span>
                             ) : (
-                              formatMoney(r.likelyUsd)
+                              fmt(r.likelyUsd)
                             )}
                           </td>
                         ) : null}
-                        <td title={formatUsdSubtitle(row.varianceUsd, 0) ?? undefined} className={right}>
+                        <td title={usdTip(row.varianceUsd, 0)} className={right}>
                           {r.budgetUsd === null ? (
                             <span className="text-muted">Uncapped</span>
                           ) : (
                             <span className={cn('font-medium', row.varianceUsd <= 0 ? 'text-good' : 'text-bad')}>
-                              {formatMoney(Math.abs(row.varianceUsd))} {row.varianceUsd <= 0 ? 'left' : 'over'}
+                              {fmt(Math.abs(row.varianceUsd))} {row.varianceUsd <= 0 ? 'left' : 'over'}
                             </span>
                           )}
                         </td>
                         {seats ? (
                           <td className={right}>
                             {typeof saved === 'number' ? (
-                              <span title={formatUsdSubtitle(saved, 0) ?? undefined} className={cn('font-medium', saved >= 0 ? 'text-good' : 'text-hot')}>
-                                {formatMoney(Math.abs(saved))} {saved >= 0 ? 'less' : 'more'}
+                              <span title={usdTip(saved, 0)} className={cn('font-medium', saved >= 0 ? 'text-good' : 'text-hot')}>
+                                {fmt(Math.abs(saved))} {saved >= 0 ? 'less' : 'more'}
                               </span>
                             ) : (
                               <span className="text-muted">Not set</span>
@@ -594,15 +617,15 @@ export function StatementCard({
                                             </Link>
                                             <p className="truncate text-caption text-muted">
                                               {r.row.buIds.length > 1 && tm.buName ? `${tm.buName} · ` : ''}
-                                              {tm.capUsd === null ? 'Uncapped' : `Cap ${formatMoney(tm.capUsd)}`}
+                                              {tm.capUsd === null ? 'Uncapped' : `Cap ${fmt(tm.capUsd)}`}
                                               {tm.projectedEndUsd !== null && !finished
-                                                ? ` · Projected ${formatMoney(tm.projectedEndUsd)}`
+                                                ? ` · Projected ${fmt(tm.projectedEndUsd)}`
                                                 : ''}
                                             </p>
                                           </div>
                                           <div className="shrink-0 text-right">
                                             <span className="block font-mono-tabular text-small font-semibold text-ink">
-                                              {formatMoney(tm.spentUsd)}
+                                              {fmt(tm.spentUsd)}
                                             </span>
                                             {tmPct !== null ? (
                                               <span className="block font-mono-tabular text-caption text-muted">
@@ -632,10 +655,10 @@ export function StatementCard({
                                   </h4>
                                   <div className="flex flex-wrap items-center gap-1.5">
                                     {row.cacheSavingsUsd > 0.005 ? (
-                                      <Chip tone="good">Cache −{formatMoney(row.cacheSavingsUsd)}</Chip>
+                                      <Chip tone="good">Cache −{fmt(row.cacheSavingsUsd)}</Chip>
                                     ) : null}
                                     {row.downgradeSavingsUsd > 0.005 ? (
-                                      <Chip tone="blue">Downgrade −{formatMoney(row.downgradeSavingsUsd)}</Chip>
+                                      <Chip tone="blue">Downgrade −{fmt(row.downgradeSavingsUsd)}</Chip>
                                     ) : null}
                                   </div>
                                 </div>
@@ -651,7 +674,7 @@ export function StatementCard({
                                         id: m.modelId,
                                         label: m.label,
                                         value: m.totalUsd,
-                                        display: formatMoney(m.totalUsd),
+                                        display: fmt(m.totalUsd),
                                         right:
                                           modelsTotal > 0
                                             ? formatPercentWhole((100 * m.totalUsd) / modelsTotal)

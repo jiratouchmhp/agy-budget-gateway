@@ -736,7 +736,7 @@ export function BudgetUserCapsView({
               bare
               testId="budget-user-caps-table"
               className={cn(
-                '[&_td]:px-2! [&_th]:px-2! [&_table]:min-w-[360px]',
+                '[&>div:first-child]:overflow-x-auto [&_td]:px-2! [&_th]:px-2! [&_table]:min-w-[360px]',
                 hideTeamColumn ? 'sm:[&_table]:min-w-[660px]' : 'sm:[&_table]:min-w-[800px]',
               )}
               footer={
@@ -799,7 +799,7 @@ export function BudgetUserCapsView({
                     Daily allowance
                   </Th>
                   <Th className={NOT_PHONE}>Budget status</Th>
-                  <Th className="pr-3.5!">
+                  <Th className="sticky right-0 z-[3] border-l border-line bg-head pl-3! pr-3.5! shadow-[-6px_0_12px_-6px_rgb(16_24_40/0.12)] dark:shadow-[-6px_0_12px_-6px_rgb(0_0_0/0.45)]">
                     <span className="sr-only">Actions</span>
                   </Th>
                 </tr>
@@ -835,6 +835,7 @@ export function BudgetUserCapsView({
                       key={person.userId}
                       data-testid={`budget-user-row-${person.userId}`}
                       data-selected={selected || undefined}
+                      className="group"
                     >
                       {can.canEditMemberCaps ? (
                         <td className="pl-3.5!">
@@ -980,7 +981,15 @@ export function BudgetUserCapsView({
                         </div>
                       </td>
 
-                      <td className="pr-3.5! text-right whitespace-nowrap">
+                      <td
+                        data-testid={`budget-user-actions-${person.userId}`}
+                        className={cn(
+                          'sticky right-0 z-[1] border-l border-line pl-3! pr-3.5! text-right whitespace-nowrap shadow-[-6px_0_12px_-6px_rgb(16_24_40/0.12)] transition-colors dark:shadow-[-6px_0_12px_-6px_rgb(0_0_0/0.45)]',
+                          selected
+                            ? 'bg-[color-mix(in_srgb,var(--plot-fill)_8%,var(--card))] group-hover:bg-row-hover'
+                            : 'bg-card group-hover:bg-row-hover',
+                        )}
+                      >
                         <div className="inline-flex items-center justify-end gap-1">
                           {statusKey !== 'healthy' && boostMode ? (
                             <button

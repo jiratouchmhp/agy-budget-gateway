@@ -4,6 +4,7 @@ import { Check, Copy } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { formatHumanDate } from '../finops/finopsFormat';
 import { Card } from '../ui/Card';
+import type { ChargebackCurrencyOverride } from './costCentres';
 
 const DAY = 86_400_000;
 const ORDER: readonly MonthCloseStep[] = ['collecting', 'review', 'closed'];
@@ -16,6 +17,7 @@ export function MonthEndSteps({
   endsOn,
   today,
   lock,
+  lockedCurrency,
   timezone,
 }: {
   step: MonthCloseStep;
@@ -26,6 +28,7 @@ export function MonthEndSteps({
   endsOn: string;
   today: string;
   lock: BillingPeriodClosure | null;
+  lockedCurrency?: ChargebackCurrencyOverride | null;
   timezone?: string;
 }) {
   const [copied, setCopied] = useState(false);
@@ -82,11 +85,14 @@ export function MonthEndSteps({
           );
         })}
       </ol>
-      {step === 'closed' && lock ? (
+      {step === 'closed' && lock ? (() => {
+        const fxCurrency = lockedCurrency?.currency ?? lock.frozenCurrency;
+        const fxRate = lockedCurrency?.rate ?? lock.frozenFxRate;
+        return (
         <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line pt-3 text-small text-mid">
           <span>
-            Exchange rate locked ({lock.frozenCurrency}
-            {lock.frozenCurrency !== 'USD' ? ` at ${lock.frozenFxRate}` : ''}).
+            Exchange rate locked ({fxCurrency}
+            {fxCurrency !== 'USD' ? ` at ${fxRate}` : ''}).
           </span>
           {checksum ? (
             <button
@@ -106,7 +112,8 @@ export function MonthEndSteps({
             </button>
           ) : null}
         </div>
-      ) : null}
+        );
+      })() : null}
     </Card>
   );
 }

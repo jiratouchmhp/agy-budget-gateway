@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const DEFAULT_CACHE_TTL_MS = 30 * 1000;
@@ -13,6 +14,9 @@ const REPO_SLUG_CHARSET_RE = /^[a-zA-Z0-9._/-]+$/;
 const PROJECT_TAG_CHARSET_RE = /^[a-zA-Z0-9._:-]+$/;
 const LANGUAGE_ID_CHARSET_RE = /^[a-z0-9._+-]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WINDOWS_DRIVE_ROOT_RE = /^[a-zA-Z]:[\\/]*$/;
+const DOT_OR_SLASH_ONLY_RE = /^(?:[\\/]+|\.{1,2}[\\/]*)$/;
+const FALLBACK_DISALLOWED_CHAR_RE = /[^a-zA-Z0-9._-]+/g;
 
 /**
  * Normalizes a raw Git remote URL or `owner/repo` string into a sanitized repository slug
@@ -174,6 +178,115 @@ function sanitizeProjectTag(raw) {
     return null;
   }
   return trimmed.slice(0, 64) || null;
+}
+
+/**
+ * Converts a sanitized project tag into a repository slug fallback by mapping `:` to `-`.
+ * @param {unknown} projectTag
+ * @returns {string | null}
+ */
+function fallbackRepoSlugFromProjectTag(projectTag) {
+  if (typeof projectTag !== 'string' || !projectTag.trim()) {
+    return null;
+  }
+  return sanitizeRepoSlug(projectTag.replace(/:/g, '-'));
+}
+
+function isNonWorkspaceRootOrDrive(raw) {
+  return DOT_OR_SLASH_ONLY_RE.test(raw) || WINDOWS_DRIVE_ROOT_RE.test(raw);
+}
+
+function pathsEqual(a, b) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * Sanitizes a single directory basename into a valid repository slug token.
+ * Replaces whitespace runs with `-`, strips disallowed characters, collapses repeated
+ * hyphens, trims outer hyphens, and delegates final validation to `sanitizeRepoSlug`.
+ * @param {unknown} rawName
+ * @returns {string | null}
+ */
+function sanitizeFallbackFolderName(rawName) {
+  if (typeof rawName !== 'string') {
+    return null;
+  }
+  const trimmed = rawName.trim();
+  if (
+    !trimmed ||
+    CONTROL_CHAR_RE.test(trimmed) ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    WINDOWS_DRIVE_ROOT_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  const normalized = trimmed
+    .replace(/\s+/g, '-')
+    .replace(FALLBACK_DISALLOWED_CHAR_RE, '')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!normalized) {
+    return null;
+  }
+  return sanitizeRepoSlug(normalized);
+}
+
+/**
+ * Derives a fallback repository slug from a directory's basename, skipping empty paths,
+ * filesystem roots, `.`, `..`, bare Windows drive roots, `/tmp`, `/private/tmp`,
+ * `os.tmpdir()`, and the user's bare home directory (`os.homedir()`).
+ * @param {unknown} dirPath
+ * @returns {string | null}
+ */
+function fallbackRepoSlugFromDir(dirPath) {
+  if (typeof dirPath !== 'string') {
+    return null;
+  }
+  const trimmed = dirPath.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || isNonWorkspaceRootOrDrive(trimmed)) {
+    return null;
+  }
+
+  let resolved;
+  try {
+    resolved = path.resolve(trimmed);
+  } catch {
+    return null;
+  }
+  if (!resolved || path.dirname(resolved) === resolved) {
+    return null;
+  }
+
+  const slashNorm = trimmed.replace(/[\\/]+$/, '') || '/';
+  if (slashNorm === '/tmp' || slashNorm === '/private/tmp') {
+    return null;
+  }
+
+  const excludedDirs = ['/tmp', '/private/tmp'];
+  try {
+    const homeDir = os.homedir();
+    if (homeDir && homeDir.trim()) {
+      excludedDirs.push(homeDir.trim());
+    }
+  } catch {
+    // Ignore if home directory cannot be resolved
+  }
+  try {
+    const tmpDir = os.tmpdir();
+    if (tmpDir && tmpDir.trim()) {
+      excludedDirs.push(tmpDir.trim());
+    }
+  } catch {
+    // Ignore if temp directory cannot be resolved
+  }
+  for (const excluded of excludedDirs) {
+    if (pathsEqual(resolved, path.resolve(excluded))) {
+      return null;
+    }
+  }
+
+  return sanitizeFallbackFolderName(path.basename(resolved));
 }
 
 /**
@@ -390,7 +503,7 @@ function createWorkspaceAttributionResolver(options = {}) {
       ? options.sessionId.trim()
       : `agy-vsix-${crypto.randomUUID()}`;
 
-  /** @type {Map<string, { expiresAtMs: number, repoSlug: string | null, fileProjectTag: string | null }>} */
+  /** @type {Map<string, { expiresAtMs: number, repoSlug: string | null, gitRoot: string | null, fileProjectTag: string | null }>} */
   const fsCache = new Map();
 
   function resolveConfig() {
@@ -465,14 +578,19 @@ function createWorkspaceAttributionResolver(options = {}) {
 
   function readCachedWorkspaceFs(folderPath) {
     if (!folderPath || typeof folderPath !== 'string') {
-      return { repoSlug: null, fileProjectTag: null };
+      return { repoSlug: null, gitRoot: null, fileProjectTag: null };
     }
-    const key = path.resolve(folderPath);
+    const trimmed = folderPath.trim();
+    if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || isNonWorkspaceRootOrDrive(trimmed)) {
+      return { repoSlug: null, gitRoot: null, fileProjectTag: null };
+    }
+    const key = path.resolve(trimmed);
     const nowMs = nowFn();
     const cached = fsCache.get(key);
     if (cached && nowMs < cached.expiresAtMs) {
       return {
         repoSlug: cached.repoSlug,
+        gitRoot: cached.gitRoot,
         fileProjectTag: cached.fileProjectTag,
       };
     }
@@ -489,9 +607,10 @@ function createWorkspaceAttributionResolver(options = {}) {
     fsCache.set(key, {
       expiresAtMs: nowMs + cacheTtlMs,
       repoSlug,
+      gitRoot,
       fileProjectTag,
     });
-    return { repoSlug, fileProjectTag };
+    return { repoSlug, gitRoot, fileProjectTag };
   }
 
   function getAttribution() {
@@ -511,9 +630,18 @@ function createWorkspaceAttributionResolver(options = {}) {
     }
 
     const workspaceFolder = resolveWorkspaceFolder();
-    const { repoSlug, fileProjectTag } = readCachedWorkspaceFs(workspaceFolder);
+    const {
+      repoSlug: gitRepoSlug,
+      gitRoot,
+      fileProjectTag,
+    } = readCachedWorkspaceFs(workspaceFolder);
     const configuredTag = sanitizeProjectTag(cfg.projectTag);
     const projectTag = configuredTag || fileProjectTag || null;
+    const repoSlug =
+      gitRepoSlug ||
+      fallbackRepoSlugFromProjectTag(projectTag) ||
+      fallbackRepoSlugFromDir(gitRoot || workspaceFolder) ||
+      null;
     const programmingLanguage = resolveActiveLanguageId();
 
     return {

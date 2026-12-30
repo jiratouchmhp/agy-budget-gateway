@@ -448,12 +448,28 @@ function addBucketToWindow(
   }
 }
 
+/**
+ * Single token-weighted prompt cache hit rate formula (`cached / totalInput * 100`, rounded to 0.1%).
+ * Reused across personal usage windows and summaries so every card agrees on the same rate.
+ */
+export function computeCacheHitRatePct(
+  cachedInputTokens: number,
+  totalInputTokens: number,
+): number {
+  const safeTotal = Number.isFinite(totalInputTokens) ? Math.max(0, totalInputTokens) : 0;
+  if (safeTotal <= 0) return 0;
+  const safeCached = Math.min(
+    safeTotal,
+    Number.isFinite(cachedInputTokens) ? Math.max(0, cachedInputTokens) : 0,
+  );
+  return Number(((safeCached / safeTotal) * 100).toFixed(1));
+}
+
 function finalizeWindow(acc: WindowAccumulator): BrokerUsageWindowSummary {
-  const totalPromptTokens = acc.inputTokens + acc.cachedInputTokens;
-  const cacheHitRatePct =
-    totalPromptTokens > 0
-      ? Number(((acc.cachedInputTokens / totalPromptTokens) * 100).toFixed(1))
-      : 0;
+  const cacheHitRatePct = computeCacheHitRatePct(
+    acc.cachedInputTokens,
+    acc.inputTokens + acc.cachedInputTokens,
+  );
   const { outputTokPerSec } = computeThroughputRates({
     timedTokens: acc.timedTokens,
     timedOutputTokens: acc.timedOutputTokens,
@@ -505,6 +521,8 @@ export interface PersonalUsageBucketAggregation {
   personalThinkingCostUsd: number;
   personalReqsMtd: number;
   personalSpendMtd: number;
+  /** Month-to-date token-weighted cache hit rate, identical to `windows.month.cacheHitRatePct`. */
+  personalCacheHitRatePct: number;
   /** Spend on every day in the given buckets, for the month-end forecast. */
   dailySpend: Array<{ date: string; spendUsd: number }>;
 }
@@ -546,6 +564,7 @@ export function aggregatePersonalUsageBuckets(
       typeof b.totalLatencyMs === 'number' && Number.isFinite(b.totalLatencyMs) && b.totalLatencyMs > 0
         ? b.totalLatencyMs
         : 0;
+    const reqCount = Number.isFinite(b.requestCount) ? Math.max(0, b.requestCount) : 0;
 
     const contribution = {
       billableInputTokens: cost.uncachedInputTokens,
@@ -555,7 +574,7 @@ export function aggregatePersonalUsageBuckets(
       totalTokens,
       spendUsd: usd,
       cacheSavedUsd: cost.cacheSavingsUsd,
-      requestCount: b.requestCount,
+      requestCount: reqCount,
       latencyMs,
     };
 
@@ -567,7 +586,7 @@ export function aggregatePersonalUsageBuckets(
     if (dayCell) {
       dayCell.spendUsd += usd;
       dayCell.totalTokens += totalTokens;
-      dayCell.requests += b.requestCount;
+      dayCell.requests += reqCount;
       addBucketToWindow(rolling14dAcc, contribution);
     }
 
@@ -577,12 +596,12 @@ export function aggregatePersonalUsageBuckets(
       personalCachedTok += cost.cachedInputTokens;
       personalOutputCostUsd += cost.outputCostUsd;
       personalThinkingCostUsd += cost.thinkingCostUsd;
-      personalReqsMtd += b.requestCount;
+      personalReqsMtd += reqCount;
       personalSpendMtd += usd;
       const mp = personalModelMap.get(resolved) ?? { spendUsd: 0, totalTokens: 0, requests: 0 };
       mp.spendUsd += usd;
       mp.totalTokens += totalTokens;
-      mp.requests += b.requestCount;
+      mp.requests += reqCount;
       personalModelMap.set(resolved, mp);
     }
   }
@@ -634,10 +653,12 @@ export function aggregatePersonalUsageBuckets(
     };
   });
 
+  const monthWindow = finalizeWindow(monthAcc);
+
   return {
     windows: {
       today: finalizeWindow(todayAcc),
-      month: finalizeWindow(monthAcc),
+      month: monthWindow,
       rolling14d: finalizeWindow(rolling14dAcc),
     },
     dailyBurn14d,
@@ -647,8 +668,9 @@ export function aggregatePersonalUsageBuckets(
     personalCachedTok,
     personalOutputCostUsd,
     personalThinkingCostUsd,
-    personalReqsMtd,
+    personalReqsMtd: monthWindow.requestCount,
     personalSpendMtd,
+    personalCacheHitRatePct: monthWindow.cacheHitRatePct,
     dailySpend: Array.from(spendByDay, ([date, spendUsd]) => ({ date, spendUsd })),
   };
 }
@@ -1408,6 +1430,7 @@ export async function buildBrokerPersonalUsage(
       buMonthly: buMonthlyScope,
     },
     windows,
+    personalReqsMtd: windows.month.requestCount,
     dailyBurn14d: aggregated ? aggregated.dailyBurn14d : [],
     topModels: aggregated ? aggregated.topModels : [],
     topTools,

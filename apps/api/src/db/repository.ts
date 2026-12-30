@@ -37,6 +37,7 @@ import {
   type AllowanceSource,
   type AuthPhase,
   type BillingPeriodClosure,
+  type BillingPeriodClosureSnapshot,
   type BillingPeriodClosureStatus,
   type BudgetAlertEvent,
   type BudgetCounterSnapshotEntry,
@@ -990,6 +991,92 @@ export interface CreateAccessReviewItemSeed {
   activeDeviceCount?: number;
 }
 
+export interface ListTopUpRequestsFilter {
+  status?: TopUpStatus;
+  scopeType?: TopUpScopeType;
+  scopeId?: string;
+  requesterUserId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export const DEFAULT_TOPUP_LIST_LIMIT = 10_000;
+
+export function normalizeTopUpPagination(filter?: {
+  limit?: number;
+  offset?: number;
+}): { limit: number; offset: number } {
+  const limit =
+    filter?.limit !== undefined && Number.isFinite(filter.limit)
+      ? Math.max(0, Math.min(DEFAULT_TOPUP_LIST_LIMIT, Math.floor(filter.limit)))
+      : DEFAULT_TOPUP_LIST_LIMIT;
+  const offset =
+    filter?.offset !== undefined && Number.isFinite(filter.offset)
+      ? Math.max(0, Math.floor(filter.offset))
+      : 0;
+  return { limit, offset };
+}
+
+export interface HasAutoApprovedTopUpInPeriodParams {
+  /** Target scope ID (the user ID when `scopeType` is omitted or `'user'`). */
+  userId: string;
+  sinceIso: string;
+  untilIso?: string;
+  scopeType?: string;
+}
+
+export function evalTrialDiffHasFiles(diff: string): boolean {
+  if (!diff) return false;
+  const head = diff.slice(0, 2048);
+  return head.includes('diff --git') || head.includes('+++ ');
+}
+
+export const EVAL_TRIAL_LIGHTWEIGHT_COLUMNS_SQL = [
+  't.trial_id',
+  't.run_id',
+  't.case_id',
+  't.model_id',
+  't.effort',
+  't.attempt',
+  't.status',
+  't.claimed_by',
+  't.heartbeat_at',
+  't.served_model',
+  't.was_downgraded',
+  't.model_armor_verdict',
+  't.error_code',
+  't.block_category',
+  't.turns_count',
+  't.steps_count',
+  't.observed_efforts_json',
+  't.tool_calls_count',
+  't.tool_errors_count',
+  't.input_tokens',
+  't.cached_tokens',
+  't.output_tokens',
+  't.thinking_tokens',
+  't.cost_usd',
+  't.latency_ms',
+  't.ttft_ms',
+  't.compile_passed',
+  't.tests_passed',
+  't.tests_total',
+  't.tests_failed_json',
+  't.hallucination_count',
+  't.hallucinations_json',
+  't.deterministic_score',
+  't.judge_score',
+  't.judge_rubric_json',
+  't.composite_score',
+  'NULL AS final_diff',
+  'NULL AS final_output_text',
+  't.failure_reason',
+  't.explanation',
+  't.failure_code',
+  't.checks_json',
+  't.recheck_state',
+].join(', ');
+
 export interface SocFindingMetadataRow {
   auditId: string;
   eventTs: string;
@@ -1000,6 +1087,9 @@ export interface SocFindingMetadataRow {
   modelArmorVerdict: ModelArmorVerdict;
   detectedFindings: string[];
   triageStatus: SocTriageStatus | null;
+  isTest?: boolean;
+  isEval?: boolean;
+  testActorEmail?: string | null;
 }
 
 export interface CreateAccessReviewCampaignRecordInput extends CreateAccessReviewCampaignInput {
@@ -1504,13 +1594,9 @@ export interface ControlPlaneRepository {
   ): Promise<OnboardingState>;
 
   // Top-Up Requests
-  listTopUpRequests(filter?: {
-    status?: TopUpStatus;
-    scopeType?: TopUpScopeType;
-    requesterUserId?: string;
-    limit?: number;
-    offset?: number;
-  }): Promise<TopUpRequest[]>;
+  listTopUpRequests(filter?: ListTopUpRequestsFilter): Promise<TopUpRequest[]>;
+  countTopUpRequests(filter?: Omit<ListTopUpRequestsFilter, 'limit' | 'offset'>): Promise<number>;
+  hasAutoApprovedTopUpInPeriod(params: HasAutoApprovedTopUpInPeriodParams): Promise<boolean>;
   getTopUpRequest(requestId: string): Promise<TopUpRequest | null>;
   createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest>;
   updateTopUpDecision(
@@ -1814,6 +1900,10 @@ export interface ControlPlaneRepository {
     limit?: number;
     offset?: number;
     includeFullBody?: boolean;
+    /** Defaults to true so admins can inspect simulator/test entries with a badge. Pass false to hide them. */
+    includeTest?: boolean;
+    /** Defaults to true for raw audit logs. Pass false to hide automated evaluation entries. */
+    includeEval?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }>;
   getSocAuditEventById(auditId: string): Promise<SocAuditEvent | null>;
   listRecentSocFindingMetadata(filter: {
@@ -1821,6 +1911,10 @@ export interface ControlPlaneRepository {
     buId?: string;
     userEmail?: string;
     includeClosed?: boolean;
+    /** Defaults to false so Inbox and security alerts exclude simulator/test entries. */
+    includeTest?: boolean;
+    /** Defaults to false so Inbox and security alerts exclude automated evaluation entries. */
+    includeEval?: boolean;
     limit?: number;
   }): Promise<SocFindingMetadataRow[]>;
   purgeExpiredSocAuditEvents(retentionDays: number): Promise<number>;
@@ -1953,7 +2047,7 @@ export interface ControlPlaneRepository {
   getEnrolledDevice(deviceId: string): Promise<EnrolledDeviceRecord | null>;
   listEnrolledDevices(filter?: ListEnrolledDevicesFilter): Promise<ListEnrolledDevicesResult>;
   listActiveDevicesForUser(userId: string): Promise<EnrolledDeviceRecord[]>;
-  countActiveDevicesByUser(): Promise<Map<string, number>>;
+  countActiveDevicesByUser(userIds?: readonly string[]): Promise<Map<string, number>>;
   rotateDeviceRefreshToken(
     deviceId: string,
     input: RotateDeviceRefreshTokenInput,
@@ -2162,8 +2256,16 @@ export interface ControlPlaneRepository {
   /** Most used model and effort from served requests, without evaluation and preflight traffic. */
   getMostUsedSetting(filter: MostUsedSettingFilter): Promise<MostUsedSetting | null>;
 
-  listEvalTrials(runId: string, options?: { includeTurns?: boolean }): Promise<EvalTrial[]>;
+  listEvalTrials(
+    runId: string,
+    options?: { includeTurns?: boolean; includePayload?: boolean },
+  ): Promise<EvalTrial[]>;
   getEvalTrial(trialId: string, options?: { includeTurns?: boolean }): Promise<EvalTrial | null>;
+  /** Loads a single trial with its full diff, output text, and turns (defaults `includeTurns` to true). */
+  getEvalTrialById(
+    trialId: string,
+    options?: { includeTurns?: boolean },
+  ): Promise<EvalTrial | null>;
   /**
    * Hands out the next attempt. Safe with many workers: stale recovery, the
    * spend limit and the claim happen in one transaction.
@@ -3419,6 +3521,9 @@ function mapSocRow(r: SqlRow): SocAuditEvent {
     redactedPromptJson: toStr(r.redacted_prompt_json),
     redactedResponseText: toStr(r.redacted_response_text),
     clientIpHash: toNullStr(r.client_ip_hash),
+    isTest: toBool(r.is_test),
+    isEval: toBool(r.is_eval),
+    testActorEmail: toNullStr(r.test_actor_email),
   };
 }
 
@@ -3682,6 +3787,16 @@ function mapCommitmentPoolRow(r: SqlRow): CommitmentPool {
   };
 }
 
+export function parseBillingPeriodClosureSnapshot(
+  raw: unknown,
+): BillingPeriodClosureSnapshot | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const parsed = parseJson<unknown>(raw, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (!Array.isArray((parsed as Record<string, unknown>).costCenters)) return null;
+  return parsed as BillingPeriodClosureSnapshot;
+}
+
 function mapBillingPeriodClosureRow(r: SqlRow): BillingPeriodClosure {
   const fx = toNum(r.frozen_fx_rate, 1);
   return {
@@ -3695,6 +3810,7 @@ function mapBillingPeriodClosureRow(r: SqlRow): BillingPeriodClosure {
     exportSha256: toNullStr(r.export_sha256),
     lockedBy: toNullStr(r.locked_by),
     lockedAt: toNullStr(r.locked_at),
+    snapshot: parseBillingPeriodClosureSnapshot(r.snapshot_json),
     updatedAt: toStr(r.updated_at),
   };
 }
@@ -4735,7 +4851,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         detected_findings_json  TEXT NOT NULL,
         redacted_prompt_json    TEXT NOT NULL,
         redacted_response_text  TEXT NOT NULL,
-        client_ip_hash          TEXT
+        client_ip_hash          TEXT,
+        is_test                 INTEGER NOT NULL DEFAULT 0,
+        is_eval                 INTEGER NOT NULL DEFAULT 0,
+        test_actor_email        TEXT
       );
 
       CREATE TABLE IF NOT EXISTS trace_spans (
@@ -4927,6 +5046,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         export_sha256     TEXT,
         locked_by         TEXT,
         locked_at         TEXT,
+        snapshot_json     TEXT,
         updated_at        TEXT NOT NULL
       );
 
@@ -5175,6 +5295,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_topups_status_created ON topup_requests (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_topups_scope ON topup_requests (scope_type, scope_id);
       CREATE INDEX IF NOT EXISTS idx_topups_status_expires ON topup_requests (status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_topups_requester_created ON topup_requests (requester_user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_topups_scope_decided ON topup_requests (scope_type, scope_id, status, decided_at DESC, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_teams_bu_id ON teams (bu_id);
       CREATE INDEX IF NOT EXISTS idx_bus_org_id ON business_units (org_id);
       CREATE INDEX IF NOT EXISTS idx_alerts_ack_ts ON budget_alerts (acknowledged, event_ts DESC);
@@ -5849,6 +5971,27 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_model_catalog_lifecycle ON model_catalog (lifecycle_status);',
     );
+    const socCols = this.db.prepare('PRAGMA table_info(soc_audit_events)').all() as SqlRow[];
+    const socColNames = new Set(socCols.map((c) => toStr(c.name)));
+    const socMigrations: Array<[string, string]> = [
+      ['is_test', 'ALTER TABLE soc_audit_events ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;'],
+      ['is_eval', 'ALTER TABLE soc_audit_events ADD COLUMN is_eval INTEGER NOT NULL DEFAULT 0;'],
+      ['test_actor_email', 'ALTER TABLE soc_audit_events ADD COLUMN test_actor_email TEXT;'],
+    ];
+    for (const [colName, alterSql] of socMigrations) {
+      if (!socColNames.has(colName)) {
+        this.db.exec(alterSql);
+      }
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_soc_real_ts ON soc_audit_events (event_ts DESC) WHERE is_test = 0 AND is_eval = 0;',
+    );
+    const closureCols = this.db
+      .prepare('PRAGMA table_info(billing_period_closures)')
+      .all() as SqlRow[];
+    if (!closureCols.some((c) => toStr(c.name) === 'snapshot_json')) {
+      this.db.exec('ALTER TABLE billing_period_closures ADD COLUMN snapshot_json TEXT;');
+    }
 
     // Backfill primary `idp_sources` row from existing `idp_config` if `idp_sources` is empty
     const sourceCountRow = this.db
@@ -9296,27 +9439,38 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   // Top-Up Requests
   // -------------------------------------------------------------------------
 
-  private async resolveScopeName(scopeType: ScopeType, scopeId: string): Promise<string> {
-    if (scopeType === 'user') {
-      const u = await this.getUser(scopeId);
-      return u ? `${u.displayName} (${u.email})` : scopeId;
-    }
-    if (scopeType === 'team') {
-      const t = await this.getTeam(scopeId);
-      return t?.name ?? scopeId;
-    }
-    if (scopeType === 'bu') {
-      const b = await this.getBusinessUnit(scopeId);
-      return b?.name ?? scopeId;
-    }
-    const o = await this.getOrganization(scopeId);
-    return o?.name ?? scopeId;
-  }
+  private static readonly TOPUP_SELECT_SQL = `
+    SELECT t.*,
+           u.email AS requester_email,
+           u.display_name AS requester_name,
+           su.display_name AS scope_user_display_name,
+           su.email AS scope_user_email,
+           st.name AS scope_team_name,
+           sb.name AS scope_bu_name,
+           so.name AS scope_org_name,
+           au.display_name AS approver_name
+    FROM topup_requests t
+    LEFT JOIN users u ON u.user_id = t.requester_user_id
+    LEFT JOIN users su ON t.scope_type = 'user' AND su.user_id = t.scope_id
+    LEFT JOIN teams st ON t.scope_type = 'team' AND st.team_id = t.scope_id
+    LEFT JOIN business_units sb ON t.scope_type = 'bu' AND sb.bu_id = t.scope_id
+    LEFT JOIN organizations so ON t.scope_type = 'org' AND so.org_id = t.scope_id
+    LEFT JOIN users au ON t.approver_email IS NOT NULL AND LOWER(au.email) = LOWER(t.approver_email)`;
 
-  private async hydrateTopUpRow(r: SqlRow): Promise<TopUpRequest> {
+  private mapTopUpRow(r: SqlRow, nowMs = Date.now()): TopUpRequest {
     const scopeType = toStr(r.scope_type) as TopUpScopeType;
     const scopeId = toStr(r.scope_id);
-    const scopeName = await this.resolveScopeName(scopeType, scopeId);
+    const scopeName = (() => {
+      if (scopeType === 'user') {
+        if (r.scope_user_email !== null && r.scope_user_email !== undefined) {
+          return `${toStr(r.scope_user_display_name)} (${toStr(r.scope_user_email)})`;
+        }
+        return scopeId;
+      }
+      if (scopeType === 'team') return toNullStr(r.scope_team_name) ?? scopeId;
+      if (scopeType === 'bu') return toNullStr(r.scope_bu_name) ?? scopeId;
+      return toNullStr(r.scope_org_name) ?? scopeId;
+    })();
     const rawTargetPeriod = toNullStr(r.target_period);
     const targetPeriod: TopUpTargetPeriod =
       rawTargetPeriod === 'daily' || rawTargetPeriod === 'monthly'
@@ -9343,13 +9497,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         const exp = toNullStr(r.expires_at);
         if (rawStatus === 'approved' && exp) {
           const expMs = Date.parse(exp);
-          if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+          if (!Number.isNaN(expMs) && expMs <= nowMs) {
             return 'expired' as TopUpStatus;
           }
         }
         return rawStatus;
       })(),
       approverEmail: toNullStr(r.approver_email),
+      approverName: toNullStr(r.approver_name),
       decisionNote: toNullStr(r.decision_note),
       decidedAt: toNullStr(r.decided_at),
       expiresAt: toNullStr(r.expires_at),
@@ -9357,16 +9512,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     };
   }
 
-  public async listTopUpRequests(filter?: {
-    status?: TopUpStatus;
-    scopeType?: TopUpScopeType;
-    requesterUserId?: string;
-    limit?: number;
-    offset?: number;
-  }): Promise<TopUpRequest[]> {
+  private buildTopUpWhereClause(
+    filter: Omit<ListTopUpRequestsFilter, 'limit' | 'offset'> | undefined,
+    nowIso: string,
+  ): { where: string; params: Array<string | number> } {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
-    const nowIso = new Date().toISOString();
     if (filter?.status === 'expired') {
       clauses.push("(t.status = 'expired' OR (t.status = 'approved' AND t.expires_at IS NOT NULL AND t.expires_at <= ?))");
       params.push(nowIso);
@@ -9381,38 +9532,71 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('t.scope_type = ?');
       params.push(filter.scopeType);
     }
+    if (filter?.scopeId) {
+      clauses.push('t.scope_id = ?');
+      params.push(filter.scopeId);
+    }
     if (filter?.requesterUserId) {
       clauses.push('t.requester_user_id = ?');
       params.push(filter.requesterUserId);
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limitClause =
-      filter?.limit !== undefined ? ' LIMIT ? OFFSET ?' : '';
-    if (filter?.limit !== undefined) {
-      params.push(filter.limit, filter.offset ?? 0);
-    }
+    return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
+  }
+
+  public async listTopUpRequests(filter?: ListTopUpRequestsFilter): Promise<TopUpRequest[]> {
+    const nowMs = Date.now();
+    const { where, params } = this.buildTopUpWhereClause(filter, new Date(nowMs).toISOString());
+    const { limit, offset } = normalizeTopUpPagination(filter);
     const rows = this.conn()
       .prepare(
-        `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
-         FROM topup_requests t
-         LEFT JOIN users u ON u.user_id = t.requester_user_id
+        `${SqliteControlPlaneRepository.TOPUP_SELECT_SQL}
          ${where}
-         ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC${limitClause}`,
+         ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC
+         LIMIT ? OFFSET ?`,
       )
-      .all(...params) as SqlRow[];
-    return Promise.all(rows.map((r) => this.hydrateTopUpRow(r)));
+      .all(...params, limit, offset) as SqlRow[];
+    return rows.map((r) => this.mapTopUpRow(r, nowMs));
+  }
+
+  public async countTopUpRequests(
+    filter?: Omit<ListTopUpRequestsFilter, 'limit' | 'offset'>,
+  ): Promise<number> {
+    const { where, params } = this.buildTopUpWhereClause(filter, new Date().toISOString());
+    const row = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM topup_requests t ${where}`)
+      .get(...params) as SqlRow | undefined;
+    return Math.round(toNum(row?.cnt, 0));
+  }
+
+  public async hasAutoApprovedTopUpInPeriod(
+    params: HasAutoApprovedTopUpInPeriodParams,
+  ): Promise<boolean> {
+    const scopeId = params.userId.trim();
+    if (!scopeId) return false;
+    const scopeType = params.scopeType ?? 'user';
+    const clauses = [
+      'scope_type = ?',
+      'scope_id = ?',
+      "status IN ('approved', 'expired')",
+      "(approver_email = 'policy:auto_approve' OR INSTR(COALESCE(decision_note, ''), 'policy:auto_approve') > 0)",
+      'COALESCE(decided_at, created_at) >= ?',
+    ];
+    const args: string[] = [scopeType, scopeId, params.sinceIso];
+    if (params.untilIso) {
+      clauses.push('COALESCE(decided_at, created_at) < ?');
+      args.push(params.untilIso);
+    }
+    const row = this.conn()
+      .prepare(`SELECT 1 AS ok FROM topup_requests WHERE ${clauses.join(' AND ')} LIMIT 1`)
+      .get(...args) as SqlRow | undefined;
+    return Boolean(row);
   }
 
   public async getTopUpRequest(requestId: string): Promise<TopUpRequest | null> {
     const row = this.conn()
-      .prepare(
-        `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
-         FROM topup_requests t
-         LEFT JOIN users u ON u.user_id = t.requester_user_id
-         WHERE t.request_id = ?`,
-      )
+      .prepare(`${SqliteControlPlaneRepository.TOPUP_SELECT_SQL} WHERE t.request_id = ?`)
       .get(requestId) as SqlRow | undefined;
-    return row ? this.hydrateTopUpRow(row) : null;
+    return row ? this.mapTopUpRow(row) : null;
   }
 
   public async createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest> {
@@ -12318,8 +12502,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         `INSERT INTO soc_audit_events (
            audit_id, request_id, trace_id, event_ts, user_email, bu_id, team_id,
            served_model, model_armor_verdict, detected_findings_json,
-           redacted_prompt_json, redacted_response_text, client_ip_hash
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           redacted_prompt_json, redacted_response_text, client_ip_hash,
+           is_test, is_eval, test_actor_email
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         event.auditId,
@@ -12335,6 +12520,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         event.redactedPromptJson,
         event.redactedResponseText,
         event.clientIpHash,
+        event.isTest === true ? 1 : 0,
+        event.isEval === true ? 1 : 0,
+        toTrimmedNull(event.testActorEmail),
       );
   }
 
@@ -12348,6 +12536,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     limit?: number;
     offset?: number;
     includeFullBody?: boolean;
+    includeTest?: boolean;
+    includeEval?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -12359,6 +12549,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.verdict) {
       clauses.push('model_armor_verdict = ?');
       params.push(filter.verdict);
+    }
+    if (filter?.includeTest === false) {
+      clauses.push('is_test = 0');
+    }
+    if (filter?.includeEval === false) {
+      clauses.push('is_eval = 0');
     }
     if (filter?.triageStatus === 'open') {
       clauses.push(`audit_id NOT IN (SELECT audit_id FROM soc_case_triage WHERE triage_status <> 'open')`);
@@ -12426,6 +12622,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     buId?: string;
     userEmail?: string;
     includeClosed?: boolean;
+    includeTest?: boolean;
+    includeEval?: boolean;
     limit?: number;
   }): Promise<SocFindingMetadataRow[]> {
     const clauses: string[] = [
@@ -12444,11 +12642,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!filter.includeClosed) {
       clauses.push("(t.triage_status IS NULL OR t.triage_status NOT IN ('resolved', 'false_positive'))");
     }
+    if (!filter.includeTest) {
+      clauses.push('s.is_test = 0');
+    }
+    if (!filter.includeEval) {
+      clauses.push('s.is_eval = 0');
+    }
     const limit = Math.min(10_000, Math.max(1, filter.limit ?? 5_000));
     const rows = this.conn()
       .prepare(
         `SELECT s.audit_id, s.event_ts, s.user_email, s.bu_id, s.team_id,
                 s.served_model, s.model_armor_verdict, s.detected_findings_json,
+                s.is_test, s.is_eval, s.test_actor_email,
                 t.triage_status
          FROM soc_audit_events s
          LEFT JOIN soc_case_triage t ON t.audit_id = s.audit_id
@@ -12467,6 +12672,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       modelArmorVerdict: toStr(r.model_armor_verdict, 'MASKED') as ModelArmorVerdict,
       detectedFindings: parseJson<string[]>(r.detected_findings_json, []),
       triageStatus: toNullStr(r.triage_status) as SocTriageStatus | null,
+      isTest: toBool(r.is_test),
+      isEval: toBool(r.is_eval),
+      testActorEmail: toNullStr(r.test_actor_email),
     }));
   }
 
@@ -13833,7 +14041,31 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return rows.map(mapEnrolledDeviceRecordRow);
   }
 
-  public async countActiveDevicesByUser(): Promise<Map<string, number>> {
+  public async countActiveDevicesByUser(
+    userIds?: readonly string[],
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (userIds !== undefined) {
+      const uniqueIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)));
+      if (uniqueIds.length === 0) return counts;
+      const chunkSize = 400;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = this.conn()
+          .prepare(
+            `SELECT user_id, COUNT(*) AS cnt
+             FROM enrolled_devices
+             WHERE status = 'active' AND user_id IN (${placeholders})
+             GROUP BY user_id`,
+          )
+          .all(...chunk) as SqlRow[];
+        for (const r of rows) {
+          counts.set(toStr(r.user_id), Math.round(toNum(r.cnt, 0)));
+        }
+      }
+      return counts;
+    }
     const rows = this.conn()
       .prepare(
         `SELECT user_id, COUNT(*) AS cnt
@@ -13842,7 +14074,6 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
          GROUP BY user_id`,
       )
       .all() as SqlRow[];
-    const counts = new Map<string, number>();
     for (const r of rows) {
       counts.set(toStr(r.user_id), Math.round(toNum(r.cnt, 0)));
     }
@@ -14477,14 +14708,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         : status === 'locked'
           ? (existing?.lockedAt ?? now)
           : null;
+    const snapshot: BillingPeriodClosureSnapshot | null =
+      input.snapshot !== undefined
+        ? input.snapshot
+        : status === 'locked'
+          ? (existing?.snapshot ?? null)
+          : null;
+    const snapshotJson = snapshot ? JSON.stringify(snapshot) : null;
 
     this.conn()
       .prepare(
         `INSERT INTO billing_period_closures (
            billing_month, status, frozen_currency, frozen_fx_rate,
            total_spend_usd, total_budget_usd, dispute_notes, export_sha256,
-           locked_by, locked_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           locked_by, locked_at, snapshot_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(billing_month) DO UPDATE SET
            status = excluded.status,
            frozen_currency = excluded.frozen_currency,
@@ -14495,6 +14733,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            export_sha256 = excluded.export_sha256,
            locked_by = excluded.locked_by,
            locked_at = excluded.locked_at,
+           snapshot_json = excluded.snapshot_json,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -14508,6 +14747,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         exportSha256,
         lockedBy,
         lockedAt,
+        snapshotJson,
         now,
       );
     return (await this.getBillingPeriodClosure(billingMonth))!;
@@ -15684,11 +15924,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
   public async listEvalTrials(
     runId: string,
-    options?: { includeTurns?: boolean },
+    options?: { includeTurns?: boolean; includePayload?: boolean },
   ): Promise<EvalTrial[]> {
+    const omitPayload = options?.includePayload === false;
+    const selectCols = omitPayload
+      ? `${EVAL_TRIAL_LIGHTWEIGHT_COLUMNS_SQL},
+         CASE WHEN t.final_diff IS NOT NULL AND LENGTH(t.final_diff) > 0 THEN 1 ELSE 0 END AS has_diff,
+         CASE WHEN t.final_diff IS NOT NULL AND (SUBSTR(t.final_diff, 1, 2048) LIKE '%diff --git%' OR SUBSTR(t.final_diff, 1, 2048) LIKE '%+++ %') THEN 1 ELSE 0 END AS has_files`
+      : 't.*';
     const rows = this.conn()
       .prepare(
-        `SELECT t.*
+        `SELECT ${selectCols}
          FROM eval_trials t
          LEFT JOIN eval_cases c ON c.case_id = t.case_id
          WHERE t.run_id = ?
@@ -15696,7 +15942,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .all(runId) as SqlRow[];
 
-    const trials = rows.map(mapEvalTrialRow);
+    const trials = rows.map((r) => {
+      const trial = mapEvalTrialRow(r);
+      if (!omitPayload) return trial;
+      const hasDiff = toBool(r.has_diff);
+      return {
+        ...trial,
+        hasDiff,
+        hasFiles: hasDiff && toBool(r.has_files),
+        diffOmitted: hasDiff,
+        payloadLoaded: false,
+      };
+    });
     if (!options?.includeTurns || trials.length === 0) {
       return trials;
     }
@@ -15737,6 +15994,25 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!options?.includeTurns) return trial;
     const turns = await this.listEvalTrialTurns(trialId);
     return { ...trial, turns };
+  }
+
+  public async getEvalTrialById(
+    trialId: string,
+    options?: { includeTurns?: boolean },
+  ): Promise<EvalTrial | null> {
+    const trial = await this.getEvalTrial(trialId, {
+      includeTurns: options?.includeTurns ?? true,
+    });
+    if (!trial) return null;
+    const diff = trial.finalDiff ?? '';
+    const hasDiff = diff.length > 0;
+    return {
+      ...trial,
+      hasDiff,
+      hasFiles: evalTrialDiffHasFiles(diff),
+      diffOmitted: false,
+      payloadLoaded: true,
+    };
   }
 
   public async claimNextPendingEvalTrial(

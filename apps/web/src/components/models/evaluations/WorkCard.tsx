@@ -152,7 +152,7 @@ export function WorkCard({ view, onOpen }: { view: EvalView; onOpen: (start: Aud
           <div
             role="table"
             aria-label="Tries solved for each kind of work"
-            className={cn('-mt-1 min-w-full text-small @2xl:grid @2xl:grid-cols-(--work-columns)', dense ? 'gap-x-1' : 'gap-x-2')}
+            className={cn('min-w-full text-small @2xl:grid @2xl:grid-cols-(--work-columns)', dense ? 'gap-x-1' : 'gap-x-2')}
             style={{ '--work-columns': gridColumns(columns.length, picks) } as CSSProperties}
           >
             {hasVisibleRows ? (

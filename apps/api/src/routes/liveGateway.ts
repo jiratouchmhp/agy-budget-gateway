@@ -19,7 +19,7 @@ import {
   type User,
 } from '@agy/shared';
 import { BudgetServiceUnavailableError } from '../services/budgetEngine.js';
-import { hashVirtualKey } from '../services/litellmClient.js';
+import { hashVirtualKey, type InvokeModelProbeInput } from '../services/litellmClient.js';
 import {
   sanitizeResponseWithModelArmor,
   scanPromptWithModelArmor,
@@ -29,9 +29,15 @@ import {
   getIapIdentity,
   parseOrReply,
   recordAdminAudit,
+  resolveActorEmail,
   resolveAllowlistedServiceAccountUser,
   type AppServices,
 } from './context.js';
+import {
+  readRelaySecretHeader,
+  resolveBrokerRelaySecret,
+  timingSafeRelaySecretMatch,
+} from './internalTelemetry.js';
 
 interface GenaiBody {
   contents?: Array<{
@@ -432,6 +438,17 @@ function parseOptionalIntHeader(req: FastifyRequest, headerName: string): number
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+function parseBoolHeader(raw: string | string[] | undefined): boolean {
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase() ?? '';
+  return val === 'true' || val === '1';
+}
+
+function sanitizeAuditHeaderValue(raw: string | string[] | undefined, maxLen = 200): string | null {
+  const val = (Array.isArray(raw) ? raw[0] : raw) ?? '';
+  const cleaned = val.replace(/[\r\n\0]+/g, ' ').trim().slice(0, maxLen);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 function estimateTokenUsage(
   prompt: string,
   catalogEntry: ModelCatalogEntry | null,
@@ -619,6 +636,9 @@ async function checkGatewayModelVisibility(
 }
 
 export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppServices): void {
+  // Per-instance secret authenticating internal local `app.inject` simulator calls even when no relay secret is configured.
+  const internalInjectSecret = crypto.randomBytes(32).toString('hex');
+
   // Antigravity telemetry / internal control endpoints (must return 200 OK {})
   app.post('/gateway/:internalOp(^v1internal:.*)', async () => {
     return {};
@@ -692,6 +712,9 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       });
     }
 
+    const testActorEmail = sanitizeAuditHeaderValue(resolveActorEmail(req, 'ops-admin@local'), 200);
+    const configuredRelaySecret = resolveBrokerRelaySecret(services.config);
+
     // LIVE REMOTE GATEWAY PROXY PATH (ZERO MOCKS, ZERO modelArmorSim.ts!)
     if (services.litellmClient.isRemote) {
       const callStartedIso = new Date().toISOString();
@@ -712,7 +735,12 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
 
       try {
         const requestedCatalog = await services.repo.getModel(requestedModel);
-        const liveRes = await services.litellmClient.invokeModelProbe({
+        const auditHeaders: Record<string, string> = {
+          'X-AGY-Audit-Is-Test': 'true',
+          ...(testActorEmail ? { 'X-AGY-Audit-Test-Actor': testActorEmail } : {}),
+          ...(configuredRelaySecret ? { 'X-AGY-Relay-Secret': configuredRelaySecret } : {}),
+        };
+        const probeInput: InvokeModelProbeInput & { extraHeaders?: Record<string, string> } = {
           modelId: requestedModel,
           apiKey: apiKeyToUse,
           prompt: input.prompt,
@@ -720,7 +748,9 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
           declaredTools: input.declaredTools,
           clientSurface: input.clientSurface || 'ops-live-tester',
           wireProtocol: requestedCatalog?.wireProtocol ?? 'genai',
-        });
+          extraHeaders: auditHeaders,
+        };
+        const liveRes = await services.litellmClient.invokeModelProbe(probeInput);
 
         const [postScopes, recentRedisAlerts] = await Promise.all([
           services.budgetEngine.getUserScopeSnapshots(user, preScopes),
@@ -899,6 +929,9 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
           ? { authorization: `Bearer ${input.apiKey}` }
           : { 'x-agy-simulate-user-id': targetUserId }),
         'x-agy-client-surface': input.clientSurface || 'simulator',
+        'x-agy-audit-is-test': 'true',
+        ...(testActorEmail ? { 'x-agy-audit-test-actor': testActorEmail } : {}),
+        'x-agy-relay-secret': configuredRelaySecret || internalInjectSecret,
       },
       payload: {
         prompt: input.prompt,
@@ -1066,6 +1099,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
 
     let user: User | null = null;
     let authMechanism = 'virtual_key_sha256';
+    let isEvalKey = false;
 
     if (rawBearerKey) {
       const keyHash = hashVirtualKey(rawBearerKey);
@@ -1096,6 +1130,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         });
       }
       user = keyOwner;
+      isEvalKey = issuedKey.authPhase === 'eval_runner';
       authMechanism = issuedKey.authPhase === 'phase2_broker' ? 'phase2_ephemeral_key' : 'phase1_virtual_key';
     } else if (simUserHeader || body.userId) {
       if (!services.config.enableGatewaySimulator) {
@@ -1150,6 +1185,17 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       });
     }
     const authDurationMs = Math.max(2, Date.now() - authStart);
+
+    const presentedRelaySecret = readRelaySecretHeader(req);
+    const trustedAuditHeaders =
+      timingSafeRelaySecretMatch(presentedRelaySecret, resolveBrokerRelaySecret(services.config)) ||
+      timingSafeRelaySecretMatch(presentedRelaySecret, internalInjectSecret);
+    const isTestAudit = trustedAuditHeaders && parseBoolHeader(req.headers['x-agy-audit-is-test']);
+    const isEvalAudit =
+      isEvalKey || (trustedAuditHeaders && parseBoolHeader(req.headers['x-agy-audit-is-eval']));
+    const auditTestActorEmail = isTestAudit
+      ? sanitizeAuditHeaderValue(req.headers['x-agy-audit-test-actor'], 200)
+      : null;
 
     // -----------------------------------------------------------------------
     // Step 2: Model Catalog Check & Token Estimation
@@ -1640,6 +1686,9 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         redactedResponseText:
           '[BLOCKED BY GOOGLE CLOUD MODEL ARMOR: PROMPT_INJECTION policy violation]',
         clientIpHash,
+        isTest: isTestAudit,
+        isEval: isEvalAudit,
+        testActorEmail: auditTestActorEmail,
       });
 
       await services.repo.insertTraceSpans(requestId, [authSpan, budgetSpan, armorSpan]);
@@ -1767,6 +1816,9 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       }),
       redactedResponseText: sanitizedResponse.redacted,
       clientIpHash,
+      isTest: isTestAudit,
+      isEval: isEvalAudit,
+      testActorEmail: auditTestActorEmail,
     };
 
     // Persist FinOps ledger first so `settle` reads the newly committed spend immediately

@@ -11,7 +11,13 @@ import {
   type SocTriageStatus,
 } from '@agy/shared';
 import { Clock, Fingerprint, Grid2x2, ScrollText } from 'lucide-react';
-import { ApiError, enforceSocRetention, exportSocAuditUrl, getSocLogsPage } from '../../api/client';
+import {
+  ApiError,
+  enforceSocRetention,
+  exportSocAuditUrl,
+  getSocLogsPage,
+  type SocAuditLookupHints,
+} from '../../api/client';
 import { getSeries } from '../../api/series';
 import { useRoute } from '../../router';
 import { useSession } from '../../session';
@@ -41,7 +47,14 @@ import {
   resolveFriendlyModelName,
   seriesWindowParams,
 } from './auditUtils';
-import { TRIAGE_OPTIONS, describeFindingEvent, kindOf, triageLabel } from './securityText';
+import {
+  TRIAGE_OPTIONS,
+  auditOriginBadges,
+  describeFindingEvent,
+  isSyntheticAuditEvent,
+  kindOf,
+  triageLabel,
+} from './securityText';
 import { useAuditFilters, usePage, useUnitOptions } from './useAuditFilters';
 
 const HIDDEN_COLOR = 'var(--viz-3)';
@@ -91,7 +104,7 @@ export function buildBuFindingMatrix(
   events: readonly SocAuditEvent[],
   buNameById: ReadonlyMap<string, string>,
 ): BuFindingMatrixData {
-  const findings = events.filter(isSecurityFinding);
+  const findings = events.filter((e) => !isSyntheticAuditEvent(e) && isSecurityFinding(e));
   if (findings.length === 0) {
     return { rows: [], cols: [], cells: [], totalFindings: 0 };
   }
@@ -210,7 +223,9 @@ export function computeSocTriageMetrics(
   events: readonly SocAuditEvent[],
   nowMs: number = Date.now(),
 ): SocTriageMetrics {
-  const cases = events.filter((e) => isSecurityFinding(e) || Boolean(e.triage));
+  const cases = events.filter(
+    (e) => !isSyntheticAuditEvent(e) && (isSecurityFinding(e) || Boolean(e.triage)),
+  );
   let openCount = 0;
   let investigatingCount = 0;
   let resolvedCount = 0;
@@ -303,11 +318,28 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
   );
 
   const [pageSize, setPageSize] = useState(25);
-  const filterKey = JSON.stringify([q, verdict, triageStatus, range, day, unitId, fromDate, toDate, timeZone]);
+  const [showTestCalls, setShowTestCalls] = useState(true);
+  const filterKey = JSON.stringify([
+    q,
+    verdict,
+    triageStatus,
+    range,
+    day,
+    unitId,
+    fromDate,
+    toDate,
+    timeZone,
+    showTestCalls,
+  ]);
   const [page, setPage] = usePage(filterKey);
   const [forbidden, setForbidden] = useState(false);
   // Reviews saved here, so that the list and review pace card reflect them immediately.
   const [saved, setSaved] = useState<Record<string, SocCaseTriage>>({});
+  // Partition and cluster hints captured when opening a row so the server skips full scans.
+  const [selectedHints, setSelectedHints] = useState<{
+    auditId: string;
+    hints: SocAuditLookupHints;
+  } | null>(null);
 
   const effectiveBounds = useMemo(
     () => customAuditWindow(range, day, timeZone, fromDate, toDate),
@@ -330,6 +362,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
     verdict,
     triageStatus,
     search: q || undefined,
+    includeTest: showTestCalls ? undefined : false,
     ...effectiveBounds,
   };
   const blocked = isOff || forbidden || !canViewSoc;
@@ -360,6 +393,8 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
         buId: unitId || undefined,
         from: summaryBounds.from,
         to: summaryBounds.to,
+        includeTest: false,
+        includeEval: false,
         page: 1,
         limit: ANALYTICS_SAMPLE_LIMIT,
       }).catch((err: unknown) => {
@@ -389,6 +424,22 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
   const buMatrix = useMemo(() => buildBuFindingMatrix(insightEvents, buNameById), [insightEvents, buNameById]);
   const triageMetrics = useMemo(() => computeSocTriageMetrics(insightEvents), [insightEvents]);
   const insightsTruncated = (insightsLoad.data?.total ?? 0) > insightEvents.length;
+
+  const activeAuditId = route.params.item ?? null;
+  const activeLookupHints = useMemo<SocAuditLookupHints | undefined>(() => {
+    if (!activeAuditId) return undefined;
+    const match =
+      events.find((e) => e.auditId === activeAuditId) ??
+      insightEvents.find((e) => e.auditId === activeAuditId);
+    if (match) {
+      return {
+        eventTs: match.eventTs,
+        buId: match.buId,
+        userEmail: match.userEmail,
+      };
+    }
+    return selectedHints?.auditId === activeAuditId ? selectedHints.hints : undefined;
+  }, [activeAuditId, events, insightEvents, selectedHints]);
 
   const [confirmRetentionOpen, setConfirmRetentionOpen] = useState(false);
   const [enforcingRetention, setEnforcingRetention] = useState(false);
@@ -456,7 +507,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
       : []),
   ];
 
-  const hasAnyFilter = filters.hasFilters || Boolean(fromDate || toDate);
+  const hasAnyFilter = filters.hasFilters || Boolean(fromDate || toDate) || !showTestCalls;
   const passed = total - foundTotal;
   const isWholePeriod = !hasAnyFilter && range !== '24h' && found !== undefined;
   const listFinding =
@@ -614,7 +665,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
               title="Case review pace and aging"
               testId="audit-security-triage-aging-card"
               finding={agingFinding}
-              info={`Computed from finding timestamps and review updates. ${
+              info={`Computed from finding timestamps and review updates. Test and evaluation calls are excluded. ${
                 insightsTruncated
                   ? `Based on the newest ${ANALYTICS_SAMPLE_LIMIT} records in this period.`
                   : 'Covers all findings in the selected period.'
@@ -727,7 +778,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
           </>
         )}
 
-        <Card flush icon={ScrollText} tone="plain" title="Prompts" finding={listFinding} info="Sensitive values are removed before a prompt is stored. Opening one is recorded in Admin changes.">
+        <Card flush icon={ScrollText} tone="plain" title="Prompts" finding={listFinding} info="Sensitive values are removed before a prompt is stored. Opening one is recorded in Admin changes. Test and evaluation calls are labeled and excluded from open case counts.">
           {list.data && total === 0 && !hasAnyFilter ? null : (
             <FilterRow filters={filters}>
               <SearchBox
@@ -765,6 +816,23 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
                 testIdPrefix="audit-security"
                 itemName="security findings"
               />
+              <label
+                data-testid="audit-security-show-tests-toggle"
+                className={cn(
+                  'inline-flex h-10 cursor-pointer items-center gap-2 rounded-[9px] border px-3 text-small transition-colors select-none sm:h-9',
+                  !showTestCalls
+                    ? 'border-plot/60 bg-accent-subtle/30 font-medium text-secondary-ink'
+                    : 'border-line bg-card text-mid hover:border-line-strong hover:text-ink',
+                )}
+              >
+                <input
+                  type="checkbox"
+                  checked={showTestCalls}
+                  onChange={(e) => setShowTestCalls(e.target.checked)}
+                  className="size-3.5 rounded border-line-strong accent-[var(--plot)]"
+                />
+                <span className="whitespace-nowrap">Show test calls</span>
+              </label>
             </FilterRow>
           )}
 
@@ -786,6 +854,7 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
                     onClick={() => {
                       setFromDate('');
                       setToDate('');
+                      setShowTestCalls(true);
                       filters.clear({ range: 'all' });
                     }}
                     className="ledger-btn-secondary"
@@ -803,7 +872,17 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
                   item={saved[item.auditId] ? { ...item, triage: saved[item.auditId] } : item}
                   model={resolveFriendlyModelName(item.servedModel, modelNames)}
                   timeZone={timeZone}
-                  onOpen={() => setParams({ item: item.auditId }, { replace: false })}
+                  onOpen={() => {
+                    setSelectedHints({
+                      auditId: item.auditId,
+                      hints: {
+                        eventTs: item.eventTs,
+                        buId: item.buId,
+                        userEmail: item.userEmail,
+                      },
+                    });
+                    setParams({ item: item.auditId }, { replace: false });
+                  }}
                 />
               )}
             </Timeline>
@@ -830,10 +909,14 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
       </Grid>
 
       <SecurityFindingDrawer
-        auditId={route.params.item ?? null}
+        auditId={activeAuditId}
+        hints={activeLookupHints}
         models={models}
         timeZone={timeZone}
-        onClose={() => setParams({ item: undefined }, { replace: true })}
+        onClose={() => {
+          setSelectedHints(null);
+          setParams({ item: undefined }, { replace: true });
+        }}
         onSaved={(auditId, triage) => setSaved((prev) => ({ ...prev, [auditId]: triage }))}
       />
 
@@ -870,12 +953,17 @@ export function AuditSecurityView({ models }: { models: readonly ModelCatalogEnt
   );
 }
 
-function FindingRow({ item, model, timeZone, onOpen }: { item: SocAuditEvent; model: string; timeZone: string; onOpen: () => void }) {
+export function FindingRow({ item, model, timeZone, onOpen }: { item: SocAuditEvent; model: string; timeZone: string; onOpen: () => void }) {
   const what = describeFindingEvent(item);
   const Icon = what.icon;
   const name = item.userName ?? nameFromEmail(item.userEmail);
   const triage = triageLabel(item.triage?.triageStatus ?? 'open');
   const isBlocked = item.modelArmorVerdict === 'BLOCKED';
+  const originBadges = auditOriginBadges(item);
+  const isSynthetic = isSyntheticAuditEvent(item);
+  const showTriageTag =
+    (what.kind || item.triage) &&
+    (!isSynthetic || (item.triage != null && item.triage.triageStatus !== 'open'));
   return (
     <TimelineRow
       testId={`soc-card-${item.auditId}`}
@@ -912,8 +1000,19 @@ function FindingRow({ item, model, timeZone, onOpen }: { item: SocAuditEvent; mo
       }
       aside={
         <>
+          {originBadges.map((badge) => (
+            <span
+              key={badge.kind}
+              data-testid={`soc-origin-${badge.kind}-${item.auditId}`}
+              className="inline-flex max-w-[240px]"
+            >
+              <Chip tone="plain" title={badge.label}>
+                {badge.label}
+              </Chip>
+            </span>
+          ))}
           <Chip tone={isBlocked ? 'bad' : 'plain'}>{isBlocked ? 'Blocked' : what.kind ? what.kind.label : 'Passed'}</Chip>
-          {what.kind || item.triage ? <StatusTag label={triage.label} tone={triage.tone} /> : null}
+          {showTriageTag ? <StatusTag label={triage.label} tone={triage.tone} /> : null}
         </>
       }
       at={item.eventTs}

@@ -11,32 +11,16 @@ import {
   RefreshButton as UiRefreshButton,
 } from '../ui/FilterBar';
 import { Finding } from '../ui/Card';
+import { DEFAULT_SEARCH_WAIT_MS, useDebouncedSearch } from '../ui/SearchBox';
 import type { Tone } from '../ui/tones';
 
 /** Keeps what is typed at once and passes it on when typing pauses. */
-export function useSearchBox(value: string, commit: (next: string) => void, delayMs = 200) {
-  const [text, setText] = useState(value);
-  const timer = useRef<number | null>(null);
-  const commitRef = useRef(commit);
-  commitRef.current = commit;
-
-  useEffect(() => setText(value), [value]);
-  useEffect(
-    () => () => {
-      if (timer.current !== null) window.clearTimeout(timer.current);
-    },
-    [],
-  );
-
-  const change = useCallback(
-    (next: string) => {
-      setText(next);
-      if (timer.current !== null) window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => commitRef.current(next.trim()), delayMs);
-    },
-    [delayMs],
-  );
-  return [text, change] as const;
+export function useSearchBox(
+  value: string,
+  commit: (next: string) => void,
+  delayMs = DEFAULT_SEARCH_WAIT_MS,
+) {
+  return useDebouncedSearch(value, commit, delayMs);
 }
 
 export function SearchField({

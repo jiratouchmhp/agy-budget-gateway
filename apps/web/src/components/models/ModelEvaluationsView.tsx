@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { FolderKanban, ListChecks, Play, RotateCcw, Route } from 'lucide-react';
 import {
   EVAL_DEFAULT_MAX_BUDGET_USD,
@@ -12,9 +12,10 @@ import {
   type EvalTaskSet,
   type ModelCatalogEntry,
 } from '@agy/shared';
-import type { EvalOverviewApiResponse } from '../../api/evals';
+import { caseFilesOmitted, suiteNeedsFullCases, type EvalOverviewApiResponse } from '../../api/evals';
 import { useRouter } from '../../router';
 import { useSession } from '../../session';
+import { useToast } from '../ToastProvider';
 import { Grid } from '../ui/Card';
 import { LoadError, Skeleton } from '../ui/Page';
 import { EvalRunLauncherDrawer } from './EvalRunLauncherDrawer';
@@ -68,6 +69,7 @@ export function ModelEvaluationsView({
 }: ModelEvaluationsViewProps) {
   const { route } = useRouter();
   const { can } = useSession();
+  const { pushToast } = useToast();
   const evals = useEvaluations({
     initialOverview,
     initialRun: initialRunDetail,
@@ -77,9 +79,29 @@ export function ModelEvaluationsView({
   const { overview, run } = evals;
   const [launch, setLaunch] = useState<Launch | null>(null);
   const [tasksOpen, setTasksOpen] = useState(false);
+  const [loadingSuiteId, setLoadingSuiteId] = useState<string | null>(null);
+  const [starterLoadAttempted, setStarterLoadAttempted] = useState(false);
   const [audit, setAudit] = useState<AuditStart | null>(null);
   /** Settings that are switched off, for each run that was opened. */
   const [offByRun, setOffByRun] = useState<Record<string, ReadonlySet<string>>>({});
+
+  const starterFilesOmitted = Boolean(overview?.starterKitCases?.some(caseFilesOmitted));
+  const { ensureStarterTasksLoaded, ensureSuiteLoaded } = evals;
+
+  useEffect(() => {
+    if (!overview || !(launch !== null || launcherOpen) || !starterFilesOmitted || starterLoadAttempted) {
+      return;
+    }
+    let cancelled = false;
+    void ensureStarterTasksLoaded()
+      .catch(() => null)
+      .finally(() => {
+        if (!cancelled) setStarterLoadAttempted(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [overview, launch, launcherOpen, starterFilesOmitted, starterLoadAttempted, ensureStarterTasksLoaded]);
 
   const catalog = evals.models.length > 0 ? evals.models : (overview?.activeModels ?? NO_MODELS);
   const teamDefault = overview?.teamDefault ?? null;
@@ -107,7 +129,37 @@ export function ModelEvaluationsView({
   const readyMadeCount = readyMade?.length ?? overview.starterKitCaseCount;
   const closeLauncher = () => {
     setLaunch(null);
+    setStarterLoadAttempted(false);
     onLauncherOpenChange?.(false);
+  };
+  const openLauncher = async (next: Launch, closeTaskSets = false) => {
+    const suiteId = next.suiteId ?? null;
+    const existingSuite = suiteId ? overview.suites.find((s) => s.suiteId === suiteId) : null;
+    const needsSuite = Boolean(suiteId && suiteNeedsFullCases(existingSuite));
+    if (!needsSuite && !starterFilesOmitted) {
+      if (closeTaskSets) setTasksOpen(false);
+      setLaunch(next);
+      return;
+    }
+    if (closeTaskSets) setLoadingSuiteId(suiteId ?? '__starter__');
+    try {
+      const [suiteResult] = await Promise.all([
+        needsSuite && suiteId ? ensureSuiteLoaded(suiteId) : Promise.resolve(null),
+        starterFilesOmitted ? ensureStarterTasksLoaded().catch(() => null) : Promise.resolve(null),
+      ]);
+      if (needsSuite && !suiteResult) return;
+      if (starterFilesOmitted) setStarterLoadAttempted(true);
+      if (closeTaskSets) setTasksOpen(false);
+      setLaunch(next);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Could not load the saved tasks',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      if (closeTaskSets) setLoadingSuiteId(null);
+    }
   };
   const setOff = (next: ReadonlySet<string>) => run && setOffByRun((was) => ({ ...was, [run.runId]: next }));
   const openSetting = (setting: EvalSetting) => setAudit({ setting });
@@ -127,7 +179,7 @@ export function ModelEvaluationsView({
           <button
             type="button"
             data-testid="btn-run-again"
-            onClick={() => setLaunch({ suiteId: run.suiteId, settings: shownSettings })}
+            onClick={() => void openLauncher({ suiteId: run.suiteId, settings: shownSettings })}
             className="ledger-btn-secondary"
           >
             <RotateCcw className="size-3.5" aria-hidden="true" />
@@ -153,7 +205,7 @@ export function ModelEvaluationsView({
       </RunBar>
 
       {!ready ? <RunnerMissing compact={run !== null} /> : null}
-      {!run && ready ? <FirstRun taskCount={readyMadeCount} onStart={canRun ? (from) => setLaunch({ from }) : undefined} /> : null}
+      {!run && ready ? <FirstRun taskCount={readyMadeCount} onStart={canRun ? (from) => void openLauncher({ from }) : undefined} /> : null}
 
       {run && view && going ? (
         <RunProgress
@@ -177,15 +229,15 @@ export function ModelEvaluationsView({
           onOff={setOff}
           onOpen={openSetting}
           onAudit={setAudit}
-          onAdd={canStart ? (setting) => setLaunch({ suiteId: run?.suiteId, settings: [...shownSettings, setting] }) : undefined}
+          onAdd={canStart ? (setting) => void openLauncher({ suiteId: run?.suiteId, settings: [...shownSettings, setting] }) : undefined}
           action={
             <NextStep
               view={view}
               runId={run?.runId ?? null}
               moreTasks={(readyMade?.filter((c) => !isStopTask(c)).length ?? readyMadeCount) > view.codingTasks}
-              onMoreTasks={canStart ? () => setLaunch({ settings: shownSettings, taskSet: 'full' }) : undefined}
-              onPickTasks={canStart ? () => setLaunch({ suiteId: run?.suiteId, settings: shownSettings, editingTasks: true }) : undefined}
-              onCompare={canStart ? () => setLaunch({ suiteId: run?.suiteId, settings: shownSettings }) : undefined}
+              onMoreTasks={canStart ? () => void openLauncher({ settings: shownSettings, taskSet: 'full' }) : undefined}
+              onPickTasks={canStart ? () => void openLauncher({ suiteId: run?.suiteId, settings: shownSettings, editingTasks: true }) : undefined}
+              onCompare={canStart ? () => void openLauncher({ suiteId: run?.suiteId, settings: shownSettings }) : undefined}
               onAudit={setAudit}
             />
           }
@@ -194,7 +246,7 @@ export function ModelEvaluationsView({
       {view && hasUntested ? <UntestedCard view={view} onOpen={openUntested} /> : null}
 
       <EvalRunLauncherDrawer
-        open={launch !== null || launcherOpen}
+        open={(launch !== null || launcherOpen) && (!starterFilesOmitted || starterLoadAttempted)}
         onClose={closeLauncher}
         overview={overview}
         catalogModels={catalog}
@@ -214,17 +266,16 @@ export function ModelEvaluationsView({
           onClose={() => setAudit(null)}
           canExplain={canRun}
           onExplained={evals.saveExplanation}
+          onLoadTrial={evals.loadTrialDetail}
         />
       ) : null}
       <TaskSetsDrawer
         open={tasksOpen}
         suites={overview.suites}
         canRun={canRun}
+        loadingSuiteId={loadingSuiteId}
         onClose={() => setTasksOpen(false)}
-        onRun={(suite) => {
-          setTasksOpen(false);
-          setLaunch({ suiteId: suite?.suiteId ?? null });
-        }}
+        onRun={(suite) => void openLauncher({ suiteId: suite?.suiteId ?? null }, true)}
         onDelete={(id) => void evals.removeSuite(id)}
       />
     </div>

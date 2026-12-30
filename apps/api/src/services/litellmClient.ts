@@ -60,6 +60,7 @@ export interface InvokeNativeGenAiInput {
   maxOutputTokens?: number;
   declaredTools?: GatewaySimulateDeclaredTool[];
   clientSurface?: string;
+  extraHeaders?: Record<string, string>;
 }
 
 export interface InvokeModelProbeInput extends InvokeNativeGenAiInput {
@@ -1206,9 +1207,15 @@ export class LiteLlmClient {
     const bodyStr = JSON.stringify(requestPayload);
 
     const buildHeaders = async (): Promise<Record<string, string>> => {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
+      const headers: Record<string, string> = {};
+      if (input.extraHeaders) {
+        for (const [key, value] of Object.entries(input.extraHeaders)) {
+          if (typeof value === 'string' && value.length > 0) {
+            headers[key] = value;
+          }
+        }
+      }
+      headers['Content-Type'] = 'application/json';
       if (input.clientSurface) {
         headers['X-AGY-Client-Surface'] = input.clientSurface;
       }
@@ -1218,6 +1225,7 @@ export class LiteLlmClient {
         headers['X-Goog-Api-Key'] = input.apiKey;
         headers.Authorization = `Bearer ${input.apiKey}`;
       } else {
+        delete headers['X-Serverless-Authorization'];
         headers.Authorization = `Bearer ${input.apiKey}`;
       }
       return headers;
@@ -1365,10 +1373,16 @@ export class LiteLlmClient {
     const bodyStr = JSON.stringify(requestPayload);
 
     const buildHeaders = async (): Promise<Record<string, string>> => {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${input.apiKey}`,
-      };
+      const headers: Record<string, string> = {};
+      if (input.extraHeaders) {
+        for (const [key, value] of Object.entries(input.extraHeaders)) {
+          if (typeof value === 'string' && value.length > 0) {
+            headers[key] = value;
+          }
+        }
+      }
+      headers['Content-Type'] = 'application/json';
+      headers.Authorization = `Bearer ${input.apiKey}`;
       if (wireProtocol === 'anthropic') {
         headers['anthropic-version'] = '2023-06-01';
         headers['x-api-key'] = input.apiKey;
@@ -1379,6 +1393,8 @@ export class LiteLlmClient {
       const serverlessAuth = await this.getServerlessAuthHeader();
       if (serverlessAuth) {
         headers['X-Serverless-Authorization'] = serverlessAuth;
+      } else {
+        delete headers['X-Serverless-Authorization'];
       }
       return headers;
     };

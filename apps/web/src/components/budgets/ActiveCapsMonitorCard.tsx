@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type {
-  BlockCategory,
-  BudgetStatus,
-  LiveCapPoolEntry,
-  LiveCapStatusResponse,
-  LiveCapUserEntry,
-  ScopeType,
+import {
+  resolvePersonBudgetStatus,
+  type BlockCategory,
+  type BudgetStatus,
+  type EnforcementScope,
+  type LiveCapPoolEntry,
+  type LiveCapStatusCounts,
+  type LiveCapStatusResponse,
+  type LiveCapUserEntry,
+  type ScopeType,
 } from '@agy/shared';
 import {
   ArrowDownRight,
@@ -39,6 +42,32 @@ import { formatCapMoney } from './budgetsUtils';
 
 export type ActiveCapsTab = 'blocked' | 'downgraded' | 'near_cap' | 'all';
 
+export type LiveCapUserWithScope = LiveCapUserEntry & {
+  limitingScopeName?: string | null;
+  limitingScopePct?: number | null;
+  personalUtilizationPct?: number | null;
+  personalStatus?: BudgetStatus;
+};
+
+export type LiveCapSharedPoolEntry = LiveCapPoolEntry & {
+  memberCount?: number;
+};
+
+export type LiveCapStatusCountsWithPools = LiveCapStatusCounts & {
+  personalNearCapCount?: number;
+  personalDowngradedCount?: number;
+  personalAtCapCount?: number;
+  sharedPoolsNearCapCount?: number;
+  sharedPoolsDowngradedCount?: number;
+  sharedPoolsAtCapCount?: number;
+};
+
+export type LiveCapStatusData = Omit<LiveCapStatusResponse, 'counts' | 'users'> & {
+  counts: LiveCapStatusCountsWithPools;
+  users: LiveCapUserWithScope[];
+  sharedPools?: LiveCapSharedPoolEntry[];
+};
+
 export interface ActiveCapsMonitorCardProps {
   scopeType?: 'org' | 'bu' | 'team';
   scopeId?: string;
@@ -57,12 +86,12 @@ export interface ActiveCapsMonitorCardProps {
   onEditPoolCap: (pool: LiveCapPoolEntry) => void;
   onReviewRequests: () => void;
   /** Optional pre-loaded live snapshot (used in tests). */
-  initialData?: LiveCapStatusResponse | null;
+  initialData?: LiveCapStatusData | null;
 }
 
 type UnifiedConstrainedRow =
-  | { kind: 'user'; status: BudgetStatus; sortUtil: number; user: LiveCapUserEntry }
-  | { kind: 'pool'; status: BudgetStatus; sortUtil: number; pool: LiveCapPoolEntry };
+  | { kind: 'user'; status: BudgetStatus; sortUtil: number; user: LiveCapUserWithScope }
+  | { kind: 'pool'; status: BudgetStatus; sortUtil: number; pool: LiveCapSharedPoolEntry };
 
 const STATUS_RANK: Record<BudgetStatus, number> = {
   blocked: 3,
@@ -96,34 +125,110 @@ function reasonChipLook(
   return { tone: 'plain', icon: TriangleAlert };
 }
 
-function describeUserReason(user: LiveCapUserEntry): { label: string; tone: Tone; icon: LucideIcon } {
+function isSharedLimitingScope(
+  scope: EnforcementScope | null | undefined,
+): scope is 'team_monthly' | 'bu_monthly' | 'org_monthly' {
+  return scope === 'team_monthly' || scope === 'bu_monthly' || scope === 'org_monthly';
+}
+
+function sharedScopeToPoolType(
+  scope: 'team_monthly' | 'bu_monthly' | 'org_monthly',
+): LiveCapPoolEntry['scopeType'] {
+  if (scope === 'org_monthly') return 'org';
+  if (scope === 'bu_monthly') return 'bu';
+  return 'team';
+}
+
+function getPersonalStatus(user: LiveCapUserWithScope): BudgetStatus {
+  return user.personalStatus ?? user.status;
+}
+
+function resolveUserSharedPoolPct(
+  user: LiveCapUserWithScope,
+  poolPctByKey?: ReadonlyMap<string, number>,
+): number | null {
+  if (typeof user.limitingScopePct === 'number' && Number.isFinite(user.limitingScopePct)) {
+    return user.limitingScopePct;
+  }
+  if (!poolPctByKey || !isSharedLimitingScope(user.limitingScope)) return null;
+  if (user.limitingScope === 'team_monthly') {
+    return poolPctByKey.get(`team:${user.teamId}`) ?? null;
+  }
+  if (user.limitingScope === 'bu_monthly') {
+    return poolPctByKey.get(`bu:${user.buId}`) ?? null;
+  }
+  return poolPctByKey.get('org') ?? null;
+}
+
+function buildPoolPctMap(
+  data: LiveCapStatusData,
+  constrainedPools: readonly LiveCapSharedPoolEntry[],
+): Map<string, number> {
+  const map = new Map<string, number>();
+  const add = (pool: LiveCapPoolEntry) => {
+    if (!Number.isFinite(pool.utilizationPct)) return;
+    map.set(`${pool.scopeType}:${pool.scopeId}`, pool.utilizationPct);
+    if (pool.scopeType === 'org' && !map.has('org')) {
+      map.set('org', pool.utilizationPct);
+    }
+  };
+  for (const pool of constrainedPools) add(pool);
+  for (const pool of data.pools) {
+    if (!map.has(`${pool.scopeType}:${pool.scopeId}`)) add(pool);
+  }
+  return map;
+}
+
+export function describeUserReason(
+  user: LiveCapUserWithScope,
+  poolPctByKey?: ReadonlyMap<string, number>,
+): { label: string; tone: Tone; icon: LucideIcon } {
+  if (
+    user.lastBlockReason &&
+    (!isSharedLimitingScope(user.limitingScope) ||
+      (user.lastBlockCategory && user.lastBlockCategory !== 'budget'))
+  ) {
+    const look = reasonChipLook(user.lastBlockCategory, user.effectiveStatus);
+    return { label: user.lastBlockReason, ...look };
+  }
+  if (isSharedLimitingScope(user.limitingScope) && user.effectiveStatus !== 'healthy') {
+    const noun = poolScopeNoun(sharedScopeToPoolType(user.limitingScope));
+    const pct = resolveUserSharedPoolPct(user, poolPctByKey);
+    const look = reasonChipLook(user.lastBlockCategory, user.effectiveStatus);
+    if (pct !== null) {
+      return { label: `${noun} at ${formatPercentWhole(pct)}`, ...look };
+    }
+    if (user.lastBlockReason) {
+      return { label: user.lastBlockReason, ...look };
+    }
+    if (user.effectiveStatus === 'blocked') {
+      return { label: `${noun} reached`, tone: 'bad', icon: Ban };
+    }
+    if (user.effectiveStatus === 'downgraded') {
+      return { label: `${noun} in fallback`, tone: 'hot', icon: ArrowDownRight };
+    }
+    return { label: `${noun} near cap`, tone: 'warn', icon: TriangleAlert };
+  }
   if (user.lastBlockReason) {
     const look = reasonChipLook(user.lastBlockCategory, user.effectiveStatus);
     return { label: user.lastBlockReason, ...look };
   }
   if (user.effectiveStatus === 'blocked') {
-    if (user.limitingScope === 'team_monthly') {
-      return { label: 'Team pool reached', tone: 'bad', icon: Ban };
-    }
-    if (user.limitingScope === 'bu_monthly') {
-      return { label: 'Business unit pool reached', tone: 'bad', icon: Ban };
-    }
-    if (user.limitingScope === 'org_monthly') {
-      return { label: 'Organization pool reached', tone: 'bad', icon: Ban };
-    }
-    return { label: 'Daily cap reached', tone: 'bad', icon: Ban };
+    return {
+      label: user.limitingScope === 'user_monthly' ? 'Monthly cap reached' : 'Daily cap reached',
+      tone: 'bad',
+      icon: Ban,
+    };
   }
   if (user.effectiveStatus === 'downgraded') {
-    if (user.limitingScope === 'team_monthly') {
-      return { label: 'Team pool in fallback', tone: 'hot', icon: ArrowDownRight };
-    }
-    if (user.limitingScope === 'bu_monthly') {
-      return { label: 'Business unit pool in fallback', tone: 'hot', icon: ArrowDownRight };
-    }
     return { label: 'Downgraded to fallback', tone: 'hot', icon: ArrowDownRight };
   }
   if (user.effectiveStatus === 'alert') {
-    return { label: 'Near daily allowance', tone: 'warn', icon: TriangleAlert };
+    return {
+      label: user.limitingScope === 'user_monthly' ? 'Near monthly allowance' : 'Near daily allowance',
+      tone: 'warn',
+      icon: TriangleAlert,
+    };
   }
   return { label: 'Recent block (24h)', tone: 'warn', icon: TriangleAlert };
 }
@@ -138,9 +243,211 @@ function describePoolReason(pool: LiveCapPoolEntry): { label: string; tone: Tone
   return { label: 'Near monthly pool cap', tone: 'warn', icon: TriangleAlert };
 }
 
-export function buildConstrainedRows(data: LiveCapStatusResponse): UnifiedConstrainedRow[] {
+export function resolveConstrainedPools(data: LiveCapStatusData): LiveCapSharedPoolEntry[] {
+  const byKey = new Map<string, LiveCapSharedPoolEntry>();
+  const addPool = (pool: LiveCapSharedPoolEntry) => {
+    if (pool.status === 'healthy') return;
+    const key = `${pool.scopeType}:${pool.scopeId}`;
+    const existing = byKey.get(key);
+    if (!existing || STATUS_RANK[pool.status] > STATUS_RANK[existing.status]) {
+      byKey.set(key, {
+        ...pool,
+        memberCount: pool.memberCount ?? pool.affectedUserCount,
+      });
+    }
+  };
+
+  if (Array.isArray(data.sharedPools)) {
+    for (const pool of data.sharedPools) addPool(pool);
+    return Array.from(byKey.values());
+  }
+
+  for (const pool of data.pools) addPool(pool);
+
+  // Fallback for legacy payloads that omit a constrained shared pool entry while referencing it on users.
+  const grouped = new Map<
+    string,
+    {
+      scopeType: LiveCapPoolEntry['scopeType'];
+      scopeId: string;
+      scopeName: string;
+      parentName: string | null;
+      status: BudgetStatus;
+      utilizationPct: number;
+      userIds: Set<string>;
+    }
+  >();
+  for (const user of data.users) {
+    if (user.effectiveStatus === 'healthy' || !isSharedLimitingScope(user.limitingScope)) continue;
+    const scopeType = sharedScopeToPoolType(user.limitingScope);
+    const scopeId = scopeType === 'team' ? user.teamId : scopeType === 'bu' ? user.buId : 'org';
+    const key = `${scopeType}:${scopeId}`;
+    if (byKey.has(key)) continue;
+    if (scopeType === 'org' && Array.from(byKey.values()).some((p) => p.scopeType === 'org')) {
+      continue;
+    }
+    const pct =
+      typeof user.limitingScopePct === 'number' && Number.isFinite(user.limitingScopePct)
+        ? user.limitingScopePct
+        : 0;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.userIds.add(user.userId);
+      if (STATUS_RANK[user.effectiveStatus] > STATUS_RANK[existing.status]) {
+        existing.status = user.effectiveStatus;
+      }
+      if (pct > existing.utilizationPct) existing.utilizationPct = pct;
+    } else {
+      grouped.set(key, {
+        scopeType,
+        scopeId,
+        scopeName:
+          user.limitingScopeName ??
+          (scopeType === 'team'
+            ? user.teamName
+            : scopeType === 'bu'
+              ? user.buName
+              : 'Organization'),
+        parentName: scopeType === 'team' ? user.buName : null,
+        status: user.effectiveStatus,
+        utilizationPct: pct,
+        userIds: new Set([user.userId]),
+      });
+    }
+  }
+  for (const [key, entry] of grouped) {
+    byKey.set(key, {
+      scopeType: entry.scopeType,
+      scopeId: entry.scopeId,
+      scopeName: entry.scopeName,
+      parentName: entry.parentName,
+      status: entry.status,
+      monthlySpendUsd: 0,
+      inflightUsd: 0,
+      effectiveLimitUsd: 0,
+      monthlyUncapped: false,
+      utilizationPct: entry.utilizationPct,
+      activeTopupUsd: 0,
+      topupExpiresAt: null,
+      affectedUserCount: entry.userIds.size,
+      memberCount: entry.userIds.size,
+      pendingRequestId: null,
+      pendingRequestedUsd: null,
+    });
+  }
+  return Array.from(byKey.values());
+}
+
+export function computeCapBucketCounts(
+  data: LiveCapStatusData,
+  constrainedPools: readonly LiveCapSharedPoolEntry[] = resolveConstrainedPools(data),
+) {
+  const blockedPoolsList = constrainedPools.filter((p) => p.status === 'blocked');
+  const downgradedPoolsList = constrainedPools.filter((p) => p.status === 'downgraded');
+  const nearPoolsList = constrainedPools.filter((p) => p.status === 'alert');
+
+  const blockedPools =
+    typeof data.counts.sharedPoolsAtCapCount === 'number'
+      ? Math.max(0, data.counts.sharedPoolsAtCapCount)
+      : blockedPoolsList.length;
+  const downgradedPools =
+    typeof data.counts.sharedPoolsDowngradedCount === 'number'
+      ? Math.max(0, data.counts.sharedPoolsDowngradedCount)
+      : downgradedPoolsList.length;
+  const nearPools =
+    typeof data.counts.sharedPoolsNearCapCount === 'number'
+      ? Math.max(0, data.counts.sharedPoolsNearCapCount)
+      : nearPoolsList.length;
+
+  const resolvePersonalCount = (
+    serverPersonal: number | undefined,
+    legacyTotal: number,
+    target: 'blocked' | 'downgraded' | 'alert',
+  ): number => {
+    if (typeof serverPersonal === 'number' && Number.isFinite(serverPersonal)) {
+      return Math.max(0, serverPersonal);
+    }
+    const hasSharedOnlyUsers = data.users.some(
+      (u) =>
+        u.effectiveStatus === target &&
+        getPersonalStatus(u) !== target &&
+        isSharedLimitingScope(u.limitingScope),
+    );
+    if (hasSharedOnlyUsers) {
+      return data.users.filter((u) => getPersonalStatus(u) === target).length;
+    }
+    return Math.max(0, legacyTotal);
+  };
+
+  const blockedPeople = resolvePersonalCount(
+    data.counts.personalAtCapCount,
+    data.counts.blockedUsers,
+    'blocked',
+  );
+  const downgradedPeople = resolvePersonalCount(
+    data.counts.personalDowngradedCount,
+    data.counts.downgradedUsers,
+    'downgraded',
+  );
+  const nearPeople = resolvePersonalCount(
+    data.counts.personalNearCapCount,
+    data.counts.nearCapUsers,
+    'alert',
+  );
+  const recentOnlyBlocks = data.users.filter(
+    (u) =>
+      resolvePersonBudgetStatus(u.effectiveStatus, getPersonalStatus(u)) === 'healthy' &&
+      Boolean(u.lastBlockReason),
+  ).length;
+
+  return {
+    blocked: blockedPeople + blockedPools,
+    downgraded: downgradedPeople + downgradedPools,
+    nearCap: nearPeople + nearPools,
+    blockedPeople,
+    downgradedPeople,
+    nearPeople,
+    blockedPools,
+    downgradedPools,
+    nearPools,
+    singleBlockedPoolScope:
+      blockedPools === 1 && blockedPoolsList.length === 1 ? blockedPoolsList[0].scopeType : undefined,
+    singleDowngradedPoolScope:
+      downgradedPools === 1 && downgradedPoolsList.length === 1
+        ? downgradedPoolsList[0].scopeType
+        : undefined,
+    singleNearPoolScope:
+      nearPools === 1 && nearPoolsList.length === 1 ? nearPoolsList[0].scopeType : undefined,
+    pending: data.counts.pendingRequests,
+    recentOnlyBlocks,
+  };
+}
+
+function formatBucketBreakdown(
+  people: number,
+  pools: number,
+  singlePoolScope?: LiveCapPoolEntry['scopeType'],
+): string {
+  if (people > 0 && pools > 0) {
+    return `${pluralize(people, 'person', 'people')}, ${pluralize(pools, 'pool')}`;
+  }
+  if (pools > 0) {
+    if (pools === 1 && singlePoolScope) {
+      if (singlePoolScope === 'org') return '1 organization pool';
+      if (singlePoolScope === 'bu') return '1 business unit pool';
+      return '1 team pool';
+    }
+    return pluralize(pools, 'shared pool');
+  }
+  return pluralize(people, 'person', 'people');
+}
+
+export function buildConstrainedRows(
+  data: LiveCapStatusData,
+  constrainedPools: readonly LiveCapSharedPoolEntry[] = resolveConstrainedPools(data),
+): UnifiedConstrainedRow[] {
   const rows: UnifiedConstrainedRow[] = [];
-  for (const pool of data.pools) {
+  for (const pool of constrainedPools) {
     if (pool.status === 'healthy') continue;
     rows.push({
       kind: 'pool',
@@ -150,11 +457,18 @@ export function buildConstrainedRows(data: LiveCapStatusResponse): UnifiedConstr
     });
   }
   for (const user of data.users) {
-    if (user.effectiveStatus === 'healthy' && !user.lastBlockReason) continue;
-    const util = user.dailyUtilizationPct ?? (user.monthlyUncapped ? 0 : user.monthlyUtilizationPct);
+    const personalStatus = getPersonalStatus(user);
+    const displayStatus = resolvePersonBudgetStatus(user.effectiveStatus, personalStatus);
+    if (displayStatus === 'healthy' && !user.lastBlockReason) continue;
+    const util =
+      (typeof user.personalUtilizationPct === 'number' && Number.isFinite(user.personalUtilizationPct)
+        ? user.personalUtilizationPct
+        : null) ??
+      user.dailyUtilizationPct ??
+      (user.monthlyUncapped ? 0 : user.monthlyUtilizationPct);
     rows.push({
       kind: 'user',
-      status: user.effectiveStatus,
+      status: displayStatus,
       sortUtil: util,
       user,
     });
@@ -162,6 +476,7 @@ export function buildConstrainedRows(data: LiveCapStatusResponse): UnifiedConstr
   rows.sort((a, b) => {
     const sev = STATUS_RANK[b.status] - STATUS_RANK[a.status];
     if (sev !== 0) return sev;
+    if (a.kind !== b.kind) return a.kind === 'pool' ? -1 : 1;
     if (b.sortUtil !== a.sortUtil) return b.sortUtil - a.sortUtil;
     const aName = a.kind === 'user' ? a.user.displayName : a.pool.scopeName;
     const bName = b.kind === 'user' ? b.user.displayName : b.pool.scopeName;
@@ -177,11 +492,21 @@ export function filterConstrainedRows(
   if (tab === 'all') return [...rows];
   if (tab === 'blocked') {
     return rows.filter(
-      (r) => r.status === 'blocked' || (r.kind === 'user' && r.status === 'healthy' && Boolean(r.user.lastBlockReason)),
+      (r) =>
+        r.status === 'blocked' ||
+        (r.kind === 'user' && r.status === 'healthy' && Boolean(r.user.lastBlockReason)),
     );
   }
-  if (tab === 'downgraded') return rows.filter((r) => r.status === 'downgraded');
-  return rows.filter((r) => r.status === 'alert');
+  if (tab === 'downgraded') {
+    return rows.filter(
+      (r) =>
+        r.status === 'downgraded' ||
+        (r.kind === 'user' && getPersonalStatus(r.user) === 'downgraded'),
+    );
+  }
+  return rows.filter(
+    (r) => r.status === 'alert' || (r.kind === 'user' && getPersonalStatus(r.user) === 'alert'),
+  );
 }
 
 function updatedClock(iso: string): string {
@@ -215,7 +540,7 @@ export function ActiveCapsMonitorCard({
   onReviewRequests,
   initialData = null,
 }: ActiveCapsMonitorCardProps) {
-  const [data, setData] = useState<LiveCapStatusResponse | null>(initialData);
+  const [data, setData] = useState<LiveCapStatusData | null>(initialData);
   const [loading, setLoading] = useState(initialData === null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -255,26 +580,37 @@ export function ActiveCapsMonitorCard({
     return () => ctrl.abort();
   }, [initialData, version, manualTick, load]);
 
-  const allRows = useMemo(() => (data ? buildConstrainedRows(data) : []), [data]);
+  const constrainedPools = useMemo(() => (data ? resolveConstrainedPools(data) : []), [data]);
+  const poolPctByKey = useMemo(
+    () => (data ? buildPoolPctMap(data, constrainedPools) : new Map<string, number>()),
+    [data, constrainedPools],
+  );
+  const allRows = useMemo(
+    () => (data ? buildConstrainedRows(data, constrainedPools) : []),
+    [data, constrainedPools],
+  );
 
   const bucketCounts = useMemo(() => {
     if (!data) {
-      return { blocked: 0, downgraded: 0, nearCap: 0, pending: 0, recentOnlyBlocks: 0 };
+      return {
+        blocked: 0,
+        downgraded: 0,
+        nearCap: 0,
+        blockedPeople: 0,
+        downgradedPeople: 0,
+        nearPeople: 0,
+        blockedPools: 0,
+        downgradedPools: 0,
+        nearPools: 0,
+        singleBlockedPoolScope: undefined,
+        singleDowngradedPoolScope: undefined,
+        singleNearPoolScope: undefined,
+        pending: 0,
+        recentOnlyBlocks: 0,
+      };
     }
-    const blockedPools = data.pools.filter((p) => p.status === 'blocked').length;
-    const downgradedPools = data.pools.filter((p) => p.status === 'downgraded').length;
-    const nearPools = data.pools.filter((p) => p.status === 'alert').length;
-    const recentOnlyBlocks = data.users.filter(
-      (u) => u.effectiveStatus === 'healthy' && Boolean(u.lastBlockReason),
-    ).length;
-    return {
-      blocked: data.counts.blockedUsers + blockedPools,
-      downgraded: data.counts.downgradedUsers + downgradedPools,
-      nearCap: data.counts.nearCapUsers + nearPools,
-      pending: data.counts.pendingRequests,
-      recentOnlyBlocks,
-    };
-  }, [data]);
+    return computeCapBucketCounts(data, constrainedPools);
+  }, [data, constrainedPools]);
 
   const defaultTab: ActiveCapsTab = useMemo(() => {
     if (bucketCounts.blocked > 0 || bucketCounts.recentOnlyBlocks > 0) return 'blocked';
@@ -300,7 +636,16 @@ export function ActiveCapsMonitorCard({
         format: (n) => Math.round(n).toLocaleString('en-US'),
         chip:
           blockedTotal > 0
-            ? { text: 'Action needed', shortText: 'Blocked', tone: 'bad', icon: Ban }
+            ? {
+                text: formatBucketBreakdown(
+                  bucketCounts.blockedPeople,
+                  bucketCounts.blockedPools,
+                  bucketCounts.singleBlockedPoolScope,
+                ),
+                shortText: 'Blocked',
+                tone: 'bad',
+                icon: Ban,
+              }
             : bucketCounts.recentOnlyBlocks > 0
               ? {
                   text: `${bucketCounts.recentOnlyBlocks} recent block${bucketCounts.recentOnlyBlocks === 1 ? '' : 's'}`,
@@ -317,7 +662,16 @@ export function ActiveCapsMonitorCard({
         format: (n) => Math.round(n).toLocaleString('en-US'),
         chip:
           bucketCounts.downgraded > 0
-            ? { text: 'Using fallback', shortText: 'Fallback', tone: 'hot', icon: ArrowDownRight }
+            ? {
+                text: formatBucketBreakdown(
+                  bucketCounts.downgradedPeople,
+                  bucketCounts.downgradedPools,
+                  bucketCounts.singleDowngradedPoolScope,
+                ),
+                shortText: 'Fallback',
+                tone: 'hot',
+                icon: ArrowDownRight,
+              }
             : { text: 'Full tier', shortText: 'Full tier', tone: 'plain' },
       },
       {
@@ -328,7 +682,16 @@ export function ActiveCapsMonitorCard({
         format: (n) => Math.round(n).toLocaleString('en-US'),
         chip:
           bucketCounts.nearCap > 0
-            ? { text: 'Watch today', shortText: 'Watch', tone: 'warn', icon: TriangleAlert }
+            ? {
+                text: formatBucketBreakdown(
+                  bucketCounts.nearPeople,
+                  bucketCounts.nearPools,
+                  bucketCounts.singleNearPoolScope,
+                ),
+                shortText: 'Watch',
+                tone: 'warn',
+                icon: TriangleAlert,
+              }
             : { text: 'Healthy headroom', shortText: 'Healthy', tone: 'plain' },
       },
       {
@@ -553,7 +916,7 @@ export function ActiveCapsMonitorCard({
                                   <p className="truncate text-caption text-muted">
                                     {poolScopeNoun(pool.scopeType)}
                                     {pool.parentName ? ` · ${pool.parentName}` : ''} ·{' '}
-                                    {pluralize(pool.affectedUserCount, 'person', 'people')}
+                                    {pluralize(pool.memberCount ?? pool.affectedUserCount, 'person', 'people')}
                                   </p>
                                 </div>
                               </div>
@@ -562,12 +925,22 @@ export function ActiveCapsMonitorCard({
                               <div className="mb-1 flex items-baseline justify-between gap-2 text-caption">
                                 <span
                                   className="font-mono-tabular font-semibold text-ink"
-                                  title={formatUsdSubtitle(pool.monthlySpendUsd, 2) ?? undefined}
+                                  title={
+                                    pool.monthlySpendUsd > 0 || pool.effectiveLimitUsd > 0
+                                      ? formatUsdSubtitle(pool.monthlySpendUsd, 2) ?? undefined
+                                      : undefined
+                                  }
                                 >
-                                  {formatMoney(pool.monthlySpendUsd)}
-                                  {!pool.monthlyUncapped && pool.effectiveLimitUsd > 0
-                                    ? ` / ${formatCapMoney(pool.effectiveLimitUsd)}`
-                                    : ''}
+                                  {pool.monthlySpendUsd === 0 &&
+                                  pool.effectiveLimitUsd === 0 &&
+                                  !pool.monthlyUncapped &&
+                                  pool.utilizationPct > 0
+                                    ? 'Shared pool'
+                                    : `${formatMoney(pool.monthlySpendUsd)}${
+                                        !pool.monthlyUncapped && pool.effectiveLimitUsd > 0
+                                          ? ` / ${formatCapMoney(pool.effectiveLimitUsd)}`
+                                          : ''
+                                      }`}
                                 </span>
                                 <span className="font-mono-tabular text-muted">
                                   {pool.monthlyUncapped ? 'Uncapped' : `${formatPercentWhole(pool.utilizationPct)} · month`}
@@ -636,7 +1009,9 @@ export function ActiveCapsMonitorCard({
                       }
 
                       const { user } = entry;
-                      const reason = describeUserReason(user);
+                      const reason = describeUserReason(user, poolPctByKey);
+                      const sharedOnlyConstraint =
+                        isSharedLimitingScope(user.limitingScope) && getPersonalStatus(user) === 'healthy';
                       const boostMode = canBoostUserRow(user);
                       const editable = canEditUserRow(user);
                       const hasDailyCap = user.dailyLimitUsd !== null && user.dailyLimitUsd !== undefined;
@@ -732,6 +1107,7 @@ export function ActiveCapsMonitorCard({
                                   className={cn(
                                     'ledger-btn-sm',
                                     !user.pendingRequestId &&
+                                      !sharedOnlyConstraint &&
                                       (user.effectiveStatus === 'blocked' || user.effectiveStatus === 'downgraded')
                                       ? 'ledger-btn-primary'
                                       : 'ledger-btn-secondary',

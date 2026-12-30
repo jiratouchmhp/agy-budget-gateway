@@ -7,6 +7,7 @@ import {
   microUsdToUsd,
   isEvalClientSurface,
   resolveEffectiveMemberAllowance,
+  resolvePersonBudgetStatus,
   type BudgetLimitCounts,
   type BudgetLimitRule,
   type BudgetLimitsResponse,
@@ -17,6 +18,7 @@ import {
   type EnforcementScope,
   type FinOpsEvent,
   type LiveCapPoolEntry,
+  type LiveCapStatusCounts,
   type LiveCapStatusResponse,
   type LiveCapUserEntry,
   type ScopeBudgetMetrics,
@@ -49,6 +51,32 @@ import {
 } from './context.js';
 
 const COUNT_KEY = { bu: 'units', team: 'teams', user: 'people' } as const;
+
+interface CapStatusUserRow extends LiveCapUserEntry {
+  limitingScopeName: string | null;
+  limitingScopePct: number | null;
+  personalUtilizationPct: number | null;
+  personalStatus: BudgetStatus;
+}
+
+interface CapStatusSharedPoolRow extends LiveCapPoolEntry {
+  memberCount: number;
+}
+
+interface CapStatusCounts extends LiveCapStatusCounts {
+  personalNearCapCount: number;
+  personalDowngradedCount: number;
+  personalAtCapCount: number;
+  sharedPoolsNearCapCount: number;
+  sharedPoolsDowngradedCount: number;
+  sharedPoolsAtCapCount: number;
+}
+
+interface CapStatusResponse extends Omit<LiveCapStatusResponse, 'counts' | 'users'> {
+  counts: CapStatusCounts;
+  users: CapStatusUserRow[];
+  sharedPools: CapStatusSharedPoolRow[];
+}
 const noCounts = (): BudgetLimitCounts => ({ units: 0, teams: 0, people: 0 });
 
 const ruleOf = (p: BudgetPolicy): BudgetLimitRule => ({
@@ -855,7 +883,10 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
     let blockedUsers = 0;
     let downgradedUsers = 0;
     let nearCapUsers = 0;
-    const users: LiveCapUserEntry[] = [];
+    let personalNearCapCount = 0;
+    let personalDowngradedCount = 0;
+    let personalAtCapCount = 0;
+    const users: CapStatusUserRow[] = [];
 
     for (const u of visibleUsers) {
       const settledDailyMicro = Math.max(
@@ -890,13 +921,55 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
         orgMetrics: orgMetricsById.get(u.orgId),
       });
 
-      if (effectiveStatus === 'blocked') blockedUsers += 1;
-      else if (effectiveStatus === 'downgraded') downgradedUsers += 1;
-      else if (effectiveStatus === 'alert') nearCapUsers += 1;
+      // Blocked and downgraded count by effect (a shared pool really stops/downgrades the person),
+      // while near-cap counts only the person's own limits so a near-cap pool does not inflate people counts.
+      const personalStatus = metrics.status;
+      const displayStatus = resolvePersonBudgetStatus(effectiveStatus, personalStatus);
+
+      if (displayStatus === 'blocked') blockedUsers += 1;
+      else if (displayStatus === 'downgraded') downgradedUsers += 1;
+      else if (displayStatus === 'alert') nearCapUsers += 1;
+
+      if (personalStatus === 'blocked') personalAtCapCount += 1;
+      else if (personalStatus === 'downgraded') personalDowngradedCount += 1;
+      else if (personalStatus === 'alert') personalNearCapCount += 1;
 
       const lastBlock = lastBlockByUser.get(u.userId);
-      if (!query.includeHealthy && effectiveStatus === 'healthy' && !lastBlock) {
+      if (!query.includeHealthy && displayStatus === 'healthy' && !lastBlock) {
         continue;
+      }
+
+      const personalPctCandidates = [
+        metrics.dailyUtilizationPct !== null && Number.isFinite(metrics.dailyUtilizationPct)
+          ? metrics.dailyUtilizationPct
+          : null,
+        !metrics.monthlyUncapped && Number.isFinite(metrics.utilizationPct)
+          ? metrics.utilizationPct
+          : null,
+      ].filter((v): v is number => v !== null);
+      const personalUtilizationPct =
+        personalPctCandidates.length > 0 ? Math.max(...personalPctCandidates) : null;
+
+      const buName = buById.get(u.buId)?.name ?? u.buId;
+      const teamName = teamById.get(u.teamId)?.name ?? u.teamId;
+      const orgName = orgById.get(u.orgId)?.name ?? u.orgId;
+      let limitingScopeName: string | null = null;
+      let limitingScopePct: number | null = null;
+      if (limitingScope === 'user_daily') {
+        limitingScopeName = 'Daily allowance';
+        limitingScopePct = metrics.dailyUtilizationPct;
+      } else if (limitingScope === 'user_monthly') {
+        limitingScopeName = 'Monthly allowance';
+        limitingScopePct = metrics.monthlyUncapped ? null : metrics.utilizationPct;
+      } else if (limitingScope === 'team_monthly') {
+        limitingScopeName = teamName;
+        limitingScopePct = teamMetricsById.get(u.teamId)?.utilizationPct ?? null;
+      } else if (limitingScope === 'bu_monthly') {
+        limitingScopeName = buName;
+        limitingScopePct = buMetricsById.get(u.buId)?.utilizationPct ?? null;
+      } else if (limitingScope === 'org_monthly') {
+        limitingScopeName = orgName;
+        limitingScopePct = orgMetricsById.get(u.orgId)?.utilizationPct ?? null;
       }
 
       let lastBlockCategory: LiveCapUserEntry['lastBlockCategory'] = null;
@@ -936,12 +1009,16 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
         displayName: u.displayName,
         role: u.role,
         buId: u.buId,
-        buName: buById.get(u.buId)?.name ?? u.buId,
+        buName,
         teamId: u.teamId,
-        teamName: teamById.get(u.teamId)?.name ?? u.teamId,
-        status: metrics.status,
+        teamName,
+        status: personalStatus,
         effectiveStatus,
         limitingScope,
+        limitingScopeName,
+        limitingScopePct,
+        personalUtilizationPct,
+        personalStatus,
         dailySpendUsd: microUsdToUsd(settledDailyMicro),
         dailyInflightUsd: microUsdToUsd(dailyInflightMicro),
         dailyLimitUsd: metrics.dailyLimitUsd,
@@ -966,6 +1043,9 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
       const sev =
         STATUS_SEVERITY_RANK[b.effectiveStatus] - STATUS_SEVERITY_RANK[a.effectiveStatus];
       if (sev !== 0) return sev;
+      const personalSev =
+        STATUS_SEVERITY_RANK[b.personalStatus] - STATUS_SEVERITY_RANK[a.personalStatus];
+      if (personalSev !== 0) return personalSev;
       const aDaily = a.dailyUtilizationPct ?? -1;
       const bDaily = b.dailyUtilizationPct ?? -1;
       if (bDaily !== aDaily) return bDaily - aDaily;
@@ -979,18 +1059,36 @@ async function getScopedDeveloperAllowanceDefaultsSummary(
       return a.displayName.localeCompare(b.displayName);
     });
 
-    const response: LiveCapStatusResponse = {
+    const constrainedPoolsList = pools.filter((p) => p.status !== 'healthy');
+    const sharedPoolsNearCapCount = constrainedPoolsList.filter((p) => p.status === 'alert').length;
+    const sharedPoolsDowngradedCount = constrainedPoolsList.filter(
+      (p) => p.status === 'downgraded',
+    ).length;
+    const sharedPoolsAtCapCount = constrainedPoolsList.filter((p) => p.status === 'blocked').length;
+    const sharedPools: CapStatusSharedPoolRow[] = constrainedPoolsList.map((p) => ({
+      ...p,
+      memberCount: p.affectedUserCount,
+    }));
+
+    const response: CapStatusResponse = {
       updatedAt: now.toISOString(),
       counts: {
         blockedUsers,
         downgradedUsers,
         nearCapUsers,
-        constrainedPools: pools.filter((p) => p.status !== 'healthy').length,
+        constrainedPools: constrainedPoolsList.length,
         pendingRequests: visiblePendingRequests.length,
         totalActiveUsers: visibleUsers.length,
+        personalNearCapCount,
+        personalDowngradedCount,
+        personalAtCapCount,
+        sharedPoolsNearCapCount,
+        sharedPoolsDowngradedCount,
+        sharedPoolsAtCapCount,
       },
       users: users.slice(0, query.limit),
       pools,
+      sharedPools,
     };
     return response;
   });

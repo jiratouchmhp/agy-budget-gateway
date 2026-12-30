@@ -32,7 +32,34 @@ const HEALTH_WINDOWS: ReadonlyArray<{ id: HealthWindowId; label: string; title: 
   { id: '30d', label: '30d', title: 'Last 30 days', phrase: 'last 30 days' },
 ];
 
-const AUTO_REFRESH_MS = 30_000;
+export const AUTO_REFRESH_MS = 30_000;
+
+/**
+ * Runs `onTick` every `intervalMs` only while the tab is visible, skips ticks while hidden, and
+ * fires once (resetting the interval) when the tab returns to `visible`.
+ */
+export function subscribeVisibleInterval(intervalMs: number, onTick: () => void): () => void {
+  let timer: number | undefined;
+  const startTimer = () => {
+    window.clearInterval(timer);
+    timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      onTick();
+    }, intervalMs);
+  };
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'visible') {
+      onTick();
+      startTimer();
+    }
+  };
+  startTimer();
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  return () => {
+    window.clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+  };
+}
 
 export function parseHealthWindow(raw: string | undefined): HealthWindowId {
   if (raw === '7d' || raw === '30d') return raw;
@@ -62,10 +89,7 @@ export function SystemHealthPage() {
 
   useEffect(() => {
     if (!autoRefresh) return;
-    const timer = window.setInterval(() => {
-      setAutoTick((n) => n + 1);
-    }, AUTO_REFRESH_MS);
-    return () => window.clearInterval(timer);
+    return subscribeVisibleInterval(AUTO_REFRESH_MS, () => setAutoTick((n) => n + 1));
   }, [autoRefresh]);
 
   const isUnit = role === 'bu_admin';

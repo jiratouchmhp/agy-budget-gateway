@@ -61,7 +61,7 @@ describe('models: cost and speed at each effort level', () => {
   it('draws at most 8 models and says so', () => {
     const rows = Array.from({ length: 21 }, (_, i) => effort(`m${i}`, null, 0.01 * (i + 1), 1000 + i));
     const out = html(createElement(ModelEffortCard, { query: {}, requestKey: null, scopeCaption: 'Acme', initialData: { rows } }));
-    expect(out).toContain('Top 8 of 21 models by spend.');
+    expect(out).toContain('Showing 8 of 21 models: best trade-offs plus highest spend.');
     expect(out).toContain('nothing else is both faster and cheaper');
     clean(out);
   });

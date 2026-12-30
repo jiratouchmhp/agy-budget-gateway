@@ -22,7 +22,11 @@ import {
   type ModelCatalogEntry,
   type User,
 } from '@agy/shared';
-import type { EvalRecheckCaseUpdate, EvalTrialRecheckSummary } from '../db/repository.js';
+import {
+  evalTrialDiffHasFiles,
+  type EvalRecheckCaseUpdate,
+  type EvalTrialRecheckSummary,
+} from '../db/repository.js';
 import type { AppServices } from '../routes/context.js';
 import { failedCheckReader } from './evalChecks.js';
 import { hasUsableSavedDiff } from './evalDiff.js';
@@ -492,56 +496,143 @@ export function redactTrialSecrets(
   };
 }
 
+export type LightweightEvalCase = EvalCase & {
+  workspaceFileCount: number;
+  hasTestCode: boolean;
+  filesOmitted: boolean;
+};
+
+/** Drops bulky starter files and test code while keeping case metadata for run summaries. */
+export function toLightweightEvalCase(evalCase: EvalCase): LightweightEvalCase {
+  const workspaceFileCount = evalCase.workspaceFiles?.length ?? 0;
+  const hasTestCode = Boolean(evalCase.testCode?.trim());
+  return {
+    ...evalCase,
+    workspaceFiles: [],
+    testCode: null,
+    workspaceFileCount,
+    hasTestCode,
+    filesOmitted: workspaceFileCount > 0 || hasTestCode,
+  };
+}
+
+/** Redacts secrets, attaches human-readable failed checks, and stamps payload-loading flags. */
+export function enrichEvalTrial(
+  trial: EvalTrial,
+  rawCase: EvalCase | null | undefined,
+  options: {
+    includePayload?: boolean;
+    includeTurns?: boolean;
+    secrets?: readonly string[];
+    reader?: ReturnType<typeof failedCheckReader>;
+  } = {},
+): EvalTrial {
+  const includePayload = options.includePayload !== false;
+  const includeTurns = options.includeTurns ?? includePayload;
+  const secrets = options.secrets ?? (rawCase ? taskSecretValues(rawCase) : []);
+  const reader = options.reader ?? failedCheckReader(rawCase ?? { grading: null });
+  const redacted = redactTrialSecrets(trial, secrets);
+  const failedChecks = reader(trial.testsFailedNames).map((item) => ({
+    ...item,
+    name: hideAllKeys(item.name, secrets),
+    label: hideAllKeys(item.label, secrets),
+    rule: item.rule === null ? null : hideAllKeys(item.rule, secrets),
+    file: item.file === null ? null : hideAllKeys(item.file, secrets),
+  }));
+  const rawDiff = redacted.finalDiff ?? '';
+  const hasDiff = includePayload
+    ? rawDiff.length > 0
+    : Boolean(trial.hasDiff ?? rawDiff.length > 0);
+  const hasFiles = includePayload
+    ? evalTrialDiffHasFiles(rawDiff)
+    : Boolean(trial.hasFiles ?? evalTrialDiffHasFiles(rawDiff));
+  const { turns, ...withoutTurns } = redacted;
+  const base = includeTurns && turns !== undefined ? { ...withoutTurns, turns } : withoutTurns;
+
+  if (!includePayload) {
+    return {
+      ...base,
+      finalDiff: null,
+      finalOutputText: null,
+      hasDiff,
+      hasFiles,
+      diffOmitted: Boolean(trial.diffOmitted ?? hasDiff),
+      payloadLoaded: false,
+      failedChecks,
+    };
+  }
+  return {
+    ...base,
+    hasDiff,
+    hasFiles,
+    diffOmitted: false,
+    payloadLoaded: true,
+    failedChecks,
+  };
+}
+
 /**
- * Builds a complete `EvalRunDetail` payload (run, suite, cases, trials with
- * optional turn logs, and the per-model leaderboard of older runs).
+ * Builds an `EvalRunDetail` payload (run, suite, cases, trials, and legacy
+ * leaderboard). Defaults to lightweight mode (`includePayloads: false`) so
+ * heavy diffs, raw outputs, turns, and task files are fetched only on demand.
  */
 export async function buildEvalRunDetail(
   services: AppServices,
   runId: string,
-  opts: { includeTurns?: boolean; suite?: EvalSuite | null } = {},
+  opts: {
+    includePayloads?: boolean;
+    includeTurns?: boolean;
+    includeCaseFiles?: boolean;
+    suite?: EvalSuite | null;
+  } = {},
 ): Promise<EvalRunDetail | null> {
   const run = await services.repo.getEvalRun(runId);
   if (!run) return null;
+
+  const includePayloads = opts.includePayloads === true;
+  const includeTurns = opts.includeTurns ?? includePayloads;
+  const includeCaseFiles = opts.includeCaseFiles ?? includePayloads;
 
   const [suite, trials, catalogModels, recheckMeta] = await Promise.all([
     opts.suite !== undefined
       ? Promise.resolve(opts.suite)
       : services.repo.getEvalSuite(run.suiteId, { includeHiddenTests: true }),
-    services.repo.listEvalTrials(runId, { includeTurns: opts.includeTurns ?? true }),
+    services.repo.listEvalTrials(runId, {
+      includePayload: includePayloads,
+      includeTurns,
+    }),
     services.repo.listModels(),
     services.repo.getEvalRecheckMeta(runId),
   ]);
   if (!suite) return null;
 
   const rawCases = suite.cases ?? [];
+  const rawCasesById = new Map(rawCases.map((c) => [c.caseId, c]));
   const readers = new Map(rawCases.map((c) => [c.caseId, failedCheckReader(c)]));
   const secretsByCase = new Map(rawCases.map((c) => [c.caseId, taskSecretValues(c)]));
   const defaultReader = failedCheckReader({ grading: null });
-  const enrichedTrials = trials.map((t) => {
-    const secrets = secretsByCase.get(t.caseId) ?? [];
-    return {
-      ...redactTrialSecrets(t, secrets),
-      failedChecks: (readers.get(t.caseId) ?? defaultReader)(t.testsFailedNames).map((item) => ({
-        ...item,
-        name: hideAllKeys(item.name, secrets),
-        label: hideAllKeys(item.label, secrets),
-        rule: item.rule === null ? null : hideAllKeys(item.rule, secrets),
-        file: item.file === null ? null : hideAllKeys(item.file, secrets),
-      })),
-    };
-  });
+  const enrichedTrials = trials.map((t) =>
+    enrichEvalTrial(t, rawCasesById.get(t.caseId), {
+      includePayload: includePayloads,
+      includeTurns,
+      secrets: secretsByCase.get(t.caseId) ?? [],
+      reader: readers.get(t.caseId) ?? defaultReader,
+    }),
+  );
   const isRechecking =
     Boolean(recheckMeta?.active) ||
     trials.some((t) => t.recheckState === 'waiting' || t.recheckState === 'running');
-  const canRecheck =
-    run.status === 'completed' &&
-    run.harness === 'agy' &&
-    !isRechecking &&
-    planEvalRecheck(rawCases, trials, recheckMeta?.retryTrialIds ?? []).trialIds.length > 0;
+  let canRecheck = false;
+  if (run.status === 'completed' && run.harness === 'agy' && !isRechecking) {
+    const candidates = includePayloads
+      ? trials
+      : await services.repo.listEvalTrialRecheckSummaries(runId);
+    canRecheck =
+      planEvalRecheck(rawCases, candidates, recheckMeta?.retryTrialIds ?? []).trialIds.length > 0;
+  }
 
-  const cases = rawCases.map(redactEvalCase);
-  const casesById = new Map<string, EvalCase>(cases.map((c) => [c.caseId, c]));
+  const redactedCases = rawCases.map(redactEvalCase);
+  const casesById = new Map<string, EvalCase>(redactedCases.map((c) => [c.caseId, c]));
   const modelsMeta = buildModelsMetaMap(catalogModels, [
     ...run.targetModels,
     ...trials.map((t) => t.modelId),
@@ -550,13 +641,22 @@ export async function buildEvalRunDetail(
   const leaderboard =
     run.harness === 'agy' ? [] : computeModelEvalLeaderboard(trials, modelsMeta, casesById);
 
+  const responseCases = includeCaseFiles
+    ? redactedCases
+    : redactedCases.map(toLightweightEvalCase);
+  const { cases: _suiteCases, ...suiteMeta } = suite;
+  const responseSuite: EvalSuite = includeCaseFiles
+    ? { ...suiteMeta, cases: redactedCases, caseCount: redactedCases.length }
+    : { ...suiteMeta, caseCount: redactedCases.length };
+
   return {
     ...run,
     suiteName: run.suiteName ?? suite.name,
-    suite: { ...suite, cases },
-    cases,
+    suite: responseSuite,
+    cases: responseCases,
     trials: enrichedTrials,
     leaderboard,
     canRecheck,
+    isLightweight: !includePayloads || !includeCaseFiles,
   };
 }

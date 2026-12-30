@@ -3,8 +3,6 @@ import type { IdpSourceConfig, PaginatedUsersResponse } from '@agy/shared';
 import { Download, Plus, Upload } from 'lucide-react';
 import {
   buildUsersExportCsvUrl,
-  getAdminKeys,
-  getBrokerDevices,
   getIdpSources,
   getPaginatedUsers,
 } from '../api/client';
@@ -23,7 +21,7 @@ import {
   parsePeopleFilters,
   toPeopleQuery,
 } from '../components/people/peopleFilters';
-import { PeopleTable, type ClientPosture, type PeopleSelection } from '../components/people/PeopleTable';
+import { PeopleTable, type PeopleSelection } from '../components/people/PeopleTable';
 import { PeopleToolbar } from '../components/people/PeopleToolbar';
 import { PersonDrawer, type PersonDrawerState } from '../components/people/PersonDrawer';
 import { RehireUserModal, type RehireTarget } from '../components/people/RehireUserModal';
@@ -87,9 +85,6 @@ export function PeoplePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlyMap<string, DirectoryPerson>>(() => new Map());
-  const [postureByUserId, setPostureByUserId] = useState<ReadonlyMap<string, ClientPosture>>(
-    () => new Map(),
-  );
   const [idpSources, setIdpSources] = useState<IdpSourceConfig[]>([]);
   const clearSelection = useCallback(() => setSelected(new Map()), []);
 
@@ -141,45 +136,6 @@ export function PeoplePage() {
       cancelled = true;
     };
   }, [canViewIdentity, version]);
-
-  useEffect(() => {
-    if (!can.canManageDevicesAndKeys) {
-      setPostureByUserId(new Map());
-      return;
-    }
-    const controller = new AbortController();
-    const deviceReq = getBrokerDevices(
-      { status: 'active', buId: scope.buId, teamId: scope.teamId, page: 1, pageSize: 100 },
-      { signal: controller.signal },
-    ).catch(() => null);
-    const keyReq = getAdminKeys({
-      status: 'active',
-      buId: scope.buId,
-      teamId: scope.teamId,
-      page: 1,
-      pageSize: 100,
-    }).catch(() => null);
-
-    Promise.all([deviceReq, keyReq]).then(([devicesRes, keysRes]) => {
-      if (controller.signal.aborted) return;
-      const next = new Map<string, ClientPosture>();
-      for (const dev of devicesRes?.items ?? []) {
-        if (dev.status === 'active') next.set(dev.userId, 'device');
-      }
-      for (const key of keysRes?.items ?? []) {
-        if (key.status !== 'active' && key.status !== 'expiring_soon') continue;
-        if (key.authPhase === 'mtls_cert') {
-          next.set(key.userId, 'mtls');
-        } else if (key.authPhase === 'citizen_dpop' || key.authPhase === 'phase2_broker') {
-          if (next.get(key.userId) !== 'mtls') next.set(key.userId, 'device');
-        } else if (!next.has(key.userId)) {
-          next.set(key.userId, 'key');
-        }
-      }
-      setPostureByUserId(next);
-    });
-    return () => controller.abort();
-  }, [scope.buId, scope.teamId, version, can.canManageDevicesAndKeys]);
 
   const refresh = useCallback(
     async (withInbox = true) => {
@@ -522,7 +478,6 @@ export function PeoplePage() {
             >
               <PeopleTable
                 people={people}
-                postureByUserId={postureByUserId}
                 teamNameById={teamNameById}
                 selection={selection}
                 hideTeamColumn={isTeamManager}

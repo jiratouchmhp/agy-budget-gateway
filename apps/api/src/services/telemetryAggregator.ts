@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import {
   addDaysToDateKey,
   computeActivityHeatmapAndStreaks,
   computeThroughputRates,
+  getBillingMonthBounds,
   getDefaultModelPricing,
   isCatalogModelPriced,
   resolveModelAlias,
@@ -10,6 +12,7 @@ import {
   type ActivityEngagementSummary,
   type ActivityHeatmapDay,
   type AuthMethodBreakdownRow,
+  type BillingPeriodClosureSnapshot,
   type ConcreteTelemetrySourceId,
   type DailyLedgerRow,
   type DirectAuthMethod,
@@ -18,6 +21,7 @@ import {
   type ModelCatalogEntry,
   type ModelProvider,
   type OpsSettings,
+  type PeriodChargebackCostCenterRow,
   type TelemetrySourceHealth,
   type TelemetrySourceId,
   type TokenVelocityModelSpeed,
@@ -33,11 +37,487 @@ import type {
 } from '../db/repository.js';
 import type { AppServices } from '../routes/context.js';
 import {
+  BoundedTtlLruCache,
+  type BigQueryTelemetryService,
+} from './bigqueryTelemetry.js';
+import {
   getDateKeyInTz,
   getLocalMidnightIsoInTz,
   getMonthKey,
   normalizeTimeZone,
 } from './budgetEngine.js';
+
+/** Default TTL (ms) for shared analytics/FinOps finished-response caches. */
+export const ANALYTICS_RESPONSE_CACHE_TTL_MS = 45_000;
+/** Default max entries for bounded analytics/FinOps finished-response caches. */
+export const ANALYTICS_RESPONSE_CACHE_MAX_ENTRIES = 200;
+/** Default TTL (ms) for shared raw telemetry bucket caches across concurrent endpoints. */
+export const TELEMETRY_BUCKET_CACHE_TTL_MS = 45_000;
+/** Safe user-facing message shown when primary usage telemetry fails to load. */
+export const DEFAULT_DATA_UNAVAILABLE_REASON =
+  'Usage numbers could not be loaded right now. Please try again.';
+
+const TELEMETRY_BUCKET_CACHE_MAX_ENTRIES = 32;
+const TELEMETRY_BUCKET_CACHE_MAX_TOTAL_ROWS = 300_000;
+
+let nextObjectIdentityId = 1;
+const objectIdentityIds = new WeakMap<object, number>();
+function getObjectIdentityId(obj: object | null | undefined): number {
+  if (!obj || typeof obj !== 'object') return 0;
+  let id = objectIdentityIds.get(obj);
+  if (id === undefined) {
+    id = nextObjectIdentityId;
+    nextObjectIdentityId += 1;
+    objectIdentityIds.set(obj, id);
+  }
+  return id;
+}
+
+let globalFinopsCacheEpoch = 0;
+const finopsCacheEpochByBq = new WeakMap<object, number>();
+
+/**
+ * Increments the FinOps/analytics cache epoch so subsequent reads bypass cached responses
+ * after period closes, rebalances, rate-card updates, budget edits, or FX changes.
+ */
+export function bumpFinopsCacheEpoch(
+  target?: Pick<AppServices, 'bqTelemetry'> | BigQueryTelemetryService | null,
+): number {
+  if (!target || typeof target !== 'object') {
+    globalFinopsCacheEpoch += 1;
+    return globalFinopsCacheEpoch;
+  }
+  const key = 'bqTelemetry' in target && target.bqTelemetry ? target.bqTelemetry : target;
+  const next = (finopsCacheEpochByBq.get(key) ?? 0) + 1;
+  finopsCacheEpochByBq.set(key, next);
+  return globalFinopsCacheEpoch + next;
+}
+
+/** Returns the current FinOps/analytics cache epoch for a services instance. */
+export function getFinopsCacheEpoch(
+  services: Pick<AppServices, 'bqTelemetry'> | null | undefined,
+): number {
+  const bq = services?.bqTelemetry;
+  const local = bq && typeof bq === 'object' ? (finopsCacheEpochByBq.get(bq) ?? 0) : 0;
+  return globalFinopsCacheEpoch + local;
+}
+
+/** Normalizes RBAC viewer dimensions for shared analytics/FinOps cache keys. */
+export function buildAnalyticsViewerKey(authUser: User | undefined): {
+  role: string;
+  orgId: string | null;
+  buId: string | null;
+  teamId: string | null;
+  userId: string | null;
+  viewerScope: string;
+} {
+  const viewerScope = !authUser
+    ? 'anonymous'
+    : authUser.role === 'developer'
+      ? `developer:${authUser.userId}`
+      : authUser.role === 'team_manager'
+        ? `team_manager:${authUser.orgId}:${authUser.buId}:${authUser.teamId}`
+        : authUser.role === 'bu_admin'
+          ? `bu_admin:${authUser.orgId}:${authUser.buId}`
+          : `${authUser.role}:${authUser.orgId}`;
+  return {
+    role: authUser?.role ?? 'anonymous',
+    orgId: authUser?.orgId ?? null,
+    buId:
+      authUser?.role === 'bu_admin' || authUser?.role === 'team_manager'
+        ? authUser.buId
+        : null,
+    teamId: authUser?.role === 'team_manager' ? authUser.teamId : null,
+    userId: authUser?.role === 'developer' ? authUser.userId : null,
+    viewerScope,
+  };
+}
+
+export interface ScopedResponseCache<T> {
+  getOrLoad(
+    key: string,
+    loader: () => Promise<T>,
+    options?: { shouldCache?: (value: T) => boolean; ttlMs?: number },
+  ): Promise<T>;
+  clear(): void;
+  readonly size: number;
+}
+
+/**
+ * Bounded TTL LRU response cache with in-flight promise deduplication.
+ * Callers sharing a cache key share one running computation; failed or rejected
+ * results (and values where `shouldCache` returns false) are never stored.
+ */
+export function createScopedResponseCache<T>(
+  maxEntries = ANALYTICS_RESPONSE_CACHE_MAX_ENTRIES,
+  defaultTtlMs = ANALYTICS_RESPONSE_CACHE_TTL_MS,
+): ScopedResponseCache<T> {
+  const store = new BoundedTtlLruCache<{ expiresAtMs: number; value: T }>(maxEntries);
+  const inflight = new Map<string, Promise<T>>();
+
+  return {
+    get size() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+      inflight.clear();
+    },
+    getOrLoad(key, loader, options) {
+      const cached = store.get(key);
+      if (cached && Date.now() < cached.expiresAtMs) {
+        return Promise.resolve(cached.value);
+      }
+      const existing = inflight.get(key);
+      if (existing) {
+        return existing;
+      }
+      const ttlMs = options?.ttlMs ?? defaultTtlMs;
+      const job = loader()
+        .then((value) => {
+          if (ttlMs > 0 && (!options?.shouldCache || options.shouldCache(value))) {
+            store.set(key, {
+              expiresAtMs: Date.now() + ttlMs,
+              value,
+            });
+          }
+          return value;
+        })
+        .finally(() => {
+          inflight.delete(key);
+        });
+      inflight.set(key, job);
+      return job;
+    },
+  };
+}
+
+/**
+ * Resolves whether a reporting query targets a single billing month (and whether
+ * that month is strictly before the current billing month).
+ */
+export function resolveSingleBillingMonthForWindow(params: {
+  range: UsageTimeRange;
+  month?: string;
+  rangeStartDate: string;
+  rangeEndDate: string;
+  currentBillingMonth: string;
+  billingCycleStartDay: number;
+}): { billingMonth: string; isPastMonth: boolean } | null {
+  if (params.month) {
+    return {
+      billingMonth: params.month,
+      isPastMonth: params.month < params.currentBillingMonth,
+    };
+  }
+  if (params.range === 'mtd') {
+    return {
+      billingMonth: params.currentBillingMonth,
+      isPastMonth: false,
+    };
+  }
+  if (params.range === 'last_month') {
+    const [year, monthNum] = params.currentBillingMonth.split('-').map(Number);
+    const prevMonth = new Date(Date.UTC(year, monthNum - 2, 1)).toISOString().slice(0, 7);
+    return {
+      billingMonth: prevMonth,
+      isPastMonth: true,
+    };
+  }
+  if (params.range === 'custom') {
+    const candidate = getMonthKey(
+      new Date(`${params.rangeStartDate}T00:00:00Z`),
+      'UTC',
+      params.billingCycleStartDay,
+    );
+    const { startDate, nextStartDate } = getBillingMonthBounds(
+      candidate,
+      params.billingCycleStartDay,
+    );
+    if (
+      params.rangeStartDate === startDate &&
+      params.rangeEndDate === addDaysToDateKey(nextStartDate, -1)
+    ) {
+      return {
+        billingMonth: candidate,
+        isPastMonth: candidate < params.currentBillingMonth,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Selects rows from a closed billing-period snapshot that are strictly safe for the
+ * requested scope. For `bu` scope, a shared cost center spanning multiple BUs is marked
+ * ineligible so another BU's spend/budget is never disclosed.
+ */
+export function selectClosedSnapshotRowsForScope(
+  snapshot: BillingPeriodClosureSnapshot,
+  scopeType: 'org' | 'bu' | 'team' | 'user',
+  scopeId: string,
+): { eligible: boolean; rows: PeriodChargebackCostCenterRow[] } {
+  if (scopeType === 'org') {
+    return { eligible: true, rows: snapshot.costCenters };
+  }
+  if (scopeType === 'bu') {
+    const matching = snapshot.costCenters.filter((row) => row.buIds.includes(scopeId));
+    if (matching.some((row) => row.buIds.length !== 1)) {
+      return { eligible: false, rows: [] };
+    }
+    return { eligible: true, rows: matching };
+  }
+  return { eligible: false, rows: [] };
+}
+
+interface CachedBucketEntry {
+  scopeKey: string;
+  sinceMs: number;
+  untilMs: number | null;
+  sinceDay: string;
+  untilDay: string | null;
+  exactDayAligned: boolean;
+  expiresAtMs: number;
+  rowCount: number;
+  value: UsageAnalyticsBucketRow[];
+}
+
+interface InflightBucketEntry {
+  scopeKey: string;
+  sinceMs: number;
+  untilMs: number | null;
+  exactDayAligned: boolean;
+  promise: Promise<UsageAnalyticsBucketRow[]>;
+}
+
+type DirectVertexResult = Awaited<
+  ReturnType<BigQueryTelemetryService['getDirectVertexPaygBuckets']>
+>;
+
+interface TelemetryCacheBucket {
+  customStore: Map<string, CachedBucketEntry>;
+  customTotalRows: number;
+  customInflight: Map<string, InflightBucketEntry>;
+  directStore: Map<string, { expiresAtMs: number; rowCount: number; value: DirectVertexResult }>;
+  directTotalRows: number;
+  directInflight: Map<string, Promise<DirectVertexResult>>;
+}
+
+const telemetryCacheByBq = new WeakMap<object, TelemetryCacheBucket>();
+const fallbackTelemetryCache: TelemetryCacheBucket = createEmptyTelemetryCacheBucket();
+
+function createEmptyTelemetryCacheBucket(): TelemetryCacheBucket {
+  return {
+    customStore: new Map(),
+    customTotalRows: 0,
+    customInflight: new Map(),
+    directStore: new Map(),
+    directTotalRows: 0,
+    directInflight: new Map(),
+  };
+}
+
+function getTelemetryCacheBucket(
+  services: Pick<AppServices, 'bqTelemetry'>,
+): TelemetryCacheBucket {
+  const bq = services.bqTelemetry;
+  if (!bq || typeof bq !== 'object') return fallbackTelemetryCache;
+  let bucket = telemetryCacheByBq.get(bq);
+  if (!bucket) {
+    bucket = createEmptyTelemetryCacheBucket();
+    telemetryCacheByBq.set(bq, bucket);
+  }
+  return bucket;
+}
+
+function evictRowBudgeted<V extends { expiresAtMs: number; rowCount: number }>(
+  store: Map<string, V>,
+  currentTotalRows: number,
+  incomingRows: number,
+  nowMs: number,
+): number {
+  let total = currentTotalRows;
+  for (const [k, entry] of store) {
+    if (entry.expiresAtMs <= nowMs) {
+      store.delete(k);
+      total -= entry.rowCount;
+    }
+  }
+  while (
+    store.size > 0 &&
+    (store.size >= TELEMETRY_BUCKET_CACHE_MAX_ENTRIES ||
+      total + incomingRows > TELEMETRY_BUCKET_CACHE_MAX_TOTAL_ROWS)
+  ) {
+    const oldest = store.entries().next().value;
+    if (!oldest) break;
+    store.delete(oldest[0]);
+    total -= oldest[1].rowCount;
+  }
+  return Math.max(0, total);
+}
+
+function sliceBucketsByDayRange(
+  rows: readonly UsageAnalyticsBucketRow[],
+  sinceDay: string,
+  untilDay: string | null,
+): UsageAnalyticsBucketRow[] {
+  return rows.filter(
+    (b) => b.usageDate >= sinceDay && (untilDay === null || b.usageDate < untilDay),
+  );
+}
+
+function windowCovers(
+  outerSinceMs: number,
+  outerUntilMs: number | null,
+  innerSinceMs: number,
+  innerUntilMs: number | null,
+): boolean {
+  if (outerSinceMs > innerSinceMs) return false;
+  if (outerUntilMs === null) return true;
+  return innerUntilMs !== null && outerUntilMs >= innerUntilMs;
+}
+
+/**
+ * Shared 45-second + in-flight deduplicated reader for raw `getUsageAnalyticsBuckets` rows.
+ * Reuses exact or strictly covering day-aligned windows within the same normalized scope,
+ * bounds retained memory by both entry count and total rows, and never caches failures.
+ */
+export function getCachedUsageAnalyticsBuckets(
+  services: Pick<AppServices, 'bqTelemetry' | 'repo'>,
+  filter: UsageAnalyticsFilter,
+  timeZone?: string,
+): Promise<UsageAnalyticsBucketRow[]> {
+  const useBigQueryFinOps = Boolean(services.bqTelemetry.isFinOpsEnabled);
+  const tz = normalizeTimeZone(timeZone);
+  const sinceMs = Date.parse(filter.sinceIso);
+  const untilIso = filter.untilIso ?? null;
+  const untilMs = untilIso !== null ? Date.parse(untilIso) : null;
+  const validBounds =
+    Number.isFinite(sinceMs) && (untilMs === null || Number.isFinite(untilMs));
+
+  const runQuery = () =>
+    useBigQueryFinOps
+      ? services.bqTelemetry.getUsageAnalyticsBuckets(filter, tz)
+      : services.repo.getUsageAnalyticsBuckets(filter, tz);
+
+  if (!validBounds) {
+    return runQuery();
+  }
+
+  const sinceDay = getDateKeyInTz(new Date(sinceMs), tz);
+  const untilDay = untilMs !== null ? getDateKeyInTz(new Date(untilMs), tz) : null;
+  const exactDayAligned =
+    getLocalMidnightIsoInTz(sinceDay, tz) === new Date(sinceMs).toISOString() &&
+    (untilMs === null ||
+      (untilDay !== null &&
+        getLocalMidnightIsoInTz(untilDay, tz) === new Date(untilMs).toISOString()));
+
+  const scopeKey = JSON.stringify({
+    backend: useBigQueryFinOps ? 'bigquery' : 'sql',
+    repoId: useBigQueryFinOps ? 0 : getObjectIdentityId(services.repo),
+    bqEpoch: useBigQueryFinOps ? (services.bqTelemetry.cacheEpoch ?? 0) : 0,
+    finopsEpoch: getFinopsCacheEpoch(services),
+    orgId: filter.orgId ?? null,
+    buId: filter.buId ?? null,
+    teamId: filter.teamId ?? null,
+    userId: filter.userId ?? null,
+    modelId: filter.modelId ?? null,
+    clientSurface: filter.clientSurface ?? null,
+    tz,
+  });
+  const exactKey = `${scopeKey}|${sinceMs}|${untilMs ?? 'open'}`;
+  const bucket = getTelemetryCacheBucket(services);
+  const nowMs = Date.now();
+
+  const exactCached = bucket.customStore.get(exactKey);
+  if (exactCached && nowMs < exactCached.expiresAtMs) {
+    bucket.customStore.delete(exactKey);
+    bucket.customStore.set(exactKey, exactCached);
+    return Promise.resolve(exactCached.value);
+  }
+  if (exactCached) {
+    bucket.customStore.delete(exactKey);
+    bucket.customTotalRows = Math.max(0, bucket.customTotalRows - exactCached.rowCount);
+  }
+
+  const exactInflight = bucket.customInflight.get(exactKey);
+  if (exactInflight) {
+    return exactInflight.promise;
+  }
+
+  if (exactDayAligned) {
+    for (const [k, entry] of bucket.customStore) {
+      if (nowMs >= entry.expiresAtMs) {
+        bucket.customStore.delete(k);
+        bucket.customTotalRows = Math.max(0, bucket.customTotalRows - entry.rowCount);
+        continue;
+      }
+      if (
+        entry.scopeKey === scopeKey &&
+        entry.exactDayAligned &&
+        windowCovers(entry.sinceMs, entry.untilMs, sinceMs, untilMs)
+      ) {
+        bucket.customStore.delete(k);
+        bucket.customStore.set(k, entry);
+        return Promise.resolve(sliceBucketsByDayRange(entry.value, sinceDay, untilDay));
+      }
+    }
+    for (const entry of bucket.customInflight.values()) {
+      if (
+        entry.scopeKey === scopeKey &&
+        entry.exactDayAligned &&
+        windowCovers(entry.sinceMs, entry.untilMs, sinceMs, untilMs)
+      ) {
+        return entry.promise.then((rows) => sliceBucketsByDayRange(rows, sinceDay, untilDay));
+      }
+    }
+  }
+
+  const promise = runQuery()
+    .then((rows) => {
+      // Keep SQL-only mode immediately consistent across sequential writes (e.g. GET /api/v1/home
+      // right after insertFinOpsEvent) while still deduplicating concurrent in-flight callers.
+      if (useBigQueryFinOps && rows.length <= TELEMETRY_BUCKET_CACHE_MAX_TOTAL_ROWS) {
+        const doneMs = Date.now();
+        const existing = bucket.customStore.get(exactKey);
+        if (existing) {
+          bucket.customStore.delete(exactKey);
+          bucket.customTotalRows = Math.max(0, bucket.customTotalRows - existing.rowCount);
+        }
+        bucket.customTotalRows = evictRowBudgeted(
+          bucket.customStore,
+          bucket.customTotalRows,
+          rows.length,
+          doneMs,
+        );
+        bucket.customStore.set(exactKey, {
+          scopeKey,
+          sinceMs,
+          untilMs,
+          sinceDay,
+          untilDay,
+          exactDayAligned,
+          expiresAtMs: doneMs + TELEMETRY_BUCKET_CACHE_TTL_MS,
+          rowCount: rows.length,
+          value: rows,
+        });
+        bucket.customTotalRows += rows.length;
+      }
+      return rows;
+    })
+    .finally(() => {
+      bucket.customInflight.delete(exactKey);
+    });
+
+  bucket.customInflight.set(exactKey, {
+    scopeKey,
+    sinceMs,
+    untilMs,
+    exactDayAligned,
+    promise,
+  });
+  return promise;
+}
 
 /**
  * The selected period as local days and exact times, and the equally long period before it.
@@ -151,6 +631,12 @@ export interface UnifiedTelemetryResult {
   dailyLedger: DailyLedgerRow[];
   /** Attribution across Gateway Virtual Key vs Direct Cloud Identity vs Direct BYOID WIF */
   authMethodBreakdown: AuthMethodBreakdownRow[];
+  /** True when a required telemetry source failed to load. */
+  degraded: boolean;
+  /** True when primary usage numbers could not be loaded and zeros would be misleading. */
+  dataUnavailable: boolean;
+  /** Short safe user-facing reason when data could not be loaded, or null when healthy. */
+  dataUnavailableReason: string | null;
 }
 
 function inferProvider(
@@ -316,19 +802,124 @@ export async function fetchUnifiedTelemetry(
   // Execute all 3 real data sources in parallel with strict fault isolation
   let customError: string | null = null;
   let directError: string | null = null;
+  const hourlyDates = {
+    from: getDateKeyInTz(new Date(hourlySinceIso), timeZone),
+    to: hourlyUntilIso
+      ? getDateKeyInTz(new Date(Date.parse(hourlyUntilIso) - 1), timeZone)
+      : todayKey,
+  };
+
+  const loadDirectVertexBuckets = (): Promise<DirectVertexResult> => {
+    const runDirect = () =>
+      services.bqTelemetry.getDirectVertexPaygBuckets({
+        sinceIso: effectiveSinceIso,
+        untilIso: effectiveUntilIso,
+        includeHourly,
+        hourlyDates,
+        timeZone,
+        vertexDirectTable,
+        vertexAuditTable,
+        users,
+        primaryOrgId,
+        catalogById,
+        filter,
+        includeServedModel,
+      });
+    // Skip caching when no direct table is configured (fast no-op, and avoids interfering with ad-hoc spies)
+    if (!vertexDirectTable && !vertexAuditTable) {
+      return runDirect();
+    }
+    const usersDigest = crypto
+      .createHash('sha256')
+      .update(
+        users
+          .map((u) => `${u.userId}:${u.email}:${u.idpSubject ?? ''}:${u.status}:${u.orgId}:${u.buId}:${u.teamId}`)
+          .join('|'),
+      )
+      .digest('hex')
+      .slice(0, 16);
+    const catalogDigest = crypto
+      .createHash('sha256')
+      .update(
+        catalog
+          .map(
+            (m) =>
+              `${m.modelId}:${m.inputUsdPer1m}:${m.outputUsdPer1m}:${m.cachedInputUsdPer1m}:${m.thinkingOutputUsdPer1m}:${m.longContextThreshold}:${m.longContextMultiplier}:${m.updatedAt ?? ''}`,
+          )
+          .join('|'),
+      )
+      .digest('hex')
+      .slice(0, 16);
+    const directKey = JSON.stringify({
+      bqEpoch: services.bqTelemetry.cacheEpoch ?? 0,
+      finopsEpoch: getFinopsCacheEpoch(services),
+      sinceIso: effectiveSinceIso,
+      untilIso: effectiveUntilIso ?? null,
+      includeHourly,
+      hourlyFrom: includeHourly ? hourlyDates.from : null,
+      hourlyTo: includeHourly ? hourlyDates.to : null,
+      tz: timeZone,
+      vertexDirectTable,
+      vertexAuditTable,
+      primaryOrgId,
+      orgId: filter.orgId ?? null,
+      buId: filter.buId ?? null,
+      teamId: filter.teamId ?? null,
+      userId: filter.userId ?? null,
+      modelId: filter.modelId ?? null,
+      clientSurface: filter.clientSurface ?? null,
+      providerFilter: providerFilter ?? 'all',
+      usersDigest,
+      catalogDigest,
+    });
+    const cacheBucket = getTelemetryCacheBucket(services);
+    const nowMs = Date.now();
+    const cached = cacheBucket.directStore.get(directKey);
+    if (cached && nowMs < cached.expiresAtMs) {
+      cacheBucket.directStore.delete(directKey);
+      cacheBucket.directStore.set(directKey, cached);
+      return Promise.resolve(cached.value);
+    }
+    if (cached) {
+      cacheBucket.directStore.delete(directKey);
+      cacheBucket.directTotalRows = Math.max(0, cacheBucket.directTotalRows - cached.rowCount);
+    }
+    const inflight = cacheBucket.directInflight.get(directKey);
+    if (inflight) return inflight;
+    const job = runDirect()
+      .then((res) => {
+        const rowCount = res.buckets.length;
+        if (rowCount <= TELEMETRY_BUCKET_CACHE_MAX_TOTAL_ROWS) {
+          const doneMs = Date.now();
+          cacheBucket.directTotalRows = evictRowBudgeted(
+            cacheBucket.directStore,
+            cacheBucket.directTotalRows,
+            rowCount,
+            doneMs,
+          );
+          cacheBucket.directStore.set(directKey, {
+            expiresAtMs: doneMs + TELEMETRY_BUCKET_CACHE_TTL_MS,
+            rowCount,
+            value: res,
+          });
+          cacheBucket.directTotalRows += rowCount;
+        }
+        return res;
+      })
+      .finally(() => {
+        cacheBucket.directInflight.delete(directKey);
+      });
+    cacheBucket.directInflight.set(directKey, job);
+    return job;
+  };
 
   const [customBucketsRaw, customHeatmapRows, customHourly, litellmRes, directRes] = await Promise.all([
     skipCustomBuckets
       ? Promise.resolve([] as UsageAnalyticsBucketRow[])
-      : (useBigQueryFinOps
-          ? services.bqTelemetry.getUsageAnalyticsBuckets(
-              { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
-              timeZone,
-            )
-          : services.repo.getUsageAnalyticsBuckets(
-              { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
-              timeZone,
-            )
+      : getCachedUsageAnalyticsBuckets(
+          services,
+          { ...filter, sinceIso: effectiveSinceIso, untilIso: effectiveUntilIso },
+          timeZone,
         ).catch((err) => {
           customError = err instanceof Error ? err.message : 'Custom gateway logs query failed';
           return [] as UsageAnalyticsBucketRow[];
@@ -375,38 +966,18 @@ export async function fetchUnifiedTelemetry(
           lastDate: null as string | null,
           error: null as string | null,
         }),
-    services.bqTelemetry
-      .getDirectVertexPaygBuckets({
-        sinceIso: effectiveSinceIso,
-        untilIso: effectiveUntilIso,
-        includeHourly,
-        hourlyDates: {
-          from: getDateKeyInTz(new Date(hourlySinceIso), timeZone),
-          to: hourlyUntilIso
-            ? getDateKeyInTz(new Date(Date.parse(hourlyUntilIso) - 1), timeZone)
-            : todayKey,
-        },
-        timeZone,
-        vertexDirectTable,
-        vertexAuditTable,
-        users,
-        primaryOrgId,
-        catalogById,
-        filter,
-        includeServedModel,
-      })
-      .catch((err) => {
-        directError =
-          err instanceof Error ? err.message : 'Direct Vertex AI PAYG BigQuery query failed';
-        return {
-          configured: Boolean(vertexDirectTable || vertexAuditTable),
-          mode: 'none' as const,
-          targetTable: vertexDirectTable || vertexAuditTable || null,
-          buckets: [] as UsageAnalyticsBucketRow[],
-          hourly: emptyHourlySeries(),
-          lastEventAt: null as string | null,
-        };
-      }),
+    loadDirectVertexBuckets().catch((err) => {
+      directError =
+        err instanceof Error ? err.message : 'Direct Vertex AI PAYG BigQuery query failed';
+      return {
+        configured: Boolean(vertexDirectTable || vertexAuditTable),
+        mode: 'none' as const,
+        targetTable: vertexDirectTable || vertexAuditTable || null,
+        buckets: [] as UsageAnalyticsBucketRow[],
+        hourly: emptyHourlySeries(),
+        lastEventAt: null as string | null,
+      };
+    }),
   ]);
 
   const customBuckets = applyPostFilters(
@@ -881,6 +1452,20 @@ export async function fetchUnifiedTelemetry(
     };
   });
 
+  const customFailed = !skipCustomBuckets && customError !== null;
+  const directFailed = directError !== null;
+  const litellmFailed = Boolean(litellmRes.error);
+  const dataUnavailable =
+    source === 'custom_logs'
+      ? customFailed
+      : source === 'litellm'
+        ? litellmFailed
+        : source === 'antigravity_direct'
+          ? directFailed
+          : customFailed || directFailed;
+  const degraded = dataUnavailable;
+  const dataUnavailableReason = dataUnavailable ? DEFAULT_DATA_UNAVAILABLE_REASON : null;
+
   return {
     billingModel: 'vertex_payg',
     activeSource: source,
@@ -894,5 +1479,8 @@ export async function fetchUnifiedTelemetry(
     engagement,
     dailyLedger,
     authMethodBreakdown,
+    degraded,
+    dataUnavailable,
+    dataUnavailableReason,
   };
 }

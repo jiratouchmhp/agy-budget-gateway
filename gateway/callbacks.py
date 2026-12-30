@@ -338,9 +338,23 @@ _ATTRIBUTION_REPO_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._/-]+\Z")
 _ATTRIBUTION_TAG_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._:-]+\Z")
 _CLIENT_VERSION_CHARSET_RE = re.compile(r"^[a-zA-Z0-9._+-]+\Z")
 _PROGRAMMING_LANGUAGE_CHARSET_RE = re.compile(r"^[a-z0-9._+-]+\Z")
+_AUDIT_ACTOR_EMAIL_RE = re.compile(
+    r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\Z"
+)
+_INTERNAL_AUDIT_HEADERS = frozenset({
+    "x-agy-relay-secret",
+    "x-agy-audit-is-test",
+    "x-agy-audit-is-eval",
+    "x-agy-audit-test-actor",
+})
 
 BQ_EFFORT_RECHECK_SEC = 600.0
 _NO_EFFORT_COLUMN_RE = re.compile(r"no such field\W+effort\b", re.IGNORECASE)
+_SOC_AUDIT_MARKER_FIELDS = frozenset({"is_test", "is_eval", "test_actor_email"})
+_NO_SOC_MARKER_COLUMN_RE = re.compile(
+    r"no such field\W+(?:is_test|is_eval|test_actor_email)\b",
+    re.IGNORECASE,
+)
 
 EVAL_AUTH_PHASE = "eval_runner"
 EVAL_CLIENT_SURFACE = "ops-eval-runner"
@@ -2334,6 +2348,168 @@ def _is_eval_key(user_api_key_dict: Any) -> bool:
     return HierarchicalBudgetCallback._extract_auth_phase(user_api_key_dict) == EVAL_AUTH_PHASE
 
 
+def _is_truthy_bool_flag(raw: Any) -> bool:
+    """Parse an explicit boolean marker (`True`, `1`, `'true'`, `'1'`)."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw == 1
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1")
+    return False
+
+
+def _is_eval_audit_caller(user_api_key_dict: Any) -> bool:
+    """Return True only when verified auth metadata marks the caller as an evaluation key."""
+    if _is_eval_key(user_api_key_dict):
+        return True
+    if user_api_key_dict is None:
+        return False
+    is_mapping = isinstance(user_api_key_dict, Mapping)
+    top_flag = (
+        user_api_key_dict.get("is_eval_runner")
+        if is_mapping
+        else getattr(user_api_key_dict, "is_eval_runner", None)
+    )
+    if _is_truthy_bool_flag(top_flag):
+        return True
+    meta = (
+        user_api_key_dict.get("metadata")
+        if is_mapping
+        else getattr(user_api_key_dict, "metadata", None)
+    )
+    if isinstance(meta, Mapping):
+        return _is_truthy_bool_flag(meta.get("is_eval_runner")) or _is_truthy_bool_flag(
+            meta.get("is_eval")
+        )
+    return False
+
+
+def _collect_incoming_audit_headers(data: Any) -> Dict[str, str]:
+    """Read incoming HTTP headers for internal audit markers, ignoring `extra_headers`.
+
+    When `proxy_server_request.headers` is populated, use only those headers so request-body
+    metadata cannot override or inject fields alongside a trusted caller's headers.
+    """
+    if not isinstance(data, dict):
+        return {}
+    proxy_req = data.get("proxy_server_request")
+    if isinstance(proxy_req, dict):
+        proxy_headers = proxy_req.get("headers")
+        if isinstance(proxy_headers, Mapping) and proxy_headers:
+            return {
+                str(k).lower(): str(v)
+                for k, v in proxy_headers.items()
+                if v is not None
+            }
+    headers: Dict[str, str] = {}
+    lp = data.get("litellm_params")
+    sources: List[Any] = []
+    if isinstance(lp, dict):
+        for md_key in ("litellm_metadata", "metadata"):
+            md = lp.get(md_key)
+            if isinstance(md, dict):
+                sources.append(md.get("headers"))
+    for md_key in ("litellm_metadata", "metadata"):
+        md = data.get(md_key)
+        if isinstance(md, dict):
+            sources.append(md.get("headers"))
+    for src in sources:
+        if isinstance(src, Mapping):
+            for k, v in src.items():
+                if v is not None:
+                    headers[str(k).lower()] = str(v)
+    return headers
+
+
+def _strip_internal_audit_extra_headers(data: Any) -> None:
+    """Prevent internal relay secret and audit-marker headers from leaking upstream."""
+    if not isinstance(data, dict):
+        return
+    containers: List[Dict[str, Any]] = [data]
+    lp = data.get("litellm_params")
+    if isinstance(lp, dict):
+        containers.append(lp)
+    for container in containers:
+        extra = container.get("extra_headers")
+        if not isinstance(extra, dict):
+            continue
+        for key in list(extra.keys()):
+            if str(key).strip().lower() in _INTERNAL_AUDIT_HEADERS:
+                extra.pop(key, None)
+
+
+def _sanitize_audit_actor_email(raw: Any) -> Optional[str]:
+    """Validate and normalize an admin actor email from `X-AGY-Audit-Test-Actor`."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or len(val) > 254:
+        return None
+    if any(ch in val for ch in ("\r", "\n", "\0", "\t", " ")):
+        return None
+    if not _AUDIT_ACTOR_EMAIL_RE.match(val):
+        return None
+    return val.lower()
+
+
+def _is_trusted_control_plane_request(
+    headers: Mapping[str, str],
+    user_api_key_dict: Any = None,
+) -> bool:
+    """Return True only when authenticated with the master key or `X-AGY-Relay-Secret`."""
+    if _is_master_key(user_api_key_dict):
+        return True
+    expected = HierarchicalBudgetCallback._resolve_local_relay_secret()
+    if not expected or re.match(r"(?i)^placeholder[-_]", expected):
+        return False
+    presented = str(headers.get("x-agy-relay-secret") or "").strip()
+    if not presented:
+        return False
+    return secrets.compare_digest(
+        presented.encode("utf-8"),
+        expected.encode("utf-8"),
+    )
+
+
+def _resolve_soc_audit_markers(
+    data: Any,
+    user_api_key_dict: Any = None,
+) -> Tuple[bool, bool, Optional[str]]:
+    """Return `(is_test, is_eval, test_actor_email)` from verified auth and Control Plane secret."""
+    is_eval = _is_eval_audit_caller(user_api_key_dict)
+    headers = _collect_incoming_audit_headers(data)
+    if _is_truthy_bool_flag(
+        headers.get("x-agy-audit-is-test")
+    ) and _is_trusted_control_plane_request(headers, user_api_key_dict):
+        return True, is_eval, _sanitize_audit_actor_email(
+            headers.get("x-agy-audit-test-actor")
+        )
+    return False, is_eval, None
+
+
+def _exclusive_output_tokens(
+    output_tokens: int,
+    thinking_tokens: int,
+    usage_format: str,
+) -> int:
+    """Return non-thinking output tokens for telemetry storage.
+
+    OpenAI-shaped usage (including LiteLLM's Gemini translation) folds reasoning tokens
+    into `completion_tokens`/`output_tokens`, matching `_compute_cost_micro_usd`.
+    GenAI, Anthropic, and character-estimated counts already keep them separate.
+    """
+    safe_out = max(0, int(output_tokens or 0))
+    safe_think = max(0, int(thinking_tokens or 0))
+    if str(usage_format or "genai").strip().lower() == "openai":
+        return max(safe_out - safe_think, 0)
+    return safe_out
+
+
 def _is_master_key(user_api_key_dict: Any) -> bool:
     raw = (
         user_api_key_dict.get("api_key")
@@ -3409,6 +3585,7 @@ class AntigravityCompatCallback(CustomLogger):
                 extra_headers[hdr_canonical] = incoming_headers[hdr_lower]
         if extra_headers:
             data["extra_headers"] = extra_headers
+        _strip_internal_audit_extra_headers(data)
 
         # 2. Join multi-part systemInstruction text while preserving non-text parts
         sys_inst = data.get("systemInstruction") or data.get("system_instruction")
@@ -4613,7 +4790,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         usage_format=usage_fmt,
                         cache_creation_tokens=cache_create_t,
                     )
-                    actual_tokens = (in_t, cache_t, out_t, think_t)
+                    actual_tokens = (
+                        in_t,
+                        cache_t,
+                        _exclusive_output_tokens(out_t, think_t, usage_fmt),
+                        think_t,
+                    )
                     actual_total_tokens_for_tpm = (
                         in_t + out_t + think_t + (cache_t if usage_fmt == "anthropic" else 0) + cache_create_t
                     )
@@ -4881,7 +5063,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         usage_format=usage_fmt,
                         cache_creation_tokens=cache_create_t,
                     )
-                    actual_tokens = (in_t, cache_t, out_t, think_t)
+                    actual_tokens = (
+                        in_t,
+                        cache_t,
+                        _exclusive_output_tokens(out_t, think_t, usage_fmt),
+                        think_t,
+                    )
                     actual_total_tokens_for_tpm = (
                         in_t + out_t + think_t + (cache_t if usage_fmt == "anthropic" else 0) + cache_create_t
                     )
@@ -4927,7 +5114,12 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         usage_format=usage_info["usage_format"],
                         cache_creation_tokens=cache_create_t,
                     )
-                    actual_tokens = (in_t, cache_t, out_t, think_t)
+                    actual_tokens = (
+                        in_t,
+                        cache_t,
+                        _exclusive_output_tokens(out_t, think_t, usage_info["usage_format"]),
+                        think_t,
+                    )
 
         error_code = f"MODEL_ARMOR_{stage.upper()}_BLOCKED"
         filter_label = ",".join(matched_filters) if matched_filters else "policy"
@@ -5070,6 +5262,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 label="BigQuery gateway_wire tool telemetry insert on Model Armor response BLOCK",
                 client=budget_cb._bq_client or "local_relay",
             )
+        if isinstance(ctx, _RequestState) and "audit_is_test" in ctx:
+            audit_is_test = bool(ctx.get("audit_is_test"))
+            audit_is_eval = bool(ctx.get("audit_is_eval"))
+            audit_test_actor_email = ctx.get("audit_test_actor_email")
+        else:
+            audit_is_test, audit_is_eval, audit_test_actor_email = _resolve_soc_audit_markers(
+                data, user_api_key_dict
+            )
+
         if getattr(budget_cb, "_bq_client", None) is not None:
             budget_cb._enqueue_telemetry(
                 lambda: budget_cb._emit_soc_audit_row(
@@ -5082,6 +5283,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     redacted_response=redacted_response,
                     client_ip_hash=client_ip_hash,
                     detected_findings=list(matched_filters),
+                    is_test=audit_is_test,
+                    is_eval=audit_is_eval,
+                    test_actor_email=audit_test_actor_email,
                 ),
                 label="BigQuery SOC audit insert on Model Armor BLOCK",
                 client=budget_cb._bq_client,
@@ -7231,6 +7435,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._bq_effort_missing_until = 0.0
         self._bq_effort_missing_logged = False
         self._bq_soc_table = os.getenv("BQ_SOC_AUDIT_TABLE", "")
+        self._bq_soc_markers_missing_until = 0.0
+        self._bq_soc_markers_missing_logged = False
         self._bq_tool_usage_table = (
             _otel_ingest.resolve_bq_tool_usage_table()
             if _otel_ingest is not None
@@ -7553,7 +7759,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         if explicit and not re.match(r"(?i)^placeholder[-_]", explicit):
             return explicit
         master_key = (os.getenv("LITELLM_MASTER_KEY") or "").strip()
-        if not master_key:
+        if not master_key or re.match(r"(?i)^placeholder[-_]", master_key):
             return ""
         import hmac as _hmac
 
@@ -10421,6 +10627,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         client_ip_hash = _extract_client_ip_hash(data)
         auth_method = _extract_auth_method(user_api_key_dict)
         is_eval_key = _is_eval_key(user_api_key_dict)
+        audit_is_test, audit_is_eval, audit_test_actor_email = _resolve_soc_audit_markers(
+            data, user_api_key_dict
+        )
+        _strip_internal_audit_extra_headers(data)
         effort = _resolve_request_effort(data)
         ma_prompt_ms = self._extract_model_armor_ms(data)
         budget_t0 = time.monotonic()
@@ -12022,6 +12232,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             "served_model": served_model,
             "effort": effort,
             "skip_user_scopes": is_eval_key,
+            "audit_is_test": audit_is_test,
+            "audit_is_eval": audit_is_eval,
+            "audit_test_actor_email": audit_test_actor_email,
             "fallback_models": fallback_models,
             "egress_boundary": egress_boundary,
             "wire_protocol": wire_protocol,
@@ -12446,7 +12659,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 usage_format=usage_fmt,
                                 cache_creation_tokens=cache_create_t,
                             )
-                            partial_tokens = (in_t, cache_t, out_t, think_t)
+                            partial_tokens = (
+                                in_t,
+                                cache_t,
+                                _exclusive_output_tokens(out_t, think_t, usage_fmt),
+                                think_t,
+                            )
                             partial_total_tokens_for_tpm = (
                                 in_t
                                 + out_t
@@ -13110,11 +13328,15 @@ class HierarchicalBudgetCallback(CustomLogger):
         redacted_response: str,
         client_ip_hash: Optional[str] = None,
         detected_findings: Optional[List[str]] = None,
+        is_test: bool = False,
+        is_eval: bool = False,
+        test_actor_email: Optional[str] = None,
     ) -> None:
         """Persist ONLY Model Armor SDP-sanitized payloads to CMEK SOC BigQuery dataset."""
         if not self._bq_client or not self._bq_soc_table:
             return
         findings_clean = [str(f) for f in (detected_findings or []) if str(f).strip()]
+        is_test_bool = bool(is_test)
         row = {
             "event_ts": dt.datetime.now(dt.timezone.utc).isoformat(),
             "request_id": request_id,
@@ -13128,8 +13350,36 @@ class HierarchicalBudgetCallback(CustomLogger):
             "redacted_prompt_json": json.dumps(redacted_prompt, default=str)[:65536],
             "redacted_response_text": str(redacted_response)[:65536],
             "client_ip_hash": client_ip_hash,
+            "is_test": is_test_bool,
+            "is_eval": bool(is_eval),
+            "test_actor_email": (
+                _sanitize_audit_actor_email(test_actor_email) if is_test_bool else None
+            ),
         }
+        self._insert_soc_audit_row(row)
+
+    def _insert_soc_audit_row(self, row: Dict[str, Any]) -> None:
+        """Insert one SOC audit row, omitting test/eval marker fields while the table lacks them.
+
+        BigQuery refuses the whole row for one unknown field, which would lose the audit event.
+        """
+        without_markers = {k: v for k, v in row.items() if k not in _SOC_AUDIT_MARKER_FIELDS}
+        if time.monotonic() < self._bq_soc_markers_missing_until:
+            row = without_markers
         errors = self._bq_client.insert_rows_json(self._bq_soc_table, [row])
+        if (
+            errors
+            and any(field in row for field in _SOC_AUDIT_MARKER_FIELDS)
+            and _NO_SOC_MARKER_COLUMN_RE.search(str(errors))
+        ):
+            self._bq_soc_markers_missing_until = time.monotonic() + BQ_EFFORT_RECHECK_SEC
+            if not self._bq_soc_markers_missing_logged:
+                self._bq_soc_markers_missing_logged = True
+                logger.warning(
+                    "The prompt audit table lacks `is_test`/`is_eval`/`test_actor_email` columns; "
+                    "writing audit rows without them. Run the deploy script to add the columns."
+                )
+            errors = self._bq_client.insert_rows_json(self._bq_soc_table, [without_markers])
         if errors:
             logger.warning("BigQuery SOC audit insert errors: %s", errors)
 
@@ -13430,6 +13680,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                 reserved_micro = int(ctx.get("reserved_micro_usd") or 0)
                 cost_micro = max(char_est_cost, reserved_micro)
                 in_tok, out_tok, think_tok = est_in, est_out, est_think
+                usage_format = "genai"
+
+        reported_out_tok = _exclusive_output_tokens(out_tok, think_tok, usage_format)
 
         actual_total_tokens_for_tpm = (
             in_tok
@@ -13488,7 +13741,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     served_model=served_model,
                     budget_action=ctx["budget_action"],
                     triggered_scope=ctx["triggered_scope"],
-                    tokens=(in_tok, cache_tok, out_tok, think_tok),
+                    tokens=(in_tok, cache_tok, reported_out_tok, think_tok),
                     cost_usd=cost_micro / MICRO_USD,
                     latency_ms=latency_ms,
                     http_status=200,
@@ -13595,7 +13848,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             triggered_scope=ctx["triggered_scope"],
             input_tokens=in_tok,
             cached_input_tokens=cache_tok,
-            output_tokens=out_tok,
+            output_tokens=reported_out_tok,
             thinking_tokens=think_tok,
             estimated_usd=round(cost_micro / MICRO_USD, 6),
             latency_ms=latency_ms,
@@ -13611,6 +13864,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             http_status=200,
         )
 
+        audit_is_test = bool(ctx.get("audit_is_test"))
+        audit_is_eval = bool(ctx.get("audit_is_eval"))
+        audit_test_actor_email = ctx.get("audit_test_actor_email")
+
         try:
             await loop.run_in_executor(
                 None,
@@ -13624,6 +13881,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     redacted_response=sanitized_text,
                     client_ip_hash=client_ip_hash,
                     detected_findings=detected_findings,
+                    is_test=audit_is_test,
+                    is_eval=audit_is_eval,
+                    test_actor_email=audit_test_actor_email,
                 ),
             )
         except Exception as exc:

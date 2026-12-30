@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { monthCloseStep } from '@agy/shared';
 import { CalendarCheck, Download, FileCheck2, FileSpreadsheet, Handshake } from 'lucide-react';
 import {
@@ -23,10 +23,19 @@ import { FocusCard, SummaryMessageCard } from '../components/chargeback/FinanceC
 import { MonthEndSteps } from '../components/chargeback/MonthEndSteps';
 import { PeriodCloseDialog } from '../components/chargeback/PeriodCloseDialog';
 import { StatementCard } from '../components/chargeback/StatementCard';
-import { costCentresOf } from '../components/chargeback/costCentres';
-import { BillingMatchCard } from '../components/costs/ActivityCards';
 import {
-  formatExactMoney,
+  costCentresOf,
+  formatChargebackExactMoney,
+  formatChargebackMoney,
+  formatChargebackUsdSubtitle,
+  resolveChargebackCurrency,
+  resolveChargebackRemaining,
+  type ChargebackReportWithMeta,
+} from '../components/chargeback/costCentres';
+import { BillingMatchCard } from '../components/costs/ActivityCards';
+import { downloadExportFile, getTelemetryUnavailableState } from '../components/costs/costsUtils';
+import { ExportErrorBanner, UsageUnavailableBanner } from '../components/costs/parts';
+import {
   formatHumanDate,
   formatMonthNameOnly,
   getBillingMonthEndDateKey,
@@ -40,11 +49,9 @@ import { MenuButton, type MenuItem } from '../components/ui/Menu';
 import { LoadError, Skeleton, ViewTabs } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { usePeriod, useScope } from '../components/ui/ScopeBar';
-import { formatMoney } from '../components/viz';
 import { useRoute } from '../router';
 import { allowedViews, resolveActiveView } from '../routes';
 import { useSession } from '../session';
-import { formatUsdSubtitle } from '../utils/format';
 
 type OpenDialog = 'close' | 'commitment' | 'rate-card' | null;
 
@@ -101,16 +108,48 @@ export function ChargebackPage() {
 
   const [dialog, setDialog] = useState<OpenDialog>(null);
   const [removing, setRemoving] = useState<EnrichedCommitmentPool | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
 
-  const data = report.data;
+  const handleExport = useCallback(
+    async (url: string, fallbackFilename: string, openInNewTab?: boolean) => {
+      setExportError(null);
+      setExporting(true);
+      try {
+        const result = await downloadExportFile(url, fallbackFilename, { openInNewTab });
+        if (!result.ok) {
+          setExportError(result.error);
+        }
+      } finally {
+        setExporting(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setExportError(null);
+  }, [key, view]);
+
+  const data = report.data as ChargebackReportWithMeta | null;
+  const reportHealth = getTelemetryUnavailableState(data);
+  const usageHealth = getTelemetryUnavailableState(usage.data);
   const zone = data?.timezone;
   const today = getTodayDateKeyInTz(zone);
   const month = period.month || data?.billingPeriodStart.slice(0, 7) || '';
   const monthName = month ? formatMonthNameOnly(month) : 'This month';
   const endsOn = month ? getBillingMonthEndDateKey(month, capabilities.billingCycleStartDay ?? 1) : null;
   const lock = locks.data?.find((p) => p.billingMonth === month) ?? null;
-  const step = monthCloseStep(lock?.status === 'locked', today, endsOn);
+  const isLockedFromReport = Boolean(
+    data?.isClosedSnapshot || data?.snapshotUsed || data?.lockedDisplayCurrency,
+  );
+  const step = monthCloseStep(lock?.status === 'locked' || isLockedFromReport, today, endsOn);
   const locksKnown = mayReadContracts && locks.data !== null;
+  const lockedCurrency = useMemo(() => resolveChargebackCurrency(data, lock), [data, lock]);
+  const remaining = useMemo(
+    () => (data && target ? resolveChargebackRemaining(data, target.scopeType, tree) : null),
+    [data, target, tree],
+  );
 
   const rows = useMemo(
     () => (data && target ? costCentresOf(data, target, series.data, step === 'collecting' ? digest.data : null) : []),
@@ -125,22 +164,32 @@ export function ChargebackPage() {
   }, [isOrgAdmin, tree]);
 
   const billingCsv = target ? buildUsageExportCsvUrl(query) : undefined;
+  const focusCsv = target ? buildFocusExportCsvUrl(query) : undefined;
+  const executiveReportUrl = target ? buildExecutiveReportUrl({ format: 'html', ...query }) : undefined;
   const exportItems: MenuItem[] = target
     ? [
         {
           id: 'focus-csv',
           label: 'Download FOCUS 1.2 CSV',
-          hint: data ? `${data.summary.totalFocusRows.toLocaleString('en-US')} FinOps Foundation FOCUS 1.2 rows` : 'FinOps Foundation FOCUS 1.2 rows',
-          href: buildFocusExportCsvUrl(query),
+          hint: data && !reportHealth.unavailable ? `${data.summary.totalFocusRows.toLocaleString('en-US')} FinOps Foundation FOCUS 1.2 rows` : 'FinOps Foundation FOCUS 1.2 rows',
+          disabled: exporting,
+          onSelect: () => focusCsv && void handleExport(focusCsv, 'focus-1.2.csv'),
         },
-        { id: 'billing-csv', label: 'Download billing CSV', hint: 'Spend and savings summary by business unit or team', href: billingCsv },
+        {
+          id: 'billing-csv',
+          label: 'Download billing CSV',
+          hint: 'Spend and savings summary by business unit or team',
+          disabled: exporting,
+          onSelect: () => billingCsv && void handleExport(billingCsv, 'billing-summary.csv'),
+        },
         ...(mayReadContracts
           ? [
               {
                 id: 'executive-report',
                 label: 'Open printable report',
                 hint: 'Monthly summary formatted for finance close',
-                href: buildExecutiveReportUrl({ format: 'html', ...query }),
+                disabled: exporting,
+                onSelect: () => executiveReportUrl && void handleExport(executiveReportUrl, 'executive-report.html', true),
               },
             ]
           : []),
@@ -148,13 +197,14 @@ export function ChargebackPage() {
     : [];
 
   const spent = data?.summary.totalActualSpendUsd ?? 0;
-  const left = data ? -data.summary.netVarianceUsd : 0;
+  const left = remaining ? remaining.remainingUsd : 0;
   const centres = rows.length;
   const closed = step === 'closed';
-  const headline = !locksKnown
-    ? `${monthName} (in progress)`
-    : closed
-      ? `${monthName} is closed`
+  const fmt = (usd: number) => formatChargebackMoney(usd, lockedCurrency);
+  const headline = closed
+    ? `${monthName} is closed`
+    : !locksKnown
+      ? `${monthName} (in progress)`
       : step === 'review'
         ? `${monthName} is ready to close`
         : `${monthName} is open until ${formatHumanDate(endsOn, zone)}`;
@@ -175,7 +225,7 @@ export function ChargebackPage() {
                 testId="chargeback-export-menu"
               />
             ) : null}
-            {data && isOrgAdmin && locksKnown && step === 'review' ? (
+            {data && !reportHealth.unavailable && isOrgAdmin && locksKnown && step === 'review' ? (
               <button type="button" data-testid="btn-close-month" onClick={() => setDialog('close')} className="ledger-btn-primary">
                 Close {monthName}
               </button>
@@ -190,6 +240,14 @@ export function ChargebackPage() {
       />
 
       <ViewTabs page="chargeback" views={views} active={view} params={route.params} />
+
+      {exportError ? (
+        <ExportErrorBanner
+          message={exportError}
+          onDismiss={() => setExportError(null)}
+          testId="chargeback-export-error"
+        />
+      ) : null}
 
       {report.error && !data ? (
         <LoadError what="Chargeback" detail={report.error} onRetry={report.reload} />
@@ -207,7 +265,23 @@ export function ChargebackPage() {
       ) : (
         <div aria-busy={report.loading} className={report.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
           {isClose ? (
+            reportHealth.unavailable ? (
+              <UsageUnavailableBanner
+                title={reportHealth.title}
+                detail={reportHealth.detail}
+                onRetry={report.reload}
+                testId="chargeback-usage-unavailable"
+              />
+            ) : (
             <>
+              {reportHealth.partial ? (
+                <UsageUnavailableBanner
+                  title={reportHealth.title}
+                  detail={reportHealth.detail}
+                  onRetry={report.reload}
+                  testId="chargeback-usage-degraded"
+                />
+              ) : null}
               <Outlook
                 icon={closed ? FileCheck2 : step === 'review' && locksKnown ? CalendarCheck : FileSpreadsheet}
                 tone={closed ? 'good' : 'blue'}
@@ -217,18 +291,23 @@ export function ChargebackPage() {
                     <b
                       data-testid="chargeback-month-total"
                       data-total-usd={spent}
-                      title={formatUsdSubtitle(spent, 2) ?? undefined}
+                      title={formatChargebackUsdSubtitle(spent, lockedCurrency, 2) ?? undefined}
                       className="font-mono-tabular"
                     >
-                      {spent === 0 || (spent > 0 && spent < 0.005) ? formatMoney(spent) : formatExactMoney(spent, capabilities.displayCurrency, capabilities.exchangeRateToUsd)}
+                      {formatChargebackExactMoney(spent, lockedCurrency, capabilities.displayCurrency, capabilities.exchangeRateToUsd)}
                     </b>{' '}
                     spent{target.scopeType !== 'org' ? '' : centres === 1 ? ' across 1 cost center' : ` across ${centres.toLocaleString('en-US')} cost centers`}
-                    {data.summary.totalEffectiveBudgetUsd > 0 ? (
+                    {remaining?.hasRemaining ? (
                       <>
-                        , <b className="font-mono-tabular">{formatMoney(Math.abs(left))}</b> {left >= 0 ? 'remaining' : 'over budget'}
+                        , <b data-testid="chargeback-month-remaining" className="font-mono-tabular">{fmt(Math.abs(left))}</b> {left >= 0 ? 'remaining' : 'over budget'}
                       </>
                     ) : null}
                     .{scope?.scopeType === 'user' ? ` Showing ${data.scope.scopeName} (chargeback statements apply to business units and teams).` : ''}
+                    {remaining?.buCapsExceedOrgCap && remaining.orgCapUsd !== null ? (
+                      <span data-testid="chargeback-org-cap-note" className="mt-0.5 block text-small text-muted">
+                        Business unit caps add up to {fmt(data.summary.totalEffectiveBudgetUsd)}, which is {fmt(remaining.overOrgCapByUsd)} more than the {fmt(remaining.orgCapUsd)} organization cap.
+                      </span>
+                    ) : null}
                   </>
                 }
                 action={
@@ -242,10 +321,33 @@ export function ChargebackPage() {
 
               <Grid>
                 {locksKnown && endsOn ? (
-                  <MonthEndSteps step={step} month={month} endsOn={endsOn} today={today} startDay={capabilities.billingCycleStartDay ?? 1} lock={lock} timezone={zone} />
+                  <MonthEndSteps
+                    step={step}
+                    month={month}
+                    endsOn={endsOn}
+                    today={today}
+                    startDay={capabilities.billingCycleStartDay ?? 1}
+                    lock={lock}
+                    lockedCurrency={lockedCurrency}
+                    timezone={zone}
+                  />
                 ) : null}
-                <BudgetCard rows={rows} report={data} finished={step !== 'collecting'} loading={series.loading && !series.data} />
-                <ShareCard rows={rows} report={data} series={series} scopeType={target.scopeType} monthName={monthName} />
+                <BudgetCard
+                  rows={rows}
+                  report={data}
+                  finished={step !== 'collecting'}
+                  loading={series.loading && !series.data}
+                  currencyOverride={lockedCurrency}
+                  remainingSummary={remaining ?? undefined}
+                />
+                <ShareCard
+                  rows={rows}
+                  report={data}
+                  series={series}
+                  scopeType={target.scopeType}
+                  monthName={monthName}
+                  currencyOverride={lockedCurrency}
+                />
                 <StatementCard
                   rows={rows}
                   report={data}
@@ -253,47 +355,73 @@ export function ChargebackPage() {
                   mayAdjust={can.canManageOrgAndBus}
                   canRebalance={canRebalance}
                   downloadHref={billingCsv}
+                  onDownload={billingCsv ? () => void handleExport(billingCsv, 'billing-summary.csv') : undefined}
                   series={series.data}
                   tree={tree}
                   target={target}
                   month={period.month}
+                  currencyOverride={lockedCurrency}
                 />
-                {usage.data ? <BillingMatchCard data={usage.data} testId="chargeback-billing-match" /> : null}
-                <FocusCard report={data} />
+                {usage.data && !usageHealth.unavailable ? (
+                  <BillingMatchCard data={usage.data} testId="chargeback-billing-match" />
+                ) : null}
+                <FocusCard report={data} currencyOverride={lockedCurrency} />
               </Grid>
             </>
+            )
           ) : isContracts ? (
-            <Grid>
-              <DiscountCoverageCard
-                report={data}
-                commitments={commitments}
-                scopeType={target.scopeType}
-                mayEditCommitments={isOrgAdmin}
-                onAddCommitment={isOrgAdmin ? () => setDialog('commitment') : undefined}
-              />
-              {mayReadContracts ? (
-                <>
-                  <CommitmentsCard request={commitments} mayEdit={isOrgAdmin} onAdd={() => setDialog('commitment')} onRemove={setRemoving} />
-                  <RateCardsCard request={rateCards} mayEdit={isOrgAdmin} onAdd={() => setDialog('rate-card')} />
-                </>
-              ) : (
-                <Card
-                  span={12}
-                  icon={Handshake}
-                  title="Organization contracts and rate cards"
-                  finding="Commitment pools and custom rate cards are managed at the organization level."
-                >
-                  <p className="text-small text-mid">
-                    Ask an organization administrator or FinOps viewer to review committed spend pools and negotiated unit rates.
-                  </p>
-                </Card>
-              )}
-            </Grid>
+            <>
+              {reportHealth.unavailable || reportHealth.partial ? (
+                <UsageUnavailableBanner
+                  title={reportHealth.title}
+                  detail={reportHealth.detail}
+                  onRetry={report.reload}
+                  testId="chargeback-contracts-unavailable"
+                />
+              ) : null}
+              <Grid>
+                {!reportHealth.unavailable ? (
+                  <DiscountCoverageCard
+                    report={data}
+                    commitments={commitments}
+                    scopeType={target.scopeType}
+                    mayEditCommitments={isOrgAdmin}
+                    onAddCommitment={isOrgAdmin ? () => setDialog('commitment') : undefined}
+                    currencyOverride={lockedCurrency}
+                  />
+                ) : null}
+                {mayReadContracts ? (
+                  <>
+                    <CommitmentsCard request={commitments} mayEdit={isOrgAdmin} onAdd={() => setDialog('commitment')} onRemove={setRemoving} />
+                    <RateCardsCard request={rateCards} mayEdit={isOrgAdmin} onAdd={() => setDialog('rate-card')} />
+                  </>
+                ) : (
+                  <Card
+                    span={12}
+                    icon={Handshake}
+                    title="Organization contracts and rate cards"
+                    finding="Commitment pools and custom rate cards are managed at the organization level."
+                  >
+                    <p className="text-small text-mid">
+                      Ask an organization administrator or FinOps viewer to review committed spend pools and negotiated unit rates.
+                    </p>
+                  </Card>
+                )}
+              </Grid>
+            </>
           ) : (
             <Grid>
               <ChargebackHistoryCard target={target} tree={tree} rows={rows} currentMonth={today.slice(0, 7)} />
-              <VendorCard series={series} scopeType={target.scopeType} />
-              <SummaryMessageCard request={digest} report={data} maySend={maySend} target={target} month={period.month} finished={step !== 'collecting'} />
+              <VendorCard series={series} scopeType={target.scopeType} currencyOverride={lockedCurrency} />
+              <SummaryMessageCard
+                request={digest}
+                report={data}
+                maySend={maySend}
+                target={target}
+                month={period.month}
+                finished={step !== 'collecting'}
+                currencyOverride={lockedCurrency}
+              />
             </Grid>
           )}
         </div>

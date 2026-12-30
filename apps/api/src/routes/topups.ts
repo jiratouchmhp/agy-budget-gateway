@@ -444,28 +444,43 @@ function escapeTopUpCsvCell(value: unknown): string {
   return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
 }
 
+type TopUpListQueryFilter = {
+  status?: TopUpRequest['status'];
+  scopeType?: TopUpRequest['scopeType'];
+  requesterUserId?: string;
+  search?: string;
+  q?: string;
+  from?: string;
+  to?: string;
+  day?: string;
+};
+
+function buildEffectiveTopUpQuery(authUser: User | undefined, query: TopUpListQueryFilter) {
+  return authUser && authUser.role === 'developer'
+    ? { status: query.status, scopeType: query.scopeType, requesterUserId: authUser.userId }
+    : { status: query.status, scopeType: query.scopeType, requesterUserId: query.requesterUserId };
+}
+
+function hasTopUpInMemoryFilter(query: TopUpListQueryFilter): boolean {
+  const fromMs = query.from ? Date.parse(query.from) : NaN;
+  const toMs = query.to ? Date.parse(query.to) : NaN;
+  const dayPrefix = query.day?.trim() || '';
+  const searchNeedle = (query.search || query.q || '').trim();
+  return (
+    Number.isFinite(fromMs) || Number.isFinite(toMs) || Boolean(dayPrefix) || Boolean(searchNeedle)
+  );
+}
+
 async function listScopedFilteredTopUps(
   services: AppServices,
   authUser: User | undefined,
-  query: {
-    status?: TopUpRequest['status'];
-    scopeType?: TopUpRequest['scopeType'];
-    requesterUserId?: string;
-    search?: string;
-    q?: string;
-    from?: string;
-    to?: string;
-    day?: string;
-  },
+  query: TopUpListQueryFilter,
 ): Promise<{
   scoped: TopUpRequest[];
   userById: Map<string, User> | null;
   teamBuById: Map<string, string> | null;
 }> {
-  const effectiveQuery =
-    authUser && authUser.role === 'developer'
-      ? { status: query.status, scopeType: query.scopeType, requesterUserId: authUser.userId }
-      : { status: query.status, scopeType: query.scopeType, requesterUserId: query.requesterUserId };
+  const effectiveQuery = buildEffectiveTopUpQuery(authUser, query);
 
   const allRaw = await services.repo.listTopUpRequests(effectiveQuery);
 
@@ -552,27 +567,67 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const query = parseOrReply(TopUpsQuerySchema, req.query, reply);
     if (!query) return;
     const authUser = getAuthenticatedUser(req);
-    const { scoped, userById, teamBuById } = await listScopedFilteredTopUps(
-      services,
-      authUser,
-      query,
+    const pageSize = query.pageSize ?? 200;
+    const requestedPage = query.page ?? 1;
+    const needsRolePostFilter = Boolean(
+      authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin'),
     );
+    const hasMemoryFilter = hasTopUpInMemoryFilter(query);
 
-    const opsSettings = await services.repo.getOpsSettings();
+    let total: number;
+    let totalPages: number;
+    let page: number;
+    let rawSlice: TopUpRequest[];
+    let userById: Map<string, User> | null = null;
+    let teamBuById: Map<string, string> | null = null;
+    let opsSettings: OpsSettings;
+
+    if (!needsRolePostFilter && !hasMemoryFilter) {
+      // Push limit/offset pagination and counting directly to SQL using the joined repo query.
+      const effectiveQuery = buildEffectiveTopUpQuery(authUser, query);
+      const initialOffset = (requestedPage - 1) * pageSize;
+      const [countedTotal, initialSlice, loadedOpsSettings] = await Promise.all([
+        services.repo.countTopUpRequests(effectiveQuery),
+        services.repo.listTopUpRequests({
+          ...effectiveQuery,
+          limit: pageSize,
+          offset: initialOffset,
+        }),
+        services.repo.getOpsSettings(),
+      ]);
+      total = countedTotal;
+      totalPages = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(requestedPage, totalPages);
+      opsSettings = loadedOpsSettings;
+      rawSlice =
+        page !== requestedPage && total > 0
+          ? await services.repo.listTopUpRequests({
+              ...effectiveQuery,
+              limit: pageSize,
+              offset: (page - 1) * pageSize,
+            })
+          : initialSlice;
+    } else {
+      const [filtered, loadedOpsSettings] = await Promise.all([
+        listScopedFilteredTopUps(services, authUser, query),
+        services.repo.getOpsSettings(),
+      ]);
+      userById = filtered.userById;
+      teamBuById = filtered.teamBuById;
+      opsSettings = loadedOpsSettings;
+      total = filtered.scoped.length;
+      totalPages = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(requestedPage, totalPages);
+      const offset = (page - 1) * pageSize;
+      rawSlice = filtered.scoped.slice(offset, offset + pageSize);
+    }
+
     const canDecideCtx: TopUpCanDecideContext = {
       authUser,
       opsSettings,
       userById,
       teamBuById,
     };
-    const computeCanDecide = (t: TopUpRequest): boolean => canDecideTopUp(t, canDecideCtx);
-
-    const total = scoped.length;
-    const pageSize = query.pageSize ?? 200;
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    const page = Math.min(query.page ?? 1, totalPages);
-    const offset = (page - 1) * pageSize;
-    const rawSlice = scoped.slice(offset, offset + pageSize);
 
     // Enrich each visible top-up request with live spend & utilization of its target scope
     const now = new Date();
@@ -898,17 +953,11 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       const autoResult = await withAutoApproveTargetLock(targetLockKey, async () =>
         services.repo.withTransaction(async () => {
           await services.repo.lockBudgetPolicyScope(input.scopeType, input.scopeId);
-          const priorRequests = await services.repo.listTopUpRequests({
+          const alreadyAutoApprovedThisMonth = await services.repo.hasAutoApprovedTopUpInPeriod({
+            userId: input.scopeId,
+            sinceIso: monthStartIso,
             scopeType: input.scopeType,
           });
-          const alreadyAutoApprovedThisMonth = priorRequests.some(
-            (r) =>
-              r.scopeType === input.scopeType &&
-              r.scopeId === input.scopeId &&
-              (r.approverEmail === 'policy:auto_approve' ||
-                (r.decisionNote ?? '').includes('policy:auto_approve')) &&
-              (r.decidedAt ?? r.createdAt) >= monthStartIso,
-          );
           if (alreadyAutoApprovedThisMonth) {
             return null;
           }

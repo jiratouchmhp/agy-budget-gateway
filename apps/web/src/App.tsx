@@ -41,6 +41,8 @@ import { RouterProvider, useRouter } from './router';
 import {
   PAGES,
   activeView,
+  isDeviceApprovalPath,
+  isLoginPath,
   resolveAllowedRoute,
   sameRoute,
   startRoute,
@@ -51,7 +53,22 @@ import { SessionContext, type Session } from './session';
 import { cn } from './utils/cn';
 import { setActiveDisplayCurrency } from './utils/format';
 
-const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
+let homePageModulePromise: Promise<{ default: typeof import('./pages/HomePage').HomePage }> | null =
+  null;
+
+export function preloadHomePage() {
+  if (!homePageModulePromise) {
+    homePageModulePromise = import('./pages/HomePage')
+      .then((m) => ({ default: m.HomePage }))
+      .catch((err) => {
+        homePageModulePromise = null;
+        throw err;
+      });
+  }
+  return homePageModulePromise;
+}
+
+const HomePage = lazy(preloadHomePage);
 const InboxPage = lazy(() => import('./pages/InboxPage').then((m) => ({ default: m.InboxPage })));
 const CostsPage = lazy(() => import('./pages/CostsPage').then((m) => ({ default: m.CostsPage })));
 const SavingsPage = lazy(() => import('./pages/SavingsPage').then((m) => ({ default: m.SavingsPage })));
@@ -96,7 +113,7 @@ function hasBreakGlassQueryFlag(): boolean {
   return val === '1' || val === 'true';
 }
 
-const INBOX_REFRESH_MS = 60_000;
+export const INBOX_REFRESH_MS = 300_000;
 
 function PageOutlet({ page }: { page: Route['page'] }) {
   switch (page) {
@@ -218,6 +235,17 @@ function Console() {
       setBooting(false);
     }
   }, []);
+
+  const shouldPreloadHome =
+    route?.page === 'home' ||
+    (route === null &&
+      device === null &&
+      (window.location.pathname === '/' || window.location.pathname === '') &&
+      !isLoginPath(window.location.pathname) &&
+      !isDeviceApprovalPath(window.location.pathname, window.location.search));
+  useEffect(() => {
+    if (shouldPreloadHome) void preloadHomePage().catch(() => {});
+  }, [shouldPreloadHome]);
 
   useEffect(() => {
     void load(true);

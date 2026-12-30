@@ -98,6 +98,19 @@ const POSTURE_BADGES: Record<
   },
 };
 
+/** Resolves a row's workstation badge from explicit posture overrides or server-provided row counts. */
+export function resolvePersonPosture(
+  person: Pick<DirectoryPerson, 'userId' | 'activeKeyCount' | 'activeDeviceCount' | 'hasActiveWorkstation'>,
+  postureByUserId?: ReadonlyMap<string, ClientPosture>,
+): ClientPosture | undefined {
+  const override = postureByUserId?.get(person.userId);
+  if (override) return override;
+  if (typeof person.activeDeviceCount === 'number' && person.activeDeviceCount > 0) return 'device';
+  if (person.activeKeyCount > 0) return 'key';
+  if (person.hasActiveWorkstation === true) return 'device';
+  return undefined;
+}
+
 export interface PeopleSelection {
   ids: ReadonlySet<string>;
   /** Why this person cannot be selected, or null when they can. */
@@ -197,9 +210,13 @@ export function PeopleTable({
           const { items, onEdit } = actions(p);
           const selected = selection?.ids.has(p.userId) ?? false;
           const blocked = selection?.blockedReason(p) ?? null;
-          const posture: ClientPosture | undefined =
-            postureByUserId?.get(p.userId) ?? (p.activeKeyCount > 0 ? 'key' : undefined);
+          const posture = resolvePersonPosture(p, postureByUserId);
           const postureMeta = posture ? POSTURE_BADGES[posture] : null;
+          const activeDeviceCount = typeof p.activeDeviceCount === 'number' ? p.activeDeviceCount : 0;
+          const postureTitle =
+            posture === 'device' && activeDeviceCount > 1
+              ? `${activeDeviceCount} active verified workstations`
+              : postureMeta?.title;
           const secondaryTeams = resolveSecondaryTeams(p, teamNameById);
           const secondaryTeamLabel =
             secondaryTeams.length > 0
@@ -331,7 +348,7 @@ export function PeopleTable({
                       <Chip
                         tone={postureMeta.tone}
                         icon={postureMeta.icon}
-                        title={postureMeta.title}
+                        title={postureTitle}
                       >
                         {postureMeta.label}
                       </Chip>

@@ -3,13 +3,21 @@ import type { EvalRunDetail, EvalSuite, ModelCatalogEntry } from '@agy/shared';
 import { getModels } from '../../../api/client';
 import {
   cancelEvalRun,
+  caseFilesOmitted,
+  createTrialDetailCache,
   deleteEvalSuite,
   getEvalOverview,
   getEvalRunDetail,
+  getEvalStarterTasks,
+  getEvalSuite,
   isEvalRunActive,
   recheckEvalRun,
   resumeEvalRun,
+  suiteNeedsFullCases,
   type EvalOverviewApiResponse,
+  type EvalStarterTasksResponse,
+  type EvalTrialDetail,
+  type TrialDetailCache,
 } from '../../../api/evals';
 import { useToast } from '../../ToastProvider';
 
@@ -47,23 +55,32 @@ export function useEvaluations({
   const [busy, setBusy] = useState<keyof typeof COULD_NOT | null>(null);
   const shown = useRef(run?.runId ?? null);
   shown.current = run?.runId ?? null;
+  const overviewRef = useRef(overview);
+  overviewRef.current = overview;
+  const trialCacheRef = useRef<TrialDetailCache | null>(null);
+  if (!trialCacheRef.current) trialCacheRef.current = createTrialDetailCache();
+  const inFlightSuitesRef = useRef(new Map<string, Promise<EvalSuite>>());
+  const inFlightStarterRef = useRef<Promise<EvalStarterTasksResponse> | null>(null);
 
   const fail = useCallback(
     (title: string, err: unknown) => pushToast({ variant: 'error', title, description: reason(err) }),
     [pushToast],
   );
 
-  /** Puts a newer copy of a run on the page and in the list. */
+  /** Puts a newer copy of a run on the page and in the list, preserving cached attempt payloads. */
   const keep = useCallback((detail: EvalRunDetail) => {
-    setRun(detail);
+    const merged = trialCacheRef.current!.applyToRun(detail);
+    setRun(merged);
     setOverview((prev) => {
       if (!prev) return prev;
-      const known = prev.recentRuns.some((r) => r.runId === detail.runId);
+      const known = prev.recentRuns.some((r) => r.runId === merged.runId);
       return {
         ...prev,
+        latestRunDetail:
+          prev.latestRunDetail?.runId === merged.runId ? merged : prev.latestRunDetail,
         recentRuns: known
-          ? prev.recentRuns.map((r) => (r.runId === detail.runId ? detail : r))
-          : [detail, ...prev.recentRuns],
+          ? prev.recentRuns.map((r) => (r.runId === merged.runId ? merged : r))
+          : [merged, ...prev.recentRuns],
       };
     });
   }, []);
@@ -79,9 +96,14 @@ export function useEvaluations({
         requestedRunId && requestedRunId !== next.latestRunDetail?.runId
           ? await getEvalRunDetail(requestedRunId).catch(() => null)
           : null;
-      setOverview(next);
+      const cache = trialCacheRef.current!;
+      const hydratedOverview: EvalOverviewApiResponse = next.latestRunDetail
+        ? { ...next, latestRunDetail: cache.applyToRun(next.latestRunDetail) }
+        : next;
+      const hydratedWanted = wanted ? cache.applyToRun(wanted) : null;
+      setOverview(hydratedOverview);
       setModels(catalog);
-      setRun(wanted ?? next.latestRunDetail);
+      setRun(hydratedWanted ?? hydratedOverview.latestRunDetail);
     } catch (err) {
       setError(reason(err));
     }
@@ -125,7 +147,8 @@ export function useEvaluations({
     if (!id || id === runId) return;
     setOpening(true);
     try {
-      setRun(await getEvalRunDetail(id));
+      const detail = await getEvalRunDetail(id);
+      setRun(trialCacheRef.current!.applyToRun(detail));
     } catch (err) {
       fail('Could not open this run', err);
     } finally {
@@ -157,12 +180,79 @@ export function useEvaluations({
   }
 
   function saveSuite(suite: EvalSuite) {
-    setOverview(
-      (prev) => prev && { ...prev, suites: [suite, ...prev.suites.filter((s) => s.suiteId !== suite.suiteId)] },
-    );
+    setOverview((prev) => {
+      if (!prev) return prev;
+      const exists = prev.suites.some((s) => s.suiteId === suite.suiteId);
+      return {
+        ...prev,
+        suites: exists
+          ? prev.suites.map((s) => (s.suiteId === suite.suiteId ? suite : s))
+          : [suite, ...prev.suites],
+      };
+    });
   }
 
+  /** Fetches a single attempt's full diff, output text, and turns on demand and caches it for instant reopen. */
+  const loadTrialDetail = useCallback(async (targetRunId: string, trialId: string): Promise<EvalTrialDetail> => {
+    const cache = trialCacheRef.current!;
+    const loaded = await cache.load(targetRunId, trialId);
+    setRun((prev) => (prev && prev.runId === targetRunId ? cache.applyToRun(prev, loaded) : prev));
+    setOverview((prev) =>
+      prev?.latestRunDetail?.runId === targetRunId
+        ? { ...prev, latestRunDetail: cache.applyToRun(prev.latestRunDetail, loaded) }
+        : prev,
+    );
+    return loaded;
+  }, []);
+
+  /** Fetches full redacted cases for a saved suite when the overview list omitted its files. */
+  const ensureSuiteLoaded = useCallback(async (suiteId: string): Promise<EvalSuite> => {
+    const existing = overviewRef.current?.suites.find((s) => s.suiteId === suiteId);
+    if (existing && !suiteNeedsFullCases(existing)) return existing;
+    const pending = inFlightSuitesRef.current.get(suiteId);
+    if (pending) return pending;
+    const promise = getEvalSuite(suiteId)
+      .then((full) => {
+        saveSuite(full);
+        return full;
+      })
+      .finally(() => {
+        inFlightSuitesRef.current.delete(suiteId);
+      });
+    inFlightSuitesRef.current.set(suiteId, promise);
+    return promise;
+  }, []);
+
+  /** Fetches full redacted starter tasks (including workspace files) once when omitted from overview. */
+  const ensureStarterTasksLoaded = useCallback(async (): Promise<EvalStarterTasksResponse | null> => {
+    const current = overviewRef.current;
+    if (!current?.starterKitCases?.some(caseFilesOmitted)) return null;
+    if (inFlightStarterRef.current) return inFlightStarterRef.current;
+    const promise = getEvalStarterTasks()
+      .then((res) => {
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                starterSuiteName: res.starterSuiteName,
+                starterKitCaseCount: res.starterKitCaseCount,
+                starterKitCases: res.starterKitCases,
+              }
+            : prev,
+        );
+        return res;
+      })
+      .finally(() => {
+        inFlightStarterRef.current = null;
+      });
+    inFlightStarterRef.current = promise;
+    return promise;
+  }, []);
+
   function saveExplanation(trialId: string, explanation: string) {
+    if (shown.current) {
+      trialCacheRef.current!.patchExplanation(shown.current, trialId, explanation);
+    }
     setRun(
       (prev) =>
         prev && { ...prev, trials: prev.trials.map((t) => (t.trialId === trialId ? { ...t, explanation } : t)) },
@@ -186,5 +276,8 @@ export function useEvaluations({
     removeSuite,
     saveSuite,
     saveExplanation,
+    loadTrialDetail,
+    ensureSuiteLoaded,
+    ensureStarterTasksLoaded,
   };
 }

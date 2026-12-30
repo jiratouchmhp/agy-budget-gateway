@@ -411,7 +411,12 @@ describe('ModelRoutingView logic: auto-pick, auto-fill, overrides, wire compatib
     expect(isWireProtocolCompatible('openai', 'genai')).toBe(true);
 
     const claudeTargets = compatibleTargetModels(byId.get('claude-sonnet-5')!, normalized).map((m) => m.modelId);
-    expect(claudeTargets).toEqual(['claude-haiku-5']);
+    expect(claudeTargets).toEqual([
+      'gemini-4-carbon',
+      'gemini-4-neon',
+      'gemini-4-hydrogen',
+      'gemini-4-hydrogen-lite',
+    ]);
 
     const geminiTargets = compatibleTargetModels(byId.get('gemini-4-carbon')!, normalized).map((m) => m.modelId);
     expect(geminiTargets).toEqual(['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-hydrogen-lite']);
@@ -432,11 +437,11 @@ describe('ModelRoutingView logic: auto-pick, auto-fill, overrides, wire compatib
       savingsPct: 90,
     });
 
-    // Claude Sonnet has explicit custom target (Claude Haiku): saves 73%
+    // Claude Sonnet custom Claude Haiku target is skipped on Antigravity (GenAI) calls
     expect(resolveEffectiveDowngradeForRow(byId.get('claude-sonnet-5')!, draft, byId)).toEqual({
-      targetId: 'claude-haiku-5',
-      source: 'custom',
-      savingsPct: 73,
+      targetId: null,
+      source: 'protocol_mismatch',
+      savingsPct: null,
     });
 
     // Hydrogen Lite explicitly marked Never downgrade ('__none__')
@@ -453,7 +458,7 @@ describe('ModelRoutingView logic: auto-pick, auto-fill, overrides, wire compatib
       savingsPct: null,
     });
 
-    // Cross-protocol target (Anthropic model inheriting GenAI default) -> protocol_mismatch
+    // Claude model inheriting Gemini global default works for Antigravity (GenAI) calls
     const mismatchDraft = {
       ...draft,
       overrides: {
@@ -462,9 +467,9 @@ describe('ModelRoutingView logic: auto-pick, auto-fill, overrides, wire compatib
       },
     };
     expect(resolveEffectiveDowngradeForRow(byId.get('claude-sonnet-5')!, mismatchDraft, byId)).toEqual({
-      targetId: null,
-      source: 'protocol_mismatch',
-      savingsPct: null,
+      targetId: 'gemini-4-hydrogen',
+      source: 'global',
+      savingsPct: 87,
     });
 
     // When auto-downgrade is disabled -> off
@@ -604,8 +609,8 @@ describe('ModelRoutingView rendering', () => {
     expect(html).toContain('Never downgrade');
     expect(html).toContain('data-testid="row-savings-chip-gemini-4-carbon"');
     expect(html).toContain('Saves 97%');
-    expect(html).toContain('data-testid="row-savings-chip-claude-sonnet-5"');
-    expect(html).toContain('Saves 73%');
+    expect(html).toContain('data-testid="row-downgrade-warning-claude-sonnet-5"');
+    expect(html).toContain('Not used for Antigravity calls. Choose a Gemini target.');
 
     // Global vs Custom failover badges & inline failover editor
     expect(html).toContain('data-testid="row-failover-source-gemini-4-carbon"');

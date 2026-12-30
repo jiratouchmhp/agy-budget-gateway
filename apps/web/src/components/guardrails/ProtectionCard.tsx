@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import type {
   ModelArmorMode,
-  ModelArmorTemplateInspectionResponse,
   ModelArmorToolResultPiAction,
 } from '@agy/shared';
+import type { ModelArmorTemplateInspection } from '../../api/client';
 import {
   CheckCircle2,
   Eye,
@@ -18,6 +18,7 @@ import { useToast } from '../ToastProvider';
 import { Card } from '../ui/Card';
 import { Chip, IconTile } from '../ui/Chip';
 import { linkClass } from '../ui/Page';
+import { isModelArmorLiveVerified } from './ModelArmorFiltersCard';
 import { SaveBar } from './SettingRow';
 import { useConfirm } from './useConfirm';
 import { saveSettings, useDraft, useSave, type GuardrailCardProps } from './useGuardrailSettings';
@@ -38,7 +39,7 @@ export const TOOL_RESULT_PI_ACTIONS: ReadonlyArray<{
 
 export interface ProtectionCardProps extends GuardrailCardProps {
   span?: 4 | 12;
-  templateInspection?: ModelArmorTemplateInspectionResponse | null;
+  templateInspection?: ModelArmorTemplateInspection | null;
   templateLoading?: boolean;
   onRefreshTemplate?: (templateId?: string) => void;
 }
@@ -119,11 +120,12 @@ export function ProtectionCard({
     }, 'Could not save prompt protection');
   }
 
+  const isLiveVerified = isModelArmorLiveVerified(templateInspection);
   const reachabilityChip = !on ? (
     <Chip tone="bad">Off</Chip>
   ) : templateLoading && !templateInspection ? (
     <Chip tone="plain">Checking…</Chip>
-  ) : templateInspection?.status === 'live' ? (
+  ) : isLiveVerified && templateInspection ? (
     <Chip tone="good" icon={CheckCircle2}>
       {[
         'Reachable',
@@ -139,14 +141,24 @@ export function ProtectionCard({
     <Chip tone="warn">Access needed</Chip>
   ) : templateInspection?.status === 'unconfigured' ? (
     <Chip tone="warn">Not configured</Chip>
+  ) : templateInspection ? (
+    <Chip tone="warn">Not verified</Chip>
   ) : null;
+
+  const cardTone = !on
+    ? 'bad'
+    : templateLoading && !templateInspection
+      ? 'blue'
+      : isLiveVerified && settings.modelArmorMode === 'enforce_mask'
+        ? 'good'
+        : 'warn';
 
   return (
     <Card
       span={span}
       wide
       icon={ShieldCheck}
-      tone={settings.modelArmorMode === 'enforce_mask' ? 'good' : on ? 'warn' : 'bad'}
+      tone={cardTone}
       title="Prompt protection"
       finding={on ? null : '**Disabled.** Prompts are not screened.'}
       info="Google Cloud Model Armor screens every prompt for prompt injection and sensitive data before it reaches a model. The template defines which categories are detected."
@@ -190,7 +202,7 @@ export function ProtectionCard({
           ) : (
             <div key={m.id} className="flex items-center gap-3 rounded-xl border border-line px-3 py-2.5">
               {body}
-              <Chip tone={m.id === 'enforce_mask' ? 'good' : 'warn'}>{on ? 'On' : 'Off'}</Chip>
+              <Chip tone={m.id === 'enforce_mask' && isLiveVerified ? 'good' : 'warn'}>{on ? 'On' : 'Off'}</Chip>
             </div>
           );
         })}
@@ -269,7 +281,7 @@ export function ProtectionCard({
             role="radiogroup"
             aria-labelledby="tool-result-pi-action-label"
             data-testid="tool-result-pi-action-group"
-            className="grid grid-cols-1 gap-1 rounded-xl border border-line bg-paper p-1 sm:grid-cols-2"
+            className="flex flex-col gap-1 rounded-xl border border-line bg-paper p-1 sm:flex-row"
           >
             {TOOL_RESULT_PI_ACTIONS.map((opt) => {
               const selected = draft.modelArmorToolResultPiAction === opt.id;
@@ -283,7 +295,7 @@ export function ProtectionCard({
                   aria-checked={selected}
                   onClick={() => set({ modelArmorToolResultPiAction: opt.id })}
                   className={cn(
-                    'min-h-9 rounded-lg border px-2.5 py-1.5 text-center text-small leading-snug transition-[background-color,border-color,color,box-shadow] duration-200',
+                    'min-h-9 flex-auto rounded-lg border px-2 py-1.5 text-center text-caption leading-snug whitespace-nowrap transition-[background-color,border-color,color,box-shadow] duration-200',
                     selected
                       ? 'border-plot bg-plot-fill font-semibold text-white shadow-[0_1px_2px_rgb(16_24_40/0.14)]'
                       : 'border-transparent bg-transparent font-medium text-mid hover:bg-card hover:text-ink',

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { TOOL_CATEGORY_LABELS, type ToolCategory, type ToolTelemetrySource } from '@agy/shared';
 import { Download } from 'lucide-react';
 import {
@@ -16,6 +16,8 @@ import type { ActiveWindow } from '../components/adoption/activeWindow';
 import { PeopleView } from '../components/adoption/PeopleView';
 import { toServerChildSort, type ChildTableSort } from '../components/adoption/ScopeTableCard';
 import { ToolsView, type ToolSort } from '../components/adoption/ToolsView';
+import { downloadExportFile, getTelemetryUnavailableState } from '../components/costs/costsUtils';
+import { ExportErrorBanner, UsageUnavailableBanner } from '../components/costs/parts';
 import { getTodayDateKeyInTz } from '../components/finops/finopsFormat';
 import { useRequest } from '../components/finops/useRequest';
 import { Card, Grid } from '../components/ui/Card';
@@ -56,6 +58,18 @@ export function AdoptionPage() {
   const [cohortGranularity, setCohortGranularity] = useState<'week' | 'month'>('week');
   const [seatPriceUsd, setSeatPriceUsd] = useState<number | null>(null);
   const [pageSize, setPageSize] = useState(25);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const handleExport = useCallback(async (url: string, fallbackFilename: string) => {
+    setExportError(null);
+    setExporting(true);
+    try {
+      const result = await downloadExportFile(url, fallbackFilename);
+      if (!result.ok) setExportError(result.error);
+    } finally {
+      setExporting(false);
+    }
+  }, []);
   const listKey = JSON.stringify([tools, scopeType, scopeId, range, month, from, to, search, category, source, childSort, toolSort, pageSize]);
   const [paging, setPaging] = useState({ listKey, page: 1 });
   const page = paging.listKey === listKey ? paging.page : 1;
@@ -65,6 +79,10 @@ export function AdoptionPage() {
   useEffect(() => {
     if (!tools && (route.params.kind || route.params.source)) setParams({ kind: undefined, source: undefined });
   }, [tools, route.params.kind, route.params.source, setParams]);
+
+  useEffect(() => {
+    setExportError(null);
+  }, [listKey]);
 
   const base = { scopeType, scopeId, range, month, from, to };
   const people = !tools && scopeId ? scopeId : null;
@@ -141,30 +159,34 @@ export function AdoptionPage() {
   const exportItems = useMemo<MenuItem[]>(() => {
     if (!scopeType || !scopeId) return [];
     if (!tools) {
+      const usageCsvUrl = buildUsageExportCsvUrl({ scopeType, scopeId, range, month, from, to });
       return [
         {
           id: 'usage-csv',
           label: 'Download adoption CSV',
           hint: 'Spend, active users, and adoption rate by business unit or team',
-          href: buildUsageExportCsvUrl({ scopeType, scopeId, range, month, from, to }),
+          disabled: exporting,
+          onSelect: () => void handleExport(usageCsvUrl, 'adoption-summary.csv'),
         },
       ];
     }
+    const toolsCsvUrl = buildToolAnalyticsExportCsvUrl({
+      scopeType,
+      scopeId,
+      range,
+      month,
+      toolCategory: category,
+      telemetrySource: source,
+      search: search || undefined,
+      sortBy: toolSort,
+    });
     const items: MenuItem[] = [
       {
         id: 'tools-csv',
         label: 'Download tools CSV',
         hint: 'Tool calls, error rates, and attributed spend',
-        href: buildToolAnalyticsExportCsvUrl({
-          scopeType,
-          scopeId,
-          range,
-          month,
-          toolCategory: category,
-          telemetrySource: source,
-          search: search || undefined,
-          sortBy: toolSort,
-        }),
+        disabled: exporting,
+        onSelect: () => void handleExport(toolsCsvUrl, 'tool-usage.csv'),
       },
     ];
     if (can.canViewFinopsAndToolAudit) {
@@ -176,8 +198,14 @@ export function AdoptionPage() {
       });
     }
     return items;
-  }, [tools, scopeType, scopeId, range, month, from, to, category, source, search, toolSort, can.canViewFinopsAndToolAudit, navigate]);
+  }, [tools, scopeType, scopeId, range, month, from, to, category, source, search, toolSort, can.canViewFinopsAndToolAudit, navigate, exporting, handleExport]);
 
+  const usageHealth = getTelemetryUnavailableState(usage.data);
+  const effHealth = getTelemetryUnavailableState(efficiency.data);
+  const toolHealth = getTelemetryUnavailableState(toolUse.data);
+  const safeEfficiency = effHealth.unavailable
+    ? { ...efficiency, data: null, error: effHealth.detail }
+    : efficiency;
   const shown = tools ? toolUse : usage;
   const scopeLabel = scopeType === 'user' ? (usage.data?.scope.scopeName ?? toolUse.data?.scope.scopeName ?? scope?.label) : scope?.label;
   const { q: _q, kind: _kind, source: _source, ...carried } = route.params;
@@ -203,10 +231,33 @@ export function AdoptionPage() {
       <PersonScopeBanner personName={scopeLabel} />
       <ViewTabs page="adoption" views={views} active={tools ? 'tools' : 'people'} params={carried} />
 
+      {exportError ? (
+        <ExportErrorBanner
+          message={exportError}
+          onDismiss={() => setExportError(null)}
+          testId="adoption-export-error"
+        />
+      ) : null}
+
       {shown.error && !shown.data ? (
         <LoadError what={tools ? 'Tool usage' : 'Adoption data'} detail={shown.error} onRetry={shown.reload} />
+      ) : tools && toolUse.data && toolHealth.unavailable ? (
+        <UsageUnavailableBanner
+          title={toolHealth.title}
+          detail={toolHealth.detail}
+          onRetry={toolUse.reload}
+          testId="adoption-tools-unavailable"
+        />
       ) : tools && toolUse.data ? (
-        <div aria-busy={toolUse.loading} className={toolUse.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
+        <div aria-busy={toolUse.loading} className={toolUse.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
+          {toolHealth.partial ? (
+            <UsageUnavailableBanner
+              title={toolHealth.title}
+              detail={toolHealth.detail}
+              onRetry={toolUse.reload}
+              testId="adoption-tools-degraded"
+            />
+          ) : null}
           <ToolsView
             data={toolUse.data}
             diagnostics={toolDiagnostics}
@@ -222,11 +273,32 @@ export function AdoptionPage() {
             onPageSize={setPageSize}
           />
         </div>
+      ) : !tools && usage.data && usageHealth.unavailable ? (
+        <UsageUnavailableBanner
+          title={usageHealth.title}
+          detail={usageHealth.detail}
+          onRetry={() => {
+            usage.reload();
+            efficiency.reload();
+          }}
+          testId="adoption-usage-unavailable"
+        />
       ) : !tools && usage.data ? (
-        <div aria-busy={usage.loading} className={usage.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
+        <div aria-busy={usage.loading} className={usage.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
+          {usageHealth.partial || effHealth.partial ? (
+            <UsageUnavailableBanner
+              title={usageHealth.partial ? usageHealth.title : effHealth.title}
+              detail={usageHealth.partial ? usageHealth.detail : effHealth.detail}
+              onRetry={() => {
+                usage.reload();
+                efficiency.reload();
+              }}
+              testId="adoption-usage-degraded"
+            />
+          ) : null}
           <PeopleView
             data={usage.data}
-            efficiency={efficiency}
+            efficiency={safeEfficiency}
             last7={last7}
             last28={last28}
             spread={spread}

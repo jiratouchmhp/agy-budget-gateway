@@ -48,6 +48,39 @@ export function kindOf(code: string): { label: string; icon: LucideIcon } {
   return { label: shortLabel, icon: ShieldAlert };
 }
 
+export interface AuditOriginBadge {
+  kind: 'test' | 'eval';
+  label: string;
+}
+
+/** Returns neutral origin badges for simulator test calls and automated evaluation calls. */
+export function auditOriginBadges(
+  item: Pick<SocAuditEvent, 'isTest' | 'isEval' | 'testActorEmail'>,
+): AuditOriginBadge[] {
+  const badges: AuditOriginBadge[] = [];
+  if (item.isTest) {
+    const actor = item.testActorEmail?.trim();
+    badges.push({
+      kind: 'test',
+      label: actor ? `Test by ${actor}` : 'Test call',
+    });
+  }
+  if (item.isEval) {
+    badges.push({
+      kind: 'eval',
+      label: 'Evaluation',
+    });
+  }
+  return badges;
+}
+
+/** True when a security audit record came from a simulator test or automated evaluation run. */
+export function isSyntheticAuditEvent(
+  item: Pick<SocAuditEvent, 'isTest' | 'isEval'>,
+): boolean {
+  return Boolean(item.isTest || item.isEval);
+}
+
 /** One record in words. `kind` is null for a prompt without a finding. */
 export function describeFindingEvent(item: SocAuditEvent) {
   if (item.modelArmorVerdict === 'PASS' && item.detectedFindings.length === 0) {

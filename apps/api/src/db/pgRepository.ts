@@ -32,6 +32,7 @@ import {
   type AllowanceSource,
   type AuthPhase,
   type BillingPeriodClosure,
+  type BillingPeriodClosureSnapshot,
   type BillingPeriodClosureStatus,
   type BudgetAlertEvent,
   type BudgetCounterSnapshotEntry,
@@ -181,6 +182,7 @@ import {
   COMPLETED_REQUEST_SQL,
   EVAL_BUILTIN_ENDED_REASON,
   EVAL_SPEND_LIMIT_REASON,
+  EVAL_TRIAL_LIGHTWEIGHT_COLUMNS_SQL,
   EVAL_TRIAL_MAX_RETRIES,
   EVAL_TRIAL_STALE_MS,
   EVAL_WORKER_LOST_REASON,
@@ -198,6 +200,7 @@ import {
   emptyAttribution,
   evalMaxCostPerAttempt,
   evalSpendAllowsClaim,
+  evalTrialDiffHasFiles,
   gradingToSave,
   hiddenTestsToSave,
   listUtcOffsetSteps,
@@ -207,6 +210,8 @@ import {
   dedupeBudgetCounterSnapshots,
   makeDefaultOpsSettings,
   normalizeEvalSettings,
+  normalizeTopUpPagination,
+  parseBillingPeriodClosureSnapshot,
   parseConsumedRefreshTokenHashes,
   parseEvalRecheckMeta,
   sameHash,
@@ -254,6 +259,8 @@ import {
   type ListEnrolledDevicesResult,
   type ListEvalRunsFilter,
   type ListEvalSuitesFilter,
+  type ListTopUpRequestsFilter,
+  type HasAutoApprovedTopUpInPeriodParams,
   type ModelSpendAggregateRow,
   type MostUsedSetting,
   type MostUsedSettingFilter,
@@ -414,6 +421,12 @@ function parseJson<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string): boolean {
+  return UUID_RE.test(value);
 }
 
 function mapOrgRow(r: PgRow): Organization {
@@ -1436,6 +1449,9 @@ function mapSocRow(r: PgRow): SocAuditEvent {
     redactedPromptJson: String(r.redacted_prompt_json),
     redactedResponseText: String(r.redacted_response_text),
     clientIpHash: toNullStr(r.client_ip_hash),
+    isTest: toBool(r.is_test),
+    isEval: toBool(r.is_eval),
+    testActorEmail: toNullStr(r.test_actor_email),
   };
 }
 
@@ -1731,6 +1747,7 @@ function mapBillingPeriodClosureRow(r: PgRow): BillingPeriodClosure {
     exportSha256: toNullStr(r.export_sha256),
     lockedBy: toNullStr(r.locked_by),
     lockedAt: toNullIso(r.locked_at),
+    snapshot: parseBillingPeriodClosureSnapshot(r.snapshot_json),
     updatedAt: toIso(r.updated_at),
   };
 }
@@ -3114,8 +3131,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         detected_findings_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
         redacted_prompt_json    TEXT NOT NULL,
         redacted_response_text  TEXT NOT NULL,
-        client_ip_hash          TEXT
+        client_ip_hash          TEXT,
+        is_test                 BOOLEAN NOT NULL DEFAULT FALSE,
+        is_eval                 BOOLEAN NOT NULL DEFAULT FALSE,
+        test_actor_email        TEXT
       );
+      ALTER TABLE soc_audit_events ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE soc_audit_events ADD COLUMN IF NOT EXISTS is_eval BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE soc_audit_events ADD COLUMN IF NOT EXISTS test_actor_email TEXT;
 
       CREATE TABLE IF NOT EXISTS trace_spans (
         span_id          TEXT PRIMARY KEY,
@@ -3271,8 +3294,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         export_sha256     TEXT,
         locked_by         TEXT,
         locked_at         TIMESTAMPTZ,
+        snapshot_json     TEXT,
         updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE billing_period_closures ADD COLUMN IF NOT EXISTS snapshot_json TEXT;
 
       CREATE TABLE IF NOT EXISTS admin_api_tokens (
         token_id       TEXT PRIMARY KEY,
@@ -3384,6 +3409,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_topups_status_created ON topup_requests (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_scope ON topup_requests (scope_type, scope_id);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_status_expires ON topup_requests (status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_topups_requester_created ON topup_requests (requester_user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_topups_scope_decided ON topup_requests (scope_type, scope_id, status, decided_at DESC, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_teams_bu_id ON teams (bu_id);
       CREATE INDEX IF NOT EXISTS idx_pg_bus_org_id ON business_units (org_id);
       CREATE INDEX IF NOT EXISTS idx_pg_alerts_ack_ts ON budget_alerts (acknowledged, event_ts DESC);
@@ -3408,6 +3435,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_tools_lang_ts ON tool_usage_events (programming_language, event_ts DESC) WHERE programming_language IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_pg_soc_team_ts ON soc_audit_events (team_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_soc_verdict_ts ON soc_audit_events (model_armor_verdict, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_soc_real_ts ON soc_audit_events (event_ts DESC) WHERE is_test = FALSE AND is_eval = FALSE;
 
       CREATE TABLE IF NOT EXISTS eval_suites (
         suite_id             TEXT PRIMARY KEY,
@@ -4747,7 +4775,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getUser(userId: string): Promise<User | null> {
-    const res = await this.query('SELECT * FROM users WHERE user_id::text = $1', [userId]);
+    if (!isUuid(userId)) return null;
+    const res = await this.query('SELECT * FROM users WHERE user_id = $1::uuid', [userId]);
     return res.rows[0] ? mapUserRow(res.rows[0]) : null;
   }
 
@@ -6832,27 +6861,46 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   // Top-Up Requests
-  private async resolveScopeName(scopeType: ScopeType, scopeId: string): Promise<string> {
-    if (scopeType === 'user') {
-      const u = await this.getUser(scopeId);
-      return u ? `${u.displayName} (${u.email})` : scopeId;
-    }
-    if (scopeType === 'team') {
-      const t = await this.getTeam(scopeId);
-      return t?.name ?? scopeId;
-    }
-    if (scopeType === 'bu') {
-      const b = await this.getBusinessUnit(scopeId);
-      return b?.name ?? scopeId;
-    }
-    const o = await this.getOrganization(scopeId);
-    return o?.name ?? scopeId;
-  }
+  private static readonly TOPUP_SELECT_SQL = `
+    SELECT t.*,
+           u.email AS requester_email,
+           u.display_name AS requester_name,
+           su.display_name AS scope_user_display_name,
+           su.email AS scope_user_email,
+           st.name AS scope_team_name,
+           sb.name AS scope_bu_name,
+           so.name AS scope_org_name,
+           au.display_name AS approver_name
+    FROM topup_requests t
+    LEFT JOIN users u ON u.user_id = t.requester_user_id
+    LEFT JOIN users su
+      ON t.scope_type = 'user'
+     AND su.user_id = CASE
+       WHEN t.scope_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+         THEN t.scope_id::uuid
+       ELSE NULL
+     END
+    LEFT JOIN teams st ON t.scope_type = 'team' AND st.team_id = t.scope_id
+    LEFT JOIN business_units sb ON t.scope_type = 'bu' AND sb.bu_id = t.scope_id
+    LEFT JOIN organizations so ON t.scope_type = 'org' AND so.org_id = t.scope_id
+    LEFT JOIN users au ON t.approver_email IS NOT NULL AND LOWER(au.email) = LOWER(t.approver_email)`;
 
-  private async hydrateTopUpRow(r: PgRow): Promise<TopUpRequest> {
+  private mapTopUpRow(r: PgRow, nowMs = Date.now()): TopUpRequest {
     const scopeType = String(r.scope_type) as TopUpScopeType;
     const scopeId = String(r.scope_id);
-    const scopeName = await this.resolveScopeName(scopeType, scopeId);
+    const scopeName = (() => {
+      if (scopeType === 'user') {
+        if (r.scope_user_email !== null && r.scope_user_email !== undefined) {
+          const email = String(r.scope_user_email);
+          const displayName = String(r.scope_user_display_name ?? email);
+          return `${displayName} (${email})`;
+        }
+        return scopeId;
+      }
+      if (scopeType === 'team') return toNullStr(r.scope_team_name) ?? scopeId;
+      if (scopeType === 'bu') return toNullStr(r.scope_bu_name) ?? scopeId;
+      return toNullStr(r.scope_org_name) ?? scopeId;
+    })();
     const rawTargetPeriod = toNullStr(r.target_period);
     const targetPeriod: TopUpTargetPeriod =
       rawTargetPeriod === 'daily' || rawTargetPeriod === 'monthly'
@@ -6879,13 +6927,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         const exp = toNullIso(r.expires_at);
         if (rawStatus === 'approved' && exp) {
           const expMs = Date.parse(exp);
-          if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+          if (!Number.isNaN(expMs) && expMs <= nowMs) {
             return 'expired' as TopUpStatus;
           }
         }
         return rawStatus;
       })(),
       approverEmail: toNullStr(r.approver_email),
+      approverName: toNullStr(r.approver_name),
       decisionNote: toNullStr(r.decision_note),
       decidedAt: toNullIso(r.decided_at),
       expiresAt: toNullIso(r.expires_at),
@@ -6893,13 +6942,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     };
   }
 
-  public async listTopUpRequests(filter?: {
-    status?: TopUpStatus;
-    scopeType?: TopUpScopeType;
-    requesterUserId?: string;
-    limit?: number;
-    offset?: number;
-  }): Promise<TopUpRequest[]> {
+  private buildTopUpWhereClause(
+    filter?: Omit<ListTopUpRequestsFilter, 'limit' | 'offset'>,
+  ): { where: string; params: unknown[]; empty: boolean } {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (filter?.status === 'expired') {
@@ -6914,49 +6959,87 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.scopeType);
       clauses.push(`t.scope_type = $${params.length}`);
     }
+    if (filter?.scopeId) {
+      params.push(filter.scopeId);
+      clauses.push(`t.scope_id = $${params.length}`);
+    }
     if (filter?.requesterUserId) {
+      if (!isUuid(filter.requesterUserId)) {
+        return { where: '', params: [], empty: true };
+      }
       params.push(filter.requesterUserId);
-      clauses.push(`t.requester_user_id::text = $${params.length}`);
+      clauses.push(`t.requester_user_id = $${params.length}::uuid`);
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    let limitClause = '';
-    if (filter?.limit !== undefined) {
-      params.push(filter.limit);
-      const lIdx = params.length;
-      params.push(filter.offset ?? 0);
-      const oIdx = params.length;
-      limitClause = ` LIMIT $${lIdx} OFFSET $${oIdx}`;
-    }
+    return {
+      where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+      params,
+      empty: false,
+    };
+  }
+
+  public async listTopUpRequests(filter?: ListTopUpRequestsFilter): Promise<TopUpRequest[]> {
+    const { where, params, empty } = this.buildTopUpWhereClause(filter);
+    if (empty) return [];
+    const { limit, offset } = normalizeTopUpPagination(filter);
+    params.push(limit);
+    const lIdx = params.length;
+    params.push(offset);
+    const oIdx = params.length;
     const res = await this.query(
-      `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
-       FROM topup_requests t
-       LEFT JOIN users u ON u.user_id = t.requester_user_id
+      `${PgControlPlaneRepository.TOPUP_SELECT_SQL}
        ${where}
-       ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC${limitClause}`,
+       ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC
+       LIMIT $${lIdx} OFFSET $${oIdx}`,
       params,
     );
-    const rows = await Promise.all(res.rows.map((r) => this.hydrateTopUpRow(r)));
     const nowMs = Date.now();
-    return rows.map((row) => {
-      if (row.status === 'approved' && row.expiresAt) {
-        const expMs = Date.parse(row.expiresAt);
-        if (!Number.isNaN(expMs) && expMs <= nowMs) {
-          return { ...row, status: 'expired' as TopUpStatus };
-        }
-      }
-      return row;
-    });
+    return res.rows.map((r) => this.mapTopUpRow(r, nowMs));
+  }
+
+  public async countTopUpRequests(
+    filter?: Omit<ListTopUpRequestsFilter, 'limit' | 'offset'>,
+  ): Promise<number> {
+    const { where, params, empty } = this.buildTopUpWhereClause(filter);
+    if (empty) return 0;
+    const res = await this.query(
+      `SELECT COUNT(*)::int AS cnt FROM topup_requests t ${where}`,
+      params,
+    );
+    return Math.round(toNum(res.rows[0]?.cnt, 0));
+  }
+
+  public async hasAutoApprovedTopUpInPeriod(
+    params: HasAutoApprovedTopUpInPeriodParams,
+  ): Promise<boolean> {
+    const scopeId = params.userId.trim();
+    if (!scopeId) return false;
+    const scopeType = params.scopeType ?? 'user';
+    const clauses = [
+      'scope_type = $1',
+      'scope_id = $2',
+      "status IN ('approved', 'expired')",
+      "(approver_email = 'policy:auto_approve' OR STRPOS(COALESCE(decision_note, ''), 'policy:auto_approve') > 0)",
+      'COALESCE(decided_at, created_at) >= $3::timestamptz',
+    ];
+    const args: unknown[] = [scopeType, scopeId, params.sinceIso];
+    if (params.untilIso) {
+      args.push(params.untilIso);
+      clauses.push(`COALESCE(decided_at, created_at) < $${args.length}::timestamptz`);
+    }
+    const res = await this.query(
+      `SELECT 1 AS ok FROM topup_requests WHERE ${clauses.join(' AND ')} LIMIT 1`,
+      args,
+    );
+    return res.rows.length > 0;
   }
 
   public async getTopUpRequest(requestId: string): Promise<TopUpRequest | null> {
+    if (!isUuid(requestId)) return null;
     const res = await this.query(
-      `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
-       FROM topup_requests t
-       LEFT JOIN users u ON u.user_id = t.requester_user_id
-       WHERE t.request_id::text = $1`,
+      `${PgControlPlaneRepository.TOPUP_SELECT_SQL} WHERE t.request_id = $1::uuid`,
       [requestId],
     );
-    return res.rows[0] ? this.hydrateTopUpRow(res.rows[0]) : null;
+    return res.rows[0] ? this.mapTopUpRow(res.rows[0]) : null;
   }
 
   public async createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest> {
@@ -9737,9 +9820,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `INSERT INTO soc_audit_events (
          audit_id, request_id, trace_id, event_ts, user_email, bu_id, team_id,
          served_model, model_armor_verdict, detected_findings_json,
-         redacted_prompt_json, redacted_response_text, client_ip_hash
+         redacted_prompt_json, redacted_response_text, client_ip_hash,
+         is_test, is_eval, test_actor_email
        ) VALUES (
-         $1, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13
+         $1, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13,
+         $14, $15, $16
        )`,
       [
         event.auditId,
@@ -9755,6 +9840,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         event.redactedPromptJson,
         event.redactedResponseText,
         event.clientIpHash,
+        event.isTest === true,
+        event.isEval === true,
+        toTrimmedNull(event.testActorEmail),
       ],
     );
   }
@@ -9769,6 +9857,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     limit?: number;
     offset?: number;
     includeFullBody?: boolean;
+    includeTest?: boolean;
+    includeEval?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -9780,6 +9870,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.verdict) {
       params.push(filter.verdict);
       clauses.push(`model_armor_verdict = $${params.length}`);
+    }
+    if (filter?.includeTest === false) {
+      clauses.push('is_test = FALSE');
+    }
+    if (filter?.includeEval === false) {
+      clauses.push('is_eval = FALSE');
     }
     if (filter?.triageStatus === 'open') {
       clauses.push(`audit_id NOT IN (SELECT audit_id FROM soc_case_triage WHERE triage_status <> 'open')`);
@@ -9847,6 +9943,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     buId?: string;
     userEmail?: string;
     includeClosed?: boolean;
+    includeTest?: boolean;
+    includeEval?: boolean;
     limit?: number;
   }): Promise<SocFindingMetadataRow[]> {
     const clauses: string[] = [
@@ -9865,11 +9963,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (!filter.includeClosed) {
       clauses.push("(t.triage_status IS NULL OR t.triage_status NOT IN ('resolved', 'false_positive'))");
     }
+    if (!filter.includeTest) {
+      clauses.push('s.is_test = FALSE');
+    }
+    if (!filter.includeEval) {
+      clauses.push('s.is_eval = FALSE');
+    }
     const limit = Math.min(10_000, Math.max(1, filter.limit ?? 5_000));
     params.push(limit);
     const res = await this.query(
       `SELECT s.audit_id, s.event_ts, s.user_email, s.bu_id, s.team_id,
               s.served_model, s.model_armor_verdict, s.detected_findings_json,
+              s.is_test, s.is_eval, s.test_actor_email,
               t.triage_status
        FROM soc_audit_events s
        LEFT JOIN soc_case_triage t ON t.audit_id = s.audit_id
@@ -9888,6 +9993,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       modelArmorVerdict: String(r.model_armor_verdict ?? 'MASKED') as ModelArmorVerdict,
       detectedFindings: parseJson<string[]>(r.detected_findings_json, []),
       triageStatus: toNullStr(r.triage_status) as SocTriageStatus | null,
+      isTest: toBool(r.is_test),
+      isEval: toBool(r.is_eval),
+      testActorEmail: toNullStr(r.test_actor_email),
     }));
   }
 
@@ -11185,14 +11293,33 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows.map(mapEnrolledDeviceRecordRow);
   }
 
-  public async countActiveDevicesByUser(): Promise<Map<string, number>> {
+  public async countActiveDevicesByUser(
+    userIds?: readonly string[],
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (userIds !== undefined) {
+      const uniqueIds = Array.from(
+        new Set(userIds.map((id) => id.trim()).filter((id) => id.length > 0 && isUuid(id))),
+      );
+      if (uniqueIds.length === 0) return counts;
+      const res = await this.query(
+        `SELECT user_id::text AS user_id, COUNT(*)::int AS cnt
+         FROM enrolled_devices
+         WHERE status = 'active' AND user_id = ANY($1::uuid[])
+         GROUP BY user_id`,
+        [uniqueIds],
+      );
+      for (const r of res.rows) {
+        counts.set(String(r.user_id), Math.round(toNum(r.cnt, 0)));
+      }
+      return counts;
+    }
     const res = await this.query(
       `SELECT user_id::text AS user_id, COUNT(*)::int AS cnt
        FROM enrolled_devices
        WHERE status = 'active'
        GROUP BY user_id`,
     );
-    const counts = new Map<string, number>();
     for (const r of res.rows) {
       counts.set(String(r.user_id), Math.round(toNum(r.cnt, 0)));
     }
@@ -11793,16 +11920,23 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         : status === 'locked'
           ? (existing?.lockedAt ?? now)
           : null;
+    const snapshot: BillingPeriodClosureSnapshot | null =
+      input.snapshot !== undefined
+        ? input.snapshot
+        : status === 'locked'
+          ? (existing?.snapshot ?? null)
+          : null;
+    const snapshotJson = snapshot ? JSON.stringify(snapshot) : null;
 
     const res = await this.query(
       `INSERT INTO billing_period_closures (
          billing_month, status, frozen_currency, frozen_fx_rate,
          total_spend_usd, total_budget_usd, dispute_notes, export_sha256,
-         locked_by, locked_at, updated_at
+         locked_by, locked_at, snapshot_json, updated_at
        ) VALUES (
          $1, $2, $3, $4,
          $5, $6, $7, $8,
-         $9, $10::timestamptz, NOW()
+         $9, $10::timestamptz, $11, NOW()
        )
        ON CONFLICT (billing_month) DO UPDATE SET
          status = EXCLUDED.status,
@@ -11814,6 +11948,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          export_sha256 = EXCLUDED.export_sha256,
          locked_by = EXCLUDED.locked_by,
          locked_at = EXCLUDED.locked_at,
+         snapshot_json = EXCLUDED.snapshot_json,
          updated_at = NOW()
        RETURNING *`,
       [
@@ -11827,6 +11962,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         exportSha256,
         lockedBy,
         lockedAt,
+        snapshotJson,
       ],
     );
     return mapBillingPeriodClosureRow(res.rows[0]);
@@ -12990,10 +13126,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async listEvalTrials(
     runId: string,
-    options?: { includeTurns?: boolean },
+    options?: { includeTurns?: boolean; includePayload?: boolean },
   ): Promise<EvalTrial[]> {
+    const omitPayload = options?.includePayload === false;
+    const selectCols = omitPayload
+      ? `${EVAL_TRIAL_LIGHTWEIGHT_COLUMNS_SQL},
+         CASE WHEN t.final_diff IS NOT NULL AND OCTET_LENGTH(t.final_diff) > 0 THEN 1 ELSE 0 END AS has_diff,
+         CASE WHEN t.final_diff IS NOT NULL AND (SUBSTR(t.final_diff, 1, 2048) LIKE '%diff --git%' OR SUBSTR(t.final_diff, 1, 2048) LIKE '%+++ %') THEN 1 ELSE 0 END AS has_files`
+      : 't.*';
     const res = await this.query(
-      `SELECT t.*
+      `SELECT ${selectCols}
        FROM eval_trials t
        LEFT JOIN eval_cases c ON c.case_id = t.case_id
        WHERE t.run_id = $1
@@ -13001,7 +13143,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [runId],
     );
 
-    const trials = res.rows.map(mapEvalTrialRow);
+    const trials = res.rows.map((r) => {
+      const trial = mapEvalTrialRow(r);
+      if (!omitPayload) return trial;
+      const hasDiff = toBool(r.has_diff);
+      return {
+        ...trial,
+        hasDiff,
+        hasFiles: hasDiff && toBool(r.has_files),
+        diffOmitted: hasDiff,
+        payloadLoaded: false,
+      };
+    });
     if (!options?.includeTurns || trials.length === 0) {
       return trials;
     }
@@ -13039,6 +13192,25 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (!options?.includeTurns) return trial;
     const turns = await this.listEvalTrialTurns(trialId);
     return { ...trial, turns };
+  }
+
+  public async getEvalTrialById(
+    trialId: string,
+    options?: { includeTurns?: boolean },
+  ): Promise<EvalTrial | null> {
+    const trial = await this.getEvalTrial(trialId, {
+      includeTurns: options?.includeTurns ?? true,
+    });
+    if (!trial) return null;
+    const diff = trial.finalDiff ?? '';
+    const hasDiff = diff.length > 0;
+    return {
+      ...trial,
+      hasDiff,
+      hasFiles: evalTrialDiffHasFiles(diff),
+      diffOmitted: false,
+      payloadLoaded: true,
+    };
   }
 
   public async claimNextPendingEvalTrial(

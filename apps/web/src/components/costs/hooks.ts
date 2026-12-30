@@ -1,33 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { ModelProvider, SeriesKind, SeriesResponse, TelemetrySourceId } from '@agy/shared';
 import { getSeries } from '../../api/series';
 import { useRoute } from '../../router';
+import { DEFAULT_SEARCH_WAIT_MS, useDebouncedSearch } from '../ui/SearchBox';
 import type { SelectedPeriod, SelectedScope } from '../ui/ScopeBar';
 
 /** What is typed in a search box, and the address a moment later. */
-export function useAddressSearch(): readonly [text: string, change: (next: string) => void] {
+export function useAddressSearch(
+  delayMs = DEFAULT_SEARCH_WAIT_MS,
+): readonly [text: string, change: (next: string, now?: boolean) => void] {
   const { route, setParams } = useRoute();
   const inAddress = route.params.q ?? '';
-  const [text, setText] = useState(inAddress);
-  const timer = useRef<number | null>(null);
-
-  useEffect(() => setText(inAddress), [inAddress]);
-  useEffect(
-    () => () => {
-      if (timer.current !== null) window.clearTimeout(timer.current);
-    },
-    [],
-  );
-
-  const change = useCallback(
-    (next: string) => {
-      setText(next);
-      if (timer.current !== null) window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setParams({ q: next.trim() || undefined }, { replace: true }), 220);
-    },
+  const commit = useCallback(
+    (next: string) => setParams({ q: next || undefined }, { replace: true }),
     [setParams],
   );
-  return [text, change];
+  return useDebouncedSearch(inAddress, commit, delayMs);
 }
 
 export interface SeriesState {

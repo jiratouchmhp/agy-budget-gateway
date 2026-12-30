@@ -615,10 +615,13 @@ async function queryUsersWithMultiIdp(
   const pageSlice = candidates.slice(startIdx, startIdx + query.pageSize);
 
   const sliceIds = pageSlice.map((c) => c.user.userId);
-  const [activeKeyCountByUser, sliceIdentities, sliceMembershipsByUser] =
+  const [activeKeyCountByUser, activeDeviceCountByUser, sliceIdentities, sliceMembershipsByUser] =
     await Promise.all([
       sliceIds.length > 0
         ? services.repo.countActiveKeysByUser({ userIds: sliceIds })
+        : Promise.resolve(new Map<string, number>()),
+      sliceIds.length > 0
+        ? services.repo.countActiveDevicesByUser(sliceIds)
         : Promise.resolve(new Map<string, number>()),
       !needsAllIdentitiesUpfront && sliceIds.length > 0
         ? services.repo.listUserIdentities({ userIds: sliceIds })
@@ -639,6 +642,8 @@ async function queryUsersWithMultiIdp(
     const secondaryTeamIds = userMemberships
       .filter((m) => m.membershipType === 'secondary' && m.teamId !== u.teamId)
       .map((m) => m.teamId);
+    const activeKeyCount = activeKeyCountByUser.get(u.userId) ?? 0;
+    const activeDeviceCount = activeDeviceCountByUser.get(u.userId) ?? 0;
     return {
       ...userRest,
       ...entry.metrics,
@@ -646,7 +651,9 @@ async function queryUsersWithMultiIdp(
       userStatus,
       memberships: userMemberships,
       secondaryTeamIds,
-      activeKeyCount: activeKeyCountByUser.get(u.userId) ?? 0,
+      activeKeyCount,
+      activeDeviceCount,
+      hasActiveWorkstation: activeDeviceCount > 0 || activeKeyCount > 0,
       status: resolvePersonBudgetStatus(entry.effectiveStatus, entry.metrics.status),
       // These two include the caps above the person, so a screen can add "Team at 72%".
       limitingScope: entry.limitingScope,

@@ -2370,17 +2370,11 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       const autoResult = await withAutoApproveTargetLock(targetLockKey, async () =>
         services.repo.withTransaction(async () => {
           await services.repo.lockBudgetPolicyScope(scopeType, scopeId);
-          const priorRequests = await services.repo.listTopUpRequests({
-            scopeType: 'user',
+          const alreadyAutoApprovedThisMonth = await services.repo.hasAutoApprovedTopUpInPeriod({
+            userId: scopeId,
+            sinceIso: monthStartIso,
+            scopeType,
           });
-          const alreadyAutoApprovedThisMonth = priorRequests.some(
-            (r) =>
-              r.scopeType === scopeType &&
-              r.scopeId === scopeId &&
-              (r.approverEmail === 'policy:auto_approve' ||
-                (r.decisionNote ?? '').includes('policy:auto_approve')) &&
-              (r.decidedAt ?? r.createdAt) >= monthStartIso,
-          );
           if (alreadyAutoApprovedThisMonth) {
             return null;
           }

@@ -162,6 +162,9 @@ module "observability" {
   bq_deletion_protection           = var.bq_deletion_protection
   bq_finops_retention_days         = var.bq_finops_retention_days
   bq_billing_export_table          = var.bq_billing_export_table
+  enable_bq_daily_quota            = var.enable_bq_daily_quota
+  bq_daily_query_quota_mib         = var.bq_daily_query_quota_mib
+  bq_daily_scanned_alert_mib       = var.bq_daily_scanned_alert_mib
   gateway_p99_latency_threshold_ms = var.gateway_p99_latency_threshold_ms
   enable_console_soc_audit_viewer  = var.enable_console_soc_audit_viewer
   enable_monitoring_alerts         = var.enable_monitoring_alerts

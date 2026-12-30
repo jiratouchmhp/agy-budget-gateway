@@ -60,6 +60,10 @@ export function SeatPriceCard({
   }, [draftPrice, currentPrice, effectiveDefault, onSeatPriceChange]);
 
   const bins = cohorts?.data?.seatBreakevenBins ?? [];
+  const binsTotalSpendUsd = bins.reduce(
+    (sum, b) => sum + (Number.isFinite(b.totalSpendUsd) && b.totalSpendUsd > 0 ? b.totalSpendUsd : 0),
+    0,
+  );
   const cohortSummary = cohorts?.data?.summary;
   const hasBins = bins.length > 0 && (cohortSummary?.activeUsers ?? 0) > 0;
   const hasConfiguredRoi = Boolean(
@@ -97,7 +101,7 @@ export function SeatPriceCard({
   const activeCount = cohortSummary?.activeUsers ?? active;
   const actualSpendUsd = usingServerRoi
     ? summary.totalUsd
-    : bins.reduce((sum, b) => sum + b.totalSpendUsd, 0) || summary.totalUsd;
+    : binsTotalSpendUsd || summary.totalUsd;
   const equivalentSeatUsd = usingServerRoi
     ? (roi?.equivalentSeatCostUsd ?? activeCount * draftPrice)
     : activeCount * draftPrice;
@@ -282,7 +286,7 @@ export function SeatPriceCard({
                   columns: [
                     { label: 'Spend band', align: 'left' },
                     { label: 'Users', align: 'right' },
-                    { label: 'Share', align: 'right' },
+                    { label: 'User share', align: 'right' },
                     { label: 'Total spend', align: 'right' },
                     { label: 'vs. seat', align: 'left' },
                   ],
@@ -324,14 +328,20 @@ export function SeatPriceCard({
                 <p className="mb-1.5 text-caption text-muted">Spend by band</p>
                 <BarList
                   label="Total spend in each breakeven band"
-                  items={bins.map((b) => ({
-                    id: b.id,
-                    label: b.label,
-                    value: b.totalSpendUsd,
-                    display: formatMoney(b.totalSpendUsd),
-                    right: formatPercentWhole(b.userSharePct),
-                    color: b.isBelowSeatPrice ? 'var(--good-fill)' : 'var(--hot-fill)',
-                  }))}
+                  items={bins.map((b) => {
+                    const spendUsd =
+                      Number.isFinite(b.totalSpendUsd) && b.totalSpendUsd > 0 ? b.totalSpendUsd : 0;
+                    const spendSharePct =
+                      binsTotalSpendUsd > 0 ? (100 * spendUsd) / binsTotalSpendUsd : 0;
+                    return {
+                      id: b.id,
+                      label: b.label,
+                      value: spendUsd,
+                      display: formatMoney(spendUsd),
+                      right: `${formatPercentWhole(spendSharePct)} of spend`,
+                      color: b.isBelowSeatPrice ? 'var(--good-fill)' : 'var(--hot-fill)',
+                    };
+                  })}
                 />
               </div>
             ) : null}

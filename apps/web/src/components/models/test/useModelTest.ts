@@ -29,6 +29,15 @@ import { useToast } from '../../ToastProvider';
 import { TEST_PRESETS, type PromptPreset } from './presets';
 import { classifyTestOutcome } from './ResultCard';
 
+export const SIMULATOR_TEST_LABEL_NOTE =
+  'Test calls are labeled as tests and do not open real Inbox cases against the selected colleague.';
+
+export function simulatorTestLabelNote(isOther: boolean): string {
+  return isOther
+    ? SIMULATOR_TEST_LABEL_NOTE
+    : 'Test calls are labeled as tests and do not open real Inbox cases.';
+}
+
 export interface TestPerson {
   user: UserNode;
   team: TeamNode;
@@ -606,10 +615,19 @@ export function useModelTest() {
           description: 'Grant a budget top-up to continue.',
         });
       } else if (cls.kind === 'model_armor_blocked') {
+        const note = simulatorTestLabelNote(
+          !isAuditor &&
+            Boolean(
+              (selfUserRef.current && currentCtx.user.userId !== selfUserRef.current.userId) ||
+                (!selfUserRef.current &&
+                  email &&
+                  currentCtx.user.email.toLowerCase() !== email.trim().toLowerCase()),
+            ),
+        );
         pushToast({
           variant: 'warning',
           title: 'Blocked by Model Armor',
-          description: outcome.errorMessage ?? 'Prompt screening stopped the request before reaching the model.',
+          description: `${outcome.errorMessage ?? 'Prompt screening stopped the request before reaching the model.'} ${note}`,
         });
       } else if (cls.kind === 'mcp_blocked' || cls.kind === 'tool_blocked' || cls.kind === 'cap_exceeded') {
         pushToast({
@@ -624,13 +642,23 @@ export function useModelTest() {
           description: `Routed to fallback model for ${formatDisplayCurrency(outcome.usage.estimatedUsd, { decimals: 4 })}.`,
         });
       } else if (cls.kind === 'masked') {
+        const note = simulatorTestLabelNote(
+          !isAuditor &&
+            Boolean(
+              (selfUserRef.current && currentCtx.user.userId !== selfUserRef.current.userId) ||
+                (!selfUserRef.current &&
+                  email &&
+                  currentCtx.user.email.toLowerCase() !== email.trim().toLowerCase()),
+            ),
+        );
         pushToast({
           variant: 'info',
           title: 'Sensitive data masked before sending',
-          description:
+          description: `${
             outcome.detectedFindings.length > 0
-              ? `Masked: ${outcome.detectedFindings.map((f) => describeSecurityFinding(f).shortLabel).join(', ')}`
-              : 'Sensitive entities were redacted before reaching the model.',
+              ? `Masked: ${outcome.detectedFindings.map((f) => describeSecurityFinding(f).shortLabel).join(', ')}.`
+              : 'Sensitive items were masked before reaching the model.'
+          } ${note}`,
         });
       } else if (outcome.httpStatus >= 400) {
         pushToast({
@@ -794,10 +822,19 @@ export function useModelTest() {
         setLiveHeaders(lastSuiteOutcome.responseHeaders);
       }
       await refreshSelectedUserAndTree();
+      const note = simulatorTestLabelNote(
+        !isAuditor &&
+          Boolean(
+            (selfUserRef.current && currentCtx.user.userId !== selfUserRef.current.userId) ||
+              (!selfUserRef.current &&
+                email &&
+                currentCtx.user.email.toLowerCase() !== email.trim().toLowerCase()),
+          ),
+      );
       pushToast({
         variant: 'success',
         title: '4-point guardrail check complete',
-        description: 'Inspect individual traces or click any result to review its pipeline.',
+        description: `Click any result to inspect its steps. ${note}`,
       });
     } finally {
       setSuiteRunning(false);
@@ -823,6 +860,8 @@ export function useModelTest() {
         : Boolean(email) && currentCtx.user.email.toLowerCase() === email?.trim().toLowerCase()
       : false;
 
+  const isOther = !isAuditor && Boolean(currentCtx && (selfUser || email) && !isSelf);
+
   return {
     isLiveGateway,
     loading,
@@ -839,7 +878,8 @@ export function useModelTest() {
     selectPerson: (user: UserNode) => {
       if (!isAuditor) setSelectedUser(user);
     },
-    isOther: !isAuditor && Boolean(currentCtx && (selfUser || email) && !isSelf),
+    isOther,
+    testLabelNote: simulatorTestLabelNote(isOther),
     model: models.find((m) => m.modelId === selectedModelId) ?? null,
     selectedModelId,
     selectModel,

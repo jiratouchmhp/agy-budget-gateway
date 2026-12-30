@@ -9,6 +9,7 @@ import { Card } from '../../ui/Card';
 import { EmptyArt } from '../../ui/EmptyArt';
 import { Segmented } from '../../ui/KpiTabs';
 import { SeriesPathChart, formatCount, type PathSeries } from '../../viz';
+import { frontierOf } from '../../viz/SeriesPathChart';
 import { MOST_LINES, lineColor, ratioText, shownOf, smallMoney } from '../../viz/pathLines';
 
 type Measure = 'cost' | 'tokens';
@@ -87,8 +88,41 @@ export function describeEfforts(all: readonly EffortModel[]): string | null {
     : `${among}${name(fast)} answers fastest, in **${formatMs(at(fast).typicalMs)}**. ${name(cheap)} is cheapest, at **${smallMoney(at(cheap).avgCostUsd)}** a request.`;
 }
 
+/**
+ * Selects up to `MOST_LINES` models to draw (or more if the frontier alone exceeds `MOST_LINES`):
+ * computes the non-dominated frontier across ALL models first so cheaper, faster models are never
+ * dropped before drawing, then fills remaining slots by highest spend while preserving spend order.
+ */
+export function selectEffortModels(models: readonly EffortModel[], measure: Measure): EffortModel[] {
+  if (models.length <= MOST_LINES) return [...models];
+  const allPoints = models.flatMap((m) =>
+    m.steps.map((r) => {
+      const rawX = measure === 'cost' ? r.avgCostUsd : r.avgTokens;
+      return {
+        modelId: m.id,
+        x: Number.isFinite(rawX) ? rawX : 0,
+        y: Number.isFinite(r.typicalMs) ? r.typicalMs : 0,
+      };
+    }),
+  );
+  const frontierIds = new Set(
+    frontierOf(allPoints, { x: 'lower', y: 'lower' }).map((point) => point.modelId),
+  );
+  const remaining = Math.max(0, MOST_LINES - frontierIds.size);
+  const chosenIds = new Set(frontierIds);
+  let added = 0;
+  for (const m of models) {
+    if (added >= remaining) break;
+    if (!chosenIds.has(m.id)) {
+      chosenIds.add(m.id);
+      added += 1;
+    }
+  }
+  return models.filter((m) => chosenIds.has(m.id));
+}
+
 export function effortPaths(models: readonly EffortModel[], measure: Measure): PathSeries[] {
-  return models.slice(0, MOST_LINES).map((m, i) => ({
+  return selectEffortModels(models, measure).map((m, i) => ({
     id: m.id,
     label: m.label,
     color: lineColor(i),
@@ -128,11 +162,19 @@ export function ModelEffortCard({
   const live = useRequest(initialData ? null : requestKey, (signal) => getModelEfforts(query, { signal }));
   const request = initialData ? { ...live, data: initialData } : live;
   const models = useMemo(() => effortModels(request.data?.rows ?? [], names), [request.data, names]);
+  const drawn = useMemo(() => selectEffortModels(models, measure), [models, measure]);
   const series = useMemo(() => effortPaths(models, measure), [models, measure]);
-  const levels = models.slice(0, MOST_LINES).some((m) => m.steps.length > 1);
+  const levels = drawn.some((m) => m.steps.length > 1);
   const dots = series.reduce((n, s) => n + s.points.length, 0);
   const enough = models.some((m) => m.steps.some((r) => r.requestCount >= ENOUGH_REQUESTS));
-  const cut = shownOf(series.length, models.length, 'models');
+  const topBySpendIds = useMemo(() => new Set(models.slice(0, MOST_LINES).map((m) => m.id)), [models]);
+  const swappedInFrontier = drawn.some((m) => !topBySpendIds.has(m.id));
+  const cut =
+    models.length > series.length
+      ? swappedInFrontier
+        ? `Showing ${series.length} of ${models.length.toLocaleString('en-US')} models: best trade-offs plus highest spend.`
+        : shownOf(series.length, models.length, 'models')
+      : '';
   return (
     <Card
       span={span}

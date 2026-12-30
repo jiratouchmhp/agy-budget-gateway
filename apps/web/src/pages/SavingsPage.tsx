@@ -4,6 +4,8 @@ import {
   getUsageAnalytics,
   listCommitments,
 } from '../api/client';
+import { getTelemetryUnavailableState } from '../components/costs/costsUtils';
+import { UsageUnavailableBanner } from '../components/costs/parts';
 import { SavingsOpportunitiesView } from '../components/savings/SavingsOpportunitiesView';
 import { SavingsPlannerView } from '../components/savings/SavingsPlannerView';
 import { useRequest } from '../components/finops/useRequest';
@@ -51,6 +53,11 @@ export function SavingsPage() {
   );
 
   const data = efficiency.data;
+  const effHealth = getTelemetryUnavailableState(data);
+  const usageHealth = getTelemetryUnavailableState(usage.data);
+  const safeUsage = usageHealth.unavailable
+    ? { ...usage, data: null, error: usageHealth.detail }
+    : usage;
   const scopeLabel = scope?.scopeType === 'user' ? (data?.scope.scopeName ?? scope.label) : scope?.label;
 
   return (
@@ -59,8 +66,26 @@ export function SavingsPage() {
       <PersonScopeBanner personName={scopeLabel} />
       <ViewTabs page="savings" views={views} active={view} params={route.params} />
 
-      {data ? (
-        <div aria-busy={efficiency.loading} className={efficiency.loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}>
+      {data && effHealth.unavailable ? (
+        <UsageUnavailableBanner
+          title={effHealth.title}
+          detail={effHealth.detail}
+          onRetry={() => {
+            efficiency.reload();
+            usage.reload();
+          }}
+          testId="savings-usage-unavailable"
+        />
+      ) : data ? (
+        <div aria-busy={efficiency.loading} className={efficiency.loading ? 'space-y-[18px] opacity-60 transition-opacity' : 'space-y-[18px] transition-opacity'}>
+          {effHealth.partial ? (
+            <UsageUnavailableBanner
+              title={effHealth.title}
+              detail={effHealth.detail}
+              onRetry={efficiency.reload}
+              testId="savings-usage-degraded"
+            />
+          ) : null}
           {view === 'plan' ? (
             <SavingsPlannerView
               key={`${data.scope.scopeId}:${data.range}:${data.month}`}
@@ -71,7 +96,7 @@ export function SavingsPage() {
           ) : (
             <SavingsOpportunitiesView
               efficiency={data}
-              usage={usage}
+              usage={safeUsage}
               lengths={lengths}
             />
           )}
