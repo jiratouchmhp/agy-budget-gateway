@@ -205,7 +205,9 @@ describe('evaluation runner protocol', () => {
           testRunner: 'node',
         });
         expect(trial.task.hiddenTests[0].content).toContain(HIDDEN);
-        expect(trial.limits).toMatchObject({ timeoutSec: 900, maxCostUsd: 1.5 });
+        const expectedCap = trial.setting.effort === 'high' ? 2.04 : 1;
+        expect(trial.limits).toMatchObject({ timeoutSec: 900, maxCostUsd: expectedCap });
+        expect(trial.maxAttemptBudgetUsd).toBe(expectedCap);
         expect(trial.rates.outputUsdPer1m).toBeGreaterThan(0);
         expect((await t.runner('heartbeat', { runId: run.runId, trialId: trial.trialId, workerId: 'w1' })).body).toEqual({ cancel: false });
         const solved = trial.setting.effort === 'high';
@@ -409,26 +411,82 @@ describe('evaluation runner protocol', () => {
   );
 
   it(
-    'keeps the worst case of attempts in flight inside the budget',
+    'holds expected attempt cost for in-flight claims inside the budget',
     withSetup(async (t) => {
-      const run = await t.startRun({ attempts: 5, maxBudgetUsd: 3 });
+      // gemini-4-hydrogen high expected cost is ~$0.509 (per-trial cap $2.04):
+      // three concurrent claims fit via expected-cost holdback ($1.528 <= $3.00) even though
+      // worst-case holdback (3 * $2.04 = $6.12) would exceed the $3.00 cap.
+      const run = await t.startRun({ settings: [HIGH], attempts: 5, maxBudgetUsd: 3 });
       const first = await t.claim(run.runId, 'w1');
       const second = await t.claim(run.runId, 'w2');
+      const third = await t.claim(run.runId, 'w3');
       expect(second.trial).toBeTruthy();
-      expect(await t.claim(run.runId, 'w3')).toEqual({ wait: true });
+      expect(third.trial).toBeTruthy();
 
-      const usage = { inputTokens: 0, cachedTokens: 0, outputTokens: 100_000, thinkingTokens: 0 };
-      await t.runner('result', t.result(run.runId, first.trial, { usage }, 'w1'));
-      // One attempt is still in flight, so wait for its real cost.
+      const usage = (outputTokens: number) => ({
+        inputTokens: 0,
+        cachedTokens: 0,
+        outputTokens,
+        thinkingTokens: 0,
+      });
+      // $1.50 spent + (2 in-flight + 1 next) * $0.509 = $3.028 > $3.00 -> wait.
+      await t.runner('result', t.result(run.runId, first.trial, { usage: usage(200_000) }, 'w1'));
       expect(await t.claim(run.runId, 'w1')).toEqual({ wait: true });
-      const heavy = { ...usage, outputTokens: 200_000 };
-      await t.runner('result', t.result(run.runId, second.trial, { usage: heavy }, 'w2'));
+      // $2.40 spent + (1 in-flight + 1 next) * $0.509 = $3.419 > $3.00 -> wait.
+      await t.runner('result', t.result(run.runId, second.trial, { usage: usage(120_000) }, 'w2'));
+      expect(await t.claim(run.runId, 'w1')).toEqual({ wait: true });
+      // $2.70 spent + $0.509 > $3.00 with none in flight -> skip remaining and finish.
+      await t.runner('result', t.result(run.runId, third.trial, { usage: usage(40_000) }, 'w3'));
       expect(await t.claim(run.runId, 'w1')).toEqual({ done: true });
       const done = await t.detail(run.runId);
       expect(done.status).toBe('completed');
       expect(done.statusReason).toMatch(/spend limit/);
       expect(done.totalCostUsd).toBeLessThanOrEqual(3);
-      expect(done.trials.filter((x) => x.status === 'skipped')).toHaveLength(3);
+      expect(done.trials.filter((x) => x.status === 'skipped')).toHaveLength(2);
+    }),
+  );
+
+  it(
+    'clamps maxAttemptBudgetUsd against remaining unreserved budget and accounts for heartbeat running_cost_usd',
+    withSetup(async (t) => {
+      // gemini-4-hydrogen high: per-attempt cap $2.04, expected holdback ~$0.5094.
+      const run = await t.startRun({ settings: [HIGH], attempts: 4, maxBudgetUsd: 3 });
+      const first = await t.claim(run.runId, 'w1');
+      expect(first.trial.maxAttemptBudgetUsd).toBe(2.04);
+
+      // Report $1.50 live spend on w1 (200k output tokens @ $7.50/1M = $1.50).
+      const outUsage = (outputTokens: number) => ({
+        inputTokens: 0,
+        cachedTokens: 0,
+        outputTokens,
+        thinkingTokens: 0,
+      });
+      await t.runner('heartbeat', {
+        runId: run.runId,
+        trialId: first.trial.trialId,
+        workerId: 'w1',
+        spending: { usage: outUsage(200_000) },
+      });
+
+      // w2 sees remaining = $3.00 - max($0.5094, $1.50) = $1.50 -> clamped to $1.50 (not $2.04).
+      const second = await t.claim(run.runId, 'w2');
+      expect(second.trial.maxAttemptBudgetUsd).toBe(1.5);
+      expect(second.trial.limits.maxCostUsd).toBe(1.5);
+
+      // Report $1.10 live spend on w2 (~146,667 output tokens -> $1.10): $1.50 + $1.10 + $0.5094 = $3.1094 > $3.00 -> w3 waits.
+      await t.runner('heartbeat', {
+        runId: run.runId,
+        trialId: second.trial.trialId,
+        workerId: 'w2',
+        spending: { usage: outUsage(146_667) },
+      });
+      expect(await t.claim(run.runId, 'w3')).toEqual({ wait: true });
+
+      // Finish w1 ($1.50) and w2 ($0.90) -> settled $2.40, remaining $0.60 >= $0.5094 -> w3 clamped to $0.60.
+      await t.runner('result', t.result(run.runId, first.trial, { usage: outUsage(200_000) }, 'w1'));
+      await t.runner('result', t.result(run.runId, second.trial, { usage: outUsage(120_000) }, 'w2'));
+      const third = await t.claim(run.runId, 'w3');
+      expect(third.trial.maxAttemptBudgetUsd).toBe(0.6);
     }),
   );
 
@@ -446,17 +504,62 @@ describe('evaluation runner protocol', () => {
       ];
       for (const [over, errorCode] of cases) {
         const run = await t.startRun();
-        for (let i = 0; i < 3; i += 1) {
+        const attempts = errorCode === 'blocked' || errorCode === 'downgraded' ? 1 : 3;
+        for (let i = 0; i < attempts; i += 1) {
           const { trial } = await t.claim(run.runId);
           const sent = await t.runner('result', t.result(run.runId, trial, over));
-          expect(sent.body, errorCode).toEqual({ ok: true, retrying: i < 2 });
+          expect(sent.body, errorCode).toEqual({ ok: true, retrying: i < attempts - 1 });
         }
         const done = await t.detail(run.runId);
         expect(done.status, errorCode).toBe('failed');
         expect(done.trials[0]).toMatchObject({ status: 'error', errorCode, testsPassed: 0 });
         expect(done.trials[0].wasDowngraded).toBe(errorCode === 'downgraded');
-        expect(done.totalCostUsd).toBeCloseTo(done.trials[0].costUsd * 3, 5);
+        expect(done.totalCostUsd).toBeCloseTo(done.trials[0].costUsd * attempts, 5);
         expect(JSON.stringify(done)).not.toContain('sk-attempt');
+      }
+    }),
+  );
+
+  it(
+    'accepts blocked and downgraded runner outcomes without retrying and clears finalDiff',
+    withSetup(async (t) => {
+      for (const [outcome, extra] of [
+        ['blocked', { status: null, retryable: false, servedModel: null, blocked: false, downgraded: false }],
+        [
+          'downgraded',
+          {
+            status: null,
+            retryable: false,
+            servedModel: 'gemini-helium',
+            servedModels: [],
+            blocked: false,
+            downgraded: false,
+          },
+        ],
+      ] as const) {
+        const run = await t.startRun();
+        const { trial } = await t.claim(run.runId);
+        const sent = await t.runner(
+          'result',
+          t.result(run.runId, trial, {
+            outcome,
+            diff: 'diff --git a/src/add.js b/src/add.js\n--- a/src/add.js\n+++ b/src/add.js\n',
+            ...extra,
+          }),
+        );
+        expect(sent.status, outcome).toBe(200);
+        expect(sent.body, outcome).toEqual({ ok: true, retrying: false });
+        const done = (await t.admin('GET', `/runs/${run.runId}?includePayloads=1`)).body as EvalRunDetail;
+        expect(done.status, outcome).toBe('failed');
+        expect(done.trials[0]).toMatchObject({
+          status: 'error',
+          errorCode: outcome,
+          wasDowngraded: outcome === 'downgraded',
+          finalDiff: null,
+        });
+        if (outcome === 'downgraded') {
+          expect(done.trials[0].servedModel).toBe('gemini-helium');
+        }
       }
     }),
   );
@@ -477,7 +580,7 @@ describe('evaluation runner protocol', () => {
         status: 'running',
         runnerState: 'stopped',
         statusReason: 'The test runner stopped before the run was done.',
-        totalCostUsd: 1.5,
+        totalCostUsd: 1.0,
       });
       expect(stopped.trials.map((x) => x.status)).toEqual(['pending', 'pending']);
       expect(t.keys.deleted).toEqual(['hash-1']);
@@ -655,7 +758,10 @@ describe('evaluation runner protocol', () => {
         await t.runner('result', t.result(run.runId, trial, { outcome }));
         const done = await t.detail(run.runId);
         expect(done.status).toBe('completed');
-        expect(done.trials[0]).toMatchObject({ status: 'failed', errorCode: outcome });
+        expect(done.trials[0]).toMatchObject({
+          status: outcome === 'spend_limit' ? 'budget_capped' : 'failed',
+          errorCode: outcome,
+        });
       }
       const run = await t.startRun();
       const { trial } = await t.claim(run.runId);
@@ -1144,11 +1250,9 @@ describe('grading redaction and free re-check', () => {
           checkRuns: null,
         }),
       );
-      // 5: error (blocked) -> retried twice, ends as error -> must be skipped
-      for (let r = 0; r < 3; r += 1) {
-        const cur = r === 0 ? claimed[5] : (await t.claim(run.runId)).trial;
-        await t.runner('result', t.result(run.runId, cur, { blocked: true }));
-      }
+      // 5: error (blocked) -> never retried, ends as error -> must be skipped
+      const blockedRes = await t.runner('result', t.result(run.runId, claimed[5], { blocked: true }));
+      expect(blockedRes.body).toEqual({ ok: true, retrying: false });
 
       const before = (await t.admin('GET', `/runs/${run.runId}?includePayloads=1`)).body as EvalRunDetail;
       expect(before.status).toBe('completed');

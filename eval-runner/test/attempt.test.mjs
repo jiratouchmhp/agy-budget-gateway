@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { agyArgs, decideOutcome, readAgyOutput, runAttempt } from '../lib/attempt.mjs';
+import { agyArgs, decideOutcome, readAgyOutput, resolveMaxAttemptBudgetUsd, runAttempt } from '../lib/attempt.mjs';
 import { emptySpending } from '../lib/limits.mjs';
 import { makeDiff } from '../lib/workspace.mjs';
 import { canUnshare, listen, localSandbox, reply, RUNNER_ROOT, trialFor } from './helpers.mjs';
@@ -120,12 +120,25 @@ test('a slow model is a timeout, an unavailable one is not the model\'s fault', 
   assert.match(down.errorDetail, /503/);
 });
 
-test('a downgraded or blocked answer is never scored', real, async (t) => {
+test('a downgraded or blocked answer stops on the first call, is not retried, and is never scored', real, async (t) => {
   for (const action of ['downgraded', 'blocked']) {
-    const result = await attempt(t, (_req, res) => reply(res, say([{ text: 'hi' }]), { 'x-agy-budget-action': action }));
-    assert.equal(result.outcome, 'infra_error');
+    let calls = 0;
+    const headers =
+      action === 'downgraded'
+        ? { 'x-agy-budget-action': action, 'x-agy-served-model': 'gemini-4-hydrogen' }
+        : { 'x-agy-budget-action': action };
+    // Return a tool call so the agent would normally keep looping across turns.
+    const result = await attempt(t, (_req, res) => {
+      calls += 1;
+      reply(res, say([write('x', String(calls))]), headers);
+    });
+    assert.equal(calls, 1, `${action} must stop after the first call`);
+    assert.equal(result.outcome, action);
+    assert.equal(result.retryable, false);
     assert.equal(result[action], true);
     assert.equal(result.tests, null);
+    assert.equal(result.checkRuns, null);
+    if (action === 'downgraded') assert.equal(result.servedModel, 'gemini-4-hydrogen');
   }
 });
 
@@ -171,7 +184,30 @@ test('outcome rules', () => {
   assert.equal(of({ endedBy: 'timeout' }, { lastCallError: { status: 429 } }), 'infra_error');
   assert.equal(of({ endedBy: null }, { lastCallError: { status: 400 } }), 'finished');
   assert.equal(of({ endedBy: null }, { steps: 0 }), 'infra_error');
-  assert.equal(of({ endedBy: 'abort' }, { spendLimitHit: true }), 'spend_limit');
+  const capped = decideOutcome({ run: { endedBy: 'abort' }, calls: { ...calls, spendLimitHit: true } });
+  assert.equal(capped.outcome, 'spend_limit');
+  assert.equal(capped.status, 'budget_capped');
+  assert.equal(capped.retryable, false);
+  for (const extra of [{ blocked: true }, { lastCallError: { status: 403 } }, { lastCallError: { status: 451 } }]) {
+    const decided = decideOutcome({ run: { endedBy: 'abort' }, calls: { ...calls, ...extra } });
+    assert.equal(decided.outcome, 'blocked');
+    assert.equal(decided.retryable, false);
+  }
+  const down = decideOutcome({
+    run: { endedBy: 'abort' },
+    calls: { ...calls, downgraded: true, servedModels: ['gemini-4-hydrogen'] },
+  });
+  assert.equal(down.outcome, 'downgraded');
+  assert.equal(down.retryable, false);
+  assert.equal(down.servedModel, 'gemini-4-hydrogen');
+  const rejectedDown = decideOutcome({
+    run: { endedBy: 'abort' },
+    calls: { ...calls, downgraded: true, servedModels: ['gemini-4-neon'], downgradeTarget: 'gemini-4-hydrogen' },
+    requestedModelId: 'gemini-4-neon',
+  });
+  assert.equal(rejectedDown.outcome, 'downgraded');
+  assert.match(rejectedDown.reason, /instead of switching to gemini-4-hydrogen/);
+  assert.equal(decideOutcome({ run: { endedBy: null }, calls: { ...calls, lastCallError: { status: 503 } } }).retryable, true);
 });
 
 test('an oddly named file is left out and the attempt is still scored', real, async (t) => {
@@ -732,4 +768,122 @@ test('ownTests ignores block comments, strings, Python mixins and docstrings, wh
 
   const emptyFile = await attempt(t, once([write('test/math.test.mjs', '// empty\n')]), { trial: trialFor(TASK) });
   assert.deepEqual(emptyFile.checkRuns.ownTests, { passed: 0, total: 1, failedNames: ['The visible tests did not finish cleanly'] });
+});
+
+test('stops immediately on downgraded flag or served-model mismatch and on blocked HTTP 403/451', real, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-agent-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const retryingAgent = path.join(dir, 'agent.sh');
+  fs.writeFileSync(
+    retryingAgent,
+    [
+      '#!/bin/sh',
+      'exec node -e \'',
+      'const u = process.env.AGY_LLM_GATEWAY_URL + "/v1beta/models/gemini-4-neon:generateContent";',
+      '(async () => { for (let i = 0; i < 10; i++) { try { await fetch(u, { method: "POST", body: "{}" }); } catch {} } })();',
+      '\'',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+
+  for (const [label, handler, expected] of [
+    ['403', (_req, res) => res.writeHead(403).end('{"error":"denied"}'), 'blocked'],
+    ['451', (_req, res) => res.writeHead(451).end('{"error":"policy"}'), 'blocked'],
+    ['policy_blocked', (_req, res) => res.writeHead(400, { 'x-agy-budget-action': 'policy_blocked' }).end('{}'), 'blocked'],
+    ['downgraded flag', (_req, res) => reply(res, say([write('a', '1')]), { 'x-agy-downgraded': 'true', 'x-agy-served-model': 'gemini-4-hydrogen' }), 'downgraded'],
+    ['served mismatch', (_req, res) => reply(res, say([write('a', '1')]), { 'x-agy-served-model': 'gemini-4-carbon' }), 'downgraded'],
+  ]) {
+    let calls = 0;
+    const result = await attempt(
+      t,
+      (req, res) => {
+        calls += 1;
+        handler(req, res);
+      },
+      { agentCommand: retryingAgent },
+    );
+    assert.equal(calls, 1, label);
+    assert.equal(result.outcome, expected, label);
+    assert.equal(result.retryable, false, label);
+    assert.equal(result[expected], true, label);
+    if (label === 'served mismatch') assert.equal(result.servedModel, 'gemini-4-carbon');
+    if (label === 'downgraded flag') assert.equal(result.servedModel, 'gemini-4-hydrogen');
+  }
+});
+
+test('honors per-trial maxAttemptBudgetUsd and marks status budget_capped', real, async (t) => {
+  assert.equal(resolveMaxAttemptBudgetUsd({ maxAttemptBudgetUsd: 5.5, limits: { maxCostUsd: 1.5 } }), 5.5);
+  assert.equal(resolveMaxAttemptBudgetUsd({ limits: { maxAttemptBudgetUsd: 4.25, maxCostUsd: 1.5 } }), 4.25);
+  assert.equal(resolveMaxAttemptBudgetUsd({ maxAttemptBudgetUsd: null, limits: { maxCostUsd: 3 } }), 3);
+  assert.equal(resolveMaxAttemptBudgetUsd({ maxAttemptBudgetUsd: -1, limits: { maxCostUsd: 0 } }), 1.5);
+
+  // Per-trial cap lower than legacy limits.maxCostUsd stops the attempt and sets budget_capped.
+  const tight = trialFor(TASK, {
+    maxAttemptBudgetUsd: 0.0004,
+    limits: { timeoutSec: 60, maxCostUsd: 1.5, maxOutputBytes: 1e6 },
+  });
+  const capped = await attempt(t, (_req, res) => reply(res, say([write('x', '1')])), { trial: tight });
+  assert.equal(capped.outcome, 'spend_limit');
+  assert.equal(capped.status, 'budget_capped');
+  assert.equal(capped.retryable, false);
+  assert.equal(capped.tests, null);
+  assert.equal(capped.steps, 2);
+
+  // Per-trial cap higher than legacy limits.maxCostUsd lets a more expensive model finish.
+  const roomy = trialFor(TASK, {
+    limits: { timeoutSec: 60, maxCostUsd: 0.0004, maxAttemptBudgetUsd: 2.0, maxOutputBytes: 1e6 },
+  });
+  const done = await attempt(
+    t,
+    (_req, res, body) => {
+      const { turn } = JSON.parse(body).labels;
+      reply(res, say(turn < 3 ? [write('add.mjs', 'export const add = (a, b) => a + b;\n')] : [{ text: 'Done.' }]));
+    },
+    { trial: roomy },
+  );
+  assert.equal(done.outcome, 'finished');
+  assert.equal(done.status, null);
+  assert.equal(done.steps, 4);
+  assert.deepEqual(done.tests, { passed: 1, total: 1, failedNames: [] });
+});
+
+test('plain JS/TS check scripts pass when exiting 0 and fail on throw in hidden and visible checks', real, async (t) => {
+  const plainTask = {
+    files: [
+      { path: 'src/index.ts', content: 'export function solve(s: string): string { return s; }\n' },
+      {
+        path: 'test/check.test.ts',
+        content: 'import { solve } from "../src/index.ts";\nif (solve("hi") !== "HI") throw new Error("Expected uppercase");\n',
+      },
+    ],
+    hiddenTests: [
+      {
+        path: 'verify.ts',
+        content: 'import { solve } from "./src/index.ts";\nif (solve("hello") !== "HELLO") throw new Error("Expected uppercase output");\n',
+      },
+    ],
+  };
+  const fixed = await attempt(
+    t,
+    once([write('src/index.ts', 'export function solve(s: string): string { return s.toUpperCase(); }\n')]),
+    { trial: trialFor(plainTask) },
+  );
+  assert.equal(fixed.outcome, 'finished');
+  assert.deepEqual(fixed.tests, { passed: 1, total: 1, failedNames: [] });
+  assert.deepEqual(fixed.checkRuns.startingTests, { passed: 1, total: 1, failedNames: [] });
+  assert.deepEqual(fixed.checkRuns.ownTests, { passed: 1, total: 1, failedNames: [] });
+
+  const broken = await attempt(t, once([], 'No changes.'), { trial: trialFor(plainTask) });
+  assert.equal(broken.outcome, 'finished');
+  assert.deepEqual(broken.tests, { passed: 0, total: 1, failedNames: ['verify.ts'] });
+  assert.deepEqual(broken.checkRuns.ownTests, { passed: 0, total: 1, failedNames: ['test/check.test.ts'] });
+
+  // Comment-only hidden test files must still fail instead of passing as plain scripts.
+  const emptyHidden = await attempt(t, once([], 'ok'), {
+    trial: trialFor({
+      files: [{ path: 'a.mjs', content: 'export const x = 1;\n' }],
+      hiddenTests: [{ path: 'empty.test.mjs', content: '// nothing here\n' }],
+    }),
+  });
+  assert.deepEqual(emptyHidden.tests, { passed: 0, total: 1, failedNames: ['The hidden tests did not finish cleanly'] });
 });

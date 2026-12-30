@@ -14,6 +14,7 @@ import {
   EvalTestRunnerSchema,
   EvalWorkspaceFileSchema,
   type CreateEvalCaseInput,
+  type EvalWorkspaceFile,
   type ValidateEvalTaskInput,
   type ValidateEvalTaskResult,
 } from '@agy/shared';
@@ -103,7 +104,10 @@ export interface TaskHarnessValidationResult extends ValidateEvalTaskResult {
  *   3. At least one baseline test fails before any candidate model edits code.
  */
 export async function validateTaskHarness(
-  input: ValidateEvalTaskInput,
+  input: ValidateEvalTaskInput & {
+    testFiles?: EvalWorkspaceFile[];
+    supportFiles?: EvalWorkspaceFile[];
+  },
 ): Promise<TaskHarnessValidationResult> {
   const warnings: string[] = [];
   const errors: string[] = [];
@@ -111,11 +115,13 @@ export async function validateTaskHarness(
   const executionMode = input.executionMode ?? 'agent_workspace';
   const workspaceFiles = input.workspaceFiles ?? [];
   const testCode = input.testCode ?? null;
+  const testFiles = input.testFiles ?? [];
+  const hasTests = Boolean(testCode && testCode.trim()) || testFiles.length > 0;
 
   if (executionMode === 'agent_workspace' && workspaceFiles.length === 0) {
     errors.push('Workspace must contain at least one file for agent_workspace tasks.');
   }
-  if (executionMode === 'agent_workspace' && (!testCode || !testCode.trim())) {
+  if (executionMode === 'agent_workspace' && !hasTests) {
     errors.push('Deterministic testCode is required for agent_workspace tasks.');
   }
 
@@ -123,6 +129,8 @@ export async function validateTaskHarness(
     workspaceFiles,
     initialFiles: workspaceFiles,
     testCode,
+    testFiles,
+    supportFiles: input.supportFiles,
     allowedPackages: input.allowedPackages ?? [],
     schemaColumns: input.schemaColumns,
   });
@@ -140,7 +148,7 @@ export async function validateTaskHarness(
       `Baseline workspace has ${verification.hallucinations.length} static import, symbol, or schema issue(s); resolve before benchmarking models.`,
     );
   }
-  if (executionMode === 'agent_workspace' && testCode?.trim() && verification.testsTotal === 0) {
+  if (executionMode === 'agent_workspace' && hasTests && verification.testsTotal === 0) {
     errors.push(
       'Test suite registered 0 tests. Register assertions using test(name, fn).',
     );

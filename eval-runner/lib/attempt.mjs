@@ -3,9 +3,17 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { emptySpending } from './limits.mjs';
-import { createModelProxy } from './proxy.mjs';
+import { createModelProxy, sameModelFamily } from './proxy.mjs';
 import { IsolationError } from './sandbox.mjs';
-import { combineRerun, expectedTests, isTestFile, judge, judgeDetails, testCommand } from './scoring.mjs';
+import {
+  combineRerun,
+  expectedTests,
+  hasExecutableJs,
+  isPlainCheckScript,
+  isTestFile,
+  judgeDetails,
+  testCommand,
+} from './scoring.mjs';
 import { MAX_NEWLY_SKIPPED, skippedTests } from './skips.mjs';
 import {
   applyDiff,
@@ -21,10 +29,25 @@ import {
 } from './workspace.mjs';
 
 export const TEST_TIMEOUT_MS = 60_000;
+export const DEFAULT_MAX_ATTEMPT_BUDGET_USD = 1.5;
 const BRIDGE_URL = 'http://127.0.0.1:8787';
 // Linux refuses a single argument longer than 128 KiB.
 const MAX_PROMPT_BYTES = 120_000;
 const SAVED_DIFF_ERROR = 'The saved changes could not be applied.';
+
+/** Picks the per-trial/per-model spend cap from a claim payload, falling back to the legacy limit. */
+export function resolveMaxAttemptBudgetUsd(trial) {
+  for (const candidate of [
+    trial?.maxAttemptBudgetUsd,
+    trial?.limits?.maxAttemptBudgetUsd,
+    trial?.limits?.maxCostUsd,
+  ]) {
+    if (candidate === null || candidate === undefined || candidate === '') continue;
+    const value = Number(candidate);
+    if (Number.isFinite(value) && value > 0) return value;
+  }
+  return DEFAULT_MAX_ATTEMPT_BUDGET_USD;
+}
 
 /** Last message and status from `agy --output-format stream-json`. */
 export function readAgyOutput(stdout) {
@@ -66,21 +89,42 @@ export function agyArgs({ prompt, agyModelId, timeoutSec }) {
 }
 
 const isOutage = (failure) =>
-  Boolean(failure) && (failure.status === 0 || failure.status >= 500 || [200, 401, 403, 408, 429].includes(failure.status));
+  Boolean(failure) && (failure.status === 0 || failure.status >= 500 || [200, 401, 408, 429].includes(failure.status));
 
-export function decideOutcome({ run, calls }) {
-  if (calls.spendLimitHit) return { outcome: 'spend_limit' };
-  if (calls.blocked) return { outcome: 'infra_error', reason: 'The Gateway blocked a model call.' };
+export function decideOutcome({ run, calls, requestedModelId = null }) {
+  if (calls.spendLimitHit) {
+    return {
+      outcome: 'spend_limit',
+      status: 'budget_capped',
+      retryable: false,
+      reason: 'Stopped at the per-attempt spend cap.',
+    };
+  }
+  if (calls.blocked || calls.lastCallError?.status === 403 || calls.lastCallError?.status === 451) {
+    return { outcome: 'blocked', retryable: false, reason: 'The Gateway blocked a model call.' };
+  }
   if (calls.downgraded) {
-    return { outcome: 'infra_error', reason: 'The Gateway answered with a different model.' };
+    const servedModel = calls.servedModel ?? calls.servedModels?.at(-1) ?? null;
+    const switchedModel = servedModel && (!requestedModelId || !sameModelFamily(requestedModelId, servedModel));
+    const reason = calls.downgradeTarget
+      ? `The Gateway stopped the call instead of switching to ${calls.downgradeTarget}.`
+      : switchedModel
+        ? `The Gateway answered with ${servedModel} instead of the requested model.`
+        : 'The Gateway answered with a different model.';
+    return {
+      outcome: 'downgraded',
+      retryable: false,
+      servedModel,
+      reason,
+    };
   }
   if (isOutage(calls.lastCallError)) {
     const { status, detail } = calls.lastCallError;
-    return { outcome: 'infra_error', reason: `Model calls kept failing (${status || 'no answer'}): ${detail}` };
+    return { outcome: 'infra_error', retryable: true, reason: `Model calls kept failing (${status || 'no answer'}): ${detail}` };
   }
-  if (run.endedBy === 'timeout') return { outcome: 'timeout' };
-  if (calls.steps === 0) return { outcome: 'infra_error', reason: 'agy stopped before any model answered.' };
-  return { outcome: 'finished' };
+  if (run.endedBy === 'timeout') return { outcome: 'timeout', retryable: false };
+  if (calls.steps === 0) return { outcome: 'infra_error', retryable: true, reason: 'agy stopped before any model answered.' };
+  return { outcome: 'finished', retryable: false };
 }
 
 export async function runAttempt(trial, options) {
@@ -102,9 +146,12 @@ export async function runAttempt(trial, options) {
   // A new name each time: nothing that knew the last socket can find this one.
   const socketDir = path.join(bridgeDir, randomBytes(16).toString('hex'));
   const socket = path.join(socketDir, 'model.sock');
-  const spend = new AbortController();
+  const stop = new AbortController();
+  const maxAttemptBudgetUsd = resolveMaxAttemptBudgetUsd(trial);
   const result = {
     outcome: 'infra_error',
+    status: null,
+    retryable: true,
     exitCode: null,
     ...emptySpending(),
     steps: 0,
@@ -112,6 +159,7 @@ export async function runAttempt(trial, options) {
     durationMs: 0,
     observedEfforts: [],
     servedModels: [],
+    servedModel: null,
     downgraded: false,
     blocked: false,
     files: [],
@@ -129,6 +177,7 @@ export async function runAttempt(trial, options) {
     for (const key of ['toolCalls', 'observedEfforts', 'servedModels', 'downgraded', 'blocked']) {
       result[key] = calls[key];
     }
+    result.servedModel = calls.servedModel ?? result.servedModels.at(-1) ?? null;
     return calls;
   };
   const personalDirs = (user, tag = user) => {
@@ -157,9 +206,11 @@ export async function runAttempt(trial, options) {
       } catch {
         signal.throwIfAborted();
         result.outcome = 'infra_error';
+        result.retryable = false;
         result.errorDetail = SAVED_DIFF_ERROR;
         return result;
       }
+      result.retryable = false;
       signal.throwIfAborted();
     } else {
       if (Buffer.byteLength(task.prompt) > MAX_PROMPT_BYTES) throw new Error('The task prompt is too long.');
@@ -172,8 +223,10 @@ export async function runAttempt(trial, options) {
         modelId: trial.setting.modelId,
         agyModelId: trial.agyModelId,
         rates: trial.rates,
-        maxCostUsd: limits.maxCostUsd,
-        onSpendLimit: () => spend.abort(),
+        maxCostUsd: maxAttemptBudgetUsd,
+        onSpendLimit: () => stop.abort(),
+        onDowngraded: () => stop.abort(),
+        onBlocked: () => stop.abort(),
       });
       meter.read = proxy.spending;
       fs.mkdirSync(socketDir);
@@ -196,7 +249,7 @@ export async function runAttempt(trial, options) {
         },
         bridgeSocket: socket,
         timeoutMs: limits.timeoutSec * 1000,
-        signal: AbortSignal.any([signal, spend.signal]),
+        signal: AbortSignal.any([signal, stop.signal]),
         maxOutputBytes: Math.max(limits.maxOutputBytes, 1024 * 1024),
       });
       // The agent is gone. Close its way out before anything else runs.
@@ -209,10 +262,17 @@ export async function runAttempt(trial, options) {
 
       const agy = readAgyOutput(run.stdout);
       result.finalText = agy.finalText;
-      const decided = decideOutcome({ run, calls });
+      const decided = decideOutcome({ run, calls, requestedModelId: trial.setting.modelId });
       outcome = decided.outcome;
+      result.status = decided.status ?? null;
+      result.retryable = decided.retryable ?? outcome === 'infra_error';
+      if (outcome === 'blocked') result.blocked = true;
+      if (outcome === 'downgraded') {
+        result.downgraded = true;
+        result.servedModel = decided.servedModel ?? result.servedModel;
+      }
       ownerUid = sandbox.uids.agent;
-      log('agent_done', { outcome, steps: calls.steps, refused: calls.refused, dropped: calls.dropped, failedCalls: calls.errors.length });
+      log('agent_done', { outcome, status: result.status, steps: calls.steps, refused: calls.refused, dropped: calls.dropped, failedCalls: calls.errors.length });
       notes.push(
         decided.reason,
         agy.error ?? (run.exitCode ? run.stderr.trim().slice(-1000) : null),
@@ -221,6 +281,12 @@ export async function runAttempt(trial, options) {
           ? `${calls.missingUsage} model calls ended without a token count. Their cost is an estimate.`
           : null,
       );
+      if (outcome === 'blocked' || outcome === 'downgraded') {
+        removeTree(repo);
+        result.outcome = outcome;
+        result.errorDetail = notes.filter(Boolean).join('\n') || null;
+        return result;
+      }
     }
 
     const tree = readTree(repo, ownerUid);
@@ -299,14 +365,22 @@ export async function runAttempt(trial, options) {
           if (text !== null) ownTextFiles.push({ path: file, content: text });
         }
       }
+      const emptyNodeFiles = (files) =>
+        task.testRunner === 'node'
+          ? new Set(files.filter((f) => isTestFile(f.path, 'node') && !hasExecutableJs(f.content)).map((f) => f.path))
+          : null;
       const startingRun = await runExtra({
         label: 'starting',
         title: 'The starting tests',
         overlay: startingFiles,
         testFiles: startingFiles,
         nullOnTimeout: false,
+        syntheticFileNames: emptyNodeFiles(startingFiles),
       });
-      const syntheticFileNames = task.testRunner === 'node' ? new Set(ownFiles.map((f) => f.path)) : null;
+      // Ignore Node's synthetic file-level pass for empty files or files that declare tests,
+      // while allowing non-empty plain check scripts (no test(...) wrapper) to report a pass.
+      const syntheticFileNames =
+        task.testRunner === 'node' ? new Set(ownFiles.filter((f) => !isPlainCheckScript(f)).map((f) => f.path)) : null;
       const ownOpts = {
         title: 'The visible tests',
         overlay: [],
@@ -354,7 +428,15 @@ export async function runAttempt(trial, options) {
     if (outcome === 'finished' && task.hiddenTests.length && task.testRunner) {
       const { run, parse, expected } = await runInGate({ overlay: task.hiddenTests, testFiles: task.hiddenTests });
       signal.throwIfAborted();
-      result.tests = judge(expected, parse(run.stdout), run.exitCode);
+      const syntheticFileNames =
+        task.testRunner === 'node'
+          ? new Set(
+              task.hiddenTests
+                .filter((f) => isTestFile(f.path, 'node') && !hasExecutableJs(f.content))
+                .map((f) => f.path),
+            )
+          : null;
+      result.tests = judgeDetails(expected, parse(run.stdout), run.exitCode, { syntheticFileNames }).outcome;
       log('tests_done', { passed: result.tests.passed, total: result.tests.total });
     }
 
@@ -363,6 +445,8 @@ export async function runAttempt(trial, options) {
   } catch (err) {
     if (proxy) recordCalls();
     result.outcome = 'infra_error';
+    result.status = null;
+    result.retryable = true;
     result.tests = null;
     result.checkRuns = null;
     result.errorDetail = signal.aborted ? 'The runner was stopped.' : err.message;

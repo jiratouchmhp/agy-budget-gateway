@@ -2,9 +2,14 @@ import { useMemo, useState, type CSSProperties } from 'react';
 import { ChevronDown } from 'lucide-react';
 import {
   EVAL_CHECK_LABELS,
+  EVAL_JOB_TYPES,
+  EVAL_JOB_TYPE_LABELS,
   RANKING_MIN_SOLVE_RATE,
   evalWorkPhrase,
   isScoredTrial,
+  isStopTask,
+  isTestedCase,
+  jobTypeFromCategory,
   settingKey,
   workInsight,
   workRows,
@@ -17,9 +22,20 @@ import {
 import { cn } from '../../../utils/cn';
 import { pluralize } from '../../../utils/format';
 import { Card } from '../../ui/Card';
+import { Chip } from '../../ui/Chip';
 import { Pips } from '../../viz';
 import type { AuditStart } from '../EvalTrialAuditDrawer';
-import { effortText, orderSettings, usd, type EvalView } from './evalModel';
+import {
+  BUDGET_CAPPED_STATE,
+  budgetCappedLabel,
+  budgetCappedOf,
+  effortText,
+  isBudgetCappedTrial,
+  orderSettings,
+  totalBudgetCapped,
+  usd,
+  type EvalView,
+} from './evalModel';
 import { ModelDot } from './parts';
 
 const MOST_COLUMNS = 5;
@@ -29,7 +45,11 @@ const MIN_PICK_SOLVED = 2;
 
 /** The recommended setting first, then top score, then the ones picked most, in the shared page order. */
 export function workColumns(view: EvalView, rows: readonly WorkRow[]): SettingResult[] {
-  const ordered = orderSettings(view.results.filter((r) => r.attempts > 0), view.best, view.answer.top);
+  const ordered = orderSettings(
+    view.results.filter((r) => r.attempts > 0 || budgetCappedOf(r) > 0),
+    view.best,
+    view.answer.top,
+  );
   const best = view.best && settingKey(view.best.setting);
   const top = view.answer.top && settingKey(view.answer.top.setting);
   const picked = (r: SettingResult) => rows.filter((row) => row.pick && settingKey(row.pick) === settingKey(r.setting)).length;
@@ -87,9 +107,46 @@ const noneSolved = (row: WorkRow) => row.cells.some((c) => c.attempts > 0) && ro
 export function WorkCard({ view, onOpen }: { view: EvalView; onOpen: (start: AuditStart) => void }) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [showAllCols, setShowAllCols] = useState(false);
-  const rows = useMemo(() => workRows(view.results, view.trials, view.cases, view.harness), [view]);
+  const rows = useMemo(() => {
+    const base = workRows(view.results, view.trials, view.cases, view.harness);
+    const present = new Set(base.map((r) => r.jobType));
+    const visibleKeys = new Set(view.results.map((r) => settingKey(r.setting)));
+    const tested = view.cases.filter((c) => isTestedCase(c, view.harness) && !isStopTask(c));
+    const cappedRows: WorkRow[] = [];
+    for (const jobType of EVAL_JOB_TYPES) {
+      if (present.has(jobType)) continue;
+      const own = tested.filter((c) => (c.jobType ?? jobTypeFromCategory(c.category)) === jobType);
+      if (own.length === 0) continue;
+      const ownIds = new Set(own.map((c) => c.caseId));
+      const hasCapped = view.trials.some(
+        (t) => ownIds.has(t.caseId) && visibleKeys.has(settingKey(t)) && isBudgetCappedTrial(t),
+      );
+      if (!hasCapped) continue;
+      cappedRows.push({
+        jobType,
+        label: EVAL_JOB_TYPE_LABELS[jobType],
+        tasks: own.map((c) => ({ caseId: c.caseId, title: c.title, tries: [] })),
+        cells: view.results.map((r) => ({
+          setting: r.setting,
+          solved: 0,
+          attempts: 0,
+          rate: 0,
+          costPerSolvedUsd: null,
+        })),
+        pick: null,
+        spread: 0,
+        everythingSolved: false,
+      });
+    }
+    return cappedRows.length > 0 ? [...base, ...cappedRows] : base;
+  }, [view]);
   const finishedList = useMemo(
-    () => orderSettings(view.results.filter((r) => r.attempts > 0), view.best, view.answer.top),
+    () =>
+      orderSettings(
+        view.results.filter((r) => r.attempts > 0 || budgetCappedOf(r) > 0),
+        view.best,
+        view.answer.top,
+      ),
     [view.results, view.best, view.answer.top],
   );
   const topColumns = useMemo(() => workColumns(view, rows), [view, rows]);
@@ -113,6 +170,13 @@ export function WorkCard({ view, onOpen }: { view: EvalView; onOpen: (start: Aud
   const visibleKeys = new Set(columns.map((r) => settingKey(r.setting)));
   const hasVisibleRows = apart.length > 0 || (open.has('solved') && solved.length > 0) || (open.has('none') && unsolved.length > 0);
   const crashed = view.results.reduce((sum, r) => sum + r.crashed, 0);
+  const cappedTotal = totalBudgetCapped(view.results);
+  const finding = [
+    crashed > 0 ? `${pluralize(crashed, 'crashed attempt')} not counted.` : '',
+    cappedTotal > 0 ? `${budgetCappedLabel(cappedTotal)}, kept apart from not solved.` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   const toggle = (key: string) =>
     setOpen((now) => {
       const next = new Set(now);
@@ -123,10 +187,13 @@ export function WorkCard({ view, onOpen }: { view: EvalView; onOpen: (start: Aud
   const pipWidth = columns.length >= 5 ? 48 : columns.length === 4 ? 60 : 80;
   const table: TableProps = { view, columns, visibleKeys, peerCosts, weak, picks, dense, pipWidth, onOpen };
 
+  const scoredRows = rows.filter((r) => r.cells.some((c) => c.attempts > 0));
+  const title = scoredRows.length > 0 ? workInsight(scoredRows, view.names) : BUDGET_CAPPED_STATE.label;
+
   return (
     <Card
-      title={workInsight(rows, view.names)}
-      finding={crashed > 0 ? `${pluralize(crashed, 'crashed attempt')} not counted.` : undefined}
+      title={title}
+      finding={finding || undefined}
       testId="eval-work"
       action={
         finishedList.length > topColumns.length ? (
@@ -263,6 +330,10 @@ function Work({ row, open, onToggle, view, columns, visibleKeys, peerCosts, weak
     view.trials.filter(
       (t) => settingKey(t) === settingKey(setting) && row.tasks.some((task) => task.caseId === t.caseId) && isScoredTrial(t),
     );
+  const cappedOf = (setting: EvalSetting) =>
+    view.trials.filter(
+      (t) => settingKey(t) === settingKey(setting) && row.tasks.some((task) => task.caseId === t.caseId) && isBudgetCappedTrial(t),
+    );
   const pad = dense ? 'px-1.5' : 'px-2';
   return (
     <>
@@ -281,7 +352,9 @@ function Work({ row, open, onToggle, view, columns, visibleKeys, peerCosts, weak
         {columns.map((r) => {
           const cell = row.cells.find((c) => settingKey(c.setting) === settingKey(r.setting));
           const own = attemptsOf(r.setting);
-          const first = own.find((t) => t.status === 'failed') ?? own[0];
+          const capped = cappedOf(r.setting);
+          const combined = [...own, ...capped];
+          const first = own.find((t) => t.status === 'failed') ?? own[0] ?? capped[0];
           return (
             <Tries
               key={settingKey(r.setting)}
@@ -289,12 +362,13 @@ function Work({ row, open, onToggle, view, columns, visibleKeys, peerCosts, weak
               setting={r.setting}
               tries={own.map((t) => t.status === 'passed').sort((a, b) => Number(b) - Number(a))}
               text={cell && cell.attempts > 0 ? `${cell.solved} of ${cell.attempts}` : ''}
+              cappedCount={capped.length}
               what={row.label}
               ruledOut={r.ruledOutBy.length > 0}
               why={ruledOutReason(r)}
               dense={dense}
               pipWidth={pipWidth}
-              onOpen={first ? () => onOpen({ trialId: first.trialId, trialIds: own.map((t) => t.trialId) }) : undefined}
+              onOpen={first ? () => onOpen({ trialId: first.trialId, trialIds: combined.map((t) => t.trialId) }) : undefined}
             />
           );
         })}
@@ -308,6 +382,9 @@ function Work({ row, open, onToggle, view, columns, visibleKeys, peerCosts, weak
               </span>
               {columns.map((r) => {
                 const tries = task.tries.find((t) => settingKey(t.setting) === settingKey(r.setting))?.outcomes ?? [];
+                const capped = view.trials.filter(
+                  (t) => settingKey(t) === settingKey(r.setting) && t.caseId === task.caseId && isBudgetCappedTrial(t),
+                );
                 return (
                   <Tries
                     key={settingKey(r.setting)}
@@ -315,12 +392,17 @@ function Work({ row, open, onToggle, view, columns, visibleKeys, peerCosts, weak
                     setting={r.setting}
                     tries={tries}
                     text={tries.length > 0 ? `${tries.filter(Boolean).length} of ${tries.length}` : ''}
+                    cappedCount={capped.length}
                     what={task.title}
                     ruledOut={r.ruledOutBy.length > 0}
                     why={ruledOutReason(r)}
                     dense={dense}
                     pipWidth={pipWidth}
-                    onOpen={tries.length > 0 ? () => onOpen({ caseId: task.caseId, setting: r.setting }) : undefined}
+                    onOpen={
+                      tries.length > 0 || capped.length > 0
+                        ? () => onOpen({ caseId: task.caseId, setting: r.setting })
+                        : undefined
+                    }
                   />
                 );
               })}
@@ -417,6 +499,7 @@ function Tries({
   setting,
   tries,
   text,
+  cappedCount = 0,
   what,
   ruledOut,
   why,
@@ -428,6 +511,7 @@ function Tries({
   setting: EvalSetting;
   tries: readonly boolean[];
   text: string;
+  cappedCount?: number;
   what: string;
   ruledOut: boolean;
   why?: string;
@@ -435,6 +519,12 @@ function Tries({
   pipWidth: number;
   onOpen?: () => void;
 }) {
+  const cappedText = cappedCount === 1 ? BUDGET_CAPPED_STATE.label : budgetCappedLabel(cappedCount);
+  const summary = text
+    ? `${text} solved${cappedCount > 0 ? `, ${budgetCappedLabel(cappedCount)}` : ''}`
+    : cappedCount > 0
+      ? cappedText
+      : 'Not run';
   const content = (
     <>
       <span className="flex min-w-0 flex-1 items-center gap-1.5 text-mid @2xl:hidden">
@@ -448,7 +538,16 @@ function Tries({
         <>
           <Pips tries={tries} width={pipWidth} />
           <span className="font-mono-tabular whitespace-nowrap text-muted">{text}</span>
+          {cappedCount > 0 ? (
+            <span className="font-mono-tabular whitespace-nowrap text-caption text-warn" title={BUDGET_CAPPED_STATE.note}>
+              {budgetCappedLabel(cappedCount)}
+            </span>
+          ) : null}
         </>
+      ) : cappedCount > 0 ? (
+        <Chip tone={BUDGET_CAPPED_STATE.tone} title={BUDGET_CAPPED_STATE.note}>
+          {cappedText}
+        </Chip>
       ) : (
         <span className="text-muted">Not run</span>
       )}
@@ -465,7 +564,7 @@ function Tries({
         <button
           type="button"
           title={why}
-          aria-label={`${view.names.say(setting)}, ${what}: ${text} solved${ruledOut ? ', ruled out by a safety check' : ''}. See the attempts`}
+          aria-label={`${view.names.say(setting)}, ${what}: ${summary}${ruledOut ? ', ruled out by a safety check' : ''}. See the attempts`}
           onClick={onOpen}
           className={cn(box, 'text-left transition-colors hover:bg-row-hover')}
         >
@@ -494,7 +593,8 @@ function Pick({
   dense: boolean;
 }) {
   const chosen = validPick(row, weak);
-  const nobody = row.cells.every((c) => c.solved === 0);
+  const anyScored = row.cells.some((c) => c.attempts > 0);
+  const nobody = anyScored && row.cells.every((c) => c.solved === 0);
   const hidden = chosen !== null && !visibleKeys.has(settingKey(chosen.setting));
   return (
     <div role="cell" className={cn('flex min-h-10 min-w-0 items-center justify-between gap-3 @2xl:min-h-0 @2xl:justify-start', dense ? 'px-1.5' : 'px-2')}>
@@ -509,7 +609,7 @@ function Pick({
         />
       ) : (
         <span className="whitespace-nowrap text-muted">
-          {nobody ? 'Nobody solved it' : row.pick ? 'No clear pick' : 'Too few tries'}
+          {!anyScored ? 'No scored attempts' : nobody ? 'Nobody solved it' : row.pick ? 'No clear pick' : 'Too few tries'}
         </span>
       )}
     </div>

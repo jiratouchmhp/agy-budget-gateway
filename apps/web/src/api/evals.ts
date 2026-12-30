@@ -41,10 +41,76 @@ export interface EvalStarterTasksResponse {
   starterKitCases: CreateEvalCaseInput[];
 }
 
+/** One enclosing budget scope evaluated by `GET /api/v1/evals/preflight`. */
+export interface EvalBudgetPreflightScope {
+  scope: 'team_monthly' | 'bu_monthly' | 'org_monthly';
+  scopeType: 'team' | 'bu' | 'org';
+  scopeId?: string;
+  scopeName: string;
+  spentUsd?: number;
+  effectiveLimitUsd?: number;
+  uncapped?: boolean;
+  utilizationPct: number;
+  projectedSpendUsd?: number;
+  projectedUtilizationPct?: number;
+  downgradePct?: number;
+  hardStopPct?: number;
+  autoDowngradeEnabled?: boolean;
+  enforcementMode?: 'enforce' | 'shadow';
+  status?: string;
+  blocking: boolean;
+  blocked?: boolean;
+  reason: string | null;
+}
+
+/** Warning or blocking notice emitted by `GET /api/v1/evals/preflight` or `GET /api/v1/evals/overview`. */
+export interface EvalBudgetPreflightWarning {
+  scope: EvalBudgetPreflightScope['scope'];
+  scopeType: EvalBudgetPreflightScope['scopeType'];
+  scopeId?: string;
+  scopeName: string;
+  severity: 'blocking' | 'warning';
+  utilizationPct: number;
+  projectedUtilizationPct?: number;
+  message: string;
+}
+
+/** Response payload returned by `GET /api/v1/evals/preflight`. */
+export interface EvalPreflightResponse {
+  ok: boolean;
+  blocked: boolean;
+  scopes: EvalBudgetPreflightScope[];
+  blockingScopes: EvalBudgetPreflightScope[];
+  warnings: EvalBudgetPreflightWarning[];
+  message: string | null;
+  autoDowngradeEnabled?: boolean;
+  gatewayReady: boolean;
+  runnerConfigured: boolean;
+  checkedAdditionalSpendUsd: number;
+}
+
+/** Response payload returned by `POST /api/v1/evals/suites/:suiteId/restore`. */
+export interface RestoreEvalSuiteResponse {
+  restored: boolean;
+  suiteId: string;
+  suite: EvalSuite;
+}
+
+/** Optional server-computed outcome counts attached to run detail responses. */
+export interface EvalRunDetailCounts {
+  solvedCount?: number;
+  failedCount?: number;
+  budgetCappedCount?: number;
+  errorCount?: number;
+  skippedCount?: number;
+}
+
 /** Extended overview payload returned by `GET /api/v1/evals/overview`. */
 export interface EvalOverviewApiResponse extends EvalOverviewResponse {
   gatewayReady?: boolean;
   socReplayAvailable?: boolean;
+  budgetBlocked?: boolean;
+  budgetWarnings?: EvalBudgetPreflightWarning[];
   starterSuiteName?: string;
   starterKitCases?: Array<CreateEvalCaseInput & LightweightEvalCaseFields>;
   activeModels?: ModelCatalogEntry[];
@@ -124,6 +190,18 @@ function unwrapRunDetail(data: unknown): EvalRunDetail {
 /** Loads overview status, org eval spend defaults, starter kit, saved suites, recent runs, and latest run detail. */
 export async function getEvalOverview(signal?: AbortSignal): Promise<EvalOverviewApiResponse> {
   return requestJson<EvalOverviewApiResponse>('/api/v1/evals/overview', { signal });
+}
+
+/** Checks enclosing team, unit, and organization budgets before starting or resuming a run. */
+export async function fetchEvalPreflight(
+  params?: { maxBudgetUsd?: number; runId?: string },
+  signal?: AbortSignal,
+): Promise<EvalPreflightResponse> {
+  const qs = toQueryString({
+    maxBudgetUsd: params?.maxBudgetUsd,
+    runId: params?.runId,
+  });
+  return requestJson<EvalPreflightResponse>(`/api/v1/evals/preflight${qs}`, { signal });
 }
 
 /** Loads the full redacted starter task set (including workspace files) on demand. */
@@ -226,8 +304,16 @@ export async function validateEvalTask(
   return raw as ValidateEvalTaskResult;
 }
 
-export async function listEvalSuites(signal?: AbortSignal): Promise<EvalSuite[]> {
-  const raw = await requestJson<unknown>('/api/v1/evals/suites', { signal });
+export async function listEvalSuites(
+  options?: AbortSignal | { includeArchived?: boolean; signal?: AbortSignal },
+): Promise<EvalSuite[]> {
+  if (typeof AbortSignal !== 'undefined' && options instanceof AbortSignal) {
+    const raw = await requestJson<unknown>('/api/v1/evals/suites', { signal: options });
+    return unwrapSuites(raw);
+  }
+  const opts = options as { includeArchived?: boolean; signal?: AbortSignal } | undefined;
+  const qs = opts?.includeArchived ? toQueryString({ includeArchived: '1' }) : '';
+  const raw = await requestJson<unknown>(`/api/v1/evals/suites${qs}`, { signal: opts?.signal });
   return unwrapSuites(raw);
 }
 
@@ -265,12 +351,41 @@ export async function updateEvalSuite(
   return unwrapSuite(raw);
 }
 
-export async function deleteEvalSuite(suiteId: string): Promise<{ deleted: boolean }> {
+export async function deleteEvalSuite(
+  suiteId: string,
+): Promise<{ deleted: boolean; archived?: boolean; suiteId?: string; archivedAt?: string | null }> {
   const raw = await requestJson<unknown>(`/api/v1/evals/suites/${encodeURIComponent(suiteId)}`, {
     method: 'DELETE',
   });
   const rec = asRecord(raw);
-  return { deleted: rec ? rec.deleted !== false : true };
+  const archived = typeof rec?.archived === 'boolean' ? rec.archived : undefined;
+  return {
+    deleted: archived !== undefined ? rec?.deleted === true : rec ? rec.deleted !== false : true,
+    archived,
+    suiteId: typeof rec?.suiteId === 'string' ? rec.suiteId : undefined,
+    archivedAt:
+      typeof rec?.archivedAt === 'string' || rec?.archivedAt === null
+        ? (rec.archivedAt as string | null)
+        : undefined,
+  };
+}
+
+/** Restores a previously archived evaluation task set. */
+export async function restoreEvalSuite(suiteId: string): Promise<RestoreEvalSuiteResponse> {
+  const raw = await requestJson<unknown>(
+    `/api/v1/evals/suites/${encodeURIComponent(suiteId)}/restore`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  );
+  const rec = asRecord(raw);
+  const suite = unwrapSuite(raw);
+  return {
+    restored: rec ? rec.restored !== false : true,
+    suiteId: typeof rec?.suiteId === 'string' ? rec.suiteId : (suite?.suiteId ?? suiteId),
+    suite,
+  };
 }
 
 export async function listEvalRuns(
@@ -287,12 +402,19 @@ export async function listEvalRuns(
 }
 
 /** Creates the run and starts the test runner. The run goes on without the browser. */
-export async function createEvalRun(input: CreateEvalRunInput): Promise<EvalRunDetail> {
+export async function createEvalRun(
+  input: CreateEvalRunInput & { allowPartial?: boolean },
+): Promise<EvalRunDetail> {
   const raw = await requestJson<unknown>('/api/v1/evals/runs', {
     method: 'POST',
     body: JSON.stringify(input),
   });
   return unwrapRunDetail(raw);
+}
+
+/** Returns the formula-safe CSV export URL for all attempts in an evaluation run. */
+export function getEvalRunExportCsvUrl(runId: string): string {
+  return `/api/v1/evals/runs/${encodeURIComponent(runId)}/export.csv`;
 }
 
 export async function getEvalRunDetail(
@@ -353,7 +475,7 @@ export function suiteNeedsFullCases(suite: EvalSuite | null | undefined): boolea
 }
 
 function isTerminalTrialStatus(status: EvalTrial['status']): boolean {
-  return status === 'passed' || status === 'failed' || status === 'error';
+  return status === 'passed' || status === 'failed' || status === 'error' || status === 'budget_capped';
 }
 
 /**
@@ -505,11 +627,13 @@ export async function cancelEvalRun(runId: string, reason?: string): Promise<Eva
   return raw as EvalRun;
 }
 
-/** Starts the test runner again for a run that still has attempts left. */
-export async function resumeEvalRun(runId: string): Promise<EvalRun> {
+/** Starts the test runner again for a run that still has attempts left, optionally raising its spend cap. */
+export async function resumeEvalRun(runId: string, maxBudgetUsd?: number): Promise<EvalRun> {
+  const payload =
+    maxBudgetUsd !== undefined && Number.isFinite(maxBudgetUsd) ? { maxBudgetUsd } : {};
   const raw = await requestJson<unknown>(`/api/v1/evals/runs/${encodeURIComponent(runId)}/resume`, {
     method: 'POST',
-    body: JSON.stringify({}),
+    body: JSON.stringify(payload),
   });
   const rec = asRecord(raw);
   return (rec && asRecord(rec.run) ? rec.run : raw) as EvalRun;

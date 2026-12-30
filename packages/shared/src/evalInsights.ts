@@ -37,6 +37,7 @@ import {
   settingLabel,
   sharedTaskCount,
   type Certainty,
+  type Comparison,
   type SettingResult,
   type UntestedResult,
 } from './evalRanking.js';
@@ -117,6 +118,10 @@ export interface EvalAnswer {
   top: SettingResult | null;
   headline: string;
   reason: string;
+  /** True when the top-scoring pick is statistically tied with the next safe setting. */
+  qualityTied?: boolean;
+  /** True when `qualityTied` is set and the pick is strictly cheaper per task than every tied safe setting. */
+  pickedForCost?: boolean;
 }
 
 export function evalAnswer(
@@ -185,19 +190,58 @@ export function evalAnswer(
     };
   }
 
-  const sentences = [answerReason(finished, best, top, names)];
+  const safe = finished.filter((r) => r.ruledOutBy.length === 0);
+  const safeRivals = safe
+    .filter((r) => !same(r, best))
+    .sort(
+      (a, b) =>
+        (close(a.solveRate, b.solveRate) ? 0 : b.solveRate - a.solveRate) ||
+        (close(a.costPerTaskUsd, b.costPerTaskUsd) ? 0 : a.costPerTaskUsd - b.costPerTaskUsd) ||
+        settingKey(a.setting).localeCompare(settingKey(b.setting)),
+    );
+  const againstBest = safeRivals.length > 0 ? compareWithOne(safe, best) : null;
+  const closeRivals =
+    same(best, top) && againstBest
+      ? safeRivals.filter((r) => againstBest.get(settingKey(r.setting)) === 'too_close')
+      : [];
+  const qualityTied = same(best, top) && safeRivals.length > 0 && closeRivals.includes(safeRivals[0]);
+  const pickedForCost =
+    qualityTied &&
+    closeRivals.every(
+      (r) => !sameShownCost(best.costPerTaskUsd, r.costPerTaskUsd) && best.costPerTaskUsd < r.costPerTaskUsd - EPS,
+    );
+
+  const sentences = [
+    answerReason(finished, best, top, names, { closeRivals, qualityTied, pickedForCost, againstBest }),
+  ];
   const used = mostUsed && finished.find((r) => settingKey(r.setting) === settingKey(mostUsed));
-  if (used && same(used, best)) sentences.push('You already use it the most.');
-  else if (used?.costPerSolvedUsd && best.costPerSolvedUsd) {
+  if (used && same(used, best)) {
+    sentences.push(
+      qualityTied ? `You already use ${names.say(best.setting)} the most.` : 'You already use it the most.',
+    );
+  } else if (used?.costPerSolvedUsd && best.costPerSolvedUsd) {
+    const usedTiedSameTaskCost =
+      qualityTied &&
+      closeRivals.some((r) => same(r, used)) &&
+      sameShownCost(best.costPerTaskUsd, used.costPerTaskUsd);
     const saving = Math.round((1 - best.costPerSolvedUsd / used.costPerSolvedUsd) * 100);
-    if (saving >= 5) sentences.push(`It costs ${saving}% less than ${names.say(used.setting)}, which you use most.`);
+    if (saving >= 5 && !usedTiedSameTaskCost) {
+      const subject = qualityTied ? names.say(best.setting) : 'It';
+      sentences.push(`${subject} costs ${saving}% less than ${names.say(used.setting)}, which you use most.`);
+    }
   }
   // Do not show a full 3-of-3 "Best value" meter when a higher-scoring option may only be luck or the winner had multiple crashes.
   let shownCertainty = certainty;
-  if (certainty.level === 3) {
-    const safe = finished.filter((r) => r.ruledOutBy.length === 0);
+  if (qualityTied && !pickedForCost) {
+    shownCertainty = {
+      level: Math.min(certainty.level, 1) as Certainty['level'],
+      label: 'Equally good so far',
+      tasks: certainty.tasks,
+      nextFrom: null,
+    };
+  } else if (certainty.level === 3) {
     const higherUncertain =
-      !same(best, top) && compareWithOne(safe, best).get(settingKey(top.setting)) === 'too_close';
+      (!same(best, top) && againstBest?.get(settingKey(top.setting)) === 'too_close') || qualityTied;
     const crashRisk =
       best.crashed >= 2 ||
       (best.crashed > 0 &&
@@ -212,8 +256,9 @@ export function evalAnswer(
     certainty: shownCertainty,
     best,
     top,
-    headline: settingLabel(best.displayName, best.setting.effort),
+    headline: qualityTied ? 'Equally good so far' : settingLabel(best.displayName, best.setting.effort),
     reason: sentences.join(' '),
+    ...(qualityTied ? { qualityTied: true, pickedForCost } : {}),
   };
 }
 
@@ -222,6 +267,12 @@ function answerReason(
   best: SettingResult,
   top: SettingResult,
   names: EvalNames,
+  tie: {
+    closeRivals: readonly SettingResult[];
+    qualityTied: boolean;
+    pickedForCost: boolean;
+    againstBest: ReadonlyMap<string, Comparison> | null;
+  },
 ): string {
   const better = finished
     .filter((r) => r.ruledOutBy.length > 0 && r.solveRate > best.solveRate + EPS)
@@ -230,7 +281,7 @@ function answerReason(
     const lead = `${names.say(better[0].setting)} solved more, but failed a safety check.`;
     if (same(best, top)) return lead;
     const safe = finished.filter((r) => r.ruledOutBy.length === 0);
-    return `${lead} ${answerReason(safe, best, top, names)}`;
+    return `${lead} ${answerReason(safe, best, top, names, { closeRivals: [], qualityTied: false, pickedForCost: false, againstBest: tie.againstBest })}`;
   }
 
   const cheaperTiedOut = same(best, top)
@@ -258,8 +309,9 @@ function answerReason(
     const strictlyCheapest = finished.every(
       (r) => same(r, best) || !sameShownCost(r.costPerSolvedUsd, best.costPerSolvedUsd),
     );
+    const subject = tie.qualityTied ? names.say(best.setting) : 'This one';
     if (strictlyCheapest) {
-      return `${solvedLine}. This one costs ${finished.length === 2 ? 'less' : 'the least'}.${easyHint}`;
+      return `${solvedLine}. ${subject} costs ${finished.length === 2 ? 'less' : 'the least'}.${easyHint}`;
     }
     const costTied = finished.filter(
       (r) => !same(r, best) && sameShownCost(r.costPerSolvedUsd, best.costPerSolvedUsd),
@@ -284,12 +336,12 @@ function answerReason(
     if (allSameCost) {
       const costPhrase = exactTie ? 'for the same cost' : 'for about the same cost';
       return faster
-        ? `${solvedLine} ${costPhrase}. This one was faster.${easyHint}`
+        ? `${solvedLine} ${costPhrase}. ${subject} was faster.${easyHint}`
         : `${solvedLine} ${costPhrase}.${easyHint}`;
     }
     return faster
-      ? `${solvedLine}. This one tied for lowest cost and was faster.${easyHint}`
-      : `${solvedLine}. This one tied for lowest cost.${easyHint}`;
+      ? `${solvedLine}. ${subject} tied for lowest cost and was faster.${easyHint}`
+      : `${solvedLine}. ${subject} tied for lowest cost.${easyHint}`;
   }
   if (!same(best, top)) {
     const bestCost = best.costPerSolvedUsd ?? 0;
@@ -320,7 +372,11 @@ function answerReason(
       ? `${names.say(top.setting)} solved ${more} more${of}, but costs ${timesText(ratio)} as much.${topMayBeLuck ? ' The gap may be luck, so the cheaper model wins.' : ' The cheaper model wins.'}`
       : `${names.say(top.setting)} solved ${more} more${of} for about the same money. That can still be luck.`;
   }
-  if (finished.filter((r) => r.solved > 0).length === 1) return 'It was the only one to solve a task.';
+  if (finished.filter((r) => r.solved > 0).length === 1) {
+    return tie.qualityTied
+      ? `${names.say(best.setting)} was the only one to solve a task, but the gap could still be chance.`
+      : 'It was the only one to solve a task.';
+  }
   const cheaper = finished
     .filter(
       (r) =>
@@ -331,11 +387,33 @@ function answerReason(
         !sameShownCost(r.costPerSolvedUsd, best.costPerSolvedUsd),
     )
     .sort((a, b) => a.costPerSolvedUsd! - b.costPerSolvedUsd! || settingKey(a.setting).localeCompare(settingKey(b.setting)));
-  if (cheaper.length === 0) return 'It solved the most and costs the least.';
+  if (cheaper.length === 0) {
+    if (tie.qualityTied) {
+      if (tie.pickedForCost) {
+        return `Tied on quality so far; ${names.say(best.setting)} costs less. The gap in solved tasks could be chance.`;
+      }
+      const who = tie.closeRivals.length === 1 ? 'Both' : 'They';
+      const sameTaskCost = tie.closeRivals.every((r) => sameShownCost(best.costPerTaskUsd, r.costPerTaskUsd));
+      return sameTaskCost
+        ? `${who} are equally good so far and cost about the same. The gap in solved tasks could be chance.`
+        : `${who} are equally good so far. The gap in solved tasks could be chance.`;
+    }
+    return 'It solved the most and costs the least.';
+  }
   const cheapestSafe = cheaper.find((r) => r.ruledOutBy.length === 0);
-  return cheapestSafe
-    ? `${names.say(cheapestSafe.setting)} costs less, but solved ${moreSolved(best, cheapestSafe)} fewer.`
-    : `${names.say(cheaper[0].setting)} costs less, but failed a safety check.`;
+  if (cheapestSafe) {
+    const againstBest =
+      tie.againstBest ??
+      compareWithOne(
+        finished.filter((r) => r.ruledOutBy.length === 0),
+        best,
+      );
+    if (againstBest.get(settingKey(cheapestSafe.setting)) === 'too_close') {
+      return `Tied on quality so far; ${names.say(cheapestSafe.setting)} costs less. It solved ${moreSolved(best, cheapestSafe)} fewer, and the gap could be chance.`;
+    }
+    return `${names.say(cheapestSafe.setting)} costs less, but solved ${moreSolved(best, cheapestSafe)} fewer.`;
+  }
+  return `${names.say(cheaper[0].setting)} costs less, but failed a safety check.`;
 }
 
 // Solved against cost, time, tokens or steps ------------------------------------

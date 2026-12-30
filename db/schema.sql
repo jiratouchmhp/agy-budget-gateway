@@ -899,7 +899,8 @@ CREATE TABLE IF NOT EXISTS eval_suites (
     expires_at           TIMESTAMPTZ,
     created_by           TEXT NOT NULL,
     created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    archived_at          TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS eval_cases (
@@ -962,7 +963,7 @@ CREATE TABLE IF NOT EXISTS eval_trials (
     case_id             TEXT NOT NULL REFERENCES eval_cases(case_id) ON DELETE CASCADE,
     model_id            TEXT NOT NULL,
     status              TEXT NOT NULL DEFAULT 'pending'
-                        CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped')),
+                        CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped', 'budget_capped')),
     claimed_by          TEXT,
     heartbeat_at        TIMESTAMPTZ,
     served_model        TEXT,
@@ -1027,9 +1028,34 @@ CREATE TABLE IF NOT EXISTS eval_trial_turns (
     model_armor_verdict TEXT
 );
 
+ALTER TABLE eval_suites ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+DO $$
+DECLARE c_name TEXT;
+BEGIN
+    FOR c_name IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'eval_trials'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%status%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%budget_capped%'
+    LOOP
+        EXECUTE format('ALTER TABLE eval_trials DROP CONSTRAINT IF EXISTS %I', c_name);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'eval_trials'::regclass
+          AND contype = 'c'
+          AND conname = 'eval_trials_status_check'
+          AND pg_get_constraintdef(oid) LIKE '%budget_capped%'
+    ) THEN
+        ALTER TABLE eval_trials ADD CONSTRAINT eval_trials_status_check
+            CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped', 'budget_capped'));
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_pg_eval_suites_created ON eval_suites (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_eval_suites_soc_exp ON eval_suites (contains_soc_prompt, expires_at);
 CREATE INDEX IF NOT EXISTS idx_pg_eval_suites_bu ON eval_suites (source_bu_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_eval_suites_active ON eval_suites (updated_at DESC, created_at DESC) WHERE archived_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_pg_eval_cases_suite_order ON eval_cases (suite_id, sort_order ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_created ON eval_runs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_suite ON eval_runs (suite_id, created_at DESC);

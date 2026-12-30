@@ -205,6 +205,7 @@ import {
   emptyAttribution,
   evalMaxCostPerAttempt,
   evalSpendAllowsClaim,
+  resolveEvalClaimHoldbackUsd,
   evalTrialDiffHasFiles,
   gradingToSave,
   hiddenTestsToSave,
@@ -243,6 +244,7 @@ import {
   type CancelEvalRunResult,
   type ClaimEvalTrialOptions,
   type ClaimEvalTrialResult,
+  type ResumeEvalRunOptions,
   type CloseAllOpenAnomaliesFilter,
   type ControlPlaneRepository,
   type CreateAccessReviewCampaignRecordInput,
@@ -1907,7 +1909,8 @@ function toEvalTrialStatus(raw: unknown): EvalTrialStatus {
     s === 'passed' ||
     s === 'failed' ||
     s === 'error' ||
-    s === 'skipped'
+    s === 'skipped' ||
+    s === 'budget_capped'
   ) {
     return s;
   }
@@ -1926,6 +1929,7 @@ function mapEvalSuiteRow(r: PgRow): EvalSuite {
     createdBy: String(r.created_by),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
+    archivedAt: toNullIso(r.archived_at),
     ...(r.case_count !== undefined && r.case_count !== null
       ? { caseCount: Math.round(toNum(r.case_count, 0)) }
       : {}),
@@ -3491,7 +3495,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         expires_at           TIMESTAMPTZ,
         created_by           TEXT NOT NULL,
         created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        archived_at          TIMESTAMPTZ
       );
 
       CREATE TABLE IF NOT EXISTS eval_cases (
@@ -3555,7 +3560,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         case_id             TEXT NOT NULL REFERENCES eval_cases(case_id) ON DELETE CASCADE,
         model_id            TEXT NOT NULL,
         status              TEXT NOT NULL DEFAULT 'pending'
-                            CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped')),
+                            CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped', 'budget_capped')),
         claimed_by          TEXT,
         heartbeat_at        TIMESTAMPTZ,
         served_model        TEXT,
@@ -3628,6 +3633,31 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_suite ON eval_runs (suite_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_eval_runs_bu_status ON eval_runs (bu_id, status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_eval_trials_run_status ON eval_trials (run_id, status);
+      ALTER TABLE eval_suites ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+      CREATE INDEX IF NOT EXISTS idx_pg_eval_suites_active ON eval_suites (updated_at DESC, created_at DESC) WHERE archived_at IS NULL;
+      DO $$
+      DECLARE c_name TEXT;
+      BEGIN
+        FOR c_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'eval_trials'::regclass
+            AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%status%'
+            AND pg_get_constraintdef(oid) NOT LIKE '%budget_capped%'
+        LOOP
+          EXECUTE format('ALTER TABLE eval_trials DROP CONSTRAINT IF EXISTS %I', c_name);
+        END LOOP;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = 'eval_trials'::regclass
+            AND contype = 'c'
+            AND conname = 'eval_trials_status_check'
+            AND pg_get_constraintdef(oid) LIKE '%budget_capped%'
+        ) THEN
+          ALTER TABLE eval_trials ADD CONSTRAINT eval_trials_status_check
+            CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped', 'budget_capped'));
+        END IF;
+      END $$;
       ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS hidden_tests_json JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS test_runner TEXT;
       ALTER TABLE eval_cases ADD COLUMN IF NOT EXISTS grading_json JSONB;
@@ -12950,6 +12980,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.includeSoc === false) {
       clauses.push('s.contains_soc_prompt = FALSE');
     }
+    if (!filter?.includeArchived) {
+      clauses.push('s.archived_at IS NULL');
+    }
     if (filter?.buId) {
       args.push(filter.buId);
       const p1 = `$${args.length}`;
@@ -13198,6 +13231,27 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return (res.rowCount ?? 0) > 0;
   }
 
+  public async archiveEvalSuite(suiteId: string, archivedAtIso: string): Promise<boolean> {
+    const archivedAt = toTrimmedNull(archivedAtIso) ?? new Date().toISOString();
+    const res = await this.query(
+      `UPDATE eval_suites
+       SET archived_at = $1::timestamptz, updated_at = NOW()
+       WHERE suite_id = $2 AND archived_at IS NULL`,
+      [archivedAt, suiteId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  public async restoreEvalSuite(suiteId: string): Promise<boolean> {
+    const res = await this.query(
+      `UPDATE eval_suites
+       SET archived_at = NULL, updated_at = NOW()
+       WHERE suite_id = $1 AND archived_at IS NOT NULL`,
+      [suiteId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
   public async listExpiredSocEvalSuites(
     cutoffIso: string,
   ): Promise<Array<{ suiteId: string; name: string; expiresAt: string | null }>> {
@@ -13386,6 +13440,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       sets.push(`${column} = $${args.length}${cast}`);
     };
     if (input.status !== undefined) set('status', input.status);
+    if (input.maxBudgetUsd !== undefined) set('max_budget_usd', Math.max(0, input.maxBudgetUsd));
+    if (input.maxCostPerAttemptUsd !== undefined) {
+      set('max_cost_per_attempt_usd', Math.max(0, input.maxCostPerAttemptUsd));
+    }
     if (input.completedTrials !== undefined) {
       set('completed_trials', Math.max(0, Math.round(input.completedTrials)));
     }
@@ -13423,7 +13481,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const aggRes = await this.query(
       `SELECT
          COUNT(*)::int AS total_cnt,
-         COALESCE(SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END), 0)::int AS completed_cnt,
+         COALESCE(SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped', 'budget_capped') THEN 1 ELSE 0 END), 0)::int AS completed_cnt,
          COALESCE(SUM(cost_usd + retry_cost_usd), 0)::double precision AS sum_cost
        FROM eval_trials
        WHERE run_id = $1`,
@@ -13481,7 +13539,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
       const aggRes = await this.query(
         `SELECT
-           COALESCE(SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END), 0)::int AS completed_cnt,
+           COALESCE(SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped', 'budget_capped') THEN 1 ELSE 0 END), 0)::int AS completed_cnt,
            COALESCE(SUM(cost_usd + retry_cost_usd), 0)::double precision AS sum_cost
          FROM eval_trials
          WHERE run_id = $1`,
@@ -13624,13 +13682,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       await this.markEvalRunnerSeen(runId);
       const recoveredTrialIds = await this.recoverLostEvalTrials(runId, options.staleMs);
 
+      const maxBudgetUsd = toNum(runRow.max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD);
+      const maxCostUsd = toNum(
+        runRow.max_cost_per_attempt_usd,
+        EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
+      );
+      const holdbackUsd = resolveEvalClaimHoldbackUsd(maxCostUsd, options.expectedCostPerAttemptUsd);
       const countsRes = await this.query(
         `SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
               COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS in_flight,
-              COALESCE(SUM(cost_usd + retry_cost_usd), 0) AS spent
+              COALESCE(SUM(cost_usd + retry_cost_usd), 0)::double precision AS spent,
+              COALESCE(SUM(CASE WHEN status = 'running' THEN GREATEST($2::double precision, COALESCE(running_cost_usd, 0)) ELSE 0 END), 0)::double precision AS in_flight_reserved
          FROM eval_trials
          WHERE run_id = $1`,
-        [runId],
+        [runId, holdbackUsd],
       );
       const counts = countsRes.rows[0];
       const pending = toNum(counts?.pending, 0);
@@ -13641,17 +13706,29 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           : { state: 'done', reason: 'finished', recoveredTrialIds };
       }
 
-      const maxBudgetUsd = toNum(runRow.max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD);
-      const maxCostUsd = toNum(
-        runRow.max_cost_per_attempt_usd,
-        EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
-      );
-      if (!evalSpendAllowsClaim(toNum(counts?.spent, 0), inFlight, maxCostUsd, maxBudgetUsd)) {
+      const settledSpent = toNum(counts?.spent, 0);
+      const otherInFlightReserved =
+        counts?.in_flight_reserved !== undefined
+          ? toNum(counts.in_flight_reserved, inFlight * holdbackUsd)
+          : inFlight * holdbackUsd;
+      if (
+        !evalSpendAllowsClaim(
+          settledSpent + otherInFlightReserved,
+          0,
+          maxCostUsd,
+          maxBudgetUsd,
+          options.expectedCostPerAttemptUsd,
+        )
+      ) {
         if (inFlight > 0) return { state: 'wait', inFlight, recoveredTrialIds };
         await this.skipRemainingPendingEvalTrials(runId, EVAL_SPEND_LIMIT_REASON);
         await this.updateEvalRun(runId, { statusReason: EVAL_SPEND_LIMIT_REASON });
         return { state: 'done', reason: 'spend_limit', recoveredTrialIds };
       }
+      const remainingBudgetUsd = Math.max(
+        0,
+        Number((maxBudgetUsd - settledSpent - otherInFlightReserved).toFixed(6)),
+      );
 
       const claimedRes = await this.query(
         `UPDATE eval_trials
@@ -13677,6 +13754,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         state: 'claimed',
         trial: mapEvalTrialRow(claimedRes.rows[0]),
         inFlight: inFlight + 1,
+        remainingBudgetUsd,
         recoveredTrialIds,
       };
     });
@@ -13833,7 +13911,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const held = heldRes.rows[0];
       if (!held) return this.saveEvalRecheckResult(input);
 
-      if (input.status === 'error' && toNum(held.retry_count, 0) < EVAL_TRIAL_MAX_RETRIES) {
+      const nonRetryableError =
+        input.errorCode === 'blocked' ||
+        input.errorCode === 'downgraded' ||
+        input.wasDowngraded === true;
+      if (
+        input.status === 'error' &&
+        !nonRetryableError &&
+        toNum(held.retry_count, 0) < EVAL_TRIAL_MAX_RETRIES
+      ) {
         // Keep what the lost try cost, so the spend limit still counts it.
         await this.query(
           `UPDATE eval_trials
@@ -13865,7 +13951,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const trials = await this.listEvalTrials(runId);
       if (trials.some((t) => t.status === 'pending' || t.status === 'running')) return null;
 
-      const scored = trials.some((t) => t.status === 'passed' || t.status === 'failed');
+      const scored = trials.some(
+        (t) => t.status === 'passed' || t.status === 'failed' || t.status === 'budget_capped',
+      );
       await this.recomputeEvalRunProgress(runId);
       return this.updateEvalRun(runId, {
         status: scored ? 'completed' : 'failed',
@@ -13875,22 +13963,145 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     });
   }
 
-  public async resumeEvalRun(runId: string): Promise<EvalRun | null> {
+  public async requeueInterruptedEvalTrials(runId: string): Promise<number> {
+    return this.withTransaction(async () => {
+      const rowRes = await this.query(
+        'SELECT harness, status FROM eval_runs WHERE run_id = $1 FOR UPDATE',
+        [runId],
+      );
+      const row = rowRes.rows[0];
+      if (!row || row.harness !== 'agy' || row.status === 'canceled') return 0;
+      const res = await this.query(
+        `UPDATE eval_trials
+         SET status = 'pending',
+             claimed_by = NULL,
+             heartbeat_at = NULL,
+             running_cost_usd = NULL,
+             error_code = NULL,
+             failure_code = NULL,
+             failure_reason = NULL
+         WHERE run_id = $1
+           AND status = 'skipped'
+           AND was_downgraded = FALSE
+           AND (block_category IS NULL OR block_category = '')
+           AND UPPER(COALESCE(model_armor_verdict, '')) <> 'BLOCKED'
+           AND COALESCE(error_code, '') <> 'blocked'`,
+        [runId],
+      );
+      const count = res.rowCount ?? 0;
+      if (count > 0) await this.recomputeEvalRunProgress(runId);
+      return count;
+    });
+  }
+
+  public async resumeEvalRun(
+    runId: string,
+    newMaxBudgetUsd?: number,
+    options?: ResumeEvalRunOptions,
+  ): Promise<EvalRun | null> {
     return this.withTransaction(async () => {
       const rowRes = await this.query('SELECT * FROM eval_runs WHERE run_id = $1 FOR UPDATE', [
         runId,
       ]);
       const row = rowRes.rows[0];
-      if (!row || row.harness !== 'agy' || row.status === 'canceled' || row.status === 'completed') {
+      if (!row || row.harness !== 'agy') {
         return null;
       }
+      const status = String(row.status ?? '');
+      const runnerState =
+        row.runner_state === null || row.runner_state === undefined
+          ? null
+          : String(row.runner_state);
+      // Never rotate tokens or relaunch an active queued/starting/running run inside the tx.
+      // Runs stopped by `stopQuietEvalRuns` retain status `queued`/`running` with `runner_state = 'stopped'`.
+      if (status === 'canceled' || status === 'judging' || status === 'starting') {
+        return null;
+      }
+      if ((status === 'queued' || status === 'running') && runnerState !== 'stopped') {
+        return null;
+      }
+      if (
+        status !== 'queued' &&
+        status !== 'running' &&
+        status !== 'failed' &&
+        status !== 'completed'
+      ) {
+        return null;
+      }
+      if (status === 'completed' && parseEvalRecheckMeta(row.recheck_meta_json)?.active) {
+        return null;
+      }
+      const currentMaxBudgetUsd = toNum(row.max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD);
+      const hardCap =
+        options?.hardMaxBudgetUsd !== undefined &&
+        Number.isFinite(options.hardMaxBudgetUsd) &&
+        options.hardMaxBudgetUsd > 0
+          ? Math.min(options.hardMaxBudgetUsd, EVAL_ABSOLUTE_MAX_BUDGET_USD)
+          : EVAL_ABSOLUTE_MAX_BUDGET_USD;
+      let nextMaxBudgetUsd: number | undefined;
+      let raisedBudget = false;
+      if (newMaxBudgetUsd !== undefined) {
+        if (
+          !Number.isFinite(newMaxBudgetUsd) ||
+          newMaxBudgetUsd <= 0 ||
+          newMaxBudgetUsd > hardCap + 1e-9 ||
+          newMaxBudgetUsd < currentMaxBudgetUsd - 1e-9
+        ) {
+          return null;
+        }
+        raisedBudget = newMaxBudgetUsd > currentMaxBudgetUsd + 1e-9;
+        if (!raisedBudget && status !== 'failed') {
+          return null;
+        }
+        if (raisedBudget) nextMaxBudgetUsd = Number(newMaxBudgetUsd.toFixed(6));
+      }
+      if (status === 'completed' && !raisedBudget) {
+        return null;
+      }
+      if (raisedBudget || (newMaxBudgetUsd !== undefined && status === 'failed')) {
+        const spentRes = await this.query(
+          'SELECT COALESCE(SUM(cost_usd + retry_cost_usd), 0)::double precision AS spent FROM eval_trials WHERE run_id = $1',
+          [runId],
+        );
+        const spentUsd = toNum(spentRes.rows[0]?.spent, toNum(row.total_cost_usd, 0));
+        const targetBudgetUsd = nextMaxBudgetUsd ?? currentMaxBudgetUsd;
+        if (targetBudgetUsd <= spentUsd + 1e-9) {
+          return null;
+        }
+        if (raisedBudget) {
+          await this.requeueInterruptedEvalTrials(runId);
+        }
+      }
       const trials = await this.listEvalTrials(runId);
+      const activeSince = Date.now() - EVAL_TRIAL_STALE_MS;
+      if (
+        trials.some(
+          (t) =>
+            t.status === 'running' && t.heartbeatAt && Date.parse(t.heartbeatAt) > activeSince,
+        )
+      ) {
+        return null;
+      }
       if (!trials.some((t) => t.status === 'pending' || t.status === 'running')) return null;
+      const nextMaxCostPerAttemptUsd =
+        raisedBudget &&
+        options?.maxCostPerAttemptUsd !== undefined &&
+        Number.isFinite(options.maxCostPerAttemptUsd) &&
+        options.maxCostPerAttemptUsd > 0
+          ? evalMaxCostPerAttempt({
+              maxBudgetUsd: nextMaxBudgetUsd!,
+              maxCostPerAttemptUsd: options.maxCostPerAttemptUsd,
+            })
+          : undefined;
       return this.updateEvalRun(runId, {
         status: 'queued',
         finishedAt: null,
         statusReason: null,
         runnerState: 'starting',
+        ...(nextMaxBudgetUsd !== undefined ? { maxBudgetUsd: nextMaxBudgetUsd } : {}),
+        ...(nextMaxCostPerAttemptUsd !== undefined
+          ? { maxCostPerAttemptUsd: nextMaxCostPerAttemptUsd }
+          : {}),
       });
     });
   }

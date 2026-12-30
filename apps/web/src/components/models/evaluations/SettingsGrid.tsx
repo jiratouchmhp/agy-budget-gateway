@@ -4,7 +4,7 @@ import { EVAL_MAX_SETTINGS, settingKey, type EvalEffort } from '@agy/shared';
 import { cn } from '../../../utils/cn';
 import { VendorMark } from '../../ui/Face';
 import { SearchBox } from '../../ui/SearchBox';
-import { usd } from './evalModel';
+import { BUDGET_CAPPED_STATE, budgetCappedLabel, usd } from './evalModel';
 import {
   NO_PICKS,
   allAtMedium,
@@ -29,12 +29,15 @@ const FIRST = 6;
 const ROW =
   'grid items-center gap-2 px-3 @min-[580px]:grid-cols-[minmax(150px,1fr)_repeat(var(--levels),minmax(64px,92px))]';
 
+const NO_CAPPED: ReadonlyMap<string, number> = new Map();
+
 /** Every model and effort level is one button. A column title picks its level for every model. */
 export function SettingsGrid({
   models,
   picks,
   onPicks,
   prices,
+  budgetCapped = NO_CAPPED,
   lastRun = NO_PICKS,
   teamSetting = null,
   missing = 0,
@@ -44,6 +47,8 @@ export function SettingsGrid({
   onPicks: (next: Picks) => void;
   /** Average cost of one task by setting key. */
   prices: ReadonlyMap<string, number>;
+  /** Optional count of attempts stopped at the per-attempt spend cap in the latest run, by setting key. */
+  budgetCapped?: ReadonlyMap<string, number>;
   /** What the newest run compared, as far as it is still offered. */
   lastRun?: Picks;
   /** The setting that is used most today. */
@@ -73,6 +78,11 @@ export function SettingsGrid({
   const shown = folds ? found.filter((m, i) => i < FIRST || kept.has(m.modelId)) : found;
   const hiddenCount = ordered.length - shown.length;
   const hasPrices = ordered.some((m) => m.levels.some((effort) => prices.has(settingKey({ modelId: m.modelId, effort }))));
+  const totalCapped = ordered.reduce(
+    (sum, m) =>
+      sum + m.levels.reduce((inner, effort) => inner + (budgetCapped.get(settingKey({ modelId: m.modelId, effort })) ?? 0), 0),
+    0,
+  );
 
   function pick(next: Picks) {
     setKept((prev) => new Set([...prev, ...modelsWith(models, next)]));
@@ -212,6 +222,7 @@ export function SettingsGrid({
                       effort={effort}
                       index={levels.indexOf(effort)}
                       price={prices.get(key)}
+                      capped={budgetCapped.get(key) ?? 0}
                       on={picks.has(key)}
                       onClick={() => pick(togglePick(picks, key))}
                     />
@@ -244,6 +255,9 @@ export function SettingsGrid({
         {hasPrices
           ? 'The price is the average for one task. No price means not tested yet.'
           : 'After the first run you see here what one task costs.'}
+        {totalCapped > 0
+          ? ` ${BUDGET_CAPPED_STATE.label}: ${budgetCappedLabel(totalCapped)} in the last run, kept apart from not solved.`
+          : ''}
       </p>
     </section>
   );
@@ -314,6 +328,7 @@ function Cell({
   effort,
   index,
   price,
+  capped,
   on,
   onClick,
 }: {
@@ -321,23 +336,28 @@ function Cell({
   effort: EvalEffort;
   index: number;
   price?: number;
+  capped: number;
   on: boolean;
   onClick: () => void;
 }) {
   const plain = effort === 'default';
   const name = plain ? model.name : `${model.name}, ${levelText(effort)} effort`;
+  const cappedText = capped > 0 ? `, ${budgetCappedLabel(capped)}` : '';
   return (
     <button
       type="button"
       data-cell=""
       data-level={effort}
+      data-capped={capped > 0 ? capped : undefined}
       data-testid={`eval-effort-${model.modelId}-${effort}`}
       aria-pressed={on}
-      aria-label={price === undefined ? `${name}, not tested yet` : `${name}, ${usd(price)} for one task`}
+      aria-label={`${price === undefined ? `${name}, not tested yet` : `${name}, ${usd(price)} for one task`}${cappedText}`}
+      title={capped > 0 ? `${budgetCappedLabel(capped)}. ${BUDGET_CAPPED_STATE.note}` : undefined}
       onClick={onClick}
       style={{ '--col-sm': index + 1, '--col': index + 2 } as CSSProperties}
       className={cn(
         'flex min-h-12 min-w-0 flex-col items-center justify-center rounded-[11px] border px-0.5 text-caption font-semibold transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.97] @min-[580px]:text-small',
+        capped > 0 && 'py-1',
         plain ? 'col-span-full @min-[580px]:col-[2/-1]' : 'col-start-(--col-sm) @min-[580px]:col-start-(--col)',
         on
           ? 'border-plot-fill bg-plot-fill text-white shadow-[var(--elevation-button-primary)] hover:border-plot-hover hover:bg-plot-hover'
@@ -348,6 +368,14 @@ function Cell({
       {price === undefined ? null : (
         <span className={cn('font-mono-tabular text-caption font-normal', on ? 'text-white/85' : 'text-muted')}>{usd(price)}</span>
       )}
+      {capped > 0 ? (
+        <span
+          data-testid={`eval-effort-capped-${model.modelId}-${effort}`}
+          className="mt-0.5 max-w-full truncate rounded-full bg-warn-soft px-1.5 text-caption font-medium text-warn"
+        >
+          {budgetCappedLabel(capped)}
+        </span>
+      ) : null}
     </button>
   );
 }

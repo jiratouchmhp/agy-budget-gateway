@@ -24,6 +24,26 @@ export const EVAL_ABSOLUTE_MAX_BUDGET_USD = 500.0;
 /** Default spend limit for one attempt. */
 export const EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD = 1.5;
 
+/** Minimum model-scaled per-attempt spend cap in USD. */
+export const EVAL_MIN_COST_PER_ATTEMPT_USD = 1.0;
+
+/** Maximum model-scaled per-attempt spend cap in USD. */
+export const EVAL_MAX_COST_PER_ATTEMPT_USD = 8.0;
+
+/** Headroom multiplier applied to expected attempt cost when deriving the per-attempt cap. */
+export const EVAL_ATTEMPT_CAP_MULTIPLIER = 4.0;
+
+/** Default expected USD cost for one attempt when catalog pricing is missing or non-positive. */
+export const EVAL_DEFAULT_EXPECTED_COST_USD = Number(
+  (EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD / EVAL_ATTEMPT_CAP_MULTIPLIER).toFixed(6),
+);
+
+/** Minimum prior scored attempts required before trusting measured per-setting cost history. */
+export const EVAL_MIN_PRICED_ATTEMPTS = 3;
+
+/** Maximum length (characters / UTF-8 bytes) for a single task workspace, test, or prompt-test file. */
+export const EVAL_MAX_WORKSPACE_FILE_CHARS = 250_000;
+
 export const EVAL_MAX_SETTINGS = 20;
 export const EVAL_MAX_ATTEMPTS = 5;
 
@@ -130,6 +150,7 @@ export const EvalTrialStatusSchema = z.enum([
   'failed',
   'error',
   'skipped',
+  'budget_capped',
 ]);
 export type EvalTrialStatus = z.infer<typeof EvalTrialStatusSchema>;
 
@@ -259,7 +280,7 @@ export type HallucinationEvidence = z.infer<typeof HallucinationEvidenceSchema>;
 
 export const EvalWorkspaceFileSchema = z.object({
   path: z.string().trim().min(1).max(256),
-  content: z.string().max(250_000),
+  content: z.string().max(EVAL_MAX_WORKSPACE_FILE_CHARS),
 });
 export type EvalWorkspaceFile = z.infer<typeof EvalWorkspaceFileSchema>;
 
@@ -273,7 +294,7 @@ export const EvalTaskFileSchema = z.object({
       (p) => !/^([/\\]|[A-Za-z]:)/.test(p) && !p.includes('\0') && !p.split(/[/\\]/).includes('..'),
       'Path must stay inside the task folder',
     ),
-  content: z.string().max(250_000),
+  content: z.string().max(EVAL_MAX_WORKSPACE_FILE_CHARS),
 });
 export type EvalTaskFile = z.infer<typeof EvalTaskFileSchema>;
 
@@ -301,7 +322,7 @@ export const EvalCaseSchema = z.object({
   executionMode: EvalExecutionModeSchema.default('agent_workspace'),
   promptText: z.string().trim().min(1).max(100_000),
   workspaceFiles: z.array(EvalWorkspaceFileSchema).max(64).default([]),
-  testCode: z.string().max(250_000).nullable().default(null),
+  testCode: z.string().max(EVAL_MAX_WORKSPACE_FILE_CHARS).nullable().default(null),
   allowedPackages: z.array(z.string().trim().min(1).max(160)).max(200).default([]),
   expectedTools: z.array(z.string().trim().min(1).max(128)).max(64).default([]),
   schemaColumns: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
@@ -338,6 +359,7 @@ export const EvalSuiteSchema = z.object({
   createdBy: z.string().trim().min(1).max(200),
   createdAt: z.string(),
   updatedAt: z.string(),
+  archivedAt: z.string().nullable().optional(),
   cases: z.array(EvalCaseSchema).optional(),
   caseCount: z.number().int().min(0).optional(),
 });
@@ -461,6 +483,7 @@ export const EvalModelComparisonRowSchema = z.object({
   cleanTrialsCount: z.number().int().min(0),
   downgradedTrialsCount: z.number().int().min(0),
   errorTrialsCount: z.number().int().min(0),
+  budgetCappedTrialsCount: z.number().int().min(0).optional(),
   passedCount: z.number().int().min(0),
   passRate: z.number().min(0).max(1),
   passRateCi95: z.tuple([z.number().min(0).max(1), z.number().min(0).max(1)]),
@@ -543,6 +566,13 @@ export const EvalRunDetailSchema = EvalRunSchema.extend({
   leaderboard: z.array(EvalModelComparisonRowSchema).default([]),
   /** The ready-made tests or checks changed after this run, so its saved answers can be tested again. */
   canRecheck: z.boolean().optional(),
+  solvedCount: z.number().int().min(0).optional(),
+  failedCount: z.number().int().min(0).optional(),
+  budgetCappedCount: z.number().int().min(0).optional(),
+  errorCount: z.number().int().min(0).optional(),
+  skippedCount: z.number().int().min(0).optional(),
+  budgetWarning: z.string().nullable().optional(),
+  estimatedCostUsd: z.number().min(0).optional(),
 });
 export type EvalRunDetail = z.infer<typeof EvalRunDetailSchema>;
 
@@ -564,6 +594,17 @@ export const EvalCostHistoryRowSchema = z.object({
 });
 export type EvalCostHistoryRow = z.infer<typeof EvalCostHistoryRowSchema>;
 
+export const EvalBudgetPreflightWarningSchema = z.object({
+  scope: z.enum(['team_monthly', 'bu_monthly', 'org_monthly']),
+  scopeType: z.enum(['team', 'bu', 'org']),
+  scopeId: z.string().min(1).optional(),
+  scopeName: z.string().min(1),
+  severity: z.enum(['blocking', 'warning']),
+  utilizationPct: z.number(),
+  projectedUtilizationPct: z.number().optional(),
+  message: z.string(),
+});
+
 export const EvalOverviewResponseSchema = z.object({
   gatewayLive: z.boolean(),
   socEnabled: z.boolean(),
@@ -576,6 +617,8 @@ export const EvalOverviewResponseSchema = z.object({
   recentRuns: z.array(EvalRunSchema),
   latestRunDetail: EvalRunDetailSchema.nullable(),
   runnerConfigured: z.boolean().default(false),
+  budgetBlocked: z.boolean().optional(),
+  budgetWarnings: z.array(EvalBudgetPreflightWarningSchema).optional(),
   teamDefault: EvalTeamDefaultSchema.nullable().default(null),
   costHistory: z.array(EvalCostHistoryRowSchema).default([]),
 });
@@ -623,7 +666,7 @@ export const CreateEvalCaseInputSchema = z.object({
   executionMode: EvalExecutionModeSchema.optional().default('agent_workspace'),
   promptText: z.string().trim().min(1).max(100_000),
   workspaceFiles: z.array(EvalWorkspaceFileSchema).max(64).optional().default([]),
-  testCode: z.string().max(250_000).nullable().optional().default(null),
+  testCode: z.string().max(EVAL_MAX_WORKSPACE_FILE_CHARS).nullable().optional().default(null),
   allowedPackages: z.array(z.string().trim().min(1).max(160)).max(200).optional().default([]),
   expectedTools: z.array(z.string().trim().min(1).max(128)).max(64).optional().default([]),
   schemaColumns: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
@@ -677,6 +720,11 @@ export const CreateEvalRunInputSchema = z.object({
 });
 export type CreateEvalRunInput = z.infer<typeof CreateEvalRunInputSchema>;
 
+export const ResumeEvalRunInputSchema = z.object({
+  maxBudgetUsd: z.number().positive().max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
+});
+export type ResumeEvalRunInput = z.infer<typeof ResumeEvalRunInputSchema>;
+
 // ---------------------------------------------------------------------------
 // Runner protocol
 // ---------------------------------------------------------------------------
@@ -708,6 +756,8 @@ export const EvalRunnerTrialSchema = z.object({
   apiKey: z.string().min(1).nullable(),
   /** The saved changes to test again. The runner then calls no model. */
   savedDiff: z.string().nullable().default(null),
+  /** Per-trial USD spend cap override for the runner. */
+  maxAttemptBudgetUsd: z.number().positive().optional(),
   limits: z.object({
     timeoutSec: z.number().int().positive(),
     maxCostUsd: z.number().positive(),
@@ -770,6 +820,8 @@ export const EvalRunnerOutcomeSchema = z.enum([
   'timeout',
   'spend_limit',
   'infra_error',
+  'blocked',
+  'downgraded',
 ]);
 export type EvalRunnerOutcome = z.infer<typeof EvalRunnerOutcomeSchema>;
 
@@ -798,6 +850,8 @@ export const EvalRunnerResultInputSchema = z.object({
   trialId: RunnerIdSchema,
   workerId: RunnerIdSchema,
   outcome: EvalRunnerOutcomeSchema,
+  status: EvalTrialStatusSchema.nullable().optional(),
+  retryable: z.boolean().optional(),
   exitCode: z.number().int().nullable().default(null),
   ...EvalSpendingSchema.shape,
   steps: z.number().int().min(0).default(0),
@@ -805,6 +859,7 @@ export const EvalRunnerResultInputSchema = z.object({
   durationMs: z.number().min(0).default(0),
   observedEfforts: z.array(z.string().max(32)).max(32).default([]),
   servedModels: z.array(z.string().max(160)).max(32).default([]),
+  servedModel: z.string().max(160).nullable().optional(),
   downgraded: z.boolean().default(false),
   blocked: z.boolean().default(false),
   files: z.array(EvalTaskFileSchema).max(200).default([]),
@@ -842,7 +897,7 @@ export const ValidateEvalTaskInputSchema = z.object({
   language: z.string().trim().min(1).max(32).optional().default('typescript'),
   executionMode: EvalExecutionModeSchema.optional().default('agent_workspace'),
   workspaceFiles: z.array(EvalWorkspaceFileSchema).max(64).default([]),
-  testCode: z.string().max(250_000).nullable().optional().default(null),
+  testCode: z.string().max(EVAL_MAX_WORKSPACE_FILE_CHARS).nullable().optional().default(null),
   allowedPackages: z.array(z.string().trim().min(1).max(160)).max(200).optional().default([]),
   schemaColumns: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
 });
@@ -918,6 +973,237 @@ export function pickMostUsedSetting(
       b.requests - a.requests || settingKey(a.setting).localeCompare(settingKey(b.setting)),
   );
   return { ...top, requestSharePct: Number(((top.requests / total) * 100).toFixed(1)) };
+}
+
+/** Minimal catalog pricing fields needed to estimate evaluation attempt cost. */
+export interface EvalModelPricing {
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m?: number;
+  thinkingOutputUsdPer1m?: number;
+}
+
+export type EvalTaskDifficulty = 'quick' | 'easy' | 'medium' | 'standard' | 'hard' | 'complex';
+
+/**
+ * Token budget for one evaluation attempt.
+ * `inputTokens` is uncached input billed at `inputUsdPer1m`;
+ * `cachedInputTokens` is cached input billed at `cachedInputUsdPer1m`.
+ */
+export interface EvalTaskTokenEstimate {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  thinkingTokens?: number;
+}
+
+export type EvalTaskCostBasis = EvalTaskDifficulty | EvalTaskTokenEstimate;
+
+/**
+ * Default token profile for one standard coding-agent attempt (calibrated against
+ * measured runs: ~$0.36 on $1.50/$7.50 models, ~$0.97 on $4/$20 models).
+ */
+export const EVAL_DEFAULT_TASK_TOKENS: Readonly<Required<EvalTaskTokenEstimate>> = {
+  inputTokens: 50_000,
+  cachedInputTokens: 250_000,
+  outputTokens: 20_000,
+  thinkingTokens: 16_000,
+};
+
+/** Shared relative task-difficulty weights used by both the launcher and server estimator. */
+export const EVAL_DIFFICULTY_WEIGHTS = {
+  quick: 0.55,
+  easy: 0.65,
+  standard: 1.0,
+  hard: 1.5,
+  complex: 2.0,
+} as const;
+
+const EVAL_DIFFICULTY_MULTIPLIERS: Record<EvalTaskDifficulty, number> = {
+  ...EVAL_DIFFICULTY_WEIGHTS,
+  medium: 1.0,
+};
+
+/** Minimal task fields needed to classify task difficulty identically on client and server. */
+export interface EvalTaskDifficultyInput {
+  taskSet?: EvalTaskSet | null;
+  executionMode?: EvalExecutionMode | null;
+  category?: string | null;
+  jobType?: string | null;
+  workspaceFiles?: ReadonlyArray<{ content: string }> | null;
+  workspaceFileCount?: number | null;
+  promptText?: string | null;
+}
+
+/** Classifies a single task by set, mode, category, and code size (calibrated to the starter kit). */
+export function classifyEvalTaskDifficulty(
+  task: EvalTaskDifficultyInput,
+  isQuick = false,
+): EvalTaskDifficulty {
+  if (isQuick || task.taskSet === 'quick') return 'quick';
+  if (task.executionMode === 'single_shot' || isStopTask({ jobType: task.jobType ?? undefined, category: task.category })) {
+    return 'easy';
+  }
+  const fileCount = Math.max(task.workspaceFiles?.length ?? 0, task.workspaceFileCount ?? 0);
+  const fileChars = (task.workspaceFiles ?? []).reduce((sum, f) => sum + f.content.length, 0);
+  const promptChars = (task.promptText ?? '').trim().length;
+  if (fileCount === 0 && promptChars < 200) return 'standard';
+  const sizeChars =
+    fileChars > 0
+      ? fileChars + promptChars
+      : fileCount > 0
+        ? promptChars + fileCount * 1_600
+        : promptChars;
+  if (sizeChars >= 60_000 || fileCount >= 24) return 'complex';
+  if (sizeChars >= 36_000 || fileCount >= 18) return 'hard';
+  const job = jobTypeFromCategory(task.category ?? task.jobType);
+  if (
+    sizeChars <= 10_500 &&
+    fileCount <= 11 &&
+    job !== 'refactor' &&
+    job !== 'feature' &&
+    job !== 'security'
+  ) {
+    return 'easy';
+  }
+  return 'standard';
+}
+
+/** Returns the shared cost-estimation multiplier for a difficulty label, job type, or task shape. */
+export function getEvalTaskDifficultyWeight(
+  difficultyOrJobType:
+    | EvalTaskDifficulty
+    | EvalJobType
+    | EvalTaskDifficultyInput
+    | string
+    | null
+    | undefined,
+  isQuick = false,
+): number {
+  if (!difficultyOrJobType) return EVAL_DIFFICULTY_WEIGHTS.standard;
+  if (typeof difficultyOrJobType === 'object') {
+    const difficulty = classifyEvalTaskDifficulty(difficultyOrJobType, isQuick);
+    return EVAL_DIFFICULTY_MULTIPLIERS[difficulty] ?? EVAL_DIFFICULTY_WEIGHTS.standard;
+  }
+  const normalized = difficultyOrJobType.trim().toLowerCase();
+  if (normalized in EVAL_DIFFICULTY_MULTIPLIERS) {
+    return EVAL_DIFFICULTY_MULTIPLIERS[normalized as EvalTaskDifficulty];
+  }
+  if (normalized === 'stop_and_ask' || normalized === 'single_shot') {
+    return EVAL_DIFFICULTY_WEIGHTS.easy;
+  }
+  return EVAL_DIFFICULTY_WEIGHTS.standard;
+}
+
+/** True when at least one token rate on `pricing` is finite and strictly greater than zero. */
+export function hasPositiveModelPricing(
+  pricing: EvalModelPricing | null | undefined,
+): pricing is EvalModelPricing {
+  if (!pricing) return false;
+  const isPos = (value: number | null | undefined): boolean =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0;
+  return (
+    isPos(pricing.inputUsdPer1m) ||
+    isPos(pricing.outputUsdPer1m) ||
+    isPos(pricing.cachedInputUsdPer1m) ||
+    isPos(pricing.thinkingOutputUsdPer1m)
+  );
+}
+
+const EVAL_EFFORT_COST_MULTIPLIERS: Record<EvalEffort, number> = {
+  default: 1.0,
+  low: 0.65,
+  medium: 1.0,
+  high: 1.4,
+  xhigh: 1.75,
+  max: 2.1,
+};
+
+function nonNegFinite(value: number | null | undefined, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+/**
+ * Estimates the USD cost of running one evaluation task from catalog pricing.
+ * Uses `EVAL_DEFAULT_TASK_TOKENS` scaled by difficulty when given a difficulty label
+ * (or omitted), or the exact token counts when given an `EvalTaskTokenEstimate`.
+ */
+export function estimateTaskCostUsd(
+  modelPricing: EvalModelPricing | null | undefined,
+  taskDifficultyOrTokens: EvalTaskCostBasis = 'standard',
+  effort?: EvalEffort | null,
+): number {
+  if (!modelPricing) return 0;
+  const inputRate = nonNegFinite(modelPricing.inputUsdPer1m);
+  const outputRate = nonNegFinite(modelPricing.outputUsdPer1m);
+  const cachedRate =
+    modelPricing.cachedInputUsdPer1m === undefined
+      ? inputRate * 0.1
+      : nonNegFinite(modelPricing.cachedInputUsdPer1m);
+  const rawThinkingRate = nonNegFinite(modelPricing.thinkingOutputUsdPer1m);
+  const thinkingRate = rawThinkingRate > 0 ? rawThinkingRate : outputRate;
+
+  let inputTokens: number;
+  let cachedInputTokens: number;
+  let outputTokens: number;
+  let thinkingTokens: number;
+
+  if (typeof taskDifficultyOrTokens === 'string') {
+    const scale = EVAL_DIFFICULTY_MULTIPLIERS[taskDifficultyOrTokens] ?? 1.0;
+    inputTokens = EVAL_DEFAULT_TASK_TOKENS.inputTokens * scale;
+    cachedInputTokens = EVAL_DEFAULT_TASK_TOKENS.cachedInputTokens * scale;
+    outputTokens = EVAL_DEFAULT_TASK_TOKENS.outputTokens * scale;
+    thinkingTokens = EVAL_DEFAULT_TASK_TOKENS.thinkingTokens * scale;
+  } else {
+    inputTokens = nonNegFinite(taskDifficultyOrTokens.inputTokens);
+    cachedInputTokens = nonNegFinite(taskDifficultyOrTokens.cachedInputTokens);
+    outputTokens = nonNegFinite(taskDifficultyOrTokens.outputTokens);
+    thinkingTokens = nonNegFinite(taskDifficultyOrTokens.thinkingTokens);
+  }
+
+  const effortMultiplier = effort ? (EVAL_EFFORT_COST_MULTIPLIERS[effort] ?? 1.0) : 1.0;
+  const baseUsd =
+    (inputTokens * inputRate +
+      cachedInputTokens * cachedRate +
+      outputTokens * outputRate +
+      thinkingTokens * thinkingRate) /
+    1_000_000;
+  return Number((baseUsd * effortMultiplier).toFixed(6));
+}
+
+/**
+ * Expected USD cost of one attempt for concurrency claim holdback.
+ * Falls back to `EVAL_DEFAULT_EXPECTED_COST_USD` (`0.375`) when catalog pricing is
+ * missing or has no positive finite rate so claim holdback never collapses to zero.
+ */
+export function computeExpectedAttemptCostUsd(
+  modelPricing: EvalModelPricing | null | undefined,
+  taskEstimate?: EvalTaskCostBasis,
+  effort?: EvalEffort | null,
+): number {
+  if (!hasPositiveModelPricing(modelPricing)) {
+    return EVAL_DEFAULT_EXPECTED_COST_USD;
+  }
+  const estimated = estimateTaskCostUsd(modelPricing, taskEstimate ?? 'standard', effort);
+  return estimated > 0 ? estimated : EVAL_DEFAULT_EXPECTED_COST_USD;
+}
+
+/**
+ * Per-attempt USD spend ceiling scaled from catalog pricing and clamped to
+ * `[EVAL_MIN_COST_PER_ATTEMPT_USD, EVAL_MAX_COST_PER_ATTEMPT_USD]` (`$1.00`..`$8.00`).
+ * Returns `EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD` (`$1.50`) when pricing is omitted or non-positive.
+ */
+export function computePerAttemptBudgetUsd(
+  modelPricing: EvalModelPricing | null | undefined,
+  effort?: EvalEffort | null,
+): number {
+  if (!hasPositiveModelPricing(modelPricing)) return EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+  const expectedUsd = computeExpectedAttemptCostUsd(modelPricing, 'standard', effort);
+  const clamped = Math.max(
+    EVAL_MIN_COST_PER_ATTEMPT_USD,
+    Math.min(EVAL_MAX_COST_PER_ATTEMPT_USD, expectedUsd * EVAL_ATTEMPT_CAP_MULTIPLIER),
+  );
+  return Number(clamped.toFixed(2));
 }
 
 /**
@@ -1087,11 +1373,13 @@ export function computeModelEvalLeaderboard(
 
     const trialsTotal = modelTrials.length;
     const errorTrialsCount = modelTrials.filter((t) => t.status === 'error').length;
+    const budgetCappedTrialsCount = modelTrials.filter((t) => t.status === 'budget_capped').length;
     const downgradedTrialsCount = modelTrials.filter(
       (t) =>
         t.status !== 'pending' &&
         t.status !== 'running' &&
         t.status !== 'skipped' &&
+        t.status !== 'budget_capped' &&
         Boolean(t.wasDowngraded),
     ).length;
     const modelArmorBlockedCount = modelTrials.filter(
@@ -1251,6 +1539,7 @@ export function computeModelEvalLeaderboard(
       cleanTrialsCount,
       downgradedTrialsCount,
       errorTrialsCount,
+      ...(budgetCappedTrialsCount > 0 ? { budgetCappedTrialsCount } : {}),
       passedCount,
       passRate,
       passRateCi95,
@@ -1325,6 +1614,12 @@ export function buildDeterministicEvalVerdict(
     if (row.errorTrialsCount > 0) {
       caveats.push(
         `Excluded ${row.errorTrialsCount} error ${row.errorTrialsCount === 1 ? 'trial' : 'trials'} for ${row.displayName}.`,
+      );
+    }
+    if ((row.budgetCappedTrialsCount ?? 0) > 0) {
+      const capped = row.budgetCappedTrialsCount!;
+      caveats.push(
+        `Excluded ${capped} ${capped === 1 ? 'attempt' : 'attempts'} that hit the per-attempt spend cap for ${row.displayName}.`,
       );
     }
     if (row.modelArmorBlockedCount > 0) {

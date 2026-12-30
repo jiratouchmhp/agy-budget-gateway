@@ -529,6 +529,11 @@ describe('launcherModel', () => {
     expect(startProblem({ ...base, tasks: 51 })).toBe('A new set can have up to 50 tasks.');
     expect(startProblem({ ...base, limitUsd: Number.NaN })).toBe('Set a limit from $3 to $25.');
     expect(startProblem({ ...base, limitUsd: 2 })).toBe('Set a limit from $3 to $25.');
+    expect(startProblem({ ...base, affordableTasks: 5 })).toContain('pays for about 5 tasks per model');
+    expect(startProblem({ ...base, affordableTasks: 5, allowPartial: true })).toBeNull();
+    expect(startProblem({ ...base, affordableTasks: 0, allowPartial: true })).toContain('cannot pay for a single task per model');
+    expect(startProblem({ ...base, tasks: 3, affordableTasks: 0, allowPartial: true })).toContain('cannot pay for a single task per model');
+    expect(startProblem({ ...base, affordableTasks: 5, allowPartial: true, budgetBlockedMessage: 'Budget full.' })).toBe('Budget full.');
     expect(startProblem({ ...base, reasonMissing: true })).toBe('Say why you need these prompts.');
     expect(startProblem({ ...base, confirmMissing: true })).toBe('Confirm first that the prompts may leave Google Cloud.');
   });
@@ -600,7 +605,7 @@ describe('EvalRunLauncherDrawer', () => {
     expect(isPressed(withQuick, 'eval-set-full')).toBe(true);
     expect(withQuick).toContain('24 coding tasks and 4 where the right answer is to stop and ask.');
     expect(withQuick).toContain('84 attempts');
-    expect(withQuick).toContain('About $22');
+    expect(withQuick).toContain('About $20');
     expect(withQuick).toContain('A gap smaller than about 33 points could still be luck.');
     expect(isStartDisabled(withQuick)).toBe(false);
 
@@ -773,9 +778,9 @@ describe('EvalRunLauncherDrawer', () => {
       },
     );
     expect(html).toContain('data-testid="eval-over-limit"');
-    expect(html).toContain('About $14 over your $25 limit.');
+    expect(html).toContain('About $13 over your $25 limit.');
     expect(html).toContain('data-testid="eval-way-remove"');
-    expect(html).toContain('Remove Gemini 4 Neon High, saves $28');
+    expect(html).toContain('Remove Gemini 4 Neon High, saves $27');
     expect(html).toContain('data-testid="eval-way-quick"');
     expect(isStartDisabled(html)).toBe(true);
     const costBlock = html.slice(html.indexOf('data-testid="eval-cost-estimate"')).slice(0, 320);
@@ -784,7 +789,8 @@ describe('EvalRunLauncherDrawer', () => {
   });
 
   it('keeps Start run enabled for unpriced settings when priced cost is within the limit', () => {
-    const partial = renderLauncher(
+    // With catalog list prices populated, settings without past history fall back to list prices.
+    const partialWithCatalog = renderLauncher(
       {
         initialSettings: [
           { modelId: 'gemini-4-neon', effort: 'high' },
@@ -797,9 +803,38 @@ describe('EvalRunLauncherDrawer', () => {
         costHistory: [{ modelId: 'gemini-4-neon', effort: 'high', avgCostUsd: 1.0, attempts: 6 }],
       },
     );
+    expect(partialWithCatalog).toContain('About $13');
+    expect(partialWithCatalog).toContain('Estimated from list prices.');
+    expect(isStartDisabled(partialWithCatalog)).toBe(false);
+
+    const unpricedCatalog = makeCatalog().map((m) =>
+      m.modelId === 'claude-opus-5-6'
+        ? {
+            ...m,
+            inputUsdPer1m: 0,
+            outputUsdPer1m: 0,
+            cachedInputUsdPer1m: 0,
+            thinkingOutputUsdPer1m: 0,
+          }
+        : m,
+    );
+    const partial = renderLauncher(
+      {
+        initialSettings: [
+          { modelId: 'gemini-4-neon', effort: 'high' },
+          { modelId: 'claude-opus-5-6', effort: 'medium' },
+        ],
+      },
+      {
+        evalDefaultMaxBudgetUsd: 25,
+        starterKitCases: makeStarterKit({ coding: 12 }),
+        costHistory: [{ modelId: 'gemini-4-neon', effort: 'high', avgCostUsd: 1.0, attempts: 6 }],
+      },
+      unpricedCatalog,
+    );
     expect(partial).toContain('At least $12');
-    expect(partial).toContain('1 of 2 have no past price.');
-    expect(partial).toContain('The run stops at your limit.');
+    expect(partial).toContain('1 of 2 have no listed price.');
+    expect(partial).toContain('Your limit may cover only part of the tasks.');
     expect(partial).not.toContain('data-testid="eval-over-limit"');
     expect(isStartDisabled(partial)).toBe(false);
 
@@ -816,6 +851,7 @@ describe('EvalRunLauncherDrawer', () => {
         starterKitCases: makeStarterKit({ coding: 12 }),
         costHistory: [{ modelId: 'gemini-4-neon', effort: 'high', avgCostUsd: 1.0, attempts: 6 }],
       },
+      unpricedCatalog,
     );
     expect(partialOver).toContain('At least $2 over your $10 limit.');
     expect(isStartDisabled(partialOver)).toBe(true);
@@ -829,6 +865,7 @@ describe('EvalRunLauncherDrawer', () => {
         ],
       },
       { evalDefaultMaxBudgetUsd: 25 },
+      unpricedCatalog,
     );
     expect(nonePriced).toContain('Up to $25');
     expect(nonePriced).toContain('No past price yet.');

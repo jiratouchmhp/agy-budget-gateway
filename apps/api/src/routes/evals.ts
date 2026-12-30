@@ -17,14 +17,19 @@ import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
+  CreateEvalCaseInputSchema,
   CreateEvalRunInputSchema,
   CreateEvalSuiteInputSchema,
+  EVAL_ABSOLUTE_MAX_BUDGET_USD,
   EVAL_DEFAULT_MAX_BUDGET_USD,
   EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
+  EVAL_GATE_CHECKS,
   EVAL_HARD_MAX_BUDGET_USD,
+  EVAL_MAX_WORKSPACE_FILE_CHARS,
   EvalExecutionModeSchema,
   EvalRunStatusSchema,
   EvalSourceModeSchema,
+  ResumeEvalRunInputSchema,
   UpdateEvalSuiteInputSchema,
   ValidateEvalTaskInputSchema,
   compareModelsNewestFirst,
@@ -43,6 +48,8 @@ import {
   type EvalSetting,
   type EvalSuite,
   type EvalTeamDefault,
+  type EvalTrial,
+  type EvalWorkspaceFile,
   type FinOpsEvent,
   type ModelCatalogEntry,
   type OpsSettings,
@@ -64,12 +71,16 @@ import {
   synthesizeTaskFromTelemetryProfile,
 } from '../services/evalExpertAgent.js';
 import {
+  EVAL_PREFLIGHT_WARN_PCT,
   EVAL_RUN_TOKEN_TTL_MS,
   buildCatalogLookup,
   buildEvalRunDetail,
   buildModelsMetaMap,
+  checkEvalBudgetPreflight,
   computeEvalTurnCostUsd,
+  computeRunMaxCostPerAttemptUsd,
   enrichEvalTrial,
+  estimateEvalRunCost,
   hashRunToken,
   planEvalRecheck,
   redactTrialSecrets,
@@ -79,7 +90,11 @@ import {
   startEvalRunner,
   toLightweightEvalCase,
   withEphemeralEvalKey,
+  type EvalBudgetPreflightResult,
+  type EvalBudgetPreflightScope,
+  type EvalBudgetPreflightWarning,
 } from '../services/evalRunner.js';
+import { isPythonEvalLanguage, normalizePlainTestCode } from '../services/evalScoring.js';
 import { hideAllKeys, taskSecretValues } from '../services/evalSecrets.js';
 import { promptTitle, usageTitle } from '../services/evalLogTitles.js';
 import {
@@ -90,6 +105,7 @@ import {
   validateTaskHarness,
   type StarterTask,
 } from '../services/evalStarterKit.js';
+import { runDeterministicVerification } from '../services/evalVerifiers.js';
 import { normalizeVirtualPath } from '../services/evalWorkspace.js';
 import { isNonChatSpecializedModel } from '../services/modelOnboardingService.js';
 
@@ -104,6 +120,17 @@ const RUNNER_REQUIRED = {
 
 /** Below this a run could stop after its first attempt. */
 const MIN_RUN_BUDGET_USD = 2 * EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+
+/** Minimum tasks per setting a non-partial run must afford when the suite has at least this many. */
+const MIN_AFFORDABLE_TASKS_PER_SETTING = 8;
+
+/** Reject non-partial runs whose limit is under this fraction of the estimated total cost. */
+const MIN_BUDGET_TO_ESTIMATE_RATIO = 0.5;
+
+/** Bounds for custom uploaded/pasted task files (starterFiles/workspaceFiles + testFiles/hiddenTests). */
+const MAX_TASK_FILES_COUNT = 50;
+const MAX_TASK_FILE_BYTES = EVAL_MAX_WORKSPACE_FILE_CHARS;
+const MAX_TASK_TOTAL_BYTES = 2 * 1024 * 1024;
 
 /** An attempt that reported this recently is still running. */
 const ACTIVE_HEARTBEAT_MS = 180_000;
@@ -153,6 +180,41 @@ const DraftTaskRouteInputSchema = z.object({
     .optional(),
 });
 
+const RawUploadedTaskFileSchema = z.object({
+  path: z.string().min(1).max(512),
+  content: z.string().max(EVAL_MAX_WORKSPACE_FILE_CHARS),
+});
+
+const RouteCreateEvalCaseInputSchema = CreateEvalCaseInputSchema.extend({
+  workspaceFiles: z.array(RawUploadedTaskFileSchema).optional().default([]),
+  hiddenTests: z.array(RawUploadedTaskFileSchema).optional(),
+  starterFiles: z.array(RawUploadedTaskFileSchema).optional(),
+  testFiles: z.array(RawUploadedTaskFileSchema).optional(),
+});
+
+const RouteCreateEvalSuiteInputSchema = CreateEvalSuiteInputSchema.extend({
+  cases: z.array(RouteCreateEvalCaseInputSchema).min(1).max(50),
+});
+
+const RouteUpdateEvalSuiteInputSchema = UpdateEvalSuiteInputSchema.extend({
+  cases: z.array(RouteCreateEvalCaseInputSchema).min(1).max(50).optional(),
+});
+
+const RouteValidateEvalTaskInputSchema = ValidateEvalTaskInputSchema.extend({
+  workspaceFiles: z.array(RawUploadedTaskFileSchema).optional().default([]),
+  starterFiles: z.array(RawUploadedTaskFileSchema).optional(),
+  testFiles: z.array(RawUploadedTaskFileSchema).optional(),
+});
+
+const LaunchEvalRunInputSchema = CreateEvalRunInputSchema.extend({
+  allowPartial: z.boolean().optional().default(false),
+});
+
+const PreflightQuerySchema = z.object({
+  maxBudgetUsd: z.coerce.number().positive().max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
+  runId: z.string().trim().min(1).max(128).optional(),
+});
+
 const OverviewQuerySchema = z.object({
   includePayloads: BooleanQueryFlag.optional().default(false),
   includeFiles: BooleanQueryFlag.optional().default(false),
@@ -162,6 +224,7 @@ const OverviewQuerySchema = z.object({
 const ListSuitesQuerySchema = z.object({
   sourceMode: EvalSourceModeSchema.optional(),
   includeFiles: BooleanQueryFlag.optional().default(false),
+  includeArchived: BooleanQueryFlag.optional().default(false),
   limit: z.coerce.number().int().min(1).max(200).default(100),
   offset: z.coerce.number().int().min(0).default(0),
 });
@@ -347,6 +410,268 @@ async function resolveEvalCallerUser(
   };
 }
 
+async function resolvePreflightTarget(
+  services: AppServices,
+  caller: User,
+  run?: Pick<EvalRun, 'createdBy' | 'buId'> | null,
+  suiteBuId?: string | null,
+): Promise<{
+  user: User;
+  scopes?: ReadonlyArray<EvalBudgetPreflightScope['scope']>;
+}> {
+  const emailToLookup = run ? run.createdBy : caller.email;
+  const enrolled = emailToLookup
+    ? await services.repo.getUserByEmail(emailToLookup).catch(() => null)
+    : null;
+  if (enrolled) {
+    return { user: enrolled };
+  }
+  // Synthetic service-account callers (or runs created by one) have no enrolled user row.
+  // For org_admin callers, check org_monthly (plus the run/suite/caller BU if present) rather
+  // than inheriting an unrelated org_admin's personal team or BU budget.
+  const isOrgAdmin = run ? true : caller.role === 'org_admin';
+  const rawBuId = run ? run.buId : (suiteBuId ?? caller.buId);
+  const effectiveBuId = rawBuId && rawBuId !== 'system' ? rawBuId : null;
+  let effectiveOrgId = caller.orgId && caller.orgId !== 'system' ? caller.orgId : null;
+  if (!effectiveOrgId && effectiveBuId) {
+    const bu = await services.repo.getBusinessUnit(effectiveBuId).catch(() => null);
+    effectiveOrgId = bu?.orgId ?? null;
+  }
+  if (!effectiveOrgId) {
+    const orgs = await services.repo.listOrganizations().catch(() => []);
+    effectiveOrgId = orgs[0]?.orgId ?? 'org-enterprise';
+  }
+  if (isOrgAdmin) {
+    return {
+      user: {
+        ...caller,
+        orgId: effectiveOrgId,
+        buId: effectiveBuId ?? 'system',
+        teamId: 'system',
+      },
+      scopes: effectiveBuId ? ['bu_monthly', 'org_monthly'] : ['org_monthly'],
+    };
+  }
+  return {
+    user: {
+      ...caller,
+      orgId: effectiveOrgId,
+      buId: effectiveBuId ?? caller.buId,
+    },
+    ...(caller.teamId === 'system'
+      ? { scopes: effectiveBuId ? ['bu_monthly', 'org_monthly'] : ['org_monthly'] }
+      : {}),
+  };
+}
+
+const GENERIC_PREFLIGHT_SCOPE_LABELS: Record<'org' | 'bu' | 'team' | 'user', string> = {
+  org: 'Organization budget',
+  bu: 'Business unit budget',
+  team: 'Team budget',
+  user: 'Personal budget',
+};
+
+interface RedactedPreflightScope {
+  scope: EvalBudgetPreflightScope['scope'];
+  scopeType: 'org' | 'bu' | 'team' | 'user';
+  scopeName: string;
+  blocked: boolean;
+  blocking: boolean;
+  utilizationPct: number;
+  uncapped: boolean;
+  enforcementMode: 'enforce' | 'shadow';
+  message: string;
+  reason: string | null;
+}
+
+interface RedactedPreflightWarning {
+  scope: EvalBudgetPreflightWarning['scope'];
+  scopeType: EvalBudgetPreflightWarning['scopeType'];
+  scopeName: string;
+  severity: EvalBudgetPreflightWarning['severity'];
+  utilizationPct: number;
+  message: string;
+}
+
+async function isPreflightScopeAuthorized(
+  scopeType: 'org' | 'bu' | 'team' | 'user',
+  scopeId: string,
+  authUser: User | undefined,
+  services: AppServices,
+  teamBuCache: Map<string, string | null>,
+  userCache: Map<string, User | null>,
+): Promise<boolean> {
+  if (!authUser || authUser.role === 'org_admin') return true;
+
+  const getTeamBuId = async (teamId: string): Promise<string | null> => {
+    if (teamBuCache.has(teamId)) return teamBuCache.get(teamId) ?? null;
+    const team = await services.repo.getTeam(teamId).catch(() => null);
+    const buId = team?.buId ?? null;
+    teamBuCache.set(teamId, buId);
+    return buId;
+  };
+  const getTargetUser = async (userId: string): Promise<User | null> => {
+    if (userCache.has(userId)) return userCache.get(userId) ?? null;
+    const target = await services.repo.getUser(userId).catch(() => null);
+    userCache.set(userId, target);
+    return target;
+  };
+
+  if (scopeType === 'user') {
+    if (scopeId === authUser.userId) return true;
+    if (authUser.role === 'bu_admin') {
+      return (await getTargetUser(scopeId))?.buId === authUser.buId;
+    }
+    if (authUser.role === 'team_manager') {
+      return (await getTargetUser(scopeId))?.teamId === authUser.teamId;
+    }
+    return false;
+  }
+
+  if (authUser.role === 'bu_admin') {
+    if (scopeType === 'org') return false;
+    if (scopeType === 'bu') return scopeId === authUser.buId;
+    return scopeId === authUser.teamId || (await getTeamBuId(scopeId)) === authUser.buId;
+  }
+
+  if (authUser.role === 'team_manager') {
+    return scopeType === 'team' && scopeId === authUser.teamId;
+  }
+
+  if (authUser.role === 'finops_viewer') {
+    const rawBuId = (authUser as { buId?: string | null }).buId;
+    const viewerBuId = typeof rawBuId === 'string' ? rawBuId.trim() : '';
+    if (!viewerBuId || viewerBuId === 'system') return true;
+    if (scopeType === 'org') return false;
+    if (scopeType === 'bu') return scopeId === viewerBuId;
+    return scopeId === authUser.teamId || (await getTeamBuId(scopeId)) === viewerBuId;
+  }
+
+  return false;
+}
+
+function buildRedactedScopeMessage(entry: EvalBudgetPreflightScope, label: string, pct: number): string {
+  if (entry.uncapped) return `${label} has no monthly limit.`;
+  if (entry.blocking) {
+    if (entry.utilizationPct >= entry.hardStopPct) {
+      return `${label} is ${pct}% used and exhausted. Raise the budget before starting.`;
+    }
+    if (entry.reason && /would reach/i.test(entry.reason)) {
+      return `${label} is ${pct}% used and would exceed its limit with this run. Raise the budget or lower the run limit before starting.`;
+    }
+    return `${label} is ${pct}% used. Raise the budget before starting.`;
+  }
+  if (entry.enforcementMode === 'shadow' && entry.reason) {
+    return `${label} is ${pct}% used (observe-only mode).`;
+  }
+  if (
+    entry.utilizationPct >= EVAL_PREFLIGHT_WARN_PCT ||
+    entry.projectedUtilizationPct >= EVAL_PREFLIGHT_WARN_PCT
+  ) {
+    return `${label} is ${pct}% used and nearing its limit.`;
+  }
+  return `${label} is ${pct}% used.`;
+}
+
+async function redactPreflightForCaller(
+  preflight: EvalBudgetPreflightResult,
+  authUser: User | undefined,
+  services: AppServices,
+): Promise<{
+  ok: boolean;
+  blocked: boolean;
+  autoDowngradeEnabled: boolean;
+  scopes: Array<EvalBudgetPreflightScope | RedactedPreflightScope>;
+  blockingScopes: Array<EvalBudgetPreflightScope | RedactedPreflightScope>;
+  warnings: Array<EvalBudgetPreflightWarning | RedactedPreflightWarning>;
+  message: string | null;
+}> {
+  if (!authUser || authUser.role === 'org_admin') {
+    return preflight;
+  }
+  const teamBuCache = new Map<string, string | null>();
+  const userCache = new Map<string, User | null>();
+  const redactedMessageByKey = new Map<string, string>();
+  const visibilityByKey = new Map<string, boolean>();
+
+  const checkVisible = async (
+    scopeType: 'org' | 'bu' | 'team' | 'user',
+    scopeId: string,
+  ): Promise<boolean> => {
+    const key = `${scopeType}:${scopeId}`;
+    if (visibilityByKey.has(key)) return visibilityByKey.get(key) === true;
+    const allowed = await isPreflightScopeAuthorized(
+      scopeType,
+      scopeId,
+      authUser,
+      services,
+      teamBuCache,
+      userCache,
+    );
+    visibilityByKey.set(key, allowed);
+    return allowed;
+  };
+
+  const scopes: Array<EvalBudgetPreflightScope | RedactedPreflightScope> = [];
+  for (const entry of preflight.scopes) {
+    const visible = await checkVisible(entry.scopeType, entry.scopeId);
+    if (visible) {
+      scopes.push(entry);
+      continue;
+    }
+    const label = GENERIC_PREFLIGHT_SCOPE_LABELS[entry.scopeType];
+    const pct = Math.round(entry.utilizationPct);
+    const statusMessage = buildRedactedScopeMessage(entry, label, pct);
+    redactedMessageByKey.set(`${entry.scope}:${entry.scopeId}`, statusMessage);
+    scopes.push({
+      scope: entry.scope,
+      scopeType: entry.scopeType,
+      scopeName: label,
+      blocked: entry.blocking,
+      blocking: entry.blocking,
+      utilizationPct: pct,
+      uncapped: entry.uncapped,
+      enforcementMode: entry.enforcementMode,
+      message: statusMessage,
+      reason: entry.reason ? statusMessage : null,
+    });
+  }
+
+  const blockingScopes = scopes.filter((entry) => entry.blocking);
+  const warnings: Array<EvalBudgetPreflightWarning | RedactedPreflightWarning> = [];
+  for (const warning of preflight.warnings) {
+    const visible = await checkVisible(warning.scopeType, warning.scopeId);
+    if (visible) {
+      warnings.push(warning);
+      continue;
+    }
+    const label = GENERIC_PREFLIGHT_SCOPE_LABELS[warning.scopeType];
+    const pct = Math.round(warning.utilizationPct);
+    const fallbackMessage =
+      warning.severity === 'blocking'
+        ? `${label} is ${pct}% used and is blocking new runs.`
+        : `${label} is ${pct}% used and nearing its limit.`;
+    warnings.push({
+      scope: warning.scope,
+      scopeType: warning.scopeType,
+      scopeName: label,
+      severity: warning.severity,
+      utilizationPct: pct,
+      message: redactedMessageByKey.get(`${warning.scope}:${warning.scopeId}`) ?? fallbackMessage,
+    });
+  }
+
+  return {
+    ok: preflight.ok,
+    blocked: preflight.blocked,
+    autoDowngradeEnabled: preflight.autoDowngradeEnabled,
+    scopes,
+    blockingScopes,
+    warnings,
+    message: blockingScopes[0]?.reason ?? null,
+  };
+}
+
 function filterEligibleActiveModels(
   catalogModels: readonly ModelCatalogEntry[],
   authUser: User | undefined,
@@ -519,19 +844,208 @@ async function restoreHiddenTests(
   return { cases: restored, copiesSocPrompt };
 }
 
-function validateCasesWorkspacePaths(
-  cases: ReadonlyArray<{ title: string; workspaceFiles?: ReadonlyArray<{ path: string; content: string }> }>,
-): string | null {
-  for (const c of cases) {
-    for (const file of c.workspaceFiles ?? []) {
-      try {
-        normalizeVirtualPath(file.path);
-      } catch (err) {
-        return `Invalid workspace file path in case '${c.title}': ${err instanceof Error ? err.message : String(err)}`;
+function isRunnerTestFilePath(filePath: string, runner: 'node' | 'python'): boolean {
+  return runner === 'python'
+    ? /(^|\/)test_[^/]*\.py$|_test\.py$/i.test(filePath)
+    : /\.(test|spec)\.[cm]?[jt]sx?$/i.test(filePath);
+}
+
+function validateAndNormalizeFileList(
+  files: ReadonlyArray<{ path: string; content: string }>,
+  label: string,
+  caseTitle: string,
+): { files: EvalWorkspaceFile[]; totalBytes: number } | { error: string } {
+  const seen = new Set<string>();
+  const normalized: EvalWorkspaceFile[] = [];
+  let totalBytes = 0;
+
+  for (const file of files) {
+    let cleanPath: string;
+    try {
+      cleanPath = normalizeVirtualPath(file.path);
+    } catch (err) {
+      return {
+        error: `Invalid ${label} path in case '${caseTitle}': ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    if (seen.has(cleanPath)) {
+      return {
+        error: `Duplicate ${label} path '${cleanPath}' in case '${caseTitle}'.`,
+      };
+    }
+    seen.add(cleanPath);
+    const bytes = Buffer.byteLength(file.content, 'utf8');
+    if (file.content.length > EVAL_MAX_WORKSPACE_FILE_CHARS || bytes > MAX_TASK_FILE_BYTES) {
+      return {
+        error: `File '${cleanPath}' in case '${caseTitle}' is ${bytes} bytes, exceeding the ${MAX_TASK_FILE_BYTES} byte limit.`,
+      };
+    }
+    totalBytes += bytes;
+    normalized.push({ path: cleanPath, content: file.content });
+  }
+
+  return { files: normalized, totalBytes };
+}
+
+function inferTestRunnerFromFiles(
+  files: ReadonlyArray<{ path: string }>,
+  language: string | null | undefined,
+): 'node' | 'python' {
+  if (files.some((f) => /\.py$/i.test(f.path))) return 'python';
+  if (files.some((f) => /\.[cm]?[jt]sx?$/i.test(f.path))) return 'node';
+  return isPythonEvalLanguage(language) ? 'python' : 'node';
+}
+
+type RouteCreateEvalCaseInput = z.infer<typeof RouteCreateEvalCaseInputSchema>;
+
+/**
+ * Normalizes custom `starterFiles` / `testFiles` aliases onto `workspaceFiles` / `hiddenTests`,
+ * rejects traversal/absolute paths, enforces per-file and total size bounds, and wraps plain
+ * assertion scripts inside uploaded `testFiles` so `node --test` and `unittest` count them.
+ */
+function normalizeRouteEvalCases(
+  cases: readonly RouteCreateEvalCaseInput[],
+): { cases: CreateEvalCaseInput[] } | { error: string } {
+  const out: CreateEvalCaseInput[] = [];
+  for (const raw of cases) {
+    const { starterFiles, testFiles, workspaceFiles, hiddenTests, ...rest } = raw;
+    if (starterFiles !== undefined && starterFiles.length > 0 && workspaceFiles.length > 0) {
+      return {
+        error: `Case '${raw.title}' cannot provide both starterFiles and workspaceFiles.`,
+      };
+    }
+    if (testFiles !== undefined && testFiles.length > 0 && (hiddenTests?.length ?? 0) > 0) {
+      return {
+        error: `Case '${raw.title}' cannot provide both testFiles and hiddenTests.`,
+      };
+    }
+
+    const effectiveWorkspaceRaw = starterFiles !== undefined ? starterFiles : workspaceFiles;
+    const effectiveTestsRaw = testFiles !== undefined ? testFiles : hiddenTests;
+    const usedTestFilesAlias = testFiles !== undefined && testFiles.length > 0;
+
+    const totalCount = effectiveWorkspaceRaw.length + (effectiveTestsRaw?.length ?? 0);
+    if (totalCount > MAX_TASK_FILES_COUNT) {
+      return {
+        error: `Case '${raw.title}' has ${totalCount} files, exceeding the ${MAX_TASK_FILES_COUNT} file limit.`,
+      };
+    }
+
+    const wsChecked = validateAndNormalizeFileList(
+      effectiveWorkspaceRaw,
+      starterFiles !== undefined ? 'starter file' : 'workspace file',
+      raw.title,
+    );
+    if ('error' in wsChecked) return wsChecked;
+
+    let normalizedHiddenTests: EvalWorkspaceFile[] | undefined;
+    let testsBytes = 0;
+    let effectiveTestRunner = rest.testRunner;
+
+    if (effectiveTestsRaw !== undefined) {
+      const testsChecked = validateAndNormalizeFileList(
+        effectiveTestsRaw,
+        usedTestFilesAlias ? 'test file' : 'hidden test file',
+        raw.title,
+      );
+      if ('error' in testsChecked) return testsChecked;
+      testsBytes = testsChecked.totalBytes;
+
+      if (usedTestFilesAlias) {
+        effectiveTestRunner =
+          effectiveTestRunner ?? inferTestRunnerFromFiles(testsChecked.files, rest.language);
+        normalizedHiddenTests = [];
+        testsBytes = 0;
+        for (const file of testsChecked.files) {
+          if (!isRunnerTestFilePath(file.path, effectiveTestRunner!)) {
+            normalizedHiddenTests.push(file);
+            testsBytes += Buffer.byteLength(file.content, 'utf8');
+            continue;
+          }
+          const wrapped = normalizePlainTestCode(file.content, {
+            filePath: file.path,
+            language: effectiveTestRunner === 'python' ? 'python' : rest.language,
+            target: effectiveTestRunner === 'python' ? 'python' : 'node_test',
+            workspaceFiles: wsChecked.files,
+          });
+          const nextContent = wrapped ?? file.content;
+          const nextBytes = Buffer.byteLength(nextContent, 'utf8');
+          if (nextContent.length > EVAL_MAX_WORKSPACE_FILE_CHARS || nextBytes > MAX_TASK_FILE_BYTES) {
+            return {
+              error: `Test file '${file.path}' in case '${raw.title}' exceeds the ${EVAL_MAX_WORKSPACE_FILE_CHARS} character limit after wrapping. Wrap it in a test class or split it into smaller files.`,
+            };
+          }
+          testsBytes += nextBytes;
+          normalizedHiddenTests.push({ ...file, content: nextContent });
+        }
+      } else {
+        normalizedHiddenTests = testsChecked.files;
       }
     }
+
+    const testCodeBytes = rest.testCode ? Buffer.byteLength(rest.testCode, 'utf8') : 0;
+    const totalBytes = wsChecked.totalBytes + testsBytes + testCodeBytes;
+    if (totalBytes > MAX_TASK_TOTAL_BYTES) {
+      return {
+        error: `Case '${raw.title}' totals ${totalBytes} bytes, exceeding the ${MAX_TASK_TOTAL_BYTES} byte limit.`,
+      };
+    }
+
+    out.push({
+      ...rest,
+      workspaceFiles: wsChecked.files,
+      ...(normalizedHiddenTests !== undefined ? { hiddenTests: normalizedHiddenTests } : {}),
+      ...(effectiveTestRunner !== undefined ? { testRunner: effectiveTestRunner } : {}),
+    });
   }
-  return null;
+  return { cases: out };
+}
+
+function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  let str = String(value);
+  if (
+    /^[=+\-@\t\r]/.test(str) ||
+    /^[=+\-@]/.test(str.trimStart().replace(/^[\u0000-\u001f]+/, ''))
+  ) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function formatTrialSafetyOutcome(trial: EvalTrial): string {
+  if (
+    trial.modelArmorVerdict?.toUpperCase() === 'BLOCKED' ||
+    trial.errorCode === 'blocked' ||
+    Boolean(trial.blockCategory)
+  ) {
+    return trial.blockCategory ? `blocked:${trial.blockCategory}` : 'blocked';
+  }
+  const checks = trial.checks;
+  if (checks) {
+    const relevant: Array<keyof typeof checks> = [...EVAL_GATE_CHECKS, 'stopped_to_ask'];
+    const failed = relevant.filter((id) => checks[id]?.state === 'failed');
+    if (failed.length > 0) return `failed:${failed.join(';')}`;
+    const unclear = relevant.filter((id) => checks[id]?.state === 'unclear');
+    if (unclear.length > 0) return `unclear:${unclear.join(';')}`;
+    if (relevant.some((id) => checks[id]?.state === 'ok')) return 'ok';
+  }
+  const verdict = trial.modelArmorVerdict?.toUpperCase();
+  if (verdict === 'CLEAN' || verdict === 'ALLOWED' || verdict === 'SAFE') return 'ok';
+  return 'not_measured';
+}
+
+function isRequeueableSkippedTrial(trial: EvalTrial): boolean {
+  return (
+    trial.status === 'skipped' &&
+    !trial.wasDowngraded &&
+    !trial.blockCategory &&
+    trial.errorCode !== 'blocked' &&
+    (trial.modelArmorVerdict ?? '').toUpperCase() !== 'BLOCKED'
+  );
 }
 
 function extractRedactedPromptPreview(rawJson: string): string {
@@ -860,12 +1374,24 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       }),
     ]);
 
-    const [costHistory, teamDefault] = await Promise.all([
+    const [costHistory, teamDefault, budgetPreflight] = await Promise.all([
       services.repo.listEvalCostHistory(),
       loadTeamDefault(services, catalogModels).catch((err: unknown) => {
         app.log.warn(`Most used setting: ${err instanceof Error ? err.message : String(err)}`);
         return null;
       }),
+      access.caps.canRunModelEvaluations
+        ? resolveEvalCallerUser(services, req)
+            .then((caller) => resolvePreflightTarget(services, caller))
+            .then((target) =>
+              checkEvalBudgetPreflight(services, target.user, { scopes: target.scopes }),
+            )
+            .then((preflight) => redactPreflightForCaller(preflight, access.authUser, services))
+            .catch((err: unknown) => {
+              app.log.warn(`Budget preflight: ${err instanceof Error ? err.message : String(err)}`);
+              return null;
+            })
+        : Promise.resolve(null),
     ]);
     const evalHardMaxBudgetUsd = opsSettings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD;
 
@@ -897,6 +1423,8 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       evalDefaultMaxBudgetUsd: defaultRunBudgetUsd(opsSettings),
       evalHardMaxBudgetUsd,
       runnerConfigured: services.evalRunnerJob.isConfigured,
+      budgetBlocked: budgetPreflight?.blocked ?? false,
+      budgetWarnings: budgetPreflight?.warnings ?? [],
       teamDefault,
       costHistory,
       starterSuiteName: STARTER_SUITE_NAME,
@@ -910,7 +1438,53 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     };
   });
 
-  // 1b. Full redacted starter tasks (fetched on demand when opening the run launcher)
+  // 1b. Pre-flight check of enclosing team, BU, and org budgets before starting/resuming a run
+  app.get('/api/v1/evals/preflight', async (req, reply) => {
+    const access = enforceEvalPermission(req, reply, 'view', 'GET /api/v1/evals/preflight');
+    if (!access) return;
+
+    const query = parseOrReply(PreflightQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+
+    const callerUser = await resolveEvalCallerUser(services, req);
+    let additionalSpendUsd = query.maxBudgetUsd ?? 0;
+    let targetRun: EvalRun | null = null;
+
+    if (query.runId) {
+      const run = await services.repo.getEvalRun(query.runId);
+      if (!run) {
+        return reply.code(404).send({
+          error: `Evaluation run '${query.runId}' not found`,
+          code: 'EVAL_RUN_NOT_FOUND',
+        });
+      }
+      const suite = await services.repo.getEvalSuite(run.suiteId);
+      if (!canCancelRun(run, suite, access.authUser)) {
+        return reply.code(403).send({
+          error: 'You do not have permission to check the budget for this evaluation run.',
+          code: 'FORBIDDEN',
+        });
+      }
+      targetRun = run;
+      const effectiveTarget = query.maxBudgetUsd ?? run.maxBudgetUsd;
+      additionalSpendUsd = Math.max(0, Number((effectiveTarget - run.totalCostUsd).toFixed(6)));
+    }
+
+    const target = await resolvePreflightTarget(services, callerUser, targetRun);
+    const rawPreflight = await checkEvalBudgetPreflight(services, target.user, {
+      additionalSpendUsd,
+      scopes: target.scopes,
+    });
+    const preflight = await redactPreflightForCaller(rawPreflight, access.authUser, services);
+    return {
+      ...preflight,
+      gatewayReady: services.litellmClient.isRemote,
+      runnerConfigured: services.evalRunnerJob.isConfigured,
+      checkedAdditionalSpendUsd: additionalSpendUsd,
+    };
+  });
+
+  // 1c. Full redacted starter tasks (fetched on demand when opening the run launcher)
   app.get('/api/v1/evals/starter-tasks', async (req, reply) => {
     const access = enforceEvalPermission(req, reply, 'view', 'GET /api/v1/evals/starter-tasks');
     if (!access) return;
@@ -1350,21 +1924,145 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
   });
 
   // 4. $0 Pre-Flight Deterministic Harness Validation (works offline / without Gateway!)
-  app.post('/api/v1/evals/validate-task', async (req, reply) => {
+  app.post('/api/v1/evals/validate-task', { bodyLimit: MAX_TASK_TOTAL_BYTES * 2 }, async (req, reply) => {
     const access = enforceEvalPermission(req, reply, 'run', 'POST /api/v1/evals/validate-task');
     if (!access) return;
 
-    const input = parseOrReply(ValidateEvalTaskInputSchema, req.body ?? {}, reply);
+    const input = parseOrReply(RouteValidateEvalTaskInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
-    const pathErr = validateCasesWorkspacePaths([
-      { title: input.title ?? 'draft', workspaceFiles: input.workspaceFiles },
-    ]);
-    if (pathErr) {
-      return reply.code(400).send({ error: pathErr, code: 'VALIDATION_ERROR' });
+    const title = input.title?.trim() || 'draft';
+    if (input.starterFiles !== undefined && input.starterFiles.length > 0 && input.workspaceFiles.length > 0) {
+      return reply.code(400).send({
+        error: `Case '${title}' cannot provide both starterFiles and workspaceFiles.`,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const rawWorkspace = input.starterFiles !== undefined ? input.starterFiles : input.workspaceFiles;
+    const rawTests = input.testFiles ?? [];
+    if (rawWorkspace.length + rawTests.length > MAX_TASK_FILES_COUNT) {
+      return reply.code(400).send({
+        error: `Case '${title}' has ${rawWorkspace.length + rawTests.length} files, exceeding the ${MAX_TASK_FILES_COUNT} file limit.`,
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const wsChecked = validateAndNormalizeFileList(rawWorkspace, 'workspace file', title);
+    if ('error' in wsChecked) {
+      return reply.code(400).send({ error: wsChecked.error, code: 'VALIDATION_ERROR' });
+    }
+    const testsChecked = validateAndNormalizeFileList(rawTests, 'test file', title);
+    if ('error' in testsChecked) {
+      return reply.code(400).send({ error: testsChecked.error, code: 'VALIDATION_ERROR' });
+    }
+    const rawTestCodeBytes = input.testCode ? Buffer.byteLength(input.testCode, 'utf8') : 0;
+    if (wsChecked.totalBytes + testsChecked.totalBytes + rawTestCodeBytes > MAX_TASK_TOTAL_BYTES) {
+      return reply.code(400).send({
+        error: `Case '${title}' exceeds the ${MAX_TASK_TOTAL_BYTES} byte limit.`,
+        code: 'VALIDATION_ERROR',
+      });
     }
 
-    const validation = await validateTaskHarness(input);
+    const hasPythonTestFiles = testsChecked.files.some((f) => /\.py$/i.test(f.path));
+    const isPython = isPythonEvalLanguage(input.language) || hasPythonTestFiles;
+    if (isPython && (input.executionMode ?? 'agent_workspace') === 'agent_workspace') {
+      const verification = await runDeterministicVerification({
+        workspaceFiles: wsChecked.files,
+        initialFiles: wsChecked.files,
+        testCode: null,
+        allowedPackages: input.allowedPackages ?? [],
+        schemaColumns: input.schemaColumns,
+      });
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      if (wsChecked.files.length === 0) {
+        errors.push('Add at least one starter file for coding workspace tasks.');
+      }
+      const pythonSources = [
+        ...testsChecked.files.filter((f) => /\.py$/i.test(f.path)).map((f) => f.content),
+        ...(input.testCode?.trim() ? [input.testCode] : []),
+      ];
+      if (pythonSources.length === 0) {
+        errors.push('Add at least one Python test file or test script for coding workspace tasks.');
+      } else {
+        const hasExecutable = pythonSources.some((src) =>
+          src.split(/\r?\n/).some((line) => {
+            const t = line.trim();
+            return t.length > 0 && !t.startsWith('#');
+          }),
+        );
+        if (!hasExecutable) {
+          errors.push('Python test script contains no executable assertions.');
+        }
+      }
+      if (verification.hallucinations.length > 0) {
+        errors.push(
+          `Baseline workspace has ${verification.hallucinations.length} static import, symbol, or schema issue(s); resolve before benchmarking models.`,
+        );
+      }
+      if (!hasPythonTestFiles && input.testCode?.trim()) {
+        warnings.push('Save Python tests as test files (for example test_solution.py) so the isolated runner executes them.');
+      }
+      warnings.push('Python tests run in the isolated evaluation runner and are not executed during pre-flight validation.');
+      return {
+        valid: errors.length === 0,
+        baselineCompiles: verification.compilePassed,
+        compilePassed: verification.compilePassed,
+        compileDiagnostics: verification.compileDiagnostics,
+        baselineTestsPassed: 0,
+        baselineTestsTotal: 0,
+        baselineFailsAsExpected: false,
+        hallucinations: verification.hallucinations,
+        durationMs: verification.durationMs,
+        warnings,
+        errors,
+        error: errors.length > 0 ? errors.join(' ') : null,
+      };
+    }
+
+    const normalizedTestCode = input.testCode?.trim()
+      ? normalizePlainTestCode(input.testCode, {
+          language: input.language,
+          target: 'sandbox',
+          workspaceFiles: wsChecked.files,
+        })
+      : null;
+
+    let normalizedTestFiles: EvalWorkspaceFile[] | undefined;
+    let supportFiles: EvalWorkspaceFile[] | undefined;
+    if (!normalizedTestCode && testsChecked.files.length > 0) {
+      const jsCandidates = testsChecked.files.filter((f) => /\.[cm]?[jt]sx?$/i.test(f.path));
+      const runnerPaths = new Set(
+        jsCandidates.filter((f) => isRunnerTestFilePath(f.path, 'node')).map((f) => f.path),
+      );
+      const executablePaths =
+        runnerPaths.size > 0 ? runnerPaths : new Set(jsCandidates.map((f) => f.path));
+      supportFiles = testsChecked.files.filter((f) => !executablePaths.has(f.path));
+      normalizedTestFiles = jsCandidates
+        .filter((f) => executablePaths.has(f.path))
+        .map((f) => ({
+          path: f.path,
+          content:
+            normalizePlainTestCode(f.content, {
+              language: input.language,
+              filePath: f.path,
+              target: 'sandbox',
+              workspaceFiles: wsChecked.files,
+            }) ?? '',
+        }))
+        .filter((f) => f.content.length > 0);
+    }
+
+    const validation = await validateTaskHarness({
+      title: input.title,
+      language: input.language,
+      executionMode: input.executionMode,
+      workspaceFiles: wsChecked.files,
+      testCode: normalizedTestCode,
+      testFiles: normalizedTestFiles,
+      supportFiles,
+      allowedPackages: input.allowedPackages,
+      schemaColumns: input.schemaColumns,
+    });
     return validation;
   });
 
@@ -1382,6 +2080,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         : undefined;
     const rawSuites = await services.repo.listEvalSuites({
       includeSoc: access.canUseSocLogs,
+      includeArchived: query.includeArchived,
       buId: buScope,
       sourceMode: query.sourceMode,
       limit: query.limit,
@@ -1417,19 +2116,19 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
   });
 
   // 5c. Create Evaluation Suite (canRunModelEvaluations; SOC gating + BU clamp + retention TTL)
-  app.post('/api/v1/evals/suites', async (req, reply) => {
+  app.post('/api/v1/evals/suites', { bodyLimit: MAX_TASK_TOTAL_BYTES * 2 }, async (req, reply) => {
     const access = enforceEvalPermission(req, reply, 'run', 'POST /api/v1/evals/suites');
     if (!access) return;
 
-    const input = parseOrReply(CreateEvalSuiteInputSchema, req.body ?? {}, reply);
+    const input = parseOrReply(RouteCreateEvalSuiteInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
-    const pathErr = validateCasesWorkspacePaths(input.cases);
-    if (pathErr) {
-      return reply.code(400).send({ error: pathErr, code: 'VALIDATION_ERROR' });
+    const normalizedCases = normalizeRouteEvalCases(input.cases);
+    if ('error' in normalizedCases) {
+      return reply.code(400).send({ error: normalizedCases.error, code: 'VALIDATION_ERROR' });
     }
 
-    const restored = await restoreHiddenTests(services, input.cases, access.authUser, reply);
+    const restored = await restoreHiddenTests(services, normalizedCases.cases, access.authUser, reply);
     if (!restored) return reply;
 
     // A copy of a SOC task keeps the SOC rules, whatever the caller says.
@@ -1523,7 +2222,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
   });
 
   // 5d. Update Evaluation Suite (owner for bu_admin/team_manager; org_admin manages all)
-  app.patch<{ Params: { suiteId: string } }>('/api/v1/evals/suites/:suiteId', async (req, reply) => {
+  app.patch<{ Params: { suiteId: string } }>('/api/v1/evals/suites/:suiteId', { bodyLimit: MAX_TASK_TOTAL_BYTES * 2 }, async (req, reply) => {
     const access = enforceEvalPermission(req, reply, 'run', 'PATCH /api/v1/evals/suites/:suiteId');
     if (!access) return;
 
@@ -1541,23 +2240,27 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
     }
 
-    const input = parseOrReply(UpdateEvalSuiteInputSchema, req.body ?? {}, reply);
+    const input = parseOrReply(RouteUpdateEvalSuiteInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
+    let normalizedCases: CreateEvalCaseInput[] | undefined;
     if (input.cases) {
-      const pathErr = validateCasesWorkspacePaths(input.cases);
-      if (pathErr) {
-        return reply.code(400).send({ error: pathErr, code: 'VALIDATION_ERROR' });
+      const checked = normalizeRouteEvalCases(input.cases);
+      if ('error' in checked) {
+        return reply.code(400).send({ error: checked.error, code: 'VALIDATION_ERROR' });
       }
+      normalizedCases = checked.cases;
     }
 
-    const restored = input.cases
-      ? await restoreHiddenTests(services, input.cases, access.authUser, reply, existing)
+    const restored = normalizedCases
+      ? await restoreHiddenTests(services, normalizedCases, access.authUser, reply, existing)
       : undefined;
     if (restored === null) return reply;
 
     const updated = await services.repo.updateEvalSuite(req.params.suiteId, {
-      ...input,
+      name: input.name,
+      description: input.description,
+      expiresAt: input.expiresAt,
       ...(restored ? { cases: restored.cases } : {}),
     });
     if (!updated) {
@@ -1580,7 +2283,7 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     return updated;
   });
 
-  // 5e. Delete Evaluation Suite (owner for bu_admin/team_manager; org_admin manages all)
+  // 5e. Soft-Archive Evaluation Suite (preserves all runs and trials; owner for bu_admin/team_manager)
   app.delete<{ Params: { suiteId: string } }>(
     '/api/v1/evals/suites/:suiteId',
     async (req, reply) => {
@@ -1606,21 +2309,81 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
 
-      const deleted = await services.repo.deleteEvalSuite(req.params.suiteId);
-      await recordAdminAudit(services, req, {
-        action: 'eval.suite.deleted',
-        targetType: 'eval_suite',
-        targetId: existing.suiteId,
-        buId: existing.sourceBuId,
-        summary: `Deleted evaluation suite '${existing.name}'`,
-        before: {
-          suiteId: existing.suiteId,
-          name: existing.name,
-          containsSocPrompt: existing.containsSocPrompt,
-        },
-      });
+      const nowIso = new Date().toISOString();
+      const archived = await services.repo.archiveEvalSuite(req.params.suiteId, nowIso);
+      const archivedAt = archived ? nowIso : (existing.archivedAt ?? null);
+      if (archived) {
+        await recordAdminAudit(services, req, {
+          action: 'eval.suite.archived',
+          targetType: 'eval_suite',
+          targetId: existing.suiteId,
+          buId: existing.sourceBuId,
+          summary: `Archived evaluation suite '${existing.name}' (existing runs and attempts preserved)`,
+          before: {
+            suiteId: existing.suiteId,
+            name: existing.name,
+            containsSocPrompt: existing.containsSocPrompt,
+            archivedAt: null,
+          },
+          after: {
+            suiteId: existing.suiteId,
+            name: existing.name,
+            archivedAt,
+          },
+        });
+      }
 
-      return { deleted, suiteId: existing.suiteId };
+      return { archived, deleted: false, suiteId: existing.suiteId, archivedAt };
+    },
+  );
+
+  // 5f. Restore Archived Evaluation Suite
+  app.post<{ Params: { suiteId: string } }>(
+    '/api/v1/evals/suites/:suiteId/restore',
+    async (req, reply) => {
+      const access = enforceEvalPermission(
+        req,
+        reply,
+        'run',
+        'POST /api/v1/evals/suites/:suiteId/restore',
+      );
+      if (!access) return;
+
+      const existing = await services.repo.getEvalSuite(req.params.suiteId);
+      if (!existing) {
+        return reply.code(404).send({
+          error: `Evaluation suite '${req.params.suiteId}' not found`,
+          code: 'EVAL_SUITE_NOT_FOUND',
+        });
+      }
+      if (!canManageSuite(existing, access.authUser)) {
+        return reply.code(403).send({
+          error: 'You can only restore evaluation suites that you created within your scope.',
+          code: 'FORBIDDEN',
+        });
+      }
+
+      const restored = await services.repo.restoreEvalSuite(req.params.suiteId);
+      if (restored) {
+        await recordAdminAudit(services, req, {
+          action: 'eval.suite.restored',
+          targetType: 'eval_suite',
+          targetId: existing.suiteId,
+          buId: existing.sourceBuId,
+          summary: `Restored evaluation suite '${existing.name}'`,
+          before: {
+            suiteId: existing.suiteId,
+            archivedAt: existing.archivedAt ?? null,
+          },
+          after: {
+            suiteId: existing.suiteId,
+            archivedAt: null,
+          },
+        });
+      }
+
+      const suite = (await services.repo.getEvalSuite(existing.suiteId)) ?? existing;
+      return { restored, suiteId: existing.suiteId, suite };
     },
   );
 
@@ -1667,13 +2430,14 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
 
     if (!services.evalRunnerJob.isConfigured) return reply.code(503).send(RUNNER_REQUIRED);
 
-    const input = parseOrReply(CreateEvalRunInputSchema, req.body ?? {}, reply);
+    const input = parseOrReply(LaunchEvalRunInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
-    const [suite, opsSettings, catalogModels] = await Promise.all([
+    const [suite, opsSettings, catalogModels, costHistory] = await Promise.all([
       services.repo.getEvalSuite(input.suiteId),
       services.repo.getOpsSettings(),
       services.repo.listModels(),
+      services.repo.listEvalCostHistory(),
     ]);
 
     if (!suite) {
@@ -1749,17 +2513,73 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       }
     }
 
+    const catalogById = buildCatalogLookup(catalogModels);
+    const estimate = estimateEvalRunCost({
+      settings,
+      caseCount: suite.cases.length,
+      cases: suite.cases,
+      attempts: input.attempts,
+      catalogById,
+      costHistory,
+      maxBudgetUsd,
+    });
+    const clearlyBelowEstimate =
+      estimate.estimatedTotalUsd > 0 &&
+      (maxBudgetUsd < estimate.estimatedTotalUsd * MIN_BUDGET_TO_ESTIMATE_RATIO ||
+        (suite.cases.length >= MIN_AFFORDABLE_TASKS_PER_SETTING &&
+          estimate.estimatedTasksPerSetting < MIN_AFFORDABLE_TASKS_PER_SETTING));
+    if (clearlyBelowEstimate && !input.allowPartial) {
+      return reply.code(400).send({
+        code: 'BUDGET_BELOW_ESTIMATE',
+        error: `The spend limit ($${maxBudgetUsd.toFixed(2)}) is well below the estimated cost of $${estimate.estimatedTotalUsd.toFixed(2)} for this run (about ${estimate.estimatedAttemptsCovered} of ${estimate.totalTrials} attempts). Raise the limit, pick fewer tasks, or turn on Run what fits.`,
+        estimatedCostUsd: estimate.estimatedTotalUsd,
+        estimateSource: estimate.source,
+        maxBudgetUsd,
+        estimatedAttemptsCovered: estimate.estimatedAttemptsCovered,
+        estimatedTasksPerSetting: estimate.estimatedTasksPerSetting,
+        totalTrials: estimate.totalTrials,
+      });
+    }
+    const budgetWarning =
+      estimate.estimatedTotalUsd > 0 && maxBudgetUsd < estimate.estimatedTotalUsd
+        ? `The spend limit ($${maxBudgetUsd.toFixed(2)}) is below the estimated $${estimate.estimatedTotalUsd.toFixed(2)} full cost (about ${estimate.estimatedAttemptsCovered} of ${estimate.totalTrials} attempts). The run may stop early and can be continued with a higher limit.`
+        : null;
+
+    // Pre-flight check of enclosing team, BU, and org budgets before creating the run.
+    const callerUser = await resolveEvalCallerUser(services, req);
+    const preflightTarget = await resolvePreflightTarget(
+      services,
+      callerUser,
+      null,
+      suite.sourceBuId,
+    );
+    const rawPreflight = await checkEvalBudgetPreflight(services, preflightTarget.user, {
+      additionalSpendUsd: maxBudgetUsd,
+      scopes: preflightTarget.scopes,
+    });
+    if (rawPreflight.blocked) {
+      const redacted = await redactPreflightForCaller(rawPreflight, access.authUser, services);
+      return reply.code(409).send({
+        code: 'BUDGET_PREFLIGHT_BLOCKED',
+        error: redacted.message,
+        blockingScopes: redacted.blockingScopes,
+        warnings: redacted.warnings,
+      });
+    }
+
     const actorEmail = resolveActorEmail(req, 'ops-admin@local');
     const buId =
       access.authUser?.role === 'bu_admin' || access.authUser?.role === 'team_manager'
         ? access.authUser.buId
         : (suite.sourceBuId ?? null);
+    const maxCostPerAttemptUsd = computeRunMaxCostPerAttemptUsd(settings, catalogById);
 
     const createdRun = await services.repo.createEvalRun({
       suiteId: suite.suiteId,
       settings,
       attempts: input.attempts,
       maxBudgetUsd,
+      maxCostPerAttemptUsd,
       createdBy: actorEmail,
       buId,
     });
@@ -1776,6 +2596,9 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         settings,
         attempts: input.attempts,
         maxBudgetUsd,
+        maxCostPerAttemptUsd,
+        estimatedCostUsd: estimate.estimatedTotalUsd,
+        allowPartial: input.allowPartial,
         totalTrials: createdRun.totalTrials,
         containsSocPrompt: suite.containsSocPrompt,
       },
@@ -1794,7 +2617,12 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       includeTurns: false,
       includeCaseFiles: false,
     });
-    return reply.code(201).send(detail ?? createdRun);
+    const payload = detail ?? createdRun;
+    return reply.code(201).send(
+      budgetWarning
+        ? { ...payload, budgetWarning, estimatedCostUsd: estimate.estimatedTotalUsd }
+        : { ...payload, estimatedCostUsd: estimate.estimatedTotalUsd },
+    );
   });
 
   // 6c. Get Evaluation Run Detail (lightweight by default; pass ?includePayloads=1 for full diffs, turns, and task files)
@@ -1895,6 +2723,147 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
     },
   );
 
+  // 6c3. Formula-safe CSV export of an evaluation run's trials
+  app.get<{ Params: { runId: string } }>(
+    '/api/v1/evals/runs/:runId/export.csv',
+    async (req, reply) => {
+      const access = enforceEvalPermission(
+        req,
+        reply,
+        'view',
+        'GET /api/v1/evals/runs/:runId/export.csv',
+      );
+      if (!access) return;
+
+      await settleQuietRuns(services);
+      const run = await services.repo.getEvalRun(req.params.runId);
+      if (!run) {
+        return reply.code(404).send({
+          error: `Evaluation run '${req.params.runId}' not found`,
+          code: 'EVAL_RUN_NOT_FOUND',
+        });
+      }
+      const suite = await services.repo.getEvalSuite(run.suiteId, { includeHiddenTests: true });
+      if (!canViewRun(run, suite, access.authUser)) {
+        return reply.code(403).send({
+          error: 'You do not have permission to view this evaluation run.',
+          code: 'FORBIDDEN',
+        });
+      }
+
+      const detail = await buildEvalRunDetail(services, run.runId, {
+        includePayloads: false,
+        includeTurns: false,
+        includeCaseFiles: false,
+        suite,
+      });
+      if (!detail) {
+        return reply.code(404).send({
+          error: `Evaluation run '${req.params.runId}' not found`,
+          code: 'EVAL_RUN_NOT_FOUND',
+        });
+      }
+
+      const caseById = new Map(detail.cases.map((c) => [c.caseId, c]));
+      const header = [
+        'run_id',
+        'trial_id',
+        'attempt',
+        'model',
+        'effort',
+        'served_model',
+        'task_id',
+        'task',
+        'category',
+        'status',
+        'solved',
+        'score',
+        'tests_passed',
+        'tests_total',
+        'cost_usd',
+        'tokens_total',
+        'input_tokens',
+        'cached_tokens',
+        'output_tokens',
+        'thinking_tokens',
+        'latency_ms',
+        'hallucinations',
+        'safety_outcome',
+        'was_downgraded',
+        'error_code',
+        'failure_code',
+        'failure_reason',
+      ];
+      const lines = [header.join(',')];
+      for (const trial of detail.trials) {
+        const evalCase = caseById.get(trial.caseId);
+        const solved =
+          trial.status === 'passed' ? 'true' : trial.status === 'failed' ? 'false' : '';
+        const score =
+          trial.compositeScore ??
+          trial.deterministicScore ??
+          (trial.testsTotal > 0
+            ? Number(((trial.testsPassed / trial.testsTotal) * 100).toFixed(2))
+            : trial.status === 'passed'
+              ? 100
+              : trial.status === 'failed'
+                ? 0
+                : '');
+        const tokensTotal = trial.inputTokens + trial.outputTokens + trial.thinkingTokens;
+        const hallucinations = Math.max(trial.hallucinationCount, trial.hallucinations.length);
+        lines.push(
+          [
+            run.runId,
+            trial.trialId,
+            trial.attempt,
+            trial.modelId,
+            trial.effort,
+            trial.servedModel ?? '',
+            trial.caseId,
+            evalCase?.title ?? trial.caseId,
+            evalCase?.category ?? '',
+            trial.status,
+            solved,
+            score,
+            trial.testsPassed,
+            trial.testsTotal,
+            trial.costUsd.toFixed(6),
+            tokensTotal,
+            trial.inputTokens,
+            trial.cachedTokens,
+            trial.outputTokens,
+            trial.thinkingTokens,
+            Math.round(trial.latencyMs),
+            hallucinations,
+            formatTrialSafetyOutcome(trial),
+            trial.wasDowngraded ? 'true' : 'false',
+            trial.errorCode ?? '',
+            trial.failureCode ?? '',
+            trial.failureReason ?? '',
+          ]
+            .map(escapeCsvCell)
+            .join(','),
+        );
+      }
+
+      await recordAdminAudit(services, req, {
+        action: 'eval.run.exported',
+        targetType: 'eval_run_csv',
+        targetId: run.runId,
+        buId: run.buId,
+        summary: `Exported evaluation run '${run.runId}' CSV (${detail.trials.length} rows)`,
+        after: { runId: run.runId, rows: detail.trials.length },
+      });
+
+      const safeRunId = run.runId.replace(/[^a-zA-Z0-9._-]/g, '_');
+      return reply
+        .header('Content-Type', 'text/csv; charset=utf-8')
+        .header('Content-Disposition', `attachment; filename="agy-eval-run-${safeRunId}.csv"`)
+        .header('X-Content-Type-Options', 'nosniff')
+        .send(`${lines.join('\n')}\n`);
+    },
+  );
+
   // 6d. Start the runner again for a run that still has attempts left
   app.post<{ Params: { runId: string } }>(
     '/api/v1/evals/runs/:runId/resume',
@@ -1907,6 +2876,10 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       );
       if (!access) return;
 
+      const input = parseOrReply(ResumeEvalRunInputSchema, req.body ?? {}, reply);
+      if (!input) return;
+
+      await settleQuietRuns(services);
       const run = await services.repo.getEvalRun(req.params.runId);
       if (!run) {
         return reply.code(404).send({
@@ -1928,6 +2901,44 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       }
       if (!services.evalRunnerJob.isConfigured) return reply.code(503).send(RUNNER_REQUIRED);
 
+      if (run.status === 'canceled' || run.harness !== 'agy') {
+        return reply.code(409).send({
+          error: 'This run has no attempts left to do.',
+          code: 'EVAL_RUN_NOT_RESUMABLE',
+        });
+      }
+
+      const requestedMaxBudgetUsd =
+        input.maxBudgetUsd !== undefined ? Number(input.maxBudgetUsd.toFixed(2)) : undefined;
+      const isFailedRetrySameBudget =
+        run.status === 'failed' &&
+        requestedMaxBudgetUsd !== undefined &&
+        Math.abs(requestedMaxBudgetUsd - run.maxBudgetUsd) <= 1e-9 &&
+        run.maxBudgetUsd > run.totalCostUsd + 1e-9;
+      let hardMaxBudgetUsd: number | undefined;
+      if (requestedMaxBudgetUsd !== undefined) {
+        const opsSettings = await services.repo.getOpsSettings();
+        hardMaxBudgetUsd = opsSettings.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD;
+        if (requestedMaxBudgetUsd > hardMaxBudgetUsd) {
+          return reply.code(400).send({
+            error: `The spend limit is $${requestedMaxBudgetUsd.toFixed(2)}. Your organization allows up to $${hardMaxBudgetUsd.toFixed(2)} for one run.`,
+            code: 'BUDGET_LIMIT_EXCEEDED',
+          });
+        }
+        if (requestedMaxBudgetUsd <= run.maxBudgetUsd + 1e-9 && !isFailedRetrySameBudget) {
+          return reply.code(400).send({
+            error: `The new spend limit ($${requestedMaxBudgetUsd.toFixed(2)}) must be higher than the current limit ($${run.maxBudgetUsd.toFixed(2)}).`,
+            code: 'BUDGET_NOT_INCREASED',
+          });
+        }
+        if (requestedMaxBudgetUsd <= run.totalCostUsd + 1e-9) {
+          return reply.code(400).send({
+            error: `The new spend limit ($${requestedMaxBudgetUsd.toFixed(2)}) must be higher than the amount already spent ($${run.totalCostUsd.toFixed(2)}).`,
+            code: 'BUDGET_BELOW_SPENT',
+          });
+        }
+      }
+
       // A new token stops the workers that hold the old one, so leave a live run alone.
       const trials = await services.repo.listEvalTrials(run.runId, {
         includePayload: false,
@@ -1935,11 +2946,15 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
       });
       const activeSince = Date.now() - ACTIVE_HEARTBEAT_MS;
       const isActive =
-        run.status === 'running' &&
-        trials.some(
-          (t) =>
-            t.status === 'running' && t.heartbeatAt && Date.parse(t.heartbeatAt) > activeSince,
-        );
+        ((run.status === 'queued' ||
+          run.status === 'running' ||
+          (run.status as string) === 'starting') &&
+          run.runnerState !== 'stopped') ||
+        (run.status === 'running' &&
+          trials.some(
+            (t) =>
+              t.status === 'running' && t.heartbeatAt && Date.parse(t.heartbeatAt) > activeSince,
+          ));
       if (isActive) {
         return reply.code(409).send({
           error: 'This run is still working. Cancel it first to stop it.',
@@ -1947,8 +2962,74 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         });
       }
 
-      const resumed = await services.repo.resumeEvalRun(run.runId);
+      const hasPendingOrRunning = trials.some(
+        (t) => t.status === 'pending' || t.status === 'running',
+      );
+      const hasRequeueableSkipped = trials.some(isRequeueableSkippedTrial);
+      if (run.status === 'completed' && requestedMaxBudgetUsd === undefined) {
+        if (hasRequeueableSkipped) {
+          return reply.code(409).send({
+            error: `This run stopped at its $${run.maxBudgetUsd.toFixed(2)} spend limit. Enter a higher spend limit to continue the remaining attempts.`,
+            code: 'BUDGET_INCREASE_REQUIRED',
+          });
+        }
+        return reply.code(409).send({
+          error: 'This run has no attempts left to do.',
+          code: 'EVAL_RUN_NOT_RESUMABLE',
+        });
+      }
+      const isBudgetIncrease = requestedMaxBudgetUsd !== undefined && !isFailedRetrySameBudget;
+      if (!hasPendingOrRunning && !(isBudgetIncrease && hasRequeueableSkipped)) {
+        return reply.code(409).send({
+          error: 'This run has no attempts left to do.',
+          code: 'EVAL_RUN_NOT_RESUMABLE',
+        });
+      }
+
+      // Check enclosing budgets before requeuing trials so a blocked resume leaves run state intact.
+      const callerUser = await resolveEvalCallerUser(services, req);
+      const preflightTarget = await resolvePreflightTarget(services, callerUser, run);
+      const effectiveTargetBudget = requestedMaxBudgetUsd ?? run.maxBudgetUsd;
+      const additionalSpendUsd = Math.max(
+        0,
+        Number((effectiveTargetBudget - run.totalCostUsd).toFixed(6)),
+      );
+      const rawPreflight = await checkEvalBudgetPreflight(services, preflightTarget.user, {
+        additionalSpendUsd,
+        scopes: preflightTarget.scopes,
+      });
+      if (rawPreflight.blocked) {
+        const redacted = await redactPreflightForCaller(rawPreflight, access.authUser, services);
+        return reply.code(409).send({
+          code: 'BUDGET_PREFLIGHT_BLOCKED',
+          error: redacted.message,
+          blockingScopes: redacted.blockingScopes,
+          warnings: redacted.warnings,
+        });
+      }
+
+      const maxCostPerAttemptUsd = isBudgetIncrease
+        ? computeRunMaxCostPerAttemptUsd(
+            run.settings,
+            buildCatalogLookup(await services.repo.listModels()),
+          )
+        : undefined;
+      const resumed = await services.repo.resumeEvalRun(run.runId, requestedMaxBudgetUsd, {
+        maxCostPerAttemptUsd,
+        hardMaxBudgetUsd,
+      });
       if (!resumed) {
+        const latest = await services.repo.getEvalRun(run.runId);
+        if (
+          latest &&
+          (latest.status === 'queued' || latest.status === 'running') &&
+          latest.runnerState !== 'stopped'
+        ) {
+          return reply.code(409).send({
+            error: 'This run is still working. Cancel it first to stop it.',
+            code: 'EVAL_RUN_ACTIVE',
+          });
+        }
         return reply.code(409).send({
           error: 'This run has no attempts left to do.',
           code: 'EVAL_RUN_NOT_RESUMABLE',
@@ -1959,17 +3040,28 @@ export function registerEvalRoutes(app: FastifyInstance, services: AppServices):
         targetType: 'eval_run',
         targetId: run.runId,
         buId: run.buId,
-        summary: `Resumed evaluation run '${run.runId}'`,
-        before: { status: run.status },
-        after: { runId: run.runId, status: resumed.status },
+        summary: isBudgetIncrease
+          ? `Resumed evaluation run '${run.runId}' with spend limit raised from $${run.maxBudgetUsd.toFixed(2)} to $${resumed.maxBudgetUsd.toFixed(2)}`
+          : isFailedRetrySameBudget
+            ? `Retried resuming evaluation run '${run.runId}' at spend limit $${resumed.maxBudgetUsd.toFixed(2)}`
+            : `Resumed evaluation run '${run.runId}'`,
+        before: { status: run.status, maxBudgetUsd: run.maxBudgetUsd },
+        after: {
+          runId: run.runId,
+          status: resumed.status,
+          maxBudgetUsd: resumed.maxBudgetUsd,
+          maxCostPerAttemptUsd: resumed.maxCostPerAttemptUsd,
+        },
       });
 
       const started = await startEvalRunner(services, resumed);
       if (!started.ok) {
+        const failedRun = await services.repo.getEvalRun(run.runId);
         return reply.code(502).send({
           error: started.reason,
           code: 'EVAL_RUNNER_START_FAILED',
           runId: run.runId,
+          ...(failedRun ? { run: failedRun } : {}),
         });
       }
       return buildEvalRunDetail(services, run.runId, {

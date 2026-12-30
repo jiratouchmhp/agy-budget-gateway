@@ -14,10 +14,12 @@ import {
 import {
   createEvalRun,
   createEvalSuite,
+  fetchEvalPreflight,
   findFailedStart,
   type EvalOverviewApiResponse,
 } from '../../api/evals';
 import { cn } from '../../utils/cn';
+import { pluralize } from '../../utils/format';
 import { SlideOverDrawer } from '../SlideOverDrawer';
 import { Callout } from '../ui/Callout';
 import { Segmented } from '../ui/KpiTabs';
@@ -25,25 +27,35 @@ import { LaunchBar } from './evaluations/LaunchBar';
 import type { LogSource } from './evaluations/LogTasksPanel';
 import { SettingsGrid } from './evaluations/SettingsGrid';
 import { TasksCard } from './evaluations/TasksCard';
+import { budgetCappedMap, usd } from './evaluations/evalModel';
 import {
+  MIN_AFFORDABLE_TASKS_PER_MODEL,
   MIN_RUN_BUDGET_USD,
+  TASK_DIFFICULTY_LABELS,
+  costAgainstLimit,
   estimateRun,
+  estimatedTasksPerModel,
   findSameSuite,
   lastRunSettings,
   limitLine,
   offeredPicks,
+  parsePreflightResult,
   pastPrices,
   proofLine,
+  roughUsd,
   savings,
   settingName,
   settingsOf,
   startProblem,
+  starterPicks,
+  summarizeBudgetPreflight,
   testableModels,
   toCaseInput,
   toGridModels,
   togglePick,
-  type GridModel,
   type Picks,
+  type PreflightResultLike,
+  type PreflightWarningLike,
   type Saving,
 } from './evaluations/launcherModel';
 import { useLaunchTasks } from './evaluations/useLaunchTasks';
@@ -71,17 +83,10 @@ export interface EvalRunLauncherDrawerProps {
 
 const MIN_REASON_LENGTH = 6;
 
-/** Two newest models at Medium, or their first offered level when Medium does not exist. */
-function starterPicks(models: readonly GridModel[]): Picks {
-  return new Set(
-    models.slice(0, 2).map((model) =>
-      settingKey({
-        modelId: model.modelId,
-        effort: model.levels.includes('medium') ? 'medium' : model.levels[0],
-      }),
-    ),
-  );
-}
+type OverviewBudgetFields = {
+  budgetBlocked?: boolean;
+  budgetWarnings?: readonly PreflightWarningLike[];
+};
 
 /** One screen to pick models and effort levels, tasks, tries and the spend limit before starting a run. */
 export function EvalRunLauncherDrawer(props: EvalRunLauncherDrawerProps) {
@@ -107,11 +112,20 @@ function Launcher({
   const maxBudgetUsd = overview.evalHardMaxBudgetUsd || EVAL_HARD_MAX_BUDGET_USD;
   const draftModelId = overview.defaultJudgeModelId ?? undefined;
 
+  const pricingCatalog = useMemo(
+    () => (catalogModels.length > 0 ? catalogModels : (overview.activeModels ?? [])),
+    [catalogModels, overview.activeModels],
+  );
   const gridModels = useMemo(
     () => toGridModels(testableModels(catalogModels, overview.activeModels ?? [])),
     [catalogModels, overview.activeModels],
   );
+  const activeSuites = useMemo(() => overview.suites.filter((s) => !s.archivedAt), [overview.suites]);
   const prices = useMemo(() => pastPrices(overview.costHistory ?? []), [overview.costHistory]);
+  const budgetCapped = useMemo(
+    () => budgetCappedMap(overview.latestRunDetail),
+    [overview.latestRunDetail],
+  );
   const lastRun = useMemo(() => {
     const runs =
       overview.recentRuns.length > 0
@@ -132,7 +146,7 @@ function Launcher({
   const [initial] = useState(() => {
     if (initialSettings !== undefined) return offeredPicks(gridModels, initialSettings);
     if (lastRun.size > 0) return { picks: lastRun, missing: 0 };
-    return { picks: starterPicks(gridModels), missing: 0 };
+    return { picks: starterPicks(gridModels, pricingCatalog), missing: 0 };
   });
 
   const [picks, setPicks] = useState<Picks>(initial.picks);
@@ -147,8 +161,23 @@ function Launcher({
     ),
   );
   const [confirmed, setConfirmed] = useState(false);
+  const [allowPartial, setAllowPartial] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [preflight, setPreflight] = useState<PreflightResultLike | null>(null);
+
+  useEffect(() => {
+    if (overview.canRunEvaluations === false) return;
+    let cancelled = false;
+    void Promise.resolve(fetchEvalPreflight())
+      .then((raw: unknown) => {
+        if (!cancelled) setPreflight(parsePreflightResult(raw));
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, [overview.canRunEvaluations]);
 
   const tasks = useLaunchTasks({ overview, initialSuiteId, initialTaskSet });
 
@@ -156,12 +185,41 @@ function Launcher({
   const triesNum = Number(tries);
   const attempts = settings.length * tasks.chosen.length * triesNum;
   const cost = useMemo(
-    () => estimateRun(settings, tasks.chosen.length, triesNum, prices),
-    [settings, tasks.chosen.length, triesNum, prices],
+    () =>
+      estimateRun(settings, tasks.chosen.length, triesNum, prices, {
+        catalog: pricingCatalog,
+        taskItems: tasks.chosen,
+        isQuick: tasks.set === 'quick',
+      }),
+    [settings, tasks.chosen, triesNum, prices, pricingCatalog, tasks.set],
   );
+  const taskEstimates = useMemo(() => {
+    const map = new Map<string, number>();
+    const rows = cost.perTask ?? [];
+    for (let i = 0; i < tasks.chosen.length && i < rows.length; i += 1) {
+      map.set(tasks.chosen[i].localId, rows[i].totalUsd);
+    }
+    return map;
+  }, [cost.perTask, tasks.chosen]);
   const limitUsd = Number(limit);
   const limitOk = limitUsd >= MIN_RUN_BUDGET_USD && limitUsd <= maxBudgetUsd;
-  const mostUsd = Math.min(limitOk ? limitUsd : maxBudgetUsd, attempts * EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD);
+  const mostUsd = useMemo(() => {
+    const capSum = (cost.bySetting ?? []).reduce((sum, s) => sum + s.perAttemptCapUsd, 0);
+    const raw = capSum > 0 ? capSum * tasks.chosen.length * triesNum : attempts * EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+    return Math.min(limitOk ? limitUsd : maxBudgetUsd, raw);
+  }, [cost.bySetting, tasks.chosen.length, triesNum, attempts, limitOk, limitUsd, maxBudgetUsd]);
+
+  const overviewBudget = overview as EvalOverviewApiResponse & OverviewBudgetFields;
+  const budgetBanner = useMemo(
+    () =>
+      summarizeBudgetPreflight({
+        overviewBlocked: overviewBudget.budgetBlocked === true,
+        overviewWarnings: overviewBudget.budgetWarnings ?? [],
+        preflight,
+        limitUsd: limitOk ? limitUsd : 0,
+      }),
+    [overviewBudget.budgetBlocked, overviewBudget.budgetWarnings, preflight, limitOk, limitUsd],
+  );
 
   const hasPrompts = tasks.current.hasPrompts;
   const outsideIds = useMemo(() => new Set(gridModels.filter((m) => m.outside).map((m) => m.modelId)), [gridModels]);
@@ -183,9 +241,40 @@ function Launcher({
         prices,
         maxUsd: maxBudgetUsd,
         minSettings: tasks.set === 'quick' ? 1 : 2,
+        catalog: pricingCatalog,
+        taskItems: tasks.chosen,
+        quickTaskItems: tasks.set !== 'quick' ? tasks.ready.quick.tasks : undefined,
       }),
-    [settings, tasks.chosen.length, tasks.set, tasks.ready.quick.tasks.length, triesNum, prices, maxBudgetUsd],
+    [
+      settings,
+      tasks.chosen,
+      tasks.set,
+      tasks.ready.quick.tasks,
+      triesNum,
+      prices,
+      maxBudgetUsd,
+      pricingCatalog,
+    ],
   );
+
+  const affordableTasks =
+    cost.priced > 0 && limitOk ? estimatedTasksPerModel(cost, tasks.chosen.length, limitUsd) : undefined;
+  const overLimit =
+    attempts > 0 && cost.priced > 0 && limitOk && costAgainstLimit(cost.usd, limitUsd).over !== null;
+  const belowMinTasks =
+    tasks.chosen.length >= MIN_AFFORDABLE_TASKS_PER_MODEL &&
+    affordableTasks !== undefined &&
+    affordableTasks < MIN_AFFORDABLE_TASKS_PER_MODEL;
+  const needsPartial = overLimit || belowMinTasks;
+
+  useEffect(() => {
+    if (!needsPartial) setAllowPartial(false);
+  }, [needsPartial]);
+
+  const handleClose = () => {
+    setAllowPartial(false);
+    onClose();
+  };
 
   const problem = tasks.opening
     ? 'Loading the tasks.'
@@ -200,6 +289,9 @@ function Launcher({
         maxUsd: maxBudgetUsd,
         reasonMissing,
         confirmMissing: mustConfirm && !confirmed,
+        affordableTasks,
+        allowPartial: needsPartial && allowPartial,
+        budgetBlockedMessage: budgetBanner?.blockProblem ?? null,
       });
 
   const lines = useMemo(() => {
@@ -233,7 +325,7 @@ function Launcher({
     let id = tasks.current.suiteId;
     try {
       if (!id && !tasks.current.logs) {
-        id = findSameSuite(overview.suites, tasks.name, tasks.chosen)?.suiteId ?? null;
+        id = findSameSuite(activeSuites, tasks.name, tasks.chosen)?.suiteId ?? null;
         if (id) tasks.keepSaved(id);
       }
       if (!id) {
@@ -259,15 +351,16 @@ function Launcher({
         attempts: triesNum,
         maxBudgetUsd: limitUsd,
         acknowledgeExternalEgress: mustConfirm ? confirmed : undefined,
+        ...(needsPartial && allowPartial ? { allowPartial: true } : {}),
       });
       onRunCreated(run);
-      onClose();
+      handleClose();
     } catch (err) {
       // The run was saved but its runner did not start. The page shows why and offers to try again.
       const failed = id ? await findFailedStart(err, id) : null;
       if (failed) {
         onRunCreated(failed);
-        onClose();
+        handleClose();
         return;
       }
       setError(err instanceof Error ? err.message : 'Please try again.');
@@ -279,7 +372,7 @@ function Launcher({
   return (
     <SlideOverDrawer
       open
-      onClose={onClose}
+      onClose={handleClose}
       title="New evaluation"
       subtitle="Click every model and effort level you want to compare."
       widthClass="max-w-3xl"
@@ -299,6 +392,9 @@ function Launcher({
           lines={lines}
           problem={problem}
           starting={starting}
+          showAllowPartial={needsPartial}
+          allowPartial={needsPartial && allowPartial}
+          onAllowPartial={setAllowPartial}
           onStart={() => void start()}
         />
       }
@@ -318,12 +414,25 @@ function Launcher({
             {error}
           </Callout>
         ) : null}
+        {budgetBanner ? (
+          <Callout
+            tone={budgetBanner.severity === 'blocked' ? 'bad' : 'warn'}
+            title={budgetBanner.title}
+            alert={budgetBanner.severity === 'blocked'}
+            testId="eval-budget-preflight-warning"
+          >
+            {budgetBanner.lines.map((line, idx) => (
+              <p key={idx}>{line}</p>
+            ))}
+          </Callout>
+        ) : null}
 
         <SettingsGrid
           models={gridModels}
           picks={picks}
           onPicks={setPicks}
           prices={prices}
+          budgetCapped={budgetCapped}
           lastRun={lastRun}
           teamSetting={teamSetting}
           missing={initial.missing}
@@ -332,11 +441,12 @@ function Launcher({
         <div className={cn('grid grid-cols-1 gap-4', !editingTasks && 'sm:grid-cols-2')}>
           <TasksCard
             tasks={tasks}
-            suites={overview.suites}
+            suites={activeSuites}
             editing={editingTasks}
             onEditing={setEditingTasks}
             canUsePrompts={overview.socReplayAvailable ?? (overview.socEnabled && overview.canUseSocLogs)}
             draftModelId={draftModelId}
+            taskEstimates={taskEstimates}
             initialPanel={initialSourceMode === 'logs' ? 'work' : null}
             initialLogSource={initialLogSource}
             initialLogCandidates={initialLogCandidates}
@@ -364,6 +474,15 @@ function Launcher({
             </p>
           </section>
         </div>
+
+        {settings.length > 0 && tasks.chosen.length > 0 && cost.priced > 0 ? (
+          <EstimateBreakdown
+            cost={cost}
+            models={gridModels}
+            taskCount={tasks.chosen.length}
+            tries={triesNum}
+          />
+        ) : null}
 
         {needsReason && !editingTasks && tasks.current.logs ? (
           <label className="block">
@@ -394,5 +513,77 @@ function Launcher({
         ) : null}
       </div>
     </SlideOverDrawer>
+  );
+}
+
+function EstimateBreakdown({
+  cost,
+  models,
+  taskCount,
+  tries,
+}: {
+  cost: ReturnType<typeof estimateRun>;
+  models: ReturnType<typeof toGridModels>;
+  taskCount: number;
+  tries: number;
+}) {
+  const bySetting = cost.bySetting ?? [];
+  const perTask = cost.perTask ?? [];
+  const catalogCount = cost.catalogPriced ?? 0;
+  const historyCount = cost.priced - catalogCount;
+  const sourceNote =
+    historyCount > 0 && catalogCount > 0
+      ? 'Uses past runs and model list prices.'
+      : catalogCount > 0
+        ? 'Estimated from model list prices.'
+        : 'Based on past runs.';
+  const minCap = cost.minPerAttemptUsd ?? EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+  const maxCap = cost.maxPerAttemptUsd ?? EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+  const sameCap = Math.abs(maxCap - minCap) < 0.01;
+  const capSummary = sameCap
+    ? `Each attempt stops at ${usd(maxCap)} so one task cannot spend the whole limit.`
+    : `Per-attempt limit scales by model: ${bySetting
+        .slice(0, 4)
+        .map((s) => `${settingName(models, s.setting)} ${usd(s.perAttemptCapUsd)}`)
+        .join(', ')}${bySetting.length > 4 ? `, plus ${bySetting.length - 4} more` : ''}.`;
+
+  return (
+    <section
+      aria-label="Cost breakdown"
+      data-testid="eval-cost-breakdown"
+      className="rounded-xl border border-line bg-paper/60 px-4 py-3 text-small"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <p className="font-medium text-ink">
+          Per-task estimate: about {usd((cost.perTaskAvgUsd ?? 0) * tries)} average across{' '}
+          {pluralize(taskCount, 'task')} ({roughUsd(cost.usd)} total).
+        </p>
+        <span className="text-caption text-muted">{sourceNote}</span>
+      </div>
+      <p className="mt-1 text-caption text-mid" data-testid="eval-attempt-cap-note">
+        {capSummary}
+        {cost.unpriced > 0
+          ? ` ${cost.unpriced} of ${cost.priced + cost.unpriced} selected ${cost.unpriced === 1 ? 'has' : 'have'} no listed price yet.`
+          : ''}
+      </p>
+      {perTask.length > 0 ? (
+        <details className="mt-2" data-testid="eval-per-task-details">
+          <summary className="cursor-pointer text-caption font-semibold text-plot hover:underline">
+            View per-task estimates
+          </summary>
+          <ul className="mt-2 max-h-44 divide-y divide-line overflow-y-auto rounded-lg border border-line bg-card">
+            {perTask.map((item, idx) => (
+              <li key={`${item.title}-${idx}`} className="flex items-center justify-between gap-3 px-3 py-1.5 text-caption">
+                <span className="min-w-0 truncate text-ink">{item.title}</span>
+                <span className="flex shrink-0 items-center gap-2.5 text-muted">
+                  <span>{TASK_DIFFICULTY_LABELS[item.difficulty]}</span>
+                  <span className="font-mono-tabular font-medium text-ink">{usd(item.totalUsd)}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+    </section>
   );
 }

@@ -30,6 +30,9 @@ export function LaunchBar({
   lines,
   problem,
   starting,
+  showAllowPartial = false,
+  allowPartial = false,
+  onAllowPartial,
   onStart,
 }: {
   models: readonly GridModel[];
@@ -50,9 +53,15 @@ export function LaunchBar({
   /** Why the run cannot start yet. Takes the place of `lines`. */
   problem: string | null;
   starting: boolean;
+  /** True when the chosen limit does not cover the full estimated run. */
+  showAllowPartial?: boolean;
+  /** True when the user opted in to start and stop once the limit is reached. */
+  allowPartial?: boolean;
+  onAllowPartial?: (next: boolean) => void;
   onStart: () => void;
 }) {
   const noteId = useId();
+  const partialNoteId = useId();
   const bar = useRef<HTMLDivElement>(null);
   const limitOk = limitUsd >= MIN_RUN_BUDGET_USD && limitUsd <= maxUsd;
   const hasPriced = attempts > 0 && cost.priced > 0;
@@ -90,6 +99,29 @@ export function LaunchBar({
         </Callout>
       ) : null}
 
+      {showAllowPartial && onAllowPartial ? (
+        <div
+          data-testid="eval-allow-partial-row"
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-line bg-card px-3 py-2 text-small text-ink"
+        >
+          <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-secondary-ink select-none">
+            <input
+              type="checkbox"
+              data-testid="eval-allow-partial"
+              aria-describedby={partialNoteId}
+              checked={allowPartial}
+              disabled={starting}
+              onChange={(e) => onAllowPartial(e.target.checked)}
+              className="size-4 shrink-0 rounded accent-[var(--plot-fill)]"
+            />
+            Run what fits
+          </label>
+          <span id={partialNoteId} className="text-caption text-mid">
+            Starts the run and stops once the limit is reached.
+          </span>
+        </div>
+      ) : null}
+
       <div
         ref={bar}
         tabIndex={-1}
@@ -111,7 +143,10 @@ export function LaunchBar({
             )}
           </p>
         </div>
-        <label className="block shrink-0" title="The run stops here, even when tasks are left.">
+        <label
+          className="block shrink-0"
+          title="No new attempts start once this limit is reached. Attempts already running can finish within their own cap."
+        >
           <span className="block text-caption text-muted">Your limit</span>
           <span
             className={cn(
@@ -149,7 +184,7 @@ export function LaunchBar({
           data-testid="btn-launch-eval-run"
           aria-busy={starting}
           aria-describedby={noteId}
-          disabled={starting || problem !== null || over !== null}
+          disabled={starting || problem !== null || (over !== null && !allowPartial)}
           onClick={onStart}
           className="ledger-btn-primary shrink-0 max-sm:w-full"
         >

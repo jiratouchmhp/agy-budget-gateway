@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Check } from 'lucide-react';
 import { settingKey, type SettingResult } from '@agy/shared';
 import { cn } from '../../../utils/cn';
-import { orderSettings, type EvalView } from './evalModel';
+import { hasMeasuredOrCapped, orderSettings, type EvalView } from './evalModel';
 import { ModelDot, fullSetting } from './parts';
 
 /** Fewer settings than this always show side by side, so there is nothing to choose. */
@@ -23,7 +23,7 @@ export function SettingToggles({
   onChange: (off: ReadonlySet<string>) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const settings = orderSettings(view.all.filter((r) => r.attempts > 0), view.best, view.answer.top);
+  const settings = orderSettings(view.all.filter(hasMeasuredOrCapped), view.best, view.answer.top);
   if (settings.length < FEWEST) return null;
 
   const isOn = (r: SettingResult) => !off.has(settingKey(r.setting));
@@ -62,9 +62,11 @@ export function SettingToggles({
                 ? 'Two settings stay on to compare.'
                 : out
                   ? 'Ruled out by a safety check. Click to hide or show.'
-                  : on
-                    ? 'Click to hide this setting from the charts below.'
-                    : 'Click to include this setting in the charts below.'
+                  : r.attempts === 0
+                    ? 'Stopped at limit. No scored attempts. Click to hide or show.'
+                    : on
+                      ? 'Click to hide this setting from the charts below.'
+                      : 'Click to include this setting in the charts below.'
             }
             data-testid={`eval-toggle-${settingKey(r.setting)}`}
             onClick={() => !stays && toggle(r)}

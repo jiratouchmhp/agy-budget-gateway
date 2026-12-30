@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { addRequest, costUsd, emptySpending, spendingUsd, usageFromMetadata } from '../lib/limits.mjs';
-import { createModelProxy } from '../lib/proxy.mjs';
+import { createModelProxy, normalizeModelFamily, sameModelFamily } from '../lib/proxy.mjs';
 import { cleanRequest, observedEffort } from '../lib/request.mjs';
 import { frame, listen, RATES, reply } from './helpers.mjs';
 
@@ -169,40 +169,237 @@ test('passes 429 and 503 back, records them, and forgets them after a good answe
 });
 
 test('counts the cost of an answer that was blocked after the model wrote it', async (t) => {
-  const plan = ['MODEL_ARMOR_PROMPT_BLOCKED', 'MODEL_ARMOR_RESPONSE_BLOCKED'];
-  const { proxy, send } = await setup(t, (_req, res) => {
-    res.writeHead(400, { 'content-type': 'application/json', 'x-agy-error-code': plan.shift(), 'x-agy-model-armor-verdict': 'BLOCKED' });
+  let promptCalls = 0;
+  const promptProxy = await setup(t, (_req, res) => {
+    promptCalls += 1;
+    res.writeHead(400, { 'content-type': 'application/json', 'x-agy-error-code': 'MODEL_ARMOR_PROMPT_BLOCKED', 'x-agy-model-armor-verdict': 'BLOCKED' });
     res.end('{"error":{"code":400}}');
   });
-  await send(CALL);
-  assert.equal(proxy.spentUsd(), 0, 'a blocked prompt never reached the model');
-  await send(CALL);
-  assert.ok(proxy.spentUsd() > 0);
-  assert.equal(proxy.report().blocked, true);
-  assert.equal(proxy.report().missingUsage, 1);
-});
+  await promptProxy.send(CALL);
+  assert.equal(promptProxy.proxy.spentUsd(), 0, 'a blocked prompt never reached the model');
+  assert.equal(promptProxy.proxy.report().blocked, true);
+  assert.equal((await promptProxy.send(CALL)).status, 403, 'subsequent call is refused after a block');
+  assert.equal(promptCalls, 1);
 
-test('counts a blocked answer when only the body says so', async (t) => {
-  const { proxy, send } = await setup(t, (_req, res) => {
-    res.writeHead(400, { 'content-type': 'application/json' });
-    res.end('{"error":{"message":"MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.","code":"400"}}');
+  let responseCalls = 0;
+  const responseProxy = await setup(t, (_req, res) => {
+    responseCalls += 1;
+    res.writeHead(400, { 'content-type': 'application/json', 'x-agy-error-code': 'MODEL_ARMOR_RESPONSE_BLOCKED', 'x-agy-model-armor-verdict': 'BLOCKED' });
+    res.end('{"error":{"code":400}}');
   });
+  await responseProxy.send(CALL);
+  assert.ok(responseProxy.proxy.spentUsd() > 0);
+  assert.equal(responseProxy.proxy.report().blocked, true);
+  assert.equal(responseProxy.proxy.report().missingUsage, 1);
+  assert.equal((await responseProxy.send(CALL)).status, 403);
+  assert.equal(responseCalls, 1);
+});
+
+test('counts a blocked answer when only the body says so and stops further calls', async (t) => {
+  let calls = 0;
+  let blockedEvents = 0;
+  const { proxy, send } = await setup(
+    t,
+    (_req, res) => {
+      calls += 1;
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end('{"error":{"message":"MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.","code":"400"}}');
+    },
+    { onBlocked: () => (blockedEvents += 1) },
+  );
   await send(CALL);
   assert.ok(proxy.spentUsd() > 0);
   assert.equal(proxy.report().blocked, true);
+  assert.equal(blockedEvents, 1);
+  assert.equal((await send(CALL)).status, 403);
+  assert.equal(calls, 1);
 });
 
-test('notices a cheaper model and a budget block', async (t) => {
-  const plan = [
-    { 'x-agy-budget-action': 'downgraded', 'x-agy-requested-model': 'gemini-4-neon', 'x-agy-served-model': 'gemini-4-carbon' },
-    { 'x-agy-budget-action': 'blocked' },
-  ];
-  const { proxy, send } = await setup(t, (_req, res) => reply(res, [], plan.shift()));
+test('notices a cheaper model and a budget block and stops immediately', async (t) => {
+  let downCalls = 0;
+  let downgradedEvents = 0;
+  const down = await setup(
+    t,
+    (_req, res) => {
+      downCalls += 1;
+      reply(res, [], {
+        'x-agy-budget-action': 'downgraded',
+        'x-agy-requested-model': 'gemini-4-neon',
+        'x-agy-served-model': 'gemini-4-carbon',
+      });
+    },
+    { onDowngraded: () => (downgradedEvents += 1) },
+  );
+  assert.equal((await down.send(CALL)).status, 403);
+  assert.equal(down.proxy.report().downgraded, true);
+  assert.equal(down.proxy.report().blocked, false);
+  assert.equal(down.proxy.report().servedModel, 'gemini-4-carbon');
+  assert.equal(downgradedEvents, 1);
+  assert.equal((await down.send(CALL)).status, 403);
+  assert.equal(downCalls, 1);
+
+  let blockCalls = 0;
+  let blockedEvents = 0;
+  const blocked = await setup(
+    t,
+    (_req, res) => {
+      blockCalls += 1;
+      reply(res, [], { 'x-agy-budget-action': 'blocked' });
+    },
+    { onBlocked: () => (blockedEvents += 1) },
+  );
+  assert.equal((await blocked.send(CALL)).status, 403);
+  assert.equal(blocked.proxy.report().blocked, true);
+  assert.equal(blockedEvents, 1);
+  assert.equal((await blocked.send(CALL)).status, 403);
+  assert.equal(blockCalls, 1);
+});
+
+test('detects x-agy-downgraded flag and served-model family mismatch, while allowing dated builds', async (t) => {
+  assert.equal(normalizeModelFamily('projects/p/locations/l/publishers/google/models/gemini-4-neon-xhigh@001'), 'gemini-4-neon');
+  assert.equal(sameModelFamily('gemini-4-neon', 'vertex_ai/gemini-4-neon-20261001'), true);
+  assert.equal(sameModelFamily('gemini-4-neon-xhigh', 'gemini-4-neon'), true);
+  assert.equal(sameModelFamily('gemini-4-neon', 'gemini-4-hydrogen'), false);
+  assert.equal(sameModelFamily('gemini-4-neon', 'gemini-4-neon-lite'), false);
+
+  // Dated build and effort-stripped served model do not trigger downgrade.
+  const ok = await setup(t, (_req, res) =>
+    reply(res, [{ usageMetadata: usage(1, 0, 1, 0) }], {
+      'x-agy-requested-model': 'gemini-4-neon-xhigh',
+      'x-agy-served-model': 'vertex_ai/gemini-4-neon-20261001',
+      'x-agy-downgraded': 'false',
+    }),
+  );
+  assert.equal((await ok.send(CALL)).status, 200);
+  assert.equal(ok.proxy.report().downgraded, false);
+
+  // X-AGY-Downgraded: true halts on the first response.
+  let flagCalls = 0;
+  const flagged = await setup(
+    t,
+    (_req, res) => {
+      flagCalls += 1;
+      reply(res, [{ candidates: [] }], { 'x-agy-downgraded': 'true', 'x-agy-served-model': 'gemini-4-hydrogen' });
+    },
+    { maxCostUsd: 0.0001 },
+  );
+  await flagged.send(CALL);
+  await flagged.send(CALL);
+  assert.equal(flagCalls, 1);
+  assert.equal(flagged.proxy.report().downgraded, true);
+  assert.equal(flagged.proxy.report().spendLimitHit, false, 'downgrade is not misclassified as spend limit');
+  assert.equal(flagged.proxy.report().servedModel, 'gemini-4-hydrogen');
+
+  // X-AGY-Served-Model mismatch without X-AGY-Requested-Model compares against modelId.
+  let switchCalls = 0;
+  const switched = await setup(t, (_req, res) => {
+    switchCalls += 1;
+    reply(res, [{ candidates: [] }], { 'x-agy-served-model': 'gemini-4-hydrogen' });
+  });
+  await switched.send(CALL);
+  await switched.send(CALL);
+  assert.equal(switchCalls, 1);
+  assert.equal(switched.proxy.report().downgraded, true);
+  assert.equal(switched.proxy.report().servedModel, 'gemini-4-hydrogen');
+
+  // Gateway 429 EVAL_BUDGET_DOWNGRADE_BLOCKED sends X-AGY-Block-Category: budget with
+  // X-AGY-Budget-Action: downgraded; classify as downgraded (not blocked) with zero spend.
+  let gwCalls = 0;
+  let gwDowngraded = 0;
+  let gwBlocked = 0;
+  const gw = await setup(
+    t,
+    (_req, res) => {
+      gwCalls += 1;
+      res.writeHead(429, {
+        'content-type': 'application/json',
+        'x-agy-error-code': 'EVAL_BUDGET_DOWNGRADE_BLOCKED',
+        'x-agy-block-category': 'budget',
+        'x-agy-budget-action': 'downgraded',
+        'x-agy-requested-model': 'gemini-4-neon',
+        'x-agy-served-model': 'gemini-4-neon',
+        'x-agy-downgrade-target': 'gemini-4-hydrogen',
+      });
+      res.end('{"detail":"EVAL_BUDGET_DOWNGRADE_BLOCKED"}');
+    },
+    { onDowngraded: () => (gwDowngraded += 1), onBlocked: () => (gwBlocked += 1) },
+  );
+  await gw.send(CALL);
+  await gw.send(CALL);
+  assert.equal(gwCalls, 1);
+  assert.equal(gwDowngraded, 1);
+  assert.equal(gwBlocked, 0);
+  assert.equal(gw.proxy.spentUsd(), 0);
+  assert.equal(gw.proxy.report().downgraded, true);
+  assert.equal(gw.proxy.report().blocked, false);
+  assert.equal(gw.proxy.report().downgradeTarget, 'gemini-4-hydrogen');
+});
+
+test('treats 403, 451, policy_blocked, and budget 429 as non-retryable blocks, not transient guardrail 503', async (t) => {
+  for (const [status, headers] of [
+    [403, {}],
+    [451, {}],
+    [400, { 'x-agy-budget-action': 'policy_blocked' }],
+    [429, { 'x-agy-budget-action': 'blocked', 'x-agy-error-code': 'BUDGET_EXCEEDED' }],
+  ]) {
+    let calls = 0;
+    let blockedEvents = 0;
+    const { proxy, send } = await setup(
+      t,
+      (_req, res) => {
+        calls += 1;
+        res.writeHead(status, { 'content-type': 'application/json', ...headers });
+        res.end('{"error":{"message":"blocked"}}');
+      },
+      { onBlocked: () => (blockedEvents += 1) },
+    );
+    const first = await send(CALL);
+    const second = await send(CALL);
+    assert.equal(calls, 1, `status=${status} headers=${JSON.stringify(headers)}`);
+    assert.equal(first.status, status);
+    assert.equal(second.status, 403);
+    assert.equal(blockedEvents, 1);
+    assert.equal(proxy.report().blocked, true);
+    assert.equal(proxy.report().lastCallError.status, status);
+  }
+
+  // Transient Model Armor 503 outage must NOT mark the attempt blocked.
+  const plan = [503, 200];
+  const transient = await setup(t, (_req, res) => {
+    const code = plan.shift();
+    if (code === 200) return reply(res, [{ usageMetadata: usage(1, 0, 1, 0) }]);
+    res.writeHead(503, {
+      'content-type': 'application/json',
+      'x-agy-error-code': 'MODEL_ARMOR_UNAVAILABLE',
+      'x-agy-block-category': 'guardrail',
+    });
+    res.end('{"error":{"code":"MODEL_ARMOR_UNAVAILABLE"}}');
+  });
+  assert.equal((await transient.send(CALL)).status, 503);
+  assert.equal(transient.proxy.report().blocked, false);
+  assert.equal((await transient.send(CALL)).status, 200);
+  assert.equal(transient.proxy.report().steps, 1);
+});
+
+test('stops mid-stream on SSE Model Armor block without flipping spendLimitHit', async (t) => {
+  let blockedEvents = 0;
+  let calls = 0;
+  const { proxy, send } = await setup(
+    t,
+    (_req, res) => {
+      calls += 1;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(frame({ error: { code: 'MODEL_ARMOR_RESPONSE_BLOCKED', message: 'blocked' } }));
+    },
+    { maxCostUsd: 0.0001, onBlocked: () => (blockedEvents += 1) },
+  );
   await send(CALL);
-  assert.equal(proxy.report().downgraded, true);
-  assert.equal(proxy.report().blocked, false);
-  await send(CALL);
+  assert.equal(blockedEvents, 1);
   assert.equal(proxy.report().blocked, true);
+  assert.equal(proxy.report().spendLimitHit, false);
+  assert.ok(proxy.spentUsd() > 0);
+  assert.equal((await send(CALL)).status, 403);
+  assert.equal(calls, 1);
 });
 
 test('stops in the middle of an answer when the spend limit is reached', async (t) => {

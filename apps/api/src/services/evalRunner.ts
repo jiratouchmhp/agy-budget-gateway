@@ -6,20 +6,37 @@
 
 import crypto from 'node:crypto';
 import {
+  EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
+  EVAL_MIN_PRICED_ATTEMPTS,
+  classifyEvalTaskDifficulty,
   computeCostBreakdown,
+  computeExpectedAttemptCostUsd,
   computeModelEvalLeaderboard,
+  computePerAttemptBudgetUsd,
+  computeUtilizationPct,
+  estimateTaskCostUsd,
   getDefaultModelPricing,
+  getEvalTaskDifficultyWeight,
+  hasPositiveModelPricing,
   redactEvalCase,
   resolveModelAlias,
+  type BudgetStatus,
   type EvalCase,
+  type EvalCaseBaseline,
+  type EvalCostHistoryRow,
   type EvalGrading,
   type EvalModelMeta,
+  type EvalModelPricing,
   type EvalRun,
   type EvalRunDetail,
+  type EvalSetting,
   type EvalSpending,
   type EvalSuite,
+  type EvalTaskCostBasis,
+  type EvalTaskDifficultyInput,
   type EvalTrial,
   type ModelCatalogEntry,
+  type ScopeType,
   type User,
 } from '@agy/shared';
 import {
@@ -36,6 +53,8 @@ import { STARTER_TASKS, type StarterTask } from './evalStarterKit.js';
 
 export const EVAL_RUN_TOKEN_TTL_MS = 6 * 60 * 60_000;
 export const EVAL_KEY_TTL_SECONDS = 45 * 60;
+export const EVAL_PREFLIGHT_BLOCK_PCT = 90;
+export const EVAL_PREFLIGHT_WARN_PCT = 80;
 const MAX_RUNNER_TASKS = 6;
 
 export const hashRunToken = (token: string): string =>
@@ -293,6 +312,443 @@ export async function revokeTrialKeys(
       );
     }
   }
+}
+
+/** Resolves catalog or fallback pricing fields for an evaluation model. */
+export function resolveEvalModelPricing(
+  modelId: string,
+  catalogById: ReadonlyMap<string, ModelCatalogEntry>,
+): EvalModelPricing | undefined {
+  return (
+    catalogById.get(modelId) ??
+    catalogById.get(resolveModelAlias(modelId)) ??
+    getDefaultModelPricing(modelId)
+  );
+}
+
+/**
+ * Returns the model-priced per-attempt cap and expected claim holdback for a single trial setting.
+ */
+export function computeTrialAttemptBudget(
+  setting: Pick<EvalSetting, 'modelId' | 'effort'>,
+  catalogById: ReadonlyMap<string, ModelCatalogEntry>,
+  taskEstimate?: EvalTaskCostBasis,
+): { perAttemptBudgetUsd: number; expectedCostUsd: number } {
+  const pricing = resolveEvalModelPricing(setting.modelId, catalogById);
+  return {
+    perAttemptBudgetUsd: computePerAttemptBudgetUsd(pricing, setting.effort),
+    expectedCostUsd: computeExpectedAttemptCostUsd(
+      pricing,
+      taskEstimate ?? 'standard',
+      setting.effort,
+    ),
+  };
+}
+
+/**
+ * Highest model-scaled per-attempt cap across a run's selected settings so more expensive models
+ * in a multi-model run are not stopped prematurely at the flat default.
+ */
+export function computeRunMaxCostPerAttemptUsd(
+  settings: readonly EvalSetting[],
+  catalogById: ReadonlyMap<string, ModelCatalogEntry>,
+): number {
+  if (settings.length === 0) return EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+  let highest = 0;
+  for (const setting of settings) {
+    const { perAttemptBudgetUsd } = computeTrialAttemptBudget(setting, catalogById);
+    if (perAttemptBudgetUsd > highest) highest = perAttemptBudgetUsd;
+  }
+  return highest > 0 ? highest : EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+}
+
+const MIN_HISTORY_HOLDBACK_USD = 0.1;
+
+/**
+ * Average expected USD cost per attempt across a run's settings, used for claim holdback when
+ * dispatching concurrent trials. Requires at least `EVAL_MIN_PRICED_ATTEMPTS` samples before
+ * using measured history, and floors history rows at `max($0.10, catalogExpected * 0.5)`.
+ */
+export function computeRunExpectedAttemptCostUsd(
+  settings: readonly EvalSetting[],
+  catalogById: ReadonlyMap<string, ModelCatalogEntry>,
+  costHistory: readonly EvalCostHistoryRow[] = [],
+): number {
+  if (settings.length === 0) {
+    return computeExpectedAttemptCostUsd(undefined);
+  }
+  const historyByKey = new Map<string, EvalCostHistoryRow>(
+    costHistory
+      .filter(
+        (row) =>
+          row.attempts >= EVAL_MIN_PRICED_ATTEMPTS &&
+          Number.isFinite(row.avgCostUsd) &&
+          row.avgCostUsd > 0,
+      )
+      .map((row) => [`${row.modelId}|${row.effort}`, row]),
+  );
+  let sum = 0;
+  for (const setting of settings) {
+    const catalogExpected = computeTrialAttemptBudget(setting, catalogById).expectedCostUsd;
+    const hist = historyByKey.get(`${setting.modelId}|${setting.effort}`);
+    if (hist) {
+      const floor = Math.max(MIN_HISTORY_HOLDBACK_USD, catalogExpected * 0.5);
+      sum += Math.max(hist.avgCostUsd, floor);
+    } else {
+      sum += catalogExpected;
+    }
+  }
+  return Number((sum / settings.length).toFixed(6));
+}
+
+export interface EvalRunCostEstimate {
+  estimatedTotalUsd: number;
+  perTaskAcrossSettingsUsd: number;
+  totalTrials: number;
+  estimatedTasksPerSetting: number;
+  estimatedAttemptsCovered: number;
+  source: 'history' | 'catalog' | 'mixed';
+  bySetting: Array<{
+    modelId: string;
+    effort: EvalSetting['effort'];
+    expectedAttemptUsd: number;
+    perAttemptBudgetUsd: number;
+    estimatedSubtotalUsd: number;
+    source: 'history' | 'catalog';
+  }>;
+}
+
+export type EvalEstimateCaseInput = EvalTaskDifficultyInput & {
+  title?: string;
+  baseline?: EvalCaseBaseline | null;
+  grading?: EvalGrading | null;
+};
+
+/** Estimates total run cost from prior measured attempts when present, else catalog pricing. */
+export function estimateEvalRunCost(params: {
+  settings: readonly EvalSetting[];
+  caseCount: number;
+  cases?: readonly EvalEstimateCaseInput[];
+  isQuick?: boolean;
+  attempts: number;
+  catalogById: ReadonlyMap<string, ModelCatalogEntry>;
+  costHistory?: readonly EvalCostHistoryRow[];
+  maxBudgetUsd: number;
+}): EvalRunCostEstimate {
+  const { settings, attempts, catalogById, maxBudgetUsd } = params;
+  const cases = params.cases;
+  const count = cases ? cases.length : Math.max(0, params.caseCount);
+  const historyByKey = new Map<string, EvalCostHistoryRow>(
+    (params.costHistory ?? [])
+      .filter(
+        (row) =>
+          row.attempts >= EVAL_MIN_PRICED_ATTEMPTS &&
+          Number.isFinite(row.avgCostUsd) &&
+          row.avgCostUsd > 0,
+      )
+      .map((row) => [`${row.modelId}|${row.effort}`, row]),
+  );
+
+  const normalizedTasks = cases?.map((task) => {
+    const starterTaskSet =
+      task.taskSet === undefined && task.title && task.promptText && task.workspaceFiles
+        ? findMatchingStarterTask({
+            title: task.title,
+            promptText: task.promptText,
+            workspaceFiles: task.workspaceFiles.map((f) => ({ path: (f as { path?: string }).path ?? '', content: f.content })),
+            grading: task.grading ?? null,
+          })?.taskSet
+        : undefined;
+    const difficulty = classifyEvalTaskDifficulty(
+      starterTaskSet ? { ...task, taskSet: starterTaskSet } : task,
+      params.isQuick === true,
+    );
+    return { task, difficulty, weight: getEvalTaskDifficultyWeight(difficulty) };
+  });
+
+  const bySetting: EvalRunCostEstimate['bySetting'] = [];
+  let totalPerTryUsd = 0;
+  let usedHistory = false;
+  let usedCatalog = false;
+
+  for (const setting of settings) {
+    const hist = historyByKey.get(`${setting.modelId}|${setting.effort}`);
+    const pricing = resolveEvalModelPricing(setting.modelId, catalogById);
+    const budget = computeTrialAttemptBudget(setting, catalogById);
+    const standardAttemptUsd = hist ? hist.avgCostUsd : budget.expectedCostUsd;
+    const source = hist ? ('history' as const) : ('catalog' as const);
+    if (hist) usedHistory = true;
+    else usedCatalog = true;
+
+    let settingPerTryUsd = 0;
+    if (normalizedTasks) {
+      for (const { task, difficulty, weight } of normalizedTasks) {
+        if (hist) {
+          settingPerTryUsd += hist.avgCostUsd * weight;
+        } else if (
+          task.executionMode === 'single_shot' &&
+          task.baseline &&
+          task.baseline.inputTokens + task.baseline.outputTokens + task.baseline.thinkingTokens > 0 &&
+          hasPositiveModelPricing(pricing)
+        ) {
+          settingPerTryUsd += estimateTaskCostUsd(
+            pricing,
+            {
+              inputTokens: task.baseline.inputTokens,
+              cachedInputTokens: task.baseline.cachedTokens,
+              outputTokens: task.baseline.outputTokens,
+              thinkingTokens: task.baseline.thinkingTokens,
+            },
+            setting.effort,
+          );
+        } else {
+          settingPerTryUsd += computeExpectedAttemptCostUsd(pricing, difficulty, setting.effort);
+        }
+      }
+    } else {
+      settingPerTryUsd = standardAttemptUsd * count;
+    }
+
+    const expectedAttemptUsd =
+      count > 0 ? Number((settingPerTryUsd / count).toFixed(6)) : Number(standardAttemptUsd.toFixed(6));
+    const estimatedSubtotalUsd = Number((settingPerTryUsd * attempts).toFixed(6));
+    totalPerTryUsd += settingPerTryUsd;
+    bySetting.push({
+      modelId: setting.modelId,
+      effort: setting.effort,
+      expectedAttemptUsd,
+      perAttemptBudgetUsd: budget.perAttemptBudgetUsd,
+      estimatedSubtotalUsd,
+      source,
+    });
+  }
+
+  const totalTrials = settings.length * count * attempts;
+  const perTaskAcrossSettingsUsd = count > 0 ? totalPerTryUsd / count : 0;
+  const estimatedTotalUsd = Number((totalPerTryUsd * attempts).toFixed(2));
+  const avgPerAttempt = settings.length > 0 ? perTaskAcrossSettingsUsd / settings.length : 0;
+  const estimatedTasksPerSetting =
+    perTaskAcrossSettingsUsd * attempts > 0
+      ? Math.min(count, Math.floor((maxBudgetUsd + 1e-9) / (perTaskAcrossSettingsUsd * attempts)))
+      : count;
+  const estimatedAttemptsCovered =
+    avgPerAttempt > 0
+      ? Math.min(totalTrials, Math.floor((maxBudgetUsd + 1e-9) / avgPerAttempt))
+      : totalTrials;
+  const source: EvalRunCostEstimate['source'] =
+    usedHistory && usedCatalog ? 'mixed' : usedHistory ? 'history' : 'catalog';
+
+  return {
+    estimatedTotalUsd,
+    perTaskAcrossSettingsUsd: Number(perTaskAcrossSettingsUsd.toFixed(6)),
+    totalTrials,
+    estimatedTasksPerSetting,
+    estimatedAttemptsCovered,
+    source,
+    bySetting,
+  };
+}
+
+export interface EvalBudgetPreflightScope {
+  scope: 'team_monthly' | 'bu_monthly' | 'org_monthly';
+  scopeType: Extract<ScopeType, 'team' | 'bu' | 'org'>;
+  scopeId: string;
+  scopeName: string;
+  spentUsd: number;
+  effectiveLimitUsd: number;
+  uncapped: boolean;
+  utilizationPct: number;
+  projectedSpendUsd: number;
+  projectedUtilizationPct: number;
+  downgradePct: number;
+  hardStopPct: number;
+  enforcementMode: 'enforce' | 'shadow';
+  status: BudgetStatus;
+  blocking: boolean;
+  reason: string | null;
+}
+
+export interface EvalBudgetPreflightWarning {
+  scope: EvalBudgetPreflightScope['scope'];
+  scopeType: EvalBudgetPreflightScope['scopeType'];
+  scopeId: string;
+  scopeName: string;
+  severity: 'blocking' | 'warning';
+  utilizationPct: number;
+  projectedUtilizationPct: number;
+  message: string;
+}
+
+export interface EvalBudgetPreflightResult {
+  ok: boolean;
+  blocked: boolean;
+  autoDowngradeEnabled: boolean;
+  scopes: EvalBudgetPreflightScope[];
+  blockingScopes: EvalBudgetPreflightScope[];
+  warnings: EvalBudgetPreflightWarning[];
+  message: string | null;
+}
+
+const ENCLOSING_EVAL_SCOPES: ReadonlyArray<{
+  scope: EvalBudgetPreflightScope['scope'];
+  scopeType: EvalBudgetPreflightScope['scopeType'];
+}> = [
+  { scope: 'team_monthly', scopeType: 'team' },
+  { scope: 'bu_monthly', scopeType: 'bu' },
+  { scope: 'org_monthly', scopeType: 'org' },
+];
+
+function formatPctWhole(pct: number): string {
+  return `${Math.round(pct)}%`;
+}
+
+/**
+ * Inspects the enclosing team, business unit, and organization monthly budgets (merging live Redis
+ * counters with SQL ledger spend via `BudgetEngine`) before launching or resuming an evaluation.
+ */
+export async function checkEvalBudgetPreflight(
+  services: AppServices,
+  user: User,
+  options: {
+    additionalSpendUsd?: number;
+    now?: Date;
+    scopes?: ReadonlyArray<EvalBudgetPreflightScope['scope']>;
+  } = {},
+): Promise<EvalBudgetPreflightResult> {
+  const now = options.now ?? new Date();
+  const additionalSpendUsd = Math.max(0, Number(options.additionalSpendUsd ?? 0) || 0);
+  const selectedScopes = options.scopes
+    ? ENCLOSING_EVAL_SCOPES.filter((entry) => options.scopes!.includes(entry.scope))
+    : ENCLOSING_EVAL_SCOPES;
+  const [snapshots, opsSettings, teamPolicy, buPolicy, orgPolicy] = await Promise.all([
+    services.budgetEngine.getUserScopeSnapshots(user, undefined, now),
+    services.repo.getOpsSettings(),
+    services.repo.getBudgetPolicy('team', user.teamId),
+    services.repo.getBudgetPolicy('bu', user.buId),
+    services.repo.getBudgetPolicy('org', user.orgId),
+  ]);
+  const policyByType = { team: teamPolicy, bu: buPolicy, org: orgPolicy } as const;
+  const snapByScope = new Map(snapshots.map((s) => [s.scope, s]));
+  const autoDowngrade = opsSettings.autoDowngradeEnabled !== false;
+
+  const scopes: EvalBudgetPreflightScope[] = [];
+  const blockingScopes: EvalBudgetPreflightScope[] = [];
+  const warnings: EvalBudgetPreflightWarning[] = [];
+
+  for (const { scope, scopeType } of selectedScopes) {
+    const snap = snapByScope.get(scope);
+    const policy = policyByType[scopeType];
+    const scopeId = snap?.scopeId ?? (scopeType === 'team' ? user.teamId : scopeType === 'bu' ? user.buId : user.orgId);
+    const scopeName = snap?.scopeName || scopeId;
+    const uncapped = !policy || Boolean(policy.monthlyUncapped);
+    const enforcementMode: 'enforce' | 'shadow' =
+      policy?.enforcementMode === 'shadow' ? 'shadow' : 'enforce';
+    const spentUsd = Number((snap?.spendAfterUsd ?? 0).toFixed(6));
+    const effectiveLimitUsd = uncapped ? 0 : Number((snap?.effectiveLimitUsd ?? 0).toFixed(6));
+    const downgradePct = policy?.downgradePct ?? 90;
+    const hardStopPct = policy?.hardStopPct ?? 100;
+    const utilizationPct = uncapped ? 0 : Number((snap?.pctAfter ?? 0).toFixed(1));
+    const projectedSpendUsd = Number((spentUsd + additionalSpendUsd).toFixed(6));
+    const projectedUtilizationPct = uncapped
+      ? 0
+      : computeUtilizationPct(projectedSpendUsd, effectiveLimitUsd, false);
+    const status: BudgetStatus = uncapped ? 'healthy' : (snap?.status ?? 'healthy');
+
+    let blocking = false;
+    let reason: string | null = null;
+
+    if (!uncapped) {
+      const exhausted = utilizationPct >= hardStopPct;
+      const alreadyAtDowngrade = autoDowngrade && utilizationPct >= downgradePct;
+      const alreadyTight = autoDowngrade && utilizationPct >= EVAL_PREFLIGHT_BLOCK_PCT;
+      const projectsBlock = additionalSpendUsd > 0 && projectedUtilizationPct >= hardStopPct;
+      const projectsDowngrade =
+        additionalSpendUsd > 0 && autoDowngrade && projectedUtilizationPct >= downgradePct;
+
+      if (exhausted) {
+        reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used and exhausted. Raise the budget before starting.`;
+      } else if (alreadyTight || alreadyAtDowngrade) {
+        reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used. Raise the budget before starting.`;
+      } else if (projectsBlock) {
+        reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used. Adding this $${additionalSpendUsd.toFixed(2)} run limit would reach ${formatPctWhole(projectedUtilizationPct)} and block requests. Raise the budget or lower the run limit before starting.`;
+      } else if (projectsDowngrade) {
+        reason = `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used. Adding this $${additionalSpendUsd.toFixed(2)} run limit would reach ${formatPctWhole(projectedUtilizationPct)} and trigger automatic model downgrade. Raise the budget or lower the run limit before starting.`;
+      }
+
+      if (reason) {
+        if (enforcementMode === 'enforce') {
+          blocking = true;
+          warnings.push({
+            scope,
+            scopeType,
+            scopeId,
+            scopeName,
+            severity: 'blocking',
+            utilizationPct,
+            projectedUtilizationPct,
+            message: reason,
+          });
+        } else {
+          warnings.push({
+            scope,
+            scopeType,
+            scopeId,
+            scopeName,
+            severity: 'warning',
+            utilizationPct,
+            projectedUtilizationPct,
+            message: `${scopeName} monthly budget is ${formatPctWhole(utilizationPct)} used (observe-only mode).`,
+          });
+        }
+      } else if (
+        utilizationPct >= EVAL_PREFLIGHT_WARN_PCT ||
+        (additionalSpendUsd > 0 && projectedUtilizationPct >= EVAL_PREFLIGHT_WARN_PCT)
+      ) {
+        const displayPct = Math.max(utilizationPct, projectedUtilizationPct);
+        warnings.push({
+          scope,
+          scopeType,
+          scopeId,
+          scopeName,
+          severity: 'warning',
+          utilizationPct,
+          projectedUtilizationPct,
+          message: `${scopeName} monthly budget is nearing its limit (${formatPctWhole(displayPct)} used${additionalSpendUsd > 0 && projectedUtilizationPct > utilizationPct ? ' including this run' : ''}).`,
+        });
+      }
+    }
+
+    const entry: EvalBudgetPreflightScope = {
+      scope,
+      scopeType,
+      scopeId,
+      scopeName,
+      spentUsd,
+      effectiveLimitUsd,
+      uncapped,
+      utilizationPct,
+      projectedSpendUsd,
+      projectedUtilizationPct,
+      downgradePct,
+      hardStopPct,
+      enforcementMode,
+      status,
+      blocking,
+      reason,
+    };
+    scopes.push(entry);
+    if (blocking) blockingScopes.push(entry);
+  }
+
+  return {
+    ok: blockingScopes.length === 0,
+    blocked: blockingScopes.length > 0,
+    autoDowngradeEnabled: autoDowngrade,
+    scopes,
+    blockingScopes,
+    warnings,
+    message: blockingScopes[0]?.reason ?? null,
+  };
 }
 
 /**
@@ -571,6 +1027,14 @@ export function enrichEvalTrial(
   };
 }
 
+export type EvalRunDetailWithCounts = EvalRunDetail & {
+  solvedCount: number;
+  failedCount: number;
+  budgetCappedCount: number;
+  errorCount: number;
+  skippedCount: number;
+};
+
 /**
  * Builds an `EvalRunDetail` payload (run, suite, cases, trials, and legacy
  * leaderboard). Defaults to lightweight mode (`includePayloads: false`) so
@@ -585,7 +1049,7 @@ export async function buildEvalRunDetail(
     includeCaseFiles?: boolean;
     suite?: EvalSuite | null;
   } = {},
-): Promise<EvalRunDetail | null> {
+): Promise<EvalRunDetailWithCounts | null> {
   const run = await services.repo.getEvalRun(runId);
   if (!run) return null;
 
@@ -649,6 +1113,19 @@ export async function buildEvalRunDetail(
     ? { ...suiteMeta, cases: redactedCases, caseCount: redactedCases.length }
     : { ...suiteMeta, caseCount: redactedCases.length };
 
+  let solvedCount = 0;
+  let failedCount = 0;
+  let budgetCappedCount = 0;
+  let errorCount = 0;
+  let skippedCount = 0;
+  for (const t of trials) {
+    if (t.status === 'passed') solvedCount += 1;
+    else if (t.status === 'failed') failedCount += 1;
+    else if (t.status === 'budget_capped') budgetCappedCount += 1;
+    else if (t.status === 'error') errorCount += 1;
+    else if (t.status === 'skipped') skippedCount += 1;
+  }
+
   return {
     ...run,
     suiteName: run.suiteName ?? suite.name,
@@ -658,5 +1135,10 @@ export async function buildEvalRunDetail(
     leaderboard,
     canRecheck,
     isLightweight: !includePayloads || !includeCaseFiles,
+    solvedCount,
+    failedCount,
+    budgetCappedCount,
+    errorCount,
+    skippedCount,
   };
 }

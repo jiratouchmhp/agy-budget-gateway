@@ -5,7 +5,18 @@ import { cn } from '../../../utils/cn';
 import { Card } from '../../ui/Card';
 import { Chip } from '../../ui/Chip';
 import { Table, Th } from '../../ui/Table';
-import { duration, isTooLowToPick, percent, steps, usd, type EvalView } from './evalModel';
+import {
+  BUDGET_CAPPED_STATE,
+  budgetCappedLabel,
+  budgetCappedOf,
+  duration,
+  isSolePick,
+  percent,
+  steps,
+  totalBudgetCapped,
+  usd,
+  type EvalView,
+} from './evalModel';
 import { ModelDot, fullSetting } from './parts';
 
 interface Column {
@@ -22,6 +33,15 @@ interface Column {
 function columnsFor(view: EvalView): Column[] {
   const some = (test: (r: SettingResult) => boolean) => view.results.some(test);
   const hasCrashes = some((r) => r.crashed > 0);
+  const hasCapped = some((r) => budgetCappedOf(r) > 0);
+  const perSolvedNote =
+    hasCrashes && hasCapped
+      ? 'What one solved task costs across finished attempts. Spend on crashed and stopped-at-limit attempts is left out.'
+      : hasCrashes
+        ? 'What one solved task costs across finished attempts. Spend on crashed attempts is left out.'
+        : hasCapped
+          ? 'What one solved task costs across finished attempts. Spend on attempts stopped at the limit is left out.'
+          : 'What one solved task costs, with the money spent on failed attempts included.';
   return [
     {
       id: 'solved',
@@ -36,6 +56,27 @@ function columnsFor(view: EvalView): Column[] {
         </>
       ),
     },
+    ...(hasCapped
+      ? [
+          {
+            id: 'budgetCapped',
+            head: BUDGET_CAPPED_STATE.label,
+            what: 'Attempts stopped by the per-attempt spend cap. Kept apart from not solved.',
+            value: (r: SettingResult) => budgetCappedOf(r),
+            show: (r: SettingResult) => {
+              const capped = budgetCappedOf(r);
+              return capped > 0 ? (
+                <Chip tone="warn" title={BUDGET_CAPPED_STATE.note}>
+                  {budgetCappedLabel(capped)}
+                </Chip>
+              ) : (
+                <span className="text-muted">None</span>
+              );
+            },
+            low: true,
+          },
+        ]
+      : []),
     ...(hasCrashes
       ? [{ id: 'crashed', head: 'Crashed', what: 'Attempts that ended without a result. They are not counted.', value: (r: SettingResult) => r.crashed, show: (r: SettingResult) => r.crashed || 'None', low: true }]
       : []),
@@ -60,9 +101,7 @@ function columnsFor(view: EvalView): Column[] {
     {
       id: 'perSolved',
       head: 'Cost per solved task',
-      what: hasCrashes
-        ? 'What one solved task costs across finished attempts. Spend on crashed attempts is left out.'
-        : 'What one solved task costs, with the money spent on failed attempts included.',
+      what: perSolvedNote,
       value: (r) => r.costPerSolvedUsd,
       show: (r) => <span className="font-semibold">{usd(r.costPerSolvedUsd)}</span>,
       low: true,
@@ -97,12 +136,14 @@ export function SettingsTable({
   const rows = by
     ? [...view.results].sort((a, b) => {
         const [x, y] = [by.value(a), by.value(b)];
+        const aMissing = x === null || (a.attempts === 0 && by.id !== 'budgetCapped');
+        const bMissing = y === null || (b.attempts === 0 && by.id !== 'budgetCapped');
         // A setting without this number stays at the end, whichever way the column is sorted.
-        if (x === null || y === null || a.attempts === 0 || b.attempts === 0) return Number(x === null || a.attempts === 0) - Number(y === null || b.attempts === 0);
+        if (aMissing || bMissing) return Number(aMissing) - Number(bMissing);
         return sort!.up ? x - y : y - x;
       })
     : view.results;
-  const tooLow = isTooLowToPick(view.best);
+  const totalCapped = totalBudgetCapped(view.results);
 
   useEffect(() => {
     if (!open) return setMoreRight(false);
@@ -135,7 +176,14 @@ export function SettingsTable({
             open ? 'rounded-t-[15px]' : 'rounded-[15px]',
           )}
         >
-          <span>All numbers</span>
+          <span className="flex flex-wrap items-center gap-2">
+            <span>All numbers</span>
+            {totalCapped > 0 ? (
+              <Chip tone="warn" title={BUDGET_CAPPED_STATE.note}>
+                {budgetCappedLabel(totalCapped)}
+              </Chip>
+            ) : null}
+          </span>
           <span className="flex items-center gap-2.5">
             {open && moreRight ? <span className="text-caption font-normal text-muted">Scroll for more columns</span> : null}
             <ChevronDown aria-hidden="true" className={cn('size-4 text-muted transition-transform duration-200', open && 'rotate-180')} />
@@ -163,8 +211,10 @@ export function SettingsTable({
             </thead>
             <tbody>
               {rows.map((r) => {
-                const best = !tooLow && view.best === r;
+                const best = isSolePick(view, r);
                 const out = r.ruledOutBy.length > 0;
+                const capped = budgetCappedOf(r);
+                const roleHint = best ? (view.answer.qualityTied && view.answer.pickedForCost ? ', lower cost' : ', recommended') : '';
                 return (
                   <tr
                     key={settingKey(r.setting)}
@@ -178,7 +228,7 @@ export function SettingsTable({
                         <ModelDot color={out ? 'var(--subtle)' : view.models.shadeOf(r.setting)} />
                         <button
                           type="button"
-                          aria-label={`${fullSetting(r)}${best ? ', recommended' : ''}. See its attempts`}
+                          aria-label={`${fullSetting(r)}${roleHint}. See its attempts`}
                           onClick={(e) => {
                             e.stopPropagation();
                             onOpen(r.setting);
@@ -196,7 +246,16 @@ export function SettingsTable({
                     </td>
                     {r.attempts === 0 ? (
                       <td colSpan={columns.length} className="text-muted">
-                        No finished attempts
+                        {capped > 0 ? (
+                          <span className="inline-flex items-center gap-2">
+                            <Chip tone="warn" title={BUDGET_CAPPED_STATE.note}>
+                              {BUDGET_CAPPED_STATE.label}
+                            </Chip>
+                            <span>{budgetCappedLabel(capped)}</span>
+                          </span>
+                        ) : (
+                          'No finished attempts'
+                        )}
                       </td>
                     ) : (
                       columns.map((c) => (

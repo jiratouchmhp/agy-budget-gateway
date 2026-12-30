@@ -294,7 +294,7 @@ describe('evalAnswer', () => {
       cases,
       meta,
     );
-    assert.equal(check(tie2).reason, 'Both solved the same share of tasks. This one costs less.');
+    assert.equal(check(tie2).reason, 'Both solved the same share of tasks. Helium Medium costs less.');
 
     const tie3 = buildSettingResults(
       [
@@ -305,7 +305,7 @@ describe('evalAnswer', () => {
       cases,
       meta,
     );
-    assert.equal(check(tie3).reason, 'All 3 solved the same share of tasks. This one costs the least.');
+    assert.equal(check(tie3).reason, 'All 3 solved the same share of tasks. Helium Medium costs the least.');
 
     const tieSameCostFaster = buildSettingResults(
       [
@@ -315,7 +315,7 @@ describe('evalAnswer', () => {
       cases,
       meta,
     );
-    assert.equal(check(tieSameCostFaster).reason, 'Both solved the same share of tasks for the same cost. This one was faster.');
+    assert.equal(check(tieSameCostFaster).reason, 'Both solved the same share of tasks for the same cost. Helium Medium was faster.');
 
     const tieIdentical = buildSettingResults(
       [
@@ -339,7 +339,7 @@ describe('evalAnswer', () => {
     );
     assert.equal(
       check(tieRoundedAll).reason,
-      'All 3 solved every task. This one tied for lowest cost and was faster. Try harder tasks.',
+      'All 3 solved every task. Helium Medium tied for lowest cost and was faster. Try harder tasks.',
     );
 
     const tieRoundedTwo = buildSettingResults(
@@ -363,7 +363,7 @@ describe('evalAnswer', () => {
     );
     assert.equal(
       check(tiePartialCostSameSpeed).reason,
-      'All 3 solved every task. This one tied for lowest cost. Try harder tasks.',
+      'All 3 solved every task. Helium Medium tied for lowest cost. Try harder tasks.',
     );
 
     const tieSameCostOut1 = buildSettingResults(
@@ -589,7 +589,20 @@ describe('evalAnswer', () => {
     );
     assert.equal(
       check(cheaperFewer, { modelId: 'neon', effort: 'high' }).reason,
-      'Helium Medium costs less, but solved 6 fewer.',
+      'Tied on quality so far; Helium Medium costs less. It solved 6 fewer, and the gap could be chance.',
+    );
+    const cheaperClearlyFewer = buildSettingResults(
+      [
+        ...makeTrials('helium', 'medium', cases, firstN(12, 5), 0.1), // $0.24/solved, p=2/128 < 0.025 (Holm)
+        ...makeTrials('hydrogen', 'high', cases, fill(12, 1), 0.5),
+        ...makeTrials('neon', 'high', cases, fill(12, 1), 0.51),
+      ],
+      cases,
+      meta,
+    );
+    assert.equal(
+      check(cheaperClearlyFewer, { modelId: 'neon', effort: 'high' }).reason,
+      'Helium Medium costs less, but solved 7 fewer.',
     );
   });
 });

@@ -12,7 +12,7 @@ import {
 } from '@agy/shared';
 import { Card, Finding } from '../../ui/Card';
 import { CrossoverChart, type CrossoverLine, type CrossoverSpan } from '../../viz';
-import { usd, usdShort, type EvalView } from './evalModel';
+import { isSolePick, usd, usdShort, type EvalView } from './evalModel';
 
 const LOWEST_RATE = 10;
 const HIGHEST_RATE = 500;
@@ -135,7 +135,7 @@ export function FailureCostCard({ view, span = 6 }: { view: EvalView; span?: 6 |
   if (!cost || !hasFailureCost(view)) return null;
 
   const drawn = new Set(linesToDraw(view, cost).map(settingKey));
-  const best = view.best && settingKey(view.best.setting);
+  const best = view.best && isSolePick(view, view.best) ? settingKey(view.best.setting) : null;
   const drawnLines = cost.lines.filter((l) => drawn.has(settingKey(l.setting)));
   const stripSpans = drawnEnvelope(drawnLines, cost.minutes);
   const marks = stripSpans.slice(1).map((span) => ({
@@ -154,7 +154,7 @@ export function FailureCostCard({ view, span = 6 }: { view: EvalView; span?: 6 |
       color: view.models.shadeOf(l.setting),
       start: l.startUsd,
       slope: l.usdPerMinute,
-      strong: settingKey(l.setting) === best,
+      strong: best !== null && settingKey(l.setting) === best,
       drawn: drawn.has(settingKey(l.setting)),
     }),
   );

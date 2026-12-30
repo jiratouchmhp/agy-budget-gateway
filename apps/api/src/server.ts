@@ -802,6 +802,20 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     if (pathname === '/api/v1/evals/log-candidates') {
       return ['org_admin', 'bu_admin', 'team_manager'];
     }
+    if (
+      m === 'POST' &&
+      (/^\/api\/v1\/evals\/runs\/[^/]+\/resume$/.test(pathname) ||
+        /^\/api\/v1\/evals\/suites\/[^/]+\/restore$/.test(pathname))
+    ) {
+      return ['org_admin', 'bu_admin', 'team_manager'];
+    }
+    if (
+      (m === 'GET' || m === 'HEAD') &&
+      (pathname === '/api/v1/evals/preflight' ||
+        /^\/api\/v1\/evals\/runs\/[^/]+\/export\.csv$/.test(pathname))
+    ) {
+      return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
+    }
     if (m === 'GET' || m === 'HEAD') {
       return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
     }

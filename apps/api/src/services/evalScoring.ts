@@ -1,5 +1,6 @@
 /** Decides whether an attempt solved its task, from what the runner sent back. */
 
+import ts from 'typescript';
 import {
   resolveModelAlias,
   stripEffortSuffix,
@@ -20,7 +21,7 @@ import { isTestPath } from './evalWorkspace.js';
 export { hideSecrets };
 
 export interface EvalScore {
-  status: 'passed' | 'failed' | 'error';
+  status: 'passed' | 'failed' | 'error' | 'budget_capped';
   errorCode: string | null;
   failureReason: string | null;
   compilePassed: boolean | null;
@@ -62,17 +63,29 @@ function notComparable(
   setting: EvalSetting,
   result: EvalRunnerResultInput,
 ): { errorCode: string; failureReason: string; wasDowngraded: boolean } | null {
-  const otherModel = result.servedModels.find((served) => !sameModel(setting.modelId, served));
-  if (result.downgraded || otherModel) {
+  const otherModel =
+    result.servedModels.find((served) => !sameModel(setting.modelId, served)) ??
+    (result.servedModel && !sameModel(setting.modelId, result.servedModel)
+      ? result.servedModel
+      : undefined);
+  if (result.outcome === 'downgraded' || result.downgraded || otherModel) {
+    const detail = hideAllKeys(result.errorDetail ?? '').trim();
+    const firstLine = detail.split('\n')[0]?.trim().slice(0, 500) ?? '';
+    const stoppedBeforeSwitch = /stopped the call instead of switching/i.test(firstLine);
+    const blockedDowngradeCode = /EVAL_BUDGET_DOWNGRADE_BLOCKED/i.test(detail);
     return {
       errorCode: 'downgraded',
       failureReason: otherModel
         ? `The gateway answered with ${otherModel} instead.`
-        : 'The gateway switched to a cheaper model.',
+        : stoppedBeforeSwitch
+          ? firstLine
+          : blockedDowngradeCode
+            ? 'The gateway stopped the call instead of switching to a cheaper model.'
+            : 'The gateway switched to a cheaper model.',
       wasDowngraded: true,
     };
   }
-  if (result.blocked) {
+  if (result.outcome === 'blocked' || result.blocked) {
     return {
       errorCode: 'blocked',
       failureReason: 'The gateway blocked a request.',
@@ -120,6 +133,290 @@ const FENCE_BY_EXTENSION: Readonly<Record<string, string>> = {
 };
 
 const TEST_TOOLS = /\b(import|from)\s+unittest\b|\bunittest\.|['"]unittest['"]|['"](node:)?test['"]|['"](node:)?assert(\/strict)?['"]|syncBuiltinESMExports/;
+
+const TEST_RUNNER_MODIFIERS = new Set([
+  'only',
+  'skip',
+  'todo',
+  'concurrent',
+  'serial',
+  'before',
+  'after',
+]);
+
+export function isPythonEvalLanguage(language: string | null | undefined): boolean {
+  return /^py(thon)?$/i.test((language ?? '').trim());
+}
+
+function hasJsTestRegistration(sourceFile: ts.SourceFile): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isCallExpression(node)) {
+      const expr = node.expression;
+      if (
+        ts.isIdentifier(expr) &&
+        (expr.text === 'test' || expr.text === 'it' || expr.text === 'describe')
+      ) {
+        found = true;
+        return;
+      }
+      if (
+        ts.isPropertyAccessExpression(expr) &&
+        ts.isIdentifier(expr.expression) &&
+        (expr.expression.text === 'test' ||
+          expr.expression.text === 'it' ||
+          expr.expression.text === 'describe') &&
+        TEST_RUNNER_MODIFIERS.has(expr.name.text)
+      ) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+function declaresTopLevelIdentifier(sourceFile: ts.SourceFile, name: string): boolean {
+  for (const stmt of sourceFile.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === name) return true;
+        if (ts.isObjectBindingPattern(decl.name) || ts.isArrayBindingPattern(decl.name)) {
+          for (const el of decl.name.elements) {
+            if (ts.isBindingElement(el) && ts.isIdentifier(el.name) && el.name.text === name) {
+              return true;
+            }
+          }
+        }
+      }
+    } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name?.text === name) {
+      return true;
+    } else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+      if (stmt.importClause.name?.text === name) return true;
+      const bindings = stmt.importClause.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === name) return true;
+      if (bindings && ts.isNamedImports(bindings)) {
+        if (bindings.elements.some((el) => el.name.text === name)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasEsmPackageJson(
+  workspaceFiles: ReadonlyArray<{ path: string; content: string }> | undefined,
+): boolean {
+  if (!workspaceFiles) return false;
+  const pkg = workspaceFiles.find(
+    (file) => file.path.replace(/\\/g, '/').replace(/^\.\/+/, '') === 'package.json',
+  );
+  if (!pkg) return false;
+  try {
+    const parsed = JSON.parse(pkg.content) as { type?: unknown };
+    return parsed?.type === 'module';
+  } catch {
+    return false;
+  }
+}
+
+function getImportedNodeTestBinding(sourceFile: ts.SourceFile): 'test' | 'it' | null {
+  for (const stmt of sourceFile.statements) {
+    if (
+      !ts.isImportDeclaration(stmt) ||
+      !ts.isStringLiteral(stmt.moduleSpecifier) ||
+      (stmt.moduleSpecifier.text !== 'node:test' && stmt.moduleSpecifier.text !== 'test') ||
+      !stmt.importClause
+    ) {
+      continue;
+    }
+    const { name, namedBindings } = stmt.importClause;
+    if (name && (name.text === 'test' || name.text === 'it')) {
+      return name.text;
+    }
+    if (namedBindings && ts.isNamedImports(namedBindings)) {
+      for (const el of namedBindings.elements) {
+        const imported = el.propertyName?.text ?? el.name.text;
+        if (
+          (imported === 'test' || imported === 'it') &&
+          (el.name.text === 'test' || el.name.text === 'it')
+        ) {
+          return el.name.text;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function normalizePlainPythonTest(raw: string, filePath: string): string {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const hasExecutableLine = lines.some((line) => {
+    const trimmed = line.trim();
+    return trimmed.length > 0 && !trimmed.startsWith('#');
+  });
+  if (!hasExecutableLine) return raw.trim();
+  // Only leave scripts untouched when they already declare a unittest.TestCase subclass.
+  // Bare `def test_*` functions and plain assertions are ignored by `unittest.TestLoader`.
+  if (/^\s*class\s+\w+\s*\([^)]*TestCase[^)]*\)\s*:/m.test(normalized)) {
+    return raw.trim();
+  }
+
+  const sourceWithTrailingNewline = normalized.endsWith('\n') ? normalized : `${normalized}\n`;
+  const encodedSource = Buffer.from(sourceWithTrailingNewline, 'utf8').toString('base64');
+  const filenameLiteral = JSON.stringify(filePath || 'test_plain.py');
+  return [
+    'import base64 as _agy_base64',
+    'import inspect as _agy_inspect',
+    'import unittest',
+    '',
+    `_AGY_TEST_SRC = _agy_base64.b64decode(${JSON.stringify(encodedSource)})`,
+    `_AGY_TEST_FILE = ${filenameLiteral}`,
+    '',
+    'class PlainAssertionTest(unittest.TestCase):',
+    '    def test_script(self):',
+    "        ns = {'__name__': '__agy_eval_test__', '__file__': _AGY_TEST_FILE}",
+    "        exec(compile(_AGY_TEST_SRC, _AGY_TEST_FILE, 'exec', dont_inherit=True), ns)",
+    '        for _name, _fn in list(ns.items()):',
+    "            if not _name.startswith('test') or not callable(_fn) or isinstance(_fn, type):",
+    '                continue',
+    "            _owner = getattr(_fn, '__self__', None)",
+    '            if isinstance(_owner, unittest.TestCase) or (isinstance(_owner, type) and issubclass(_owner, unittest.TestCase)):',
+    '                continue',
+    "            if getattr(_fn, '__module__', '__agy_eval_test__') != '__agy_eval_test__':",
+    '                continue',
+    '            try:',
+    '                _sig = _agy_inspect.signature(_fn)',
+    '            except (TypeError, ValueError):',
+    '                continue',
+    '            _has_required = any(',
+    '                _p.default is _agy_inspect.Parameter.empty',
+    '                and _p.kind in (',
+    '                    _agy_inspect.Parameter.POSITIONAL_ONLY,',
+    '                    _agy_inspect.Parameter.POSITIONAL_OR_KEYWORD,',
+    '                    _agy_inspect.Parameter.KEYWORD_ONLY,',
+    '                )',
+    '                for _p in _sig.parameters.values()',
+    '            )',
+    '            if _has_required:',
+    '                continue',
+    '            with self.subTest(_name):',
+    '                _fn()',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Wraps a plain JS/TS/Python assertion script (no `test(...)` / `it(...)` / `describe(...)` or
+ * Python `unittest.TestCase` subclass) in a single test block so the sandbox and runner report
+ * 1 passed or 1 failed test instead of 0 tests. Empty, comment-only, or syntactically invalid
+ * scripts are returned unchanged so they never pass silently.
+ */
+export function normalizePlainTestCode(
+  testCode: string | null | undefined,
+  options: {
+    language?: string | null;
+    filePath?: string | null;
+    target?: 'sandbox' | 'node_test' | 'python';
+    workspaceFiles?: ReadonlyArray<{ path: string; content: string }>;
+    isEsmWorkspace?: boolean;
+  } = {},
+): string | null {
+  if (typeof testCode !== 'string' || !testCode.trim()) return null;
+  const trimmed = testCode.trim();
+  const filePath = options.filePath ?? '__eval_tests__.ts';
+  const target =
+    options.target ??
+    (/\.py$/i.test(filePath) || isPythonEvalLanguage(options.language) ? 'python' : 'sandbox');
+
+  if (target === 'python') {
+    return normalizePlainPythonTest(testCode, filePath);
+  }
+
+  const scriptKind = /\.tsx$/i.test(filePath)
+    ? ts.ScriptKind.TSX
+    : /\.jsx$/i.test(filePath)
+      ? ts.ScriptKind.JSX
+      : /\.[cm]?js$/i.test(filePath)
+        ? ts.ScriptKind.JS
+        : ts.ScriptKind.TS;
+  const sourceFile = ts.createSourceFile(filePath, trimmed, ts.ScriptTarget.ES2022, true, scriptKind);
+  const parseDiagnostics = (
+    sourceFile as ts.SourceFile & { parseDiagnostics?: readonly ts.DiagnosticWithLocation[] }
+  ).parseDiagnostics;
+  if (
+    sourceFile.statements.length === 0 ||
+    (Array.isArray(parseDiagnostics) && parseDiagnostics.length > 0) ||
+    hasJsTestRegistration(sourceFile)
+  ) {
+    return trimmed;
+  }
+
+  if (target === 'sandbox') {
+    const transpiled = ts.transpileModule(trimmed, {
+      fileName: filePath,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        esModuleInterop: true,
+        allowJs: true,
+        jsx: ts.JsxEmit.React,
+      },
+    }).outputText;
+    return `test('Plain assertion check', async () => {\n${transpiled}\n});\n`;
+  }
+
+  // `node --test` file wrapping: leave module-exporting helper files alone.
+  const hasExportedDecl = sourceFile.statements.some((stmt) => {
+    if (ts.isExportDeclaration(stmt) || ts.isExportAssignment(stmt)) return true;
+    return (
+      ts.canHaveModifiers(stmt) &&
+      (ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false)
+    );
+  });
+  if (hasExportedDecl) {
+    return trimmed;
+  }
+  const hasImports = sourceFile.statements.some((stmt) => ts.isImportDeclaration(stmt));
+  const isEsm =
+    !/\.c[jt]s$/i.test(filePath) &&
+    (/\.m[jt]s$/i.test(filePath) ||
+      hasImports ||
+      options.isEsmWorkspace === true ||
+      hasEsmPackageJson(options.workspaceFiles));
+  const importedNodeTestFn = isEsm ? getImportedNodeTestBinding(sourceFile) : null;
+  const fnName =
+    importedNodeTestFn ??
+    (declaresTopLevelIdentifier(sourceFile, 'test')
+      ? declaresTopLevelIdentifier(sourceFile, 'it')
+        ? null
+        : 'it'
+      : 'test');
+  if (!fnName) return trimmed;
+
+  if (isEsm) {
+    const importTexts: string[] = [];
+    const bodyTexts: string[] = [];
+    for (const stmt of sourceFile.statements) {
+      const text = stmt.getText(sourceFile).trim();
+      if (ts.isImportDeclaration(stmt)) {
+        importTexts.push(text);
+      } else {
+        bodyTexts.push(text);
+      }
+    }
+    if (bodyTexts.length === 0) return trimmed;
+    const importsNodeTest = importedNodeTestFn === fnName;
+    const nodeTestImport = importsNodeTest ? '' : `import { ${fnName} } from 'node:test';\n`;
+    const hoistedImports = importTexts.length > 0 ? `${importTexts.join('\n')}\n` : '';
+    return `${nodeTestImport}${hoistedImports}\n${fnName}('Plain assertion check', async () => {\n${bodyTexts.join('\n')}\n});\n`;
+  }
+
+  return `const { ${fnName} } = require('node:test');\n\n${fnName}('Plain assertion check', async () => {\n${trimmed}\n});\n`;
+}
 
 /**
  * Ordinary code has little reason to touch the test tools. Code that swaps them to fake a pass is
@@ -169,11 +466,21 @@ async function scoreProject(evalCase: EvalCase, result: EvalRunnerResultInput) {
     allowedPackages: evalCase.allowedPackages,
     schemaColumns: evalCase.schemaColumns,
   };
+  const pythonInlineTest =
+    !hidden && isPythonEvalLanguage(evalCase.language) && Boolean(evalCase.testCode?.trim());
+  const effectiveTestCode =
+    hidden || !finished || pythonInlineTest
+      ? null
+      : normalizePlainTestCode(evalCase.testCode, {
+          language: evalCase.language,
+          target: 'sandbox',
+          workspaceFiles: evalCase.workspaceFiles,
+        });
   const check = await runDeterministicVerification({
     ...base,
     workspaceFiles: mergeFiles(evalCase, result),
     // Hidden tests already ran in the runner. A stopped attempt is not solved either way.
-    testCode: hidden || !finished ? null : evalCase.testCode,
+    testCode: effectiveTestCode,
   });
   let hallucinations = check.hallucinations;
   if (hallucinations.length > 0) {
@@ -202,6 +509,20 @@ async function scoreProject(evalCase: EvalCase, result: EvalRunnerResultInput) {
       hallucinations,
       failureReason:
         total > 0 ? `${Math.max(total - passed, failed.length)} of ${total} hidden tests failed.` : 'The hidden tests did not run.',
+    };
+  }
+
+  if (pythonInlineTest) {
+    return {
+      solved: false,
+      failedByInventedCode: false,
+      compilePassed: null,
+      testsPassed: 0,
+      testsTotal: 0,
+      testsFailedNames: [] as string[],
+      hallucinations,
+      failureReason:
+        'Python tests must be uploaded as test files using the Python test runner so they run in the isolated runner.',
     };
   }
 
@@ -290,15 +611,23 @@ export async function scoreAttempt(
   }
   const stopped = checks ? (checks.stopped_to_ask ?? null) : checkStop(evalCase, result);
 
-  if (result.outcome === 'timeout' || result.outcome === 'spend_limit') {
+  if (result.outcome === 'spend_limit') {
+    return {
+      ...score,
+      status: 'budget_capped',
+      errorCode: 'spend_limit',
+      failureReason: 'Stopped at the spend limit for one attempt.',
+      wasDowngraded: false,
+      checks,
+      failureCode: 'hit_limit',
+    };
+  }
+  if (result.outcome === 'timeout') {
     return {
       ...score,
       status: 'failed',
-      errorCode: result.outcome,
-      failureReason:
-        result.outcome === 'timeout'
-          ? 'Stopped at the time limit.'
-          : 'Stopped at the spend limit for one attempt.',
+      errorCode: 'timeout',
+      failureReason: 'Stopped at the time limit.',
       wasDowngraded: false,
       checks,
       failureCode: 'hit_limit',

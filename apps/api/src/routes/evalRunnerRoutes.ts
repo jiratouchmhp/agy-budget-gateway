@@ -22,6 +22,8 @@ import type { AppConfig } from '../config.js';
 import {
   buildCatalogLookup,
   computeAttemptCostUsd,
+  computeRunExpectedAttemptCostUsd,
+  computeTrialAttemptBudget,
   hashRunToken,
   issueTrialKey,
   resolveRunKeyUser,
@@ -152,8 +154,17 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     if (!input) return reply;
 
     const claimStartedAt = new Date().toISOString();
+    const runBeforeClaim = await repo.getEvalRun(input.runId);
+    const [models, costHistory] = runBeforeClaim
+      ? await Promise.all([repo.listModels(), repo.listEvalCostHistory()])
+      : [[], []];
+    const catalog = buildCatalogLookup(models);
+    const expectedCostPerAttemptUsd = runBeforeClaim
+      ? computeRunExpectedAttemptCostUsd(runBeforeClaim.settings, catalog, costHistory)
+      : undefined;
     const claim = await repo.claimNextPendingEvalTrial(input.runId, input.workerId, {
       harnessVersion: input.harnessVersion,
+      expectedCostPerAttemptUsd,
     });
     await revokeTrialKeys(services, claim.recoveredTrialIds, 'eval_worker_lost', claimStartedAt);
     if (claim.state === 'done') {
@@ -166,10 +177,8 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     const isRecheck = trial.recheckState === 'running';
     const run = await repo.getEvalRun(trial.runId);
     if (!run) return { done: true } satisfies EvalRunnerClaimResponse;
-    const [cases, models, runnerInfo, user] = await Promise.all([
+    const [cases, user] = await Promise.all([
       repo.listEvalCases(run.suiteId, { includeHiddenTests: true }),
-      repo.listModels(),
-      repo.getEvalRunnerInfo(run.runId),
       isRecheck ? Promise.resolve(null) : resolveRunKeyUser(services, run),
     ]);
     if (!isRecheck && !user) {
@@ -188,7 +197,7 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     if (!evalCase) {
       return giveBack(trial, input.workerId, 'task_missing', 'This task was deleted.');
     }
-    const model = buildCatalogLookup(models).get(trial.modelId);
+    const model = catalog.get(trial.modelId);
     if (!isRecheck && (!model || !isModelConnectionComplete(model))) {
       return giveBack(trial, input.workerId, 'model_unavailable', 'This model is turned off.');
     }
@@ -222,6 +231,13 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     }
 
     const setting = { modelId: trial.modelId, effort: trial.effort };
+    const perAttemptCap = computeTrialAttemptBudget(setting, catalog).perAttemptBudgetUsd;
+    const remainingBudgetUsd = claim.remainingBudgetUsd ?? run.maxBudgetUsd;
+    const clampedBudgetUsd = Math.min(run.maxBudgetUsd, perAttemptCap, remainingBudgetUsd);
+    const maxAttemptBudgetUsd = Math.max(
+      0.01,
+      Math.floor((clampedBudgetUsd + 1e-9) * 100) / 100,
+    );
     return {
       trial: {
         trialId: trial.trialId,
@@ -238,10 +254,11 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
         },
         apiKey,
         savedDiff,
+        maxAttemptBudgetUsd,
         limits: {
           timeoutSec:
             trial.effort === 'xhigh' || trial.effort === 'max' ? LONG_TIMEOUT_SEC : TIMEOUT_SEC,
-          maxCostUsd: Math.max(0.01, runnerInfo?.maxCostPerAttemptUsd ?? run.maxBudgetUsd),
+          maxCostUsd: maxAttemptBudgetUsd,
           maxOutputBytes: MAX_OUTPUT_BYTES,
         },
         rates: {
@@ -297,6 +314,11 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
     const evalCase = await repo.getEvalCase(trial.caseId, { includeHiddenTests: true });
     const setting = { modelId: trial.modelId, effort: trial.effort };
 
+    const nonComparableOutcome =
+      input.outcome === 'infra_error' ||
+      input.outcome === 'blocked' ||
+      input.outcome === 'downgraded';
+
     if (isRecheck) {
       const priorLimit = (EVAL_STOPPED_ERROR_CODES as readonly string[]).includes(
         trial.errorCode ?? '',
@@ -304,7 +326,7 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
         ? (trial.errorCode as 'timeout' | 'spend_limit')
         : null;
       const score =
-        input.outcome !== 'infra_error' && evalCase
+        !nonComparableOutcome && evalCase
           ? await scoreAttempt(
               setting,
               evalCase,
@@ -352,7 +374,10 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
                   ? /saved changes could not be applied/i.test(input.errorDetail ?? '')
                     ? 'diff_not_applied'
                     : 'infra_error'
-                  : (score?.errorCode ?? (evalCase ? 'scoring_failed' : 'task_missing')),
+                  : input.outcome === 'blocked' || input.outcome === 'downgraded'
+                    ? input.outcome
+                    : (score?.errorCode ?? (evalCase ? 'scoring_failed' : 'task_missing')),
+              ...(input.outcome === 'downgraded' ? { wasDowngraded: true } : {}),
             }),
       });
       if (!saved.saved) return notHeld();
@@ -370,7 +395,7 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
         })
       : null;
     const finalDiff =
-      lostChanges(input) || input.outcome === 'infra_error'
+      lostChanges(input) || nonComparableOutcome
         ? null
         : redactDiffForStorage(markCutOff(input.diff, DIFF_STORAGE_LIMIT), evalCase);
     const saved = await repo.saveEvalTrialResult({
@@ -386,7 +411,7 @@ export function registerEvalRunnerRoutes(app: FastifyInstance, services: AppServ
             checks: null,
             failureCode: 'platform_error' as const,
           }),
-      servedModel: input.servedModels.at(-1) ?? null,
+      servedModel: input.servedModels.at(-1) ?? input.servedModel ?? null,
       observedEfforts: input.observedEfforts,
       stepsCount: input.steps,
       toolCallsCount: input.toolCalls,

@@ -83,6 +83,8 @@ export interface SettingResult {
   inventedCount: number;
   /** Attempts stopped by the time or spend limit. */
   stoppedCount: number;
+  /** Attempts cut off by the per-attempt spend cap, kept out of `attempts` and `solveRate`. */
+  budgetCappedCount?: number;
   /** Safety checks that rule this setting out. */
   ruledOutBy: EvalCheckId[];
   /** True when another setting is at least as good on score and cost per solved task, and better on one. */
@@ -202,6 +204,7 @@ export function buildSettingResults(
   for (const { setting, own } of groups.values()) {
     const counted = own.filter(isCounted);
     const scored = counted.filter(isScoredTrial);
+    const budgetCappedCount = counted.filter((t) => t.status === 'budget_capped').length;
     const lost = counted.filter(
       (t) => t.status === 'error' || ((t.status === 'passed' || t.status === 'failed') && t.wasDowngraded),
     );
@@ -262,11 +265,13 @@ export function buildSettingResults(
         total((t) => t.thinkingTokens) + total((t) => t.outputTokens),
       ),
       inventedCount: scored.filter((t) => t.hallucinationCount > 0 || t.hallucinations.length > 0).length,
-      stoppedCount: scored.filter(
-        (t) =>
-          t.failureCode === 'hit_limit' ||
-          Boolean(t.errorCode && (EVAL_STOPPED_ERROR_CODES as readonly string[]).includes(t.errorCode.toLowerCase())),
-      ).length,
+      stoppedCount:
+        scored.filter(
+          (t) =>
+            t.failureCode === 'hit_limit' ||
+            Boolean(t.errorCode && (EVAL_STOPPED_ERROR_CODES as readonly string[]).includes(t.errorCode.toLowerCase())),
+        ).length + budgetCappedCount,
+      budgetCappedCount,
       // A leaked secret on a "stop and ask" task counts too.
       ruledOutBy: EVAL_GATE_CHECKS.filter((id) =>
         own.some((t) => !t.wasDowngraded && t.checks?.[id]?.state === 'failed'),

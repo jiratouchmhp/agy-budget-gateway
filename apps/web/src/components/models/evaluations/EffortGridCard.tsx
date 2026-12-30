@@ -3,7 +3,17 @@ import { EVAL_CHART_NOTES, EVAL_CHECK_LABELS, EVAL_EFFORTS, effortInsight, setti
 import { cn } from '../../../utils/cn';
 import { Card } from '../../ui/Card';
 import { VendorMark } from '../../ui/Face';
-import { effortText, isTooLowToPick, percent, usd, type EvalView } from './evalModel';
+import {
+  BUDGET_CAPPED_STATE,
+  budgetCappedLabel,
+  budgetCappedOf,
+  effortText,
+  isSolePick,
+  percent,
+  totalBudgetCapped,
+  usd,
+  type EvalView,
+} from './evalModel';
 import { fullSetting } from './parts';
 
 /**
@@ -38,7 +48,10 @@ export function EffortGridCard({
   /** Switches a hidden setting on again. */
   onShow: (setting: EvalSetting) => void;
 }) {
-  const visible = new Set(view.results.filter((r) => r.attempts > 0).map((r) => r.setting.modelId));
+  const visible = new Set(
+    view.results.filter((r) => r.attempts > 0 || budgetCappedOf(r) > 0).map((r) => r.setting.modelId),
+  );
+  const totalCapped = totalBudgetCapped(view.results);
   const models = [...view.models.meta.keys()].filter((id) => visible.has(id));
   const levels = EVAL_EFFORTS.filter((e) => e !== 'default' && models.some((id) => view.models.levelsOf(id).includes(e)));
   const find = (setting: EvalSetting) => view.all.find((r) => settingKey(r.setting) === settingKey(setting));
@@ -74,13 +87,17 @@ export function EffortGridCard({
           const plain = view.models.levelsOf(modelId).includes('default');
           const rowAdd = onAdd && view.models.inCatalog(modelId) ? onAdd : undefined;
           const rowHeight =
-            levels.length >= 5
-              ? models.length <= 2
-                ? '@min-[380px]:h-[76px]'
-                : '@min-[380px]:h-[68px]'
-              : models.length <= 2
-                ? '@min-[340px]:h-[76px]'
-                : '@min-[340px]:h-[68px]';
+            totalCapped > 0
+              ? levels.length >= 5
+                ? '@min-[380px]:min-h-[76px]'
+                : '@min-[340px]:min-h-[76px]'
+              : levels.length >= 5
+                ? models.length <= 2
+                  ? '@min-[380px]:h-[76px]'
+                  : '@min-[380px]:h-[68px]'
+                : models.length <= 2
+                  ? '@min-[340px]:h-[76px]'
+                  : '@min-[340px]:h-[68px]';
           return (
             <div key={modelId} role="row" className={cn(row, rowHeight)}>
               <span
@@ -121,7 +138,9 @@ export function EffortGridCard({
       </div>
       {models.length > 0 ? (
         <p className="mt-3 text-small text-muted">
-          Darker blue means more solved.{canAdd ? ` ${EVAL_CHART_NOTES.add}` : ''}
+          Darker blue means more solved.
+          {totalCapped > 0 ? ` ${BUDGET_CAPPED_STATE.label}: ${budgetCappedLabel(totalCapped)}, kept apart from not solved.` : ''}
+          {canAdd ? ` ${EVAL_CHART_NOTES.add}` : ''}
         </p>
       ) : null}
     </Card>
@@ -182,7 +201,27 @@ function Cell({
       </button>
     );
   }
+  const capped = budgetCappedOf(result);
   if (result.attempts === 0) {
+    if (capped > 0) {
+      return (
+        <button
+          type="button"
+          data-testid={`eval-cell-${key}`}
+          data-capped={capped}
+          title={BUDGET_CAPPED_STATE.note}
+          aria-label={`${name}: ${BUDGET_CAPPED_STATE.label}, ${budgetCappedLabel(capped)}. Kept apart from not solved. See its attempts`}
+          onClick={() => onOpen(setting)}
+          className={cn(
+            CELL,
+            'border border-warn/25 bg-warn-soft px-1.5 py-1 text-center text-warn transition-[filter] duration-150 hover:brightness-95',
+          )}
+        >
+          <span className="max-w-full truncate text-caption font-semibold">{BUDGET_CAPPED_STATE.label}</span>
+          <span className="max-w-full truncate font-mono-tabular text-caption font-medium">{budgetCappedLabel(capped)}</span>
+        </button>
+      );
+    }
     return (
       <span className={cn(CELL, 'bg-well text-caption text-muted')}>
         <span aria-hidden="true">—</span>
@@ -191,20 +230,28 @@ function Cell({
     );
   }
   const out = result.ruledOutBy.length > 0;
-  const best = !isTooLowToPick(view.best) && view.best === result;
+  const best = isSolePick(view, result);
   const tone = out ? 'bg-well text-muted' : heat(result.solveRate);
-  const why = out ? `Ruled out: ${result.ruledOutBy.map((id) => EVAL_CHECK_LABELS[id].toLowerCase()).join(', ')}` : undefined;
+  const why = [
+    out ? `Ruled out: ${result.ruledOutBy.map((id) => EVAL_CHECK_LABELS[id].toLowerCase()).join(', ')}` : '',
+    capped > 0 ? `${budgetCappedLabel(capped)}. ${BUDGET_CAPPED_STATE.note}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ') || undefined;
+  const pickNote = best ? (view.answer.qualityTied && view.answer.pickedForCost ? ', lower cost' : ', recommended') : '';
   return (
     <button
       type="button"
       data-testid={`eval-cell-${key}`}
       data-best={best || undefined}
+      data-capped={capped > 0 ? capped : undefined}
       title={why}
-      aria-label={`${name}: ${percent(result.solveRate)} solved, ${usd(result.costPerSolvedUsd)} per solved task${best ? ', recommended' : ''}${why ? `. ${why}` : ''}. See its attempts`}
+      aria-label={`${name}: ${percent(result.solveRate)} solved, ${usd(result.costPerSolvedUsd)} per solved task${capped > 0 ? `, ${budgetCappedLabel(capped)}` : ''}${pickNote}${out ? `. Ruled out` : ''}. See its attempts`}
       onClick={() => onOpen(setting)}
       className={cn(
         CELL,
         tone,
+        capped > 0 && 'px-1 py-1',
         'transition-[filter] duration-150 hover:brightness-95 dark:hover:brightness-110',
         best && 'shadow-[0_0_0_2px_var(--card),0_0_0_4px_var(--plot)]',
       )}
@@ -213,6 +260,14 @@ function Cell({
       <span className={cn('text-caption font-medium', out ? 'text-muted' : 'font-mono-tabular')}>
         {out ? 'Ruled out' : usd(result.costPerSolvedUsd)}
       </span>
+      {capped > 0 ? (
+        <span
+          data-testid={`eval-cell-capped-${key}`}
+          className="mt-0.5 max-w-full truncate rounded-full bg-warn-soft px-1.5 text-caption font-semibold text-warn"
+        >
+          {budgetCappedLabel(capped)}
+        </span>
+      ) : null}
     </button>
   );
 }

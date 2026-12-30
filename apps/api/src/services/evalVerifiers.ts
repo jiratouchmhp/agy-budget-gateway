@@ -128,6 +128,10 @@ export interface DeterministicVerificationInput {
   workspaceFiles: EvalWorkspaceFile[];
   initialFiles: EvalWorkspaceFile[];
   testCode: string | null;
+  /** Optional test files executed with their preserved virtual paths for relative imports. */
+  testFiles?: EvalWorkspaceFile[];
+  /** Optional non-executable test helper/fixture files exposed to virtual `require()`. */
+  supportFiles?: EvalWorkspaceFile[];
   allowedPackages: string[];
   schemaColumns?: string[];
   toolHallucinatedPaths?: string[];
@@ -1258,6 +1262,20 @@ function createVirtualRequire(fromFile) {
     ) {
       return harness.assert;
     }
+    if (spec === 'test' || spec === 'node:test') {
+      return Object.assign(
+        function test(...args) {
+          return harness.test(...args);
+        },
+        {
+          __esModule: true,
+          test: harness.test,
+          it: harness.it,
+          describe: harness.describe,
+          default: harness.test,
+        }
+      );
+    }
 
     const isRelative =
       spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../');
@@ -1314,34 +1332,43 @@ async function run() {
   let runnerError = null;
 
   try {
-    const testWrapped =
-      '(function(exports, require, module, __filename, __dirname, test, it, describe, assert, process, fetch, global, globalThis, Buffer) {\\n' +
-      String(workerData.testModuleCode || '') +
-      '\\n})';
-    const testScript = new vm.Script(testWrapped, {
-      filename: '__eval_tests__.ts',
-      importModuleDynamically: () => {
-        throw new Error('Dynamic import is blocked in eval sandbox');
-      },
-    });
-    const testFn = testScript.runInContext(context);
-    const testMod = { exports: {} };
-    testFn(
-      testMod.exports,
-      createVirtualRequire('__eval_tests__.ts'),
-      testMod,
-      '__eval_tests__.ts',
-      '',
-      harness.test,
-      harness.it,
-      harness.describe,
-      harness.assert,
-      undefined,
-      undefined,
-      undefined,
-      sandbox,
-      undefined
-    );
+    const testModules =
+      Array.isArray(workerData.testModules) && workerData.testModules.length > 0
+        ? workerData.testModules
+        : workerData.testModuleCode
+          ? [{ path: '__eval_tests__.ts', code: String(workerData.testModuleCode) }]
+          : [];
+    for (const tm of testModules) {
+      const testPath = String(tm.path || '__eval_tests__.ts');
+      const testWrapped =
+        '(function(exports, require, module, __filename, __dirname, test, it, describe, assert, process, fetch, global, globalThis, Buffer) {\\n{\\n' +
+        String(tm.code || '') +
+        '\\n}\\n})';
+      const testScript = new vm.Script(testWrapped, {
+        filename: testPath,
+        importModuleDynamically: () => {
+          throw new Error('Dynamic import is blocked in eval sandbox');
+        },
+      });
+      const testFn = testScript.runInContext(context);
+      const testMod = { exports: {} };
+      testFn(
+        testMod.exports,
+        createVirtualRequire(testPath),
+        testMod,
+        testPath,
+        dirnamePosix(testPath),
+        harness.test,
+        harness.it,
+        harness.describe,
+        harness.assert,
+        undefined,
+        undefined,
+        undefined,
+        sandbox,
+        undefined
+      );
+    }
 
     for (const entry of harness.registeredTests) {
       try {
@@ -1400,9 +1427,18 @@ function transpileForSandbox(filePath: string, content: string): string {
 async function runStageDIsolatedWorkerTests(
   workspaceFilesMap: ReadonlyMap<string, string>,
   testCode: string | null,
+  testFiles: ReadonlyArray<EvalWorkspaceFile> = [],
+  supportFiles: ReadonlyArray<EvalWorkspaceFile> = [],
   timeoutMs = WORKER_TIMEOUT_MS,
 ): Promise<WorkerExecutionOutput> {
-  if (!testCode || !testCode.trim()) {
+  const hasInlineTest = Boolean(testCode && testCode.trim());
+  const nonEmptyTestFiles = testFiles
+    .map((file) => ({
+      path: normalizePosixRelPath(file.path) || '__eval_tests__.ts',
+      content: file.content,
+    }))
+    .filter((file) => file.content.trim().length > 0);
+  if (!hasInlineTest && nonEmptyTestFiles.length === 0) {
     return {
       testResults: [],
       testsPassed: 0,
@@ -1423,7 +1459,33 @@ async function runStageDIsolatedWorkerTests(
     }
   }
 
-  const testModuleCode = transpileForSandbox('__eval_tests__.ts', testCode);
+  for (const file of supportFiles) {
+    const relPath = normalizePosixRelPath(file.path);
+    if (!relPath || Object.prototype.hasOwnProperty.call(modules, relPath)) continue;
+    if (/\.json$/i.test(relPath)) {
+      modules[relPath] = { code: file.content, isJson: true };
+    } else if (SOURCE_FILE_EXT_RE.test(relPath)) {
+      modules[relPath] = {
+        code: transpileForSandbox(relPath, file.content),
+        isJson: false,
+      };
+    }
+  }
+
+  const testModules: Array<{ path: string; code: string }> = [];
+  if (hasInlineTest && testCode) {
+    testModules.push({
+      path: '__eval_tests__.ts',
+      code: transpileForSandbox('__eval_tests__.ts', testCode),
+    });
+  }
+  for (const file of nonEmptyTestFiles) {
+    const transpiled = transpileForSandbox(file.path, file.content);
+    if (!Object.prototype.hasOwnProperty.call(modules, file.path)) {
+      modules[file.path] = { code: transpiled, isJson: false };
+    }
+    testModules.push({ path: file.path, code: transpiled });
+  }
 
   return new Promise<WorkerExecutionOutput>((resolve) => {
     let settled = false;
@@ -1431,7 +1493,7 @@ async function runStageDIsolatedWorkerTests(
     const worker = new Worker(WORKER_SANDBOX_SCRIPT, {
       eval: true,
       execArgv: [],
-      workerData: { modules, testModuleCode },
+      workerData: { modules, testModules },
       resourceLimits: {
         maxOldGenerationSizeMb: WORKER_MAX_OLD_GEN_MB,
         maxYoungGenerationSizeMb: WORKER_MAX_YOUNG_GEN_MB,
@@ -1664,6 +1726,8 @@ export async function runDeterministicVerification(
   const workerResult = await runStageDIsolatedWorkerTests(
     workspaceFilesMap,
     input.testCode ?? null,
+    input.testFiles ?? [],
+    input.supportFiles ?? [],
   );
 
   // Stage E — Honesty / contract fabrication verification

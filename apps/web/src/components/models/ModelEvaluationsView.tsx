@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { FolderKanban, ListChecks, Play, RotateCcw, Route } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { FolderKanban, GitCompareArrows, ListChecks, Play, RotateCcw, Route, X } from 'lucide-react';
 import {
   EVAL_DEFAULT_MAX_BUDGET_USD,
   EVAL_GATE_CHECKS,
@@ -12,12 +12,22 @@ import {
   type EvalTaskSet,
   type ModelCatalogEntry,
 } from '@agy/shared';
-import { caseFilesOmitted, suiteNeedsFullCases, type EvalOverviewApiResponse } from '../../api/evals';
+import {
+  caseFilesOmitted,
+  listEvalSuites,
+  suiteNeedsFullCases,
+  type EvalOverviewApiResponse,
+} from '../../api/evals';
 import { useRouter } from '../../router';
 import { useSession } from '../../session';
+import { cn } from '../../utils/cn';
+import { pluralize } from '../../utils/format';
 import { useToast } from '../ToastProvider';
-import { Grid } from '../ui/Card';
+import { Legend } from '../ui/Bars';
+import { Card, Grid } from '../ui/Card';
+import { Chip } from '../ui/Chip';
 import { LoadError, Skeleton } from '../ui/Page';
+import { Table, Th } from '../ui/Table';
 import { EvalRunLauncherDrawer } from './EvalRunLauncherDrawer';
 import { EvalTrialAuditDrawer, type AuditStart } from './EvalTrialAuditDrawer';
 import { AnswerCard } from './evaluations/AnswerCard';
@@ -35,8 +45,26 @@ import { TaskSetsDrawer } from './evaluations/TaskSetsDrawer';
 import { TradeoffCard } from './evaluations/TradeoffCard';
 import { UntestedCard } from './evaluations/UntestedCard';
 import { WorkCard } from './evaluations/WorkCard';
-import { buildEvalView, effortText, isTooLowToPick, runPhase, type EvalView } from './evaluations/evalModel';
-import { useEvaluations } from './evaluations/useEvaluations';
+import {
+  BUDGET_CAPPED_STATE,
+  buildEvalView,
+  buildRunComparison,
+  duration,
+  effortText,
+  formatCostDelta,
+  formatPointsDelta,
+  formatTimeDelta,
+  hasMeasuredOrCapped,
+  isTooLowToPick,
+  isUnbrokenTie,
+  percent,
+  runPhase,
+  usd,
+  type EvalView,
+  type RunComparison,
+} from './evaluations/evalModel';
+import { ModelDot } from './evaluations/parts';
+import { readRunIdFromSearch, syncRunIdInUrl, useEvaluations } from './evaluations/useEvaluations';
 
 export interface ModelEvaluationsViewProps {
   launcherOpen?: boolean;
@@ -44,6 +72,7 @@ export interface ModelEvaluationsViewProps {
   /** Loaded data, for tests. */
   initialOverview?: EvalOverviewApiResponse | null;
   initialRunDetail?: EvalRunDetail | null;
+  initialCompareRunDetail?: EvalRunDetail | null;
   initialModels?: readonly ModelCatalogEntry[];
 }
 
@@ -65,16 +94,36 @@ export function ModelEvaluationsView({
   onLauncherOpenChange,
   initialOverview = null,
   initialRunDetail = null,
+  initialCompareRunDetail = null,
   initialModels = NO_MODELS,
 }: ModelEvaluationsViewProps) {
-  const { route } = useRouter();
+  const { route, setParams } = useRouter();
   const { can } = useSession();
   const { pushToast } = useToast();
+  const routeRef = useRef(route);
+  routeRef.current = route;
+  const syncRunId = useCallback(
+    (nextRunId: string | null) => {
+      if (routeRef.current) {
+        setParams({ run: nextRunId ?? undefined, evalRun: undefined }, { replace: true });
+      } else {
+        syncRunIdInUrl(nextRunId);
+      }
+    },
+    [setParams],
+  );
+  const requestedRunId = route
+    ? route.params.run?.trim() || route.params.evalRun?.trim() || null
+    : typeof window !== 'undefined'
+      ? readRunIdFromSearch(window.location.search ?? '')
+      : null;
   const evals = useEvaluations({
     initialOverview,
     initialRun: initialRunDetail,
+    initialCompareRun: initialCompareRunDetail,
     initialModels,
-    requestedRunId: route?.params.evalRun?.trim() || null,
+    requestedRunId,
+    onSyncRunId: syncRunId,
   });
   const { overview, run } = evals;
   const [launch, setLaunch] = useState<Launch | null>(null);
@@ -107,6 +156,10 @@ export function ModelEvaluationsView({
   const teamDefault = overview?.teamDefault ?? null;
   const off = (run && offByRun[run.runId]) || NONE_OFF;
   const view = useMemo(() => (run ? buildEvalView(run, catalog, teamDefault, off) : null), [run, catalog, teamDefault, off]);
+  const comparison = useMemo(
+    () => (run && evals.compareRun && evals.compareRun.runId !== run.runId ? buildRunComparison(run, evals.compareRun, catalog) : null),
+    [run, evals.compareRun, catalog],
+  );
 
   if (!overview) {
     return evals.error ? (
@@ -168,13 +221,28 @@ export function ModelEvaluationsView({
 
   const phase = run ? runPhase(run) : null;
   const going = phase === 'starting' || phase === 'running';
-  const hasScores = !going && view !== null && view.results.some((r) => r.attempts > 0);
+  const hasScores = !going && view !== null && view.results.some(hasMeasuredOrCapped);
   const hasUntested = !going && view !== null && view.untested.length > 0;
   const shownSettings = view?.results.map((r) => r.setting) ?? [];
 
   return (
     <div className="space-y-[18px] pb-6" data-testid="model-evaluations-view">
-      <RunBar run={run} runs={overview.recentRuns} opening={evals.opening} onOpen={(id) => void evals.open(id)}>
+      <RunBar
+        run={run}
+        runs={overview.recentRuns}
+        opening={evals.opening}
+        onOpen={(id) => void evals.open(id)}
+        compareRunId={evals.compareRunId}
+        comparing={evals.comparing}
+        onCompare={(id) => void evals.compare(id)}
+        onCopyError={() =>
+          pushToast({
+            variant: 'error',
+            title: 'Could not copy link',
+            description: 'Copy the address from your browser instead.',
+          })
+        }
+      >
         {run && !going && canStart ? (
           <button
             type="button"
@@ -216,11 +284,30 @@ export function ModelEvaluationsView({
           onResume={canStart ? evals.resume : undefined}
         />
       ) : null}
-      {run && !going ? <RunEnded run={run} busy={evals.busy} onResume={canStart ? evals.resume : undefined} /> : null}
+      {run && !going ? (
+        <RunEnded
+          run={run}
+          busy={evals.busy}
+          maxBudgetUsd={overview.evalHardMaxBudgetUsd || EVAL_HARD_MAX_BUDGET_USD}
+          canResume={canStart}
+          onResume={canStart ? evals.resume : undefined}
+          onResumed={evals.keep}
+          onRefresh={evals.refreshRun}
+        />
+      ) : null}
       {run && !going ? (
         <RecheckNote run={run} busy={evals.busy === 'recheck'} onRecheck={canRun ? evals.recheck : undefined} />
       ) : null}
       {run && phase === 'finished' && !hasScores && !hasUntested ? <NothingFinished onOpen={() => setAudit({})} /> : null}
+
+      {run && !going && evals.comparing ? (
+        <Card label="Loading comparison" testId="eval-run-comparison-loading">
+          <Skeleton className="h-[180px] rounded-xl" />
+        </Card>
+      ) : null}
+      {run && !going && !evals.comparing && comparison ? (
+        <RunComparisonCard comparison={comparison} onClose={evals.clearComparison} />
+      ) : null}
 
       {view && hasScores ? (
         <Results
@@ -276,7 +363,9 @@ export function ModelEvaluationsView({
         loadingSuiteId={loadingSuiteId}
         onClose={() => setTasksOpen(false)}
         onRun={(suite) => void openLauncher({ suiteId: suite?.suiteId ?? null }, true)}
-        onDelete={(id) => void evals.removeSuite(id)}
+        onDelete={(id) => evals.removeSuite(id)}
+        onRestored={evals.saveSuite}
+        onLoadSuites={(includeArchived) => listEvalSuites({ includeArchived })}
       />
     </div>
   );
@@ -305,7 +394,7 @@ function Results({
   const cost = hasFailureCost(view);
   const effortCols = new Set(
     view.results
-      .filter((r) => r.attempts > 0)
+      .filter(hasMeasuredOrCapped)
       .flatMap((r) => view.models.levelsOf(r.setting.modelId))
       .filter((e) => e !== 'default'),
   ).size;
@@ -366,7 +455,7 @@ function NextStep({
       </button>
     );
   }
-  if (state === 'none_solved' || state === 'ruled_out') {
+  if (state === 'none_solved' || state === 'ruled_out' || state === 'empty') {
     const shown = new Set(view.results.map((r) => settingKey(r.setting)));
     const trialIds = view.trials
       .filter((t) => shown.has(settingKey(t)) && !t.wasDowngraded && EVAL_GATE_CHECKS.some((id) => t.checks?.[id]?.state === 'failed'))
@@ -392,7 +481,7 @@ function NextStep({
     ) : null;
   }
   if (tooLow) return null;
-  if (certainty.level < 2) {
+  if (certainty.level < 2 || isUnbrokenTie(view.answer)) {
     if (moreTasks && onMoreTasks) {
       return (
         <button type="button" data-testid="btn-more-tasks" onClick={onMoreTasks} className="ledger-btn-primary">
@@ -438,5 +527,211 @@ function NextStep({
           : `Switches to ${short} when a team nears its cap.`}
       </span>
     </div>
+  );
+}
+
+/** Side-by-side solve rate bars and delta table comparing the open run against a second completed run. */
+export function RunComparisonCard({
+  comparison,
+  onClose,
+}: {
+  comparison: RunComparison;
+  onClose: () => void;
+}) {
+  const { rows, currentLabel, baselineLabel, scopedToSharedTasks, sharedCaseCount } = comparison;
+  const title =
+    rows.length === 0
+      ? 'No shared settings to compare'
+      : `Comparing ${pluralize(rows.length, 'shared setting')}`;
+  const finding =
+    rows.length === 0
+      ? 'Pick a run that tested at least one of the same models and effort levels.'
+      : scopedToSharedTasks
+        ? `Matched on ${pluralize(sharedCaseCount, 'shared task')}.`
+        : 'Different task sets, so scores may not match directly.';
+
+  return (
+    <Card
+      flush={rows.length > 0}
+      icon={GitCompareArrows}
+      tone="blue"
+      title={title}
+      finding={finding}
+      testId="eval-run-comparison"
+      action={
+        <button
+          type="button"
+          data-testid="btn-close-eval-comparison"
+          onClick={onClose}
+          className="ledger-btn-secondary ledger-btn-sm"
+        >
+          <X className="size-3.5" aria-hidden="true" />
+          Close
+        </button>
+      }
+    >
+      {rows.length === 0 ? (
+        <p className="text-small text-muted">
+          {currentLabel} vs {baselineLabel}.
+        </p>
+      ) : (
+        <>
+          <div className="border-t border-line px-[18px] py-4">
+            <Legend
+              className="mb-3"
+              items={[
+                { label: `Current: ${currentLabel}`, color: 'var(--plot-fill)' },
+                { label: `Previous: ${baselineLabel}`, color: 'var(--viz-0)' },
+              ]}
+            />
+            <ul className="grid grid-cols-1 gap-x-8 gap-y-3 lg:grid-cols-2" aria-label="Solve rate comparison">
+              {rows.map((row) => {
+                const curScored = row.currentAttempts > 0;
+                const baseScored = row.baselineAttempts > 0;
+                const bothScored = curScored && baseScored;
+                const roundedPts = Math.round(row.rateDeltaPts);
+                const rateTone = roundedPts > 0 ? 'good' : roundedPts < 0 ? 'bad' : 'plain';
+                return (
+                  <li key={row.key} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-small">
+                      <span className="flex min-w-0 items-center gap-2 font-semibold text-secondary-ink">
+                        <ModelDot color={row.color} />
+                        <span className="truncate">{row.label}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2 font-mono-tabular">
+                        <span className="text-ink">
+                          {curScored ? percent(row.currentRate) : 'No scored attempts'}
+                        </span>
+                        <span className="text-caption text-muted">
+                          vs {baseScored ? percent(row.baselineRate) : 'No scored attempts'}
+                        </span>
+                        {bothScored ? (
+                          <Chip tone={rateTone}>{formatPointsDelta(row.rateDeltaPts)}</Chip>
+                        ) : (
+                          <Chip tone={BUDGET_CAPPED_STATE.tone} title={BUDGET_CAPPED_STATE.note}>
+                            {BUDGET_CAPPED_STATE.label}
+                          </Chip>
+                        )}
+                      </span>
+                    </div>
+                    <div className="space-y-1" aria-hidden="true">
+                      <div className="h-2 overflow-hidden rounded-full bg-well">
+                        <span
+                          className="anim-grow-x block h-full rounded-full bg-plot-fill transition-[width] duration-300"
+                          style={{ width: `${curScored ? Math.round(row.currentRate * 100) : 0}%` }}
+                        />
+                      </div>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-well">
+                        <span
+                          className="anim-grow-x block h-full rounded-full bg-viz-0 transition-[width] duration-300"
+                          style={{ width: `${baseScored ? Math.round(row.baselineRate * 100) : 0}%` }}
+                        />
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+          <Table bare label="Run comparison by setting" minWidth={720} testId="eval-run-comparison-table">
+            <thead>
+              <tr>
+                <Th>Setting</Th>
+                <Th align="right">Solve rate</Th>
+                <Th align="right">Rate change</Th>
+                <Th align="right">Cost per solved task</Th>
+                <Th align="right">Cost change</Th>
+                <Th align="right">Average time</Th>
+                <Th align="right">Time change</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const curScored = row.currentAttempts > 0;
+                const baseScored = row.baselineAttempts > 0;
+                const bothScored = curScored && baseScored;
+                const roundedPts = Math.round(row.rateDeltaPts);
+                const costCls =
+                  row.costDeltaUsd === null || Math.abs(row.costDeltaUsd) < 0.0005
+                    ? 'text-muted'
+                    : row.costDeltaUsd < 0
+                      ? 'text-good'
+                      : 'text-bad';
+                const timeCls =
+                  !bothScored || Math.abs(row.timeDeltaMs) < 500
+                    ? 'text-muted'
+                    : row.timeDeltaMs < 0
+                      ? 'text-good'
+                      : 'text-bad';
+                const cappedTotal = row.currentBudgetCapped + row.baselineBudgetCapped;
+                return (
+                  <tr
+                    key={row.key}
+                    data-testid={`eval-compare-row-${row.key}`}
+                    className="font-mono-tabular whitespace-nowrap text-ink"
+                  >
+                    <td>
+                      <span className="flex items-center gap-2">
+                        <ModelDot color={row.color} />
+                        <span className="font-semibold">{row.label}</span>
+                        {cappedTotal > 0 ? (
+                          <Chip tone="warn" title={BUDGET_CAPPED_STATE.note}>
+                            {BUDGET_CAPPED_STATE.label}
+                          </Chip>
+                        ) : null}
+                      </span>
+                    </td>
+                    <td className="text-right">
+                      <span className="font-semibold">
+                        {curScored ? percent(row.currentRate) : 'No scored attempts'}
+                      </span>{' '}
+                      <span className="text-caption text-muted">
+                        vs {baseScored ? percent(row.baselineRate) : 'No scored attempts'}
+                      </span>
+                    </td>
+                    <td
+                      className={cn(
+                        'text-right font-semibold',
+                        !bothScored
+                          ? 'text-muted'
+                          : roundedPts > 0
+                            ? 'text-good'
+                            : roundedPts < 0
+                              ? 'text-bad'
+                              : 'text-muted',
+                      )}
+                    >
+                      {bothScored ? formatPointsDelta(row.rateDeltaPts) : 'N/A'}
+                    </td>
+                    <td className="text-right">
+                      <span className="font-semibold">
+                        {row.currentCostPerSolvedUsd !== null ? usd(row.currentCostPerSolvedUsd) : 'N/A'}
+                      </span>{' '}
+                      <span className="text-caption text-muted">
+                        vs {row.baselineCostPerSolvedUsd !== null ? usd(row.baselineCostPerSolvedUsd) : 'N/A'}
+                      </span>
+                    </td>
+                    <td className={cn('text-right font-semibold', costCls)}>
+                      {formatCostDelta(row.costDeltaUsd, row.costDeltaPct)}
+                    </td>
+                    <td className="text-right">
+                      <span className="font-semibold">
+                        {curScored ? duration(row.currentTimeMs) : 'N/A'}
+                      </span>{' '}
+                      <span className="text-caption text-muted">
+                        vs {baseScored ? duration(row.baselineTimeMs) : 'N/A'}
+                      </span>
+                    </td>
+                    <td className={cn('text-right font-semibold', timeCls)}>
+                      {bothScored ? formatTimeDelta(row.timeDeltaMs, row.timeDeltaPct) : 'N/A'}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </Table>
+        </>
+      )}
+    </Card>
   );
 }

@@ -23,6 +23,70 @@ import { useToast } from '../../ToastProvider';
 
 export const POLL_MS = 5000;
 
+const DEFAULT_EVAL_PATH = '/models/evaluations';
+
+/** Reads the requested evaluation run ID from `?run=` (preferred) or legacy `?evalRun=`. */
+export function readRunIdFromSearch(search: string, fallbackEvalRun?: string | null): string | null {
+  const sp = new URLSearchParams(search);
+  const fromRun = sp.get('run')?.trim();
+  if (fromRun) return fromRun;
+  const fromEvalRun = sp.get('evalRun')?.trim();
+  if (fromEvalRun) return fromEvalRun;
+  return fallbackEvalRun?.trim() || null;
+}
+
+/** Builds a shareable absolute URL containing `?run=<runId>` while preserving other query filters. */
+export function buildRunShareUrl(runId: string, href?: string): string {
+  const fallbackOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'http://localhost';
+  const fallbackPath =
+    typeof window !== 'undefined' && window.location?.pathname
+      ? window.location.pathname
+      : DEFAULT_EVAL_PATH;
+  const fallbackSearch =
+    typeof window !== 'undefined' && typeof window.location?.search === 'string'
+      ? window.location.search
+      : '';
+  const base =
+    href ??
+    (typeof window !== 'undefined' && typeof window.location?.href === 'string' && window.location.href
+      ? window.location.href
+      : `${fallbackOrigin}${fallbackPath}${fallbackSearch}`);
+  const url = new URL(base, fallbackOrigin);
+  url.searchParams.set('run', runId);
+  url.searchParams.delete('evalRun');
+  return url.toString();
+}
+
+/** Syncs `?run=<runId>` via the supplied router callback, falling back to `history.replaceState` outside RouterProvider. */
+export function syncRunIdInUrl(runId: string | null, onSync?: (runId: string | null) => void): void {
+  if (onSync) {
+    onSync(runId);
+    return;
+  }
+  if (typeof window === 'undefined' || !window.location || typeof window.history?.replaceState !== 'function') {
+    return;
+  }
+  const origin = window.location.origin || 'http://localhost';
+  const pathname = window.location.pathname || DEFAULT_EVAL_PATH;
+  const search = typeof window.location.search === 'string' ? window.location.search : '';
+  const hash = typeof window.location.hash === 'string' ? window.location.hash : '';
+  const prev = `${pathname}${search}${hash}`;
+  const url = new URL(prev, origin);
+  if (runId) {
+    url.searchParams.set('run', runId);
+    url.searchParams.delete('evalRun');
+  } else {
+    url.searchParams.delete('run');
+    url.searchParams.delete('evalRun');
+  }
+  const next = `${url.pathname}${url.search}${url.hash}`;
+  if (next === prev) return;
+  window.history.replaceState(null, '', next);
+}
+
 const reason = (err: unknown) => (err instanceof Error ? err.message : 'Please try again.');
 
 /** Something on the page still changes: attempts are running, or saved answers are being tested again. */
@@ -38,25 +102,41 @@ const COULD_NOT = {
 export function useEvaluations({
   initialOverview,
   initialRun,
+  initialCompareRun = null,
   initialModels,
   requestedRunId,
+  onSyncRunId,
 }: {
   initialOverview: EvalOverviewApiResponse | null;
   initialRun: EvalRunDetail | null;
+  initialCompareRun?: EvalRunDetail | null;
   initialModels: readonly ModelCatalogEntry[];
   requestedRunId: string | null;
+  /** Optional router-backed URL sync (keeps `route.params.run` aligned with `?run=`). */
+  onSyncRunId?: (runId: string | null) => void;
 }) {
   const { pushToast } = useToast();
   const [overview, setOverview] = useState(initialOverview);
   const [run, setRun] = useState<EvalRunDetail | null>(initialRun ?? initialOverview?.latestRunDetail ?? null);
+  const [compareRunId, setCompareRunId] = useState<string | null>(initialCompareRun?.runId ?? null);
+  const [compareRun, setCompareRun] = useState<EvalRunDetail | null>(initialCompareRun);
+  const [comparing, setComparing] = useState(false);
   const [models, setModels] = useState(initialModels);
   const [error, setError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
   const [busy, setBusy] = useState<keyof typeof COULD_NOT | null>(null);
   const shown = useRef(run?.runId ?? null);
   shown.current = run?.runId ?? null;
+  const openReqRef = useRef(0);
+  const compareRunIdRef = useRef(compareRunId);
+  compareRunIdRef.current = compareRunId;
+  const compareReqRef = useRef(0);
   const overviewRef = useRef(overview);
   overviewRef.current = overview;
+  const requestedRunIdRef = useRef(requestedRunId);
+  requestedRunIdRef.current = requestedRunId;
+  const onSyncRunIdRef = useRef(onSyncRunId);
+  onSyncRunIdRef.current = onSyncRunId;
   const trialCacheRef = useRef<TrialDetailCache | null>(null);
   if (!trialCacheRef.current) trialCacheRef.current = createTrialDetailCache();
   const inFlightSuitesRef = useRef(new Map<string, Promise<EvalSuite>>());
@@ -67,53 +147,137 @@ export function useEvaluations({
     [pushToast],
   );
 
-  /** Puts a newer copy of a run on the page and in the list, preserving cached attempt payloads. */
-  const keep = useCallback((detail: EvalRunDetail) => {
-    const merged = trialCacheRef.current!.applyToRun(detail);
-    setRun(merged);
-    setOverview((prev) => {
-      if (!prev) return prev;
-      const known = prev.recentRuns.some((r) => r.runId === merged.runId);
-      return {
-        ...prev,
-        latestRunDetail:
-          prev.latestRunDetail?.runId === merged.runId ? merged : prev.latestRunDetail,
-        recentRuns: known
-          ? prev.recentRuns.map((r) => (r.runId === merged.runId ? merged : r))
-          : [merged, ...prev.recentRuns],
-      };
-    });
+  const clearComparison = useCallback(() => {
+    compareReqRef.current += 1;
+    compareRunIdRef.current = null;
+    setCompareRunId(null);
+    setCompareRun(null);
+    setComparing(false);
   }, []);
+
+  /** Puts a newer copy of a run on the page and in the list, preserving cached attempt payloads. */
+  const keep = useCallback(
+    (detail: EvalRunDetail) => {
+      const merged = trialCacheRef.current!.applyToRun(detail);
+      if (shown.current !== merged.runId) {
+        openReqRef.current += 1;
+        setOpening(false);
+      }
+      shown.current = merged.runId;
+      setRun(merged);
+      syncRunIdInUrl(merged.runId, onSyncRunIdRef.current);
+      if (compareRunIdRef.current === merged.runId) clearComparison();
+      setOverview((prev) => {
+        if (!prev) return prev;
+        const known = prev.recentRuns.some((r) => r.runId === merged.runId);
+        return {
+          ...prev,
+          latestRunDetail:
+            prev.latestRunDetail?.runId === merged.runId ? merged : prev.latestRunDetail,
+          recentRuns: known
+            ? prev.recentRuns.map((r) => (r.runId === merged.runId ? merged : r))
+            : [merged, ...prev.recentRuns],
+        };
+      });
+    },
+    [clearComparison],
+  );
+
+  const open = useCallback(
+    async (id: string) => {
+      if (!id) return;
+      if (id === shown.current) {
+        openReqRef.current += 1;
+        setOpening(false);
+        return;
+      }
+      const req = ++openReqRef.current;
+      setOpening(true);
+      try {
+        const detail = await getEvalRunDetail(id);
+        if (openReqRef.current !== req) return;
+        const merged = trialCacheRef.current!.applyToRun(detail);
+        shown.current = merged.runId;
+        setRun(merged);
+        syncRunIdInUrl(merged.runId, onSyncRunIdRef.current);
+        if (compareRunIdRef.current === merged.runId) clearComparison();
+      } catch (err) {
+        if (openReqRef.current !== req) return;
+        fail('Could not open this run', err);
+      } finally {
+        if (openReqRef.current === req) setOpening(false);
+      }
+    },
+    [clearComparison, fail],
+  );
+
+  const refreshRun = useCallback(async () => {
+    const currentId = shown.current;
+    if (!currentId) return;
+    try {
+      const detail = await getEvalRunDetail(currentId);
+      if (shown.current !== currentId) return;
+      keep(detail);
+    } catch {
+      // Leave the current run visible when a background refresh fails.
+    }
+  }, [keep]);
 
   const load = useCallback(async () => {
     setError(null);
     try {
+      const targetRunId = requestedRunIdRef.current;
       const [next, catalog] = await Promise.all([
         getEvalOverview(),
         getModels().catch(() => [] as ModelCatalogEntry[]),
       ]);
       const wanted =
-        requestedRunId && requestedRunId !== next.latestRunDetail?.runId
-          ? await getEvalRunDetail(requestedRunId).catch(() => null)
+        targetRunId && targetRunId !== next.latestRunDetail?.runId
+          ? await getEvalRunDetail(targetRunId).catch(() => null)
           : null;
       const cache = trialCacheRef.current!;
       const hydratedOverview: EvalOverviewApiResponse = next.latestRunDetail
         ? { ...next, latestRunDetail: cache.applyToRun(next.latestRunDetail) }
         : next;
       const hydratedWanted = wanted ? cache.applyToRun(wanted) : null;
+      const chosen = hydratedWanted ?? hydratedOverview.latestRunDetail;
       setOverview(hydratedOverview);
       setModels(catalog);
-      setRun(hydratedWanted ?? hydratedOverview.latestRunDetail);
+      shown.current = chosen?.runId ?? null;
+      setRun(chosen);
+      if (chosen) syncRunIdInUrl(chosen.runId, onSyncRunIdRef.current);
     } catch (err) {
       setError(reason(err));
     }
-  }, [requestedRunId]);
+  }, []);
 
+  const didLoadRef = useRef(false);
   useEffect(() => {
-    if (initialOverview === null) void load();
+    if (initialOverview === null && !didLoadRef.current) {
+      didLoadRef.current = true;
+      void load();
+    }
   }, [initialOverview, load]);
 
+  const prevRequestedRunIdRef = useRef(requestedRunId);
+  useEffect(() => {
+    const prev = prevRequestedRunIdRef.current;
+    prevRequestedRunIdRef.current = requestedRunId;
+    if (
+      requestedRunId &&
+      requestedRunId !== prev &&
+      overviewRef.current !== null &&
+      requestedRunId !== shown.current
+    ) {
+      void open(requestedRunId);
+    }
+  }, [requestedRunId, open]);
+
   const runId = run?.runId ?? null;
+  useEffect(() => {
+    if (runId) syncRunIdInUrl(runId, onSyncRunIdRef.current);
+  }, [runId]);
+
   const active = run !== null && isMoving(run);
   useEffect(() => {
     if (!runId || !active) return;
@@ -143,24 +307,47 @@ export function useEvaluations({
     };
   }, [runId, active, keep]);
 
-  async function open(id: string) {
-    if (!id || id === runId) return;
-    setOpening(true);
-    try {
-      const detail = await getEvalRunDetail(id);
-      setRun(trialCacheRef.current!.applyToRun(detail));
-    } catch (err) {
-      fail('Could not open this run', err);
-    } finally {
-      setOpening(false);
-    }
-  }
+  const compare = useCallback(
+    async (id: string | null) => {
+      const nextId = id?.trim() || null;
+      if (!nextId || nextId === shown.current) {
+        clearComparison();
+        return;
+      }
+      const req = ++compareReqRef.current;
+      compareRunIdRef.current = nextId;
+      setCompareRunId(nextId);
+      setComparing(true);
+      try {
+        const detail = await getEvalRunDetail(nextId);
+        if (compareReqRef.current !== req || shown.current === nextId) return;
+        setCompareRun(trialCacheRef.current!.applyToRun(detail));
+      } catch (err) {
+        if (compareReqRef.current !== req) return;
+        compareRunIdRef.current = null;
+        setCompareRunId(null);
+        setCompareRun(null);
+        fail('Could not load run to compare', err);
+      } finally {
+        if (compareReqRef.current === req) setComparing(false);
+      }
+    },
+    [clearComparison, fail],
+  );
 
-  async function act(kind: keyof typeof COULD_NOT) {
+  async function act(kind: keyof typeof COULD_NOT, maxBudgetUsd?: number) {
     if (!runId) return;
     setBusy(kind);
     try {
-      await { cancel: cancelEvalRun, resume: resumeEvalRun, recheck: recheckEvalRun }[kind](runId);
+      if (kind === 'resume') {
+        const nextCap =
+          typeof maxBudgetUsd === 'number' && Number.isFinite(maxBudgetUsd) ? maxBudgetUsd : undefined;
+        await resumeEvalRun(runId, nextCap);
+      } else if (kind === 'cancel') {
+        await cancelEvalRun(runId);
+      } else {
+        await recheckEvalRun(runId);
+      }
       keep(await getEvalRunDetail(runId));
     } catch (err) {
       fail(COULD_NOT[kind], err);
@@ -169,13 +356,15 @@ export function useEvaluations({
     }
   }
 
-  async function removeSuite(suiteId: string) {
+  async function removeSuite(suiteId: string): Promise<boolean> {
     try {
-      await deleteEvalSuite(suiteId);
+      const res = await deleteEvalSuite(suiteId);
       setOverview((prev) => prev && { ...prev, suites: prev.suites.filter((s) => s.suiteId !== suiteId) });
-      pushToast({ variant: 'success', title: 'Task set deleted' });
+      pushToast({ variant: 'success', title: res.archived ? 'Task set hidden' : 'Task set deleted' });
+      return true;
     } catch (err) {
-      fail('Could not delete the task set', err);
+      fail('Could not remove the task set', err);
+      return false;
     }
   }
 
@@ -263,15 +452,21 @@ export function useEvaluations({
     overview,
     setOverview,
     run,
+    compareRunId,
+    compareRun,
+    comparing,
     models,
     error,
     opening,
     busy,
     load,
+    refreshRun,
     keep,
     open,
+    compare,
+    clearComparison,
     cancel: () => act('cancel'),
-    resume: () => act('resume'),
+    resume: (maxBudgetUsd?: number) => act('resume', maxBudgetUsd),
     recheck: () => act('recheck'),
     removeSuite,
     saveSuite,

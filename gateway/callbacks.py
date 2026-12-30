@@ -214,7 +214,7 @@ def _claim_finops_emit(ctx: Any) -> bool:
 def _block_category_for_error_code(error_code: str) -> str:
     """Map a gateway rejection error code to a stable X-AGY-Block-Category enum value."""
     code = str(error_code or "").strip().upper()
-    if code in ("BUDGET_EXCEEDED", "REQUEST_COST_LIMIT_EXCEEDED"):
+    if code in ("BUDGET_EXCEEDED", "REQUEST_COST_LIMIT_EXCEEDED", "EVAL_BUDGET_DOWNGRADE_BLOCKED"):
         return "budget"
     if code.startswith("RATE_LIMIT_") or code in (
         "REQUEST_TOKEN_LIMIT_EXCEEDED",
@@ -12846,6 +12846,143 @@ class HierarchicalBudgetCallback(CustomLogger):
                             authorized_team_ids=authorized_team_ids,
                         )
                         if downgrade_target and downgrade_target != requested_model:
+                            if is_eval_key:
+                                # CHECK_AND_RESERVE already booked an in-flight hold and concurrency
+                                # slot because Lua returned DOWNGRADE instead of BLOCK; release both
+                                # with $0 actual spend before rejecting the request.
+                                await self._settle_once(
+                                    {
+                                        "request_id": request_id,
+                                        "hierarchy": hierarchy,
+                                        "now_iso": now_utc.isoformat(),
+                                        "org_tz": org_tz_name,
+                                        "billing_cycle_start_day": billing_cycle_start_day,
+                                        "skip_user_scopes": is_eval_key,
+                                        "reserved_micro_usd": effective_reserved_micro,
+                                        "est_tokens": est_tokens,
+                                        "tpm_minute_bucket": tpm_minute_bucket,
+                                        "fail_open": False,
+                                        "_settled": False,
+                                    },
+                                    actual_micro_usd=0,
+                                )
+                                scope_label_human = SCOPE_DISPLAY_LABELS.get(
+                                    triggered_scope, f"AI budget ({triggered_scope})"
+                                )
+                                spend_usd_opt, limit_usd_opt = (
+                                    await self._fetch_scope_spend_and_limit(
+                                        triggered_scope=triggered_scope,
+                                        hierarchy=hierarchy,
+                                        now_utc=now_utc,
+                                        org_tz=org_tz,
+                                        est_reservation_micro=est_reservation_micro,
+                                        billing_cycle_start_day=billing_cycle_start_day,
+                                    )
+                                )
+                                if spend_usd_opt is not None and limit_usd_opt is not None:
+                                    scope_pct = (
+                                        int(
+                                            math.floor(
+                                                (spend_usd_opt * 100.0) / limit_usd_opt + 1e-9
+                                            )
+                                        )
+                                        if limit_usd_opt > 0
+                                        else highest_pct
+                                    )
+                                    usage_summary = (
+                                        f"${spend_usd_opt:.2f} / ${limit_usd_opt:.2f}, "
+                                        f"{scope_pct}% used"
+                                    )
+                                else:
+                                    scope_pct = highest_pct
+                                    usage_summary = f"{highest_pct}% used"
+                                reset_cadence = (
+                                    "daily" if triggered_scope == "user_daily" else "monthly"
+                                )
+                                retry_after_sec = self._compute_retry_after_seconds(
+                                    triggered_scope, now_utc, org_tz, billing_cycle_start_day
+                                )
+                                topup_url = self._portal_topup_url(triggered_scope)
+                                topup_hint = (
+                                    f"Request a temporary top-up at {topup_url} "
+                                    if topup_url
+                                    else "Contact your administrator to request a temporary top-up "
+                                )
+                                if span is not None:
+                                    try:
+                                        span.set_attribute("agy.budget.action", "BLOCK")
+                                        span.set_attribute(
+                                            "agy.budget.triggered_scope", triggered_scope
+                                        )
+                                        span.set_attribute("agy.budget.highest_pct", highest_pct)
+                                        span.set_attribute("agy.budget.check_ms", budget_check_ms)
+                                        span.set_attribute(
+                                            "agy.error_code", "EVAL_BUDGET_DOWNGRADE_BLOCKED"
+                                        )
+                                        span.set_attribute("agy.served_model", requested_model)
+                                        span.set_attribute(
+                                            "agy.downgrade_target", downgrade_target
+                                        )
+                                    except Exception:
+                                        pass
+                                await self._emit_policy_rejection_telemetry(
+                                    request_id=request_id,
+                                    trace_id=trace_id,
+                                    span_id=span_id,
+                                    hierarchy=hierarchy,
+                                    requested_model=requested_model,
+                                    triggered_scope=triggered_scope,
+                                    http_status=429,
+                                    error_code="EVAL_BUDGET_DOWNGRADE_BLOCKED",
+                                    client_surface=client_surface,
+                                    auth_method=auth_method,
+                                    latency_ms=budget_check_ms + (ma_prompt_ms or 0),
+                                    budget_check_ms=budget_check_ms,
+                                    model_armor_ms=ma_prompt_ms,
+                                    budget_action="BLOCK",
+                                    message=(
+                                        f"Blocked evaluation downgrade at scope "
+                                        f"'{triggered_scope}' ({scope_pct}%): "
+                                        f"{requested_model} -> {downgrade_target}"
+                                    ),
+                                    served_model=requested_model,
+                                    repo_slug=repo_slug,
+                                    project_tag=project_tag,
+                                    workflow_type=workflow_type,
+                                    conversation_id=conversation_id,
+                                    effort=effort,
+                                )
+                                # Keep X-AGY-Budget-Action="downgraded" so eval-runner and
+                                # evalScoring classify this as a budget downgrade rather than a
+                                # Model Armor block; X-AGY-Served-Model stays requested_model
+                                # because no upstream model was called.
+                                downgrade_block_headers: Dict[str, str] = _build_rejection_headers(
+                                    "EVAL_BUDGET_DOWNGRADE_BLOCKED",
+                                    triggered_scope,
+                                    request_id=request_id,
+                                    trace_id=trace_id,
+                                    extra={
+                                        "Retry-After": str(retry_after_sec),
+                                        "X-AGY-Requested-Model": requested_model,
+                                        "X-AGY-Served-Model": requested_model,
+                                        "X-AGY-Downgrade-Target": downgrade_target,
+                                        "X-AGY-Budget-Action": "downgraded",
+                                    },
+                                )
+                                raise HTTPException(
+                                    status_code=429,
+                                    detail=(
+                                        f"EVAL_BUDGET_DOWNGRADE_BLOCKED: {scope_label_human} "
+                                        f"reached its downgrade threshold at scope "
+                                        f"'{triggered_scope}' ({usage_summary}; would route "
+                                        f"'{requested_model}' to '{downgrade_target}'; resets "
+                                        f"{reset_cadence} in {org_tz_name}). Evaluation calls are "
+                                        f"not switched to another model. "
+                                        f"{topup_hint}"
+                                        f"(request_id={request_id})"
+                                    ),
+                                    headers=downgrade_block_headers,
+                                )
                             served_model = downgrade_target
                             data["model"] = served_model
                             downgraded = True

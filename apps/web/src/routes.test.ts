@@ -119,6 +119,7 @@ describe('parseRoute and routeHref round-trips', () => {
       day: '2026-12-22',
       connect: 'ide',
       editor: 'vscode',
+      run: 'run-42',
     };
     const route = normalizeRoute({ page: 'costs', view: 'requests', params });
     const href = routeHref(route);

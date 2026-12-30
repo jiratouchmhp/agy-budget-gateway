@@ -4,7 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { expectedTests, judge, parseTap, testCommand } from '../lib/scoring.mjs';
+import {
+  expectedTests,
+  hasExecutableJs,
+  hasJsTestWrapper,
+  isPlainCheckScript,
+  judge,
+  parseTap,
+  selectNodeTestFiles,
+  testCommand,
+} from '../lib/scoring.mjs';
 import { RUNNER_ROOT } from './helpers.mjs';
 
 const driver = path.join(RUNNER_ROOT, 'python_tests.py');
@@ -162,4 +171,101 @@ test('node: the test tools cannot be swapped', () => {
   }
   const good = score([{ path: 'add.mjs', content: 'export const add = (a, b) => a + b;' }], hidden, 'node');
   assert.deepEqual([good.passed, good.total], [2, 2]);
+});
+
+test('node: plain check scripts without test() wrappers pass on exit 0 and fail on non-zero', () => {
+  assert.equal(hasExecutableJs('// empty\n/* block */\n;\n'), false);
+  assert.equal(isPlainCheckScript({ path: 'empty.test.mjs', content: '// empty\n' }), false);
+  assert.equal(isPlainCheckScript({ path: 'notes.md', content: 'assert(1)' }), false);
+  assert.equal(hasJsTestWrapper('import test from "node:test";\n'), true);
+  assert.equal(hasJsTestWrapper('const s = "test(\'x\', () => {})"; const r = /test\\(/; const q = 10 / 2;'), false);
+  assert.equal(isPlainCheckScript({ path: 'check.mjs', content: 'const s = "test(\'x\', () => {})"; if (10 / 2 !== 5) throw new Error();' }), true);
+  assert.equal(hasJsTestWrapper('const r = /a\'/; test("real", () => {});'), true);
+
+  // Standalone check file without .test. suffix (JS and TS).
+  const standalone = [
+    {
+      path: 'checks/verify.ts',
+      content: 'import { add } from "../add.ts";\nif (add(2, 3) !== 5) throw new Error("wrong");\n',
+    },
+  ];
+  assert.deepEqual(score([{ path: 'add.ts', content: 'export const add = (a: number, b: number) => a + b;\n' }], standalone, 'node'), {
+    passed: 1,
+    total: 1,
+    failedNames: [],
+  });
+  assert.deepEqual(score([{ path: 'add.ts', content: 'export const add = (a: number, b: number) => a - b;\n' }], standalone, 'node'), {
+    passed: 0,
+    total: 1,
+    failedNames: ['checks/verify.ts'],
+  });
+
+  // Plain .test.mjs containing string literal "test(...)" and process.exitCode = 1 failure.
+  const quoted = [
+    {
+      path: 'plain.test.mjs',
+      content: 'import { add } from "./add.mjs";\nconst note = "test(\'fake\', () => {})";\nvoid note;\nif (add(1, 1) !== 2) process.exitCode = 1;\n',
+    },
+  ];
+  assert.deepEqual(score([{ path: 'add.mjs', content: 'export const add = (a, b) => a + b;' }], quoted, 'node'), {
+    passed: 1,
+    total: 1,
+    failedNames: [],
+  });
+  assert.deepEqual(score([{ path: 'add.mjs', content: 'export const add = () => 0;' }], quoted, 'node'), {
+    passed: 0,
+    total: 1,
+    failedNames: ['plain.test.mjs'],
+  });
+
+  // Mixed plain check + node:test file.
+  const mixed = [
+    { path: 'plain.test.mjs', content: 'import { add } from "./add.mjs";\nif (add(1, 2) !== 3) throw new Error("bad");\n' },
+    { path: 'suite.test.mjs', content: 'import test from "node:test"; import assert from "node:assert/strict"; import { add } from "./add.mjs";\ntest("zero", () => assert.equal(add(0, 0), 0));\n' },
+  ];
+  assert.deepEqual(score([{ path: 'add.mjs', content: 'export const add = (a, b) => a + b;' }], mixed, 'node'), {
+    passed: 2,
+    total: 2,
+    failedNames: [],
+  });
+  assert.deepEqual(score([{ path: 'add.mjs', content: 'export const add = () => 0;' }], mixed, 'node'), {
+    passed: 1,
+    total: 2,
+    failedNames: ['plain.test.mjs'],
+  });
+
+  // Code under test calling process.exit(0) still fails via test_guard.mjs.
+  assert.deepEqual(score([{ path: 'add.ts', content: 'process.exit(0);\nexport const add = () => 0;\n' }], standalone, 'node'), {
+    passed: 0,
+    total: 1,
+    failedNames: ['checks/verify.ts'],
+  });
+
+  // Helper files are not selected when a *.test.* file is present.
+  assert.deepEqual(
+    selectNodeTestFiles([
+      { path: 'check/variants.ts', content: 'export const x = 1;' },
+      { path: 'test/rate.test.ts', content: 'import test from "node:test"; test("a", () => {});' },
+    ]).map((f) => f.path),
+    ['test/rate.test.ts'],
+  );
+
+  // Empty/comment-only file fails and non-JS/TS file list does not trigger cwd discovery.
+  assert.equal(score([], [{ path: 'empty.test.mjs', content: '// only a comment\n' }], 'node').passed, 0);
+  assert.equal(score([], [{ path: 'README.md', content: '# hi\n' }], 'node').passed, 0);
+
+  // Fallback when TAP reports 0 tests with done=true for plain check scripts.
+  const cmd = testCommand([{ path: 'check.mjs', content: 'if (false) throw new Error();' }], 'node', driver);
+  const tapZero = 'TAP version 13\n1..0\n# tests 0\n';
+  assert.deepEqual(judge({ names: [], complete: false }, cmd.parse(tapZero), 0), {
+    passed: 1,
+    total: 1,
+    failedNames: [],
+  });
+  assert.deepEqual(judge({ names: [], complete: false }, cmd.parse(tapZero), 1), {
+    passed: 0,
+    total: 1,
+    failedNames: ['check.mjs'],
+  });
+  assert.equal(judge({ names: [], complete: false }, { results: [], done: false, plainFiles: ['check.mjs'] }, 0).passed, 0);
 });

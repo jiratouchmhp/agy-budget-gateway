@@ -1208,6 +1208,7 @@ export interface DeletedBuLabel {
 
 export interface ListEvalSuitesFilter {
   includeSoc?: boolean;
+  includeArchived?: boolean;
   buId?: string | null;
   sourceMode?: EvalSourceMode;
   limit?: number;
@@ -1244,6 +1245,8 @@ export interface CreateEvalRunRecordInput {
 
 export interface UpdateEvalRunRecordInput {
   status?: EvalRunStatus;
+  maxBudgetUsd?: number;
+  maxCostPerAttemptUsd?: number;
   completedTrials?: number;
   totalCostUsd?: number;
   verdict?: EvalExecutiveVerdict | null;
@@ -1291,10 +1294,18 @@ export interface EvalRunnerInfo {
 export interface ClaimEvalTrialOptions {
   staleMs?: number;
   harnessVersion?: string | null;
+  /** Expected USD cost per attempt held back for concurrency instead of the full per-attempt cap. */
+  expectedCostPerAttemptUsd?: number;
 }
 
 export type ClaimEvalTrialResult = (
-  | { state: 'claimed'; trial: EvalTrial; inFlight: number }
+  | {
+      state: 'claimed';
+      trial: EvalTrial;
+      inFlight: number;
+      /** Run budget left for this trial after settled spend and other running trials' holdbacks. */
+      remainingBudgetUsd?: number;
+    }
   | { state: 'wait'; inFlight: number }
   | { state: 'done'; reason: 'finished' | 'spend_limit' | 'inactive' }
 ) & {
@@ -1302,12 +1313,19 @@ export type ClaimEvalTrialResult = (
   recoveredTrialIds: string[];
 };
 
+export interface ResumeEvalRunOptions {
+  /** Updated model-scaled per-attempt cap (clamped to `newMaxBudgetUsd` when the budget rises). */
+  maxCostPerAttemptUsd?: number;
+  /** Organization hard per-run budget ceiling enforced inside the resume transaction. */
+  hardMaxBudgetUsd?: number;
+}
+
 export interface SaveEvalTrialResultInput extends UpdateEvalTrialRecordInput {
   runId: string;
   trialId: string;
   workerId: string;
   /** Use `error` for an infrastructure problem: it is retried, then left as `error`. */
-  status: 'passed' | 'failed' | 'error';
+  status: 'passed' | 'failed' | 'error' | 'budget_capped';
 }
 
 export interface SaveEvalTrialResult {
@@ -1323,6 +1341,7 @@ export interface EvalStatusCounts {
   failed: number;
   error: number;
   skipped: number;
+  budgetCapped?: number;
 }
 
 export interface EvalRecheckMeta {
@@ -1393,8 +1412,10 @@ export interface CancelEvalRunResult {
 }
 
 export const PERMANENT_EVAL_RECHECK_ERROR_CODES = new Set([
+  'blocked',
   'diff_not_applied',
   'diff_unusable',
+  'downgraded',
   'task_missing',
 ]);
 
@@ -2323,6 +2344,10 @@ export interface ControlPlaneRepository {
   createEvalSuite(input: CreateEvalSuiteRecordInput): Promise<EvalSuite>;
   updateEvalSuite(suiteId: string, input: UpdateEvalSuiteRecordInput): Promise<EvalSuite | null>;
   deleteEvalSuite(suiteId: string): Promise<boolean>;
+  /** Soft-archives an active suite without deleting its runs or trials. Returns false if missing or already archived. */
+  archiveEvalSuite(suiteId: string, archivedAtIso: string): Promise<boolean>;
+  /** Restores an archived suite back to active lists. Returns false if missing or already active. */
+  restoreEvalSuite(suiteId: string): Promise<boolean>;
   listExpiredSocEvalSuites(
     cutoffIso: string,
   ): Promise<Array<{ suiteId: string; name: string; expiresAt: string | null }>>;
@@ -2338,8 +2363,21 @@ export interface ControlPlaneRepository {
   cancelEvalRunDetailed(runId: string, reason?: string): Promise<CancelEvalRunResult>;
   /** Ends the run once no attempt is pending or running. Returns it only to the caller that ended it. */
   finishEvalRunIfDone(runId: string): Promise<EvalRun | null>;
-  /** Queues an `agy` run that still has work left. Null when there is nothing to resume. */
-  resumeEvalRun(runId: string): Promise<EvalRun | null>;
+  /**
+   * Queues an `agy` run that still has work left. When `newMaxBudgetUsd` raises the cap,
+   * also re-queues skipped unfinished trials while keeping finished trials and spend intact.
+   * Null when the run is canceled, invalid, cannot be raised, or has nothing left to resume.
+   */
+  resumeEvalRun(
+    runId: string,
+    newMaxBudgetUsd?: number,
+    options?: ResumeEvalRunOptions,
+  ): Promise<EvalRun | null>;
+  /**
+   * Re-queues unfinished `skipped` trials back to `pending` for a non-canceled `agy` run,
+   * never resetting `passed`, `failed`, `error`, `budget_capped`, `running`, blocked, or downgraded trials.
+   */
+  requeueInterruptedEvalTrials(runId: string): Promise<number>;
   /** Server-side metadata for an active or interrupted re-check. Never returned to browsers. */
   getEvalRecheckMeta(runId: string): Promise<EvalRecheckMeta | null>;
   /** Lightweight trial projection for re-check planning and key revocation without loading diffs. */
@@ -4066,7 +4104,8 @@ function toEvalTrialStatus(raw: unknown): EvalTrialStatus {
     s === 'passed' ||
     s === 'failed' ||
     s === 'error' ||
-    s === 'skipped'
+    s === 'skipped' ||
+    s === 'budget_capped'
   ) {
     return s;
   }
@@ -4093,6 +4132,7 @@ export function toEvalRecheckState(raw: unknown): 'waiting' | 'running' | null {
 
 export function countEvalStatuses(trials: ReadonlyArray<{ status: string }>): EvalStatusCounts {
   const counts: EvalStatusCounts = { passed: 0, failed: 0, error: 0, skipped: 0 };
+  let budgetCapped = 0;
   for (const t of trials) {
     if (
       t.status === 'passed' ||
@@ -4101,8 +4141,11 @@ export function countEvalStatuses(trials: ReadonlyArray<{ status: string }>): Ev
       t.status === 'skipped'
     ) {
       counts[t.status] += 1;
+    } else if (t.status === 'budget_capped') {
+      budgetCapped += 1;
     }
   }
+  if (budgetCapped > 0) counts.budgetCapped = budgetCapped;
   return counts;
 }
 
@@ -4110,13 +4153,17 @@ export function countEvalStatusRows(
   rows: ReadonlyArray<{ status?: unknown; cnt?: unknown }>,
 ): EvalStatusCounts {
   const counts: EvalStatusCounts = { passed: 0, failed: 0, error: 0, skipped: 0 };
+  let budgetCapped = 0;
   for (const row of rows) {
     const status = String(row.status ?? '');
     const cnt = Math.max(0, Math.round(toNum(row.cnt, 0)));
     if (status === 'passed' || status === 'failed' || status === 'error' || status === 'skipped') {
       counts[status] = cnt;
+    } else if (status === 'budget_capped') {
+      budgetCapped = cnt;
     }
   }
+  if (budgetCapped > 0) counts.budgetCapped = budgetCapped;
   return counts;
 }
 
@@ -4189,14 +4236,37 @@ export function evalMaxCostPerAttempt(input: {
   );
 }
 
-/** Can one more attempt start without the worst case going over the budget? */
+/**
+ * Resolves the positive per-attempt claim holdback in USD.
+ * Rejects zero, negative, or non-finite `expectedCostUsd` by falling back to `maxCostPerAttemptUsd`.
+ */
+export function resolveEvalClaimHoldbackUsd(
+  maxCostPerAttemptUsd: number,
+  expectedCostUsd?: number,
+): number {
+  const safeMax =
+    Number.isFinite(maxCostPerAttemptUsd) && maxCostPerAttemptUsd > 0
+      ? maxCostPerAttemptUsd
+      : EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD;
+  return expectedCostUsd !== undefined && Number.isFinite(expectedCostUsd) && expectedCostUsd > 0
+    ? Math.min(expectedCostUsd, safeMax)
+    : safeMax;
+}
+
+/**
+ * Can one more attempt start within `maxBudgetUsd`?
+ * When a strictly positive finite `expectedCostUsd` is supplied, holds back the expected cost per
+ * in-flight attempt (capped at `maxCostPerAttemptUsd`) instead of the full worst-case ceiling.
+ */
 export function evalSpendAllowsClaim(
   spentUsd: number,
   inFlight: number,
   maxCostPerAttemptUsd: number,
   maxBudgetUsd: number,
+  expectedCostUsd?: number,
 ): boolean {
-  return spentUsd + (inFlight + 1) * maxCostPerAttemptUsd <= maxBudgetUsd + 1e-9;
+  const holdbackUsd = resolveEvalClaimHoldbackUsd(maxCostPerAttemptUsd, expectedCostUsd);
+  return spentUsd + (inFlight + 1) * holdbackUsd <= maxBudgetUsd + 1e-9;
 }
 
 export const EVAL_SPEND_LIMIT_REASON = 'Stopped at the spend limit for this run.';
@@ -4222,6 +4292,7 @@ function mapEvalSuiteRow(r: SqlRow): EvalSuite {
     createdBy: toStr(r.created_by),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
+    archivedAt: toNullStr(r.archived_at),
     ...(r.case_count !== undefined && r.case_count !== null
       ? { caseCount: Math.round(toNum(r.case_count, 0)) }
       : {}),
@@ -5252,7 +5323,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         expires_at           TEXT,
         created_by           TEXT NOT NULL,
         created_at           TEXT NOT NULL,
-        updated_at           TEXT NOT NULL
+        updated_at           TEXT NOT NULL,
+        archived_at          TEXT
       );
 
       CREATE TABLE IF NOT EXISTS eval_cases (
@@ -5315,7 +5387,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         case_id             TEXT NOT NULL REFERENCES eval_cases(case_id) ON DELETE CASCADE,
         model_id            TEXT NOT NULL,
         status              TEXT NOT NULL DEFAULT 'pending'
-                            CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped')),
+                            CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped', 'budget_capped')),
         claimed_by          TEXT,
         heartbeat_at        TEXT,
         served_model        TEXT,
@@ -6064,6 +6136,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       }
     }
     const evalMigrations: Array<[table: string, column: string]> = [
+      ['eval_suites', 'archived_at TEXT'],
       ['eval_cases', "hidden_tests_json TEXT NOT NULL DEFAULT '[]'"],
       ['eval_cases', 'test_runner TEXT'],
       ['eval_cases', 'grading_json TEXT'],
@@ -6103,7 +6176,52 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column};`);
       }
     }
+    const evalTrialsDdl = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'eval_trials'")
+      .get() as { sql?: string } | undefined;
+    if (evalTrialsDdl?.sql && !evalTrialsDdl.sql.includes("'budget_capped'")) {
+      const cols = (this.db.prepare('PRAGMA table_info(eval_trials)').all() as SqlRow[])
+        .map((c) => `"${toStr(c.name).replace(/"/g, '""')}"`)
+        .join(', ');
+      const updatedDdl = evalTrialsDdl.sql
+        .replace(
+          /CHECK\s*\(\s*status\s+IN\s*\([^)]*\)\s*\)/i,
+          "CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error', 'skipped', 'budget_capped'))",
+        )
+        .replace(
+          /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"eval_trials"|eval_trials)/i,
+          'CREATE TABLE eval_trials',
+        );
+      if (updatedDdl.includes("'budget_capped'")) {
+        this.db.exec('PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;');
+        try {
+          this.db.exec(`
+            BEGIN IMMEDIATE;
+            DROP INDEX IF EXISTS idx_eval_trials_run_status;
+            DROP INDEX IF EXISTS idx_eval_trials_attempt;
+            DROP INDEX IF EXISTS idx_eval_trials_recheck;
+            DROP INDEX IF EXISTS idx_eval_trials_run_case_model;
+            ALTER TABLE eval_trials RENAME TO eval_trials__r4_old;
+            ${updatedDdl};
+            INSERT INTO eval_trials (${cols}) SELECT ${cols} FROM eval_trials__r4_old;
+            DROP TABLE eval_trials__r4_old;
+            CREATE INDEX IF NOT EXISTS idx_eval_trials_run_status ON eval_trials (run_id, status);
+            COMMIT;
+          `);
+        } catch (err) {
+          try {
+            this.db.exec('ROLLBACK;');
+          } catch {
+            // Ignore rollback errors if BEGIN IMMEDIATE did not start a transaction.
+          }
+          throw err;
+        } finally {
+          this.db.exec('PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;');
+        }
+      }
+    }
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_eval_suites_active ON eval_suites (updated_at DESC, created_at DESC) WHERE archived_at IS NULL;
       DROP INDEX IF EXISTS idx_eval_trials_run_case_model;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_trials_attempt ON eval_trials (run_id, case_id, model_id, effort, attempt);
       CREATE INDEX IF NOT EXISTS idx_eval_trials_recheck ON eval_trials (run_id, recheck_state) WHERE recheck_state IS NOT NULL;
@@ -15899,6 +16017,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.includeSoc === false) {
       clauses.push('s.contains_soc_prompt = 0');
     }
+    if (!filter?.includeArchived) {
+      clauses.push('s.archived_at IS NULL');
+    }
     if (filter?.buId) {
       clauses.push('(s.source_bu_id IS NULL OR s.source_bu_id = ?)');
       args.push(filter.buId);
@@ -16143,6 +16264,29 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return Number(res.changes) > 0;
   }
 
+  public async archiveEvalSuite(suiteId: string, archivedAtIso: string): Promise<boolean> {
+    const archivedAt = toTrimmedNull(archivedAtIso) ?? new Date().toISOString();
+    const res = this.conn()
+      .prepare(
+        `UPDATE eval_suites
+         SET archived_at = ?, updated_at = ?
+         WHERE suite_id = ? AND archived_at IS NULL`,
+      )
+      .run(archivedAt, new Date().toISOString(), suiteId);
+    return Number(res.changes) > 0;
+  }
+
+  public async restoreEvalSuite(suiteId: string): Promise<boolean> {
+    const res = this.conn()
+      .prepare(
+        `UPDATE eval_suites
+         SET archived_at = NULL, updated_at = ?
+         WHERE suite_id = ? AND archived_at IS NOT NULL`,
+      )
+      .run(new Date().toISOString(), suiteId);
+    return Number(res.changes) > 0;
+  }
+
   public async listExpiredSocEvalSuites(
     cutoffIso: string,
   ): Promise<Array<{ suiteId: string; name: string; expiresAt: string | null }>> {
@@ -16330,6 +16474,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       args.push(value);
     };
     if (input.status !== undefined) set('status', input.status);
+    if (input.maxBudgetUsd !== undefined) set('max_budget_usd', Math.max(0, input.maxBudgetUsd));
+    if (input.maxCostPerAttemptUsd !== undefined) {
+      set('max_cost_per_attempt_usd', Math.max(0, input.maxCostPerAttemptUsd));
+    }
     if (input.completedTrials !== undefined) {
       set('completed_trials', Math.max(0, Math.round(input.completedTrials)));
     }
@@ -16366,7 +16514,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(
         `SELECT
            COUNT(*) AS total_cnt,
-           SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END) AS completed_cnt,
+           SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped', 'budget_capped') THEN 1 ELSE 0 END) AS completed_cnt,
            COALESCE(SUM(cost_usd + retry_cost_usd), 0) AS sum_cost
          FROM eval_trials
          WHERE run_id = ?`,
@@ -16424,7 +16572,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const agg = db
         .prepare(
           `SELECT
-             SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END) AS completed_cnt,
+             SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped', 'budget_capped') THEN 1 ELSE 0 END) AS completed_cnt,
              COALESCE(SUM(cost_usd + retry_cost_usd), 0) AS sum_cost
            FROM eval_trials
            WHERE run_id = ?`,
@@ -16569,15 +16717,22 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       this.markEvalRunnerSeen(runId);
       const recoveredTrialIds = await this.recoverLostEvalTrials(runId, options.staleMs);
 
+      const maxBudgetUsd = toNum(runRow.max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD);
+      const maxCostUsd = toNum(
+        runRow.max_cost_per_attempt_usd,
+        EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
+      );
+      const holdbackUsd = resolveEvalClaimHoldbackUsd(maxCostUsd, options.expectedCostPerAttemptUsd);
       const counts = db
         .prepare(
           `SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
                   COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS in_flight,
-                  COALESCE(SUM(cost_usd + retry_cost_usd), 0) AS spent
+                  COALESCE(SUM(cost_usd + retry_cost_usd), 0) AS spent,
+                  COALESCE(SUM(CASE WHEN status = 'running' THEN MAX(?, COALESCE(running_cost_usd, 0)) ELSE 0 END), 0) AS in_flight_reserved
            FROM eval_trials
            WHERE run_id = ?`,
         )
-        .get(runId) as SqlRow | undefined;
+        .get(holdbackUsd, runId) as SqlRow | undefined;
       const pending = toNum(counts?.pending, 0);
       const inFlight = toNum(counts?.in_flight, 0);
       if (pending === 0) {
@@ -16586,17 +16741,29 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           : { state: 'done', reason: 'finished', recoveredTrialIds };
       }
 
-      const maxBudgetUsd = toNum(runRow.max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD);
-      const maxCostUsd = toNum(
-        runRow.max_cost_per_attempt_usd,
-        EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
-      );
-      if (!evalSpendAllowsClaim(toNum(counts?.spent, 0), inFlight, maxCostUsd, maxBudgetUsd)) {
+      const settledSpent = toNum(counts?.spent, 0);
+      const otherInFlightReserved =
+        counts?.in_flight_reserved !== undefined
+          ? toNum(counts.in_flight_reserved, inFlight * holdbackUsd)
+          : inFlight * holdbackUsd;
+      if (
+        !evalSpendAllowsClaim(
+          settledSpent + otherInFlightReserved,
+          0,
+          maxCostUsd,
+          maxBudgetUsd,
+          options.expectedCostPerAttemptUsd,
+        )
+      ) {
         if (inFlight > 0) return { state: 'wait', inFlight, recoveredTrialIds };
         await this.skipRemainingPendingEvalTrials(runId, EVAL_SPEND_LIMIT_REASON);
         await this.updateEvalRun(runId, { statusReason: EVAL_SPEND_LIMIT_REASON });
         return { state: 'done', reason: 'spend_limit', recoveredTrialIds };
       }
+      const remainingBudgetUsd = Math.max(
+        0,
+        Number((maxBudgetUsd - settledSpent - otherInFlightReserved).toFixed(6)),
+      );
 
       const claimed = db
         .prepare(
@@ -16623,6 +16790,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         state: 'claimed',
         trial: mapEvalTrialRow(claimed),
         inFlight: inFlight + 1,
+        remainingBudgetUsd,
         recoveredTrialIds,
       };
     });
@@ -16782,7 +16950,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         return this.saveEvalRecheckResult(input);
       }
 
-      if (input.status === 'error' && toNum(held.retry_count, 0) < EVAL_TRIAL_MAX_RETRIES) {
+      const nonRetryableError =
+        input.errorCode === 'blocked' ||
+        input.errorCode === 'downgraded' ||
+        input.wasDowngraded === true;
+      if (
+        input.status === 'error' &&
+        !nonRetryableError &&
+        toNum(held.retry_count, 0) < EVAL_TRIAL_MAX_RETRIES
+      ) {
         // Keep what the lost try cost, so the spend limit still counts it.
         db.prepare(
           `UPDATE eval_trials
@@ -16812,7 +16988,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const trials = await this.listEvalTrials(runId);
       if (trials.some((t) => t.status === 'pending' || t.status === 'running')) return null;
 
-      const scored = trials.some((t) => t.status === 'passed' || t.status === 'failed');
+      const scored = trials.some(
+        (t) => t.status === 'passed' || t.status === 'failed' || t.status === 'budget_capped',
+      );
       await this.recomputeEvalRunProgress(runId);
       return this.updateEvalRun(runId, {
         status: scored ? 'completed' : 'failed',
@@ -16822,21 +17000,141 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     });
   }
 
-  public async resumeEvalRun(runId: string): Promise<EvalRun | null> {
+  public async requeueInterruptedEvalTrials(runId: string): Promise<number> {
+    return this.withTransaction(async () => {
+      const row = this.conn()
+        .prepare('SELECT harness, status FROM eval_runs WHERE run_id = ?')
+        .get(runId) as SqlRow | undefined;
+      if (!row || row.harness !== 'agy' || row.status === 'canceled') return 0;
+      const res = this.conn()
+        .prepare(
+          `UPDATE eval_trials
+           SET status = 'pending',
+               claimed_by = NULL,
+               heartbeat_at = NULL,
+               running_cost_usd = NULL,
+               error_code = NULL,
+               failure_code = NULL,
+               failure_reason = NULL
+           WHERE run_id = ?
+             AND status = 'skipped'
+             AND was_downgraded = 0
+             AND (block_category IS NULL OR block_category = '')
+             AND UPPER(COALESCE(model_armor_verdict, '')) <> 'BLOCKED'
+             AND COALESCE(error_code, '') <> 'blocked'`,
+        )
+        .run(runId);
+      const count = Number(res.changes);
+      if (count > 0) await this.recomputeEvalRunProgress(runId);
+      return count;
+    });
+  }
+
+  public async resumeEvalRun(
+    runId: string,
+    newMaxBudgetUsd?: number,
+    options?: ResumeEvalRunOptions,
+  ): Promise<EvalRun | null> {
     return this.withTransaction(async () => {
       const row = this.conn().prepare('SELECT * FROM eval_runs WHERE run_id = ?').get(runId) as
         | SqlRow
         | undefined;
-      if (!row || row.harness !== 'agy' || row.status === 'canceled' || row.status === 'completed') {
+      if (!row || row.harness !== 'agy') {
         return null;
       }
+      const status = toStr(row.status);
+      const runnerState = toNullStr(row.runner_state);
+      // Never rotate tokens or relaunch an active queued/starting/running run inside the tx.
+      // Runs stopped by `stopQuietEvalRuns` retain status `queued`/`running` with `runner_state = 'stopped'`.
+      if (status === 'canceled' || status === 'judging' || status === 'starting') {
+        return null;
+      }
+      if ((status === 'queued' || status === 'running') && runnerState !== 'stopped') {
+        return null;
+      }
+      if (
+        status !== 'queued' &&
+        status !== 'running' &&
+        status !== 'failed' &&
+        status !== 'completed'
+      ) {
+        return null;
+      }
+      if (status === 'completed' && parseEvalRecheckMeta(row.recheck_meta_json)?.active) {
+        return null;
+      }
+      const currentMaxBudgetUsd = toNum(row.max_budget_usd, EVAL_DEFAULT_MAX_BUDGET_USD);
+      const hardCap =
+        options?.hardMaxBudgetUsd !== undefined &&
+        Number.isFinite(options.hardMaxBudgetUsd) &&
+        options.hardMaxBudgetUsd > 0
+          ? Math.min(options.hardMaxBudgetUsd, EVAL_ABSOLUTE_MAX_BUDGET_USD)
+          : EVAL_ABSOLUTE_MAX_BUDGET_USD;
+      let nextMaxBudgetUsd: number | undefined;
+      let raisedBudget = false;
+      if (newMaxBudgetUsd !== undefined) {
+        if (
+          !Number.isFinite(newMaxBudgetUsd) ||
+          newMaxBudgetUsd <= 0 ||
+          newMaxBudgetUsd > hardCap + 1e-9 ||
+          newMaxBudgetUsd < currentMaxBudgetUsd - 1e-9
+        ) {
+          return null;
+        }
+        raisedBudget = newMaxBudgetUsd > currentMaxBudgetUsd + 1e-9;
+        if (!raisedBudget && status !== 'failed') {
+          return null;
+        }
+        if (raisedBudget) nextMaxBudgetUsd = Number(newMaxBudgetUsd.toFixed(6));
+      }
+      if (status === 'completed' && !raisedBudget) {
+        return null;
+      }
+      if (raisedBudget || (newMaxBudgetUsd !== undefined && status === 'failed')) {
+        const spentRow = this.conn()
+          .prepare(
+            'SELECT COALESCE(SUM(cost_usd + retry_cost_usd), 0) AS spent FROM eval_trials WHERE run_id = ?',
+          )
+          .get(runId) as SqlRow | undefined;
+        const spentUsd = toNum(spentRow?.spent, toNum(row.total_cost_usd, 0));
+        const targetBudgetUsd = nextMaxBudgetUsd ?? currentMaxBudgetUsd;
+        if (targetBudgetUsd <= spentUsd + 1e-9) {
+          return null;
+        }
+        if (raisedBudget) {
+          await this.requeueInterruptedEvalTrials(runId);
+        }
+      }
       const trials = await this.listEvalTrials(runId);
+      const activeSince = Date.now() - EVAL_TRIAL_STALE_MS;
+      if (
+        trials.some(
+          (t) =>
+            t.status === 'running' && t.heartbeatAt && Date.parse(t.heartbeatAt) > activeSince,
+        )
+      ) {
+        return null;
+      }
       if (!trials.some((t) => t.status === 'pending' || t.status === 'running')) return null;
+      const nextMaxCostPerAttemptUsd =
+        raisedBudget &&
+        options?.maxCostPerAttemptUsd !== undefined &&
+        Number.isFinite(options.maxCostPerAttemptUsd) &&
+        options.maxCostPerAttemptUsd > 0
+          ? evalMaxCostPerAttempt({
+              maxBudgetUsd: nextMaxBudgetUsd!,
+              maxCostPerAttemptUsd: options.maxCostPerAttemptUsd,
+            })
+          : undefined;
       return this.updateEvalRun(runId, {
         status: 'queued',
         finishedAt: null,
         statusReason: null,
         runnerState: 'starting',
+        ...(nextMaxBudgetUsd !== undefined ? { maxBudgetUsd: nextMaxBudgetUsd } : {}),
+        ...(nextMaxCostPerAttemptUsd !== undefined
+          ? { maxCostPerAttemptUsd: nextMaxCostPerAttemptUsd }
+          : {}),
       });
     });
   }
@@ -16880,7 +17178,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const agg = this.conn()
       .prepare(
         `SELECT
-           SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped') THEN 1 ELSE 0 END) AS completed_cnt,
+           SUM(CASE WHEN status IN ('passed', 'failed', 'error', 'skipped', 'budget_capped') THEN 1 ELSE 0 END) AS completed_cnt,
            COALESCE(SUM(cost_usd + retry_cost_usd), 0) AS sum_cost
          FROM eval_trials
          WHERE run_id = ?`,

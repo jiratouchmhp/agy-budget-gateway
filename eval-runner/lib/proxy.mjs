@@ -13,6 +13,37 @@ const MAX_PARALLEL_CALLS = 4;
 // Assumed length of an answer that was cut off or has not arrived yet.
 const ASSUMED_OUTPUT_TOKENS = 2000;
 const PASSED_HEADERS = ['content-type', 'retry-after'];
+const PROVIDER_PREFIX =
+  /^(?:(?:vertex_ai|gemini|models|google|openai_compatible|openai|anthropic|xai|meta|mistralai|mistral|deepseek-ai|deepseek|azure|qwen|bedrock|groq|together_ai|together|openrouter|ai21|zai-org|zai|writer|moonshotai|moonshot|minimaxai|minimax)\/)+/i;
+const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/i;
+const BLOCKED_ERROR_RE = /(?:MODEL_ARMOR(?!_(?:UNAVAILABLE|RATE_LIMITED)\b)|BUDGET_EXCEEDED|POLICY_BLOCKED)/i;
+const HALT_MESSAGES = {
+  spend_limit: 'The spend limit for this attempt is used up.',
+  blocked: 'The Gateway blocked a model call.',
+  downgraded: 'The Gateway answered with a different model.',
+};
+
+const firstHeader = (value) => String(Array.isArray(value) ? value[0] : (value ?? '')).trim();
+
+/** Strips publisher paths, provider prefixes, version tags, and trailing effort suffixes. */
+export function normalizeModelFamily(modelId) {
+  let normalized = String(modelId ?? '').trim();
+  if (!normalized) return '';
+  const pubIdx = normalized.lastIndexOf('/models/');
+  if (pubIdx !== -1) normalized = normalized.slice(pubIdx + '/models/'.length);
+  normalized = normalized.replace(/@[a-z0-9._-]+$/i, '');
+  normalized = normalized.replace(PROVIDER_PREFIX, '');
+  normalized = normalized.replace(EFFORT_SUFFIX, '');
+  return normalized.toLowerCase();
+}
+
+/** True when `served` is the same model family as `requested` (allowing dated builds). */
+export function sameModelFamily(requested, served) {
+  const want = normalizeModelFamily(requested);
+  const got = normalizeModelFamily(served);
+  if (!want || !got) return true;
+  return got === want || (got.startsWith(want) && /^[-@]\d{3,}/.test(got.slice(want.length)));
+}
 
 /** Reads usage, tool calls and errors out of a response while it streams past. */
 export function createResponseReader(contentType) {
@@ -74,6 +105,8 @@ export function createModelProxy({
   rates,
   maxCostUsd,
   onSpendLimit = () => {},
+  onDowngraded = () => {},
+  onBlocked = () => {},
 }) {
   const upstream = new URL(upstreamUrl);
   const prefix = upstream.pathname.replace(/\/+$/, '');
@@ -91,9 +124,11 @@ export function createModelProxy({
     spendLimitHit: false,
     observedEfforts: new Set(),
     servedModels: new Set(),
+    downgradeTarget: null,
     errors: [],
     lastCallError: null,
   };
+  let haltReason = null;
   let settled = emptySpending();
   let dearestCallUsd = 0;
   let sequence = 0;
@@ -125,39 +160,92 @@ export function createModelProxy({
     return total;
   };
 
-  const refuse = (res, status, message) => {
-    if (res.headersSent) return res.destroy();
-    res.writeHead(status, { 'content-type': 'application/json', connection: 'close' });
+  const refuse = (res, status, message, extraHeaders = {}) => {
+    if (res.headersSent) {
+      if (!res.writableEnded) res.destroy();
+      return;
+    }
+    res.writeHead(status, { ...extraHeaders, 'content-type': 'application/json', connection: 'close' });
     res.end(JSON.stringify({ error: { code: status, status: 'PERMISSION_DENIED', message } }));
   };
 
-  const checkSpend = () => {
-    if (stats.spendLimitHit || spentUsd() < maxCostUsd) return;
-    stats.spendLimitHit = true;
-    onSpendLimit();
-    for (const call of live) call.stop();
+  const halt = (reason) => {
+    if (haltReason) return;
+    haltReason = reason;
+    if (reason === 'spend_limit') onSpendLimit();
+    else if (reason === 'blocked') onBlocked();
+    else if (reason === 'downgraded') onDowngraded();
+    for (const call of [...live]) call.stop();
     startWaiting();
   };
 
+  const checkSpend = () => {
+    if (haltReason || stats.spendLimitHit || spentUsd() < maxCostUsd) return;
+    stats.spendLimitHit = true;
+    halt('spend_limit');
+  };
+
+  const checkPolicyHalt = () => {
+    if (stats.blocked) halt('blocked');
+    else if (stats.downgraded) halt('downgraded');
+  };
+
   function readHeaders(status, headers) {
-    const action = String(headers['x-agy-budget-action'] ?? '').toLowerCase();
-    const requested = headers['x-agy-requested-model'];
-    const served = headers['x-agy-served-model'];
-    if (served) stats.servedModels.add(String(served).slice(0, 160));
-    if (action === 'downgraded' || (requested && served && requested !== served)) {
+    const action = firstHeader(headers['x-agy-budget-action']).toLowerCase();
+    const downgradedFlag = firstHeader(headers['x-agy-downgraded']).toLowerCase();
+    const errorCode = firstHeader(headers['x-agy-error-code']).toUpperCase();
+    const blockCategory = firstHeader(headers['x-agy-block-category']).toLowerCase();
+    const requested = firstHeader(headers['x-agy-requested-model']);
+    const served = firstHeader(headers['x-agy-served-model']);
+    const downgradeTarget = firstHeader(headers['x-agy-downgrade-target']);
+    if (served) stats.servedModels.add(served.slice(0, 160));
+    if (downgradeTarget) stats.downgradeTarget = downgradeTarget.slice(0, 160);
+
+    const rateLimited =
+      status === 429 && (Boolean(firstHeader(headers['x-agy-rate-limit-scope'])) || blockCategory === 'rate_limit');
+    const screened = firstHeader(headers['x-agy-model-armor-verdict']).toUpperCase() === 'BLOCKED';
+    const transientGuardrail =
+      status === 503 || errorCode === 'MODEL_ARMOR_UNAVAILABLE' || errorCode === 'MODEL_ARMOR_RATE_LIMITED';
+    const isDowngradeRejection = action === 'downgraded' || errorCode === 'EVAL_BUDGET_DOWNGRADE_BLOCKED';
+    const policyErrorCode =
+      errorCode === 'POLICY_BLOCKED' ||
+      errorCode === 'BUDGET_EXCEEDED' ||
+      errorCode === 'REQUEST_COST_LIMIT_EXCEEDED' ||
+      (errorCode.startsWith('MODEL_ARMOR_') && errorCode.endsWith('_BLOCKED'));
+    const policyCategory =
+      !rateLimited &&
+      !transientGuardrail &&
+      !isDowngradeRejection &&
+      (blockCategory === 'guardrail' ||
+        blockCategory === 'model_policy' ||
+        blockCategory === 'tool_policy' ||
+        blockCategory === 'policy' ||
+        blockCategory === 'budget');
+
+    if (
+      status === 403 ||
+      status === 451 ||
+      screened ||
+      action === 'policy_blocked' ||
+      policyErrorCode ||
+      policyCategory ||
+      (action === 'blocked' && !rateLimited)
+    ) {
+      stats.blocked = true;
+    }
+
+    const modelSwitched = Boolean(served) && !sameModelFamily(requested || modelId, served);
+    if (isDowngradeRejection || downgradedFlag === 'true' || downgradedFlag === '1' || modelSwitched) {
       stats.downgraded = true;
     }
-    const rateLimited = status === 429 && headers['x-agy-rate-limit-scope'];
-    const screened = String(headers['x-agy-model-armor-verdict'] ?? '').toUpperCase() === 'BLOCKED';
-    if (screened || (action === 'blocked' && !rateLimited)) stats.blocked = true;
   }
 
   /** Starts what fits: a few calls at once, and only while their expected cost stays in the limit. */
   function startWaiting() {
     while (waiting.length) {
       const next = waiting[0];
-      const outOfMoney = stats.spendLimitHit || spentUsd() >= maxCostUsd;
-      if (!outOfMoney) {
+      const stopped = Boolean(haltReason) || stats.spendLimitHit || spentUsd() >= maxCostUsd;
+      if (!stopped) {
         const open = [...live].filter((call) => call.model).length;
         const expected = Math.max(next.expectedUsd, dearestCallUsd);
         // A lone call may always start; it is stopped as soon as it passes the limit.
@@ -166,9 +254,9 @@ export function createModelProxy({
       }
       waiting.shift();
       heldBytes -= next.body.length;
-      if (outOfMoney) {
-        refuse(next.res, 403, 'The spend limit for this attempt is used up.');
-        checkSpend();
+      if (stopped) {
+        if (!haltReason) checkSpend();
+        refuse(next.res, 403, HALT_MESSAGES[haltReason] ?? HALT_MESSAGES.spend_limit);
       } else forward(next);
     }
   }
@@ -211,7 +299,7 @@ export function createModelProxy({
       if (seen) {
         stats.toolCalls += seen.toolCalls;
         if (seen.modelVersion && !stats.servedModels.size) stats.servedModels.add(seen.modelVersion);
-        if (seen.error && /MODEL_ARMOR|BUDGET_EXCEEDED/.test(seen.error)) stats.blocked = true;
+        if (seen.error && BLOCKED_ERROR_RE.test(seen.error)) stats.blocked = true;
       }
       if (status === 200 && !failure) stats.steps += 1;
       if (failure && stats.errors.length < 200) stats.errors.push(failure);
@@ -219,6 +307,7 @@ export function createModelProxy({
         lastFinished = order;
         stats.lastCallError = failure;
       }
+      checkPolicyHalt();
       checkSpend();
       startWaiting();
     };
@@ -244,13 +333,28 @@ export function createModelProxy({
       (upRes) => {
         status = upRes.statusCode ?? 502;
         if (model) {
+          answerBlocked = firstHeader(upRes.headers['x-agy-error-code']).toUpperCase() === 'MODEL_ARMOR_RESPONSE_BLOCKED';
           readHeaders(status, upRes.headers);
-          answerBlocked = upRes.headers['x-agy-error-code'] === 'MODEL_ARMOR_RESPONSE_BLOCKED';
           call.reader = createResponseReader(upRes.headers['content-type']);
         }
         const out = {};
         for (const [key, value] of Object.entries(upRes.headers)) {
           if (PASSED_HEADERS.includes(key) || key.startsWith('x-agy-')) out[key] = value;
+        }
+        if (model && (stats.blocked || stats.downgraded)) {
+          const reason = stats.blocked ? 'blocked' : 'downgraded';
+          const initialError = status >= 400 ? { status, detail: `HTTP ${status}` } : null;
+          if (initialError) {
+            if (stats.errors.length < 200) stats.errors.push(initialError);
+            if (order > lastFinished) {
+              lastFinished = order;
+              stats.lastCallError = initialError;
+            }
+          }
+          upRes.on('error', () => {});
+          refuse(res, reason === 'blocked' && status >= 400 ? status : 403, HALT_MESSAGES[reason], out);
+          halt(reason);
+          return;
         }
         res.writeHead(status, out);
         upRes.on('data', (chunk) => {
@@ -260,7 +364,16 @@ export function createModelProxy({
             upRes.pause();
             res.once('drain', () => upRes.resume());
           }
-          if (model) checkSpend();
+          if (model) {
+            const errText = call.reader?.seen.error ?? '';
+            if (errText && BLOCKED_ERROR_RE.test(errText)) {
+              if (/MODEL_ARMOR_RESPONSE_BLOCKED/i.test(errText)) answerBlocked = true;
+              stats.blocked = true;
+              halt('blocked');
+              return;
+            }
+            checkSpend();
+          }
         });
         upRes.on('end', () => {
           ended = true;
@@ -276,7 +389,7 @@ export function createModelProxy({
     );
     call.stop = () => {
       up.destroy();
-      res.destroy();
+      if (!res.writableEnded) res.destroy();
       finish(null, { stopped: true });
     };
     live.add(call);
@@ -286,10 +399,11 @@ export function createModelProxy({
       else socket.once('connect', () => (connected = true));
     });
     up.on('error', (err) => {
-      if (!done && !res.headersSent) {
+      if (done) return;
+      if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { code: 502, status: 'UNAVAILABLE', message: 'No answer' } }));
-      } else res.destroy();
+      } else if (!res.writableEnded) res.destroy();
       finish({ status: 0, detail: err.message });
     });
     // The agent hung up: stop paying for an answer nobody reads.
@@ -360,10 +474,10 @@ export function createModelProxy({
       req.resume();
       return refuse(res, 403, 'Only the assigned model is available here.');
     }
-    if (stats.spendLimitHit || spentUsd() >= maxCostUsd) {
+    if (haltReason || stats.spendLimitHit || spentUsd() >= maxCostUsd) {
       req.resume();
-      checkSpend();
-      return refuse(res, 403, 'The spend limit for this attempt is used up.');
+      if (!haltReason) checkSpend();
+      return refuse(res, 403, HALT_MESSAGES[haltReason] ?? HALT_MESSAGES.spend_limit);
     }
     const sse = new URLSearchParams(query).get('alt') === 'sse' ? '?alt=sse' : '';
     return receive(req, res, { path: path + sse, model: match[1] });
@@ -388,12 +502,16 @@ export function createModelProxy({
     address: () => server.address(),
     spentUsd,
     spending: () => spending({ reserve: true }),
-    report: () => ({
-      ...stats,
-      ...spending({ reserve: true }),
-      dropped: [...stats.dropped],
-      observedEfforts: [...stats.observedEfforts].slice(0, 32),
-      servedModels: [...stats.servedModels].slice(0, 32),
-    }),
+    report: () => {
+      const servedModels = [...stats.servedModels].slice(0, 32);
+      return {
+        ...stats,
+        ...spending({ reserve: true }),
+        dropped: [...stats.dropped],
+        observedEfforts: [...stats.observedEfforts].slice(0, 32),
+        servedModels,
+        servedModel: servedModels.at(-1) ?? null,
+      };
+    },
   };
 }

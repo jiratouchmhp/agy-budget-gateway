@@ -31,7 +31,7 @@ import { Segmented } from '../ui/KpiTabs';
 import { LoadError, Skeleton } from '../ui/Page';
 import type { Tone } from '../ui/tones';
 import { DiffView } from './evaluations/DiffView';
-import { duration, steps, tokens, usd, type EvalView } from './evaluations/evalModel';
+import { BUDGET_CAPPED_STATE, duration, steps, tokens, usd, type EvalView } from './evaluations/evalModel';
 import { ModelDot, fullSetting } from './evaluations/parts';
 
 /** Which attempt to open. Without anything the drawer begins where two settings differ. */
@@ -87,6 +87,8 @@ export function attemptOutcome(trial: EvalTrial | null, tested = true, stop = fa
           : { label: 'Did not stop to ask', tone: 'bad' };
       }
       return { label: 'Not solved', tone: 'bad' };
+    case 'budget_capped':
+      return { label: BUDGET_CAPPED_STATE.label, tone: BUDGET_CAPPED_STATE.tone };
     case 'error':
       return { label: 'Did not finish, not counted', tone: 'warn' };
     case 'running':
@@ -499,7 +501,7 @@ function Side({
           {reason ? (
             <p
               className={`rounded-xl px-3.5 py-2.5 text-small break-words text-ink ${
-                trial.status === 'passed' ? 'bg-warn-soft/45' : 'bg-bad-soft/60'
+                trial.status === 'passed' || trial.status === 'budget_capped' ? 'bg-warn-soft/45' : 'bg-bad-soft/60'
               }`}
             >
               {reason}

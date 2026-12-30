@@ -170,6 +170,7 @@ export const ROUTE_PARAMS = [
   'day',
   'connect',
   'editor',
+  'run',
 ] as const;
 
 /** Cross-page handoff query parameters (e.g. Evaluations → Routing / Scenario planner). */

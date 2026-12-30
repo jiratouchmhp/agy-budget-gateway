@@ -1,6 +1,14 @@
-import type { ReactNode } from 'react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import { Hourglass, Play, RotateCcw, Square, TerminalSquare } from 'lucide-react';
-import { isScoredTrial, isTestedCase, settingKey, type EvalRunDetail, type EvalSetting } from '@agy/shared';
+import {
+  EVAL_HARD_MAX_BUDGET_USD,
+  isScoredTrial,
+  isTestedCase,
+  settingKey,
+  type EvalRunDetail,
+  type EvalSetting,
+} from '@agy/shared';
+import { getEvalRunDetail, resumeEvalRun } from '../../../api/evals';
 import { pluralize } from '../../../utils/format';
 import { Callout } from '../../ui/Callout';
 import { Card } from '../../ui/Card';
@@ -8,7 +16,7 @@ import { IconTile } from '../../ui/Chip';
 import { CountUp } from '../../ui/CountUp';
 import { EmptyArt } from '../../ui/EmptyArt';
 import { Legend } from '../../ui/Bars';
-import { canContinue, runPhase, usd, usdShort, type RunModels } from './evalModel';
+import { BUDGET_CAPPED_STATE, canContinue, runPhase, usd, usdShort, type RunModels } from './evalModel';
 import { EffortTag, ModelDot } from './parts';
 
 /** No run yet, and the test runner is ready. */
@@ -71,7 +79,7 @@ export function RunnerMissing({ compact }: { compact: boolean }) {
   );
 }
 
-const DONE = ['passed', 'failed', 'error', 'skipped'];
+const DONE = ['passed', 'failed', 'error', 'skipped', 'budget_capped'];
 
 /** A run that is starting or going: how far it is and what it has spent. */
 export function RunProgress({
@@ -92,6 +100,7 @@ export function RunProgress({
   const total = Math.max(run.totalTrials, run.trials.length);
   const done = run.trials.filter((t) => DONE.includes(t.status)).length || run.completedTrials;
   const untested = new Set(run.cases.filter((c) => !isTestedCase(c, run.harness)).map((c) => c.caseId));
+  const hasCapped = run.trials.some((t) => t.status === 'budget_capped');
   const working = run.trials.filter((t) => t.status === 'running').length;
   const settings: EvalSetting[] = run.settings.length > 0 ? run.settings : [...new Map(
     run.trials.map((t) => [settingKey(t), { modelId: t.modelId, effort: t.effort }]),
@@ -162,6 +171,7 @@ export function RunProgress({
                 { label: 'Solved', color: 'var(--good-fill)' },
                 { label: 'Not solved', color: 'var(--hot-fill)' },
                 ...(untested.size > 0 ? [{ label: 'Answered, not tested', color: 'var(--viz-1)' }] : []),
+                ...(hasCapped ? [{ label: BUDGET_CAPPED_STATE.label, color: 'var(--warn-fill)' }] : []),
                 { label: 'No result', color: 'var(--viz-0)' },
                 { label: `Working now${working > 0 ? ` (${working})` : ''}`, color: 'var(--heat-3)' },
                 { label: 'Waiting', color: 'var(--line-strong)' },
@@ -178,6 +188,7 @@ export function RunProgress({
                 { n: scored(true, 'passed'), color: 'var(--good-fill)' },
                 { n: scored(true, 'failed'), color: 'var(--hot-fill)' },
                 { n: scored(false, 'passed', 'failed'), color: 'var(--viz-1)' },
+                { n: count('budget_capped'), color: 'var(--warn-fill)' },
                 { n: count('error', 'skipped'), color: 'var(--viz-0)' },
                 { n: count('running'), color: 'var(--heat-3)' },
               ];
@@ -264,16 +275,134 @@ export function NothingFinished({ onOpen }: { onOpen: () => void }) {
   );
 }
 
+function defaultResumeLimit(floorUsd: number, hardCap: number): string {
+  if (floorUsd >= hardCap - 1e-9) return String(hardCap);
+  const bumped = Math.max(Math.ceil(floorUsd + 5), Math.ceil(floorUsd * 2));
+  const chosen = Math.min(hardCap, bumped);
+  if (chosen > floorUsd + 1e-9) return String(chosen);
+  return String(Number(Math.min(hardCap, floorUsd + 1).toFixed(2)));
+}
+
 /** Why a run ended before every attempt was done. */
-export function RunEnded({ run, busy, onResume }: { run: EvalRunDetail; busy: string | null; onResume?: () => void }) {
+export function RunEnded({
+  run,
+  busy,
+  maxBudgetUsd = EVAL_HARD_MAX_BUDGET_USD,
+  canResume,
+  onResume,
+  onResumed,
+  onRefresh,
+}: {
+  run: EvalRunDetail;
+  busy: string | null;
+  /** Organization hard spend cap for one run (defaults to $25). */
+  maxBudgetUsd?: number;
+  /** Whether the viewer is allowed to continue the run. Defaults to `Boolean(onResume || onResumed)`. */
+  canResume?: boolean;
+  onResume?: () => void;
+  /** Called with refreshed run detail after continuing a spend-capped run succeeds. */
+  onResumed?: (detail: EvalRunDetail) => void;
+  /** Called when resuming fails so the UI reloads any limit or status saved before dispatch failed. */
+  onRefresh?: () => void | Promise<void>;
+}) {
+  const inputId = useId();
+  const hardCap = Number.isFinite(maxBudgetUsd) && maxBudgetUsd > 0 ? maxBudgetUsd : EVAL_HARD_MAX_BUDGET_USD;
+  const floorUsd = Math.max(run.maxBudgetUsd, run.totalCostUsd);
+  const roundedFloorUsd = Number(floorUsd.toFixed(2));
+  const roundedHardCap = Number(hardCap.toFixed(2));
+  const allowSameLimit = run.status === 'failed';
+  const minNextUsd = allowSameLimit
+    ? roundedFloorUsd
+    : Number((Math.floor(floorUsd * 100 + 1e-9) / 100 + 0.01).toFixed(2));
+  const atHardCap = !allowSameLimit && minNextUsd > roundedHardCap + 1e-9;
+  const [nextLimit, setNextLimit] = useState(() =>
+    allowSameLimit ? String(roundedFloorUsd) : defaultResumeLimit(floorUsd, hardCap),
+  );
+  const [resuming, setResuming] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+  const [resumedLimitUsd, setResumedLimitUsd] = useState<number | null>(null);
+
+  useEffect(() => {
+    setNextLimit(allowSameLimit ? String(roundedFloorUsd) : defaultResumeLimit(floorUsd, hardCap));
+    setResumedLimitUsd(null);
+  }, [run.runId, allowSameLimit, roundedFloorUsd, floorUsd, hardCap]);
+
+  useEffect(() => {
+    setResumeError(null);
+  }, [run.runId]);
+
   const phase = runPhase(run);
   if (phase === 'finished' || phase === 'starting' || phase === 'running') return null;
+
   const left = run.trials.filter((t) => t.status === 'skipped' || t.status === 'pending').length;
+  const requeueable = run.trials.filter(
+    (t) =>
+      (t.status === 'skipped' || t.status === 'pending' || t.status === 'running') &&
+      !t.wasDowngraded &&
+      !t.blockCategory &&
+      t.errorCode !== 'blocked' &&
+      (t.modelArmorVerdict ?? '').toUpperCase() !== 'BLOCKED',
+  ).length;
   const missing = left > 0 ? `${pluralize(left, 'attempt')} did not run.` : '';
+  const allowedToResume = canResume ?? Boolean(onResume || onResumed);
+  const canContinueAtCap = phase === 'stopped_at_cap' && run.harness === 'agy' && requeueable > 0 && allowedToResume;
+
+  const parsedLimit = Number(nextLimit);
+  const roundedLimit =
+    nextLimit.trim() !== '' && Number.isFinite(parsedLimit) ? Number(parsedLimit.toFixed(2)) : Number.NaN;
+  const meetsFloor = allowSameLimit
+    ? roundedLimit >= roundedFloorUsd - 1e-9
+    : roundedLimit > floorUsd + 1e-9;
+  const limitValid =
+    !atHardCap && Number.isFinite(roundedLimit) && meetsFloor && roundedLimit <= roundedHardCap + 1e-9;
+  const validationText = atHardCap
+    ? null
+    : !Number.isFinite(roundedLimit) || !meetsFloor
+      ? allowSameLimit
+        ? `Enter ${usdShort(roundedFloorUsd)} or more.`
+        : `Enter more than ${usdShort(floorUsd)}.`
+      : roundedLimit > roundedHardCap + 1e-9
+        ? `The highest allowed limit is ${usdShort(hardCap)}.`
+        : null;
+
+  async function continueAtCap() {
+    if (!limitValid) return;
+    const targetUsd = roundedLimit;
+    // Omit maxBudgetUsd when retrying a failed runner dispatch at the already-saved limit.
+    const shouldSendLimit = !allowSameLimit || targetUsd > floorUsd + 1e-9;
+    setResuming(true);
+    setResumeError(null);
+    try {
+      await resumeEvalRun(run.runId, shouldSendLimit ? targetUsd : undefined);
+      setResumedLimitUsd(targetUsd);
+      if (onResumed) {
+        const refreshed = await getEvalRunDetail(run.runId);
+        onResumed(refreshed);
+      }
+    } catch (err) {
+      setResumeError(err instanceof Error ? err.message : 'Could not continue the run. Please try again.');
+      try {
+        await onRefresh?.();
+      } catch {
+        // Keep the visible error even if the background refresh fails.
+      }
+    } finally {
+      setResuming(false);
+    }
+  }
+
   const look = {
     stopped_at_cap: {
       title: `Stopped at the ${usdShort(run.maxBudgetUsd)} spend cap`,
-      text: `${missing} Raise the cap for a complete comparison.`,
+      text: `${missing} Finished attempts are kept. ${
+        requeueable === 0
+          ? 'No remaining attempt can be run again.'
+          : atHardCap
+            ? `This run reached the ${usdShort(hardCap)} highest limit. Raise Spend caps to continue it.`
+            : allowedToResume
+              ? 'Raise the limit to run the rest.'
+              : 'Someone who can start evaluations can raise the limit to continue it.'
+      }`,
       tone: 'warn' as const,
     },
     failed_to_start: {
@@ -292,7 +421,9 @@ export function RunEnded({ run, busy, onResume }: { run: EvalRunDetail; busy: st
       tone: 'info' as const,
     },
   }[phase];
-  const again = canContinue(run) && onResume;
+  const again = phase !== 'stopped_at_cap' && canContinue(run) && onResume;
+  const isBusy = busy !== null || resuming;
+
   return (
     <Callout
       tone={look.tone}
@@ -315,6 +446,59 @@ export function RunEnded({ run, busy, onResume }: { run: EvalRunDetail; busy: st
       }
     >
       <p>{look.text.trim()}</p>
+      {canContinueAtCap ? (
+        <div className="mt-2.5 space-y-1.5" data-testid="eval-resume-at-cap">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor={inputId} className="text-caption font-medium text-mid">
+              New limit (up to {usdShort(hardCap)})
+            </label>
+            <span className="flex h-8 w-[88px] items-center rounded-lg border border-line-strong bg-card px-2 text-small font-semibold text-secondary-ink focus-within:border-plot">
+              <span aria-hidden="true">$</span>
+              <input
+                id={inputId}
+                type="number"
+                inputMode="decimal"
+                data-testid="eval-resume-budget-input"
+                aria-label="New spend limit in US dollars"
+                aria-invalid={!limitValid && !atHardCap}
+                min={minNextUsd}
+                max={hardCap}
+                step="1"
+                disabled={isBusy || atHardCap}
+                value={nextLimit}
+                onChange={(e) => {
+                  setNextLimit(e.target.value);
+                  setResumeError(null);
+                  setResumedLimitUsd(null);
+                }}
+                className="w-full min-w-0 [appearance:textfield] bg-transparent font-mono-tabular outline-none disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+              />
+            </span>
+            <button
+              type="button"
+              data-testid="btn-resume-eval-run"
+              aria-busy={resuming || busy === 'resume'}
+              disabled={isBusy || !limitValid || atHardCap}
+              onClick={() => void continueAtCap()}
+              className="ledger-btn-primary ledger-btn-sm shrink-0"
+            >
+              <RotateCcw className="size-3.5" aria-hidden="true" />
+              {resuming ? 'Continuing…' : 'Continue run'}
+            </button>
+          </div>
+          {validationText ? <p className="text-caption text-bad">{validationText}</p> : null}
+          {resumeError ? (
+            <p role="alert" data-testid="eval-resume-error" className="text-caption text-bad">
+              {resumeError}
+            </p>
+          ) : null}
+          {resumedLimitUsd !== null ? (
+            <p data-testid="eval-resume-started" className="text-caption text-good">
+              Continuing the run with a {usdShort(resumedLimitUsd)} limit. Finished attempts are kept.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
     </Callout>
   );
 }

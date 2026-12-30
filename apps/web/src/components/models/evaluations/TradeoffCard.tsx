@@ -10,7 +10,7 @@ import {
 import { Card } from '../../ui/Card';
 import { Segmented } from '../../ui/KpiTabs';
 import { SeriesPathChart, type PathSeries } from '../../viz';
-import { MEASURES, byEffort, effortText, isTooLowToPick, percent, stepTicks, timeTicks, type EvalView } from './evalModel';
+import { MEASURES, byEffort, effortText, isSolePick, percent, stepTicks, timeTicks, type EvalView } from './evalModel';
 
 /** Up to this many dots each carry their full name. With more, a line is named once and its dots by effort. */
 const FULL_NAMES = 5;
@@ -35,7 +35,7 @@ export function effortSeries(view: EvalView, measure: EvalMeasure): PathSeries[]
       x: MEASURES[measure].value(r)!,
       y: r.solveRate * 100,
       range: [r.range[0] * 100, r.range[1] * 100] as const,
-      ring: !isTooLowToPick(view.best) && view.best === r,
+      ring: isSolePick(view, r),
       faded: r.ruledOutBy.length > 0,
       note: r.ruledOutBy.length > 0 ? `Ruled out: ${r.ruledOutBy.map((id) => EVAL_CHECK_LABELS[id].toLowerCase()).join(', ')}` : undefined,
       detail: [
@@ -98,7 +98,7 @@ export function TradeoffCard({ view, span }: { view: EvalView; span: 6 | 7 | 12 
         header={
           <p data-chart-only="" className="flex items-center gap-2 text-small text-muted">
             <span aria-hidden="true" className="h-4 w-[7px] shrink-0 rounded-full bg-viz-1/20" />
-            {xs.length >= 6 && view.best && !isTooLowToPick(view.best)
+            {xs.length >= 6 && view.best && isSolePick(view, view.best)
               ? 'Pale bar shows the recommended likely range. Hover any dot for its range.'
               : EVAL_CHART_NOTES.range}
           </p>

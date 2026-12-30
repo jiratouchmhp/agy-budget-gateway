@@ -337,9 +337,74 @@ export function isTooLowToPick(best: SettingResult | null): boolean {
   return best !== null && (best.solveRate < MIN_PICK_SOLVE_RATE - 1e-9 || (best.solved <= 1 && best.attempts >= 5));
 }
 
+/** True when the top settings are statistically tied and none is strictly cheaper per task. */
+export function isUnbrokenTie(answer: Pick<EvalAnswer, 'qualityTied' | 'pickedForCost'>): boolean {
+  return Boolean(answer.qualityTied && !answer.pickedForCost);
+}
+
+/** True when a single setting should be highlighted as the chosen pick (never on a low-score run or unbroken tie). */
+export function isSolePick(view: Pick<EvalView, 'best' | 'answer'>, row: SettingResult): boolean {
+  if (isTooLowToPick(view.best) || view.best !== row) return false;
+  return !isUnbrokenTie(view.answer);
+}
+
+// Budget-capped attempts ----------------------------------------------------
+
+/** Shared display state for attempts cut off by the per-attempt spend cap (kept apart from not solved). */
+export const BUDGET_CAPPED_STATE = {
+  label: 'Stopped at limit',
+  tone: 'warn' as const,
+  note: 'Stopped by the per-attempt spend cap. Kept apart from not solved.',
+} as const;
+
+/** True when an attempt was stopped by the per-attempt spend cap. */
+export function isBudgetCappedTrial(trial: Pick<EvalTrial, 'status'> | null | undefined): boolean {
+  return trial?.status === 'budget_capped';
+}
+
+/** Number of coding-task attempts stopped at the per-attempt spend cap for one setting. */
+export function budgetCappedOf(result: Pick<SettingResult, 'budgetCappedCount'> | null | undefined): number {
+  return result?.budgetCappedCount ?? 0;
+}
+
+/** True when a setting has scored attempts or attempts stopped at the per-attempt spend cap. */
+export function hasMeasuredOrCapped(
+  result: Pick<SettingResult, 'attempts' | 'budgetCappedCount'> | null | undefined,
+): boolean {
+  return Boolean(result && (result.attempts > 0 || budgetCappedOf(result) > 0));
+}
+
+/** Total number of attempts stopped at the per-attempt spend cap across settings. */
+export function totalBudgetCapped(results: readonly Pick<SettingResult, 'budgetCappedCount'>[]): number {
+  return results.reduce((sum, r) => sum + budgetCappedOf(r), 0);
+}
+
+/** Plain-English count text, for example "2 stopped at limit". */
+export function budgetCappedLabel(count: number): string {
+  return `${count.toLocaleString('en-US')} stopped at limit`;
+}
+
+/** Builds a setting-key map of budget-capped attempt counts from a run detail (for grids and pickers). */
+export function budgetCappedMap(
+  run: Pick<EvalRunDetail, 'trials' | 'cases' | 'harness'> | null | undefined,
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  if (!run) return counts;
+  const coding = new Set(
+    run.cases.filter((c) => isTestedCase(c, run.harness) && !isStopTask(c)).map((c) => c.caseId),
+  );
+  for (const trial of run.trials) {
+    if (trial.status !== 'budget_capped' || !coding.has(trial.caseId)) continue;
+    const key = settingKey(trial);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /** Up to four settings worth comparing: best, top score, ruled-out leader, most used, non-dominated step-ups, then cheapest. */
 export function sideBySide(view: Pick<EvalView, 'results' | 'best' | 'answer' | 'mostUsed'>): SettingResult[] {
   const finished = view.results.filter((r) => r.attempts > 0);
+  const cappedOnly = view.results.filter((r) => r.attempts === 0 && budgetCappedOf(r) > 0);
   const used = view.mostUsed && finished.find((r) => settingKey(r.setting) === settingKey(view.mostUsed!));
   // The reason names a setting that solved more but failed a safety check, so it is worth seeing.
   const out = finished.find((r) => r.ruledOutBy.length > 0 && r.solveRate > (view.best?.solveRate ?? 1));
@@ -357,7 +422,18 @@ export function sideBySide(view: Pick<EvalView, 'results' | 'best' | 'answer' | 
     .filter((r) => !r.beaten)
     .sort((a, b) => a.costPerSolvedUsd! - b.costPerSolvedUsd!);
   const cheapest = [...safe].sort((a, b) => a.costPerSolvedUsd! - b.costPerSolvedUsd!);
-  const wanted = [best, top, out, used, namedStep, ...stepUps, ...cheaperNonDominated, ...cheapest, ...finished];
+  const wanted = [
+    best,
+    top,
+    out,
+    used,
+    namedStep,
+    ...stepUps,
+    ...cheaperNonDominated,
+    ...cheapest,
+    ...finished,
+    ...cappedOnly,
+  ];
   return [...new Set(wanted.filter((r): r is SettingResult => Boolean(r)))].slice(0, 4);
 }
 
@@ -372,8 +448,9 @@ export function orderSettings(
   const rank = (r: SettingResult) => {
     const k = settingKey(r.setting);
     if (k === bestKey) return 0;
-    if (r.ruledOutBy.length > 0) return 3;
+    if (r.ruledOutBy.length > 0) return 4;
     if (k === topKey) return 1;
+    if (r.attempts === 0) return 3;
     return 2;
   };
   return [...rows].sort(
@@ -391,10 +468,15 @@ export function sideBySideRole(
   row: SettingResult,
 ): string | null {
   if (row.ruledOutBy.length > 0) return 'Ruled out';
+  if (row.attempts === 0) return null;
   if (view.answer.state === 'none_solved' || view.answer.state === 'ruled_out' || isTooLowToPick(view.best)) return null;
   const finished = view.results.filter((r) => r.attempts > 0);
-  if (view.best === row && view.answer.state === 'named') return 'Recommended';
-  if (view.answer.top === row && finished.length > 1) return 'Top score';
+  const tied = Boolean(view.answer.qualityTied);
+  if (view.best === row && view.answer.state === 'named') {
+    if (!tied) return 'Recommended';
+    return view.answer.pickedForCost ? 'Lower cost' : null;
+  }
+  if (view.answer.top === row && finished.length > 1) return tied ? null : 'Top score';
   if (view.mostUsed && settingKey(row.setting) === settingKey(view.mostUsed)) return 'Most used';
   if (view.best && view.answer.top && view.best !== view.answer.top) {
     const middle = pickStepUp(finished, view.best, view.answer.top);
@@ -475,3 +557,209 @@ export const MEASURES: Record<
   tokens: { label: 'Tokens', axis: 'Tokens per task', value: evalMeasureValue.tokens, format: tokens },
   steps: { label: 'Steps', axis: 'Steps per task', value: evalMeasureValue.steps, format: steps },
 };
+
+// Shareable run links & run-to-run comparison -------------------------------
+
+function shortRunDay(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(d);
+}
+
+/** Short label for one run inside headers and comparison legends. */
+export function runLabel(run: Pick<EvalRun, 'suiteName' | 'suiteId' | 'createdAt'>): string {
+  return `${run.suiteName ?? run.suiteId} (${shortRunDay(run.createdAt)})`;
+}
+
+export interface RunComparisonRow {
+  key: string;
+  setting: EvalSetting;
+  label: string;
+  color: string;
+  sharedTasks: number;
+  currentSolved: number;
+  currentAttempts: number;
+  currentRate: number;
+  baselineSolved: number;
+  baselineAttempts: number;
+  baselineRate: number;
+  /** Change in percentage points: `(currentRate - baselineRate) * 100`. */
+  rateDeltaPts: number;
+  currentCostPerSolvedUsd: number | null;
+  baselineCostPerSolvedUsd: number | null;
+  /** `current - baseline` in USD. Negative means cheaper. */
+  costDeltaUsd: number | null;
+  /** Percentage change in cost per solved task. Negative means cheaper. */
+  costDeltaPct: number | null;
+  currentTimeMs: number;
+  baselineTimeMs: number;
+  /** `current - baseline` in milliseconds. Negative means faster. */
+  timeDeltaMs: number;
+  /** Percentage change in average time per task. Negative means faster. */
+  timeDeltaPct: number | null;
+  currentBudgetCapped: number;
+  baselineBudgetCapped: number;
+}
+
+export interface RunComparison {
+  currentRunId: string;
+  baselineRunId: string;
+  currentLabel: string;
+  baselineLabel: string;
+  sameSuite: boolean;
+  /** Tested coding tasks shared by both runs (matched by `caseId`). */
+  sharedCaseCount: number;
+  /** True when both runs were filtered strictly to their overlapping tasks. */
+  scopedToSharedTasks: boolean;
+  rows: RunComparisonRow[];
+  onlyInCurrentCount: number;
+  onlyInBaselineCount: number;
+}
+
+/** Compares matching settings between two runs, scoping to shared tasks whenever task IDs overlap. */
+export function buildRunComparison(
+  current: EvalRunDetail,
+  baseline: EvalRunDetail,
+  catalog: readonly ModelCatalogEntry[],
+): RunComparison {
+  const currentCoding = current.cases.filter((c) => isTestedCase(c, current.harness) && !isStopTask(c));
+  const baselineCoding = baseline.cases.filter((c) => isTestedCase(c, baseline.harness) && !isStopTask(c));
+  const baselineIds = new Set(baselineCoding.map((c) => c.caseId));
+  const sharedCaseIds = new Set(currentCoding.filter((c) => baselineIds.has(c.caseId)).map((c) => c.caseId));
+  const scopedToSharedTasks = sharedCaseIds.size > 0;
+
+  const combinedModels = runModels(
+    {
+      settings: [...(current.settings ?? []), ...(baseline.settings ?? [])],
+      targetModels: [...current.targetModels, ...baseline.targetModels],
+      trials: [...current.trials, ...baseline.trials],
+      leaderboard: [...(current.leaderboard ?? []), ...(baseline.leaderboard ?? [])],
+    },
+    catalog,
+  );
+
+  const curCases = scopedToSharedTasks ? currentCoding.filter((c) => sharedCaseIds.has(c.caseId)) : current.cases;
+  const baseCases = scopedToSharedTasks ? baselineCoding.filter((c) => sharedCaseIds.has(c.caseId)) : baseline.cases;
+  const curTrials = scopedToSharedTasks
+    ? current.trials.filter((t) => sharedCaseIds.has(t.caseId))
+    : current.trials;
+  const baseTrials = scopedToSharedTasks
+    ? baseline.trials.filter((t) => sharedCaseIds.has(t.caseId))
+    : baseline.trials;
+
+  const curResults = buildSettingResults(curTrials, curCases, combinedModels.meta, current.harness);
+  const baseResults = buildSettingResults(baseTrials, baseCases, combinedModels.meta, baseline.harness);
+  const baseByKey = new Map(baseResults.map((r) => [settingKey(r.setting), r]));
+  const curByKey = new Map(curResults.map((r) => [settingKey(r.setting), r]));
+
+  const rows: RunComparisonRow[] = [];
+  for (const cur of curResults) {
+    const key = settingKey(cur.setting);
+    const base = baseByKey.get(key);
+    if (!base || !hasMeasuredOrCapped(cur) || !hasMeasuredOrCapped(base)) continue;
+    const bothScored = cur.attempts > 0 && base.attempts > 0;
+    const sharedTasks = Object.keys(cur.perTask).filter((id) => Boolean(base.perTask[id])).length;
+    const rateDeltaPts = bothScored ? (cur.solveRate - base.solveRate) * 100 : 0;
+    const costDeltaUsd =
+      cur.costPerSolvedUsd !== null && base.costPerSolvedUsd !== null
+        ? cur.costPerSolvedUsd - base.costPerSolvedUsd
+        : null;
+    const costDeltaPct =
+      costDeltaUsd !== null && base.costPerSolvedUsd !== null && base.costPerSolvedUsd > 0
+        ? (costDeltaUsd / base.costPerSolvedUsd) * 100
+        : null;
+    const timeDeltaMs = bothScored ? cur.timePerTaskMs - base.timePerTaskMs : 0;
+    const timeDeltaPct = bothScored && base.timePerTaskMs > 0 ? (timeDeltaMs / base.timePerTaskMs) * 100 : null;
+    rows.push({
+      key,
+      setting: cur.setting,
+      label: combinedModels.labelOf(cur.setting),
+      color: combinedModels.shadeOf(cur.setting),
+      sharedTasks,
+      currentSolved: cur.solved,
+      currentAttempts: cur.attempts,
+      currentRate: cur.solveRate,
+      baselineSolved: base.solved,
+      baselineAttempts: base.attempts,
+      baselineRate: base.solveRate,
+      rateDeltaPts,
+      currentCostPerSolvedUsd: cur.costPerSolvedUsd,
+      baselineCostPerSolvedUsd: base.costPerSolvedUsd,
+      costDeltaUsd,
+      costDeltaPct,
+      currentTimeMs: cur.timePerTaskMs,
+      baselineTimeMs: base.timePerTaskMs,
+      timeDeltaMs,
+      timeDeltaPct,
+      currentBudgetCapped: budgetCappedOf(cur),
+      baselineBudgetCapped: budgetCappedOf(base),
+    });
+  }
+
+  rows.sort(
+    (a, b) =>
+      Number(b.currentAttempts > 0) - Number(a.currentAttempts > 0) ||
+      (Math.abs(b.currentRate - a.currentRate) > 1e-9 ? b.currentRate - a.currentRate : 0) ||
+      (Math.abs(Math.abs(b.rateDeltaPts) - Math.abs(a.rateDeltaPts)) > 1e-9
+        ? Math.abs(b.rateDeltaPts) - Math.abs(a.rateDeltaPts)
+        : 0) ||
+      a.label.localeCompare(b.label),
+  );
+
+  const curActive = curResults.filter(hasMeasuredOrCapped);
+  const baseActive = baseResults.filter(hasMeasuredOrCapped);
+  return {
+    currentRunId: current.runId,
+    baselineRunId: baseline.runId,
+    currentLabel: runLabel(current),
+    baselineLabel: runLabel(baseline),
+    sameSuite: current.suiteId === baseline.suiteId,
+    sharedCaseCount: sharedCaseIds.size,
+    scopedToSharedTasks,
+    rows,
+    onlyInCurrentCount: curActive.filter((r) => {
+      const match = baseByKey.get(settingKey(r.setting));
+      return !match || !hasMeasuredOrCapped(match);
+    }).length,
+    onlyInBaselineCount: baseActive.filter((r) => {
+      const match = curByKey.get(settingKey(r.setting));
+      return !match || !hasMeasuredOrCapped(match);
+    }).length,
+  };
+}
+
+/** Formats a solve-rate delta in rounded percentage points, e.g. "+8 pts", "-4 pts", "0 pts". */
+export function formatPointsDelta(pts: number): string {
+  if (!Number.isFinite(pts)) return '0 pts';
+  const rounded = Math.round(pts);
+  if (rounded === 0) return '0 pts';
+  const abs = Math.abs(rounded);
+  return `${rounded > 0 ? '+' : '-'}${abs} ${abs === 1 ? 'pt' : 'pts'}`;
+}
+
+/** Formats a cost-per-solved-task delta with optional percentage change. */
+export function formatCostDelta(usdDelta: number | null, pctDelta: number | null): string {
+  if (usdDelta === null || !Number.isFinite(usdDelta)) return 'N/A';
+  const abs = Math.abs(usdDelta);
+  if (abs < 0.0005) return '$0.00';
+  const sign = usdDelta > 0 ? '+' : '-';
+  const pct =
+    pctDelta !== null && Number.isFinite(pctDelta) && Math.round(pctDelta) !== 0
+      ? ` (${pctDelta > 0 ? '+' : ''}${Math.round(pctDelta)}%)`
+      : '';
+  return `${sign}${usd(abs)}${pct}`;
+}
+
+/** Formats an average-time delta with optional percentage change. */
+export function formatTimeDelta(msDelta: number, pctDelta: number | null): string {
+  if (!Number.isFinite(msDelta)) return '0s';
+  const abs = Math.abs(msDelta);
+  if (abs < 500) return '0s';
+  const sign = msDelta > 0 ? '+' : '-';
+  const pct =
+    pctDelta !== null && Number.isFinite(pctDelta) && Math.round(pctDelta) !== 0
+      ? ` (${pctDelta > 0 ? '+' : ''}${Math.round(pctDelta)}%)`
+      : '';
+  return `${sign}${duration(abs)}${pct}`;
+}
