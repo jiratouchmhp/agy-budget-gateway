@@ -1,7 +1,25 @@
-import { useEffect, useState } from 'react';
-import { describeHealth, isLocalSetup, type HealthTone, type UsageTimeRange } from '@agy/shared';
-import { Check, FlaskConical, OctagonAlert, RefreshCw, TriangleAlert, type LucideIcon } from 'lucide-react';
-import { getOpsHealthSummary } from '../api/client';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  describeHealth,
+  isLocalSetup,
+  type AlertChannelHealthSummary,
+  type HealthTone,
+  type UsageTimeRange,
+} from '@agy/shared';
+import {
+  Bell,
+  BellRing,
+  Check,
+  FlaskConical,
+  Mail,
+  MessagesSquare,
+  OctagonAlert,
+  RefreshCw,
+  Slack,
+  TriangleAlert,
+  type LucideIcon,
+} from 'lucide-react';
+import { getOpsHealthSummary, requestJson, type ExtendedOpsHealthSummaryResponse } from '../api/client';
 import { getDeepDiveReliability } from '../api/deepDive';
 import { getSeries } from '../api/series';
 import { ConnectionsCard, KeyWarningsCard } from '../components/health/ConnectionCards';
@@ -11,14 +29,15 @@ import { RequestPathCard } from '../components/health/RequestPathCard';
 import { ServicesCard } from '../components/health/ServicesCard';
 import { HoursCard, ResultsCard, resultsFromSeries, resultsFromSummary, totalOf } from '../components/health/TrafficCards';
 import { formatComponentDetail, serviceInfo } from '../components/health/healthText';
-import { formatHumanDateTime } from '../components/finops/finopsFormat';
+import { formatHumanDateTime, sanitizePlainText } from '../components/finops/finopsFormat';
 import { Card, Grid, Outlook } from '../components/ui/Card';
+import { Chip, IconTile } from '../components/ui/Chip';
 import { EmptyArt } from '../components/ui/EmptyArt';
 import { Segmented } from '../components/ui/KpiTabs';
-import { LoadError, Skeleton } from '../components/ui/Page';
+import { LoadError, Skeleton, linkClass } from '../components/ui/Page';
 import { PageBar } from '../components/ui/PageBar';
 import { useLoad } from '../components/ui/useLoad';
-import { useRoute } from '../router';
+import { Link, useRoute } from '../router';
 import { useSession } from '../session';
 import { cn } from '../utils/cn';
 
@@ -33,6 +52,195 @@ const HEALTH_WINDOWS: ReadonlyArray<{ id: HealthWindowId; label: string; title: 
 ];
 
 export const AUTO_REFRESH_MS = 30_000;
+
+export interface AlertChannelsHealthResponse {
+  channels: AlertChannelHealthSummary[];
+}
+
+const ALERT_CHANNEL_ORDER: readonly string[] = ['email', 'slack', 'teams', 'pagerduty'];
+
+const ALERT_CHANNEL_META: Record<string, { label: string; icon: LucideIcon }> = {
+  email: { label: 'Email', icon: Mail },
+  slack: { label: 'Slack', icon: Slack },
+  teams: { label: 'Microsoft Teams', icon: MessagesSquare },
+  pagerduty: { label: 'PagerDuty', icon: BellRing },
+};
+
+function canonicalChannelKey(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  if (key === 'email_smtp' || key === 'email_webhook') return 'email';
+  return key;
+}
+
+function parseIsoMs(iso: string | null | undefined): number {
+  if (!iso) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+/** Normalizes, merges transport aliases (such as SMTP/webhook email), and sorts alert channel summaries. */
+export function normalizeAlertChannelHealth(
+  channels: readonly AlertChannelHealthSummary[] | null | undefined,
+): AlertChannelHealthSummary[] {
+  if (!channels || channels.length === 0) return [];
+  const merged = new Map<string, AlertChannelHealthSummary>();
+  for (const entry of channels) {
+    const channel = canonicalChannelKey(entry.channel);
+    if (!channel) continue;
+    const existing = merged.get(channel);
+    if (!existing) {
+      merged.set(channel, { ...entry, channel });
+      continue;
+    }
+    const nextSuccessMs = Math.max(parseIsoMs(existing.lastSuccessAt), parseIsoMs(entry.lastSuccessAt));
+    const existingFailMs = parseIsoMs(existing.lastFailureAt);
+    const incomingFailMs = parseIsoMs(entry.lastFailureAt);
+    const nextFailureMs = Math.max(existingFailMs, incomingFailMs);
+    const lastSuccessAt =
+      parseIsoMs(entry.lastSuccessAt) >= parseIsoMs(existing.lastSuccessAt)
+        ? entry.lastSuccessAt
+        : existing.lastSuccessAt;
+    const lastFailureAt =
+      incomingFailMs >= existingFailMs ? entry.lastFailureAt : existing.lastFailureAt;
+    const lastError =
+      incomingFailMs > existingFailMs
+        ? (entry.lastError ?? existing.lastError)
+        : (existing.lastError ?? entry.lastError);
+    const existingLatestMs = Math.max(parseIsoMs(existing.lastSuccessAt), existingFailMs);
+    const incomingLatestMs = Math.max(parseIsoMs(entry.lastSuccessAt), incomingFailMs);
+    const lastStatus =
+      nextFailureMs === nextSuccessMs && nextFailureMs !== Number.NEGATIVE_INFINITY
+        ? (existing.lastStatus === 'failed' || entry.lastStatus === 'failed' ? 'failed' : 'sent')
+        : incomingLatestMs > existingLatestMs
+          ? entry.lastStatus
+          : existing.lastStatus;
+    merged.set(channel, {
+      channel,
+      lastStatus,
+      lastSuccessAt: nextSuccessMs === Number.NEGATIVE_INFINITY ? null : lastSuccessAt,
+      lastFailureAt: nextFailureMs === Number.NEGATIVE_INFINITY ? null : lastFailureAt,
+      lastError,
+      recentSuccessCount: existing.recentSuccessCount + entry.recentSuccessCount,
+      recentFailureCount: existing.recentFailureCount + entry.recentFailureCount,
+    });
+  }
+  return Array.from(merged.values()).sort((a, b) => {
+    const aIdx = ALERT_CHANNEL_ORDER.indexOf(a.channel);
+    const bIdx = ALERT_CHANNEL_ORDER.indexOf(b.channel);
+    if (aIdx !== -1 || bIdx !== -1) {
+      if (aIdx === -1) return 1;
+      if (bIdx === -1) return -1;
+      return aIdx - bIdx;
+    }
+    return a.channel.localeCompare(b.channel);
+  });
+}
+
+/** Per-channel alert delivery health over the last 7 days. Omitted when no channels have deliveries. */
+export function AlertChannelsCard({
+  channels,
+  timeZone,
+  canOpenSettings,
+}: {
+  channels: readonly AlertChannelHealthSummary[] | null | undefined;
+  timeZone: string;
+  canOpenSettings: boolean;
+}) {
+  const rows = useMemo(() => normalizeAlertChannelHealth(channels), [channels]);
+  if (rows.length === 0) return null;
+
+  const failingCount = rows.filter((r) => r.lastStatus === 'failed').length;
+  const recoveredCount = rows.filter((r) => r.lastStatus === 'sent' && r.recentFailureCount > 0).length;
+  const finding =
+    failingCount > 0
+      ? failingCount === 1
+        ? '**1** alert channel had a recent delivery failure.'
+        : `**${failingCount}** alert channels had recent delivery failures.`
+      : recoveredCount > 0
+        ? 'All active alert channels are delivering now, with earlier failures recorded.'
+        : rows.length === 1
+          ? '**1** alert channel is delivering normally.'
+          : `**All ${rows.length}** alert channels are delivering normally.`;
+
+  return (
+    <Card
+      span={12}
+      wide
+      icon={Bell}
+      tone={failingCount > 0 || recoveredCount > 0 ? 'warn' : 'good'}
+      title="Alert channels"
+      finding={finding}
+      info="Shows per-channel delivery results from the last 7 days for email, Slack, Microsoft Teams, and PagerDuty. Channels without recent deliveries are omitted."
+      testId="health-alert-channels-card"
+      action={
+        <div className="flex flex-wrap items-center gap-2">
+          <Chip tone="plain">Last 7 days</Chip>
+          {canOpenSettings ? (
+            <Link to={{ page: 'settings', view: 'notifications' }} className={linkClass}>
+              Notification settings
+            </Link>
+          ) : null}
+        </div>
+      }
+    >
+      <ul className="-my-2.5 divide-y divide-line">
+        {rows.map((row) => {
+          const meta = ALERT_CHANNEL_META[row.channel] ?? {
+            label: sanitizePlainText(row.channel),
+            icon: Bell,
+          };
+          const isFailing = row.lastStatus === 'failed';
+          const isRecovered = !isFailing && row.recentFailureCount > 0;
+          const statusTone = isFailing ? 'bad' : isRecovered ? 'warn' : 'good';
+          const statusLabel = isFailing ? 'Failing' : isRecovered ? 'Recovered' : 'Healthy';
+          const timingParts: string[] = [];
+          if (isFailing) {
+            if (row.lastFailureAt) timingParts.push(`Last failed ${formatHumanDateTime(row.lastFailureAt, timeZone)}`);
+            if (row.lastSuccessAt) timingParts.push(`Last sent ${formatHumanDateTime(row.lastSuccessAt, timeZone)}`);
+          } else {
+            if (row.lastSuccessAt) timingParts.push(`Last sent ${formatHumanDateTime(row.lastSuccessAt, timeZone)}`);
+            if (row.lastFailureAt) timingParts.push(`Last failed ${formatHumanDateTime(row.lastFailureAt, timeZone)}`);
+          }
+          const countText =
+            row.recentFailureCount > 0
+              ? `${row.recentSuccessCount.toLocaleString('en-US')} sent, ${row.recentFailureCount.toLocaleString('en-US')} failed`
+              : `${row.recentSuccessCount.toLocaleString('en-US')} sent`;
+
+          return (
+            <li
+              key={row.channel}
+              data-testid={`health-alert-channel-${row.channel}`}
+              data-status={row.lastStatus}
+              className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 py-2.5"
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-3">
+                <IconTile icon={meta.icon} tone={isFailing ? 'bad' : isRecovered ? 'warn' : 'blue'} size="sm" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-body font-semibold text-secondary-ink">{meta.label}</span>
+                    <Chip tone={statusTone}>{statusLabel}</Chip>
+                  </div>
+                  <p className="mt-0.5 text-caption text-muted">
+                    <span className="font-mono-tabular">{countText}</span>
+                    {timingParts.length > 0 ? ` · ${timingParts.join(' · ')}` : ''}
+                  </p>
+                  {isFailing && row.lastError ? (
+                    <p
+                      data-testid={`health-alert-channel-error-${row.channel}`}
+                      className="mt-1 break-words text-caption text-bad"
+                    >
+                      {sanitizePlainText(row.lastError)}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </Card>
+  );
+}
 
 /**
  * Runs `onTick` every `intervalMs` only while the tab is visible, skips ticks while hidden, and
@@ -94,6 +302,14 @@ export function SystemHealthPage() {
 
   const isUnit = role === 'bu_admin';
   const canLoadReliability = can.canViewSystemHealth && role !== 'developer';
+  const canLoadAlertChannels =
+    canLoadReliability &&
+    (role === null ||
+      role === 'org_admin' ||
+      role === 'bu_admin' ||
+      role === 'finops_viewer' ||
+      role === 'security_auditor');
+  const canOpenSettings = can.canManageSettingsAndGuardrails || can.canViewSettingsReadOnly;
 
   const summaryLoad = useLoad(
     canLoadReliability ? `checks:${round}:${autoTick}` : null,
@@ -134,7 +350,22 @@ export function SystemHealthPage() {
     true,
   );
 
+  const alertChannelsLoad = useLoad<AlertChannelsHealthResponse | null>(
+    canLoadAlertChannels ? `alert-channels:${round}:${autoTick}:${role ?? 'anon'}` : null,
+    (signal) =>
+      requestJson<AlertChannelsHealthResponse>('/api/v1/ops/alert-channels/health', {
+        signal,
+      }).catch(() => null),
+    'Could not load alert channel health.',
+    true,
+  );
+
   const summary = summaryLoad.data;
+  const alertChannels =
+    alertChannelsLoad.data?.channels ??
+    (summary as (ExtendedOpsHealthSummaryResponse & { alertChannels?: AlertChannelHealthSummary[] }) | null)
+      ?.alertChannels ??
+    null;
   const timeZone = tree?.organizations[0]?.policy.resetTimezone || 'UTC';
   const checking = summaryLoad.loading;
 
@@ -320,6 +551,7 @@ export function SystemHealthPage() {
             ) : null}
 
             <ServicesCard components={visibleComponents} isLocal={isLocal} timeZone={timeZone} openId={route.params.item ?? null} onOpen={openService} />
+            <AlertChannelsCard channels={alertChannels} timeZone={timeZone} canOpenSettings={canOpenSettings} />
           </Grid>
         </>
       )}

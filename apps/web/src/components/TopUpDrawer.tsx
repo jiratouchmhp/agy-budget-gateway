@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useContext, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Building2, ShieldCheck, User, Users, type LucideIcon } from 'lucide-react';
 import type {
   HierarchyTreeResponse,
@@ -10,7 +10,8 @@ import type {
 } from '@agy/shared';
 import { getPaginatedUsers, getPortalMe } from '../api/client';
 import { applyInstantTopUp, createTopUpRequest } from '../api/topups';
-import { PORTAL_COPY, fill, type PortalLocale } from '../i18n/portalCopy';
+import { PORTAL_COPY, fill, formatNextMonthlyResetDate, type PortalLocale } from '../i18n/portalCopy';
+import { SessionContext } from '../session';
 import { cn } from '../utils/cn';
 import { formatDisplayCurrency, formatUsdSubtitle, pluralize } from '../utils/format';
 import { AsyncScopePicker, type ScopeSelection } from './AsyncScopePicker';
@@ -30,6 +31,28 @@ const USER_DAILY_PRESETS = ['10', '25', '50', '100'];
 const POOL_MONTHLY_PRESETS = ['250', '500', '1000', '2500'];
 const USER_DAILY_DAYS = ['1', '3', '7', '14'];
 const POOL_MONTHLY_DAYS = ['1', '3', '7', '14', '30'];
+export const TOPUP_DURATION_END_OF_MONTH = 'end_of_month';
+export const TOPUP_DURATION_CUSTOM_DATE = 'custom_date';
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MS = 86_400_000;
+
+/** Shared pools default to the end of the active budget month; personal daily boosts default to 7 days. */
+export function defaultDurationForScope(scope: ScopeType | undefined): string {
+  return scope && scope !== 'user' ? TOPUP_DURATION_END_OF_MONTH : '7';
+}
+
+function formatDateKeyInTz(date: Date, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
 
 const SCOPES: Array<{ id: TopUpScopeType; icon: LucideIcon; word: 'scopeUser' | 'scopeTeam' | 'scopeBu' }> = [
   { id: 'user', icon: User, word: 'scopeUser' },
@@ -125,6 +148,7 @@ export function TopUpDrawer({
   onCompleted,
 }: TopUpDrawerProps) {
   const { pushToast } = useToast();
+  const session = useContext(SessionContext);
   const copy = PORTAL_COPY[locale];
   const t = copy.topUp;
   const isTh = locale === 'th';
@@ -136,7 +160,9 @@ export function TopUpDrawer({
     return fill(t.dayMany, { n });
   };
 
-  const [scopeType, setScopeType] = useState<TopUpScopeType>('user');
+  const [scopeType, setScopeType] = useState<TopUpScopeType>(() =>
+    target ? requestScope(target.scopeType) : 'user',
+  );
   const [fetched, setFetched] = useState<TopUpScopeOption[]>([]);
   const [hydratedUserBudget, setHydratedUserBudget] = useState<TopUpBudget | null>(null);
   const [pickerSelection, setPickerSelection] = useState<ScopeSelection | null>(null);
@@ -145,9 +171,10 @@ export function TopUpDrawer({
   const [buEmergencyUsers, setBuEmergencyUsers] = useState<PaginatedUsersResponse['items']>([]);
   const [buEmergencyLoadingUsers, setBuEmergencyLoadingUsers] = useState(false);
 
-  const [amount, setAmount] = useState('25');
+  const [amount, setAmount] = useState(() => (target ? FIRST_AMOUNT[target.scopeType] : '25'));
   const [amountTouched, setAmountTouched] = useState(false);
-  const [days, setDays] = useState('7');
+  const [days, setDays] = useState(() => defaultDurationForScope(target?.scopeType));
+  const [customExpiresDate, setCustomExpiresDate] = useState('');
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -164,7 +191,8 @@ export function TopUpDrawer({
     setScopeType(requestScope(firstScope));
     setAmount(FIRST_AMOUNT[firstScope]);
     setAmountTouched(false);
-    setDays('7');
+    setDays(defaultDurationForScope(firstScope));
+    setCustomExpiresDate('');
     setReason('');
     setError(null);
     setFetched([]);
@@ -443,9 +471,21 @@ export function TopUpDrawer({
 
   const presets = isDaily ? USER_DAILY_PRESETS : POOL_MONTHLY_PRESETS;
   const dayOptions = isDaily ? USER_DAILY_DAYS : POOL_MONTHLY_DAYS;
+  const isEndOfMonth = !isDaily && days === TOPUP_DURATION_END_OF_MONTH;
+  const isCustomDate = !isDaily && days === TOPUP_DURATION_CUSTOM_DATE;
   const parsed = Number(amount);
   const extraUsd = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-  const parsedDays = Math.round(Number(days));
+  const parsedDays = isEndOfMonth || isCustomDate ? 0 : Math.round(Number(days));
+  const showMultiDayTotal = isDaily && extraUsd > 0 && parsedDays > 1;
+  const totalDailyUsd = showMultiDayTotal ? Number((extraUsd * parsedDays).toFixed(4)) : 0;
+  const hasPersonalMonthlyCap = previewBudget?.monthlyUncapped === false;
+  const orgTimeZone = session?.capabilities?.orgTimeZone ?? 'UTC';
+  const billingCycleStartDay = session?.capabilities?.billingCycleStartDay ?? 1;
+  const nextResetLabel = session?.capabilities
+    ? formatNextMonthlyResetDate(orgTimeZone, locale, billingCycleStartDay).dateLabel
+    : null;
+  const minCustomDate = formatDateKeyInTz(new Date(), orgTimeZone);
+  const maxCustomDate = formatDateKeyInTz(new Date(Date.now() + 365 * DAY_MS), orgTimeZone);
 
   function updateForScope(nextScope: ScopeType, prevScope: ScopeType) {
     const crossedPeriod = (prevScope === 'user') !== (nextScope === 'user');
@@ -453,7 +493,10 @@ export function TopUpDrawer({
       setAmount(FIRST_AMOUNT[nextScope]);
       if (crossedPeriod) setAmountTouched(false);
     }
-    if (nextScope === 'user' && !USER_DAILY_DAYS.includes(days)) {
+    if (crossedPeriod) {
+      setDays(defaultDurationForScope(nextScope));
+      setCustomExpiresDate('');
+    } else if (nextScope === 'user' && !USER_DAILY_DAYS.includes(days)) {
       setDays('7');
     }
   }
@@ -490,7 +533,17 @@ export function TopUpDrawer({
       setError(t.errAmount);
       return;
     }
-    if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 31) {
+    if (isCustomDate) {
+      const trimmedDate = customExpiresDate.trim();
+      if (!ISO_DATE_RE.test(trimmedDate)) {
+        setError(isTh ? 'เลือกวันที่สิ้นสุด' : 'Choose an end date.');
+        return;
+      }
+      if (trimmedDate < minCustomDate) {
+        setError(isTh ? 'วันที่สิ้นสุดต้องเป็นวันนี้หรือหลังจากนี้' : 'End date must be today or later.');
+        return;
+      }
+    } else if (!isEndOfMonth && (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 31)) {
       setError(t.errDays);
       return;
     }
@@ -503,9 +556,21 @@ export function TopUpDrawer({
     setError(null);
     setSaving(true);
     const amountLabel = isDaily ? `${money(extraUsd)}/day` : money(extraUsd);
+    const trimmedDate = customExpiresDate.trim();
+    const durationFields = isEndOfMonth
+      ? {}
+      : isCustomDate
+        ? { expiresAt: trimmedDate }
+        : { durationDays: parsedDays };
     const said = {
       amount: amountLabel,
-      days: daysText(parsedDays, isDaily),
+      days: isEndOfMonth
+        ? isTh
+          ? 'จนสิ้นสุดรอบงบประมาณเดือนนี้'
+          : 'the end of the budget month'
+        : isCustomDate
+          ? trimmedDate
+          : daysText(parsedDays, isDaily),
       name: activeScopeName || target.scopeName,
     };
 
@@ -515,14 +580,23 @@ export function TopUpDrawer({
           scopeType: activeScopeType,
           scopeId: activeScopeId,
           amountUsd: extraUsd,
-          durationDays: parsedDays,
+          ...durationFields,
           targetPeriod: effectiveTargetPeriod,
           reason: trimmedReason || (isOrgAdminSelfRequest ? 'Org admin daily allowance boost' : t.gaveReason),
         });
+        const gaveDescription = isEndOfMonth
+          ? isTh
+            ? 'มีผลทันทีจนสิ้นสุดรอบงบประมาณเดือนนี้ และปลดล็อกข้อจำกัดวงเงินแล้ว'
+            : 'Active immediately until the end of the budget month. Any limit block has been cleared.'
+          : isCustomDate
+            ? isTh
+              ? `มีผลทันทีถึง ${trimmedDate} และปลดล็อกข้อจำกัดวงเงินแล้ว`
+              : `Active immediately until ${trimmedDate}. Any limit block has been cleared.`
+            : fill(t.gaveDetail, said);
         pushToast({
           variant: 'success',
           title: fill(t.gaveTitle, said),
-          description: fill(t.gaveDetail, said),
+          description: gaveDescription,
         });
       } else {
         const reqScopeType: TopUpScopeType = requestScope(activeScopeType);
@@ -531,14 +605,23 @@ export function TopUpDrawer({
           scopeType: reqScopeType,
           scopeId: activeScopeId,
           requestedUsd: extraUsd,
-          durationDays: parsedDays,
+          ...durationFields,
           targetPeriod: effectiveTargetPeriod,
           justification: trimmedReason,
         });
+        const sentDescription = isEndOfMonth
+          ? isTh
+            ? `ส่งคำขอ ${amountLabel} จนสิ้นสุดรอบงบประมาณเดือนนี้แล้ว อยู่ระหว่างรอผู้อนุมัติพิจารณา`
+            : `Requested ${amountLabel} until the end of the budget month. Pending approver review.`
+          : isCustomDate
+            ? isTh
+              ? `ส่งคำขอ ${amountLabel} ถึง ${trimmedDate} แล้ว อยู่ระหว่างรอผู้อนุมัติพิจารณา`
+              : `Requested ${amountLabel} until ${trimmedDate}. Pending approver review.`
+            : fill(t.sentDetail, said);
         pushToast({
           variant: 'success',
           title: t.sentTitle,
-          description: fill(t.sentDetail, said),
+          description: sentDescription,
         });
       }
       onCompleted();
@@ -906,7 +989,7 @@ export function TopUpDrawer({
 
           <div>
             <label htmlFor="topup-duration-days" className="ledger-label">
-              {t.expiresAfter}
+              {isDaily ? t.expiresAfter : isTh ? 'ระยะเวลา' : 'Duration'}
             </label>
             <select
               id="topup-duration-days"
@@ -915,13 +998,84 @@ export function TopUpDrawer({
               onChange={(e) => setDays(e.target.value)}
               className="ledger-input"
             >
+              {!isDaily ? (
+                <option value={TOPUP_DURATION_END_OF_MONTH}>
+                  {isTh ? 'สิ้นสุดรอบงบประมาณเดือนนี้' : 'End of budget month'}
+                </option>
+              ) : null}
               {dayOptions.map((d) => (
                 <option key={d} value={d}>
                   {daysText(Number(d), isDaily)}
                 </option>
               ))}
+              {!isDaily ? (
+                <option value={TOPUP_DURATION_CUSTOM_DATE}>
+                  {isTh ? 'เลือกวันที่สิ้นสุด' : 'Custom date'}
+                </option>
+              ) : null}
             </select>
-            <p className="ledger-hint">{fill(t.endsNote, { days: daysText(parsedDays, isDaily) })}</p>
+            {isCustomDate ? (
+              <div className="mt-2">
+                <label htmlFor="topup-custom-expires-at" className="ledger-label">
+                  {isTh ? 'วันที่สิ้นสุด' : 'End date'}
+                </label>
+                <input
+                  id="topup-custom-expires-at"
+                  data-testid="topup-custom-date-input"
+                  type="date"
+                  required
+                  min={minCustomDate}
+                  max={maxCustomDate}
+                  value={customExpiresDate}
+                  onChange={(e) => setCustomExpiresDate(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+            ) : null}
+            <p className="ledger-hint">
+              {isEndOfMonth
+                ? isTh
+                  ? nextResetLabel
+                    ? `หมดอายุอัตโนมัติเมื่อสิ้นสุดรอบงบประมาณเดือนนี้ (${nextResetLabel})`
+                    : 'หมดอายุอัตโนมัติเมื่อสิ้นสุดรอบงบประมาณเดือนนี้'
+                  : nextResetLabel
+                    ? `Ends automatically at the end of the budget month (${nextResetLabel}).`
+                    : 'Ends automatically at the end of the budget month.'
+                : isCustomDate
+                  ? customExpiresDate
+                    ? isTh
+                      ? `สิ้นสุดเมื่อจบวันที่ ${customExpiresDate}`
+                      : `Ends at the end of ${customExpiresDate}.`
+                    : isTh
+                      ? 'เลือกวันสุดท้ายที่ต้องการให้วงเงินเสริมมีผล'
+                      : 'Pick the last day this top-up should apply.'
+                  : `${fill(t.endsNote, { days: daysText(parsedDays, isDaily) })}${
+                      !isDaily && !isTh ? ' After it ends, the cap returns to the monthly limit.' : ''
+                    }`}
+            </p>
+            {showMultiDayTotal ? (
+              <div
+                data-testid="topup-total-summary"
+                className="mt-2.5 rounded-lg border border-line bg-paper px-3 py-2 text-small"
+              >
+                <p className="font-mono-tabular font-semibold text-ink">
+                  {isTh
+                    ? `รวม: ${money(totalDailyUsd)} (${money(extraUsd)} x ${parsedDays} วัน)`
+                    : `Total: ${money(totalDailyUsd)} (${money(extraUsd)} x ${parsedDays} days)`}
+                </p>
+                {isRequest ? (
+                  <p className="mt-0.5 text-caption text-mid">
+                    {isTh
+                      ? hasPersonalMonthlyCap
+                        ? `การอนุมัติอัตโนมัติจะตรวจสอบจากยอด ${money(extraUsd)} ที่เพิ่มเข้าเพดานรายเดือน`
+                        : `การอนุมัติอัตโนมัติจะตรวจสอบจากยอดรวมทั้ง ${parsedDays} วัน`
+                      : hasPersonalMonthlyCap
+                        ? `Auto-approve checks the ${money(extraUsd)} added to your monthly cap.`
+                        : `Auto-approve checks the total amount across all ${parsedDays} days.`}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
           <div>

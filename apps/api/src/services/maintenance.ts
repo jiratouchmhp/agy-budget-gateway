@@ -2,8 +2,13 @@ import crypto from 'node:crypto';
 import { Redis } from 'ioredis';
 import { resolveModelAlias, type ComponentHealthCheck, type ModelCatalogEntry } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
+import {
+  dispatchPersonalBudgetDigest,
+  dispatchTopUpExpiryWarning,
+  getEmailTransport,
+} from './alertDispatcher.js';
 import { evaluateAndPersistSeasonalAnomalies } from './anomalyDetector.js';
-import { buildRedisOptions } from './budgetEngine.js';
+import { buildRedisOptions, resolveEffectiveBillingCycleStartDay } from './budgetEngine.js';
 import {
   buildLiteLlmModelPayload,
   resolveDefaultGcpRegion,
@@ -22,9 +27,11 @@ const MAINTENANCE_INTERVAL_MS = 60 * MINUTE_MS;
 const MAINTENANCE_OVERDUE_MS = 3 * 60 * MINUTE_MS;
 const DEFAULT_POLL_INTERVAL_MS = MINUTE_MS;
 const BUDGET_SNAPSHOT_RETENTION_DAYS = 45;
+const TOPUP_EXPIRY_WARNING_WINDOW_MS = 48 * 60 * MINUTE_MS;
 
 const LAST_RUN_REDIS_KEY = 'agy:maintenance:last_run';
 const LAST_RUN_AUDIT_ACTION = 'maintenance.run';
+const PERSONAL_DIGEST_AUDIT_ACTION = 'alerts.personal_budget_digest';
 const MAINTENANCE_LOCK_JOB = 'maintenance';
 const MAINTENANCE_LOCK_TTL_SECONDS = 300;
 
@@ -35,14 +42,17 @@ export type MaintenanceTaskId =
   | 'spend_check'
   | 'prompt_retention'
   | 'topup_expiry'
-  | 'model_reconciliation';
+  | 'model_reconciliation'
+  | 'personal_budget_digest';
 
 export interface MaintenanceTaskResult {
   id: MaintenanceTaskId;
   ok: boolean;
-  /** New spend anomalies, prompt records removed, or top-ups closed. */
+  /** New spend anomalies, prompt records removed, top-ups closed, or personal alerts summarized. */
   count: number;
   error?: string;
+  /** Optional count of expiring shared-pool top-ups warned during `topup_expiry`. */
+  warnedCount?: number;
   /** Optional reconciliation metadata (pruned orphaned routes / re-synced / remaining drifted). */
   prunedModelIds?: string[];
   resyncedModelIds?: string[];
@@ -346,6 +356,160 @@ async function reconcileModelsAndGateway(
 }
 
 /**
+ * Sends a 2-day warning for each approved team, business unit, or organization top-up
+ * expiring within 48 hours that has not been warned yet.
+ */
+export async function warnExpiringTeamTopUps(
+  services: MaintenanceServices,
+  now: Date = new Date(),
+): Promise<number> {
+  const nowIso = now.toISOString();
+  const withinIso = new Date(now.getTime() + TOPUP_EXPIRY_WARNING_WINDOW_MS).toISOString();
+  const expiring = await services.repo.listExpiringTeamTopUps(withinIso, nowIso);
+  if (expiring.length === 0) return 0;
+
+  const opsSettings = await services.repo.getOpsSettings();
+  let warned = 0;
+  for (const topUp of expiring) {
+    let scopeName = topUp.scopeName || topUp.scopeId;
+    let scopeKind: 'team' | 'business unit' | 'organization' = 'team';
+    if (topUp.scopeType === 'team') {
+      scopeName = (await services.repo.getTeam(topUp.scopeId))?.name || scopeName;
+      scopeKind = 'team';
+    } else if (topUp.scopeType === 'bu') {
+      scopeName = (await services.repo.getBusinessUnit(topUp.scopeId))?.name || scopeName;
+      scopeKind = 'business unit';
+    } else {
+      scopeName = (await services.repo.getOrganization(topUp.scopeId))?.name || scopeName;
+      scopeKind = 'organization';
+    }
+
+    const result = await dispatchTopUpExpiryWarning(
+      services,
+      topUp,
+      { scopeName, scopeKind },
+      { opsSettings },
+    );
+    const anyFailed = result.channels.some((c) => c.status === 'failed');
+    const anyDelivered = result.channels.some(
+      (c) =>
+        c.status === 'sent' || (c.status === 'skipped' && c.reason === 'already_delivered'),
+    );
+    if (anyDelivered && !anyFailed) {
+      const marked = await services.repo.markTopUpExpiryWarningSent(topUp.requestId, nowIso);
+      if (marked) warned += 1;
+    }
+  }
+  return warned;
+}
+
+/**
+ * Sends at most one completed daily summary per UTC day covering unsent personal budget threshold
+ * alerts from the last 48 hours, then marks each alert whose scoped emails all succeeded.
+ */
+export async function runPersonalBudgetDigest(
+  services: MaintenanceServices,
+  now: Date = new Date(),
+): Promise<number> {
+  const nowIso = now.toISOString();
+  const utcDay = nowIso.slice(0, 10);
+  const { events } = await services.repo.listAdminAuditEvents({
+    action: PERSONAL_DIGEST_AUDIT_ACTION,
+    limit: 1,
+  });
+  const lastSent = events[0];
+  if (lastSent) {
+    const lastMs = Date.parse(lastSent.eventTs);
+    const lastUtcDay = Number.isFinite(lastMs) ? new Date(lastMs).toISOString().slice(0, 10) : '';
+    if (lastSent.targetId === utcDay || lastUtcDay === utcDay) {
+      return 0;
+    }
+  }
+
+  if (getEmailTransport() === 'none') return 0;
+
+  const sinceIso = new Date(now.getTime() - 2 * DAY_MS).toISOString();
+  const rawPending = await services.repo.listPendingPersonalAlertDigest(sinceIso);
+  const pending = rawPending.filter(
+    (alert) => !alert.acknowledged && !alert.scopeName.endsWith(', spend in one hour'),
+  );
+  if (pending.length === 0) return 0;
+
+  const digest = await dispatchPersonalBudgetDigest(services, pending, { utcDay });
+  let count = 0;
+  if (digest.deliveredAlertIds.length > 0) {
+    const marked = await services.repo.markAlertsDigestSent(digest.deliveredAlertIds, nowIso);
+    count = marked > 0 ? marked : digest.deliveredAlertIds.length;
+  }
+
+  if (!digest.hasFailedScopes && count > 0) {
+    await services.repo.recordAdminAuditEvent({
+      eventTs: nowIso,
+      actorEmail: 'scheduled-checks@system',
+      actorRole: 'system',
+      action: PERSONAL_DIGEST_AUDIT_ACTION,
+      targetType: 'budget_alert_digest',
+      targetId: utcDay,
+      summary: `Sent daily summary of ${count} personal budget ${count === 1 ? 'alert' : 'alerts'} for ${digest.userCount} ${digest.userCount === 1 ? 'person' : 'people'}.`,
+      afterJson: JSON.stringify({
+        utcDay,
+        alertCount: count,
+        userCount: digest.userCount,
+        teamCount: digest.teamCount,
+        recipientCount: digest.recipientCount,
+      }),
+    });
+  }
+  return count;
+}
+
+async function promoteDueBillingCycleRollover(
+  services: Pick<MaintenanceServices, 'repo' | 'budgetEngine'>,
+  now: Date,
+): Promise<void> {
+  try {
+    if (services.budgetEngine) {
+      await services.budgetEngine.getOrgPeriodConfig(now);
+      return;
+    }
+    const ops = await services.repo.getOpsSettings();
+    const resolved = resolveEffectiveBillingCycleStartDay(ops, now);
+    const expectedEffectiveAt = ops.pendingBillingCycleEffectiveAt?.trim();
+    if (!resolved.shouldPromote || !expectedEffectiveAt) return;
+    const run = async (): Promise<void> => {
+      const latest = await services.repo.getOpsSettings();
+      const check = resolveEffectiveBillingCycleStartDay(latest, now);
+      if (
+        !check.shouldPromote ||
+        latest.pendingBillingCycleEffectiveAt?.trim() !== expectedEffectiveAt
+      ) {
+        return;
+      }
+      await services.repo.upsertOpsSettings({
+        billingCycleStartDay: check.billingCycleStartDay,
+        pendingBillingCycleStartDay: null,
+        pendingBillingCycleEffectiveAt: null,
+        updatedBy: 'system:billing-cycle-rollover',
+      });
+    };
+    if (typeof services.repo.withTransaction === 'function') {
+      await services.repo.withTransaction(run);
+    } else {
+      await run();
+    }
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        severity: 'ERROR',
+        event: 'maintenance_task_failed',
+        task: 'billing_cycle_rollover',
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
+}
+
+/**
  * Runs every check once and records the outcome for System Health. A check that fails is reported in
  * the result and never stops the others.
  */
@@ -356,9 +520,14 @@ export async function runMaintenance(
   const now = options.now ?? new Date();
   const clockStart = Date.now();
 
+  await promoteDueBillingCycleRollover(services, now);
+
   const tasks = [
     await runTask('spend_check', async () => {
-      const sweep = await evaluateAndPersistSeasonalAnomalies(services, { now });
+      const sweep = await evaluateAndPersistSeasonalAnomalies(services, {
+        now,
+        retryFailedChannels: true,
+      });
       return sweep.newlyPersistedCount;
     }),
     await runTask('prompt_retention', async () => {
@@ -420,14 +589,34 @@ export async function runMaintenance(
       }
       return purgedAudit + purgedSuites;
     }),
-    await runTask('topup_expiry', async () => {
-      const expired = await services.repo.expireApprovedTopUps(now);
-      if (expired > 0 && services.budgetEngine) {
-        await services.budgetEngine.syncAllPoliciesToRedis().catch(() => {});
+    await (async (): Promise<MaintenanceTaskResult> => {
+      try {
+        const expired = await services.repo.expireApprovedTopUps(now);
+        if (expired > 0 && services.budgetEngine) {
+          await services.budgetEngine.syncAllPoliciesToRedis().catch(() => {});
+        }
+        const warnedCount = await warnExpiringTeamTopUps(services, now);
+        return {
+          id: 'topup_expiry',
+          ok: true,
+          count: expired,
+          ...(warnedCount > 0 ? { warnedCount } : {}),
+        };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        console.error(
+          JSON.stringify({
+            severity: 'ERROR',
+            event: 'maintenance_task_failed',
+            task: 'topup_expiry',
+            error,
+          }),
+        );
+        return { id: 'topup_expiry', ok: false, count: 0, error };
       }
-      return expired;
-    }),
+    })(),
     await reconcileModelsAndGateway(services),
+    await runTask('personal_budget_digest', () => runPersonalBudgetDigest(services, now)),
   ];
 
   // Housekeeping: prune old budget counter snapshots and remove revoked/expired evaluation keys
@@ -551,7 +740,9 @@ async function saveRun(services: MaintenanceServices, run: MaintenanceRun): Prom
   const savedInRedis = await withRedis(services, (redis) =>
     redis.set(LAST_RUN_REDIS_KEY, JSON.stringify(run)),
   );
-  const changedData = run.tasks.some((task) => task.id !== 'spend_check' && task.count > 0);
+  const changedData = run.tasks.some(
+    (task) => task.id !== 'spend_check' && (task.count > 0 || (task.warnedCount ?? 0) > 0),
+  );
   if (savedInRedis && !changedData) return;
 
   try {
@@ -607,6 +798,7 @@ const TASK_NAMES: Record<MaintenanceTaskId, string> = {
   prompt_retention: 'the removal of old prompt records',
   topup_expiry: 'the closing of finished top-ups',
   model_reconciliation: 'the LiteLLM model route reconciliation',
+  personal_budget_digest: 'the daily personal budget summary',
 };
 
 function plural(count: number, one: string, many: string): string {
@@ -622,14 +814,20 @@ function describeOutcome(run: MaintenanceRun): string {
   const spikes = count('spend_check');
   const records = count('prompt_retention');
   const topUps = count('topup_expiry');
+  const warnedTopUps = run.tasks.find((task) => task.id === 'topup_expiry')?.warnedCount ?? 0;
   const reconciled = count('model_reconciliation');
+  const digest = count('personal_budget_digest');
   const changes = [
     ...(spikes > 0 ? [plural(spikes, 'new spend anomaly', 'new spend anomalies')] : []),
     ...(records > 0 ? [`${plural(records, 'old prompt record', 'old prompt records')} removed`] : []),
     ...(topUps > 0 ? [`${plural(topUps, 'finished top-up', 'finished top-ups')} closed`] : []),
+    ...(warnedTopUps > 0
+      ? [`${plural(warnedTopUps, 'expiring top-up warning', 'expiring top-up warnings')} sent`]
+      : []),
     ...(reconciled > 0
       ? [`${plural(reconciled, 'gateway route item', 'gateway route items')} reconciled`]
       : []),
+    ...(digest > 0 ? [`${plural(digest, 'personal alert', 'personal alerts')} summarized`] : []),
   ];
   return changes.length > 0 ? changes.join(', ') : 'nothing needed attention';
 }

@@ -265,6 +265,7 @@ if mode == "CHECK_AND_RESERVE" then
   local pruned_scopes = {}
   local rate_limit_reason = ""
   local retry_after = 0
+  local inflight_block_scope = ""
   local any_concurrency_limit = false
   local rpm_keys_to_inc = {}
   local rpm_keys_seen = {}
@@ -380,30 +381,42 @@ if mode == "CHECK_AND_RESERVE" then
           pruned_scopes[i] = true
         end
         local projected = spend + inflight + est_micro
-        local pct = math.max(100, hard_stop_pct)
+        local settled_pct = math.max(100, hard_stop_pct)
         if effective_limit > 0 then
-          pct = math.floor((projected * 100) / effective_limit)
+          settled_pct = math.floor((spend * 100) / effective_limit)
         end
 
-        if pct > highest_pct then
-          highest_pct = pct
+        if settled_pct > highest_pct then
+          highest_pct = settled_pct
         end
 
         -- Defer threshold alert dedup writes until after the 5-scope loop completes
         -- so blocked requests never write dedup keys for lower uncommitted scopes.
+        -- Thresholds, downgrade, and exhausted blocks are driven strictly by settled spend
+        -- (not held in-flight reservations), and the dedup key embeds effective_limit so
+        -- raising or topping up a budget starts a fresh set of warnings.
+        local eff_limit_str = string.format("%.0f", math.floor(effective_limit))
         local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
         for _, th in ipairs(thresholds) do
-          if pct >= th then
+          if settled_pct >= th then
             table.insert(pending_alerts, {
               scope_label = scope_label,
-              dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th),
-              entry = scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct),
+              dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. eff_limit_str .. ":" .. tostring(th),
+              entry = scope_label .. ":" .. tostring(th) .. ":" .. tostring(settled_pct),
               is_hard_stop = (th == hard_stop_pct),
             })
           end
         end
 
-        if effective_limit <= 0 or pct >= hard_stop_pct then
+        local is_settled_exhausted = (effective_limit <= 0) or (settled_pct >= hard_stop_pct)
+        local hard_stop_micro = (hard_stop_pct == 100) and effective_limit or math.floor((effective_limit * hard_stop_pct) / 100)
+        local is_over_hard_stop = (not is_settled_exhausted) and (projected > hard_stop_micro)
+        -- Only return BUDGET_RESERVED_IN_FLIGHT when active in-flight holds are what prevent
+        -- this call from fitting; otherwise (inflight == 0 or spend + est > hard_stop) retrying
+        -- in a few seconds will not help, so block as BUDGET_EXCEEDED.
+        local is_inflight_blocked = is_over_hard_stop and (inflight > 0) and ((spend + est_micro) <= hard_stop_micro)
+
+        if is_settled_exhausted or (is_over_hard_stop and (not is_inflight_blocked)) then
           if enf_mode == "shadow" then
             if shadow_action ~= "SHADOW_BLOCK" then
               shadow_action = "SHADOW_BLOCK"
@@ -414,7 +427,14 @@ if mode == "CHECK_AND_RESERVE" then
             triggered_scope = scope_label
             break
           end
-        elseif pct >= downgrade_pct then
+        elseif is_inflight_blocked and enf_mode ~= "shadow" then
+          -- Admission control still prevents parallel overspend, but record a transient
+          -- in-flight hold block without breaking early so any truly exhausted broader
+          -- scope still takes precedence with BUDGET_EXCEEDED.
+          if inflight_block_scope == "" then
+            inflight_block_scope = scope_label
+          end
+        elseif settled_pct >= downgrade_pct then
           if enf_mode == "shadow" then
             if shadow_action == "" then
               shadow_action = "SHADOW_DOWNGRADE"
@@ -426,6 +446,12 @@ if mode == "CHECK_AND_RESERVE" then
           end
         end
       end
+    end
+    if action ~= "BLOCK" and inflight_block_scope ~= "" then
+      action = "BLOCK"
+      triggered_scope = inflight_block_scope
+      rate_limit_reason = "BUDGET_RESERVED_IN_FLIGHT"
+      retry_after = 5
     end
   end
 
@@ -503,7 +529,8 @@ if mode == "CHECK_AND_RESERVE" then
   end
 
   if rate_limit_reason ~= "" then
-    return { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after }
+    local rl_pct = (rate_limit_reason == "BUDGET_RESERVED_IN_FLIGHT") and highest_pct or 100
+    return { "BLOCK", triggered_scope, rl_pct, "", "", rate_limit_reason, retry_after }
   end
   if shadow_action ~= "" then
     return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), "", "", 0, shadow_action, shadow_scope }
@@ -534,6 +561,17 @@ elseif mode == "SETTLE" then
   local tpm_minute_str = tostring(ARGV[12] or "")
   local reconciled_tpm_seen = {}
 
+  -- Once-only settlement guard: prevents double-charging spend or TPM when a Redis
+  -- reply is lost and the client or background retry replays SETTLE for the same request.
+  -- In-flight holds are still released idempotently below even when already_settled is true.
+  local already_settled = false
+  if request_id ~= "" then
+    local settled_key = "agy:settled:" .. request_id
+    if not redis.call("SET", settled_key, "1", "NX", "EX", 86400) then
+      already_settled = true
+    end
+  end
+
   for _, i in ipairs(active_scope_positions(2)) do
     local spend_key = KEYS[(i * 2) + 1]
     local inflight_key = KEYS[(i * 2) + 2]
@@ -542,19 +580,21 @@ elseif mode == "SETTLE" then
     local exp_key = inflight_key .. ":inflight_exp"
     local ttl = tonumber(ARGV[4 + i]) or 3888000
 
-    if actual > 0 then
-      redis.call("INCRBY", spend_key, actual)
-      redis.call("EXPIRE", spend_key, ttl)
-    end
-    if tpm_delta > 0 and tpm_minute_str ~= "" then
-      local rl_scope_id = derive_rl_scope_from_spend_key(spend_key)
-      if rl_scope_id and not reconciled_tpm_seen[rl_scope_id] then
-        reconciled_tpm_seen[rl_scope_id] = true
-        local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. tpm_minute_str
-        local tpm_pol_limit = tonumber(redis.call("HGET", "agy:policy:" .. rl_scope_id, "tpm_limit")) or 0
-        if tpm_pol_limit > 0 or redis.call("GET", tpm_key) ~= false then
-          redis.call("INCRBY", tpm_key, tpm_delta)
-          redis.call("EXPIRE", tpm_key, 120)
+    if not already_settled then
+      if actual > 0 then
+        redis.call("INCRBY", spend_key, actual)
+        redis.call("EXPIRE", spend_key, ttl)
+      end
+      if tpm_delta > 0 and tpm_minute_str ~= "" then
+        local rl_scope_id = derive_rl_scope_from_spend_key(spend_key)
+        if rl_scope_id and not reconciled_tpm_seen[rl_scope_id] then
+          reconciled_tpm_seen[rl_scope_id] = true
+          local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. tpm_minute_str
+          local tpm_pol_limit = tonumber(redis.call("HGET", "agy:policy:" .. rl_scope_id, "tpm_limit")) or 0
+          if tpm_pol_limit > 0 or redis.call("GET", tpm_key) ~= false then
+            redis.call("INCRBY", tpm_key, tpm_delta)
+            redis.call("EXPIRE", tpm_key, 120)
+          end
         end
       end
     end

@@ -13,7 +13,31 @@ import {
 
 export type { CancelOrRevokeTopUpResponse };
 
-export function createTopUpRequest(input: CreateTopUpInput): Promise<TopUpRequest> {
+export type CreateTopUpRequestInput = CreateTopUpInput & {
+  /** Optional `YYYY-MM-DD` end date (in org timezone) or ISO-8601 datetime with offset. */
+  expiresAt?: string | null;
+};
+
+export type EmergencyTopUpRequestInput = EmergencyTopUpInput & {
+  /** Optional `YYYY-MM-DD` end date (in org timezone) or ISO-8601 datetime with offset. */
+  expiresAt?: string | null;
+};
+
+export type DecideTopUpRequestInput = DecideTopUpInput & {
+  /** Optional expiry override when approving (`YYYY-MM-DD` or ISO-8601 datetime with offset). */
+  expiresAt?: string | null;
+};
+
+export interface MonthlyCeilingChange {
+  previousMonthlyUsdLimit: number;
+  newMonthlyUsdLimit: number;
+}
+
+export type DecideTopUpResult = TopUpRequest & {
+  monthlyCeilingChange?: MonthlyCeilingChange;
+};
+
+export function createTopUpRequest(input: CreateTopUpRequestInput): Promise<TopUpRequest> {
   return requestJson<TopUpRequest>('/api/v1/topups', {
     method: 'POST',
     body: JSON.stringify(input),
@@ -22,19 +46,24 @@ export function createTopUpRequest(input: CreateTopUpInput): Promise<TopUpReques
 
 export async function decideTopUpRequest(
   requestId: string,
-  input: DecideTopUpInput,
-): Promise<TopUpRequest> {
-  const res = await requestJson<{ topup?: TopUpRequest } & TopUpRequest>(
+  input: DecideTopUpRequestInput,
+): Promise<DecideTopUpResult> {
+  const res = await requestJson<
+    { topup?: TopUpRequest; monthlyCeilingChange?: MonthlyCeilingChange } & TopUpRequest
+  >(
     `/api/v1/topups/${encodeURIComponent(requestId)}/decide`,
     {
       method: 'POST',
       body: JSON.stringify(input),
     },
   );
-  return res.topup ?? res;
+  const base = res.topup ?? res;
+  return res.monthlyCeilingChange
+    ? { ...base, monthlyCeilingChange: res.monthlyCeilingChange }
+    : base;
 }
 
-export function applyInstantTopUp(input: EmergencyTopUpInput): Promise<{
+export function applyInstantTopUp(input: EmergencyTopUpRequestInput): Promise<{
   policy?: BudgetPolicy;
   topup?: TopUpRequest;
   message?: string;

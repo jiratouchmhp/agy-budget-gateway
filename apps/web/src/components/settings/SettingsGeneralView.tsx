@@ -72,6 +72,21 @@ function isTimeZone(name: string): boolean {
   }
 }
 
+/** Formats the scheduled billing cycle start day notice for display in Settings. */
+export function formatPendingBillingCycleNote(
+  pendingDay: number,
+  effectiveAt: string | null | undefined,
+  timeZone: string,
+): string {
+  const dayLabel = pendingDay === 1 ? 'Day 1 (calendar month)' : `Day ${pendingDay}`;
+  const safeTz = isTimeZone(timeZone) ? timeZone : 'UTC';
+  const effectiveDate = effectiveAt ? formatHumanDate(effectiveAt, safeTz) : null;
+  if (effectiveDate && effectiveDate !== 'Not set') {
+    return `Scheduled: switches to ${dayLabel} on ${effectiveDate}.`;
+  }
+  return `Scheduled: switches to ${dayLabel} at the next billing period.`;
+}
+
 function clampCache(pct: number): number {
   return Math.min(CACHE_MAX, Math.max(CACHE_MIN, pct));
 }
@@ -405,15 +420,28 @@ function WorkspaceDefaultsCard({
 }: {
   liveCacheHitPct: number | null;
 }) {
-  const { settings, canEdit } = useSettings();
+  const { settings, canEdit, save } = useSettings();
+  const { pushToast } = useToast();
+  const [cancelingPending, setCancelingPending] = useState(false);
   const seat =
     settings.seatPriceConfirmed && (settings.seatBenchmarkUsdPerUser ?? 0) > 0
       ? settings.seatBenchmarkUsdPerUser!
       : null;
 
+  const activeBillingDay = settings.billingCycleStartDay ?? 1;
+  const pendingBillingDay =
+    typeof settings.pendingBillingCycleStartDay === 'number' &&
+    settings.pendingBillingCycleStartDay >= 1 &&
+    settings.pendingBillingCycleStartDay <= 28 &&
+    settings.pendingBillingCycleStartDay !== activeBillingDay
+      ? settings.pendingBillingCycleStartDay
+      : null;
+  const pendingEffectiveAt =
+    pendingBillingDay !== null ? (settings.pendingBillingCycleEffectiveAt ?? null) : null;
+
   const card = useSettingsCard('workspace-defaults', {
     zone: settings.defaultResetTimezone,
-    day: String(settings.billingCycleStartDay ?? 1),
+    day: String(activeBillingDay),
     currency: (settings.displayCurrency ?? 'USD') as string,
     rate: String(settings.exchangeRateToUsd ?? 1),
     cache: String(clampCache(settings.cacheTargetPct ?? 70)),
@@ -438,18 +466,39 @@ function WorkspaceDefaultsCard({
   const rateNumber = isUsd ? 1 : Number(rate);
   const validRate = Number.isFinite(rateNumber) && rateNumber > 0;
 
+  const effectiveTimeZone = isTimeZone(zone) ? zone : 'UTC';
   const nextResetDate = useMemo(
-    () => formatHumanDate(nextMonthlyReset(getTodayDateKeyInTz(isTimeZone(zone) ? zone : 'UTC'), Number(day) || 1)),
-    [zone, day],
+    () => formatHumanDate(nextMonthlyReset(getTodayDateKeyInTz(effectiveTimeZone), activeBillingDay)),
+    [effectiveTimeZone, activeBillingDay],
   );
 
   const cacheVal = Number(cache);
   const displayCache = Number.isFinite(cacheVal) ? clampCache(Math.round(cacheVal)) : 70;
   const cacheTicks = [30, 50, 70, 85, 95];
 
+  async function handleCancelPendingBillingDay() {
+    if (!canEdit || cancelingPending) return;
+    setCancelingPending(true);
+    try {
+      await save({ pendingBillingCycleStartDay: null });
+      card.set({ day: String(activeBillingDay) });
+      pushToast({ variant: 'success', title: 'Scheduled billing cycle change canceled' });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Could not cancel scheduled change',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setCancelingPending(false);
+    }
+  }
+
   function handleSave(e: React.FormEvent) {
     e.preventDefault();
     if (!canEdit || !card.dirty || card.saving) return;
+    const requestedDay = Number(day) || 1;
+    const dayChanged = requestedDay !== activeBillingDay;
     void card.submit(() => {
       const defaultResetTimezone = zone.trim() || 'UTC';
       if (!isTimeZone(defaultResetTimezone)) {
@@ -468,14 +517,15 @@ function WorkspaceDefaultsCard({
       }
       return {
         defaultResetTimezone,
-        billingCycleStartDay: Number(day) || 1,
+        // Omit unchanged billingCycleStartDay so saving other defaults does not clear a scheduled change.
+        ...(dayChanged ? { billingCycleStartDay: requestedDay } : {}),
         displayCurrency: chosenCurrency.code,
         exchangeRateToUsd: rateNumber,
         cacheTargetPct: Math.round(goal),
         seatBenchmarkUsdPerUser: compare ? amount : 0,
         seatPriceConfirmed: compare,
       };
-    }, 'Workspace defaults saved');
+    }, dayChanged ? 'Workspace defaults saved. New billing day starts next period.' : 'Workspace defaults saved');
   }
 
   return (
@@ -519,7 +569,11 @@ function WorkspaceDefaultsCard({
                 </p>
               )}
             </Field>
-            <Field label="Billing cycle start day" htmlFor="ops-billing-cycle-start-day">
+            <Field
+              label="Billing cycle start day"
+              htmlFor="ops-billing-cycle-start-day"
+              hint="Changes start at the next billing period."
+            >
               {canEdit ? (
                 <select
                   id="ops-billing-cycle-start-day"
@@ -536,11 +590,35 @@ function WorkspaceDefaultsCard({
                 </select>
               ) : (
                 <p className="rounded-lg border border-line bg-paper px-3 py-2 font-mono-tabular text-small font-medium text-ink">
-                  Day {settings.billingCycleStartDay ?? 1}
+                  Day {activeBillingDay}
                 </p>
               )}
             </Field>
           </div>
+          {pendingBillingDay !== null ? (
+            <div
+              data-testid="settings-pending-billing-cycle"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-accent-subtle/40 px-3 py-2 text-small text-ink"
+            >
+              <span className="flex items-center gap-2">
+                <CalendarClock className="size-4 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {formatPendingBillingCycleNote(pendingBillingDay, pendingEffectiveAt, effectiveTimeZone)}
+                </span>
+              </span>
+              {canEdit ? (
+                <button
+                  type="button"
+                  data-testid="btn-cancel-pending-billing-cycle"
+                  disabled={cancelingPending || card.saving}
+                  onClick={() => void handleCancelPendingBillingDay()}
+                  className="ledger-btn-secondary ledger-btn-sm"
+                >
+                  {cancelingPending ? 'Canceling…' : 'Cancel change'}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {/* Section 2: Currency */}

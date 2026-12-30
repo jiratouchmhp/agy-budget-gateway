@@ -2,12 +2,11 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import {
   INBOX_KINDS,
   type InboxCounts,
-  type InboxItemDetail,
   type InboxKind,
   type InboxResponse,
   type UserRole,
 } from '@agy/shared';
-import { getInbox, getInboxItem } from '../api/inbox';
+import { getInbox, getInboxItem, type RequestInboxItemDetail } from '../api/inbox';
 import { InboxDetailPane } from '../components/inbox/InboxDetailPane';
 import { InboxList } from '../components/inbox/InboxList';
 import { InboxSummary } from '../components/inbox/InboxSummary';
@@ -85,7 +84,7 @@ export function InboxPage() {
   const [listError, setListError] = useState<string | null>(null);
   const [listReloadKey, setListReloadKey] = useState(0);
 
-  const [detail, setDetail] = useState<InboxItemDetail | null>(null);
+  const [detail, setDetail] = useState<RequestInboxItemDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailReloadKey, setDetailReloadKey] = useState(0);
@@ -219,6 +218,8 @@ export function InboxPage() {
   }, [refreshInbox, setParams]);
 
   const visibleKinds = useMemo(() => visibleKindsForRole(role, list?.counts ?? null), [role, list?.counts]);
+  const canCloseAllSpend = role === null || role === 'org_admin' || role === 'bu_admin';
+  const isBuScoped = role === 'bu_admin';
   const unavailable = (list?.unavailable ?? []).map((k) => KIND_LABELS[k]);
   const showMobileDetail = !isDesktop && Boolean(urlItemId);
   const updated = list
@@ -252,7 +253,14 @@ export function InboxPage() {
       return (
         <Columns>
           {elsewhere ? (
-            <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} />
+            <InboxSummary
+              list={list}
+              kinds={visibleKinds}
+              active={activeKind}
+              canCloseAllSpend={canCloseAllSpend}
+              isBuScoped={isBuScoped}
+              onCleared={handleCleared}
+            />
           ) : null}
           <Card label="No pending items" className="lg:col-span-12">
             <EmptyArt
@@ -278,7 +286,14 @@ export function InboxPage() {
     return (
       <Columns>
         {showMobileDetail ? null : (
-          <InboxSummary list={list} kinds={visibleKinds} active={activeKind} onCleared={handleCleared} />
+          <InboxSummary
+            list={list}
+            kinds={visibleKinds}
+            active={activeKind}
+            canCloseAllSpend={canCloseAllSpend}
+            isBuScoped={isBuScoped}
+            onCleared={handleCleared}
+          />
         )}
         <Card
           flush

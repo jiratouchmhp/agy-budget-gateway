@@ -86,6 +86,7 @@ import {
 } from './context.js';
 import {
   computeAutoApproveExpiresAt,
+  computeAutoApproveTotalUsd,
   dispatchTopUpWebhookNotification,
   withAutoApproveTargetLock,
 } from './topups.js';
@@ -2354,10 +2355,17 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     // Policy-driven Auto-Approve parity with POST /api/v1/topups
     const opsSettings = await services.repo.getOpsSettings();
     const autoApproveMaxUsd = opsSettings.topupAutoApproveMaxUsd ?? 0;
+    const hasMonthlyCap = !Boolean(policy.monthlyUncapped);
+    const totalRequestedUsd = computeAutoApproveTotalUsd(
+      input.requestedUsd,
+      input.durationDays,
+      policy,
+      targetPeriod,
+    );
     if (
       autoApproveMaxUsd > 0 &&
       scopeType === 'user' &&
-      input.requestedUsd <= autoApproveMaxUsd
+      totalRequestedUsd <= autoApproveMaxUsd
     ) {
       const now = new Date();
       const nowIso = now.toISOString();
@@ -2384,7 +2392,10 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
             opsSettings.defaultResetTimezone,
             opsSettings.billingCycleStartDay,
           );
-          const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
+          const autoDecisionNote =
+            targetPeriod === 'daily' && !hasMonthlyCap
+              ? `Auto-approved by policy:auto_approve ($${input.requestedUsd.toFixed(2)}/day x ${input.durationDays} ${input.durationDays === 1 ? 'day' : 'days'} = $${totalRequestedUsd.toFixed(2)} total <= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`
+              : `Auto-approved by policy:auto_approve ($${totalRequestedUsd.toFixed(2)} total <= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
           const autoCreated = await services.repo.createTopUpRequest({
             requesterUserId: user.userId,
             scopeType,

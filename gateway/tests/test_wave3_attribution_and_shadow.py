@@ -715,7 +715,7 @@ class CustomBillingCycleDayTests(unittest.IsolatedAsyncioTestCase):
         ts_day10 = dt.datetime(2026, 3, 10, 0, 0, 0, tzinfo=utc)
         day10_k, month10_k = callbacks._current_period_keys(ts_day10, utc, billing_cycle_start_day=15)
         self.assertEqual(day10_k, "2026-03-10")
-        self.assertEqual(month10_k, "2026-02")
+        self.assertEqual(month10_k, "2026-02-d15")
         self.assertEqual(
             callbacks._seconds_until_month_reset(ts_day10, utc, billing_cycle_start_day=15),
             5 * 86400,
@@ -725,7 +725,7 @@ class CustomBillingCycleDayTests(unittest.IsolatedAsyncioTestCase):
         ts_day20 = dt.datetime(2026, 3, 20, 0, 0, 0, tzinfo=utc)
         day20_k, month20_k = callbacks._current_period_keys(ts_day20, utc, billing_cycle_start_day=15)
         self.assertEqual(day20_k, "2026-03-20")
-        self.assertEqual(month20_k, "2026-03")
+        self.assertEqual(month20_k, "2026-03-d15")
         self.assertEqual(
             callbacks._seconds_until_month_reset(ts_day20, utc, billing_cycle_start_day=15),
             26 * 86400,
@@ -735,7 +735,7 @@ class CustomBillingCycleDayTests(unittest.IsolatedAsyncioTestCase):
         ts_day1 = dt.datetime(2026, 3, 1, 0, 0, 0, tzinfo=utc)
         day1_k, month1_k = callbacks._current_period_keys(ts_day1, utc, billing_cycle_start_day=15)
         self.assertEqual(day1_k, "2026-03-01")
-        self.assertEqual(month1_k, "2026-02")
+        self.assertEqual(month1_k, "2026-02-d15")
         self.assertEqual(
             callbacks._seconds_until_month_reset(ts_day1, utc, billing_cycle_start_day=15),
             14 * 86400,
@@ -744,7 +744,7 @@ class CustomBillingCycleDayTests(unittest.IsolatedAsyncioTestCase):
         # Exact cycle start boundary Day 15 (>= 15): starts new cycle 2026-03, resets 2026-04-15 (31 days)
         ts_day15 = dt.datetime(2026, 3, 15, 0, 0, 0, tzinfo=utc)
         _, month15_k = callbacks._current_period_keys(ts_day15, utc, billing_cycle_start_day=15)
-        self.assertEqual(month15_k, "2026-03")
+        self.assertEqual(month15_k, "2026-03-d15")
         self.assertEqual(
             callbacks._seconds_until_month_reset(ts_day15, utc, billing_cycle_start_day=15),
             31 * 86400,
@@ -753,7 +753,7 @@ class CustomBillingCycleDayTests(unittest.IsolatedAsyncioTestCase):
         # Year rollover backwards: Jan 10 (< 15) belongs to 2025-12, resets Jan 15 (5 days)
         ts_jan10 = dt.datetime(2026, 1, 10, 0, 0, 0, tzinfo=utc)
         _, month_jan10 = callbacks._current_period_keys(ts_jan10, utc, billing_cycle_start_day=15)
-        self.assertEqual(month_jan10, "2025-12")
+        self.assertEqual(month_jan10, "2025-12-d15")
         self.assertEqual(
             callbacks._seconds_until_month_reset(ts_jan10, utc, billing_cycle_start_day=15),
             5 * 86400,
@@ -762,7 +762,7 @@ class CustomBillingCycleDayTests(unittest.IsolatedAsyncioTestCase):
         # Year rollover forwards: Dec 20 (>= 15) belongs to 2026-12, resets Jan 15 next year (26 days)
         ts_dec20 = dt.datetime(2026, 12, 20, 0, 0, 0, tzinfo=utc)
         _, month_dec20 = callbacks._current_period_keys(ts_dec20, utc, billing_cycle_start_day=15)
-        self.assertEqual(month_dec20, "2026-12")
+        self.assertEqual(month_dec20, "2026-12-d15")
         self.assertEqual(
             callbacks._seconds_until_month_reset(ts_dec20, utc, billing_cycle_start_day=15),
             26 * 86400,
@@ -812,10 +812,10 @@ class CustomBillingCycleDayTests(unittest.IsolatedAsyncioTestCase):
         check_keys = fake_redis_ok.eval_calls[0]["keys"]
         settle_keys = fake_redis_ok.eval_calls[1]["keys"]
         self.assertIn("agy:spend:user_daily:u-alice:2026-03-10", check_keys)
-        self.assertIn("agy:spend:user_monthly:u-alice:2026-02", check_keys)
-        self.assertIn("agy:spend:org_monthly:org-acme:2026-02", check_keys)
-        self.assertIn("agy:spend:user_monthly:u-alice:2026-02", settle_keys)
-        self.assertIn("agy:spend:org_monthly:org-acme:2026-02", settle_keys)
+        self.assertIn("agy:spend:user_monthly:u-alice:2026-02-d15", check_keys)
+        self.assertIn("agy:spend:org_monthly:org-acme:2026-02-d15", check_keys)
+        self.assertIn("agy:spend:user_monthly:u-alice:2026-02-d15", settle_keys)
+        self.assertIn("agy:spend:org_monthly:org-acme:2026-02-d15", settle_keys)
 
         # 2. Blocked request on 2026-03-10 -> Retry-After == 5 days (until 2026-03-15 00:00:00 UTC)
         fake_redis_blk = _Wave3FakeRedis(

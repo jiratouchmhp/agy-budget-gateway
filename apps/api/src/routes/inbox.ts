@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { InboxKind } from '@agy/shared';
 import {
   InboxHttpError,
+  closeAllSpend,
   closeInboxItem,
   closeRoutineFindings,
   getInboxItemDetail,
@@ -39,6 +40,13 @@ const InboxCloseBodySchema = z.object({
 
 const InboxCloseRoutineBodySchema = InboxCloseBodySchema.pick({ note: true }).extend({
   seenAt: z.iso.datetime({ offset: true }),
+});
+
+const InboxCloseAllSpendBodySchema = InboxCloseBodySchema.pick({ note: true }).extend({
+  buId: z
+    .union([z.literal(''), z.null(), z.string().trim().max(120)])
+    .transform((val) => (typeof val === 'string' && val.length > 0 ? val : undefined))
+    .optional(),
 });
 
 export function registerInboxRoutes(app: FastifyInstance, services: AppServices): void {
@@ -145,6 +153,42 @@ export function registerInboxRoutes(app: FastifyInstance, services: AppServices)
       });
       if (result.audit) {
         await recordAdminAudit(services, req, { action: 'inbox.close_routine', ...result.audit, buId: result.audit.buId ?? null });
+      }
+      return result.response;
+    } catch (err) {
+      if (err instanceof InboxHttpError) {
+        return reply.code(err.statusCode).send({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
+  });
+
+  // Close all open spend anomaly items visible to the admin (org_admin org-wide or by buId; bu_admin own BU only).
+  app.post('/api/v1/inbox/close-all-spend', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+      return reply.code(403).send({
+        error: 'Only organization or business unit administrators can close all spend items.',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const input = parseOrReply(InboxCloseAllSpendBodySchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    try {
+      const result = await closeAllSpend(services, {
+        authUser,
+        actorEmail: resolveActorEmail(req, 'ops-admin@enterprise.local'),
+        buId: input.buId,
+        note: input.note,
+      });
+      if (result.audit) {
+        await recordAdminAudit(services, req, {
+          action: 'inbox.close_all_spend',
+          ...result.audit,
+          buId: result.audit.buId ?? null,
+        });
       }
       return result.response;
     } catch (err) {

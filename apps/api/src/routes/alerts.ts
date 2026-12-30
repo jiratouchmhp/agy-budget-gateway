@@ -15,7 +15,12 @@ import {
 import {
   dispatchBudgetAlertNotification,
   dispatchRunawayNotification,
+  getChannelDeliveryHealth,
+  isTransientAlertDeliveryFailure,
+  normalizeAlertChannel,
 } from '../services/alertDispatcher.js';
+
+export { getChannelDeliveryHealth };
 import { evaluateAndPersistSeasonalAnomalies } from '../services/anomalyDetector.js';
 import { timingSafeEqualStrings } from '../services/brokerCrypto.js';
 import {
@@ -57,6 +62,10 @@ const AnomaliesRouteQuerySchema = FinOpsAnomaliesQuerySchema.extend({
  * delivery after a long outage, or after switching collection on, would email days of old news.
  */
 const MAX_QUEUE_TIME_TO_NOTIFY_MS = 24 * 60 * 60 * 1000;
+
+const ChannelHealthQuerySchema = z.object({
+  windowHours: z.coerce.number().int().min(1).max(720).optional(),
+});
 
 /** More than a year of rises for a large organization. The list is filtered by role before it is cut into pages. */
 const MAX_ANOMALIES = 10_000;
@@ -455,10 +464,11 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
           Date.parse(copy.eventTs) === Date.parse(eventTs),
     );
     const gatewayAlertId = sentAlertId || gatewayCopy?.alertId;
+    const limitMicroUsd = Math.max(0, Math.round(effectiveLimitUsd * 1_000_000));
     const dedupKey = gatewayAlertId
       ? `alert:${gatewayAlertId}`
       : asString(payload.dedupKey || payload.dedup_key) ||
-        `pubsub:${isHourlyRunaway ? 'hourly_runaway' : enforcementScope}:${scopeId}:${periodTag}:${thresholdPct}`;
+        `pubsub:${isHourlyRunaway ? 'hourly_runaway' : enforcementScope}:${scopeId}:${periodTag}:${limitMicroUsd}:${thresholdPct}`;
     const alertId =
       gatewayAlertId ||
       `alt-ps-${crypto.createHash('sha256').update(dedupKey).digest('hex').slice(0, 12)}`;
@@ -478,6 +488,8 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
       userEmail,
       // Someone may have acknowledged the gateway's copy before this one arrived.
       acknowledged: gatewayCopy?.acknowledged ?? false,
+      // Hourly runaway bursts are sent immediately, so exclude them from the personal daily digest.
+      digestSentAt: isHourlyRunaway ? eventTs : null,
     };
 
     const insertedAlert = await services.repo.recordBudgetAlertIfNew(dedupKey, alertRecord);
@@ -536,33 +548,126 @@ export function registerAlertRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    const queuedMs = Date.now() - Date.parse(envelope.message.publishTime ?? '');
-    const tooOldToSend = queuedMs > MAX_QUEUE_TIME_TO_NOTIFY_MS;
+    const rawPublishTime = envelope.message.publishTime?.trim() ?? '';
+    const publishMs = rawPublishTime ? Date.parse(rawPublishTime) : Number.NaN;
+    const eventMs = Date.parse(eventTs);
+    const referenceMs = Number.isFinite(publishMs)
+      ? publishMs
+      : Number.isFinite(eventMs)
+        ? eventMs
+        : Number.NaN;
+    const queuedMs = Number.isFinite(referenceMs) ? Date.now() - referenceMs : 0;
+    const tooOldToSend = Number.isFinite(referenceMs) && queuedMs > MAX_QUEUE_TIME_TO_NOTIFY_MS;
+    const isNew = Boolean(insertedAlert || anomalyIsNew);
+    const isPersonalBudgetAlert =
+      !isHourlyRunaway &&
+      (enforcementScope === 'user_daily' || enforcementScope === 'user_monthly');
+    const trackingId = anomaly ? anomaly.anomalyId : alertId;
 
     let dispatchResult = null;
-    if ((insertedAlert || anomalyIsNew) && !tooOldToSend) {
-      // An older gateway posted to Slack and Teams too, but its messages do not mention it.
-      const olderGatewayChannels = gatewayCopy ? ['slack', 'teams'] : [];
-      // Emails go to the recipients saved now, not to the list the gateway held at the time.
-      const options = {
-        log: req.log,
-        skipChannels: Array.isArray(payload.deliveredChannels)
+    let retried = false;
+    let permanentFailedChannels: string[] = [];
+    if (!isPersonalBudgetAlert && !tooOldToSend) {
+      let hasFailedChannel = false;
+      let permanentPriorChannels: string[] = [];
+      if (!isNew) {
+        const priorDeliveries = await services.repo.getAlertChannelDeliveries(trackingId);
+        const priorEntries = Object.entries(priorDeliveries);
+        hasFailedChannel = priorEntries.some(
+          ([, entry]) => entry.status === 'failed' && isTransientAlertDeliveryFailure(entry),
+        );
+        permanentPriorChannels = priorEntries
+          .filter(
+            ([, entry]) => entry.status === 'failed' && !isTransientAlertDeliveryFailure(entry),
+          )
+          .map(([channel]) => channel);
+      }
+      if (isNew || hasFailedChannel) {
+        retried = !isNew && hasFailedChannel;
+        // An older gateway posted to Slack and Teams too, but its messages do not mention it.
+        const olderGatewayChannels = gatewayCopy ? ['slack', 'teams'] : [];
+        const baseSkipChannels = Array.isArray(payload.deliveredChannels)
           ? payload.deliveredChannels.map((channel) => asString(channel))
-          : olderGatewayChannels,
-      };
-      dispatchResult = anomaly
-        ? await dispatchRunawayNotification(services, anomaly, options)
-        : await dispatchBudgetAlertNotification(services, insertedAlert ?? alertRecord, options);
+          : olderGatewayChannels;
+        // Emails go to the recipients saved now, not to the list the gateway held at the time.
+        const options = {
+          log: req.log,
+          alertId: trackingId,
+          skipChannels: retried
+            ? [...baseSkipChannels, ...permanentPriorChannels]
+            : baseSkipChannels,
+        };
+        dispatchResult = anomaly
+          ? await dispatchRunawayNotification(services, anomaly, options)
+          : await dispatchBudgetAlertNotification(services, insertedAlert ?? alertRecord, options);
+
+        const failedResults = dispatchResult.channels.filter((c) => c.status === 'failed');
+        const failedChannels = Array.from(
+          new Set(failedResults.map((c) => normalizeAlertChannel(c.channel))),
+        );
+        const transientFailedChannels = Array.from(
+          new Set(
+            failedResults
+              .filter((c) => isTransientAlertDeliveryFailure(c))
+              .map((c) => normalizeAlertChannel(c.channel)),
+          ),
+        );
+        if (transientFailedChannels.length > 0) {
+          return reply.code(503).send({
+            ok: false,
+            code: 'ALERT_DELIVERY_FAILED',
+            error: `Alert saved, but delivery failed for: ${failedChannels.join(', ')}`,
+            principal: auth.principal,
+            deduplicated: !isNew,
+            retried,
+            failedChannels,
+            transientFailedChannels,
+            alert: insertedAlert ?? alertRecord,
+            anomaly,
+            dispatch: dispatchResult,
+          });
+        }
+        permanentFailedChannels = failedChannels;
+      }
     }
 
     return reply.code(200).send({
       ok: true,
       principal: auth.principal,
-      deduplicated: !insertedAlert && !anomalyIsNew,
+      deduplicated: !isNew,
+      ...(retried ? { retried: true } : {}),
+      ...(isPersonalBudgetAlert ? { deferredToDigest: true } : {}),
+      ...(permanentFailedChannels.length > 0 ? { permanentFailedChannels } : {}),
       alert: insertedAlert ?? alertRecord,
       anomaly,
       dispatch: dispatchResult,
     });
+  });
+
+  // -------------------------------------------------------------------------
+  // Recent Per-Channel Alert Delivery Health (same roles as /ops/health-summary)
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/ops/alert-channels/health', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (
+      authUser &&
+      authUser.role !== 'org_admin' &&
+      authUser.role !== 'bu_admin' &&
+      authUser.role !== 'finops_viewer' &&
+      authUser.role !== 'security_auditor'
+    ) {
+      return reply.code(403).send({
+        error: 'Your role cannot view alert delivery health',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    const query = parseOrReply(ChannelHealthQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const channels = await getChannelDeliveryHealth(
+      services,
+      query.windowHours ? { windowMs: query.windowHours * 3_600_000 } : {},
+    );
+    return { channels };
   });
 
   // -------------------------------------------------------------------------

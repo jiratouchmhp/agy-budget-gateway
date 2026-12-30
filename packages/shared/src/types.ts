@@ -379,6 +379,12 @@ export interface Team {
   litellmTeamId: string | null;
   active: boolean;
   expiresAt?: string | null;
+  /** Previous business unit ID recorded when this team was moved from another business unit. */
+  movedFromBuId?: string | null;
+  /** Snapshot name of the previous business unit at the time the team was moved. */
+  movedFromBuName?: string | null;
+  /** ISO-8601 timestamp when the team was last moved to a different business unit. */
+  movedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1552,6 +1558,10 @@ export interface OpsSettings {
   minClientVersion?: string | null;
   /** Custom fiscal billing cycle start day of month (1..28, default 1). */
   billingCycleStartDay?: number;
+  /** Scheduled billing cycle start day of month (1..28) pending for the next period, or null when none is scheduled. */
+  pendingBillingCycleStartDay?: number | null;
+  /** ISO-8601 timestamp when `pendingBillingCycleStartDay` takes effect, or null when none is scheduled. */
+  pendingBillingCycleEffectiveAt?: string | null;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -1612,6 +1622,8 @@ export interface UpdateOpsSettingsInput {
   evalHardMaxBudgetUsd?: number;
   minClientVersion?: string | null;
   billingCycleStartDay?: number;
+  pendingBillingCycleStartDay?: number | null;
+  pendingBillingCycleEffectiveAt?: string | null;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
   expectedUpdatedAt?: string;
   updatedBy?: string;
@@ -1643,6 +1655,8 @@ export interface TopUpRequest {
   decisionNote: string | null;
   decidedAt: string | null;
   expiresAt: string | null;
+  /** ISO-8601 timestamp when the upcoming-expiry warning was sent for this top-up, or null. */
+  expiryWarningSentAt?: string | null;
   /** Server-evaluated authorization flag indicating whether the signed-in actor can decide this request. */
   canDecide?: boolean;
   /** True when the signed-in requester may withdraw this pending request directly. */
@@ -1670,6 +1684,10 @@ export interface DecideTopUpInput {
   decision: 'approved' | 'rejected';
   /** Grants this amount instead of the one asked for. Only with `approved`. */
   approvedUsd?: number;
+  /** Optional new personal monthly ceiling in USD to apply on approval. Only with `approved`. */
+  newMonthlyCeilingUsd?: number | null;
+  /** Optional USD amount to add to the personal monthly ceiling on approval. Only with `approved`. */
+  monthlyCeilingIncreaseUsd?: number | null;
   approverEmail?: string;
   decisionNote?: string;
 }
@@ -2506,6 +2524,19 @@ export interface UpdateFinOpsAnomalyStatusInput {
   updatedBy?: string;
 }
 
+export interface UpdateFinOpsAnomalyPatch {
+  scopeName?: string;
+  severity?: FinOpsAnomalySeverity;
+  observedUsd?: number;
+  baselineUsd?: number;
+  zScore?: number;
+  status?: FinOpsAnomalyStatus;
+  detailJson?: string | null;
+  detectedAt?: string;
+  updatedBy?: string | null;
+  updatedAt?: string;
+}
+
 export type ServiceAccountStatus = 'active' | 'revoked';
 
 export interface ServiceAccount {
@@ -2744,6 +2775,30 @@ export interface BudgetAlertEvent {
   actionTaken: AlertActionTaken;
   userEmail: string | null;
   acknowledged: boolean;
+  /** ISO-8601 timestamp when this personal alert was included in a daily summary digest, or null. */
+  digestSentAt?: string | null;
+}
+
+export type AlertChannelDeliveryStatus = 'sent' | 'failed';
+
+export interface AlertChannelDeliveryEntry {
+  status: AlertChannelDeliveryStatus;
+  updatedAt: string;
+  error?: string;
+}
+
+export type AlertChannelDeliveryMap = Record<string, AlertChannelDeliveryEntry>;
+
+export interface AlertChannelHealthSummary {
+  channel: string;
+  lastStatus: AlertChannelDeliveryStatus;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  lastError: string | null;
+  /** Count of alerts in the lookback window whose latest delivery attempt on this channel is `failed`. */
+  recentFailureCount: number;
+  /** Count of alerts in the lookback window whose latest delivery attempt on this channel is `sent`. */
+  recentSuccessCount: number;
 }
 
 export interface DailySpendPoint {

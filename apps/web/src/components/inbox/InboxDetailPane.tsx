@@ -1,8 +1,17 @@
+import { useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
-import type { InboxItemDetail } from '@agy/shared';
 import { BarList } from '../ui/Bars';
+import { Callout } from '../ui/Callout';
 import { FactList, LoadError, Skeleton } from '../ui/Page';
 import { formatMoney } from '../viz';
+import {
+  computeMonthlyCeilingProjection,
+  getMonthlyCeilingBreakdown,
+  hasMonthlyCeilingInfo,
+  parseOptionalMonthlyCeiling,
+  resolveModelAccessAfterApproval,
+  type RequestInboxItemDetailWithCeiling,
+} from './DecisionDialogs';
 import { ItemActions } from './ItemActions';
 import { ItemPicture, factsLeftToTell, isDailyBudgetDetail } from './ItemPicture';
 import { ItemMark } from './kinds';
@@ -45,13 +54,17 @@ export function InboxDetailPane({
   onBackMobile,
   onCompleted,
 }: {
-  detail: InboxItemDetail | null;
+  detail: RequestInboxItemDetailWithCeiling | null;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
   onBackMobile?: () => void;
   onCompleted: (opts: { reloadTree?: boolean }) => void;
 }) {
+  const [ceilingDraft, setCeilingDraft] = useState<{ itemId: string; value: string }>({
+    itemId: '',
+    value: '',
+  });
   if (!detail) {
     return (
       <div className="flex flex-col gap-4">
@@ -76,16 +89,47 @@ export function InboxDetailPane({
   const { item, picture } = detail;
   const isRequest = item.kind === 'request';
   const isDaily = isDailyBudgetDetail(detail);
+  const ceilingInput = ceilingDraft.itemId === item.id ? ceilingDraft.value : '';
+  const setCeilingInput = (value: string) => setCeilingDraft({ itemId: item.id, value });
+  const ceilingInfo = hasMonthlyCeilingInfo(detail) ? getMonthlyCeilingBreakdown(detail) : null;
+  const monthlyProjection = ceilingInfo
+    ? computeMonthlyCeilingProjection({
+        ceilingUsd: ceilingInfo.baseCeilingUsd,
+        activeTopupUsd: ceilingInfo.activeTopupUsd,
+        spentUsd: ceilingInfo.spentUsd,
+        grantUsd: item.amountUsd ?? 0,
+        serverRemainingAfterUsd: detail.monthlyRemainingAfterApprovalUsd,
+        serverBlockedNow: detail.blockedByMonthlyCeiling,
+        newMonthlyCeilingUsd:
+          parseOptionalMonthlyCeiling(ceilingInput, ceilingInfo.baseCeilingUsd).value ?? null,
+        usingRequestedGrant: true,
+      })
+    : null;
   // The gauge and the bar below it already show parent room, so only the other effects are written out.
   const parentName = picture?.type === 'budget' ? picture.parent?.name : undefined;
-  const effects = detail.effects.filter(
+  const baseEffects = detail.effects.filter(
     (ef) =>
+      !(monthlyProjection && ef.label === 'Monthly ceiling') &&
       !(
         parentName &&
         (ef.label === `Remaining ${parentName} budget` ||
           ef.label === `Room left in the ${parentName} budget`)
       ),
   );
+  const effects = (() => {
+    if (!monthlyProjection) return baseEffects;
+    const accessIdx = baseEffects.findIndex((ef) => ef.label === 'Model access after approval');
+    const serverAccess = accessIdx >= 0 ? baseEffects[accessIdx].after : null;
+    const resolvedAccess = resolveModelAccessAfterApproval(serverAccess, monthlyProjection, picture);
+    if (!resolvedAccess) return baseEffects;
+    if (accessIdx >= 0) {
+      if (resolvedAccess === serverAccess) return baseEffects;
+      return baseEffects.map((ef, idx) =>
+        idx === accessIdx ? { ...ef, before: null, after: resolvedAccess } : ef,
+      );
+    }
+    return [...baseEffects, { label: 'Model access after approval', before: null, after: resolvedAccess }];
+  })();
   // For daily-allowance user requests, keep "Requested by" and informational "Spent this month" alongside effects.
   const known = isRequest
     ? detail.facts.filter(
@@ -122,7 +166,63 @@ export function InboxDetailPane({
       </header>
 
       {/* Action-first decision bar pinned right under the title header before charts and details. */}
-      <ItemActions key={item.id} detail={detail} onCompleted={onCompleted} />
+      <ItemActions
+        key={item.id}
+        detail={detail}
+        newMonthlyCeilingInput={ceilingInput}
+        onNewMonthlyCeilingChange={setCeilingInput}
+        onCompleted={onCompleted}
+      />
+
+      {monthlyProjection ? (
+        <Callout
+          tone={
+            monthlyProjection.blockedAfter
+              ? 'bad'
+              : monthlyProjection.raisedCeilingUsd !== null
+                ? 'info'
+                : monthlyProjection.blockedNow
+                  ? 'warn'
+                  : 'info'
+          }
+          title={
+            monthlyProjection.blockedAfter
+              ? 'Monthly ceiling will still block access'
+              : monthlyProjection.raisedCeilingUsd !== null
+                ? 'Monthly ceiling will be raised on approval'
+                : monthlyProjection.blockedNow
+                  ? 'Monthly ceiling reached'
+                  : 'Monthly ceiling'
+          }
+          testId="inbox-monthly-ceiling-callout"
+        >
+          <p className="font-mono-tabular font-medium text-ink">
+            This month: {formatMoney(monthlyProjection.spentUsd)} of{' '}
+            {formatMoney(monthlyProjection.ceilingUsd)}
+          </p>
+          <p className="font-mono-tabular text-mid">
+            Can spend at most {formatMoney(monthlyProjection.remainingAfterUsd)} more this month
+          </p>
+          {monthlyProjection.activeTopupUsd > 0 ? (
+            <p className="text-caption text-mid">
+              Current base ceiling is {formatMoney(monthlyProjection.baseCeilingUsd)} (plus{' '}
+              {formatMoney(monthlyProjection.activeTopupUsd)} in active extras).
+            </p>
+          ) : null}
+          {monthlyProjection.raisedCeilingUsd !== null ? (
+            <p className="text-caption text-mid">
+              With the new {formatMoney(monthlyProjection.raisedCeilingUsd)}{' '}
+              {monthlyProjection.activeTopupUsd > 0 ? 'base ceiling' : 'ceiling'}, the effective
+              limit this month becomes {formatMoney(monthlyProjection.effectiveAfterUsd)}.
+            </p>
+          ) : isDaily && monthlyProjection.grantUsd > 0 ? (
+            <p className="text-caption text-mid">
+              Approving adds {formatMoney(monthlyProjection.grantUsd)} to the monthly ceiling once,
+              not per day.
+            </p>
+          ) : null}
+        </Callout>
+      ) : null}
 
       <ItemPicture detail={detail} />
 

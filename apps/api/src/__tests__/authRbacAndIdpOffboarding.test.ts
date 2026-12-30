@@ -2020,6 +2020,8 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
       'agy:broker:',
       'agy:dpop:',
       'agy:ma:',
+      'agy:settled:',
+      'agy:cache_share:',
     ]);
 
     const kv = new Map<string, string>([
@@ -2033,6 +2035,8 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
       ['agy:broker:jwks', '{"keys":[{"kid":"stale-kid"}]}'],
       ['agy:dpop:jti:stale-jti-hash', '1'],
       ['agy:ma:v1:stale-prompt-hash', '{"action":"allow"}'],
+      ['agy:settled:stale-req-id', '1'],
+      ['agy:cache_share:stale-user:conv-1', '0.5'],
       // Unrelated keys that MUST NOT be deleted
       ['litellm:cache:completion:abc', '{"cached":true}'],
       ['unrelated:session:xyz', 'keep-me'],
@@ -2153,15 +2157,15 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
       { redisClient: mockRedis },
     );
 
-    // 1. Strictly incremental SCAN — never FLUSHALL/FLUSHDB — and all 13 stale keys deleted
+    // 1. Strictly incremental SCAN — never FLUSHALL/FLUSHDB — and all 15 stale keys deleted
     expect(flushAllCalled).toBe(false);
     expect(flushDbCalled).toBe(false);
     expect(scanCalls.length).toBeGreaterThan(1);
     expect(scanCalls[0]).toEqual(['0', 'MATCH', 'agy:*', 'COUNT', 200]);
-    expect(resetRes.redisKeysDeleted).toBe(13);
+    expect(resetRes.redisKeysDeleted).toBe(15);
 
-    // Every stale key across all 13 prefixes was flushed during reset
-    expect(deletedKeys).toHaveLength(13);
+    // Every stale key across all 15 prefixes was flushed during reset
+    expect(deletedKeys).toHaveLength(15);
     expect(deletedKeys).toEqual(
       expect.arrayContaining([
         'agy:policy:user:stale-user',
@@ -2177,6 +2181,8 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
         'agy:broker:jwks',
         'agy:dpop:jti:stale-jti-hash',
         'agy:ma:v1:stale-prompt-hash',
+        'agy:settled:stale-req-id',
+        'agy:cache_share:stale-user:conv-1',
       ]),
     );
     expect(hashes.has('agy:policy:user:stale-user')).toBe(false);

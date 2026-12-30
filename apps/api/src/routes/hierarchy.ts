@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
 import {
   AddUserMembershipInputSchema,
   AdminSetUserPasswordInputSchema,
@@ -61,6 +62,11 @@ const ORG_WIDE_ROLES: ReadonlySet<UserRole> = new Set([
   'security_auditor',
 ]);
 
+const BulkApplyExtraInputSchema = z.object({
+  onlyLower: z.boolean().optional(),
+});
+const MAX_BULK_SKIPPED_USERS = 500;
+
 function isBuAdminAllowedRole(role: UserRole): boolean {
   return BU_ADMIN_ALLOWED_ROLES.has(role);
 }
@@ -70,6 +76,7 @@ function isOrgWideRole(role: UserRole): boolean {
 }
 import type { ScopeAggregate, ScopeSpendRollup } from '../db/repository.js';
 import {
+  getMonthKey,
   getPeriodKeys,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
@@ -359,11 +366,8 @@ async function queryUsersWithMultiIdp(
   const opsSettings = await services.repo.getOpsSettings();
   const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
   const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
-  const {
-    monthKey: billingMonth,
-    monthStartIso,
-    dayStartIso,
-  } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+  const billingMonth = getMonthKey(now, timeZone, billingCycleStartDay);
+  const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
   const localInflightMicroUsd = (scope: EnforcementScope, scopeId: string): number =>
     services.budgetEngine.getLocalInflightMicroUsd(scope, scopeId, now, billingCycleStartDay);
 
@@ -2070,8 +2074,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         });
       }
     }
+    let targetBu: BusinessUnit | null = null;
     if (input.buId) {
-      const targetBu = await services.repo.getBusinessUnit(input.buId);
+      targetBu = await services.repo.getBusinessUnit(input.buId);
       if (!targetBu) {
         return reply.code(404).send({ error: `Business unit '${input.buId}' not found`, code: 'BU_NOT_FOUND' });
       }
@@ -2082,6 +2087,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
     await syncTeamToLiteLlm(services, updated.teamId);
     const refreshed = (await services.repo.getTeam(updated.teamId)) ?? updated;
+    const movedBu = before.buId !== refreshed.buId;
+    const teamResponse: Team = {
+      ...refreshed,
+      movedFromBuId: refreshed.movedFromBuId ?? updated.movedFromBuId ?? null,
+      movedFromBuName: refreshed.movedFromBuName ?? updated.movedFromBuName ?? null,
+      movedAt: refreshed.movedAt ?? updated.movedAt ?? null,
+    };
     let keysRevokedOnDeactivate = 0;
     let devicesRevokedOnDeactivate = 0;
     const teamScopeOrStatusChanged =
@@ -2179,16 +2191,18 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       targetId: updated.teamId,
       summary:
         keysRevokedOnDeactivate > 0 || devicesRevokedOnDeactivate > 0
-          ? `Updated team '${refreshed.name}' (deactivated; revoked ${keysRevokedOnDeactivate} virtual ${keysRevokedOnDeactivate === 1 ? 'key' : 'keys'} & ${devicesRevokedOnDeactivate} ${devicesRevokedOnDeactivate === 1 ? 'device' : 'devices'})`
-          : `Updated team '${refreshed.name}'`,
+          ? `Updated team '${teamResponse.name}' (deactivated; revoked ${keysRevokedOnDeactivate} virtual ${keysRevokedOnDeactivate === 1 ? 'key' : 'keys'} & ${devicesRevokedOnDeactivate} ${devicesRevokedOnDeactivate === 1 ? 'device' : 'devices'})`
+          : movedBu
+            ? `Moved team '${teamResponse.name}' from '${teamResponse.movedFromBuName ?? before.buId}' to '${targetBu?.name ?? teamResponse.buId}'`
+            : `Updated team '${teamResponse.name}'`,
       before,
       after: {
-        ...refreshed,
+        ...teamResponse,
         ...(keysRevokedOnDeactivate > 0 ? { keysRevoked: keysRevokedOnDeactivate } : {}),
         ...(devicesRevokedOnDeactivate > 0 ? { devicesRevoked: devicesRevokedOnDeactivate } : {}),
       },
     });
-    return refreshed;
+    return teamResponse;
   });
 
   app.delete<{ Params: { teamId: string } }>(
@@ -3534,6 +3548,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
   const handleBulkApplyBudget = async (req: FastifyRequest, reply: FastifyReply) => {
     const input = parseOrReply(BulkApplyBudgetInputSchema, req.body, reply);
     if (!input) return;
+    const extraInput = parseOrReply(BulkApplyExtraInputSchema, req.body ?? {}, reply);
+    if (!extraInput) return;
+    const onlyLower = extraInput.onlyLower === true;
 
     const resetToInherited = Boolean(input.resetToInherited);
     const dailyCapMode = input.dailyCapMode ?? 'keep';
@@ -3652,6 +3669,20 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     ]);
     const policyByKey = new Map(allPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
 
+    if (onlyLower && !resetToInherited && targetUsers.some((u) => !policyByKey.has(`user:${u.userId}`))) {
+      const orgIds = Array.from(new Set(targetUsers.map((u) => u.orgId)));
+      const buIds = Array.from(new Set(targetUsers.map((u) => u.buId)));
+      const teamIds = Array.from(new Set(targetUsers.map((u) => u.teamId)));
+      const [orgPolicies, buPolicies, teamPolicies] = await Promise.all([
+        services.repo.listBudgetPoliciesByScopeIds('org', orgIds),
+        services.repo.listBudgetPoliciesByScopeIds('bu', buIds),
+        services.repo.listBudgetPoliciesByScopeIds('team', teamIds),
+      ]);
+      for (const p of [...orgPolicies, ...buPolicies, ...teamPolicies]) {
+        policyByKey.set(`${p.scopeType}:${p.scopeId}`, p);
+      }
+    }
+
     const resolveTargetForUser = (u: User, existing: BudgetPolicy | null) => {
       if (resetToInherited) {
         const resolved = resolveEffectiveMemberAllowance({
@@ -3676,10 +3707,50 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       };
     };
 
+    const resolveCurrentMonthlyForOnlyLower = (u: User, existing: BudgetPolicy | null) => {
+      if (existing) {
+        return {
+          curMonthly: existing.monthlyUsdLimit,
+          curUncapped: Boolean(existing.monthlyUncapped),
+        };
+      }
+      const resolved = resolveEffectiveMemberAllowance({
+        userPolicy: null,
+        teamPolicy: policyByKey.get(`team:${u.teamId}`) ?? null,
+        buPolicy: policyByKey.get(`bu:${u.buId}`) ?? null,
+        orgPolicy: policyByKey.get(`org:${u.orgId}`) ?? null,
+        opsSettings,
+      });
+      return {
+        curMonthly: resolved.monthlyUncapped ? 0 : resolved.monthlyUsdLimit,
+        curUncapped: resolved.monthlyUncapped,
+      };
+    };
+
+    const shouldSkipBecauseLower = (
+      curUncapped: boolean,
+      curMonthly: number,
+      nextUncapped: boolean,
+      nextMonthly: number,
+    ): boolean => {
+      if (!onlyLower || curUncapped) return false;
+      if (nextUncapped) return true;
+      return curMonthly < nextMonthly;
+    };
+
+    type SkippedLowerUser = {
+      userId: string;
+      email: string;
+      displayName: string;
+      currentMonthlyUsdLimit: number;
+    };
+
     if (input.dryRun === true) {
       const defaultMonthly = opsSettings.defaultUserMonthlyUsdLimit ?? 100;
       const defaultDaily = opsSettings.defaultUserDailyUsdLimit ?? null;
       let customCapsOverriddenCount = 0;
+      let skippedLowerCount = 0;
+      const skippedUsers: SkippedLowerUser[] = [];
       const sampleUsers: Array<{
         userId: string;
         email: string;
@@ -3698,6 +3769,29 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         const curUncapped = Boolean(existing?.monthlyUncapped);
         const curDaily = existing?.dailyUsdLimit ?? null;
         const target = resolveTargetForUser(u, existing);
+
+        if (onlyLower) {
+          const currentForCheck = resolveCurrentMonthlyForOnlyLower(u, existing);
+          if (
+            shouldSkipBecauseLower(
+              currentForCheck.curUncapped,
+              currentForCheck.curMonthly,
+              target.nextMonthlyUncapped,
+              target.nextMonthlyLimit,
+            )
+          ) {
+            skippedLowerCount += 1;
+            if (skippedUsers.length < MAX_BULK_SKIPPED_USERS) {
+              skippedUsers.push({
+                userId: u.userId,
+                email: u.email,
+                displayName: u.displayName,
+                currentMonthlyUsdLimit: currentForCheck.curMonthly,
+              });
+            }
+            continue;
+          }
+        }
 
         const isCustom =
           existing?.allowanceSource === 'custom' ||
@@ -3725,17 +3819,22 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         }
       }
 
+      const affectedCount = targetUsers.length - skippedLowerCount;
       const dryRunResponse: BulkApplyBudgetResponse & {
         affectedCount: number;
         customCapsOverriddenCount: number;
+        skippedLowerCount: number;
+        skippedUsers: SkippedLowerUser[];
         sampleUsers: typeof sampleUsers;
       } = {
         dryRun: true,
         updatedCount: 0,
         syncedRedisCount: 0,
-        affectedCount: targetUsers.length,
-        affectedUserCount: targetUsers.length,
+        affectedCount,
+        affectedUserCount: affectedCount,
         customCapsOverriddenCount,
+        skippedLowerCount,
+        skippedUsers,
         sampleUsers,
         sampleUserEmails: sampleUsers.map((s) => s.email),
       };
@@ -3744,9 +3843,33 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
     const actorEmail = resolveActorEmail(req, 'ops-admin');
     const savedTargets: Array<{ userId: string; policy: BudgetPolicy }> = [];
+    let skippedLowerCount = 0;
+    const skippedUsers: SkippedLowerUser[] = [];
     for (const u of targetUsers) {
       const existing = policyByKey.get(`user:${u.userId}`) ?? null;
       const target = resolveTargetForUser(u, existing);
+      if (onlyLower) {
+        const currentForCheck = resolveCurrentMonthlyForOnlyLower(u, existing);
+        if (
+          shouldSkipBecauseLower(
+            currentForCheck.curUncapped,
+            currentForCheck.curMonthly,
+            target.nextMonthlyUncapped,
+            target.nextMonthlyLimit,
+          )
+        ) {
+          skippedLowerCount += 1;
+          if (skippedUsers.length < MAX_BULK_SKIPPED_USERS) {
+            skippedUsers.push({
+              userId: u.userId,
+              email: u.email,
+              displayName: u.displayName,
+              currentMonthlyUsdLimit: currentForCheck.curMonthly,
+            });
+          }
+          continue;
+        }
+      }
       const saved = await services.repo.upsertBudgetPolicy('user', u.userId, {
         monthlyUsdLimit: target.nextMonthlyLimit,
         monthlyUncapped: target.nextMonthlyUncapped,
@@ -3766,11 +3889,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       savedTargets.push({ userId: u.userId, policy: saved });
     }
 
-    await runInBatches(savedTargets, BULK_CONCURRENCY_BATCH_SIZE, async ({ userId, policy }) => {
-      await services.budgetEngine.syncPolicyToRedis(policy);
-      await syncUserKeyLimitsToLiteLlm(services, userId, policy);
-    });
-    await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+    if (savedTargets.length > 0) {
+      await runInBatches(savedTargets, BULK_CONCURRENCY_BATCH_SIZE, async ({ userId, policy }) => {
+        await services.budgetEngine.syncPolicyToRedis(policy);
+        await syncUserKeyLimitsToLiteLlm(services, userId, policy);
+      });
+      await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+    }
     const updatedCount = savedTargets.length;
     const syncedRedisCount = savedTargets.length;
 
@@ -3778,11 +3903,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       action: 'budget.bulk_apply',
       targetType: input.orgWide ? 'org' : input.teamId ? 'team' : input.buId ? 'bu' : 'user_batch',
       targetId: input.orgWide ? 'org-wide' : (input.teamId ?? input.buId ?? `batch:${updatedCount}`),
-      summary: resetToInherited
-        ? `Reset ${updatedCount} user(s) to inherited Team/BU/Company allowance defaults`
-        : `Bulk-applied ${manualNextMonthlyUncapped ? 'uncapped' : `$${manualNextMonthlyLimit}/mo`} cap (dailyCapMode=${dailyCapMode}) to ${updatedCount} user(s)`,
+      summary:
+        (resetToInherited
+          ? `Reset ${updatedCount} user(s) to inherited Team/BU/Company allowance defaults`
+          : `Bulk-applied ${manualNextMonthlyUncapped ? 'uncapped' : `$${manualNextMonthlyLimit}/mo`} cap (dailyCapMode=${dailyCapMode}) to ${updatedCount} user(s)`) +
+        (skippedLowerCount > 0 ? ` (skipped ${skippedLowerCount} already lower)` : ''),
       after: {
         updatedCount,
+        skippedLowerCount,
+        onlyLower,
         orgWide: Boolean(input.orgWide),
         resetToInherited,
         monthlyUsdLimit: resetToInherited ? null : manualNextMonthlyLimit,
@@ -3792,12 +3921,18 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       },
     });
 
-    const response: BulkApplyBudgetResponse & { affectedCount: number } = {
+    const response: BulkApplyBudgetResponse & {
+      affectedCount: number;
+      skippedLowerCount: number;
+      skippedUsers: SkippedLowerUser[];
+    } = {
       dryRun: false,
       updatedCount,
       syncedRedisCount,
       affectedCount: updatedCount,
       affectedUserCount: updatedCount,
+      skippedLowerCount,
+      skippedUsers,
     };
     return response;
   };

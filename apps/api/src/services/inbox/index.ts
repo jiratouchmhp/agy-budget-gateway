@@ -132,5 +132,10 @@ export async function getInboxItemDetail(
   }
 }
 
-export { closeInboxItem, closeRoutineFindings } from './close.js';
+export {
+  closeAllSpend,
+  closeInboxItem,
+  closeRoutineFindings,
+  type InboxCloseAllSpendResponse,
+} from './close.js';
 export { InboxHttpError };

@@ -977,6 +977,7 @@ describe('Wave 2 Enterprise Capabilities Integration Suite', () => {
       payload: {
         message: {
           messageId: 'pubsub-msg-runaway-1',
+          publishTime: new Date().toISOString(),
           data: Buffer.from(JSON.stringify(runawayPayload)).toString('base64'),
         },
         subscription: 'projects/demo/subscriptions/agy-alerts-push',
@@ -1008,6 +1009,7 @@ describe('Wave 2 Enterprise Capabilities Integration Suite', () => {
       payload: {
         message: {
           messageId: 'pubsub-msg-runaway-1',
+          publishTime: new Date().toISOString(),
           data: Buffer.from(JSON.stringify(runawayPayload)).toString('base64'),
         },
       },

@@ -4,12 +4,14 @@ import tls from 'node:tls';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   isSafeHttpsIssuerUrl,
+  type AlertChannelHealthSummary,
   type BudgetAlertEvent,
   type ComponentHealthCheck,
   type EmailTransport,
   type FinOpsAnomaly,
   type OpsSettings,
   type TestEmailResponse,
+  type TopUpRequest,
 } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
 import { assertSafeModelApiBaseWithDns } from './modelOnboardingService.js';
@@ -44,6 +46,8 @@ export interface AlertDispatchInput {
   metadata?: Record<string, unknown>;
   /** Override email recipients (defaults to opsSettings.alertEmailRecipients) */
   emailRecipients?: string[];
+  /** Extra email recipients appended to the resolved base list and deduplicated. */
+  additionalEmailRecipients?: string[];
 }
 
 export interface AlertChannelResult {
@@ -66,7 +70,81 @@ export interface AlertDispatchOptions {
   env?: NodeJS.ProcessEnv;
   /** Channels that already carried this alert (`slack`, `teams`, `email`, `pagerduty`). */
   skipChannels?: readonly string[];
+  /** Optional durable alert or anomaly ID used to skip already-sent channels and record delivery outcomes. */
+  alertId?: string;
+  /** Extra email recipients appended to the resolved base list and deduplicated. */
+  additionalEmailRecipients?: string[];
+  /** When true, sends one email per recipient so addresses never appear together in `To:`. */
+  isolateEmailRecipients?: boolean;
 }
+
+export type CanonicalAlertChannel = 'slack' | 'teams' | 'email' | 'pagerduty';
+
+/** Maps transport-specific email channels (`email_smtp`, `email_webhook`) to canonical `'email'`. */
+export function normalizeAlertChannel(channel: string): string {
+  const normalized = channel.trim().toLowerCase();
+  if (normalized === 'email_smtp' || normalized === 'email_webhook') return 'email';
+  return normalized;
+}
+
+const PERMANENT_DELIVERY_REASONS = new Set([
+  'unsafe_webhook_url',
+  'unsafe_webhook_dns',
+  'email_transport_unconfigured',
+  'invalid_url',
+]);
+
+/**
+ * Returns true when a failed alert delivery is worth retrying (timeouts, network/DNS errors,
+ * HTTP 408/429/5xx, or SMTP 4xx replies). Returns false for permanent failures such as HTTP
+ * 4xx (other than 408/429), SSRF/invalid-URL blocks, missing configuration, TLS cert errors,
+ * or SMTP 5xx replies.
+ */
+export function isTransientAlertDeliveryFailure(failure: {
+  status?: AlertChannelResult['status'];
+  statusCode?: number;
+  reason?: string | null;
+  error?: string | null;
+}): boolean {
+  if (failure.status && failure.status !== 'failed') return false;
+  const rawReason = (failure.reason ?? failure.error ?? '').trim();
+  const lower = rawReason.toLowerCase();
+
+  if (PERMANENT_DELIVERY_REASONS.has(lower)) return false;
+
+  let httpStatus =
+    typeof failure.statusCode === 'number' && Number.isFinite(failure.statusCode)
+      ? failure.statusCode
+      : undefined;
+  if (httpStatus === undefined) {
+    const httpMatch = /\bhttp[_:\s]+(\d{3})\b/i.exec(rawReason);
+    if (httpMatch) httpStatus = Number(httpMatch[1]);
+  }
+  if (httpStatus !== undefined) {
+    if (httpStatus === 408 || httpStatus === 429 || httpStatus >= 500) return true;
+    if (httpStatus >= 400 && httpStatus < 500) return false;
+  }
+
+  if (
+    /\bssrf\b|invalid url|invalid_url|unsafe_webhook|not a valid email|no valid recipient|does not offer an encrypted connection|certificate|self[- ]signed|unable_to_verify|err_ssl|eproto|wrong password|did not accept the user name or password|not configured|unconfigured|disabled/.test(
+      lower,
+    )
+  ) {
+    return false;
+  }
+
+  const smtpMatch = /(?:^|:\s+)([45]\d{2})(?:[\s-]|$)/.exec(rawReason);
+  if (smtpMatch) {
+    const code = Number(smtpMatch[1]);
+    return code >= 400 && code < 500;
+  }
+
+  return /timeout|timed out|etimedout|abort|econn|connection reset|connection refused|ehostunreach|enetunreach|enetdown|epipe|enotfound|eai_again|eai_noname|\bdns\b|esocket|socket|fetch failed|network|temporar|try again|rate limit|too many requests|service unavailable|bad gateway|gateway timeout|did not answer in time|took too long|closed the connection/.test(
+    lower,
+  );
+}
+
+const PLACEHOLDER_FALLBACK_EMAILS = new Set(['admin@example.com']);
 
 export interface SmtpConfig {
   host: string;
@@ -109,13 +187,66 @@ function sanitizeEnvelopeAddress(raw: string): string | null {
 }
 
 function normalizeRecipients(raw: readonly unknown[]): string[] {
-  return Array.from(
-    new Set(
-      raw
-        .map((r) => sanitizeEnvelopeAddress(String(r ?? '')))
-        .filter((r): r is string => r !== null),
-    ),
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    const cleaned = sanitizeEnvelopeAddress(String(entry ?? ''));
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+/**
+ * Resolves email addresses for a team's managers: active `team_manager` users first,
+ * falling back to `team.managerEmail` only when no active manager user is assigned
+ * (ignoring the starter placeholder `admin@example.com`).
+ */
+export async function resolveTeamManagerEmails(
+  services: Pick<AppServices, 'repo'>,
+  teamId: string,
+): Promise<string[]> {
+  if (!teamId) return [];
+  const [users, team] = await Promise.all([
+    services.repo.listUsers({ teamId, status: 'active' }),
+    services.repo.getTeam(teamId),
+  ]);
+  const managers = normalizeRecipients(
+    users.filter((u) => u.role === 'team_manager').map((u) => u.email),
   );
+  if (managers.length > 0) return managers;
+  const fallback = team?.managerEmail?.trim() ?? '';
+  if (!fallback || PLACEHOLDER_FALLBACK_EMAILS.has(fallback.toLowerCase())) {
+    return [];
+  }
+  return normalizeRecipients([fallback]);
+}
+
+/**
+ * Resolves email addresses for a business unit's administrators: active `bu_admin` users first,
+ * falling back to `bu.buAdminEmail` only when no active admin user is assigned.
+ */
+export async function resolveBuAdminEmails(
+  services: Pick<AppServices, 'repo'>,
+  buId: string,
+): Promise<string[]> {
+  if (!buId) return [];
+  const [users, bu] = await Promise.all([
+    services.repo.listUsers({ buId, status: 'active' }),
+    services.repo.getBusinessUnit(buId),
+  ]);
+  const admins = normalizeRecipients(
+    users.filter((u) => u.role === 'bu_admin').map((u) => u.email),
+  );
+  if (admins.length > 0) return admins;
+  const fallback = bu?.buAdminEmail?.trim() ?? '';
+  if (!fallback || PLACEHOLDER_FALLBACK_EMAILS.has(fallback.toLowerCase())) {
+    return [];
+  }
+  return normalizeRecipients([fallback]);
 }
 
 function escapeHtml(raw: string): string {
@@ -494,8 +625,77 @@ async function sendEmail(
   setup: Exclude<EmailSetup, { transport: 'none' }>,
   recipients: string[],
   input: AlertDispatchInput,
-  options: { fetchImpl: typeof fetch; log?: DispatchLog },
+  options: { fetchImpl: typeof fetch; log?: DispatchLog; isolateRecipients?: boolean },
 ): Promise<EmailResult> {
+  if (options.isolateRecipients && recipients.length > 1) {
+    const accepted: string[] = [];
+    const rejected: SmtpDelivery['rejected'] = [];
+    const refusedRecipients: string[] = [];
+    const failureReasons: string[] = [];
+    let firstStatusCode: number | undefined;
+    let firstError: unknown;
+    let firstSkipReason: string | undefined;
+    let lastSuccessStatusCode: number | undefined;
+    let channelName: AlertChannelResult['channel'] =
+      setup.transport === 'smtp' ? 'email_smtp' : 'email_webhook';
+
+    for (const recipient of recipients) {
+      const single = await sendEmail(setup, [recipient], input, {
+        fetchImpl: options.fetchImpl,
+        log: options.log,
+        isolateRecipients: false,
+      });
+      channelName = single.channel.channel;
+      accepted.push(...single.accepted);
+      rejected.push(...single.rejected);
+      if (single.channel.refusedRecipients) {
+        refusedRecipients.push(...single.channel.refusedRecipients);
+      }
+      if (single.channel.status === 'failed') {
+        if (firstStatusCode === undefined && single.channel.statusCode !== undefined) {
+          firstStatusCode = single.channel.statusCode;
+        }
+        if (firstError === undefined && single.error !== undefined) {
+          firstError = single.error;
+        }
+        failureReasons.push(
+          single.channel.reason ??
+            (single.channel.statusCode ? `http_${single.channel.statusCode}` : 'delivery_failed'),
+        );
+      } else if (single.channel.status === 'skipped' && firstSkipReason === undefined) {
+        firstSkipReason = single.channel.reason;
+      } else if (single.channel.status === 'sent' && single.channel.statusCode !== undefined) {
+        lastSuccessStatusCode = single.channel.statusCode;
+      }
+    }
+
+    if (failureReasons.length > 0) {
+      return {
+        channel: {
+          channel: channelName,
+          status: 'failed',
+          ...(firstStatusCode !== undefined ? { statusCode: firstStatusCode } : {}),
+          reason: failureReasons[0],
+          ...(refusedRecipients.length > 0 ? { refusedRecipients } : {}),
+        },
+        accepted,
+        rejected,
+        error: firstError,
+      };
+    }
+    return {
+      channel: {
+        channel: channelName,
+        status: accepted.length > 0 ? 'sent' : 'skipped',
+        ...(lastSuccessStatusCode !== undefined ? { statusCode: lastSuccessStatusCode } : {}),
+        ...(accepted.length === 0 && firstSkipReason ? { reason: firstSkipReason } : {}),
+        ...(refusedRecipients.length > 0 ? { refusedRecipients } : {}),
+      },
+      accepted,
+      rejected,
+    };
+  }
+
   if (setup.transport === 'webhook') {
     const channel = await postJsonWebhook({
       fetchImpl: options.fetchImpl,
@@ -717,6 +917,9 @@ export async function sendTestEmail(
   if (result.accepted.length === 0) {
     const reason = explainEmailFailure(setup, result);
     await recordEmailState(services, reason, options.log);
+    await services.repo
+      .recordAlertChannelDelivery(`test-email:${crypto.randomUUID()}`, 'email', 'failed', reason)
+      .catch(() => undefined);
     return {
       ok: false,
       transport: setup.transport,
@@ -725,6 +928,9 @@ export async function sendTestEmail(
     };
   }
   await recordEmailState(services, null, options.log);
+  await services.repo
+    .recordAlertChannelDelivery(`test-email:${crypto.randomUUID()}`, 'email', 'sent')
+    .catch(() => undefined);
   const acceptedBy = setup.transport === 'smtp' ? 'The mail server' : 'The email service';
   if (result.rejected.length > 0) {
     return {
@@ -753,8 +959,34 @@ const COLLECTION_OVERDUE_MS = 20 * 60_000;
 /** An older alert cannot arrive any more, and nothing needs fixing because of it. */
 const COLLECTION_FORGOTTEN_MS = 7 * 24 * 60 * 60_000;
 
+const CHANNEL_LABELS: Record<string, string> = {
+  email: 'Email',
+  slack: 'Slack',
+  teams: 'Microsoft Teams',
+  pagerduty: 'PagerDuty',
+};
+
+function labelForChannel(channel: string): string {
+  return CHANNEL_LABELS[channel.toLowerCase()] ?? channel;
+}
+
+export type { AlertChannelHealthSummary };
+
+/** Returns recent per-channel alert delivery health (default last 7 days). */
+export async function getChannelDeliveryHealth(
+  services: Pick<AppServices, 'repo'>,
+  options: { sinceIso?: string; windowMs?: number; now?: Date } = {},
+): Promise<AlertChannelHealthSummary[]> {
+  let sinceIso = options.sinceIso;
+  if (!sinceIso && typeof options.windowMs === 'number' && options.windowMs > 0) {
+    const anchorMs = (options.now ?? new Date()).getTime();
+    sinceIso = new Date(anchorMs - options.windowMs).toISOString();
+  }
+  return services.repo.listRecentChannelHealth(sinceIso);
+}
+
 /**
- * Says in plain words whether alert emails can be sent, and whether the alerts that the gateway raises
+ * Says in plain words whether alert channels can send, and whether the alerts that the gateway raises
  * arrive here. An alert that someone acknowledged in the console no longer counts as missing.
  */
 export async function describeAlertDelivery(
@@ -762,11 +994,13 @@ export async function describeAlertDelivery(
   opsSettings: OpsSettings,
   options: { now?: Date; env?: NodeJS.ProcessEnv } = {},
 ): Promise<Pick<ComponentHealthCheck, 'status' | 'detail'>> {
+  const env = options.env ?? process.env;
   const nowMs = (options.now ?? new Date()).getTime();
-  const [{ alerts: collected }, raised, emailProblem] = await Promise.all([
+  const [{ alerts: collected }, raised, emailProblem, channelHealth] = await Promise.all([
     services.repo.listBudgetAlerts({ limit: 500 }),
     services.budgetEngine.listRecentRedisAlerts(200),
     readEmailProblem(services),
+    getChannelDeliveryHealth(services).catch((): AlertChannelHealthSummary[] => []),
   ]);
   const latest = (alerts: BudgetAlertEvent[]) =>
     new Date(Math.max(...alerts.map((alert) => Date.parse(alert.eventTs)))).toISOString();
@@ -783,9 +1017,10 @@ export async function describeAlertDelivery(
   });
 
   const recipientCount = normalizeRecipients(opsSettings.alertEmailRecipients ?? []).length;
+  const emailConfigured = getEmailTransport(env) !== 'none' && recipientCount > 0;
   let status: ComponentHealthCheck['status'] = 'healthy';
   let emailText = `Alert emails go to ${countRecipients(recipientCount)}.`;
-  if (getEmailTransport(options.env ?? process.env) === 'none') {
+  if (getEmailTransport(env) === 'none') {
     status = 'unconfigured';
     emailText = 'Email is not set up, so no alert emails are sent.';
   } else if (recipientCount === 0) {
@@ -806,7 +1041,37 @@ export async function describeAlertDelivery(
   } else if (collected.length > 0) {
     collectionText = `The last alert collected is from ${latest(collected)}.`;
   }
-  return { status, detail: `${emailText} ${collectionText}` };
+
+  const configuredChannels = new Set<string>();
+  if (opsSettings.slackWebhookUrl?.trim()) configuredChannels.add('slack');
+  if (opsSettings.teamsWebhookUrl?.trim()) configuredChannels.add('teams');
+  if (env.ALERT_PAGERDUTY_WEBHOOK_URL?.trim()) configuredChannels.add('pagerduty');
+  if (emailConfigured) configuredChannels.add('email');
+
+  const failingChannelNotes: string[] = [];
+  for (const entry of channelHealth) {
+    const channel = normalizeAlertChannel(entry.channel);
+    if (!configuredChannels.has(channel) || entry.lastStatus !== 'failed') continue;
+    if (channel === 'email') {
+      // Avoid duplicating `emailProblem`, and break exact-millisecond ties in favor of the serialized
+      // `emailProblem` state (for example right after a passing test email).
+      if (emailProblem) continue;
+      if (
+        entry.lastSuccessAt !== null &&
+        entry.lastFailureAt !== null &&
+        Date.parse(entry.lastFailureAt) <= Date.parse(entry.lastSuccessAt)
+      ) {
+        continue;
+      }
+    }
+    status = 'degraded';
+    const failures = `${entry.recentFailureCount} recent ${entry.recentFailureCount === 1 ? 'failure' : 'failures'}`;
+    const errSuffix = entry.lastError ? `; last error: ${entry.lastError}` : '';
+    failingChannelNotes.push(`${labelForChannel(channel)} delivery is failing (${failures}${errSuffix}).`);
+  }
+
+  const detail = [emailText, collectionText, ...failingChannelNotes].join(' ');
+  return { status, detail };
 }
 
 // ---------------------------------------------------------------------------
@@ -892,7 +1157,30 @@ export async function dispatchAlert(
   const env = options.env ?? process.env;
   const log = options.log;
   const channels: AlertChannelResult[] = [];
-  const alreadyDelivered = new Set((options.skipChannels ?? []).map((c) => c.trim().toLowerCase()));
+  const alreadyDelivered = new Set(
+    (options.skipChannels ?? []).map((c) => normalizeAlertChannel(c)).filter(Boolean),
+  );
+  const trackingId = options.alertId?.trim() || undefined;
+  if (trackingId) {
+    try {
+      const prior = await services.repo.getAlertChannelDeliveries(trackingId);
+      for (const [channel, entry] of Object.entries(prior)) {
+        if (entry.status === 'sent') {
+          alreadyDelivered.add(normalizeAlertChannel(channel));
+        }
+      }
+    } catch (err) {
+      logWarn(
+        log,
+        {
+          alertId: trackingId,
+          category: input.category,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'Failed to load prior alert channel deliveries',
+      );
+    }
+  }
 
   let opsSettings: OpsSettings | null = options.opsSettings ?? null;
   if (!opsSettings) {
@@ -957,9 +1245,11 @@ export async function dispatchAlert(
   }
 
   // 3. Email recipients (HTTP Email Webhook OR zero-dependency SMTP)
-  const recipients = normalizeRecipients(
-    input.emailRecipients ?? opsSettings.alertEmailRecipients ?? [],
-  );
+  const recipients = normalizeRecipients([
+    ...(input.emailRecipients ?? opsSettings.alertEmailRecipients ?? []),
+    ...(input.additionalEmailRecipients ?? []),
+    ...(options.additionalEmailRecipients ?? []),
+  ]);
   if (recipients.length > 0) {
     const setup = resolveEmailSetup(env);
     if (alreadyDelivered.has('email')) {
@@ -981,7 +1271,11 @@ export async function dispatchAlert(
       channels.push({ channel: 'email_webhook', status: 'skipped', reason: setup.reason });
     } else {
       deliveries.push(
-        sendEmail(setup, recipients, input, { fetchImpl, log }).then(async (result) => {
+        sendEmail(setup, recipients, input, {
+          fetchImpl,
+          log,
+          isolateRecipients: options.isolateEmailRecipients,
+        }).then(async (result) => {
           const problem = result.accepted.length === 0 ? explainEmailFailure(setup, result) : null;
           await recordEmailState(services, problem, log);
           return result.channel;
@@ -1033,6 +1327,36 @@ export async function dispatchAlert(
   if (deliveries.length > 0) {
     const results = await Promise.all(deliveries);
     channels.push(...results);
+    if (trackingId) {
+      await Promise.all(
+        results.map(async (result) => {
+          if (result.status !== 'sent' && result.status !== 'failed') return;
+          const canonical = normalizeAlertChannel(result.channel);
+          const errorText =
+            result.status === 'failed'
+              ? result.reason ?? (result.statusCode ? `http_${result.statusCode}` : 'delivery_failed')
+              : undefined;
+          try {
+            await services.repo.recordAlertChannelDelivery(
+              trackingId,
+              canonical,
+              result.status,
+              errorText,
+            );
+          } catch (err) {
+            logWarn(
+              log,
+              {
+                alertId: trackingId,
+                channel: canonical,
+                err: err instanceof Error ? err.message : String(err),
+              },
+              'Failed to record alert channel delivery status',
+            );
+          }
+        }),
+      );
+    }
   }
 
   return { channels };
@@ -1114,13 +1438,22 @@ export async function dispatchBudgetAlertNotification(
           : 'user';
   let opsSettings: OpsSettings;
   let watchOnly = false;
+  let scopeRecipients: string[] = [];
   try {
-    const [settings, policy] = await Promise.all([
+    const [settings, policy, owners] = await Promise.all([
       options.opsSettings ?? services.repo.getOpsSettings(),
       services.repo.getBudgetPolicy(policyScope, alert.scopeId),
+      options.emailRecipients !== undefined
+        ? Promise.resolve<string[]>([])
+        : policyScope === 'team'
+          ? resolveTeamManagerEmails(services, alert.scopeId)
+          : policyScope === 'bu'
+            ? resolveBuAdminEmails(services, alert.scopeId)
+            : Promise.resolve<string[]>([]),
     ]);
     opsSettings = settings;
     watchOnly = policy?.enforcementMode === 'shadow';
+    scopeRecipients = owners;
   } catch (err) {
     logWarn(
       options.log,
@@ -1157,6 +1490,10 @@ export async function dispatchBudgetAlertNotification(
       markdownBody: lines.join('\n\n'),
       dedupKey: `budget:${alert.alertId}`,
       emailRecipients: options.emailRecipients,
+      additionalEmailRecipients: [
+        ...scopeRecipients,
+        ...(options.additionalEmailRecipients ?? []),
+      ],
       metadata: {
         alertId: alert.alertId,
         scopeType: alert.scopeType,
@@ -1171,7 +1508,7 @@ export async function dispatchBudgetAlertNotification(
         userEmail: alert.userEmail,
       },
     },
-    { ...options, opsSettings },
+    { ...options, opsSettings, alertId: options.alertId ?? alert.alertId },
   );
 }
 
@@ -1239,7 +1576,7 @@ async function sendSpendMessage(
       emailRecipients: options.emailRecipients,
       metadata: message.metadata,
     },
-    { ...options, opsSettings },
+    { ...options, opsSettings, alertId: options.alertId ?? message.anomalyId },
   );
 }
 
@@ -1361,5 +1698,473 @@ export function dispatchSpendRiseNotification(
       },
     },
     options,
+  );
+}
+
+const MAX_DIGEST_PEOPLE = 50;
+
+function digestActionRank(action: BudgetAlertEvent['actionTaken']): number {
+  if (action === 'BLOCK') return 3;
+  if (action === 'DOWNGRADE') return 2;
+  return 1;
+}
+
+export interface PersonalBudgetDigestScopeResult {
+  scope: 'org' | 'team' | 'bu';
+  scopeId: string | null;
+  alertId: string;
+  recipients: string[];
+  alertIds: string[];
+  userCount: number;
+  status: 'sent' | 'already_delivered' | 'failed' | 'skipped';
+  dispatch: AlertDispatchResult;
+}
+
+export interface PersonalBudgetDigestResult {
+  dispatch: AlertDispatchResult;
+  userCount: number;
+  teamCount: number;
+  recipientCount: number;
+  deliveredAlertIds: string[];
+  failedAlertIds: string[];
+  hasFailedScopes: boolean;
+  scopes: PersonalBudgetDigestScopeResult[];
+}
+
+/**
+ * Groups pending personal budget threshold alerts into separate scoped summary emails:
+ * an org-wide summary for central recipients, a team-only summary for each affected team's
+ * managers, and a business-unit summary for each affected unit's admins. Each email is sent
+ * per recipient so addresses are never shared in a single `To:` header.
+ */
+export async function dispatchPersonalBudgetDigest(
+  services: DispatchServices,
+  alerts: readonly BudgetAlertEvent[],
+  params: { utcDay: string },
+  options: AlertDispatchOptions & { emailRecipients?: string[] } = {},
+): Promise<PersonalBudgetDigestResult> {
+  if (alerts.length === 0) {
+    return {
+      dispatch: { channels: [] },
+      userCount: 0,
+      teamCount: 0,
+      recipientCount: 0,
+      deliveredAlertIds: [],
+      failedAlertIds: [],
+      hasFailedScopes: false,
+      scopes: [],
+    };
+  }
+
+  const userIds = Array.from(new Set(alerts.map((a) => a.scopeId).filter(Boolean)));
+  const emails = Array.from(
+    new Set(alerts.map((a) => a.userEmail?.trim().toLowerCase() ?? '').filter(Boolean)),
+  );
+  const [opsSettings, users, teams, businessUnits] = await Promise.all([
+    options.opsSettings ?? services.repo.getOpsSettings(),
+    services.repo.listUsersByIdsOrEmails({ userIds, emails }),
+    services.repo.listTeams(),
+    services.repo.listBusinessUnits(),
+  ]);
+
+  const userById = new Map(users.map((u) => [u.userId, u]));
+  const userByEmail = new Map(users.map((u) => [u.email.toLowerCase(), u]));
+  const teamById = new Map(teams.map((t) => [t.teamId, t]));
+  const buById = new Map(businessUnits.map((b) => [b.buId, b]));
+
+  interface PersonGroup {
+    key: string;
+    label: string;
+    teamId: string | null;
+    teamName: string;
+    buId: string | null;
+    alerts: BudgetAlertEvent[];
+    representative: BudgetAlertEvent;
+  }
+
+  const byPerson = new Map<string, PersonGroup>();
+  for (const alert of alerts) {
+    const user =
+      userById.get(alert.scopeId) ??
+      (alert.userEmail ? userByEmail.get(alert.userEmail.toLowerCase()) : undefined);
+    const personKey = user?.userId ?? alert.userEmail?.toLowerCase() ?? alert.scopeId;
+    const teamId = user?.teamId || null;
+    const team = teamId ? teamById.get(teamId) : undefined;
+    const teamName = team?.name ?? 'No team';
+    const buId = user?.buId || team?.buId || null;
+    const label = user
+      ? `${user.displayName} (${user.email})`
+      : alert.scopeName || alert.userEmail || alert.scopeId;
+
+    const existing = byPerson.get(personKey);
+    if (!existing) {
+      byPerson.set(personKey, {
+        key: personKey,
+        label,
+        teamId,
+        teamName,
+        buId,
+        alerts: [alert],
+        representative: alert,
+      });
+      continue;
+    }
+    existing.alerts.push(alert);
+    const prev = existing.representative;
+    const isHigher =
+      alert.thresholdPct > prev.thresholdPct ||
+      (alert.thresholdPct === prev.thresholdPct &&
+        digestActionRank(alert.actionTaken) > digestActionRank(prev.actionTaken)) ||
+      (alert.thresholdPct === prev.thresholdPct &&
+        digestActionRank(alert.actionTaken) === digestActionRank(prev.actionTaken) &&
+        Date.parse(alert.eventTs) > Date.parse(prev.eventTs));
+    if (isHigher) existing.representative = alert;
+  }
+
+  const allPeople = Array.from(byPerson.values());
+  const userCount = allPeople.length;
+  const teamCount = new Set(allPeople.map((p) => p.teamName)).size;
+
+  const baseAlertId = options.alertId?.trim() || `digest-personal-${params.utcDay}`;
+  const orgRecipients = normalizeRecipients([
+    ...(options.emailRecipients ?? opsSettings.alertEmailRecipients ?? []),
+    ...(options.additionalEmailRecipients ?? []),
+  ]);
+  const orgRecipientKeys = new Set(orgRecipients.map((r) => r.toLowerCase()));
+
+  interface DigestAudiencePlan {
+    scope: 'org' | 'team' | 'bu';
+    scopeId: string | null;
+    scopeLabel: string | null;
+    alertId: string;
+    dedupKey: string;
+    recipients: string[];
+    people: PersonGroup[];
+    alerts: BudgetAlertEvent[];
+  }
+
+  const plans: DigestAudiencePlan[] = [];
+  if (orgRecipients.length > 0) {
+    plans.push({
+      scope: 'org',
+      scopeId: null,
+      scopeLabel: null,
+      alertId: `${baseAlertId}:org`,
+      dedupKey: `personal-digest:${params.utcDay}:org`,
+      recipients: orgRecipients,
+      people: allPeople,
+      alerts: Array.from(alerts),
+    });
+  }
+
+  if (options.emailRecipients === undefined) {
+    const affectedTeamIds = Array.from(
+      new Set(allPeople.map((p) => p.teamId).filter((id): id is string => Boolean(id))),
+    ).sort();
+    const affectedBuIds = Array.from(
+      new Set(allPeople.map((p) => p.buId).filter((id): id is string => Boolean(id))),
+    ).sort();
+
+    const [teamRecipientLists, buRecipientLists] = await Promise.all([
+      Promise.all(affectedTeamIds.map((teamId) => resolveTeamManagerEmails(services, teamId))),
+      Promise.all(affectedBuIds.map((buId) => resolveBuAdminEmails(services, buId))),
+    ]);
+
+    for (let i = 0; i < affectedTeamIds.length; i += 1) {
+      const teamId = affectedTeamIds[i]!;
+      const recipients = (teamRecipientLists[i] ?? []).filter(
+        (r) => !orgRecipientKeys.has(r.toLowerCase()),
+      );
+      if (recipients.length === 0) continue;
+      const people = allPeople.filter((p) => p.teamId === teamId);
+      const scopeAlerts = people.flatMap((p) => p.alerts);
+      if (scopeAlerts.length === 0) continue;
+      plans.push({
+        scope: 'team',
+        scopeId: teamId,
+        scopeLabel: teamById.get(teamId)?.name ?? teamId,
+        alertId: `${baseAlertId}:team:${teamId}`,
+        dedupKey: `personal-digest:${params.utcDay}:team:${teamId}`,
+        recipients,
+        people,
+        alerts: scopeAlerts,
+      });
+    }
+
+    for (let i = 0; i < affectedBuIds.length; i += 1) {
+      const buId = affectedBuIds[i]!;
+      const recipients = (buRecipientLists[i] ?? []).filter(
+        (r) => !orgRecipientKeys.has(r.toLowerCase()),
+      );
+      if (recipients.length === 0) continue;
+      const people = allPeople.filter((p) => p.buId === buId);
+      const scopeAlerts = people.flatMap((p) => p.alerts);
+      if (scopeAlerts.length === 0) continue;
+      plans.push({
+        scope: 'bu',
+        scopeId: buId,
+        scopeLabel: buById.get(buId)?.name ?? buId,
+        alertId: `${baseAlertId}:bu:${buId}`,
+        dedupKey: `personal-digest:${params.utcDay}:bu:${buId}`,
+        recipients,
+        people,
+        alerts: scopeAlerts,
+      });
+    }
+  }
+
+  const uniqueRecipientKeys = new Set<string>();
+  for (const plan of plans) {
+    for (const r of plan.recipients) uniqueRecipientKeys.add(r.toLowerCase());
+  }
+  const recipientCount = uniqueRecipientKeys.size;
+  if (plans.length === 0) {
+    return {
+      dispatch: { channels: [] },
+      userCount,
+      teamCount,
+      recipientCount: 0,
+      deliveredAlertIds: [],
+      failedAlertIds: [],
+      hasFailedScopes: false,
+      scopes: [],
+    };
+  }
+
+  const buildDigestMessage = (plan: DigestAudiencePlan) => {
+    const byTeam = new Map<string, PersonGroup[]>();
+    for (const person of plan.people) {
+      const list = byTeam.get(person.teamName) ?? [];
+      list.push(person);
+      byTeam.set(person.teamName, list);
+    }
+    const sortedTeamNames = Array.from(byTeam.keys()).sort((a, b) => {
+      if (a === 'No team') return 1;
+      if (b === 'No team') return -1;
+      return a.localeCompare(b);
+    });
+
+    const scopeUserCount = plan.people.length;
+    const scopeAlertCount = plan.alerts.length;
+    const scopeTeamCount = byTeam.size;
+    const peopleWord = scopeUserCount === 1 ? 'person' : 'people';
+    const alertWord = scopeAlertCount === 1 ? 'alert' : 'alerts';
+    const title = plan.scopeLabel
+      ? `Daily budget summary for ${plan.scopeLabel}: ${scopeUserCount} ${peopleWord} reached a personal limit`
+      : `Daily budget summary: ${scopeUserCount} ${peopleWord} reached a personal limit`;
+    const lines: string[] = [
+      `${scopeUserCount} ${peopleWord} crossed a personal budget limit since the last summary (${scopeAlertCount} ${alertWord}).`,
+    ];
+
+    let listed = 0;
+    for (const teamName of sortedTeamNames) {
+      if (listed >= MAX_DIGEST_PEOPLE) break;
+      const members = [...(byTeam.get(teamName) ?? [])].sort((a, b) => {
+        const pctDiff = b.representative.thresholdPct - a.representative.thresholdPct;
+        if (pctDiff !== 0) return pctDiff;
+        const actDiff =
+          digestActionRank(b.representative.actionTaken) -
+          digestActionRank(a.representative.actionTaken);
+        if (actDiff !== 0) return actDiff;
+        return b.representative.spendUsd - a.representative.spendUsd;
+      });
+      lines.push('', `${teamName}:`);
+      for (const member of members) {
+        if (listed >= MAX_DIGEST_PEOPLE) break;
+        const rep = member.representative;
+        const steps = Array.from(new Set(member.alerts.map((a) => a.thresholdPct)))
+          .sort((a, b) => a - b)
+          .map((pct) => `${pct}%`)
+          .join(', ');
+        const period = rep.scopeType === 'user_daily' ? 'daily budget' : 'monthly budget';
+        const statusNote =
+          rep.actionTaken === 'BLOCK'
+            ? ', requests stopped'
+            : rep.actionTaken === 'DOWNGRADE'
+              ? ', fallback model active'
+              : '';
+        lines.push(
+          `- ${member.label}: reached ${steps} of ${period} (${formatUsd(rep.spendUsd)} of ${formatUsd(rep.effectiveLimitUsd)})${statusNote}.`,
+        );
+        listed += 1;
+      }
+    }
+    if (scopeUserCount > listed) {
+      const more = scopeUserCount - listed;
+      lines.push(
+        '',
+        `And ${more} more ${more === 1 ? 'person' : 'people'}. See the full list in the console.`,
+      );
+    }
+    lines.push('', `Review in the Inbox: ${inboxItemLink(services, opsSettings, 'budget:people')}`);
+
+    const hasBlocked = plan.alerts.some((a) => a.actionTaken === 'BLOCK' || a.thresholdPct >= 100);
+    return {
+      title,
+      text: `${title}\n\n${lines.join('\n')}`,
+      severity: (hasBlocked ? 'warning' : 'info') as AlertSeverity,
+      scopeUserCount,
+      scopeAlertCount,
+      scopeTeamCount,
+    };
+  };
+
+  const skipChannels = Array.from(
+    new Set(['slack', 'teams', 'pagerduty', ...(options.skipChannels ?? [])]),
+  );
+
+  const scopes: PersonalBudgetDigestScopeResult[] = [];
+  const allChannels: AlertChannelResult[] = [];
+  const expectedScopesByAlertId = new Map<string, PersonalBudgetDigestScopeResult[]>();
+
+  for (const plan of plans) {
+    const message = buildDigestMessage(plan);
+    const dispatch = await dispatchAlert(
+      services,
+      {
+        category: 'budget_threshold',
+        severity: message.severity,
+        title: message.title,
+        summary: message.title,
+        text: message.text,
+        dedupKey: plan.dedupKey,
+        emailRecipients: plan.recipients,
+        additionalEmailRecipients: [],
+        metadata: {
+          utcDay: params.utcDay,
+          scope: plan.scope,
+          scopeId: plan.scopeId,
+          alertCount: message.scopeAlertCount,
+          userCount: message.scopeUserCount,
+          teamCount: message.scopeTeamCount,
+        },
+      },
+      {
+        ...options,
+        opsSettings,
+        skipChannels,
+        additionalEmailRecipients: undefined,
+        isolateEmailRecipients: true,
+        alertId: plan.alertId,
+      },
+    );
+    allChannels.push(...dispatch.channels);
+    const emailResult = dispatch.channels.find(
+      (channel) => normalizeAlertChannel(channel.channel) === 'email',
+    );
+    let status: PersonalBudgetDigestScopeResult['status'] = 'skipped';
+    if (emailResult?.status === 'sent') {
+      status = 'sent';
+    } else if (emailResult?.status === 'skipped' && emailResult.reason === 'already_delivered') {
+      status = 'already_delivered';
+    } else if (emailResult?.status === 'failed') {
+      status = 'failed';
+    }
+    const scopeAlertIds = Array.from(new Set(plan.alerts.map((a) => a.alertId)));
+    const scopeResult: PersonalBudgetDigestScopeResult = {
+      scope: plan.scope,
+      scopeId: plan.scopeId,
+      alertId: plan.alertId,
+      recipients: plan.recipients,
+      alertIds: scopeAlertIds,
+      userCount: plan.people.length,
+      status,
+      dispatch,
+    };
+    scopes.push(scopeResult);
+    for (const id of scopeAlertIds) {
+      const list = expectedScopesByAlertId.get(id) ?? [];
+      list.push(scopeResult);
+      expectedScopesByAlertId.set(id, list);
+    }
+  }
+
+  const deliveredAlertIds: string[] = [];
+  const failedAlertIds: string[] = [];
+  for (const alert of alerts) {
+    const expected = expectedScopesByAlertId.get(alert.alertId);
+    if (!expected || expected.length === 0) continue;
+    if (expected.some((s) => s.status === 'failed')) {
+      failedAlertIds.push(alert.alertId);
+      continue;
+    }
+    const allDelivered = expected.every(
+      (s) => s.status === 'sent' || s.status === 'already_delivered',
+    );
+    const anyNewlySent = expected.some((s) => s.status === 'sent');
+    if (allDelivered && anyNewlySent) {
+      deliveredAlertIds.push(alert.alertId);
+    }
+  }
+
+  return {
+    dispatch: { channels: allChannels },
+    userCount,
+    teamCount,
+    recipientCount,
+    deliveredAlertIds: Array.from(new Set(deliveredAlertIds)),
+    failedAlertIds: Array.from(new Set(failedAlertIds)),
+    hasFailedScopes: scopes.some((s) => s.status === 'failed'),
+    scopes,
+  };
+}
+
+/** Sends a 2-day expiry warning for an approved team, business unit, or organization top-up. */
+export async function dispatchTopUpExpiryWarning(
+  services: DispatchServices,
+  topUp: TopUpRequest,
+  details: { scopeName: string; scopeKind: 'team' | 'business unit' | 'organization' },
+  options: AlertDispatchOptions & { emailRecipients?: string[] } = {},
+): Promise<AlertDispatchResult> {
+  const [opsSettings, scopeRecipients] = await Promise.all([
+    options.opsSettings ?? services.repo.getOpsSettings(),
+    options.emailRecipients !== undefined
+      ? Promise.resolve<string[]>([])
+      : topUp.scopeType === 'team'
+        ? resolveTeamManagerEmails(services, topUp.scopeId)
+        : topUp.scopeType === 'bu'
+          ? resolveBuAdminEmails(services, topUp.scopeId)
+          : Promise.resolve<string[]>([]),
+  ]);
+  const amountUsd = topUp.approvedUsd ?? topUp.requestedUsd;
+  const expiresAt = topUp.expiresAt ?? new Date().toISOString();
+  const host = consoleLink(services, opsSettings);
+  const budgetsUrl = host ? `${host}/budgets` : '/budgets';
+  const title = `Top-up for ${details.scopeName} expires within 2 days`;
+  const lines = [
+    `The extra budget of ${formatUsd(amountUsd)} for ${details.scopeName} (${details.scopeKind}) expires at ${expiresAt}.`,
+    `After it expires, the budget returns to its regular monthly limit. Extend it or raise the base budget if the ${details.scopeKind} still needs the extra room.`,
+    `Open budgets: ${budgetsUrl}`,
+  ];
+  return dispatchAlert(
+    services,
+    {
+      category: 'topup',
+      severity: 'warning',
+      title,
+      summary: title,
+      text: `${title}\n\n${lines.join('\n')}`,
+      markdownBody: lines.join('\n\n'),
+      dedupKey: `topup:expiry_warning:${topUp.requestId}`,
+      emailRecipients: options.emailRecipients,
+      additionalEmailRecipients: [
+        ...scopeRecipients,
+        ...(options.additionalEmailRecipients ?? []),
+      ],
+      metadata: {
+        event: 'expiry_warning',
+        requestId: topUp.requestId,
+        scopeType: topUp.scopeType,
+        scopeId: topUp.scopeId,
+        scopeName: details.scopeName,
+        amountUsd,
+        expiresAt,
+      },
+    },
+    {
+      ...options,
+      opsSettings,
+      alertId: options.alertId ?? `topup-expiry-warn-${topUp.requestId}`,
+    },
   );
 }

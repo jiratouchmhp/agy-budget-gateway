@@ -364,6 +364,7 @@ async def _get_redis() -> Any:
             "port": port,
             "password": password,
             "ssl": use_ssl,
+            "protocol": 2,
             "decode_responses": True,
             "socket_connect_timeout": 2,
             "socket_timeout": 2,

@@ -27,11 +27,27 @@ import {
   fetchScopeUsageBuckets,
 } from './usage.js';
 
+function parseAnomalyDetail(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return {};
+  }
+  return {};
+}
+
 function buildSpendItem(
   ctx: InboxSharedContext,
   anomaly: FinOpsAnomaly,
   authUser?: User,
 ): InboxItem {
+  const detailObj = parseAnomalyDetail(anomaly.detailJson);
+  const dayCount =
+    Array.isArray(detailObj.days) && detailObj.days.length > 0 ? detailObj.days.length : 1;
   const scopeName = resolveScopeDisplayName(
     ctx,
     anomaly.scopeType,
@@ -75,7 +91,7 @@ function buildSpendItem(
     scopeName,
     amountUsd: anomaly.observedUsd,
     openedAt: anomaly.detectedAt,
-    count: 1,
+    count: dayCount,
     actions,
     note,
     openPath,
@@ -112,15 +128,7 @@ export async function getSpendItemDetail(
 
   const item = buildSpendItem(ctx, anomaly, authUser);
 
-  let detailObj: Record<string, unknown> = {};
-  try {
-    const parsed: unknown = JSON.parse(anomaly.detailJson ?? '{}');
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      detailObj = parsed as Record<string, unknown>;
-    }
-  } catch {
-    detailObj = {};
-  }
+  const detailObj = parseAnomalyDetail(anomaly.detailJson);
 
   const fourteenDaysAgoDate = addDaysToDateKey(ctx.todayKey, -13);
   const sinceIso = getLocalMidnightIsoInTz(fourteenDaysAgoDate, ctx.timeZone);
@@ -202,6 +210,30 @@ export async function getSpendItemDetail(
       value: anomaly.severity === 'critical' ? 'High' : 'Medium',
     },
   ];
+
+  const peakObservedUsd =
+    typeof detailObj.peakObservedUsd === 'number' && Number.isFinite(detailObj.peakObservedUsd)
+      ? detailObj.peakObservedUsd
+      : null;
+  if (!isRunaway && peakObservedUsd !== null && peakObservedUsd > anomaly.observedUsd + 0.01) {
+    const peakDate =
+      typeof detailObj.peakDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(detailObj.peakDate)
+        ? detailObj.peakDate
+        : null;
+    facts.push({
+      label: 'Peak spend',
+      value: peakDate
+        ? `${fmtMoney(ctx.opsSettings, peakObservedUsd)} (${formatDayMonth(peakDate, ctx.timeZone)})`
+        : fmtMoney(ctx.opsSettings, peakObservedUsd),
+    });
+  }
+  const dayCount = Array.isArray(detailObj.days) ? detailObj.days.length : 0;
+  if (!isRunaway && dayCount > 1) {
+    facts.push({
+      label: 'Days above normal',
+      value: String(dayCount),
+    });
+  }
 
   const breakdown = anomaly.scopeType === 'user' ? topModels : topPeople.length > 0 ? topPeople : topModels;
   const breakdownTitle =

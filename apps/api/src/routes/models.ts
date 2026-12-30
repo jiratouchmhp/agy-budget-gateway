@@ -79,6 +79,12 @@ import {
   sendTestEmail,
 } from '../services/alertDispatcher.js';
 import type { ExtendedGatewaySloSummary } from '../services/bigqueryTelemetry.js';
+import {
+  getNextBillingCycleResetIso,
+  normalizeBillingCycleStartDay,
+  normalizeTimeZone,
+  resolveEffectiveBillingCycleStartDay,
+} from '../services/budgetEngine.js';
 import type {
   LiteLlmDetailedModelInfo,
   LiteLlmRegisterModelPayload,
@@ -4174,6 +4180,15 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       });
 
       if (reservation.action === 'BLOCK') {
+        const isInflightHold = reservation.rateLimitReason === 'BUDGET_RESERVED_IN_FLIGHT';
+        const retryAfterSec = reservation.retryAfterSec ?? 5;
+        if (isInflightHold) {
+          reply.header('Retry-After', String(retryAfterSec));
+          reply.header('X-AGY-Rate-Limit-Reason', 'BUDGET_RESERVED_IN_FLIGHT');
+        }
+        const remediation = isInflightHold
+          ? 'Wait a few seconds for in-flight calls to finish and try again.'
+          : 'Increase budget limit or wait for budget cycle reset.';
         const response: ModelLiveTestResponse = {
           ok: false,
           executionMode: 'local_dev',
@@ -4195,7 +4210,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             estimatedUsd: 0,
             cacheSavingsUsd: 0,
           },
-          error: `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used).`,
+          error: isInflightHold
+            ? 'Too many calls are running at once. Try again in a few seconds.'
+            : `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used).`,
+          ...(isInflightHold ? { errorCode: 'BUDGET_RESERVED_IN_FLIGHT', remediation } : {}),
         };
         const blockedModel = await services.repo
           .updateModel(model.modelId, {
@@ -4203,7 +4221,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             lastLiveTestStatus: 'failed',
             lastLiveTestLatencyMs: response.latencyMs,
             lastLiveTestError: response.error ?? null,
-            lastLiveTestRemediation: 'Increase budget limit or wait for budget cycle reset.',
+            lastLiveTestRemediation: remediation,
           })
           .catch(() => null);
         if (blockedModel) {
@@ -6181,8 +6199,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     evalHardMaxBudgetUsd: z.number().min(0.1).max(EVAL_ABSOLUTE_MAX_BUDGET_USD).optional(),
   });
 
-  app.get('/api/v1/ops/settings', async () => {
-    const settings = await services.repo.getOpsSettings();
+  app.get('/api/v1/ops/settings', async (req) => {
+    let settings = await services.repo.getOpsSettings();
+    const now = new Date();
+    if (resolveEffectiveBillingCycleStartDay(settings, now).shouldPromote) {
+      try {
+        await services.budgetEngine.getOrgPeriodConfig(now);
+        settings = await services.repo.getOpsSettings();
+      } catch (err) {
+        req.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Could not promote due billing cycle rollover while reading settings',
+        );
+      }
+    }
     return {
       ...settings,
       evalDefaultMaxBudgetUsd: settings.evalDefaultMaxBudgetUsd ?? EVAL_DEFAULT_MAX_BUDGET_USD,
@@ -6216,9 +6246,81 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       });
     }
     const { expectedUpdatedAt: _expectedUpdatedAt, ...updatePayload } = input;
+    // Schedule billing-cycle start day changes for the end of the active period so counters
+    // never jump to a prior month or merge two periods mid-month.
+    const now = new Date();
+    const effectiveBefore = resolveEffectiveBillingCycleStartDay(before, now);
+    const activeBillingDay = effectiveBefore.billingCycleStartDay;
+    const prevResetTz = normalizeTimeZone(before.defaultResetTimezone);
+    const nextResetTz = normalizeTimeZone(
+      updatePayload.defaultResetTimezone ?? before.defaultResetTimezone,
+    );
+    const resetTzChanged =
+      updatePayload.defaultResetTimezone !== undefined && nextResetTz !== prevResetTz;
+    const nextOpsPayload = { ...updatePayload };
+    if (effectiveBefore.shouldPromote) {
+      nextOpsPayload.billingCycleStartDay = activeBillingDay;
+      if (nextOpsPayload.pendingBillingCycleStartDay === undefined) {
+        nextOpsPayload.pendingBillingCycleStartDay = null;
+        nextOpsPayload.pendingBillingCycleEffectiveAt = null;
+      }
+    }
+    if (updatePayload.billingCycleStartDay !== undefined) {
+      const requestedDay = normalizeBillingCycleStartDay(updatePayload.billingCycleStartDay);
+      nextOpsPayload.billingCycleStartDay = activeBillingDay;
+      if (requestedDay !== activeBillingDay) {
+        nextOpsPayload.pendingBillingCycleStartDay = requestedDay;
+        nextOpsPayload.pendingBillingCycleEffectiveAt = getNextBillingCycleResetIso(
+          now,
+          nextResetTz,
+          activeBillingDay,
+        );
+      } else if (updatePayload.pendingBillingCycleStartDay === undefined) {
+        nextOpsPayload.pendingBillingCycleStartDay = null;
+        nextOpsPayload.pendingBillingCycleEffectiveAt = null;
+      }
+    }
+    if (nextOpsPayload.pendingBillingCycleStartDay === null) {
+      nextOpsPayload.pendingBillingCycleEffectiveAt = null;
+    } else if (
+      nextOpsPayload.pendingBillingCycleStartDay !== undefined &&
+      updatePayload.billingCycleStartDay === undefined
+    ) {
+      const requestedPending = normalizeBillingCycleStartDay(
+        nextOpsPayload.pendingBillingCycleStartDay,
+      );
+      if (requestedPending === activeBillingDay) {
+        nextOpsPayload.pendingBillingCycleStartDay = null;
+        nextOpsPayload.pendingBillingCycleEffectiveAt = null;
+      } else if (!nextOpsPayload.pendingBillingCycleEffectiveAt) {
+        nextOpsPayload.pendingBillingCycleStartDay = requestedPending;
+        nextOpsPayload.pendingBillingCycleEffectiveAt = getNextBillingCycleResetIso(
+          now,
+          nextResetTz,
+          activeBillingDay,
+        );
+      }
+    }
+    if (resetTzChanged && nextOpsPayload.pendingBillingCycleStartDay !== null) {
+      const finalPendingRaw =
+        nextOpsPayload.pendingBillingCycleStartDay !== undefined
+          ? nextOpsPayload.pendingBillingCycleStartDay
+          : effectiveBefore.pendingBillingCycleStartDay;
+      if (
+        finalPendingRaw !== null &&
+        finalPendingRaw !== undefined &&
+        normalizeBillingCycleStartDay(finalPendingRaw) !== activeBillingDay
+      ) {
+        nextOpsPayload.pendingBillingCycleEffectiveAt = getNextBillingCycleResetIso(
+          now,
+          nextResetTz,
+          activeBillingDay,
+        );
+      }
+    }
     const actorEmail = resolveActorEmail(req, 'ops-admin', updatePayload.updatedBy);
     const updated = await services.repo.upsertOpsSettings({
-      ...updatePayload,
+      ...nextOpsPayload,
       updatedBy: actorEmail,
     });
     if (

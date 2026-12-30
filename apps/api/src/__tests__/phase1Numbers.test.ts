@@ -1382,16 +1382,34 @@ describe('Settings that decide these numbers', () => {
     try {
       await o.put('/api/v1/ops/settings', settings);
 
+      const immediate = {
+        seatBenchmarkUsdPerUser: 39,
+        seatPriceConfirmed: true,
+        billingCycleStartDay: 1,
+        cacheTargetPct: 55,
+      };
       expect(await o.get('/api/v1/analytics/usage?range=mtd')).toMatchObject({ cacheTargetPct: 55 });
-      expect(await o.get('/api/v1/ops/capabilities')).toMatchObject({ billingCycleStartDay: 15 });
+      // Changing billingCycleStartDay schedules the switch for the next cycle rather than mid-period.
+      expect(await o.get('/api/v1/ops/capabilities')).toMatchObject({ billingCycleStartDay: 1 });
+      expect(await o.get('/api/v1/ops/settings')).toMatchObject({
+        ...immediate,
+        pendingBillingCycleStartDay: 15,
+        pendingBillingCycleEffectiveAt: expect.any(String),
+      });
       const copy = await o.get('/api/v1/ops/export-config');
-      expect(copy.opsSettings).toMatchObject(settings);
+      expect(copy.opsSettings).toMatchObject(immediate);
       const { events } = await o.repo.listAdminAuditEvents({ action: 'ops.settings_update', limit: 1 });
       expect(JSON.parse(events[0].beforeJson ?? '{}')).toMatchObject({
         seatPriceConfirmed: false,
-        billingCycleStartDay: 1,
+        pendingBillingCycleStartDay: null,
       });
-      expect(JSON.parse(events[0].afterJson ?? '{}')).toMatchObject(settings);
+      expect(JSON.parse(events[0].afterJson ?? '{}')).toMatchObject({
+        seatBenchmarkUsdPerUser: 39,
+        seatPriceConfirmed: true,
+        cacheTargetPct: 55,
+        pendingBillingCycleStartDay: 15,
+        pendingBillingCycleEffectiveAt: expect.any(String),
+      });
     } finally {
       await o.app.close();
     }

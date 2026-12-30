@@ -21,7 +21,12 @@ import {
 } from '@agy/shared';
 import type { AppServices } from '../../routes/context.js';
 import type { TopUpCanDecideReason } from '../../routes/topups.js';
-import { getPeriodKeys, normalizeBillingCycleStartDay, normalizeTimeZone } from '../budgetEngine.js';
+import {
+  getMonthKey,
+  getPeriodKeys,
+  normalizeBillingCycleStartDay,
+  normalizeTimeZone,
+} from '../budgetEngine.js';
 
 export const DAY_MS = 86_400_000;
 export const SECURITY_LOOKBACK_DAYS = 7;
@@ -333,7 +338,7 @@ export async function loadSharedContext(
     billingCycleStartDay,
     monthStartIso: period.monthStartIso,
     dayStartIso: period.dayStartIso,
-    billingMonth: period.monthKey,
+    billingMonth: getMonthKey(now, timeZone, billingCycleStartDay),
     todayKey,
     orgById: new Map(orgs.map((o) => [o.orgId, o])),
     buById: new Map(bus.map((b) => [b.buId, b])),

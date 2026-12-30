@@ -77,6 +77,58 @@ export interface OrganizationStructureViewProps {
 
 const MAX_AUTO_DIRECTORY_FETCH = 100;
 const MAX_VISIBLE_CHIPS = 5;
+const RECENT_TEAM_MOVE_WINDOW_MS = 31 * 86_400_000;
+
+/** Calm copy shared with team move drawers to explain why earlier spend stays with the old unit. */
+export const MOVED_TEAM_SPEND_DIALOG_NOTE =
+  'Spend from earlier this month stays with the previous unit.';
+
+/** Returns true when a team move falls within the active billing month or the last 31 days. */
+export function isRecentTeamMove(
+  movedAt: string | null | undefined,
+  referenceIso?: string | null,
+  billingMonth?: string | null,
+): boolean {
+  if (!movedAt) return false;
+  const movedMs = Date.parse(movedAt);
+  if (Number.isNaN(movedMs)) return false;
+  const trimmedMonth = billingMonth?.trim();
+  if (trimmedMonth && /^\d{4}-\d{2}/.test(trimmedMonth)) {
+    const movedMonth = new Date(movedMs).toISOString().slice(0, 7);
+    if (movedMonth === trimmedMonth.slice(0, 7)) return true;
+  }
+  const parsedRef = referenceIso ? Date.parse(referenceIso) : Number.NaN;
+  const refMs = Number.isFinite(parsedRef) ? parsedRef : Date.now();
+  const ageMs = refMs - movedMs;
+  return ageMs >= -86_400_000 && ageMs <= RECENT_TEAM_MOVE_WINDOW_MS;
+}
+
+/** Formats the muted note displayed on a recently moved team row. */
+export function formatMovedTeamNote(
+  team: Pick<TeamNode, 'buId' | 'movedFromBuId' | 'movedFromBuName' | 'movedAt'>,
+  buNameById?: ReadonlyMap<string, string>,
+): string | null {
+  if (!team.movedAt) return null;
+  if (team.movedFromBuId && team.movedFromBuId === team.buId) return null;
+  const previousUnit =
+    team.movedFromBuName?.trim() ||
+    (team.movedFromBuId ? buNameById?.get(team.movedFromBuId) : undefined) ||
+    (team.movedFromBuId ? 'another unit' : null);
+  if (!previousUnit) return null;
+  return `Moved from ${previousUnit} on ${formatShortDate(team.movedAt)}. Earlier spend stays with that unit.`;
+}
+
+/** Formats the muted note displayed on a business unit that recently had teams moved out. */
+export function formatMovedOutTeamsNote(
+  movedOutTeams: ReadonlyArray<Pick<TeamNode, 'name' | 'movedAt'>>,
+): string | null {
+  if (movedOutTeams.length === 0) return null;
+  if (movedOutTeams.length === 1) {
+    const only = movedOutTeams[0];
+    return `${only.name} moved out on ${formatShortDate(only.movedAt)}. Earlier spend stays with this unit.`;
+  }
+  return `${movedOutTeams.length.toLocaleString('en-US')} teams moved out recently. Their earlier spend stays with this unit.`;
+}
 
 const matchesQuery = (text: string | null | undefined, q: string) =>
   (text ?? '').toLowerCase().includes(q);
@@ -350,6 +402,32 @@ export function OrganizationStructureView({
   }, [scopedOrganizations, showArchived, qLower]);
 
   const totalMatchingBus = filteredOrgs.reduce((acc, item) => acc + item.bus.length, 0);
+
+  const { buNameById, movedOutTeamsByBuId } = useMemo(() => {
+    const names = new Map<string, string>();
+    const movedOut = new Map<string, TeamNode[]>();
+    for (const org of tree.organizations) {
+      for (const bu of org.businessUnits) {
+        names.set(bu.buId, bu.name);
+      }
+    }
+    for (const org of tree.organizations) {
+      for (const bu of org.businessUnits) {
+        for (const tm of bu.teams) {
+          if (
+            tm.movedFromBuId &&
+            tm.movedFromBuId !== tm.buId &&
+            isRecentTeamMove(tm.movedAt, tree.generatedAt, tree.billingMonth)
+          ) {
+            const list = movedOut.get(tm.movedFromBuId) ?? [];
+            list.push(tm);
+            movedOut.set(tm.movedFromBuId, list);
+          }
+        }
+      }
+    }
+    return { buNameById: names, movedOutTeamsByBuId: movedOut };
+  }, [tree.organizations, tree.generatedAt, tree.billingMonth]);
 
   const totalArchivedCount = useMemo(
     () =>
@@ -669,6 +747,9 @@ export function OrganizationStructureView({
                     (sum, tm) => sum + (membersByTeam[tm.teamId]?.secondaryCount ?? 0),
                     0,
                   );
+                  const buMovedOutNote = formatMovedOutTeamsNote(
+                    movedOutTeamsByBuId.get(bu.buId) ?? [],
+                  );
 
                   return (
                     <section
@@ -745,6 +826,14 @@ export function OrganizationStructureView({
                                 ) : null}
                               </span>
                             </div>
+                            {buMovedOutNote ? (
+                              <p
+                                data-testid={`bu-moved-out-note-${bu.buId}`}
+                                className="mt-1 text-caption text-muted"
+                              >
+                                {buMovedOutNote}
+                              </p>
+                            ) : null}
                           </div>
                         </div>
 
@@ -875,6 +964,13 @@ export function OrganizationStructureView({
                               const teamDeleteTooltip = teamDeleteDisabled
                                 ? 'Cannot delete the only active team in this scope'
                                 : `Delete ${tm.name}`;
+                              const teamMovedNote = isRecentTeamMove(
+                                tm.movedAt,
+                                tree.generatedAt,
+                                tree.billingMonth,
+                              )
+                                ? formatMovedTeamNote(tm, buNameById)
+                                : null;
 
                               return (
                                 <div
@@ -930,6 +1026,14 @@ export function OrganizationStructureView({
                                           ) : null}
                                         </span>
                                       </div>
+                                      {teamMovedNote ? (
+                                        <p
+                                          data-testid={`team-moved-note-${tm.teamId}`}
+                                          className="mt-1 text-caption text-muted"
+                                        >
+                                          {teamMovedNote}
+                                        </p>
+                                      ) : null}
                                     </div>
 
                                     {/* Direct Team action buttons */}

@@ -7,8 +7,27 @@ import { useToast } from '../ToastProvider';
 import { Dialog } from '../ui/Dialog';
 import { SearchableSelect } from '../ui/SearchableSelect';
 import { formatMoney } from '../viz';
+import {
+  DEFAULT_CAP_ONLY_LOWER,
+  buildBulkCapApplyPayload,
+  countRaisedSampleUsers,
+  formatCapApplySummary,
+  type BulkCapApplyPayload,
+} from './plan';
 
 type TargetKind = 'bu' | 'team' | 'user';
+
+export interface BulkApplySkippedUser {
+  userId: string;
+  email: string;
+  displayName: string;
+  currentMonthlyUsdLimit: number;
+}
+
+export type ApplyPolicyPreviewResponse = BulkApplyCapResponse & {
+  skippedLowerCount?: number;
+  skippedUsers?: BulkApplySkippedUser[];
+};
 
 /** Turns the plan into real monthly limits. Shows who is affected before anything changes. */
 export function ApplyPolicyDialog({
@@ -76,37 +95,21 @@ export function ApplyPolicyDialog({
   const [applyTargetId, setApplyTargetId] = useState(start.id);
   const [applyMonthlyCapUsd, setApplyMonthlyCapUsd] = useState(String(suggestedCapUsd));
   const [applyDowngradePct, setApplyDowngradePct] = useState(String(suggestedCheaperPct));
-  const [applyPreview, setApplyPreview] = useState<BulkApplyCapResponse | null>(null);
+  const [onlyLower, setOnlyLower] = useState<boolean>(DEFAULT_CAP_ONLY_LOWER);
+  const [applyPreview, setApplyPreview] = useState<ApplyPolicyPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [applySubmitting, setApplySubmitting] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
 
-  function buildBulkPayload(dryRun: boolean) {
-    const kind = applyTargetKind;
-    const id = applyTargetId.trim();
-    const monthlyUsdLimit = Number(applyMonthlyCapUsd);
-    const downgradePct = Math.max(
-      50,
-      Math.min(100, Math.round(Number(applyDowngradePct) || 90)),
-    );
-    if (!Number.isFinite(monthlyUsdLimit) || monthlyUsdLimit < 0) {
-      throw new Error('Monthly limit per user must be zero or a positive number.');
-    }
-    if (!id) {
-      throw new Error('Select a business unit or team.');
-    }
-    return {
-      ...(kind === 'bu'
-        ? { buId: id }
-        : kind === 'team'
-          ? { teamId: id }
-          : { userIds: [id] }),
-      monthlyUsdLimit,
-      dailyCapMode: 'keep' as const,
-      downgradePct,
-      hardStopPct: 100,
+  function buildBulkPayload(dryRun: boolean): BulkCapApplyPayload {
+    return buildBulkCapApplyPayload({
+      targetKind: applyTargetKind,
+      targetId: applyTargetId,
+      monthlyUsdLimit: Number(applyMonthlyCapUsd),
+      downgradePct: Number(applyDowngradePct),
       dryRun,
-    };
+      onlyLower,
+    });
   }
 
   async function runPreview() {
@@ -114,7 +117,7 @@ export function ApplyPolicyDialog({
     setPreviewLoading(true);
     try {
       const payload = buildBulkPayload(true);
-      const preview = await bulkApplyBudget(payload);
+      const preview: ApplyPolicyPreviewResponse = await bulkApplyBudget(payload);
       setApplyPreview(preview);
     } catch (err) {
       setApplyError(err instanceof Error ? err.message : 'Could not preview who would be affected.');
@@ -139,12 +142,17 @@ export function ApplyPolicyDialog({
     setApplySubmitting(true);
     try {
       const payload = buildBulkPayload(false);
-      const res = await bulkApplyBudget(payload);
+      const res: ApplyPolicyPreviewResponse = await bulkApplyBudget(payload);
       const count = res.updatedCount ?? res.affectedCount ?? res.affectedUserCount ?? 0;
+      const skipped = res.skippedLowerCount ?? 0;
+      const skippedNote =
+        skipped > 0
+          ? ` ${pluralize(skipped, 'person', 'people')} already below this cap stayed unchanged.`
+          : '';
       pushToast({
         variant: 'success',
         title: `Policy applied to ${pluralize(count, 'user', 'users')}`,
-        description: `Monthly limit set to ${formatMoney(payload.monthlyUsdLimit)}, downgrade threshold set to ${payload.downgradePct}%.`,
+        description: `Monthly limit set to ${formatMoney(payload.monthlyUsdLimit)}, downgrade threshold set to ${payload.downgradePct}%.${skippedNote}`,
       });
       await reloadTree();
       onApplied();
@@ -157,6 +165,16 @@ export function ApplyPolicyDialog({
   }
 
   const affectedPreviewCount = applyPreview?.affectedCount ?? applyPreview?.affectedUserCount ?? 0;
+  const skippedLowerCount = applyPreview?.skippedLowerCount ?? 0;
+  const previewSampleUsers = applyPreview?.sampleUsers ?? [];
+  const raisedSampleCount = !onlyLower ? countRaisedSampleUsers(previewSampleUsers) : 0;
+  const impactSummary = applyPreview
+    ? formatCapApplySummary({
+        affectedCount: affectedPreviewCount,
+        skippedLowerCount,
+        onlyLower,
+      })
+    : null;
 
   return (
     <Dialog
@@ -181,7 +199,7 @@ export function ApplyPolicyDialog({
           <button
             type="button"
             data-testid="btn-whatif-confirm-apply"
-            disabled={!applyPreview || applySubmitting || previewLoading || !applyTargetId}
+            disabled={!applyPreview || affectedPreviewCount === 0 || applySubmitting || previewLoading || !applyTargetId}
             onClick={() => void handleConfirmApply()}
             className="ledger-btn-primary"
           >
@@ -192,8 +210,9 @@ export function ApplyPolicyDialog({
     >
       <div className="space-y-4 text-body">
         <p className="text-small text-mid">
-          Select who this monthly limit applies to. Daily limits remain unchanged, and you can
-          review affected users before confirming.
+          Select who this monthly limit applies to. By default, only limits above this cap are
+          lowered. Daily limits remain unchanged, and you can review affected users before
+          confirming.
         </p>
 
         {applyError ? (
@@ -327,6 +346,37 @@ export function ApplyPolicyDialog({
           </div>
         </div>
 
+        <div className="rounded-xl border border-line bg-paper px-3 py-2.5">
+          <label className="flex cursor-pointer items-start gap-2.5 text-small text-ink">
+            <input
+              id="whatif-apply-only-lower"
+              data-testid="whatif-only-lower-checkbox"
+              type="checkbox"
+              checked={onlyLower}
+              onChange={(e) => {
+                setOnlyLower(e.target.checked);
+                setApplyPreview(null);
+              }}
+              className="mt-0.5 size-4 shrink-0 rounded accent-[var(--plot-fill)]"
+            />
+            <span>
+              <span className="font-medium text-ink">Only lower limits</span>
+              <span className="block text-caption text-muted">
+                People already below this monthly cap stay unchanged.
+              </span>
+            </span>
+          </label>
+          {!onlyLower ? (
+            <p
+              data-testid="whatif-raise-warning"
+              className="mt-2 pl-6 text-caption text-status-alert"
+            >
+              People whose current monthly limit is below this cap will be raised to the new limit.
+              Run preview impact again before applying.
+            </p>
+          ) : null}
+        </div>
+
         <p className="text-small text-muted">
           Applies per-user monthly limits and the downgrade threshold only. Model routing, prompt caching, and reasoning sliders are estimates.
           {capSavingsUsd > 0 ? (
@@ -354,6 +404,19 @@ export function ApplyPolicyDialog({
               </span>
             </div>
 
+            {impactSummary ? (
+              <p data-testid="whatif-only-lower-summary" className="text-small text-mid">
+                {impactSummary}
+              </p>
+            ) : null}
+
+            {!onlyLower && raisedSampleCount > 0 ? (
+              <p data-testid="whatif-raised-sample-note" className="text-small text-status-alert">
+                At least {pluralize(raisedSampleCount, 'person', 'people')} in this preview would
+                get a higher monthly limit.
+              </p>
+            ) : null}
+
             {(applyPreview.customCapsOverriddenCount ?? 0) > 0 ? (
               <p className="text-small text-status-alert">
                 {pluralize(applyPreview.customCapsOverriddenCount ?? 0, 'user', 'users')}{' '}
@@ -363,9 +426,9 @@ export function ApplyPolicyDialog({
               </p>
             ) : null}
 
-            {applyPreview.sampleUsers && applyPreview.sampleUsers.length > 0 ? (
+            {previewSampleUsers.length > 0 ? (
               <ul className="divide-y divide-line border-t border-line">
-                {applyPreview.sampleUsers.slice(0, 5).map((u) => (
+                {previewSampleUsers.slice(0, 5).map((u) => (
                   <li
                     key={u.userId}
                     className="flex items-baseline justify-between gap-3 py-1.5"
@@ -381,6 +444,10 @@ export function ApplyPolicyDialog({
                   </li>
                 ))}
               </ul>
+            ) : skippedLowerCount > 0 ? (
+              <p data-testid="whatif-all-below-cap" className="text-small text-muted">
+                Everyone in this scope is already below this cap. No limits will change.
+              </p>
             ) : (
               <p className="text-small text-muted">
                 No active users found in the selected scope.

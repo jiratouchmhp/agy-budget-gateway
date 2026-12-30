@@ -13,7 +13,7 @@ USER root
 # to install gateway callback dependencies directly into /app/.venv/bin/python.
 COPY --from=ghcr.io/astral-sh/uv:0.9.26 /uv /usr/local/bin/uv
 RUN uv pip install --python /app/.venv/bin/python --no-cache \
-    "redis>=5.2.0" \
+    "redis==8.1.0" \
     "cryptography>=43.0.0" \
     "google-cloud-pubsub>=2.27.0" \
     "google-cloud-bigquery>=3.27.0" \

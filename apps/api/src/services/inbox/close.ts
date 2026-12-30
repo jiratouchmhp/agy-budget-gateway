@@ -319,3 +319,60 @@ export async function closeRoutineFindings(
     },
   };
 }
+
+export interface InboxCloseAllSpendResponse {
+  ok: true;
+  closed: number;
+}
+
+/**
+ * Resolves all currently open spend anomaly items visible to the caller.
+ * Restricted to `org_admin` (org-wide or optional `buId`) and `bu_admin` (own business unit only).
+ */
+export async function closeAllSpend(
+  services: AppServices,
+  options: { authUser?: User; actorEmail: string; buId?: string; note?: string },
+): Promise<{ response: InboxCloseAllSpendResponse; audit?: InboxCloseResult['audit'] }> {
+  if (!canResolveSpendAnomalies(options.authUser)) {
+    throw new InboxHttpError(
+      403,
+      'FORBIDDEN_ROLE',
+      'Only organization or business unit administrators can close all spend items.',
+    );
+  }
+
+  let targetBuId: string | undefined;
+  if (options.authUser?.role === 'bu_admin') {
+    if (options.buId && options.buId !== options.authUser.buId) {
+      throw new InboxHttpError(
+        403,
+        'FORBIDDEN_BU_SCOPE',
+        'Business unit administrators can only close spend items in their own business unit.',
+      );
+    }
+    targetBuId = options.authUser.buId;
+  } else if (options.buId) {
+    targetBuId = options.buId;
+  }
+
+  const note = options.note?.trim() || null;
+  const closed = await services.repo.closeAllOpenAnomalies({
+    ...(targetBuId !== undefined ? { buId: targetBuId } : {}),
+    closedBy: options.actorEmail,
+    reason: note ?? 'closed_all_from_inbox',
+  });
+  if (closed === 0) {
+    return { response: { ok: true, closed: 0 } };
+  }
+
+  return {
+    response: { ok: true, closed },
+    audit: {
+      targetType: 'finops_anomaly_group',
+      targetId: targetBuId ? `spend:bu:${targetBuId}` : 'spend:all',
+      buId: targetBuId ?? null,
+      summary: `Closed ${closed} open spend ${closed === 1 ? 'item' : 'items'}${note ? ` (${note})` : ''}`,
+      after: { closed, buId: targetBuId ?? null, note },
+    },
+  };
+}

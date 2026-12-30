@@ -23,6 +23,8 @@ export const SCOPED_REDIS_PREFIXES = [
   'agy:broker:',
   'agy:dpop:',
   'agy:ma:',
+  'agy:settled:',
+  'agy:cache_share:',
 ] as const;
 
 export interface BootstrapResetJobOptions {
@@ -43,10 +45,10 @@ export interface BootstrapResetJobResult extends BootstrapProductionResult {
 }
 
 /**
- * Deletes ONLY the 13 scoped `agy:*` key prefixes (`agy:policy:*`, `agy:spend:*`,
+ * Deletes ONLY the 15 scoped `agy:*` key prefixes (`agy:policy:*`, `agy:spend:*`,
  * `agy:inflight:*`, `agy:alerted:*`, `agy:model:*`, `agy:ops:*`, `agy:alerts:*`,
  * `agy:user_email:*`, `agy:user_id:*`, `agy:revoked:*`, `agy:broker:*`, `agy:dpop:*`,
- * and `agy:ma:*`) via incremental `SCAN` — never runs `FLUSHALL` or `FLUSHDB`.
+ * `agy:ma:*`, `agy:settled:*`, and `agy:cache_share:*`) via incremental `SCAN` — never runs `FLUSHALL` or `FLUSHDB`.
  */
 export async function flushScopedAgyRedisKeys(
   config: AppConfig,

@@ -31,6 +31,7 @@ import {
 import {
   getDateKeyInTz,
   getLocalMidnightIsoInTz,
+  getMonthKey,
   getPeriodKeys,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
@@ -151,11 +152,8 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const opsSettings = await services.repo.getOpsSettings();
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
     const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
-    const {
-      monthKey: billingMonth,
-      monthStartIso,
-      dayStartIso,
-    } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+    const billingMonth = getMonthKey(now, timeZone, billingCycleStartDay);
+    const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
     const { startDate: monthStartDate, nextStartDate: nextMonthStartDate } = getBillingMonthBounds(
       billingMonth,
       billingCycleStartDay,

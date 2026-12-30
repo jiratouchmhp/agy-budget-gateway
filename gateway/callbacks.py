@@ -170,8 +170,45 @@ _SHARED_MARKER_CLASSES: Dict[str, type] = _PROCESS_SHARED_STATE.setdefault(
     "marker_classes",
     {},
 )
+_FINOPS_EMIT_LOCK: threading.Lock = _PROCESS_SHARED_STATE.setdefault(
+    "finops_emit_lock",
+    threading.Lock(),
+)
 _ACTIVE_CONTEXT_TTL_SEC = 7200.0
 _ACTIVE_CONTEXT_MAX_ENTRIES = 16384
+
+IMAGE_EST_TOKENS = 1_120
+PDF_EST_TOKENS_PER_PAGE = 560
+_PDF_DECODE_MAX_BYTES = 8 * 1024 * 1024
+_PDF_DECODE_MAX_REQUEST_BYTES = 16 * 1024 * 1024
+_PDF_DECODE_MAX_B64_CHARS = (_PDF_DECODE_MAX_BYTES * 4) // 3 + 16
+_PDF_PAGE_CAP = 200
+_PDF_PAGE_MARKER_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z0-9_])")
+_JSON_SHORT_ESCAPE_CHARS: Tuple[str, ...] = ('"', "\\", "\b", "\f", "\n", "\r", "\t")
+_JSON_UNICODE_ESCAPE_ASCII_CHARS: Tuple[str, ...] = tuple(
+    chr(c) for c in range(0x20) if chr(c) not in ("\b", "\f", "\n", "\r", "\t")
+)
+_JSON_UNICODE_ESCAPE_ASCII_RE = re.compile(r"[\x00-\x07\x0b\x0e-\x1f]")
+CACHE_SHARE_TTL_SEC = 7_200
+SETTLE_BG_RETRY_DELAYS_SEC: Tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+SETTLE_BG_RETRY_MAX_PENDING = 1_000
+BUDGET_RESERVED_IN_FLIGHT_MESSAGE = "Too many calls are running at once. Try again in a few seconds."
+_MODEL_ARMOR_SYNTHETIC_ERROR_CODES = frozenset({
+    "MODEL_ARMOR_RESPONSE_BLOCKED",
+    "MODEL_ARMOR_UNAVAILABLE",
+    "MODEL_ARMOR_RATE_LIMITED",
+})
+
+
+def _claim_finops_emit(ctx: Any) -> bool:
+    """Atomically claim FinOps usage-row emission for `ctx`, returning True at most once."""
+    if not isinstance(ctx, dict) or ctx.get("_finops_emitted"):
+        return False
+    with _FINOPS_EMIT_LOCK:
+        if ctx.get("_finops_emitted"):
+            return False
+        ctx["_finops_emitted"] = True
+        return True
 
 
 def _block_category_for_error_code(error_code: str) -> str:
@@ -179,7 +216,11 @@ def _block_category_for_error_code(error_code: str) -> str:
     code = str(error_code or "").strip().upper()
     if code in ("BUDGET_EXCEEDED", "REQUEST_COST_LIMIT_EXCEEDED"):
         return "budget"
-    if code.startswith("RATE_LIMIT_") or code == "REQUEST_TOKEN_LIMIT_EXCEEDED":
+    if code.startswith("RATE_LIMIT_") or code in (
+        "REQUEST_TOKEN_LIMIT_EXCEEDED",
+        "BUDGET_RESERVED_IN_FLIGHT",
+        "CONCURRENCY_RESERVATION_LIMIT",
+    ):
         return "rate_limit"
     if code.startswith("MODEL_ARMOR_"):
         return "guardrail"
@@ -2208,6 +2249,60 @@ def _extract_failure_status_and_code(exc: Any, response_obj: Any = None) -> Tupl
     return status, "REQUEST_FAILED"
 
 
+def _extract_stream_error(frame: Any) -> Optional[Tuple[int, str, str]]:
+    """Extract `(http_status, error_code, message)` from an upstream error frame inside an SSE stream.
+
+    Ignores Model Armor's own synthetic terminal frames, which are already settled and logged
+    by `NativeGenAIModelArmorCallback`.
+    """
+    target = frame
+    if isinstance(target, list):
+        if len(target) == 1 and isinstance(target[0], dict):
+            target = target[0]
+        else:
+            return None
+    if target is None or isinstance(target, (str, bytes, bytearray, int, float, bool)):
+        return None
+    err = _safe_field(target, "error")
+    if not err:
+        return None
+    if isinstance(err, str):
+        msg = err.strip()[:300]
+        return (502, "UPSTREAM_ERROR", msg) if msg else None
+    raw_code = _safe_field(err, "code")
+    code_upper = str(raw_code or "").strip().upper()
+    if code_upper in _MODEL_ARMOR_SYNTHETIC_ERROR_CODES:
+        return None
+    raw_status = str(_safe_field(err, "status") or "").strip().upper()
+    raw_type = str(_safe_field(err, "type") or "").strip().lower()
+    raw_msg = str(_safe_field(err, "message") or "").strip()[:300]
+
+    parsed_int_code: Optional[int] = None
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool) and 400 <= raw_code <= 599:
+        parsed_int_code = raw_code
+    elif isinstance(raw_code, str) and raw_code.strip().isdigit():
+        cand = int(raw_code.strip())
+        if 400 <= cand <= 599:
+            parsed_int_code = cand
+
+    if parsed_int_code is not None:
+        http_status, error_code = _extract_failure_status_and_code({"status_code": parsed_int_code})
+        return http_status, error_code, raw_msg
+
+    code_lower = code_upper.lower()
+    if raw_status == "RESOURCE_EXHAUSTED" or "rate_limit" in raw_type or "rate_limit" in code_lower:
+        return 429, "UPSTREAM_RATE_LIMIT", raw_msg
+    if raw_status == "UNAVAILABLE" or "overloaded" in raw_type or "overloaded" in code_lower:
+        return 503, "UPSTREAM_UNAVAILABLE", raw_msg
+    if raw_status == "DEADLINE_EXCEEDED" or "timeout" in raw_type or "timeout" in code_lower:
+        return 504, "UPSTREAM_TIMEOUT", raw_msg
+    if raw_status == "INVALID_ARGUMENT" or "invalid_request" in raw_type or "invalid_request" in code_lower:
+        return 400, "UPSTREAM_BAD_REQUEST", raw_msg
+    if raw_status in ("UNAUTHENTICATED", "PERMISSION_DENIED") or "auth" in raw_type or "permission" in raw_type:
+        return 403, "UPSTREAM_AUTH_ERROR", raw_msg
+    return 502, "UPSTREAM_ERROR", raw_msg
+
+
 def _log_structured(
     severity: str,
     message: str,
@@ -2721,6 +2816,41 @@ def _parse_billing_cycle_start_day(raw: Any) -> int:
     return val if 1 <= val <= 28 else 1
 
 
+def _resolve_effective_billing_cycle_start_day(
+    ops_cfg: Optional[Mapping[str, Any]],
+    now_utc: dt.datetime,
+) -> int:
+    """Resolve active billing start day, activating a pending switch when `now_utc >= effective_at`."""
+    if not isinstance(ops_cfg, Mapping):
+        return 1
+    current_day = _parse_billing_cycle_start_day(ops_cfg.get("billing_cycle_start_day"))
+    raw_pending = ops_cfg.get("pending_billing_cycle_start_day")
+    raw_effective = ops_cfg.get("pending_billing_cycle_effective_at")
+    if isinstance(raw_pending, bytes):
+        raw_pending = raw_pending.decode("utf-8", errors="replace")
+    if isinstance(raw_effective, bytes):
+        raw_effective = raw_effective.decode("utf-8", errors="replace")
+    if raw_pending is None or isinstance(raw_pending, bool) or not str(raw_pending).strip():
+        return current_day
+    if raw_effective is None or isinstance(raw_effective, bool) or not str(raw_effective).strip():
+        return current_day
+    try:
+        pending_day = int(float(str(raw_pending).strip()))
+    except (TypeError, ValueError):
+        return current_day
+    if not (1 <= pending_day <= 28):
+        return current_day
+    eff_epoch = _parse_cohort_expiry_epoch(raw_effective)
+    if eff_epoch is None:
+        return current_day
+    now_epoch = (
+        now_utc.replace(tzinfo=dt.timezone.utc).timestamp()
+        if now_utc.tzinfo is None
+        else now_utc.astimezone(dt.timezone.utc).timestamp()
+    )
+    return pending_day if now_epoch >= eff_epoch else current_day
+
+
 def _current_period_keys(
     now_utc: dt.datetime,
     org_tz: Optional[dt.tzinfo] = None,
@@ -2728,9 +2858,11 @@ def _current_period_keys(
 ) -> Tuple[str, str]:
     """Compute `(day_key, billing_month_key)` in `org_tz` honoring custom `billing_cycle_start_day` (1..28).
 
-    When `billing_cycle_start_day == 1`, `billing_month_key` is 100% identical to calendar `YYYY-MM`.
+    When `billing_cycle_start_day == 1`, `billing_month_key` is identical to calendar `YYYY-MM`.
     When `billing_cycle_start_day > 1`, days `< billing_cycle_start_day` belong to the previous
-    billing cycle's `YYYY-MM` key (rolling back from January to December of the prior year).
+    billing cycle (rolling back from January to December of the prior year), and `-d{day}`
+    (unpadded, e.g. `2026-12-d15`) is appended so mid-month schedule changes never collide with
+    the old counter.
     """
     local_dt = now_utc.astimezone(org_tz) if org_tz is not None else now_utc
     day_key = local_dt.strftime("%Y-%m-%d")
@@ -2744,6 +2876,8 @@ def _current_period_keys(
         else:
             cycle_month -= 1
     month_key = f"{cycle_year:04d}-{cycle_month:02d}"
+    if start_day != 1:
+        month_key = f"{month_key}-d{start_day}"
     return day_key, month_key
 
 
@@ -2855,18 +2989,310 @@ def _is_safe_webhook_url(raw_url: str) -> bool:
     return True
 
 
-def _estimate_json_bytes_and_tokens(obj: Any) -> Tuple[int, int]:
-    """Estimate UTF-8 byte size and token count (ceil(bytes / 4)) without retaining content."""
-    if obj is None:
+def _json_string_content_bytes(s: str) -> int:
+    """Return the UTF-8 byte length of `s` inside a JSON string literal (excluding outer quotes)."""
+    if s.isascii():
+        extra = sum(s.count(ch) for ch in _JSON_SHORT_ESCAPE_CHARS)
+        if _JSON_UNICODE_ESCAPE_ASCII_RE.search(s) is not None:
+            extra += 5 * sum(s.count(ch) for ch in _JSON_UNICODE_ESCAPE_ASCII_CHARS)
+        return len(s) + extra
+    return max(0, len(json.dumps(s, ensure_ascii=False).encode("utf-8", errors="ignore")) - 2)
+
+
+def _approx_base64_decoded_bytes(b64_data: str) -> int:
+    """Estimate decoded byte count of a base64 string without allocating a full decoded copy."""
+    length = len(b64_data)
+    if length == 0:
+        return 0
+    padding = 2 if b64_data.endswith("==") else (1 if b64_data.endswith("=") else 0)
+    return max(0, (length * 3) // 4 - padding)
+
+
+def _approx_base64_decoded_bytes_ignoring_ws(b64_data: str) -> Tuple[int, bool]:
+    """Return `(approx_decoded_bytes, has_whitespace)` without copying large strings."""
+    has_ws = "\n" in b64_data or "\r" in b64_data or " " in b64_data or "\t" in b64_data
+    if not has_ws:
+        return _approx_base64_decoded_bytes(b64_data), False
+    ws_count = (
+        b64_data.count("\n")
+        + b64_data.count("\r")
+        + b64_data.count(" ")
+        + b64_data.count("\t")
+    )
+    non_ws = max(0, len(b64_data) - ws_count)
+    if non_ws == 0:
+        return 0, True
+    tail = b64_data[max(0, len(b64_data) - 64) :].rstrip(" \t\r\n")
+    padding = 2 if tail.endswith("==") else (1 if tail.endswith("=") else 0)
+    return max(0, (non_ws * 3) // 4 - padding), True
+
+
+def _estimate_pdf_pages_from_base64(
+    b64_data: str,
+    decode_budget: Optional[List[int]] = None,
+) -> int:
+    """Estimate PDF page count by decoding up to 8 MB per PDF (16 MB/request) and counting `/Type /Page` markers."""
+    remaining = (
+        max(0, int(decode_budget[0]))
+        if decode_budget is not None
+        else _PDF_DECODE_MAX_BYTES
+    )
+    allowed_bytes = min(_PDF_DECODE_MAX_BYTES, remaining)
+    approx_raw, has_ws = _approx_base64_decoded_bytes_ignoring_ws(b64_data)
+    if allowed_bytes <= 0 or approx_raw > allowed_bytes:
+        return max(1, min(_PDF_PAGE_CAP, approx_raw // 65_536))
+    allowed_b64_chars = (allowed_bytes * 4) // 3 + 16
+    if len(b64_data) > allowed_b64_chars * 2:
+        return max(1, min(_PDF_PAGE_CAP, approx_raw // 65_536))
+    compact = re.sub(r"\s+", "", b64_data) if has_ws else b64_data
+    if has_ws:
+        approx_raw = _approx_base64_decoded_bytes(compact)
+        if approx_raw > allowed_bytes:
+            return max(1, min(_PDF_PAGE_CAP, approx_raw // 65_536))
+    if decode_budget is not None:
+        decode_budget[0] = max(0, remaining - approx_raw)
+    try:
+        raw = base64.b64decode(compact, validate=False)
+    except Exception:
+        return max(1, min(_PDF_PAGE_CAP, approx_raw // 65_536))
+    if decode_budget is not None and len(raw) > approx_raw:
+        decode_budget[0] = max(0, decode_budget[0] - (len(raw) - approx_raw))
+    if len(raw) <= allowed_bytes:
+        pages = len(_PDF_PAGE_MARKER_RE.findall(raw))
+        if pages > 0:
+            return max(1, min(_PDF_PAGE_CAP, pages))
+    return max(1, min(_PDF_PAGE_CAP, len(raw) // 65_536))
+
+
+def _parse_base64_data_uri(uri: str) -> Optional[Tuple[str, str]]:
+    """Parse `data:[mime][;...];base64,<payload>` into `(mime_lower, b64_payload)`."""
+    comma = uri.find(",", 5, 256)
+    if comma < 0:
+        return None
+    header = uri[5:comma].strip()
+    if not header.lower().endswith(";base64"):
+        return None
+    mime = header[:-7].split(";", 1)[0].strip().lower()
+    payload = uri[comma + 1 :]
+    if not payload:
+        return None
+    return mime, payload
+
+
+def _classify_base64_media(
+    b64_part: str,
+    mime: str,
+    *,
+    default_kind: str,
+    json_escaped: bool = True,
+    pdf_decode_budget: Optional[List[int]] = None,
+) -> Tuple[int, int]:
+    """Return `(stripped_bytes, est_media_tokens)` for a base64 attachment, or `(0, 0)` for text."""
+    clean_mime = mime.split(";", 1)[0].strip().lower() if mime else ""
+    if clean_mime.startswith("text/") or clean_mime == "application/json":
         return 0, 0
+    s_bytes = (
+        _json_string_content_bytes(b64_part)
+        if json_escaped
+        else len(b64_part.encode("utf-8", errors="ignore"))
+    )
+    if clean_mime.startswith("image/") or (not clean_mime and default_kind == "image"):
+        return s_bytes, IMAGE_EST_TOKENS
+    if clean_mime == "application/pdf" or (not clean_mime and default_kind == "document"):
+        return s_bytes, PDF_EST_TOKENS_PER_PAGE * _estimate_pdf_pages_from_base64(
+            b64_part, decode_budget=pdf_decode_budget
+        )
+    if clean_mime.startswith("audio/") or (not clean_mime and default_kind == "audio"):
+        raw_bytes = _approx_base64_decoded_bytes(b64_part)
+        return s_bytes, max(32, min(32_768, raw_bytes // 512))
+    if clean_mime.startswith("video/") or clean_mime == "application/octet-stream":
+        raw_bytes = _approx_base64_decoded_bytes(b64_part)
+        return s_bytes, max(256, min(32_768, raw_bytes // 1024))
+    return 0, 0
+
+
+def _mime_from_filename(filename: str) -> str:
+    lower = filename.strip().lower()
+    if lower.endswith(".pdf"):
+        return "application/pdf"
+    if lower.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff")):
+        return "image/png"
+    if lower.endswith((".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus")):
+        return "audio/mpeg"
+    if lower.endswith((".mp4", ".webm", ".mov", ".avi", ".mkv")):
+        return "video/mp4"
+    return ""
+
+
+def _scan_multimodal_media(obj: Any) -> Tuple[int, int]:
+    """Iteratively traverse `obj` for inline media across Gemini, OpenAI, and Claude payloads.
+
+    Returns `(stripped_json_bytes, est_media_tokens)` so callers can remove raw base64 payloads
+    from plain-text byte estimates and add fixed multimodal token weights instead.
+    """
+    if not isinstance(obj, (dict, list)):
+        return 0, 0
+    stripped = 0
+    media_tokens = 0
+    pdf_decode_budget: List[int] = [_PDF_DECODE_MAX_REQUEST_BYTES]
+    stack: List[Tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > 64:
+            continue
+        if isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+            continue
+        if not isinstance(node, dict):
+            continue
+        node_type = str(node.get("type") or "").strip().lower()
+
+        # 1. Claude / Anthropic: {"type": "image"|"document", "source": {"type": "base64", ...}}
+        if node_type in ("image", "document"):
+            src = node.get("source")
+            if isinstance(src, dict) and str(src.get("type") or "").strip().lower() == "base64":
+                raw_b64 = src.get("data")
+                mime = str(src.get("media_type") or "").strip().lower()
+                if isinstance(raw_b64, str) and raw_b64:
+                    s_bytes, tok = _classify_base64_media(
+                        raw_b64, mime, default_kind=node_type, pdf_decode_budget=pdf_decode_budget
+                    )
+                    if s_bytes > 0 or tok > 0:
+                        stripped += s_bytes
+                        media_tokens += tok
+                        for k, v in node.items():
+                            if k != "source" and isinstance(v, (dict, list)):
+                                stack.append((v, depth + 1))
+                        continue
+
+        # 2. OpenAI: {"type": "image_url"|"input_image", "image_url": {"url": "data:..."} | "data:..."}
+        if node_type in ("image_url", "input_image") or (not node_type and "image_url" in node):
+            img_val = node.get("image_url")
+            url_str = img_val.get("url") if isinstance(img_val, dict) else img_val
+            if isinstance(url_str, str) and url_str.startswith("data:"):
+                parsed_uri = _parse_base64_data_uri(url_str)
+                if parsed_uri is not None:
+                    mime, b64_part = parsed_uri
+                    s_bytes, tok = _classify_base64_media(
+                        b64_part, mime, default_kind="image", pdf_decode_budget=pdf_decode_budget
+                    )
+                    if s_bytes > 0 or tok > 0:
+                        stripped += s_bytes
+                        media_tokens += tok
+                        for k, v in node.items():
+                            if k != "image_url" and isinstance(v, (dict, list)):
+                                stack.append((v, depth + 1))
+                        continue
+
+        # 3. OpenAI: {"type": "input_audio", "input_audio": {"data": "<b64>", "format": "wav"}}
+        if node_type == "input_audio":
+            audio_obj = node.get("input_audio")
+            raw_b64 = audio_obj.get("data") if isinstance(audio_obj, dict) else None
+            if isinstance(raw_b64, str) and raw_b64:
+                s_bytes, tok = _classify_base64_media(
+                    raw_b64, "audio/mpeg", default_kind="audio", pdf_decode_budget=pdf_decode_budget
+                )
+                stripped += s_bytes
+                media_tokens += tok
+                for k, v in node.items():
+                    if k != "input_audio" and isinstance(v, (dict, list)):
+                        stack.append((v, depth + 1))
+                continue
+
+        # 4. OpenAI: {"type": "file", "file": {"file_data": ..., "filename": ...}} or input_file
+        if node_type in ("file", "input_file"):
+            file_obj = node.get("file") if node_type == "file" else node
+            fd = file_obj.get("file_data") if isinstance(file_obj, dict) else None
+            if isinstance(fd, str) and fd:
+                assert isinstance(file_obj, dict)
+                fname = str(file_obj.get("filename") or "")
+                mime = str(file_obj.get("mime_type") or file_obj.get("mimeType") or "").strip().lower()
+                b64_part = fd
+                if fd.startswith("data:"):
+                    parsed_uri = _parse_base64_data_uri(fd)
+                    if parsed_uri is not None:
+                        mime = parsed_uri[0] or mime
+                        b64_part = parsed_uri[1]
+                if not mime and fname:
+                    mime = _mime_from_filename(fname)
+                s_bytes, tok = _classify_base64_media(
+                    b64_part, mime, default_kind="file", pdf_decode_budget=pdf_decode_budget
+                )
+                if s_bytes > 0 or tok > 0:
+                    stripped += s_bytes
+                    media_tokens += tok
+                    for k, v in node.items():
+                        if k not in ("file", "file_data") and isinstance(v, (dict, list)):
+                            stack.append((v, depth + 1))
+                    continue
+
+        # 5. Gemini: {"inlineData"|"inline_data": {"mimeType"|"mime_type": ..., "data": "<b64>"}}
+        #    (Also catches attachments nested inside functionResponse.parts / function_response.parts.)
+        inline_key: Optional[str] = None
+        if isinstance(node.get("inlineData"), dict):
+            inline_key = "inlineData"
+        elif isinstance(node.get("inline_data"), dict):
+            inline_key = "inline_data"
+        if inline_key is not None:
+            inner = node[inline_key]
+            raw_b64 = inner.get("data")
+            mime = str(inner.get("mimeType") or inner.get("mime_type") or "").strip().lower()
+            if isinstance(raw_b64, str) and raw_b64:
+                b64_part = raw_b64
+                if raw_b64.startswith("data:"):
+                    parsed_uri = _parse_base64_data_uri(raw_b64)
+                    if parsed_uri is not None:
+                        mime = parsed_uri[0] or mime
+                        b64_part = parsed_uri[1]
+                s_bytes, tok = _classify_base64_media(
+                    b64_part, mime, default_kind="file", pdf_decode_budget=pdf_decode_budget
+                )
+                if s_bytes > 0 or tok > 0:
+                    stripped += s_bytes
+                    media_tokens += tok
+                    for k, v in node.items():
+                        if k != inline_key and isinstance(v, (dict, list)):
+                            stack.append((v, depth + 1))
+                    continue
+
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                stack.append((v, depth + 1))
+    return stripped, media_tokens
+
+
+def _measure_json_text_and_media(obj: Any) -> Tuple[int, int, int]:
+    """Return `(raw_utf8_bytes, stripped_media_bytes, est_media_tokens)` without retaining content."""
+    if obj is None:
+        return 0, 0, 0
     if isinstance(obj, str):
         nbytes = len(obj.encode("utf-8", errors="ignore"))
-    else:
-        try:
-            nbytes = len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8", errors="ignore"))
-        except Exception:
-            nbytes = len(str(obj).encode("utf-8", errors="ignore"))
-    return nbytes, ((nbytes + 3) // 4) if nbytes > 0 else 0
+        if obj.startswith("data:"):
+            parsed_uri = _parse_base64_data_uri(obj)
+            if parsed_uri is not None:
+                mime, b64_part = parsed_uri
+                s_bytes, media_tok = _classify_base64_media(
+                    b64_part, mime, default_kind="file", json_escaped=False
+                )
+                return nbytes, s_bytes, media_tok
+        return nbytes, 0, 0
+    try:
+        nbytes = len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8", errors="ignore"))
+    except Exception:
+        nbytes = len(str(obj).encode("utf-8", errors="ignore"))
+        return nbytes, 0, 0
+    stripped, media_tok = _scan_multimodal_media(obj)
+    return nbytes, stripped, media_tok
+
+
+def _estimate_json_bytes_and_tokens(obj: Any) -> Tuple[int, int]:
+    """Estimate UTF-8 byte size and multimodal-aware token count without retaining content."""
+    nbytes, stripped, media_tok = _measure_json_text_and_media(obj)
+    text_bytes = max(0, nbytes - stripped)
+    text_tokens = ((text_bytes + 3) // 4) if text_bytes > 0 else 0
+    return nbytes, text_tokens + media_tok
 
 
 def _classify_wire_tool(tool_name: Any, step_type: Optional[str] = None) -> Tuple[str, str, Optional[str]]:
@@ -4742,8 +5168,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             )
             budget_check_ms = ctx.get("budget_check_ms")
             ttft_ms = ctx.get("ttft_ms")
-            already_emitted = bool(ctx.get("_finops_emitted"))
-            ctx["_finops_emitted"] = True
+            already_emitted = not _claim_finops_emit(ctx)
 
             if stage == "response":
                 stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
@@ -4769,9 +5194,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     )
                     if est_out_chars > 0 or est_think_chars > 0:
                         in_t = int(ctx.get("prompt_est_input_tokens") or 0)
+                        if in_t > 0 and budget_cb is not None:
+                            cached_share = await budget_cb._lookup_cached_share_best_effort(
+                                ctx, served_model
+                            )
+                            cache_t = int(round(in_t * cached_share))
                         out_t = (est_out_chars + 3) // 4 if est_out_chars > 0 else 0
                         think_t = (est_think_chars + 3) // 4 if est_think_chars > 0 else 0
                         usage_fmt = "genai"
+                        ctx["_usage_estimated"] = True
                 if in_t or out_t or cache_t or think_t or cache_create_t:
                     pricing_ovr = None
                     if budget_cb is not None:
@@ -4916,6 +5347,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ),
             label="BigQuery FinOps insert on Model Armor 503",
             client=budget_cb._bq_client or "local_relay",
+            has_cost=cost_usd_logged > 0,
         )
 
     @staticmethod
@@ -5003,6 +5435,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         actual_tokens: Tuple[int, int, int, int] = (0, 0, 0, 0)
         actual_total_tokens_for_tpm = 0
         extracted_trace_id, extracted_span_id = _extract_trace_context(data)
+        should_emit_finops = True
         if ctx is not None and ctx.get("hierarchy"):
             hierarchy = ctx["hierarchy"]
             request_id = str(ctx.get("request_id") or uuid.uuid4())
@@ -5018,7 +5451,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             client_ip_hash = ctx.get("client_ip_hash") or _extract_client_ip_hash(data)
             budget_check_ms = ctx.get("budget_check_ms")
             ttft_ms = ctx.get("ttft_ms")
-            ctx["_finops_emitted"] = True
+            should_emit_finops = _claim_finops_emit(ctx)
 
             if stage == "response":
                 stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
@@ -5033,6 +5466,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 usage_fmt = usage_info["usage_format"]
                 if not (in_t or out_t or cache_t or think_t or cache_create_t):
                     in_t = int(ctx.get("prompt_est_input_tokens") or 0)
+                    if in_t > 0 and budget_cb is not None:
+                        cached_share = await budget_cb._lookup_cached_share_best_effort(
+                            ctx, served_model
+                        )
+                        cache_t = int(round(in_t * cached_share))
                     est_chars = max(
                         int(streamed_output_chars or 0),
                         int(ctx.get("streamed_output_chars") or 0),
@@ -5045,6 +5483,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     out_t = est_chars // 4
                     think_t = (est_think_chars + 3) // 4 if est_think_chars > 0 else 0
                     usage_fmt = "genai"
+                    ctx["_usage_estimated"] = True
                 if in_t or out_t or cache_t or think_t or cache_create_t:
                     pricing_ovr = None
                     if budget_cb is not None:
@@ -5206,7 +5645,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if budget_cb is None:
             return
 
-        if budget_cb._has_finops_sink():
+        if should_emit_finops and budget_cb._has_finops_sink():
             budget_cb._enqueue_telemetry(
                 lambda: budget_cb._emit_finops_row(
                     request_id=request_id,
@@ -5236,6 +5675,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 ),
                 label="BigQuery FinOps insert on Model Armor BLOCK",
                 client=budget_cb._bq_client or "local_relay",
+                has_cost=cost_usd_logged > 0,
             )
         if stage == "response" and request_tool_results and budget_cb._has_tool_sink():
             budget_cb._enqueue_telemetry(
@@ -7340,7 +7780,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
 _LUA_CHECK_RETURN_SENTINEL = (
     '  if rate_limit_reason ~= "" then\n'
-    '    return { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after }\n'
+    '    local rl_pct = (rate_limit_reason == "BUDGET_RESERVED_IN_FLIGHT") and highest_pct or 100\n'
+    '    return { "BLOCK", triggered_scope, rl_pct, "", "", rate_limit_reason, retry_after }\n'
     '  end\n'
     '  if shadow_action ~= "" then\n'
     '    return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), "", "", 0, shadow_action, shadow_scope }\n'
@@ -7373,7 +7814,7 @@ _LUA_USER_SNAPSHOT_RETURN_BLOCK = """\
       end
       local total_m = spend_m + inflight_m
       if action == "BLOCK" and rate_limit_reason == "" and triggered_scope == ARGV[5 + idx] and eff_lim > 0 then
-        total_m = total_m + est_micro
+        total_m = spend_m
       end
       return total_m, eff_lim, (is_uncapped and 1 or 0)
     end
@@ -7389,7 +7830,8 @@ _LUA_USER_SNAPSHOT_RETURN_BLOCK = """\
     }, "|")
   end
   if rate_limit_reason ~= "" then
-    return { "BLOCK", triggered_scope, 100, "", user_snap, rate_limit_reason, retry_after }
+    local rl_pct = (rate_limit_reason == "BUDGET_RESERVED_IN_FLIGHT") and highest_pct or 100
+    return { "BLOCK", triggered_scope, rl_pct, "", user_snap, rate_limit_reason, retry_after }
   end
   if shadow_action ~= "" then
     return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), user_snap, "", 0, shadow_action, shadow_scope }
@@ -7406,7 +7848,8 @@ def _augment_budget_lua_with_user_snapshot(raw_lua: str) -> str:
             ' and rate_limit_reason == ""', ""
         ).replace(
             '  if rate_limit_reason ~= "" then\n'
-            '    return { "BLOCK", triggered_scope, 100, "", user_snap, rate_limit_reason, retry_after }\n'
+            '    local rl_pct = (rate_limit_reason == "BUDGET_RESERVED_IN_FLIGHT") and highest_pct or 100\n'
+            '    return { "BLOCK", triggered_scope, rl_pct, "", user_snap, rate_limit_reason, retry_after }\n'
             '  end\n',
             "",
         )
@@ -7485,8 +7928,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._telemetry_worker: Optional[asyncio.Task[Any]] = None
         self._telemetry_dropped: int = 0
         self._force_async_telemetry: bool = False
-        # GW-08: Settlement retry jitter base delay (seconds)
+        # GW-08: Settlement retry jitter base delay (seconds) & bounded background backoff
         self._settle_retry_base_delay_sec: float = 0.05
+        self._settle_bg_retry_delays_sec: Tuple[float, ...] = SETTLE_BG_RETRY_DELAYS_SEC
+        self._settle_bg_retry_max_pending: int = SETTLE_BG_RETRY_MAX_PENDING
+        self._pending_settle_retries: Set[asyncio.Task[Any]] = set()
+        self._settle_bg_retries_dropped: int = 0
 
     def _register_trusted_ctx(self, ctx: _RequestState, data: Dict[str, Any]) -> str:
         """Register a live `_RequestState` under a 256-bit process-local token and sync metadata."""
@@ -7562,6 +8009,137 @@ class HierarchicalBudgetCallback(CustomLogger):
             return raw_ctx
         return None
 
+    @staticmethod
+    def _cancel_stream_settle_watchdog(ctx: Any) -> None:
+        watchdog = getattr(ctx, "_settle_watchdog_task", None)
+        if watchdog is not None and not watchdog.done():
+            try:
+                if watchdog is not asyncio.current_task():
+                    watchdog.cancel()
+            except RuntimeError:
+                pass
+
+    def _lookup_cached_model_pricing(self, served_model: str) -> Optional[Dict[str, str]]:
+        for cand in _model_lookup_candidates(served_model):
+            cached_m = self._model_cache.get(cand)
+            if cached_m is not None and cached_m[1] is not None:
+                return cached_m[1]
+        return None
+
+    @staticmethod
+    def _cache_share_redis_key(ctx: Mapping[str, Any], served_model: str = "") -> Optional[str]:
+        user_id = str(
+            ctx.get("user_id") or (ctx.get("hierarchy") or {}).get("user_id") or ""
+        ).strip()
+        if not user_id or user_id == "anonymous":
+            return None
+        conv_id = str(ctx.get("conversation_id") or "").strip()
+        raw_model = served_model or str(ctx.get("served_model") or ctx.get("requested_model") or "")
+        norm_model = _normalize_model_id(raw_model) or raw_model.strip()
+        suffix = conv_id or norm_model
+        if not suffix:
+            return None
+        return f"agy:cache_share:{user_id}:{suffix}"
+
+    async def _store_cached_share_best_effort(
+        self,
+        ctx: Mapping[str, Any],
+        served_model: str,
+        *,
+        input_tokens: int,
+        cached_tokens: int,
+        usage_format: str = "genai",
+        cache_creation_tokens: int = 0,
+    ) -> None:
+        if self._is_redis_circuit_open() or ctx.get("fail_open") or ctx.get("skip_user_scopes"):
+            return
+        if self._redis is None:
+            return
+        fmt = str(usage_format or "genai").strip().lower()
+        safe_in = max(0, int(input_tokens or 0))
+        safe_cached = max(0, int(cached_tokens or 0))
+        safe_cc = max(0, int(cache_creation_tokens or 0))
+        total_in = (safe_in + safe_cached + safe_cc) if fmt == "anthropic" else safe_in
+        if total_in <= 0:
+            return
+        share = min(1.0, max(0.0, safe_cached / float(total_in)))
+        key = self._cache_share_redis_key(ctx, served_model)
+        if not key:
+            return
+        set_fn = getattr(self._redis, "set", None)
+        if not callable(set_fn):
+            return
+        try:
+            await asyncio.wait_for(
+                set_fn(key, f"{share:.6f}", ex=CACHE_SHARE_TTL_SEC),
+                timeout=0.5,
+            )
+        except Exception:
+            pass
+
+    async def _lookup_cached_share_best_effort(
+        self,
+        ctx: Mapping[str, Any],
+        served_model: str,
+    ) -> float:
+        if self._is_redis_circuit_open() or ctx.get("fail_open") or ctx.get("skip_user_scopes"):
+            return 0.0
+        if self._redis is None:
+            return 0.0
+        key = self._cache_share_redis_key(ctx, served_model)
+        if not key:
+            return 0.0
+        get_fn = getattr(self._redis, "get", None)
+        if not callable(get_fn):
+            return 0.0
+        try:
+            raw = await asyncio.wait_for(get_fn(key), timeout=0.5)
+        except Exception:
+            return 0.0
+        if raw is None or raw is False:
+            return 0.0
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        try:
+            val = float(str(raw).strip())
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(val):
+            return 0.0
+        return min(1.0, max(0.0, val))
+
+    def _compute_stream_error_settlement(
+        self,
+        *,
+        served_model: str,
+        streamed_output_chars: int,
+        streamed_thinking_chars: int,
+        usage_info: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[int, Tuple[int, int, int, int], int]:
+        """Price an errored stream strictly on delivered output/thinking tokens (0 when none sent)."""
+        info = usage_info or {}
+        out_t = _safe_int(info.get("output_tokens"))
+        think_t = _safe_int(info.get("thinking_tokens"))
+        has_out_usage = bool(out_t > 0 or think_t > 0)
+        usage_fmt = str(info.get("usage_format") or "genai") if has_out_usage else "genai"
+        if not has_out_usage:
+            out_t = (streamed_output_chars + 3) // 4 if streamed_output_chars > 0 else 0
+            think_t = (streamed_thinking_chars + 3) // 4 if streamed_thinking_chars > 0 else 0
+        if out_t <= 0 and think_t <= 0:
+            return 0, (0, 0, 0, 0), 0
+        pricing_ovr = self._lookup_cached_model_pricing(served_model)
+        cost_micro = self._compute_cost_micro_usd(
+            served_model,
+            0,
+            out_t,
+            0,
+            think_t,
+            pricing_override=pricing_ovr,
+            usage_format=usage_fmt,
+        )
+        tokens = (0, 0, _exclusive_output_tokens(out_t, think_t, usage_fmt), think_t)
+        return cost_micro, tokens, out_t + think_t
+
     def _schedule_stream_settle_watchdog(
         self,
         ctx: _RequestState,
@@ -7569,8 +8147,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         *,
         delay_sec: Optional[float] = None,
     ) -> None:
-        """Belt-and-suspenders guard: settle a completed stream if LiteLLM skips async_log_success_event."""
-        if ctx.get("_settled") or ctx.get("fail_open"):
+        """Belt-and-suspenders guard: settle and log an abandoned stream if LiteLLM skips completion hooks."""
+        if ctx.get("fail_open"):
+            return
+        if ctx.get("_settled") and ctx.get("_finops_emitted"):
             return
         existing_task = getattr(ctx, "_settle_watchdog_task", None)
         if existing_task is not None and not existing_task.done():
@@ -7587,7 +8167,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     await asyncio.sleep(eff_delay)
             except asyncio.CancelledError:
                 return
-            if ctx.get("_settled"):
+            stream_err = ctx.get("_stream_error")
+            was_settled = bool(ctx.get("_settled"))
+            if was_settled and (ctx.get("_finops_emitted") or stream_err is None):
                 return
             try:
                 served_model = str(
@@ -7595,12 +8177,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     or ctx.get("requested_model")
                     or "unknown"
                 )
-                pricing_ovr = None
-                for cand in _model_lookup_candidates(served_model):
-                    cached_m = self._model_cache.get(cand)
-                    if cached_m is not None and cached_m[1] is not None:
-                        pricing_ovr = cached_m[1]
-                        break
+                pricing_ovr = self._lookup_cached_model_pricing(served_model)
                 stream_usage = _resolve_trusted_stream_usage(req_data, ctx=ctx)
                 usage_info = self._extract_usage_details(None, stream_usage=stream_usage)
                 in_t = usage_info["input_tokens"]
@@ -7609,7 +8186,37 @@ class HierarchicalBudgetCallback(CustomLogger):
                 think_t = usage_info["thinking_tokens"]
                 cache_create_t = usage_info["cache_creation_tokens"]
                 usage_fmt = usage_info["usage_format"]
-                if in_t or out_t or cache_t or think_t or cache_create_t:
+                had_real_usage = bool(in_t or out_t or cache_t or think_t or cache_create_t)
+                wd_http_status = 200
+                wd_error_code: Optional[str] = None
+                total_out_chars = max(
+                    int(ctx.get("streamed_output_chars") or 0),
+                    int(ctx.get("response_output_chars") or 0),
+                )
+                total_think_chars = int(ctx.get("streamed_thinking_chars") or 0)
+
+                if stream_err is not None:
+                    wd_http_status = int(stream_err[0])
+                    wd_error_code = str(stream_err[1])
+                    if was_settled:
+                        cost_micro = int(ctx.get("_partial_settled_cost_micro") or 0)
+                        raw_pt = ctx.get("_partial_settled_tokens")
+                        wd_tokens: Tuple[int, int, int, int] = (
+                            tuple(int(x) for x in raw_pt[:4])  # type: ignore[assignment]
+                            if isinstance(raw_pt, (tuple, list)) and len(raw_pt) >= 4
+                            else (0, 0, 0, 0)
+                        )
+                        total_tokens_for_tpm = int(ctx.get("_actual_tokens_for_tpm") or 0)
+                    else:
+                        cost_micro, wd_tokens, total_tokens_for_tpm = (
+                            self._compute_stream_error_settlement(
+                                served_model=served_model,
+                                streamed_output_chars=total_out_chars,
+                                streamed_thinking_chars=total_think_chars,
+                                usage_info=usage_info if had_real_usage else None,
+                            )
+                        )
+                elif had_real_usage:
                     cost_micro = self._compute_cost_micro_usd(
                         served_model,
                         in_t,
@@ -7620,6 +8227,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                         usage_format=usage_fmt,
                         cache_creation_tokens=cache_create_t,
                     )
+                    wd_tokens = (
+                        in_t,
+                        cache_t,
+                        _exclusive_output_tokens(out_t, think_t, usage_fmt),
+                        think_t,
+                    )
                     total_tokens_for_tpm = (
                         in_t
                         + out_t
@@ -7628,11 +8241,6 @@ class HierarchicalBudgetCallback(CustomLogger):
                         + cache_create_t
                     )
                 else:
-                    total_out_chars = max(
-                        int(ctx.get("streamed_output_chars") or 0),
-                        int(ctx.get("response_output_chars") or 0),
-                    )
-                    total_think_chars = int(ctx.get("streamed_thinking_chars") or 0)
                     est_in = int(ctx.get("prompt_est_input_tokens") or 0)
                     est_out = (total_out_chars + 3) // 4 if total_out_chars > 0 else 0
                     est_think = (total_think_chars + 3) // 4 if total_think_chars > 0 else 0
@@ -7647,17 +8255,85 @@ class HierarchicalBudgetCallback(CustomLogger):
                     )
                     reserved_micro = int(ctx.get("reserved_micro_usd") or 0)
                     cost_micro = max(char_est_cost, reserved_micro)
+                    wd_tokens = (est_in, 0, est_out, est_think)
                     total_tokens_for_tpm = est_in + est_out + est_think
-                ctx["_actual_tokens_for_tpm"] = total_tokens_for_tpm
-                settled = await self._settle_once(ctx, cost_micro)
-                if settled:
-                    logger.warning(
-                        "Stream settlement watchdog settled request %s after %.1fs "
-                        "(async_log_success_event not received; cost_micro=%d)",
-                        ctx.get("request_id"),
-                        eff_delay,
-                        cost_micro,
+
+                if not was_settled:
+                    ctx["_actual_tokens_for_tpm"] = total_tokens_for_tpm
+                    settled = await self._settle_once(ctx, cost_micro)
+                    if settled:
+                        logger.warning(
+                            "Stream settlement watchdog settled request %s after %.1fs "
+                            "(async_log_success_event not received; cost_micro=%d)",
+                            ctx.get("request_id"),
+                            eff_delay,
+                            cost_micro,
+                        )
+
+                if had_real_usage and stream_err is None:
+                    await self._store_cached_share_best_effort(
+                        ctx,
+                        served_model,
+                        input_tokens=in_t,
+                        cached_tokens=cache_t,
+                        usage_format=usage_fmt,
+                        cache_creation_tokens=cache_create_t,
                     )
+
+                if _claim_finops_emit(ctx) and self._has_finops_sink():
+                    hierarchy = ctx.get("hierarchy")
+                    if isinstance(hierarchy, dict):
+                        latency_ms = max(
+                            int(time.time() * 1000) - int(ctx.get("started_at_ms") or 0), 0
+                        )
+                        trace_id = (
+                            _normalize_trace_id(ctx.get("trace_id"))
+                            or _extract_trace_context(req_data)[0]
+                        )
+                        stream_tools = ctx.get("_stream_tool_calls") or _lookup_metadata_key(
+                            req_data, "_agy_stream_tool_calls"
+                        )
+                        proposed_tools = _extract_response_tool_calls(
+                            None, stream_tool_calls=stream_tools
+                        )
+                        proposed_tool_names = [t["tool_name"] for t in proposed_tools]
+                        ma_ms = self._extract_model_armor_ms(req_data, ctx=ctx)
+                        declared_count = int(ctx.get("declared_tool_count") or 0)
+                        schema_tokens = int(ctx.get("tool_schema_est_tokens") or 0)
+                        wd_cost_usd = cost_micro / MICRO_USD
+                        self._enqueue_telemetry(
+                            lambda: self._emit_finops_row(
+                                request_id=str(ctx.get("request_id") or ""),
+                                trace_id=trace_id,
+                                hierarchy=hierarchy,
+                                requested_model=str(ctx.get("requested_model") or served_model),
+                                served_model=served_model,
+                                budget_action=str(ctx.get("budget_action") or "ALLOW"),
+                                triggered_scope=str(ctx.get("triggered_scope") or ""),
+                                tokens=wd_tokens,
+                                cost_usd=wd_cost_usd,
+                                latency_ms=latency_ms,
+                                http_status=wd_http_status,
+                                client_surface=str(ctx.get("client_surface") or "antigravity"),
+                                auth_method=str(ctx.get("auth_method") or "virtual_key"),
+                                error_code=wd_error_code,
+                                ttft_ms=ctx.get("ttft_ms"),
+                                budget_check_ms=ctx.get("budget_check_ms"),
+                                model_armor_ms=ma_ms,
+                                tool_call_count=len(proposed_tools),
+                                tool_names=proposed_tool_names,
+                                declared_tool_count=declared_count or None,
+                                tool_schema_est_tokens=schema_tokens or None,
+                                repo_slug=ctx.get("repo_slug"),
+                                project_tag=ctx.get("project_tag"),
+                                workflow_type=ctx.get("workflow_type"),
+                                conversation_id=ctx.get("conversation_id"),
+                                effort=ctx.get("effort"),
+                            ),
+                            label="BigQuery FinOps insert on stream watchdog",
+                            client=self._bq_client or "local_relay",
+                            has_cost=cost_micro > 0,
+                        )
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -7667,7 +8343,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     exc,
                 )
             finally:
-                if ctx.get("_settled"):
+                if ctx.get("_settled") and ctx.get("_finops_emitted"):
                     self._pop_trusted_ctx(ctx)
 
         try:
@@ -7845,7 +8521,8 @@ class HierarchicalBudgetCallback(CustomLogger):
     async def _telemetry_worker_loop(self, queue: asyncio.Queue[Any]) -> None:
         loop = asyncio.get_running_loop()
         while True:
-            label, fn = await queue.get()
+            item = await queue.get()
+            label, fn = item[0], item[1]
             try:
                 await loop.run_in_executor(None, fn)
             except Exception as exc:
@@ -7859,22 +8536,54 @@ class HierarchicalBudgetCallback(CustomLogger):
         *,
         label: str,
         client: Any = None,
+        has_cost: bool = False,
     ) -> None:
-        """Schedule a non-blocking BQ/PubSub write on the bounded Queue (or inline fallback in tests)."""
+        """Schedule a non-blocking BQ/PubSub write on the bounded Queue (or inline fallback in tests).
+
+        When the queue is full and `has_cost` is True, evict the oldest zero-cost entry so
+        billed stopped/blocked usage rows are not dropped behind zero-cost rejection bursts.
+        """
         if self._should_use_async_telemetry_queue(client):
             queue = self._ensure_telemetry_worker()
             if queue is not None:
+                entry = (label, fn, bool(has_cost))
                 try:
-                    queue.put_nowait((label, fn))
+                    queue.put_nowait(entry)
                     return
                 except asyncio.QueueFull:
+                    dropped_label = label
+                    if has_cost:
+                        buffered: List[Any] = []
+                        while True:
+                            try:
+                                buffered.append(queue.get_nowait())
+                                queue.task_done()
+                            except asyncio.QueueEmpty:
+                                break
+                        evict_idx = next(
+                            (
+                                idx
+                                for idx, it in enumerate(buffered)
+                                if not (isinstance(it, tuple) and len(it) >= 3 and bool(it[2]))
+                            ),
+                            None,
+                        )
+                        if evict_idx is not None:
+                            evicted = buffered.pop(evict_idx)
+                            dropped_label = str(evicted[0]) if isinstance(evicted, tuple) and evicted else "zero-cost"
+                            buffered.append(entry)
+                        for it in buffered:
+                            try:
+                                queue.put_nowait(it)
+                            except asyncio.QueueFull:
+                                self._telemetry_dropped += 1
                     self._telemetry_dropped += 1
                     if self._telemetry_dropped == 1 or self._telemetry_dropped % 100 == 0:
                         logger.warning(
                             "Telemetry queue full (maxsize=%d); dropped %d event(s) (%s)",
                             self._telemetry_queue_maxsize,
                             self._telemetry_dropped,
-                            label,
+                            dropped_label,
                         )
                     return
         # Graceful fallback for synchronous or in-memory unit-test doubles
@@ -8027,8 +8736,14 @@ class HierarchicalBudgetCallback(CustomLogger):
 
     @staticmethod
     def _measure_prompt_payload_bytes(data: Dict[str, Any]) -> int:
-        """Measure UTF-8 byte length of prompt-bearing fields (excluding internal metadata/headers)."""
-        total_bytes = 0
+        """Measure multimodal-adjusted byte weight of prompt-bearing fields (excluding metadata/headers).
+
+        Raw base64 payloads for images and PDFs are removed from the plain-text byte count and
+        replaced with fixed token-equivalent byte weights (`tokens * 4`) so downstream
+        `bytes // 4` estimates do not count raw binary file size.
+        """
+        total_text_bytes = 0
+        total_media_tokens = 0
         for key in (
             "contents",
             "messages",
@@ -8041,9 +8756,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         ):
             val = data.get(key)
             if val is not None:
-                nbytes, _ = _estimate_json_bytes_and_tokens(val)
-                total_bytes += nbytes
-        return total_bytes
+                nbytes, stripped, media_tok = _measure_json_text_and_media(val)
+                total_text_bytes += max(0, nbytes - stripped)
+                total_media_tokens += media_tok
+        return total_text_bytes + (total_media_tokens * 4)
 
     def _estimate_raw_cost_micro_usd(
         self,
@@ -9219,7 +9935,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         cycle_day = (
             _parse_billing_cycle_start_day(billing_cycle_start_day)
             if billing_cycle_start_day is not None
-            else _parse_billing_cycle_start_day(ops_cfg.get("billing_cycle_start_day"))
+            else _resolve_effective_billing_cycle_start_day(ops_cfg, now_utc)
         )
         day, month = _current_period_keys(now_utc, org_tz, cycle_day)
         scope_meta = {
@@ -9317,20 +10033,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             else:
                 action_taken = "NOTIFY"
 
-            # Projected spend matches the exact numerator evaluated by redis_budget.lua:
-            # - Admitted calls already added est_reservation into `inflight_key`
-            # - BLOCKed calls did not reserve, so add est_reservation to match Lua's projected total
-            effective_est = (
-                reserved_micro_usd
-                if reserved_micro_usd is not None
-                else self._est_reservation_micro_usd
-            )
-            est_addon = effective_est if action == "BLOCK" else 0
-            projected_micro = settled_micro + inflight_micro + est_addon
-            spend_usd = round(projected_micro / MICRO_USD, 4)
+            # Report settled spend to match the settled-only numerator used by redis_budget.lua
+            # for 70/85/90/100% alert threshold triggers (excluding transient in-flight holds).
+            spend_usd = round(settled_micro / MICRO_USD, 4)
             effective_limit_usd = round(effective_limit_micro / MICRO_USD, 4)
-            if len(parts) < 3 and effective_limit_micro > 0 and projected_micro > 0:
-                scope_pct = int((projected_micro * 100) // effective_limit_micro)
+            if len(parts) < 3 and effective_limit_micro > 0 and settled_micro > 0:
+                scope_pct = int((settled_micro * 100) // effective_limit_micro)
 
             alert_obj: Dict[str, Any] = {
                 "alertId": f"alt-gw-{uuid.uuid4().hex[:12]}",
@@ -10087,6 +10795,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "port": port,
                 "password": password,
                 "ssl": use_ssl,
+                "protocol": 2,
                 "decode_responses": True,
                 "socket_connect_timeout": 2,
                 "socket_timeout": 2,
@@ -10120,9 +10829,15 @@ class HierarchicalBudgetCallback(CustomLogger):
                 return True
         return "NOSCRIPT" in str(exc).upper()
 
-    async def _eval_lua(self, keys: List[str], args: List[str]) -> Any:
+    async def _eval_lua(
+        self,
+        keys: List[str],
+        args: List[str],
+        *,
+        bypass_circuit: bool = False,
+    ) -> Any:
         """Execute Lua script via evalsha, enforcing circuit breaker and reloading once on NOSCRIPT."""
-        if self._is_redis_circuit_open():
+        if not bypass_circuit and self._is_redis_circuit_open():
             raise ConnectionError("Redis circuit breaker open (fast-fail)")
         try:
             r = await self._get_redis()
@@ -10358,9 +11073,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             if eff_lim <= 0:
                 return 0.0, 0.0
             settled_m = _safe_int(await get_fn(spend_key)) if callable(get_fn) else 0
-            inflight_m = _safe_int(await get_fn(inflight_key)) if callable(get_fn) else 0
-            projected_m = settled_m + inflight_m + est_reservation_micro
-            return round(projected_m / MICRO_USD, 2), round(eff_lim / MICRO_USD, 2)
+            return round(settled_m / MICRO_USD, 2), round(eff_lim / MICRO_USD, 2)
         except Exception:
             return None, None
 
@@ -10458,6 +11171,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             ),
             label=f"BigQuery FinOps insert on {error_code} path",
             client=self._bq_client or "local_relay",
+            has_cost=cost_usd > 0,
         )
 
     @staticmethod
@@ -10788,8 +11502,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                     budget_check_ms=check_ms,
                     now_utc=now_utc,
                     org_tz_name=str(cached_ops.get("default_reset_timezone", "UTC") or "UTC"),
-                    billing_cycle_start_day=_parse_billing_cycle_start_day(
-                        cached_ops.get("billing_cycle_start_day")
+                    billing_cycle_start_day=_resolve_effective_billing_cycle_start_day(
+                        cached_ops, now_utc
                     ),
                     model_cfg=cached_model_cfg,
                     attribution=attribution,
@@ -11537,8 +12251,8 @@ class HierarchicalBudgetCallback(CustomLogger):
 
             org_tz_name = str(ops_cfg.get("default_reset_timezone", "UTC") or "UTC").strip()
             org_tz = _resolve_org_tz(org_tz_name)
-            billing_cycle_start_day = _parse_billing_cycle_start_day(
-                ops_cfg.get("billing_cycle_start_day")
+            billing_cycle_start_day = _resolve_effective_billing_cycle_start_day(
+                ops_cfg, now_utc
             )
             keys, labels, tags = self._build_scope_keys(
                 hierarchy,
@@ -11697,6 +12411,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     "RATE_LIMIT_RPM",
                     "RATE_LIMIT_TPM",
                     "RATE_LIMIT_CONCURRENCY",
+                    "BUDGET_RESERVED_IN_FLIGHT",
                 ):
                     rate_limit_reason = str(result[5])
                     if len(result) >= 7:
@@ -11705,6 +12420,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     "RATE_LIMIT_RPM",
                     "RATE_LIMIT_TPM",
                     "RATE_LIMIT_CONCURRENCY",
+                    "BUDGET_RESERVED_IN_FLIGHT",
                 ):
                     rate_limit_reason = alerts_csv
                     alerts_csv = ""
@@ -11855,8 +12571,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                 retry_after_rl = (
                     rate_limit_retry_after
                     if rate_limit_retry_after is not None
-                    else (5 if rate_limit_reason == "RATE_LIMIT_CONCURRENCY" else 60)
+                    else (
+                        5
+                        if rate_limit_reason in ("RATE_LIMIT_CONCURRENCY", "BUDGET_RESERVED_IN_FLIGHT")
+                        else 60
+                    )
                 )
+                is_inflight_hold = rate_limit_reason == "BUDGET_RESERVED_IN_FLIGHT"
                 if span is not None:
                     try:
                         span.set_attribute("agy.budget.action", "BLOCK")
@@ -11882,8 +12603,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                     model_armor_ms=ma_prompt_ms,
                     budget_action="BLOCK",
                     message=(
-                        f"Rate limit '{rate_limit_reason}' exceeded at scope "
-                        f"'{triggered_scope}' (retry after {retry_after_rl}s)"
+                        BUDGET_RESERVED_IN_FLIGHT_MESSAGE
+                        if is_inflight_hold
+                        else (
+                            f"Rate limit '{rate_limit_reason}' exceeded at scope "
+                            f"'{triggered_scope}' (retry after {retry_after_rl}s)"
+                        )
                     ),
                     repo_slug=repo_slug,
                     project_tag=project_tag,
@@ -11906,17 +12631,21 @@ class HierarchicalBudgetCallback(CustomLogger):
                     },
                 )
                 self._append_user_budget_headers(rl_headers, user_snapshot)
-                rl_human = {
-                    "RATE_LIMIT_RPM": "Requests-per-minute (RPM) limit exceeded",
-                    "RATE_LIMIT_TPM": "Tokens-per-minute (TPM) limit exceeded",
-                    "RATE_LIMIT_CONCURRENCY": "Maximum parallel concurrent requests limit exceeded",
-                }.get(rate_limit_reason, "Rate limit exceeded")
-                raise HTTPException(
-                    status_code=429,
-                    detail=(
+                if is_inflight_hold:
+                    rl_detail = BUDGET_RESERVED_IN_FLIGHT_MESSAGE
+                else:
+                    rl_human = {
+                        "RATE_LIMIT_RPM": "Requests-per-minute (RPM) limit exceeded",
+                        "RATE_LIMIT_TPM": "Tokens-per-minute (TPM) limit exceeded",
+                        "RATE_LIMIT_CONCURRENCY": "Maximum parallel concurrent requests limit exceeded",
+                    }.get(rate_limit_reason, "Rate limit exceeded")
+                    rl_detail = (
                         f"{rate_limit_reason}: {rl_human} at scope '{triggered_scope}'. "
                         f"Retry after {retry_after_rl}s (request_id={request_id})"
-                    ),
+                    )
+                raise HTTPException(
+                    status_code=429,
+                    detail=rl_detail,
                     headers=rl_headers,
                 )
             elif action == "BLOCK" and scope_enforcement_mode == "shadow":
@@ -12497,8 +13226,20 @@ class HierarchicalBudgetCallback(CustomLogger):
         saw_bytes = False
         streamed_output_chars = 0
         streamed_thinking_chars = 0
+        stream_error: Optional[Tuple[int, str, str]] = None
         genai_stream_tools: List[Dict[str, Any]] = []
         openai_stream_tools: Dict[int, Dict[str, Any]] = {}
+
+        def _record_stream_error_frame(frame: Any) -> None:
+            nonlocal stream_error
+            if stream_error is not None:
+                return
+            extracted = _extract_stream_error(frame)
+            if extracted is not None:
+                stream_error = extracted
+                if ctx is not None:
+                    ctx["_stream_error"] = extracted
+                    ctx["_error_code"] = extracted[1]
 
         def _record_frame_chars(frame: Any) -> None:
             nonlocal streamed_output_chars, streamed_thinking_chars
@@ -12524,9 +13265,99 @@ class HierarchicalBudgetCallback(CustomLogger):
                 parsed = json.loads(payload_str)
             except json.JSONDecodeError:
                 return
+            _record_stream_error_frame(parsed)
             _record_frame_chars(parsed)
             _merge_stream_usage(req_data, parsed, ctx=ctx)
             _scan_sse_payload_for_tools(parsed, genai_stream_tools, openai_stream_tools, req_data)
+
+        async def _emit_stream_terminal_row(
+            target_ctx: Dict[str, Any],
+            *,
+            http_status: int,
+            error_code: str,
+            message: str,
+            tokens: Tuple[int, int, int, int],
+            cost_micro: int,
+        ) -> None:
+            if not _claim_finops_emit(target_ctx):
+                return
+            if isinstance(target_ctx, _RequestState):
+                self._pop_trusted_ctx(target_ctx)
+            latency_ms = max(
+                int(time.time() * 1000) - int(target_ctx.get("started_at_ms") or 0), 0
+            )
+            ma_ms = self._extract_model_armor_ms(request_data, ctx=target_ctx)
+            dc_declared_count = int(target_ctx.get("declared_tool_count") or 0)
+            dc_schema_tokens = int(target_ctx.get("tool_schema_est_tokens") or 0)
+            dc_tool_results = list(target_ctx.get("request_tool_results") or [])
+            dc_served_model = str(
+                target_ctx.get("served_model")
+                or target_ctx.get("requested_model")
+                or ""
+            )
+            dc_client_surface = str(target_ctx.get("client_surface") or "antigravity")
+            dc_auth_method = str(target_ctx.get("auth_method") or "virtual_key")
+            try:
+                await asyncio.shield(
+                    self._emit_policy_rejection_telemetry(
+                        request_id=str(target_ctx.get("request_id") or ""),
+                        trace_id=str(target_ctx.get("trace_id") or ""),
+                        span_id=str(target_ctx.get("span_id") or ""),
+                        hierarchy=target_ctx["hierarchy"],
+                        requested_model=str(target_ctx.get("requested_model") or ""),
+                        served_model=dc_served_model,
+                        triggered_scope=str(target_ctx.get("triggered_scope") or ""),
+                        http_status=http_status,
+                        error_code=error_code,
+                        client_surface=dc_client_surface,
+                        auth_method=dc_auth_method,
+                        latency_ms=latency_ms,
+                        budget_check_ms=target_ctx.get("budget_check_ms"),
+                        model_armor_ms=ma_ms,
+                        budget_action=str(target_ctx.get("budget_action") or "ALLOW"),
+                        message=message,
+                        tokens=tokens,
+                        cost_usd=cost_micro / MICRO_USD,
+                        declared_tool_count=dc_declared_count or None,
+                        tool_schema_est_tokens=dc_schema_tokens or None,
+                        repo_slug=target_ctx.get("repo_slug"),
+                        project_tag=target_ctx.get("project_tag"),
+                        workflow_type=target_ctx.get("workflow_type"),
+                        conversation_id=target_ctx.get("conversation_id"),
+                        effort=target_ctx.get("effort"),
+                    )
+                )
+            except BaseException:
+                pass
+            if http_status == 499 and dc_tool_results and self._has_tool_sink():
+                try:
+                    self._enqueue_telemetry(
+                        lambda: self._emit_tool_usage_rows(
+                            request_id=str(target_ctx.get("request_id") or ""),
+                            trace_id=str(target_ctx.get("trace_id") or ""),
+                            hierarchy=target_ctx["hierarchy"],
+                            served_model=dc_served_model,
+                            client_surface=dc_client_surface,
+                            auth_method=dc_auth_method,
+                            cost_usd=cost_micro / MICRO_USD,
+                            declared_tool_count=dc_declared_count,
+                            tool_schema_est_tokens=dc_schema_tokens,
+                            proposed_tools=[],
+                            tool_results=dc_tool_results,
+                            repo_slug=target_ctx.get("repo_slug"),
+                            project_tag=target_ctx.get("project_tag"),
+                            workflow_type=target_ctx.get("workflow_type"),
+                            conversation_id=target_ctx.get("conversation_id"),
+                            client_version=target_ctx.get("client_version"),
+                            programming_language=target_ctx.get("programming_language"),
+                            declared_mcp_servers=target_ctx.get("declared_mcp_servers")
+                            or _lookup_metadata_key(req_data, "_agy_declared_mcp_servers"),
+                        ),
+                        label="BigQuery gateway_wire tool telemetry insert on 499 disconnect",
+                        client=self._bq_client or "local_relay",
+                    )
+                except BaseException:
+                    pass
 
         try:
             async for chunk in response:
@@ -12550,6 +13381,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         if ev.strip():
                             _flush_sse_event(ev)
                 else:
+                    _record_stream_error_frame(chunk)
                     _record_frame_chars(chunk)
                     _merge_stream_usage(req_data, chunk, ctx=ctx)
                     _scan_sse_payload_for_tools(chunk, genai_stream_tools, openai_stream_tools, req_data)
@@ -12585,8 +13417,49 @@ class HierarchicalBudgetCallback(CustomLogger):
             raise
         finally:
             if completed_normally:
-                if ctx is not None and not ctx.get("_settled"):
-                    self._schedule_stream_settle_watchdog(ctx, req_data)
+                ctx_now = self._resolve_trusted_ctx(request_data) or ctx
+                eff_stream_err = stream_error or (
+                    ctx_now.get("_stream_error") if ctx_now is not None else None
+                )
+                if ctx_now is not None and eff_stream_err is not None:
+                    served_model = str(
+                        ctx_now.get("served_model")
+                        or ctx_now.get("requested_model")
+                        or "unknown"
+                    )
+                    stream_usage = _resolve_trusted_stream_usage(req_data, ctx=ctx_now)
+                    usage_info = self._extract_usage_details(None, stream_usage=stream_usage)
+                    err_cost_micro, err_tokens, err_tpm_tokens = (
+                        self._compute_stream_error_settlement(
+                            served_model=served_model,
+                            streamed_output_chars=streamed_output_chars,
+                            streamed_thinking_chars=streamed_thinking_chars,
+                            usage_info=usage_info,
+                        )
+                    )
+                    ctx_now["_stream_error"] = eff_stream_err
+                    ctx_now["_error_code"] = str(eff_stream_err[1])
+                    ctx_now["_partial_settled_cost_micro"] = err_cost_micro
+                    ctx_now["_partial_settled_tokens"] = err_tokens
+                    if not ctx_now.get("_settled"):
+                        try:
+                            ctx_now["_actual_tokens_for_tpm"] = err_tpm_tokens
+                            await asyncio.shield(
+                                self._settle_once(ctx_now, actual_micro_usd=err_cost_micro)
+                            )
+                        except BaseException:
+                            pass
+                    if not ctx_now.get("_finops_emitted"):
+                        await _emit_stream_terminal_row(
+                            ctx_now,
+                            http_status=int(eff_stream_err[0]),
+                            error_code=str(eff_stream_err[1]),
+                            message="Upstream error frame received inside stream",
+                            tokens=err_tokens,
+                            cost_micro=err_cost_micro,
+                        )
+                elif ctx_now is not None and not ctx_now.get("_settled"):
+                    self._schedule_stream_settle_watchdog(ctx_now, req_data)
             else:
                 ctx_now = self._resolve_trusted_ctx(request_data) or ctx
                 if ctx_now is not None and ctx_now:
@@ -12602,6 +13475,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     ctx_now["streamed_output_chars"] = streamed_output_chars
                     ctx_now["streamed_thinking_chars"] = streamed_thinking_chars
 
+                    eff_stream_err = stream_error or ctx_now.get("_stream_error")
                     partial_cost_micro = 0
                     partial_tokens: Tuple[int, int, int, int] = (0, 0, 0, 0)
                     partial_total_tokens_for_tpm = 0
@@ -12628,9 +13502,42 @@ class HierarchicalBudgetCallback(CustomLogger):
                         or streamed_thinking_chars > 0
                     )
 
-                    if has_streamed_work or is_client_disconnect:
+                    if eff_stream_err is not None or not is_client_disconnect:
+                        # Upstream mid-stream error (SSE error frame or raised exception):
+                        # refund the prompt hold and charge strictly for delivered output/thinking
+                        # tokens ($0 when nothing was sent yet).
+                        partial_cost_micro, partial_tokens, partial_total_tokens_for_tpm = (
+                            self._compute_stream_error_settlement(
+                                served_model=served_model,
+                                streamed_output_chars=streamed_output_chars,
+                                streamed_thinking_chars=streamed_thinking_chars,
+                                usage_info=usage_info if has_usage else None,
+                            )
+                        )
+                        if eff_stream_err is not None:
+                            ctx_now["_stream_error"] = eff_stream_err
+                            ctx_now["_error_code"] = str(eff_stream_err[1])
+                        elif caught_exc is not None:
+                            exc_status, exc_code = _extract_failure_status_and_code(caught_exc)
+                            ctx_now["_stream_error"] = (
+                                exc_status,
+                                exc_code,
+                                str(caught_exc or "")[:300],
+                            )
+                            ctx_now["_error_code"] = exc_code
+                    elif has_streamed_work or is_client_disconnect:
                         if not has_usage:
                             in_t = int(ctx_now.get("prompt_est_input_tokens") or 0)
+                            if in_t > 0:
+                                try:
+                                    cached_share = await asyncio.shield(
+                                        self._lookup_cached_share_best_effort(
+                                            ctx_now, served_model
+                                        )
+                                    )
+                                except BaseException:
+                                    cached_share = 0.0
+                                cache_t = int(round(in_t * cached_share))
                             out_t = (
                                 (streamed_output_chars + 3) // 4
                                 if streamed_output_chars > 0
@@ -12642,13 +13549,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 else 0
                             )
                             usage_fmt = "genai"
+                            ctx_now["_usage_estimated"] = True
                         if in_t or out_t or cache_t or think_t or cache_create_t:
-                            pricing_ovr = None
-                            for cand in _model_lookup_candidates(served_model):
-                                cached_m = self._model_cache.get(cand)
-                                if cached_m is not None and cached_m[1] is not None:
-                                    pricing_ovr = cached_m[1]
-                                    break
+                            pricing_ovr = self._lookup_cached_model_pricing(served_model)
                             partial_cost_micro = self._compute_cost_micro_usd(
                                 served_model,
                                 in_t,
@@ -12672,7 +13575,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 + (cache_t if usage_fmt == "anthropic" else 0)
                                 + cache_create_t
                             )
-                    if not is_client_disconnect and partial_cost_micro > 0:
+                    if (eff_stream_err is not None or not is_client_disconnect) and partial_cost_micro > 0:
                         ctx_now["_partial_settled_cost_micro"] = partial_cost_micro
                         ctx_now["_partial_settled_tokens"] = partial_tokens
                     if not ctx_now.get("_settled"):
@@ -12686,86 +13589,28 @@ class HierarchicalBudgetCallback(CustomLogger):
                             )
                         except BaseException:
                             pass
-                    if is_client_disconnect and not ctx_now.get("_finops_emitted"):
-                        ctx_now["_finops_emitted"] = True
-                        self._pop_trusted_ctx(ctx_now)
-                        latency_ms = max(
-                            int(time.time() * 1000) - int(ctx_now.get("started_at_ms") or 0), 0
+                    if eff_stream_err is not None and not ctx_now.get("_finops_emitted"):
+                        await _emit_stream_terminal_row(
+                            ctx_now,
+                            http_status=int(eff_stream_err[0]),
+                            error_code=str(eff_stream_err[1]),
+                            message="Upstream error frame received inside stream",
+                            tokens=partial_tokens,
+                            cost_micro=partial_cost_micro,
                         )
-                        ma_ms = self._extract_model_armor_ms(request_data, ctx=ctx_now)
-                        dc_declared_count = int(ctx_now.get("declared_tool_count") or 0)
-                        dc_schema_tokens = int(ctx_now.get("tool_schema_est_tokens") or 0)
-                        dc_tool_results = list(ctx_now.get("request_tool_results") or [])
-                        dc_served_model = str(
-                            ctx_now.get("served_model")
-                            or ctx_now.get("requested_model")
-                            or ""
+                    elif is_client_disconnect and eff_stream_err is None and not ctx_now.get("_finops_emitted"):
+                        await _emit_stream_terminal_row(
+                            ctx_now,
+                            http_status=499,
+                            error_code="CLIENT_DISCONNECTED",
+                            message="Client disconnected mid-stream",
+                            tokens=partial_tokens,
+                            cost_micro=partial_cost_micro,
                         )
-                        dc_client_surface = str(
-                            ctx_now.get("client_surface") or "antigravity"
-                        )
-                        dc_auth_method = str(ctx_now.get("auth_method") or "virtual_key")
-                        try:
-                            await asyncio.shield(
-                                self._emit_policy_rejection_telemetry(
-                                    request_id=str(ctx_now.get("request_id") or ""),
-                                    trace_id=str(ctx_now.get("trace_id") or ""),
-                                    span_id=str(ctx_now.get("span_id") or ""),
-                                    hierarchy=ctx_now["hierarchy"],
-                                    requested_model=str(ctx_now.get("requested_model") or ""),
-                                    served_model=dc_served_model,
-                                    triggered_scope=str(ctx_now.get("triggered_scope") or ""),
-                                    http_status=499,
-                                    error_code="CLIENT_DISCONNECTED",
-                                    client_surface=dc_client_surface,
-                                    auth_method=dc_auth_method,
-                                    latency_ms=latency_ms,
-                                    budget_check_ms=ctx_now.get("budget_check_ms"),
-                                    model_armor_ms=ma_ms,
-                                    budget_action=str(ctx_now.get("budget_action") or "ALLOW"),
-                                    message="Client disconnected mid-stream",
-                                    tokens=partial_tokens,
-                                    cost_usd=partial_cost_micro / MICRO_USD,
-                                    declared_tool_count=dc_declared_count or None,
-                                    tool_schema_est_tokens=dc_schema_tokens or None,
-                                    repo_slug=ctx_now.get("repo_slug"),
-                                    project_tag=ctx_now.get("project_tag"),
-                                    workflow_type=ctx_now.get("workflow_type"),
-                                    conversation_id=ctx_now.get("conversation_id"),
-                                    effort=ctx_now.get("effort"),
-                                )
-                            )
-                        except BaseException:
-                            pass
-                        if dc_tool_results and self._has_tool_sink():
-                            try:
-                                self._enqueue_telemetry(
-                                    lambda: self._emit_tool_usage_rows(
-                                        request_id=str(ctx_now.get("request_id") or ""),
-                                        trace_id=str(ctx_now.get("trace_id") or ""),
-                                        hierarchy=ctx_now["hierarchy"],
-                                        served_model=dc_served_model,
-                                        client_surface=dc_client_surface,
-                                        auth_method=dc_auth_method,
-                                        cost_usd=partial_cost_micro / MICRO_USD,
-                                        declared_tool_count=dc_declared_count,
-                                        tool_schema_est_tokens=dc_schema_tokens,
-                                        proposed_tools=[],
-                                        tool_results=dc_tool_results,
-                                        repo_slug=ctx_now.get("repo_slug"),
-                                        project_tag=ctx_now.get("project_tag"),
-                                        workflow_type=ctx_now.get("workflow_type"),
-                                        conversation_id=ctx_now.get("conversation_id"),
-                                        client_version=ctx_now.get("client_version"),
-                                        programming_language=ctx_now.get("programming_language"),
-                                        declared_mcp_servers=ctx_now.get("declared_mcp_servers")
-                                        or _lookup_metadata_key(req_data, "_agy_declared_mcp_servers"),
-                                    ),
-                                    label="BigQuery gateway_wire tool telemetry insert on 499 disconnect",
-                                    client=self._bq_client or "local_relay",
-                                )
-                            except BaseException:
-                                pass
+                    elif not is_client_disconnect and not ctx_now.get("_finops_emitted"):
+                        # Keep ctx open so async_post_call_failure_hook emits the failure row,
+                        # and schedule the watchdog as a fallback if LiteLLM skips that hook.
+                        self._schedule_stream_settle_watchdog(ctx_now, req_data)
 
     async def async_post_call_response_headers_hook(
         self,
@@ -13023,7 +13868,89 @@ class HierarchicalBudgetCallback(CustomLogger):
         tpm_minute_bucket = str(ctx.get("tpm_minute_bucket") or "").strip()
         if tpm_delta > 0 and tpm_minute_bucket:
             settle_argv.extend([str(tpm_delta), tpm_minute_bucket])
-        await self._eval_lua(keys, settle_argv)
+        # Settlement bypasses the 5s pre-call circuit-breaker pause so finished calls can
+        # still book spend and release concurrency slots as soon as Redis recovers.
+        await self._eval_lua(keys, settle_argv, bypass_circuit=True)
+
+    def _schedule_settlement_retry(
+        self,
+        ctx: Dict[str, Any],
+        actual_micro_usd: int,
+        *,
+        actual_tokens: int = 0,
+    ) -> bool:
+        """Schedule a bounded background retry task (~60s backoff) after transient settlement failure."""
+        delays = tuple(max(0.0, float(d)) for d in self._settle_bg_retry_delays_sec)
+        if not delays or self._settle_bg_retry_max_pending <= 0:
+            return False
+        req_id = str(ctx.get("request_id") or "")
+        if len(self._pending_settle_retries) >= self._settle_bg_retry_max_pending:
+            self._settle_bg_retries_dropped += 1
+            logger.error(
+                "Pending background settlement retries reached cap (%d); dropping retry for request %s "
+                "(actual_micro_usd=%d, dropped=%d)",
+                self._settle_bg_retry_max_pending,
+                req_id,
+                actual_micro_usd,
+                self._settle_bg_retries_dropped,
+            )
+            return False
+
+        snapshot = dict(ctx)
+        if isinstance(ctx.get("hierarchy"), dict):
+            snapshot["hierarchy"] = dict(ctx["hierarchy"])
+
+        async def _retry_loop() -> None:
+            for idx, delay in enumerate(delays, start=1):
+                if delay > 0:
+                    await asyncio.sleep(delay * random.uniform(0.8, 1.2))
+                try:
+                    await self._settle_redis(
+                        snapshot, actual_micro_usd, actual_tokens=actual_tokens
+                    )
+                    logger.info(
+                        "Background Redis settlement succeeded on retry %d/%d for request %s",
+                        idx,
+                        len(delays),
+                        req_id,
+                    )
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if idx >= len(delays) or not self._is_redis_connection_error(exc):
+                        logger.error(
+                            "Background Redis settlement abandoned on retry %d/%d for request %s "
+                            "(actual_micro_usd=%d): %s",
+                            idx,
+                            len(delays),
+                            req_id,
+                            actual_micro_usd,
+                            exc,
+                        )
+                        return
+                    logger.warning(
+                        "Background Redis settlement retry %d/%d failed for request %s (%s); "
+                        "will retry",
+                        idx,
+                        len(delays),
+                        req_id,
+                        exc,
+                    )
+
+        try:
+            task = asyncio.create_task(_retry_loop())
+        except RuntimeError:
+            return False
+        self._pending_settle_retries.add(task)
+        self._bg_tasks.add(task)
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            self._pending_settle_retries.discard(done_task)
+            self._bg_tasks.discard(done_task)
+
+        task.add_done_callback(_cleanup)
+        return True
 
     async def _settle_once(
         self,
@@ -13032,17 +13959,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         *,
         actual_tokens: int = 0,
     ) -> bool:
-        """Idempotently settle a request reservation at most once, retrying up to 2 times with jitter."""
+        """Idempotently settle a request reservation at most once, with fast + bounded background retry."""
         if ctx.get("_settled"):
             return False
         ctx["_settled"] = True
-        watchdog = getattr(ctx, "_settle_watchdog_task", None)
-        if watchdog is not None and not watchdog.done():
-            try:
-                if watchdog is not asyncio.current_task():
-                    watchdog.cancel()
-            except RuntimeError:
-                pass
+        self._cancel_stream_settle_watchdog(ctx)
         if ctx.get("fail_open"):
             return False
         max_retries = 2
@@ -13067,12 +13988,25 @@ class HierarchicalBudgetCallback(CustomLogger):
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
-                logger.exception(
-                    "Redis budget settlement failed after %d attempts for request %s: %s",
-                    max_retries + 1,
-                    ctx.get("request_id"),
-                    exc,
-                )
+                if self._is_redis_connection_error(exc):
+                    scheduled = self._schedule_settlement_retry(
+                        ctx, actual_micro_usd, actual_tokens=actual_tokens
+                    )
+                    logger.warning(
+                        "Redis budget settlement failed after %d fast attempts for request %s "
+                        "(%s); background_retry_scheduled=%s",
+                        max_retries + 1,
+                        ctx.get("request_id"),
+                        exc,
+                        scheduled,
+                    )
+                else:
+                    logger.exception(
+                        "Redis budget settlement failed after %d attempts for request %s: %s",
+                        max_retries + 1,
+                        ctx.get("request_id"),
+                        exc,
+                    )
                 return False
         return False
 
@@ -13651,8 +14585,36 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         # Conservative non-zero cost floor when HTTP 200 yields 0 upstream tokens
         # (e.g., OpenAI stream without usage chunk or provider omitting usage):
-        # never settle to $0.00 when output/thinking chars were emitted or stream completed!
-        if not (in_tok or out_tok or cache_tok or think_tok or cache_create_tok):
+        # never settle to $0.00 when output/thinking chars were emitted or stream completed,
+        # unless an upstream mid-stream error frame was already observed.
+        had_real_usage = bool(in_tok or out_tok or cache_tok or think_tok or cache_create_tok)
+        stream_err = ctx.get("_stream_error")
+        finops_http_status = int(stream_err[0]) if stream_err is not None else 200
+        finops_error_code: Optional[str] = str(stream_err[1]) if stream_err is not None else None
+        if stream_err is not None:
+            resp_out_c, resp_think_c = self._count_frame_chars_breakdown(response_obj)
+            total_out_chars = max(
+                int(ctx.get("streamed_output_chars") or 0),
+                int(ctx.get("response_output_chars") or 0),
+                resp_out_c,
+            )
+            total_think_chars = max(
+                int(ctx.get("streamed_thinking_chars") or 0),
+                resp_think_c,
+            )
+            cost_micro, err_toks, actual_total_tokens_for_tpm = (
+                self._compute_stream_error_settlement(
+                    served_model=served_model,
+                    streamed_output_chars=total_out_chars,
+                    streamed_thinking_chars=total_think_chars,
+                    usage_info=usage_details if had_real_usage else None,
+                )
+            )
+            in_tok, cache_tok, out_tok, think_tok = err_toks
+            cache_create_tok = 0
+            usage_format = "genai"
+            reported_out_tok = out_tok
+        elif not had_real_usage:
             resp_out_c, resp_think_c = self._count_frame_chars_breakdown(response_obj)
             total_out_chars = max(
                 int(ctx.get("streamed_output_chars") or 0),
@@ -13682,22 +14644,33 @@ class HierarchicalBudgetCallback(CustomLogger):
                 in_tok, out_tok, think_tok = est_in, est_out, est_think
                 usage_format = "genai"
 
-        reported_out_tok = _exclusive_output_tokens(out_tok, think_tok, usage_format)
-
-        actual_total_tokens_for_tpm = (
-            in_tok
-            + out_tok
-            + think_tok
-            + (cache_tok if usage_format == "anthropic" else 0)
-            + cache_create_tok
-        )
+        if stream_err is None:
+            reported_out_tok = _exclusive_output_tokens(out_tok, think_tok, usage_format)
+            actual_total_tokens_for_tpm = (
+                in_tok
+                + out_tok
+                + think_tok
+                + (cache_tok if usage_format == "anthropic" else 0)
+                + cache_create_tok
+            )
 
         # Sink 1: Redis budget settlement (isolated from BigQuery sinks)
         ctx["_actual_tokens_for_tpm"] = actual_total_tokens_for_tpm
         await self._settle_once(ctx, cost_micro)
-        if ctx.get("_finops_emitted"):
+
+        # Record observed prompt cache share for stopped/blocked calls in the same chat/model
+        if had_real_usage and stream_err is None:
+            await self._store_cached_share_best_effort(
+                ctx,
+                served_model,
+                input_tokens=in_tok,
+                cached_tokens=cache_tok,
+                usage_format=usage_format,
+                cache_creation_tokens=cache_create_tok,
+            )
+
+        if not _claim_finops_emit(ctx):
             return
-        ctx["_finops_emitted"] = True
 
         # Sink 1b: Real-time hourly runaway burst detection & deduplicated alert dispatch
         if cost_micro > 0 and not ctx.get("fail_open") and not ctx.get("skip_user_scopes"):
@@ -13744,9 +14717,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     tokens=(in_tok, cache_tok, reported_out_tok, think_tok),
                     cost_usd=cost_micro / MICRO_USD,
                     latency_ms=latency_ms,
-                    http_status=200,
+                    http_status=finops_http_status,
                     client_surface=str(ctx.get("client_surface") or "antigravity"),
                     auth_method=auth_method,
+                    error_code=finops_error_code,
                     ttft_ms=ttft_ms,
                     budget_check_ms=budget_check_ms,
                     model_armor_ms=model_armor_ms,
@@ -13861,7 +14835,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             tool_names=proposed_tool_names or None,
             declared_tool_count=declared_tool_count or None,
             tool_schema_est_tokens=tool_schema_est_tokens or None,
-            http_status=200,
+            http_status=finops_http_status,
+            error_code=finops_error_code,
         )
 
         audit_is_test = bool(ctx.get("audit_is_test"))
@@ -13910,15 +14885,18 @@ class HierarchicalBudgetCallback(CustomLogger):
         """Release the reservation and record the failure. Runs once per request."""
         if isinstance(ctx, _RequestState):
             self._pop_trusted_ctx(ctx)
+        self._cancel_stream_settle_watchdog(ctx)
         await self._settle_once(ctx, actual_micro_usd=0)
 
-        if ctx.get("_finops_emitted"):
+        if not _claim_finops_emit(ctx):
             return
-        ctx["_finops_emitted"] = True
 
         partial_cost_micro = int(ctx.get("_partial_settled_cost_micro") or 0)
         partial_tokens = ctx.get("_partial_settled_tokens") or (0, 0, 0, 0)
         http_status, error_code = _extract_failure_status_and_code(exc, response_obj)
+        stream_err = ctx.get("_stream_error")
+        if stream_err is not None and (exc is None or (http_status == 500 and error_code == "UPSTREAM_ERROR")):
+            http_status, error_code = int(stream_err[0]), str(stream_err[1])
         latency_ms = max(int(time.time() * 1000) - int(ctx.get("started_at_ms") or 0), 0)
         trace_id = (
             _normalize_trace_id(ctx.get("trace_id"))

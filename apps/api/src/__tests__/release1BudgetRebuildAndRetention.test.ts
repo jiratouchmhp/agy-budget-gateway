@@ -875,6 +875,7 @@ describe('Release 1: Budget rebuild, 1-min snapshot, Model Armor ops sync, eval 
       'prompt_retention',
       'topup_expiry',
       'model_reconciliation',
+      'personal_budget_digest',
     ]);
     const retentionTask = run.tasks.find((t) => t.id === 'prompt_retention');
     expect(retentionTask).toEqual({ id: 'prompt_retention', ok: true, count: 3 });

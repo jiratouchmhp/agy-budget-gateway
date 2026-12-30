@@ -1,24 +1,32 @@
+import crypto from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import {
   CreateTopUpInputSchema,
   DecideTopUpInputSchema,
   EmergencyTopUpInputSchema,
   TopUpsQuerySchema,
+  addDaysToDateKey,
   computeEffectiveLimitUsd,
   computeUtilizationPct,
   formatDisplayCurrency,
+  getBillingMonthBounds,
   microUsdToUsd,
   type BudgetPolicy,
   type OpsSettings,
+  type ScopeType,
   type TopUpRequest,
+  type TopUpTargetPeriod,
   type User,
   type UserRole,
 } from '@agy/shared';
-import { dispatchAlert, type AlertSeverity } from '../services/alertDispatcher.js';
+import { dispatchAlert, getEmailTransport, type AlertSeverity } from '../services/alertDispatcher.js';
 import {
+  computeDailyActiveTopup,
   getLocalMidnightIsoInTz,
   getMonthKey,
   getMonthStartIsoInTz,
+  getPeriodKeys,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
@@ -27,8 +35,304 @@ import {
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
+  syncUserKeyLimitsToLiteLlm,
   type AppServices,
 } from './context.js';
+
+const STARTER_PLACEHOLDER_MANAGER_EMAIL = 'admin@example.com';
+const MAX_EXPLICIT_TOPUP_EXPIRY_DAYS = 366;
+const MAX_MONTHLY_CEILING_USD = 500_000;
+const DAY_MS = 86_400_000;
+
+const TopUpExpiresAtExtensionSchema = z.object({
+  expiresAt: z
+    .union([z.literal(''), z.null(), z.string().trim().min(1).max(64)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+});
+
+const StrictIsoDatetimeSchema = z.iso.datetime({ offset: true });
+
+const APPROVER_ROLE_ORDER: Readonly<Record<UserRole, number>> = {
+  team_manager: 0,
+  bu_admin: 1,
+  org_admin: 2,
+  finops_viewer: 9,
+  security_auditor: 9,
+  developer: 9,
+};
+
+function mergeUniqueEmailRecipients(
+  ...groups: ReadonlyArray<readonly (string | null | undefined)[] | null | undefined>
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const group of groups) {
+    if (!group) continue;
+    for (const raw of group) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(trimmed);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Computes the total exposure USD used when comparing a user top-up against `topupAutoApproveMaxUsd`.
+ * A monthly top-up or a user with a monthly ceiling adds `amountUsd` once to the monthly cap.
+ * A daily top-up for a user without a monthly ceiling grants `amountUsd` on each day.
+ */
+export function computeAutoApproveTotalUsd(
+  amountUsd: number,
+  durationDays: number,
+  policy: Pick<BudgetPolicy, 'monthlyUncapped'>,
+  targetPeriod: TopUpTargetPeriod = 'daily',
+): number {
+  const hasMonthlyCap = !Boolean(policy.monthlyUncapped);
+  if (targetPeriod === 'monthly' || hasMonthlyCap) {
+    return Number(amountUsd.toFixed(4));
+  }
+  return Number((amountUsd * Math.max(1, durationDays)).toFixed(4));
+}
+
+/**
+ * Returns the UTC ISO timestamp for the end of the active billing month (start of the next cycle)
+ * in the organization's reset timezone and billing cycle start day, using `getPeriodKeys`.
+ */
+export function computeEndOfBillingMonthIso(
+  now: Date,
+  tz?: string | null,
+  billingCycleStartDay = 1,
+): string {
+  const safeTz = normalizeTimeZone(tz);
+  const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
+  const { monthKey } = getPeriodKeys(now, safeTz, startDay);
+  const { nextStartDate } = getBillingMonthBounds(monthKey, startDay);
+  const nextStartIso = getLocalMidnightIsoInTz(nextStartDate, safeTz);
+  const nextStartMs = Date.parse(nextStartIso);
+  if (Number.isFinite(nextStartMs) && nextStartMs > now.getTime()) {
+    return nextStartIso;
+  }
+  return new Date(now.getTime() + DAY_MS).toISOString();
+}
+
+function clampTopUpDurationDays(nowMs: number, expiresAtMs: number): number {
+  return Math.max(1, Math.min(31, Math.ceil((expiresAtMs - nowMs) / DAY_MS)));
+}
+
+function resolveExplicitExpiresAtIso(
+  raw: string | null | undefined,
+  now: Date,
+  tz: string,
+): { iso: string | null; error?: string } {
+  if (!raw) return { iso: null };
+  let iso: string;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const [y, m, d] = raw.split('-').map(Number);
+    const probe = new Date(Date.UTC(y, m - 1, d));
+    if (
+      probe.getUTCFullYear() !== y ||
+      probe.getUTCMonth() !== m - 1 ||
+      probe.getUTCDate() !== d
+    ) {
+      return { iso: null, error: 'expiresAt must be a valid YYYY-MM-DD date or ISO-8601 datetime' };
+    }
+    iso = getLocalMidnightIsoInTz(addDaysToDateKey(raw, 1), tz);
+  } else {
+    if (!StrictIsoDatetimeSchema.safeParse(raw).success) {
+      return {
+        iso: null,
+        error: 'expiresAt must be a valid YYYY-MM-DD date or ISO-8601 datetime with timezone offset',
+      };
+    }
+    iso = new Date(Date.parse(raw)).toISOString();
+  }
+  const expMs = Date.parse(iso);
+  if (!Number.isFinite(expMs) || expMs <= now.getTime()) {
+    return { iso: null, error: 'expiresAt must be in the future' };
+  }
+  if (expMs - now.getTime() > MAX_EXPLICIT_TOPUP_EXPIRY_DAYS * DAY_MS) {
+    return {
+      iso: null,
+      error: `expiresAt cannot be more than ${MAX_EXPLICIT_TOPUP_EXPIRY_DAYS} days in the future`,
+    };
+  }
+  return { iso };
+}
+
+function buildNewLimitLabel(
+  scopeType: ScopeType,
+  policy: BudgetPolicy | null | undefined,
+  targetPeriod: TopUpTargetPeriod | undefined,
+  now: Date,
+  monthlyCeilingChange?: { previousMonthlyUsdLimit: number; newMonthlyUsdLimit: number } | null,
+): string | null {
+  if (!policy) return null;
+  const parts: string[] = [];
+  if (
+    scopeType === 'user' &&
+    (targetPeriod ?? 'daily') === 'daily' &&
+    policy.dailyUsdLimit !== null &&
+    policy.dailyUsdLimit !== undefined &&
+    Number.isFinite(policy.dailyUsdLimit)
+  ) {
+    const activeDaily = computeDailyActiveTopup(policy, now.getTime()).sumUsd;
+    parts.push(`New daily limit: $${(policy.dailyUsdLimit + activeDaily).toFixed(2)}/day`);
+  }
+  if (!policy.monthlyUncapped) {
+    const effMonthly = computeEffectiveLimitUsd(policy, now);
+    if (monthlyCeilingChange) {
+      parts.push(
+        `New monthly ceiling: $${monthlyCeilingChange.newMonthlyUsdLimit.toFixed(2)} (raised from $${monthlyCeilingChange.previousMonthlyUsdLimit.toFixed(2)}; $${effMonthly.toFixed(2)} effective with active top-up)`,
+      );
+    } else {
+      parts.push(`New monthly limit: $${effMonthly.toFixed(2)}`);
+    }
+  }
+  return parts.length > 0 ? parts.join('; ') : null;
+}
+
+/**
+ * Resolves the email addresses of every active user who can decide a pending top-up request,
+ * reusing `evaluateTopUpCanDecide`. Prefers active users with `team_manager`, `bu_admin`, or
+ * `org_admin` roles, and only falls back to `team.managerEmail` on personal requests when no
+ * active `team_manager` exists for that team (skipping the starter placeholder address).
+ */
+export async function resolveTopUpApproverEmails(
+  services: Pick<AppServices, 'repo'>,
+  request: Pick<TopUpRequest, 'status' | 'requesterUserId' | 'scopeType' | 'scopeId' | 'requestedUsd'>,
+  opsSettings: TopUpThresholds,
+): Promise<string[]> {
+  const targetUser =
+    request.scopeType === 'user'
+      ? await services.repo.getUser(request.scopeId).catch(() => null)
+      : null;
+  const targetTeamId =
+    request.scopeType === 'team' ? request.scopeId : (targetUser?.teamId ?? null);
+  const [targetTeam, facets] = await Promise.all([
+    targetTeamId ? services.repo.getTeam(targetTeamId).catch(() => null) : Promise.resolve(null),
+    services.repo.getUserDirectoryFacetSummary(),
+  ]);
+
+  const includeTeamManagers =
+    request.scopeType === 'user' &&
+    findTopUpLimitError('team_manager', request.requestedUsd, opsSettings) === null;
+  const includeBuAdmins =
+    includeTeamManagers ||
+    ((request.scopeType === 'user' || request.scopeType === 'team') &&
+      findTopUpLimitError('bu_admin', request.requestedUsd, opsSettings) === null);
+  const neededRoles = new Set<UserRole>(['org_admin']);
+  if (includeBuAdmins) neededRoles.add('bu_admin');
+  if (includeTeamManagers) neededRoles.add('team_manager');
+
+  // `listUsers({ sortBy: 'role_asc' })` places org_admin, bu_admin, and team_manager ahead of
+  // viewer/auditor/developer rows, so bounding by the facet totals + 1 sentinel avoids fetching
+  // all active developers while falling back only if a concurrent promotion fills the sentinel.
+  const approverBound =
+    (facets.byRole.org_admin ?? 0) +
+    (includeBuAdmins ? (facets.byRole.bu_admin ?? 0) : 0) +
+    (includeTeamManagers ? (facets.byRole.team_manager ?? 0) : 0);
+
+  let activeUsers: User[] = [];
+  if (approverBound > 0) {
+    const probeLimit = approverBound + 1;
+    activeUsers = await services.repo.listUsers({
+      status: 'active',
+      sortBy: 'role_asc',
+      limit: probeLimit,
+    });
+    const last = activeUsers[activeUsers.length - 1];
+    if (activeUsers.length === probeLimit && last && neededRoles.has(last.role)) {
+      activeUsers = await services.repo.listUsers({
+        status: 'active',
+        sortBy: 'role_asc',
+      });
+    }
+  }
+
+  const userById = new Map<string, Pick<User, 'userId' | 'buId' | 'teamId'>>();
+  if (targetUser) userById.set(targetUser.userId, targetUser);
+  const teamBuById = new Map<string, string>();
+  if (targetTeam) teamBuById.set(targetTeam.teamId, targetTeam.buId);
+
+  const candidates = activeUsers
+    .filter((u) => neededRoles.has(u.role))
+    .sort((a, b) => {
+      const diff = APPROVER_ROLE_ORDER[a.role] - APPROVER_ROLE_ORDER[b.role];
+      return diff !== 0 ? diff : a.email.localeCompare(b.email);
+    });
+
+  const resolved: string[] = [];
+  const pendingReq = { ...request, status: 'pending' as const };
+  for (const candidate of candidates) {
+    const evalRes = evaluateTopUpCanDecide(pendingReq, {
+      authUser: candidate,
+      opsSettings,
+      userById,
+      teamBuById,
+    });
+    if (evalRes.allowed && !evalRes.selfAdminOverride) {
+      resolved.push(candidate.email);
+    }
+  }
+
+  if (includeTeamManagers) {
+    const hasActiveTeamManager = targetTeam
+      ? candidates.some((u) => u.role === 'team_manager' && u.teamId === targetTeam.teamId)
+      : false;
+    const fallbackEmail = targetTeam?.managerEmail?.trim() || '';
+    if (
+      targetTeam &&
+      !hasActiveTeamManager &&
+      fallbackEmail.includes('@') &&
+      fallbackEmail.toLowerCase() !== STARTER_PLACEHOLDER_MANAGER_EMAIL
+    ) {
+      const knownUser = await services.repo.getUserByEmail(fallbackEmail).catch(() => null);
+      const blockedByUserState =
+        knownUser !== null &&
+        (knownUser.status !== 'active' ||
+          knownUser.userId === request.requesterUserId ||
+          knownUser.userId === request.scopeId);
+      if (!blockedByUserState) {
+        resolved.unshift(fallbackEmail);
+      }
+    }
+  }
+
+  return mergeUniqueEmailRecipients(resolved);
+}
+
+async function resolveTopUpScopeOrgContext(
+  services: Pick<AppServices, 'repo'>,
+  scopeType: ScopeType,
+  scopeId: string,
+): Promise<{ teamName: string | null; buName: string | null }> {
+  if (scopeType === 'user') {
+    const user = await services.repo.getUser(scopeId).catch(() => null);
+    if (!user) return { teamName: null, buName: null };
+    const [team, bu] = await Promise.all([
+      services.repo.getTeam(user.teamId).catch(() => null),
+      services.repo.getBusinessUnit(user.buId).catch(() => null),
+    ]);
+    return { teamName: team?.name ?? null, buName: bu?.name ?? null };
+  }
+  if (scopeType === 'team') {
+    const team = await services.repo.getTeam(scopeId).catch(() => null);
+    if (!team) return { teamName: null, buName: null };
+    const bu = await services.repo.getBusinessUnit(team.buId).catch(() => null);
+    return { teamName: team.name, buName: bu?.name ?? null };
+  }
+  if (scopeType === 'bu') {
+    const bu = await services.repo.getBusinessUnit(scopeId).catch(() => null);
+    return { teamName: null, buName: bu?.name ?? null };
+  }
+  return { teamName: null, buName: null };
+}
 
 export interface TopUpWebhookNotificationParams {
   services: AppServices;
@@ -41,6 +345,28 @@ export interface TopUpWebhookNotificationParams {
   durationDays: number;
   actorLabel: string;
   requesterLabel?: string;
+  requesterEmail?: string | null;
+  scopeType?: ScopeType;
+  scopeId?: string;
+  teamName?: string | null;
+  buName?: string | null;
+  targetPeriod?: TopUpTargetPeriod;
+  hasMonthlyCap?: boolean;
+  newLimitLabel?: string | null;
+  extraEmailRecipients?: readonly string[];
+  request?: Pick<
+    TopUpRequest,
+    | 'status'
+    | 'requesterUserId'
+    | 'requesterEmail'
+    | 'scopeType'
+    | 'scopeId'
+    | 'requestedUsd'
+    | 'targetPeriod'
+  > & {
+    expiresAt?: string | null;
+    createdAt?: string;
+  };
   note?: string | null;
   expiresAt?: string | null;
   requestId?: string | null;
@@ -52,6 +378,83 @@ export async function dispatchTopUpWebhookNotification(
   const { services, log, event, scopeLabel, amountUsd, durationDays, actorLabel } = params;
   try {
     const opsSettings = await services.repo.getOpsSettings();
+    const needsLookup =
+      !params.request &&
+      Boolean(params.requestId) &&
+      (params.extraEmailRecipients === undefined ||
+        params.teamName === undefined ||
+        params.targetPeriod === undefined ||
+        params.requesterEmail === undefined);
+    const resolvedRequest =
+      params.request ??
+      (needsLookup && params.requestId
+        ? await services.repo.getTopUpRequest(params.requestId).catch(() => null)
+        : null);
+    const resolvedScopeType = params.scopeType ?? resolvedRequest?.scopeType;
+    const resolvedScopeId = params.scopeId ?? resolvedRequest?.scopeId;
+    const resolvedTargetPeriod =
+      params.targetPeriod ??
+      resolvedRequest?.targetPeriod ??
+      (resolvedScopeType === 'user' ? 'daily' : 'monthly');
+    const resolvedRequesterEmail = params.requesterEmail ?? resolvedRequest?.requesterEmail ?? null;
+    const resolvedExpiresAt = params.expiresAt ?? resolvedRequest?.expiresAt ?? null;
+
+    let teamName = params.teamName ?? null;
+    let buName = params.buName ?? null;
+    if (params.teamName === undefined && resolvedScopeType && resolvedScopeId) {
+      const orgCtx = await resolveTopUpScopeOrgContext(services, resolvedScopeType, resolvedScopeId);
+      teamName = orgCtx.teamName;
+      buName = params.buName ?? orgCtx.buName;
+    }
+
+    let resolvedHasMonthlyCap = params.hasMonthlyCap;
+    let newLimitLabel = params.newLimitLabel ?? null;
+    if (
+      (resolvedHasMonthlyCap === undefined ||
+        (params.newLimitLabel === undefined &&
+          (event === 'approved' || event === 'auto_approved'))) &&
+      resolvedScopeType &&
+      resolvedScopeId
+    ) {
+      const policy = await services.repo
+        .getBudgetPolicy(resolvedScopeType, resolvedScopeId)
+        .catch(() => null);
+      if (policy) {
+        if (resolvedHasMonthlyCap === undefined) {
+          resolvedHasMonthlyCap = !Boolean(policy.monthlyUncapped);
+        }
+        if (params.newLimitLabel === undefined && (event === 'approved' || event === 'auto_approved')) {
+          newLimitLabel = buildNewLimitLabel(
+            resolvedScopeType,
+            policy,
+            resolvedTargetPeriod,
+            new Date(),
+          );
+        }
+      }
+    }
+
+    let extraEmails: readonly string[] = params.extraEmailRecipients ?? [];
+    if (params.extraEmailRecipients === undefined && resolvedRequest) {
+      if (event === 'created') {
+        extraEmails = await resolveTopUpApproverEmails(services, resolvedRequest, opsSettings);
+      } else if (
+        event === 'approved' ||
+        event === 'auto_approved' ||
+        event === 'rejected' ||
+        event === 'revoked'
+      ) {
+        extraEmails = resolvedRequesterEmail ? [resolvedRequesterEmail] : [];
+      }
+    }
+    const emailRecipients = mergeUniqueEmailRecipients(
+      opsSettings.alertEmailRecipients,
+      extraEmails,
+      event === 'approved' || event === 'auto_approved' || event === 'rejected' || event === 'revoked'
+        ? [resolvedRequesterEmail]
+        : [],
+    );
+
     const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
       .trim()
       .replace(/\/+$/, '');
@@ -60,7 +463,42 @@ export async function dispatchTopUpWebhookNotification(
       : '/inbox?kind=request';
     const approvalLink = baseHost ? `${baseHost}${inboxPath}` : inboxPath;
     const usdStr = `$${amountUsd.toFixed(2)}`;
+    const isPerDay = resolvedScopeType === 'user' && resolvedTargetPeriod === 'daily';
+    const parsedExpiresMs = resolvedExpiresAt ? Date.parse(resolvedExpiresAt) : Number.NaN;
+    const expiresDateUtc = Number.isFinite(parsedExpiresMs)
+      ? new Date(parsedExpiresMs).toISOString().slice(0, 10)
+      : null;
+    const refCreatedMs =
+      event === 'created' &&
+      resolvedRequest?.createdAt &&
+      Number.isFinite(Date.parse(resolvedRequest.createdAt))
+        ? Date.parse(resolvedRequest.createdAt)
+        : Date.now();
+    const displayDurationDays =
+      event === 'created' && Number.isFinite(parsedExpiresMs)
+        ? Math.max(1, Math.ceil((parsedExpiresMs - refCreatedMs) / DAY_MS))
+        : Math.max(1, durationDays);
+    const dayWord = displayDurationDays === 1 ? 'day' : 'days';
+    const totalUsd =
+      isPerDay && resolvedHasMonthlyCap === false
+        ? Number((amountUsd * displayDurationDays).toFixed(4))
+        : Number(amountUsd.toFixed(4));
+    const amountSummary = isPerDay
+      ? resolvedHasMonthlyCap === false
+        ? `+${usdStr} per day (${displayDurationDays} ${dayWord}, $${totalUsd.toFixed(2)} total)`
+        : `+${usdStr} per day (${displayDurationDays} ${dayWord}, ${usdStr} added to monthly ceiling)`
+      : `+${usdStr} (${displayDurationDays}d)`;
+    const titleAmount = isPerDay ? `+${usdStr}/day` : `+${usdStr}`;
     const noteText = params.note?.trim() || '';
+    const teamUnitParts = [
+      teamName ? `Team: ${teamName}` : null,
+      buName ? `Unit: ${buName}` : null,
+    ].filter((part): part is string => Boolean(part));
+    const teamUnitInline = teamUnitParts.length > 0 ? ` (${teamUnitParts.join(', ')})` : '';
+    const teamUnitMarkdown =
+      (teamName ? `\n\n**Team:** ${teamName}` : '') + (buName ? `\n\n**Unit:** ${buName}` : '');
+    const limitInline = newLimitLabel ? `. ${newLimitLabel}` : '';
+    const limitMarkdown = newLimitLabel ? `\n\n**Updated limit:** ${newLimitLabel}` : '';
 
     let slackText: string;
     let teamsTitle: string;
@@ -71,124 +509,205 @@ export async function dispatchTopUpWebhookNotification(
 
     if (event === 'created') {
       slackText =
-        `Top-Up Approval Requested: ${actorLabel} requested +${usdStr} (${durationDays}d) for ${scopeLabel}.` +
+        `Top-Up Approval Requested: ${actorLabel} requested ${amountSummary} for ${scopeLabel}${teamUnitInline}` +
+        (expiresDateUtc ? ` (expires ${expiresDateUtc})` : '') +
+        `.` +
         (noteText ? ` Justification: "${noteText}".` : '') +
         ` Review: ${approvalLink}`;
-      teamsTitle = `Budget Top-Up Approval Needed (+${usdStr})`;
-      teamsSummary = `Top-Up Request (+${usdStr}) — ${scopeLabel}`;
+      teamsTitle = `Budget Top-Up Approval Needed (${titleAmount})`;
+      teamsSummary = `Top-Up Request (${titleAmount}) - ${scopeLabel}${teamName ? ` (${teamName})` : ''}`;
       teamsColor = '2E6FFF';
       teamsBody =
-        `**Requester:** ${actorLabel}\n\n**Scope:** ${scopeLabel}\n\n**Duration:** ${durationDays} days` +
+        `**Requester:** ${actorLabel}\n\n**Scope:** ${scopeLabel}` +
+        teamUnitMarkdown +
+        `\n\n**Amount:** ${amountSummary}` +
+        (expiresDateUtc ? `\n\n**Expires:** ${expiresDateUtc}` : '') +
         (noteText ? `\n\n**Justification:** ${noteText}` : '') +
         `\n\n[Review & Decide](${approvalLink})`;
     } else if (event === 'approved') {
       const askedFor =
         typeof params.requestedUsd === 'number' ? `$${params.requestedUsd.toFixed(2)}` : null;
       slackText =
-        `Top-Up Approved: ${actorLabel} approved +${usdStr}${askedFor ? ` instead of the ${askedFor} asked for` : ''} (${durationDays}d) for ${scopeLabel}` +
+        `Top-Up Approved: ${actorLabel} approved ${amountSummary}${askedFor ? ` instead of the ${askedFor} asked for` : ''} for ${scopeLabel}${teamUnitInline}` +
         (params.requesterLabel ? ` (requested by ${params.requesterLabel})` : '') +
-        (params.expiresAt ? `; expires ${params.expiresAt}` : '') +
+        (resolvedExpiresAt ? `; expires ${resolvedExpiresAt}` : '') +
+        limitInline +
         (noteText ? `. Note: "${noteText}"` : '') +
         `.`;
-      teamsTitle = `Budget Top-Up Approved (+${usdStr})`;
-      teamsSummary = `Top-Up Approved (+${usdStr}) — ${scopeLabel}`;
+      teamsTitle = `Budget Top-Up Approved (${titleAmount})`;
+      teamsSummary = `Top-Up Approved (${titleAmount}) - ${scopeLabel}${teamName ? ` (${teamName})` : ''}`;
       teamsColor = '1E8E3E';
       teamsBody =
         `**Approver:** ${actorLabel}` +
         (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
-        `\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
-        (askedFor ? `\n\n**Asked for:** +${askedFor}` : '') +
-        (params.expiresAt ? `\n\n**Expires At:** ${params.expiresAt}` : '') +
+        `\n\n**Scope:** ${scopeLabel}` +
+        teamUnitMarkdown +
+        `\n\n**Amount:** ${amountSummary}` +
+        (askedFor ? `\n\n**Asked for:** +${askedFor}${isPerDay ? '/day' : ''}` : '') +
+        limitMarkdown +
+        (resolvedExpiresAt ? `\n\n**Expires At:** ${resolvedExpiresAt}` : '') +
         (noteText ? `\n\n**Decision Note:** ${noteText}` : '');
     } else if (event === 'auto_approved') {
       slackText =
-        `Top-Up Auto-Approved: policy:auto_approve granted +${usdStr} (${durationDays}d) for ${scopeLabel}` +
+        `Top-Up Auto-Approved: policy:auto_approve granted ${amountSummary} for ${scopeLabel}${teamUnitInline}` +
         (params.requesterLabel ? ` (requested by ${params.requesterLabel})` : '') +
-        (params.expiresAt ? `; expires ${params.expiresAt}` : '') +
+        (resolvedExpiresAt ? `; expires ${resolvedExpiresAt}` : '') +
+        limitInline +
         (noteText ? `. Justification: "${noteText}"` : '') +
         `.`;
-      teamsTitle = `Budget Top-Up Auto-Approved (+${usdStr})`;
-      teamsSummary = `Top-Up Auto-Approved (+${usdStr}) — ${scopeLabel}`;
+      teamsTitle = `Budget Top-Up Auto-Approved (${titleAmount})`;
+      teamsSummary = `Top-Up Auto-Approved (${titleAmount}) - ${scopeLabel}${teamName ? ` (${teamName})` : ''}`;
       teamsColor = '1E8E3E';
       teamsBody =
         `**Decision:** policy:auto_approve` +
         (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
-        `\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
-        (params.expiresAt ? `\n\n**Expires At:** ${params.expiresAt}` : '') +
+        `\n\n**Scope:** ${scopeLabel}` +
+        teamUnitMarkdown +
+        `\n\n**Amount:** ${amountSummary}` +
+        limitMarkdown +
+        (resolvedExpiresAt ? `\n\n**Expires At:** ${resolvedExpiresAt}` : '') +
         (noteText ? `\n\n**Justification:** ${noteText}` : '');
     } else if (event === 'rejected') {
       severity = 'warning';
       slackText =
-        `Top-Up Rejected: ${actorLabel} rejected +${usdStr} (${durationDays}d) request for ${scopeLabel}` +
+        `Top-Up Rejected: ${actorLabel} rejected ${amountSummary} request for ${scopeLabel}${teamUnitInline}` +
         (params.requesterLabel ? ` (requested by ${params.requesterLabel})` : '') +
         (noteText ? `. Reason: "${noteText}"` : '') +
         `.`;
-      teamsTitle = `Budget Top-Up Rejected (+${usdStr})`;
-      teamsSummary = `Top-Up Rejected (+${usdStr}) — ${scopeLabel}`;
+      teamsTitle = `Budget Top-Up Rejected (${titleAmount})`;
+      teamsSummary = `Top-Up Rejected (${titleAmount}) - ${scopeLabel}${teamName ? ` (${teamName})` : ''}`;
       teamsColor = 'D93025';
       teamsBody =
         `**Reviewer:** ${actorLabel}` +
         (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
-        `\n\n**Scope:** ${scopeLabel}\n\n**Requested Amount:** +${usdStr} (${durationDays} days)` +
+        `\n\n**Scope:** ${scopeLabel}` +
+        teamUnitMarkdown +
+        `\n\n**Requested Amount:** ${amountSummary}` +
         (noteText ? `\n\n**Decision Note:** ${noteText}` : '');
     } else if (event === 'revoked') {
       severity = 'warning';
       slackText =
-        `Top-Up Canceled/Revoked: ${actorLabel} canceled or revoked +${usdStr} (${durationDays}d) top-up for ${scopeLabel}` +
+        `Top-Up Canceled/Revoked: ${actorLabel} canceled or revoked ${amountSummary} top-up for ${scopeLabel}${teamUnitInline}` +
         (params.requesterLabel ? ` (requester: ${params.requesterLabel})` : '') +
         (noteText ? `. Reason: "${noteText}"` : '') +
         `.`;
-      teamsTitle = `Budget Top-Up Revoked (+${usdStr})`;
-      teamsSummary = `Top-Up Revoked (+${usdStr}) — ${scopeLabel}`;
+      teamsTitle = `Budget Top-Up Revoked (${titleAmount})`;
+      teamsSummary = `Top-Up Revoked (${titleAmount}) - ${scopeLabel}${teamName ? ` (${teamName})` : ''}`;
       teamsColor = 'D93025';
       teamsBody =
         `**Actor:** ${actorLabel}` +
         (params.requesterLabel ? `\n\n**Requester:** ${params.requesterLabel}` : '') +
-        `\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
+        `\n\n**Scope:** ${scopeLabel}` +
+        teamUnitMarkdown +
+        `\n\n**Amount:** ${amountSummary}` +
         (noteText ? `\n\n**Reason:** ${noteText}` : '');
     } else {
       severity = 'warning';
       slackText =
-        `Emergency Top-Up Applied: ${actorLabel} applied +${usdStr} (${durationDays}d) emergency boost to ${scopeLabel}` +
-        (params.expiresAt ? ` (expires ${params.expiresAt})` : '') +
+        `Emergency Top-Up Applied: ${actorLabel} applied ${amountSummary} emergency boost to ${scopeLabel}${teamUnitInline}` +
+        (resolvedExpiresAt ? ` (expires ${resolvedExpiresAt})` : '') +
         (noteText ? `. Reason: "${noteText}"` : '') +
         `.`;
-      teamsTitle = `Emergency Budget Top-Up Applied (+${usdStr})`;
-      teamsSummary = `Emergency Top-Up (+${usdStr}) — ${scopeLabel}`;
+      teamsTitle = `Emergency Budget Top-Up Applied (${titleAmount})`;
+      teamsSummary = `Emergency Top-Up (${titleAmount}) - ${scopeLabel}${teamName ? ` (${teamName})` : ''}`;
       teamsColor = 'F29900';
       teamsBody =
-        `**Operator:** ${actorLabel}\n\n**Scope:** ${scopeLabel}\n\n**Amount:** +${usdStr} (${durationDays} days)` +
-        (params.expiresAt ? `\n\n**Expires At:** ${params.expiresAt}` : '') +
+        `**Operator:** ${actorLabel}\n\n**Scope:** ${scopeLabel}` +
+        teamUnitMarkdown +
+        `\n\n**Amount:** ${amountSummary}` +
+        (resolvedExpiresAt ? `\n\n**Expires At:** ${resolvedExpiresAt}` : '') +
         (noteText ? `\n\n**Reason:** ${noteText}` : '');
     }
 
-    await dispatchAlert(
-      services,
-      {
-        category: 'topup',
-        severity,
-        title: teamsTitle,
-        summary: teamsSummary,
-        text: slackText,
-        markdownBody: teamsBody,
-        themeColor: teamsColor,
-        dedupKey: params.requestId ? `topup:${event}:${params.requestId}` : undefined,
-        metadata: {
-          event,
-          scopeLabel,
-          amountUsd,
-          ...(typeof params.requestedUsd === 'number'
-            ? { requestedUsd: params.requestedUsd }
-            : {}),
-          durationDays,
-          actorLabel,
-          requesterLabel: params.requesterLabel ?? null,
-          expiresAt: params.expiresAt ?? null,
-          requestId: params.requestId ?? null,
-        },
+    const baseDedupKey = params.requestId ? `topup:${event}:${params.requestId}` : undefined;
+    const basePayload = {
+      category: 'topup' as const,
+      severity,
+      title: teamsTitle,
+      summary: teamsSummary,
+      text: slackText,
+      markdownBody: teamsBody,
+      themeColor: teamsColor,
+      dedupKey: baseDedupKey,
+      metadata: {
+        event,
+        scopeLabel,
+        teamName,
+        buName,
+        amountUsd,
+        isPerDay,
+        totalUsd,
+        ...(typeof params.requestedUsd === 'number'
+          ? { requestedUsd: params.requestedUsd }
+          : {}),
+        durationDays: displayDurationDays,
+        actorLabel,
+        requesterLabel: params.requesterLabel ?? null,
+        newLimitLabel,
+        expiresAt: resolvedExpiresAt,
+        requestId: params.requestId ?? null,
       },
-      { log, opsSettings },
-    );
+    };
+
+    const isDecisionEvent =
+      event === 'approved' ||
+      event === 'auto_approved' ||
+      event === 'rejected' ||
+      event === 'revoked';
+    const trimmedRequesterEmail = resolvedRequesterEmail?.trim() || null;
+    const requesterEmailKey = trimmedRequesterEmail?.toLowerCase() ?? null;
+    let emailGroups: string[][];
+    if (event === 'created') {
+      emailGroups = emailRecipients.map((addr) => [addr]);
+    } else if (isDecisionEvent && trimmedRequesterEmail) {
+      const centralAndExtra = emailRecipients.filter(
+        (addr) => addr.toLowerCase() !== requesterEmailKey,
+      );
+      emailGroups = [
+        ...(centralAndExtra.length > 0 ? [centralAndExtra] : []),
+        [trimmedRequesterEmail],
+      ];
+    } else {
+      emailGroups = emailRecipients.length > 0 ? [emailRecipients] : [];
+    }
+
+    if (emailGroups.length <= 1 || getEmailTransport() === 'none') {
+      await dispatchAlert(
+        services,
+        { ...basePayload, emailRecipients },
+        { log, opsSettings },
+      );
+    } else {
+      const [firstGroup, ...restGroups] = emailGroups;
+      await Promise.all([
+        dispatchAlert(
+          services,
+          { ...basePayload, emailRecipients: firstGroup },
+          { log, opsSettings },
+        ),
+        ...restGroups.map((group) =>
+          dispatchAlert(
+            services,
+            {
+              ...basePayload,
+              dedupKey: baseDedupKey
+                ? `${baseDedupKey}:email:${crypto
+                    .createHash('sha256')
+                    .update(group.map((addr) => addr.toLowerCase()).join(','))
+                    .digest('hex')
+                    .slice(0, 12)}`
+                : undefined,
+              emailRecipients: group,
+            },
+            {
+              log,
+              opsSettings,
+              skipChannels: ['slack', 'teams', 'pagerduty'],
+            },
+          ),
+        ),
+      ]);
+    }
   } catch (err) {
     log.warn(
       {
@@ -339,9 +858,10 @@ export function evaluateTopUpCanDecide(
       return { allowed: false, reason: 'own_envelope', maxApproveUsd };
     }
     const inBuScope =
-      request.scopeType === 'team'
+      Boolean(authUser.buId) &&
+      (request.scopeType === 'team'
         ? teamBuById?.get(request.scopeId) === authUser.buId
-        : userById?.get(request.scopeId)?.buId === authUser.buId;
+        : userById?.get(request.scopeId)?.buId === authUser.buId);
     return inBuScope
       ? { allowed: true, reason: null, maxApproveUsd }
       : { allowed: false, reason: 'out_of_scope', maxApproveUsd };
@@ -363,7 +883,8 @@ export function evaluateTopUpCanDecide(
   if (request.scopeType === 'user' && request.scopeId === authUser.userId) {
     return { allowed: false, reason: 'own_envelope', maxApproveUsd };
   }
-  const inTeamScope = userById?.get(request.scopeId)?.teamId === authUser.teamId;
+  const inTeamScope =
+    Boolean(authUser.teamId) && userById?.get(request.scopeId)?.teamId === authUser.teamId;
   return inTeamScope
     ? { allowed: true, reason: null, maxApproveUsd }
     : { allowed: false, reason: 'out_of_scope', maxApproveUsd };
@@ -381,6 +902,9 @@ export function canDecideTopUp(
 
 /** Undoes an approval when there is no budget left to add the amount to. */
 class MissingBudgetError extends Error {}
+
+/** Undoes an approval when an inline monthly ceiling raise is invalid against the locked policy. */
+class InvalidCeilingUpdateError extends Error {}
 
 const autoApproveTargetLocks = new Map<string, Promise<unknown>>();
 
@@ -815,8 +1339,29 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
   // Submit a new Top-Up request
   app.post('/api/v1/topups', async (req, reply) => {
-    const input = parseOrReply(CreateTopUpInputSchema, req.body, reply);
+    const rawBody =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+    const hasExplicitDurationDays =
+      rawBody !== null && rawBody.durationDays !== undefined && rawBody.durationDays !== null;
+    const normalizedBody =
+      rawBody && rawBody.durationDays === null ? { ...rawBody, durationDays: undefined } : req.body;
+    const input = parseOrReply(CreateTopUpInputSchema, normalizedBody, reply);
     if (!input) return;
+    const extraInput = parseOrReply(TopUpExpiresAtExtensionSchema, req.body ?? {}, reply);
+    if (!extraInput) return;
+    const hasExplicitExpiresAt = Boolean(extraInput.expiresAt);
+    if (hasExplicitDurationDays && hasExplicitExpiresAt) {
+      return reply.code(400).send({
+        error: 'Provide either a number of days or an expiry date, not both.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    if (input.scopeType === 'user' && hasExplicitExpiresAt) {
+      return reply.code(400).send({
+        error: 'Personal requests use a number of days (1 to 31) instead of an expiry date.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
 
     const authUser = getAuthenticatedUser(req);
     if (authUser) {
@@ -931,24 +1476,49 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     }
 
     const targetPeriod = input.targetPeriod ?? (input.scopeType === 'user' ? 'daily' : 'monthly');
+    const opsSettings = await services.repo.getOpsSettings();
+    const resetTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const now = new Date();
+    const explicitExp = resolveExplicitExpiresAtIso(extraInput.expiresAt, now, resetTz);
+    if (explicitExp.error) {
+      return reply.code(400).send({ error: explicitExp.error, code: 'VALIDATION_ERROR' });
+    }
 
-    // Policy-driven Auto-Approve: when topupAutoApproveMaxUsd > 0, user-scope request <= cap,
+    let pendingExpiresAt: string | null = null;
+    let effectiveDurationDays = input.durationDays;
+    let notificationDurationDays = input.durationDays;
+    if (explicitExp.iso) {
+      pendingExpiresAt = explicitExp.iso;
+      const expMs = Date.parse(explicitExp.iso);
+      effectiveDurationDays = clampTopUpDurationDays(now.getTime(), expMs);
+      notificationDurationDays = Math.max(1, Math.ceil((expMs - now.getTime()) / DAY_MS));
+    } else if (!hasExplicitDurationDays && input.scopeType !== 'user') {
+      pendingExpiresAt = computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
+      const expMs = Date.parse(pendingExpiresAt);
+      effectiveDurationDays = clampTopUpDurationDays(now.getTime(), expMs);
+      notificationDurationDays = Math.max(1, Math.ceil((expMs - now.getTime()) / DAY_MS));
+    }
+
+    const hasMonthlyCap = !Boolean(policy.monthlyUncapped);
+    const totalRequestedUsd = computeAutoApproveTotalUsd(
+      input.requestedUsd,
+      effectiveDurationDays,
+      policy,
+      targetPeriod,
+    );
+
+    // Policy-driven Auto-Approve: when topupAutoApproveMaxUsd > 0, user-scope whole exposure <= cap,
     // and the target `(scopeType, scopeId)` has not already auto-approved in the current billing month.
     // Serialized per target inside `withTransaction` so concurrent requests cannot double-approve.
-    const opsSettings = await services.repo.getOpsSettings();
     const autoApproveMaxUsd = opsSettings.topupAutoApproveMaxUsd ?? 0;
     if (
       autoApproveMaxUsd > 0 &&
       input.scopeType === 'user' &&
-      input.requestedUsd <= autoApproveMaxUsd
+      totalRequestedUsd <= autoApproveMaxUsd
     ) {
-      const now = new Date();
       const nowIso = now.toISOString();
-      const monthStartIso = getMonthStartIsoInTz(
-        now,
-        normalizeTimeZone(opsSettings.defaultResetTimezone),
-        normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay),
-      );
+      const monthStartIso = getMonthStartIsoInTz(now, resetTz, billingCycleStartDay);
       const targetLockKey = `${input.scopeType}:${input.scopeId}`;
       const autoResult = await withAutoApproveTargetLock(targetLockKey, async () =>
         services.repo.withTransaction(async () => {
@@ -962,19 +1532,26 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
             return null;
           }
 
-          const expiresAt = computeAutoApproveExpiresAt(
+          const cappedByCycleIso = computeAutoApproveExpiresAt(
             now,
-            input.durationDays,
-            opsSettings.defaultResetTimezone,
-            opsSettings.billingCycleStartDay,
+            effectiveDurationDays,
+            resetTz,
+            billingCycleStartDay,
           );
-          const autoDecisionNote = `Auto-approved by policy:auto_approve (<= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
+          const expiresAt =
+            explicitExp.iso && Date.parse(explicitExp.iso) < Date.parse(cappedByCycleIso)
+              ? explicitExp.iso
+              : cappedByCycleIso;
+          const autoDecisionNote =
+            targetPeriod === 'daily' && !hasMonthlyCap
+              ? `Auto-approved by policy:auto_approve ($${input.requestedUsd.toFixed(2)}/day x ${effectiveDurationDays} ${effectiveDurationDays === 1 ? 'day' : 'days'} = $${totalRequestedUsd.toFixed(2)} total <= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`
+              : `Auto-approved by policy:auto_approve ($${totalRequestedUsd.toFixed(2)} total <= $${autoApproveMaxUsd.toFixed(2)} USD monthly self-serve limit)`;
           const autoCreated = await services.repo.createTopUpRequest({
             requesterUserId,
             scopeType: input.scopeType,
             scopeId: input.scopeId,
             requestedUsd: input.requestedUsd,
-            durationDays: input.durationDays,
+            durationDays: effectiveDurationDays,
             targetPeriod,
             justification: input.justification,
             status: 'approved',
@@ -1006,10 +1583,11 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           action: 'topup.auto_approved',
           targetType: created.scopeType,
           targetId: created.scopeId,
-          summary: `Auto-approved $${created.requestedUsd} user top-up (${created.requestId}) under $${autoApproveMaxUsd.toFixed(2)} policy ceiling`,
+          summary: `Auto-approved $${created.requestedUsd} user top-up ($${totalRequestedUsd.toFixed(2)} total, ${created.requestId}) under $${autoApproveMaxUsd.toFixed(2)} policy ceiling`,
           after: {
             requestId: created.requestId,
             requestedUsd: created.requestedUsd,
+            totalRequestedUsd,
             durationDays: created.durationDays,
             decidedBy: 'policy:auto_approve',
             expiresAt: created.expiresAt,
@@ -1017,15 +1595,28 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           },
         });
 
+        const newLimitLabel = buildNewLimitLabel(
+          created.scopeType,
+          updatedPolicy,
+          created.targetPeriod,
+          now,
+        );
         void dispatchTopUpWebhookNotification({
           services,
           log: req.log,
           event: 'auto_approved',
           scopeLabel: `${created.scopeType}:${created.scopeName || created.scopeId}`,
+          scopeType: created.scopeType,
+          scopeId: created.scopeId,
+          targetPeriod: created.targetPeriod,
+          hasMonthlyCap,
+          newLimitLabel,
           amountUsd: created.requestedUsd,
           durationDays: created.durationDays,
           actorLabel: 'policy:auto_approve',
           requesterLabel: `${requester.displayName} (${requester.email})`,
+          requesterEmail: requester.email,
+          request: created,
           note: created.justification,
           expiresAt: created.expiresAt,
           requestId: created.requestId,
@@ -1045,9 +1636,10 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       scopeType: input.scopeType,
       scopeId: input.scopeId,
       requestedUsd: input.requestedUsd,
-      durationDays: input.durationDays,
+      durationDays: effectiveDurationDays,
       targetPeriod,
       justification: input.justification,
+      expiresAt: pendingExpiresAt,
       status: 'pending',
     });
 
@@ -1057,10 +1649,17 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       log: req.log,
       event: 'created',
       scopeLabel: `${created.scopeType}:${created.scopeName || created.scopeId}`,
+      scopeType: created.scopeType,
+      scopeId: created.scopeId,
+      targetPeriod: created.targetPeriod,
+      hasMonthlyCap,
       amountUsd: created.requestedUsd,
-      durationDays: created.durationDays,
+      durationDays: notificationDurationDays,
       actorLabel: `${requester.displayName} (${requester.email})`,
+      requesterEmail: requester.email,
+      request: created,
       note: created.justification,
+      expiresAt: created.expiresAt,
       requestId: created.requestId,
     });
 
@@ -1071,14 +1670,43 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
   app.post<{ Params: { id: string } }>('/api/v1/topups/:id/decide', async (req, reply) => {
     const input = parseOrReply(DecideTopUpInputSchema, req.body, reply);
     if (!input) return;
+    const extraInput = parseOrReply(TopUpExpiresAtExtensionSchema, req.body ?? {}, reply);
+    if (!extraInput) return;
+    if (input.decision === 'rejected' && extraInput.expiresAt) {
+      return reply.code(400).send({
+        error: 'An expiry date can only be set when approving',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const hasNewMonthlyCeiling =
+      input.newMonthlyCeilingUsd !== undefined && input.newMonthlyCeilingUsd !== null;
+    const hasAnyMonthlyCeilingIncrease =
+      input.monthlyCeilingIncreaseUsd !== undefined && input.monthlyCeilingIncreaseUsd !== null;
+    if (hasNewMonthlyCeiling && hasAnyMonthlyCeilingIncrease) {
+      return reply.code(400).send({
+        error: 'Provide either newMonthlyCeilingUsd or monthlyCeilingIncreaseUsd, not both.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const hasMonthlyCeilingIncrease =
+      typeof input.monthlyCeilingIncreaseUsd === 'number' && input.monthlyCeilingIncreaseUsd > 0;
+    const wantsCeilingRaise =
+      input.decision === 'approved' && (hasNewMonthlyCeiling || hasMonthlyCeilingIncrease);
 
     const authUser = getAuthenticatedUser(req);
     const opsSettings = await services.repo.getOpsSettings();
     let selfAdminOverride = false;
+    let preloadedTargetReq: TopUpRequest | null = null;
+    let preloadedTargetUser: User | null = null;
     if (authUser) {
       const targetReq = await services.repo.getTopUpRequest(req.params.id);
       if (!targetReq) {
         return reply.code(404).send({ error: 'Top-up request not found', code: 'NOT_FOUND' });
+      }
+      preloadedTargetReq = targetReq;
+      if (targetReq.scopeType === 'user') {
+        preloadedTargetUser = await services.repo.getUser(targetReq.scopeId);
       }
       if (authUser.role === 'team_manager') {
         if (targetReq.scopeType === 'bu') {
@@ -1165,11 +1793,66 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         if (limitError) {
           return reply.code(403).send(limitError);
         }
+
+        if (wantsCeilingRaise && targetReq.scopeType === 'user') {
+          if (targetReq.status === 'pending') {
+            const evalRes = evaluateTopUpCanDecide(targetReq, {
+              authUser,
+              opsSettings,
+              userById: preloadedTargetUser
+                ? new Map([[preloadedTargetUser.userId, preloadedTargetUser]])
+                : null,
+            });
+            if (!evalRes.allowed) {
+              return reply.code(403).send({
+                error: 'You are not authorized to approve this request and raise its monthly ceiling.',
+                code: 'FORBIDDEN_ROLE',
+              });
+            }
+          }
+          if (
+            preloadedTargetUser &&
+            authUser.role === 'team_manager' &&
+            (preloadedTargetUser.role === 'org_admin' || preloadedTargetUser.role === 'bu_admin')
+          ) {
+            return reply.code(403).send({
+              error:
+                'Team managers cannot edit personal budgets of organization or BU administrators',
+              code: 'FORBIDDEN_ROLE_ESCALATION',
+            });
+          }
+          if (
+            preloadedTargetUser &&
+            authUser.role === 'bu_admin' &&
+            preloadedTargetUser.role === 'org_admin'
+          ) {
+            return reply.code(403).send({
+              error: 'BU admins cannot edit personal budgets of organization administrators',
+              code: 'FORBIDDEN_ROLE_ESCALATION',
+            });
+          }
+        }
+      }
+    }
+
+    if (wantsCeilingRaise) {
+      const targetForCeiling = preloadedTargetReq ?? (await services.repo.getTopUpRequest(req.params.id));
+      if (targetForCeiling && targetForCeiling.scopeType !== 'user') {
+        return reply.code(400).send({
+          error: 'Monthly ceiling can only be raised on personal user top-up requests.',
+          code: 'VALIDATION_ERROR',
+        });
       }
     }
 
     const now = new Date();
     const nowIso = now.toISOString();
+    const resetTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const explicitExp = resolveExplicitExpiresAtIso(extraInput.expiresAt, now, resetTz);
+    if (explicitExp.error) {
+      return reply.code(400).send({ error: explicitExp.error, code: 'VALIDATION_ERROR' });
+    }
     const approverEmail = resolveActorEmail(req, 'org-admin@enterprise.local', input.approverEmail);
 
     const money = (usd: number) =>
@@ -1178,7 +1861,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         exchangeRateToUsd: opsSettings.exchangeRateToUsd,
       });
 
-    // The decision and the extra budget are saved together or not at all.
+    // The decision, extra budget, and optional monthly ceiling raise are saved together or not at all.
     const decide = async () => {
       const existing = await services.repo.getTopUpRequest(req.params.id);
       if (!existing) {
@@ -1198,10 +1881,25 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         }
       }
 
-      const expiresAt =
-        input.decision === 'approved'
-          ? new Date(now.getTime() + existing.durationDays * 86_400_000).toISOString()
-          : null;
+      let expiresAt: string | null = null;
+      if (input.decision === 'approved') {
+        if (explicitExp.iso) {
+          expiresAt = explicitExp.iso;
+        } else if (existing.expiresAt) {
+          const existingExpMs = Date.parse(existing.expiresAt);
+          if (Number.isFinite(existingExpMs) && existingExpMs > now.getTime()) {
+            expiresAt = new Date(existingExpMs).toISOString();
+          } else if (existing.scopeType !== 'user') {
+            expiresAt = computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
+          } else {
+            expiresAt = new Date(now.getTime() + existing.durationDays * DAY_MS).toISOString();
+          }
+        } else if (existing.scopeType !== 'user' && existing.durationDays <= 0) {
+          expiresAt = computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
+        } else {
+          expiresAt = new Date(now.getTime() + existing.durationDays * DAY_MS).toISOString();
+        }
+      }
 
       const approvedUsd =
         input.approvedUsd !== undefined &&
@@ -1227,6 +1925,10 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
 
       let updatedPolicy: BudgetPolicy | null = null;
+      let monthlyCeilingChange: {
+        previousMonthlyUsdLimit: number;
+        newMonthlyUsdLimit: number;
+      } | null = null;
       if (input.decision === 'approved' && expiresAt) {
         updatedPolicy = await services.repo.applyTopUpToPolicy(
           existing.scopeType,
@@ -1237,19 +1939,68 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           existing.requestId,
         );
         if (!updatedPolicy) throw new MissingBudgetError();
+
+        if (wantsCeilingRaise && existing.scopeType === 'user') {
+          if (updatedPolicy.monthlyUncapped) {
+            throw new InvalidCeilingUpdateError(
+              'Cannot raise monthly ceiling because this user has no monthly ceiling configured.',
+            );
+          }
+          const previousMonthlyUsdLimit = updatedPolicy.monthlyUsdLimit;
+          const nextMonthlyUsdLimit = hasNewMonthlyCeiling
+            ? Number(input.newMonthlyCeilingUsd!.toFixed(4))
+            : Number((previousMonthlyUsdLimit + input.monthlyCeilingIncreaseUsd!).toFixed(4));
+          if (nextMonthlyUsdLimit > MAX_MONTHLY_CEILING_USD) {
+            throw new InvalidCeilingUpdateError(
+              'New monthly ceiling exceeds the maximum allowed limit ($500,000).',
+            );
+          }
+          if (nextMonthlyUsdLimit < previousMonthlyUsdLimit) {
+            throw new InvalidCeilingUpdateError(
+              'New monthly ceiling cannot be lower than the current monthly ceiling. Use User caps to lower a limit.',
+            );
+          }
+          if (nextMonthlyUsdLimit > previousMonthlyUsdLimit) {
+            updatedPolicy = await services.repo.upsertBudgetPolicy('user', existing.scopeId, {
+              monthlyUsdLimit: nextMonthlyUsdLimit,
+              monthlyUncapped: false,
+              dailyUsdLimit: updatedPolicy.dailyUsdLimit,
+              alertPct1: updatedPolicy.alertPct1,
+              alertPct2: updatedPolicy.alertPct2,
+              downgradePct: updatedPolicy.downgradePct,
+              hardStopPct: updatedPolicy.hardStopPct,
+              downgradeMap: updatedPolicy.downgradeMap,
+              tempTopupUsd: updatedPolicy.tempTopupUsd,
+              tempTopupExpiresAt: updatedPolicy.tempTopupExpiresAt,
+              activeTopupGrants: updatedPolicy.activeTopupGrants,
+              resetTimezone: updatedPolicy.resetTimezone,
+              allowanceSource: 'custom',
+              updatedBy: approverEmail,
+            });
+            monthlyCeilingChange = { previousMonthlyUsdLimit, newMonthlyUsdLimit: nextMonthlyUsdLimit };
+          }
+        }
       }
 
-      return { kind: 'ok' as const, topup: updatedTopup, policy: updatedPolicy };
+      return { kind: 'ok' as const, topup: updatedTopup, policy: updatedPolicy, monthlyCeilingChange };
     };
     let txResult: Awaited<ReturnType<typeof decide>>;
     try {
       txResult = await services.repo.withTransaction(decide);
     } catch (err) {
-      if (!(err instanceof MissingBudgetError)) throw err;
-      return reply.code(422).send({
-        error: 'This request is for a budget that no longer exists. It is still waiting for a decision.',
-        code: 'SCOPE_NOT_FOUND',
-      });
+      if (err instanceof MissingBudgetError) {
+        return reply.code(422).send({
+          error: 'This request is for a budget that no longer exists. It is still waiting for a decision.',
+          code: 'SCOPE_NOT_FOUND',
+        });
+      }
+      if (err instanceof InvalidCeilingUpdateError) {
+        return reply.code(400).send({
+          error: err.message,
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      throw err;
     }
 
     if (txResult.kind === 'not_found') {
@@ -1270,6 +2021,10 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
     if (txResult.policy) {
       await services.budgetEngine.syncPolicyToRedis(txResult.policy);
+      if (txResult.monthlyCeilingChange && txResult.topup.scopeType === 'user') {
+        await syncUserKeyLimitsToLiteLlm(services, txResult.topup.scopeId, txResult.policy);
+        await services.litellmClient.invalidateGatewayCache({ reloadRouter: false }).catch(() => {});
+      }
     }
 
     const { approvedUsd = null, requestedUsd } = txResult.topup;
@@ -1278,32 +2033,78 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       action: selfAdminOverride ? 'topup.self_approve_admin' : `topup.${input.decision}`,
       targetType: txResult.topup.scopeType,
       targetId: txResult.topup.scopeId,
-      summary: selfAdminOverride
-        ? `Org admin self-approved $${decidedUsd} top-up${approvedUsd !== null ? ` instead of the $${requestedUsd} asked for` : ''} (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`
-        : `${input.decision === 'approved' ? 'Approved' : 'Rejected'} $${decidedUsd} top-up${approvedUsd !== null ? ` instead of the $${requestedUsd} asked for` : ''} (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`,
+      summary:
+        (selfAdminOverride
+          ? `Org admin self-approved $${decidedUsd} top-up${approvedUsd !== null ? ` instead of the $${requestedUsd} asked for` : ''} (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`
+          : `${input.decision === 'approved' ? 'Approved' : 'Rejected'} $${decidedUsd} top-up${approvedUsd !== null ? ` instead of the $${requestedUsd} asked for` : ''} (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`) +
+        (txResult.monthlyCeilingChange
+          ? ` (monthly ceiling raised from $${txResult.monthlyCeilingChange.previousMonthlyUsdLimit.toFixed(2)} to $${txResult.monthlyCeilingChange.newMonthlyUsdLimit.toFixed(2)})`
+          : ''),
       after: {
         requestId: txResult.topup.requestId,
         decision: input.decision,
         requestedUsd,
         ...(approvedUsd !== null ? { approvedUsd } : {}),
         ...(selfAdminOverride ? { selfAdminOverride: true } : {}),
+        ...(txResult.monthlyCeilingChange
+          ? { monthlyCeilingChange: txResult.monthlyCeilingChange }
+          : {}),
         targetPeriod: txResult.topup.targetPeriod,
         expiresAt: txResult.topup.expiresAt,
         decisionNote: txResult.topup.decisionNote,
       },
     });
 
-    // Non-blocking Slack/Teams decision notification
+    if (txResult.monthlyCeilingChange && txResult.policy) {
+      await recordAdminAudit(services, req, {
+        action: 'budget.update',
+        targetType: 'user',
+        targetId: txResult.topup.scopeId,
+        summary: `Raised user:${txResult.topup.scopeId} monthly ceiling from $${txResult.monthlyCeilingChange.previousMonthlyUsdLimit.toFixed(2)} to $${txResult.monthlyCeilingChange.newMonthlyUsdLimit.toFixed(2)} while approving top-up (${txResult.topup.requestId})`,
+        before: { monthlyUsdLimit: txResult.monthlyCeilingChange.previousMonthlyUsdLimit },
+        after: {
+          monthlyUsdLimit: txResult.monthlyCeilingChange.newMonthlyUsdLimit,
+          allowanceSource: txResult.policy.allowanceSource,
+          requestId: txResult.topup.requestId,
+          source: 'topup.approve',
+        },
+      });
+    }
+
+    const decisionPolicy =
+      txResult.policy ??
+      (await services.repo
+        .getBudgetPolicy(txResult.topup.scopeType, txResult.topup.scopeId)
+        .catch(() => null));
+    const decisionLimitLabel =
+      input.decision === 'approved'
+        ? buildNewLimitLabel(
+            txResult.topup.scopeType,
+            decisionPolicy,
+            txResult.topup.targetPeriod,
+            now,
+            txResult.monthlyCeilingChange,
+          )
+        : null;
+
+    // Non-blocking Slack/Teams/email decision notification (includes requester)
     void dispatchTopUpWebhookNotification({
       services,
       log: req.log,
       event: input.decision,
       scopeLabel: `${txResult.topup.scopeType}:${txResult.topup.scopeName || txResult.topup.scopeId}`,
+      scopeType: txResult.topup.scopeType,
+      scopeId: txResult.topup.scopeId,
+      targetPeriod: txResult.topup.targetPeriod,
+      hasMonthlyCap: decisionPolicy ? !Boolean(decisionPolicy.monthlyUncapped) : undefined,
+      newLimitLabel: decisionLimitLabel,
       amountUsd: decidedUsd,
       requestedUsd: approvedUsd !== null ? requestedUsd : null,
       durationDays: txResult.topup.durationDays,
       actorLabel: approverEmail,
       requesterLabel: `${txResult.topup.requesterName} (${txResult.topup.requesterEmail})`,
+      requesterEmail: txResult.topup.requesterEmail,
+      request: txResult.topup,
       note: txResult.topup.decisionNote,
       expiresAt: txResult.topup.expiresAt,
       requestId: txResult.topup.requestId,
@@ -1312,13 +2113,30 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     return {
       topup: txResult.topup,
       policy: txResult.policy,
+      ...(txResult.monthlyCeilingChange
+        ? { monthlyCeilingChange: txResult.monthlyCeilingChange }
+        : {}),
     };
   });
 
   // 1-Click Ops Emergency Ad-Hoc Top-Up (bypasses approval queue, logs audit record)
   app.post('/api/v1/topups/emergency', async (req, reply) => {
-    const input = parseOrReply(EmergencyTopUpInputSchema, req.body, reply);
+    const rawBody =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+    const hasExplicitDurationDays =
+      rawBody !== null && rawBody.durationDays !== undefined && rawBody.durationDays !== null;
+    const normalizedBody =
+      rawBody && rawBody.durationDays === null ? { ...rawBody, durationDays: undefined } : req.body;
+    const input = parseOrReply(EmergencyTopUpInputSchema, normalizedBody, reply);
     if (!input) return;
+    const extraInput = parseOrReply(TopUpExpiresAtExtensionSchema, req.body ?? {}, reply);
+    if (!extraInput) return;
+    if (hasExplicitDurationDays && Boolean(extraInput.expiresAt)) {
+      return reply.code(400).send({
+        error: 'Provide either a number of days or an expiry date, not both.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
 
     const authUser = getAuthenticatedUser(req);
     if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
@@ -1379,8 +2197,8 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         }
       }
     }
+    const opsSettings = await services.repo.getOpsSettings();
     if (authUser) {
-      const opsSettings = await services.repo.getOpsSettings();
       const limitError = findTopUpLimitError(authUser.role, input.amountUsd, opsSettings);
       if (limitError) {
         return reply.code(403).send(limitError);
@@ -1389,7 +2207,28 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
 
     const now = new Date();
     const nowIso = now.toISOString();
-    const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
+    const resetTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    const explicitExp = resolveExplicitExpiresAtIso(extraInput.expiresAt, now, resetTz);
+    if (explicitExp.error) {
+      return reply.code(400).send({ error: explicitExp.error, code: 'VALIDATION_ERROR' });
+    }
+    let expiresAt: string;
+    let effectiveDurationDays = input.durationDays;
+    let notificationDurationDays = input.durationDays;
+    if (explicitExp.iso) {
+      expiresAt = explicitExp.iso;
+      const expMs = Date.parse(explicitExp.iso);
+      effectiveDurationDays = clampTopUpDurationDays(now.getTime(), expMs);
+      notificationDurationDays = Math.max(1, Math.ceil((expMs - now.getTime()) / DAY_MS));
+    } else if (!hasExplicitDurationDays && input.scopeType !== 'user') {
+      expiresAt = computeEndOfBillingMonthIso(now, resetTz, billingCycleStartDay);
+      const expMs = Date.parse(expiresAt);
+      effectiveDurationDays = clampTopUpDurationDays(now.getTime(), expMs);
+      notificationDurationDays = Math.max(1, Math.ceil((expMs - now.getTime()) / DAY_MS));
+    } else {
+      expiresAt = new Date(now.getTime() + input.durationDays * DAY_MS).toISOString();
+    }
     const operatorEmail = resolveActorEmail(req, 'ops-oncall@enterprise.local', input.operatorEmail);
 
     const existingPolicy = await services.repo.getBudgetPolicy(input.scopeType, input.scopeId);
@@ -1424,7 +2263,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           scopeType: input.scopeType,
           scopeId: input.scopeId,
           requestedUsd: input.amountUsd,
-          durationDays: input.durationDays,
+          durationDays: effectiveDurationDays,
           targetPeriod: emergencyTargetPeriod,
           justification: `[OPS EMERGENCY TOP-UP] ${input.reason}`,
           status: 'approved',
@@ -1458,10 +2297,10 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       action: 'topup.emergency',
       targetType: input.scopeType,
       targetId: input.scopeId,
-      summary: `Applied $${input.amountUsd} emergency top-up (${input.durationDays}d) to ${input.scopeType}:${input.scopeId}`,
+      summary: `Applied $${input.amountUsd} emergency top-up (${effectiveDurationDays}d) to ${input.scopeType}:${input.scopeId}`,
       after: {
         amountUsd: input.amountUsd,
-        durationDays: input.durationDays,
+        durationDays: effectiveDurationDays,
         expiresAt,
         reason: input.reason,
       },
@@ -1473,8 +2312,12 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       log: req.log,
       event: 'emergency',
       scopeLabel: `${input.scopeType}:${auditRecord?.scopeName || input.scopeId}`,
+      scopeType: input.scopeType,
+      scopeId: input.scopeId,
+      targetPeriod: emergencyTargetPeriod,
+      hasMonthlyCap: !Boolean(updatedPolicy.monthlyUncapped),
       amountUsd: input.amountUsd,
-      durationDays: input.durationDays,
+      durationDays: notificationDurationDays,
       actorLabel: operatorEmail,
       note: input.reason,
       expiresAt,

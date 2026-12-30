@@ -24,6 +24,7 @@ import {
 } from '@agy/shared';
 import {
   getLocalMidnightIsoInTz,
+  getMonthKey,
   getPeriodKeys,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
@@ -74,11 +75,8 @@ export function registerHomeRoutes(app: FastifyInstance, services: AppServices):
       opsSettings.billingCycleStartDay ?? 1,
     );
     const cacheTargetPct = opsSettings.cacheTargetPct ?? 70;
-    const { monthKey: currentBillingMonth, monthStartIso } = getPeriodKeys(
-      now,
-      timeZone,
-      billingCycleStartDay,
-    );
+    const currentBillingMonth = getMonthKey(now, timeZone, billingCycleStartDay);
+    const { monthStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
 
     const {
       todayKey,

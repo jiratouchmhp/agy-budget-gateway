@@ -404,7 +404,8 @@ async function computeCommitmentsUtilization(
   const billingCycleStartDay = normalizeBillingCycleStartDay(
     opsSettings.billingCycleStartDay ?? 1,
   );
-  const { monthKey, monthStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+  const monthKey = getMonthKey(now, timeZone, billingCycleStartDay);
+  const { monthStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
   const { startDate: monthStartDate, nextStartDate } = getBillingMonthBounds(
     monthKey,
     billingCycleStartDay,
@@ -1396,7 +1397,7 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     const billingCycleStartDay = normalizeBillingCycleStartDay(
       opsSettings.billingCycleStartDay ?? 1,
     );
-    const { monthKey } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+    const monthKey = getMonthKey(now, timeZone, billingCycleStartDay);
     const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
     const cacheKey = JSON.stringify({
       ...buildAnalyticsViewerKey(auth.authUser),
@@ -2158,11 +2159,8 @@ export function registerFinOpsAdvancedRoutes(app: FastifyInstance, services: App
     const billingCycleStartDay = normalizeBillingCycleStartDay(
       opsSettings.billingCycleStartDay ?? 1,
     );
-    const { monthKey: currentBillingMonth, monthStartIso } = getPeriodKeys(
-      now,
-      timeZone,
-      billingCycleStartDay,
-    );
+    const currentBillingMonth = getMonthKey(now, timeZone, billingCycleStartDay);
+    const { monthStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
 
     const { todayKey, sinceIso, untilIso, dayKeys, rangeStartDate, rangeEndDate } =
       resolveUsageWindow(query, now, timeZone, billingCycleStartDay);

@@ -1611,6 +1611,9 @@ export const TeamSchema = z.object({
   litellmTeamId: z.string().nullable(),
   active: z.boolean(),
   expiresAt: z.string().nullable().optional(),
+  movedFromBuId: z.string().nullable().optional(),
+  movedFromBuName: z.string().nullable().optional(),
+  movedAt: z.string().nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -2919,6 +2922,8 @@ export const OpsSettingsSchema = z.object({
   allowOrgAdminSelfApproval: z.boolean().optional().default(true),
   minClientVersion: z.string().nullable().optional().default(null),
   billingCycleStartDay: z.number().int().min(1).max(28).optional().default(1),
+  pendingBillingCycleStartDay: z.number().int().min(1).max(28).nullable().optional().default(null),
+  pendingBillingCycleEffectiveAt: z.string().nullable().optional().default(null),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -2983,6 +2988,8 @@ export const UpdateOpsSettingsInputSchema = z.object({
     .transform((val) => (val === '' ? null : val))
     .optional(),
   billingCycleStartDay: z.number().int().min(1).max(28).optional(),
+  pendingBillingCycleStartDay: z.number().int().min(1).max(28).nullable().optional(),
+  pendingBillingCycleEffectiveAt: OptionalNullableIsoDatetimeSchema.optional(),
   expectedUpdatedAt: z.string().trim().max(64).optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
@@ -3036,6 +3043,7 @@ export const TopUpRequestSchema = z.object({
   decisionNote: z.string().nullable(),
   decidedAt: z.string().nullable(),
   expiresAt: z.string().nullable(),
+  expiryWarningSentAt: z.string().nullable().optional(),
   canDecide: z.boolean().optional(),
   canWithdraw: z.boolean().optional(),
   selfAdminOverride: z.boolean().optional(),
@@ -3056,13 +3064,48 @@ export const DecideTopUpInputSchema = z
   .object({
     decision: z.enum(['approved', 'rejected']),
     approvedUsd: z.number().min(0.01).max(500_000).optional(),
+    newMonthlyCeilingUsd: z.number().finite().min(0).max(500_000).nullable().optional(),
+    monthlyCeilingIncreaseUsd: z.number().finite().min(0).max(500_000).nullable().optional(),
     approverEmail: z.string().trim().email().optional(),
     decisionNote: z.string().trim().max(500).optional(),
   })
   .refine((v) => v.approvedUsd === undefined || v.decision === 'approved', {
     message: 'An amount can only be given when approving',
     path: ['approvedUsd'],
-  });
+  })
+  .refine(
+    (v) =>
+      v.newMonthlyCeilingUsd === undefined ||
+      v.newMonthlyCeilingUsd === null ||
+      v.decision === 'approved',
+    {
+      message: 'A monthly ceiling can only be raised when approving',
+      path: ['newMonthlyCeilingUsd'],
+    },
+  )
+  .refine(
+    (v) =>
+      v.monthlyCeilingIncreaseUsd === undefined ||
+      v.monthlyCeilingIncreaseUsd === null ||
+      v.decision === 'approved',
+    {
+      message: 'A monthly ceiling increase can only be given when approving',
+      path: ['monthlyCeilingIncreaseUsd'],
+    },
+  )
+  .refine(
+    (v) =>
+      !(
+        v.newMonthlyCeilingUsd !== undefined &&
+        v.newMonthlyCeilingUsd !== null &&
+        v.monthlyCeilingIncreaseUsd !== undefined &&
+        v.monthlyCeilingIncreaseUsd !== null
+      ),
+    {
+      message: 'Provide either newMonthlyCeilingUsd or monthlyCeilingIncreaseUsd, not both',
+      path: ['newMonthlyCeilingUsd'],
+    },
+  );
 
 export const EmergencyTopUpInputSchema = z.object({
   scopeType: ScopeTypeSchema,
@@ -4082,6 +4125,30 @@ export const BudgetAlertEventSchema = z.object({
   actionTaken: AlertActionTakenSchema,
   userEmail: z.string().nullable(),
   acknowledged: z.boolean(),
+  digestSentAt: z.string().nullable().optional(),
+});
+
+export const AlertChannelDeliveryStatusSchema = z.enum(['sent', 'failed']);
+
+export const AlertChannelDeliveryEntrySchema = z.object({
+  status: AlertChannelDeliveryStatusSchema,
+  updatedAt: z.string(),
+  error: z.string().optional(),
+});
+
+export const AlertChannelDeliveryMapSchema = z.record(
+  z.string(),
+  AlertChannelDeliveryEntrySchema,
+);
+
+export const AlertChannelHealthSummarySchema = z.object({
+  channel: z.string(),
+  lastStatus: AlertChannelDeliveryStatusSchema,
+  lastSuccessAt: z.string().nullable(),
+  lastFailureAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+  recentFailureCount: z.number().int().min(0),
+  recentSuccessCount: z.number().int().min(0),
 });
 
 export const DailySpendPointSchema = z.object({

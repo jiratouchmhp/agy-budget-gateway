@@ -29,6 +29,10 @@ import {
   type AdminApiToken,
   type AdminApiTokenStatus,
   type AdminAuditEvent,
+  type AlertChannelDeliveryEntry,
+  type AlertChannelDeliveryMap,
+  type AlertChannelDeliveryStatus,
+  type AlertChannelHealthSummary,
   type AllowanceSource,
   type AuthPhase,
   type BillingPeriodClosure,
@@ -158,6 +162,7 @@ import {
   type UnmappedUserPolicy,
   type UpsertBillingPeriodClosureInput,
   type UpsertBudgetPolicyInput,
+  type UpdateFinOpsAnomalyPatch,
   type UpsertFinOpsAnomalyInput,
   type UpsertSocCaseTriageInput,
   type User,
@@ -208,12 +213,17 @@ import {
   CredentialInUseError,
   MAX_CONSUMED_REFRESH_TOKEN_HASHES,
   dedupeBudgetCounterSnapshots,
+  DEFAULT_CHANNEL_HEALTH_WINDOW_MS,
+  expandBudgetAlertScopeTypes,
   makeDefaultOpsSettings,
+  mergeAnomalyCloseDetail,
+  normalizeDeliveryError,
   normalizeEvalSettings,
   normalizeTopUpPagination,
   parseBillingPeriodClosureSnapshot,
   parseConsumedRefreshTokenHashes,
   parseEvalRecheckMeta,
+  PERSONAL_ALERT_SCOPE_TYPES,
   sameHash,
   slugify,
   summarizeAttribution,
@@ -224,6 +234,7 @@ import {
   toModelArmorToolResultPiAction,
   utcOffsetCaseSql,
   type ApproveBrokerEnrollmentInput,
+  type ListBudgetAlertsFilter,
   type AttributionAndOutcomes,
   type AttributionFilter,
   type AttributionGroup,
@@ -232,6 +243,7 @@ import {
   type CancelEvalRunResult,
   type ClaimEvalTrialOptions,
   type ClaimEvalTrialResult,
+  type CloseAllOpenAnomaliesFilter,
   type ControlPlaneRepository,
   type CreateAccessReviewCampaignRecordInput,
   type CreateAccessReviewItemSeed,
@@ -463,6 +475,9 @@ function mapTeamRow(r: PgRow): Team {
     litellmTeamId: toNullStr(r.litellm_team_id),
     active: toBool(r.active),
     expiresAt: toNullIso(r.expires_at),
+    movedFromBuId: toNullStr(r.moved_from_bu_id),
+    movedFromBuName: toNullStr(r.moved_from_bu_name),
+    movedAt: toNullIso(r.moved_at),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
   };
@@ -1054,6 +1069,11 @@ function mapOpsRow(r: PgRow): OpsSettings {
     })(),
     minClientVersion: toNullStr(r.min_client_version),
     billingCycleStartDay: Math.min(28, Math.max(1, Math.round(toNum(r.billing_cycle_start_day, 1)))),
+    pendingBillingCycleStartDay:
+      r.pending_billing_cycle_start_day === null || r.pending_billing_cycle_start_day === undefined
+        ? null
+        : Math.min(28, Math.max(1, Math.round(toNum(r.pending_billing_cycle_start_day, 1)))),
+    pendingBillingCycleEffectiveAt: toNullIso(r.pending_billing_cycle_effective_at),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -1484,6 +1504,7 @@ function mapAlertRow(r: PgRow): BudgetAlertEvent {
     actionTaken: String(r.action_taken) as BudgetAlertEvent['actionTaken'],
     userEmail: toNullStr(r.user_email),
     acknowledged: toBool(r.acknowledged),
+    digestSentAt: toNullIso(r.digest_sent_at),
   };
 }
 
@@ -2302,6 +2323,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE teams ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+      ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_from_bu_id TEXT;
+      ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_from_bu_name TEXT;
+      ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS users (
         user_id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2863,6 +2887,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS topup_org_admin_threshold_usd NUMERIC(12, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS min_client_version TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS billing_cycle_start_day INT NOT NULL DEFAULT 1;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_start_day INTEGER;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_effective_at TIMESTAMPTZ;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_downgrade_model_id TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_fallback_model_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_org_admin_self_approval BOOLEAN NOT NULL DEFAULT TRUE;
@@ -3018,6 +3044,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS approved_usd NUMERIC(14, 4);
       ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS target_period TEXT NOT NULL DEFAULT 'daily';
+      ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expiry_warning_sent_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS finops_events (
         event_id             TEXT PRIMARY KEY,
@@ -3167,7 +3194,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         requested_model      TEXT NOT NULL,
         action_taken         TEXT NOT NULL,
         user_email           TEXT,
-        acknowledged         BOOLEAN NOT NULL DEFAULT FALSE
+        acknowledged         BOOLEAN NOT NULL DEFAULT FALSE,
+        digest_sent_at       TIMESTAMPTZ
+      );
+      ALTER TABLE budget_alerts ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMPTZ;
+
+      CREATE TABLE IF NOT EXISTS alert_channel_deliveries (
+        alert_id    TEXT NOT NULL,
+        channel     TEXT NOT NULL,
+        status      TEXT NOT NULL CHECK (status IN ('sent', 'failed')),
+        error       TEXT,
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (alert_id, channel)
       );
 
       CREATE TABLE IF NOT EXISTS budget_counter_snapshots (
@@ -3409,12 +3447,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_topups_status_created ON topup_requests (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_scope ON topup_requests (scope_type, scope_id);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_status_expires ON topup_requests (status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_topups_expiry_warning ON topup_requests (status, scope_type, expires_at) WHERE expiry_warning_sent_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_pg_topups_requester_created ON topup_requests (requester_user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_topups_scope_decided ON topup_requests (scope_type, scope_id, status, decided_at DESC, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_teams_bu_id ON teams (bu_id);
       CREATE INDEX IF NOT EXISTS idx_pg_bus_org_id ON business_units (org_id);
       CREATE INDEX IF NOT EXISTS idx_pg_alerts_ack_ts ON budget_alerts (acknowledged, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_alerts_ack_scope_ts ON budget_alerts (acknowledged, scope_type, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_alerts_scope ON budget_alerts (scope_type, scope_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_alerts_digest_pending ON budget_alerts (scope_type, event_ts ASC) WHERE digest_sent_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_alert_channel_deliveries_health ON alert_channel_deliveries (updated_at DESC, channel, status);
+      CREATE INDEX IF NOT EXISTS idx_pg_alert_channel_deliveries_channel_ts ON alert_channel_deliveries (channel, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_anomalies_scope_status_ts ON finops_anomalies (scope_type, scope_id, status, detected_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_finops_trace_id ON finops_events (trace_id);
       CREATE INDEX IF NOT EXISTS idx_pg_soc_bu_ts ON soc_audit_events (bu_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_soc_trace_id ON soc_audit_events (trace_id);
@@ -3817,6 +3861,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           commitment_pools,
           model_pricing_history,
           budget_counter_snapshots,
+          alert_channel_deliveries,
           budget_alerts,
           finops_anomalies,
           trace_spans,
@@ -4212,11 +4257,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const existing = await this.getTeam(teamId);
       if (!existing) return null;
       const nextBuId = input.buId ?? existing.buId;
+      const movedBu = nextBuId !== existing.buId;
+      const prevBu = movedBu ? await this.getBusinessUnit(existing.buId) : null;
+      const nowIso = new Date().toISOString();
+      const movedFromBuId = movedBu ? existing.buId : (existing.movedFromBuId ?? null);
+      const movedFromBuName = movedBu ? (prevBu?.name ?? null) : (existing.movedFromBuName ?? null);
+      const movedAt = movedBu ? nowIso : (existing.movedAt ?? null);
       const res = await this.query(
         `UPDATE teams
          SET bu_id = $1, name = $2, manager_email = $3, litellm_team_id = $4, active = $5,
-             expires_at = $6::timestamptz, updated_at = NOW()
-         WHERE team_id = $7 RETURNING *`,
+             expires_at = $6::timestamptz, moved_from_bu_id = $7, moved_from_bu_name = $8,
+             moved_at = $9::timestamptz, updated_at = NOW()
+         WHERE team_id = $10 RETURNING *`,
         [
           nextBuId,
           input.name ?? existing.name,
@@ -4224,6 +4276,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
           input.active ?? existing.active,
           input.expiresAt !== undefined ? input.expiresAt : (existing.expiresAt ?? null),
+          movedFromBuId,
+          movedFromBuName,
+          movedAt,
           teamId,
         ],
       );
@@ -6645,6 +6700,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.billingCycleStartDay !== undefined
           ? Math.min(28, Math.max(1, Math.round(input.billingCycleStartDay)))
           : (current.billingCycleStartDay ?? 1),
+      pendingBillingCycleStartDay:
+        input.pendingBillingCycleStartDay !== undefined
+          ? input.pendingBillingCycleStartDay === null
+            ? null
+            : Math.min(28, Math.max(1, Math.round(input.pendingBillingCycleStartDay)))
+          : (current.pendingBillingCycleStartDay ?? null),
+      pendingBillingCycleEffectiveAt:
+        input.pendingBillingCycleEffectiveAt !== undefined
+          ? toTrimmedNull(input.pendingBillingCycleEffectiveAt)
+          : (current.pendingBillingCycleEffectiveAt ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -6667,8 +6732,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -6725,6 +6790,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          eval_default_max_budget_usd = EXCLUDED.eval_default_max_budget_usd,
          eval_hard_max_budget_usd = EXCLUDED.eval_hard_max_budget_usd,
          model_armor_tool_result_pi_action = EXCLUDED.model_armor_tool_result_pi_action,
+         pending_billing_cycle_start_day = EXCLUDED.pending_billing_cycle_start_day,
+         pending_billing_cycle_effective_at = EXCLUDED.pending_billing_cycle_effective_at,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -6785,6 +6852,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
         next.updatedBy ?? null,
         next.modelArmorToolResultPiAction ?? 'leave_out',
+        next.pendingBillingCycleStartDay ?? null,
+        next.pendingBillingCycleEffectiveAt ?? null,
       ],
     );
     return mapOpsRow(res.rows[0]);
@@ -6938,6 +7007,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       decisionNote: toNullStr(r.decision_note),
       decidedAt: toNullIso(r.decided_at),
       expiresAt: toNullIso(r.expires_at),
+      expiryWarningSentAt: toNullIso(r.expiry_warning_sent_at),
       createdAt: toIso(r.created_at),
     };
   }
@@ -7248,6 +7318,38 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [now.toISOString()],
     );
     return res.rowCount ?? 0;
+  }
+
+  public async listExpiringTeamTopUps(
+    withinIso: string,
+    nowIso?: string,
+  ): Promise<TopUpRequest[]> {
+    const floorIso = nowIso ?? new Date().toISOString();
+    const parsedFloorMs = Date.parse(floorIso);
+    const floorMs = Number.isFinite(parsedFloorMs) ? parsedFloorMs : Date.now();
+    const res = await this.query(
+      `${PgControlPlaneRepository.TOPUP_SELECT_SQL}
+       WHERE t.status = 'approved'
+         AND t.scope_type IN ('team', 'bu', 'org')
+         AND t.expiry_warning_sent_at IS NULL
+         AND t.expires_at IS NOT NULL
+         AND t.expires_at > $1::timestamptz
+         AND t.expires_at <= $2::timestamptz
+       ORDER BY t.expires_at ASC, t.request_id ASC`,
+      [floorIso, withinIso],
+    );
+    return res.rows.map((r) => this.mapTopUpRow(r, floorMs));
+  }
+
+  public async markTopUpExpiryWarningSent(id: string, sentAtIso: string): Promise<boolean> {
+    if (!isUuid(id)) return false;
+    const res = await this.query(
+      `UPDATE topup_requests
+       SET expiry_warning_sent_at = $1::timestamptz
+       WHERE request_id = $2::uuid AND expiry_warning_sent_at IS NULL`,
+      [sentAtIso, id],
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
   // Identity Config, Multi-IdP Sources, Group Mappings & User Identities
@@ -10219,6 +10321,169 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? mapFinOpsAnomalyRow(res.rows[0]) : null;
   }
 
+  public async findOpenAnomalyByScope(
+    scopeType: string,
+    scopeId: string,
+    anomalyType?: FinOpsAnomalyType,
+  ): Promise<FinOpsAnomaly | null> {
+    const res = anomalyType
+      ? await this.query(
+          `SELECT * FROM finops_anomalies
+           WHERE scope_type = $1 AND scope_id = $2 AND status = 'open' AND anomaly_type = $3
+           ORDER BY detected_at DESC, updated_at DESC, anomaly_id DESC
+           LIMIT 1`,
+          [scopeType, scopeId, anomalyType],
+        )
+      : await this.query(
+          `SELECT * FROM finops_anomalies
+           WHERE scope_type = $1 AND scope_id = $2 AND status = 'open'
+           ORDER BY detected_at DESC, updated_at DESC, anomaly_id DESC
+           LIMIT 1`,
+          [scopeType, scopeId],
+        );
+    return res.rows[0] ? mapFinOpsAnomalyRow(res.rows[0]) : null;
+  }
+
+  public async updateAnomalyEvent(
+    id: string,
+    patch: UpdateFinOpsAnomalyPatch,
+  ): Promise<FinOpsAnomaly | null> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.scopeName !== undefined) {
+      params.push(patch.scopeName);
+      sets.push(`scope_name = $${params.length}`);
+    }
+    if (patch.severity !== undefined) {
+      params.push(patch.severity);
+      sets.push(`severity = $${params.length}`);
+    }
+    if (patch.observedUsd !== undefined) {
+      params.push(patch.observedUsd);
+      sets.push(`observed_usd = $${params.length}`);
+    }
+    if (patch.baselineUsd !== undefined) {
+      params.push(patch.baselineUsd);
+      sets.push(`baseline_usd = $${params.length}`);
+    }
+    if (patch.zScore !== undefined) {
+      params.push(patch.zScore);
+      sets.push(`z_score = $${params.length}`);
+    }
+    if (patch.status !== undefined) {
+      params.push(patch.status);
+      sets.push(`status = $${params.length}`);
+    }
+    if (patch.detailJson !== undefined) {
+      params.push(patch.detailJson);
+      sets.push(`detail_json = $${params.length}`);
+    }
+    if (patch.detectedAt !== undefined) {
+      params.push(patch.detectedAt);
+      sets.push(`detected_at = $${params.length}::timestamptz`);
+    }
+    if (patch.updatedBy !== undefined) {
+      params.push(toTrimmedNull(patch.updatedBy));
+      sets.push(`updated_by = $${params.length}`);
+    }
+    params.push(patch.updatedAt ?? new Date().toISOString());
+    sets.push(`updated_at = $${params.length}::timestamptz`);
+    params.push(id);
+
+    const res = await this.query(
+      `UPDATE finops_anomalies SET ${sets.join(', ')} WHERE anomaly_id = $${params.length} RETURNING *`,
+      params,
+    );
+    return res.rows[0] ? mapFinOpsAnomalyRow(res.rows[0]) : null;
+  }
+
+  private async closeAnomalyRows(
+    rows: readonly PgRow[],
+    meta: { reason: string; closedBy: string; closedAt: string },
+  ): Promise<number> {
+    if (rows.length === 0) return 0;
+    let closed = 0;
+    const chunkSize = 500;
+    for (let i = 0; i < rows.length; i += chunkSize) {
+      const chunk = rows.slice(i, i + chunkSize);
+      const ids: string[] = [];
+      const details: string[] = [];
+      for (const r of chunk) {
+        ids.push(String(r.anomaly_id));
+        details.push(mergeAnomalyCloseDetail(toNullStr(r.detail_json), meta));
+      }
+      const res = await this.query(
+        `UPDATE finops_anomalies AS f
+         SET status = 'resolved',
+             detail_json = v.detail_json,
+             updated_by = $1,
+             updated_at = $2::timestamptz
+         FROM unnest($3::text[], $4::text[]) AS v(anomaly_id, detail_json)
+         WHERE f.anomaly_id = v.anomaly_id AND f.status = 'open'`,
+        [meta.closedBy, meta.closedAt, ids, details],
+      );
+      closed += res.rowCount ?? 0;
+    }
+    return closed;
+  }
+
+  public async closeOpenAnomalyByScope(
+    scopeType: string,
+    scopeId: string,
+    reason: string,
+    closedAtIso: string,
+    anomalyType?: FinOpsAnomalyType,
+  ): Promise<number> {
+    return this.withTransaction(async () => {
+      const res = anomalyType
+        ? await this.query(
+            `SELECT anomaly_id, detail_json FROM finops_anomalies
+             WHERE scope_type = $1 AND scope_id = $2 AND status = 'open' AND anomaly_type = $3
+             FOR UPDATE`,
+            [scopeType, scopeId, anomalyType],
+          )
+        : await this.query(
+            `SELECT anomaly_id, detail_json FROM finops_anomalies
+             WHERE scope_type = $1 AND scope_id = $2 AND status = 'open'
+             FOR UPDATE`,
+            [scopeType, scopeId],
+          );
+      return this.closeAnomalyRows(res.rows, {
+        reason,
+        closedBy: 'system',
+        closedAt: closedAtIso,
+      });
+    });
+  }
+
+  public async closeAllOpenAnomalies(filter: CloseAllOpenAnomaliesFilter): Promise<number> {
+    const nowIso = new Date().toISOString();
+    const closedBy = toTrimmedNull(filter.closedBy) ?? 'system';
+    return this.withTransaction(async () => {
+      const res =
+        filter.buId !== undefined
+          ? await this.query(
+              `SELECT anomaly_id, detail_json FROM finops_anomalies
+               WHERE status = 'open'
+                 AND (
+                   (scope_type = 'bu' AND scope_id = $1)
+                   OR (scope_type = 'team' AND scope_id IN (SELECT team_id FROM teams WHERE bu_id = $1))
+                   OR (scope_type = 'user' AND scope_id IN (SELECT user_id::text FROM users WHERE bu_id = $1))
+                 )
+               FOR UPDATE`,
+              [filter.buId],
+            )
+          : await this.query(
+              "SELECT anomaly_id, detail_json FROM finops_anomalies WHERE status = 'open' FOR UPDATE",
+            );
+      return this.closeAnomalyRows(res.rows, {
+        reason: filter.reason,
+        closedBy,
+        closedAt: nowIso,
+      });
+    });
+  }
+
   public async listFinOpsAnomaliesByIds(
     anomalyIds: readonly string[],
   ): Promise<FinOpsAnomaly[]> {
@@ -10640,8 +10905,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `INSERT INTO budget_alerts (
          alert_id, dedup_key, event_ts, scope_type, scope_id, scope_name,
          threshold_pct, actual_pct, spend_usd, effective_limit_usd,
-         requested_model, action_taken, user_email, acknowledged
-       ) VALUES ($1, $2, $3::timestamptz, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         requested_model, action_taken, user_email, acknowledged, digest_sent_at
+       ) VALUES ($1, $2, $3::timestamptz, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::timestamptz)
        ON CONFLICT (dedup_key) DO NOTHING
        RETURNING *`,
       [
@@ -10659,28 +10924,28 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         alert.actionTaken,
         alert.userEmail,
         alert.acknowledged,
+        alert.digestSentAt ?? null,
       ],
     );
     return res.rows[0] ? mapAlertRow(res.rows[0]) : null;
   }
 
-  public async listBudgetAlerts(filter?: {
-    limit?: number;
-    offset?: number;
-    acknowledged?: boolean;
-    sinceIso?: string;
-    fromIso?: string;
-    toIso?: string;
-    search?: string;
-    rbacScope?:
-      | { role: 'bu_admin'; buId: string }
-      | { role: 'team_manager'; teamId: string };
-  }): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
+  public async listBudgetAlerts(
+    filter?: ListBudgetAlertsFilter,
+  ): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (filter?.acknowledged !== undefined) {
       params.push(filter.acknowledged);
       clauses.push(`acknowledged = $${params.length}`);
+    }
+    if (filter?.scopeTypes !== undefined) {
+      const expandedScopes = expandBudgetAlertScopeTypes(filter.scopeTypes);
+      if (expandedScopes.length === 0) {
+        return { alerts: [], total: 0 };
+      }
+      params.push(expandedScopes);
+      clauses.push(`scope_type = ANY($${params.length}::text[])`);
     }
     const effectiveFrom = filter?.fromIso ?? filter?.sinceIso;
     if (effectiveFrom) {
@@ -10762,6 +11027,127 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [alertIds],
     );
     return res.rowCount ?? 0;
+  }
+
+  public async listPendingPersonalAlertDigest(sinceIso: string): Promise<BudgetAlertEvent[]> {
+    const res = await this.query(
+      `SELECT * FROM budget_alerts
+       WHERE scope_type = ANY($1::text[])
+         AND digest_sent_at IS NULL
+         AND event_ts >= $2::timestamptz
+       ORDER BY event_ts ASC, alert_id ASC`,
+      [[...PERSONAL_ALERT_SCOPE_TYPES], sinceIso],
+    );
+    return res.rows.map(mapAlertRow);
+  }
+
+  public async markAlertsDigestSent(
+    alertIds: readonly string[],
+    sentAtIso: string,
+  ): Promise<number> {
+    const uniqueIds = Array.from(new Set(alertIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return 0;
+    const res = await this.query(
+      `UPDATE budget_alerts
+       SET digest_sent_at = $1::timestamptz
+       WHERE digest_sent_at IS NULL AND alert_id = ANY($2::text[])`,
+      [sentAtIso, uniqueIds],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  public async recordAlertChannelDelivery(
+    alertId: string,
+    channel: string,
+    status: AlertChannelDeliveryStatus,
+    error?: string,
+  ): Promise<AlertChannelDeliveryEntry> {
+    const normalizedAlertId = alertId.trim();
+    const normalizedChannel = channel.trim().toLowerCase();
+    if (!normalizedAlertId || !normalizedChannel) {
+      throw new Error('alertId and channel are required');
+    }
+    const updatedAt = new Date().toISOString();
+    const normalizedError = status === 'failed' ? normalizeDeliveryError(error) : null;
+    await this.query(
+      `INSERT INTO alert_channel_deliveries (alert_id, channel, status, error, updated_at)
+       VALUES ($1, $2, $3, $4, $5::timestamptz)
+       ON CONFLICT (alert_id, channel) DO UPDATE SET
+         status = EXCLUDED.status,
+         error = EXCLUDED.error,
+         updated_at = EXCLUDED.updated_at`,
+      [normalizedAlertId, normalizedChannel, status, normalizedError, updatedAt],
+    );
+    return normalizedError !== null
+      ? { status, updatedAt, error: normalizedError }
+      : { status, updatedAt };
+  }
+
+  public async getAlertChannelDeliveries(alertId: string): Promise<AlertChannelDeliveryMap> {
+    const normalizedAlertId = alertId.trim();
+    if (!normalizedAlertId) return {};
+    const res = await this.query(
+      `SELECT channel, status, error, updated_at
+       FROM alert_channel_deliveries
+       WHERE alert_id = $1
+       ORDER BY channel ASC`,
+      [normalizedAlertId],
+    );
+    const result: AlertChannelDeliveryMap = {};
+    for (const r of res.rows) {
+      const status: AlertChannelDeliveryStatus =
+        String(r.status) === 'failed' ? 'failed' : 'sent';
+      const updatedAt = toIso(r.updated_at);
+      const err = toNullStr(r.error);
+      result[String(r.channel)] =
+        err !== null ? { status, updatedAt, error: err } : { status, updatedAt };
+    }
+    return result;
+  }
+
+  public async listRecentChannelHealth(sinceIso?: string): Promise<AlertChannelHealthSummary[]> {
+    const cutoffIso =
+      sinceIso ?? new Date(Date.now() - DEFAULT_CHANNEL_HEALTH_WINDOW_MS).toISOString();
+    const res = await this.query(
+      `SELECT
+         d.channel AS channel,
+         MAX(CASE WHEN d.status = 'sent' THEN d.updated_at END) AS last_success_at,
+         MAX(CASE WHEN d.status = 'failed' THEN d.updated_at END) AS last_failure_at,
+         COUNT(*) FILTER (WHERE d.status = 'sent')::int AS recent_success_count,
+         COUNT(*) FILTER (WHERE d.status = 'failed')::int AS recent_failure_count,
+         (
+           SELECT d2.error
+           FROM alert_channel_deliveries d2
+           WHERE d2.channel = d.channel
+             AND d2.status = 'failed'
+             AND d2.updated_at >= $1::timestamptz
+           ORDER BY d2.updated_at DESC, d2.alert_id DESC
+           LIMIT 1
+         ) AS last_error
+       FROM alert_channel_deliveries d
+       WHERE d.updated_at >= $1::timestamptz
+       GROUP BY d.channel
+       ORDER BY d.channel ASC`,
+      [cutoffIso],
+    );
+    return res.rows.map((r) => {
+      const lastSuccessAt = toNullIso(r.last_success_at);
+      const lastFailureAt = toNullIso(r.last_failure_at);
+      const lastStatus: AlertChannelDeliveryStatus =
+        lastSuccessAt !== null &&
+        (lastFailureAt === null || Date.parse(lastSuccessAt) > Date.parse(lastFailureAt))
+          ? 'sent'
+          : 'failed';
+      return {
+        channel: String(r.channel),
+        lastStatus,
+        lastSuccessAt,
+        lastFailureAt,
+        lastError: toNullStr(r.last_error),
+        recentFailureCount: toNum(r.recent_failure_count, 0),
+        recentSuccessCount: toNum(r.recent_success_count, 0),
+      };
+    });
   }
 
   // Budget Counter Snapshots (Redis restart recovery)

@@ -4,9 +4,14 @@ import {
   type FinOpsAnomaly,
   type FinOpsAnomalySeverity,
   type ScopeType,
+  type UpdateFinOpsAnomalyPatch,
 } from '@agy/shared';
 import type { AppServices } from '../routes/context.js';
-import { dispatchSpendRiseNotification } from './alertDispatcher.js';
+import {
+  dispatchSpendRiseNotification,
+  isTransientAlertDeliveryFailure,
+  type SpendRiseNews,
+} from './alertDispatcher.js';
 import { getDateKeyInTz, getLocalMidnightIsoInTz, normalizeTimeZone } from './budgetEngine.js';
 
 export interface DailySpendPoint {
@@ -17,6 +22,10 @@ export interface DailySpendPoint {
 export interface SeasonalAnomalyOptions {
   /** Minimum observed USD required before flagging a spike (default: 10). */
   minUsd?: number;
+  /** Minimum observed-to-baseline ratio required before flagging (e.g. 2.0 for single users). */
+  minRatio?: number;
+  /** Minimum USD above baseline required before flagging (e.g. 50 for single users). */
+  minExtraUsd?: number;
   /** Minimum robust seasonal z-score required to trigger a warning anomaly (default: 3.0). */
   zThreshold?: number;
   /** Robust seasonal z-score threshold for critical severity (default: max(5.0, zThreshold + 2.0)). */
@@ -45,6 +54,8 @@ export interface SeasonalSweepResult {
   evaluatedScopes: number;
   detectedCount: number;
   newlyPersistedCount: number;
+  updatedCount: number;
+  autoClosedCount: number;
   anomalies: FinOpsAnomaly[];
 }
 
@@ -79,16 +90,18 @@ function computeStdDev(values: number[]): number {
 /**
  * Deterministic weekday-aware seasonal z-score / MAD daily spend spike detector.
  *
- * Separates Mon–Fri (`weekday`) and Sat–Sun (`weekend`) baselines so normal Monday
+ * Separates Mon-Fri (`weekday`) and Sat-Sun (`weekend`) baselines so normal Monday
  * work-week ramp-ups never false-positive after quiet weekends. Uses median + MAD
- * (scaled by 1.4826) for outlier-resistant location and dispersion, falling back to
- * stdDev / a 10% relative floor when a baseline is constant (MAD === 0).
+ * (scaled by 1.4826) for outlier-resistant location and dispersion, with a minimum 10%
+ * relative scale floor so small day-to-day drift on tight baselines is never flagged.
  */
 export function detectSeasonalSpendAnomalies(
   dailyPoints: DailySpendPoint[],
   options: SeasonalAnomalyOptions = {},
 ): DetectedSeasonalAnomaly[] {
   const minUsd = options.minUsd ?? 10;
+  const minRatio = options.minRatio;
+  const minExtraUsd = options.minExtraUsd;
   const zThreshold = options.zThreshold ?? 3.0;
   const criticalZThreshold = options.criticalZThreshold ?? Math.max(5.0, zThreshold + 2.0);
   const minBaselinePoints = Math.max(2, Math.floor(options.minBaselinePoints ?? 3));
@@ -140,11 +153,15 @@ export function detectSeasonalSpendAnomalies(
       const madSigma = MAD_CONSISTENCY_FACTOR * madUsd;
       const stdDevUsd = computeStdDev(windowValues);
 
-      if (current.spendUsd >= minUsd && current.spendUsd > baselineUsd) {
+      const deltaUsd = current.spendUsd - baselineUsd;
+      const meetsRatio = minRatio === undefined || current.spendUsd >= baselineUsd * minRatio;
+      const meetsExtra = minExtraUsd === undefined || deltaUsd >= minExtraUsd;
+
+      if (current.spendUsd >= minUsd && deltaUsd > 0 && meetsRatio && meetsExtra) {
         const floorSigma = Math.max(baselineUsd * 0.1, 1.0);
-        const effectiveScale =
-          madSigma > 1e-6 ? madSigma : Math.max(stdDevUsd, floorSigma);
-        const rawZ = (current.spendUsd - baselineUsd) / effectiveScale;
+        const dispersion = madSigma > 1e-6 ? madSigma : stdDevUsd;
+        const effectiveScale = Math.max(dispersion, floorSigma);
+        const rawZ = deltaUsd / effectiveScale;
 
         if (Number.isFinite(rawZ) && rawZ >= zThreshold) {
           const zScore = Number(rawZ.toFixed(2));
@@ -181,6 +198,11 @@ export interface EvaluateSeasonalSweepOptions extends SeasonalAnomalyOptions {
   lookbackDays?: number;
   /** Optional scopes to restrict evaluation to (defaults to org, bu, team, user). */
   scopeTypes?: ScopeType[];
+  /**
+   * When true, retries transiently failed alert channel deliveries for open recent anomalies.
+   * Defaults to false so interactive HTTP requests never block on webhook retries.
+   */
+  retryFailedChannels?: boolean;
   log?: Pick<FastifyBaseLogger, 'info' | 'warn' | 'error'>;
   now?: Date;
 }
@@ -189,6 +211,12 @@ export interface EvaluateSeasonalSweepOptions extends SeasonalAnomalyOptions {
 const SCOPE_ORDER: ScopeType[] = ['user', 'team', 'bu', 'org'];
 /** Smaller scopes that make up this share of a rise are its cause. */
 const MAIN_CAUSE_SHARE = 0.5;
+/** Single-person spikes must be at least twice normal AND at least $50 above normal. */
+export const USER_ANOMALY_MIN_RATIO = 2.0;
+export const USER_ANOMALY_MIN_EXTRA_USD = 50;
+const MAX_OPEN_DAILY_ANOMALIES = 10_000;
+const MAX_TRACKED_RISE_DAYS = 60;
+const RETRY_DELIVERY_WINDOW_MS = 24 * 60 * 60_000;
 
 interface SpendSeries {
   scopeType: ScopeType;
@@ -204,10 +232,145 @@ interface Rise {
   key: string;
   series: SpendSeries;
   spike: DetectedSeasonalAnomaly;
+  /** Existing row for this exact date (by ID or merged `detailJson.days`). */
+  exactExisting: FinOpsAnomaly | undefined;
+  /** Existing row or currently open scope row (used by `selectNews` to suppress duplicate alerts). */
   existing: FinOpsAnomaly | undefined;
-  /** Today or yesterday. Older days are saved, but nobody needs a message about them. */
+  /** Today or yesterday. Older days are saved as closed history, and nobody gets a message about them. */
   isRecent: boolean;
   continuesReportedRise: boolean;
+}
+
+function parseDetailObject(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return {};
+  }
+  return {};
+}
+
+function readCoveredDates(anomaly: FinOpsAnomaly): string[] {
+  const detail = parseDetailObject(anomaly.detailJson);
+  const dates = new Set<string>();
+  if (typeof detail.date === 'string' && ISO_DATE_REGEX.test(detail.date)) {
+    dates.add(detail.date);
+  }
+  if (typeof detail.latestDate === 'string' && ISO_DATE_REGEX.test(detail.latestDate)) {
+    dates.add(detail.latestDate);
+  }
+  if (Array.isArray(detail.days)) {
+    for (const entry of detail.days) {
+      if (typeof entry === 'string' && ISO_DATE_REGEX.test(entry)) {
+        dates.add(entry);
+      }
+    }
+  }
+  return Array.from(dates).sort();
+}
+
+function readAnomalyLatestDate(anomaly: FinOpsAnomaly): string {
+  const detail = parseDetailObject(anomaly.detailJson);
+  if (typeof detail.latestDate === 'string' && ISO_DATE_REGEX.test(detail.latestDate)) {
+    return detail.latestDate;
+  }
+  if (typeof detail.date === 'string' && ISO_DATE_REGEX.test(detail.date)) {
+    return detail.date;
+  }
+  return anomaly.detectedAt.slice(0, 10);
+}
+
+function isNewerAnomaly(candidate: FinOpsAnomaly, current: FinOpsAnomaly): boolean {
+  const detDiff = Date.parse(candidate.detectedAt) - Date.parse(current.detectedAt);
+  if (Number.isFinite(detDiff) && detDiff !== 0) return detDiff > 0;
+  const updDiff = Date.parse(candidate.updatedAt) - Date.parse(current.updatedAt);
+  if (Number.isFinite(updDiff) && updDiff !== 0) return updDiff > 0;
+  return candidate.anomalyId.localeCompare(current.anomalyId) > 0;
+}
+
+function buildMergedOpenAnomalyPatch(
+  openRow: FinOpsAnomaly,
+  scopeName: string,
+  spike: DetectedSeasonalAnomaly,
+  nowIso: string,
+): UpdateFinOpsAnomalyPatch | null {
+  const prevDetail = parseDetailObject(openRow.detailJson);
+  const prevDays = readCoveredDates(openRow);
+  const mergedDays = Array.from(new Set([...prevDays, spike.date]))
+    .sort()
+    .slice(-MAX_TRACKED_RISE_DAYS);
+  const startedDate =
+    typeof prevDetail.startedDate === 'string' && ISO_DATE_REGEX.test(prevDetail.startedDate)
+      ? prevDetail.startedDate
+      : mergedDays[0] ?? spike.date;
+  const prevLatestDate = readAnomalyLatestDate(openRow);
+  const isNewerOrSameDay = !prevLatestDate || spike.date >= prevLatestDate;
+
+  const prevPeak =
+    typeof prevDetail.peakObservedUsd === 'number' && Number.isFinite(prevDetail.peakObservedUsd)
+      ? prevDetail.peakObservedUsd
+      : openRow.observedUsd;
+  const prevPeakDate =
+    typeof prevDetail.peakDate === 'string' && ISO_DATE_REGEX.test(prevDetail.peakDate)
+      ? prevDetail.peakDate
+      : prevLatestDate || spike.date;
+  const peakObservedUsd = Math.max(prevPeak, spike.observedUsd);
+  const peakDate = spike.observedUsd >= prevPeak ? spike.date : prevPeakDate;
+
+  const nextObservedUsd = isNewerOrSameDay ? spike.observedUsd : openRow.observedUsd;
+  const nextBaselineUsd = isNewerOrSameDay ? spike.baselineUsd : openRow.baselineUsd;
+  const nextZScore = isNewerOrSameDay ? spike.zScore : openRow.zScore;
+  const nextSeverity: FinOpsAnomalySeverity =
+    openRow.severity === 'critical' || spike.severity === 'critical' ? 'critical' : 'warning';
+  const nextDate = isNewerOrSameDay ? spike.date : prevLatestDate;
+
+  const nextDetail: Record<string, unknown> = {
+    ...prevDetail,
+    date: nextDate,
+    startedDate,
+    latestDate: nextDate,
+    latestObservedUsd: nextObservedUsd,
+    peakObservedUsd,
+    peakDate,
+    days: mergedDays,
+    ...(isNewerOrSameDay
+      ? {
+          dayBucket: spike.dayBucket,
+          madUsd: spike.madUsd,
+          stdDevUsd: spike.stdDevUsd,
+          baselineSampleSize: spike.baselineSampleSize,
+        }
+      : {}),
+    notified: prevDetail.notified !== false,
+  };
+  const nextDetailJson = JSON.stringify(nextDetail);
+
+  const unchanged =
+    openRow.scopeName === scopeName &&
+    openRow.severity === nextSeverity &&
+    openRow.observedUsd === nextObservedUsd &&
+    openRow.baselineUsd === nextBaselineUsd &&
+    openRow.zScore === nextZScore &&
+    prevDays.length === mergedDays.length &&
+    prevDays.every((d, i) => d === mergedDays[i]) &&
+    prevPeak === peakObservedUsd &&
+    prevLatestDate === nextDate &&
+    openRow.detailJson === nextDetailJson;
+  if (unchanged) return null;
+
+  return {
+    scopeName,
+    severity: nextSeverity,
+    observedUsd: nextObservedUsd,
+    baselineUsd: nextBaselineUsd,
+    zScore: nextZScore,
+    detailJson: nextDetailJson,
+    updatedAt: nowIso,
+  };
 }
 
 /** True when people were told about this anomaly, or about the rise that it belongs to. */
@@ -287,6 +450,78 @@ function selectNews(rises: readonly Rise[]): Rise[] {
     }
   }
   return news;
+}
+
+function isFinOpsAnomalyRecord(value: unknown): value is FinOpsAnomaly {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.anomalyId === 'string' &&
+    typeof record.scopeType === 'string' &&
+    typeof record.scopeId === 'string' &&
+    typeof record.scopeName === 'string' &&
+    typeof record.observedUsd === 'number' &&
+    typeof record.baselineUsd === 'number'
+  );
+}
+
+async function resolveRetrySpendRiseNews(
+  services: Pick<AppServices, 'repo'>,
+  openRow: FinOpsAnomaly,
+  openByScope: ReadonlyMap<string, FinOpsAnomaly>,
+  persistedById: ReadonlyMap<string, FinOpsAnomaly>,
+): Promise<SpendRiseNews> {
+  const detail = parseDetailObject(openRow.detailJson);
+  const hasGroupedMeta =
+    Array.isArray(detail.causes) ||
+    detail.group !== undefined ||
+    Array.isArray(detail.alsoHigher);
+  if (!hasGroupedMeta) {
+    return { causes: [openRow], group: null, alsoHigher: [] };
+  }
+
+  const byId = new Map<string, FinOpsAnomaly>();
+  for (const row of openByScope.values()) byId.set(row.anomalyId, row);
+  for (const [id, row] of persistedById.entries()) byId.set(id, row);
+  byId.set(openRow.anomalyId, openRow);
+
+  const resolveEntry = async (entry: unknown): Promise<FinOpsAnomaly | null> => {
+    if (isFinOpsAnomalyRecord(entry)) {
+      const existing = byId.get(entry.anomalyId);
+      if (!existing) byId.set(entry.anomalyId, entry);
+      return existing ?? entry;
+    }
+    if (typeof entry === 'string' && entry.trim()) {
+      const id = entry.trim();
+      const cached = byId.get(id);
+      if (cached) return cached;
+      const loaded = await services.repo.getFinOpsAnomalyById(id).catch(() => null);
+      if (loaded) byId.set(id, loaded);
+      return loaded;
+    }
+    return null;
+  };
+  const resolveList = async (raw: unknown): Promise<FinOpsAnomaly[]> => {
+    if (!Array.isArray(raw)) return [];
+    const out: FinOpsAnomaly[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      const row = await resolveEntry(item);
+      if (!row || seen.has(row.anomalyId)) continue;
+      seen.add(row.anomalyId);
+      out.push(row);
+    }
+    return out;
+  };
+
+  const causes = await resolveList(detail.causes);
+  const group = detail.group != null ? await resolveEntry(detail.group) : null;
+  const alsoHigher = await resolveList(detail.alsoHigher);
+  return {
+    causes: causes.length > 0 ? causes : [openRow],
+    group,
+    alsoHigher,
+  };
 }
 
 /**
@@ -397,8 +632,11 @@ export async function evaluateAndPersistSeasonalAnomalies(
       date,
       spendUsd,
     }));
+    const isUserScope = series.scopeType === 'user';
     const spikes = detectSeasonalSpendAnomalies(dailyPoints, {
       minUsd: options.minUsd,
+      minRatio: options.minRatio ?? (isUserScope ? USER_ANOMALY_MIN_RATIO : undefined),
+      minExtraUsd: options.minExtraUsd ?? (isUserScope ? USER_ANOMALY_MIN_EXTRA_USD : undefined),
       zThreshold: options.zThreshold,
       criticalZThreshold: options.criticalZThreshold,
       minBaselinePoints: options.minBaselinePoints,
@@ -417,52 +655,169 @@ export async function evaluateAndPersistSeasonalAnomalies(
     detectedByScope.push({ key, series, spikes, sortedDates });
   }
 
-  // Phase 2: single batched SQL lookup for all candidate + preceding anomaly IDs
+  // Phase 2: batched SQL lookup for candidate/preceding anomaly IDs plus currently open daily spikes
+  // (one open item per scope, plus auto-close detection when spend returns to normal).
+  const [existingRows, openRows] = await Promise.all([
+    candidateAnomalyIds.size > 0
+      ? services.repo.listFinOpsAnomaliesByIds(Array.from(candidateAnomalyIds))
+      : Promise.resolve<FinOpsAnomaly[]>([]),
+    services.repo.listFinOpsAnomalies({
+      status: 'open',
+      anomalyType: 'daily_spike',
+      limit: MAX_OPEN_DAILY_ANOMALIES,
+    }),
+  ]);
+
   const savedAll = new Map<string, FinOpsAnomaly>();
-  if (candidateAnomalyIds.size > 0) {
-    const existingRows = await services.repo.listFinOpsAnomaliesByIds(
-      Array.from(candidateAnomalyIds),
-    );
-    for (const anomaly of existingRows) {
-      savedAll.set(anomaly.anomalyId, anomaly);
+  const coveredRowByScopeDate = new Map<string, Map<string, FinOpsAnomaly>>();
+  const recordCovered = (anomaly: FinOpsAnomaly) => {
+    const scopeKey = keyOf(anomaly.scopeType, anomaly.scopeId);
+    let dateMap = coveredRowByScopeDate.get(scopeKey);
+    if (!dateMap) {
+      dateMap = new Map();
+      coveredRowByScopeDate.set(scopeKey, dateMap);
+    }
+    for (const coveredDate of readCoveredDates(anomaly)) {
+      const prior = dateMap.get(coveredDate);
+      if (!prior || isNewerAnomaly(anomaly, prior)) {
+        dateMap.set(coveredDate, anomaly);
+      }
+    }
+  };
+  for (const anomaly of existingRows) {
+    savedAll.set(anomaly.anomalyId, anomaly);
+    recordCovered(anomaly);
+  }
+  const openByScope = new Map<string, FinOpsAnomaly>();
+  for (const anomaly of openRows) {
+    savedAll.set(anomaly.anomalyId, anomaly);
+    recordCovered(anomaly);
+    const scopeKey = keyOf(anomaly.scopeType, anomaly.scopeId);
+    const prior = openByScope.get(scopeKey);
+    if (!prior || isNewerAnomaly(anomaly, prior)) {
+      openByScope.set(scopeKey, anomaly);
     }
   }
+  const initialOpenScopes = new Map(openByScope);
 
   const rises: Rise[] = [];
+  const recentSpikingScopes = new Set<string>();
   for (const { key, series, spikes, sortedDates } of detectedByScope) {
     const savedOn = (date: string) =>
-      savedAll.get(buildSeasonalAnomalyId(series.scopeType, series.scopeId, date));
+      savedAll.get(buildSeasonalAnomalyId(series.scopeType, series.scopeId, date)) ??
+      coveredRowByScopeDate.get(key)?.get(date);
     const reportedInThisRun = new Set<string>();
 
     for (const spike of spikes) {
-      const existing = savedOn(spike.date);
+      const exactExisting = savedOn(spike.date);
       const isRecent = spike.date >= yesterday;
-      const continuesReportedRise = precedingDays(sortedDates, spike.date).some((date) => {
-        const earlier = savedOn(date);
-        return earlier ? isOpenNews(earlier) : reportedInThisRun.has(date);
-      });
+      if (isRecent) recentSpikingScopes.add(key);
+      const openForScope = isRecent ? openByScope.get(key) : undefined;
+      const existing = exactExisting ?? openForScope;
+      const continuesReportedRise =
+        (openForScope !== undefined && wasNotified(openForScope)) ||
+        precedingDays(sortedDates, spike.date).some((date) => {
+          const earlier = savedOn(date);
+          return earlier ? isOpenNews(earlier) : reportedInThisRun.has(date);
+        });
       if (isRecent || continuesReportedRise) reportedInThisRun.add(spike.date);
-      rises.push({ key, series, spike, existing, isRecent, continuesReportedRise });
+      rises.push({ key, series, spike, exactExisting, existing, isRecent, continuesReportedRise });
     }
   }
 
   const news = new Set(selectNews(rises));
-  const persisted: FinOpsAnomaly[] = [];
+  const nowIso = now.toISOString();
+  const persistedById = new Map<string, FinOpsAnomaly>();
   const savedRise = new Map<Rise, FinOpsAnomaly>();
+  const createdRiseByAnomalyId = new Map<string, Rise>();
   const toNotify: Rise[] = [];
   let newlyPersistedCount = 0;
+  let updatedCount = 0;
 
   for (const rise of rises) {
-    const { series, spike, existing, isRecent, continuesReportedRise } = rise;
-    if (existing && !isRecent) {
-      // That day is over, so its amount no longer changes.
-      persisted.push(existing);
+    const { key, series, spike, exactExisting, isRecent, continuesReportedRise } = rise;
+    if (!isRecent) {
+      // Older days stay out of the Inbox: keep existing records untouched and save unseen days as closed history.
+      if (exactExisting) {
+        persistedById.set(exactExisting.anomalyId, exactExisting);
+        continue;
+      }
+      const detectedAt = `${spike.date}T23:59:59.000Z`;
+      const row = await services.repo.upsertFinOpsAnomaly({
+        anomalyId: buildSeasonalAnomalyId(series.scopeType, series.scopeId, spike.date),
+        scopeType: series.scopeType,
+        scopeId: series.scopeId,
+        scopeName: series.scopeName,
+        anomalyType: 'daily_spike',
+        severity: spike.severity,
+        observedUsd: spike.observedUsd,
+        baselineUsd: spike.baselineUsd,
+        zScore: spike.zScore,
+        status: 'resolved',
+        updatedBy: 'system',
+        detailJson: JSON.stringify({
+          date: spike.date,
+          startedDate: spike.date,
+          latestDate: spike.date,
+          latestObservedUsd: spike.observedUsd,
+          peakObservedUsd: spike.observedUsd,
+          peakDate: spike.date,
+          days: [spike.date],
+          dayBucket: spike.dayBucket,
+          madUsd: spike.madUsd,
+          stdDevUsd: spike.stdDevUsd,
+          baselineSampleSize: spike.baselineSampleSize,
+          notified: false,
+          historical: true,
+          closedReason: 'historical_backfill',
+          closedBy: 'system',
+          closedAt: nowIso,
+        }),
+        detectedAt,
+      });
+      persistedById.set(row.anomalyId, row);
+      recordCovered(row);
+      if (Date.parse(row.detectedAt) === Date.parse(detectedAt)) {
+        newlyPersistedCount += 1;
+      }
       continue;
     }
 
-    // The database keeps the first `detectedAt`, so getting our own value back proves that this
-    // run saved the anomaly, even when another run looked at the same moment.
-    const detectedAt = isRecent ? now.toISOString() : `${spike.date}T23:59:59.000Z`;
+    // Recent spike (today or yesterday): never reopen a day that was already closed or acknowledged.
+    if (exactExisting && exactExisting.status !== 'open') {
+      persistedById.set(exactExisting.anomalyId, exactExisting);
+      savedRise.set(rise, exactExisting);
+      continue;
+    }
+
+    let currentOpen = openByScope.get(key);
+    if (!currentOpen && openRows.length >= MAX_OPEN_DAILY_ANOMALIES) {
+      currentOpen =
+        (await services.repo.findOpenAnomalyByScope(
+          series.scopeType,
+          series.scopeId,
+          'daily_spike',
+        )) ?? undefined;
+      if (currentOpen) openByScope.set(key, currentOpen);
+    }
+
+    if (currentOpen) {
+      const patch = buildMergedOpenAnomalyPatch(currentOpen, series.scopeName, spike, nowIso);
+      const updated = patch
+        ? ((await services.repo.updateAnomalyEvent(currentOpen.anomalyId, patch)) ?? currentOpen)
+        : currentOpen;
+      if (patch) updatedCount += 1;
+      openByScope.set(key, updated);
+      persistedById.set(updated.anomalyId, updated);
+      savedRise.set(rise, updated);
+      recordCovered(updated);
+      const createdRise = createdRiseByAnomalyId.get(updated.anomalyId);
+      if (createdRise) savedRise.set(createdRise, updated);
+      continue;
+    }
+
+    // No open anomaly exists for this scope yet. The database keeps the first `detectedAt`, so
+    // getting our own value back proves that this run created it even under concurrent sweeps.
     const row = await services.repo.upsertFinOpsAnomaly({
       anomalyId: buildSeasonalAnomalyId(series.scopeType, series.scopeId, spike.date),
       scopeType: series.scopeType,
@@ -473,24 +828,54 @@ export async function evaluateAndPersistSeasonalAnomalies(
       observedUsd: spike.observedUsd,
       baselineUsd: spike.baselineUsd,
       zScore: spike.zScore,
+      status: 'open',
       detailJson: JSON.stringify({
         date: spike.date,
+        startedDate: spike.date,
+        latestDate: spike.date,
+        latestObservedUsd: spike.observedUsd,
+        peakObservedUsd: spike.observedUsd,
+        peakDate: spike.date,
+        days: [spike.date],
         dayBucket: spike.dayBucket,
         madUsd: spike.madUsd,
         stdDevUsd: spike.stdDevUsd,
         baselineSampleSize: spike.baselineSampleSize,
         // A recent rise is either news itself or part of a rise that people hear about.
-        notified: existing ? wasNotified(existing) : isRecent || continuesReportedRise,
+        notified: isRecent || continuesReportedRise,
       }),
-      detectedAt,
+      detectedAt: nowIso,
     });
-    persisted.push(row);
+    if (row.status === 'open') openByScope.set(key, row);
+    persistedById.set(row.anomalyId, row);
     savedRise.set(rise, row);
-    if (existing || Date.parse(row.detectedAt) !== Date.parse(detectedAt)) continue;
+    recordCovered(row);
+    if (Date.parse(row.detectedAt) !== Date.parse(nowIso)) continue;
     newlyPersistedCount += 1;
+    createdRiseByAnomalyId.set(row.anomalyId, rise);
     if (news.has(rise)) toNotify.push(rise);
   }
 
+  // Auto-close open daily anomalies whose scope has returned to normal across today and yesterday.
+  let autoClosedCount = 0;
+  for (const [key, openRow] of initialOpenScopes) {
+    if (!scopeTypeSet.has(openRow.scopeType)) continue;
+    if (recentSpikingScopes.has(key)) continue;
+    if (options.latestOnly && readAnomalyLatestDate(openRow) >= yesterday) continue;
+    const closed = await services.repo.closeOpenAnomalyByScope(
+      openRow.scopeType,
+      openRow.scopeId,
+      'returned_to_normal',
+      nowIso,
+      'daily_spike',
+    );
+    if (closed > 0) {
+      autoClosedCount += closed;
+      openByScope.delete(key);
+    }
+  }
+
+  const dispatchedAnomalyIds = new Set<string>();
   if (toNotify.length > 0) {
     const isAround = (outer: Rise, inner: Rise) =>
       outer.spike.date === inner.spike.date && inner.series.partOf.has(outer.key);
@@ -502,23 +887,78 @@ export async function evaluateAndPersistSeasonalAnomalies(
       toNotify.length > 1
         ? connected.find((r) => toNotify.every((cause) => isAround(r, cause)))
         : undefined;
-    const rowsOf = (list: Rise[]) =>
-      list.map((rise) => savedRise.get(rise)).filter((row) => row !== undefined);
-    await dispatchSpendRiseNotification(
-      services,
-      {
-        causes: rowsOf(toNotify.sort((a, b) => extraUsd(b) - extraUsd(a))),
-        group: (group && savedRise.get(group)) ?? null,
-        alsoHigher: rowsOf(connected.filter((r) => r !== group)),
-      },
-      { log: options.log },
-    );
+    const rowsOf = (list: Rise[]) => {
+      const seen = new Set<string>();
+      const out: FinOpsAnomaly[] = [];
+      for (const rise of list) {
+        const row = savedRise.get(rise);
+        if (!row || seen.has(row.anomalyId)) continue;
+        seen.add(row.anomalyId);
+        out.push(row);
+      }
+      return out;
+    };
+    const causes = rowsOf([...toNotify].sort((a, b) => extraUsd(b) - extraUsd(a)));
+    const groupRow = (group && savedRise.get(group)) ?? null;
+    if (causes.length > 0) {
+      await dispatchSpendRiseNotification(
+        services,
+        {
+          causes,
+          group: groupRow,
+          alsoHigher: rowsOf(connected.filter((r) => r !== group)),
+        },
+        { log: options.log },
+      );
+      dispatchedAnomalyIds.add((groupRow ?? causes[0]!).anomalyId);
+    }
   }
 
+  // Retry transiently failed channel deliveries for still-open recent daily spikes only when opted in.
+  if (options.retryFailedChannels) {
+    const recentHealth = await services.repo.listRecentChannelHealth().catch(() => []);
+    if (recentHealth.some((entry) => entry.recentFailureCount > 0)) {
+      for (const openRow of openByScope.values()) {
+        if (dispatchedAnomalyIds.has(openRow.anomalyId)) continue;
+        if (!wasNotified(openRow)) continue;
+        const ageMs = now.getTime() - Date.parse(openRow.detectedAt);
+        if (Number.isFinite(ageMs) && ageMs > RETRY_DELIVERY_WINDOW_MS) continue;
+        const deliveries = await services.repo
+          .getAlertChannelDeliveries(openRow.anomalyId)
+          .catch(() => ({}));
+        const entries = Object.entries(deliveries);
+        const hasTransientFailure = entries.some(
+          ([, entry]) => entry.status === 'failed' && isTransientAlertDeliveryFailure(entry),
+        );
+        if (!hasTransientFailure) continue;
+        const permanentFailedChannels = entries
+          .filter(
+            ([, entry]) => entry.status === 'failed' && !isTransientAlertDeliveryFailure(entry),
+          )
+          .map(([channel]) => channel);
+        const retryNews = await resolveRetrySpendRiseNews(
+          services,
+          openRow,
+          openByScope,
+          persistedById,
+        );
+        await dispatchSpendRiseNotification(services, retryNews, {
+          log: options.log,
+          alertId: openRow.anomalyId,
+          ...(permanentFailedChannels.length > 0 ? { skipChannels: permanentFailedChannels } : {}),
+        });
+        dispatchedAnomalyIds.add(openRow.anomalyId);
+      }
+    }
+  }
+
+  const persisted = Array.from(persistedById.values());
   return {
     evaluatedScopes: seriesByScope.size,
     detectedCount: persisted.length,
     newlyPersistedCount,
+    updatedCount,
+    autoClosedCount,
     anomalies: persisted,
   };
 }

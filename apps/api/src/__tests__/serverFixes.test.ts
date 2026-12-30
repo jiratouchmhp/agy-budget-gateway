@@ -146,7 +146,11 @@ describe('Approving another amount', () => {
       });
       const request = await o.askFor(350);
       await o.post(`/api/v1/topups/${request.requestId}/decide`, { decision: 'approved', approvedUsd: 200 });
-      await vi.waitFor(() => expect(sent.join()).toContain('+$200.00 instead of the $350.00 asked for'));
+      await vi.waitFor(() =>
+        expect(sent.join()).toContain(
+          '+$200.00 per day (7 days, $200.00 added to monthly ceiling) instead of the $350.00 asked for',
+        ),
+      );
     } finally {
       await o.app.close();
     }

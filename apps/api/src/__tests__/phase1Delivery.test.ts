@@ -624,7 +624,11 @@ describe('Collecting alerts from Pub/Sub', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ ok: true, principal: PUSH_ACCOUNT, deduplicated: false });
     expect(mail.mails).toHaveLength(1);
-    expect(mail.mails[0].to).toEqual(['finops@example.com', 'team-lead@example.com']);
+    expect(mail.mails[0].to).toEqual([
+      'finops@example.com',
+      'team-lead@example.com',
+      'david.chen@acme-fin.internal',
+    ]);
     const { subject, body } = readMail(mail.mails[0]);
     const team = (await app.services.repo.getTeam(SEED_TEAM_IDS.paymentsCore))!;
     expect(subject).toBe(`${team.name} has used 86% of the monthly budget`);
@@ -1439,14 +1443,14 @@ describe('Scheduled checks', () => {
       }
     };
 
-    await runDay(0, 40);
+    await runDay(0, 80);
     // The company, the unit and the team are only higher because of this one person
     expect(mail.mails).toHaveLength(1);
     const wednesday = readMail(mail.mails[0]);
     expect(wednesday.subject).toBe(
-      'Unusual spend: Dana Lee (dana@example.com) spent $40.00 on 16 December 2026',
+      'Unusual spend: Dana Lee (dana@example.com) spent $80.00 on 16 December 2026',
     );
-    expect(wednesday.body).toContain('A normal weekday is about $21.00, so this is 1.9 times as much.');
+    expect(wednesday.body).toContain('A normal weekday is about $21.00, so this is 3.8 times as much.');
     expect(wednesday.body).toContain(
       'Also higher than normal that day: Payments (team), Engineering (business unit), Example Company (organization).',
     );
@@ -1454,17 +1458,17 @@ describe('Scheduled checks', () => {
 
     // The console keeps the amount up to date without another message
     const [person] = await repo.listFinOpsAnomalies({ scopeType: 'user', limit: 10 });
-    expect(person.observedUsd).toBe(480);
+    expect(person.observedUsd).toBe(960);
 
     // The rise carries on over the next day
-    await runDay(1, 40);
+    await runDay(1, 80);
     expect(mail.mails).toHaveLength(1);
 
     // Someone looked into it and closed it, so the next rise is news again
     for (const anomaly of await repo.listFinOpsAnomalies({ limit: 100 })) {
       await repo.updateFinOpsAnomalyStatus(anomaly.anomalyId, 'resolved', 'admin@example.com');
     }
-    await runDay(2, 40);
+    await runDay(2, 80);
     expect(mail.mails).toHaveLength(2);
     expect(readMail(mail.mails[1]).subject).toContain('18 December 2026');
   });
@@ -1527,10 +1531,10 @@ describe('Scheduled checks', () => {
 
     it('stays quiet when the team crosses its own level hours after the person', async () => {
       const { spendOf, check } = await startWithTeams();
-      await spendOf('Dana Lee', 9, 45);
+      await spendOf('Dana Lee', 9, 75);
       const first = await check(10);
       expect(first.map((message) => message.subject)).toEqual([
-        'Unusual spend: Dana Lee (dana@example.com) spent $45.00 on 16 December 2026',
+        'Unusual spend: Dana Lee (dana@example.com) spent $75.00 on 16 December 2026',
       ]);
       expect(first[0].body).not.toContain('Also higher');
       await spendOf('Dana Lee', 11, 400);
@@ -1568,10 +1572,10 @@ describe('Scheduled checks', () => {
     it('does not name everyone when a whole team spends more', async () => {
       const { spendOf, check } = await startWithTeams();
       // Each of the three is well above normal, and none of them is half of the rise
-      for (const name of ['Cy', 'Eve', 'Fay']) await spendOf(name, 9, 60);
+      for (const name of ['Cy', 'Eve', 'Fay']) await spendOf(name, 9, 80);
       const messages = await check(10);
       expect(messages).toHaveLength(1);
-      expect(messages[0].subject).toContain('Search (team) spent $180.00');
+      expect(messages[0].subject).toContain('Search (team) spent $240.00');
       for (const name of ['Cy', 'Eve', 'Fay']) expect(messages[0].body).toContain(`- ${name} (`);
       for (const name of ['Dana Lee', 'Ari', 'Bo']) await spendOf(name, 11, 21);
       expect(await check(12)).toEqual([]);
@@ -1703,6 +1707,7 @@ describe('Scheduled checks', () => {
       prompt_retention: 1,
       topup_expiry: 1,
       model_reconciliation: 0,
+      personal_budget_digest: 0,
     });
     const { events } = await repo.listSocAuditEvents({ limit: 10 });
     expect(events.map((event) => event.auditId.split('-')[0])).toEqual(['recent']);
@@ -1724,6 +1729,7 @@ describe('Scheduled checks', () => {
       prompt_retention: 1,
       topup_expiry: 1,
       model_reconciliation: 0,
+      personal_budget_digest: 0,
     });
     expect(database.topUps()).toEqual({ approved: 1, expired: 1 });
     expect(describeScheduledChecks(run)).toMatchObject({
@@ -1962,6 +1968,7 @@ describe('System Health', () => {
     const alertDelivery = async () => (await readHealth(app))('alert_delivery');
     expect((await alertDelivery()).status).toBe('healthy');
 
+    // SMTP 535 auth refusal is permanent, so Pub/Sub push acks with 200 while recording degraded health.
     const failed = await pushAlert(app, raiseTeamAlert().message);
     expect(failed.statusCode).toBe(200);
     await pushAlert(app, raiseTeamAlert().message);

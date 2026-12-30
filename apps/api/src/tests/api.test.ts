@@ -406,7 +406,25 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(internalRes.statusCode).toBe(200);
     expect(internalRes.json()).toEqual({});
 
-    // Alex Rivera is seeded at 89.6% ($89.60/$100) — 1 live Opus turn crosses 90% and auto-downgrades!
+    // Alex Rivera is seeded at 89.6% ($89.60/$100). With settled-only threshold evaluation,
+    // the call that crosses 90% ($0.50 -> $90.10 settled) is allowed, and the next call auto-downgrades.
+    const alexCrossRes = await app.inject({
+      method: 'POST',
+      url: '/gateway/v1beta/models/claude-opus-5-5:streamGenerateContent?alt=sse',
+      headers: {
+        'x-agy-simulate-user-id': SEED_USER_IDS.alex,
+      },
+      payload: {
+        prompt: 'Settle past the 90% threshold.',
+        simulatedInputTokens: 0,
+        simulatedCachedTokens: 0,
+        simulatedOutputTokens: 25_000,
+        simulatedThinkingTokens: 0,
+      },
+    });
+    expect(alexCrossRes.statusCode).toBe(200);
+    expect(alexCrossRes.headers['x-agy-budget-action']).toBe('allowed');
+
     const alexRes = await app.inject({
       method: 'POST',
       url: '/gateway/v1beta/models/claude-opus-5-5:streamGenerateContent?alt=sse',
@@ -498,17 +516,25 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(r3AlertPcts).toContain(85);
     expect(r3AlertPcts).not.toContain(70);
 
-    // Step 4: 90% crossing -> est on Opus = $0.60 (10k in $0.04 + 28k out $0.56) -> projected $9.30 (93% >= 90%)
-    // Auto-downgraded to gemini-4-hydrogen!
+    // Step 4: 90% crossing -> +$0.60 (10k in $0.04 + 28k out $0.56) -> settles to $9.30 (93% >= 90%).
+    // With settled-only threshold evaluation, this call is allowed and emits the 90% alert on settle;
+    // the subsequent call (starting at 93% settled) auto-downgrades to gemini-4-hydrogen!
     const r4 = await sendOpus(28_000);
     expect(r4.statusCode).toBe(200);
-    expect(r4.headers['x-agy-budget-action']).toBe('downgraded');
-    expect(r4.headers['x-agy-served-model']).toBe('gemini-4-hydrogen');
+    expect(r4.headers['x-agy-budget-action']).toBe('allowed');
     const r4Last = parseSseFrames(r4.body).at(-1) as {
       _agyMetadata: { alertsEmitted: BudgetAlertEvent[]; wasDowngraded: boolean };
     };
-    expect(r4Last._agyMetadata.wasDowngraded).toBe(true);
     expect(r4Last._agyMetadata.alertsEmitted.some((a) => a.thresholdPct === 90)).toBe(true);
+
+    const r4b = await sendOpus(2_000);
+    expect(r4b.statusCode).toBe(200);
+    expect(r4b.headers['x-agy-budget-action']).toBe('downgraded');
+    expect(r4b.headers['x-agy-served-model']).toBe('gemini-4-hydrogen');
+    const r4bLast = parseSseFrames(r4b.body).at(-1) as {
+      _agyMetadata: { wasDowngraded: boolean };
+    };
+    expect(r4bLast._agyMetadata.wasDowngraded).toBe(true);
 
     // Step 5: 100% hard block -> est on Opus = $1.80 (projected > $10.50 >= 100%) -> HTTP 429 BLOCK!
     const r5 = await sendOpus(88_000);

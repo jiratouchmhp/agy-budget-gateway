@@ -1550,10 +1550,13 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         cacheSavingsUsd: 0,
         latencyMs: totalLatencyMs,
         httpStatus: 429,
+        ...(reservation.rateLimitReason ? { errorCode: reservation.rateLimitReason } : {}),
       };
       await services.repo.insertFinOpsEvent(blockedFinOps);
       await services.repo.insertTraceSpans(requestId, [authSpan, budgetSpan]);
 
+      const isInflightHold = reservation.rateLimitReason === 'BUDGET_RESERVED_IN_FLIGHT';
+      const retryAfterSec = reservation.retryAfterSec ?? 5;
       const responseHeaders: Record<string, string> = {
         'X-AGY-Budget-Action': 'blocked',
         'X-AGY-Requested-Model': requestedModel,
@@ -1562,12 +1565,20 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         'X-AGY-Trace-Id': traceId,
         'X-AGY-Request-Id': requestId,
         'X-AGY-Cost-Usd': '0.000000',
+        ...(isInflightHold
+          ? {
+              'Retry-After': String(retryAfterSec),
+              'X-AGY-Rate-Limit-Reason': 'BUDGET_RESERVED_IN_FLIGHT',
+            }
+          : {}),
       };
       for (const [k, v] of Object.entries(responseHeaders)) {
         reply.header(k, v);
       }
 
-      const errorMessage = `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used). Request a temporary top-up at ${opsSettings.controlPlaneHost}/?mode=portal&action=topup`;
+      const errorMessage = isInflightHold
+        ? 'Too many calls are running at once. Try again in a few seconds.'
+        : `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used). Request a temporary top-up at ${opsSettings.controlPlaneHost}/?mode=portal&action=topup`;
       const resultPayload: GatewaySimulateResult = {
         executionMode: 'local_dev',
         requestId,
@@ -1601,7 +1612,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
 
       return reply.code(429).send({
         error: errorMessage,
-        code: 'BUDGET_EXHAUSTED',
+        code: isInflightHold ? 'BUDGET_RESERVED_IN_FLIGHT' : 'BUDGET_EXHAUSTED',
         ...resultPayload,
       });
     }

@@ -34,6 +34,10 @@ import {
   type AdminApiToken,
   type AdminApiTokenStatus,
   type AdminAuditEvent,
+  type AlertChannelDeliveryEntry,
+  type AlertChannelDeliveryMap,
+  type AlertChannelDeliveryStatus,
+  type AlertChannelHealthSummary,
   type AllowanceSource,
   type AuthPhase,
   type BillingPeriodClosure,
@@ -174,6 +178,7 @@ import {
   type UnmappedUserPolicy,
   type UpsertBillingPeriodClosureInput,
   type UpsertBudgetPolicyInput,
+  type UpdateFinOpsAnomalyPatch,
   type UpsertFinOpsAnomalyInput,
   type UpsertSocCaseTriageInput,
   type User,
@@ -1025,6 +1030,92 @@ export interface HasAutoApprovedTopUpInPeriodParams {
   scopeType?: string;
 }
 
+export type {
+  AlertChannelDeliveryEntry,
+  AlertChannelDeliveryMap,
+  AlertChannelDeliveryStatus,
+  AlertChannelHealthSummary,
+  UpdateFinOpsAnomalyPatch,
+};
+
+export interface CloseAllOpenAnomaliesFilter {
+  buId?: string;
+  closedBy: string;
+  reason: string;
+}
+
+export interface ListBudgetAlertsFilter {
+  limit?: number;
+  offset?: number;
+  acknowledged?: boolean;
+  /** Filters by exact `EnforcementScope` values or short `ScopeType` aliases (`org`, `bu`, `team`, `user`). */
+  scopeTypes?: readonly string[];
+  sinceIso?: string;
+  fromIso?: string;
+  toIso?: string;
+  search?: string;
+  rbacScope?:
+    | { role: 'bu_admin'; buId: string }
+    | { role: 'team_manager'; teamId: string };
+}
+
+export const PERSONAL_ALERT_SCOPE_TYPES = ['user_daily', 'user_monthly', 'user'] as const;
+
+export const DEFAULT_CHANNEL_HEALTH_WINDOW_MS = 7 * 24 * 60 * 60_000;
+
+export function expandBudgetAlertScopeTypes(scopeTypes: readonly string[]): string[] {
+  const expanded = new Set<string>();
+  for (const raw of scopeTypes) {
+    const normalized = raw.trim().toLowerCase();
+    if (!normalized) continue;
+    if (normalized === 'org') {
+      expanded.add('org_monthly');
+      expanded.add('org');
+    } else if (normalized === 'bu') {
+      expanded.add('bu_monthly');
+      expanded.add('bu');
+    } else if (normalized === 'team') {
+      expanded.add('team_monthly');
+      expanded.add('team');
+    } else if (normalized === 'user') {
+      expanded.add('user_daily');
+      expanded.add('user_monthly');
+      expanded.add('user');
+    } else {
+      expanded.add(normalized);
+    }
+  }
+  return Array.from(expanded);
+}
+
+export function mergeAnomalyCloseDetail(
+  existingDetailJson: string | null,
+  meta: { reason: string; closedBy: string; closedAt: string },
+): string {
+  let base: Record<string, unknown> = {};
+  if (existingDetailJson) {
+    try {
+      const parsed: unknown = JSON.parse(existingDetailJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        base = { ...(parsed as Record<string, unknown>) };
+      }
+    } catch {
+      base = {};
+    }
+  }
+  base.closedReason = meta.reason;
+  base.closedBy = meta.closedBy;
+  base.closedAt = meta.closedAt;
+  return JSON.stringify(base);
+}
+
+export function normalizeDeliveryError(error: string | undefined): string | null {
+  if (typeof error !== 'string') return null;
+  const trimmed = error.trim();
+  if (!trimmed) return null;
+  return trimmed.length > 2_000 ? trimmed.slice(0, 2_000) : trimmed;
+}
+
 export function evalTrialDiffHasFiles(diff: string): boolean {
   if (!diff) return false;
   const head = diff.slice(0, 2048);
@@ -1622,6 +1713,10 @@ export interface ControlPlaneRepository {
   } | null>;
   /** Marks approved top-ups whose window has ended as expired. Returns how many changed. */
   expireApprovedTopUps(now: Date): Promise<number>;
+  /** Lists approved shared-pool (`team`, `bu`, `org`) top-ups expiring in `(nowIso, withinIso]` that have not been warned yet. */
+  listExpiringTeamTopUps(withinIso: string, nowIso?: string): Promise<TopUpRequest[]>;
+  /** Marks a top-up's upcoming-expiry warning as sent (idempotent). Returns true when updated. */
+  markTopUpExpiryWarningSent(id: string, sentAtIso: string): Promise<boolean>;
 
   // Identity Config & Mappings
   hasIdpConfig(): Promise<boolean>;
@@ -1950,6 +2045,22 @@ export interface ControlPlaneRepository {
     status: FinOpsAnomalyStatus,
     updatedBy: string,
   ): Promise<FinOpsAnomaly | null>;
+  findOpenAnomalyByScope(
+    scopeType: string,
+    scopeId: string,
+    anomalyType?: FinOpsAnomalyType,
+  ): Promise<FinOpsAnomaly | null>;
+  updateAnomalyEvent(id: string, patch: UpdateFinOpsAnomalyPatch): Promise<FinOpsAnomaly | null>;
+  /** Resolves all currently open anomalies for `(scopeType, scopeId)` and returns how many closed. */
+  closeOpenAnomalyByScope(
+    scopeType: string,
+    scopeId: string,
+    reason: string,
+    closedAtIso: string,
+    anomalyType?: FinOpsAnomalyType,
+  ): Promise<number>;
+  /** Resolves all currently open anomalies (optionally scoped to a business unit, its teams, and its users). */
+  closeAllOpenAnomalies(filter: CloseAllOpenAnomaliesFilter): Promise<number>;
 
   // Non-Human / Workload Identity Federation (WIF) Service Accounts
   listServiceAccounts(filter?: {
@@ -2017,18 +2128,22 @@ export interface ControlPlaneRepository {
     dedupKey: string,
     alert: BudgetAlertEvent,
   ): Promise<BudgetAlertEvent | null>;
-  listBudgetAlerts(filter?: {
-    limit?: number;
-    offset?: number;
-    acknowledged?: boolean;
-    sinceIso?: string;
-    fromIso?: string;
-    toIso?: string;
-    search?: string;
-    rbacScope?:
-      | { role: 'bu_admin'; buId: string }
-      | { role: 'team_manager'; teamId: string };
-  }): Promise<{ alerts: BudgetAlertEvent[]; total: number }>;
+  listBudgetAlerts(
+    filter?: ListBudgetAlertsFilter,
+  ): Promise<{ alerts: BudgetAlertEvent[]; total: number }>;
+  /** Lists personal budget alerts (`user_daily`, `user_monthly`, `user`) with `digest_sent_at IS NULL` at or after `sinceIso`. */
+  listPendingPersonalAlertDigest(sinceIso: string): Promise<BudgetAlertEvent[]>;
+  /** Marks the given alerts as included in a daily digest (idempotent). Returns how many updated. */
+  markAlertsDigestSent(alertIds: readonly string[], sentAtIso: string): Promise<number>;
+  recordAlertChannelDelivery(
+    alertId: string,
+    channel: string,
+    status: AlertChannelDeliveryStatus,
+    error?: string,
+  ): Promise<AlertChannelDeliveryEntry>;
+  getAlertChannelDeliveries(alertId: string): Promise<AlertChannelDeliveryMap>;
+  /** Returns latest success/failure timestamps and counts per channel within the lookback window (default 7 days). */
+  listRecentChannelHealth(sinceIso?: string): Promise<AlertChannelHealthSummary[]>;
   acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent | null>;
   acknowledgeBudgetAlertsByIds(alertIds: string[]): Promise<number>;
 
@@ -2410,6 +2525,8 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     evalHardMaxBudgetUsd:
       DEFAULT_OPS_SETTINGS.evalHardMaxBudgetUsd ?? EVAL_HARD_MAX_BUDGET_USD,
     alertEmailRecipients: [...DEFAULT_OPS_SETTINGS.alertEmailRecipients],
+    pendingBillingCycleStartDay: null,
+    pendingBillingCycleEffectiveAt: null,
     updatedAt: nowIso,
   };
 }
@@ -2486,6 +2603,9 @@ function mapTeamRow(r: SqlRow): Team {
     litellmTeamId: toNullStr(r.litellm_team_id),
     active: toBool(r.active),
     expiresAt: toNullStr(r.expires_at),
+    movedFromBuId: toNullStr(r.moved_from_bu_id),
+    movedFromBuName: toNullStr(r.moved_from_bu_name),
+    movedAt: toNullStr(r.moved_at),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
   };
@@ -3138,6 +3258,11 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     })(),
     minClientVersion: toNullStr(r.min_client_version),
     billingCycleStartDay: Math.min(28, Math.max(1, Math.round(toNum(r.billing_cycle_start_day, 1)))),
+    pendingBillingCycleStartDay:
+      r.pending_billing_cycle_start_day === null || r.pending_billing_cycle_start_day === undefined
+        ? null
+        : Math.min(28, Math.max(1, Math.round(toNum(r.pending_billing_cycle_start_day, 1)))),
+    pendingBillingCycleEffectiveAt: toNullStr(r.pending_billing_cycle_effective_at),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -3637,6 +3762,7 @@ function mapAlertRow(r: SqlRow): BudgetAlertEvent {
     actionTaken: toStr(r.action_taken) as BudgetAlertEvent['actionTaken'],
     userEmail: toNullStr(r.user_email),
     acknowledged: toBool(r.acknowledged),
+    digestSentAt: toNullStr(r.digest_sent_at),
   };
 }
 
@@ -4324,10 +4450,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         name             TEXT NOT NULL,
         manager_email    TEXT NOT NULL,
         litellm_team_id  TEXT UNIQUE,
-        active           INTEGER NOT NULL DEFAULT 1,
-        expires_at       TEXT,
-        created_at       TEXT NOT NULL,
-        updated_at       TEXT NOT NULL
+        active              INTEGER NOT NULL DEFAULT 1,
+        expires_at          TEXT,
+        moved_from_bu_id    TEXT,
+        moved_from_bu_name  TEXT,
+        moved_at            TEXT,
+        created_at          TEXT NOT NULL,
+        updated_at          TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS users (
@@ -4668,6 +4797,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         eval_hard_max_budget_usd        REAL NOT NULL DEFAULT 25.0,
         min_client_version              TEXT,
         billing_cycle_start_day         INTEGER NOT NULL DEFAULT 1,
+        pending_billing_cycle_start_day INTEGER,
+        pending_billing_cycle_effective_at TEXT,
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -4790,10 +4921,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         status             TEXT NOT NULL DEFAULT 'pending',
         approver_email     TEXT,
         decision_note      TEXT,
-        decided_at         TEXT,
-        expires_at         TEXT,
-        created_at         TEXT NOT NULL,
-        approved_usd       REAL
+        decided_at              TEXT,
+        expires_at              TEXT,
+        expiry_warning_sent_at  TEXT,
+        created_at              TEXT NOT NULL,
+        approved_usd            REAL
       );
 
       CREATE TABLE IF NOT EXISTS finops_events (
@@ -4884,7 +5016,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         requested_model      TEXT NOT NULL,
         action_taken         TEXT NOT NULL,
         user_email           TEXT,
-        acknowledged         INTEGER NOT NULL DEFAULT 0
+        acknowledged         INTEGER NOT NULL DEFAULT 0,
+        digest_sent_at       TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS alert_channel_deliveries (
+        alert_id    TEXT NOT NULL,
+        channel     TEXT NOT NULL,
+        status      TEXT NOT NULL CHECK (status IN ('sent', 'failed')),
+        error       TEXT,
+        updated_at  TEXT NOT NULL,
+        PRIMARY KEY (alert_id, channel)
       );
 
       CREATE TABLE IF NOT EXISTS budget_counter_snapshots (
@@ -5300,7 +5442,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_teams_bu_id ON teams (bu_id);
       CREATE INDEX IF NOT EXISTS idx_bus_org_id ON business_units (org_id);
       CREATE INDEX IF NOT EXISTS idx_alerts_ack_ts ON budget_alerts (acknowledged, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_alerts_ack_scope_ts ON budget_alerts (acknowledged, scope_type, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_alerts_scope ON budget_alerts (scope_type, scope_id);
+      CREATE INDEX IF NOT EXISTS idx_alert_channel_deliveries_health ON alert_channel_deliveries (updated_at DESC, channel, status);
+      CREATE INDEX IF NOT EXISTS idx_alert_channel_deliveries_channel_ts ON alert_channel_deliveries (channel, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_anomalies_scope_status_ts ON finops_anomalies (scope_type, scope_id, status, detected_at DESC);
       CREATE INDEX IF NOT EXISTS idx_budget_counter_snapshots_period ON budget_counter_snapshots (period_key);
       CREATE INDEX IF NOT EXISTS idx_finops_trace_id ON finops_events (trace_id);
       CREATE INDEX IF NOT EXISTS idx_soc_bu_ts ON soc_audit_events (bu_id, event_ts DESC);
@@ -5312,6 +5458,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const teamCols = this.db.prepare('PRAGMA table_info(teams)').all() as SqlRow[];
     if (!teamCols.some((c) => toStr(c.name) === 'expires_at')) {
       this.db.exec('ALTER TABLE teams ADD COLUMN expires_at TEXT;');
+    }
+    if (!teamCols.some((c) => toStr(c.name) === 'moved_from_bu_id')) {
+      this.db.exec('ALTER TABLE teams ADD COLUMN moved_from_bu_id TEXT;');
+    }
+    if (!teamCols.some((c) => toStr(c.name) === 'moved_from_bu_name')) {
+      this.db.exec('ALTER TABLE teams ADD COLUMN moved_from_bu_name TEXT;');
+    }
+    if (!teamCols.some((c) => toStr(c.name) === 'moved_at')) {
+      this.db.exec('ALTER TABLE teams ADD COLUMN moved_at TEXT;');
     }
     const userCols = this.db.prepare('PRAGMA table_info(users)').all() as SqlRow[];
     if (!userCols.some((c) => toStr(c.name) === 'password_hash')) {
@@ -5542,6 +5697,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'ALTER TABLE ops_settings ADD COLUMN billing_cycle_start_day INTEGER NOT NULL DEFAULT 1;',
       );
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'pending_billing_cycle_start_day')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN pending_billing_cycle_start_day INTEGER;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'pending_billing_cycle_effective_at')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN pending_billing_cycle_effective_at TEXT;');
+    }
     if (!opsCols.some((c) => toStr(c.name) === 'default_downgrade_model_id')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN default_downgrade_model_id TEXT;');
     }
@@ -5746,6 +5907,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!topupCols.some((c) => toStr(c.name) === 'target_period')) {
       this.db.exec("ALTER TABLE topup_requests ADD COLUMN target_period TEXT NOT NULL DEFAULT 'daily';");
     }
+    if (!topupCols.some((c) => toStr(c.name) === 'expiry_warning_sent_at')) {
+      this.db.exec('ALTER TABLE topup_requests ADD COLUMN expiry_warning_sent_at TEXT;');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_topups_expiry_warning ON topup_requests (status, scope_type, expires_at) WHERE expiry_warning_sent_at IS NULL;',
+    );
     const finopsCols = this.db.prepare('PRAGMA table_info(finops_events)').all() as SqlRow[];
     const finopsColNames = new Set(finopsCols.map((c) => toStr(c.name)));
     const finopsMigrations: Array<[string, string]> = [
@@ -5992,6 +6159,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!closureCols.some((c) => toStr(c.name) === 'snapshot_json')) {
       this.db.exec('ALTER TABLE billing_period_closures ADD COLUMN snapshot_json TEXT;');
     }
+    const alertCols = this.db.prepare('PRAGMA table_info(budget_alerts)').all() as SqlRow[];
+    if (!alertCols.some((c) => toStr(c.name) === 'digest_sent_at')) {
+      this.db.exec('ALTER TABLE budget_alerts ADD COLUMN digest_sent_at TEXT;');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_alerts_digest_pending ON budget_alerts (scope_type, event_ts ASC) WHERE digest_sent_at IS NULL;',
+    );
 
     // Backfill primary `idp_sources` row from existing `idp_config` if `idp_sources` is empty
     const sourceCountRow = this.db
@@ -6219,6 +6393,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'commitment_pools',
         'model_pricing_history',
         'budget_counter_snapshots',
+        'alert_channel_deliveries',
         'budget_alerts',
         'finops_anomalies',
         'trace_spans',
@@ -6667,10 +6842,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       if (!existing) return null;
       const now = new Date().toISOString();
       const nextBuId = input.buId ?? existing.buId;
+      const movedBu = nextBuId !== existing.buId;
+      const prevBu = movedBu ? await this.getBusinessUnit(existing.buId) : null;
+      const movedFromBuId = movedBu ? existing.buId : (existing.movedFromBuId ?? null);
+      const movedFromBuName = movedBu ? (prevBu?.name ?? null) : (existing.movedFromBuName ?? null);
+      const movedAt = movedBu ? now : (existing.movedAt ?? null);
       this.conn()
         .prepare(
           `UPDATE teams
-           SET bu_id = ?, name = ?, manager_email = ?, litellm_team_id = ?, active = ?, expires_at = ?, updated_at = ?
+           SET bu_id = ?, name = ?, manager_email = ?, litellm_team_id = ?, active = ?,
+               expires_at = ?, moved_from_bu_id = ?, moved_from_bu_name = ?, moved_at = ?,
+               updated_at = ?
            WHERE team_id = ?`,
         )
         .run(
@@ -6680,6 +6862,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
           (input.active ?? existing.active) ? 1 : 0,
           input.expiresAt !== undefined ? input.expiresAt : (existing.expiresAt ?? null),
+          movedFromBuId,
+          movedFromBuName,
+          movedAt,
           now,
           teamId,
         );
@@ -9205,6 +9390,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.billingCycleStartDay !== undefined
           ? Math.min(28, Math.max(1, Math.round(input.billingCycleStartDay)))
           : (current.billingCycleStartDay ?? 1),
+      pendingBillingCycleStartDay:
+        input.pendingBillingCycleStartDay !== undefined
+          ? input.pendingBillingCycleStartDay === null
+            ? null
+            : Math.min(28, Math.max(1, Math.round(input.pendingBillingCycleStartDay)))
+          : (current.pendingBillingCycleStartDay ?? null),
+      pendingBillingCycleEffectiveAt:
+        input.pendingBillingCycleEffectiveAt !== undefined
+          ? toTrimmedNull(input.pendingBillingCycleEffectiveAt)
+          : (current.pendingBillingCycleEffectiveAt ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -9230,8 +9425,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
            allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd,
-           min_client_version, billing_cycle_start_day, model_armor_tool_result_pi_action, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           min_client_version, billing_cycle_start_day, model_armor_tool_result_pi_action,
+           pending_billing_cycle_start_day, pending_billing_cycle_effective_at, updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -9288,6 +9484,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            min_client_version = excluded.min_client_version,
            billing_cycle_start_day = excluded.billing_cycle_start_day,
            model_armor_tool_result_pi_action = excluded.model_armor_tool_result_pi_action,
+           pending_billing_cycle_start_day = excluded.pending_billing_cycle_start_day,
+           pending_billing_cycle_effective_at = excluded.pending_billing_cycle_effective_at,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -9347,6 +9545,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.minClientVersion ?? null,
         next.billingCycleStartDay ?? 1,
         next.modelArmorToolResultPiAction ?? 'leave_out',
+        next.pendingBillingCycleStartDay ?? null,
+        next.pendingBillingCycleEffectiveAt ?? null,
         next.updatedBy ?? null,
         next.updatedAt,
       );
@@ -9508,6 +9708,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       decisionNote: toNullStr(r.decision_note),
       decidedAt: toNullStr(r.decided_at),
       expiresAt: toNullStr(r.expires_at),
+      expiryWarningSentAt: toNullStr(r.expiry_warning_sent_at),
       createdAt: toStr(r.created_at),
     };
   }
@@ -9807,6 +10008,39 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .run(now.toISOString());
     return Number(result.changes);
+  }
+
+  public async listExpiringTeamTopUps(
+    withinIso: string,
+    nowIso?: string,
+  ): Promise<TopUpRequest[]> {
+    const floorIso = nowIso ?? new Date().toISOString();
+    const parsedFloorMs = Date.parse(floorIso);
+    const floorMs = Number.isFinite(parsedFloorMs) ? parsedFloorMs : Date.now();
+    const rows = this.conn()
+      .prepare(
+        `${SqliteControlPlaneRepository.TOPUP_SELECT_SQL}
+         WHERE t.status = 'approved'
+           AND t.scope_type IN ('team', 'bu', 'org')
+           AND t.expiry_warning_sent_at IS NULL
+           AND t.expires_at IS NOT NULL
+           AND t.expires_at > ?
+           AND t.expires_at <= ?
+         ORDER BY t.expires_at ASC, t.request_id ASC`,
+      )
+      .all(floorIso, withinIso) as SqlRow[];
+    return rows.map((r) => this.mapTopUpRow(r, floorMs));
+  }
+
+  public async markTopUpExpiryWarningSent(id: string, sentAtIso: string): Promise<boolean> {
+    const result = this.conn()
+      .prepare(
+        `UPDATE topup_requests
+         SET expiry_warning_sent_at = ?
+         WHERE request_id = ? AND expiry_warning_sent_at IS NULL`,
+      )
+      .run(sentAtIso, id);
+    return Number(result.changes) > 0;
   }
 
   // -------------------------------------------------------------------------
@@ -12926,6 +13160,167 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return row ? mapFinOpsAnomalyRow(row) : null;
   }
 
+  public async findOpenAnomalyByScope(
+    scopeType: string,
+    scopeId: string,
+    anomalyType?: FinOpsAnomalyType,
+  ): Promise<FinOpsAnomaly | null> {
+    const row = anomalyType
+      ? (this.conn()
+          .prepare(
+            `SELECT * FROM finops_anomalies
+             WHERE scope_type = ? AND scope_id = ? AND status = 'open' AND anomaly_type = ?
+             ORDER BY detected_at DESC, updated_at DESC, anomaly_id DESC
+             LIMIT 1`,
+          )
+          .get(scopeType, scopeId, anomalyType) as SqlRow | undefined)
+      : (this.conn()
+          .prepare(
+            `SELECT * FROM finops_anomalies
+             WHERE scope_type = ? AND scope_id = ? AND status = 'open'
+             ORDER BY detected_at DESC, updated_at DESC, anomaly_id DESC
+             LIMIT 1`,
+          )
+          .get(scopeType, scopeId) as SqlRow | undefined);
+    return row ? mapFinOpsAnomalyRow(row) : null;
+  }
+
+  public async updateAnomalyEvent(
+    id: string,
+    patch: UpdateFinOpsAnomalyPatch,
+  ): Promise<FinOpsAnomaly | null> {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    if (patch.scopeName !== undefined) {
+      sets.push('scope_name = ?');
+      params.push(patch.scopeName);
+    }
+    if (patch.severity !== undefined) {
+      sets.push('severity = ?');
+      params.push(patch.severity);
+    }
+    if (patch.observedUsd !== undefined) {
+      sets.push('observed_usd = ?');
+      params.push(patch.observedUsd);
+    }
+    if (patch.baselineUsd !== undefined) {
+      sets.push('baseline_usd = ?');
+      params.push(patch.baselineUsd);
+    }
+    if (patch.zScore !== undefined) {
+      sets.push('z_score = ?');
+      params.push(patch.zScore);
+    }
+    if (patch.status !== undefined) {
+      sets.push('status = ?');
+      params.push(patch.status);
+    }
+    if (patch.detailJson !== undefined) {
+      sets.push('detail_json = ?');
+      params.push(patch.detailJson);
+    }
+    if (patch.detectedAt !== undefined) {
+      sets.push('detected_at = ?');
+      params.push(patch.detectedAt);
+    }
+    if (patch.updatedBy !== undefined) {
+      sets.push('updated_by = ?');
+      params.push(toTrimmedNull(patch.updatedBy));
+    }
+    sets.push('updated_at = ?');
+    params.push(patch.updatedAt ?? new Date().toISOString());
+    params.push(id);
+
+    const result = this.conn()
+      .prepare(`UPDATE finops_anomalies SET ${sets.join(', ')} WHERE anomaly_id = ?`)
+      .run(...params);
+    if (Number(result.changes) === 0) return null;
+    return this.getFinOpsAnomalyById(id);
+  }
+
+  public async closeOpenAnomalyByScope(
+    scopeType: string,
+    scopeId: string,
+    reason: string,
+    closedAtIso: string,
+    anomalyType?: FinOpsAnomalyType,
+  ): Promise<number> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const rows = anomalyType
+        ? (db
+            .prepare(
+              `SELECT anomaly_id, detail_json FROM finops_anomalies
+               WHERE scope_type = ? AND scope_id = ? AND status = 'open' AND anomaly_type = ?`,
+            )
+            .all(scopeType, scopeId, anomalyType) as SqlRow[])
+        : (db
+            .prepare(
+              `SELECT anomaly_id, detail_json FROM finops_anomalies
+               WHERE scope_type = ? AND scope_id = ? AND status = 'open'`,
+            )
+            .all(scopeType, scopeId) as SqlRow[]);
+      if (rows.length === 0) return 0;
+      const updateStmt = db.prepare(
+        `UPDATE finops_anomalies
+         SET status = 'resolved', detail_json = ?, updated_by = 'system', updated_at = ?
+         WHERE anomaly_id = ? AND status = 'open'`,
+      );
+      let closed = 0;
+      for (const r of rows) {
+        const nextDetail = mergeAnomalyCloseDetail(toNullStr(r.detail_json), {
+          reason,
+          closedBy: 'system',
+          closedAt: closedAtIso,
+        });
+        const res = updateStmt.run(nextDetail, closedAtIso, toStr(r.anomaly_id));
+        closed += Number(res.changes ?? 0);
+      }
+      return closed;
+    });
+  }
+
+  public async closeAllOpenAnomalies(filter: CloseAllOpenAnomaliesFilter): Promise<number> {
+    const nowIso = new Date().toISOString();
+    const closedBy = toTrimmedNull(filter.closedBy) ?? 'system';
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const rows =
+        filter.buId !== undefined
+          ? (db
+              .prepare(
+                `SELECT anomaly_id, detail_json FROM finops_anomalies
+                 WHERE status = 'open'
+                   AND (
+                     (scope_type = 'bu' AND scope_id = ?)
+                     OR (scope_type = 'team' AND scope_id IN (SELECT team_id FROM teams WHERE bu_id = ?))
+                     OR (scope_type = 'user' AND scope_id IN (SELECT user_id FROM users WHERE bu_id = ?))
+                   )`,
+              )
+              .all(filter.buId, filter.buId, filter.buId) as SqlRow[])
+          : (db
+              .prepare("SELECT anomaly_id, detail_json FROM finops_anomalies WHERE status = 'open'")
+              .all() as SqlRow[]);
+      if (rows.length === 0) return 0;
+      const updateStmt = db.prepare(
+        `UPDATE finops_anomalies
+         SET status = 'resolved', detail_json = ?, updated_by = ?, updated_at = ?
+         WHERE anomaly_id = ? AND status = 'open'`,
+      );
+      let closed = 0;
+      for (const r of rows) {
+        const nextDetail = mergeAnomalyCloseDetail(toNullStr(r.detail_json), {
+          reason: filter.reason,
+          closedBy,
+          closedAt: nowIso,
+        });
+        const res = updateStmt.run(nextDetail, closedBy, nowIso, toStr(r.anomaly_id));
+        closed += Number(res.changes ?? 0);
+      }
+      return closed;
+    });
+  }
+
   public async listFinOpsAnomaliesByIds(
     anomalyIds: readonly string[],
   ): Promise<FinOpsAnomaly[]> {
@@ -13366,13 +13761,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     dedupKey: string,
     alert: BudgetAlertEvent,
   ): Promise<BudgetAlertEvent | null> {
+    const digestSentAt = alert.digestSentAt ?? null;
     const result = this.conn()
       .prepare(
         `INSERT OR IGNORE INTO budget_alerts (
            alert_id, dedup_key, event_ts, scope_type, scope_id, scope_name,
            threshold_pct, actual_pct, spend_usd, effective_limit_usd,
-           requested_model, action_taken, user_email, acknowledged
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           requested_model, action_taken, user_email, acknowledged, digest_sent_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         alert.alertId,
@@ -13389,30 +13785,30 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         alert.actionTaken,
         alert.userEmail,
         alert.acknowledged ? 1 : 0,
+        digestSentAt,
       );
     if (Number(result.changes) === 0) {
       return null;
     }
-    return alert;
+    return { ...alert, digestSentAt };
   }
 
-  public async listBudgetAlerts(filter?: {
-    limit?: number;
-    offset?: number;
-    acknowledged?: boolean;
-    sinceIso?: string;
-    fromIso?: string;
-    toIso?: string;
-    search?: string;
-    rbacScope?:
-      | { role: 'bu_admin'; buId: string }
-      | { role: 'team_manager'; teamId: string };
-  }): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
+  public async listBudgetAlerts(
+    filter?: ListBudgetAlertsFilter,
+  ): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (filter?.acknowledged !== undefined) {
       clauses.push('acknowledged = ?');
       params.push(filter.acknowledged ? 1 : 0);
+    }
+    if (filter?.scopeTypes !== undefined) {
+      const expandedScopes = expandBudgetAlertScopeTypes(filter.scopeTypes);
+      if (expandedScopes.length === 0) {
+        return { alerts: [], total: 0 };
+      }
+      clauses.push(`scope_type IN (${expandedScopes.map(() => '?').join(', ')})`);
+      params.push(...expandedScopes);
     }
     const effectiveFrom = filter?.fromIso ?? filter?.sinceIso;
     if (effectiveFrom) {
@@ -13497,6 +13893,140 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .run(...alertIds);
     return Number(result.changes ?? 0);
+  }
+
+  public async listPendingPersonalAlertDigest(sinceIso: string): Promise<BudgetAlertEvent[]> {
+    const placeholders = PERSONAL_ALERT_SCOPE_TYPES.map(() => '?').join(', ');
+    const rows = this.conn()
+      .prepare(
+        `SELECT * FROM budget_alerts
+         WHERE scope_type IN (${placeholders})
+           AND digest_sent_at IS NULL
+           AND event_ts >= ?
+         ORDER BY event_ts ASC, alert_id ASC`,
+      )
+      .all(...PERSONAL_ALERT_SCOPE_TYPES, sinceIso) as SqlRow[];
+    return rows.map(mapAlertRow);
+  }
+
+  public async markAlertsDigestSent(
+    alertIds: readonly string[],
+    sentAtIso: string,
+  ): Promise<number> {
+    const uniqueIds = Array.from(new Set(alertIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return 0;
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      let updated = 0;
+      const chunkSize = 400;
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const res = db
+          .prepare(
+            `UPDATE budget_alerts
+             SET digest_sent_at = ?
+             WHERE digest_sent_at IS NULL AND alert_id IN (${placeholders})`,
+          )
+          .run(sentAtIso, ...chunk);
+        updated += Number(res.changes ?? 0);
+      }
+      return updated;
+    });
+  }
+
+  public async recordAlertChannelDelivery(
+    alertId: string,
+    channel: string,
+    status: AlertChannelDeliveryStatus,
+    error?: string,
+  ): Promise<AlertChannelDeliveryEntry> {
+    const normalizedAlertId = alertId.trim();
+    const normalizedChannel = channel.trim().toLowerCase();
+    if (!normalizedAlertId || !normalizedChannel) {
+      throw new Error('alertId and channel are required');
+    }
+    const updatedAt = new Date().toISOString();
+    const normalizedError = status === 'failed' ? normalizeDeliveryError(error) : null;
+    this.conn()
+      .prepare(
+        `INSERT INTO alert_channel_deliveries (alert_id, channel, status, error, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(alert_id, channel) DO UPDATE SET
+           status = excluded.status,
+           error = excluded.error,
+           updated_at = excluded.updated_at`,
+      )
+      .run(normalizedAlertId, normalizedChannel, status, normalizedError, updatedAt);
+    return normalizedError !== null
+      ? { status, updatedAt, error: normalizedError }
+      : { status, updatedAt };
+  }
+
+  public async getAlertChannelDeliveries(alertId: string): Promise<AlertChannelDeliveryMap> {
+    const normalizedAlertId = alertId.trim();
+    if (!normalizedAlertId) return {};
+    const rows = this.conn()
+      .prepare(
+        `SELECT channel, status, error, updated_at
+         FROM alert_channel_deliveries
+         WHERE alert_id = ?
+         ORDER BY channel ASC`,
+      )
+      .all(normalizedAlertId) as SqlRow[];
+    const result: AlertChannelDeliveryMap = {};
+    for (const r of rows) {
+      const status: AlertChannelDeliveryStatus = toStr(r.status) === 'failed' ? 'failed' : 'sent';
+      const updatedAt = toStr(r.updated_at);
+      const err = toNullStr(r.error);
+      result[toStr(r.channel)] = err !== null ? { status, updatedAt, error: err } : { status, updatedAt };
+    }
+    return result;
+  }
+
+  public async listRecentChannelHealth(sinceIso?: string): Promise<AlertChannelHealthSummary[]> {
+    const cutoffIso = sinceIso ?? new Date(Date.now() - DEFAULT_CHANNEL_HEALTH_WINDOW_MS).toISOString();
+    const rows = this.conn()
+      .prepare(
+        `SELECT
+           d.channel AS channel,
+           MAX(CASE WHEN d.status = 'sent' THEN d.updated_at END) AS last_success_at,
+           MAX(CASE WHEN d.status = 'failed' THEN d.updated_at END) AS last_failure_at,
+           SUM(CASE WHEN d.status = 'sent' THEN 1 ELSE 0 END) AS recent_success_count,
+           SUM(CASE WHEN d.status = 'failed' THEN 1 ELSE 0 END) AS recent_failure_count,
+           (
+             SELECT d2.error
+             FROM alert_channel_deliveries d2
+             WHERE d2.channel = d.channel
+               AND d2.status = 'failed'
+               AND d2.updated_at >= ?
+             ORDER BY d2.updated_at DESC, d2.alert_id DESC
+             LIMIT 1
+           ) AS last_error
+         FROM alert_channel_deliveries d
+         WHERE d.updated_at >= ?
+         GROUP BY d.channel
+         ORDER BY d.channel ASC`,
+      )
+      .all(cutoffIso, cutoffIso) as SqlRow[];
+    return rows.map((r) => {
+      const lastSuccessAt = toNullStr(r.last_success_at);
+      const lastFailureAt = toNullStr(r.last_failure_at);
+      const lastStatus: AlertChannelDeliveryStatus =
+        lastSuccessAt !== null &&
+        (lastFailureAt === null || Date.parse(lastSuccessAt) > Date.parse(lastFailureAt))
+          ? 'sent'
+          : 'failed';
+      return {
+        channel: toStr(r.channel),
+        lastStatus,
+        lastSuccessAt,
+        lastFailureAt,
+        lastError: toNullStr(r.last_error),
+        recentFailureCount: toNum(r.recent_failure_count, 0),
+        recentSuccessCount: toNum(r.recent_success_count, 0),
+      };
+    });
   }
 
   // -------------------------------------------------------------------------

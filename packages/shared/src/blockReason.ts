@@ -66,6 +66,16 @@ export function formatBlockReason(input: FormatBlockReasonInput): FormattedBlock
 
   if (code) {
     if (
+      code === 'BUDGET_RESERVED_IN_FLIGHT' ||
+      code === 'CONCURRENCY_RESERVATION_LIMIT'
+    ) {
+      return {
+        category: 'rate_limit',
+        label: 'Too many calls are running at once. Try again in a few seconds.',
+      };
+    }
+
+    if (
       code === 'RATE_LIMIT_CONCURRENCY' ||
       code === 'MAX_PARALLEL_REQUESTS' ||
       code.includes('CONCURRENCY')

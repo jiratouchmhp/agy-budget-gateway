@@ -10,7 +10,15 @@ import { useToast } from '../ToastProvider';
 import { Callout } from '../ui/Callout';
 import { linkClass } from '../ui/Page';
 import { formatMoney } from '../viz';
-import { AnotherAmountDialog, DeclineDialog } from './DecisionDialogs';
+import {
+  AnotherAmountDialog,
+  DeclineDialog,
+  MAX_MONTHLY_CEILING_USD,
+  getMonthlyCeilingBreakdown,
+  hasMonthlyCeilingInfo,
+  parseOptionalMonthlyCeiling,
+  type RequestInboxItemDetailWithCeiling,
+} from './DecisionDialogs';
 
 function resolveOpenDestination(detail: InboxItemDetail): { route: RouteInput; label: string } {
   const { item } = detail;
@@ -45,16 +53,33 @@ const FAILED = {
 /** Top decision bar for the selected Inbox item: approve, adjust, decline, withdraw, or close without scrolling. */
 export function ItemActions({
   detail,
+  newMonthlyCeilingInput,
+  onNewMonthlyCeilingChange,
   onCompleted,
 }: {
-  detail: InboxItemDetail;
+  detail: RequestInboxItemDetailWithCeiling;
+  newMonthlyCeilingInput?: string;
+  onNewMonthlyCeilingChange?: (value: string) => void;
   onCompleted: (opts: { reloadTree?: boolean }) => void;
 }) {
   const { pushToast } = useToast();
   const { item } = detail;
   const [note, setNote] = useState('');
+  const [localCeiling, setLocalCeiling] = useState('');
+  const [ceilingError, setCeilingError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<'amount' | 'decline' | null>(null);
+
+  const ceilingValue = newMonthlyCeilingInput ?? localCeiling;
+  const setCeilingValue = (value: string) => {
+    setCeilingError(null);
+    if (onNewMonthlyCeilingChange) {
+      onNewMonthlyCeilingChange(value);
+    } else {
+      setLocalCeiling(value);
+    }
+  };
+  const ceilingInfo = hasMonthlyCeilingInfo(detail) ? getMonthlyCeilingBreakdown(detail) : null;
 
   const isRequest = item.kind === 'request';
   const targetPeriod = detail.targetPeriod ?? item.targetPeriod ?? (item.scopeType === 'user' ? 'daily' : 'monthly');
@@ -114,27 +139,54 @@ export function ItemActions({
 
   const requestId = item.id.replace(/^request:/, '');
 
-  const approve = (approvedUsd?: number, decisionNote = note) =>
-    run(
+  const approve = (
+    approvedUsd?: number,
+    decisionNote = note,
+    overrideCeiling?: { provided: true; value?: number | null },
+  ) => {
+    let nextMonthlyCeilingUsd: number | undefined;
+    if (overrideCeiling?.provided) {
+      nextMonthlyCeilingUsd =
+        typeof overrideCeiling.value === 'number' ? overrideCeiling.value : undefined;
+    } else if (ceilingInfo) {
+      const checked = parseOptionalMonthlyCeiling(ceilingValue, ceilingInfo.baseCeilingUsd);
+      if (checked.error) {
+        setCeilingError(checked.error);
+        return;
+      }
+      nextMonthlyCeilingUsd = checked.value;
+    }
+    setCeilingError(null);
+
+    return run(
       approvedUsd === undefined ? 'approve' : 'amount',
       async () => {
-        await decideTopUpRequest(requestId, {
+        const result = await decideTopUpRequest(requestId, {
           decision: 'approved',
           approvedUsd,
+          ...(nextMonthlyCeilingUsd !== undefined
+            ? { newMonthlyCeilingUsd: nextMonthlyCeilingUsd }
+            : {}),
           decisionNote: decisionNote.trim() || undefined,
         });
         const usd = approvedUsd ?? item.amountUsd;
         const formatted =
           usd === null ? 'the request' : isDailyRequest ? `+${formatMoney(usd)}/day` : `+${formatMoney(usd)}`;
+        const raisedTo = result.monthlyCeilingChange?.newMonthlyUsdLimit ?? nextMonthlyCeilingUsd;
+        const baseDescription = selfAdminOverride
+          ? 'Recorded in the audit log as an org admin self-approval.'
+          : 'The updated limit is now active.';
         return {
           title: `Approved ${formatted} for ${name}`,
-          description: selfAdminOverride
-            ? 'Recorded in the audit log as an org admin self-approval.'
-            : 'The updated limit is now active.',
+          description:
+            raisedTo !== undefined
+              ? `${baseDescription} Monthly ceiling raised to ${formatMoney(raisedTo)}.`
+              : baseDescription,
         };
       },
       true,
     );
+  };
 
   const decline = (reason: string) =>
     run('decline', async () => {
@@ -326,6 +378,40 @@ export function ItemActions({
         </p>
       ) : null}
 
+      {canApprove && ceilingInfo ? (
+        <div
+          data-testid="inbox-monthly-ceiling-field"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-line bg-card px-3 py-2"
+        >
+          <label htmlFor="inbox-new-monthly-ceiling" className="text-small font-medium text-ink">
+            New monthly ceiling in USD (optional)
+          </label>
+          <input
+            id="inbox-new-monthly-ceiling"
+            data-testid="inbox-monthly-ceiling-input"
+            type="number"
+            min={String(ceilingInfo.baseCeilingUsd)}
+            max={String(MAX_MONTHLY_CEILING_USD)}
+            step="1"
+            disabled={busy}
+            value={ceilingValue}
+            onChange={(e) => setCeilingValue(e.target.value)}
+            placeholder={String(ceilingInfo.baseCeilingUsd)}
+            className="ledger-input h-8 w-36 font-mono-tabular text-small"
+          />
+          <span className="text-caption text-muted">
+            {ceilingInfo.activeTopupUsd > 0
+              ? `Current base ceiling is ${formatMoney(ceilingInfo.baseCeilingUsd)} (plus ${formatMoney(ceilingInfo.activeTopupUsd)} in active extras). Leave blank to keep it.`
+              : `Leave blank to keep ${formatMoney(ceilingInfo.baseCeilingUsd)}.`}
+          </span>
+          {ceilingError ? (
+            <p role="alert" data-testid="inbox-monthly-ceiling-error" className="w-full text-caption text-bad">
+              {ceilingError}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
       <input
         type="text"
         value={note}
@@ -342,10 +428,17 @@ export function ItemActions({
           askedUsd={item.amountUsd}
           maxUsd={detail.maxApproveUsd}
           targetPeriod={targetPeriod}
+          monthlyCeilingUsd={ceilingInfo ? ceilingInfo.effectiveCeilingUsd : null}
+          baseMonthlyCeilingUsd={ceilingInfo ? ceilingInfo.baseCeilingUsd : null}
+          activeMonthlyTopupUsd={ceilingInfo ? ceilingInfo.activeTopupUsd : 0}
+          monthlySpentUsd={ceilingInfo ? ceilingInfo.spentUsd : null}
+          initialNewMonthlyCeiling={ceilingValue}
           note={note}
           busy={busy}
           onClose={() => setOpen(null)}
-          onSubmit={(usd, text) => void approve(usd, text)}
+          onSubmit={(usd, text, nextCeiling) =>
+            void approve(usd, text, { provided: true, value: nextCeiling })
+          }
         />
       ) : null}
       {open === 'decline' ? (

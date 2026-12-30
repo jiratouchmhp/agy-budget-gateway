@@ -452,6 +452,27 @@ describe('PR36 Backend Budget, FinOps, BigQuery & Model-Sync Audit Remediation',
     expect(rlBlocked.action).toBe('BLOCK');
     expect(rlBlocked.triggeredScope).toBe('team_monthly');
 
+    // Transient BUDGET_RESERVED_IN_FLIGHT hold preserves retryAfterSec=5 and emits no exhausted alerts
+    (mockRedis as unknown as { evalsha: () => Promise<unknown[]> }).evalsha = async () => [
+      'BLOCK',
+      'team_monthly',
+      60,
+      '',
+      '',
+      'BUDGET_RESERVED_IN_FLIGHT',
+      5,
+    ];
+    const inflightBlocked = await built.services.budgetEngine.checkAndReserve({
+      user: devForRl,
+      requestedModel: 'gemini-4-neon',
+      estReserveMicroUsd: 10_000_000_000,
+      now: new Date('2026-12-24T20:00:00Z'),
+    });
+    expect(inflightBlocked.action).toBe('BLOCK');
+    expect(inflightBlocked.rateLimitReason).toBe('BUDGET_RESERVED_IN_FLIGHT');
+    expect(inflightBlocked.retryAfterSec).toBe(5);
+    expect(inflightBlocked.alertsEmitted).toEqual([]);
+
     // Local BudgetEngine: test uncapped scope -> 0% healthy (NEVER 100% blocked) + shadow-vs-enforce
     await built.app.close();
     built = await buildApp({

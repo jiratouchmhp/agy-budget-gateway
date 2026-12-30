@@ -466,12 +466,25 @@ export async function syncInheritedMemberAllowances(
     return saved;
   });
 
+  let syncedRedisCount = 0;
   for (let i = 0; i < savedPolicies.length; i += REDIS_SYNC_BATCH_SIZE) {
-    await Promise.all(
-      savedPolicies
-        .slice(i, i + REDIS_SYNC_BATCH_SIZE)
-        .map((policy) => services.budgetEngine.syncPolicyToRedis(policy)),
+    const batchUserIds = savedPolicies
+      .slice(i, i + REDIS_SYNC_BATCH_SIZE)
+      .map((policy) => policy.scopeId);
+    // Re-read each chunk immediately before pushing to Redis so top-ups (stored directly on
+    // `budget_policies.active_topup_grants_json` / `temp_topup_usd` inside the approval tx),
+    // revocations, or custom cap edits committed during a bulk sync are never overwritten.
+    const freshPolicies = await services.repo.listBudgetPoliciesByScopeIds('user', batchUserIds);
+    const freshByUserId = new Map(freshPolicies.map((policy) => [policy.scopeId, policy]));
+    const syncedFlags = await Promise.all(
+      batchUserIds.map(async (userId) => {
+        const latest = freshByUserId.get(userId);
+        if (!latest) return false;
+        await services.budgetEngine.syncPolicyToRedis(latest);
+        return true;
+      }),
     );
+    syncedRedisCount += syncedFlags.filter(Boolean).length;
   }
 
   return {
@@ -479,7 +492,7 @@ export async function syncInheritedMemberAllowances(
     affectedCount: savedPolicies.length,
     preservedCustomCount,
     preservedLowerOverrideCount,
-    syncedRedisCount: savedPolicies.length,
+    syncedRedisCount,
     sampleUsers,
   };
 }

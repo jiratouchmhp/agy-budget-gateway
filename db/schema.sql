@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS teams (
     litellm_team_id   TEXT UNIQUE,
     active            BOOLEAN NOT NULL DEFAULT TRUE,
     expires_at        TIMESTAMPTZ,
+    moved_from_bu_id  TEXT,
+    moved_from_bu_name TEXT,
+    moved_at          TIMESTAMPTZ,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -347,6 +350,8 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     eval_hard_max_budget_usd        DOUBLE PRECISION NOT NULL DEFAULT 25.0,
     min_client_version              TEXT,
     billing_cycle_start_day         INT NOT NULL DEFAULT 1 CHECK (billing_cycle_start_day BETWEEN 1 AND 28),
+    pending_billing_cycle_start_day INTEGER,
+    pending_billing_cycle_effective_at TIMESTAMPTZ,
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -479,6 +484,7 @@ CREATE TABLE IF NOT EXISTS topup_requests (
     decision_note       TEXT,
     decided_at          TIMESTAMPTZ,
     expires_at          TIMESTAMPTZ,
+    expiry_warning_sent_at TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -628,7 +634,17 @@ CREATE TABLE IF NOT EXISTS budget_alerts (
     requested_model      TEXT NOT NULL,
     action_taken         TEXT NOT NULL,
     user_email           TEXT,
-    acknowledged         BOOLEAN NOT NULL DEFAULT FALSE
+    acknowledged         BOOLEAN NOT NULL DEFAULT FALSE,
+    digest_sent_at       TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS alert_channel_deliveries (
+    alert_id    TEXT NOT NULL,
+    channel     TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('sent', 'failed')),
+    error       TEXT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (alert_id, channel)
 );
 
 -- 11b. Plane A: Automated FinOps Spend Anomalies (Daily Spikes & Hourly Runaways)
@@ -788,6 +804,16 @@ CREATE TABLE IF NOT EXISTS access_review_items (
     created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Additive columns for existing databases upgrading in place (kept synchronized with pgRepository.ts).
+-- Must execute before partial CREATE INDEX statements that reference these columns.
+ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_from_bu_id TEXT;
+ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_from_bu_name TEXT;
+ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_at TIMESTAMPTZ;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_start_day INTEGER;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_effective_at TIMESTAMPTZ;
+ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expiry_warning_sent_at TIMESTAMPTZ;
+ALTER TABLE budget_alerts ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
@@ -801,8 +827,13 @@ CREATE INDEX IF NOT EXISTS idx_pg_soc_ts ON soc_audit_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_soc_real_ts ON soc_audit_events (event_ts DESC) WHERE is_test = FALSE AND is_eval = FALSE;
 CREATE INDEX IF NOT EXISTS idx_pg_topups_requester_created ON topup_requests (requester_user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_topups_scope_decided ON topup_requests (scope_type, scope_id, status, decided_at DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_topups_expiry_warning ON topup_requests (status, scope_type, expires_at) WHERE expiry_warning_sent_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_alerts_ack_scope_ts ON budget_alerts (acknowledged, scope_type, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_alerts_digest_pending ON budget_alerts (scope_type, event_ts ASC) WHERE digest_sent_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_pg_alert_channel_deliveries_health ON alert_channel_deliveries (updated_at DESC, channel, status);
+CREATE INDEX IF NOT EXISTS idx_pg_alert_channel_deliveries_channel_ts ON alert_channel_deliveries (channel, status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_ts ON admin_audit_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_issued_keys_active ON issued_keys (user_id) WHERE revoked_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_users_citizen_id_hash ON users (citizen_id_hash) WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';
@@ -827,6 +858,7 @@ CREATE INDEX IF NOT EXISTS idx_pg_idp_sources_scim_hash ON idp_sources (scim_tok
 CREATE INDEX IF NOT EXISTS idx_pg_soc_triage_status ON soc_case_triage (triage_status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_anomalies_status_ts ON finops_anomalies (status, detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_anomalies_scope ON finops_anomalies (scope_type, scope_id, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_anomalies_scope_status_ts ON finops_anomalies (scope_type, scope_id, status, detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_service_accounts_scope ON service_accounts (org_id, bu_id, team_id, status);
 CREATE INDEX IF NOT EXISTS idx_pg_service_accounts_issuer ON service_accounts (wif_issuer, status);
 CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_bu_ts ON admin_audit_events (bu_id, event_ts DESC);

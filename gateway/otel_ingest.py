@@ -5536,6 +5536,7 @@ async def _create_pubsub_redis_client() -> Any:
         "port": port,
         "password": password,
         "ssl": use_ssl,
+        "protocol": 2,
         "decode_responses": True,
         "socket_connect_timeout": 5,
         "socket_timeout": None,

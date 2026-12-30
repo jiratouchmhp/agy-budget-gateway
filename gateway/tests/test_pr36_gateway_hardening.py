@@ -287,7 +287,7 @@ class LuaBudgetHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(k.startswith("agy:alerted:user_daily:") for k in vm.kv))
         self.assertFalse(any(k.startswith("agy:alerted:user_monthly:") for k in vm.kv))
         # Triggering org_monthly hard-stop alert IS emitted
-        self.assertIn("agy:alerted:org_monthly:o1:2026-12:100", vm.kv)
+        self.assertIn("agy:alerted:org_monthly:o1:2026-12:1000000:100", vm.kv)
         self.assertIn("org_monthly:100:", str(res[3]))
 
     def test_shadow_scope_exceeded_with_enforce_scopes_passing_commits_inflight_and_rpm(self) -> None:

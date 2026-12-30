@@ -27,7 +27,7 @@ export type BudgetSnapshotRepository = Pick<ControlPlaneRepository, 'upsertBudge
 
 export interface BudgetSnapshotRedisProvider {
   getSharedRedisClient(): Redis | null;
-  getOrgPeriodConfig(): Promise<{ timeZone: string; billingCycleStartDay: number }>;
+  getOrgPeriodConfig(now?: Date): Promise<{ timeZone: string; billingCycleStartDay: number }>;
 }
 
 export interface BudgetSnapshotServiceDeps {
@@ -232,7 +232,7 @@ export class BudgetSnapshotService {
     }
 
     try {
-      const { timeZone, billingCycleStartDay } = await this.budgetEngine.getOrgPeriodConfig();
+      const { timeZone, billingCycleStartDay } = await this.budgetEngine.getOrgPeriodConfig(now);
       const { dayKey, monthKey } = getPeriodKeys(now, timeZone, billingCycleStartDay);
 
       const rawKeys = await scanSpendKeys(redis, this.scanCount);

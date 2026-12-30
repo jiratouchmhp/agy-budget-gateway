@@ -33,6 +33,15 @@ import {
 } from './context.js';
 import { buildDailySeries, buildModelBreakdown, fetchScopeUsageBuckets } from './usage.js';
 
+export type RequestInboxItemDetail = InboxItemDetail & {
+  monthlyCeilingUsd?: number;
+  baseMonthlyCeilingUsd?: number;
+  activeMonthlyTopupUsd?: number;
+  monthlySpentUsd?: number;
+  monthlyRemainingAfterApprovalUsd?: number;
+  blockedByMonthlyCeiling?: boolean;
+};
+
 interface RequestStatusSnapshot {
   policy: BudgetPolicy | null;
   spendUsd: number;
@@ -166,6 +175,9 @@ function buildRequestItem(
 
   const utilRounded = Math.round(snap?.utilPct ?? 0);
   const dailyUtilRounded = Math.round(snap?.dailyUtilPct ?? 0);
+  const hardStopPct = snap?.policy?.hardStopPct ?? 100;
+  const monthlyBlockedNow =
+    Boolean(snap?.policy && !snap.policy.monthlyUncapped) && (snap?.utilPct ?? 0) >= hardStopPct;
   const isBlocked = snap?.status === 'blocked' || Boolean(snap?.dailyBlocked);
   const isDowngraded = snap?.status === 'downgraded';
 
@@ -173,6 +185,8 @@ function buildRequestItem(
   if (isUserDaily && snap?.dailyLimitUsd !== null && snap?.dailyLimitUsd !== undefined) {
     if (snap.dailyBlocked) {
       detail = `Daily allowance reached (${fmtMoney(ctx.opsSettings, snap.dailySpendUsd)} of ${fmtMoney(ctx.opsSettings, snap.dailyLimitUsd)} today)`;
+    } else if (monthlyBlockedNow) {
+      detail = `Monthly ceiling reached (${fmtMoney(ctx.opsSettings, snap.spendUsd)} of ${fmtMoney(ctx.opsSettings, snap.effLimitUsd)} this month)`;
     } else if (isDowngraded) {
       detail = `Fallback model active at ${dailyUtilRounded}% of daily allowance`;
     } else {
@@ -272,7 +286,7 @@ export async function getRequestItemDetail(
   ctx: InboxSharedContext,
   requestId: string,
   authUser?: User,
-): Promise<InboxItemDetail | null> {
+): Promise<RequestInboxItemDetail | null> {
   if (!canSeeRequests(authUser)) return null;
   const req = await services.repo.getTopUpRequest(requestId);
   if (!req || req.status !== 'pending') return null;
@@ -328,7 +342,18 @@ export async function getRequestItemDetail(
   const dailySpendUsd = snap?.dailySpendUsd ?? 0;
   const dailyLimitUsd = snap?.dailyLimitUsd ?? null;
   const effLimitUsd = snap?.effLimitUsd ?? 0;
+  const baseLimitUsd =
+    snap?.policy && Number.isFinite(snap.policy.monthlyUsdLimit)
+      ? Math.max(0, snap.policy.monthlyUsdLimit)
+      : 0;
+  const activeMonthlyTopupUsd = Math.max(0, effLimitUsd - baseLimitUsd);
   const uncapped = !snap?.policy || Boolean(snap.policy.monthlyUncapped);
+  const hasMonthlyCeiling = req.scopeType === 'user' && !uncapped;
+  const newMonthlyCap = Number((effLimitUsd + req.requestedUsd).toFixed(4));
+  const monthlyRemainingAfterApprovalUsd = Number(Math.max(0, newMonthlyCap - spendUsd).toFixed(2));
+  const hardStopPct = snap?.policy?.hardStopPct ?? 100;
+  const downgradePct = snap?.policy?.downgradePct ?? 90;
+  const monthlyBlockedNow = hasMonthlyCeiling && (snap?.utilPct ?? 0) >= hardStopPct;
 
   if (isUserDaily) {
     facts.push({
@@ -340,7 +365,9 @@ export async function getRequestItemDetail(
     });
     facts.push({
       label: 'Spent this month',
-      value: fmtMoney(ctx.opsSettings, spendUsd),
+      value: hasMonthlyCeiling
+        ? `${fmtMoney(ctx.opsSettings, spendUsd)} of ${fmtMoney(ctx.opsSettings, effLimitUsd)} (${Math.round(snap?.utilPct ?? 0)}%)`
+        : fmtMoney(ctx.opsSettings, spendUsd),
     });
   } else {
     facts.push({
@@ -352,10 +379,11 @@ export async function getRequestItemDetail(
   }
 
   // Compute "If you approve" effects: limit change, parent headroom, and model access after approval
-  const untilDate = formatDayMonth(
-    new Date(ctx.now.getTime() + req.durationDays * DAY_MS).toISOString(),
-    ctx.timeZone,
-  );
+  const targetExpiryIso =
+    req.expiresAt && Number.isFinite(Date.parse(req.expiresAt)) && Date.parse(req.expiresAt) > ctx.now.getTime()
+      ? req.expiresAt
+      : new Date(ctx.now.getTime() + req.durationDays * DAY_MS).toISOString();
+  const untilDate = formatDayMonth(targetExpiryIso, ctx.timeZone);
   const effects: InboxEffect[] = isUserDaily
     ? [
         {
@@ -382,6 +410,14 @@ export async function getRequestItemDetail(
           after: uncapped ? 'Uncapped' : fmtMoney(ctx.opsSettings, effLimitUsd + req.requestedUsd),
         },
       ];
+
+  if (hasMonthlyCeiling) {
+    effects.push({
+      label: 'Monthly ceiling',
+      before: `This month: ${fmtMoney(ctx.opsSettings, spendUsd)} of ${fmtMoney(ctx.opsSettings, effLimitUsd)}`,
+      after: `Can spend at most ${fmtMoney(ctx.opsSettings, monthlyRemainingAfterApprovalUsd)} more this month`,
+    });
+  }
 
   // Check parent budget room (user -> team & unit, team -> unit, bu -> org)
   const parentChain: Array<{ scopeType: ScopeType; scopeId: string; name: string }> = [];
@@ -450,10 +486,9 @@ export async function getRequestItemDetail(
     }
   }
 
-  // Model access after approval
+  // Model access after approval (also checks user monthly ceiling because grants add once monthly)
   const newDailyCap =
     dailyLimitUsd !== null ? Number((dailyLimitUsd + req.requestedUsd).toFixed(4)) : null;
-  const newMonthlyCap = Number((effLimitUsd + req.requestedUsd).toFixed(4));
   const activeSpentUsd = isUserDaily ? dailySpendUsd : spendUsd;
   const activeCapBeforeUsd = isUserDaily ? (dailyLimitUsd ?? 0) : effLimitUsd;
   const activeCapAfterUsd = isUserDaily ? (newDailyCap ?? 0) : newMonthlyCap;
@@ -461,15 +496,27 @@ export async function getRequestItemDetail(
   const newUtil = activeIsUncapped
     ? 0
     : computeUtilizationPct(activeSpentUsd, activeCapAfterUsd, false);
-  const hardStopPct = snap?.policy?.hardStopPct ?? 100;
-  const downgradePct = snap?.policy?.downgradePct ?? 90;
+  const newMonthlyUtil = hasMonthlyCeiling
+    ? computeUtilizationPct(spendUsd, newMonthlyCap, false)
+    : 0;
+  const monthlyBlockedAfterApproval = hasMonthlyCeiling && newMonthlyUtil >= hardStopPct;
+  const monthlyDowngradedAfterApproval =
+    hasMonthlyCeiling &&
+    !monthlyBlockedAfterApproval &&
+    newMonthlyUtil >= downgradePct &&
+    ctx.opsSettings.autoDowngradeEnabled;
 
   let resumesText: string;
   if (blockedParentName) {
     resumesText = `Remains paused until ${blockedParentName} budget is increased`;
   } else if (!activeIsUncapped && newUtil >= hardStopPct) {
-    resumesText = 'Remains paused at limit — this amount does not cover current spend';
-  } else if (!activeIsUncapped && newUtil >= downgradePct && ctx.opsSettings.autoDowngradeEnabled) {
+    resumesText = 'Remains paused at limit - this amount does not cover current spend';
+  } else if (monthlyBlockedAfterApproval) {
+    resumesText = `Remains paused at monthly ceiling. Spend this month still exceeds the ${fmtMoney(ctx.opsSettings, newMonthlyCap)} ceiling. Raise the monthly ceiling to resume access.`;
+  } else if (
+    (!activeIsUncapped && newUtil >= downgradePct && ctx.opsSettings.autoDowngradeEnabled) ||
+    monthlyDowngradedAfterApproval
+  ) {
     resumesText = 'Fallback model until spend is below the threshold';
   } else if (downgradedParentName && ctx.opsSettings.autoDowngradeEnabled) {
     resumesText = `Fallback model while ${downgradedParentName} is near its limit`;
@@ -504,6 +551,16 @@ export async function getRequestItemDetail(
     selfAdminOverride: item.selfAdminOverride,
     targetPeriod: item.targetPeriod,
     requesterRole: item.requesterRole,
+    ...(hasMonthlyCeiling
+      ? {
+          monthlyCeilingUsd: Number(effLimitUsd.toFixed(2)),
+          baseMonthlyCeilingUsd: Number(baseLimitUsd.toFixed(2)),
+          activeMonthlyTopupUsd: Number(activeMonthlyTopupUsd.toFixed(2)),
+          monthlySpentUsd: Number(spendUsd.toFixed(2)),
+          monthlyRemainingAfterApprovalUsd,
+          blockedByMonthlyCeiling: monthlyBlockedNow,
+        }
+      : {}),
     picture:
       activeIsUncapped || activeCapAfterUsd <= 0
         ? null

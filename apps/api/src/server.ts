@@ -650,6 +650,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' && pathname === '/api/v1/ops/health-summary') {
     return ['org_admin', 'bu_admin', 'finops_viewer', 'security_auditor'];
   }
+  // Per-channel alert delivery health (matches /api/v1/ops/health-summary)
+  if ((m === 'GET' || m === 'HEAD') && pathname === '/api/v1/ops/alert-channels/health') {
+    return ['org_admin', 'bu_admin', 'finops_viewer', 'security_auditor'];
+  }
   // Live Model Armor Template Inspection (org_admin, bu_admin, security_auditor)
   if ((m === 'GET' || m === 'HEAD') && pathname === '/api/v1/ops/model-armor/template') {
     return ['org_admin', 'bu_admin', 'security_auditor'];
@@ -719,6 +723,9 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     return ['org_admin', 'bu_admin'];
   }
   // Unified Console Inbox (role-scoped reads & idempotent closes for budget, spend, security)
+  if (m === 'POST' && pathname === '/api/v1/inbox/close-all-spend') {
+    return ['org_admin', 'bu_admin'];
+  }
   if (pathname === '/api/v1/inbox' || pathname.startsWith('/api/v1/inbox/')) {
     if (m === 'GET' || m === 'HEAD') {
       return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'security_auditor'];

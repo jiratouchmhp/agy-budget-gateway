@@ -17,6 +17,46 @@ import { formatCapMoney, formatLeftMoney, usedPercent } from './budgetsUtils';
 
 const CAPTION = 'text-caption text-muted min-[1400px]:whitespace-nowrap';
 const MARKS = { stop: Ban, clock: Clock, cheaper: ArrowDownRight, check: Check, none: undefined } as const;
+const DAY_MS = 86_400_000;
+export const TOPUP_EXPIRING_SOON_DAYS = 3;
+
+/** Returns the earliest active temporary top-up expiring within 3 days, or null otherwise. */
+export function getExpiringTopUpInfo(
+  node: BudgetNode,
+  nowMs = Date.now(),
+): { expiresAt: string; daysRemaining: number } | null {
+  if (!(node.activeTopupUsd > 0)) return null;
+  let earliestMs: number | null = null;
+  let earliestIso: string | null = null;
+  const grants = node.policy?.activeTopupGrants;
+  if (Array.isArray(grants) && grants.length > 0) {
+    for (const grant of grants) {
+      if (!grant || !(grant.amountUsd > 0) || typeof grant.expiresAt !== 'string') continue;
+      const expMs = Date.parse(grant.expiresAt);
+      if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
+      if (earliestMs === null || expMs < earliestMs) {
+        earliestMs = expMs;
+        earliestIso = grant.expiresAt;
+      }
+    }
+  } else {
+    const fallback = node.topupExpiresAt ?? node.policy?.tempTopupExpiresAt ?? null;
+    if (fallback) {
+      const expMs = Date.parse(fallback);
+      if (Number.isFinite(expMs) && expMs > nowMs) {
+        earliestMs = expMs;
+        earliestIso = fallback;
+      }
+    }
+  }
+  if (earliestMs === null || !earliestIso) return null;
+  const remainingMs = earliestMs - nowMs;
+  if (remainingMs <= 0 || remainingMs > TOPUP_EXPIRING_SOON_DAYS * DAY_MS) return null;
+  return {
+    expiresAt: earliestIso,
+    daysRemaining: Math.max(1, Math.ceil(remainingMs / DAY_MS)),
+  };
+}
 
 export type BudgetSortKey = 'name' | 'spent' | 'utilization' | 'cap' | 'projected' | 'days_left';
 export type SortDirection = 'asc' | 'desc';
@@ -233,6 +273,7 @@ function Figures({ kind, node, context, isRoot }: { kind: BudgetKind; node: Budg
   const left = formatLeftMoney(node.monthlySpendUsd, node.effectiveLimitUsd, uncapped);
   const over = willGoOver(cap);
   const strong = kind !== 'team' || Boolean(isRoot);
+  const expiringTopUp = uncapped ? null : getExpiringTopUpInfo(node);
   return (
     <>
       <td className="max-sm:hidden">
@@ -267,7 +308,21 @@ function Figures({ kind, node, context, isRoot }: { kind: BudgetKind; node: Budg
             <span className={cn('block font-mono-tabular text-caption', left.over ? 'font-medium text-status-blocked' : 'text-muted')}>
               {left.over ? left.text : `${left.text} left`}
             </span>
-            {node.activeTopupUsd > 0 ? <span className="block text-caption text-positive">+{formatCapMoney(node.activeTopupUsd)} top-up</span> : null}
+            {node.activeTopupUsd > 0 ? (
+              <span className="mt-0.5 flex flex-col items-end gap-0.5">
+                <span className="text-caption text-positive">+{formatCapMoney(node.activeTopupUsd)} top-up</span>
+                {expiringTopUp ? (
+                  <span
+                    data-testid={`budget-topup-expiring-${nodeId(kind, node)}`}
+                    title={`Temporary top-up ends ${shortDay(expiringTopUp.expiresAt)}`}
+                    className="inline-flex h-[18px] items-center gap-1 rounded-full border border-status-alert-border bg-warn-soft px-1.5 text-caption font-medium text-warn whitespace-nowrap"
+                  >
+                    <Clock className="size-3 shrink-0" strokeWidth={2} aria-hidden="true" />
+                    Ends {shortDay(expiringTopUp.expiresAt)}
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
           </>
         )}
       </td>

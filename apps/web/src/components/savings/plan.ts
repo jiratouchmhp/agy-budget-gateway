@@ -1,5 +1,6 @@
 import {
   simulateWhatIfScenario,
+  type BulkApplyBudgetInput,
   type FinOpsAnomaly,
   type RunawayBurstEvent,
   type ScopeType,
@@ -9,6 +10,9 @@ import {
 } from '@agy/shared';
 import type { EnrichedCommitmentPool } from '../../api/client';
 
+/** Planner caps only lower higher limits by default so nobody is raised unexpectedly. */
+export const DEFAULT_CAP_ONLY_LOWER = true;
+
 export interface Plan {
   shiftPct: number;
   targetModelId: string;
@@ -16,6 +20,8 @@ export interface Plan {
   reasoningPct: number;
   capOn: boolean;
   capUsd: number;
+  /** When true (default), applying the cap only lowers limits above it. */
+  onlyLower?: boolean;
 }
 
 export type PresetId = 'balanced' | 'stronger' | 'cache';
@@ -53,7 +59,95 @@ export function firstPlan(baseline: WhatIfBaseline): Plan {
     reasoningPct: 20,
     capOn: false,
     capUsd: 150,
+    onlyLower: DEFAULT_CAP_ONLY_LOWER,
   };
+}
+
+export type BulkCapApplyPayload = BulkApplyBudgetInput & {
+  monthlyUsdLimit: number;
+  dailyCapMode: 'keep';
+  downgradePct: number;
+  hardStopPct: 100;
+  dryRun: boolean;
+  onlyLower: boolean;
+};
+
+/** Builds the bulk monthly cap request, defaulting to lowering limits only. */
+export function buildBulkCapApplyPayload(params: {
+  targetKind: 'bu' | 'team' | 'user';
+  targetId: string;
+  monthlyUsdLimit: number;
+  downgradePct: number;
+  dryRun: boolean;
+  onlyLower?: boolean;
+}): BulkCapApplyPayload {
+  const id = params.targetId.trim();
+  const downgradePct = Math.max(50, Math.min(100, Math.round(params.downgradePct || 90)));
+  if (!Number.isFinite(params.monthlyUsdLimit) || params.monthlyUsdLimit < 0) {
+    throw new Error('Monthly limit per user must be zero or a positive number.');
+  }
+  if (!id) {
+    throw new Error('Select a business unit or team.');
+  }
+  return {
+    ...(params.targetKind === 'bu'
+      ? { buId: id }
+      : params.targetKind === 'team'
+        ? { teamId: id }
+        : { userIds: [id] }),
+    monthlyUsdLimit: params.monthlyUsdLimit,
+    dailyCapMode: 'keep',
+    downgradePct,
+    hardStopPct: 100,
+    dryRun: params.dryRun,
+    onlyLower: params.onlyLower ?? DEFAULT_CAP_ONLY_LOWER,
+  };
+}
+
+function formatPeopleCount(count: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0));
+  return `${safe.toLocaleString('en-US')} ${safe === 1 ? 'person' : 'people'}`;
+}
+
+/** Summarizes how many people change when applying a simulated monthly limit. */
+export function formatCapApplySummary(params: {
+  affectedCount: number;
+  skippedLowerCount: number;
+  onlyLower: boolean;
+}): string {
+  const affected = Math.max(0, Math.floor(Number.isFinite(params.affectedCount) ? params.affectedCount : 0));
+  const skipped = Math.max(0, Math.floor(Number.isFinite(params.skippedLowerCount) ? params.skippedLowerCount : 0));
+  if (!params.onlyLower) {
+    return `Updates limits for ${formatPeopleCount(affected)}.`;
+  }
+  const stayVerb = skipped === 1 ? 'stays' : 'stay';
+  if (skipped > 0) {
+    if (affected === 0) {
+      return `No limits change; ${formatPeopleCount(skipped)} already below this cap ${stayVerb} unchanged.`;
+    }
+    return `Lowers limits for ${formatPeopleCount(affected)}; ${formatPeopleCount(skipped)} already below this cap ${stayVerb} unchanged.`;
+  }
+  if (affected === 0) {
+    return 'No limits change in this scope.';
+  }
+  return `Lowers limits for ${formatPeopleCount(affected)}.`;
+}
+
+/** Counts preview rows whose current capped monthly limit would increase. */
+export function countRaisedSampleUsers(
+  sampleUsers: ReadonlyArray<{
+    currentMonthlyUncapped: boolean;
+    currentMonthlyUsdLimit: number;
+    nextMonthlyUsdLimit: number;
+  }>,
+): number {
+  let raised = 0;
+  for (const user of sampleUsers) {
+    if (!user.currentMonthlyUncapped && user.currentMonthlyUsdLimit < user.nextMonthlyUsdLimit) {
+      raised += 1;
+    }
+  }
+  return raised;
 }
 
 /** The settings of a preset. The model and an unused cap amount stay as they are. */
@@ -108,6 +202,7 @@ export function buildPresetScenarios(baseline: WhatIfBaseline, targetModelId: st
       reasoningPct: 0,
       capOn: false,
       capUsd,
+      onlyLower: DEFAULT_CAP_ONLY_LOWER,
     };
     return {
       slot,

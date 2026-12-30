@@ -52,9 +52,22 @@ export async function fetchMergedMonthAlerts(
   services: AppServices,
   ctx: InboxSharedContext,
   authUser?: User,
+  options: { includeAcknowledged?: boolean } = {},
 ): Promise<MergedMonthAlerts> {
-  const [sqlRes, redisAlertsRaw] = await Promise.all([
-    services.repo.listBudgetAlerts({ sinceIso: ctx.monthStartIso, limit: 5_000 }),
+  const acknowledged = options.includeAcknowledged === false ? false : undefined;
+  const [sharedSqlRes, userSqlRes, redisAlertsRaw] = await Promise.all([
+    services.repo.listBudgetAlerts({
+      sinceIso: ctx.monthStartIso,
+      scopeTypes: ['org', 'bu', 'team'],
+      acknowledged,
+      limit: 5_000,
+    }),
+    services.repo.listBudgetAlerts({
+      sinceIso: ctx.monthStartIso,
+      scopeTypes: ['user'],
+      acknowledged,
+      limit: 5_000,
+    }),
     services.budgetEngine.listRecentRedisAlerts(200),
   ]);
 
@@ -66,12 +79,62 @@ export async function fetchMergedMonthAlerts(
   const redisAlertIds = new Set(redisAlerts.map((a) => a.alertId));
 
   const mergedById = new Map<string, BudgetAlertEvent>();
-  for (const a of sqlRes.alerts) {
+  for (const a of sharedSqlRes.alerts) {
     mergedById.set(a.alertId, a);
+  }
+  for (const a of userSqlRes.alerts) {
+    mergedById.set(a.alertId, a);
+  }
+  const missingOpenRedisAlerts =
+    options.includeAcknowledged === false
+      ? redisAlerts.filter((a) => !a.acknowledged && !mergedById.has(a.alertId))
+      : [];
+  const sqlAcknowledgedIds = new Set<string>();
+  if (missingOpenRedisAlerts.length > 0) {
+    const missingIds = new Set(missingOpenRedisAlerts.map((a) => a.alertId));
+    const missingScopeTypes = Array.from(new Set(missingOpenRedisAlerts.map((a) => a.scopeType)));
+    const missingTimestamps = missingOpenRedisAlerts
+      .map((a) => Date.parse(a.eventTs))
+      .filter((ms) => Number.isFinite(ms));
+    const minRedisMs = missingTimestamps.length > 0 ? Math.min(...missingTimestamps) : Number.NaN;
+    // Pad slightly backward to tolerate sub-second formatting differences in SQLite TEXT timestamps.
+    const ackSinceMs =
+      Number.isFinite(minRedisMs) && Number.isFinite(monthStartMs)
+        ? Math.max(monthStartMs, minRedisMs - 60_000)
+        : Number.isFinite(monthStartMs)
+          ? monthStartMs
+          : Number.NaN;
+    const ackSinceIso = Number.isFinite(ackSinceMs)
+      ? new Date(ackSinceMs).toISOString()
+      : ctx.monthStartIso;
+    const pageSize = 5_000;
+    let offset = 0;
+    while (sqlAcknowledgedIds.size < missingIds.size) {
+      const ackRes = await services.repo.listBudgetAlerts({
+        sinceIso: ackSinceIso,
+        scopeTypes: missingScopeTypes,
+        acknowledged: true,
+        limit: pageSize,
+        offset,
+      });
+      for (const a of ackRes.alerts) {
+        if (missingIds.has(a.alertId)) {
+          sqlAcknowledgedIds.add(a.alertId);
+        }
+      }
+      offset += ackRes.alerts.length;
+      if (ackRes.alerts.length < pageSize || offset >= ackRes.total) break;
+    }
   }
   for (const a of redisAlerts) {
     const existing = mergedById.get(a.alertId);
     if (!existing) {
+      if (
+        options.includeAcknowledged === false &&
+        (a.acknowledged || sqlAcknowledgedIds.has(a.alertId))
+      ) {
+        continue;
+      }
       mergedById.set(a.alertId, a);
     } else if (a.acknowledged && !existing.acknowledged) {
       mergedById.set(a.alertId, { ...existing, acknowledged: true });
@@ -317,7 +380,7 @@ export async function listBudgetItems(
   authUser?: User,
 ): Promise<InboxItem[]> {
   const [merged, pendingUserIds] = await Promise.all([
-    fetchMergedMonthAlerts(services, ctx, authUser),
+    fetchMergedMonthAlerts(services, ctx, authUser, { includeAcknowledged: false }),
     canSeeRequests(authUser)
       ? listPendingUserRequestIds(services)
       : Promise.resolve(new Set<string>()),
@@ -342,7 +405,7 @@ export async function getBudgetItemDetail(
   authUser?: User,
 ): Promise<InboxItemDetail | null> {
   const [merged, pendingUserIds] = await Promise.all([
-    fetchMergedMonthAlerts(services, ctx, authUser),
+    fetchMergedMonthAlerts(services, ctx, authUser, { includeAcknowledged: false }),
     canSeeRequests(authUser)
       ? listPendingUserRequestIds(services)
       : Promise.resolve(new Set<string>()),

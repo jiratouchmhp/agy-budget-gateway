@@ -331,11 +331,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const billingCycleStartDay = normalizeBillingCycleStartDay(
       opsSettings.billingCycleStartDay ?? 1,
     );
-    const {
-      monthKey: billingMonth,
-      monthStartIso,
-      dayStartIso,
-    } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+    const billingMonth = getMonthKey(now, timeZone, billingCycleStartDay);
+    const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
     const {
       todayKey: todayDate,
       dayKeys,

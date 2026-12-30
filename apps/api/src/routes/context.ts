@@ -44,6 +44,7 @@ import type { BrokerCryptoService } from '../services/brokerCrypto.js';
 import type { CloudTraceClient } from '../services/cloudTraceClient.js';
 import {
   computeDailyActiveTopup,
+  getMonthKey,
   getPeriodKeys,
   normalizeBillingCycleStartDay,
   normalizeTimeZone,
@@ -1370,11 +1371,8 @@ export async function buildHierarchyTree(
   const opsSettings = preloaded?.opsSettings ?? (await services.repo.getOpsSettings());
   const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
   const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
-  const {
-    monthKey: billingMonth,
-    monthStartIso,
-    dayStartIso,
-  } = getPeriodKeys(now, timeZone, billingCycleStartDay);
+  const billingMonth = getMonthKey(now, timeZone, billingCycleStartDay);
+  const { monthStartIso, dayStartIso } = getPeriodKeys(now, timeZone, billingCycleStartDay);
 
   const userScopeFilter =
     authUser?.role === 'developer'

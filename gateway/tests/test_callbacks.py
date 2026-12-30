@@ -2035,10 +2035,10 @@ class TestProductionBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         # Per-scope pct does NOT bleed 190% into team_monthly (stays 74%)!
         self.assertEqual(by_scope["user_daily"]["actualPct"], 190.0)
         self.assertEqual(by_scope["team_monthly"]["actualPct"], 74.0)
-        # spendUsd includes projected dynamic est_reservation (64*1.5 + 8192*7.5 = 61,536 micro-USD = $0.061536) on BLOCK
-        self.assertAlmostEqual(by_scope["user_daily"]["spendUsd"], 0.0965, places=4)
+        # spendUsd reflects settled spend only (excludes uncommitted in-flight reservation) on BLOCK
+        self.assertAlmostEqual(by_scope["user_daily"]["spendUsd"], 0.035, places=4)
         self.assertAlmostEqual(by_scope["user_daily"]["effectiveLimitUsd"], 0.15, places=4)
-        self.assertAlmostEqual(by_scope["team_monthly"]["spendUsd"], 0.5515, places=4)
+        self.assertAlmostEqual(by_scope["team_monthly"]["spendUsd"], 0.49, places=4)
 
     async def test_model_armor_prompt_block_emits_finops_400_and_soc_blocked_rows(self) -> None:
         fake_bq = FakeBQClient()
@@ -2596,7 +2596,7 @@ class TestEnterpriseTracingLoggingAndAllowlists(unittest.IsolatedAsyncioTestCase
         recent = fake_redis.lists.get("agy:alerts:recent") or []
         self.assertEqual(len(recent), 1)
         alert = json.loads(recent[0])
-        self.assertAlmostEqual(alert["spendUsd"], 18.75, places=2)
+        self.assertAlmostEqual(alert["spendUsd"], 18.5, places=2)
         self.assertAlmostEqual(alert["effectiveLimitUsd"], 20.0, places=2)
 
     async def test_otel_child_span_records_agy_budget_check_attributes(self) -> None:
@@ -3334,28 +3334,28 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
         }
         now_ts = 1_797_400_000
 
-        # 1. Reserve req-1 ($0.20) -> ALLOW, inflight_sum == mirror == 200,000
+        # 1. Reserve req-1 ($0.20) -> ALLOW, 0% settled spend, inflight_sum == mirror == 200,000
         res1 = vm.eval_script(
             lua_source,
             check_keys,
             ["CHECK_AND_RESERVE", "200000", str(now_ts), "agy:alerted", *scopes, *tags, "req-1", "3600"],
         )
         self.assertEqual(res1[0], "ALLOW")
-        self.assertEqual(res1[2], 20)
+        self.assertEqual(res1[2], 0)
         ik0 = "agy:inflight:user_daily:u1:2026-12-16"
         self.assertEqual(vm.kv[f"{ik0}:inflight_sum"], "200000")
         self.assertEqual(vm.kv[ik0], "200000")
         self.assertEqual(vm.hashes[f"{ik0}:inflight_req"]["req-1"], "200000")
         self.assertEqual(vm.zsets[f"{ik0}:inflight_exp"]["req-1"], float(now_ts + 3600))
 
-        # 2. Reserve req-2 ($0.72) -> total projected $0.92 -> DOWNGRADE at user_daily
+        # 2. Reserve req-2 ($0.72) -> total projected $0.92 with $0 settled -> ALLOW (downgrade is settled-only)
         res2 = vm.eval_script(
             lua_source,
             check_keys,
             ["CHECK_AND_RESERVE", "720000", str(now_ts), "agy:alerted", *scopes, *tags, "req-2", "3600"],
         )
-        self.assertEqual(res2[0], "DOWNGRADE")
-        self.assertEqual(res2[1], "user_daily")
+        self.assertEqual(res2[0], "ALLOW")
+        self.assertEqual(res2[1], "")
         self.assertEqual(vm.kv[f"{ik0}:inflight_sum"], "920000")
 
         # 3. Settle req-1 with actual $0.15 -> spend=150k, inflight=720k; duplicate SETTLE is idempotent!
@@ -3781,7 +3781,7 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&scope=team_monthly", detail)
         self.assertIn("Asia/Bangkok", detail)
         self.assertIn("request_id=", detail)
-        self.assertIn("$10.45 / $10.00", detail)
+        self.assertIn("$10.39 / $10.00", detail)
         self.assertIsNotNone(exc.headers)
         self.assertGreaterEqual(int(exc.headers["Retry-After"]), 60)
         self.assertEqual(exc.headers["X-AGY-Triggered-Scope"], "team_monthly")

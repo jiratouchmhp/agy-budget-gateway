@@ -192,6 +192,80 @@ export interface BillingPeriodKeys {
   monthStartIso: string;
 }
 
+export function getNextBillingCycleResetIso(
+  now: Date = new Date(),
+  tz?: string | null,
+  billingCycleStartDay = 1,
+): string {
+  const safeTz = normalizeTimeZone(tz);
+  const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
+  const baseMonthKey = getMonthKey(now, safeTz, startDay);
+  const [yStr, mStr] = baseMonthKey.split('-');
+  let nextYear = Number(yStr);
+  let nextMonth = Number(mStr) + 1;
+  if (nextMonth > 12) {
+    nextMonth = 1;
+    nextYear += 1;
+  }
+  const nextDateKey = `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}-${String(startDay).padStart(2, '0')}`;
+  return getLocalMidnightIsoInTz(nextDateKey, safeTz);
+}
+
+export function resolveEffectiveBillingCycleStartDay(
+  ops: Pick<
+    OpsSettings,
+    'billingCycleStartDay' | 'pendingBillingCycleStartDay' | 'pendingBillingCycleEffectiveAt'
+  >,
+  now: Date = new Date(),
+): {
+  billingCycleStartDay: number;
+  pendingBillingCycleStartDay: number | null;
+  pendingBillingCycleEffectiveAt: string | null;
+  shouldPromote: boolean;
+} {
+  const activeDay = normalizeBillingCycleStartDay(ops.billingCycleStartDay ?? 1);
+  const rawPendingDay = ops.pendingBillingCycleStartDay;
+  const rawEffectiveAt = ops.pendingBillingCycleEffectiveAt?.trim() || null;
+  if (rawPendingDay === null || rawPendingDay === undefined || !rawEffectiveAt) {
+    return {
+      billingCycleStartDay: activeDay,
+      pendingBillingCycleStartDay:
+        rawPendingDay === null || rawPendingDay === undefined
+          ? null
+          : normalizeBillingCycleStartDay(rawPendingDay),
+      pendingBillingCycleEffectiveAt: rawEffectiveAt,
+      shouldPromote: false,
+    };
+  }
+  const pendingDay = normalizeBillingCycleStartDay(rawPendingDay);
+  const effectiveMs = Date.parse(rawEffectiveAt);
+  if (Number.isFinite(effectiveMs) && effectiveMs <= now.getTime()) {
+    return {
+      billingCycleStartDay: pendingDay,
+      pendingBillingCycleStartDay: null,
+      pendingBillingCycleEffectiveAt: null,
+      shouldPromote: true,
+    };
+  }
+  return {
+    billingCycleStartDay: activeDay,
+    pendingBillingCycleStartDay: pendingDay,
+    pendingBillingCycleEffectiveAt: rawEffectiveAt,
+    shouldPromote: false,
+  };
+}
+
+export function buildBudgetAlertDedupKey(
+  scope: EnforcementScope,
+  scopeId: string,
+  period: string,
+  limitMicroUsd: number,
+  thresholdPct: number,
+): string {
+  const safeLimitMicro = Math.max(0, Math.round(limitMicroUsd));
+  return `${scope}:${scopeId}:${period}:${safeLimitMicro}:${thresholdPct}`;
+}
+
 export function getPeriodKeys(
   now: Date = new Date(),
   tz?: string | null,
@@ -200,7 +274,10 @@ export function getPeriodKeys(
   const safeTz = normalizeTimeZone(tz);
   const startDay = normalizeBillingCycleStartDay(billingCycleStartDay);
   const dayKey = getDateKeyInTz(now, safeTz);
-  const monthKey = getMonthKey(now, safeTz, startDay);
+  const baseMonthKey = getMonthKey(now, safeTz, startDay);
+  // Qualify non-1st counter keys with `-d<day>` so switching billing start days never
+  // collides with an earlier calendar-month (or different start-day) counter in Redis.
+  const monthKey = startDay === 1 ? baseMonthKey : `${baseMonthKey}-d${startDay}`;
   const dayStartIso = getDayStartIsoInTz(now, safeTz);
   const monthStartIso = getMonthStartIsoInTz(now, safeTz, startDay);
   return {
@@ -231,6 +308,8 @@ export interface BudgetReservationContext {
   scopesBefore: ScopeCheckSnapshot[];
   alertsEmitted: BudgetAlertEvent[];
   usedRedis: boolean;
+  rateLimitReason?: string | null;
+  retryAfterSec?: number | null;
 }
 
 export interface LiveRedisSpendSnapshot {
@@ -267,9 +346,60 @@ export function parseRedisMicroUsd(raw: string | null | undefined): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-export const FALLBACK_LUA_SCRIPT = `
+export const FALLBACK_LUA_SCRIPT = `-- Atomic Multi-Scope Hierarchical Budget Lua Script (Memorystore Redis 7.2)
+-- All monetary units are integer micro-USD ($1.00 = 1,000,000 micro-USD).
+--
+-- O(1) In-Flight Reservation Tracking (GW-06):
+--   Replaces unbounded ZREMRANGEBYSCORE + full-set ZSET scans with:
+--     1. "<inflight_key>:inflight_sum" — O(1) running integer sum of active micro-USD reservations
+--     2. "<inflight_key>:inflight_req" — Hash mapping request_id -> reserved_micro_usd
+--     3. "<inflight_key>:inflight_exp" — ZSET mapping request_id -> expire_epoch_seconds
+--   Each CHECK_AND_RESERVE prunes at most 100 expired entries via
+--   ZRANGEBYSCORE <exp_key> -inf <now> LIMIT 0 100 and decrements inflight_sum
+--   atomically. The live sum is mirrored to <inflight_key> as a string so
+--   Control Plane MGET readouts observe exact inflight spend without WRONGTYPE
+--   conflicts.
+--
+-- MODE = ARGV[1]: "CHECK_AND_RESERVE" or "SETTLE"
+--
+-- For CHECK_AND_RESERVE:
+--   KEYS = 5 triples (15 keys total) for [user_daily, user_monthly, team_monthly, bu_monthly, org_monthly]:
+--          (spend_key, inflight_key, policy_hash_key) per scope
+--   ARGV[2] = estimated_reservation_micro_usd (integer)
+--   ARGV[3] = now_epoch_seconds (integer)
+--   ARGV[4] = alert_dedup_prefix (e.g. "agy:alerted")
+--   ARGV[5..9] = scope labels ("user_daily", "user_monthly", "team_monthly", "bu_monthly", "org_monthly")
+--   ARGV[10..14] = scope entity IDs + period suffix (e.g. "u123:2026-12-13")
+--   ARGV[15] = optional request_id (UUID) for per-request reservation
+--   ARGV[16] = optional reservation_ttl_seconds (default 3600 to match 60m SSE timeout)
+--   ARGV[17] = optional est_tokens (integer) for O(1) per-minute TPM enforcement
+--   ARGV[18] = optional default_user_max_parallel (integer, default 12; 0 disables default)
+--
+-- Skipped scopes (evaluation keys):
+--   A scope whose spend_key is "" is skipped everywhere: no policy check, rate limit, reservation,
+--   settlement or release. CHECK_AND_RESERVE and SETTLE must skip the same scopes for a request.
+--
+-- Fail-Closed Bootstrap Guard:
+--   CHECK_AND_RESERVE requires \`agy:bootstrap:policies_ready == "1"\` AND existing
+--   \`agy:policy:org:<org_id>\` and \`agy:policy:user:<user_id>\` hashes (each containing
+--   \`limit_micro_usd\` or \`monthly_uncapped == "1"\`). Missing keys return
+--   \`{ "BLOCK", scope, 100, "", "", "POLICIES_NOT_READY", 5 }\` -> HTTP 503.
+--
+-- Optional per-scope rate limit fields in policy hash \`agy:policy:<scope>:<id>\`:
+--   - max_parallel_requests (positive int): O(1) HLEN check on \`<inflight_key>:inflight_req\`
+--     (defaults to 12 on \`user_monthly\` when unset/empty; set "0" to explicitly disable)
+--   - rpm_limit (positive int): O(1) minute bucket \`agy:rl:rpm:<scope>:<id>:<min>\` (EXPIRE 120)
+--   - tpm_limit (positive int): O(1) minute bucket \`agy:rl:tpm:<scope>:<id>:<min>\` (EXPIRE 120)
+--   Counters are incremented ONLY after all 5 scopes pass both rate-limit and budget checks.
+--
+-- Returns array:
+--   Normal / Budget BLOCK: { action ("ALLOW"|"DOWNGRADE"|"BLOCK"), triggered_scope, max_pct_int, newly_crossed_alerts_csv }
+--   With shadow decision:  { action, triggered_scope, max_pct_int, newly_crossed_alerts_csv, "", "", 0, shadow_action, shadow_scope }
+--   Rate-Limit / NotReady: { "BLOCK", triggered_scope, 100, "", "", reason, retry_after_sec }
+
 local MAX_PRUNE_PER_CALL = 100
 
+-- Zero-based positions of the scopes in use. \`stride\` is the number of keys per scope.
 local function active_scope_positions(stride)
   local positions = {}
   for i = 0, 4 do
@@ -483,6 +613,7 @@ if mode == "CHECK_AND_RESERVE" then
   local pruned_scopes = {}
   local rate_limit_reason = ""
   local retry_after = 0
+  local inflight_block_scope = ""
   local any_concurrency_limit = false
   local rpm_keys_to_inc = {}
   local rpm_keys_seen = {}
@@ -598,30 +729,42 @@ if mode == "CHECK_AND_RESERVE" then
           pruned_scopes[i] = true
         end
         local projected = spend + inflight + est_micro
-        local pct = math.max(100, hard_stop_pct)
+        local settled_pct = math.max(100, hard_stop_pct)
         if effective_limit > 0 then
-          pct = math.floor((projected * 100) / effective_limit)
+          settled_pct = math.floor((spend * 100) / effective_limit)
         end
 
-        if pct > highest_pct then
-          highest_pct = pct
+        if settled_pct > highest_pct then
+          highest_pct = settled_pct
         end
 
         -- Defer threshold alert dedup writes until after the 5-scope loop completes
         -- so blocked requests never write dedup keys for lower uncommitted scopes.
+        -- Thresholds, downgrade, and exhausted blocks are driven strictly by settled spend
+        -- (not held in-flight reservations), and the dedup key embeds effective_limit so
+        -- raising or topping up a budget starts a fresh set of warnings.
+        local eff_limit_str = string.format("%.0f", math.floor(effective_limit))
         local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
         for _, th in ipairs(thresholds) do
-          if pct >= th then
+          if settled_pct >= th then
             table.insert(pending_alerts, {
               scope_label = scope_label,
-              dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th),
-              entry = scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct),
+              dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. eff_limit_str .. ":" .. tostring(th),
+              entry = scope_label .. ":" .. tostring(th) .. ":" .. tostring(settled_pct),
               is_hard_stop = (th == hard_stop_pct),
             })
           end
         end
 
-        if effective_limit <= 0 or pct >= hard_stop_pct then
+        local is_settled_exhausted = (effective_limit <= 0) or (settled_pct >= hard_stop_pct)
+        local hard_stop_micro = (hard_stop_pct == 100) and effective_limit or math.floor((effective_limit * hard_stop_pct) / 100)
+        local is_over_hard_stop = (not is_settled_exhausted) and (projected > hard_stop_micro)
+        -- Only return BUDGET_RESERVED_IN_FLIGHT when active in-flight holds are what prevent
+        -- this call from fitting; otherwise (inflight == 0 or spend + est > hard_stop) retrying
+        -- in a few seconds will not help, so block as BUDGET_EXCEEDED.
+        local is_inflight_blocked = is_over_hard_stop and (inflight > 0) and ((spend + est_micro) <= hard_stop_micro)
+
+        if is_settled_exhausted or (is_over_hard_stop and (not is_inflight_blocked)) then
           if enf_mode == "shadow" then
             if shadow_action ~= "SHADOW_BLOCK" then
               shadow_action = "SHADOW_BLOCK"
@@ -632,7 +775,14 @@ if mode == "CHECK_AND_RESERVE" then
             triggered_scope = scope_label
             break
           end
-        elseif pct >= downgrade_pct then
+        elseif is_inflight_blocked and enf_mode ~= "shadow" then
+          -- Admission control still prevents parallel overspend, but record a transient
+          -- in-flight hold block without breaking early so any truly exhausted broader
+          -- scope still takes precedence with BUDGET_EXCEEDED.
+          if inflight_block_scope == "" then
+            inflight_block_scope = scope_label
+          end
+        elseif settled_pct >= downgrade_pct then
           if enf_mode == "shadow" then
             if shadow_action == "" then
               shadow_action = "SHADOW_DOWNGRADE"
@@ -644,6 +794,12 @@ if mode == "CHECK_AND_RESERVE" then
           end
         end
       end
+    end
+    if action ~= "BLOCK" and inflight_block_scope ~= "" then
+      action = "BLOCK"
+      triggered_scope = inflight_block_scope
+      rate_limit_reason = "BUDGET_RESERVED_IN_FLIGHT"
+      retry_after = 5
     end
   end
 
@@ -721,7 +877,8 @@ if mode == "CHECK_AND_RESERVE" then
   end
 
   if rate_limit_reason ~= "" then
-    return { "BLOCK", triggered_scope, 100, "", "", rate_limit_reason, retry_after }
+    local rl_pct = (rate_limit_reason == "BUDGET_RESERVED_IN_FLIGHT") and highest_pct or 100
+    return { "BLOCK", triggered_scope, rl_pct, "", "", rate_limit_reason, retry_after }
   end
   if shadow_action ~= "" then
     return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), "", "", 0, shadow_action, shadow_scope }
@@ -729,6 +886,14 @@ if mode == "CHECK_AND_RESERVE" then
   return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }
 
 elseif mode == "SETTLE" then
+  -- KEYS = 5 pairs (10 keys): (spend_key, inflight_key) per scope
+  -- ARGV[2] = reserved_micro_usd to release
+  -- ARGV[3] = actual_cost_micro_usd to charge
+  -- ARGV[4..8] = TTL seconds per spend key (172800 for daily, 3888000 for monthly)
+  -- ARGV[9] = optional request_id matching CHECK_AND_RESERVE entry
+  -- ARGV[10] = optional inflight key_ttl seconds (default 3900; pass reservation_ttl + 300)
+  -- ARGV[11] = optional positive tpm_delta_tokens (actual_tokens - reserved_est_tokens)
+  -- ARGV[12] = optional minute_bucket string matching CHECK_AND_RESERVE TPM bucket
   local reserved = tonumber(ARGV[2]) or 0
   local actual = tonumber(ARGV[3]) or 0
   local request_id = ARGV[9] or ""
@@ -744,6 +909,17 @@ elseif mode == "SETTLE" then
   local tpm_minute_str = tostring(ARGV[12] or "")
   local reconciled_tpm_seen = {}
 
+  -- Once-only settlement guard: prevents double-charging spend or TPM when a Redis
+  -- reply is lost and the client or background retry replays SETTLE for the same request.
+  -- In-flight holds are still released idempotently below even when already_settled is true.
+  local already_settled = false
+  if request_id ~= "" then
+    local settled_key = "agy:settled:" .. request_id
+    if not redis.call("SET", settled_key, "1", "NX", "EX", 86400) then
+      already_settled = true
+    end
+  end
+
   for _, i in ipairs(active_scope_positions(2)) do
     local spend_key = KEYS[(i * 2) + 1]
     local inflight_key = KEYS[(i * 2) + 2]
@@ -752,19 +928,21 @@ elseif mode == "SETTLE" then
     local exp_key = inflight_key .. ":inflight_exp"
     local ttl = tonumber(ARGV[4 + i]) or 3888000
 
-    if actual > 0 then
-      redis.call("INCRBY", spend_key, actual)
-      redis.call("EXPIRE", spend_key, ttl)
-    end
-    if tpm_delta > 0 and tpm_minute_str ~= "" then
-      local rl_scope_id = derive_rl_scope_from_spend_key(spend_key)
-      if rl_scope_id and not reconciled_tpm_seen[rl_scope_id] then
-        reconciled_tpm_seen[rl_scope_id] = true
-        local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. tpm_minute_str
-        local tpm_pol_limit = tonumber(redis.call("HGET", "agy:policy:" .. rl_scope_id, "tpm_limit")) or 0
-        if tpm_pol_limit > 0 or redis.call("GET", tpm_key) ~= false then
-          redis.call("INCRBY", tpm_key, tpm_delta)
-          redis.call("EXPIRE", tpm_key, 120)
+    if not already_settled then
+      if actual > 0 then
+        redis.call("INCRBY", spend_key, actual)
+        redis.call("EXPIRE", spend_key, ttl)
+      end
+      if tpm_delta > 0 and tpm_minute_str ~= "" then
+        local rl_scope_id = derive_rl_scope_from_spend_key(spend_key)
+        if rl_scope_id and not reconciled_tpm_seen[rl_scope_id] then
+          reconciled_tpm_seen[rl_scope_id] = true
+          local tpm_key = "agy:rl:tpm:" .. rl_scope_id .. ":" .. tpm_minute_str
+          local tpm_pol_limit = tonumber(redis.call("HGET", "agy:policy:" .. rl_scope_id, "tpm_limit")) or 0
+          if tpm_pol_limit > 0 or redis.call("GET", tpm_key) ~= false then
+            redis.call("INCRBY", tpm_key, tpm_delta)
+            redis.call("EXPIRE", tpm_key, 120)
+          end
         end
       end
     end
@@ -780,6 +958,7 @@ elseif mode == "SETTLE" then
           redis.call("ZREM", exp_key, request_id)
         end
       else
+        -- Backward-compatible bounded O(1) release for callers omitting request_id
         local candidates = redis.call("ZRANGEBYSCORE", exp_key, "-inf", "+inf", "LIMIT", 0, 10)
         local matched_anon = false
         for _, member in ipairs(candidates) do
@@ -958,6 +1137,7 @@ export class BudgetEngine {
   private _spendWarmFailed = false;
   private _lastRedisError: string | null = null;
   private _resyncInFlight: Promise<void> | null = null;
+  private _billingCyclePromoteInFlight: Promise<number> | null = null;
   private lastOrgTimeZone = 'UTC';
   private modelArmorTemplateUpdatedAt: string | null = null;
   private _modelArmorTemplateUpdatedAtSynced = true;
@@ -1250,10 +1430,8 @@ export class BudgetEngine {
     timeZone?: string | null,
   ): number {
     const tz = normalizeTimeZone(timeZone ?? this.lastOrgTimeZone);
-    const period =
-      scope === 'user_daily'
-        ? getDateKeyInTz(now, tz)
-        : getMonthKey(now, tz, billingCycleStartDay);
+    const { dayKey, monthKey } = getPeriodKeys(now, tz, billingCycleStartDay);
+    const period = scope === 'user_daily' ? dayKey : monthKey;
     return this.localInflight.get(this.inflightKey(scope, scopeId, period)) ?? 0;
   }
 
@@ -1697,6 +1875,13 @@ export class BudgetEngine {
       billing_cycle_start_day: String(
         normalizeBillingCycleStartDay(settings.billingCycleStartDay ?? 1),
       ),
+      pending_billing_cycle_start_day:
+        settings.pendingBillingCycleStartDay !== null &&
+        settings.pendingBillingCycleStartDay !== undefined
+          ? String(normalizeBillingCycleStartDay(settings.pendingBillingCycleStartDay))
+          : '',
+      pending_billing_cycle_effective_at:
+        settings.pendingBillingCycleEffectiveAt?.trim() ?? '',
     };
     // Only write model_armor_template_updated_at when this instance has observed a timestamp
     // or explicitly cleared it, so fresh replicas and Cloud Run jobs do not overwrite Redis
@@ -2524,12 +2709,11 @@ export class BudgetEngine {
   public async acknowledgeRedisAlert(alertId: string): Promise<BudgetAlertEvent | null> {
     if (!this.redis || !alertId.trim()) return null;
     try {
-      const recent = await this.listRecentRedisAlerts(200);
-      const found = recent.find((a) => a.alertId === alertId);
-      if (!found) return null;
       await this.redis.sadd('agy:alerts:acked', alertId);
       await this.redis.expire('agy:alerts:acked', 90 * 86_400);
-      return { ...found, acknowledged: true };
+      const recent = await this.listRecentRedisAlerts(200);
+      const found = recent.find((a) => a.alertId === alertId);
+      return found ? { ...found, acknowledged: true } : null;
     } catch (err) {
       console.error(
         `[BudgetEngine] Failed to acknowledge Redis alert '${alertId}':`,
@@ -2581,11 +2765,68 @@ export class BudgetEngine {
     return snapshots;
   }
 
+  private async promotePendingBillingCycle(
+    expectedEffectiveAt: string,
+    fallbackDay: number,
+    now: Date,
+  ): Promise<number> {
+    if (this._billingCyclePromoteInFlight) {
+      return this._billingCyclePromoteInFlight;
+    }
+    this._billingCyclePromoteInFlight = (async () => {
+      try {
+        const run = async (): Promise<{
+          activeDay: number;
+          promoted: OpsSettings | null;
+        }> => {
+          const latest = await this.repo.getOpsSettings();
+          const check = resolveEffectiveBillingCycleStartDay(latest, now);
+          if (
+            !check.shouldPromote ||
+            latest.pendingBillingCycleEffectiveAt?.trim() !== expectedEffectiveAt
+          ) {
+            return { activeDay: check.billingCycleStartDay, promoted: null };
+          }
+          const saved = await this.repo.upsertOpsSettings({
+            billingCycleStartDay: check.billingCycleStartDay,
+            pendingBillingCycleStartDay: null,
+            pendingBillingCycleEffectiveAt: null,
+            updatedBy: 'system:billing-cycle-rollover',
+          });
+          return {
+            activeDay: normalizeBillingCycleStartDay(
+              saved.billingCycleStartDay ?? check.billingCycleStartDay,
+            ),
+            promoted: saved,
+          };
+        };
+        const outcome =
+          typeof this.repo.withTransaction === 'function'
+            ? await this.repo.withTransaction(run)
+            : await run();
+        if (outcome.promoted) {
+          await this.syncOpsSettingsToRedis(outcome.promoted);
+        }
+        return outcome.activeDay;
+      } catch (err) {
+        console.error(
+          `[BudgetEngine] Failed to lazily promote pending billing cycle start day to ${fallbackDay}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+        return fallbackDay;
+      } finally {
+        this._billingCyclePromoteInFlight = null;
+      }
+    })();
+    return this._billingCyclePromoteInFlight;
+  }
+
   /**
    * Returns the active organization timezone and billing cycle start day used to derive
-   * Redis spend period keys.
+   * Redis spend period keys. Lazily promotes a scheduled `pendingBillingCycleStartDay` once
+   * `pendingBillingCycleEffectiveAt <= now`.
    */
-  public async getOrgPeriodConfig(): Promise<{
+  public async getOrgPeriodConfig(now: Date = new Date()): Promise<{
     timeZone: string;
     billingCycleStartDay: number;
   }> {
@@ -2593,9 +2834,18 @@ export class BudgetEngine {
       const ops = await this.repo.getOpsSettings();
       const timeZone = normalizeTimeZone(ops.defaultResetTimezone);
       this.lastOrgTimeZone = timeZone;
+      const resolved = resolveEffectiveBillingCycleStartDay(ops, now);
+      const billingCycleStartDay =
+        resolved.shouldPromote && ops.pendingBillingCycleEffectiveAt?.trim()
+          ? await this.promotePendingBillingCycle(
+              ops.pendingBillingCycleEffectiveAt.trim(),
+              resolved.billingCycleStartDay,
+              now,
+            )
+          : resolved.billingCycleStartDay;
       return {
         timeZone,
-        billingCycleStartDay: normalizeBillingCycleStartDay(ops.billingCycleStartDay ?? 1),
+        billingCycleStartDay,
       };
     } catch {
       return { timeZone: 'UTC', billingCycleStartDay: 1 };
@@ -2612,7 +2862,7 @@ export class BudgetEngine {
    */
   public async warmRedisSpendFromSql(now: Date = new Date()): Promise<void> {
     if (!this.redis) return;
-    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig();
+    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig(now);
     const { dayKey, monthKey, monthStartIso, dayStartIso } = getPeriodKeys(
       now,
       timeZone,
@@ -2914,7 +3164,7 @@ export class BudgetEngine {
     const snap = emptyLiveRedisSnapshot();
     if (!this.redis) return snap;
 
-    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig();
+    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig(now);
     const { dayKey, monthKey } = getPeriodKeys(now, timeZone, billingCycleStartDay);
 
     type EntryTarget = {
@@ -2981,7 +3231,7 @@ export class BudgetEngine {
   ): Promise<Map<EnforcementScope, number>> {
     const map = new Map<EnforcementScope, number>();
     if (!this.redis) return map;
-    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig();
+    const { timeZone, billingCycleStartDay } = await this.getOrgPeriodConfig(now);
     const { dayKey, monthKey } = getPeriodKeys(now, timeZone, billingCycleStartDay);
     const tuples: Array<[EnforcementScope, string]> = [
       ['user_daily', `agy:spend:user_daily:${user.userId}:${dayKey}`],
@@ -3085,7 +3335,7 @@ export class BudgetEngine {
             timeZone: normalizeTimeZone(tzOverride),
             billingCycleStartDay: normalizeBillingCycleStartDay(billingCycleStartDayOverride),
           }
-        : await this.getOrgPeriodConfig();
+        : await this.getOrgPeriodConfig(now);
     const tz = tzOverride !== undefined ? normalizeTimeZone(tzOverride) : periodCfg.timeZone;
     const cycleDay =
       billingCycleStartDayOverride !== undefined
@@ -3211,7 +3461,13 @@ export class BudgetEngine {
       if (seen.has(th.pct)) continue;
       seen.add(th.pct);
       if (params.pct >= th.pct) {
-        const dedupKey = `${params.desc.scope}:${params.desc.scopeId}:${params.desc.period}:${th.pct}`;
+        const dedupKey = buildBudgetAlertDedupKey(
+          params.desc.scope,
+          params.desc.scopeId,
+          params.desc.period,
+          params.desc.limitMicroUsd,
+          th.pct,
+        );
         const alert: BudgetAlertEvent = {
           alertId: `alt-${crypto.randomUUID().slice(0, 12)}`,
           eventTs: params.nowIso,
@@ -3292,9 +3548,15 @@ export class BudgetEngine {
         this.repo.listModels(),
       ]);
       const orgTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
-      const billingCycleStartDay = normalizeBillingCycleStartDay(
-        opsSettings.billingCycleStartDay ?? 1,
-      );
+      const billingCycle = resolveEffectiveBillingCycleStartDay(opsSettings, now);
+      const billingCycleStartDay =
+        billingCycle.shouldPromote && opsSettings.pendingBillingCycleEffectiveAt?.trim()
+          ? await this.promotePendingBillingCycle(
+              opsSettings.pendingBillingCycleEffectiveAt.trim(),
+              billingCycle.billingCycleStartDay,
+              now,
+            )
+          : billingCycle.billingCycleStartDay;
       const descriptors = await this.loadScopeDescriptors(
         input.user,
         now,
@@ -3314,6 +3576,8 @@ export class BudgetEngine {
       let triggeredPolicy: BudgetPolicy | null = null;
       let highestPct = 0;
       let usedRedis = false;
+      let rateLimitReason: string | null = null;
+      let retryAfterSec: number | null = null;
       const alertsEmitted: BudgetAlertEvent[] = [];
       const scopesBefore: ScopeCheckSnapshot[] = [];
 
@@ -3345,11 +3609,25 @@ export class BudgetEngine {
           triggeredPolicy = descMatch?.policy ?? null;
           const luaRateLimitReason =
             luaRes.length >= 6 &&
-            ['RATE_LIMIT_RPM', 'RATE_LIMIT_TPM', 'RATE_LIMIT_CONCURRENCY'].includes(
-              String(luaRes[5] ?? ''),
-            )
+            [
+              'RATE_LIMIT_RPM',
+              'RATE_LIMIT_TPM',
+              'RATE_LIMIT_CONCURRENCY',
+              'BUDGET_RESERVED_IN_FLIGHT',
+            ].includes(String(luaRes[5] ?? ''))
               ? String(luaRes[5])
               : '';
+          if (luaRateLimitReason) {
+            rateLimitReason = luaRateLimitReason;
+            const rawRetryAfter = luaRes.length >= 7 ? Number(luaRes[6]) : Number.NaN;
+            retryAfterSec =
+              Number.isFinite(rawRetryAfter) && rawRetryAfter > 0
+                ? Math.max(1, Math.round(rawRetryAfter))
+                : luaRateLimitReason === 'BUDGET_RESERVED_IN_FLIGHT' ||
+                    luaRateLimitReason === 'RATE_LIMIT_CONCURRENCY'
+                  ? 5
+                  : null;
+          }
           if (
             !luaRateLimitReason &&
             triggeredPolicy?.enforcementMode === 'shadow' &&
@@ -3365,8 +3643,6 @@ export class BudgetEngine {
             const spendMicro = Math.max(sqlSpendMicro, redisSpendMicro);
             const spendUsd = microUsdToUsd(spendMicro);
             const pctBefore = computeUtilizationPct(spendUsd, d.limitUsd, d.isUncapped);
-            const projectedUsd = microUsdToUsd(spendMicro + estMicro);
-            const pctProjected = computeUtilizationPct(projectedUsd, d.limitUsd, d.isUncapped);
             scopesBefore.push({
               scope: d.scope,
               scopeId: d.scopeId,
@@ -3381,11 +3657,16 @@ export class BudgetEngine {
                 monthlyUncapped: d.isUncapped,
               }),
             });
-            if (!d.isUncapped && d.limitMicroUsd > 0 && (action !== 'BLOCK' || d.scope === triggeredScope)) {
+            if (
+              !luaRateLimitReason &&
+              !d.isUncapped &&
+              d.limitMicroUsd > 0 &&
+              (action !== 'BLOCK' || d.scope === triggeredScope)
+            ) {
               const newlyEmitted = await this.emitAlertsForScope({
                 desc: d,
-                pct: pctProjected,
-                spendUsd: projectedUsd,
+                pct: pctBefore,
+                spendUsd,
                 requestedModel: resolvedModel,
                 userEmail: input.user.email,
                 nowIso,
@@ -3411,6 +3692,8 @@ export class BudgetEngine {
           pct: number;
           spendUsd: number;
         }> = [];
+        let inflightBlockScope: EnforcementScope | null = null;
+        let inflightBlockPolicy: BudgetPolicy | null = null;
         for (const d of descriptors) {
           const spendMicro = spendByScope.get(d.scope) ?? 0;
           const inflightMicro = this.localInflight.get(this.inflightKey(d.scope, d.scopeId, d.period)) ?? 0;
@@ -3452,30 +3735,45 @@ export class BudgetEngine {
             continue;
           }
 
-          const projectedMicro = spendMicro + inflightMicro + estMicro;
-          const pctProjected =
-            d.limitMicroUsd > 0 ? (projectedMicro * 100) / d.limitMicroUsd : 100;
-          if (pctProjected > highestPct) {
-            highestPct = Number(pctProjected.toFixed(1));
-          }
-
           const policy = d.policy;
           const downgradePct = policy?.downgradePct ?? DEFAULT_BUDGET_THRESHOLDS.downgradePct;
           const hardStopPct = policy?.hardStopPct ?? DEFAULT_BUDGET_THRESHOLDS.hardStopPct;
+          const settledPct = d.limitMicroUsd > 0 ? pctBefore : Math.max(100, hardStopPct);
+          if (settledPct > highestPct) {
+            highestPct = Number(settledPct.toFixed(1));
+          }
 
           deferredLocalAlerts.push({
             desc: d,
-            pct: pctProjected,
-            spendUsd: microUsdToUsd(projectedMicro),
+            pct: settledPct,
+            spendUsd,
           });
+
+          const projectedMicro = spendMicro + inflightMicro + estMicro;
+          const isSettledExhausted = d.limitMicroUsd <= 0 || settledPct >= hardStopPct;
+          const hardStopMicro =
+            hardStopPct === 100
+              ? d.limitMicroUsd
+              : Math.floor((d.limitMicroUsd * hardStopPct) / 100);
+          const isOverHardStop = !isSettledExhausted && projectedMicro > hardStopMicro;
+          const isInflightBlocked =
+            isOverHardStop && inflightMicro > 0 && spendMicro + estMicro <= hardStopMicro;
 
           const isShadowMode = policy?.enforcementMode === 'shadow';
           if (!isShadowMode) {
-            if (pctProjected >= hardStopPct && action !== 'BLOCK') {
+            if (
+              (isSettledExhausted || (isOverHardStop && !isInflightBlocked)) &&
+              action !== 'BLOCK'
+            ) {
               action = 'BLOCK';
               triggeredScope = d.scope;
               triggeredPolicy = policy;
-            } else if (pctProjected >= downgradePct && action === 'ALLOW') {
+            } else if (isInflightBlocked) {
+              if (!inflightBlockScope) {
+                inflightBlockScope = d.scope;
+                inflightBlockPolicy = policy;
+              }
+            } else if (settledPct >= downgradePct && action === 'ALLOW') {
               action = 'DOWNGRADE';
               triggeredScope = d.scope;
               triggeredPolicy = policy;
@@ -3483,19 +3781,29 @@ export class BudgetEngine {
           }
         }
 
-        for (const candidate of deferredLocalAlerts) {
-          if (action === 'BLOCK' && candidate.desc.scope !== triggeredScope) {
-            continue;
+        if (action !== 'BLOCK' && inflightBlockScope) {
+          action = 'BLOCK';
+          triggeredScope = inflightBlockScope;
+          triggeredPolicy = inflightBlockPolicy;
+          rateLimitReason = 'BUDGET_RESERVED_IN_FLIGHT';
+          retryAfterSec = 5;
+        }
+
+        if (!rateLimitReason) {
+          for (const candidate of deferredLocalAlerts) {
+            if (action === 'BLOCK' && candidate.desc.scope !== triggeredScope) {
+              continue;
+            }
+            const newlyEmitted = await this.emitAlertsForScope({
+              desc: candidate.desc,
+              pct: candidate.pct,
+              spendUsd: candidate.spendUsd,
+              requestedModel: resolvedModel,
+              userEmail: input.user.email,
+              nowIso,
+            });
+            alertsEmitted.push(...newlyEmitted);
           }
-          const newlyEmitted = await this.emitAlertsForScope({
-            desc: candidate.desc,
-            pct: candidate.pct,
-            spendUsd: candidate.spendUsd,
-            requestedModel: resolvedModel,
-            userEmail: input.user.email,
-            nowIso,
-          });
-          alertsEmitted.push(...newlyEmitted);
         }
 
         // Reserve estimated cost atomically across all 5 inflight counters if admitted
@@ -3543,6 +3851,7 @@ export class BudgetEngine {
         scopesBefore,
         alertsEmitted,
         usedRedis,
+        ...(rateLimitReason ? { rateLimitReason, retryAfterSec } : {}),
       };
     });
   }
@@ -3557,7 +3866,7 @@ export class BudgetEngine {
   ): Promise<{ scopesAfter: ScopeCheckSnapshot[]; additionalAlerts: BudgetAlertEvent[] }> {
     return this.runSerialized(async () => {
       const actualMicro = Math.max(0, Math.round(actualCostMicroUsd));
-      const { timeZone: orgTz, billingCycleStartDay } = await this.getOrgPeriodConfig();
+      const { timeZone: orgTz, billingCycleStartDay } = await this.getOrgPeriodConfig(ctx.now);
       const { dayKey, monthKey } = getPeriodKeys(ctx.now, orgTz, billingCycleStartDay);
 
       if (ctx.usedRedis && this.redis) {
