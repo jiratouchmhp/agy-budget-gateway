@@ -145,9 +145,10 @@ async function connectToPage(target) {
         return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: el.textContent.trim() };
       })()`);
       if (!found) return null;
-      for (const type of ['mousePressed', 'mouseReleased']) {
-        await send('Input.dispatchMouseEvent', { type, x: found.x, y: found.y, button: 'left', clickCount: 1 });
-      }
+      const { x, y } = found;
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
       return found.text;
     },
   };
@@ -158,7 +159,7 @@ const USER_CONFIG = { plugins: { mine: { enabled: true } }, theme: 'dark' };
 
 /** One throw-away user: home folder, VS Code profile, extensions and workspaces. */
 export class Sandbox {
-  constructor({ root, name, tools, backend, display, proxyPort, restoreWindows = 'none' }) {
+  constructor({ root, name, tools, backend, display, proxyPort, restoreWindows = 'none', withCopilot = false }) {
     this.root = root;
     this.dir = path.join(root, name);
     this.home = path.join(this.dir, 'home');
@@ -167,6 +168,7 @@ export class Sandbox {
     this.display = display;
     this.proxyPort = proxyPort;
     this.restoreWindows = restoreWindows;
+    this.withCopilot = withCopilot;
     this.logFile = path.join(this.dir, 'probe.jsonl');
     this.controlDir = path.join(this.dir, 'control');
     this.configFile = path.join(this.home, '.gemini', 'config', 'config.json');
@@ -228,7 +230,7 @@ export class Sandbox {
         'agyConnect.trustedBrokerHosts': ['127.0.0.1'],
         'agyConnect.autoUpdate': 'off',
         ...(this.proxyPort === 8787 ? {} : { 'agyConnect.localPort': this.proxyPort }),
-        'chat.disableAIFeatures': true,
+        'chat.disableAIFeatures': !this.withCopilot,
         'extensions.autoCheckUpdates': false,
         'extensions.autoUpdate': false,
         'extensions.ignoreRecommendations': true,

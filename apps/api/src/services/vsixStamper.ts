@@ -10,6 +10,8 @@ const VSIX_DEFAULTS_ENTRY_NAME = 'extension/defaults.json';
 const VSIX_PACKAGE_JSON_ENTRY_NAME = 'extension/package.json';
 const FIXED_STAMP_MTIME = new Date('2026-01-01T00:00:00Z');
 const MAX_STAMPED_VSIX_CACHE_ENTRIES = 8;
+const COPILOT_MODEL_VENDOR = 'agy-gateway';
+const MAX_MODEL_HEADING_LENGTH = 40;
 
 export interface VsixRuntimeDefaults {
   defaultPortalUrl: string;
@@ -27,6 +29,8 @@ export type VsixRuntimeDefaultsInput = Omit<
 > & {
   requirePinnedHost?: boolean;
   extensionBuildHash?: string;
+  /** Goes into `package.json` as the heading of our models in GitHub Copilot, not into `defaults.json`. */
+  organizationName?: string | null;
 };
 
 export interface ParsedZipEntry {
@@ -58,6 +62,8 @@ export interface StampedVsixPayload {
   baseVsixSha256: string;
   extensionBuildHash: string;
   extensionVersion: string | null;
+  /** The heading of our models in GitHub Copilot that is really in the file. */
+  copilotModelHeading: string | null;
 }
 
 export interface StampedVsixResult extends StampedVsixPayload {
@@ -361,22 +367,27 @@ function serializeZipEntries(entries: ParsedZipEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDirBuf, eocd]);
 }
 
-function extractExtensionVersionFromEntries(entries: ParsedZipEntry[]): string | null {
+interface ExtensionPackageJson {
+  version?: unknown;
+  contributes?: { languageModelChatProviders?: unknown } | null;
+}
+
+function readExtensionPackageJson(entries: ParsedZipEntry[]): ExtensionPackageJson | null {
   const pkgEntry = entries.find(
     (entry) =>
       entry.name.replace(/\\/g, '/').replace(/^\/+/, '') === VSIX_PACKAGE_JSON_ENTRY_NAME,
   );
   if (!pkgEntry) return null;
   try {
-    const raw = readZipEntryBuffer(pkgEntry).toString('utf8');
-    const parsed = JSON.parse(raw) as { version?: unknown };
-    if (typeof parsed?.version === 'string' && parsed.version.trim().length > 0) {
-      return parsed.version.trim();
-    }
-    return null;
+    return JSON.parse(readZipEntryBuffer(pkgEntry).toString('utf8')) as ExtensionPackageJson | null;
   } catch {
     return null;
   }
+}
+
+function extractExtensionVersionFromEntries(entries: ParsedZipEntry[]): string | null {
+  const version = readExtensionPackageJson(entries)?.version;
+  return typeof version === 'string' && version.trim().length > 0 ? version.trim() : null;
 }
 
 function upsertZipEntryInParsed(
@@ -384,7 +395,7 @@ function upsertZipEntryInParsed(
   entryName: string,
   contentBuf: Buffer,
   mtime: Date = FIXED_STAMP_MTIME,
-): Buffer {
+): ParsedZipEntry[] {
   const normalizedName = normalizeZipEntryName(entryName);
   const replacement = buildEntryFromBuffer(normalizedName, contentBuf, mtime);
 
@@ -404,7 +415,7 @@ function upsertZipEntryInParsed(
     nextEntries.push(replacement);
   }
 
-  return serializeZipEntries(nextEntries);
+  return nextEntries;
 }
 
 /**
@@ -418,7 +429,58 @@ export function upsertZipEntry(
   mtime: Date = FIXED_STAMP_MTIME,
 ): Buffer {
   const existingEntries = parseZipEntries(baseZipBuf);
-  return upsertZipEntryInParsed(existingEntries, entryName, contentBuf, mtime);
+  return serializeZipEntries(
+    upsertZipEntryInParsed(existingEntries, entryName, contentBuf, mtime),
+  );
+}
+
+/** Marks that nobody sees, but that can hide a name or turn it around. U+200C and U+200D stay: Persian and emoji need them. */
+const HIDDEN_MARKS = /[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+
+/** The name in one line, short enough for a heading in VS Code. `''` when there is nothing to read in it. */
+function toModelHeading(organizationName: string | null | undefined): string {
+  const oneLine = (organizationName ?? '')
+    .replace(HIDDEN_MARKS, '')
+    .replace(/[\s\p{Cc}]+/gu, ' ')
+    .trim();
+  let heading = '';
+  // Never cut inside a character: an emoji, or a Thai letter with its vowel, has several code units.
+  const characters = new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(oneLine);
+  for (const { segment } of characters) {
+    if (heading.length + segment.length > MAX_MODEL_HEADING_LENGTH) break;
+    heading += segment;
+  }
+  return /[\p{L}\p{N}\p{P}\p{S}]/u.test(heading) ? heading.trimEnd() : '';
+}
+
+/** Our entry in the list of model providers. An extension from before Copilot support has none. */
+function findModelProvider(pkg: ExtensionPackageJson | null): { displayName?: unknown } | undefined {
+  const providers = pkg?.contributes?.languageModelChatProviders;
+  return Array.isArray(providers)
+    ? providers.find((provider) => provider?.vendor === COPILOT_MODEL_VENDOR)
+    : undefined;
+}
+
+function readModelHeading(entries: ParsedZipEntry[]): string | null {
+  const heading = findModelProvider(readExtensionPackageJson(entries))?.displayName;
+  return typeof heading === 'string' && heading ? heading : null;
+}
+
+/** GitHub Copilot lists our models under the `displayName` of our provider in `package.json`. */
+function stampModelHeading(
+  entries: ParsedZipEntry[],
+  organizationName: string | null | undefined,
+): ParsedZipEntry[] {
+  const heading = toModelHeading(organizationName);
+  const pkg = heading ? readExtensionPackageJson(entries) : null;
+  const ours = findModelProvider(pkg);
+  if (!ours) return entries;
+  ours.displayName = heading;
+  return upsertZipEntryInParsed(
+    entries,
+    VSIX_PACKAGE_JSON_ENTRY_NAME,
+    Buffer.from(`${JSON.stringify(pkg, null, 2)}\n`, 'utf8'),
+  );
 }
 
 /**
@@ -427,6 +489,7 @@ export function upsertZipEntry(
  * Always enforces `requirePinnedHost: true` when `trustedBrokerHosts` is non-empty and
  * records `extensionBuildHash` (first 16 hex chars of the unstamped base VSIX SHA-256)
  * so in-IDE auto-updates detect same-version rebuilds without looping.
+ * Also puts `organizationName`, if there is one, on our models in GitHub Copilot.
  */
 export function stampVsixWithDefaults(
   baseVsixBuf: Buffer,
@@ -455,11 +518,9 @@ export function stampVsixWithDefaults(
     extensionBuildHash,
   };
   const jsonBuf = Buffer.from(`${JSON.stringify(normalizedDefaults, null, 2)}\n`, 'utf8');
-  const stampedBuf = upsertZipEntryInParsed(
-    existingEntries,
-    VSIX_DEFAULTS_ENTRY_NAME,
-    jsonBuf,
-    FIXED_STAMP_MTIME,
+  const namedEntries = stampModelHeading(existingEntries, defaults.organizationName);
+  const stampedBuf = serializeZipEntries(
+    upsertZipEntryInParsed(namedEntries, VSIX_DEFAULTS_ENTRY_NAME, jsonBuf),
   );
   return {
     buffer: stampedBuf,
@@ -468,6 +529,7 @@ export function stampVsixWithDefaults(
     baseVsixSha256,
     extensionBuildHash,
     extensionVersion,
+    copilotModelHeading: readModelHeading(namedEntries),
   };
 }
 
@@ -517,14 +579,18 @@ export async function getCachedStampedVsix(
         baseVsixSha256,
         extensionBuildHash: defaultBuildHash,
         extensionVersion: null,
+        copilotModelHeading: null,
         stamped: false,
         preconfiguredHost: null,
       };
     }
   } else {
     let extensionVersion: string | null = null;
+    let copilotModelHeading: string | null = null;
     try {
-      extensionVersion = extractExtensionVersionFromEntries(parseZipEntries(baseBuf));
+      const entries = parseZipEntries(baseBuf);
+      extensionVersion = extractExtensionVersionFromEntries(entries);
+      copilotModelHeading = readModelHeading(entries);
     } catch {
       extensionVersion = null;
     }
@@ -535,6 +601,7 @@ export async function getCachedStampedVsix(
       baseVsixSha256,
       extensionBuildHash: defaultBuildHash,
       extensionVersion,
+      copilotModelHeading,
       stamped: false,
       preconfiguredHost: null,
     };

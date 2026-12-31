@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   DEFAULT_DOWNGRADE_MAP,
   DeploymentProfileSchema,
+  MODEL_LIMIT_BOUNDS,
   OnboardingCompleteInputSchema,
   OnboardingSaveBillingInputSchema,
   OnboardingSaveIdpInputSchema,
@@ -29,6 +30,7 @@ import {
   isStandaloneIdpProvider,
   resolveEffectiveExtensionPublisherId,
 } from '../config.js';
+import { resolveModelLimits } from '../db/repository.js';
 import { runIdpLiveConnectionTest } from '../services/idpLiveTest.js';
 import {
   assertSafeModelApiBaseWithDns,
@@ -73,6 +75,15 @@ function assertOrgAdmin(req: FastifyRequest, reply: FastifyReply): boolean {
     return false;
   }
   return true;
+}
+
+/** A file can hold many models, so the reason for a wrong limit starts with the ID of the model. */
+function explainModelLimit({ path, message }: z.core.$ZodIssue, body: object): string | null {
+  const [, section, index, field] = path;
+  if (section !== 'models' || !(String(field) in MODEL_LIMIT_BOUNDS)) return null;
+  const { config } = body as { config: { models: Array<{ modelId?: string }> } };
+  const { modelId } = config.models[Number(index)];
+  return modelId ? `${modelId}: ${message}` : message;
 }
 
 async function buildHierarchySummary(services: AppServices): Promise<OnboardingHierarchySummary> {
@@ -1195,6 +1206,10 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         longContextThreshold: m.longContextThreshold,
         longContextMultiplier: m.longContextMultiplier,
         downgradeTargetModelId: m.downgradeTargetModelId,
+        effortLevels: m.effortLevels ?? null,
+        contextWindowTokens: m.contextWindowTokens ?? null,
+        maxOutputTokens: m.maxOutputTokens ?? null,
+        supportsImages: m.supportsImages ?? null,
         // Strictly export sanitized routing metadata only — NEVER export API keys or secret refs
         deploymentBackend: m.deploymentBackend ?? 'vertex_model_garden_maas',
         wireProtocol: m.wireProtocol ?? 'genai',
@@ -1239,6 +1254,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         distMdmKitsEnabled: opsSettings.distMdmKitsEnabled ?? true,
         distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
         allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
+        copilotEnabled: opsSettings.copilotEnabled ?? true,
         primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
         extensionPublisherId: resolveEffectiveExtensionPublisherId(
           opsSettings.extensionPublisherId,
@@ -1392,7 +1408,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
           ? rawBody
           : { config: rawBody };
 
-      const input = parseOrReply(TenantConfigImportInputSchema, normalizedBody, reply);
+      const input = parseOrReply(TenantConfigImportInputSchema, normalizedBody, reply, (issue) =>
+        explainModelLimit(issue, normalizedBody),
+      );
       if (!input) return;
 
       const queryDryRun = String(req.query?.dryRun ?? '').trim().toLowerCase() === 'true';
@@ -1601,6 +1619,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
 
     for (const m of cfg.models) {
       const existingModel = existingModelMap.get(m.modelId);
+      // A file can hold only one of the two limits, so check it against the saved one. A dry run
+      // has to refuse what the import would refuse.
+      resolveModelLimits(m.modelId, m, existingModel);
       if (!existingModel) {
         modelsRequiringVerification.push(m.modelId);
       } else {
@@ -1844,6 +1865,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
               ...(safeModelImport.effortLevels !== undefined
                 ? { effortLevels: safeModelImport.effortLevels }
                 : {}),
+              contextWindowTokens: safeModelImport.contextWindowTokens,
+              maxOutputTokens: safeModelImport.maxOutputTokens,
+              supportsImages: safeModelImport.supportsImages,
               ...(safeModelImport.deploymentBackend !== undefined
                 ? { deploymentBackend: safeModelImport.deploymentBackend }
                 : {}),

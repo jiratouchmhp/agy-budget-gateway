@@ -13,13 +13,13 @@ const run = promisify(execFile);
 const isWindows = process.platform === 'win32';
 const platform = `${process.platform}-${process.arch}`;
 
-const VSCODE_VERSION = '1.146.0';
+const VSCODE_VERSION = '1.151.1';
 const VSCODE = {
-  'linux-x64': ['linux-x64', 'cbdb7bde3d358c7297cf1d9d6adc16dfb1d0179501fb2c152df48593e39e3600'],
-  'linux-arm64': ['linux-arm64', '99e503307fc9569a09e46dd39a0b41c8d13af7a0701eee3c6ec8255763bf23fc'],
-  'darwin-x64': ['darwin-universal', 'd33abb5c7e8de3639f8c876b55eece0acc4f1c14db4a527e45651bd7d0e9a8b0'],
-  'darwin-arm64': ['darwin-arm64', '6e8d27ee0c5a8f2aa3c43e373407eecd11c270c3fe7f46100ef682aac14bb648'],
-  'win32-x64': ['win32-x64-archive', '0d47f5bbff72499c6a4a92f6d72dd8cc5ba4606185f624465032626614119d61'],
+  'linux-x64': ['linux-x64', 'c1deb877948ed2fc6245ed022871e965c75111387ca7a379006008d5386e8255'],
+  'linux-arm64': ['linux-arm64', '29b3a13fb1e730602330c96406a97a3afb57f95c9ec5d20e9fb59acd4b639404'],
+  'darwin-x64': ['darwin-universal', 'c8e6fdcaa93db25b2259119b5ef99729a701285671d6b848c7ab34745aa21bf1'],
+  'darwin-arm64': ['darwin-arm64', 'c802ae7f615d363eb5c1b7e69618b8abf5d7423be6cf513966054431a018e643'],
+  'win32-x64': ['win32-x64-archive', '4e6ab3d7468ea9c0aeb743c81a38af44031605be9e410f62d6f830ed5e46d75a'],
 };
 
 const ANTIGRAVITY_VERSION = '1.14.0';

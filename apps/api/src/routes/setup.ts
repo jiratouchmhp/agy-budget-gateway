@@ -372,7 +372,7 @@ export function resolveVsixRuntimeDefaults(
 async function resolveVsixArtifactForRequest(
   downloadsDir: string,
   opsSettings: Parameters<typeof resolvePublicEndpoints>[0],
-  config: Parameters<typeof resolvePublicEndpoints>[1],
+  services: Pick<AppServices, 'config' | 'repo'>,
   isRelay: boolean,
 ): Promise<
   | { status: 'invalid_path' }
@@ -387,8 +387,15 @@ async function resolveVsixArtifactForRequest(
   if (!stat) {
     return { status: 'not_found' };
   }
-  const defaults = resolveVsixRuntimeDefaults(opsSettings, config, isRelay);
-  const result = await getCachedStampedVsix(filePath, stat, defaults);
+  const defaults = resolveVsixRuntimeDefaults(opsSettings, services.config, isRelay);
+  // Everybody gets the same file, so it names a company only when there is just one.
+  const companies = (await services.repo.listOrganizations()).filter((org) => org.active);
+  const organizationName = companies.length === 1 ? companies[0].name : null;
+  const result = await getCachedStampedVsix(
+    filePath,
+    stat,
+    defaults && { ...defaults, organizationName },
+  );
   return { status: 'ok', result };
 }
 
@@ -2211,7 +2218,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const vsixResolved = await resolveVsixArtifactForRequest(
       downloadsDir,
       opsSettings,
-      services.config,
+      services,
       isRelay,
     );
     const vsixAvailable = vsixResolved.status === 'ok';
@@ -2334,6 +2341,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       minClientVersion: opsSettings.minClientVersion ?? null,
       vsixSha256: vsixAvailable ? vsixResolved.result.sha256 : null,
       autoUpdateSupported: true,
+      copilotModelHeading: vsixAvailable ? vsixResolved.result.copilotModelHeading : null,
       artifacts,
     };
 
@@ -2348,7 +2356,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const vsixResolved = await resolveVsixArtifactForRequest(
       downloadsDir,
       opsSettings,
-      services.config,
+      services,
       isRelayRequest(req),
     );
     if (vsixResolved.status === 'invalid_path') {
@@ -2427,7 +2435,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     const vsixResolved = await resolveVsixArtifactForRequest(
       downloadsDir,
       opsSettings,
-      services.config,
+      services,
       isRelayRequest(req),
     );
 
@@ -2691,7 +2699,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       const vsixResolved = await resolveVsixArtifactForRequest(
         downloadsDir,
         opsSettings,
-        services.config,
+        services,
         isRelay,
       );
       const vsixSha256 = vsixResolved.status === 'ok' ? vsixResolved.result.sha256 : null;

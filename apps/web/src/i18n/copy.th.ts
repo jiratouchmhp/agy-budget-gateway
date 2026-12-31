@@ -309,6 +309,22 @@ export const TH_COPY: PortalCopy = {
     step3StatusWaitingDevice: 'รอการเชื่อมต่อจากอุปกรณ์ของคุณ…',
     step3CheckConnectionBtn: 'ตรวจสอบการเชื่อมต่อ',
     step3CheckingConnectionBtn: 'กำลังตรวจสอบ…',
+    copilotTitle: 'GitHub Copilot',
+    copilotFinding: 'การเข้าสู่ระบบเดียวกันนี้ใช้กับ Copilot Chat ใน VS Code ได้ด้วย',
+    copilotStepSignIn: 'เข้าสู่ระบบในส่วนขยาย',
+    copilotStepOpenChat: 'เปิด Copilot Chat',
+    copilotStepPickModel: 'เลือกโมเดลใต้หัวข้อ **{company}**',
+    copilotStepPickAnyModel: 'เลือกโมเดลของหน่วยงานคุณ',
+    copilotMissingTitle: 'ไม่เห็นโมเดล?',
+    copilotMissingExtension: 'ต้องใช้ส่วนขยายเวอร์ชัน 1.4.0 ขึ้นไป',
+    copilotExtensionTooOld:
+      'อุปกรณ์ของคุณยังไม่มีเครื่องใดใช้ส่วนขยายเวอร์ชัน 1.4.0 ขึ้นไป กรุณาอัปเดตส่วนขยายก่อน',
+    copilotMissingVersion: 'ต้องใช้ VS Code 1.147 ขึ้นไป',
+    copilotMissingPolicy:
+      'หากหน่วยงานของคุณใช้ Copilot Business หรือ Enterprise ผู้ดูแล GitHub ต้องเปิด "Bring Your Own Language Model Key in VS Code" ก่อน',
+    copilotMissingRemote:
+      'Copilot ยังไม่แสดงโมเดลเหล่านี้ในหน้าต่างที่ใช้ SSH, WSL หรือ dev container',
+    copilotOff: 'ผู้ดูแลระบบปิดการใช้งาน GitHub Copilot ไว้',
     desktopStep3Desc: 'ตรวจสอบสถานะตัวช่วยบนเครื่องและลองส่งพรอมต์ทดสอบจากเทอร์มินัล',
     desktopStep3DoctorTitle: 'ตรวจสอบสถานะตัวช่วยบนเครื่อง',
     desktopStep3PromptTitle: 'ส่งพรอมต์ทดสอบ',

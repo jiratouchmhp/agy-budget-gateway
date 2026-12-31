@@ -55,6 +55,7 @@ async function signedIn(ctx, options) {
   const sb = await ctx.newSandbox(options);
   await sb.start();
   await expectServer(sb, 'ws1', 'native');
+  if (options?.withCopilot) await closeWelcome(sb);
   await sb.signIn();
   // Only the file is checked here, so rows about later starts also run on versions that fail at sign-in.
   check(await until(() => sb.state('ws1')?.config.mode === 'gateway', 30_000 * SLOW), 'Sign-in did not write the gateway settings');
@@ -163,7 +164,139 @@ async function confirmSignOut(sb) {
   });
 }
 
+// ---- GitHub Copilot Chat ------------------------------------------------------------------------
+
+const CHAT = '.interactive-session';
+const chatText = (sb) => sb.withWindow('ws1', (page) => page.evaluate(`document.querySelector('${CHAT}')?.innerText || ''`));
+const copilotCalls = (sb, t) => sb.backend.since(t).filter((r) => r.chat && r.tools > 0);
+
+/** A new VS Code first asks to sign in to GitHub. Our models do not need that. */
+async function closeWelcome(sb) {
+  const WELCOME = '.onboarding-a-overlay.visible';
+  const closed = await sb.withWindow('ws1', async (page) => {
+    await until(() => page.evaluate(`!!document.querySelector('${WELCOME}')`), 10_000 * SLOW);
+    return until(
+      async () => {
+        await page.click(`${WELCOME} button, ${WELCOME} .monaco-button`, '/^(Continue without Signing In|Get Started)$/');
+        await sleep(1000);
+        return page.evaluate(`!document.querySelector('${WELCOME}')`);
+      },
+      20_000 * SLOW,
+      500,
+    );
+  });
+  check(closed, "VS Code's welcome dialog did not close");
+}
+
+/** Opens Copilot Chat with the button in the message that follows the first sign-in. */
+async function openCopilotChat(sb) {
+  const button = await until(
+    () => sb.withWindow('ws1', (page) => page.click('.notifications-toasts .monaco-button', '/^Open Copilot Chat$/')),
+    QUIET_MS * 2,
+    500,
+  );
+  check(button, 'Nothing told the user about the models in Copilot');
+  const isOpen = `!!document.querySelector('${CHAT} .interactive-input-part .monaco-editor')`;
+  check(await until(() => sb.withWindow('ws1', (page) => page.evaluate(isOpen)), START_MS, 1000), 'Copilot Chat did not open');
+}
+
+/** Picks a model in Copilot's own list. */
+async function pickCopilotModel(sb, name) {
+  let shown = '';
+  await sb.command('ws1', 'notifications.clearAll'); // messages cover the model list
+  const picked = await until(
+    () =>
+      sb.withWindow('ws1', async (page) => {
+        const current = await page.evaluate(`[...document.querySelectorAll('${CHAT} [aria-label^="Models,"]')].map((e) => e.getAttribute('aria-label')).join()`);
+        if (current.includes(name)) return true;
+        await page.click(`${CHAT} a[aria-label^="Models,"]`, '/^/');
+        await sleep(1000);
+        shown = await page.evaluate(`[...document.querySelectorAll('.action-widget')].map((e) => e.innerText).join(' ')`);
+        await page.click('.action-widget .chat-model-picker-model', `/${name}/`);
+        await sleep(1000);
+        return false;
+      }),
+    START_MS,
+    500,
+  );
+  check(picked, `${name} cannot be picked in Copilot. Shown: ${shown.replaceAll(/\s+/g, ' ').slice(0, 300)}`);
+  return shown;
+}
+
+async function askCopilot(sb, question) {
+  await sb.withWindow('ws1', async (page) => {
+    await page.click(`${CHAT} .interactive-input-part .monaco-editor`, '/^/');
+    await sleep(300);
+    await page.type(question);
+    await sleep(300);
+    await page.pressEnter();
+  });
+}
+
+async function expectInChat(sb, pattern, what) {
+  let text = '';
+  const seen = await until(async () => pattern.test((text = await chatText(sb))), START_MS, 500);
+  check(seen, `${what}. Shown: ${text.replaceAll(/\s+/g, ' ').slice(-400)}`);
+}
+
+async function expectCopilotModels(sb, wanted, what) {
+  let found;
+  const same = await until(async () => {
+    found = await sb.command('ws1', 'e2e.copilotModels');
+    return found.ids.length === wanted;
+  }, QUIET_MS * 2, 500);
+  check(same, `${what}: Copilot has ${found.ids.length} gateway models, expected ${wanted}`);
+  return found;
+}
+
 export const ROWS = [
+  {
+    id: 'copilot-chat',
+    title: 'GitHub Copilot Chat uses the gateway models',
+    async run(ctx) {
+      await ctx.attempt(async () => {
+        const sb = await signedIn(ctx, { withCopilot: true });
+        const before = await expectCopilotModels(sb, 3, 'After sign-in');
+        check(/Only GitHub Copilot/.test(before.refused || ''), `Another extension could use a gateway model: ${before.refused}`);
+        const ownTitles = await until(async () => (await sb.command('ws1', 'e2e.copilotModels')).smallTasks === 'mainAgent', QUIET_MS * 2, 1000);
+        check(ownTitles, "Chat titles and commit messages still use GitHub's models");
+
+        await openCopilotChat(sb);
+        await pickCopilotModel(sb, 'GW Neon');
+        fs.writeFileSync(path.join(sb.folder('ws1'), 'shopping-list.txt'), 'milk\n');
+        let t = Date.now();
+        await askCopilot(sb, 'What is in this folder?');
+        await expectInChat(sb, /pong from gateway gemini-4-neon\. The tool said: .*shopping-list/, 'The answer with the tool result did not show up');
+        const [first, second] = copilotCalls(sb, t);
+        check(first.surface === 'copilot-vscode' && first.effort === 'medium', `The gateway got ${JSON.stringify(first)}`);
+        check(second.toolResults.at(-1)?.id.length > 1500, 'The tool call ID did not come back complete');
+
+        ctx.backend.configure({ budgetUsedUp: true });
+        t = Date.now();
+        await askCopilot(sb, 'And now?');
+        await expectInChat(sb, /You have used your \$25\.00 budget for today\./, 'The reason for the stop did not show up');
+        await sleep(QUIET_MS / 3);
+        check(copilotCalls(sb, t).length === 1, `Copilot asked ${copilotCalls(sb, t).length} times although the budget is used up`);
+        ctx.backend.configure({ budgetUsedUp: false });
+
+        // Antigravity in the same window must not notice any of this.
+        await reopenIfNative(sb);
+        await expectGateway(sb, 'ws1');
+
+        ctx.backend.configure({ copilotEnabled: false });
+        await sb.command('ws1', 'agyConnect.refreshUsage');
+        await expectCopilotModels(sb, 0, 'After the admin switched Copilot off');
+        ctx.backend.configure({ copilotEnabled: true });
+        await sb.command('ws1', 'agyConnect.refreshUsage');
+        await expectCopilotModels(sb, 3, 'After the admin switched Copilot on again');
+
+        await confirmSignOut(sb);
+        await expectServer(sb, 'ws1', 'native');
+        const after = await expectCopilotModels(sb, 0, 'After sign-out');
+        check(after.smallTasks !== 'mainAgent', 'Sign-out left our chat setting behind');
+      });
+    },
+  },
   {
     id: 'sign-in',
     title: 'Sign in while Antigravity is already running',

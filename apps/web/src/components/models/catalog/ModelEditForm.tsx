@@ -92,6 +92,14 @@ import type { HeaderRow } from '../wizard/types';
 import { DrawerSection } from './DrawerSection';
 import { FallbackEditor } from './FallbackEditor';
 import {
+  ModelLimitsSection,
+  findLimitProblems,
+  focusLimitProblem,
+  limitsDraftFromModel,
+  limitsPatch,
+  type ModelLimitsDraft,
+} from './ModelLimitsSection';
+import {
   ReasoningEffortSection,
   effortPayloadFromState,
   effortStateFromModel,
@@ -328,6 +336,8 @@ export function ModelEditForm({
   );
   const [effortMode, setEffortMode] = useState<EffortMode>(initialEffortState.mode);
   const [customEffortLevels, setCustomEffortLevels] = useState<EffortLevel[]>(initialEffortState.customLevels);
+  const [limits, setLimits] = useState<ModelLimitsDraft>(() => limitsDraftFromModel(model));
+  const [showLimitProblems, setShowLimitProblems] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [downgradeConflict, setDowngradeConflict] = useState<string | null>(null);
 
@@ -513,6 +523,12 @@ export function ModelEditForm({
     !model.complianceApprovedAt;
   const pilotMissingTeams = lifecycle === 'pilot' && form.pilotTeamIds.length === 0;
   const customEffortEmpty = effortMode === 'custom' && customEffortLevels.length === 0;
+  const limitsChange = limitsPatch(model, limits);
+  const limitProblems = findLimitProblems(limits, model.detectedLimits);
+  // Same rule as the server: a saved pair that does not fit must not stop other changes.
+  const limitsWrong =
+    ('contextWindowTokens' in limitsChange || 'maxOutputTokens' in limitsChange) &&
+    Boolean(limitProblems.contextSize || limitProblems.longestAnswer);
 
   const autoDetectedEffort = useMemo(
     () =>
@@ -646,6 +662,11 @@ export function ModelEditForm({
       setError('Select at least one reasoning effort level, or choose Off.');
       return;
     }
+    if (limitsWrong) {
+      setShowLimitProblems(true);
+      focusLimitProblem(limitProblems);
+      return;
+    }
     if (requiresConnectionTest && !connectionTestPassed) {
       setError('Run and pass the connection check before saving routing changes to a live model.');
       return;
@@ -682,6 +703,7 @@ export function ModelEditForm({
           mode: effortMode,
           customLevels: customEffortLevels,
         }),
+        ...limitsChange,
         lifecycleStatus: next,
         deprecationNotice: next === 'deprecated' ? form.notice.trim() || null : null,
         replacementModelId: next === 'deprecated' ? form.replacement.trim() || null : null,
@@ -831,6 +853,14 @@ export function ModelEditForm({
             }
           }}
           onCustomLevelsChange={setCustomEffortLevels}
+        />
+
+        <ModelLimitsSection
+          draft={limits}
+          detected={model.detectedLimits}
+          showProblems={showLimitProblems && limitsWrong}
+          onChange={(change) => setLimits((prev) => ({ ...prev, ...change }))}
+          onLeave={() => setShowLimitProblems(limitsWrong)}
         />
 
         <DrawerSection

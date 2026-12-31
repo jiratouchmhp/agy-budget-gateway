@@ -131,7 +131,7 @@ test-py:
 	pnpm test:py
 
 test-vsix:
-	cd client/agy-connect-vscode && node --test test/extension.test.mjs
+	cd client/agy-connect-vscode && npm test
 
 test-go:
 	cd client/agy-connect && go test -race ./...

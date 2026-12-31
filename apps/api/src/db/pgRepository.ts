@@ -226,6 +226,7 @@ import {
   parseEvalRecheckMeta,
   parseLaptopSafetyPolicy,
   resolveLaptopSafetyPolicyUpdate,
+  resolveModelLimits,
   PERSONAL_ALERT_SCOPE_TYPES,
   sameHash,
   slugify,
@@ -803,6 +804,18 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
     downgradeTargetModelId: toNullStr(r.downgrade_target_model_id),
     fallbackModelIds,
     effortLevels,
+    contextWindowTokens:
+      r.context_window_tokens === null || r.context_window_tokens === undefined
+        ? null
+        : toNum(r.context_window_tokens),
+    maxOutputTokens:
+      r.max_output_tokens === null || r.max_output_tokens === undefined
+        ? null
+        : toNum(r.max_output_tokens),
+    supportsImages:
+      r.supports_images === null || r.supports_images === undefined
+        ? null
+        : toBool(r.supports_images),
     deploymentBackend: toModelDeploymentBackend(r.deployment_backend),
     wireProtocol: toModelWireProtocol(r.wire_protocol),
     upstreamModelId: toNullStr(r.upstream_model_id),
@@ -1083,6 +1096,10 @@ function mapOpsRow(r: PgRow): OpsSettings {
         : Math.min(28, Math.max(1, Math.round(toNum(r.pending_billing_cycle_start_day, 1)))),
     pendingBillingCycleEffectiveAt: toNullIso(r.pending_billing_cycle_effective_at),
     laptopSafetyPolicy: parseLaptopSafetyPolicy(r.laptop_safety_policy_json),
+    copilotEnabled:
+      r.copilot_enabled === undefined || r.copilot_enabled === null
+        ? true
+        : toBool(r.copilot_enabled),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -2782,6 +2799,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         downgrade_target_model_id  TEXT,
         fallback_model_ids_json    JSONB,
         effort_levels_json         TEXT,
+        context_window_tokens      INTEGER,
+        max_output_tokens          INTEGER,
+        supports_images            BOOLEAN,
         deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
         wire_protocol              TEXT NOT NULL DEFAULT 'genai',
         upstream_model_id          TEXT,
@@ -2843,6 +2863,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_remediation TEXT;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS fallback_model_ids_json JSONB;
       ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS effort_levels_json TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS context_window_tokens INTEGER;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS max_output_tokens INTEGER;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS supports_images BOOLEAN;
 
       CREATE TABLE IF NOT EXISTS ops_settings (
         id                                  TEXT PRIMARY KEY,
@@ -2866,6 +2889,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         bq_agy_vertex_direct_table          TEXT,
         bq_agy_vertex_audit_table           TEXT,
         laptop_safety_policy_json           TEXT,
+        copilot_enabled                     BOOLEAN NOT NULL DEFAULT TRUE,
         updated_by                          TEXT,
         updated_at                          TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -2918,6 +2942,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS eval_hard_max_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 25.0;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS model_armor_tool_result_pi_action TEXT NOT NULL DEFAULT 'leave_out';
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS laptop_safety_policy_json TEXT;
+      -- Only in the upgrade that adds the switch: where just Antigravity was allowed, Copilot starts off.
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'ops_settings' AND column_name = 'copilot_enabled'
+        ) THEN
+          ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+          UPDATE ops_settings SET copilot_enabled = FALSE WHERE enforce_antigravity_client_only;
+        END IF;
+      END $$;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -4097,7 +4132,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   // Organizations
   public async listOrganizations(): Promise<Organization[]> {
-    const res = await this.query('SELECT * FROM organizations ORDER BY created_at ASC');
+    const res = await this.query('SELECT * FROM organizations ORDER BY created_at ASC, org_id ASC');
     return res.rows.map(mapOrgRow);
   }
 
@@ -6490,6 +6525,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     );
     const fallbackModelIds = normalizeStringList(input.fallbackModelIds);
     const effortLevelsJson = serializeEffortLevelsColumn(input.effortLevels);
+    const limits = resolveModelLimits(input.modelId, input);
     const extraHeaders = normalizeExtraHeadersRecord(input.extraHeaders);
     await this.query(
       `INSERT INTO model_catalog (
@@ -6507,6 +6543,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          compliance_approved_by, compliance_approved_at,
          last_live_test_at, last_live_test_status, last_live_test_latency_ms,
          last_live_test_error, last_live_test_remediation,
+         context_window_tokens, max_output_tokens, supports_images,
          updated_at
        ) VALUES (
          $1, $2, $3, $4, $5, $6,
@@ -6523,6 +6560,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          $37, $38::timestamptz,
          $39::timestamptz, $40, $41,
          $42, $43,
+         $44, $45, $46,
          NOW()
        )`,
       [
@@ -6571,6 +6609,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           : null,
         toTrimmedNull(input.lastLiveTestError),
         toTrimmedNull(input.lastLiveTestRemediation),
+        limits.contextWindowTokens,
+        limits.maxOutputTokens,
+        limits.supportsImages,
       ],
     );
     return (await this.getModel(input.modelId))!;
@@ -6594,6 +6635,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.effortLevels !== undefined
         ? normalizeEffortLevels(input.effortLevels)
         : (existing.effortLevels ?? null);
+    const nextLimits = resolveModelLimits(modelId, input, existing);
     const nextExtraHeaders =
       input.extraHeaders !== undefined
         ? normalizeExtraHeadersRecord(input.extraHeaders)
@@ -6620,8 +6662,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            compliance_approved_by = $36, compliance_approved_at = $37::timestamptz,
            last_live_test_at = $38::timestamptz, last_live_test_status = $39,
            last_live_test_latency_ms = $40, last_live_test_error = $41,
-           last_live_test_remediation = $42, updated_at = NOW()
-       WHERE model_id = $43`,
+           last_live_test_remediation = $42, context_window_tokens = $43,
+           max_output_tokens = $44, supports_images = $45, updated_at = NOW()
+       WHERE model_id = $46`,
       [
         input.displayName ?? existing.displayName,
         input.provider ?? existing.provider,
@@ -6709,6 +6752,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.lastLiveTestRemediation !== undefined
           ? toTrimmedNull(input.lastLiveTestRemediation)
           : (existing.lastLiveTestRemediation ?? null),
+        nextLimits.contextWindowTokens,
+        nextLimits.maxOutputTokens,
+        nextLimits.supportsImages,
         modelId,
       ],
     );
@@ -7077,6 +7123,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           ? toTrimmedNull(input.pendingBillingCycleEffectiveAt)
           : (current.pendingBillingCycleEffectiveAt ?? null),
       laptopSafetyPolicy: resolvedLaptopSafety.policy,
+      copilotEnabled: input.copilotEnabled ?? current.copilotEnabled ?? true,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -7099,8 +7146,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, $59, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, copilot_enabled, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, $59, $60, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -7160,6 +7207,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          pending_billing_cycle_start_day = EXCLUDED.pending_billing_cycle_start_day,
          pending_billing_cycle_effective_at = EXCLUDED.pending_billing_cycle_effective_at,
          laptop_safety_policy_json = EXCLUDED.laptop_safety_policy_json,
+         copilot_enabled = EXCLUDED.copilot_enabled,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -7223,6 +7271,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.pendingBillingCycleStartDay ?? null,
         next.pendingBillingCycleEffectiveAt ?? null,
         resolvedLaptopSafety.rawJson,
+        next.copilotEnabled ?? true,
       ],
     );
     return mapOpsRow(res.rows[0]);

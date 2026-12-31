@@ -114,7 +114,7 @@ export function ManagedKitsCard() {
         testId="turnkey-mdm-kits-card"
         title="IT Fleet Rollout (Extension-Only MDM)"
         finding="Silently push the pre-configured Antigravity Connect extension and host-pinning policy across managed laptops — no extra background daemon required."
-        info="Each kit downloads the verified .vsix package, checks its live SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked trusted-host JSON policy."
+        info="Each kit downloads the verified .vsix package, checks its SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked trusted-host JSON policy."
         action={
           <div className="flex flex-wrap items-center gap-2">
             {card.dirty ? (
@@ -224,17 +224,22 @@ export function ManagedKitsCard() {
                 ))}
               </div>
 
-              <button
-                type="button"
-                id="btn-preview-mdm-json"
-                data-testid="btn-preview-mdm-json"
-                disabled={busy !== null}
-                aria-busy={busy === 'preview' || undefined}
-                onClick={() => void build(kit?.os ?? 'macos', 'preview')}
-                className="ledger-btn-secondary ledger-btn-sm"
-              >
-                Preview managed policy JSON
-              </button>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                <button
+                  type="button"
+                  id="btn-preview-mdm-json"
+                  data-testid="btn-preview-mdm-json"
+                  disabled={busy !== null}
+                  aria-busy={busy === 'preview' || undefined}
+                  onClick={() => void build(kit?.os ?? 'macos', 'preview')}
+                  className="ledger-btn-secondary ledger-btn-sm"
+                >
+                  Preview managed policy JSON
+                </button>
+                <p className="text-caption text-muted">
+                  Old kits stop working after an upgrade or a new organization name, so download them again.
+                </p>
+              </div>
 
               {kit && shown ? (
                 <div data-testid="mdm-kit-preview" className="anim-fade space-y-3 rounded-xl bg-paper p-3.5">

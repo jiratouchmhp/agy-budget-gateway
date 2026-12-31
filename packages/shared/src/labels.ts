@@ -41,6 +41,8 @@ const CLIENT_APPS = indexSpellings([
   ['antigravity-ide', 'Antigravity IDE', ['ide']],
   ['antigravity-cli', 'Antigravity CLI', ['cli', 'agy', 'agy-cli']],
   ['desktop', 'Antigravity Hub', ['hub', 'antigravity-hub', 'antigravity-desktop']],
+  ['copilot-vscode', 'GitHub Copilot', ['copilot', 'github-copilot', 'copilot-chat']],
+  ['copilot-cli', 'GitHub Copilot CLI', ['github-copilot-cli', 'copilot-agent-runtime']],
   [
     'vscode',
     'VS Code',

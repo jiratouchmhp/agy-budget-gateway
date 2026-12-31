@@ -49,7 +49,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.3.0';
+let DEFAULT_EXTENSION_VERSION = '1.4.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -609,6 +609,40 @@ function buildModelCatalogMap(snapshot, allowedModels) {
   return map;
 }
 
+/** Shows on the Connection tab whether the Gateway's models are available in Copilot Chat. */
+function renderCopilotCard(copilot) {
+  const views = {
+    ready: ['dot-live', 'Your models are ready in Copilot Chat'],
+    empty: ['dot-muted', 'No models for Copilot yet'],
+    off: ['dot-muted', 'Your admin has turned off Copilot'],
+    unreachable: ['dot-warn', 'Could not load your models for Copilot'],
+    old_vscode: ['dot-warn', `Update VS Code to ${copilot ? copilot.minVersion : ''} or newer to use Copilot`],
+    remote: ['dot-warn', 'Copilot cannot show your models in SSH, WSL or container windows yet'],
+  };
+  const view = copilot ? views[copilot.state] : null;
+  if (!view) return '';
+  const isReady = copilot.state === 'ready';
+  const count = `${copilot.modelCount} model${copilot.modelCount === 1 ? '' : 's'}`;
+  return `
+          <section class="card" aria-label="GitHub Copilot">
+            <div class="section-head">
+              <span>GitHub Copilot</span>
+              ${isReady ? `<span class="pill mono">${escapeHtml(count)}</span>` : ''}
+            </div>
+            <div class="routing-status-row">
+              <span class="dot ${view[0]}"></span>
+              <span class="routing-status-text">${escapeHtml(view[1])}</span>
+            </div>
+            ${
+              isReady
+                ? `<button type="button" class="btn" data-action="openCopilotChat">Open Copilot Chat</button>
+            <div class="routing-note">Models missing there? A GitHub admin may need to allow your own models.</div>`
+                : ''
+            }
+          </section>
+`;
+}
+
 /**
  * Merges local wire-tap calls with authoritative cloud `recentRequests`, deduplicating by
  * `requestId` or `traceId`, sorted newest-first.
@@ -729,6 +763,7 @@ function mergeRecentCalls(snapshot, limit = 12) {
       costUsd: Math.max(0, toSafeNumber(resolvedCostUsd, 0)),
       latencyMs: Math.max(0, Math.round(toSafeNumber(raw.latencyMs, 0))),
       tokensPerSec: Math.max(0, toSafeNumber(raw.tokensPerSec, 0)),
+      isCopilot: /^copilot/i.test(String(raw.clientSurface || '')),
       source,
     };
 
@@ -3653,7 +3688,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       const rejected = isRejectedCall(c);
       let statusIndicatorHtml = '<span class="dot dot-ok" title="Allowed"></span>';
       let blockInfo = null;
-      let metaHtml = `<div class="call-meta mono">${escapeHtml(`${formatTokensCompact(c.totalTokens)} · ${c.cachePct}% cache · ${formatMoney(c.costUsd, currency)}`)}</div>`;
+      const tool = c.isCopilot ? 'Copilot · ' : '';
+      let metaHtml = `<div class="call-meta mono">${escapeHtml(`${tool}${formatTokensCompact(c.totalTokens)} · ${c.cachePct}% cache · ${formatMoney(c.costUsd, currency)}`)}</div>`;
       let drawerReasonHtml = '';
       let filterAction = c.budgetAction;
 
@@ -3695,7 +3731,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         if (c.costUsd > 0) {
           detailParts.push(formatMoney(c.costUsd, currency));
         }
-        metaHtml = `<div class="${reasonCls}" title="${escapeHtml(fullReason)}">${escapeHtml(detailParts.join(' · '))}</div>`;
+        metaHtml = `<div class="${reasonCls}" title="${escapeHtml(fullReason)}">${escapeHtml(tool + detailParts.join(' · '))}</div>`;
 
         const drawerCls =
           category === 'rate_limit' ? 'drawer-reason drawer-reason-warn' : 'drawer-reason';
@@ -4065,6 +4101,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
             </div>
             <div class="routing-note">Disconnecting or uninstalling restores your default models automatically.</div>
           </section>
+
+          ${renderCopilotCard(state.copilot)}
 
           <section class="card" aria-label="Telemetry and workspace">
             <div class="telemetry-row" title="${escapeHtml(otlpTitle)}">

@@ -2076,6 +2076,7 @@ function createUsageTracker(options) {
     startedAtMs = nowFn(),
     statusCode = 200,
     responseHeaders = {},
+    clientSurface = null,
   } = {}) {
     const parsedHeaders = parseBudgetHeaders(responseHeaders);
     const contentEncoding = (getHeaderValue(responseHeaders, 'content-encoding') || '').toLowerCase();
@@ -2342,7 +2343,7 @@ function createUsageTracker(options) {
         estimatedCostUsd: callCostUsd,
         latencyMs,
         tokensPerSec,
-        clientSurface: 'antigravity-ide',
+        clientSurface: clientSurface || 'antigravity-ide',
         traceId: parsedHeaders.traceId,
         source: 'local',
       };

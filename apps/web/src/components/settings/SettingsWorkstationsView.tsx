@@ -10,10 +10,12 @@ import {
 import {
   AlertTriangle,
   ArrowUpRight,
+  Blocks,
   CheckCircle2,
   Download,
   KeyRound,
   Laptop,
+  MessagesSquare,
   Minus,
   Network,
   PlugZap,
@@ -30,9 +32,10 @@ import { type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
+import { AntigravityLogo } from '../icons/BrandIcons';
 import { useToast } from '../ToastProvider';
 import { Card, Grid } from '../ui/Card';
-import { Chip } from '../ui/Chip';
+import { Chip, IconTile } from '../ui/Chip';
 import { ConnectionPicture } from './ConnectionPicture';
 import { ManagedKitsCard } from './ManagedKitsCard';
 import { Code, ConfirmDialog, CopyButton, Field, SettingsCard, SwitchRow } from './SettingsCard';
@@ -611,7 +614,8 @@ const shareRefresh = (days: number) =>
 /**
  * Card 3 (`span=12`): Merged inline Token Broker & Device Policy.
  * Replaces 4 separate cards (Connection, Access TTL, Refresh TTL, Device Limits) with
- * a live visual flow strip + 3-column always-interactive inline controls and ONE Save bar.
+ * a live visual flow strip + 3-column always-interactive inline controls, the tools that
+ * may use the gateway, and ONE Save bar.
  */
 function TokenBrokerPolicyCard() {
   const { settings, canEdit } = useSettings();
@@ -626,7 +630,8 @@ function TokenBrokerPolicyCard() {
     accessSeconds: String(savedAccess),
     refreshDays: String(savedRefresh),
     maxDevices: String(savedMax),
-    antigravityOnly: settings.enforceAntigravityClientOnly ?? false,
+    approvedToolsOnly: settings.enforceAntigravityClientOnly ?? false,
+    copilot: settings.copilotEnabled ?? true,
   });
 
   const [askingTurnOff, setAskingTurnOff] = useState(false);
@@ -671,7 +676,8 @@ function TokenBrokerPolicyCard() {
         brokerAccessTokenTtlSeconds: Math.round(parsedAccess),
         brokerRefreshTokenTtlDays: parsedRefresh,
         maxDevicesPerUser: parsedDevices,
-        enforceAntigravityClientOnly: card.value.antigravityOnly,
+        enforceAntigravityClientOnly: card.value.approvedToolsOnly,
+        copilotEnabled: card.value.copilot,
       };
     }, 'Token broker & device policy saved');
   }
@@ -684,7 +690,9 @@ function TokenBrokerPolicyCard() {
       testId="gateway-zero-exposure-broker-card"
       title="Token Broker & Device Policy"
       finding={describeConnections({ token: card.value.broker, certificate, staticKey })}
-      info="Controls how enrolled workstations authenticate, how often short-lived tokens rotate, and how many active devices each person may connect."
+      info={
+        'Controls how enrolled workstations authenticate, how often short-lived tokens rotate, how many active devices each person may connect, and which tools may use the gateway. "Approved tools only" does not check CI tokens and static keys.'
+      }
       action={card.dirty ? <Chip tone="warn">Unsaved changes</Chip> : null}
     >
       <form noValidate onSubmit={handleSave} className="space-y-5">
@@ -870,11 +878,11 @@ function TokenBrokerPolicyCard() {
             )}
           </div>
 
-          {/* Column 3: Broker switch + Max devices per person stepper + Antigravity IDE only */}
+          {/* Column 3: Broker switch + Max devices per person stepper */}
           <div className="flex flex-col gap-3.5 rounded-xl border border-line bg-paper p-4">
             <div className="flex items-center gap-2">
               <UserCheck className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
-              <h3 className="text-small font-semibold text-secondary-ink">Device &amp; client rules</h3>
+              <h3 className="text-small font-semibold text-secondary-ink">Device rules</h3>
             </div>
 
             <SwitchRow
@@ -941,15 +949,43 @@ function TokenBrokerPolicyCard() {
                 ))}
               </div>
             </div>
+          </div>
+        </div>
 
-            <div className="mt-auto border-t border-line pt-3">
+        <div data-testid="approved-tools" className="rounded-xl border border-line bg-paper p-4">
+          <div className="flex items-center gap-2">
+            <Blocks className="size-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+            <h3 className="text-small font-semibold text-secondary-ink">Tools</h3>
+          </div>
+          <div className="mt-3 grid grid-cols-1 divide-y divide-line lg:grid-cols-3 lg:divide-x lg:divide-y-0">
+            <div className="flex min-h-8 items-center justify-between gap-3 pb-3 lg:pr-5 lg:pb-0">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-lg bg-well">
+                  <AntigravityLogo size={16} />
+                </span>
+                <span className="text-small text-ink">Antigravity</span>
+              </div>
+              <Chip tone="good">Always on</Chip>
+            </div>
+            <div className="grid items-center py-3 lg:px-5 lg:py-0">
+              <SwitchRow
+                id="toggle-copilot-enabled"
+                label="GitHub Copilot"
+                hint="Developers can pick your models in Copilot Chat in VS Code."
+                mark={<IconTile icon={MessagesSquare} tone="plain" size="sm" />}
+                canEdit={canEdit}
+                checked={card.value.copilot}
+                onChange={(copilot) => card.set({ copilot })}
+              />
+            </div>
+            <div className="grid items-center pt-3 lg:pt-0 lg:pl-5">
               <SwitchRow
                 id="toggle-enforce-antigravity-client"
-                label="Antigravity IDE only"
-                name="Require Antigravity IDE client"
+                label="Approved tools only"
+                hint="Only Antigravity and the tools switched on here can use the gateway."
                 canEdit={canEdit}
-                checked={card.value.antigravityOnly}
-                onChange={(antigravityOnly) => card.set({ antigravityOnly })}
+                checked={card.value.approvedToolsOnly}
+                onChange={(approvedToolsOnly) => card.set({ approvedToolsOnly })}
               />
             </div>
           </div>
@@ -965,8 +1001,8 @@ function TokenBrokerPolicyCard() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="text-caption text-muted">
                 {card.dirty
-                  ? 'Save to update broker lifetimes and device limits together.'
-                  : 'All broker and device policies are saved.'}
+                  ? 'Save to update token lifetimes, device limits and tools together.'
+                  : 'All broker, device and tool policies are saved.'}
               </span>
               <div className="flex items-center gap-2">
                 {card.dirty ? (

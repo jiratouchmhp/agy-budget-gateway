@@ -5,6 +5,7 @@ Official VS Code and Antigravity IDE extension for connecting to Antigravity Ent
 ## Core capabilities
 
 - **No static API keys on disk:** Generates an EC P-256 keypair on the device and stores only the keypair and rotating refresh token in OS Keychain via VS Code `SecretStorage`. Short-lived `agy_bt_<jwt>` access tokens stay in RAM only and sign requests with ES256 DPoP proofs.
+- **GitHub Copilot Chat too:** The same sign-in puts your team's models into Copilot Chat in VS Code, with the same budgets and safety checks.
 - **Built-in personal usage monitor:** Shows your spend, token breakdown, budget headroom, and generation speed (`tok/s`) right in the IDE. It reuses your existing device session and never stores prompt text, responses, or tokens.
 - **Zero external npm dependencies:** Built solely on Node.js `>= 20` standard modules (`node:crypto`, `node:http`, `node:https`, `node:fs`, `node:path`, `node:os`, `node:url`, `node:zlib`) for offline builds and a minimal supply-chain footprint.
 - **Automatic backup and clean revert:** Snapshots `~/.gemini/config/config.json` once to `~/.config/antigravity/backups/original-config.json` before its first edit (same format as the `agy-connect` CLI). Reverting—or uninstalling via `vscode:uninstall` (`src/uninstallHook.js`)—restores the original file, deletes it if created fresh, or removes only `gateway` and `models` while keeping newer user keys like `plugins`.
@@ -40,6 +41,16 @@ Antigravity reads its model settings only when it starts, so the extension resta
 The extension asks first if a debug session is running or if you turned off `agyConnect.autoRestartAntigravity`. Other open VS Code windows never restart by themselves. They offer a restart instead.
 
 In the Antigravity IDE, the extension asks you to reload the window instead of restarting by itself. It may ask again when you next open the IDE, because closing it puts your own settings back.
+
+### GitHub Copilot Chat
+
+In VS Code 1.147 or newer, your team's models are also in Copilot Chat after you sign in. Run **Antigravity Connect: Open Copilot Chat** and pick one from the model list. You do not need a GitHub account for this. The models disappear when you sign out.
+
+- `src/copilotProvider.js` offers the models through VS Code's Language Model Chat Provider API. It reads the list from `GET /v1/models` and sends each request to `POST /v1/chat/completions`, both through the local proxy. `src/chatMessages.js` translates the messages.
+- Only Copilot may use the models. The extension refuses other extensions, because VS Code does not ask the user.
+- VS Code uses GitHub's models for chat titles and commit messages. On your first sign-in, if you have not set `chat.byokUtilityModelDefault` yourself, the extension sets it to `mainAgent`, so they use the model you picked. If you change it back later, your choice is left alone. It removes `mainAgent` when you sign out (and retries on the next start if `settings.json` could not be saved). If you uninstall the extension while VS Code is not running, the setting may stay.
+
+[GitHub Copilot in VS Code](../../docs/github-copilot.md) has the steps for admins, the limits, and what to check when models are missing.
 
 ### Still seeing native models?
 
@@ -92,6 +103,7 @@ When the token broker returns a permanent error, the proxy responds with plain-l
 | `agyConnect.connect` | Antigravity Connect: Sign In & Connect | Quick menu to enroll with a code, open the portal, or view status |
 | `agyConnect.connectWithCode` | Antigravity Connect: Connect with Enrollment Code | Enroll by pasting a full `antigravity://` / `vscode://` link or a bootstrap code |
 | `agyConnect.openUsageMonitor` | Antigravity Connect: Open Usage Monitor | Focus the Antigravity Usage sidebar panel (or open it in an editor tab) |
+| `agyConnect.openCopilotChat` | Antigravity Connect: Open Copilot Chat | Open GitHub Copilot Chat, or sign in first if you are signed out |
 | `agyConnect.refreshUsage` | Antigravity Connect: Refresh Usage | Force an immediate usage sync from the gateway |
 | `agyConnect.requestTopUp` | Antigravity Connect: Request Budget Top-Up | Open the Developer Portal top-up flow in your browser |
 | `agyConnect.status` | Antigravity Connect: Connection & Grant Status | View user, team, grant expiry, proxy health, backup state, and 1-click revert |
@@ -116,7 +128,7 @@ When the token broker returns a permanent error, the proxy responds with plain-l
 cd client/agy-connect-vscode
 
 # Run built-in Node test suite (zero external dependencies)
-node --test test/extension.test.mjs
+npm test
 
 # Build reproducible .vsix package (defaults to dist/agy-connect.vsix)
 node scripts/build_vsix.mjs

@@ -32,6 +32,7 @@ import {
   hasModelRoutingChanges,
   isModelVisibleToUser,
   isSafeHttpsIssuerUrl,
+  modelLimitsConflict,
   pickCheapestEconomyModel,
   resolveModelAlias,
   type AuthLoginMethodProvider,
@@ -53,6 +54,7 @@ import {
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelDeploymentBackend,
+  type ModelDetectedLimits,
   type ModelGardenModelStatusResponse,
   type ModelLifecycleStatus,
   type ModelLiveTestResponse,
@@ -68,11 +70,16 @@ import {
   type RevokePhase1KeysResponse,
   type TestTelemetrySourceResponse,
   type TestWebhookResponse,
+  type UpdateModelCatalogInput,
   type User,
   type WorkstationOs,
 } from '@agy/shared';
 import { isExternalIdpProvider, resolveEffectiveExtensionPublisherId } from '../config.js';
-import { CredentialInUseError } from '../db/repository.js';
+import {
+  CredentialInUseError,
+  ModelLimitsConflictError,
+  resolveModelLimits,
+} from '../db/repository.js';
 import {
   describeAlertDelivery,
   getEmailTransport,
@@ -88,6 +95,7 @@ import {
 import type {
   LiteLlmDetailedModelInfo,
   LiteLlmRegisterModelPayload,
+  LiteLlmServedModels,
 } from '../services/litellmClient.js';
 import {
   describeScheduledChecks,
@@ -554,6 +562,32 @@ function enrichModelWithGatewaySync(
     servedByGateway: isServed,
     routeSyncStatus,
   };
+}
+
+/** What the Gateway found for a model. `null` when it is old, away or does not know the model. */
+function findDetectedLimits(
+  served: LiteLlmServedModels | null,
+  modelId: string,
+): ModelDetectedLimits | null {
+  return served?.limits.get(modelId) ?? served?.limits.get(resolveModelAlias(modelId)) ?? null;
+}
+
+/** Refuses limits that do not fit together. An automatic context size is the one the Gateway found. */
+async function checkModelLimits(
+  services: AppServices,
+  input: UpdateModelCatalogInput,
+  saved: ModelCatalogEntry,
+): Promise<void> {
+  if (input.contextWindowTokens === undefined && input.maxOutputTokens === undefined) return;
+  const { contextWindowTokens, maxOutputTokens } = resolveModelLimits(saved.modelId, input, saved);
+  if (contextWindowTokens !== null || maxOutputTokens === null) return;
+  const served = await services.litellmClient.readServedModels().catch(() => null);
+  const found = findDetectedLimits(served, saved.modelId);
+  const conflict = modelLimitsConflict({
+    contextWindowTokens: found?.contextWindowTokens,
+    maxOutputTokens,
+  });
+  if (conflict) throw new ModelLimitsConflictError(saved.modelId, conflict);
 }
 
 function stripInternalRoutingFieldsForNonAdmin(model: ModelCatalogEntry): ModelCatalogEntry {
@@ -1124,6 +1158,7 @@ export async function buildOpsCapabilities(
     distMdmKitsEnabled: opsSettings.distMdmKitsEnabled ?? true,
     distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
     allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
+    copilotEnabled: opsSettings.copilotEnabled ?? true,
     primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
     extensionPublisherId: resolveEffectiveExtensionPublisherId(
       opsSettings.extensionPublisherId,
@@ -1470,22 +1505,24 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
   app.get('/api/v1/models', async (req) => {
     const authUser = getAuthenticatedUser(req);
-    const [allModels, detailedModels, servedSet] = await Promise.all([
+    const [allModels, detailedModels, served] = await Promise.all([
       services.repo.listModels(),
       services.litellmClient.isRemote
         ? services.litellmClient.listDetailedModels().catch(() => null)
         : Promise.resolve(null),
       services.litellmClient.isRemote
-        ? services.litellmClient.listServedModels().catch(() => null)
+        ? services.litellmClient.readServedModels().catch(() => null)
         : Promise.resolve(null),
     ]);
+    const servedSet = served?.ids ?? null;
 
     const gatewayReachable =
       services.litellmClient.isRemote && (detailedModels !== null || servedSet !== null);
 
-    let enrichedModels = allModels.map((m) =>
-      enrichModelWithGatewaySync(m, detailedModels, servedSet, gatewayReachable),
-    );
+    let enrichedModels: ModelCatalogEntry[] = allModels.map((m) => ({
+      ...enrichModelWithGatewaySync(m, detailedModels, servedSet, gatewayReachable),
+      detectedLimits: findDetectedLimits(served, m.modelId),
+    }));
 
     if (authUser?.role === 'developer') {
       const [orgPolicy, buPolicy, teamPolicy, userPolicy] = await Promise.all([
@@ -3230,6 +3267,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     if (!before) {
       return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
     }
+    // Checked before the gateway route changes, so a refused change leaves nothing behind.
+    await checkModelLimits(services, input, before);
     const q = (req.query ?? {}) as Record<string, unknown>;
     const force = String(q.force ?? 'false').toLowerCase() === 'true';
     const defaultGcpRegion = resolveDefaultGcpRegion();
@@ -3810,6 +3849,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         downgradeTargetModelId: before.downgradeTargetModelId,
         fallbackModelIds: before.fallbackModelIds ?? null,
         effortLevels: before.effortLevels ?? null,
+        contextWindowTokens: before.contextWindowTokens ?? null,
+        maxOutputTokens: before.maxOutputTokens ?? null,
+        supportsImages: before.supportsImages ?? null,
       },
       after: {
         enabled: updated.enabled,
@@ -3819,6 +3861,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         downgradeTargetModelId: updated.downgradeTargetModelId,
         fallbackModelIds: updated.fallbackModelIds ?? null,
         effortLevels: updated.effortLevels ?? null,
+        contextWindowTokens: updated.contextWindowTokens ?? null,
+        maxOutputTokens: updated.maxOutputTokens ?? null,
+        supportsImages: updated.supportsImages ?? null,
       },
     });
     return updated;

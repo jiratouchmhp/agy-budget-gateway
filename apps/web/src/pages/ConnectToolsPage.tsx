@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Gauge } from 'lucide-react';
 import type { PrimaryDistributionChannel } from '@agy/shared';
 import { ConnectLaptopCard } from '../components/me/connect/ConnectLaptopCard';
+import { CopilotCard } from '../components/me/connect/CopilotCard';
 import {
   normalizeEditorChoice,
   readLaptopConnection,
@@ -158,7 +159,8 @@ export function ConnectToolsPage() {
   if (me) {
     const { user } = me;
     const devices = me.enrolledDevices ?? [];
-    const activeDevices = devices.filter((d) => d.status === 'active').length;
+    const connected = devices.filter((d) => d.status === 'active');
+    const activeDevices = connected.length;
     const connection = readLaptopConnection(me, manifest, capabilities);
     const canConnect = me.zeroExposureBrokerEnabled ?? capabilities.zeroExposureBrokerEnabled ?? true;
     const shared = { copy, format };
@@ -179,6 +181,14 @@ export function ConnectToolsPage() {
               requestedEditor={appliedConnect?.editor ?? null}
               expandNonce={appliedConnect?.nonce ?? 1}
               fromExtension={appliedConnect?.fromExtension ?? false}
+            />
+          ) : null}
+          {canConnect && activeDevices > 0 && connection.channels.includes('ide_extension') ? (
+            <CopilotCard
+              enabled={capabilities.copilotEnabled ?? true}
+              heading={manifest?.copilotModelHeading}
+              extensionVersions={connected.map((d) => d.clientVersion)}
+              copy={copy}
             />
           ) : null}
           {canConnect ? (

@@ -1713,6 +1713,9 @@ export class BudgetEngine {
       downgrade_target_model_id: model.downgradeTargetModelId ?? '',
       fallback_model_ids: JSON.stringify(model.fallbackModelIds ?? []),
       effort_levels: normalizedEffortLevels !== null ? JSON.stringify(normalizedEffortLevels) : '',
+      context_window_tokens: String(model.contextWindowTokens ?? ''),
+      max_output_tokens: String(model.maxOutputTokens ?? ''),
+      supports_images: String(model.supportsImages ?? ''),
       deployment_backend: deploymentBackend,
       wire_protocol: wireProtocol,
       egress_boundary: egressBoundary,
@@ -1866,6 +1869,7 @@ export class BudgetEngine {
         (settings.zeroExposureBrokerEnabled ?? true) ? 'true' : 'false',
       enforce_antigravity_client_only:
         (settings.enforceAntigravityClientOnly ?? false) ? 'true' : 'false',
+      copilot_enabled: (settings.copilotEnabled ?? true) ? 'true' : 'false',
       allow_pipe_to_shell_installers:
         (settings.allowPipeToShellInstallers ?? false) ? 'true' : 'false',
       primary_distribution_channel:

@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { ADMIN_CHANGE_KINDS } from './adminChanges.js';
 import { NO_DOWNGRADE_SENTINEL } from './memberAllowance.js';
 import { EFFORT_LEVELS, normalizeEffortLevels } from './modelEffort.js';
+import { MODEL_LIMIT_BOUNDS, modelLimitsConflict } from './modelLimits.js';
 import { DEFAULT_BUDGET_THRESHOLDS } from './pricing.js';
 import type {
   AntigravityAdminSafetySettings,
@@ -269,6 +270,29 @@ export const EffortLevelsOverrideSchema = z
   .transform((arr) => normalizeEffortLevels(arr) ?? [])
   .nullable()
   .optional();
+
+// A constant and not a function, because the web build only leaves out constants that need Zod.
+const modelLimitSchema = (name: string, { min, max }: { min: number; max: number }) => {
+  const reason = `${name} must be a whole number from ${min.toLocaleString('en-US')} to ${max.toLocaleString('en-US')}.`;
+  return z.number(reason).int(reason).min(min, reason).max(max, reason).nullable().optional();
+};
+
+export const ContextWindowTokensOverrideSchema = modelLimitSchema(
+  'The context size',
+  MODEL_LIMIT_BOUNDS.contextWindowTokens,
+);
+export const MaxOutputTokensOverrideSchema = modelLimitSchema(
+  'The longest answer',
+  MODEL_LIMIT_BOUNDS.maxOutputTokens,
+);
+
+function refuseModelLimitsConflict(
+  model: Parameters<typeof modelLimitsConflict>[0],
+  ctx: z.RefinementCtx,
+) {
+  const message = modelLimitsConflict(model);
+  if (message) ctx.addIssue({ code: 'custom', message, path: ['maxOutputTokens'] });
+}
 
 export const ModelDeploymentBackendSchema = z.enum([
   'vertex_model_garden_maas',
@@ -2582,6 +2606,13 @@ export const HierarchyTreeResponseSchema = z.object({
 // (c) Model Catalog & Pricing CRUD Schemas
 // ---------------------------------------------------------------------------
 
+export const ModelDetectedLimitsSchema = z.object({
+  contextWindowTokens: z.number().int().min(0).nullable(),
+  maxOutputTokens: z.number().int().min(0).nullable(),
+  supportsImages: z.boolean().nullable(),
+  supportsTools: z.boolean().nullable(),
+});
+
 export const ModelCatalogEntrySchema = z.object({
   modelId: SlugIdSchema,
   displayName: z.string().trim().min(2).max(120),
@@ -2598,6 +2629,10 @@ export const ModelCatalogEntrySchema = z.object({
   downgradeTargetModelId: z.string().trim().min(1).nullable(),
   fallbackModelIds: z.array(z.string()).nullable().optional(),
   effortLevels: EffortLevelsOverrideSchema,
+  contextWindowTokens: ContextWindowTokensOverrideSchema,
+  maxOutputTokens: MaxOutputTokensOverrideSchema,
+  supportsImages: z.boolean().nullable().optional(),
+  detectedLimits: ModelDetectedLimitsSchema.nullable().optional(),
   servedByGateway: z.boolean().optional(),
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
@@ -2632,7 +2667,7 @@ export const ModelCatalogEntrySchema = z.object({
   updatedAt: z.string().optional(),
 });
 
-export const CreateModelCatalogInputSchema = z.object({
+const CreateModelCatalogFieldsSchema = z.object({
   modelId: CanonicalModelIdSchema,
   displayName: z.string().trim().min(2).max(120),
   provider: ModelProviderSchema,
@@ -2653,6 +2688,9 @@ export const CreateModelCatalogInputSchema = z.object({
     .nullable()
     .optional(),
   effortLevels: EffortLevelsOverrideSchema,
+  contextWindowTokens: ContextWindowTokensOverrideSchema,
+  maxOutputTokens: MaxOutputTokensOverrideSchema,
+  supportsImages: z.boolean().nullable().optional(),
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
   upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
@@ -2683,7 +2721,10 @@ export const CreateModelCatalogInputSchema = z.object({
   inlineApiKey: OptionalInlineApiKeySchema,
 });
 
-export const UpdateModelCatalogInputSchema = z.object({
+export const CreateModelCatalogInputSchema =
+  CreateModelCatalogFieldsSchema.superRefine(refuseModelLimitsConflict);
+
+const UpdateModelCatalogFieldsSchema = z.object({
   displayName: z.string().trim().min(2).max(120).optional(),
   provider: ModelProviderSchema.optional(),
   publisherId: OptionalNullablePublisherIdSchema.optional(),
@@ -2703,6 +2744,9 @@ export const UpdateModelCatalogInputSchema = z.object({
     .nullable()
     .optional(),
   effortLevels: EffortLevelsOverrideSchema,
+  contextWindowTokens: ContextWindowTokensOverrideSchema,
+  maxOutputTokens: MaxOutputTokensOverrideSchema,
+  supportsImages: z.boolean().nullable().optional(),
   deploymentBackend: ModelDeploymentBackendSchema.optional(),
   wireProtocol: ModelWireProtocolSchema.optional(),
   upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
@@ -2731,6 +2775,9 @@ export const UpdateModelCatalogInputSchema = z.object({
   complianceAcknowledged: z.boolean().optional(),
   inlineApiKey: OptionalInlineApiKeySchema,
 });
+
+export const UpdateModelCatalogInputSchema =
+  UpdateModelCatalogFieldsSchema.superRefine(refuseModelLimitsConflict);
 
 export const CreateModelInputSchema = CreateModelCatalogInputSchema;
 export const UpdateModelInputSchema = UpdateModelCatalogInputSchema;
@@ -3287,6 +3334,7 @@ export const OpsSettingsSchema = z.object({
   pendingBillingCycleStartDay: z.number().int().min(1).max(28).nullable().optional().default(null),
   pendingBillingCycleEffectiveAt: z.string().nullable().optional().default(null),
   laptopSafetyPolicy: LaptopSafetyPolicySchema.optional().default(() => cloneLaptopSafetyPolicy()),
+  copilotEnabled: z.boolean().optional().default(true),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -3354,6 +3402,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
   pendingBillingCycleStartDay: z.number().int().min(1).max(28).nullable().optional(),
   pendingBillingCycleEffectiveAt: OptionalNullableIsoDatetimeSchema.optional(),
   laptopSafetyPolicy: LaptopSafetyPolicySchema.nullable().optional(),
+  copilotEnabled: z.boolean().optional(),
   expectedUpdatedAt: z.string().trim().max(64).optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
@@ -4943,6 +4992,7 @@ export const OpsCapabilitiesSchema = z.object({
   distMdmKitsEnabled: z.boolean().optional(),
   distBrowserWorkspaceEnabled: z.boolean().optional(),
   allowPipeToShellInstallers: z.boolean().optional(),
+  copilotEnabled: z.boolean().optional(),
   primaryDistributionChannel: PrimaryDistributionChannelSchema.optional(),
   extensionPublisherId: z.string().optional(),
   extensionMarketplaceUrl: z.string().nullable().optional(),
@@ -5868,6 +5918,7 @@ export const SetupManifestResponseSchema = z.object({
     .nullable()
     .optional(),
   autoUpdateSupported: z.boolean().optional(),
+  copilotModelHeading: z.string().min(1).nullable().optional(),
   artifacts: z.array(SetupManifestArtifactSchema),
 });
 

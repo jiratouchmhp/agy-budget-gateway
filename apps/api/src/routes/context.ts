@@ -1026,11 +1026,13 @@ export function parseOrReply<TOut, TIn = TOut>(
   schema: ZodType<TOut, TIn>,
   data: unknown,
   reply: FastifyReply,
+  /** The reason to show for a problem, or `null` for the general one. */
+  explain: (issue: z.core.$ZodIssue) => string | null = () => null,
 ): TOut | null {
   const result = schema.safeParse(data);
   if (!result.success) {
     reply.code(400).send({
-      error: 'Validation failed',
+      error: result.error.issues.map(explain).find(Boolean) ?? 'Validation failed',
       code: 'VALIDATION_ERROR',
       details: z.flattenError(result.error),
     });

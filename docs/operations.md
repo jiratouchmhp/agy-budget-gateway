@@ -42,7 +42,7 @@ Click **Unified PAYG** in the top filter bar to check source health, inspect `Lo
 
 | Source (`source=`) | What it reads | Setup & Notes |
 | :--- | :--- | :--- |
-| **Custom Gateway Logs** (`custom_logs`) | Per-request records from `gateway/callbacks.py` (`ag_finops.inference_usage_events` or Cloud SQL `finops_events`). Captures 4-way tokens, budget actions, latency, and client surface (`hub`, `cli`, `vscode`, `visual_studio`, `acp`). | Enabled automatically. Primary gateway ledger. |
+| **Custom Gateway Logs** (`custom_logs`) | Per-request records from `gateway/callbacks.py` (`ag_finops.inference_usage_events` or Cloud SQL `finops_events`). Captures 4-way tokens, budget actions, latency, and client surface (`hub`, `cli`, `vscode`, `visual_studio`, `acp`, `copilot-vscode`). | Enabled automatically. Primary gateway ledger. |
 | **LiteLLM Native** (`litellm`) | Daily and per-model rollups from LiteLLM OSS (`/user/daily/activity/aggregated` and `/team/list`). | Enabled automatically. Used for live drift cross-checks against `custom_logs`. |
 | **Direct Vertex AI PAYG** (`antigravity_direct`) | Developers calling `aiplatform.googleapis.com` directly (`direct_paygo` via Cloud Identity or Workforce Identity Federation). Reads Source 3A (`BQ_AGY_VERTEX_DIRECT_TABLE`, `full_response.usageMetadata`) or Source 3B (`BQ_AGY_VERTEX_AUDIT_TABLE`, Cloud Logging sink for `protoPayload.serviceName="aiplatform.googleapis.com"`). | Set the table FQN and copy the `gcloud logging sinks create` command under **Settings → Usage data**. Verify via **Test** (`POST /api/v1/ops/test-telemetry-source`). Excludes `agy-gateway-sa` and `auth_method=gateway`. |
 
@@ -216,6 +216,7 @@ All other Vertex AI Model Garden MaaS models (Anthropic Claude, Meta Llama, Mist
 Model lifecycle rules:
 - **Pre-flight gate:** Creating, quick-activating, or promoting a `pilot` or `active` model requires passing the real Through-Gateway probe (`POST /api/v1/models/test-candidate` or `POST /api/v1/models/model-garden/quick-activate`). The server validates router health, credentials, SSRF/interpolation safety (blocking `os.environ/` and `${...}`), pricing sanity, and a live completion, returning a 15-minute HMAC `verificationToken`. Missing tokens fail with `HTTP 412 PREFLIGHT_CHECK_INCOMPLETE`. Unverified entries can be saved as inactive `draft` rows.
 - **Pilot, GA, and deprecation:** `lifecycleStatus: "pilot"` restricts access to selected pilot teams' `allowedModelIds`. Promote to GA with `POST /api/v1/models/:modelId/promote` (clears pilot scoping and syncs `agy:model:<modelId>`). Edit rates, downgrade targets, `deprecationNotice`, or `replacementModelId` via `PATCH /api/v1/models/:modelId`.
+- **Context size, longest answer, and pictures:** The Gateway looks these up in LiteLLM's model data and passes them to [GitHub Copilot](github-copilot.md). If one is wrong, correct it in **Models** or send `contextWindowTokens`, `maxOutputTokens`, or `supportsImages` to `PATCH /api/v1/models/:modelId`. `null` means automatic. The longest answer always stays below half of the context size, and a higher number is refused.
 - **Drift detection:** `GET /api/v1/models` reconciles Control Plane rows against LiteLLM `/model/info` and `/v1/models`. Missing routes display `DRIFT DETECTED` / `DRIFT — SYNC`; click **Sync Route** (`POST /api/v1/models/:modelId/sync-gateway`) to re-register live.
 
 ### External Provider Credential Vaulting and Zero-Downtime Rotation (`MODEL_GARDEN_MAAS_ONLY=false`)
@@ -440,7 +441,8 @@ curl -X DELETE "${CONTROL_PLANE_URL}/api/v1/broker/devices/<DEVICE_ID>?reason=lo
 
 Automatic broker containment:
 - **Refresh-token reuse:** Replaying a rotated refresh token returns `HTTP 401 TOKEN_REUSE_DETECTED` and revokes every device in that `refresh_family_id`.
-- **Device cap & switches:** `maxDevicesPerUser` (default `2`, range `1–10`) auto-evicts the oldest device. Set `zeroExposureBrokerEnabled: false` (`PUT /api/v1/ops/settings`) to block enrollments/refreshes (`HTTP 403 BROKER_DISABLED`), or `enforceAntigravityClientOnly: true` to require Antigravity paths and headers (propagates in 15s).
+- **Device cap & switches:** `maxDevicesPerUser` (default `2`, range `1–10`) auto-evicts the oldest device. Set `zeroExposureBrokerEnabled: false` (`PUT /api/v1/ops/settings`) to block enrollments/refreshes (`HTTP 403 BROKER_DISABLED`).
+- **Approved tools:** Turn on **Approved tools only** in **Settings → Workstations** (`enforceAntigravityClientOnly: true`) to accept only Antigravity and the tools switched on there. Others get `HTTP 403 NON_ANTIGRAVITY_CLIENT_BLOCKED`. CI tokens and static keys are not checked. Switch off **GitHub Copilot** (`copilotEnabled: false`) to refuse Copilot with `HTTP 403 COPILOT_DISABLED`. Both reach the Gateway within 15 seconds. See [GitHub Copilot in VS Code](github-copilot.md).
 
 ### Citizen program controls (quick reference)
 
@@ -464,11 +466,11 @@ gcloud run services update "agy-control-plane-<ENV>" --region="<REGION>" --proje
 | `agy-mfa-encryption-key` | **DO NOT ROTATE WITHOUT MIGRATION** | Dedicated AES-256-GCM key (`MFA_ENCRYPTION_KEY`) protecting enrolled TOTP 2FA secrets at rest in PostgreSQL. On upgrade from older deployments that used `SESSION_SECRET`, the Control Plane decrypts with automatic dual-key fallback (`MFA_ENCRYPTION_KEY` -> `SESSION_SECRET`) and re-encrypts each user's TOTP secret on next sign-in. Rotating `agy-mfa-encryption-key-<env>` invalidates existing TOTP enrollments unless you reset affected users' 2FA (**People → Edit → Reset 2FA**) or re-encrypt stored secrets first. |
 | `agy-self-serve-invite-code` | `agy-control-plane` | Changes the registration invite code in `local_pilot` mode. |
 | `agy-bootstrap-admin-password` | `agy-control-plane` | Applies on bootstrap only when the admin has no password hash yet. |
-| `agy-pg-password` | `agy-litellm-gateway`, `agy-control-plane` | Follow [Rotating the database password](rollback.md#rotating-the-database-password). Terraform ignores password drift after creation. |
+| `agy-pg-password` | `agy-litellm-gateway`, `agy-control-plane` | Follow [Rotating the database password](rollback.md#4-rotating-the-database-password). Terraform ignores password drift after creation. |
 | `agy-client-ip-hash-salt` | `agy-litellm-gateway` | Rotates `CLIENT_IP_HASH_SALT` for Plane B SOC `client_ip_hash`. |
 | `agy-broker-signing-key` | `agy-control-plane` | Rotate every 90–180 days (commands below). Zero user re-login. |
 | `agy-smtp-password` (yours) | `agy-control-plane` | Follow your mail provider. Press **Send test email** afterwards. |
-| `agy-ext-*` | None (live API) | Use test-before-rotate in [Section 2](#external-provider-credential-vaulting-and-zero-downtime-rotation). |
+| `agy-ext-*` | None (live API) | Use test-before-rotate in [Section 2](#external-provider-credential-vaulting-and-zero-downtime-rotation-model_garden_maas_onlyfalse). |
 | `agy-litellm-salt-key` | **DO NOT ROTATE** | Breaks decryption of all DB-backed LiteLLM models (see Section 2). |
 | `agy-citizen-id-pepper` | **DO NOT ROTATE MID-COHORT** | Program-epoch secret only (see [Citizen Programs](citizen-programs.md)). |
 
@@ -705,6 +707,8 @@ Every inference response (including HTTP `429`) carries `X-AGY-User-Spend-Usd`, 
 3. Run `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env`. Cloud Build compiles all 6 `agy-connect` binaries into the Control Plane image, publishes `@sha256` digests, and shifts traffic after `/api/v1/health` and `/health/readiness` pass. Startup migrations in `apps/api/src/db/pgRepository.ts` are idempotent (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`).
 4. Validate with `make verify ENV=<env>` (all 8 gates) or `make verify-prod ENV=<env>` (`scripts/verify.sh --prod-safe` when Phase 1 keys are closed). On a cold Redis restart, the Control Plane resyncs policies, users, and `agy:broker:jwks`, and rebuilds spend counters from BigQuery `ag_finops` (falling back to the 1-minute PostgreSQL `budget_counter_snapshots` table if BigQuery is temporarily unreachable). It keeps `agy:bootstrap:policies_ready` unset until spend is loaded so the Gateway does not serve requests against zeroed counters. Note that the `pilot` preset uses `BASIC` Redis (no replica; weekly Sunday 04:00 UTC maintenance clears memory), while `ha_prod` uses `STANDARD_HA` with RDB snapshots (`redis_enable_rdb_persistence = true`, every 12 hours).
 
+**GitHub Copilot:** The first upgrade that brings it switches it on, except where **Antigravity IDE only** was on. There it stays off until an admin switches it on in **Settings → Workstations**.
+
 To roll back a failed upgrade, restore a Cloud SQL backup or PITR clone, or rotate the database password, see [Rollback, Restore, and Password Rotation](rollback.md).
 
 ### `LiteLLM_SpendLogs` retention and one-time cleanup
@@ -759,7 +763,9 @@ Deleting from `"LiteLLM_SpendLogs"` does not touch BigQuery `ag_finops.inference
 | `/setup/install.sh` or `install.ps1` returns `403` (`PIPE_TO_SHELL_DISABLED`) | Pipe-to-shell scripts are off by default (`allowPipeToShellInstallers: false`) | Use the IDE extension or signed OS installer (`GET /setup/manifest`), or opt in under **Distribution & MDM** for internal pilots. |
 | `agy-connect enroll-uri` fails (`rejected by pinned broker host policy`) | Deep link targets a host outside compile-time `PinnedBrokerHosts` (or phishing) | Verify the official agency domain; if migrating domains, rebuild clients with updated `pinned_broker_hosts` in `.github/workflows/release-client.yml`. |
 | Gateway or Control Plane `403` (`COHORT_EXPIRED`) | Assigned team's `expiresAt` timestamp elapsed | Check `GET /api/v1/hierarchy`; extend via `PATCH /api/v1/hierarchy/teams/:teamId` and roll Control Plane for immediate Redis refresh. |
-| Gateway `403` (`NON_ANTIGRAVITY_CLIENT_BLOCKED`) | `enforceAntigravityClientOnly` enabled and caller omitted Antigravity paths/headers | Route through Antigravity via `agy-connect`, or disable `enforceAntigravityClientOnly` in `PUT /api/v1/ops/settings`. |
+| Gateway `403` (`NON_ANTIGRAVITY_CLIENT_BLOCKED`) | **Approved tools only** (`enforceAntigravityClientOnly`) is on, and the call did not come from Antigravity or a tool that is switched on | Use an approved tool, or turn off **Approved tools only** in **Settings → Workstations** (`PUT /api/v1/ops/settings`). |
+| Gateway `403` (`COPILOT_DISABLED`) | **GitHub Copilot** (`copilotEnabled`) is switched off | Switch it on in **Settings → Workstations** (`PUT /api/v1/ops/settings`). |
+| Copilot Chat does not list your models, or answers `400 Bad Request` | VS Code or the extension is too old, a GitHub policy is off, or the laptop uses a proxy script (PAC) | Follow [Fix problems](github-copilot.md#fix-problems) in the Copilot guide. |
 | Partner handoff `401` (`ASSERTION_REPLAYED` / `ASSERTION_TTL_EXCEEDED`) | Reused `jti`, or assertion JWT `exp - iat > 300s` | Mint a fresh UUID `jti` per call and keep assertion TTL `<= 300` seconds. |
 | `/agy-broker/*` returns `502` or `503` | `CONTROL_PLANE_INTERNAL_URL` missing on Gateway, or `agy-gateway-sa-<env>` lacks invoker/IAP roles | Verify Gateway env vars and Control Plane IAM/IAP bindings in `modules/cloud_run`, then test `curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"`. |
 | No alert emails | No mail server set up, no recipients saved, or alerts are not collected | Read **Alert delivery** in **System health**, then follow [Set up alert emails](#set-up-alert-emails) or [How alerts travel](#how-alerts-travel). |
@@ -788,6 +794,7 @@ Deleting from `"LiteLLM_SpendLogs"` does not touch BigQuery `ag_finops.inference
 - [Citizen Programs Guide](citizen-programs.md): ThaID / Partner Portal federation, pipe-to-shell guardrails, `PinnedBrokerHosts`, cohort expirations, and National ID pepper rules.
 - [Infrastructure and Security](infrastructure.md): Architecture, 5-layer threat model, IAP `/agy-broker/*` relay, signed client releases, Terraform modules, and Redis Lua engine.
 - [Admin and Developer Onboarding](onboarding.md): Day-1 IdP setup, Setup Wizard, cross-OS workstation enrollment, and MDM kits.
+- [GitHub Copilot in VS Code](github-copilot.md): Setup on GitHub, in the console, and on laptops, what stays with GitHub, and fixes.
 - [Customer Handoff and APAC Replication](customer-handoff.md): PAYG vs. WIF FAQ, APAC residency matrix, monthly GCP costs, and IT pre-flight checklist.
 - [Rollback, Restore, and Password Rotation](rollback.md): Pinned `@sha256` image rollbacks, `v1.1.0` evaluation-key SQL note, Cloud SQL restore/PITR, and database password rotation.
 - [SIEM Forwarding (Splunk and Google SecOps)](siem-forwarding.md): Cloud Logging sink filters, Pub/Sub routing, and the built-in blocked-attack alert.

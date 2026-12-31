@@ -4,6 +4,7 @@ import {
   type AuthPhase,
   type GatewaySimulateDeclaredTool,
   type LiteLlmNativeSyncSummary,
+  type ModelDetectedLimits,
   type ModelWireProtocol,
   type User,
 } from '@agy/shared';
@@ -165,6 +166,13 @@ export interface LiteLlmDetailedModelInfo {
   isDbModel: boolean;
 }
 
+/** One answer of the Gateway to `GET /v1/models`. */
+export interface LiteLlmServedModels {
+  ids: Set<string>;
+  /** By model ID. A model is left out when the Gateway sends no limits for it. */
+  limits: Map<string, ModelDetectedLimits>;
+}
+
 export interface LiteLlmRegisterModelPayload {
   model_name: string;
   litellm_params: Record<string, unknown>;
@@ -322,6 +330,18 @@ function toSafeInt(v: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
+function parseServedModelLimits(item: Record<string, unknown>): ModelDetectedLimits | null {
+  const toCount = (v: unknown) => (Number.isInteger(v) && Number(v) > 0 ? Number(v) : null);
+  const toFlag = (v: unknown) => (typeof v === 'boolean' ? v : null);
+  const limits: ModelDetectedLimits = {
+    contextWindowTokens: toCount(item.context_window),
+    maxOutputTokens: toCount(item.max_output_tokens),
+    supportsImages: toFlag(item.supports_images),
+    supportsTools: toFlag(item.supports_tools),
+  };
+  return Object.values(limits).some((v) => v !== null) ? limits : null;
+}
+
 function formatDeclaredToolWireName(tool: GatewaySimulateDeclaredTool): string {
   const cleanName = tool.name.trim().replace(/[^A-Za-z0-9_.-]/g, '_') || 'tool';
   const cleanServer = tool.mcpServer?.trim().replace(/[^A-Za-z0-9_.-]/g, '_');
@@ -440,7 +460,7 @@ export class LiteLlmClient {
   private readonly now: () => number;
   private cachedIdToken: { token: string; audience: string; expiresAtMs: number } | null = null;
   private inflightIdToken: Promise<string> | null = null;
-  private cachedServedModels: { expiresAtMs: number; models: Set<string> } | null = null;
+  private cachedServedModels: { expiresAtMs: number; served: LiteLlmServedModels } | null = null;
   private cachedPricingHints: { expiresAtMs: number; hints: LiteLlmPricingHintsMap } | null = null;
 
   constructor(
@@ -2411,28 +2431,34 @@ export class LiteLlmClient {
    * can distinguish unrouted catalog entries from offline states cleanly.
    */
   public async listServedModels(): Promise<Set<string> | null> {
+    return (await this.readServedModels())?.ids ?? null;
+  }
+
+  /** Same as `listServedModels`, with the limits the Gateway found for each model. */
+  public async readServedModels(): Promise<LiteLlmServedModels | null> {
     if (!this.isRemote) return null;
     const nowMs = this.now();
     if (this.cachedServedModels && nowMs < this.cachedServedModels.expiresAtMs) {
-      return this.cachedServedModels.models;
+      return this.cachedServedModels.served;
     }
     try {
       const res = await this.getLiteLlm('/v1/models', 5_000);
       if (!res.ok) return null;
-      const body = (await res.json()) as { data?: Array<{ id?: string }> };
-      const models = new Set<string>();
+      const body = (await res.json()) as { data?: Array<Record<string, unknown> & { id?: string }> };
+      const served: LiteLlmServedModels = { ids: new Set(), limits: new Map() };
       for (const item of body.data ?? []) {
         const id = item?.id?.trim();
-        if (id) {
-          models.add(id);
-          models.add(resolveModelAlias(id));
-        }
+        if (!id) continue;
+        const canonicalId = resolveModelAlias(id);
+        served.ids.add(id);
+        served.ids.add(canonicalId);
+        const limits = parseServedModelLimits(item);
+        if (!limits) continue;
+        served.limits.set(id, limits);
+        if (!served.limits.has(canonicalId)) served.limits.set(canonicalId, limits);
       }
-      this.cachedServedModels = {
-        expiresAtMs: this.now() + 60_000,
-        models,
-      };
-      return models;
+      this.cachedServedModels = { expiresAtMs: this.now() + 60_000, served };
+      return served;
     } catch {
       return null;
     }

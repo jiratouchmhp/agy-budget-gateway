@@ -19,7 +19,7 @@ const {
   validateTrustedExternalUrl,
 } = require('./uriValidator');
 
-let PACKAGE_VERSION = '1.3.0';
+let PACKAGE_VERSION = '1.4.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -2098,6 +2098,7 @@ class LoopbackProxy {
                   startedAtMs: requestStartedAtMs,
                   statusCode,
                   responseHeaders: upRes.headers,
+                  clientSurface: req.headers['x-agy-client-surface'],
                 })
               : null;
 
@@ -2130,6 +2131,7 @@ class LoopbackProxy {
                   blockCategory: hdrGet('x-agy-block-category'),
                   retryAfter: hdrGet('retry-after'),
                   portalUrl: this._portalUrl,
+                  clientSurface: req.headers['x-agy-client-surface'],
                 });
               } catch {
                 // Never break proxy response streaming on UI alert callback errors

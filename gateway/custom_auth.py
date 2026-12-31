@@ -21,7 +21,8 @@ How it works (zero static API keys, zero Google login on developer laptops):
    proof (`typ=dpop+jwt`, `cnf.jkt` RFC 7638 thumbprint match, `htm`, `htu` path,
    `ath`, `iat` +-120s, Redis `SET NX EX 180` anti-replay), checks instant Redis
    device revocation (`agy:revoked:device:<did>`), live user status/cohort expiry/
-   velocity limits (`agy:user_id:<sub>`), and optional strict Antigravity client
+   velocity limits (`agy:user_id:<sub>`), the GitHub Copilot switch
+   (`agy:ops:settings.copilot_enabled`), and optional "approved tools only"
    enforcement (`agy:ops:settings.enforce_antigravity_client_only`).
 3. Standard LiteLLM virtual keys (`sk-...`, e.g., Phase 1 testing when enabled,
    Phase 2 loopback keys, or Control Plane model probes) raise `ValueError`,
@@ -147,6 +148,16 @@ ANTIGRAVITY_CLIENT_INDICATORS: Tuple[str, ...] = (
     "gl-go",
 )
 
+CLIENT_SURFACE_HEADER = "x-agy-client-surface"
+COPILOT_CLIENT_SURFACES: Tuple[str, ...] = ("copilot-vscode", "copilot-cli")
+COPILOT_USER_AGENT_INDICATORS: Tuple[str, ...] = ("copilot-agent-runtime", "githubcopilot")
+COPILOT_ALLOWED_PATHS: Tuple[str, ...] = (
+    "/v1/chat/completions",
+    "/chat/completions",
+    "/v1/models",
+    "/models",
+)
+
 EDGE_SECRET_HEADER = "x-agy-lb-edge-secret"
 TEAM_OVERRIDE_HEADER = "x-agy-team-id"
 CERT_PRESENT_HEADER = "x-client-cert-present"
@@ -172,6 +183,7 @@ _identity_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
 _jwks_cache: Optional[Tuple[float, Dict[str, Any]]] = None
 _enforce_client_cache: Optional[Tuple[float, bool]] = None
 _broker_enabled_cache: Optional[Tuple[float, bool]] = None
+_copilot_enabled_cache: Optional[Tuple[float, bool]] = None
 _redis_client: Any = None
 _redis_lock = asyncio.Lock()
 _temp_ca_path: Optional[str] = None
@@ -180,10 +192,12 @@ _temp_ca_path: Optional[str] = None
 def _reset_caches_for_tests(redis_override: Any = None) -> None:
     """Reset module caches (and optionally inject a mock async Redis client) for unit tests."""
     global _redis_client, _jwks_cache, _enforce_client_cache, _broker_enabled_cache
+    global _copilot_enabled_cache
     _identity_cache.clear()
     _jwks_cache = None
     _enforce_client_cache = None
     _broker_enabled_cache = None
+    _copilot_enabled_cache = None
     _redis_client = redis_override
 
 
@@ -975,6 +989,66 @@ async def _is_zero_exposure_broker_enabled(r: Any) -> bool:
     return enabled
 
 
+async def _is_copilot_enabled(r: Any) -> bool:
+    """Read `agy:ops:settings.copilot_enabled` from Redis (15s TTL cache, fail-closed).
+
+    A console from before this switch leaves it out. Then Copilot is on, but not while that console
+    lets only Antigravity in.
+    """
+    global _copilot_enabled_cache
+    now_mono = time.monotonic()
+    if (
+        _copilot_enabled_cache is not None
+        and (now_mono - _copilot_enabled_cache[0]) < _OPS_SETTINGS_CACHE_TTL_SEC
+    ):
+        return _copilot_enabled_cache[1]
+
+    enabled = True
+    if hasattr(r, "hget"):
+        try:
+            raw_val = await r.hget("agy:ops:settings", "copilot_enabled")
+            if isinstance(raw_val, bytes):
+                raw_val = raw_val.decode("utf-8", errors="replace")
+            cleaned = str(raw_val or "").strip().lower()
+            if cleaned:
+                enabled = cleaned not in ("false", "0", "no", "off")
+            else:
+                enabled = not await _is_strict_antigravity_client_enforced(r)
+        except Exception as exc:
+            logger.exception(
+                "Failed to read agy:ops:settings.copilot_enabled (fail-closed): %s",
+                exc,
+            )
+            raise ProxyException(
+                message="Enterprise policy store is temporarily unavailable (fail-closed).",
+                type="service_unavailable",
+                param=None,
+                code=503,
+            ) from exc
+
+    _copilot_enabled_cache = (now_mono, enabled)
+    return enabled
+
+
+def _is_copilot_request(headers: Mapping[str, str]) -> bool:
+    """True when the request says it comes from GitHub Copilot, by header or by user agent."""
+    surface = str(headers.get(CLIENT_SURFACE_HEADER) or "").strip().lower()
+    if surface in COPILOT_CLIENT_SURFACES:
+        return True
+    user_agent = str(headers.get("user-agent") or "").lower()
+    return any(ind in user_agent for ind in COPILOT_USER_AGENT_INDICATORS)
+
+
+async def _refuse_copilot_when_switched_off(r: Any) -> None:
+    if not await _is_copilot_enabled(r):
+        raise ProxyException(
+            message="COPILOT_DISABLED: Your admin has turned off GitHub Copilot for company models.",
+            type="auth_error",
+            param=CLIENT_SURFACE_HEADER,
+            code=403,
+        )
+
+
 def _normalize_scheme_and_netloc(scheme: str, netloc: str) -> Tuple[str, str]:
     s = (scheme or "").strip().lower()
     nl = (netloc or "").strip().lower()
@@ -1132,13 +1206,26 @@ async def _enforce_antigravity_client_policy(
     headers: Dict[str, str],
     effective_path: Optional[str],
 ) -> None:
-    """Enforce `agy:ops:settings.enforce_antigravity_client_only` consistently across DPoP & mTLS."""
+    """
+    Enforce the GitHub Copilot switch and "approved tools only" consistently across DPoP & mTLS.
+
+    - `agy:ops:settings.copilot_enabled` off: Copilot is refused in every mode.
+    - `agy:ops:settings.enforce_antigravity_client_only` on: only Antigravity may call the gateway,
+      plus Copilot on `COPILOT_ALLOWED_PATHS` while its switch is on.
+
+    A caller chooses the tool name it sends, so this is a policy setting and not a security wall.
+    """
+    is_copilot = _is_copilot_request(headers)
+    if is_copilot:
+        await _refuse_copilot_when_switched_off(r)
     if not await _is_strict_antigravity_client_enforced(r):
         return
     # Strongly authenticated OTLP telemetry ingestion (`/agy-otel/*`) is exempt from User-Agent
     # rejection because standard OpenTelemetry HTTP exporters emit SDK-default User-Agents while
     # full DPoP/mTLS/CI auth, revocation, cohort, and rate-limit checks remain enforced.
     if effective_path is not None and effective_path.startswith("/agy-otel/"):
+        return
+    if is_copilot and effective_path in COPILOT_ALLOWED_PATHS:
         return
     path_allowed = (
         True
@@ -1148,10 +1235,12 @@ async def _enforce_antigravity_client_policy(
     client_signal = (
         f"{headers.get('user-agent', '')} {headers.get('x-goog-api-client', '')}"
     ).lower()
-    client_allowed = any(ind in client_signal for ind in ANTIGRAVITY_CLIENT_INDICATORS)
+    client_allowed = not is_copilot and any(
+        ind in client_signal for ind in ANTIGRAVITY_CLIENT_INDICATORS
+    )
     if not path_allowed or not client_allowed:
         raise ProxyException(
-            message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Direct API access is restricted to Antigravity clients.",
+            message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Only approved tools can use this gateway.",
             type="auth_error",
             param="user-agent",
             code=403,
@@ -1657,6 +1746,9 @@ async def _authenticate_workload_broker_token(
             param=None,
             code=503,
         ) from exc
+
+    if _is_copilot_request(headers):
+        await _refuse_copilot_when_switched_off(r)
 
     tok_allowed_models = _parse_string_list_any(tok_payload.get("allowed_models"))
     effective_sa_allowed_models: Optional[List[str]] = None
@@ -2366,6 +2458,18 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
     # If caller presented a real LiteLLM virtual key / master key (not our mTLS sentinel),
     # let LiteLLM built-in virtual key auth validate it cleanly in `mode: auto`.
     if token and not is_mtls_sentinel:
+        if _is_copilot_request(headers):
+            try:
+                r = await _get_redis()
+            except Exception as exc:
+                logger.exception("Redis connection unavailable during Copilot switch check: %s", exc)
+                raise ProxyException(
+                    message="Enterprise policy store is temporarily unavailable (fail-closed).",
+                    type="service_unavailable",
+                    param=None,
+                    code=503,
+                ) from exc
+            await _refuse_copilot_when_switched_off(r)
         raise ValueError("delegate_to_litellm_virtual_key")
 
     # If neither sentinel nor mTLS proxy headers are present, defer to LiteLLM standard 401 handling

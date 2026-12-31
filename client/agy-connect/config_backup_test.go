@@ -255,6 +255,63 @@ func TestConfigRevertPreservesUserEditsMadeAfterLogin(t *testing.T) {
 	}
 }
 
+func TestConfigRevertKeepsPluginInstalledBeforeLastApply(t *testing.T) {
+	original := "{ \"theme\":\"light\",\n \"plugins\": {} }"
+	connect := func(mgr *ConfigManager, port int) {
+		t.Helper()
+		if err := mgr.ApplyConfig(ApplyConfigOptions{Port: port, LocalSecret: "sec"}); err != nil {
+			t.Fatalf("ApplyConfig: %v", err)
+		}
+	}
+	for name, installPlugin := range map[string]bool{"nothing changed": false, "plugin installed": true} {
+		t.Run(name, func(t *testing.T) {
+			mgr := &ConfigManager{HomeDir: t.TempDir(), GOOS: "linux"}
+			if err := writeFileAtomic(mgr.GeminiConfigPath(), []byte(original), 0o600, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			connect(mgr, 8787)
+			if installPlugin {
+				current, err := os.ReadFile(mgr.GeminiConfigPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var cfg map[string]any
+				if err := json.Unmarshal(current, &cfg); err != nil {
+					t.Fatal(err)
+				}
+				cfg["plugins"] = map[string]any{"reviewer": true}
+				edited, _ := json.Marshal(cfg)
+				if err := os.WriteFile(mgr.GeminiConfigPath(), edited, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			connect(mgr, 8788)
+			if _, err := mgr.Revert(); err != nil {
+				t.Fatalf("Revert: %v", err)
+			}
+
+			got, err := os.ReadFile(mgr.GeminiConfigPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !installPlugin {
+				if string(got) != original {
+					t.Fatalf("config.json = %s, want the original", got)
+				}
+				return
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(got, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{"theme": "light", "plugins": map[string]any{"reviewer": true}}
+			if !reflect.DeepEqual(cfg, want) {
+				t.Fatalf("config.json = %s, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestConfigRevertWithoutBackupStripsOnlyGatewayAndModels(t *testing.T) {
 	home := t.TempDir()
 	mgr := &ConfigManager{

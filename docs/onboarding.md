@@ -206,6 +206,7 @@ Review **Settings → Installers** (`/settings/distribution`) before sharing **M
 | `officialDownloadDomain` | `null` | Optional `https://` download origin (fronting `/agy-broker/setup` or `/api/v1/setup`) OR static release mirror URL with path (for example `https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway/releases/download/v1.1.0`) serving macOS `.pkg` and Windows `.msi` artifacts. |
 | `hostedCloudIdeUrl` | `null` | Required `https://` URL when `distBrowserWorkspaceEnabled` is `true`. |
 | `allowManagedVaultApiKeys` | `true` | Allows storing external model keys in LiteLLM's encrypted vault (**Guardrails & Models**). Set `false` to enforce GCP Secret Manager (`agy-ext-*`) only. |
+| `copilotEnabled` | `true` | Lets developers use your models in GitHub Copilot Chat in VS Code (**Settings → Workstations → GitHub Copilot**). See [GitHub Copilot in VS Code](github-copilot.md). |
 
 Use **Artifact Availability** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm packaged files. Every Control Plane image bundles `agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` packages in `/app/client-downloads`. Signed or unsigned macOS `.pkg` and Windows `.msi` installers are built and smoke-tested on native runners by `.github/workflows/release-client.yml`; point **Settings → Installers → Download address** (`officialDownloadDomain`) or `CLIENT_RELEASE_BASE_URL` at your GitHub Release or static CDN URL so `/manifest` advertises them and `/package/:format` redirects cleanly.
 
@@ -349,7 +350,7 @@ Once `~/.gemini/config/config.json` or MDM `admin_settings.json` points to the g
 
 | Deployment Pattern | Billing Model | Sign-In Inside Antigravity | Per-Dev GCP IAM? | Real-Time USD Caps, 90% Downgrade & Model Armor | Supported Surfaces |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **Governed PAYG via Gateway (Recommended)** | Vertex AI PAYG (`agy-gateway-sa`) | **None** (skips Google Cloud / WIF / Billing screens) | **No** | **Yes** | App, CLI, VS Code, Visual Studio, JetBrains, Zed |
+| **Governed PAYG via Gateway (Recommended)** | Vertex AI PAYG (`agy-gateway-sa`) | **None** (skips Google Cloud / WIF / Billing screens) | **No** | **Yes** | App, CLI, VS Code, Visual Studio, JetBrains, Zed, [GitHub Copilot Chat in VS Code](github-copilot.md) |
 | **Direct GCP PAYG (Standard)** | Vertex AI PAYG (user Google identity) | **Continue with Google Cloud** → **Pay As You Go** | Yes (`roles/aiplatform.user`) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
 | **Direct GCP PAYG (BYOID / WIF)** | Vertex AI PAYG (federated WIF principal) | **Use Advanced SSO Config** → **WIF Config** → **Pay As You Go** | Yes (`roles/aiplatform.user` on WIF) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
 
@@ -362,7 +363,7 @@ flowchart LR
     GW -->|"Single SA: agy-gateway-sa\n(Vertex AI PAYG)"| VTX["Vertex AI Model Garden\n(Cloud Billing)"]
 ```
 
-**Prerequisites:** Antigravity CLI `agy >= 1.2.15` (`>= 1.5.31` for native OTLP tool telemetry), Desktop App `>= 2.15`, and VS Code, Visual Studio, JetBrains, or Zed (ACP `>= 1.3.0`). Antigravity Web does not support Enterprise Gateway mode; for hybrid teams needing Web or direct WIF, export a `direct_paygo` MDM profile (`GET /api/v1/ops/mdm-bundle/:os?mode=direct_paygo`) from **Distribution & MDM** to lock `licenseType: "paygo"` and your `wifProvider`.
+**Prerequisites:** Antigravity CLI `agy >= 1.2.15` (`>= 1.5.31` for native OTLP tool telemetry), Desktop App `>= 2.15`, and VS Code, Visual Studio, JetBrains, or Zed (ACP `>= 1.3.0`). GitHub Copilot Chat needs VS Code `>= 1.147`. Antigravity Web does not support Enterprise Gateway mode; for hybrid teams needing Web or direct WIF, export a `direct_paygo` MDM profile (`GET /api/v1/ops/mdm-bundle/:os?mode=direct_paygo`) from **Distribution & MDM** to lock `licenseType: "paygo"` and your `wifProvider`.
 
 ### 2. Self-Serve vs. Enterprise MDM and Cross-OS File Paths
 
@@ -402,6 +403,8 @@ Best for Antigravity IDE or VS Code users who want zero terminal commands and no
 3. Confirm the broker hostname in the modal prompt (validated against `https://` and `agyConnect.trustedBrokerHosts`).
 
 The extension backs up `config.json`, creates a P-256 keypair inside VS Code `SecretStorage`, starts a loopback proxy on `127.0.0.1:8787` (`agyConnect.localPort`), keeps 15-minute `agy_bt_<jwt>` tokens in RAM, and signs inference and `/agy-otel/*` traffic with DPoP proofs.
+
+**GitHub Copilot in VS Code:** The same sign-in also adds the team's models to Copilot Chat. With Copilot Business or Copilot Enterprise, a GitHub admin must turn on a policy first. See [GitHub Copilot in VS Code](github-copilot.md).
 
 **Still seeing native models?** The developer signed in, but Antigravity still lists its built-in models instead of the team's models.
 
@@ -597,6 +600,7 @@ bash scripts/dist-tests/test_live_distribution.sh --gateway-url "https://agy-gat
 ## Related Guides
 
 - [Getting Started](getting-started.md): Day-0 deployment and smoke verification.
+- [GitHub Copilot in VS Code](github-copilot.md): Setup on GitHub, in the console, and on laptops, what stays with GitHub, and fixes.
 - [Citizen and Public-Sector Programs](citizen-programs.md): ThaID OIDC, Partner Portal handoff, distribution guardrails, and cohort lifecycles.
 - [Day-2 Operations](operations.md): Instant device revocation, key rotation, model ops, and troubleshooting.
 - [Infrastructure and Security](infrastructure.md): Architecture, threat model, IAP relay, signed release pipeline, and Terraform modules.

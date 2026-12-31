@@ -76,6 +76,13 @@ const {
   parseRetryAfterSeconds,
 } = require('./usageTracker');
 const {
+  createCopilotProvider,
+  hasCopilot,
+  registerCopilotProvider,
+  restoreSmallTasksModel,
+  useChosenModelForSmallTasks,
+} = require('./copilotProvider');
+const {
   createUsageViewProvider,
   formatResetCountdown,
   formatSharedPoolNoticeText,
@@ -84,7 +91,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.3.0';
+let PACKAGE_VERSION = '1.4.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -130,6 +137,10 @@ const ROUTING_LOCK_WAIT_MS = 400;
 const ROUTING_LOCK_STALE_MS = 2000;
 const POST_ENROLL_VERIFY_WAIT_MS = 2000;
 const STARTUP_VERIFY_DELAY_MS = 50;
+const COPILOT_LIST_MAX_AGE_MS = 5 * 60 * 1000;
+const COPILOT_LIST_CHECK_MS = 60 * 1000;
+const COPILOT_WELCOME_DELAY_MS = 5000;
+const COPILOT_HINT_STATE_KEY = 'agyConnect.copilotHint.v1';
 const CLI_TEST_COMMAND = 'source ~/.config/antigravity/gateway.env && agy -p "Hello"';
 
 const BROKER_DOMAIN_404_CODES = new Set([
@@ -241,6 +252,10 @@ let ownRoutingChanges = 0;
 // The user signed out and Antigravity has not restarted since.
 let signOutPending = false;
 let profileStoreQueue = Promise.resolve();
+let copilot = null;
+let copilotRefreshTimer = null;
+let copilotWelcomeTimer = null;
+let copilotWindowListener = null;
 
 function logMessage(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}`;
@@ -1909,6 +1924,7 @@ async function leaveGateway(context, { homeDir, alwaysRevert = false }) {
   activePort = getExtensionConfig({ context }).localPort;
   await writeGlobalState(context, SAVED_SESSION_STATE_KEY, null);
   refreshUsageUi();
+  await leaveCopilot(context);
 }
 
 function routingWatchKey(state) {
@@ -2436,6 +2452,7 @@ async function handleLiveUninstallDetected(context) {
   lastAuthError = null;
   latestUsageSnapshot = null;
   routingState = createDefaultRoutingState();
+  await leaveCopilot(ctx);
 
   try {
     await antigravityBridge.syncRouting(vscode, {
@@ -2600,6 +2617,7 @@ async function handleTerminalRevocation(context, err, options = {}) {
   };
 
   refreshUsageUi();
+  await leaveCopilot(ctx);
 
   try {
     await reconcileAntigravity(ctx, {
@@ -3612,6 +3630,111 @@ function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = n
     statusBarItem.backgroundColor = undefined;
   }
   statusBarItem.show();
+  if (copilot) copilot.connectionChanged();
+}
+
+function getCopilotConnection() {
+  return isExtensionConnected() && activePort && activeLocalSecret
+    ? { port: activePort, localSecret: activeLocalSecret, account: activeCreds.deviceId || '' }
+    : null;
+}
+
+async function welcomeCopilot(context) {
+  await useChosenModelForSmallTasks(vscode, context.globalState);
+  if (readGlobalState(context, COPILOT_HINT_STATE_KEY)) return;
+  await writeGlobalState(context, COPILOT_HINT_STATE_KEY, true);
+  const choice = await vscode.window.showInformationMessage(
+    'Your company models are now in GitHub Copilot Chat.',
+    'Open Copilot Chat',
+  );
+  if (choice) await vscode.commands.executeCommand('agyConnect.openCopilotChat');
+}
+
+/**
+ * Signing in restarts the extensions of this window. A restart in the middle of a settings change
+ * leaves the user with an open, unsaved settings.json, so this waits until it is over.
+ */
+function scheduleCopilotWelcome(context) {
+  clearTimeout(copilotWelcomeTimer);
+  copilotWelcomeTimer = setTimeout(() => {
+    if (!copilot || copilot.getStatus().state !== 'ready') return;
+    if (ownRoutingChanges > 0 || windowRestartTimer || keepConfigOnDeactivate) {
+      scheduleCopilotWelcome(context);
+      return;
+    }
+    welcomeCopilot(context).catch((err) => logMessage('WARN', `Copilot setup: ${err.message}`));
+  }, COPILOT_WELCOME_DELAY_MS);
+  if (typeof copilotWelcomeTimer.unref === 'function') copilotWelcomeTimer.unref();
+}
+
+function startCopilot(context) {
+  stopCopilot();
+  if (!hasCopilot(vscode)) return;
+  copilot = createCopilotProvider({
+    vscodeApi: vscode,
+    getConnection: getCopilotConnection,
+    isSignedIn: () => Boolean(readSavedSession(context)),
+    getAttribution: () => getOrCreateWorkspaceAttributionResolver().getHeaders(),
+    log: logMessage,
+    onStatusChange: () => {
+      if (usageViewProvider) usageViewProvider.refresh();
+      if (copilot && copilot.getStatus().state === 'ready') scheduleCopilotWelcome(context);
+    },
+  });
+  const registration = registerCopilotProvider(vscode, copilot);
+  if (!registration) return;
+  context.subscriptions.push(registration);
+  // An admin can change the models or switch Copilot off at any time. Only the window in use asks.
+  const checkList = () => {
+    if (!copilot || !vscode.window.state.focused) return;
+    copilot.refresh({ maxAgeMs: COPILOT_LIST_MAX_AGE_MS }).catch(() => {});
+  };
+  copilotRefreshTimer = setInterval(checkList, COPILOT_LIST_CHECK_MS);
+  if (typeof copilotRefreshTimer.unref === 'function') copilotRefreshTimer.unref();
+  if (typeof vscode.window.onDidChangeWindowState === 'function') {
+    copilotWindowListener = vscode.window.onDidChangeWindowState(checkList);
+  }
+  // The last sign-out may not have been able to change the settings, for example with unsaved edits.
+  if (!readSavedSession(context)) leaveCopilot(context);
+}
+
+function stopCopilot() {
+  clearInterval(copilotRefreshTimer);
+  clearTimeout(copilotWelcomeTimer);
+  copilotRefreshTimer = null;
+  copilotWelcomeTimer = null;
+  if (copilotWindowListener) copilotWindowListener.dispose();
+  copilotWindowListener = null;
+  if (copilot) copilot.dispose();
+  copilot = null;
+}
+
+/** Takes the models out of Copilot and gives the user's own chat setting back. */
+async function leaveCopilot(context) {
+  if (copilot) copilot.leave();
+  if (!context || !context.globalState) return;
+  await restoreSmallTasksModel(vscode, context.globalState).catch((err) =>
+    logMessage('WARN', `Could not restore the Copilot setting: ${err.message}`),
+  );
+}
+
+async function handleOpenCopilotChat(context) {
+  if (!copilot) {
+    await vscode.window.showInformationMessage('GitHub Copilot is only part of VS Code.');
+    return;
+  }
+  const { state, minVersion } = copilot.getStatus();
+  if (state === 'old_vscode') {
+    await vscode.window.showInformationMessage(
+      `Update VS Code to ${minVersion} or newer to use your company models in GitHub Copilot.`,
+    );
+    return;
+  }
+  if (state === 'signed_out') {
+    await handleSignInFromExtension(context);
+    return;
+  }
+  await vscode.commands.executeCommand('workbench.action.chat.open');
 }
 
 function syncUsagePanelVisibility(visible) {
@@ -3654,6 +3777,10 @@ function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
   if (!alert || (alert.statusCode !== 429 && alert.statusCode !== 403)) {
     return null;
   }
+  const isCopilot = /^copilot/i.test(alert.clientSurface || '');
+  // Copilot's chat already shows why a call was denied
+  if (isCopilot && alert.statusCode === 403) return null;
+  const tool = isCopilot ? 'Copilot' : 'Antigravity';
   const dedupKey = `${alert.statusCode}:${alert.errorCode || ''}:${alert.triggeredScope || ''}:${alert.requestedModel || ''}`;
   const lastFired = lastUpstreamAlertByKey.get(dedupKey) || 0;
   if (nowMs - lastFired < UPSTREAM_ALERT_COOLDOWN_MS) {
@@ -3682,10 +3809,10 @@ function handleUpstreamAlert(context, alert, nowMs = Date.now()) {
       budgetAction: alert.budgetAction,
     })
   ) {
-    message = `Antigravity request hit a transient rate limit: ${blockInfo.label}${modelLabel}.`;
+    message = `${tool} request hit a transient rate limit: ${blockInfo.label}${modelLabel}.`;
     buttons = ['Open Usage Monitor'];
   } else if (alert.statusCode === 429) {
-    message = `Antigravity request reached its budget limit: ${blockInfo.label}${scopeLabel}${modelLabel}.`;
+    message = `${tool} request reached its budget limit: ${blockInfo.label}${scopeLabel}${modelLabel}.`;
     buttons = ['Request Top-Up', 'View Models'];
   } else {
     message = `Antigravity access denied (HTTP 403): ${blockInfo.label}${modelLabel}. Check your allowed models or request additional budget.`;
@@ -5829,6 +5956,7 @@ async function handleOpenUsageMonitor(context, options = {}) {
 }
 
 async function handleRefreshUsage(context, { force = true, animate = false, details } = {}) {
+  if (force && copilot) copilot.refresh().catch(() => {});
   const creds = activeCreds || (await loadStoredCredentials(context));
   if (!creds) {
     latestUsageSnapshot = null;
@@ -6815,6 +6943,7 @@ async function disconnectAndRestore(context, cfg, homeDir) {
     SAVED_SESSION_STATE_KEY,
     profileStore.profiles[activeProfileName] ? { profile: activeProfileName } : null,
   );
+  await leaveCopilot(context);
 
   // 4. Cleanly restore or surgically revert ~/.gemini/config/config.json & gateway.env
   let revertSummary = 'Original configuration restored.';
@@ -7010,6 +7139,7 @@ async function activate(context, options = {}) {
   lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator = new ThresholdAlertEvaluator();
   activePort = getExtensionConfig().localPort;
+  startCopilot(context);
   updateStatusBar('disconnected');
 
   // Register Activity Bar Usage Monitor WebviewViewProvider
@@ -7045,6 +7175,7 @@ async function activate(context, options = {}) {
             }
           : null,
         updateState: getAutoUpdateState(context),
+        copilot: copilot ? copilot.getStatus() : null,
       };
     },
     onAction: async (msg) => {
@@ -7073,6 +7204,8 @@ async function activate(context, options = {}) {
         await handleVerifyRoute(context);
       } else if (msg.type === 'restartAntigravity') {
         await handleRestartAntigravity(context);
+      } else if (msg.type === 'openCopilotChat') {
+        await handleOpenCopilotChat(context);
       } else if (msg.type === 'installAntigravity') {
         await handleInstallAntigravity();
       } else if (msg.type === 'checkForUpdates') {
@@ -7289,6 +7422,9 @@ async function activate(context, options = {}) {
     vscode.commands.registerCommand('agyConnect.restartAntigravity', (opts) =>
       handleRestartAntigravity(context, opts),
     ),
+    vscode.commands.registerCommand('agyConnect.openCopilotChat', () =>
+      handleOpenCopilotChat(context),
+    ),
     vscode.commands.registerCommand('agyConnect.installAntigravity', () =>
       handleInstallAntigravity(),
     ),
@@ -7374,6 +7510,9 @@ async function activate(context, options = {}) {
           homeDir: startupHomeDir,
           delayMs: options.backgroundVerifyDelayMs,
         });
+      } else {
+        if (readSavedSession(context)) await writeGlobalState(context, SAVED_SESSION_STATE_KEY, null);
+        await leaveCopilot(context);
       }
     }
   } catch (err) {
@@ -7439,6 +7578,7 @@ async function deactivate() {
     activeAutoUpdater.dispose();
     activeAutoUpdater = null;
   }
+  stopCopilot();
   reloadPromptShownVersion = null;
   updateCheckDoneThisSession = false;
 

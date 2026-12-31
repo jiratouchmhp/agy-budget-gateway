@@ -179,6 +179,8 @@ export function SwitchRow({
   label,
   name,
   info,
+  hint,
+  mark,
   checked,
   onChange,
   canEdit = true,
@@ -189,18 +191,40 @@ export function SwitchRow({
   /** The full name for screen readers, when the label alone is not clear. */
   name?: string;
   info?: string;
+  /** One short line below the label. */
+  hint?: string;
+  /** A small picture in front of the label. */
+  mark?: ReactNode;
   checked: boolean;
   onChange: (next: boolean) => void;
   canEdit?: boolean;
 }) {
+  const hintId = hint ? `${id}-hint` : undefined;
   return (
     <div className="flex min-h-8 items-center justify-between gap-3">
-      <span className="flex min-w-0 items-center gap-1 text-small text-ink">
-        {label}
-        {info ? <InfoButton label={`About ${name ?? label}`} text={info} /> : null}
-      </span>
+      <div className="flex min-w-0 items-center gap-2.5">
+        {mark}
+        <div className="min-w-0">
+          <span className="flex min-w-0 items-center gap-1 text-small text-ink">
+            {label}
+            {info ? <InfoButton label={`About ${name ?? label}`} text={info} /> : null}
+          </span>
+          {hint ? (
+            <p id={hintId} className="text-caption text-muted">
+              {hint}
+            </p>
+          ) : null}
+        </div>
+      </div>
       {canEdit ? (
-        <ToggleSwitch id={id} testId={id} label={name ?? label} checked={checked} onChange={onChange} />
+        <ToggleSwitch
+          id={id}
+          testId={id}
+          label={name ?? label}
+          describedBy={hintId}
+          checked={checked}
+          onChange={onChange}
+        />
       ) : (
         <OnOff on={checked} />
       )}

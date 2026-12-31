@@ -306,6 +306,22 @@ export const EN_COPY = {
     step3StatusWaitingDevice: 'Waiting for your device to connect…',
     step3CheckConnectionBtn: 'Check connection',
     step3CheckingConnectionBtn: 'Checking…',
+    copilotTitle: 'GitHub Copilot',
+    copilotFinding: 'The same sign-in also covers Copilot Chat in VS Code.',
+    copilotStepSignIn: 'Sign in with the extension',
+    copilotStepOpenChat: 'Open Copilot Chat',
+    copilotStepPickModel: 'Pick a model under **{company}**',
+    copilotStepPickAnyModel: 'Pick one of your company’s models',
+    copilotMissingTitle: 'Models missing?',
+    copilotMissingExtension: 'You need version 1.4.0 or newer of the extension.',
+    copilotExtensionTooOld:
+      'None of your devices has version 1.4.0 or newer of the extension yet. Update it first.',
+    copilotMissingVersion: 'You need VS Code 1.147 or newer.',
+    copilotMissingPolicy:
+      'If your company has Copilot Business or Enterprise, a GitHub admin must turn on "Bring Your Own Language Model Key in VS Code".',
+    copilotMissingRemote:
+      'Copilot does not show these models in SSH, WSL or dev container windows yet.',
+    copilotOff: 'Your admin has turned off GitHub Copilot.',
     desktopStep3Desc: 'Verify the local helper health and send a quick test prompt from any terminal.',
     desktopStep3DoctorTitle: 'Check local helper health',
     desktopStep3PromptTitle: 'Send a test prompt',

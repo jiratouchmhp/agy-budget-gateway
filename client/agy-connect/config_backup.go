@@ -392,10 +392,10 @@ func (m *ConfigManager) Revert() (*RevertResult, error) {
 		return nil, fmt.Errorf("read current config.json: %w", currErr)
 	}
 
-	userEditedOtherSettings := false
-	if currExists && meta != nil && meta.WrittenConfigSHA256 != "" && sha256Hex(currBytes) != meta.WrittenConfigSHA256 {
-		userEditedOtherSettings = hasOtherSettingsChanged(currBytes, origBytes, hasOrigBackup && meta.ExistedBefore)
-	}
+	// Compares the settings and not a hash of the file. The user may have installed a plugin before we
+	// wrote the file for the last time, and then our own last version already contains it.
+	userEditedOtherSettings := currExists && meta != nil &&
+		hasOtherSettingsChanged(currBytes, origBytes, hasOrigBackup && meta.ExistedBefore)
 
 	switch {
 	case userEditedOtherSettings:
@@ -1348,7 +1348,8 @@ func hasOtherSettingsChanged(currBytes, origBytes []byte, hadOriginal bool) bool
 	}
 	origRest, origOK := nonGatewaySettingsCanonical(origBytes)
 	if !origOK {
-		return true
+		// We start from an empty object when the original is not JSON.
+		origRest = "{}"
 	}
 	return currRest != origRest
 }

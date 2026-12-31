@@ -931,6 +931,14 @@ export interface HierarchyTreeResponse {
 // (c) Model Catalog & Pricing CRUD (Operations Team)
 // ---------------------------------------------------------------------------
 
+/** `null` = not known. The gateway can use a shorter answer, see `effectiveModelLimits`. */
+export interface ModelDetectedLimits {
+  contextWindowTokens: number | null;
+  maxOutputTokens: number | null;
+  supportsImages: boolean | null;
+  supportsTools: boolean | null;
+}
+
 export interface ModelCatalogEntry {
   modelId: string;
   displayName: string;
@@ -950,6 +958,14 @@ export interface ModelCatalogEntry {
   fallbackModelIds?: string[] | null;
   /** Optional explicit reasoning effort levels (`null`/omitted = adaptive pattern; `[]` = disabled). */
   effortLevels?: EffortLevel[] | null;
+  /** Context window in tokens, set by an admin (`null`/omitted = automatic). */
+  contextWindowTokens?: number | null;
+  /** Longest answer in tokens, set by an admin (`null`/omitted = automatic). */
+  maxOutputTokens?: number | null;
+  /** Whether the model reads images, set by an admin (`null`/omitted = automatic). */
+  supportsImages?: boolean | null;
+  /** What is known about the model without the overrides. Filled in by the API, never stored. */
+  detectedLimits?: ModelDetectedLimits | null;
   /** True when the live LiteLLM Gateway actively serves this model via `/v1/models` (undefined when offline). */
   servedByGateway?: boolean;
   deploymentBackend?: ModelDeploymentBackend;
@@ -1003,6 +1019,12 @@ export interface CreateModelCatalogInput {
   fallbackModelIds?: string[] | null;
   /** Optional explicit reasoning effort levels (`null`/omitted = adaptive pattern; `[]` = disabled). */
   effortLevels?: EffortLevel[] | null;
+  /** Context window in tokens, set by an admin (`null`/omitted = automatic). */
+  contextWindowTokens?: number | null;
+  /** Longest answer in tokens, set by an admin (`null`/omitted = automatic). */
+  maxOutputTokens?: number | null;
+  /** Whether the model reads images, set by an admin (`null`/omitted = automatic). */
+  supportsImages?: boolean | null;
   deploymentBackend?: ModelDeploymentBackend;
   wireProtocol?: ModelWireProtocol;
   upstreamModelId?: string | null;
@@ -1066,6 +1088,12 @@ export interface UpdateModelCatalogInput {
   fallbackModelIds?: string[] | null;
   /** Optional explicit reasoning effort levels (`null`/omitted = adaptive pattern; `[]` = disabled). */
   effortLevels?: EffortLevel[] | null;
+  /** Context window in tokens, set by an admin (`null` = automatic, omitted = no change). */
+  contextWindowTokens?: number | null;
+  /** Longest answer in tokens, set by an admin (`null` = automatic, omitted = no change). */
+  maxOutputTokens?: number | null;
+  /** Whether the model reads images, set by an admin (`null` = automatic, omitted = no change). */
+  supportsImages?: boolean | null;
   deploymentBackend?: ModelDeploymentBackend;
   wireProtocol?: ModelWireProtocol;
   upstreamModelId?: string | null;
@@ -1646,6 +1674,8 @@ export interface OpsSettings {
   pendingBillingCycleEffectiveAt?: string | null;
   /** Workstation runtime governance rules rendered into Antigravity `admin_settings.json` (requires CLI 1.5.30+). */
   laptopSafetyPolicy?: LaptopSafetyPolicy;
+  /** Lets GitHub Copilot use the company's models (default true). When false, the Gateway refuses requests from Copilot. */
+  copilotEnabled?: boolean;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -1710,6 +1740,7 @@ export interface UpdateOpsSettingsInput {
   pendingBillingCycleEffectiveAt?: string | null;
   /** Full workstation safety policy to store, or `null` to reset to defaults. */
   laptopSafetyPolicy?: LaptopSafetyPolicy | null;
+  copilotEnabled?: boolean;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
   expectedUpdatedAt?: string;
   updatedBy?: string;
@@ -3367,6 +3398,8 @@ export interface OpsCapabilities {
   distMdmKitsEnabled?: boolean;
   distBrowserWorkspaceEnabled?: boolean;
   allowPipeToShellInstallers?: boolean;
+  /** False when an admin turned GitHub Copilot off. Omitted means on. */
+  copilotEnabled?: boolean;
   primaryDistributionChannel?: PrimaryDistributionChannel;
   extensionPublisherId?: string;
   extensionMarketplaceUrl?: string | null;
@@ -5166,6 +5199,8 @@ export interface SetupManifestResponse {
   vsixSha256?: string | null;
   /** True when the hosted .vsix supports cryptographically verified in-IDE auto-updates. */
   autoUpdateSupported?: boolean;
+  /** The heading of our models in GitHub Copilot, as it is in the hosted .vsix. */
+  copilotModelHeading?: string | null;
   artifacts: SetupManifestArtifact[];
 }
 

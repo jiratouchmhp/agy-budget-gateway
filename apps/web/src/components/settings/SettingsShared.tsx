@@ -8,6 +8,7 @@ export function ToggleSwitch({
   checked,
   onChange,
   label,
+  describedBy,
   disabled = false,
   testId,
 }: {
@@ -15,6 +16,8 @@ export function ToggleSwitch({
   checked: boolean;
   onChange: (next: boolean) => void;
   label: string;
+  /** The `id` of a hint next to the switch. */
+  describedBy?: string;
   disabled?: boolean;
   testId?: string;
 }) {
@@ -26,6 +29,7 @@ export function ToggleSwitch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      aria-describedby={describedBy}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className="group inline-flex min-h-10 min-w-10 shrink-0 items-center justify-center rounded-full disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0 sm:min-w-0"

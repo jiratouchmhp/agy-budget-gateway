@@ -1375,7 +1375,7 @@ class FilteredModelsListMiddlewareTests(unittest.IsolatedAsyncioTestCase):
         app = otel_ingest._AdminUiLockdownASGI(_downstream, redis_client=fake_redis)
 
         with mock.patch.dict(os.environ, {"LITELLM_MASTER_KEY": "mk-drift-check"}, clear=False):
-            # 1. Master key on GET /v1/models passes through untouched to LiteLLM!
+            # 1. Master key on GET /v1/models gets LiteLLM's own, complete list
             st_mk, _, body_mk = await _run_asgi(
                 app,
                 method="GET",

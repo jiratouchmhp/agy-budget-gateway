@@ -282,7 +282,7 @@ jobs:
           python-version: "3.12"
 
       - name: Run IDE extension unit tests
-        run: node --test client/agy-connect-vscode/test/extension.test.mjs
+        run: node --test client/agy-connect-vscode/test/extension.test.mjs client/agy-connect-vscode/test/copilot.test.mjs
 
       - name: Build and verify .vsix archive
         run: |

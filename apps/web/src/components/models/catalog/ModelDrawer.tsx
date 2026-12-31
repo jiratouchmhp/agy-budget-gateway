@@ -17,6 +17,7 @@ import {
 } from '../EnableModelGardenDialog';
 import { DraftCheck } from './DraftCheck';
 import { ModelEditForm } from './ModelEditForm';
+import { limitFacts } from './ModelLimitsSection';
 import { QuickCheck } from './QuickCheck';
 import { effectiveEffortLevelsForDisplay } from './ReasoningEffortSection';
 import { backendName, fallbacksOf, lifecycleOf, shortRate, whoCanUse } from './modelText';
@@ -242,6 +243,7 @@ function DrawerBody({
               { label: 'Model ID', value: <span className="font-code">{model.modelId}</span> },
               { label: 'Tier', value: formatTierLabel(model.tier) },
               { label: 'Reasoning effort', value: effectiveEffortLevelsForDisplay(model).summary },
+              ...limitFacts(model),
               { label: 'Access', value: whoCanUse(model, teamNames) },
               { label: 'Reasoning / 1M tokens', value: formatModelRate(model.thinkingOutputUsdPer1m) },
               { label: 'Budget downgrade', value: lowBudget ?? 'None configured' },

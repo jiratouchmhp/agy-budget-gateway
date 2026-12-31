@@ -36,13 +36,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime as dt
 import fnmatch
+import functools
 import hashlib
 import inspect
 import ipaddress
+import itertools
 import json
 import logging
 import math
@@ -51,6 +54,7 @@ import pathlib
 import random
 import re
 import secrets
+import string
 import sys
 import tempfile
 import threading
@@ -61,7 +65,7 @@ try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
-from typing import AbstractSet, Any, AsyncGenerator, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
+from typing import AbstractSet, Any, AsyncGenerator, Callable, Deque, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 from urllib.parse import quote, urlparse
 
 
@@ -403,6 +407,13 @@ _TOOL_RESULT_PI_WITHHELD_NOTE = (
 )
 MODEL_ARMOR_SSE_WINDOW_CHARS = int(os.getenv("MODEL_ARMOR_SSE_WINDOW_CHARS", "1024"))
 MODEL_ARMOR_SSE_OVERLAP_CHARS = int(os.getenv("MODEL_ARMOR_SSE_OVERLAP_CHARS", "128"))
+# Claude sends a chat answer in pieces of a few letters. Below this length a finished line waits for
+# the next one, so that an answer full of short lines of code does not need a check for each line.
+CHAT_SCAN_MIN_CHARS = 200
+# A tool call is held back until it is complete. A client that hears nothing for this long gets an
+# empty piece, so that it does not take the connection for dead.
+STREAM_KEEPALIVE_SEC = 10.0
+_OBSERVED_VIOLATION = "[OBSERVED_POLICY_VIOLATION]"
 _SSE_MODEL_ARMOR_BLOCKED_FRAME = (
     'data: {"error":{"code":"MODEL_ARMOR_RESPONSE_BLOCKED",'
     '"message":"Response blocked by Model Armor policy"}}'
@@ -451,6 +462,25 @@ def _is_sentence_boundary(text: str) -> bool:
     if _JWT_OR_B64_TOKEN_RE.match(token) and any(ch.isdigit() for ch in token):
         return False
     return True
+
+
+def _is_word_border(text: str, pos: int) -> bool:
+    """True when `pos` lies next to white space and not inside a number written with spaces.
+
+    Nobody knows what follows the end of `text`, so a number there counts as unfinished.
+    """
+    if not (text[pos - 1 : pos].isspace() or text[pos : pos + 1].isspace()):
+        return False
+    before, after = text[max(0, pos - 64) : pos].rstrip(), text[pos : pos + 64].lstrip() or "0"
+    return not (before[-1:].isdigit() and after[0].isdigit())
+
+
+def _last_word_border(text: str, end: int, reach: int) -> int:
+    """Go back from `end` to the next word border, at most `reach` characters. Stay at `end` without one."""
+    borders = (pos for pos in range(end, max(0, end - reach), -1) if _is_word_border(text, pos))
+    return next(borders, end)
+
+
 _MA_TEMPLATE_LOCATION_RE = re.compile(r"^projects/[^/]+/locations/([^/]+)/templates/[^/]+$")
 _KNOWN_SDP_GUARDRAIL_TOKENS = (
     "model_armor",
@@ -536,6 +566,15 @@ SCOPE_DISPLAY_LABELS: Dict[str, str] = {
     "team_monthly": "Team monthly budget",
     "bu_monthly": "Business Unit monthly budget",
     "org_monthly": "Organization monthly budget",
+}
+
+# Words for `_describe_used_up_budget`: who used it, "your" or "its", whose budget it is, and the period.
+BUDGET_SCOPE_WORDS: Dict[str, Tuple[str, str, str, str]] = {
+    "user_daily": ("You have", "your", "Your", "today"),
+    "user_monthly": ("You have", "your", "Your", "this month"),
+    "team_monthly": ("Your team has", "its", "Your team's", "this month"),
+    "bu_monthly": ("Your business unit has", "its", "Your business unit's", "this month"),
+    "org_monthly": ("Your company has", "its", "Your company's", "this month"),
 }
 
 # Sentinel written into `agy:model:<id>.downgrade_target_model_id` when an admin
@@ -1956,7 +1995,7 @@ def _strip_client_internal_metadata(data: Any) -> bool:
             return True
         if key in ("_agy_stream_tool_calls", "_agy_sync_tool_calls") and isinstance(value, _InternalToolCallsList):
             return True
-        if key == "_agy_ma_503_handled" and isinstance(value, _InternalFlag):
+        if key in ("_agy_ma_503_handled", "_agy_cache_points") and isinstance(value, _InternalFlag):
             return True
         return False
 
@@ -2771,6 +2810,29 @@ def _exclusive_output_tokens(
     return safe_out
 
 
+def _total_tokens_for_tpm(
+    input_tokens: int,
+    output_tokens: int,
+    cached_tokens: int,
+    thinking_tokens: int,
+    cache_creation_tokens: int,
+    usage_format: str,
+) -> int:
+    """Count every token of a call once for the tokens-per-minute limit.
+
+    Only Anthropic reports cache reads and writes next to its input tokens. The other formats
+    already count them as input.
+    """
+    total = (
+        input_tokens
+        + _exclusive_output_tokens(output_tokens, thinking_tokens, usage_format)
+        + thinking_tokens
+    )
+    if usage_format == "anthropic":
+        total += cached_tokens + cache_creation_tokens
+    return total
+
+
 def _is_master_key(user_api_key_dict: Any) -> bool:
     raw = (
         user_api_key_dict.get("api_key")
@@ -2837,6 +2899,10 @@ def _claimed_client_surface(data: Any, user_api_key_dict: Any = None) -> str:
     ua = lower_headers.get("user-agent", "").strip().lower()
     if not ua:
         return "antigravity"
+    if "copilot-agent-runtime" in ua:
+        return "copilot-cli"
+    if "githubcopilot" in ua:
+        return "copilot-vscode"
     if "vscode" in ua or "visual studio" in ua:
         return "vscode"
     if "jetbrains" in ua or "intellij" in ua or "acp" in ua or "zed" in ua:
@@ -3047,14 +3113,19 @@ def _current_period_keys(
     return day_key, month_key
 
 
-def _seconds_until_month_reset(
+def _next_budget_reset(
+    triggered_scope: str,
     now_utc: dt.datetime,
     org_tz: Optional[dt.tzinfo] = None,
     billing_cycle_start_day: int = 1,
-) -> int:
-    """Compute seconds until the next billing cycle start day at 00:00:00 in `org_tz` (min 60s)."""
+) -> dt.datetime:
+    """Return when the budget of a scope starts over: 00:00 in `org_tz` on the next day, or on the
+    next billing cycle start day for the monthly scopes."""
     tz = org_tz if org_tz is not None else dt.timezone.utc
     local_dt = now_utc.astimezone(tz)
+    if triggered_scope == "user_daily":
+        next_day = local_dt.date() + dt.timedelta(days=1)
+        return dt.datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0, tzinfo=tz)
     start_day = _parse_billing_cycle_start_day(billing_cycle_start_day)
     if start_day > 1 and local_dt.day < start_day:
         next_year = local_dt.year
@@ -3066,7 +3137,17 @@ def _seconds_until_month_reset(
         else:
             next_year = local_dt.year
             next_month = local_dt.month + 1
-    next_reset = dt.datetime(next_year, next_month, start_day, 0, 0, 0, tzinfo=tz)
+    return dt.datetime(next_year, next_month, start_day, 0, 0, 0, tzinfo=tz)
+
+
+def _seconds_until_budget_reset(
+    triggered_scope: str,
+    now_utc: dt.datetime,
+    org_tz: Optional[dt.tzinfo] = None,
+    billing_cycle_start_day: int = 1,
+) -> int:
+    """Compute seconds until `_next_budget_reset` (min 60s)."""
+    next_reset = _next_budget_reset(triggered_scope, now_utc, org_tz, billing_cycle_start_day)
     delta_sec = int(
         (
             next_reset.astimezone(dt.timezone.utc)
@@ -3076,12 +3157,54 @@ def _seconds_until_month_reset(
     return max(60, delta_sec)
 
 
+def _seconds_until_month_reset(
+    now_utc: dt.datetime,
+    org_tz: Optional[dt.tzinfo] = None,
+    billing_cycle_start_day: int = 1,
+) -> int:
+    """Compute seconds until the next billing cycle start day at 00:00:00 in `org_tz` (min 60s)."""
+    return _seconds_until_budget_reset("org_monthly", now_utc, org_tz, billing_cycle_start_day)
+
+
+def _describe_used_up_budget(
+    triggered_scope: str,
+    spend_usd: Optional[float],
+    limit_usd: Optional[float],
+    next_reset: dt.datetime,
+) -> str:
+    """Tell a developer in plain words which budget stopped the request and when it starts over."""
+    who_has, its, whose, period = BUDGET_SCOPE_WORDS.get(
+        triggered_scope, BUDGET_SCOPE_WORDS["user_monthly"]
+    )
+    if limit_usd is not None and limit_usd <= 0:
+        return f"{whose} budget for {period} is $0."
+    if spend_usd is None or limit_usd is None:
+        used = f"{who_has} used {its} budget for {period}."
+    elif spend_usd < limit_usd:
+        used = (
+            f"{who_has} used ${spend_usd:,.2f} of {its} ${limit_usd:,.2f} budget for {period}, "
+            "and there is not enough left for this request."
+        )
+    else:
+        used = f"{who_has} used {its} ${limit_usd:,.2f} budget for {period}."
+    zone = str(next_reset.tzinfo).replace("_", " ")
+    zone_label = zone if zone == "UTC" else f"{zone} time"
+    return f"{used} It resets on {next_reset:%B} {next_reset.day} at 00:00 ({zone_label})."
+
+
 def _safe_field(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def _set_field(obj: Any, key: str, value: Any) -> None:
+    if isinstance(obj, dict):
+        obj[key] = value
+    else:
+        setattr(obj, key, value)
 
 
 def _safe_int(val: Any) -> int:
@@ -4143,6 +4266,114 @@ def _with_unique_tool_call_ids(messages: List[Any]) -> List[Any]:
     return result
 
 
+def _is_chat_completions_request(data: Mapping[str, Any], call_type: str = "") -> bool:
+    """True for `/v1/chat/completions`, the route of GitHub Copilot and other OpenAI-style tools."""
+    proxy_req = data.get("proxy_server_request")
+    url = (
+        str(proxy_req.get("url") or proxy_req.get("path") or "").lower()
+        if isinstance(proxy_req, Mapping)
+        else ""
+    )
+    if url:
+        return "/chat/completions" in url
+    return str(call_type or "").strip().lower() == "acompletion" and isinstance(data.get("messages"), list)
+
+
+def _calls_claude(data: Dict[str, Any]) -> bool:
+    """True when the requested model is a Claude model, by its own name or by the model its route calls."""
+    if "claude" in _extract_requested_model(data, default=""):
+        return True
+    routes = _otel_ingest._get_loaded_router_models() if _otel_ingest is not None else None
+    routed_model = (routes or {}).get(str(data.get("model") or "").strip().lower())
+    return "claude" in str(routed_model or "").lower()
+
+
+def _has_cache_marks(data: Mapping[str, Any]) -> bool:
+    """True when the caller already decided what the provider should cache."""
+    if data.get("cache_control_injection_points") or data.get("cache_control"):
+        return True
+    nodes: List[Any] = []
+    tools = data.get("tools")
+    for tool in tools if isinstance(tools, list) else []:
+        nodes.extend((tool, _safe_field(tool, "function")))
+    for msg in data.get("messages") or []:
+        nodes.append(msg)
+        for key in ("content", "tool_calls"):
+            parts = _safe_field(msg, key)
+            if isinstance(parts, list):
+                nodes.extend(parts)
+    return any(isinstance(node, dict) and node.get("cache_control") for node in nodes)
+
+
+def _can_carry_cache_mark(message: Any) -> bool:
+    """False for a message that ends in blank text, because Claude refuses a cache mark there."""
+    content = message.get("content") if isinstance(message, dict) else None
+    last = content[-1] if isinstance(content, list) and content else content
+    if isinstance(last, dict) and last.get("type") == "text":
+        last = last.get("text")
+    return bool(last.strip() if isinstance(last, str) else last)
+
+
+def _claude_cache_points(messages: List[Any]) -> List[Dict[str, Any]]:
+    """Ask LiteLLM to put a cache mark on the last system message and on the last message.
+
+    LiteLLM adds the marks to its own copy when it calls Claude, so the messages that are scanned,
+    counted and logged here do not change.
+    """
+    markable = [idx for idx, msg in enumerate(messages) if _can_carry_cache_mark(msg)]
+    system = [
+        idx
+        for idx in markable
+        if str(messages[idx].get("role") or "").strip().lower() in ("system", "developer")
+    ]
+    return [
+        {"location": "message", "index": idx, "control": {"type": "ephemeral"}}
+        for idx in sorted({*system[-1:], *markable[-1:]})
+    ]
+
+
+def _thinking_for_a_changed_chat(kwargs: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the `thinking` setting that lets Claude drop old thoughts instead of refusing the chat.
+
+    Claude 5.5 and newer sign each thought together with everything before it. Copilot shortens long
+    chats and we mask answers, so that text changes. Without this setting every later request fails.
+    """
+    messages = kwargs.get("messages")
+    own = kwargs.get("thinking") or {}
+    effort = kwargs.get("reasoning_effort")
+    if isinstance(effort, dict):
+        effort = effort.get("effort")
+    if (
+        not isinstance(messages, list)
+        or not isinstance(own, dict)
+        or "block_binding" in own
+        or own.get("type") == "disabled"
+        or effort == "none"
+        or not any(
+            _safe_field(msg, "role") == "assistant" and _safe_field(msg, "thinking_blocks")
+            for msg in messages
+        )
+    ):
+        return None
+    model = str(kwargs.get("model") or "")
+    provider = kwargs.get("custom_llm_provider") or (model.partition("/")[0] if "/" in model else "")
+    try:
+        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+        if not AnthropicModelInfo.supports_model_capability(
+            model, "supports_thinking_block_binding", provider
+        ):
+            return None
+    except Exception:
+        return None  # an older LiteLLM, which does not know this setting
+    return {
+        "type": "adaptive",
+        "display": "summarized",  # without it Claude sends empty thoughts
+        **own,
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
+
+
 class AntigravityCompatCallback(CustomLogger):
     """Preserves Antigravity billing headers and normalizes protojson payloads."""
 
@@ -4288,12 +4519,29 @@ class AntigravityCompatCallback(CustomLogger):
         #    Trusted deployment `agy_secret_ref` is resolved in `async_pre_call_deployment_hook`.
         _strip_untrusted_client_secret_ref(data)
 
+        # 8. One answer per request, because the budget hold counts the price of only one.
+        if _safe_int(data.get("n")) > 1:
+            data["n"] = 1
+
+        # 9. Let Claude reuse the start of a chat. Copilot repeats about 40,000 tokens at every step,
+        #    and reading them from the cache costs about a tenth.
+        if (
+            _is_chat_completions_request(data, call_type)
+            and isinstance(data.get("messages"), list)
+            and _calls_claude(data)
+            and not _has_cache_marks(data)
+        ):
+            cache_points = _claude_cache_points(data["messages"])
+            if cache_points:
+                data["cache_control_injection_points"] = cache_points
+                _sync_metadata_key(data, "_agy_cache_points", _InternalFlag(1))
+
         return data
 
     async def async_pre_call_deployment_hook(
         self, kwargs: Dict[str, Any], call_type: Any
     ) -> Optional[Dict[str, Any]]:
-        """Resolve deployment secrets/custom headers for ALL models and adapt non-Gemini payloads.
+        """Resolve deployment secrets/custom headers for ALL models and adapt payloads to the chosen model.
 
         Runs BEFORE provider dispatch so LiteLLM Router's DB-merged `litellm_params` (including
         `agy_secret_ref`, `auth_header_name`, `auth_header_prefix`, and `extra_headers`) are
@@ -4318,11 +4566,29 @@ class AntigravityCompatCallback(CustomLogger):
 
         model = str(_lookup_metadata_key(kwargs, "model_group") or kwargs.get("model") or "").lower()
         needs_3p_adapt = bool(model) and "gemini" not in model
+        # The budget hook or a fallback can send a Claude chat to another model. For Gemini, LiteLLM
+        # would turn the cache marks into a stored cache that costs extra.
+        drop_cache_points = (
+            "cache_control_injection_points" in kwargs
+            and "claude" not in str(kwargs.get("model") or "").lower()
+            and bool(_lookup_metadata_key(kwargs, "_agy_cache_points"))
+        )
+        thinking = _thinking_for_a_changed_chat(kwargs)
 
-        if not has_secret_ref and not has_custom_auth_or_headers and not needs_3p_adapt:
+        if (
+            not has_secret_ref
+            and not has_custom_auth_or_headers
+            and not needs_3p_adapt
+            and not drop_cache_points
+            and thinking is None
+        ):
             return None
 
         adapted = dict(kwargs)
+        if drop_cache_points:
+            adapted.pop("cache_control_injection_points")
+        if thinking is not None:
+            adapted["thinking"] = thinking
         if lp_is_dict:
             adapted["litellm_params"] = dict(lp)
         if isinstance(kwargs.get("extra_headers"), dict):
@@ -4346,6 +4612,129 @@ class AntigravityCompatCallback(CustomLogger):
         return adapted
 
 
+# GitHub's Copilot and its coding agent. The address of anybody else stays personal data.
+_COPILOT_BOT_NUMBERS = ("223556219", "198982749")
+_COPILOT_BOT_DOMAIN = "users.noreply.github.com"
+_COPILOT_BOT_HINT_RE = re.compile(r"\+copilot@", re.IGNORECASE | re.ASCII)
+# The number may follow a JSON escape, because the arguments of an unfinished tool call are scanned as
+# raw JSON. The last part matches an address that is cut off inside its domain at the end of a piece.
+_COPILOT_BOT_EMAIL_RE = re.compile(
+    r"(?:(?<![a-z0-9._%+-])|(?<=\\[nrt])|(?<=\\u[0-9a-f]{4}))(?:"
+    + "|".join(_COPILOT_BOT_NUMBERS)
+    + r")\+copilot@(?:"
+    + re.escape(_COPILOT_BOT_DOMAIN)
+    + r"(?![a-z0-9-]|\.[a-z0-9])|(?:"
+    + "|".join(re.escape(_COPILOT_BOT_DOMAIN[:size]) for size in range(len(_COPILOT_BOT_DOMAIN)))
+    + r")\Z)",
+    re.IGNORECASE | re.ASCII,
+)
+_COPILOT_BOT_PLACEHOLDER_RE = re.compile(r"\[copilot-bot-[a-z]+\]")
+
+
+def _find_copilot_bot_emails(text: str) -> Iterator[re.Match[str]]:
+    """Look for "+copilot@" and match only there, because hardly any of the scanned texts has it."""
+    for hint in _COPILOT_BOT_HINT_RE.finditer(text):
+        start = max(0, hint.start() - len(_COPILOT_BOT_NUMBERS[0]))
+        match = _COPILOT_BOT_EMAIL_RE.match(text, start)
+        if match:
+            yield match
+
+
+def _hide_copilot_bot_emails(text: str) -> Tuple[str, Dict[str, str]]:
+    """Replace the address of GitHub's Copilot bot by a placeholder that is not personal data.
+
+    Copilot adds `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` to its
+    instructions and to every commit, and Model Armor masks that address like a person's.
+
+    Returns the text to scan and the original text of each placeholder.
+    """
+    matches = list(_find_copilot_bot_emails(text))
+    if not matches:
+        return text, {}
+    taken = set(_COPILOT_BOT_PLACEHOLDER_RE.findall(text))
+    names = (
+        f"[copilot-bot-{''.join(letters)}]"
+        for size in itertools.count(1)
+        for letters in itertools.product(string.ascii_lowercase, repeat=size)
+    )
+    unused_names = (name for name in names if name not in taken)
+    placeholders: Dict[str, str] = {}
+    pieces: List[str] = []
+    pos = 0
+    for match in matches:
+        original = match.group()
+        if original not in placeholders:
+            placeholders[original] = next(unused_names)
+        pieces.extend((text[pos : match.start()], placeholders[original]))
+        pos = match.end()
+    pieces.append(text[pos:])
+    return "".join(pieces), {name: original for original, name in placeholders.items()}
+
+
+def _restore_copilot_bot_emails(text: str, originals: Mapping[str, str]) -> str:
+    if not originals:
+        return text
+    return _COPILOT_BOT_PLACEHOLDER_RE.sub(lambda match: originals.get(match.group(), match.group()), text)
+
+
+def _answer_texts(message: Any) -> Iterator[Tuple[str, Any, str]]:
+    """Find the text of a chat message or piece: (kind, holder, field)."""
+    for kind in ("content", "refusal"):
+        value = _safe_field(message, kind)
+        places = [(item, "text") for item in value] if isinstance(value, list) else [(message, kind)]
+        for holder, field in places:
+            text = _safe_field(holder, field)
+            if isinstance(text, str) and text not in ("", "redacted-by-litellm"):
+                yield kind, holder, field
+
+
+def _tool_call_arguments(message: Any) -> Iterator[Tuple[Any, Any, str]]:
+    """Find the arguments of each tool call of a chat message or piece: (call, holder, field)."""
+    calls = _safe_field(message, "tool_calls")
+    for position, call in enumerate(calls if isinstance(calls, list) else []):
+        index = _safe_field(call, "index")
+        custom = _safe_field(call, "custom")
+        holder = _safe_field(call, "function") if custom is None else custom
+        if holder is not None:
+            yield position if index is None else index, holder, "arguments" if custom is None else "input"
+    legacy_call = _safe_field(message, "function_call")
+    if legacy_call is not None:
+        yield "function_call", legacy_call, "arguments"
+
+
+def _read_thoughts(message: Any) -> str:
+    """Return the thinking text of a chat message or piece, also when only the signed blocks have it."""
+    text = _safe_field(message, "reasoning_content")
+    if not text:
+        blocks = _safe_field(message, "thinking_blocks")
+        text = "".join(
+            str(_safe_field(block, "thinking") or "") for block in (blocks if isinstance(blocks, list) else [])
+        )
+    return text if isinstance(text, str) and text != "redacted-by-litellm" else ""
+
+
+def _drop_thinking_blocks(message: Any) -> None:
+    """Remove the signed copy of the thoughts. Its signature no longer fits after they were masked."""
+    extra_fields = _safe_field(message, "provider_specific_fields")
+    if isinstance(extra_fields, dict):
+        extra_fields.pop("thinking_blocks", None)
+    if _safe_field(message, "thinking_blocks") is not None:
+        _set_field(message, "thinking_blocks", None)
+
+
+def _replace_thoughts(message: Any, masked: str) -> None:
+    _set_field(message, "reasoning_content", masked)
+    _drop_thinking_blocks(message)
+
+
+def _is_complete_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 class NativeGenAIModelArmorCallback(CustomLogger):
     """Direct regional Google Cloud Model Armor enforcement for native GenAI & OpenAI/Anthropic.
 
@@ -4355,7 +4744,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
       - Incremental turns after the last `model`/`assistant` turn (never re-scanning old history)
       - System instructions and prior turns cached in Redis (`agy:ma:v1:<sha256>`, 24-hour TTL, renewed on hit)
       - Non-native `/v1/chat/completions` and `/v1/messages` payloads so nothing bypasses scanning
-      - Non-streaming responses and buffered SSE text windows (~1,024 chars / sentence / EOF)
+      - Non-streaming responses, complete streamed tool calls, and buffered text windows (~1,024 chars / sentence / EOF)
         with incremental UTF-8 decoding safe for split multibyte Thai/emoji sequences.
     """
 
@@ -4380,7 +4769,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         )
         self._timeout_sec = float(os.getenv("MODEL_ARMOR_TIMEOUT_SEC", "15.0"))
         self._sse_scan_window_chars = max(64, MODEL_ARMOR_SSE_WINDOW_CHARS)
-        self._sse_overlap_chars = max(0, MODEL_ARMOR_SSE_OVERLAP_CHARS)
+        self._sse_overlap_chars = min(max(0, MODEL_ARMOR_SSE_OVERLAP_CHARS), 8192)
         self._max_concurrency = max(1, MODEL_ARMOR_MAX_CONCURRENCY)
         self._sys_cache_ttl_sec = _parse_positive_int_env(
             "MODEL_ARMOR_VERDICT_CACHE_TTL_SEC", MODEL_ARMOR_SYS_CACHE_TTL_SEC
@@ -4832,6 +5221,15 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         return exc_resp is not None and cls._response_has_resource_exhausted(exc_resp)
 
     @staticmethod
+    def _got_no_answer(exc: BaseException, status: Any) -> bool:
+        """True after a timeout or a broken connection, when there is no verdict at all."""
+        return (
+            status == 504
+            or isinstance(exc, (TimeoutError, ConnectionError))
+            or (httpx is not None and isinstance(exc, httpx.TransportError))
+        )
+
+    @staticmethod
     def _mark_rate_limited(exc: BaseException, retry_after_sec: Optional[float] = None) -> None:
         try:
             setattr(exc, "_agy_ma_rate_limited", True)
@@ -4889,7 +5287,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if exc_status is None and exc_resp is not None:
                     exc_status = getattr(exc_resp, "status_code", None)
                 is_rate_limited = self._is_rate_limited_error(exc)
-                if not (is_rate_limited or exc_status == 503):
+                # An answer is already paid for, so it is not cut before a lost check was tried again.
+                is_lost_check = (
+                    attempt == 0
+                    and method == "sanitizeModelResponse"
+                    and self._got_no_answer(exc, exc_status)
+                )
+                if not (is_rate_limited or exc_status == 503 or is_lost_check):
                     raise
                 retry_after_sec = self._extract_retry_after_seconds(exc_resp or exc)
                 if attempt < max_retries:
@@ -5047,7 +5451,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         updated = str(template_updated_at or "").strip()
         material = f"{effective_tpl}@{updated}:{text}" if updated else f"{effective_tpl}:{text}"
         digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
-        return f"agy:ma:v1:{digest}"
+        # An older result ("v1") may still mask the address of the Copilot bot.
+        version = "v2" if next(_find_copilot_bot_emails(text), None) else "v1"
+        return f"agy:ma:{version}:{digest}"
 
     @staticmethod
     def _serialize_cached_verdict(
@@ -5324,9 +5730,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 "userPromptData" if eff_method == "sanitizeUserPrompt" else "modelResponseData"
             )
         stage = "prompt" if body_key == "userPromptData" else "response"
+        scan_text, bot_emails = _hide_copilot_bot_emails(text)
         try:
-            api_resp = await self._call_model_armor(eff_method, {body_key: {"text": text}})
-            return self._evaluate_sanitization_result(api_resp, text, direction=stage)
+            api_resp = await self._call_model_armor(eff_method, {body_key: {"text": scan_text}})
+            verdict, sanitized_text, filters = self._evaluate_sanitization_result(
+                api_resp, text, direction=stage
+            )
+            return verdict, _restore_copilot_bot_emails(sanitized_text, bot_emails), filters
         except HTTPException as exc:
             if handle_unavailable and exc.status_code == 503 and isinstance(request_data, dict):
                 await self._handle_model_armor_unavailable(
@@ -5507,8 +5917,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         _exclusive_output_tokens(out_t, think_t, usage_fmt),
                         think_t,
                     )
-                    actual_total_tokens_for_tpm = (
-                        in_t + out_t + think_t + (cache_t if usage_fmt == "anthropic" else 0) + cache_create_t
+                    actual_total_tokens_for_tpm = _total_tokens_for_tpm(
+                        in_t, out_t, cache_t, think_t, cache_create_t, usage_fmt
                     )
 
             if budget_cb is not None and not ctx.get("_settled"):
@@ -5785,8 +6195,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         _exclusive_output_tokens(out_t, think_t, usage_fmt),
                         think_t,
                     )
-                    actual_total_tokens_for_tpm = (
-                        in_t + out_t + think_t + (cache_t if usage_fmt == "anthropic" else 0) + cache_create_t
+                    actual_total_tokens_for_tpm = _total_tokens_for_tpm(
+                        in_t, out_t, cache_t, think_t, cache_create_t, usage_fmt
                     )
 
             # Settle reservation: $0 on prompt block (LLM never called), actual consumed cost on response block
@@ -6222,6 +6632,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 )
             raise
         observe_only = mode == "observe_only"
+        if not observe_only and not self._is_native_genai_request(data, call_type):
+            # They list every word of the answer again, also the ones that get masked.
+            data.pop("logprobs", None)
+            data.pop("top_logprobs", None)
 
         ma_state = self._ensure_ma_state(data)
         scan_items = self._extract_prompt_scan_items(data)
@@ -6466,6 +6880,18 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         user_api_key_dict: Any = None,
     ) -> Tuple[bool, str]:
         """Scan one response text leaf via Model Armor and apply BLOCKED/MASKED/PASS handling."""
+        # A character has at most 4 bytes, and 4 bytes are counted as one token.
+        limit = MODEL_ARMOR_TOOL_BATCH_MAX_CHARS if text.isascii() else MODEL_ARMOR_TOOL_BATCH_MAX_EST_TOKENS
+        if len(text) > limit:
+            return await self._scan_long_text(
+                text,
+                limit,
+                setter,
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
         t0 = time.monotonic()
         try:
             verdict, sanitized_text, filters = await self._sanitize_text(
@@ -6508,7 +6934,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         extra=resp_extra,
                     ),
                 )
-            return False, "[OBSERVED_POLICY_VIOLATION]"
+            return False, _OBSERVED_VIOLATION
         if verdict == "MASKED":
             mutated = False
             if not observe_only:
@@ -6524,6 +6950,80 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         )
         ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
         return False, text
+
+    async def _scan_long_text(
+        self, text: str, limit: int, setter: Callable[[str], None], ma_state: Dict[str, Any], **who: Any
+    ) -> Tuple[bool, str]:
+        """Check a text that is too long for one call in several windows."""
+        window = max(limit // 2, limit - 2 * self._sse_overlap_chars)  # leaves room for the longest overlap
+        state: Dict[str, str] = {}
+        checked: List[str] = []
+        any_masked = False
+        start = 0
+        while start < len(text):
+            end = start + window
+            if end < len(text):
+                end = max(start + 1, _last_word_border(text, end, min(self._sse_overlap_chars, end - start - 1)))
+            masked, part = await self._check_window(text[start:end], state, ma_state, **who)
+            any_masked = any_masked or masked
+            checked.append(part)
+            start = end
+        if any_masked:
+            setter("".join(checked))
+        return any_masked, "".join(checked)
+
+    def _overlap_tail(self, text: str) -> str:
+        """Return the end of a window that is scanned again together with the next one.
+
+        It starts between two words, because half a word can look like personal data.
+        """
+        size = self._sse_overlap_chars
+        return text[_last_word_border(text, max(0, len(text) - size), size) :]
+
+    async def _check_window(
+        self, new_text: str, state: Dict[str, str], ma_state: Dict[str, Any], **who: Any
+    ) -> Tuple[bool, str]:
+        """Check the next part of a text together with the end of the part before it (`state["tail"]`).
+
+        Returns whether something was masked, and what to use instead of `new_text`.
+        """
+        overlap = state.get("tail", "")
+        text = overlap + new_text
+        masked, checked = await self._scan_response_text_slot(text, lambda _: None, ma_state, **who)
+        state["tail"] = self._overlap_tail(checked if masked else text)
+        if checked == text:
+            checked = new_text
+        elif masked:
+            checked = await self._without_overlap(overlap, new_text, checked, **who)
+        elif checked != _OBSERVED_VIOLATION:
+            checked = checked[len(os.path.commonprefix([checked, overlap])) :]
+        return masked, checked
+
+    async def _without_overlap(self, overlap: str, new_text: str, masked: str, **who: Any) -> str:
+        """Return the part of a masked window that the client does not have yet."""
+        if masked.startswith(overlap):
+            return masked[len(overlap) :]
+        if masked.endswith(new_text):
+            return new_text  # only text that is already sent was masked
+        same = len(os.path.commonprefix([masked, overlap]))
+        rest = masked[same:]
+        if not any(overlap[pos : pos + 4] in rest for pos in range(same, len(overlap) - 3)):
+            return rest  # it starts with an item that begins in the overlap and ends in the new text
+
+        # Text that is already sent is still in `rest`. Mask both parts alone to find where it ends.
+        alone = []
+        for part in (overlap, new_text):
+            verdict, part_masked, _ = await self._sanitize_text(
+                "sanitizeModelResponse",
+                part,
+                direction="response",
+                request_data=who.get("request_data"),
+                user_api_key_dict=who.get("user_api_key_dict"),
+            )
+            alone.append(part_masked if verdict == "MASKED" else part)
+        if masked.endswith(alone[1]):
+            return alone[1]
+        return masked[len(os.path.commonprefix([masked, alone[0]])) :]
 
     async def _scan_response_text_slots_batched(
         self,
@@ -6825,11 +7325,16 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
     ) -> Tuple[bool, List[str]]:
-        """Sanitize OpenAI text/tool_calls and Anthropic text/tool_use inputs in-place."""
+        """Sanitize OpenAI text/thoughts/tool_calls and Anthropic text/tool_use inputs in-place."""
         mutated = False
         sanitized_texts: List[str] = []
+        who = {
+            "observe_only": observe_only,
+            "request_data": request_data,
+            "user_api_key_dict": user_api_key_dict,
+        }
 
-        # 1. OpenAI choices[*].message / choices[*].delta (content + tool_calls + legacy function_call)
+        # 1. OpenAI choices[*].message / choices[*].delta (thoughts, content, refusal, all kinds of tool calls)
         choices = _safe_field(response_obj, "choices")
         if isinstance(choices, list):
             for ch in choices:
@@ -6839,68 +7344,32 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         continue
                     seen_objs.append(id(container))
 
-                    content = _safe_field(container, "content")
-                    if isinstance(content, str) and content and content != "redacted-by-litellm":
-                        setter: Callable[[str], None] = (
-                            (lambda m_txt, m_obj=container: m_obj.__setitem__("content", m_txt))
-                            if isinstance(container, dict)
-                            else (lambda m_txt, m_obj=container: setattr(m_obj, "content", m_txt))
+                    thoughts = _read_thoughts(container)
+                    if thoughts:
+                        did_mutate, _ = await self._scan_response_text_slot(
+                            thoughts, functools.partial(_replace_thoughts, container), ma_state, **who
                         )
+                        mutated = mutated or did_mutate
+
+                    for _, holder, field in _answer_texts(container):
                         did_mutate, san_txt = await self._scan_response_text_slot(
-                            content,
-                            setter,
+                            _safe_field(holder, field),
+                            functools.partial(_set_field, holder, field),
                             ma_state,
-                            observe_only=observe_only,
-                            request_data=request_data,
-                            user_api_key_dict=user_api_key_dict,
+                            **who,
                         )
                         mutated = mutated or did_mutate
                         sanitized_texts.append(san_txt)
 
-                    tcs = _safe_field(container, "tool_calls")
-                    if isinstance(tcs, list):
-                        for tc in tcs:
-                            fn = _safe_field(tc, "function")
-                            if fn is None:
-                                continue
-                            raw_args = _safe_field(fn, "arguments")
-                            if raw_args is None:
-                                continue
-                            write_fn_args: Callable[[Any], None] = (
-                                (lambda val, f=fn: f.__setitem__("arguments", val))
-                                if isinstance(fn, dict)
-                                else (lambda val, f=fn: setattr(f, "arguments", val))
-                            )
-                            tc_mut, tc_texts = await self._sanitize_tool_args_value(
-                                raw_args,
-                                write_fn_args,
-                                ma_state,
-                                observe_only=observe_only,
-                                request_data=request_data,
-                                user_api_key_dict=user_api_key_dict,
-                            )
-                            mutated = mutated or tc_mut
-                            sanitized_texts.extend(tc_texts)
-
-                    legacy_fc = _safe_field(container, "function_call")
-                    if legacy_fc is not None:
-                        raw_largs = _safe_field(legacy_fc, "arguments")
-                        if raw_largs is not None:
-                            write_largs: Callable[[Any], None] = (
-                                (lambda val, f=legacy_fc: f.__setitem__("arguments", val))
-                                if isinstance(legacy_fc, dict)
-                                else (lambda val, f=legacy_fc: setattr(f, "arguments", val))
-                            )
-                            l_mut, l_texts = await self._sanitize_tool_args_value(
-                                raw_largs,
-                                write_largs,
-                                ma_state,
-                                observe_only=observe_only,
-                                request_data=request_data,
-                                user_api_key_dict=user_api_key_dict,
-                            )
-                            mutated = mutated or l_mut
-                            sanitized_texts.extend(l_texts)
+                    for _, holder, field in _tool_call_arguments(container):
+                        tc_mut, tc_texts = await self._sanitize_tool_args_value(
+                            _safe_field(holder, field),
+                            functools.partial(_set_field, holder, field),
+                            ma_state,
+                            **who,
+                        )
+                        mutated = mutated or tc_mut
+                        sanitized_texts.extend(tc_texts)
 
         # 2. Anthropic content[*] (`text` and `tool_use.input`)
         anth_content = _safe_field(response_obj, "content")
@@ -7118,7 +7587,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         raw_event: str,
         request_data: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Parse one SSE event into separate text, tool-arg delta, and structured-tool channels."""
+        """Parse one SSE event: its texts as in `_read_chat_texts`, and structured tool arguments."""
         lines = raw_event.splitlines()
         data_lines: List[str] = []
         other_lines: List[str] = []
@@ -7131,15 +7600,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         empty_res: Dict[str, Any] = {
             "frame": None,
             "other_lines": other_lines,
-            "text": "",
-            "text_setters": [],
-            "tool_delta_text": "",
-            "tool_delta_setters": [],
-            "tool_delta_index": None,
-            "has_structured_tools": False,
+            "texts": [],
             "structured_tool_slots": [],
             "is_terminal": False,
-            "is_block_stop": False,
         }
         if not data_lines:
             return empty_res
@@ -7160,15 +7623,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         # Capture stream usageMetadata / OpenAI usage / Anthropic message_start usage
         _merge_stream_usage(request_data, frame)
 
-        texts: List[str] = []
-        text_setters: List[Callable[[str], None]] = []
-        tool_delta_texts: List[str] = []
-        tool_delta_setters: List[Callable[[str], None]] = []
-        tool_delta_index: Optional[int] = None
+        texts: List[Tuple[Tuple[Any, ...], str, Callable[[Any], None]]] = []
         structured_tool_slots: List[Tuple[str, Callable[[str], None]]] = []
-        has_structured_tools = False
         is_terminal = False
-        is_block_stop = False
 
         # 1. Native GenAI candidates[*].content.parts[*].text & functionCall.args
         candidates = frame.get("candidates")
@@ -7186,18 +7643,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     if not isinstance(part, dict):
                         continue
                     if isinstance(part.get("text"), str) and part["text"]:
-                        texts.append(part["text"])
-                        text_setters.append(lambda val, p=part: p.__setitem__("text", val))
+                        texts.append(((0, "content"), part["text"], functools.partial(_set_field, part, "text")))
                     fc = part.get("functionCall") or part.get("function_call")
                     if isinstance(fc, dict) and fc.get("args") is not None:
                         args_val = fc.get("args")
                         if isinstance(args_val, (dict, list)):
-                            slots = cls._collect_json_string_slots(args_val)
-                            if slots:
-                                has_structured_tools = True
-                                structured_tool_slots.extend(slots)
+                            structured_tool_slots.extend(cls._collect_json_string_slots(args_val))
                         elif isinstance(args_val, str) and args_val:
-                            has_structured_tools = True
                             structured_tool_slots.append(
                                 (args_val, lambda val, f=fc: f.__setitem__("args", val))
                             )
@@ -7205,65 +7657,26 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         # 2. OpenAI choices[*].delta / message (content + tool_calls[*].function.arguments)
         choices = frame.get("choices")
         if isinstance(choices, list):
+            for channel, text, replace in cls._read_chat_texts(choices):
+                if isinstance(text, str):
+                    texts.append((channel, text, replace))
+                else:
+                    structured_tool_slots.extend(cls._collect_json_string_slots(text))
             for ch in choices:
                 if not isinstance(ch, dict):
                     continue
                 if ch.get("finish_reason"):
                     is_terminal = True
-                delta = ch.get("delta")
                 msg = ch.get("message")
-                if isinstance(delta, dict):
-                    if isinstance(delta.get("content"), str) and delta["content"]:
-                        texts.append(delta["content"])
-                        text_setters.append(lambda val, d=delta: d.__setitem__("content", val))
-                    tcs = delta.get("tool_calls")
-                    if isinstance(tcs, list):
-                        for pos, tc in enumerate(tcs):
-                            if not isinstance(tc, dict):
-                                continue
-                            fn = tc.get("function")
-                            if not isinstance(fn, dict):
-                                continue
-                            raw_args = fn.get("arguments")
-                            if isinstance(raw_args, str) and raw_args:
-                                tool_delta_texts.append(raw_args)
-                                tool_delta_setters.append(
-                                    lambda val, f=fn: f.__setitem__("arguments", val)
-                                )
-                                idx_val = tc.get("index")
-                                tool_delta_index = (
-                                    int(idx_val)
-                                    if isinstance(idx_val, int) and not isinstance(idx_val, bool)
-                                    else pos
-                                )
-                            elif isinstance(raw_args, (dict, list)):
-                                slots = cls._collect_json_string_slots(raw_args)
-                                if slots:
-                                    has_structured_tools = True
-                                    structured_tool_slots.extend(slots)
-                elif isinstance(msg, dict):
+                if isinstance(msg, dict) and not isinstance(ch.get("delta"), dict):
                     if isinstance(msg.get("content"), str) and msg["content"]:
-                        texts.append(msg["content"])
-                        text_setters.append(lambda val, m=msg: m.__setitem__("content", val))
-                    tcs = msg.get("tool_calls")
-                    if isinstance(tcs, list):
-                        for tc in tcs:
-                            if not isinstance(tc, dict):
-                                continue
-                            fn = tc.get("function")
-                            if not isinstance(fn, dict):
-                                continue
-                            raw_args = fn.get("arguments")
-                            if isinstance(raw_args, (dict, list)):
-                                slots = cls._collect_json_string_slots(raw_args)
-                                if slots:
-                                    has_structured_tools = True
-                                    structured_tool_slots.extend(slots)
-                            elif isinstance(raw_args, str) and raw_args:
-                                has_structured_tools = True
-                                structured_tool_slots.append(
-                                    (raw_args, lambda val, f=fn: f.__setitem__("arguments", val))
-                                )
+                        texts.append(((0, "content"), msg["content"], functools.partial(_set_field, msg, "content")))
+                    for _, fn, field in _tool_call_arguments(msg):
+                        raw_args = _safe_field(fn, field)
+                        if isinstance(raw_args, (dict, list)):
+                            structured_tool_slots.extend(cls._collect_json_string_slots(raw_args))
+                        elif isinstance(raw_args, str) and raw_args:
+                            structured_tool_slots.append((raw_args, functools.partial(_set_field, fn, field)))
 
         # 3. Anthropic SSE frames (content_block_start / content_block_delta / content_block_stop)
         ev_type = str(frame.get("type") or "")
@@ -7271,16 +7684,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             delta = frame.get("delta")
             if isinstance(delta, dict):
                 if isinstance(delta.get("text"), str) and delta["text"]:
-                    texts.append(delta["text"])
-                    text_setters.append(lambda val, d=delta: d.__setitem__("text", val))
-                if isinstance(delta.get("partial_json"), str) and delta["partial_json"]:
-                    tool_delta_texts.append(delta["partial_json"])
-                    tool_delta_setters.append(
-                        lambda val, d=delta: d.__setitem__("partial_json", val)
-                    )
-                    idx_val = frame.get("index")
-                    if isinstance(idx_val, int) and not isinstance(idx_val, bool):
-                        tool_delta_index = idx_val
+                    texts.append(((0, "content"), delta["text"], functools.partial(_set_field, delta, "text")))
+                if isinstance(delta.get("partial_json"), str):
+                    channel = (0, "tool", frame.get("index"))
+                    texts.append((channel, delta["partial_json"], functools.partial(_set_field, delta, "partial_json")))
         elif ev_type == "content_block_start":
             cb_obj = frame.get("content_block")
             if (
@@ -7290,17 +7697,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ):
                 cb_in = cb_obj.get("input")
                 if isinstance(cb_in, (dict, list)):
-                    slots = cls._collect_json_string_slots(cb_in)
-                    if slots:
-                        has_structured_tools = True
-                        structured_tool_slots.extend(slots)
+                    structured_tool_slots.extend(cls._collect_json_string_slots(cb_in))
                 elif isinstance(cb_in, str) and cb_in:
-                    has_structured_tools = True
                     structured_tool_slots.append(
                         (cb_in, lambda val, b=cb_obj: b.__setitem__("input", val))
                     )
-        elif ev_type == "content_block_stop":
-            is_block_stop = True
         elif ev_type in ("message_stop", "message_delta"):
             is_terminal = True
 
@@ -7313,12 +7714,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 if str(blk.get("type") or "").strip().lower() == "tool_use" and blk.get("input") is not None:
                     b_in = blk.get("input")
                     if isinstance(b_in, (dict, list)):
-                        slots = cls._collect_json_string_slots(b_in)
-                        if slots:
-                            has_structured_tools = True
-                            structured_tool_slots.extend(slots)
+                        structured_tool_slots.extend(cls._collect_json_string_slots(b_in))
                     elif isinstance(b_in, str) and b_in:
-                        has_structured_tools = True
                         structured_tool_slots.append(
                             (b_in, lambda val, b=blk: b.__setitem__("input", val))
                         )
@@ -7326,15 +7723,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         return {
             "frame": frame,
             "other_lines": other_lines,
-            "text": "".join(texts),
-            "text_setters": text_setters,
-            "tool_delta_text": "".join(tool_delta_texts),
-            "tool_delta_setters": tool_delta_setters,
-            "tool_delta_index": tool_delta_index,
-            "has_structured_tools": has_structured_tools,
+            "texts": texts,
             "structured_tool_slots": structured_tool_slots,
             "is_terminal": is_terminal,
-            "is_block_stop": is_block_stop,
         }
 
     @classmethod
@@ -7352,242 +7743,89 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if frame is None:
             return None, ch["other_lines"], "", [], bool(ch["is_terminal"])
 
-        combined_parts: List[str] = []
-        setters: List[Callable[[str], None]] = []
-        if ch["text"]:
-            combined_parts.append(ch["text"])
-            setters.extend(ch["text_setters"])
-        if ch["tool_delta_text"]:
-            combined_parts.append(ch["tool_delta_text"])
-            setters.extend(ch["tool_delta_setters"])
-        if ch["structured_tool_slots"]:
-            for leaf_txt, leaf_setter in ch["structured_tool_slots"]:
-                combined_parts.append(leaf_txt)
-                setters.append(leaf_setter)
+        slots = [(text, setter) for _, text, setter in ch["texts"]] + ch["structured_tool_slots"]
         return (
             frame,
             ch["other_lines"],
-            "".join(combined_parts),
-            setters,
+            "".join(text for text, _ in slots),
+            [setter for _, setter in slots],
             bool(ch["is_terminal"]),
         )
 
     @staticmethod
-    def _strip_overlap_prefix(overlap_prefix: str, sanitized_text: str) -> str:
-        """Strip already-emitted clean prefix from a sliding-overlap sanitized window."""
-        if not overlap_prefix:
-            return sanitized_text
-        if sanitized_text.startswith(overlap_prefix):
-            return sanitized_text[len(overlap_prefix):]
-        max_len = min(len(overlap_prefix), len(sanitized_text))
-        idx = 0
-        while idx < max_len and overlap_prefix[idx] == sanitized_text[idx]:
-            idx += 1
-        return sanitized_text[idx:]
+    def _read_chat_texts(choices: List[Any]) -> List[Tuple[Tuple[Any, ...], Any, Callable[[Any], None]]]:
+        """List what has to be checked in a piece of a chat answer: (channel, text, how to replace it).
 
-    async def _flush_buffered_sse_window(
-        self,
-        pending_events: List[Dict[str, Any]],
-        ma_state: Dict[str, Any],
-        *,
-        observe_only: bool = False,
-        request_data: Optional[Dict[str, Any]] = None,
-        user_api_key_dict: Any = None,
-        overlap_state: Optional[Dict[str, str]] = None,
-    ) -> List[str]:
-        """Scan accumulated SSE text window (+ 128-char sliding tail overlap) in ONE Model Armor call."""
-        if not pending_events:
-            return []
-
-        combined_text = "".join(ev["text"] for ev in pending_events)
-        overlap_prefix = (
-            str(overlap_state.get("tail") or "")
-            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0
-            else ""
-        )
-        scan_text = f"{overlap_prefix}{combined_text}" if overlap_prefix else combined_text
-
-        t0 = time.monotonic()
-        try:
-            verdict, sanitized_text, filters = await self._sanitize_text(
-                "sanitizeModelResponse",
-                scan_text,
-                direction="response",
-                request_data=request_data,
-                user_api_key_dict=user_api_key_dict,
-            )
-        finally:
-            ma_state["response_ms"] = round(
-                float(ma_state.get("response_ms") or 0.0) + (time.monotonic() - t0) * 1000.0,
-                2,
-            )
-
-        ma_state["scanned_count"] = int(ma_state.get("scanned_count") or 0) + 1
-        self._record_ma_filters(
-            ma_state,
-            filters,
-            record_non_blocking_pi=(verdict != "BLOCKED"),
-        )
-
-        if verdict == "BLOCKED":
-            ma_state["verdict"] = "BLOCKED"
-            ma_state["response_verdict"] = "BLOCKED"
-            if not observe_only:
-                sse_extra: Dict[str, str] = {"X-AGY-Model-Armor-Verdict": "BLOCKED"}
-                if ma_state.get("matched_filters"):
-                    sse_extra["X-AGY-Model-Armor-Findings"] = ",".join(
-                        str(f) for f in ma_state["matched_filters"]
+        Each channel is checked on its own: the text, a refusal or the thoughts of an answer, or one tool call.
+        """
+        texts: List[Tuple[Tuple[Any, ...], Any, Callable[[Any], None]]] = []
+        for choice in choices:
+            delta = _safe_field(choice, "delta")
+            answer = _safe_field(choice, "index") or 0
+            thoughts = _read_thoughts(delta)
+            if thoughts:
+                texts.append(((answer, "thoughts"), thoughts, functools.partial(_replace_thoughts, delta)))
+            for kind, holder, field in _answer_texts(delta):
+                texts.append(
+                    ((answer, kind), _safe_field(holder, field), functools.partial(_set_field, holder, field))
+                )
+            for call, holder, field in _tool_call_arguments(delta):
+                arguments = _safe_field(holder, field)
+                texts.append(
+                    (
+                        (answer, "tool", call),
+                        "" if arguments is None else arguments,
+                        functools.partial(_set_field, holder, field),
                     )
-                ctx_ma = _resolve_global_trusted_ctx(request_data)
-                raise HTTPException(
-                    status_code=400,
-                    detail="MODEL_ARMOR_RESPONSE_BLOCKED: Response blocked by Enterprise Model Armor policy.",
-                    headers=_build_rejection_headers(
-                        "MODEL_ARMOR_RESPONSE_BLOCKED",
-                        "model_armor_response",
-                        request_id=str((ctx_ma or {}).get("request_id") or ""),
-                        trace_id=str((ctx_ma or {}).get("trace_id") or ""),
-                        extra=sse_extra,
-                    ),
                 )
-            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
-                overlap_state["tail"] = scan_text[-self._sse_overlap_chars:]
-            ma_state["sanitized_response_chunks"].append("[OBSERVED_POLICY_VIOLATION]")
-            ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
-            return [ev["raw"] for ev in pending_events]
+        return texts
 
-        if verdict == "MASKED":
-            ma_state["response_verdict"] = self._merge_verdict(
-                ma_state["response_verdict"], "MASKED"
-            )
-            ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
-            window_sanitized = self._strip_overlap_prefix(overlap_prefix, sanitized_text)
-            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
-                overlap_state["tail"] = (
-                    scan_text[-self._sse_overlap_chars:]
-                    if observe_only
-                    else sanitized_text[-self._sse_overlap_chars:]
-                )
-            ma_state["sanitized_response_chunks"].append(window_sanitized)
-            ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
-            if observe_only:
-                return [ev["raw"] for ev in pending_events]
+    @classmethod
+    def _read_chat_piece(cls, chunk: Any) -> Optional[Dict[str, Any]]:
+        """Read one piece of a streamed chat answer, which LiteLLM hands over as an object.
 
-            out_events: List[str] = []
-            placed = False
-            for ev in pending_events:
-                setters = ev["setters"]
-                for setter in setters:
-                    if not placed:
-                        setter(window_sanitized)
-                        placed = True
-                    else:
-                        setter("")
-                rebuilt = list(ev["other_lines"])
-                rebuilt.append(f"data: {json.dumps(ev['frame'], ensure_ascii=False)}")
-                out_events.append("\n".join(rebuilt))
-            return out_events
+        Returns the same as `_parse_sse_frame_channels`, or None for an object that is checked alone.
+        """
+        choices = _safe_field(chunk, "choices")
+        if not isinstance(choices, list) or any(_safe_field(choice, "message") for choice in choices):
+            return None
+        texts = cls._read_chat_texts(choices)
+        if not all(isinstance(text, str) for _, text, _ in texts):
+            return None
+        return {
+            "frame": chunk,
+            "other_lines": [],
+            "texts": texts,
+            "structured_tool_slots": [],
+            "is_terminal": any(_safe_field(choice, "finish_reason") for choice in choices),
+        }
 
-        if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
-            overlap_state["tail"] = scan_text[-self._sse_overlap_chars:]
-        ma_state["response_verdict"] = self._merge_verdict(
-            ma_state["response_verdict"], "PASS"
-        )
-        ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "PASS")
-        ma_state["sanitized_response_chunks"].append(combined_text)
-        ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
-        return [ev["raw"] for ev in pending_events]
+    @staticmethod
+    def _empty_chat_piece(chunk: Any) -> Any:
+        """Return a piece without content, which tells a waiting client that the answer goes on."""
+        fields = {key: _safe_field(chunk, key) for key in ("id", "object", "created", "model")}
+        # LiteLLM drops an empty piece unless it has this field.
+        return type(chunk)(**fields, choices=[], provider_specific_fields={})
 
-    async def _flush_buffered_tool_sse_window(
-        self,
-        pending_tool_events: List[Dict[str, Any]],
-        ma_state: Dict[str, Any],
-        *,
-        observe_only: bool = False,
-        request_data: Optional[Dict[str, Any]] = None,
-        user_api_key_dict: Any = None,
-        overlap_state: Optional[Dict[str, str]] = None,
-    ) -> List[str]:
-        """Scan accumulated streamed tool-call argument deltas preserving valid JSON on MASKED,
-        with sliding tail overlap when large tool arguments span multiple windows (>=1,024 chars)."""
-        if not pending_tool_events:
-            return []
+    @staticmethod
+    def _rebuild_event(piece: Dict[str, Any]) -> Any:
+        """Return a held back piece, with the changes that were made to it."""
+        if not piece["changed"] or not isinstance(piece["raw"], str):
+            return piece["raw"]  # a chat piece is changed in place
+        data_line = f"data: {json.dumps(piece['frame'], ensure_ascii=False)}"
+        return "\n".join([*piece["other_lines"], data_line])
 
-        combined_json = "".join(ev["text"] for ev in pending_tool_events)
-        overlap_prefix = (
-            str(overlap_state.get("tail") or "")
-            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0
-            else ""
-        )
-        # If combined_json parses as complete JSON with no prior overlap, sanitize JSON leaves directly;
-        # when streaming across window boundaries (overlap_prefix present or partial JSON fragment),
-        # include sliding overlap so secrets split across 1,024-char boundaries cannot evade detection.
-        use_overlap = bool(overlap_prefix)
-        if not use_overlap and isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
-            try:
-                parsed_full = json.loads(combined_json)
-                use_overlap = not isinstance(parsed_full, (dict, list))
-            except Exception:
-                use_overlap = True
-
-        if use_overlap:
-            scan_text = f"{overlap_prefix}{combined_json}" if overlap_prefix else combined_json
-            box = [scan_text]
-            mutated, texts = await self._sanitize_tool_args_value(
-                scan_text,
-                lambda val: box.__setitem__(0, str(val)),
-                ma_state,
-                observe_only=observe_only,
-                request_data=request_data,
-                user_api_key_dict=user_api_key_dict,
-            )
-            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
-                tail_src = scan_text if (observe_only or not mutated) else box[0]
-                overlap_state["tail"] = tail_src[-self._sse_overlap_chars:]
-            stripped = self._strip_overlap_prefix(overlap_prefix, box[0]) if overlap_prefix else box[0]
-            if texts:
-                ma_state["sanitized_response_chunks"].append(
-                    self._strip_overlap_prefix(overlap_prefix, "".join(texts))
-                    if overlap_prefix
-                    else "".join(texts)
-                )
-                ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
-            if not mutated or observe_only:
-                return [ev["raw"] for ev in pending_tool_events]
-            masked_payload = stripped
-        else:
-            box = [combined_json]
-            mutated, texts = await self._sanitize_tool_args_value(
-                combined_json,
-                lambda val: box.__setitem__(0, str(val)),
-                ma_state,
-                observe_only=observe_only,
-                request_data=request_data,
-                user_api_key_dict=user_api_key_dict,
-            )
-            if isinstance(overlap_state, dict) and self._sse_overlap_chars > 0:
-                tail_src = combined_json if (observe_only or not mutated) else box[0]
-                overlap_state["tail"] = tail_src[-self._sse_overlap_chars:]
-            if texts:
-                ma_state["sanitized_response_chunks"].extend(texts)
-                ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
-            if not mutated or observe_only:
-                return [ev["raw"] for ev in pending_tool_events]
-            masked_payload = box[0]
-
-        out_events: List[str] = []
-        placed = False
-        for ev in pending_tool_events:
-            for setter in ev["setters"]:
-                if not placed:
-                    setter(masked_payload)
-                    placed = True
-                else:
-                    setter("")
-            rebuilt = list(ev["other_lines"])
-            rebuilt.append(f"data: {json.dumps(ev['frame'], ensure_ascii=False)}")
-            out_events.append("\n".join(rebuilt))
-        return out_events
+    def _count_finished(self, texts: List[Tuple[Any, str, Any]]) -> int:
+        """Count the texts up to the last complete word, so that half a number does not leave before its rest."""
+        joined = "".join(text for _, text, _ in texts)
+        end = len(joined)
+        for count in range(len(texts), 0, -1):
+            if _is_word_border(joined, end):
+                return count
+            end -= len(texts[count - 1][1])
+            if len(joined) - end > self._sse_overlap_chars:
+                break
+        return len(texts)
 
     async def _sanitize_sse_structured_tools(
         self,
@@ -7697,66 +7935,6 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
         return mutated
 
-    async def _process_sse_event(
-        self,
-        raw_event: str,
-        request_data: Dict[str, Any],
-        ma_state: Dict[str, Any],
-        *,
-        observe_only: bool = False,
-    ) -> str:
-        """Parse and scan one standalone SSE event (helper preserved for direct callers)."""
-        ch = self._parse_sse_frame_channels(raw_event, request_data)
-        frame = ch["frame"]
-        if frame is None:
-            return raw_event
-
-        effective_raw = raw_event
-        if ch["has_structured_tools"]:
-            tool_mut = await self._sanitize_sse_structured_tools(
-                frame, ma_state, observe_only=observe_only, request_data=request_data
-            )
-            if tool_mut:
-                rebuilt = list(ch["other_lines"])
-                rebuilt.append(f"data: {json.dumps(frame, ensure_ascii=False)}")
-                effective_raw = "\n".join(rebuilt)
-
-        if ch["tool_delta_text"]:
-            flushed_tool = await self._flush_buffered_tool_sse_window(
-                [
-                    {
-                        "raw": effective_raw,
-                        "frame": frame,
-                        "other_lines": ch["other_lines"],
-                        "text": ch["tool_delta_text"],
-                        "setters": ch["tool_delta_setters"],
-                    }
-                ],
-                ma_state,
-                observe_only=observe_only,
-                request_data=request_data,
-            )
-            effective_raw = flushed_tool[0] if flushed_tool else effective_raw
-
-        if ch["text"]:
-            flushed = await self._flush_buffered_sse_window(
-                [
-                    {
-                        "raw": effective_raw,
-                        "frame": frame,
-                        "other_lines": ch["other_lines"],
-                        "text": ch["text"],
-                        "setters": ch["text_setters"],
-                    }
-                ],
-                ma_state,
-                observe_only=observe_only,
-                request_data=request_data,
-            )
-            return flushed[0] if flushed else effective_raw
-
-        return effective_raw
-
     async def async_post_call_streaming_iterator_hook(
         self,
         user_api_key_dict: Any,
@@ -7779,232 +7957,229 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
         req_data = request_data if isinstance(request_data, dict) else {}
         ma_state = self._ensure_ma_state(req_data)
+        who = {
+            "observe_only": observe_only,
+            "request_data": req_data,
+            "user_api_key_dict": user_api_key_dict,
+        }
         utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         buffer = ""
         emit_bytes: Optional[bool] = None
-        pending_events: List[Dict[str, Any]] = []
-        pending_chars = 0
-        pending_tool_events: List[Dict[str, Any]] = []
-        pending_tool_chars = 0
-        pending_tool_index: Optional[int] = None
-        overlap_state: Dict[str, str] = {"tail": ""}
-        tool_overlap_state: Dict[str, str] = {"tail": ""}
+        # Pieces leave in the order they came, each one after everything in it was checked.
+        held: Deque[Dict[str, Any]] = deque()
+        # What still has to be checked, by channel: (piece, text, how to replace it).
+        waiting: Dict[Tuple[Any, ...], List[Tuple[Dict[str, Any], str, Callable[[Any], None]]]] = {}
+        overlaps: Dict[Tuple[Any, ...], Dict[str, str]] = {}
+        thoughts_masked = False
+        last_sent = time.monotonic()
         streamed_content_started = False
         streamed_raw_chars = 0
         streamed_thinking_chars = 0
 
-        def _encode_out(event_text: str) -> Any:
+        def _encode_out(event_text: Any) -> Any:
+            if not isinstance(event_text, str):
+                return event_text  # a chat piece, which LiteLLM turns into text itself
             out_frame = f"{event_text}\n\n"
             return out_frame.encode("utf-8") if emit_bytes else out_frame
 
-        async def _flush_text_pending() -> List[Any]:
-            nonlocal pending_chars
-            if not pending_events:
-                return []
-            flushed = await self._flush_buffered_sse_window(
-                pending_events,
-                ma_state,
-                observe_only=observe_only,
-                request_data=req_data,
-                user_api_key_dict=user_api_key_dict,
-                overlap_state=overlap_state,
-            )
-            pending_events.clear()
-            pending_chars = 0
-            return [_encode_out(ev_str) for ev_str in flushed]
+        def _log_checked(texts: List[str]) -> None:
+            ma_state["sanitized_response_chunks"].extend(texts)
+            ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
 
-        async def _flush_tool_pending(*, reset_overlap: bool = False) -> List[Any]:
-            nonlocal pending_tool_chars, pending_tool_index
-            if not pending_tool_events:
-                if reset_overlap:
-                    tool_overlap_state["tail"] = ""
-                    pending_tool_index = None
-                return []
-            flushed = await self._flush_buffered_tool_sse_window(
-                pending_tool_events,
-                ma_state,
-                observe_only=observe_only,
-                request_data=req_data,
-                user_api_key_dict=user_api_key_dict,
-                overlap_state=tool_overlap_state,
-            )
-            pending_tool_events.clear()
-            pending_tool_chars = 0
-            if reset_overlap:
-                tool_overlap_state["tail"] = ""
-                pending_tool_index = None
-            return [_encode_out(ev_str) for ev_str in flushed]
+        async def _check(channel: Tuple[Any, ...], *, finished: bool = True) -> None:
+            """Check what waits in a channel. While its text goes on, the last word waits for the next check."""
+            nonlocal thoughts_masked
+            texts = waiting.pop(channel)
+            if not finished:
+                count = self._count_finished(texts)
+                if texts[count:]:
+                    waiting[channel] = texts[count:]
+                texts = texts[:count]
+            joined = "".join(text for _, text, _ in texts)
+            if channel[1] == "tool":
+                new_texts = [joined]
+                masked, checked = await self._sanitize_tool_args_value(joined, new_texts.append, ma_state, **who)
+                _log_checked(checked)
+            else:
+                masked, new_text = await self._check_window(
+                    joined, overlaps.setdefault(channel, {}), ma_state, **who
+                )
+                new_texts = [new_text]
+                if channel[1] == "thoughts":
+                    thoughts_masked = thoughts_masked or masked
+                else:
+                    _log_checked(new_texts)
+            for number, (piece, _, replace) in enumerate(texts):
+                piece["unchecked"] -= 1
+                if masked:
+                    replace(new_texts[-1] if number == 0 else "")
+                    piece["changed"] = True
 
-        async def _handle_sse_event(event_body: str) -> List[Tuple[bool, Any]]:
-            nonlocal pending_chars, pending_tool_chars, pending_tool_index, streamed_raw_chars, streamed_thinking_chars
-            out_chunks: List[Tuple[bool, Any]] = []
-            ch = self._parse_sse_frame_channels(event_body, req_data)
-            frame = ch["frame"]
-            other_lines = ch["other_lines"]
-            text = ch["text"]
-            text_setters = ch["text_setters"]
-            tool_delta_text = ch["tool_delta_text"]
-            tool_delta_setters = ch["tool_delta_setters"]
-            tool_delta_idx = ch["tool_delta_index"]
-            has_structured_tools = ch["has_structured_tools"]
-            is_terminal = ch["is_terminal"]
-            is_block_stop = ch["is_block_stop"]
+        def _release() -> List[Tuple[bool, Any]]:
+            """Take out the pieces that are completely checked, in order."""
+            released: List[Tuple[bool, Any]] = []
+            while held and not held[0]["unchecked"]:
+                piece = held.popleft()
+                if thoughts_masked:
+                    for choice in _safe_field(piece["raw"], "choices") or []:
+                        _drop_thinking_blocks(_safe_field(choice, "delta"))
+                released.append((piece["is_content"], _encode_out(self._rebuild_event(piece))))
+            return released
+
+        async def _check_alone(chunk: Any) -> List[Tuple[bool, Any]]:
+            """Check a complete answer, or an object of another protocol."""
+            nonlocal streamed_raw_chars
+            for channel in list(waiting):
+                await _check(channel)
+            texts: List[str] = []
+            if _safe_field(chunk, "candidates") is not None:
+                _, texts = await self._sanitize_genai_candidates(chunk, ma_state, **who)
+            elif (
+                _safe_field(chunk, "choices") is not None
+                or isinstance(_safe_field(chunk, "content"), list)
+                or _safe_field(chunk, "content_block") is not None
+                or _safe_field(chunk, "delta") is not None
+            ):
+                _, texts = await self._sanitize_non_native_response(chunk, ma_state, **who)
+            if texts:
+                streamed_raw_chars += sum(len(text) for text in texts)
+                _log_checked(texts)
+            return [*_release(), (True, chunk)]
+
+        async def _handle_piece(raw: Any, ch: Dict[str, Any]) -> List[Tuple[bool, Any]]:
+            """Hold a piece back until there is enough for one check. Returns what can be sent now."""
+            nonlocal streamed_raw_chars, streamed_thinking_chars
+            frame, texts = ch["frame"], ch["texts"]
+            if _safe_field(frame, "type") == "ping":
+                return [(False, _encode_out(raw))]  # it may come in the middle of a tool call
 
             if frame is not None:
                 f_out, f_think = HierarchicalBudgetCallback._count_frame_chars_breakdown(frame)
-                streamed_raw_chars += max(f_out, len(text or "") + len(tool_delta_text or ""))
+                answer_chars = sum(len(text) for channel, text, _ in texts if channel[1] != "thoughts")
+                streamed_raw_chars += max(f_out, answer_chars)
                 streamed_thinking_chars += f_think
-            else:
+
+            channels = {channel for channel, _, _ in texts}
+            has_structured_tools = bool(ch["structured_tool_slots"])
+            for channel in list(waiting):
+                if has_structured_tools or _has_ended(channel, channels):
+                    await _check(channel)
+
+            piece = {
+                "raw": raw,
+                "frame": frame,
+                "other_lines": ch["other_lines"],
+                "changed": False,
+                "unchecked": 0,
+                "is_content": has_structured_tools or any(text for _, text, _ in texts),
+            }
+            if has_structured_tools:
+                piece["changed"] = await self._sanitize_sse_structured_tools(frame, ma_state, **who)
+            held.append(piece)
+            for channel, text, replace in texts:
                 if text:
-                    streamed_raw_chars += len(text)
-                if tool_delta_text:
-                    streamed_raw_chars += len(tool_delta_text)
+                    waiting.setdefault(channel, []).append((piece, text, replace))
+                    piece["unchecked"] += 1
 
-            effective_raw = event_body
-            if frame is not None and has_structured_tools:
-                # Flush any prior buffered text/tool deltas before emitting this structured tool frame
-                out_chunks.extend((True, item) for item in await _flush_text_pending())
-                out_chunks.extend((True, item) for item in await _flush_tool_pending(reset_overlap=True))
-                tool_mutated = await self._sanitize_sse_structured_tools(
-                    frame,
-                    ma_state,
-                    observe_only=observe_only,
-                    request_data=req_data,
-                    user_api_key_dict=user_api_key_dict,
-                )
-                if tool_mutated:
-                    rebuilt = list(other_lines)
-                    rebuilt.append(f"data: {json.dumps(frame, ensure_ascii=False)}")
-                    effective_raw = "\n".join(rebuilt)
+            for channel in list(waiting):
+                if ch["is_terminal"]:
+                    await _check(channel)
+                elif channel[1] != "tool":
+                    size = sum(len(text) for _, text, _ in waiting[channel])
+                    if channel[1] != "thoughts" and _ends_a_sentence(raw, waiting[channel], size):
+                        await _check(channel)
+                    elif size >= self._sse_scan_window_chars:
+                        await _check(channel, finished=False)
+            return _release()
 
-            if frame is not None and tool_delta_text:
-                out_chunks.extend((True, item) for item in await _flush_text_pending())
-                if (
-                    pending_tool_events
-                    and pending_tool_index is not None
-                    and tool_delta_idx is not None
-                    and tool_delta_idx != pending_tool_index
-                ):
-                    out_chunks.extend((True, item) for item in await _flush_tool_pending(reset_overlap=True))
-                pending_tool_events.append({
-                    "raw": effective_raw,
-                    "frame": frame,
-                    "other_lines": other_lines,
-                    "text": tool_delta_text,
-                    "setters": tool_delta_setters,
-                })
-                pending_tool_chars += len(tool_delta_text)
-                if tool_delta_idx is not None:
-                    pending_tool_index = tool_delta_idx
-                if pending_tool_chars >= self._sse_scan_window_chars or is_terminal:
-                    out_chunks.extend(
-                        (True, item) for item in await _flush_tool_pending(reset_overlap=is_terminal)
-                    )
-            elif frame is not None and text:
-                out_chunks.extend((True, item) for item in await _flush_tool_pending(reset_overlap=True))
-                pending_events.append({
-                    "raw": effective_raw,
-                    "frame": frame,
-                    "other_lines": other_lines,
-                    "text": text,
-                    "setters": text_setters,
-                })
-                pending_chars += len(text)
-                should_flush = (
-                    pending_chars >= self._sse_scan_window_chars
-                    or is_terminal
-                    or _is_sentence_boundary(text)
-                )
-                if should_flush:
-                    out_chunks.extend((True, item) for item in await _flush_text_pending())
+        def _has_ended(channel: Tuple[Any, ...], new_channels: Set[Tuple[Any, ...]]) -> bool:
+            """True when a held text or tool call ends before a piece that belongs to `new_channels`."""
+            same_answer = {new for new in new_channels if new[0] == channel[0]}
+            if channel in new_channels or (new_channels and not same_answer):
+                return False
+            if channel[1] == "tool" and any(new[1] == "tool" for new in same_answer):
+                # Usually the next tool call starts here, but some models write several at the same time.
+                return _is_complete_json("".join(text for _, text, _ in waiting[channel]))
+            return True
+
+        def _ends_a_sentence(raw: Any, texts: List[Tuple[Dict[str, Any], str, Any]], size: int) -> bool:
+            if isinstance(raw, str):
+                newest = texts[-1][0]
+                return _is_sentence_boundary("".join(text for piece, text, _ in texts if piece is newest))
+            return size >= CHAT_SCAN_MIN_CHARS and _is_sentence_boundary(
+                "".join(text for _, text, _ in texts[-16:])
+            )
+
+        def _keep_alive(raw: Any, ch: Dict[str, Any]) -> List[Tuple[bool, Any]]:
+            """Return something harmless for a client that has not heard anything for a while."""
+            if time.monotonic() - last_sent < STREAM_KEEPALIVE_SEC:
+                return []
+            if not isinstance(raw, str):
+                return [(False, self._empty_chat_piece(raw))]
+            if str(_safe_field(ch["frame"], "type") or "").startswith("content_block"):
+                return [(False, _encode_out('event: ping\ndata: {"type": "ping"}'))]
+            return []
+
+        def _split(chunk: Any) -> Iterator[Tuple[Any, Optional[Dict[str, Any]]]]:
+            """Read the complete SSE events in a chunk, or an object that LiteLLM hands over."""
+            nonlocal buffer, emit_bytes
+            if isinstance(chunk, (bytes, bytearray)):
+                emit_bytes = True
+                buffer += utf8_decoder.decode(bytes(chunk), final=False)
+            elif isinstance(chunk, str):
+                if emit_bytes is None:
+                    emit_bytes = False
+                buffer += chunk
             else:
-                out_chunks.extend((True, item) for item in await _flush_text_pending())
-                out_chunks.extend((True, item) for item in await _flush_tool_pending(reset_overlap=True))
-                out_chunks.append((bool(has_structured_tools), _encode_out(effective_raw)))
-                if is_block_stop:
-                    pending_tool_index = None
-                    tool_overlap_state["tail"] = ""
-            return out_chunks
+                _merge_stream_usage(req_data, chunk)
+                yield chunk, self._read_chat_piece(chunk)
+                return
+            *events, buffer = _SSE_EVENT_SPLIT_RE.split(buffer)
+            for event_body in events:
+                if event_body.strip():
+                    yield event_body, self._parse_sse_frame_channels(event_body, req_data)
 
         try:
-            async for chunk in response:
-                if isinstance(chunk, (bytes, bytearray)):
-                    emit_bytes = True
-                    buffer += utf8_decoder.decode(bytes(chunk), final=False)
-                elif isinstance(chunk, str):
-                    if emit_bytes is None:
-                        emit_bytes = False
-                    buffer += chunk
-                else:
-                    # Non-SSE structured chunk (dict or GenerateContentResponse / ModelResponseStream)
-                    _merge_stream_usage(req_data, chunk)
-                    if _safe_field(chunk, "candidates") is not None:
-                        _, texts = await self._sanitize_genai_candidates(
-                            chunk,
-                            ma_state,
-                            observe_only=observe_only,
-                            request_data=req_data,
-                            user_api_key_dict=user_api_key_dict,
-                        )
-                        if texts:
-                            streamed_raw_chars += sum(len(t) for t in texts)
-                            ma_state["sanitized_response_chunks"].extend(texts)
-                            ma_state["sanitized_response"] = "".join(
-                                ma_state["sanitized_response_chunks"]
-                            )
-                    elif (
-                        _safe_field(chunk, "choices") is not None
-                        or isinstance(_safe_field(chunk, "content"), list)
-                        or _safe_field(chunk, "content_block") is not None
-                        or _safe_field(chunk, "delta") is not None
-                    ):
-                        _, texts = await self._sanitize_non_native_response(
-                            chunk,
-                            ma_state,
-                            observe_only=observe_only,
-                            request_data=req_data,
-                            user_api_key_dict=user_api_key_dict,
-                        )
-                        if texts:
-                            streamed_raw_chars += sum(len(t) for t in texts)
-                            ma_state["sanitized_response_chunks"].extend(texts)
-                            ma_state["sanitized_response"] = "".join(
-                                ma_state["sanitized_response_chunks"]
-                            )
-                    yield chunk
-                    continue
-
-                # Flush every complete SSE event delimited by a blank line
-                parts = _SSE_EVENT_SPLIT_RE.split(buffer)
-                buffer = parts.pop()
-                for event_body in parts:
-                    if not event_body.strip():
-                        continue
-                    for is_content, out_chunk in await _handle_sse_event(event_body):
+            source = response.__aiter__()
+            source_error: Optional[Exception] = None
+            while True:
+                try:
+                    chunk = await source.__anext__()
+                except StopAsyncIteration:
+                    break
+                except Exception as exc:
+                    # The model's stream broke. What is held back is charged, so it is still checked and sent.
+                    source_error = exc
+                    break
+                for raw, ch in _split(chunk):
+                    if ch is None:
+                        ready = await _check_alone(raw)
+                    else:
+                        ready = await _handle_piece(raw, ch) or _keep_alive(raw, ch)
+                    for is_content, out_chunk in ready:
                         yield out_chunk
-                        if is_content:
-                            streamed_content_started = True
+                        last_sent = time.monotonic()
+                        streamed_content_started = streamed_content_started or is_content
 
-            # Flush incremental UTF-8 decoder at EOF (zero split-byte corruption)
-            if emit_bytes:
-                tail = utf8_decoder.decode(b"", final=True)
-                if tail:
-                    buffer += tail
+            if source_error is None:
+                # Flush incremental UTF-8 decoder at EOF (zero split-byte corruption)
+                if emit_bytes:
+                    buffer += utf8_decoder.decode(b"", final=True)
 
-            # Flush trailing partial event at EOF if present
-            if buffer.strip():
-                for is_content, out_chunk in await _handle_sse_event(buffer):
+                # Flush trailing partial event at EOF if present
+                if buffer.strip():
+                    ch = self._parse_sse_frame_channels(buffer, req_data)
+                    for is_content, out_chunk in await _handle_piece(buffer, ch):
+                        yield out_chunk
+                        streamed_content_started = streamed_content_started or is_content
+
+            for channel in list(waiting):
+                await _check(channel)
+                for is_content, out_chunk in _release():
                     yield out_chunk
-                    if is_content:
-                        streamed_content_started = True
-
-            # Flush any remaining buffered SSE text or tool-argument windows at stream EOF
-            for out_chunk in await _flush_text_pending():
-                yield out_chunk
-                streamed_content_started = True
-            for out_chunk in await _flush_tool_pending(reset_overlap=True):
-                yield out_chunk
-                streamed_content_started = True
+                    streamed_content_started = streamed_content_started or is_content
+            if source_error is not None:
+                raise source_error
         except HTTPException as exc:
             if exc.status_code == 400 and ma_state.get("response_verdict") == "BLOCKED":
                 await self._emit_blocked_audit(
@@ -8414,7 +8589,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             usage_format=usage_fmt,
         )
         tokens = (0, 0, _exclusive_output_tokens(out_t, think_t, usage_fmt), think_t)
-        return cost_micro, tokens, out_t + think_t
+        return cost_micro, tokens, sum(tokens)
 
     def _schedule_stream_settle_watchdog(
         self,
@@ -8509,12 +8684,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                         _exclusive_output_tokens(out_t, think_t, usage_fmt),
                         think_t,
                     )
-                    total_tokens_for_tpm = (
-                        in_t
-                        + out_t
-                        + think_t
-                        + (cache_t if usage_fmt == "anthropic" else 0)
-                        + cache_create_t
+                    total_tokens_for_tpm = _total_tokens_for_tpm(
+                        in_t, out_t, cache_t, think_t, cache_create_t, usage_fmt
                     )
                 else:
                     est_in = int(ctx.get("prompt_est_input_tokens") or 0)
@@ -9244,6 +9415,35 @@ class HierarchicalBudgetCallback(CustomLogger):
                 total_media_tokens += media_tok
         return total_text_bytes + (total_media_tokens * 4)
 
+    @classmethod
+    def _estimate_price_micro_usd(
+        cls,
+        data: Mapping[str, Any],
+        model: str,
+        model_cfg: Optional[Dict[str, str]],
+        input_tokens: int,
+        output_tokens: int = 0,
+        thinking_tokens: int = 0,
+    ) -> int:
+        """Price of a request that has not run yet.
+
+        With cache points, Claude may write the whole prompt to its cache, which costs more than reading it.
+        """
+        if data.get("cache_control_injection_points") and _calls_claude({"model": model}):
+            return cls._compute_cost_micro_usd(
+                model,
+                0,
+                output_tokens,
+                0,
+                thinking_tokens,
+                pricing_override=model_cfg,
+                usage_format="anthropic",
+                cache_creation_tokens=input_tokens,
+            )
+        return cls._compute_cost_micro_usd(
+            model, input_tokens, output_tokens, 0, thinking_tokens, pricing_override=model_cfg
+        )
+
     def _estimate_raw_cost_micro_usd(
         self,
         data: Dict[str, Any],
@@ -9259,13 +9459,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         est_input_tokens = max(64, measured_bytes // 4)
         est_output_tokens = self._extract_requested_base_output_tokens(data)
         est_thinking_tokens = self._extract_requested_thinking_tokens(data)
-        return self._compute_cost_micro_usd(
-            requested_model,
-            est_input_tokens,
-            est_output_tokens,
-            0,
-            est_thinking_tokens,
-            pricing_override=model_cfg,
+        return self._estimate_price_micro_usd(
+            data, requested_model, model_cfg, est_input_tokens, est_output_tokens, est_thinking_tokens
         )
 
     @classmethod
@@ -9317,21 +9512,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         est_input_tokens = max(64, measured_bytes // 4)
         est_output_tokens = self._extract_requested_base_output_tokens(data)
         est_thinking_tokens = self._extract_requested_thinking_tokens(data)
-        deterministic_input_cost = self._compute_cost_micro_usd(
-            requested_model,
-            est_input_tokens,
-            0,
-            0,
-            0,
-            pricing_override=model_cfg,
+        deterministic_input_cost = self._estimate_price_micro_usd(
+            data, requested_model, model_cfg, est_input_tokens
         )
-        raw_est = self._compute_cost_micro_usd(
-            requested_model,
-            est_input_tokens,
-            est_output_tokens,
-            0,
-            est_thinking_tokens,
-            pricing_override=model_cfg,
+        raw_est = self._estimate_price_micro_usd(
+            data, requested_model, model_cfg, est_input_tokens, est_output_tokens, est_thinking_tokens
         )
         reservation = max(RESERVATION_FLOOR_MICRO_USD, deterministic_input_cost, raw_est)
         return reservation, raw_prompt_est_tokens
@@ -9382,14 +9567,12 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         tightest_remaining_micro = min(remaining_candidates)
         est_in = max(64, int(prompt_est_input_tokens or 0))
-        det_input_micro = self._compute_cost_micro_usd(
-            served_model, est_in, 0, 0, 0, pricing_override=served_model_cfg
-        )
+        det_input_micro = self._estimate_price_micro_usd(data, served_model, served_model_cfg, est_in)
         remaining_for_output_micro = max(0, tightest_remaining_micro - det_input_micro)
 
         # Compute effective per-1M output cost (including long-context output multiplier)
-        one_m_out_cost = self._compute_cost_micro_usd(
-            served_model, est_in, 1_000_000, 0, 0, pricing_override=served_model_cfg
+        one_m_out_cost = self._estimate_price_micro_usd(
+            data, served_model, served_model_cfg, est_in, 1_000_000
         ) - det_input_micro
         out_micro_per_token = max(float(one_m_out_cost) / 1_000_000.0, 0.01)
 
@@ -11485,20 +11668,9 @@ class HierarchicalBudgetCallback(CustomLogger):
         billing_cycle_start_day: int = 1,
     ) -> int:
         """Compute Retry-After seconds until next budget period reset in the org timezone."""
-        if triggered_scope == "user_daily":
-            local_dt = now_utc.astimezone(org_tz)
-            next_day = local_dt.date() + dt.timedelta(days=1)
-            next_reset = dt.datetime(
-                next_day.year, next_day.month, next_day.day, 0, 0, 0, tzinfo=org_tz
-            )
-            delta_sec = int(
-                (
-                    next_reset.astimezone(dt.timezone.utc)
-                    - now_utc.astimezone(dt.timezone.utc)
-                ).total_seconds()
-            )
-            return max(60, delta_sec)
-        return _seconds_until_month_reset(now_utc, org_tz, billing_cycle_start_day)
+        return _seconds_until_budget_reset(
+            triggered_scope, now_utc, org_tz, billing_cycle_start_day
+        )
 
     async def _get_scope_enforcement_mode(
         self,
@@ -13339,6 +13511,23 @@ class HierarchicalBudgetCallback(CustomLogger):
                         else 100.0
                     )
                 self._append_user_budget_headers(block_headers, block_ctx)
+                if _is_chat_completions_request(data, call_type):
+                    # Chat tools show this text to the developer as it is, so the link for a top-up
+                    # goes into a header.
+                    if topup_url:
+                        block_headers["X-AGY-Topup-Url"] = topup_url
+                    raise HTTPException(
+                        status_code=429,
+                        detail=_describe_used_up_budget(
+                            triggered_scope,
+                            spend_usd_opt,
+                            limit_usd_opt,
+                            _next_budget_reset(
+                                triggered_scope, now_utc, org_tz, billing_cycle_start_day
+                            ),
+                        ),
+                        headers=block_headers,
+                    )
                 topup_hint = (
                     f"Request a temporary top-up at {topup_url} "
                     if topup_url
@@ -14271,12 +14460,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                                 _exclusive_output_tokens(out_t, think_t, usage_fmt),
                                 think_t,
                             )
-                            partial_total_tokens_for_tpm = (
-                                in_t
-                                + out_t
-                                + think_t
-                                + (cache_t if usage_fmt == "anthropic" else 0)
-                                + cache_create_t
+                            partial_total_tokens_for_tpm = _total_tokens_for_tpm(
+                                in_t, out_t, cache_t, think_t, cache_create_t, usage_fmt
                             )
                     if (eff_stream_err is not None or not is_client_disconnect) and partial_cost_micro > 0:
                         ctx_now["_partial_settled_cost_micro"] = partial_cost_micro
@@ -15495,12 +15680,8 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         if stream_err is None:
             reported_out_tok = _exclusive_output_tokens(out_tok, think_tok, usage_format)
-            actual_total_tokens_for_tpm = (
-                in_tok
-                + out_tok
-                + think_tok
-                + (cache_tok if usage_format == "anthropic" else 0)
-                + cache_create_tok
+            actual_total_tokens_for_tpm = _total_tokens_for_tpm(
+                in_tok, out_tok, cache_tok, think_tok, cache_create_tok, usage_format
             )
 
         # Sink 1: Redis budget settlement (isolated from BigQuery sinks)

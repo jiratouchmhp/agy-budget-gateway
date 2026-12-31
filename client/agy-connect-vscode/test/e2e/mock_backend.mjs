@@ -19,7 +19,25 @@ const DEFAULTS = {
   expiresIn: 900,
   // A replaced refresh token is accepted for this long. After that, using it signs the device out.
   graceMs: 60_000,
+  copilotEnabled: true,
+  budgetUsedUp: false,
 };
+const EFFORT_LEVELS = ['low', 'medium', 'high'];
+const BUDGET_MESSAGE = 'You have used your $25.00 budget for today. It resets on January 1 at 00:00 (UTC).';
+
+/** Asks for one tool call first, then answers with what the tool returned. */
+function answerChat({ model, messages, tools = [] }) {
+  const result = messages.findLast((m) => m.role === 'tool');
+  const view = tools.find((tool) => tool.function.name === 'view');
+  const folder = /(\/[^\s"'<>]*ws1|[A-Za-z]:\\[^\s"'<>]*ws1)/.exec(JSON.stringify(messages).replaceAll('\\\\', '\\'));
+  if (!result && view && folder) {
+    return {
+      // Gemini signs its calls inside the ID, so it is long and has special letters.
+      tool_calls: [{ index: 0, id: `call_1__thought__${'AY89a1+/Zz='.repeat(150)}`, type: 'function', function: { name: 'view', arguments: JSON.stringify({ path: folder[1] }) } }],
+    };
+  }
+  return { content: `pong from gateway ${model}. The tool said: ${result ? String(result.content).slice(0, 80) : 'nothing'}` };
+}
 
 async function makeCertificate(dir) {
   const config = path.join(dir, 'openssl.cnf');
@@ -84,11 +102,15 @@ export async function startBackend({ dir, logFile }) {
     return null;
   }
 
-  function handle(route, body, res) {
-    const send = (status, value) => {
-      res.writeHead(status, { 'Content-Type': 'application/json' });
+  function handle(route, body, res, headers) {
+    const send = (status, value, extra = {}) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...extra });
       res.end(JSON.stringify(value));
     };
+    const surface = headers['x-agy-client-surface'];
+    if (surface === 'copilot-vscode' && !options.copilotEnabled) {
+      return send(403, { error: { message: 'COPILOT_DISABLED: Your admin has turned off GitHub Copilot for company models.' } });
+    }
     if (route.endsWith('/device/complete-bootstrap')) {
       tokens = { current: newRefreshToken(), previous: null, replacedAt: 0, revoked: false };
       return send(200, issue());
@@ -109,7 +131,39 @@ export async function startBackend({ dir, logFile }) {
       return send(200, { models });
     }
     if (route.endsWith('/v1/models')) {
-      return send(200, { object: 'list', data: options.allowedModels.map((m) => ({ id: m.modelId, object: 'model' })) });
+      const data = options.allowedModels.map((m) => ({
+        id: m.modelId,
+        object: 'model',
+        display_name: m.displayName,
+        context_window: 1_000_000,
+        max_output_tokens: 65_536,
+        supports_images: true,
+        supports_tools: true,
+        effort_levels: EFFORT_LEVELS,
+        default_effort: 'medium',
+      }));
+      return send(200, { object: 'list', data });
+    }
+    if (route.endsWith('/v1/chat/completions')) {
+      const request = JSON.parse(body);
+      record({
+        chat: request.model,
+        surface,
+        effort: request.reasoning_effort,
+        tools: (request.tools || []).length,
+        toolResults: request.messages.filter((m) => m.role === 'tool').map((m) => ({ id: m.tool_call_id, content: String(m.content).slice(0, 200) })),
+      });
+      if (options.budgetUsedUp) {
+        return send(429, { error: { message: BUDGET_MESSAGE } }, { 'X-AGY-Block-Category': 'budget', 'X-AGY-Error-Code': 'BUDGET_EXCEEDED' });
+      }
+      const event = (value) => res.write(`data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', model: request.model, ...value })}\n\n`);
+      const delta = answerChat(request);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      event({ choices: [{ index: 0, delta: { reasoning_content: 'Thinking about it. ' } }] });
+      event({ choices: [{ index: 0, delta }] });
+      event({ choices: [{ index: 0, delta: {}, finish_reason: delta.tool_calls ? 'tool_calls' : 'stop' }] });
+      event({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020 } });
+      return res.end('data: [DONE]\n\n');
     }
     const generate = /\/v1beta\/models\/([^:/]+):(generateContent|streamGenerateContent)$/.exec(route);
     if (generate) {
@@ -136,7 +190,7 @@ export async function startBackend({ dir, logFile }) {
     req.on('end', () => {
       const route = new URL(req.url, 'https://127.0.0.1').pathname;
       record({ method: req.method, route });
-      handle(route, Buffer.concat(chunks).toString('utf8'), res);
+      handle(route, Buffer.concat(chunks).toString('utf8'), res, req.headers);
     });
   });
   await new Promise((resolve, reject) => {

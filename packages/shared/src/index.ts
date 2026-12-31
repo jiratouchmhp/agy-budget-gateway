@@ -65,6 +65,7 @@ export {
 } from './pricing.js';
 export * from './schemas.js';
 export * from './modelEffort.js';
+export * from './modelLimits.js';
 export * from './modelSort.js';
 export * from './modelVisibility.js';
 export * from './finopsEngine.js';
@@ -127,6 +128,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   evalDefaultMaxBudgetUsd: number;
   evalHardMaxBudgetUsd: number;
   laptopSafetyPolicy: LaptopSafetyPolicy;
+  copilotEnabled: boolean;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   modelArmorToolResultPiAction: 'leave_out',
@@ -159,4 +161,5 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   evalDefaultMaxBudgetUsd: 10.0,
   evalHardMaxBudgetUsd: 25.0,
   laptopSafetyPolicy: DEFAULT_LAPTOP_SAFETY_POLICY,
+  copilotEnabled: true,
 };

@@ -1,10 +1,10 @@
 {
   "name": "agy-connect",
   "publisher": "antigravity-gateway",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "displayName": "Antigravity Connect",
   "icon": "assets/icon.png",
-  "description": "Connect Antigravity IDE, VS Code, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
+  "description": "Connect Antigravity, GitHub Copilot Chat in VS Code, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
   "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
@@ -15,6 +15,7 @@
   "keywords": [
     "antigravity",
     "connect",
+    "copilot",
     "enterprise",
     "gateway",
     "usage-monitor"
@@ -39,10 +40,17 @@
   },
   "scripts": {
     "vscode:uninstall": "node ./src/uninstallHook.js",
-    "test": "node --test test/extension.test.mjs",
+    "test": "node --test test/extension.test.mjs test/copilot.test.mjs",
     "package": "node scripts/build_vsix.mjs"
   },
   "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "agy-gateway",
+        "displayName": "Company gateway",
+        "managementCommand": "agyConnect.status"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {
@@ -101,6 +109,10 @@
       {
         "command": "agyConnect.restartAntigravity",
         "title": "Antigravity Connect: Restart Antigravity"
+      },
+      {
+        "command": "agyConnect.openCopilotChat",
+        "title": "Antigravity Connect: Open Copilot Chat"
       },
       {
         "command": "agyConnect.checkForUpdates",

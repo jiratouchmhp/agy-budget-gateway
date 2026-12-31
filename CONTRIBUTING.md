@@ -44,7 +44,7 @@ make test-all
 | :--- | :--- | :--- |
 | TypeScript (Vitest) | `pnpm test` | Control Plane API, RBAC, budget engine, token broker, and `/api/v1/broker/me/usage` isolation |
 | Python (`unittest`) | `pnpm test:py` | Gateway Redis Lua budget reservation, Model Armor streaming redaction, IAP relay, and loopback helpers |
-| VS Code / Antigravity extension | `node --test` | `client/agy-connect-vscode/test/extension.test.mjs` |
+| VS Code / Antigravity extension | `node --test` | `client/agy-connect-vscode/test/*.test.mjs` |
 | Go CLI | `go test -race ./...` | `client/agy-connect` token broker, OS keychain storage, and usage monitor TUI |
 
 If your change touches Terraform files under `infra/terraform/`, run formatting and validation checks too:

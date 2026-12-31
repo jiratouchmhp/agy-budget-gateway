@@ -606,7 +606,7 @@ class CallbacksHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(callbacks._is_sentence_boundary("Clean sentence. "))
         self.assertTrue(callbacks._is_sentence_boundary("Line break.\n"))
 
-        # 6. Streamed tool arguments >= 1024 chars carry sliding overlap across windows
+        # 6. Streamed tool arguments are held until complete and scanned once as parsed JSON
         ma_tool = callbacks.NativeGenAIModelArmorCallback()
         ma_tool._enabled = True
         ma_tool._project_id = "demo-proj"
@@ -637,8 +637,8 @@ class CallbacksHardeningTests(unittest.IsolatedAsyncioTestCase):
                 {"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "run"}]},
             )
         ]
-        self.assertEqual(len(scanned_tool_windows), 2)
-        self.assertIn("SSN-123-45-6789", scanned_tool_windows[1])
+        self.assertEqual(len(scanned_tool_windows), 1)
+        self.assertIn("SSN-123-45-6789", scanned_tool_windows[0])
 
         # 7. SOC audit NEVER writes raw response when response_verdict == "SKIPPED" or unknown guardrail
         fake_bq = _RecordingBQ()

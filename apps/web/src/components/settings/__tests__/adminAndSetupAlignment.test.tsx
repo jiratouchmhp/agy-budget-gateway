@@ -598,7 +598,8 @@ describe('Admin & Setup Wizard IA alignment', () => {
     expect(wsHtml).toContain('Access token lifetime');
     expect(wsHtml).toContain('ops-broker-refresh-ttl-card');
     expect(wsHtml).toContain('Max devices per person');
-    expect(wsHtml).toContain('Antigravity IDE only');
+    expect(wsHtml).toContain('Approved tools only');
+    expect(wsHtml).toContain('GitHub Copilot');
     expect(wsHtml).toContain('dist-card-mdm-kits');
     // Cleanly retired static keys -> no redundant standalone static keys card or danger zone
     expect(wsHtml).not.toContain('ops-workstation-auth-policy');

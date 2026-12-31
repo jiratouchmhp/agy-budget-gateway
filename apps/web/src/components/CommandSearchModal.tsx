@@ -76,10 +76,10 @@ const PAGE_WORDS: Partial<Record<string, string>> = {
   health: 'status operations uptime latency',
   settings: 'timezone currency fiscal general',
   'settings/notifications': 'slack teams email webhook',
-  'settings/workstations': 'workstations extension vsix mdm auto-update device broker mtls refresh token distribution',
+  'settings/workstations': 'workstations extension vsix mdm auto-update device broker mtls refresh token distribution github copilot approved tools',
   'settings/data': 'usage data retention export',
   me: 'my usage personal budget spend quota',
-  connect: 'connect tools install setup extension vsix ide vscode antigravity cli devices',
+  connect: 'connect tools install setup extension vsix ide vscode antigravity cli devices github copilot',
 };
 
 function unitMark(id: string): ReactNode {

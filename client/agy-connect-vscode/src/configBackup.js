@@ -1001,11 +1001,8 @@ function hasOtherSettingsChanged(currBytes, origBytes, hadOriginal) {
   if (!hadOriginal) {
     return currRest !== '{}';
   }
-  const origRest = nonGatewaySettingsCanonical(origBytes);
-  if (origRest === null) {
-    return true;
-  }
-  return currRest !== origRest;
+  // We start from an empty object when the original is not JSON
+  return currRest !== (nonGatewaySettingsCanonical(origBytes) ?? '{}');
 }
 
 /**
@@ -1458,20 +1455,11 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
   let action = 'no_config_present';
   let description = 'No config.json present';
 
-  const matchesWrittenHash = Boolean(
-    currExists &&
-      manifest &&
-      typeof manifest.writtenConfigSha256 === 'string' &&
-      manifest.writtenConfigSha256.length > 0 &&
-      sha256Hex(currBytes) === manifest.writtenConfigSha256,
-  );
-
+  // Compares the settings and not a hash of the file. The user may have installed a plugin before we
+  // wrote the file for the last time, and then our own last version already contains it.
   const hadOriginal = Boolean(hasOrigBackup && (!manifest || manifest.existedBefore));
-  const userEditedOtherSettings = Boolean(
-    currExists &&
-      !matchesWrittenHash &&
-      hasOtherSettingsChanged(currBytes, origBytes, hadOriginal),
-  );
+  const userEditedOtherSettings =
+    currExists && hasOtherSettingsChanged(currBytes, origBytes, hadOriginal);
 
   if (userEditedOtherSettings) {
     const currObj = parseJsonObjectOrNull(currBytes);

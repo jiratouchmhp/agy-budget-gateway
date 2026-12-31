@@ -104,7 +104,7 @@ Individual build and test targets:
 | `make test-all` | `make test && make test-vsix && make test-go` | Runs all four suites: Vitest, Python `unittest`, VSIX `node --test`, and Go `go test -race` |
 | `make test` | `pnpm test && pnpm test:py` | Vitest suites (`apps/api/src/tests/` and `apps/api/src/__tests__/`) plus Python tests |
 | `make test-py` | `pnpm test:py` | Python `unittest` suites in `gateway/tests/` and `client/loopback_helper/tests/` |
-| `make test-vsix` | `cd client/agy-connect-vscode && node --test test/extension.test.mjs` | VS Code and Antigravity IDE extension (`agy-connect.vsix`) unit tests |
+| `make test-vsix` | `cd client/agy-connect-vscode && npm test` | VS Code and Antigravity IDE extension (`agy-connect.vsix`) unit tests |
 | `make test-go` | `cd client/agy-connect && go test -race ./...` | Go `agy-connect` CLI broker, keychain, URI handler, and usage monitor tests |
 
 To test the extension in a real VS Code with Antigravity and a mock gateway, build it and run the end-to-end test. It is not part of `make test-all`, and it downloads VS Code and Antigravity on the first run:

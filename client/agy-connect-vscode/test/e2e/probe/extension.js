@@ -91,6 +91,21 @@ async function ask() {
   return { label: model.label, status: res.status, error: res.error, body: String(res.text || '').slice(0, 300) };
 }
 
+// Listing is open to every extension. Using a model of ours is not.
+async function copilotModels() {
+  const models = await vscode.lm.selectChatModels({ vendor: 'agy-gateway' });
+  let refused = null;
+  if (models[0]) {
+    try {
+      const reply = await models[0].sendRequest([vscode.LanguageModelChatMessage.User('hi')]);
+      for await (const _ of reply.text) refused = false;
+    } catch (err) {
+      refused = String(err && err.message);
+    }
+  }
+  return { ids: models.map((m) => m.id), refused, smallTasks: vscode.workspace.getConfiguration('chat').get('byokUtilityModelDefault') };
+}
+
 let last = '';
 async function report() {
   const connect = vscode.extensions.getExtension('antigravity-gateway.agy-connect');
@@ -123,10 +138,11 @@ function runCommand() {
     return;
   }
   const { id, command, args = [] } = request;
-  const run = command === 'e2e.ask' ? ask() : Promise.resolve(vscode.commands.executeCommand(command, ...args));
+  const own = { 'e2e.ask': ask, 'e2e.copilotModels': copilotModels }[command];
+  const run = own ? own() : Promise.resolve(vscode.commands.executeCommand(command, ...args));
   log({ started: id, command });
   run.then(
-    (result) => log({ done: id, command, result: command === 'e2e.ask' ? result : undefined }),
+    (result) => log({ done: id, command, result: own ? result : undefined }),
     (err) => log({ done: id, command, error: String(err && err.message) }),
   );
 }

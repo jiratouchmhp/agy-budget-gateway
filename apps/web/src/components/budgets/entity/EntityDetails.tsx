@@ -38,6 +38,9 @@ export function EntityDetails({ form, state }: { form: EntityForm; state: NonNul
           onChange={(e) => setName(e.target.value)}
           className="ledger-input"
         />
+        {state.kind === 'edit-org' ? (
+          <p className="ledger-hint">MDM kits stop working after a rename, so download them again.</p>
+        ) : null}
       </div>
 
       {state.kind === 'edit-org' ? (

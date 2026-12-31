@@ -13,6 +13,7 @@ import {
   DEFAULT_OPS_SETTINGS,
   LaptopSafetyPolicySchema,
   cloneLaptopSafetyPolicy,
+  modelLimitsConflict,
   EVAL_ABSOLUTE_MAX_BUDGET_USD,
   EVAL_DEFAULT_MAX_BUDGET_USD,
   EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
@@ -2587,6 +2588,16 @@ export class CredentialInUseError extends Error {
   }
 }
 
+export class ModelLimitsConflictError extends Error {
+  public readonly statusCode = 400;
+  public readonly code = 'MODEL_LIMITS_CONFLICT';
+
+  constructor(modelId: string, reason: string) {
+    super(`${modelId}: ${reason}`);
+    this.name = 'ModelLimitsConflictError';
+  }
+}
+
 export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
   return {
     ...DEFAULT_OPS_SETTINGS,
@@ -2614,6 +2625,7 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     pendingBillingCycleStartDay: null,
     pendingBillingCycleEffectiveAt: null,
     laptopSafetyPolicy: cloneLaptopSafetyPolicy(),
+    copilotEnabled: DEFAULT_OPS_SETTINGS.copilotEnabled ?? true,
     updatedAt: nowIso,
   };
 }
@@ -2976,6 +2988,37 @@ function serializeEffortLevelsColumn(
   return normalized === null ? null : JSON.stringify(normalized);
 }
 
+type ModelLimits = Pick<
+  ModelCatalogEntry,
+  'contextWindowTokens' | 'maxOutputTokens' | 'supportsImages'
+>;
+
+/** The limits to save: what the change sets, else what is saved, else automatic (`null`). */
+export function resolveModelLimits(
+  modelId: string,
+  input: ModelLimits,
+  saved?: ModelLimits,
+): Required<ModelLimits> {
+  const limits = {
+    contextWindowTokens:
+      input.contextWindowTokens !== undefined
+        ? input.contextWindowTokens
+        : (saved?.contextWindowTokens ?? null),
+    maxOutputTokens:
+      input.maxOutputTokens !== undefined
+        ? input.maxOutputTokens
+        : (saved?.maxOutputTokens ?? null),
+    supportsImages:
+      input.supportsImages !== undefined ? input.supportsImages : (saved?.supportsImages ?? null),
+  };
+  // A pair that is already wrong in the database must not stop other changes, such as a new price.
+  const changesTokenLimits =
+    input.contextWindowTokens !== undefined || input.maxOutputTokens !== undefined;
+  const conflict = changesTokenLimits ? modelLimitsConflict(limits) : null;
+  if (conflict) throw new ModelLimitsConflictError(modelId, conflict);
+  return limits;
+}
+
 function mapModelRow(r: SqlRow): ModelCatalogEntry {
   const rawPilotTeams = parseJson<unknown>(r.pilot_team_ids_json, []);
   const pilotTeamIds = Array.isArray(rawPilotTeams)
@@ -3006,6 +3049,18 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
     downgradeTargetModelId: toNullStr(r.downgrade_target_model_id),
     fallbackModelIds,
     effortLevels,
+    contextWindowTokens:
+      r.context_window_tokens === null || r.context_window_tokens === undefined
+        ? null
+        : toNum(r.context_window_tokens),
+    maxOutputTokens:
+      r.max_output_tokens === null || r.max_output_tokens === undefined
+        ? null
+        : toNum(r.max_output_tokens),
+    supportsImages:
+      r.supports_images === null || r.supports_images === undefined
+        ? null
+        : toBool(r.supports_images),
     deploymentBackend: toModelDeploymentBackend(r.deployment_backend),
     wireProtocol: toModelWireProtocol(r.wire_protocol),
     upstreamModelId: toNullStr(r.upstream_model_id),
@@ -3384,6 +3439,10 @@ function mapOpsRow(r: SqlRow): OpsSettings {
         : Math.min(28, Math.max(1, Math.round(toNum(r.pending_billing_cycle_start_day, 1)))),
     pendingBillingCycleEffectiveAt: toNullStr(r.pending_billing_cycle_effective_at),
     laptopSafetyPolicy: parseLaptopSafetyPolicy(r.laptop_safety_policy_json),
+    copilotEnabled:
+      r.copilot_enabled === undefined || r.copilot_enabled === null
+        ? true
+        : toBool(r.copilot_enabled),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -4870,6 +4929,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         downgrade_target_model_id  TEXT,
         fallback_model_ids_json    TEXT,
         effort_levels_json         TEXT,
+        context_window_tokens      INTEGER,
+        max_output_tokens          INTEGER,
+        supports_images            INTEGER,
         deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
         wire_protocol              TEXT NOT NULL DEFAULT 'genai',
         upstream_model_id          TEXT,
@@ -4954,6 +5016,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         pending_billing_cycle_start_day INTEGER,
         pending_billing_cycle_effective_at TEXT,
         laptop_safety_policy_json       TEXT,
+        copilot_enabled                 INTEGER NOT NULL DEFAULT 1,
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -5890,6 +5953,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'laptop_safety_policy_json')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN laptop_safety_policy_json TEXT;');
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'copilot_enabled')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN copilot_enabled INTEGER NOT NULL DEFAULT 1;',
+      );
+      // Where just Antigravity was allowed, the new switch starts off.
+      this.db.exec(
+        'UPDATE ops_settings SET copilot_enabled = 0 WHERE enforce_antigravity_client_only = 1;',
+      );
+    }
     const evalCaseCols = this.db.prepare('PRAGMA table_info(eval_cases)').all() as SqlRow[];
     if (!evalCaseCols.some((c) => toStr(c.name) === 'schema_columns_json')) {
       this.db.exec('ALTER TABLE eval_cases ADD COLUMN schema_columns_json TEXT;');
@@ -6216,6 +6288,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ],
       ['fallback_model_ids_json', 'ALTER TABLE model_catalog ADD COLUMN fallback_model_ids_json TEXT;'],
       ['effort_levels_json', 'ALTER TABLE model_catalog ADD COLUMN effort_levels_json TEXT;'],
+      [
+        'context_window_tokens',
+        'ALTER TABLE model_catalog ADD COLUMN context_window_tokens INTEGER;',
+      ],
+      ['max_output_tokens', 'ALTER TABLE model_catalog ADD COLUMN max_output_tokens INTEGER;'],
+      ['supports_images', 'ALTER TABLE model_catalog ADD COLUMN supports_images INTEGER;'],
     ];
     for (const [colName, alterSql] of modelMigrations) {
       if (!modelColNames.has(colName)) {
@@ -6642,7 +6720,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
   public async listOrganizations(): Promise<Organization[]> {
     const rows = this.conn()
-      .prepare('SELECT * FROM organizations ORDER BY created_at ASC')
+      .prepare('SELECT * FROM organizations ORDER BY created_at ASC, org_id ASC')
       .all() as SqlRow[];
     return rows.map(mapOrgRow);
   }
@@ -9189,6 +9267,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     );
     const fallbackModelIds = normalizeStringList(input.fallbackModelIds);
     const effortLevelsJson = serializeEffortLevelsColumn(input.effortLevels);
+    const limits = resolveModelLimits(input.modelId, input);
     const extraHeaders = normalizeExtraHeadersRecord(input.extraHeaders);
     this.conn()
       .prepare(
@@ -9207,6 +9286,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            compliance_approved_by, compliance_approved_at,
            last_live_test_at, last_live_test_status, last_live_test_latency_ms,
            last_live_test_error, last_live_test_remediation,
+           context_window_tokens, max_output_tokens, supports_images,
            updated_at
          ) VALUES (
            ?, ?, ?, ?, ?, ?,
@@ -9223,6 +9303,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?,
            ?, ?, ?,
            ?, ?,
+           ?, ?, ?,
            ?
          )`,
       )
@@ -9270,6 +9351,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.lastLiveTestLatencyMs ?? null,
         toTrimmedNull(input.lastLiveTestError),
         toTrimmedNull(input.lastLiveTestRemediation),
+        limits.contextWindowTokens,
+        limits.maxOutputTokens,
+        limits.supportsImages === null ? null : limits.supportsImages ? 1 : 0,
         now,
       );
     return (await this.getModel(input.modelId))!;
@@ -9294,6 +9378,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       input.effortLevels !== undefined
         ? normalizeEffortLevels(input.effortLevels)
         : (existing.effortLevels ?? null);
+    const nextLimits = resolveModelLimits(modelId, input, existing);
     const nextExtraHeaders =
       input.extraHeaders !== undefined
         ? normalizeExtraHeadersRecord(input.extraHeaders)
@@ -9316,6 +9401,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              compliance_approved_by = ?, compliance_approved_at = ?,
              last_live_test_at = ?, last_live_test_status = ?, last_live_test_latency_ms = ?,
              last_live_test_error = ?, last_live_test_remediation = ?,
+             context_window_tokens = ?, max_output_tokens = ?, supports_images = ?,
              updated_at = ?
          WHERE model_id = ?`,
       )
@@ -9410,6 +9496,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.lastLiveTestRemediation !== undefined
           ? toTrimmedNull(input.lastLiveTestRemediation)
           : (existing.lastLiveTestRemediation ?? null),
+        nextLimits.contextWindowTokens,
+        nextLimits.maxOutputTokens,
+        nextLimits.supportsImages === null ? null : nextLimits.supportsImages ? 1 : 0,
         now,
         modelId,
       );
@@ -9800,6 +9889,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           ? toTrimmedNull(input.pendingBillingCycleEffectiveAt)
           : (current.pendingBillingCycleEffectiveAt ?? null),
       laptopSafetyPolicy: resolvedLaptopSafety.policy,
+      copilotEnabled: input.copilotEnabled ?? current.copilotEnabled ?? true,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -9826,8 +9916,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
            allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd,
            min_client_version, billing_cycle_start_day, model_armor_tool_result_pi_action,
-           pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, copilot_enabled,
+           updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -9887,6 +9978,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            pending_billing_cycle_start_day = excluded.pending_billing_cycle_start_day,
            pending_billing_cycle_effective_at = excluded.pending_billing_cycle_effective_at,
            laptop_safety_policy_json = excluded.laptop_safety_policy_json,
+           copilot_enabled = excluded.copilot_enabled,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -9949,6 +10041,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.pendingBillingCycleStartDay ?? null,
         next.pendingBillingCycleEffectiveAt ?? null,
         resolvedLaptopSafety.rawJson,
+        (next.copilotEnabled ?? true) ? 1 : 0,
         next.updatedBy ?? null,
         next.updatedAt,
       );

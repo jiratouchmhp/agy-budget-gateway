@@ -4486,7 +4486,10 @@ class _AdminUiLockdownASGI:
                 req = _AsgiRequest(scope, receive)
                 token = _extract_models_request_token(req)
                 if _is_master_key_token(token):
-                    if models_path in ("/v1/models", "/models", "/model/info", "/v1/model/info"):
+                    if models_path in ("/v1/models", "/models"):
+                        await _send_models_with_automatic_limits(self.app, scope, receive, send)
+                        return
+                    if models_path in ("/model/info", "/v1/model/info"):
                         await self.app(scope, receive, send)
                         return
                     status, payload = await _build_filtered_models_response(
@@ -5991,6 +5994,7 @@ async def invalidate_local_caches(
     evicted_secrets = 0
     model_cache_cleared = False
     _clear_model_catalog_scan_cache()
+    _litellm_model_limits_cache.clear()
 
     cb_mod = sys.modules.get("callbacks")
     if cb_mod is None:
@@ -6035,6 +6039,8 @@ async def invalidate_local_caches(
             ca_mod._enforce_client_cache = None
         if hasattr(ca_mod, "_broker_enabled_cache"):
             ca_mod._broker_enabled_cache = None
+        if hasattr(ca_mod, "_copilot_enabled_cache"):
+            ca_mod._copilot_enabled_cache = None
         if hasattr(ca_mod, "_jwks_cache"):
             ca_mod._jwks_cache = None
 
@@ -7447,21 +7453,191 @@ async def _rewrite_genai_effort_asgi_request(
     return new_scope, _replay_receive
 
 
-def _get_loaded_router_model_names() -> Optional[Set[str]]:
-    """Return lowercased non-probe model names loaded in LiteLLM's `llm_router.model_list`, or None if unavailable."""
+def _get_loaded_router_models() -> Optional[Dict[str, str]]:
+    """Map lowercased non-probe model names in LiteLLM's `llm_router.model_list` to the model each one calls
+    (`litellm_params.model`, "" when not set), or None if unavailable."""
     proxy_server = sys.modules.get("litellm.proxy.proxy_server")
     llm_router = getattr(proxy_server, "llm_router", None) if proxy_server is not None else None
     model_list = getattr(llm_router, "model_list", None) if llm_router is not None else None
     if not isinstance(model_list, list) or not model_list:
         return None
-    names: Set[str] = set()
+    routes: Dict[str, str] = {}
     for entry in model_list:
         if not isinstance(entry, Mapping):
             continue
         name = str(entry.get("model_name") or "").strip().lower()
-        if name and not name.startswith("__agy_probe_"):
-            names.add(name)
-    return names if names else None
+        if not name or name.startswith("__agy_probe_"):
+            continue
+        params = entry.get("litellm_params")
+        target = str(params.get("model") or "").strip() if isinstance(params, Mapping) else ""
+        routes[name] = routes.get(name) or target
+    return routes if routes else None
+
+
+def _catalog_effort_levels(model_id: str, cfg: Mapping[str, str]) -> List[str]:
+    """Effort levels of one catalog model, from the fields of its `agy:model:<id>` hash."""
+    raw_explicit = cfg.get("effort_levels")
+    if raw_explicit is None:
+        raw_explicit = cfg.get("effort_levels_json")
+    return _resolve_model_effort_levels(
+        model_id,
+        cfg.get("provider"),
+        cfg.get("tier"),
+        raw_explicit,
+        supports_thinking=_parse_optional_flag(cfg.get("supports_thinking")),
+    )
+
+
+def _parse_optional_flag(raw: Any) -> Optional[bool]:
+    cleaned = str(raw or "").strip().lower()
+    if cleaned == "true":
+        return True
+    if cleaned == "false":
+        return False
+    return None
+
+
+_DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
+_DEFAULT_MAX_OUTPUT_TOKENS = 8_192
+# Tools keep this much of the context free for the answer, so a model's full 128K would shorten the chat.
+_MAX_AUTOMATIC_OUTPUT_TOKENS = 65_536
+_litellm_model_limits_cache: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+_litellm_model_limits_source: Tuple[Any, int] = (None, 0)
+
+
+def _litellm_cost_map_keys(name: str) -> List[str]:
+    """Keys of `litellm.model_cost` that can describe `name`, best match first."""
+    keys = [name]
+    for slug, _ in _vertex_pricing_candidates_for_key(name, {}):
+        keys.extend((f"vertex_ai/{slug}", slug))
+    if "/" in name:
+        keys.append(name.split("/", 1)[1])
+    return list(dict.fromkeys(keys))
+
+
+def _lookup_litellm_model_limits(names: Iterable[str]) -> Dict[str, Any]:
+    """Context size, answer size, picture and tool support of a model from `litellm.model_cost`.
+
+    The first name with a context size wins. Fields are merged over the keys of a name, because the
+    router adds rows such as `vertex_ai/claude-opus-5-6` that hold only prices, while the limits
+    stay in the plain `claude-opus-5-6` row.
+    """
+    global _litellm_model_limits_source
+    try:
+        import litellm  # type: ignore[import-not-found]
+
+        cost_map: Any = getattr(litellm, "model_cost", None)
+    except Exception:
+        cost_map = None
+    if not isinstance(cost_map, Mapping):
+        return {}
+
+    source = _litellm_model_limits_source
+    if source[0] is not cost_map or source[1] != len(cost_map):
+        _litellm_model_limits_cache.clear()
+        _litellm_model_limits_source = (cost_map, len(cost_map))
+
+    lookup_names = tuple(dict.fromkeys(n for n in (str(raw or "").strip() for raw in names) if n))
+    cached = _litellm_model_limits_cache.get(lookup_names)
+    if cached is not None:
+        return cached
+
+    limits: Dict[str, Any] = {}
+    for name in lookup_names:
+        for key in _litellm_cost_map_keys(name):
+            entry = cost_map.get(key)
+            if not isinstance(entry, Mapping):
+                continue
+            for field in ("max_input_tokens", "max_output_tokens"):
+                tokens = _safe_pos_int(entry.get(field))
+                if tokens is not None:
+                    limits.setdefault(field, tokens)
+            for field in ("supports_vision", "supports_function_calling"):
+                if isinstance(entry.get(field), bool):
+                    limits.setdefault(field, entry[field])
+        if "max_input_tokens" in limits:
+            break
+    _litellm_model_limits_cache[lookup_names] = limits
+    return limits
+
+
+def _describe_catalog_model(
+    model_id: str,
+    cfg: Mapping[str, str],
+    routed_model: Optional[str],
+    *,
+    keep_prompt_room: bool = True,
+) -> Dict[str, Any]:
+    """Name, limits and abilities of one model for the OpenAI-style list.
+
+    An admin's own value wins, then LiteLLM's data for the model the route calls, then a safe default.
+    The prompt needs more room than the answer, so `keep_prompt_room` holds the answer below half of the context.
+    """
+    known = _lookup_litellm_model_limits((routed_model or "", cfg.get("litellm_model") or "", model_id))
+    context_window = (
+        _safe_pos_int(cfg.get("context_window_tokens"))
+        or known.get("max_input_tokens")
+        or _DEFAULT_CONTEXT_WINDOW_TOKENS
+    )
+    max_output_tokens = _safe_pos_int(cfg.get("max_output_tokens")) or min(
+        known.get("max_output_tokens") or _DEFAULT_MAX_OUTPUT_TOKENS,
+        _MAX_AUTOMATIC_OUTPUT_TOKENS,
+    )
+    if keep_prompt_room:
+        max_output_tokens = min(max_output_tokens, (context_window - 1) // 2)
+    supports_images = _parse_optional_flag(cfg.get("supports_images"))
+    if supports_images is None:
+        supports_images = known.get("supports_vision") is True
+    levels = _catalog_effort_levels(model_id, cfg)
+    return {
+        "display_name": str(cfg.get("display_name") or model_id),
+        "context_window": context_window,
+        "max_output_tokens": max_output_tokens,
+        "supports_images": supports_images,
+        "supports_tools": known.get("supports_function_calling") is not False,
+        "effort_levels": levels,
+        "default_effort": "medium" if "medium" in levels else next(iter(levels), None),
+    }
+
+
+def _add_automatic_limits(body: bytes) -> bytes:
+    """Add to LiteLLM's own model list what the gateway uses when an admin sets no limits.
+
+    The console keeps room for the prompt itself, with the context size that the admin types.
+    """
+    try:
+        payload = json.loads(body)
+        entries = [entry for entry in payload["data"] if isinstance(entry.get("id"), str)]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return body
+    routes = _get_loaded_router_models() or {}
+    for entry in entries:
+        routed_model = routes.get(entry["id"].lower())
+        entry.update(_describe_catalog_model(entry["id"], {}, routed_model, keep_prompt_room=False))
+    return json.dumps(payload).encode("utf-8")
+
+
+async def _send_models_with_automatic_limits(app: Any, scope: Any, receive: Any, send: Any) -> None:
+    """Answer the console, which compares its catalog with LiteLLM's complete list."""
+    start: Dict[str, Any] = {}
+    chunks: List[bytes] = []
+
+    async def _collect(msg: Dict[str, Any]) -> None:
+        if msg["type"] == "http.response.start":
+            start.update(msg)
+            return
+        chunks.append(msg.get("body", b""))
+        if msg.get("more_body"):
+            return
+        body = b"".join(chunks)
+        if start.get("status") == 200:
+            body = _add_automatic_limits(body)
+        headers = [(k, v) for k, v in start.get("headers", []) if k.lower() != b"content-length"]
+        headers.append((b"content-length", str(len(body)).encode("ascii")))
+        await send({**start, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    await app(scope, receive, _collect)
 
 
 async def _build_filtered_models_response(
@@ -7502,7 +7678,7 @@ async def _build_filtered_models_response(
 
     import callbacks as cb_mod  # type: ignore[import-not-found]
 
-    router_models = _get_loaded_router_model_names()
+    router_models = _get_loaded_router_models()
     visible: List[Tuple[str, Dict[str, str]]] = []
     if not redis_models:
         # Cold-start graceful fallback before initial Control Plane Redis catalog sync:
@@ -7556,24 +7732,7 @@ async def _build_filtered_models_response(
         expanded_models: List[Dict[str, Any]] = []
         seen_names: Set[str] = set()
         for model_id, cfg in visible:
-            raw_explicit = cfg.get("effort_levels")
-            if raw_explicit is None:
-                raw_explicit = cfg.get("effort_levels_json")
-            raw_thinking = cfg.get("supports_thinking")
-            supports_thinking: Optional[bool] = None
-            if isinstance(raw_thinking, str) and raw_thinking.strip():
-                low_t = raw_thinking.strip().lower()
-                if low_t == "true":
-                    supports_thinking = True
-                elif low_t == "false":
-                    supports_thinking = False
-            levels = _resolve_model_effort_levels(
-                model_id,
-                cfg.get("provider"),
-                cfg.get("tier"),
-                raw_explicit,
-                supports_thinking=supports_thinking,
-            )
+            levels = _catalog_effort_levels(model_id, cfg)
             raw_display = cfg.get("display_name")
             if len(levels) >= 2:
                 clean_base = _clean_base_model_display_name(raw_display, model_id)
@@ -7637,6 +7796,7 @@ async def _build_filtered_models_response(
                 "object": "model",
                 "created": created_ts,
                 "owned_by": str(cfg.get("provider") or "litellm"),
+                **_describe_catalog_model(model_id, cfg, (router_models or {}).get(model_id.lower())),
             }
             for model_id, cfg in visible
         ],

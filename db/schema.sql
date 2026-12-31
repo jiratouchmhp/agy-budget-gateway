@@ -270,6 +270,9 @@ CREATE TABLE IF NOT EXISTS model_catalog (
     downgrade_target_model_id  TEXT,
     fallback_model_ids_json    JSONB,
     effort_levels_json         TEXT,
+    context_window_tokens      INTEGER,
+    max_output_tokens          INTEGER,
+    supports_images            BOOLEAN,
     deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
     wire_protocol              TEXT NOT NULL DEFAULT 'genai',
     upstream_model_id          TEXT,
@@ -353,6 +356,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     pending_billing_cycle_start_day INTEGER,
     pending_billing_cycle_effective_at TIMESTAMPTZ,
     laptop_safety_policy_json       TEXT,
+    copilot_enabled                 BOOLEAN NOT NULL DEFAULT TRUE,
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -813,6 +817,20 @@ ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_at TIMESTAMPTZ;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_start_day INTEGER;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_effective_at TIMESTAMPTZ;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS laptop_safety_policy_json TEXT;
+-- Only in the upgrade that adds the switch: where just Antigravity was allowed, Copilot starts off.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'ops_settings' AND column_name = 'copilot_enabled'
+    ) THEN
+        ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+        UPDATE ops_settings SET copilot_enabled = FALSE WHERE enforce_antigravity_client_only;
+    END IF;
+END $$;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS context_window_tokens INTEGER;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS max_output_tokens INTEGER;
+ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS supports_images BOOLEAN;
 ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expiry_warning_sent_at TIMESTAMPTZ;
 ALTER TABLE budget_alerts ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMPTZ;
 

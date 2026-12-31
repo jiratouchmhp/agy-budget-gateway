@@ -28,6 +28,7 @@ const usageTracker = require('../src/usageTracker.js');
 const usageWebview = require('../src/usageWebview.js');
 const workspaceAttribution = require('../src/workspaceAttribution.js');
 import { buildVsix, createZipBuffer } from '../scripts/build_vsix.mjs';
+import './own_home.mjs';
 
 /**
  * Helper to mint a synthetic `agy_bt_<jwt>` broker token for local stub tests.
@@ -396,6 +397,33 @@ describe('configBackup', () => {
     }
   });
 
+  it('keeps a plugin that was installed before we wrote the file for the last time', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-cfg-again-'));
+    const { configPath } = configBackup.getBackupPaths(homeDir);
+    const connect = (port) => configBackup.applyGatewayConfig({ homeDir, port, localSecret: 'sec' });
+    try {
+      const original = '{ "theme":"light",\n "plugins": {} }';
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, original);
+      connect(18789);
+      connect(18790);
+      configBackup.revertGatewayConfig({ homeDir });
+      assert.equal(fs.readFileSync(configPath, 'utf8'), original);
+
+      connect(18789);
+      const current = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      fs.writeFileSync(configPath, JSON.stringify({ ...current, plugins: { reviewer: { enabled: true } } }));
+      connect(18790);
+      configBackup.revertGatewayConfig({ homeDir });
+      assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), {
+        theme: 'light',
+        plugins: { reviewer: { enabled: true } },
+      });
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
   it('surgically reverts gateway & models while preserving newer user/agy keys like plugins', () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-cfg-surgical-'));
     try {
@@ -469,7 +497,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.3.0',
+            '1.4.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -819,7 +847,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.3.0');
+      assert.equal(result.version, '1.4.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -909,7 +937,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.3.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.4.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -918,7 +946,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.3.0');
+      assert.equal(inspected.pkg.version, '1.4.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -3799,7 +3827,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
     const openedUrls = [];
     let manifestHits = 0;
     let manifestBody = {
-      latestVersion: '1.4.0',
+      latestVersion: '1.9.0',
       minSupportedVersion: '1.0.0',
       controlPlaneUrl: 'https://portal.example.com',
       artifacts: [
@@ -3881,7 +3909,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
         secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
       };
 
-      // 2. First check: latestVersion (1.4.0) > EXTENSION_VERSION -> calm info toast
+      // 2. First check: latestVersion (1.9.0) > EXTENSION_VERSION -> calm info toast
       const firstCheck = await ext.checkForUpdatesOnce(mockContext, { creds });
       assert.equal(firstCheck.skipped, false);
       assert.equal(firstCheck.status, 'available');
@@ -3889,7 +3917,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
       assert.equal(firstCheck.belowMinimum, false);
       assert.equal(manifestHits, 1);
       assert.equal(infoToasts.length, 1);
-      assert.ok(infoToasts[0].msg.includes('1.4.0'));
+      assert.ok(infoToasts[0].msg.includes('1.9.0'));
       assert.deepEqual(openedUrls, ['https://portal.example.com/api/v1/setup/extension.vsix']);
 
       // 3. Second check in same session -> skipped with ZERO extra HTTP hits or toasts!
@@ -4445,7 +4473,22 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
       );
       assert.ok(a403);
       assert.deepEqual(a403.buttons, ['View Models', 'Request Top-Up']);
-      assert.equal(warnToasts.length, 2);
+      assert.equal(
+        ext.handleUpstreamAlert(
+          mockContext,
+          { statusCode: 403, clientSurface: 'copilot-vscode', requestedModel: 'claude-opus-4-6' },
+          106_000,
+        ),
+        null,
+        'Copilot 403 alerts are suppressed because the chat shows the reason',
+      );
+      const copilot429 = ext.handleUpstreamAlert(
+        mockContext,
+        { statusCode: 429, clientSurface: 'copilot-vscode', triggeredScope: 'user_daily', requestedModel: 'gemini-4-neon' },
+        107_000,
+      );
+      assert.ok(copilot429 && copilot429.message.startsWith('Copilot request '));
+      assert.equal(warnToasts.length, 3);
 
       // Upgrade Required status bar presentation check
       const upgradePres = ext.formatStatusBarPresentation({
@@ -5084,6 +5127,7 @@ describe('PR40 Track 1: loopbackProxy OTLP rewrite/DPoP/UA, attribution headers,
       const snap = proxy.getUsageSnapshot();
       assert.equal(snap.localSession.requestCount, 3);
       assert.equal(snap.localSession.recentCalls.length, 3);
+      assert.ok(snap.localSession.recentCalls.some((c) => c.clientSurface === 'cli'));
       assert.equal(snap.localSession.otlpEventsSent, 3);
       assert.equal(snap.localSession.lastOtlpAt, new Date(fakeNowMs).toISOString());
     } finally {
@@ -5907,6 +5951,8 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     appName = 'Visual Studio Code',
     sharedSecretMap = null,
     sharedGlobalStateMap = null,
+    copilotApi = null,
+    chatSettings = null,
   } = {}) {
     const secretMap = sharedSecretMap || new Map();
     const globalStateMap = sharedGlobalStateMap || new Map();
@@ -5916,6 +5962,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     const infoMessages = [];
     const errorMessages = [];
     const outputLines = [];
+    const windowStateListeners = [];
     const antigravity = {
       id: 'google.google-antigravity',
       // 'starting': it has registered its commands, but its server is not up yet
@@ -5949,15 +5996,18 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         }
       },
       workspace: {
-        getConfiguration: () => ({
-          get: (key, def) => {
-            if (key === 'localPort') return localPort;
-            if (key === 'autoRestartAntigravity') return autoRestartAntigravity;
-            if (key === 'enableOtlpTelemetry') return enableOtlpTelemetry;
-            if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
-            return def;
-          },
-        }),
+        getConfiguration: (section) =>
+          section === 'chat' && chatSettings
+            ? chatSettings
+            : {
+                get: (key, def) => {
+                  if (key === 'localPort') return localPort;
+                  if (key === 'autoRestartAntigravity') return autoRestartAntigravity;
+                  if (key === 'enableOtlpTelemetry') return enableOtlpTelemetry;
+                  if (key === 'trustedBrokerHosts') return ['127.0.0.1'];
+                  return def;
+                },
+              },
       },
       extensions: {
         getExtension: (id) => {
@@ -5981,6 +6031,16 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       },
       debug: { activeDebugSession: debugSession },
       window: {
+        state: { focused: true },
+        onDidChangeWindowState: (listener) => {
+          windowStateListeners.push(listener);
+          return {
+            dispose() {
+              const idx = windowStateListeners.indexOf(listener);
+              if (idx >= 0) windowStateListeners.splice(idx, 1);
+            },
+          };
+        },
         createOutputChannel: () => ({
           appendLine: (line) => outputLines.push(line),
           dispose() {},
@@ -6024,6 +6084,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         openExternal: async () => true,
       },
       Uri: { parse: (s) => ({ toString: () => s }) },
+      ...(copilotApi || {}),
     };
 
     const mockContext = {
@@ -6075,6 +6136,8 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       errorMessages,
       outputLines,
       statusBar,
+      windowStateListeners,
+      mockVscode,
       count: (id) => executedCommands.filter((c) => c.id === id).length,
       /** Restart prompts the user has seen so far. */
       prompts: () =>
@@ -8905,6 +8968,91 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
     }
   });
 
+  it('registers Copilot on activate, clears models and utility setting on sign-out, retries failed restore on next start, and stops listeners on deactivate', async () => {
+    await withComputer({}, async (pc) => {
+      const store = { value: undefined, fail: false };
+      const chatSettings = {
+        inspect: () => ({ defaultValue: 'copilot', globalValue: store.value }),
+        get: () => store.value ?? 'copilot',
+        update: async (_k, next) => {
+          if (store.fail) throw new Error('unsaved changes');
+          store.value = next;
+        },
+      };
+      class Emitter {
+        listeners = [];
+        event = (fn) => {
+          this.listeners.push(fn);
+          return { dispose: () => { this.listeners = this.listeners.filter((x) => x !== fn); } };
+        };
+        fire() { for (const fn of [...this.listeners]) fn(); }
+        dispose() { this.listeners = []; }
+      }
+      const shown = { models: [], provider: null };
+      const refreshShown = async () => {
+        if (!shown.provider) return;
+        shown.models = (await shown.provider.provideLanguageModelChatInformation({ silent: true })).map((m) => m.id);
+      };
+      const copilotApi = {
+        version: '1.151.1',
+        EventEmitter: Emitter,
+        ConfigurationTarget: { Global: 1 },
+        lm: {
+          registerLanguageModelChatProvider: (_vendor, provider) => {
+            shown.provider = provider;
+            const sub = provider.onDidChangeLanguageModelChatInformation(() => { void refreshShown(); });
+            void refreshShown();
+            return { dispose: () => { sub.dispose(); shown.models = []; } };
+          },
+        },
+      };
+      const activeIntervals = new Set();
+      const origSetInterval = globalThis.setInterval;
+      const origClearInterval = globalThis.clearInterval;
+      globalThis.setInterval = (...args) => {
+        const id = origSetInterval(...args);
+        if (args[1] === 60_000) activeIntervals.add(id);
+        return id;
+      };
+      globalThis.clearInterval = (id) => {
+        activeIntervals.delete(id);
+        return origClearInterval(id);
+      };
+      try {
+        const w = pc.window('copilot-w', { hasRestartCommand: true, copilotApi, chatSettings });
+        await w.open();
+        assert.ok(shown.provider, 'Copilot provider must be registered');
+        assert.equal(w.windowStateListeners.length, 1);
+        await w.signIn();
+        await waitUntil(() => shown.models.length === 1 && store.value === 'mainAgent', 'Copilot ready and utility model set', 12_000);
+
+        // Simulate unsaved settings.json during disconnect; models must still clear immediately.
+        store.fail = true;
+        await w.signOut();
+        await waitUntil(() => shown.models.length === 0, 'models cleared on sign-out');
+        assert.equal(store.value, 'mainAgent');
+        await w.dispose();
+        assert.equal(w.windowStateListeners.length, 0, 'window state listener disposed on deactivate');
+        assert.equal(activeIntervals.size, 0, 'Copilot refresh interval cleared on deactivate');
+
+        // Next signed-out start retries restoring the utility setting.
+        store.fail = false;
+        const w2 = pc.window('copilot-w2', { hasRestartCommand: true, copilotApi, chatSettings });
+        await w2.open();
+        await waitUntil(() => store.value === undefined, 'utility model restored on next start');
+
+        // Deleting the last profile also clears models and utility setting.
+        await w2.signIn();
+        await waitUntil(() => shown.models.length === 1 && store.value === 'mainAgent', 're-signed in', 12_000);
+        await w2.ext.deleteProfile(w2.mockContext, 'default');
+        await waitUntil(() => shown.models.length === 0 && store.value === undefined, 'cleared after deleteProfile');
+      } finally {
+        globalThis.setInterval = origSetInterval;
+        globalThis.clearInterval = origClearInterval;
+      }
+    });
+  });
+
   it('restart buttons name what really restarts', () => {
     const render = (restartedVia, status = 'active') =>
       usageWebview.renderUsageWebviewHtml(null, {
@@ -9178,6 +9326,16 @@ describe('PR48: neutral enterprise publisher, application-scoped security harden
         }),
       },
       window: {
+        state: { focused: true },
+        onDidChangeWindowState: (listener) => {
+          windowStateListeners.push(listener);
+          return {
+            dispose() {
+              const idx = windowStateListeners.indexOf(listener);
+              if (idx >= 0) windowStateListeners.splice(idx, 1);
+            },
+          };
+        },
         createOutputChannel: () => ({
           appendLine: (line) => outputLines.push(line),
           dispose() {},
@@ -10394,9 +10552,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.3.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.4.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.3.0');
+    assert.equal(pkg.version, '1.4.0');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -10461,6 +10619,16 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }),
       },
       window: {
+        state: { focused: true },
+        onDidChangeWindowState: (listener) => {
+          windowStateListeners.push(listener);
+          return {
+            dispose() {
+              const idx = windowStateListeners.indexOf(listener);
+              if (idx >= 0) windowStateListeners.splice(idx, 1);
+            },
+          };
+        },
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
       },
     };
@@ -10646,6 +10814,16 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         onDidChange: () => ({ dispose() {} }),
       },
       window: {
+        state: { focused: true },
+        onDidChangeWindowState: (listener) => {
+          windowStateListeners.push(listener);
+          return {
+            dispose() {
+              const idx = windowStateListeners.indexOf(listener);
+              if (idx >= 0) windowStateListeners.splice(idx, 1);
+            },
+          };
+        },
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
         registerUriHandler: () => ({ dispose() {} }),
@@ -11012,7 +11190,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.4.0',
+            version: '1.9.0',
           }),
           'utf8',
         ),
@@ -11040,7 +11218,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.4.0',
+              extensionVersion: '1.9.0',
               extensionBuildHash: 'build_123_verified',
               minClientVersion: '1.2.2',
               vsixSha256,
@@ -11061,13 +11239,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.4.0',
+          'X-AGY-Min-Client-Version': '1.9.0',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.4.0 required',
-            minClientVersion: '1.4.0',
+            error: 'Upgrade to v1.9.0 required',
+            minClientVersion: '1.9.0',
           }),
         );
         return;
@@ -11117,7 +11295,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.4.0');
+      assert.equal(updater.getState().installedVersion, '1.9.0');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -11125,7 +11303,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.4.0');
+      assert.equal(installedNotifications[0].version, '1.9.0');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -11258,7 +11436,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.4.0'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.9.0'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
@@ -11271,7 +11449,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('Antigravity Connect v1.4.0 installed. Reload window to activate.') &&
+              t.msg.includes('Antigravity Connect v1.9.0 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -11283,9 +11461,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.4.0',
+          extensionVersion: '1.9.0',
           extensionBuildHash: 'build_123_verified',
-          minClientVersion: '1.4.0',
+          minClientVersion: '1.9.0',
           vsixSha256,
           artifacts: [
             {
@@ -11336,7 +11514,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.4.0');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.9.0');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
@@ -11539,6 +11717,16 @@ describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-
         onDidChange: () => ({ dispose() {} }),
       },
       window: {
+        state: { focused: true },
+        onDidChangeWindowState: (listener) => {
+          windowStateListeners.push(listener);
+          return {
+            dispose() {
+              const idx = windowStateListeners.indexOf(listener);
+              if (idx >= 0) windowStateListeners.splice(idx, 1);
+            },
+          };
+        },
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
         registerUriHandler: () => ({ dispose() {} }),
@@ -11870,6 +12058,16 @@ describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-
         onDidChange: () => ({ dispose() {} }),
       },
       window: {
+        state: { focused: true },
+        onDidChangeWindowState: (listener) => {
+          windowStateListeners.push(listener);
+          return {
+            dispose() {
+              const idx = windowStateListeners.indexOf(listener);
+              if (idx >= 0) windowStateListeners.splice(idx, 1);
+            },
+          };
+        },
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
         registerUriHandler: () => ({ dispose() {} }),
@@ -12093,6 +12291,16 @@ describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-
         onDidChange: () => ({ dispose() {} }),
       },
       window: {
+        state: { focused: true },
+        onDidChangeWindowState: (listener) => {
+          windowStateListeners.push(listener);
+          return {
+            dispose() {
+              const idx = windowStateListeners.indexOf(listener);
+              if (idx >= 0) windowStateListeners.splice(idx, 1);
+            },
+          };
+        },
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
         registerUriHandler: () => ({ dispose() {} }),
