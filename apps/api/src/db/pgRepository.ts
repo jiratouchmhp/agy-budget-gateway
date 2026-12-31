@@ -224,6 +224,8 @@ import {
   parseBillingPeriodClosureSnapshot,
   parseConsumedRefreshTokenHashes,
   parseEvalRecheckMeta,
+  parseLaptopSafetyPolicy,
+  resolveLaptopSafetyPolicyUpdate,
   PERSONAL_ALERT_SCOPE_TYPES,
   sameHash,
   slugify,
@@ -1080,6 +1082,7 @@ function mapOpsRow(r: PgRow): OpsSettings {
         ? null
         : Math.min(28, Math.max(1, Math.round(toNum(r.pending_billing_cycle_start_day, 1)))),
     pendingBillingCycleEffectiveAt: toNullIso(r.pending_billing_cycle_effective_at),
+    laptopSafetyPolicy: parseLaptopSafetyPolicy(r.laptop_safety_policy_json),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -2862,6 +2865,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         bq_billing_export_table             TEXT,
         bq_agy_vertex_direct_table          TEXT,
         bq_agy_vertex_audit_table           TEXT,
+        laptop_safety_policy_json           TEXT,
         updated_by                          TEXT,
         updated_at                          TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -2913,6 +2917,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS eval_default_max_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 10.0;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS eval_hard_max_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 25.0;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS model_armor_tool_result_pi_action TEXT NOT NULL DEFAULT 'leave_out';
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS laptop_safety_policy_json TEXT;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -6868,10 +6873,26 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return this.upsertOpsSettings({});
   }
 
+  public async getRawLaptopSafetyPolicyJson(): Promise<string | null> {
+    const res = await this.query(
+      "SELECT laptop_safety_policy_json FROM ops_settings WHERE id = 'default'",
+    );
+    const raw = res.rows[0]?.laptop_safety_policy_json;
+    if (raw === null || raw === undefined) {
+      return null;
+    }
+    return typeof raw === 'string' ? raw : JSON.stringify(raw);
+  }
+
   public async upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
     const resCur = await this.query("SELECT * FROM ops_settings WHERE id = 'default'");
     const now = new Date().toISOString();
     const current = resCur.rows[0] ? mapOpsRow(resCur.rows[0]) : makeDefaultOpsSettings(now);
+    const resolvedLaptopSafety = resolveLaptopSafetyPolicyUpdate(
+      input.laptopSafetyPolicy,
+      current.laptopSafetyPolicy,
+      resCur.rows[0]?.laptop_safety_policy_json,
+    );
 
     const next: OpsSettings = {
       modelArmorMode: input.modelArmorMode ?? current.modelArmorMode,
@@ -7055,6 +7076,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.pendingBillingCycleEffectiveAt !== undefined
           ? toTrimmedNull(input.pendingBillingCycleEffectiveAt)
           : (current.pendingBillingCycleEffectiveAt ?? null),
+      laptopSafetyPolicy: resolvedLaptopSafety.policy,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -7077,8 +7099,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, $59, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -7137,6 +7159,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          model_armor_tool_result_pi_action = EXCLUDED.model_armor_tool_result_pi_action,
          pending_billing_cycle_start_day = EXCLUDED.pending_billing_cycle_start_day,
          pending_billing_cycle_effective_at = EXCLUDED.pending_billing_cycle_effective_at,
+         laptop_safety_policy_json = EXCLUDED.laptop_safety_policy_json,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -7199,6 +7222,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.modelArmorToolResultPiAction ?? 'leave_out',
         next.pendingBillingCycleStartDay ?? null,
         next.pendingBillingCycleEffectiveAt ?? null,
+        resolvedLaptopSafety.rawJson,
       ],
     );
     return mapOpsRow(res.rows[0]);

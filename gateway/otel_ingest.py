@@ -2725,6 +2725,32 @@ def _relay_response_headers(
     }
 
 
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_TEAM_ID_HEADER_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+
+
+def _extract_raw_team_id_header(req_headers_raw: Any) -> Optional[str]:
+    """Return the first non-empty raw `X-AGY-Team-Id` value without stripping control chars."""
+    if not req_headers_raw:
+        return None
+    candidates: List[str] = []
+    getlist = getattr(req_headers_raw, "getlist", None)
+    if callable(getlist):
+        for val in getlist("x-agy-team-id"):
+            if val is not None:
+                candidates.append(str(val))
+    if not candidates:
+        items_fn = getattr(req_headers_raw, "items", None)
+        if callable(items_fn):
+            for k, v in items_fn():
+                if str(k).strip().lower() == "x-agy-team-id" and v is not None:
+                    candidates.append(str(v))
+    for raw_val in candidates:
+        if raw_val.strip(" "):
+            return raw_val
+    return None
+
+
 class BrokerRelayProxy:
     """Allowlisted IAP / Cloud Run IAM relay for public `/agy-broker/*` setup and token routes."""
 
@@ -3074,6 +3100,11 @@ class BrokerRelayProxy:
             upstream_headers["User-Agent"] = req_headers["user-agent"]
         if req_headers.get("x-agy-client-version"):
             upstream_headers["X-AGY-Client-Version"] = req_headers["x-agy-client-version"][:64]
+        raw_team_hdr = _extract_raw_team_id_header(req_headers_raw)
+        if raw_team_hdr is not None and not _ASCII_CTRL_RE.search(raw_team_hdr):
+            team_hdr = raw_team_hdr.strip(" ")
+            if _TEAM_ID_HEADER_RE.fullmatch(team_hdr):
+                upstream_headers["X-AGY-Team-Id"] = team_hdr
 
         if forward_broker_token:
             broker_token = _extract_broker_access_token(req_headers)

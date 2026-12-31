@@ -307,8 +307,10 @@ func newLocalFastHTTPClient(timeout time.Duration) *http.Client {
 }
 
 // buildWrapEnv starts from parentEnv, overlays unset variables from ~/.config/antigravity/gateway.env,
-// and injects AGY_REPO_SLUG / X-AGY-Repo / X-AGY-Workflow / per-invocation X-AGY-Conversation-Id
-// (`agy-wrap-<uuid>`) so wrapped `agy` CLI invocations always emit Layer 2 OTLP + attribution.
+// and injects AGY_REPO_SLUG / AGY_TEAM_ID / X-AGY-Repo / X-AGY-Team-Id / X-AGY-Workflow / per-invocation
+// X-AGY-Conversation-Id (`agy-wrap-<uuid>`) so wrapped `agy` CLI invocations emit Layer 2 OTLP + attribution.
+// When noAttribution is true, `.agy-project` is not read and workspace attribution headers are omitted,
+// while an explicit AGY_TEAM_ID is still forwarded as X-AGY-Team-Id in AGY_LLM_GATEWAY_HEADERS.
 func buildWrapEnv(parentEnv []string, homeDir string, workDir string, noAttribution bool) []string {
 	type envEntry struct {
 		key string
@@ -372,8 +374,17 @@ func buildWrapEnv(parentEnv []string, homeDir string, workDir string, noAttribut
 	}
 
 	// 2. Inject attribution env vars and merge X-AGY-* headers + per-invocation X-AGY-Conversation-Id.
+	// When noAttribution is true, `.agy-project` is skipped; only an explicit AGY_TEAM_ID
+	// (preferring parentEnv/BaseEnv, then os.Getenv) is forwarded as X-AGY-Team-Id.
+	attrs := ResolveAttributionHeaders(workDir, !noAttribution)
+	if parentTeam, ok := getEntry("AGY_TEAM_ID"); ok {
+		if clean := SanitizeTeamID(parentTeam); clean != "" {
+			attrs[AttributionTeamHeader] = clean
+		} else if noAttribution {
+			delete(attrs, AttributionTeamHeader)
+		}
+	}
 	if !noAttribution {
-		attrs := ResolveAttributionHeaders(workDir, true)
 		// Respect parent env overrides when BaseEnv was injected in tests.
 		if parentRepo, ok := getEntry("AGY_REPO_SLUG"); ok {
 			if clean := SanitizeRepoSlug(parentRepo); clean != "" {
@@ -409,19 +420,24 @@ func buildWrapEnv(parentEnv []string, homeDir string, workDir string, noAttribut
 		setIfUnset("AGY_WORKFLOW_TYPE", attrs[AttributionWorkflowHeader])
 		setIfUnset("AGY_CLIENT_SURFACE", attrs[AttributionClientSurfaceHeader])
 		setIfUnset("AGY_CONVERSATION_ID", convID)
+	}
+	setIfUnset("AGY_TEAM_ID", attrs[AttributionTeamHeader])
 
+	if len(attrs) > 0 {
 		if gwHdrs, ok := getEntry("AGY_LLM_GATEWAY_HEADERS"); ok && strings.TrimSpace(gwHdrs) != "" {
 			setEntry("AGY_LLM_GATEWAY_HEADERS", mergeGatewayHeaders(gwHdrs, attrs))
 		}
-		if otlpHdrs, ok := getEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"); ok && strings.TrimSpace(otlpHdrs) != "" {
-			setEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders(otlpHdrs, attrs))
-		} else if ep, ok := getEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"); ok && strings.TrimSpace(ep) != "" {
-			setEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders("", attrs))
-		}
-		if stdOtlpHdrs, ok := getEntry("OTEL_EXPORTER_OTLP_HEADERS"); ok && strings.TrimSpace(stdOtlpHdrs) != "" {
-			setEntry("OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders(stdOtlpHdrs, attrs))
-		} else if ep, ok := getEntry("OTEL_EXPORTER_OTLP_ENDPOINT"); ok && strings.TrimSpace(ep) != "" {
-			setEntry("OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders("", attrs))
+		if !noAttribution {
+			if otlpHdrs, ok := getEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"); ok && strings.TrimSpace(otlpHdrs) != "" {
+				setEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders(otlpHdrs, attrs))
+			} else if ep, ok := getEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"); ok && strings.TrimSpace(ep) != "" {
+				setEntry("ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders("", attrs))
+			}
+			if stdOtlpHdrs, ok := getEntry("OTEL_EXPORTER_OTLP_HEADERS"); ok && strings.TrimSpace(stdOtlpHdrs) != "" {
+				setEntry("OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders(stdOtlpHdrs, attrs))
+			} else if ep, ok := getEntry("OTEL_EXPORTER_OTLP_ENDPOINT"); ok && strings.TrimSpace(ep) != "" {
+				setEntry("OTEL_EXPORTER_OTLP_HEADERS", mergeOTLPHeaders("", attrs))
+			}
 		}
 	}
 

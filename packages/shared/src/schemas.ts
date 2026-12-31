@@ -9,6 +9,13 @@ import { ADMIN_CHANGE_KINDS } from './adminChanges.js';
 import { NO_DOWNGRADE_SENTINEL } from './memberAllowance.js';
 import { EFFORT_LEVELS, normalizeEffortLevels } from './modelEffort.js';
 import { DEFAULT_BUDGET_THRESHOLDS } from './pricing.js';
+import type {
+  AntigravityAdminSafetySettings,
+  LaptopSafetyMcpAllowlist,
+  LaptopSafetyMcpLocalServer,
+  LaptopSafetyMcpRemoteServer,
+  LaptopSafetyPolicy,
+} from './types.js';
 
 // ---------------------------------------------------------------------------
 // Core Enum Schemas
@@ -309,6 +316,361 @@ export const ModelLiveTestStatusSchema = z.enum(['passed', 'warning', 'failed'])
 export const ModelArmorModeSchema = z.enum(['enforce_mask', 'observe_only', 'disabled']);
 
 export const ModelArmorToolResultPiActionSchema = z.enum(['leave_out', 'stop_call']);
+
+/** Minimum Antigravity CLI version required for full `admin_settings.json` runtime governance enforcement. */
+export const MINIMUM_ANTIGRAVITY_CLI_VERSION_FOR_LAPTOP_SAFETY = '1.5.30';
+
+/** HTTP header read by the Gateway and usage endpoints to attribute a request to a primary or secondary team. */
+export const PROJECT_TEAM_ID_HEADER = 'X-AGY-Team-Id';
+
+export const PROJECT_TEAM_ID_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
+
+export const LAPTOP_SAFETY_PERMISSION_PRESETS = ['request_review', 'default', 'turbo'] as const;
+
+export const LAPTOP_SAFETY_REMOTE_PERMISSION_PRESETS = [
+  'request_review',
+  'default',
+  'auto',
+  'turbo',
+] as const;
+
+export const LAPTOP_SAFETY_JS_EXECUTION_POLICIES = [
+  'disabled',
+  'request_review',
+  'not_enforced',
+] as const;
+
+/**
+ * Safe default workstation policy. Uses `permissionPreset: 'default'` (not `'request_review'`)
+ * so Turbo is blocked while sandboxed command execution still works in Enterprise Gateway sessions.
+ */
+export const DEFAULT_LAPTOP_SAFETY_POLICY: LaptopSafetyPolicy = {
+  agentControls: {
+    permissionPreset: 'default',
+  },
+  browserControls: {
+    browserEnabled: true,
+    javascriptExecutionPolicy: 'not_enforced',
+    actuationAllowedUrls: [],
+  },
+  mcpControls: {
+    mcpEnabled: true,
+    mcpAllowlist: null,
+  },
+  pluginControls: {
+    pluginsDisabled: false,
+    marketplaceDisabled: false,
+  },
+};
+
+function cloneLaptopSafetyMcpAllowlist(
+  raw: LaptopSafetyMcpAllowlist | null | undefined,
+): LaptopSafetyMcpAllowlist | null {
+  if (!raw?.mcpServers) return null;
+  const local = (raw.mcpServers.local_servers ?? []).map((entry): LaptopSafetyMcpLocalServer => ({
+    id: entry.id,
+    ...(entry.command !== undefined ? { command: entry.command } : {}),
+    ...(entry.args !== undefined ? { args: [...entry.args] } : {}),
+  }));
+  const remote = (raw.mcpServers.remote_servers ?? []).map(
+    (entry): LaptopSafetyMcpRemoteServer => ({
+      id: entry.id,
+      ...(entry.url !== undefined ? { url: entry.url } : {}),
+    }),
+  );
+  if (local.length === 0 && remote.length === 0) return null;
+  return {
+    mcpServers: {
+      ...(local.length > 0 ? { local_servers: local } : {}),
+      ...(remote.length > 0 ? { remote_servers: remote } : {}),
+    },
+  };
+}
+
+/** Returns a fresh deep clone of `policy`, falling back to `DEFAULT_LAPTOP_SAFETY_POLICY`. */
+export function cloneLaptopSafetyPolicy(
+  policy?: LaptopSafetyPolicy | null,
+): LaptopSafetyPolicy & {
+  mcpControls: { mcpEnabled: boolean; mcpAllowlist: LaptopSafetyMcpAllowlist | null };
+} {
+  const src = policy ?? DEFAULT_LAPTOP_SAFETY_POLICY;
+  const mcpAllowlist = cloneLaptopSafetyMcpAllowlist(src.mcpControls?.mcpAllowlist);
+  return {
+    agentControls: {
+      permissionPreset: src.agentControls?.permissionPreset ?? 'default',
+      ...(src.agentControls?.remotePermissionPreset !== undefined
+        ? { remotePermissionPreset: src.agentControls.remotePermissionPreset }
+        : {}),
+    },
+    browserControls: {
+      browserEnabled: src.browserControls?.browserEnabled ?? true,
+      javascriptExecutionPolicy: src.browserControls?.javascriptExecutionPolicy ?? 'not_enforced',
+      actuationAllowedUrls: [...(src.browserControls?.actuationAllowedUrls ?? [])],
+    },
+    mcpControls: {
+      mcpEnabled: src.mcpControls?.mcpEnabled ?? true,
+      mcpAllowlist,
+    },
+    pluginControls: {
+      pluginsDisabled: src.pluginControls?.pluginsDisabled ?? false,
+      marketplaceDisabled: src.pluginControls?.marketplaceDisabled ?? false,
+    },
+  };
+}
+
+const ACTUATION_URL_HOST_RE =
+  /^(?:(?:\*\.)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:]+\])(?::(\d{1,5}))?$/;
+
+/**
+ * Validates an `http://` or `https://` URL pattern for `browserControls.actuationAllowedUrls`
+ * (for example `https://*.example.com/*` or `http://localhost:3000/*`).
+ */
+export function isValidActuationAllowedUrlPattern(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return false;
+  if (/[\x00-\x20\x7f\\@#]/.test(trimmed)) return false;
+  const match = /^https?:\/\/([^/?]+)(?:[/?].*)?$/i.exec(trimmed);
+  if (!match) return false;
+  const hostPort = match[1];
+  const hostMatch = ACTUATION_URL_HOST_RE.exec(hostPort);
+  if (!hostMatch) return false;
+  if (hostMatch[1] !== undefined) {
+    const port = Number(hostMatch[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+function isValidHttpUrlWithoutCredentials(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 512) return false;
+  if (/[\x00-\x20\x7f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (!parsed.hostname) return false;
+    if (parsed.username !== '' || parsed.password !== '') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasUniqueServerIds(items: ReadonlyArray<{ id: string }>): boolean {
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+  }
+  return true;
+}
+
+/**
+ * Renders the safety-only Antigravity `admin_settings.json` object from a stored policy.
+ * Omits `mcpAllowlist` when MCP is disabled or empty so Antigravity never receives `null`
+ * where an object is expected, and sets `marketplaceDisabled: true` whenever `pluginsDisabled` is true.
+ */
+export function buildAntigravityAdminSafetySettings(
+  policy?: LaptopSafetyPolicy | null,
+): AntigravityAdminSafetySettings {
+  const cloned = cloneLaptopSafetyPolicy(policy);
+  const pluginsDisabled = cloned.pluginControls.pluginsDisabled;
+  const mcpAllowlist = cloned.mcpControls.mcpEnabled ? cloned.mcpControls.mcpAllowlist : null;
+  return {
+    agentControls: {
+      permissionPreset: cloned.agentControls.permissionPreset,
+      ...(cloned.agentControls.remotePermissionPreset !== undefined
+        ? { remotePermissionPreset: cloned.agentControls.remotePermissionPreset }
+        : {}),
+    },
+    browserControls: {
+      browserEnabled: cloned.browserControls.browserEnabled,
+      javascriptExecutionPolicy: cloned.browserControls.javascriptExecutionPolicy,
+      actuationAllowedUrls: [...cloned.browserControls.actuationAllowedUrls],
+    },
+    mcpControls: {
+      mcpEnabled: cloned.mcpControls.mcpEnabled,
+      ...(mcpAllowlist ? { mcpAllowlist } : {}),
+    },
+    pluginControls: {
+      pluginsDisabled,
+      marketplaceDisabled: pluginsDisabled ? true : cloned.pluginControls.marketplaceDisabled,
+    },
+  };
+}
+
+export const ProjectTeamIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(
+    PROJECT_TEAM_ID_REGEX,
+    'Team ID must be 1 to 64 characters using letters, digits, ".", "_", ":", or "-"',
+  );
+
+export const PersonalUsageTeamOptionSchema = z.object({
+  teamId: z.string().trim().min(1).max(64),
+  teamName: z.string().trim().min(1).max(160),
+  buId: z.string().trim().min(1).max(64).optional(),
+  buName: z.string().trim().min(1).max(160).optional(),
+  isPrimary: z.boolean(),
+  monthlyLimitUsd: z.number().min(0).nullable().optional(),
+  monthlySpentUsd: z.number().min(0).nullable().optional(),
+  monthlyUncapped: z.boolean().optional(),
+  utilizationPct: z.number().min(0).nullable().optional(),
+  expiresAt: z.string().nullable().optional(),
+  redacted: z.boolean().optional(),
+});
+
+export const LaptopSafetyPermissionPresetSchema = z.enum(LAPTOP_SAFETY_PERMISSION_PRESETS);
+
+export const LaptopSafetyRemotePermissionPresetSchema = z.enum(
+  LAPTOP_SAFETY_REMOTE_PERMISSION_PRESETS,
+);
+
+export const LaptopSafetyJsExecutionPolicySchema = z.enum(LAPTOP_SAFETY_JS_EXECUTION_POLICIES);
+
+export const LaptopSafetyActuationUrlPatternSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .refine(
+    isValidActuationAllowedUrlPattern,
+    'Must be a valid http(s) URL pattern without spaces, credentials, or fragments (for example https://*.example.com/*)',
+  );
+
+const LaptopSafetyServerIdSchema = z
+  .string()
+  .refine((v) => !/[\x00-\x1f\x7f]/.test(v), 'Server ID must not contain control characters')
+  .trim()
+  .min(1)
+  .max(128);
+
+export const LaptopSafetyMcpLocalServerSchema = z
+  .object({
+    id: LaptopSafetyServerIdSchema,
+    command: z
+      .string()
+      .refine((v) => !/[\x00-\x1f\x7f]/.test(v), 'Command must not contain control characters')
+      .trim()
+      .min(1)
+      .max(256)
+      .optional(),
+    args: z
+      .array(
+        z
+          .string()
+          .max(512)
+          .refine((v) => !/[\r\n\0]/.test(v), 'Command arguments must not contain line breaks or null bytes'),
+      )
+      .max(64)
+      .optional(),
+  })
+  .strict()
+  .transform((entry): LaptopSafetyMcpLocalServer => ({
+    id: entry.id,
+    ...(entry.command !== undefined ? { command: entry.command } : {}),
+    ...(entry.args !== undefined ? { args: [...entry.args] } : {}),
+  }));
+
+export const LaptopSafetyMcpRemoteServerSchema = z
+  .object({
+    id: LaptopSafetyServerIdSchema,
+    url: z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine(
+        isValidHttpUrlWithoutCredentials,
+        'Remote MCP server URL must be a valid http(s) URL without embedded credentials',
+      )
+      .optional(),
+  })
+  .strict()
+  .transform((entry): LaptopSafetyMcpRemoteServer => ({
+    id: entry.id,
+    ...(entry.url !== undefined ? { url: entry.url } : {}),
+  }));
+
+export const LaptopSafetyMcpAllowlistSchema = z
+  .object({
+    mcpServers: z
+      .object({
+        local_servers: z
+          .array(LaptopSafetyMcpLocalServerSchema)
+          .max(200)
+          .refine(hasUniqueServerIds, 'Duplicate local MCP server ID')
+          .optional(),
+        remote_servers: z
+          .array(LaptopSafetyMcpRemoteServerSchema)
+          .max(200)
+          .refine(hasUniqueServerIds, 'Duplicate remote MCP server ID')
+          .optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .transform((val): LaptopSafetyMcpAllowlist | null => cloneLaptopSafetyMcpAllowlist(val));
+
+export const LaptopSafetyAgentControlsSchema = z
+  .object({
+    permissionPreset: LaptopSafetyPermissionPresetSchema.default('default'),
+    remotePermissionPreset: LaptopSafetyRemotePermissionPresetSchema.optional(),
+  })
+  .strict();
+
+export const LaptopSafetyBrowserControlsSchema = z
+  .object({
+    browserEnabled: z.boolean().default(true),
+    javascriptExecutionPolicy: LaptopSafetyJsExecutionPolicySchema.default('not_enforced'),
+    actuationAllowedUrls: z
+      .array(LaptopSafetyActuationUrlPatternSchema)
+      .max(200)
+      .transform((arr) => Array.from(new Set(arr)))
+      .default(() => []),
+  })
+  .strict();
+
+export const LaptopSafetyMcpControlsSchema = z
+  .object({
+    mcpEnabled: z.boolean().default(true),
+    mcpAllowlist: LaptopSafetyMcpAllowlistSchema.nullable()
+      .optional()
+      .transform((val) => val ?? null),
+  })
+  .strict();
+
+export const LaptopSafetyPluginControlsSchema = z
+  .object({
+    pluginsDisabled: z.boolean().default(false),
+    marketplaceDisabled: z.boolean().default(false),
+  })
+  .strict();
+
+export const LaptopSafetyPolicySchema = z
+  .object({
+    agentControls: LaptopSafetyAgentControlsSchema.default(() => ({
+      permissionPreset: 'default' as const,
+    })),
+    browserControls: LaptopSafetyBrowserControlsSchema.default(() => ({
+      browserEnabled: true,
+      javascriptExecutionPolicy: 'not_enforced' as const,
+      actuationAllowedUrls: [],
+    })),
+    mcpControls: LaptopSafetyMcpControlsSchema.default(() => ({
+      mcpEnabled: true,
+      mcpAllowlist: null,
+    })),
+    pluginControls: LaptopSafetyPluginControlsSchema.default(() => ({
+      pluginsDisabled: false,
+      marketplaceDisabled: false,
+    })),
+  })
+  .strict();
 
 export const ModelArmorVerdictSchema = z.enum(['PASS', 'MASKED', 'BLOCKED']);
 
@@ -2924,6 +3286,7 @@ export const OpsSettingsSchema = z.object({
   billingCycleStartDay: z.number().int().min(1).max(28).optional().default(1),
   pendingBillingCycleStartDay: z.number().int().min(1).max(28).nullable().optional().default(null),
   pendingBillingCycleEffectiveAt: z.string().nullable().optional().default(null),
+  laptopSafetyPolicy: LaptopSafetyPolicySchema.optional().default(() => cloneLaptopSafetyPolicy()),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -2990,6 +3353,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
   billingCycleStartDay: z.number().int().min(1).max(28).optional(),
   pendingBillingCycleStartDay: z.number().int().min(1).max(28).nullable().optional(),
   pendingBillingCycleEffectiveAt: OptionalNullableIsoDatetimeSchema.optional(),
+  laptopSafetyPolicy: LaptopSafetyPolicySchema.nullable().optional(),
   expectedUpdatedAt: z.string().trim().max(64).optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });

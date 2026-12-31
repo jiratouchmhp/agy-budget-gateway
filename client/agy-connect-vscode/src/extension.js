@@ -57,7 +57,10 @@ const {
   pruneDeadLeases,
   releaseSessionLease,
 } = require('./sessionLease');
-const { createWorkspaceAttributionResolver } = require('./workspaceAttribution');
+const {
+  createWorkspaceAttributionResolver,
+  sanitizeTeamId,
+} = require('./workspaceAttribution');
 const {
   DEFAULT_PORT,
   createLoopbackProxy,
@@ -81,7 +84,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.2.5';
+let PACKAGE_VERSION = '1.3.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -470,6 +473,46 @@ function readApplicationOnlySetting(wsCfg, key, fallback) {
   return wsCfg && typeof wsCfg.get === 'function' ? wsCfg.get(key, fallback) : fallback;
 }
 
+/**
+ * Reads `agyConnect.teamId` strictly from user/global (or remote/default) configuration,
+ * ignoring workspace and workspace-folder overrides. Fails closed to `''` when `inspect`
+ * is unavailable so untrusted or opt-out contexts never inherit a workspace-level team ID.
+ *
+ * @param {any} wsCfg
+ * @param {string} reason
+ * @returns {string}
+ */
+function readGlobalOnlyTeamId(wsCfg, reason) {
+  if (!wsCfg || typeof wsCfg.inspect !== 'function') {
+    return '';
+  }
+  const inspected = wsCfg.inspect('teamId');
+  if (!inspected || typeof inspected !== 'object') {
+    return '';
+  }
+  if (
+    inspected.workspaceValue !== undefined ||
+    inspected.workspaceFolderValue !== undefined ||
+    inspected.workspaceLanguageValue !== undefined ||
+    inspected.workspaceFolderLanguageValue !== undefined
+  ) {
+    logMessage(
+      'WARN',
+      `[SECURITY] Ignored workspace setting override for agyConnect.teamId (${reason}).`,
+    );
+  }
+  if (inspected.globalValue !== undefined) {
+    return inspected.globalValue;
+  }
+  if (inspected.globalRemoteValue !== undefined) {
+    return inspected.globalRemoteValue;
+  }
+  if (inspected.defaultValue !== undefined) {
+    return inspected.defaultValue;
+  }
+  return '';
+}
+
 function getExtensionConfig(options = {}) {
   const cfg = vscode.workspace.getConfiguration('agyConnect');
   const bundled = loadBundledDefaults(options.defaultsPath || activeBundledDefaultsPath);
@@ -535,6 +578,15 @@ function getExtensionConfig(options = {}) {
     readApplicationOnlySetting(cfg, 'exportStandardOtelEnv', false) === true;
   const sendWorkspaceAttribution = cfg.get('sendWorkspaceAttribution', true) !== false;
   const projectTag = String(cfg.get('projectTag', '') || '').trim();
+  const workspaceTrusted = !(vscode.workspace && vscode.workspace.isTrusted === false);
+  const rawTeamId =
+    workspaceTrusted && sendWorkspaceAttribution
+      ? cfg.get('teamId', '')
+      : readGlobalOnlyTeamId(
+          cfg,
+          workspaceTrusted ? 'sendWorkspaceAttribution is disabled' : 'untrusted workspace',
+        );
+  const teamId = sanitizeTeamId(rawTeamId) || '';
   const autoRestartAntigravity =
     readApplicationOnlySetting(cfg, 'autoRestartAntigravity', true) !== false;
   const configuredRequirePinnedHost =
@@ -561,6 +613,7 @@ function getExtensionConfig(options = {}) {
     exportStandardOtelEnv,
     sendWorkspaceAttribution,
     projectTag,
+    teamId,
     autoRestartAntigravity,
     requirePinnedHost,
     autoUpdate,
@@ -7091,7 +7144,7 @@ async function activate(context, options = {}) {
   }
 
   // React to settings updates (statusBarFormat, usageRefreshSeconds, usageAlertsEnabled,
-  // enableOtlpTelemetry, exportStandardOtelEnv, sendWorkspaceAttribution, projectTag)
+  // enableOtlpTelemetry, exportStandardOtelEnv, sendWorkspaceAttribution, projectTag, teamId)
   if (vscode.workspace && typeof vscode.workspace.onDidChangeConfiguration === 'function') {
     context.subscriptions.push(
       vscode.workspace.onDidChangeConfiguration((e) => {
@@ -7141,6 +7194,18 @@ async function activate(context, options = {}) {
   if (vscode.workspace && typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') {
     context.subscriptions.push(
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        if (workspaceAttributionResolver) {
+          workspaceAttributionResolver.clearCache();
+        }
+        if (usageViewProvider) {
+          usageViewProvider.refresh();
+        }
+      }),
+    );
+  }
+  if (vscode.workspace && typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
+    context.subscriptions.push(
+      vscode.workspace.onDidGrantWorkspaceTrust(() => {
         if (workspaceAttributionResolver) {
           workspaceAttributionResolver.clearCache();
         }

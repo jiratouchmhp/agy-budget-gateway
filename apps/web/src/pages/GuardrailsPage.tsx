@@ -9,6 +9,7 @@ import {
 import { FindingsCard } from '../components/guardrails/FindingsCard';
 import { GuardrailEfficacyCard } from '../components/guardrails/GuardrailEfficacyCard';
 import { GuardrailsToolsView } from '../components/guardrails/GuardrailsToolsView';
+import { LaptopSafetyCard } from '../components/guardrails/LaptopSafetyCard';
 import {
   countEnabledModelArmorFilters,
   isModelArmorLiveVerified,
@@ -289,9 +290,11 @@ export function GuardrailsPage() {
   );
 
   useEffect(() => {
-    if (effectiveView === 'protection') {
-      if (canLoadOpsSettings) void loadSettings();
-      if (canInspectTemplate) void loadTemplateInspection();
+    if ((effectiveView === 'protection' || effectiveView === 'tools') && canLoadOpsSettings) {
+      void loadSettings();
+    }
+    if (effectiveView === 'protection' && canInspectTemplate) {
+      void loadTemplateInspection();
     }
   }, [effectiveView, canLoadOpsSettings, canInspectTemplate, loadSettings, loadTemplateInspection]);
 
@@ -336,7 +339,38 @@ export function GuardrailsPage() {
           <ModelTest />
         </div>
       ) : effectiveView === 'tools' ? (
-        <GuardrailsToolsView org={org} canEdit={canEdit} />
+        <div className="space-y-[18px]">
+          <GuardrailsToolsView org={org} canEdit={canEdit} />
+          {canLoadOpsSettings ? (
+            <Grid>
+              {settings ? (
+                <LaptopSafetyCard
+                  settings={settings}
+                  canEdit={canEdit}
+                  onSaved={setSettings}
+                  onStale={loadSettings}
+                  orgAllowedMcpServers={org?.policy.allowedMcpServers ?? []}
+                />
+              ) : error ? (
+                <div data-span={12} style={{ '--span': 12 } as CSSProperties}>
+                  <LoadError
+                    what="Laptop safety"
+                    detail={error}
+                    onRetry={() => void loadSettings()}
+                  />
+                </div>
+              ) : (
+                <div
+                  data-testid="laptop-safety-skeleton"
+                  data-span={12}
+                  style={{ '--span': 12 } as CSSProperties}
+                >
+                  <Skeleton className="h-[260px] rounded-2xl" />
+                </div>
+              )}
+            </Grid>
+          ) : null}
+        </div>
       ) : (
         <>
           <Outlook

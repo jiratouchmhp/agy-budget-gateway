@@ -5,10 +5,11 @@ import {
   EvalTrialSchema as BaseEvalTrialSchema,
 } from './evals.js';
 import { DEFAULT_OPS_SETTINGS as BASE_DEFAULT_OPS_SETTINGS } from './pricing.js';
-import { DEFAULT_EXTENSION_PUBLISHER_ID } from './schemas.js';
+import { DEFAULT_EXTENSION_PUBLISHER_ID, DEFAULT_LAPTOP_SAFETY_POLICY } from './schemas.js';
 import type {
   DeploymentProfile,
   DisplayCurrency,
+  LaptopSafetyPolicy,
   ModelArmorToolResultPiAction,
   OpsSettings,
   PrimaryDistributionChannel,
@@ -125,6 +126,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   allowOrgAdminSelfApproval: boolean;
   evalDefaultMaxBudgetUsd: number;
   evalHardMaxBudgetUsd: number;
+  laptopSafetyPolicy: LaptopSafetyPolicy;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   modelArmorToolResultPiAction: 'leave_out',
@@ -156,4 +158,5 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   allowOrgAdminSelfApproval: true,
   evalDefaultMaxBudgetUsd: 10.0,
   evalHardMaxBudgetUsd: 25.0,
+  laptopSafetyPolicy: DEFAULT_LAPTOP_SAFETY_POLICY,
 };

@@ -554,6 +554,86 @@ async def _check_team_not_revoked_in_redis(r: Any, team_id: str, *, param: str) 
         )
 
 
+def _decode_redis_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def _get_mapping_field(mapping: Mapping[Any, Any], field: str) -> Any:
+    if field in mapping:
+        return mapping[field]
+    encoded = field.encode("utf-8")
+    if encoded in mapping:
+        return mapping[encoded]
+    return None
+
+
+def _evaluate_team_policy_denial(
+    team_id: str,
+    team_pol: Any,
+    now: float,
+) -> Optional[Tuple[str, str]]:
+    """Return `(error_code, message)` when `agy:policy:team:<teamId>` is inactive or expired."""
+    if not isinstance(team_pol, Mapping) or not team_pol:
+        return None
+    raw_ta = _decode_redis_text(_get_mapping_field(team_pol, "team_active")).strip().lower()
+    raw_ts = _decode_redis_text(_get_mapping_field(team_pol, "status")).strip().lower()
+    if raw_ta in ("false", "0") or raw_ts in ("inactive", "suspended", "disabled"):
+        return ("TEAM_INACTIVE", f"TEAM_INACTIVE: Team '{team_id}' is inactive.")
+    raw_team_exp = _decode_redis_text(_get_mapping_field(team_pol, "cohort_expires_at")).strip()
+    if not raw_team_exp:
+        raw_team_exp = _decode_redis_text(_get_mapping_field(team_pol, "expires_at")).strip()
+    if raw_team_exp:
+        parsed_team_exp = _parse_cohort_expiry_epoch(raw_team_exp)
+        if parsed_team_exp is None or parsed_team_exp <= now:
+            return (
+                "COHORT_EXPIRED",
+                f"COHORT_EXPIRED: Team '{team_id}' cohort access period has expired.",
+            )
+    return None
+
+
+async def _check_team_policy_not_expired(
+    r: Any,
+    team_id: str,
+    *,
+    param: str,
+    now: Optional[float] = None,
+) -> None:
+    """Reject calls targeting a team marked inactive or expired in `agy:policy:team:<teamId>`.
+
+    Missing or empty optional hashes are allowed (matching workload SA auth) so minimal
+    stubs or not-yet-synced caches do not falsely reject active teams.
+    """
+    if not team_id or r is None:
+        return
+    hgetall_fn = getattr(r, "hgetall", None)
+    if not callable(hgetall_fn):
+        return
+    try:
+        team_pol = await hgetall_fn(f"agy:policy:team:{team_id}")
+    except Exception as exc:
+        logger.exception("Redis team policy lookup failed for team '%s': %s", team_id, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            param=None,
+            code=503,
+        ) from exc
+    denial = _evaluate_team_policy_denial(team_id, team_pol, time.time() if now is None else now)
+    if denial is not None:
+        _, message = denial
+        raise ProxyException(
+            message=message,
+            type="auth_error",
+            param=param,
+            code=403,
+        )
+
+
 def _is_numeric_timestamp(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
@@ -2035,6 +2115,7 @@ async def _authenticate_dpop_broker_token(
     ) = _resolve_active_team_and_bu(record, headers, primary_team_id, primary_bu_id)
     if effective_team_id != primary_team_id:
         await _check_team_not_revoked_in_redis(r, effective_team_id, param=TEAM_OVERRIDE_HEADER)
+        await _check_team_policy_not_expired(r, effective_team_id, param=TEAM_OVERRIDE_HEADER, now=now)
 
     # 4. Optional strict Antigravity client enforcement
     effective_path = req_path if req_path is not None else htu_path
@@ -2202,6 +2283,7 @@ async def _authenticate_mtls_workstation(
     ) = _resolve_active_team_and_bu(record, headers, primary_team_id, primary_bu_id)
     if team_id != primary_team_id:
         await _check_team_not_revoked_in_redis(r, team_id, param=TEAM_OVERRIDE_HEADER)
+        await _check_team_policy_not_expired(r, team_id, param=TEAM_OVERRIDE_HEADER)
 
     # Enforce strict Antigravity client-only policy on mTLS workstations (parity with DPoP)
     await _enforce_antigravity_client_policy(r, headers, _extract_request_path(request))

@@ -352,6 +352,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     billing_cycle_start_day         INT NOT NULL DEFAULT 1 CHECK (billing_cycle_start_day BETWEEN 1 AND 28),
     pending_billing_cycle_start_day INTEGER,
     pending_billing_cycle_effective_at TIMESTAMPTZ,
+    laptop_safety_policy_json       TEXT,
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -811,6 +812,7 @@ ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_from_bu_name TEXT;
 ALTER TABLE teams ADD COLUMN IF NOT EXISTS moved_at TIMESTAMPTZ;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_start_day INTEGER;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_billing_cycle_effective_at TIMESTAMPTZ;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS laptop_safety_policy_json TEXT;
 ALTER TABLE topup_requests ADD COLUMN IF NOT EXISTS expiry_warning_sent_at TIMESTAMPTZ;
 ALTER TABLE budget_alerts ADD COLUMN IF NOT EXISTS digest_sent_at TIMESTAMPTZ;
 

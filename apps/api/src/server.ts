@@ -519,7 +519,7 @@ function checkRouteRbac(
 }
 
 function isPublicSetupPath(pathname: string): boolean {
-  return pathname.startsWith('/api/v1/setup/');
+  return pathname.startsWith('/api/v1/setup/') && pathname !== '/api/v1/setup/admin-settings.json';
 }
 
 function isPublicSamlPath(pathname: string): boolean {
@@ -614,6 +614,12 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   // Plane B SOC retention purge is strictly org_admin
   if (m === 'POST' && pathname === '/api/v1/logs/soc/enforce-retention') {
     return ['org_admin'];
+  }
+  if (
+    (m === 'GET' || m === 'HEAD') &&
+    pathname === '/api/v1/setup/admin-settings.json'
+  ) {
+    return ['org_admin', 'bu_admin'];
   }
   // Ops guardrail settings (contains webhook URLs) & Identity config/mappings:
   // Read allowed for org_admin/bu_admin; write restricted strictly to org_admin (matches ROLE_PERMISSIONS_MATRIX).

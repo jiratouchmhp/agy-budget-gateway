@@ -837,7 +837,8 @@ func NewLoopbackProxy(tokens *TokenManager, httpClient *http.Client) *LoopbackPr
 	}
 }
 
-// SetNoAttribution toggles automatic X-AGY-* attribution header injection on proxied requests.
+// SetNoAttribution toggles automatic X-AGY-* attribution header injection and .agy-project reading
+// on proxied requests. Explicit X-AGY-Team-Id billing scope (from AGY_TEAM_ID or the caller) is still emitted.
 func (p *LoopbackProxy) SetNoAttribution(disabled bool) {
 	if p == nil {
 		return
@@ -1139,11 +1140,10 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isOTLP {
 		ensureOTLPUserAgent(upReq.Header)
 	}
-	if noAttr, workDir := p.attributionConfig(); !noAttr {
-		for k, v := range ResolveAttributionHeaders(workDir, true) {
-			if strings.TrimSpace(upReq.Header.Get(k)) == "" && v != "" {
-				upReq.Header.Set(k, v)
-			}
+	noAttr, workDir := p.attributionConfig()
+	for k, v := range ResolveAttributionHeaders(workDir, !noAttr) {
+		if strings.TrimSpace(upReq.Header.Get(k)) == "" && v != "" {
+			upReq.Header.Set(k, v)
 		}
 	}
 

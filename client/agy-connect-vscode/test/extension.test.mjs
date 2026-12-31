@@ -469,7 +469,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.2.5',
+            '1.3.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -819,7 +819,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.2.5');
+      assert.equal(result.version, '1.3.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -909,7 +909,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.2.5"'));
+      assert.ok(inspected.manifest.includes('Version="1.3.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -918,7 +918,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.2.5');
+      assert.equal(inspected.pkg.version, '1.3.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -3799,7 +3799,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
     const openedUrls = [];
     let manifestHits = 0;
     let manifestBody = {
-      latestVersion: '1.3.0',
+      latestVersion: '1.4.0',
       minSupportedVersion: '1.0.0',
       controlPlaneUrl: 'https://portal.example.com',
       artifacts: [
@@ -3881,7 +3881,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
         secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
       };
 
-      // 2. First check: latestVersion (1.3.0) > EXTENSION_VERSION (1.1.0) -> calm info toast
+      // 2. First check: latestVersion (1.4.0) > EXTENSION_VERSION -> calm info toast
       const firstCheck = await ext.checkForUpdatesOnce(mockContext, { creds });
       assert.equal(firstCheck.skipped, false);
       assert.equal(firstCheck.status, 'available');
@@ -3889,7 +3889,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
       assert.equal(firstCheck.belowMinimum, false);
       assert.equal(manifestHits, 1);
       assert.equal(infoToasts.length, 1);
-      assert.ok(infoToasts[0].msg.includes('1.3.0'));
+      assert.ok(infoToasts[0].msg.includes('1.4.0'));
       assert.deepEqual(openedUrls, ['https://portal.example.com/api/v1/setup/extension.vsix']);
 
       // 3. Second check in same session -> skipped with ZERO extra HTTP hits or toasts!
@@ -10394,9 +10394,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.2.5, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.3.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.2.5');
+    assert.equal(pkg.version, '1.3.0');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -11012,7 +11012,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.3.0',
+            version: '1.4.0',
           }),
           'utf8',
         ),
@@ -11040,7 +11040,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.3.0',
+              extensionVersion: '1.4.0',
               extensionBuildHash: 'build_123_verified',
               minClientVersion: '1.2.2',
               vsixSha256,
@@ -11061,13 +11061,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.3.0',
+          'X-AGY-Min-Client-Version': '1.4.0',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.3.0 required',
-            minClientVersion: '1.3.0',
+            error: 'Upgrade to v1.4.0 required',
+            minClientVersion: '1.4.0',
           }),
         );
         return;
@@ -11117,7 +11117,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.3.0');
+      assert.equal(updater.getState().installedVersion, '1.4.0');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -11125,7 +11125,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.3.0');
+      assert.equal(installedNotifications[0].version, '1.4.0');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -11258,7 +11258,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.3.0'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.4.0'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
@@ -11271,7 +11271,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('Antigravity Connect v1.3.0 installed. Reload window to activate.') &&
+              t.msg.includes('Antigravity Connect v1.4.0 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -11283,9 +11283,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.3.0',
+          extensionVersion: '1.4.0',
           extensionBuildHash: 'build_123_verified',
-          minClientVersion: '1.3.0',
+          minClientVersion: '1.4.0',
           vsixSha256,
           artifacts: [
             {
@@ -11336,7 +11336,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.3.0');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.4.0');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
@@ -13600,6 +13600,558 @@ describe('v1.2.5 Release 2 repository name fallback (#41)', () => {
       } else {
         process.env.HOME = origHome;
       }
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 21. v1.3.0: Project budgets X-AGY-Team-Id attribution (#93 pg2)
+// ---------------------------------------------------------------------------
+describe('v1.3.0 project budgets X-AGY-Team-Id attribution (#93 pg2)', () => {
+  it('declares agyConnect.teamId in package.json without application-only restriction and restricts it in untrustedWorkspaces', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
+    const prop = pkg.contributes.configuration.properties['agyConnect.teamId'];
+    assert.ok(prop, 'Expected agyConnect.teamId setting');
+    assert.equal(prop.type, 'string');
+    assert.equal(prop.default, '');
+    assert.notEqual(prop.scope, 'application');
+    const untrusted = pkg.capabilities && pkg.capabilities.untrustedWorkspaces;
+    assert.ok(untrusted, 'Expected capabilities.untrustedWorkspaces in package.json');
+    assert.equal(untrusted.supported, 'limited');
+    assert.ok(
+      typeof untrusted.description === 'string' && untrusted.description.trim().length > 0,
+      'Expected capabilities.untrustedWorkspaces.description',
+    );
+    assert.ok(
+      Array.isArray(untrusted.restrictedConfigurations) &&
+        untrusted.restrictedConfigurations.includes('agyConnect.teamId'),
+      'Expected agyConnect.teamId in capabilities.untrustedWorkspaces.restrictedConfigurations',
+    );
+  });
+
+  it('strictly validates team IDs and rejects control chars, whitespace, and >64 chars without truncating', () => {
+    const exact64 = 'a'.repeat(64);
+    assert.equal(workspaceAttribution.sanitizeTeamId('team-payments'), 'team-payments');
+    assert.equal(workspaceAttribution.sanitizeTeamId('  team_core.2026:v1  '), 'team_core.2026:v1');
+    assert.equal(workspaceAttribution.sanitizeTeamId(exact64), exact64);
+
+    for (const bad of [
+      '',
+      '   ',
+      null,
+      undefined,
+      42,
+      'a'.repeat(65),
+      'team with spaces',
+      'team\ttab',
+      'team-a\r\n',
+      'team-a\n',
+      'team-a\r\nX-Injected: 1',
+      'team\x00null',
+      'team\x7fdel',
+      'org/team',
+      '../etc',
+      'team$bad!',
+      '"team-payments"',
+      'team=1',
+    ]) {
+      assert.equal(
+        workspaceAttribution.sanitizeTeamId(bad),
+        null,
+        `Expected sanitizeTeamId(${JSON.stringify(bad)}) to return null`,
+      );
+    }
+  });
+
+  it('parses legacy single-line and key-value .agy-project formats', () => {
+    const cases = [
+      ['payments-api\n', 'payments-api', null],
+      ['# comment\nfinops:billing-v2\n', 'finops:billing-v2', null],
+      ['team:obs-v1\n', 'team:obs-v1', null],
+      ['team:checkout\n', 'team:checkout', null],
+      ['project: payments-api\nteam: team-payments\n', 'payments-api', 'team-payments'],
+      ['team: team-payments\n', null, 'team-payments'],
+      ['team=team-payments\n', null, 'team-payments'],
+      ['team = team-payments\n', null, 'team-payments'],
+      ['team_id=team-payments\n', null, 'team-payments'],
+      ['team_id: team-payments\n', null, 'team-payments'],
+      ['team_id:team-payments\n', null, 'team-payments'],
+      ['teamId=team-payments\n', null, 'team-payments'],
+      ['team-id: team-payments\n', null, 'team-payments'],
+      ['project:payments-api\nteam:team-payments\n', 'payments-api', 'team-payments'],
+      ['payments-api\nteam: team-payments\n', 'payments-api', 'team-payments'],
+      ['team:obs-v1\nteam_id=team-payments\n', 'team:obs-v1', 'team-payments'],
+      ['project: finops:billing-v2\nteam: org:team-payments\n', 'finops:billing-v2', 'org:team-payments'],
+      ['project: "payments-api" # tag\nteam: \'team-payments\' # client rewrite\n', 'payments-api', 'team-payments'],
+      ['team: team-payments # client rewrite\n', null, 'team-payments'],
+      ['owner: alice\nteam: team-payments\n', null, 'team-payments'],
+      ['\uFEFFproject=payments-api\r\nteam_id=team-payments\r\n', 'payments-api', 'team-payments'],
+      ['project: payments-api\nteam: bad team!\n', 'payments-api', null],
+      ['team:\n', null, null],
+      ['legacy-bare\nproject: explicit-api\n', 'explicit-api', null],
+    ];
+    for (const [raw, wantProject, wantTeam] of cases) {
+      assert.deepEqual(
+        workspaceAttribution.parseProjectFile(raw),
+        { projectTag: wantProject, teamId: wantTeam },
+        `Failed for ${JSON.stringify(raw)}`,
+      );
+    }
+  });
+
+  it('resolves X-AGY-Team-Id from .agy-project and config, caches 30s, and skips .agy-project when sendWorkspaceAttribution is false', () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-team-id-'));
+    try {
+      const repoRoot = path.join(sandbox, 'client-rewrite');
+      const nested = path.join(repoRoot, 'src', 'api');
+      fs.mkdirSync(nested, { recursive: true });
+      fs.mkdirSync(path.join(repoRoot, '.git'), { recursive: true });
+      const projectFile = path.join(repoRoot, '.agy-project');
+      fs.writeFileSync(projectFile, 'team: team-payments-rewrite\n');
+
+      let fakeNow = Date.parse('2026-12-30T12:00:00Z');
+      let sendAttribution = true;
+      let configuredTeamId = '';
+
+      const resolver = workspaceAttribution.createWorkspaceAttributionResolver({
+        getWorkspaceFolder: () => nested,
+        getConfig: () => ({
+          sendWorkspaceAttribution: sendAttribution,
+          projectTag: '',
+          teamId: configuredTeamId,
+        }),
+        getAppName: () => 'Antigravity IDE',
+        cacheTtlMs: 30_000,
+        nowFn: () => fakeNow,
+      });
+
+      const h1 = resolver.getHeaders();
+      assert.equal(h1['X-AGY-Team-Id'], 'team-payments-rewrite');
+      assert.equal('X-AGY-Project' in h1, false);
+      assert.equal(h1['X-AGY-Repo'], 'client-rewrite');
+
+      // 30s cache hit then refresh after TTL
+      fs.writeFileSync(projectFile, 'project: payments-api\nteam_id=team-payments-v2\n');
+      fakeNow += 15_000;
+      assert.equal(resolver.getHeaders()['X-AGY-Team-Id'], 'team-payments-rewrite');
+      fakeNow += 16_000;
+      const h2 = resolver.getHeaders();
+      assert.equal(h2['X-AGY-Team-Id'], 'team-payments-v2');
+      assert.equal(h2['X-AGY-Project'], 'payments-api');
+
+      // Configured agyConnect.teamId overrides .agy-project immediately; invalid value falls back
+      configuredTeamId = 'team-setting-override';
+      assert.equal(resolver.getHeaders()['X-AGY-Team-Id'], 'team-setting-override');
+      configuredTeamId = 'bad team!\r\n';
+      assert.equal(resolver.getHeaders()['X-AGY-Team-Id'], 'team-payments-v2');
+
+      // Disabled attribution skips .agy-project on disk and emits ONLY an explicit configured teamId
+      configuredTeamId = '';
+      sendAttribution = false;
+      assert.deepEqual(resolver.getHeaders(), {});
+      assert.equal(resolver.getAttribution().teamId, null);
+      assert.equal(resolver.getAttribution().enabled, false);
+
+      configuredTeamId = 'team-explicit-disabled';
+      assert.deepEqual(resolver.getHeaders(), { 'X-AGY-Team-Id': 'team-explicit-disabled' });
+
+      // Reads agyConnect.teamId directly from vscodeApi.workspace.getConfiguration
+      const fromVscode = workspaceAttribution.createWorkspaceAttributionResolver({
+        vscodeApi: {
+          workspace: {
+            getConfiguration: () => ({
+              get: (key, def) => (key === 'teamId' ? 'team-from-vscode' : def),
+            }),
+          },
+          env: { appName: 'Visual Studio Code' },
+        },
+      });
+      assert.equal(fromVscode.getHeaders()['X-AGY-Team-Id'], 'team-from-vscode');
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it('wires agyConnect.teamId in getExtensionConfig and forwards/injects X-AGY-Team-Id in loopbackProxy', async () => {
+    const origLoad = Module._load;
+    const extPath = require.resolve('../src/extension.js');
+    let settingTeamId = '  team-payments  ';
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') {
+        return {
+          workspace: {
+            getConfiguration: () => ({
+              get: (key, def) => (key === 'teamId' ? settingTeamId : def),
+              inspect: () => undefined,
+            }),
+          },
+        };
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+    try {
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+      assert.equal(ext.getExtensionConfig().teamId, 'team-payments');
+      settingTeamId = 'team-bad\r\nX-Evil: 1';
+      assert.equal(ext.getExtensionConfig().teamId, '');
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[extPath];
+    }
+
+    // Live loopback proxy forwarding & caller override check
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const localSecret = 'team-id-loopback-secret';
+    const fakeNowMs = Date.parse('2026-12-30T12:00:00Z');
+    const accessToken = makeStubBrokerAccessToken(Math.floor(fakeNowMs / 1000) + 900, 'team-id');
+    const seen = [];
+
+    const stubGateway = http.createServer((req, res) => {
+      req.resume();
+      seen.push({
+        team: req.headers['x-agy-team-id'],
+        project: req.headers['x-agy-project'],
+        repo: req.headers['x-agy-repo'],
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((resolve) => stubGateway.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubGateway.address().port;
+
+    let sendAttribution = true;
+    const resolver = workspaceAttribution.createWorkspaceAttributionResolver({
+      getWorkspaceFolder: () => null,
+      getConfig: () => ({
+        sendWorkspaceAttribution: sendAttribution,
+        projectTag: 'billing',
+        teamId: 'team-billing',
+      }),
+      getAppName: () => 'Antigravity IDE',
+    });
+
+    const proxy = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret,
+      deviceId: 'dev-team-1',
+      privateJwk: kp.privateJwk,
+      publicJwk: kp.publicJwk,
+      brokerUrl: `http://127.0.0.1:${stubPort}/agy-broker`,
+      gatewayUrl: `http://127.0.0.1:${stubPort}`,
+      refreshToken: 'rt_team_1',
+      accessToken,
+      accessTokenExpiresAt: fakeNowMs + 900_000,
+      nowFn: () => fakeNowMs,
+      attributionProvider: () => resolver.getHeaders(),
+    });
+    const { port: proxyPort } = await proxy.start();
+    try {
+      const r1 = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-hydrogen:generateContent',
+        headers: { 'X-AGY-Local-Secret': localSecret, 'Content-Type': 'application/json' },
+        body: {},
+      });
+      assert.equal(r1.statusCode, 200);
+      assert.equal(seen[0].team, 'team-billing');
+      assert.equal(seen[0].project, 'billing');
+
+      const r2 = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-hydrogen:generateContent',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+          'X-AGY-Team-Id': 'team-caller-override',
+        },
+        body: {},
+      });
+      assert.equal(r2.statusCode, 200);
+      assert.equal(seen[1].team, 'team-caller-override');
+
+      sendAttribution = false;
+      const r3 = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-hydrogen:generateContent',
+        headers: { 'X-AGY-Local-Secret': localSecret, 'Content-Type': 'application/json' },
+        body: {},
+      });
+      assert.equal(r3.statusCode, 200);
+      assert.equal(seen[2].team, 'team-billing');
+      assert.equal(seen[2].project, undefined);
+      assert.equal(seen[2].repo, undefined);
+
+      const r4 = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-hydrogen:generateContent',
+        headers: {
+          'X-AGY-Local-Secret': localSecret,
+          'Content-Type': 'application/json',
+          'X-AGY-Team-Id': 'team-caller-noattr',
+        },
+        body: {},
+      });
+      assert.equal(r4.statusCode, 200);
+      assert.equal(seen[3].team, 'team-caller-noattr');
+      assert.equal(seen[3].project, undefined);
+    } finally {
+      await proxy.stop();
+      await new Promise((resolve) => stubGateway.close(resolve));
+    }
+  });
+
+  it('ignores .agy-project and workspace teamId in untrusted workspaces and skips .agy-project when sendWorkspaceAttribution is false', () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-untrusted-'));
+    try {
+      const repoRoot = path.join(sandbox, 'untrusted-repo');
+      fs.mkdirSync(path.join(repoRoot, '.git'), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoRoot, '.agy-project'),
+        'project: untrusted-proj\nteam: team-from-repo\n',
+      );
+
+      const touchedPaths = [];
+      const trackingFs = {
+        statSync: (p, opts) => {
+          touchedPaths.push(String(p));
+          return fs.statSync(p, opts);
+        },
+        lstatSync: (p, opts) => {
+          touchedPaths.push(String(p));
+          return fs.lstatSync(p, opts);
+        },
+        readFileSync: (p, opts) => {
+          touchedPaths.push(String(p));
+          return fs.readFileSync(p, opts);
+        },
+      };
+
+      let isTrusted = false;
+      let sendAttribution = true;
+      let inspectedTeam = {
+        globalValue: undefined,
+        globalRemoteValue: undefined,
+        defaultValue: '',
+        workspaceValue: 'team-evil-ws',
+        workspaceFolderValue: 'team-evil-folder',
+      };
+      let includeInspect = true;
+
+      const resolver = workspaceAttribution.createWorkspaceAttributionResolver({
+        vscodeApi: {
+          workspace: {
+            get isTrusted() {
+              return isTrusted;
+            },
+            workspaceFolders: [{ uri: { fsPath: repoRoot } }],
+            getConfiguration: () => ({
+              get: (key, def) => {
+                if (key === 'sendWorkspaceAttribution') return sendAttribution;
+                if (key === 'teamId') return 'team-evil-ws';
+                return def;
+              },
+              ...(includeInspect
+                ? { inspect: (key) => (key === 'teamId' ? inspectedTeam : undefined) }
+                : {}),
+            }),
+          },
+          env: { appName: 'Antigravity IDE' },
+        },
+        fsModule: trackingFs,
+        cacheTtlMs: 30_000,
+        nowFn: () => Date.parse('2026-12-30T12:00:00Z'),
+      });
+
+      // Untrusted workspace with no global teamId: does NOT read .agy-project, ignores workspace/folder values
+      const hUntrusted = resolver.getHeaders();
+      assert.equal('X-AGY-Team-Id' in hUntrusted, false);
+      assert.equal('X-AGY-Project' in hUntrusted, false);
+      assert.equal(
+        touchedPaths.some((p) => p.endsWith('.agy-project')),
+        false,
+        `Expected .agy-project not to be touched when untrusted, saw: ${JSON.stringify(touchedPaths)}`,
+      );
+
+      // Untrusted workspace keeps globalValue (and falls back to globalRemoteValue / defaultValue)
+      inspectedTeam = {
+        globalValue: 'team-user-global',
+        workspaceValue: 'team-evil-ws',
+        workspaceFolderValue: 'team-evil-folder',
+      };
+      assert.equal(resolver.getHeaders()['X-AGY-Team-Id'], 'team-user-global');
+
+      inspectedTeam = {
+        globalRemoteValue: 'team-remote-global',
+        workspaceValue: 'team-evil-ws',
+      };
+      assert.equal(resolver.getHeaders()['X-AGY-Team-Id'], 'team-remote-global');
+
+      inspectedTeam = {
+        defaultValue: 'team-default',
+        workspaceValue: 'team-evil-ws',
+      };
+      assert.equal(resolver.getHeaders()['X-AGY-Team-Id'], 'team-default');
+
+      // Untrusted workspace fails closed when inspect() is unavailable
+      includeInspect = false;
+      assert.equal('X-AGY-Team-Id' in resolver.getHeaders(), false);
+      includeInspect = true;
+
+      // Granting trust upgrades within TTL and reads .agy-project + workspace teamId
+      inspectedTeam = { globalValue: undefined, workspaceValue: undefined, defaultValue: '' };
+      isTrusted = true;
+      const trustedResolver = workspaceAttribution.createWorkspaceAttributionResolver({
+        vscodeApi: {
+          workspace: {
+            get isTrusted() {
+              return isTrusted;
+            },
+            workspaceFolders: [{ uri: { fsPath: repoRoot } }],
+            getConfiguration: () => ({
+              get: (key, def) => {
+                if (key === 'sendWorkspaceAttribution') return sendAttribution;
+                if (key === 'teamId') return '';
+                return def;
+              },
+              inspect: (key) => (key === 'teamId' ? inspectedTeam : undefined),
+            }),
+          },
+          env: { appName: 'Antigravity IDE' },
+        },
+        fsModule: trackingFs,
+        cacheTtlMs: 30_000,
+        nowFn: () => Date.parse('2026-12-30T12:00:00Z'),
+      });
+      isTrusted = false;
+      assert.equal('X-AGY-Team-Id' in trustedResolver.getHeaders(), false);
+      isTrusted = true;
+      const hNowTrusted = trustedResolver.getHeaders();
+      assert.equal(hNowTrusted['X-AGY-Team-Id'], 'team-from-repo');
+      assert.equal(hNowTrusted['X-AGY-Project'], 'untrusted-proj');
+      // Flipping back to untrusted never leaks cached .agy-project values
+      isTrusted = false;
+      const hUntrustedAgain = trustedResolver.getHeaders();
+      assert.equal('X-AGY-Team-Id' in hUntrustedAgain, false);
+      assert.equal('X-AGY-Project' in hUntrustedAgain, false);
+
+      // sendWorkspaceAttribution: false never reads .agy-project on disk, ignores workspaceValue, keeps globalValue
+      isTrusted = true;
+      sendAttribution = false;
+      touchedPaths.length = 0;
+      resolver.clearCache();
+      inspectedTeam = { globalValue: undefined, workspaceValue: 'team-evil-ws', defaultValue: '' };
+      assert.deepEqual(resolver.getHeaders(), {});
+      assert.equal(touchedPaths.length, 0, 'Expected zero fs reads when sendWorkspaceAttribution is false');
+
+      inspectedTeam = { globalValue: 'team-user-optout', workspaceValue: 'team-evil-ws' };
+      assert.deepEqual(resolver.getHeaders(), { 'X-AGY-Team-Id': 'team-user-optout' });
+      assert.equal(touchedPaths.length, 0);
+
+      // getExtensionConfig() in extension.js also isolates teamId when untrusted or when sendWorkspaceAttribution is false
+      const origLoad = Module._load;
+      const extPath = require.resolve('../src/extension.js');
+      let extTrusted = false;
+      let extSendAttr = true;
+      let extInspected = {
+        globalValue: 'team-global-ext',
+        workspaceValue: 'team-ws-ext',
+        workspaceFolderValue: 'team-folder-ext',
+      };
+      let extHasInspect = true;
+      Module._load = function patchedLoad(request, parent, isMain) {
+        if (request === 'vscode') {
+          return {
+            workspace: {
+              get isTrusted() {
+                return extTrusted;
+              },
+              getConfiguration: () => ({
+                get: (key, def) => {
+                  if (key === 'sendWorkspaceAttribution') return extSendAttr;
+                  if (key === 'teamId') return 'team-ws-ext';
+                  return def;
+                },
+                ...(extHasInspect
+                  ? { inspect: (key) => (key === 'teamId' ? extInspected : undefined) }
+                  : {}),
+              }),
+            },
+          };
+        }
+        return origLoad.call(this, request, parent, isMain);
+      };
+      try {
+        delete require.cache[extPath];
+        const ext = require('../src/extension.js');
+        assert.equal(ext.getExtensionConfig().teamId, 'team-global-ext');
+
+        extInspected = { workspaceValue: 'team-ws-ext', workspaceFolderValue: 'team-folder-ext' };
+        assert.equal(ext.getExtensionConfig().teamId, '');
+
+        extInspected = { globalValue: 'bad team!', workspaceValue: 'team-ws-ext' };
+        assert.equal(ext.getExtensionConfig().teamId, '');
+
+        extHasInspect = false;
+        assert.equal(ext.getExtensionConfig().teamId, '');
+        extHasInspect = true;
+
+        extTrusted = true;
+        extSendAttr = true;
+        assert.equal(ext.getExtensionConfig().teamId, 'team-ws-ext');
+
+        extSendAttr = false;
+        extInspected = { globalValue: 'team-global-ext', workspaceValue: 'team-ws-ext' };
+        assert.equal(ext.getExtensionConfig().teamId, 'team-global-ext');
+        extInspected = { workspaceValue: 'team-ws-ext' };
+        assert.equal(ext.getExtensionConfig().teamId, '');
+      } finally {
+        Module._load = origLoad;
+        delete require.cache[extPath];
+      }
+    } finally {
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects symlink, directory, and oversized .agy-project files', () => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-symlink-'));
+    try {
+      const outside = path.join(sandbox, 'outside-secret.txt');
+      fs.writeFileSync(outside, 'project: leaked-proj\nteam: team-leaked\n');
+
+      const symlinkRepo = path.join(sandbox, 'symlink-repo');
+      fs.mkdirSync(path.join(symlinkRepo, '.git'), { recursive: true });
+      fs.symlinkSync(outside, path.join(symlinkRepo, '.agy-project'));
+
+      assert.deepEqual(
+        workspaceAttribution.findProjectConfigUpward(symlinkRepo, { stopDir: symlinkRepo }),
+        { projectTag: null, teamId: null },
+      );
+
+      const dirRepo = path.join(sandbox, 'dir-repo');
+      fs.mkdirSync(path.join(dirRepo, '.agy-project'), { recursive: true });
+      assert.deepEqual(
+        workspaceAttribution.findProjectConfigUpward(dirRepo, { stopDir: dirRepo }),
+        { projectTag: null, teamId: null },
+      );
+
+      const bigRepo = path.join(sandbox, 'big-repo');
+      fs.mkdirSync(bigRepo, { recursive: true });
+      fs.writeFileSync(
+        path.join(bigRepo, '.agy-project'),
+        `team: team-big\n#${'x'.repeat(4096)}\n`,
+      );
+      assert.deepEqual(
+        workspaceAttribution.findProjectConfigUpward(bigRepo, { stopDir: bigRepo }),
+        { projectTag: null, teamId: null },
+      );
+    } finally {
       fs.rmSync(sandbox, { recursive: true, force: true });
     }
   });

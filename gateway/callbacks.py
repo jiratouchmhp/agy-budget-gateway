@@ -1265,6 +1265,48 @@ def _parse_cohort_expiry_epoch(raw: Any) -> Optional[float]:
         return None
 
 
+def _decode_redis_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def _get_mapping_field(mapping: Mapping[Any, Any], field: str) -> Any:
+    if field in mapping:
+        return mapping[field]
+    encoded = field.encode("utf-8")
+    if encoded in mapping:
+        return mapping[encoded]
+    return None
+
+
+def _evaluate_team_policy_denial(
+    team_id: str,
+    team_pol: Any,
+    now: float,
+) -> Optional[Tuple[str, str]]:
+    """Return `(error_code, detail)` when `agy:policy:team:<teamId>` is inactive or expired."""
+    if not isinstance(team_pol, Mapping) or not team_pol:
+        return None
+    raw_ta = _decode_redis_text(_get_mapping_field(team_pol, "team_active")).strip().lower()
+    raw_ts = _decode_redis_text(_get_mapping_field(team_pol, "status")).strip().lower()
+    if raw_ta in ("false", "0") or raw_ts in ("inactive", "suspended", "disabled"):
+        return ("TEAM_INACTIVE", f"TEAM_INACTIVE: Team '{team_id}' is inactive.")
+    raw_team_exp = _decode_redis_text(_get_mapping_field(team_pol, "cohort_expires_at")).strip()
+    if not raw_team_exp:
+        raw_team_exp = _decode_redis_text(_get_mapping_field(team_pol, "expires_at")).strip()
+    if raw_team_exp:
+        parsed_team_exp = _parse_cohort_expiry_epoch(raw_team_exp)
+        if parsed_team_exp is None or parsed_team_exp <= now:
+            return (
+                "COHORT_EXPIRED",
+                f"COHORT_EXPIRED: Team '{team_id}' cohort access period has expired.",
+            )
+    return None
+
+
 _MODEL_VERSION_SUFFIX_RE = re.compile(r"(?:-\d{3,8}|@\d{3,8})$")
 
 
@@ -10204,6 +10246,49 @@ class HierarchicalBudgetCallback(CustomLogger):
             cached = self._user_cache.get(uid)
             return False, (cached[1] if cached is not None else None)
 
+    async def _check_team_policy_not_expired(
+        self,
+        team_id: str,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[Tuple[str, str]]:
+        """Check `agy:revoked:team:<id>` and `agy:policy:team:<id>` for an override team.
+
+        Returns `(error_code, detail)` when deactivated/inactive/expired, or `None` when allowed.
+        Missing optional policy hashes are allowed unless the team revocation key is set.
+        """
+        tid = str(team_id or "").strip()
+        if not tid:
+            return None
+        now_ts = time.time() if now is None else now
+        policy_key = f"agy:policy:team:{tid}"
+        if self._is_redis_circuit_open():
+            cached = self._policy_cache.get(policy_key)
+            return _evaluate_team_policy_denial(tid, cached[1], now_ts) if cached is not None else None
+        try:
+            r = await self._get_redis()
+            get_fn = getattr(r, "get", None)
+            if callable(get_fn):
+                rev_raw = await get_fn(f"agy:revoked:team:{tid}")
+                if isinstance(rev_raw, bytes):
+                    rev_raw = rev_raw.decode("utf-8", errors="replace")
+                if rev_raw is not None and str(rev_raw).strip().lower() not in ("", "0", "false"):
+                    return (
+                        "TEAM_INACTIVE",
+                        f"TEAM_INACTIVE: Team '{tid}' has been deactivated.",
+                    )
+            hgetall_fn = getattr(r, "hgetall", None)
+            if callable(hgetall_fn):
+                team_pol = await hgetall_fn(policy_key)
+                if isinstance(team_pol, Mapping) and team_pol:
+                    return _evaluate_team_policy_denial(tid, team_pol, now_ts)
+            return None
+        except Exception as exc:
+            self._trip_redis_circuit(exc)
+            logger.debug("Optional Redis team policy check failed for %s: %s", tid, exc)
+            cached = self._policy_cache.get(policy_key)
+            return _evaluate_team_policy_denial(tid, cached[1], now_ts) if cached is not None else None
+
     def _build_fail_open_ctx(
         self,
         *,
@@ -12218,6 +12303,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         hierarchy["user_email"] = live_email
 
                     # Support optional validated X-AGY-Team-Id active-team attribution for virtual keys
+                    vk_primary_team_id = str(hierarchy.get("team_id") or "").strip()
                     req_hdrs = _collect_request_headers(data)
                     req_team_override = str(req_hdrs.get("x-agy-team-id") or "").strip()
                     if req_team_override and not is_eval_key:
@@ -12260,6 +12346,48 @@ class HierarchicalBudgetCallback(CustomLogger):
                                     trace_id=trace_id,
                                 ),
                             )
+                        if req_team_override != vk_primary_team_id:
+                            team_denial = await self._check_team_policy_not_expired(req_team_override)
+                            if team_denial is not None:
+                                deny_code, deny_detail = team_denial
+                                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                                if span is not None:
+                                    try:
+                                        span.set_attribute("agy.error_code", deny_code)
+                                        span.set_attribute("agy.budget.action", "BLOCK")
+                                    except Exception:
+                                        pass
+                                await self._emit_policy_rejection_telemetry(
+                                    request_id=request_id,
+                                    trace_id=trace_id,
+                                    span_id=span_id,
+                                    hierarchy=hierarchy,
+                                    requested_model=requested_model,
+                                    triggered_scope="auth_policy",
+                                    http_status=403,
+                                    error_code=deny_code,
+                                    client_surface=client_surface,
+                                    auth_method=auth_method,
+                                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                                    budget_check_ms=check_ms,
+                                    model_armor_ms=ma_prompt_ms,
+                                    message=deny_detail,
+                                    repo_slug=repo_slug,
+                                    project_tag=project_tag,
+                                    workflow_type=workflow_type,
+                                    conversation_id=conversation_id,
+                                    effort=effort,
+                                )
+                                raise HTTPException(
+                                    status_code=403,
+                                    detail=deny_detail,
+                                    headers=_build_rejection_headers(
+                                        deny_code,
+                                        "auth_policy",
+                                        request_id=request_id,
+                                        trace_id=trace_id,
+                                    ),
+                                )
                         hierarchy["team_id"] = req_team_override
                         raw_tbm = vk_user_rec.get("team_bu_map")
                         if isinstance(raw_tbm, str) and raw_tbm.strip():

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 const (
 	AttributionRepoHeader          = "X-AGY-Repo"
 	AttributionProjectHeader       = "X-AGY-Project"
+	AttributionTeamHeader          = "X-AGY-Team-Id"
 	AttributionWorkflowHeader      = "X-AGY-Workflow"
 	AttributionClientSurfaceHeader = "X-AGY-Client-Surface"
 	AttributionConversationHeader  = "X-AGY-Conversation-Id"
@@ -29,6 +31,8 @@ const (
 var (
 	repoSlugRE           = regexp.MustCompile(`^[a-zA-Z0-9._/-]{1,128}$`)
 	projectTagRE         = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,64}$`)
+	teamIDRE             = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,64}$`)
+	projectFileKeyRE     = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]*$`)
 	clientSurfaceRE      = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,48}$`)
 	whitespaceRunRE      = regexp.MustCompile(`\s+`)
 	fallbackDisallowedRE = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -49,13 +53,41 @@ var (
 		"CLOUD_BUILD",
 		"BUILDKITE",
 	}
+	projectFileProjectKeys = map[string]struct{}{
+		"project":     {},
+		"project_tag": {},
+		"project-tag": {},
+		"projecttag":  {},
+	}
+
+	projectFileTeamKeys = map[string]struct{}{
+		"team":    {},
+		"team_id": {},
+		"team-id": {},
+		"teamid":  {},
+	}
+
+	projectFileUnambiguousKeys = map[string]struct{}{
+		"project_tag": {},
+		"project-tag": {},
+		"projecttag":  {},
+		"team_id":     {},
+		"team-id":     {},
+		"teamid":      {},
+	}
 )
 
 type cachedDirAttribution struct {
 	repoSlug   string
 	projectTag string
+	teamID     string
 	gitRoot    string
 	expiresAt  time.Time
+}
+
+type agyProjectConfig struct {
+	projectTag string
+	teamID     string
 }
 
 var (
@@ -73,17 +105,25 @@ func clearAttributionCache() {
 
 // ResolveAttributionHeaders computes default attribution HTTP headers for a working directory
 // using a 30s TTL pure-Go `.git/config` + `.agy-project` upward search (zero subprocesses).
-// When enabled is false, an empty map is returned.
+// When enabled is false, `.agy-project` is not read from disk; only an explicit X-AGY-Team-Id
+// from AGY_TEAM_ID is returned, otherwise an empty map is returned.
 func ResolveAttributionHeaders(workDir string, enabled bool) map[string]string {
+	teamID := SanitizeTeamID(os.Getenv("AGY_TEAM_ID"))
 	if !enabled {
+		if teamID != "" {
+			return map[string]string{AttributionTeamHeader: teamID}
+		}
 		return map[string]string{}
 	}
 
-	dirRepo, dirProject, gitRoot, resolvedDir := resolveCachedDirAttribution(workDir)
+	dirRepo, dirProject, dirTeam, gitRoot, resolvedDir := resolveCachedDirAttribution(workDir)
 
 	projectTag := SanitizeProjectTag(os.Getenv("AGY_PROJECT_TAG"))
 	if projectTag == "" {
 		projectTag = dirProject
+	}
+	if teamID == "" {
+		teamID = dirTeam
 	}
 
 	repoSlug := SanitizeRepoSlug(os.Getenv("AGY_REPO_SLUG"))
@@ -110,6 +150,9 @@ func ResolveAttributionHeaders(workDir string, enabled bool) map[string]string {
 	}
 	if projectTag != "" {
 		headers[AttributionProjectHeader] = projectTag
+	}
+	if teamID != "" {
+		headers[AttributionTeamHeader] = teamID
 	}
 	return headers
 }
@@ -195,6 +238,20 @@ func SanitizeProjectTag(raw string) string {
 		val = val[:64]
 	}
 	if !projectTagRE.MatchString(val) {
+		return ""
+	}
+	return val
+}
+
+// SanitizeTeamID strictly validates a billing team ID against `^[a-zA-Z0-9._:-]{1,64}$`.
+// Control characters (checked before trimming), interior whitespace, disallowed characters,
+// and IDs longer than 64 characters are rejected without truncation.
+func SanitizeTeamID(raw string) string {
+	if containsControlChars(raw) {
+		return ""
+	}
+	val := strings.TrimSpace(raw)
+	if val == "" || !teamIDRE.MatchString(val) {
 		return ""
 	}
 	return val
@@ -339,31 +396,31 @@ func fallbackRepoSlugFromDir(dirPath string) string {
 	return sanitizeFallbackFolderName(filepath.Base(cleaned))
 }
 
-func resolveCachedDirAttribution(workDir string) (repoSlug string, projectTag string, gitRoot string, resolvedDir string) {
+func resolveCachedDirAttribution(workDir string) (repoSlug string, projectTag string, teamID string, gitRoot string, resolvedDir string) {
 	dir := strings.TrimSpace(workDir)
 	if dir == "" {
 		var err error
 		dir, err = os.Getwd()
 		if err != nil || strings.TrimSpace(dir) == "" {
-			return "", "", "", ""
+			return "", "", "", "", ""
 		}
 	} else if isNonWorkspaceRootOrDrive(dir) || containsControlChars(dir) {
-		return "", "", "", ""
+		return "", "", "", "", ""
 	}
 	dir = filepath.Clean(dir)
 	if dir == "" || isNonWorkspaceRootOrDrive(dir) || containsControlChars(dir) {
-		return "", "", "", ""
+		return "", "", "", "", ""
 	}
 
 	now := attributionNowFn()
 	attributionCacheMu.Lock()
 	if entry, ok := attributionCache[dir]; ok && now.Before(entry.expiresAt) {
 		attributionCacheMu.Unlock()
-		return entry.repoSlug, entry.projectTag, entry.gitRoot, dir
+		return entry.repoSlug, entry.projectTag, entry.teamID, entry.gitRoot, dir
 	}
 	attributionCacheMu.Unlock()
 
-	repo, proj, root := discoverDirAttributionUncached(dir)
+	repo, proj, team, root := discoverDirAttributionUncached(dir)
 
 	attributionCacheMu.Lock()
 	// Bound cache size defensively for long-running daemons.
@@ -380,42 +437,30 @@ func resolveCachedDirAttribution(workDir string) (repoSlug string, projectTag st
 	attributionCache[dir] = cachedDirAttribution{
 		repoSlug:   repo,
 		projectTag: proj,
+		teamID:     team,
 		gitRoot:    root,
 		expiresAt:  now.Add(attributionCacheTTL),
 	}
 	attributionCacheMu.Unlock()
 
-	return repo, proj, root, dir
+	return repo, proj, team, root, dir
 }
 
-func discoverDirAttributionUncached(startDir string) (repoSlug string, projectTag string, gitRoot string) {
-	cur := filepath.Clean(startDir)
+func discoverDirAttributionUncached(startDir string) (repoSlug string, projectTag string, teamID string, gitRoot string) {
+	cleanedStart := filepath.Clean(startDir)
+	cur := cleanedStart
 	for depth := 0; depth < maxGitSearchDepth; depth++ {
-		if projectTag == "" {
-			if tag := readAgyProjectFile(filepath.Join(cur, ".agy-project")); tag != "" {
-				projectTag = tag
-			}
-		}
-		if repoSlug == "" {
-			if cfgPaths := resolveGitConfigPaths(cur); len(cfgPaths) > 0 {
-				if gitRoot == "" {
-					gitRoot = cur
-				}
-				for _, cfgPath := range cfgPaths {
-					if rawURL := parseGitOriginURLFromFile(cfgPath); rawURL != "" {
-						if slug := ParseGitRemoteSlug(rawURL); slug != "" {
-							repoSlug = slug
-							break
-						}
+		if cfgPaths := resolveGitConfigPaths(cur); len(cfgPaths) > 0 {
+			gitRoot = cur
+			for _, cfgPath := range cfgPaths {
+				if rawURL := parseGitOriginURLFromFile(cfgPath); rawURL != "" {
+					if slug := ParseGitRemoteSlug(rawURL); slug != "" {
+						repoSlug = slug
+						break
 					}
 				}
-				// Stop searching further above the repository root once .git is found.
-				if projectTag != "" {
-					break
-				}
-				// If .agy-project wasn't inside or at repo root, check if repo root has one (already checked above) and stop.
-				break
 			}
+			break
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -423,7 +468,30 @@ func discoverDirAttributionUncached(startDir string) (repoSlug string, projectTa
 		}
 		cur = parent
 	}
-	return repoSlug, projectTag, gitRoot
+
+	// Only search upward for `.agy-project` up to the repository root; when outside a git repo,
+	// stop at `startDir` itself so unrelated parent directories (such as /tmp) are never inspected.
+	stopDir := gitRoot
+	if stopDir == "" {
+		stopDir = cleanedStart
+	}
+	cur = cleanedStart
+	for depth := 0; depth < maxGitSearchDepth; depth++ {
+		if cfg, ok := readAgyProjectFile(filepath.Join(cur, ".agy-project")); ok {
+			projectTag = cfg.projectTag
+			teamID = cfg.teamID
+			break
+		}
+		if attributionPathsEqual(cur, stopDir) {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return repoSlug, projectTag, teamID, gitRoot
 }
 
 func resolveGitConfigPaths(dir string) []string {
@@ -534,24 +602,184 @@ func isGitRemoteOriginHeader(line string) bool {
 	return false
 }
 
-func readAgyProjectFile(path string) string {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() > maxProjectFileBytes {
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+func stripInlineCommentAndQuotes(rawVal string) string {
+	trimmed := strings.TrimSpace(rawVal)
+	if trimmed == "" {
 		return ""
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return ""
+	if len(trimmed) >= 2 && (trimmed[0] == '"' || trimmed[0] == '\'') {
+		quote := trimmed[0]
+		if endIdx := strings.IndexByte(trimmed[1:], quote); endIdx >= 0 {
+			endIdx++
+			trailing := strings.TrimSpace(trimmed[endIdx+1:])
+			if trailing == "" || strings.HasPrefix(trailing, "#") {
+				return strings.TrimSpace(trimmed[1:endIdx])
+			}
+		}
 	}
-	for _, rawLine := range strings.Split(string(raw), "\n") {
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] == '#' && isASCIIWhitespace(trimmed[i-1]) {
+			return strings.TrimSpace(trimmed[:i])
+		}
+	}
+	return trimmed
+}
+
+type projectFileKV struct {
+	key    string
+	rawVal string
+}
+
+func matchExplicitProjectFileKV(line string) (projectFileKV, bool) {
+	if eqIdx := strings.IndexByte(line, '='); eqIdx > 0 {
+		rawKey := strings.TrimSpace(line[:eqIdx])
+		if projectFileKeyRE.MatchString(rawKey) {
+			return projectFileKV{key: strings.ToLower(rawKey), rawVal: line[eqIdx+1:]}, true
+		}
+	}
+	if colonIdx := strings.IndexByte(line, ':'); colonIdx > 0 {
+		before := line[:colonIdx]
+		after := line[colonIdx+1:]
+		rawKey := strings.TrimSpace(before)
+		if !projectFileKeyRE.MatchString(rawKey) {
+			return projectFileKV{}, false
+		}
+		lowerKey := strings.ToLower(rawKey)
+		hasBoundarySpace := isASCIIWhitespace(before[len(before)-1]) || after == "" || isASCIIWhitespace(after[0])
+		_, isUnambiguous := projectFileUnambiguousKeys[lowerKey]
+		if hasBoundarySpace || isUnambiguous {
+			return projectFileKV{key: lowerKey, rawVal: after}, true
+		}
+	}
+	return projectFileKV{}, false
+}
+
+func matchCompactKnownProjectFileKV(line string) (projectFileKV, bool) {
+	colonIdx := strings.IndexByte(line, ':')
+	if colonIdx <= 0 {
+		return projectFileKV{}, false
+	}
+	before := line[:colonIdx]
+	if before != strings.TrimSpace(before) || !projectFileKeyRE.MatchString(before) {
+		return projectFileKV{}, false
+	}
+	lowerKey := strings.ToLower(before)
+	_, isProj := projectFileProjectKeys[lowerKey]
+	_, isTeam := projectFileTeamKeys[lowerKey]
+	if !isProj && !isTeam {
+		return projectFileKV{}, false
+	}
+	return projectFileKV{key: lowerKey, rawVal: line[colonIdx+1:]}, true
+}
+
+// parseAgyProjectFile parses a `.agy-project` file supporting both legacy single-line project
+// tags (e.g. `payments-api`, `team:obs-v1`) and key-value lines (`project: payments-api`,
+// `team: team-payments`, `team_id=team-payments`, `teamId`, `team-id`).
+//
+// A single-line token with no whitespace around `:` (such as `team:obs-v1`) remains a legacy
+// project tag for backwards compatibility. Use `team: <id>` (with a space), `team=<id>`, or
+// `team_id:<id>` to set the billing team ID.
+func parseAgyProjectFile(raw string) agyProjectConfig {
+	text := strings.TrimPrefix(raw, "\uFEFF")
+	var lines []string
+	for _, rawLine := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if tag := SanitizeProjectTag(line); tag != "" {
-			return tag
-		}
-		return ""
+		lines = append(lines, line)
 	}
-	return ""
+	if len(lines) == 0 {
+		return agyProjectConfig{}
+	}
+
+	explicitMatches := make([]projectFileKV, len(lines))
+	explicitOK := make([]bool, len(lines))
+	hasExplicitKV := false
+	for i, line := range lines {
+		if kv, ok := matchExplicitProjectFileKV(line); ok {
+			explicitMatches[i] = kv
+			explicitOK[i] = true
+			hasExplicitKV = true
+		}
+	}
+
+	allowCompactColon := false
+	if !hasExplicitKV && len(lines) >= 2 {
+		allowCompactColon = true
+		for _, line := range lines {
+			if _, ok := matchCompactKnownProjectFileKV(line); !ok {
+				allowCompactColon = false
+				break
+			}
+		}
+	}
+
+	sawBareLine := false
+	bareProjectTag := ""
+	sawProjectKey := false
+	explicitProjectTag := ""
+	sawTeamKey := false
+	teamID := ""
+
+	for i, line := range lines {
+		kv, isKV := explicitMatches[i], explicitOK[i]
+		if !isKV && allowCompactColon {
+			kv, isKV = matchCompactKnownProjectFileKV(line)
+		}
+		if isKV {
+			cleanVal := stripInlineCommentAndQuotes(kv.rawVal)
+			if _, isProj := projectFileProjectKeys[kv.key]; isProj {
+				if !sawProjectKey {
+					sawProjectKey = true
+					explicitProjectTag = SanitizeProjectTag(cleanVal)
+				}
+			} else if _, isTeam := projectFileTeamKeys[kv.key]; isTeam {
+				if !sawTeamKey {
+					sawTeamKey = true
+					teamID = SanitizeTeamID(cleanVal)
+				}
+			}
+			continue
+		}
+		if !sawBareLine {
+			sawBareLine = true
+			bareProjectTag = SanitizeProjectTag(line)
+		}
+	}
+
+	projectTag := bareProjectTag
+	if sawProjectKey {
+		projectTag = explicitProjectTag
+	}
+	return agyProjectConfig{
+		projectTag: projectTag,
+		teamID:     teamID,
+	}
+}
+
+func readAgyProjectFile(path string) (agyProjectConfig, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxProjectFileBytes {
+		return agyProjectConfig{}, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return agyProjectConfig{}, false
+	}
+	defer f.Close()
+
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return agyProjectConfig{}, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxProjectFileBytes+1))
+	if err != nil || len(raw) > maxProjectFileBytes {
+		return agyProjectConfig{}, false
+	}
+	return parseAgyProjectFile(string(raw)), true
 }

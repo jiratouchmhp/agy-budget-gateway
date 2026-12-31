@@ -25,7 +25,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.2.5"
+var Version = "1.3.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
@@ -280,7 +280,7 @@ func cmdLogin(args []string) error {
 	noService := fs.Bool("no-service", false, "Do not install or start the user background service")
 	noOtel := fs.Bool("no-otel", false, "Skip configuring OTLP client telemetry env vars in gateway.env")
 	exportStandardOtel := fs.Bool("export-standard-otel", false, "Also export standard OTEL_EXPORTER_OTLP_* env vars alongside ANTIGRAVITY_OTEL_EXPORTER_OTLP_*")
-	noAttribution := fs.Bool("no-attribution", false, "Disable automatic X-AGY-Repo/Project/Workflow/Client-Surface attribution headers")
+	noAttribution := fs.Bool("no-attribution", false, "Disable automatic workspace attribution headers and .agy-project reading (explicit AGY_TEAM_ID still applies)")
 	deviceNameFlag := fs.String("device-name", "", "Optional device display name override (defaults to hostname)")
 
 	if err := fs.Parse(args); err != nil {
@@ -891,7 +891,7 @@ func runInteractiveDeviceEnrollment(
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	portFlag := fs.Int("port", 0, "Local loopback listen port (defaults to saved port or 8787)")
-	noAttributionFlag := fs.Bool("no-attribution", false, "Disable automatic X-AGY-* attribution header injection")
+	noAttributionFlag := fs.Bool("no-attribution", false, "Disable automatic workspace attribution headers and .agy-project reading (explicit AGY_TEAM_ID still applies)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil

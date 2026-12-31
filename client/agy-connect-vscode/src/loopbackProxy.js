@@ -19,7 +19,7 @@ const {
   validateTrustedExternalUrl,
 } = require('./uriValidator');
 
-let PACKAGE_VERSION = '1.2.5';
+let PACKAGE_VERSION = '1.3.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -47,6 +47,7 @@ const ANTIGRAVITY_UA_INDICATOR_RE = /antigravity|agy|jetski|google-genai|gl-go/i
 const ATTRIBUTION_HEADER_NAMES = Object.freeze([
   'X-AGY-Repo',
   'X-AGY-Project',
+  'X-AGY-Team-Id',
   'X-AGY-Workflow',
   'X-AGY-Client-Surface',
   'X-AGY-Programming-Language',

@@ -4,6 +4,7 @@ import {
   DEFAULT_DOWNGRADE_MAP,
   FORECAST_HISTORY_DAYS,
   IssueKeyInputSchema,
+  PROJECT_TEAM_ID_HEADER,
   SelfEnrollInputSchema,
   TokenExchangeInputSchema,
   addDaysToDateKey,
@@ -47,6 +48,8 @@ import {
   fetchPersonalRecentRequests,
   getBurnDayKeys,
   isSyntheticProbeRecord,
+  readRequestedProjectTeamId,
+  resolvePersonalUsageTeams,
 } from '../services/personalUsageService.js';
 import { applyInheritedAllowanceForUser } from '../services/memberAllowanceSync.js';
 import { resolveUsageWindow } from '../services/telemetryAggregator.js';
@@ -386,7 +389,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
   });
 
   // Developer Self-Serve Portal Context
-  app.get<{ Querystring: { userId?: string; email?: string; range?: string } }>(
+  app.get<{ Querystring: { userId?: string; email?: string; range?: string; teamId?: string | string[] } }>(
     '/api/v1/portal/me',
     async (req, reply) => {
       const rawRange = typeof req.query.range === 'string' ? req.query.range.trim() : '';
@@ -985,9 +988,31 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         billingCycleStartDay,
       });
 
+      const viewer = authUser ?? targetUser;
       const redactSharedPoolDollars = authUser?.role === 'developer';
+      const requestedProjectTeamId = readRequestedProjectTeamId({
+        headerValue: req.headers[PROJECT_TEAM_ID_HEADER.toLowerCase()],
+        queryValue: req.query.teamId,
+      });
+      // Keep `response.team`, `response.bu`, and `sharedPoolNotice` pinned to the user's primary
+      // org placement (used as `primaryTeamId` in MyOutlook) while `availableTeams` carries
+      // viewer-scoped per-team snapshots and reuses the already-loaded primary scope/spend.
+      const personalTeams = await resolvePersonalUsageTeams(services, targetUser, {
+        viewer,
+        now,
+        monthStartIso,
+        primaryTeam: teamNode,
+        primaryBu: buNode,
+        primaryTeamPolicy: teamNode.policy,
+        primaryTeamMonthlySpendUsd: teamNode.monthlySpendUsd,
+        redactSharedPoolDollars,
+        requestedTeamId: requestedProjectTeamId,
+      });
       const response: PortalMeResponse = {
         user: userNode,
+        selectedTeamId: personalTeams.selectedTeamId,
+        selectedTeamName: personalTeams.selectedTeamName,
+        availableTeams: personalTeams.availableTeams,
         team: {
           teamId: teamNode.teamId,
           name: teamNode.name,

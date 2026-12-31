@@ -17,6 +17,7 @@ import {
   BrokerTokenRefreshInputSchema,
   BrokerTopUpRequestSchema,
   DevicesQuerySchema,
+  PROJECT_TEAM_ID_HEADER,
   isModelVisibleToUser,
   isSafeHttpsIssuerUrl,
   resolveModelAlias,
@@ -64,6 +65,7 @@ import type { FetchImpl } from '../services/litellmClient.js';
 import {
   buildBrokerPersonalUsage,
   getUtcDayStartDaysAgoIso,
+  readRequestedProjectTeamId,
 } from '../services/personalUsageService.js';
 import {
   getAppRateLimiter,
@@ -2191,7 +2193,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
 
   // 8b. Strict Self-Only Personal Usage Summary (ES256 agy_bt_ + RFC 9449 DPoP ath/jkt/jti)
   // Always scoped strictly to verifiedToken.sub; ignores any userId/email query params or IAP SA identity.
-  app.get<{ Querystring: { details?: string | string[] } }>(
+  app.get<{ Querystring: { details?: string | string[]; teamId?: string | string[] } }>(
     '/api/v1/broker/me/usage',
     async (req, reply) => {
       const authCtx = await authenticateBrokerDpopMeRequest(req, reply, {
@@ -2207,10 +2209,15 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       const rawDetails = Array.isArray(req.query.details) ? req.query.details[0] : req.query.details;
       const normalizedDetails = (rawDetails ?? '').trim().toLowerCase();
       const includeDetails = normalizedDetails === '1' || normalizedDetails === 'true';
+      const requestedTeamId = readRequestedProjectTeamId({
+        headerValue: req.headers[PROJECT_TEAM_ID_HEADER.toLowerCase()],
+        queryValue: req.query.teamId,
+      });
 
       const usagePromise = buildBrokerPersonalUsage(services, authCtx.user, authCtx.device.deviceId, {
         isRelay: isRelayRequest(req),
         includeDetails,
+        requestedTeamId,
       });
 
       let telemetryHealthPromise: Promise<PortalTelemetryHealth>;

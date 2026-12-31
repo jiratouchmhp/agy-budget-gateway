@@ -21,9 +21,9 @@ import (
 	"time"
 )
 
-func TestRelease2VersionIs125(t *testing.T) {
-	if Version != "1.2.5" {
-		t.Fatalf("Version = %q, want 1.2.5", Version)
+func TestReleaseVersionIs130(t *testing.T) {
+	if Version != "1.3.0" {
+		t.Fatalf("Version = %q, want 1.3.0", Version)
 	}
 }
 

@@ -11,6 +11,8 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   DEFAULT_OPS_SETTINGS,
+  LaptopSafetyPolicySchema,
+  cloneLaptopSafetyPolicy,
   EVAL_ABSOLUTE_MAX_BUDGET_USD,
   EVAL_DEFAULT_MAX_BUDGET_USD,
   EVAL_DEFAULT_MAX_COST_PER_ATTEMPT_USD,
@@ -115,6 +117,7 @@ import {
   type IdpRoleManagementMode,
   type IdpSourceConfig,
   type IssuedKey,
+  type LaptopSafetyPolicy,
   type ModelArmorToolResultPiAction,
   type ModelArmorVerdict,
   type ModelBillingReconciliation,
@@ -1740,6 +1743,7 @@ export interface ControlPlaneRepository {
   // Ops Settings
   hasOpsSettings(): Promise<boolean>;
   getOpsSettings(): Promise<OpsSettings>;
+  getRawLaptopSafetyPolicyJson?(): Promise<string | null>;
   upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings>;
 
   // Onboarding Wizard State
@@ -2609,6 +2613,7 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     alertEmailRecipients: [...DEFAULT_OPS_SETTINGS.alertEmailRecipients],
     pendingBillingCycleStartDay: null,
     pendingBillingCycleEffectiveAt: null,
+    laptopSafetyPolicy: cloneLaptopSafetyPolicy(),
     updatedAt: nowIso,
   };
 }
@@ -3102,6 +3107,39 @@ export function toModelArmorToolResultPiAction(raw: unknown): ModelArmorToolResu
   return typeof raw === 'string' && raw === 'stop_call' ? 'stop_call' : 'leave_out';
 }
 
+export function parseLaptopSafetyPolicy(raw: unknown): LaptopSafetyPolicy {
+  if (raw === null || raw === undefined || raw === '') {
+    return cloneLaptopSafetyPolicy();
+  }
+  const decoded = typeof raw === 'string' ? parseJson<unknown>(raw, null) : raw;
+  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    return cloneLaptopSafetyPolicy();
+  }
+  const parsed = LaptopSafetyPolicySchema.safeParse(decoded);
+  return parsed.success ? cloneLaptopSafetyPolicy(parsed.data) : cloneLaptopSafetyPolicy();
+}
+
+export function resolveLaptopSafetyPolicyUpdate(
+  inputPolicy: LaptopSafetyPolicy | null | undefined,
+  currentPolicy: LaptopSafetyPolicy | undefined,
+  existingRawJson: unknown,
+): { policy: LaptopSafetyPolicy; rawJson: string | null } {
+  if (inputPolicy === undefined) {
+    const rawJson =
+      existingRawJson === null || existingRawJson === undefined || existingRawJson === ''
+        ? null
+        : typeof existingRawJson === 'string'
+          ? existingRawJson
+          : JSON.stringify(existingRawJson);
+    return { policy: cloneLaptopSafetyPolicy(currentPolicy), rawJson };
+  }
+  if (inputPolicy === null) {
+    return { policy: cloneLaptopSafetyPolicy(), rawJson: null };
+  }
+  const validated = cloneLaptopSafetyPolicy(LaptopSafetyPolicySchema.parse(inputPolicy));
+  return { policy: validated, rawJson: JSON.stringify(validated) };
+}
+
 export function dedupeBudgetCounterSnapshots(
   entries: readonly Omit<BudgetCounterSnapshotEntry, 'updatedAt'>[],
 ): Array<Omit<BudgetCounterSnapshotEntry, 'updatedAt'>> {
@@ -3345,6 +3383,7 @@ function mapOpsRow(r: SqlRow): OpsSettings {
         ? null
         : Math.min(28, Math.max(1, Math.round(toNum(r.pending_billing_cycle_start_day, 1)))),
     pendingBillingCycleEffectiveAt: toNullStr(r.pending_billing_cycle_effective_at),
+    laptopSafetyPolicy: parseLaptopSafetyPolicy(r.laptop_safety_policy_json),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -4914,6 +4953,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         billing_cycle_start_day         INTEGER NOT NULL DEFAULT 1,
         pending_billing_cycle_start_day INTEGER,
         pending_billing_cycle_effective_at TEXT,
+        laptop_safety_policy_json       TEXT,
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -5846,6 +5886,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       this.db.exec(
         "ALTER TABLE ops_settings ADD COLUMN model_armor_tool_result_pi_action TEXT NOT NULL DEFAULT 'leave_out';",
       );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'laptop_safety_policy_json')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN laptop_safety_policy_json TEXT;');
     }
     const evalCaseCols = this.db.prepare('PRAGMA table_info(eval_cases)').all() as SqlRow[];
     if (!evalCaseCols.some((c) => toStr(c.name) === 'schema_columns_json')) {
@@ -9548,12 +9591,31 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return this.upsertOpsSettings({});
   }
 
+  public async getRawLaptopSafetyPolicyJson(): Promise<string | null> {
+    const row = this.conn()
+      .prepare("SELECT laptop_safety_policy_json FROM ops_settings WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    if (
+      !row ||
+      row.laptop_safety_policy_json === null ||
+      row.laptop_safety_policy_json === undefined
+    ) {
+      return null;
+    }
+    return String(row.laptop_safety_policy_json);
+  }
+
   public async upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
     const row = this.conn()
       .prepare("SELECT * FROM ops_settings WHERE id = 'default'")
       .get() as SqlRow | undefined;
     const now = new Date().toISOString();
     const current = row ? mapOpsRow(row) : makeDefaultOpsSettings(now);
+    const resolvedLaptopSafety = resolveLaptopSafetyPolicyUpdate(
+      input.laptopSafetyPolicy,
+      current.laptopSafetyPolicy,
+      row?.laptop_safety_policy_json,
+    );
 
     const next: OpsSettings = {
       modelArmorMode: input.modelArmorMode ?? current.modelArmorMode,
@@ -9737,6 +9799,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.pendingBillingCycleEffectiveAt !== undefined
           ? toTrimmedNull(input.pendingBillingCycleEffectiveAt)
           : (current.pendingBillingCycleEffectiveAt ?? null),
+      laptopSafetyPolicy: resolvedLaptopSafety.policy,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -9763,8 +9826,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
            allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd,
            min_client_version, billing_cycle_start_day, model_armor_tool_result_pi_action,
-           pending_billing_cycle_start_day, pending_billing_cycle_effective_at, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -9823,6 +9886,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            model_armor_tool_result_pi_action = excluded.model_armor_tool_result_pi_action,
            pending_billing_cycle_start_day = excluded.pending_billing_cycle_start_day,
            pending_billing_cycle_effective_at = excluded.pending_billing_cycle_effective_at,
+           laptop_safety_policy_json = excluded.laptop_safety_policy_json,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -9884,6 +9948,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.modelArmorToolResultPiAction ?? 'leave_out',
         next.pendingBillingCycleStartDay ?? null,
         next.pendingBillingCycleEffectiveAt ?? null,
+        resolvedLaptopSafety.rawJson,
         next.updatedBy ?? null,
         next.updatedAt,
       );

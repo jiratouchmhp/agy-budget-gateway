@@ -3,19 +3,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  DEFAULT_LAPTOP_SAFETY_POLICY,
   DirectPaygoMdmQuerySchema,
+  LaptopSafetyPolicySchema,
+  MINIMUM_ANTIGRAVITY_CLI_VERSION_FOR_LAPTOP_SAFETY,
   MtlsMdmQuerySchema,
   WorkstationOsSchema,
+  buildAntigravityAdminSafetySettings,
   isModelSelectableForRouting,
   isModelVisibleToUser,
   pickCheapestEconomyModel,
   resolveModelAlias,
+  type AntigravityAdminSafetySettings,
   type MdmBundleMode,
   type MdmBundleResponse,
   type ModelCatalogEntry,
   type ModelRouteSyncStatus,
+  type OpsSettings,
   type SetupManifestArtifact,
   type SetupManifestResponse,
+  type User,
+  type UserRole,
   type WorkstationOs,
 } from '@agy/shared';
 import {
@@ -31,12 +39,241 @@ import {
 } from '../services/vsixStamper.js';
 import {
   getAuthenticatedUser,
+  getIapIdentity,
   parseOrReply,
+  resolveAllowlistedServiceAccountUser,
   resolvePublicEndpoints,
+  resolveVerifiedOidcBearerUser,
   type AppServices,
 } from './context.js';
 
 const BOOTSTRAP_CODE_REGEX = /^[A-Za-z0-9_-]{12,128}$/;
+
+/** Roles permitted to download the standalone laptop safety `admin_settings.json` (matches `GET /api/v1/ops/settings`). */
+const ADMIN_SETTINGS_READ_ROLES: readonly UserRole[] = ['org_admin', 'bu_admin'];
+
+async function resolveSetupCaller(
+  req: FastifyRequest,
+  services: AppServices,
+): Promise<User | null> {
+  const existing = getAuthenticatedUser(req);
+  if (existing) return existing;
+
+  const rawAuth = req.headers.authorization;
+  const authHeader = (Array.isArray(rawAuth) ? rawAuth[0] : rawAuth)?.trim() ?? '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer && !bearer.startsWith('agy_bt_') && !bearer.startsWith('pat_agy_')) {
+      const resolved = await resolveVerifiedOidcBearerUser(bearer, services);
+      if (resolved.user) return resolved.user;
+    }
+  }
+
+  const iap = getIapIdentity(req);
+  if (iap) {
+    const byEmail = await services.repo.getUserByEmail(iap.email);
+    if (byEmail) return byEmail;
+    return resolveAllowlistedServiceAccountUser(services, {
+      email: iap.email,
+      subject: iap.subject,
+      provider: 'gcp_cloud_identity',
+    });
+  }
+
+  return null;
+}
+
+async function enforceSetupAdminAccess(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  services: AppServices,
+  allowedRoles: readonly UserRole[],
+): Promise<boolean> {
+  const user = await resolveSetupCaller(req, services);
+  if (user) {
+    if (user.status !== 'active') {
+      reply.code(403).send({
+        error: `Access denied: enterprise account is '${user.status}'`,
+        code: 'USER_INACTIVE',
+      });
+      return false;
+    }
+    if (!allowedRoles.includes(user.role)) {
+      reply.code(403).send({
+        error: `Insufficient role '${user.role}' for ${req.method} ${(req.url || '').split('?')[0]}`,
+        code: 'FORBIDDEN_ROLE',
+      });
+      return false;
+    }
+    return true;
+  }
+
+  if (services.config.authMode === 'dev_open' && !services.config.oidcEnforce) {
+    return true;
+  }
+
+  reply.code(401).send({
+    error: 'Authentication is required to download admin_settings.json',
+    code: 'UNAUTHORIZED',
+  });
+  return false;
+}
+
+const STANDARD_BASE64_REGEX = /^[A-Za-z0-9+/]*={0,2}$/;
+
+function assertValidAdminSettingsBase64(value: string): void {
+  if (!STANDARD_BASE64_REGEX.test(value)) {
+    throw new Error('Invalid base64 payload for admin_settings.json');
+  }
+}
+
+function renderValidatedAdminSafetySettings(
+  opsSettings: Pick<OpsSettings, 'laptopSafetyPolicy'>,
+  rawPolicyJson?: string | null,
+): AntigravityAdminSafetySettings | null {
+  if (typeof rawPolicyJson === 'string' && rawPolicyJson.length > 0) {
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(rawPolicyJson);
+    } catch {
+      return null;
+    }
+    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+      return null;
+    }
+    const parsedRaw = LaptopSafetyPolicySchema.safeParse(decoded);
+    if (!parsedRaw.success) {
+      return null;
+    }
+    return buildAntigravityAdminSafetySettings(parsedRaw.data);
+  }
+  const parsed = LaptopSafetyPolicySchema.safeParse(
+    opsSettings.laptopSafetyPolicy ?? DEFAULT_LAPTOP_SAFETY_POLICY,
+  );
+  if (!parsed.success) {
+    return null;
+  }
+  return buildAntigravityAdminSafetySettings(parsed.data);
+}
+
+/**
+ * Builds a Bash 3.2-portable snippet that merges a base64-encoded JSON object into
+ * `TARGET_FILE` at the top level, preserving unrelated existing keys such as `proxy`,
+ * `featureControls`, or `caCertPath`. Fails closed without touching `TARGET_FILE` if
+ * the existing file is invalid JSON or neither `jq` nor `python3` is installed.
+ */
+export function renderUnixAdminSettingsMergeSnippet(params: {
+  os: 'macos' | 'linux';
+  adminSettingsJsonB64: string;
+}): string {
+  assertValidAdminSettingsBase64(params.adminSettingsJsonB64);
+  const decodeCmd = params.os === 'macos' ? 'base64 -D' : 'base64 -d';
+  const ownerGroup = params.os === 'macos' ? 'root -g wheel' : 'root -g root';
+  const pythonCheck =
+    params.os === 'macos'
+      ? 'PYTHON_BIN="$(command -v python3 2>/dev/null || true)"\n    if [ -n "${PYTHON_BIN}" ] && { [ "${PYTHON_BIN}" != "/usr/bin/python3" ] || xcode-select -p >/dev/null 2>&1; }; then'
+      : 'PYTHON_BIN="$(command -v python3 2>/dev/null || true)"\n    if [ -n "${PYTHON_BIN}" ]; then';
+
+  return `mkdir -p "\${TARGET_DIR}"
+INCOMING_FILE="\${TMP_DIR}/admin_settings.incoming.json"
+MERGED_FILE="\${TMP_DIR}/admin_settings.merged.json"
+printf '%s' '${params.adminSettingsJsonB64}' | ${decodeCmd} > "\${INCOMING_FILE}"
+if [ -f "\${TARGET_FILE}" ] && test "$(LC_ALL=C tr -d '[:space:]' < "\${TARGET_FILE}" | wc -c)" -gt 0; then
+  if command -v jq >/dev/null 2>&1; then
+    jq -s 'if (.[0] | type) != "object" or (.[1] | type) != "object" then ("ERROR: admin_settings.json must contain a JSON object\\n" | halt_error(1)) else (.[0] + .[1]) end' \\
+      "\${TARGET_FILE}" "\${INCOMING_FILE}" > "\${MERGED_FILE}"
+  else
+    ${pythonCheck}
+      "\${PYTHON_BIN}" - "\${TARGET_FILE}" "\${INCOMING_FILE}" "\${MERGED_FILE}" <<'PYEOF'
+import json, sys
+target_path, incoming_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(incoming_path, "r", encoding="utf-8") as fh:
+    incoming = json.load(fh)
+if not isinstance(incoming, dict):
+    sys.stderr.write("ERROR: incoming admin_settings.json must contain a JSON object\\n")
+    sys.exit(1)
+try:
+    with open(target_path, "r", encoding="utf-8") as fh:
+        existing = json.load(fh)
+except Exception as exc:
+    sys.stderr.write("ERROR: existing " + target_path + " is not valid JSON: " + str(exc) + "\\n")
+    sys.exit(1)
+if not isinstance(existing, dict):
+    sys.stderr.write("ERROR: existing " + target_path + " must contain a JSON object\\n")
+    sys.exit(1)
+merged = dict(existing)
+merged.update(incoming)
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(merged, fh, indent=2)
+    fh.write("\\n")
+PYEOF
+    else
+      echo "ERROR: Cannot merge existing \${TARGET_FILE} because neither jq nor python3 is installed (refusing to overwrite)" >&2
+      exit 1
+    fi
+  fi
+else
+  cp "\${INCOMING_FILE}" "\${MERGED_FILE}"
+fi
+install -o ${ownerGroup} -m 0644 "\${MERGED_FILE}" "\${TARGET_FILE}"`;
+}
+
+/**
+ * Builds a PowerShell 5.1+ snippet that merges a base64-encoded JSON object into
+ * `$TargetFile` at the top level, preserving unrelated existing keys such as `proxy`,
+ * `featureControls`, or `caCertPath`. Fails closed without touching `$TargetFile` if
+ * the existing file is invalid JSON.
+ */
+export function renderWindowsAdminSettingsMergeSnippet(adminSettingsJsonB64: string): string {
+  assertValidAdminSettingsBase64(adminSettingsJsonB64);
+  return `if (-not (Test-Path -LiteralPath $TargetDir)) {
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+}
+& icacls $TargetDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)(F)' 'Administrators:(OI)(CI)(F)' 'Users:(OI)(CI)(RX)' | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to set ACLs on $TargetDir (icacls exit code $LASTEXITCODE)"
+}
+$Utf8NoBom    = New-Object System.Text.UTF8Encoding($false)
+$IncomingJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${adminSettingsJsonB64}'))
+$IncomingObj  = $IncomingJson | ConvertFrom-Json
+if ($null -eq $IncomingObj -or -not ($IncomingObj -is [System.Management.Automation.PSCustomObject])) {
+    throw 'Incoming admin_settings.json must contain a JSON object'
+}
+$Merged = [ordered]@{}
+if (Test-Path -LiteralPath $TargetFile) {
+    $ExistingRaw = Get-Content -LiteralPath $TargetFile -Raw -Encoding UTF8
+    if (-not [string]::IsNullOrWhiteSpace($ExistingRaw)) {
+        try {
+            $ExistingObj = $ExistingRaw | ConvertFrom-Json
+        } catch {
+            throw "Existing $TargetFile is not valid JSON (refusing to overwrite): $($_.Exception.Message)"
+        }
+        if ($null -eq $ExistingObj -or -not ($ExistingObj -is [System.Management.Automation.PSCustomObject])) {
+            throw "Existing $TargetFile must contain a JSON object (refusing to overwrite)"
+        }
+        foreach ($prop in $ExistingObj.PSObject.Properties) {
+            $Merged[$prop.Name] = $prop.Value
+        }
+    }
+}
+foreach ($prop in $IncomingObj.PSObject.Properties) {
+    $Merged[$prop.Name] = $prop.Value
+}
+$MergedJson = ($Merged | ConvertTo-Json -Depth 20) + "\`n"
+$TempMerged = Join-Path $TargetDir ('admin_settings.json.tmp.' + [System.Guid]::NewGuid().ToString('N'))
+try {
+    [System.IO.File]::WriteAllText($TempMerged, $MergedJson, $Utf8NoBom)
+    & icacls $TempMerged /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to set ACLs on $TempMerged (icacls exit code $LASTEXITCODE)"
+    }
+    Move-Item -LiteralPath $TempMerged -Destination $TargetFile -Force
+} finally {
+    if (Test-Path -LiteralPath $TempMerged) {
+        Remove-Item -LiteralPath $TempMerged -Force -ErrorAction SilentlyContinue
+    }
+}`;
+}
 
 const VSIX_FILENAME = 'agy-connect.vsix';
 export const CLIENT_LATEST_VERSION = CONFIG_CLIENT_LATEST_VERSION;
@@ -973,7 +1210,7 @@ function renderMacosMdmBundle(params: {
 
   const installScriptContent = `#!/usr/bin/env bash
 # Jamf Pro .pkg postinstall script — Antigravity MDM (${params.mode} mode, macOS)
-# Bash 3.2 portable. Writes root-owned 0644 admin_settings.json via install(1).
+# Bash 3.2 portable. Merges into any existing admin_settings.json and installs root-owned 0644 via install(1).
 set -euo pipefail
 
 TARGET_DIR="/Library/Application Support/Antigravity"
@@ -981,9 +1218,7 @@ TARGET_FILE="${targetPath}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "\${TMP_DIR}"' EXIT
 
-mkdir -p "\${TARGET_DIR}"
-printf '%s' '${adminJsonSingleLineB64}' | base64 -D > "\${TMP_DIR}/admin_settings.json"
-install -o root -g wheel -m 0644 "\${TMP_DIR}/admin_settings.json" "\${TARGET_FILE}"
+${renderUnixAdminSettingsMergeSnippet({ os: 'macos', adminSettingsJsonB64: adminJsonSingleLineB64 })}
 ${
   params.mode === 'mtls'
     ? `
@@ -1076,7 +1311,7 @@ echo "[OK] Deployed \${TARGET_FILE} (${params.mode})"
       detectOrServiceFilename: 'com.antigravity.connect.plist',
       detectOrServiceContent: plist,
       notes: [
-        'Deploy admin_settings.json to /Library/Application Support/Antigravity/admin_settings.json (root:wheel 0644). Broker mode intentionally omits gateway.customHeaders so user-level X-AGY-Local-Secret is preserved.',
+        `Merges top-level keys into /Library/Application Support/Antigravity/admin_settings.json (root:wheel 0644), preserving unrelated existing keys such as proxy or featureControls. Broker mode omits gateway.customHeaders so user-level X-AGY-Local-Secret is preserved. Laptop safety rules require Antigravity CLI ${MINIMUM_ANTIGRAVITY_CLI_VERSION_FOR_LAPTOP_SAFETY} or later.`,
         'The postinstall script verifies agy-connect against /api/v1/setup/checksums.txt via `shasum -a 256` (failing closed on mismatch) and installs /Library/LaunchAgents/com.antigravity.connect.plist so agy-connect starts automatically at user login.',
         `Users enroll once with \`agy-connect login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\` to bind their macOS Keychain P-256 key; zero static API keys touch disk.`,
       ],
@@ -1135,9 +1370,7 @@ $TargetDir  = 'C:\\ProgramData\\Antigravity'
 $TargetFile = '${targetPath}'
 New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 
-$JsonBytes = [System.Convert]::FromBase64String('${adminJsonB64}')
-[System.IO.File]::WriteAllBytes($TargetFile, $JsonBytes)
-& icacls $TargetFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+${renderWindowsAdminSettingsMergeSnippet(adminJsonB64)}
 ${
   params.mode === 'mtls'
     ? `
@@ -1363,7 +1596,7 @@ MimeType=x-scheme-handler/agy-connect;
 
   const installScriptContent = `#!/usr/bin/env bash
 # Linux Enterprise MDM / Ansible Install Script — Antigravity (${params.mode} mode)
-# Bash 3.2 portable. Writes root-owned 0644 /etc/antigravity/admin_settings.json via install(1).
+# Bash 3.2 portable. Merges into any existing /etc/antigravity/admin_settings.json and installs root-owned 0644 via install(1).
 set -euo pipefail
 
 TARGET_DIR="/etc/antigravity"
@@ -1371,9 +1604,7 @@ TARGET_FILE="${targetPath}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "\${TMP_DIR}"' EXIT
 
-mkdir -p "\${TARGET_DIR}"
-printf '%s' '${adminJsonB64}' | base64 -d > "\${TMP_DIR}/admin_settings.json"
-install -o root -g root -m 0644 "\${TMP_DIR}/admin_settings.json" "\${TARGET_FILE}"
+${renderUnixAdminSettingsMergeSnippet({ os: 'linux', adminSettingsJsonB64: adminJsonB64 })}
 ${
   params.mode === 'mtls'
     ? `
@@ -2293,6 +2524,36 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     },
   );
 
+  // 6b. Standalone Laptop Safety admin_settings.json download (authenticated admin; safety keys only)
+  // Updates reuse PUT / PATCH /api/v1/ops/settings (strictly org_admin, records ops.settings_update audit event).
+  app.get('/api/v1/setup/admin-settings.json', async (req, reply) => {
+    const allowed = await enforceSetupAdminAccess(req, reply, services, ADMIN_SETTINGS_READ_ROLES);
+    if (!allowed) return;
+
+    const [opsSettings, rawLaptopSafetyPolicyJson] = await Promise.all([
+      services.repo.getOpsSettings(),
+      typeof services.repo.getRawLaptopSafetyPolicyJson === 'function'
+        ? services.repo.getRawLaptopSafetyPolicyJson()
+        : Promise.resolve(null),
+    ]);
+    const safetySettings = renderValidatedAdminSafetySettings(
+      opsSettings,
+      rawLaptopSafetyPolicyJson,
+    );
+    if (!safetySettings) {
+      return reply.code(500).send({
+        error: 'Stored laptop safety policy failed validation',
+        code: 'INVALID_LAPTOP_SAFETY_POLICY',
+      });
+    }
+
+    reply.header('Content-Disposition', 'attachment; filename="admin_settings.json"');
+    reply.header('Cache-Control', 'no-store');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.type('application/json; charset=utf-8');
+    return `${JSON.stringify(safetySettings, null, 2)}\n`;
+  });
+
   // 7. Turnkey MDM Bundle Generator (macOS Jamf / Windows Intune / Linux systemd)
   app.get<{
     Params: { os: string };
@@ -2307,6 +2568,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       keyPath?: string;
       caCertPath?: string;
       routeWebFetch?: string;
+      includeSafety?: string;
     };
   }>('/api/v1/ops/mdm-bundle/:os', async (req, reply) => {
     const parsedOs = WorkstationOsSchema.safeParse(req.params.os.trim().toLowerCase());
@@ -2457,6 +2719,28 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       return response;
     }
 
+    const rawIncludeSafety = req.query.includeSafety?.trim().toLowerCase();
+    const includeSafety =
+      rawIncludeSafety === 'true' || rawIncludeSafety === '1'
+        ? true
+        : rawIncludeSafety === 'false' || rawIncludeSafety === '0'
+          ? false
+          : mode === 'broker' || mode === 'mtls';
+    let safetySettings: AntigravityAdminSafetySettings | null = null;
+    if (includeSafety) {
+      const rawLaptopSafetyPolicyJson =
+        typeof services.repo.getRawLaptopSafetyPolicyJson === 'function'
+          ? await services.repo.getRawLaptopSafetyPolicyJson()
+          : null;
+      safetySettings = renderValidatedAdminSafetySettings(opsSettings, rawLaptopSafetyPolicyJson);
+      if (!safetySettings) {
+        return reply.code(500).send({
+          error: 'Stored laptop safety policy failed validation',
+          code: 'INVALID_LAPTOP_SAFETY_POLICY',
+        });
+      }
+    }
+
     let adminSettingsObj: Record<string, unknown>;
     if (mode === 'direct_paygo') {
       const parsedPaygo = parseOrReply(DirectPaygoMdmQuerySchema, req.query ?? {}, reply);
@@ -2480,6 +2764,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
           gcpLocation: parsedPaygo.gcpLocation,
           licenseType: 'paygo',
         },
+        ...(safetySettings ?? {}),
       };
     } else {
       const [orgPolicy, buPolicy, teamPolicy] = await Promise.all([
@@ -2642,6 +2927,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         authControls: {
           disableConsumerLogin: true,
         },
+        ...(safetySettings ?? {}),
       };
     }
 

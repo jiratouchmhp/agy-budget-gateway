@@ -1,4 +1,5 @@
 import {
+  ProjectTeamIdSchema,
   addDaysToDateKey,
   cleanBaseModelDisplayName,
   coalesceToolUsageEvents,
@@ -12,6 +13,7 @@ import {
   formatBlockReason,
   getBillingMonthBounds,
   getDefaultModelPricing,
+  microUsdToUsd,
   pickCheapestEconomyModel,
   resolveEffectiveMemberAllowance,
   resolveModelAlias,
@@ -29,13 +31,16 @@ import {
   isEvalClientSurface,
   type BudgetPolicy,
   type BudgetStatus,
+  type BusinessUnit,
   type FinOpsEvent,
   type ModelCatalogEntry,
   type ModelProvider,
   type OpsSettings,
   type PersonalAllowanceMeta,
   type PersonalRecentRequestItem,
+  type PersonalUsageTeamOption,
   type SharedPoolNotice,
+  type Team,
   type ToolCategory,
   type ToolUsageEvent,
   type User,
@@ -57,6 +62,7 @@ import {
   normalizeTimeZone,
 } from './budgetEngine.js';
 import {
+  isCohortExpired,
   makeFallbackPolicy,
   resolvePublicEndpoints,
   type AppServices,
@@ -1006,9 +1012,464 @@ export function computePersonalAllowanceMeta(params: {
   };
 }
 
+export interface ReadRequestedProjectTeamIdInput {
+  headerValue?: string | string[] | null;
+  queryValue?: string | string[] | null;
+}
+
+/**
+ * Extracts and validates the requested project/team override ID from `X-AGY-Team-Id`
+ * (preferred, matching Gateway attribution) or the `teamId` query parameter.
+ * Returns `null` when missing or when the value fails `ProjectTeamIdSchema`.
+ */
+export function readRequestedProjectTeamId(
+  input: ReadRequestedProjectTeamIdInput,
+): string | null {
+  const firstHeader = Array.isArray(input.headerValue) ? input.headerValue[0] : input.headerValue;
+  const firstQuery = Array.isArray(input.queryValue) ? input.queryValue[0] : input.queryValue;
+  const raw =
+    typeof firstHeader === 'string' && firstHeader.trim().length > 0
+      ? firstHeader
+      : typeof firstQuery === 'string'
+        ? firstQuery
+        : '';
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = ProjectTeamIdSchema.safeParse(trimmed);
+  return parsed.success ? parsed.data : null;
+}
+
+export type PersonalUsageViewer = Pick<User, 'userId' | 'role' | 'buId' | 'teamId'>;
+
+export interface ResolvePersonalUsageTeamsOptions {
+  /** Caller inspecting this profile; defaults to `user` for self-only endpoints. */
+  viewer?: PersonalUsageViewer | null;
+  requestedTeamId?: string | null;
+  now?: Date;
+  monthStartIso?: string;
+  primaryTeam?: Team | null;
+  primaryBu?: BusinessUnit | null;
+  primaryTeamPolicy?: BudgetPolicy | null;
+  primaryTeamMonthlySpendUsd?: number;
+  bqMonthlyByTeam?: ReadonlyMap<string, number> | null;
+  redactSharedPoolDollars?: boolean;
+}
+
+/**
+ * Returns whether `viewer` may read unredacted monthly budget figures for `team`.
+ * Matches `buildHierarchyTree` org-wide read roles (`org_admin`, `finops_viewer`, `security_auditor`),
+ * BU-scoped visibility for `bu_admin`, and assigned-team visibility for `team_manager`.
+ */
+export function canViewerReadTeamBudget(
+  viewer: PersonalUsageViewer,
+  team: { teamId: string; buId?: string | null },
+): boolean {
+  if (
+    viewer.role === 'org_admin' ||
+    viewer.role === 'finops_viewer' ||
+    viewer.role === 'security_auditor'
+  ) {
+    return true;
+  }
+  if (viewer.role === 'bu_admin') {
+    return Boolean(viewer.buId && team.buId && team.buId === viewer.buId);
+  }
+  if (viewer.role === 'team_manager') {
+    return Boolean(viewer.teamId && team.teamId === viewer.teamId);
+  }
+  return false;
+}
+
+/**
+ * Returns whether `viewer` may read unredacted monthly budget figures for `buId`.
+ * Matches `buildHierarchyTree` (`hideBuSpend` for `team_manager` and `developer`) while
+ * keeping `bu_admin` strictly isolated to their own business unit.
+ */
+export function canViewerReadBuBudget(
+  viewer: PersonalUsageViewer,
+  buId: string | null | undefined,
+): boolean {
+  if (
+    viewer.role === 'org_admin' ||
+    viewer.role === 'finops_viewer' ||
+    viewer.role === 'security_auditor'
+  ) {
+    return true;
+  }
+  if (viewer.role === 'bu_admin') {
+    return Boolean(viewer.buId && buId && buId === viewer.buId);
+  }
+  return false;
+}
+
+export interface ResolvedPersonalUsageTeams {
+  availableTeams: PersonalUsageTeamOption[];
+  selectedTeamId: string | null;
+  selectedTeamName: string | null;
+  selectedTeam: Team | null;
+  selectedBu: BusinessUnit | null;
+  selectedTeamPolicy: BudgetPolicy | null;
+  selectedTeamMonthlySpendUsd: number;
+  isSecondarySelected: boolean;
+}
+
+function isTeamActiveForSelection(
+  team: Team | null | undefined,
+  nowMs: number,
+): team is Team {
+  return Boolean(team && team.active && !isCohortExpired(team.expiresAt, nowMs));
+}
+
+function buildTeamOption(params: {
+  teamId: string;
+  teamName: string;
+  buId?: string | null;
+  buName?: string | null;
+  isPrimary: boolean;
+  policy: BudgetPolicy;
+  spendUsd: number;
+  expiresAt?: string | null;
+  now: Date;
+  redactSharedPoolDollars: boolean;
+}): PersonalUsageTeamOption {
+  const uncapped = Boolean(params.policy.monthlyUncapped);
+  const limitUsd = uncapped ? 0 : computeEffectiveLimitUsd(params.policy, params.now);
+  const utilizationPct = computeUtilizationPct(params.spendUsd, limitUsd, uncapped);
+  const base: PersonalUsageTeamOption = {
+    teamId: params.teamId,
+    teamName: params.teamName,
+    ...(params.buId ? { buId: params.buId } : {}),
+    ...(params.buName ? { buName: params.buName } : {}),
+    isPrimary: params.isPrimary,
+    monthlyUncapped: uncapped,
+    expiresAt: params.expiresAt ?? null,
+  };
+  if (params.redactSharedPoolDollars) {
+    return {
+      ...base,
+      monthlyLimitUsd: null,
+      monthlySpentUsd: null,
+      utilizationPct: null,
+      redacted: true,
+    };
+  }
+  return {
+    ...base,
+    monthlyLimitUsd: uncapped ? null : limitUsd,
+    monthlySpentUsd: Number(params.spendUsd.toFixed(6)),
+    utilizationPct,
+  };
+}
+
+/**
+ * Resolves the caller's active, non-expired primary and secondary team memberships for
+ * project-budget attribution (`X-AGY-Team-Id`). Only verified memberships are returned;
+ * an unknown, inactive, expired, or unauthorized `requestedTeamId` falls back to the
+ * primary team without disclosing any other team's metadata.
+ */
+export async function resolvePersonalUsageTeams(
+  services: AppServices,
+  user: User,
+  options?: ResolvePersonalUsageTeamsOptions,
+): Promise<ResolvedPersonalUsageTeams> {
+  const now = options?.now ?? new Date();
+  const nowMs = now.getTime();
+  const viewer: PersonalUsageViewer = options?.viewer ?? user;
+  const isInspectingOther = viewer.userId !== user.userId;
+  const forceRedact = options?.redactSharedPoolDollars === true;
+  const shouldRedactTeam = (teamId: string, buId: string | null | undefined): boolean =>
+    forceRedact || !canViewerReadTeamBudget(viewer, { teamId, buId });
+
+  const normalizedRequested = readRequestedProjectTeamId({
+    headerValue: options?.requestedTeamId,
+  });
+
+  const memberships =
+    typeof services.repo.listUserMemberships === 'function'
+      ? await services.repo.listUserMemberships(user.userId).catch(() => [])
+      : [];
+
+  const primaryTeam =
+    options?.primaryTeam !== undefined
+      ? options.primaryTeam
+      : user.teamId
+        ? await services.repo.getTeam(user.teamId).catch(() => null)
+        : null;
+  const primaryBu =
+    options?.primaryBu !== undefined
+      ? options.primaryBu
+      : user.buId
+        ? await services.repo.getBusinessUnit(user.buId).catch(() => null)
+        : null;
+  const primaryTeamPolicyRaw =
+    options?.primaryTeamPolicy !== undefined
+      ? options.primaryTeamPolicy
+      : user.teamId
+        ? await services.repo.getBudgetPolicy('team', user.teamId).catch(() => null)
+        : null;
+  const primaryTeamPolicy = primaryTeamPolicyRaw ?? makeFallbackPolicy('team', user.teamId);
+
+  let monthStartIso = options?.monthStartIso;
+  if (!monthStartIso) {
+    const opsSettings = await services.repo.getOpsSettings();
+    const tz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingCycleStartDay = normalizeBillingCycleStartDay(opsSettings.billingCycleStartDay);
+    monthStartIso = getPeriodKeys(now, tz, billingCycleStartDay).monthStartIso;
+  }
+
+  const primaryTeamId = primaryTeam?.teamId ?? user.teamId;
+  const primaryTeamBuId = primaryTeam?.buId || user.buId;
+  const primaryActive = isTeamActiveForSelection(primaryTeam, nowMs);
+  const primaryCandidateVisible = primaryActive || (primaryTeam === null && Boolean(user.teamId));
+  const includePrimary =
+    primaryCandidateVisible &&
+    (!isInspectingOther ||
+      canViewerReadTeamBudget(viewer, { teamId: primaryTeamId, buId: primaryTeamBuId }));
+
+  let primaryTeamMonthlySpendUsd = options?.primaryTeamMonthlySpendUsd;
+  if (primaryTeamMonthlySpendUsd === undefined) {
+    if (includePrimary && user.teamId && !shouldRedactTeam(primaryTeamId, primaryTeamBuId)) {
+      const [sqlMicro, redisSnap] = await Promise.all([
+        typeof services.repo.getSingleScopeSpendMicroUsd === 'function'
+          ? services.repo
+              .getSingleScopeSpendMicroUsd('team_monthly', user.teamId, monthStartIso)
+              .catch(() => 0)
+          : Promise.resolve(0),
+        typeof services.budgetEngine.getLiveRedisSpendSnapshot === 'function'
+          ? services.budgetEngine
+              .getLiveRedisSpendSnapshot(
+                { orgIds: [], buIds: [], teamIds: [user.teamId], userIds: [] },
+                now,
+              )
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const redisMicro = redisSnap?.monthlyByTeam.get(user.teamId) ?? 0;
+      const bqUsd = options?.bqMonthlyByTeam?.get(user.teamId) ?? 0;
+      primaryTeamMonthlySpendUsd = Math.max(microUsdToUsd(sqlMicro), microUsdToUsd(redisMicro), bqUsd);
+    } else {
+      primaryTeamMonthlySpendUsd = 0;
+    }
+  }
+
+  const seenTeamIds = new Set<string>();
+  if (user.teamId) seenTeamIds.add(user.teamId);
+
+  const secondaryMemberships = memberships.filter((m) => {
+    const tid = (m.teamId ?? '').trim();
+    if (!tid || seenTeamIds.has(tid)) return false;
+    seenTeamIds.add(tid);
+    return true;
+  });
+
+  const secondaryTeamsRaw =
+    secondaryMemberships.length > 0
+      ? await Promise.all(
+          secondaryMemberships.map((m) => services.repo.getTeam(m.teamId).catch(() => null)),
+        )
+      : [];
+
+  const activeSecondaryEntries: Array<{
+    team: Team;
+    membershipBuName?: string;
+  }> = [];
+  for (let i = 0; i < secondaryMemberships.length; i += 1) {
+    const candidate = secondaryTeamsRaw[i];
+    if (!isTeamActiveForSelection(candidate, nowMs)) continue;
+    // When viewing someone else's profile, omit secondary teams outside the viewer's authorized scope.
+    if (isInspectingOther && !canViewerReadTeamBudget(viewer, candidate)) continue;
+    activeSecondaryEntries.push({
+      team: candidate,
+      membershipBuName: secondaryMemberships[i].buName,
+    });
+  }
+
+  // Sort deterministically before picking an inactive/expired-primary fallback so it matches availableTeams[0].
+  activeSecondaryEntries.sort((a, b) => {
+    const nameCmp = a.team.name.localeCompare(b.team.name);
+    return nameCmp !== 0 ? nameCmp : a.team.teamId.localeCompare(b.team.teamId);
+  });
+
+  const matchedSecondaryEntry = normalizedRequested
+    ? (activeSecondaryEntries.find((e) => e.team.teamId === normalizedRequested) ?? null)
+    : null;
+  const fallbackSecondaryEntry =
+    !matchedSecondaryEntry && !includePrimary && activeSecondaryEntries.length > 0
+      ? activeSecondaryEntries[0]
+      : null;
+  const effectiveSelectedSecondaryEntry = matchedSecondaryEntry ?? fallbackSecondaryEntry;
+
+  const extraBuIds = Array.from(
+    new Set(
+      activeSecondaryEntries
+        .map((e) => e.team.buId)
+        .filter((buId): buId is string => Boolean(buId) && buId !== user.buId),
+    ),
+  );
+  // Fetch raw spend for any unredacted visible team and for the selected/fallback secondary team
+  // (even when redacted) so callers can still compute accurate status and sharedPoolNotice.
+  const spendTargetTeamIds = activeSecondaryEntries
+    .filter(
+      (e) =>
+        !shouldRedactTeam(e.team.teamId, e.team.buId) ||
+        e.team.teamId === effectiveSelectedSecondaryEntry?.team.teamId,
+    )
+    .map((e) => e.team.teamId);
+
+  const [extraBusRaw, secondaryPoliciesRaw, secondaryRedisSnap, secondarySqlSpends] =
+    activeSecondaryEntries.length > 0
+      ? await Promise.all([
+          Promise.all(
+            extraBuIds.map((buId) => services.repo.getBusinessUnit(buId).catch(() => null)),
+          ),
+          Promise.all(
+            activeSecondaryEntries.map((e) =>
+              services.repo.getBudgetPolicy('team', e.team.teamId).catch(() => null),
+            ),
+          ),
+          spendTargetTeamIds.length > 0 &&
+          typeof services.budgetEngine.getLiveRedisSpendSnapshot === 'function'
+            ? services.budgetEngine
+                .getLiveRedisSpendSnapshot(
+                  { orgIds: [], buIds: [], teamIds: spendTargetTeamIds, userIds: [] },
+                  now,
+                )
+                .catch(() => null)
+            : Promise.resolve(null),
+          spendTargetTeamIds.length > 0 &&
+          typeof services.repo.getSingleScopeSpendMicroUsd === 'function'
+            ? Promise.all(
+                spendTargetTeamIds.map((tid) =>
+                  services.repo
+                    .getSingleScopeSpendMicroUsd('team_monthly', tid, monthStartIso)
+                    .catch(() => 0),
+                ),
+              )
+            : Promise.resolve(spendTargetTeamIds.map(() => 0)),
+        ])
+      : [[], [], null, []];
+
+  const buById = new Map<string, BusinessUnit>();
+  if (primaryBu) buById.set(primaryBu.buId, primaryBu);
+  for (let i = 0; i < extraBuIds.length; i += 1) {
+    const buRow = extraBusRaw[i];
+    if (buRow) buById.set(extraBuIds[i], buRow);
+  }
+
+  const sqlSpendByTeam = new Map<string, number>();
+  for (let i = 0; i < spendTargetTeamIds.length; i += 1) {
+    sqlSpendByTeam.set(spendTargetTeamIds[i], secondarySqlSpends[i] ?? 0);
+  }
+
+  const availableTeams: PersonalUsageTeamOption[] = [];
+  if (includePrimary && primaryActive) {
+    availableTeams.push(
+      buildTeamOption({
+        teamId: primaryTeam.teamId,
+        teamName: primaryTeam.name,
+        buId: primaryTeam.buId || user.buId,
+        buName: primaryBu?.name ?? primaryTeam.buId ?? user.buId,
+        isPrimary: true,
+        policy: primaryTeamPolicy,
+        spendUsd: primaryTeamMonthlySpendUsd,
+        expiresAt: primaryTeam.expiresAt ?? null,
+        now,
+        redactSharedPoolDollars: shouldRedactTeam(primaryTeam.teamId, primaryTeam.buId || user.buId),
+      }),
+    );
+  } else if (includePrimary && primaryTeam === null && user.teamId) {
+    availableTeams.push(
+      buildTeamOption({
+        teamId: user.teamId,
+        teamName: user.teamId,
+        buId: user.buId,
+        buName: primaryBu?.name ?? user.buId,
+        isPrimary: true,
+        policy: primaryTeamPolicy,
+        spendUsd: primaryTeamMonthlySpendUsd,
+        expiresAt: null,
+        now,
+        redactSharedPoolDollars: shouldRedactTeam(user.teamId, user.buId),
+      }),
+    );
+  }
+
+  const rawSpendByTeamId = new Map<string, number>();
+  const policyByTeamId = new Map<string, BudgetPolicy>();
+
+  for (let i = 0; i < activeSecondaryEntries.length; i += 1) {
+    const { team: secTeam, membershipBuName } = activeSecondaryEntries[i];
+    const secPolicy = secondaryPoliciesRaw[i] ?? makeFallbackPolicy('team', secTeam.teamId);
+    const sqlMicro = sqlSpendByTeam.get(secTeam.teamId) ?? 0;
+    const redisMicro = secondaryRedisSnap?.monthlyByTeam.get(secTeam.teamId) ?? 0;
+    const bqUsd = options?.bqMonthlyByTeam?.get(secTeam.teamId) ?? 0;
+    const secSpendUsd = Math.max(microUsdToUsd(sqlMicro), microUsdToUsd(redisMicro), bqUsd);
+
+    rawSpendByTeamId.set(secTeam.teamId, secSpendUsd);
+    policyByTeamId.set(secTeam.teamId, secPolicy);
+
+    const secBu = buById.get(secTeam.buId);
+    availableTeams.push(
+      buildTeamOption({
+        teamId: secTeam.teamId,
+        teamName: secTeam.name,
+        buId: secTeam.buId,
+        buName: secBu?.name ?? membershipBuName ?? secTeam.buId,
+        isPrimary: false,
+        policy: secPolicy,
+        spendUsd: secSpendUsd,
+        expiresAt: secTeam.expiresAt ?? null,
+        now,
+        redactSharedPoolDollars: shouldRedactTeam(secTeam.teamId, secTeam.buId),
+      }),
+    );
+  }
+
+  if (effectiveSelectedSecondaryEntry) {
+    const secTeam = effectiveSelectedSecondaryEntry.team;
+    return {
+      availableTeams,
+      selectedTeamId: secTeam.teamId,
+      selectedTeamName: secTeam.name,
+      selectedTeam: secTeam,
+      selectedBu: buById.get(secTeam.buId) ?? (secTeam.buId === user.buId ? primaryBu : null),
+      selectedTeamPolicy: policyByTeamId.get(secTeam.teamId) ?? makeFallbackPolicy('team', secTeam.teamId),
+      selectedTeamMonthlySpendUsd: rawSpendByTeamId.get(secTeam.teamId) ?? 0,
+      isSecondarySelected: true,
+    };
+  }
+
+  const primaryOption = availableTeams.find((t) => t.isPrimary) ?? null;
+  if (primaryOption) {
+    return {
+      availableTeams,
+      selectedTeamId: primaryOption.teamId,
+      selectedTeamName: primaryOption.teamName,
+      selectedTeam: primaryTeam,
+      selectedBu: primaryBu,
+      selectedTeamPolicy: primaryTeamPolicy,
+      selectedTeamMonthlySpendUsd: primaryTeamMonthlySpendUsd,
+      isSecondarySelected: false,
+    };
+  }
+
+  return {
+    availableTeams,
+    selectedTeamId: null,
+    selectedTeamName: null,
+    selectedTeam: null,
+    selectedBu: primaryBu,
+    selectedTeamPolicy: primaryTeamPolicy,
+    selectedTeamMonthlySpendUsd: 0,
+    isSecondarySelected: false,
+  };
+}
+
 export interface BuildBrokerPersonalUsageOptions {
   isRelay?: boolean;
   now?: Date;
+  /** Optional `X-AGY-Team-Id` (or `teamId` query param) selecting an active primary or secondary team. */
+  requestedTeamId?: string | null;
   /**
    * When `false`, skips all BigQuery queries (and SQL detail scans for buckets, tools, and recent
    * requests) and returns the Redis-backed budget snapshot with empty detail arrays and
@@ -1276,6 +1737,61 @@ export async function buildBrokerPersonalUsage(
   const dailyResetAtIso = getNextDailyResetIsoInTz(now, tz);
   const monthlyResetAtIso = getNextMonthlyResetIsoInTz(now, tz, billingCycleStartDay);
 
+  const redactSharedPoolDollars = user.role === 'developer';
+  const resolvedTeams = await resolvePersonalUsageTeams(services, user, {
+    viewer: user,
+    requestedTeamId: options?.requestedTeamId,
+    now,
+    monthStartIso,
+    primaryTeam: team,
+    primaryBu: bu,
+    primaryTeamPolicy: teamPolicyRaw,
+    primaryTeamMonthlySpendUsd: teamMonthlySpendUsd,
+    bqMonthlyByTeam: sharedScopeTotals?.monthlyByTeam ?? null,
+    redactSharedPoolDollars,
+  });
+
+  let activeTeam = team;
+  let activeTeamPolicy = teamPolicy;
+  let activeTeamMonthlySpendUsd = teamMonthlySpendUsd;
+  let activeBu = bu;
+  let activeBuPolicy = buPolicy;
+  let activeBuMonthlySpendUsd = buMonthlySpendUsd;
+
+  if (resolvedTeams.isSecondarySelected && resolvedTeams.selectedTeam) {
+    activeTeam = resolvedTeams.selectedTeam;
+    activeTeamPolicy =
+      resolvedTeams.selectedTeamPolicy ?? makeFallbackPolicy('team', activeTeam.teamId);
+    activeTeamMonthlySpendUsd = resolvedTeams.selectedTeamMonthlySpendUsd;
+    if (activeTeam.buId && activeTeam.buId !== user.buId) {
+      activeBu = resolvedTeams.selectedBu;
+      const [secBuPolicyRaw, secBuSqlMicro, secBuRedisSnap] = await Promise.all([
+        services.repo.getBudgetPolicy('bu', activeTeam.buId).catch(() => null),
+        typeof services.repo.getSingleScopeSpendMicroUsd === 'function'
+          ? services.repo
+              .getSingleScopeSpendMicroUsd('bu_monthly', activeTeam.buId, monthStartIso)
+              .catch(() => 0)
+          : Promise.resolve(0),
+        typeof services.budgetEngine.getLiveRedisSpendSnapshot === 'function'
+          ? services.budgetEngine
+              .getLiveRedisSpendSnapshot(
+                { orgIds: [], buIds: [activeTeam.buId], teamIds: [], userIds: [] },
+                now,
+              )
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      activeBuPolicy = secBuPolicyRaw ?? makeFallbackPolicy('bu', activeTeam.buId);
+      const secBuRedisMicro = secBuRedisSnap?.monthlyByBu.get(activeTeam.buId) ?? 0;
+      const secBuBqUsd = sharedScopeTotals?.monthlyByBu.get(activeTeam.buId) ?? 0;
+      activeBuMonthlySpendUsd = Math.max(
+        microUsdToUsd(secBuSqlMicro),
+        microUsdToUsd(secBuRedisMicro),
+        secBuBqUsd,
+      );
+    }
+  }
+
   const dailyScope = buildDailyLimitScope({
     policy: userPolicy,
     spendUsd: dailySpendUsd,
@@ -1293,16 +1809,16 @@ export async function buildBrokerPersonalUsage(
   const rawTeamMonthlyScope = buildMonthlyLimitScope({
     scope: 'team_monthly',
     label: 'Team Pool',
-    policy: teamPolicy,
-    spendUsd: teamMonthlySpendUsd,
+    policy: activeTeamPolicy,
+    spendUsd: activeTeamMonthlySpendUsd,
     resetAtIso: monthlyResetAtIso,
     now,
   });
   const rawBuMonthlyScope = buildMonthlyLimitScope({
     scope: 'bu_monthly',
     label: 'BU Pool',
-    policy: buPolicy,
-    spendUsd: buMonthlySpendUsd,
+    policy: activeBuPolicy,
+    spendUsd: activeBuMonthlySpendUsd,
     resetAtIso: monthlyResetAtIso,
     now,
   });
@@ -1316,9 +1832,9 @@ export async function buildBrokerPersonalUsage(
 
   const sharedPoolNotice = computeSharedPoolNotice({
     teamStatus: rawTeamMonthlyScope.status,
-    teamName: team?.name ?? user.teamId,
+    teamName: activeTeam?.name ?? user.teamId,
     buStatus: rawBuMonthlyScope.status,
-    buName: bu?.name ?? user.buId,
+    buName: activeBu?.name ?? user.buId,
     orgStatus,
     orgName: org?.name ?? user.orgId,
     defaultDowngradeModelId: opsSettings.defaultDowngradeModelId,
@@ -1348,8 +1864,15 @@ export async function buildBrokerPersonalUsage(
     billingCycleStartDay,
   });
 
-  const redactSharedPoolDollars = user.role === 'developer';
-  const teamMonthlyScope: BrokerUsageLimitScope = redactSharedPoolDollars
+  const activeTeamId = activeTeam?.teamId ?? user.teamId;
+  const activeTeamBuId = activeTeam?.buId || user.buId;
+  const activeBuId = activeBu?.buId || activeTeamBuId;
+  const redactTeamMonthly =
+    redactSharedPoolDollars ||
+    !canViewerReadTeamBudget(user, { teamId: activeTeamId, buId: activeTeamBuId });
+  const redactBuMonthly = redactSharedPoolDollars || !canViewerReadBuBudget(user, activeBuId);
+
+  const teamMonthlyScope: BrokerUsageLimitScope = redactTeamMonthly
     ? {
         ...rawTeamMonthlyScope,
         spendUsd: 0,
@@ -1360,7 +1883,7 @@ export async function buildBrokerPersonalUsage(
         redacted: true,
       }
     : rawTeamMonthlyScope;
-  const buMonthlyScope: BrokerUsageLimitScope = redactSharedPoolDollars
+  const buMonthlyScope: BrokerUsageLimitScope = redactBuMonthly
     ? {
         ...rawBuMonthlyScope,
         spendUsd: 0,
@@ -1438,6 +1961,9 @@ export async function buildBrokerPersonalUsage(
     devices,
     sharedPoolNotice,
     allowanceMeta,
+    selectedTeamId: resolvedTeams.selectedTeamId,
+    selectedTeamName: resolvedTeams.selectedTeamName,
+    availableTeams: resolvedTeams.availableTeams,
     detailsLoaded: includeDetails,
     links: {
       portalUrl,

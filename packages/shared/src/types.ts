@@ -249,6 +249,88 @@ export type ModelArmorMode = 'enforce_mask' | 'observe_only' | 'disabled';
 
 export type ModelArmorToolResultPiAction = 'leave_out' | 'stop_call';
 
+/** Maximum local permission preset ceiling supported by Antigravity `admin_settings.json` (`agentControls.permissionPreset`). */
+export type LaptopSafetyPermissionPreset = 'request_review' | 'default' | 'turbo';
+
+/** Maximum remote permission preset ceiling supported by Antigravity `admin_settings.json` (`agentControls.remotePermissionPreset`). */
+export type LaptopSafetyRemotePermissionPreset = 'request_review' | 'default' | 'auto' | 'turbo';
+
+/** Browser agent JavaScript execution policy supported by Antigravity `admin_settings.json` (`browserControls.javascriptExecutionPolicy`). */
+export type LaptopSafetyJsExecutionPolicy = 'disabled' | 'request_review' | 'not_enforced';
+
+export interface LaptopSafetyMcpLocalServer {
+  id: string;
+  command?: string;
+  args?: string[];
+}
+
+export interface LaptopSafetyMcpRemoteServer {
+  id: string;
+  url?: string;
+}
+
+export interface LaptopSafetyMcpAllowlist {
+  mcpServers?: {
+    local_servers?: LaptopSafetyMcpLocalServer[];
+    remote_servers?: LaptopSafetyMcpRemoteServer[];
+  };
+}
+
+export interface LaptopSafetyAgentControls {
+  permissionPreset: LaptopSafetyPermissionPreset;
+  remotePermissionPreset?: LaptopSafetyRemotePermissionPreset;
+}
+
+export interface LaptopSafetyBrowserControls {
+  browserEnabled: boolean;
+  javascriptExecutionPolicy: LaptopSafetyJsExecutionPolicy;
+  /** URL patterns allowed for `/browser` and browser-automation MCP servers. Empty allows all URLs. */
+  actuationAllowedUrls: string[];
+}
+
+export interface LaptopSafetyMcpControls {
+  mcpEnabled: boolean;
+  /** Permitted MCP servers when `mcpEnabled` is true. `null` or unset allows all MCP servers. */
+  mcpAllowlist?: LaptopSafetyMcpAllowlist | null;
+}
+
+export interface LaptopSafetyPluginControls {
+  pluginsDisabled: boolean;
+  marketplaceDisabled: boolean;
+}
+
+/**
+ * Stored workstation runtime governance policy matching Antigravity's documented
+ * `admin_settings.json` safety sections (requires Antigravity CLI 1.5.30+).
+ */
+export interface LaptopSafetyPolicy {
+  agentControls: LaptopSafetyAgentControls;
+  browserControls: LaptopSafetyBrowserControls;
+  mcpControls: LaptopSafetyMcpControls;
+  pluginControls: LaptopSafetyPluginControls;
+}
+
+/** Rendered safety-only subset of Antigravity `admin_settings.json` (omits null/empty optional keys). */
+export interface AntigravityAdminSafetySettings {
+  agentControls: {
+    permissionPreset: LaptopSafetyPermissionPreset;
+    remotePermissionPreset?: LaptopSafetyRemotePermissionPreset;
+  };
+  browserControls: {
+    browserEnabled: boolean;
+    javascriptExecutionPolicy: LaptopSafetyJsExecutionPolicy;
+    actuationAllowedUrls: string[];
+  };
+  mcpControls: {
+    mcpEnabled: boolean;
+    mcpAllowlist?: LaptopSafetyMcpAllowlist;
+  };
+  pluginControls: {
+    pluginsDisabled: boolean;
+    marketplaceDisabled: boolean;
+  };
+}
+
 export type ModelArmorVerdict = 'PASS' | 'MASKED' | 'BLOCKED';
 
 export type ModelArmorInspectionStatus =
@@ -1562,6 +1644,8 @@ export interface OpsSettings {
   pendingBillingCycleStartDay?: number | null;
   /** ISO-8601 timestamp when `pendingBillingCycleStartDay` takes effect, or null when none is scheduled. */
   pendingBillingCycleEffectiveAt?: string | null;
+  /** Workstation runtime governance rules rendered into Antigravity `admin_settings.json` (requires CLI 1.5.30+). */
+  laptopSafetyPolicy?: LaptopSafetyPolicy;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -1624,6 +1708,8 @@ export interface UpdateOpsSettingsInput {
   billingCycleStartDay?: number;
   pendingBillingCycleStartDay?: number | null;
   pendingBillingCycleEffectiveAt?: string | null;
+  /** Full workstation safety policy to store, or `null` to reset to defaults. */
+  laptopSafetyPolicy?: LaptopSafetyPolicy | null;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
   expectedUpdatedAt?: string;
   updatedBy?: string;
@@ -4963,6 +5049,22 @@ export interface BrokerUsageDeviceItem {
   isCurrentDevice: boolean;
 }
 
+/** Active primary or secondary team membership available for project-budget attribution via `X-AGY-Team-Id`. */
+export interface PersonalUsageTeamOption {
+  teamId: string;
+  teamName: string;
+  buId?: string;
+  buName?: string;
+  isPrimary: boolean;
+  monthlyLimitUsd?: number | null;
+  monthlySpentUsd?: number | null;
+  monthlyUncapped?: boolean;
+  utilizationPct?: number | null;
+  expiresAt?: string | null;
+  /** True when team dollar totals have been redacted for a non-admin caller. */
+  redacted?: boolean;
+}
+
 export interface BrokerPersonalUsageResponse {
   user: {
     userId: string;
@@ -5004,6 +5106,12 @@ export interface BrokerPersonalUsageResponse {
   personalReqsMtd?: number;
   blockedCount?: number;
   maskedCount?: number;
+  /** Active team ID selected via `X-AGY-Team-Id` (or query param), or the user's primary team when unset. */
+  selectedTeamId?: string | null;
+  /** Display name of `selectedTeamId`. */
+  selectedTeamName?: string | null;
+  /** Active primary and secondary team memberships available to charge work to. */
+  availableTeams?: PersonalUsageTeamOption[];
   links: {
     portalUrl: string;
     topUpUrl: string;
@@ -5133,6 +5241,12 @@ export interface PortalMeResponse {
   personalReqsMtd?: number;
   blockedCount?: number;
   maskedCount?: number;
+  /** Active team ID selected for this usage view, or the user's primary team when unset. */
+  selectedTeamId?: string | null;
+  /** Display name of `selectedTeamId`. */
+  selectedTeamName?: string | null;
+  /** Active primary and secondary team memberships available to charge work to. */
+  availableTeams?: PersonalUsageTeamOption[];
   gatewayPublicHost?: string;
   controlPlaneHost?: string;
   brokerPublicUrl?: string;
