@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { getCopilotCli } from './downloads.mjs';
 import { sleep, until } from './vscode.mjs';
 
 // Hosted CI machines are a lot slower than a laptop.
@@ -53,6 +54,7 @@ async function expectRequestWorks(sb, win) {
 
 async function signedIn(ctx, options) {
   const sb = await ctx.newSandbox(options);
+  options?.prepare?.(sb);
   await sb.start();
   await expectServer(sb, 'ws1', 'native');
   if (options?.withCopilot) await closeWelcome(sb);
@@ -249,6 +251,21 @@ async function expectCopilotModels(sb, wanted, what) {
   return found;
 }
 
+// ---- GitHub Copilot CLI -------------------------------------------------------------------------
+
+// Written by hand, so that a new layout would show up
+const OWN_PROVIDERS = '{ "providers": [{"name":"local", "baseUrl":"http://127.0.0.1:9/v1"}],\n  "models": [{"id":"qwen3", "provider":"local"}] }\n';
+const providersFile = (sb) => path.join(sb.home, '.copilot', 'providers.json');
+
+async function expectCliModels(sb, wanted, what) {
+  let ids = [];
+  const same = await until(() => {
+    ids = JSON.parse(fs.readFileSync(providersFile(sb), 'utf8')).models.map((m) => m.id);
+    return ids.length === wanted;
+  }, QUIET_MS * 2, 500);
+  check(same, `${what}: the Copilot CLI has ${ids.join(', ')}`);
+}
+
 export const ROWS = [
   {
     id: 'copilot-chat',
@@ -262,7 +279,8 @@ export const ROWS = [
         check(ownTitles, "Chat titles and commit messages still use GitHub's models");
 
         await openCopilotChat(sb);
-        await pickCopilotModel(sb, 'GW Neon');
+        const list = await pickCopilotModel(sb, 'GW Neon');
+        check(list.match(/GW Neon/g)?.length === 1, `Copilot lists a model twice: ${list}`);
         fs.writeFileSync(path.join(sb.folder('ws1'), 'shopping-list.txt'), 'milk\n');
         let t = Date.now();
         await askCopilot(sb, 'What is in this folder?');
@@ -294,6 +312,48 @@ export const ROWS = [
         await expectServer(sb, 'ws1', 'native');
         const after = await expectCopilotModels(sb, 0, 'After sign-out');
         check(after.smallTasks !== 'mainAgent', 'Sign-out left our chat setting behind');
+      });
+    },
+  },
+  {
+    id: 'copilot-cli',
+    title: 'GitHub Copilot CLI uses the gateway models',
+    async run(ctx) {
+      const exe = await getCopilotCli();
+      await ctx.attempt(async () => {
+        const prepare = (sb) => {
+          fs.mkdirSync(path.dirname(providersFile(sb)), { recursive: true });
+          fs.writeFileSync(providersFile(sb), OWN_PROVIDERS);
+          fs.writeFileSync(path.join(sb.folder('ws1'), 'shopping-list.txt'), 'milk\n');
+        };
+        const sb = await signedIn(ctx, { prepare });
+        await expectCliModels(sb, 4, 'After sign-in');
+        const ask = (question) =>
+          sb.runTool(exe, ['-p', question, '--allow-all-tools', '--model', 'company-gateway/gemini-4-neon'], START_MS);
+
+        let t = Date.now();
+        const answer = await ask('What is in this folder?');
+        check(answer.code === 0 && /pong from gateway gemini-4-neon\. The tool said: .*shopping-list/s.test(answer.out), `The CLI answered: ${answer.out.slice(-500)}`);
+        const [first, second] = copilotCalls(sb, t);
+        check(first.surface === 'copilot-cli' && first.effort === 'medium', `The gateway got ${JSON.stringify(first)}`);
+        check(second.toolResults.at(-1)?.id.length > 1500, 'The tool call ID did not come back complete');
+
+        ctx.backend.configure({ budgetUsedUp: true });
+        t = Date.now();
+        const stopped = await ask('And now?');
+        check(/You have used your \$25\.00 budget for today\./.test(stopped.out), `The CLI did not say why it stopped: ${stopped.out.slice(-500)}`);
+        check(copilotCalls(sb, t).length === 1, `The CLI asked ${copilotCalls(sb, t).length} times although the budget is used up`);
+        ctx.backend.configure({ budgetUsedUp: false, copilotEnabled: false });
+        await sb.command('ws1', 'agyConnect.refreshUsage');
+        await expectCliModels(sb, 1, 'After the admin switched Copilot off');
+        ctx.backend.configure({ copilotEnabled: true });
+        await sb.command('ws1', 'agyConnect.refreshUsage');
+        await expectCliModels(sb, 4, 'After the admin switched Copilot on again');
+
+        await confirmSignOut(sb);
+        await expectServer(sb, 'ws1', 'native');
+        check(fs.readFileSync(providersFile(sb), 'utf8') === OWN_PROVIDERS, "Sign-out did not give the user's providers.json back");
+        check(!fs.existsSync(path.join(sb.home, '.config', 'antigravity', 'copilot-cli.key')), 'Sign-out left the key behind');
       });
     },
   },

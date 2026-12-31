@@ -42,7 +42,7 @@ Click **Unified PAYG** in the top filter bar to check source health, inspect `Lo
 
 | Source (`source=`) | What it reads | Setup & Notes |
 | :--- | :--- | :--- |
-| **Custom Gateway Logs** (`custom_logs`) | Per-request records from `gateway/callbacks.py` (`ag_finops.inference_usage_events` or Cloud SQL `finops_events`). Captures 4-way tokens, budget actions, latency, and client surface (`hub`, `cli`, `vscode`, `visual_studio`, `acp`, `copilot-vscode`). | Enabled automatically. Primary gateway ledger. |
+| **Custom Gateway Logs** (`custom_logs`) | Per-request records from `gateway/callbacks.py` (`ag_finops.inference_usage_events` or Cloud SQL `finops_events`). Captures 4-way tokens, budget actions, latency, and client surface (`hub`, `cli`, `vscode`, `visual_studio`, `acp`, `copilot-vscode`, `copilot-cli`). | Enabled automatically. Primary gateway ledger. |
 | **LiteLLM Native** (`litellm`) | Daily and per-model rollups from LiteLLM OSS (`/user/daily/activity/aggregated` and `/team/list`). | Enabled automatically. Used for live drift cross-checks against `custom_logs`. |
 | **Direct Vertex AI PAYG** (`antigravity_direct`) | Developers calling `aiplatform.googleapis.com` directly (`direct_paygo` via Cloud Identity or Workforce Identity Federation). Reads Source 3A (`BQ_AGY_VERTEX_DIRECT_TABLE`, `full_response.usageMetadata`) or Source 3B (`BQ_AGY_VERTEX_AUDIT_TABLE`, Cloud Logging sink for `protoPayload.serviceName="aiplatform.googleapis.com"`). | Set the table FQN and copy the `gcloud logging sinks create` command under **Settings → Usage data**. Verify via **Test** (`POST /api/v1/ops/test-telemetry-source`). Excludes `agy-gateway-sa` and `auth_method=gateway`. |
 
@@ -442,7 +442,7 @@ curl -X DELETE "${CONTROL_PLANE_URL}/api/v1/broker/devices/<DEVICE_ID>?reason=lo
 Automatic broker containment:
 - **Refresh-token reuse:** Replaying a rotated refresh token returns `HTTP 401 TOKEN_REUSE_DETECTED` and revokes every device in that `refresh_family_id`.
 - **Device cap & switches:** `maxDevicesPerUser` (default `2`, range `1–10`) auto-evicts the oldest device. Set `zeroExposureBrokerEnabled: false` (`PUT /api/v1/ops/settings`) to block enrollments/refreshes (`HTTP 403 BROKER_DISABLED`).
-- **Approved tools:** Turn on **Approved tools only** in **Settings → Workstations** (`enforceAntigravityClientOnly: true`) to accept only Antigravity and the tools switched on there. Others get `HTTP 403 NON_ANTIGRAVITY_CLIENT_BLOCKED`. CI tokens and static keys are not checked. Switch off **GitHub Copilot** (`copilotEnabled: false`) to refuse Copilot with `HTTP 403 COPILOT_DISABLED`. Both reach the Gateway within 15 seconds. See [GitHub Copilot in VS Code](github-copilot.md).
+- **Approved tools:** Turn on **Approved tools only** in **Settings → Workstations** (`enforceAntigravityClientOnly: true`) to accept only Antigravity and the tools switched on there. Others get `HTTP 403 NON_ANTIGRAVITY_CLIENT_BLOCKED`. CI tokens and static keys are not checked. Switch off **GitHub Copilot** (`copilotEnabled: false`) to refuse Copilot with `HTTP 403 COPILOT_DISABLED`. Both reach the Gateway within 15 seconds. See [GitHub Copilot](github-copilot.md).
 
 ### Citizen program controls (quick reference)
 
@@ -765,7 +765,7 @@ Deleting from `"LiteLLM_SpendLogs"` does not touch BigQuery `ag_finops.inference
 | Gateway or Control Plane `403` (`COHORT_EXPIRED`) | Assigned team's `expiresAt` timestamp elapsed | Check `GET /api/v1/hierarchy`; extend via `PATCH /api/v1/hierarchy/teams/:teamId` and roll Control Plane for immediate Redis refresh. |
 | Gateway `403` (`NON_ANTIGRAVITY_CLIENT_BLOCKED`) | **Approved tools only** (`enforceAntigravityClientOnly`) is on, and the call did not come from Antigravity or a tool that is switched on | Use an approved tool, or turn off **Approved tools only** in **Settings → Workstations** (`PUT /api/v1/ops/settings`). |
 | Gateway `403` (`COPILOT_DISABLED`) | **GitHub Copilot** (`copilotEnabled`) is switched off | Switch it on in **Settings → Workstations** (`PUT /api/v1/ops/settings`). |
-| Copilot Chat does not list your models, or answers `400 Bad Request` | VS Code or the extension is too old, a GitHub policy is off, or the laptop uses a proxy script (PAC) | Follow [Fix problems](github-copilot.md#fix-problems) in the Copilot guide. |
+| Copilot Chat or Copilot CLI does not list your models, cannot connect, or returns `400` / `402` | VS Code or the client is too old, a GitHub policy is off, `providers.json` is invalid, the local proxy is stopped, or the laptop uses a proxy script (PAC) | Follow [Fix problems](github-copilot.md#fix-problems) in the Copilot guide. |
 | Partner handoff `401` (`ASSERTION_REPLAYED` / `ASSERTION_TTL_EXCEEDED`) | Reused `jti`, or assertion JWT `exp - iat > 300s` | Mint a fresh UUID `jti` per call and keep assertion TTL `<= 300` seconds. |
 | `/agy-broker/*` returns `502` or `503` | `CONTROL_PLANE_INTERNAL_URL` missing on Gateway, or `agy-gateway-sa-<env>` lacks invoker/IAP roles | Verify Gateway env vars and Control Plane IAM/IAP bindings in `modules/cloud_run`, then test `curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"`. |
 | No alert emails | No mail server set up, no recipients saved, or alerts are not collected | Read **Alert delivery** in **System health**, then follow [Set up alert emails](#set-up-alert-emails) or [How alerts travel](#how-alerts-travel). |
@@ -794,7 +794,7 @@ Deleting from `"LiteLLM_SpendLogs"` does not touch BigQuery `ag_finops.inference
 - [Citizen Programs Guide](citizen-programs.md): ThaID / Partner Portal federation, pipe-to-shell guardrails, `PinnedBrokerHosts`, cohort expirations, and National ID pepper rules.
 - [Infrastructure and Security](infrastructure.md): Architecture, 5-layer threat model, IAP `/agy-broker/*` relay, signed client releases, Terraform modules, and Redis Lua engine.
 - [Admin and Developer Onboarding](onboarding.md): Day-1 IdP setup, Setup Wizard, cross-OS workstation enrollment, and MDM kits.
-- [GitHub Copilot in VS Code](github-copilot.md): Setup on GitHub, in the console, and on laptops, what stays with GitHub, and fixes.
+- [GitHub Copilot](github-copilot.md): Setup for VS Code Chat and the Copilot CLI, what stays with GitHub, and fixes.
 - [Customer Handoff and APAC Replication](customer-handoff.md): PAYG vs. WIF FAQ, APAC residency matrix, monthly GCP costs, and IT pre-flight checklist.
 - [Rollback, Restore, and Password Rotation](rollback.md): Pinned `@sha256` image rollbacks, `v1.1.0` evaluation-key SQL note, Cloud SQL restore/PITR, and database password rotation.
 - [SIEM Forwarding (Splunk and Google SecOps)](siem-forwarding.md): Cloud Logging sink filters, Pub/Sub routing, and the built-in blocked-attack alert.

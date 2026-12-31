@@ -311,6 +311,13 @@ export class Sandbox {
     this.main = this.spawnCode([`--remote-debugging-port=${this.debugPort}`, ...folders]);
   }
 
+  /** Runs a program in the first workspace, as this user, and waits for its end. */
+  async runTool(exe, args, timeout) {
+    const options = { env: { ...this.env, TERM: 'dumb' }, cwd: this.folder('ws1'), timeout, maxBuffer: 16 * 1024 * 1024 };
+    const { stdout, stderr, code = 0 } = await run(exe, args, options).catch((err) => err);
+    return { code, out: `${stdout}${stderr}` };
+  }
+
   openWindow(folder) {
     this.spawnCode(['--new-window', folder]);
   }

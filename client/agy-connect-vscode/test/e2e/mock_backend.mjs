@@ -108,7 +108,7 @@ export async function startBackend({ dir, logFile }) {
       res.end(JSON.stringify(value));
     };
     const surface = headers['x-agy-client-surface'];
-    if (surface === 'copilot-vscode' && !options.copilotEnabled) {
+    if (surface?.startsWith('copilot-') && !options.copilotEnabled) {
       return send(403, { error: { message: 'COPILOT_DISABLED: Your admin has turned off GitHub Copilot for company models.' } });
     }
     if (route.endsWith('/device/complete-bootstrap')) {

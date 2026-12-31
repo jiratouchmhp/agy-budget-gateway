@@ -1,4 +1,4 @@
-import { Building2, CircleHelp, CodeXml, MessagesSquare, Puzzle, Server, type LucideIcon } from 'lucide-react';
+import { Building2, CircleHelp, CodeXml, MessagesSquare, Puzzle, Server, Terminal, type LucideIcon } from 'lucide-react';
 import { fill, type PortalCopy } from '../../../i18n/portalCopy';
 import { Card, Marked } from '../../ui/Card';
 import { Disclosure } from './parts';
@@ -49,7 +49,7 @@ export function CopilotCard({
 
   return (
     <Card span={12} flush icon={MessagesSquare} title={tp.copilotTitle} finding={tp.copilotFinding} testId="portal-copilot-card">
-      <ol className="grid grid-cols-1 gap-2.5 px-[18px] pb-[18px] sm:grid-cols-3">
+      <ol className="grid grid-cols-1 gap-2.5 px-[18px] pb-3 sm:grid-cols-3">
         {steps.map((step, i) => (
           <li key={i} className="flex min-w-0 items-center gap-2.5 rounded-xl border border-line bg-paper px-3 py-2.5">
             <span aria-hidden="true" className="grid size-6 shrink-0 place-items-center rounded-full bg-accent-subtle text-caption font-semibold text-plot">
@@ -61,6 +61,12 @@ export function CopilotCard({
           </li>
         ))}
       </ol>
+      <p data-testid="portal-copilot-cli-note" className="flex items-start gap-2 px-[18px] pb-4 text-small text-muted">
+        <Terminal className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+        <span className="min-w-0">
+          <Marked text={tp.copilotCliNote} />
+        </span>
+      </p>
       <div className="overflow-hidden rounded-b-[15px] border-t border-line">
         <Disclosure
           icon={CircleHelp}

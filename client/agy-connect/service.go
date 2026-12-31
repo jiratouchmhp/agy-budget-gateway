@@ -42,6 +42,9 @@ var serviceProxyEnvKeys = []string{
 	"http_proxy",
 	"no_proxy",
 	"AGY_CORP_CA_BUNDLE",
+	// They say where the Copilot CLI looks for its models. The service writes them there.
+	copilotHomeEnv,
+	copilotProvidersEnv,
 }
 
 func stripEnvControlChars(v string) string {

@@ -49,7 +49,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.4.0';
+let DEFAULT_EXTENSION_VERSION = '1.5.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -609,36 +609,54 @@ function buildModelCatalogMap(snapshot, allowedModels) {
   return map;
 }
 
-/** Shows on the Connection tab whether the Gateway's models are available in Copilot Chat. */
+/** Shows on the Connection tab whether Copilot Chat and the Copilot CLI have the Gateway's models. */
 function renderCopilotCard(copilot) {
-  const views = {
+  if (!copilot) return '';
+  const { state, hasChat, cli, minVersion, modelCount } = copilot;
+  const chat = {
     ready: ['dot-live', 'Your models are ready in Copilot Chat'],
     empty: ['dot-muted', 'No models for Copilot yet'],
     off: ['dot-muted', 'Your admin has turned off Copilot'],
     unreachable: ['dot-warn', 'Could not load your models for Copilot'],
-    old_vscode: ['dot-warn', `Update VS Code to ${copilot ? copilot.minVersion : ''} or newer to use Copilot`],
+    old_vscode: ['dot-warn', `Update VS Code to ${minVersion} or newer to use Copilot Chat`],
     remote: ['dot-warn', 'Copilot cannot show your models in SSH, WSL or container windows yet'],
   };
-  const view = copilot ? views[copilot.state] : null;
-  if (!view) return '';
-  const isReady = copilot.state === 'ready';
-  const count = `${copilot.modelCount} model${copilot.modelCount === 1 ? '' : 's'}`;
+  const terminal = {
+    ready: ['dot-live', 'Your models are ready in the Copilot CLI'],
+    unreadable: ['dot-warn', 'The Copilot CLI has no models yet, because its providers.json has a mistake in it'],
+    name_taken: ['dot-warn', 'The Copilot CLI already has another provider called company-gateway'],
+  };
+  const chatView = hasChat ? chat[state] : null;
+  const cliView = ['off', 'signed_out', 'remote', 'connecting'].includes(state) ? null : terminal[cli];
+  if (!chatView && !cliView) return '';
+
+  const row = ([dot, text]) => `
+            <div class="routing-status-row">
+              <span class="dot ${dot}"></span>
+              <span class="routing-status-text">${escapeHtml(text)}</span>
+            </div>`;
+  const button = (action, label) => `
+            <button type="button" class="btn" data-action="${action}">${label}</button>`;
+  const isChatReady = Boolean(chatView) && state === 'ready';
+  const isCliReady = Boolean(cliView) && cli === 'ready';
+  const pillCount = isChatReady
+    ? modelCount
+    : typeof copilot.cliModelCount === 'number'
+      ? copilot.cliModelCount
+      : modelCount;
+  const count = `${pillCount} model${pillCount === 1 ? '' : 's'}`;
+  const showCount = (isChatReady || isCliReady) && pillCount > 0;
   return `
           <section class="card" aria-label="GitHub Copilot">
             <div class="section-head">
               <span>GitHub Copilot</span>
-              ${isReady ? `<span class="pill mono">${escapeHtml(count)}</span>` : ''}
+              ${showCount ? `<span class="pill mono">${escapeHtml(count)}</span>` : ''}
             </div>
-            <div class="routing-status-row">
-              <span class="dot ${view[0]}"></span>
-              <span class="routing-status-text">${escapeHtml(view[1])}</span>
-            </div>
-            ${
-              isReady
-                ? `<button type="button" class="btn" data-action="openCopilotChat">Open Copilot Chat</button>
-            <div class="routing-note">Models missing there? A GitHub admin may need to allow your own models.</div>`
-                : ''
-            }
+            ${chatView ? row(chatView) : ''}
+            ${isChatReady ? button('openCopilotChat', 'Open Copilot Chat') : ''}
+            ${cliView ? row(cliView) : ''}
+            ${cliView && cli === 'ready' ? button('startCopilotCli', 'Start Copilot CLI') : ''}
+            ${isChatReady ? '<div class="routing-note">Models missing in the chat? A GitHub admin may need to allow your own models.</div>' : ''}
           </section>
 `;
 }

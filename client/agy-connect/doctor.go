@@ -140,6 +140,7 @@ func runDoctorChecks(ctx context.Context, opts doctorOptions) DoctorReport {
 
 	cfgMgr := NewConfigManager(opts.HomeDir)
 	cfgMgr.GOOS = effectiveOS
+	cfgMgr.EnvLookup = opts.EnvLookup
 
 	// 1. Stored OS Keychain / DPAPI / encrypted-file credentials & deviceId + cohort expiry check.
 	var creds *StoredCredentials
@@ -179,7 +180,10 @@ func runDoctorChecks(ctx context.Context, opts doctorOptions) DoctorReport {
 	// 6. OTLP Tool Telemetry config + authenticated empty-batch JSON probe to /agy-otel/v1/logs.
 	check6 := doctorCheckOTLPTelemetry(ctx, cfgMgr, creds, opts.Store, port, check2.Status == DoctorStatusPass, httpClient, opts)
 
-	checks := []DoctorCheck{check1, check2, check3, check4, check5, check6}
+	// 7. Company models in the GitHub Copilot CLI.
+	check7 := doctorCheckCopilotCLI(cfgMgr)
+
+	checks := []DoctorCheck{check1, check2, check3, check4, check5, check6, check7}
 	var summary DoctorSummary
 	for _, c := range checks {
 		switch c.Status {
@@ -468,6 +472,21 @@ func doctorCheckAgyCLI(homeDir string, findAgy func(string) string, getVersion f
 	}
 	check.Status = DoctorStatusPass
 	check.Message = fmt.Sprintf("%s (%s)", agyPath, ver)
+	return check
+}
+
+// doctorCheckCopilotCLI passes without models too. Many people do not use Copilot, and an admin can turn it off.
+func doctorCheckCopilotCLI(cfgMgr *ConfigManager) DoctorCheck {
+	command, err := cfgMgr.CopilotCLICommand()
+	check := DoctorCheck{
+		ID:      "copilot_cli",
+		Name:    "GitHub Copilot CLI",
+		Status:  DoctorStatusPass,
+		Message: describeCopilotCLI(command, err),
+	}
+	if err != nil {
+		check.Status = DoctorStatusWarn
+	}
 	return check
 }
 

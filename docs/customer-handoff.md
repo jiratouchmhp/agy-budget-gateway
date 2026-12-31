@@ -18,7 +18,7 @@ Customers evaluating Antigravity often ask how this gateway compares to Gemini E
 - **Why don't developers need GCP IAM or WIF pools in gateway mode?** Developers authenticate directly against the Control Plane using your corporate IdP. Once `~/.gemini/config/config.json` or MDM `admin_settings.json` is installed, Antigravity App, CLI, and IDEs skip the Google Cloud, WIF, and billing prompts automatically.
 - **How do we support hybrid direct users without losing FinOps visibility?** Export a Direct GCP PAYG / WIF profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Settings → Installers**. It locks `licenseType: "paygo"`, `gcpProjectId`, `gcpLocation`, and optional `wifProvider` so direct users stay on Pay-As-You-Go billing.
 - **How do we avoid double-counting when both modes run together?** Link `BQ_AGY_VERTEX_DIRECT_TABLE` (Vertex AI Request-Response table) or `BQ_AGY_VERTEX_AUDIT_TABLE` (`aiplatform.googleapis.com` Data Access Audit Sink) in **Settings → Usage data**. **Home**, **Costs**, and **Chargeback** combine gateway and direct spend while excluding `agy-gateway-sa`.
-- **Can developers use GitHub Copilot with the gateway?** Yes, in Copilot Chat in VS Code. Those calls are billed, budgeted, and checked like every other gateway call. Inline suggestions and GitHub's own models still run at GitHub. See [GitHub Copilot in VS Code](github-copilot.md).
+- **Can developers use GitHub Copilot with the gateway?** Yes, in Copilot Chat in VS Code and in the Copilot CLI. Those calls are billed, budgeted, and checked like every other gateway call. Inline suggestions and GitHub's own models still run at GitHub. See [GitHub Copilot](github-copilot.md).
 
 ## 1. APAC Region and Data Residency Matrix
 
@@ -115,7 +115,7 @@ Complete these items before your kickoff call so Day-0 deployment and Day-1 SSO 
 - [ ] Corporate proxy and firewall allow outbound HTTPS to Gateway and Control Plane hosts with **SSE response buffering disabled** and idle timeout `>= 3600s`.
 - [ ] InfoSec decision recorded for `ENABLE_CONSOLE_SOC_AUDIT_VIEWER` (`true` for in-console Plane B review by `org_admin`/`bu_admin`, or `false` for BigQuery-only SOC access).
 - [ ] IAM groups chosen for `FINOPS_VIEWER_GROUP_EMAIL` (Plane A metadata) and `SOC_AUDIT_GROUP_EMAIL` (Plane B CMEK redacted audit).
-- [ ] Optional, for GitHub Copilot: laptops run VS Code 1.147 or newer. With Copilot Business or Copilot Enterprise, a GitHub admin is ready to turn on **Bring Your Own Language Model Key in VS Code** ([guide](github-copilot.md)).
+- [ ] Optional, for GitHub Copilot: laptops run VS Code 1.147 or newer for Chat (or the `@github/copilot` CLI with `agy-connect` / extension 1.5.0+ for terminal use). With Copilot Business or Copilot Enterprise, a GitHub admin is ready to turn on **Bring Your Own Language Model Key in VS Code** ([guide](github-copilot.md)).
 - [ ] Endpoint team ready to package `agy-connect.vsix` and `agy-connect` CLI via Jamf, Kandji, Intune, Homebrew, WinGet, or Ansible. For short Day-0 pilots, Phase 1 static `admin_settings.json` (`0644` / Windows `Users:(R)`) is also supported.
 
 ## 4. APAC Field Replication Quick-Runbook (15-Minute POV)
@@ -155,7 +155,7 @@ When using Google Cloud Identity, grant **Groups Reader** to the printed `Contro
 2. **Workstation onboarding (no static API keys on disk):**
    - Open **My usage** (`/me`) and run 1-click `antigravity://` enrollment into `agy-connect.vsix`, or enroll `agy-connect` CLI with hardware-bound ES256 DPoP tokens.
    - Send a live prompt to `gemini-4-hydrogen`, then view personal spend, token breakdown, and remaining budget in the VS Code **Antigravity Usage** sidebar or with `agy-connect usage --once`.
-   - Optional: open Copilot Chat in VS Code, pick one of your models, and show **GitHub Copilot** under **Apps** in **Costs**.
+   - Optional: open Copilot Chat in VS Code (or start the Copilot CLI with `copilot --model company-gateway/<id>`), pick one of your models, and show **GitHub Copilot** or **GitHub Copilot CLI** under **Apps** in **Costs**.
    - For a fast pilot shortcut, mint a temporary Phase 1 static key in **My usage**, run `client/setup/setup_laptop_unix.sh` or `.ps1`, and run `agy models`.
 3. **Progressive budget enforcement:** Lower a test user's monthly cap in **People** (or org/BU/team caps in **Budgets**).
    - At 90% spend, confirm auto-downgrade from `gemini-4-neon` to `gemini-4-hydrogen` (`X-AGY-Budget-Action: downgraded`).
@@ -177,7 +177,7 @@ make destroy ENV=pilot
 - [Demo Guide](../DEMOGUIDE.md): Local preview (`make demo-local`) and full live customer demo script.
 - [Getting Started](getting-started.md): Day-0 setup, GitOps Terraform, and verification gates.
 - [Admin and Developer Onboarding](onboarding.md): IdP setup, Setup Wizard, and MDM distribution.
-- [GitHub Copilot in VS Code](github-copilot.md): Setup on GitHub, in the console, and on laptops, what stays with GitHub, and fixes.
+- [GitHub Copilot](github-copilot.md): Setup for VS Code Chat and the Copilot CLI, what stays with GitHub, and fixes.
 - [Citizen Programs](citizen-programs.md): Public-sector, ThaID federation, and Partner Portal deployments.
 - [Infrastructure and Security](infrastructure.md): Architecture, IAM boundaries, and Redis Lua enforcement.
 - [Day-2 Operations](operations.md): Budget operations, BigQuery SQL, and troubleshooting.

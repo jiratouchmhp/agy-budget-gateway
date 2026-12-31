@@ -559,7 +559,7 @@ jobs:
           else:
               print(f"[OK] client/agy-connect-vscode/package.json already at {pkg.get('version')}")
           PY
-          node --test client/agy-connect-vscode/test/extension.test.mjs client/agy-connect-vscode/test/copilot.test.mjs
+          node --test client/agy-connect-vscode/test/extension.test.mjs client/agy-connect-vscode/test/copilot.test.mjs client/agy-connect-vscode/test/copilotCli.test.mjs
           node client/agy-connect-vscode/scripts/build_vsix.mjs --out "${DIST_DIR}/agy-connect.vsix"
           python3 - "${DIST_DIR}/agy-connect.vsix" "${RELEASE_VERSION}" <<'PY'
           import json, sys, zipfile

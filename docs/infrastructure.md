@@ -340,7 +340,7 @@ Antigravity speaks native Google GenAI REST/SSE (`/v1beta/models/{model}:generat
    - Masks 11 Cloud DLP InfoTypes for Plane B audit, while `turn_off_message_logging: true` keeps raw prompts out of LiteLLM logs and Cloud Trace.
 4. **`otel`:** Exports trace-only spans to the local `otelcol-google` sidecar for Cloud Trace.
 
-**GitHub Copilot in VS Code** uses the OpenAI format for every model. The extension sends its requests through the same local proxy to `POST /v1/chat/completions` with the header `X-AGY-Client-Surface: copilot-vscode`, and the same budget and safety callbacks run. With the same header it reads `GET /v1/models`, which lists each model's `context_window`, `max_output_tokens`, `supports_images`, `supports_tools`, and `effort_levels`. The Gateway takes the limits from LiteLLM's model data unless an admin set them in **Models**. See [GitHub Copilot in VS Code](github-copilot.md).
+**GitHub Copilot (VS Code Chat and CLI)** uses the OpenAI format for every model. The VS Code extension sends Chat requests through the same local proxy to `POST /v1/chat/completions` with `X-AGY-Client-Surface: copilot-vscode`. The Copilot CLI authenticates to the same local proxy using a derived HMAC-SHA256 key (`~/.config/antigravity/copilot-cli.key`, mode `0600`, scoped strictly to `POST /v1/chat/completions` and `GET /v1/models`), and the proxy stamps `X-AGY-Client-Surface: copilot-cli` and replaces the local key with the short-lived DPoP-bound broker token. Both run the same budget and safety callbacks. With the same header the client reads `GET /v1/models`, which lists each model's `context_window`, `max_output_tokens`, `supports_images`, `supports_tools`, and `effort_levels`. The Gateway takes the limits from LiteLLM's model data unless an admin set them in **Models**. See [GitHub Copilot](github-copilot.md).
 
 **Regional filters & APAC REP auto-mapping:**
 - `bootstrap_gcp.sh` enables Prompt Injection/Jailbreak and Cloud DLP SDP everywhere. It adds the Malicious URI filter in full-support regions (`us-central1`, `us-east1`, `us-east4`, `us-west1`, `europe-west1`, `europe-west3`, `europe-west4`, `europe-west9`, `europe-southwest1`, `us`, `eu`, `global`) and omits it in limited-support regions such as `asia-southeast1`.
@@ -351,7 +351,7 @@ Antigravity speaks native Google GenAI REST/SSE (`/v1beta/models/{model}:generat
 
 - [Getting Started](getting-started.md): Day-0 setup, deploy, verification, and teardown.
 - [Admin and Developer Onboarding](onboarding.md): Day-1 corporate IdP setup, Setup Wizard, and workstation/MDM rollout.
-- [GitHub Copilot in VS Code](github-copilot.md): Setup on GitHub, in the console, and on laptops, what stays with GitHub, and fixes.
+- [GitHub Copilot](github-copilot.md): Setup for VS Code Chat and the Copilot CLI, what stays with GitHub, and fixes.
 - [Citizen Programs Guide](citizen-programs.md): ThaID / Partner Portal federation, distribution guardrails, and cohort management.
 - [Day-2 Operations](operations.md): Budget management, model onboarding, key rotation, BigQuery SQL, and troubleshooting.
 - [Rollback, Restore, and Password Rotation](rollback.md): Pinned `@sha256` image rollbacks, `v1.1.0` evaluation-key SQL note, Cloud SQL restore/PITR, and DB password rotation.

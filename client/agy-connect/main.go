@@ -25,7 +25,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.4.0"
+var Version = "1.5.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
@@ -259,6 +259,8 @@ Commands:
   uninstall   Alias for 'revert' (cleanly restores original config and removes background service).
   logout      Revoke device server-side and clear OS Keychain without uninstalling the binary.
   version     Print version information.
+
+The GitHub Copilot CLI gets your company models while 'serve' runs. 'agy-connect status' shows how to start it.
 
 Run 'agy-connect <command> --help' for command-specific flags.
 `, Version)
@@ -928,8 +930,10 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	var cfgMgr *ConfigManager
 	if homeDir, homeErr := os.UserHomeDir(); homeErr == nil && homeDir != "" {
-		tokenMgr.SetConfigManager(NewConfigManager(homeDir))
+		cfgMgr = NewConfigManager(homeDir)
+		tokenMgr.SetConfigManager(cfgMgr)
 	}
 	proxy := NewLoopbackProxy(tokenMgr, httpClient)
 	if *noAttributionFlag || creds.NoAttribution {
@@ -944,6 +948,18 @@ func cmdServe(args []string) error {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("bind loopback listener %s: %w", addr, err)
+	}
+	if cfgMgr != nil {
+		copilotCLI := &copilotCLISync{
+			cfgMgr:     cfgMgr,
+			tokens:     tokenMgr,
+			httpClient: httpClient,
+			port:       port,
+			interval:   copilotCLISyncInterval,
+			log:        os.Stderr,
+		}
+		stopCopilotCLI := copilotCLI.start(serveCtx)
+		defer stopCopilotCLI()
 	}
 
 	srv := &http.Server{
@@ -1041,6 +1057,7 @@ func cmdStatus(args []string) error {
 		KeychainBackend    string              `json:"keychainBackend"`
 		Backup             BackupStatus        `json:"backup"`
 		AgyCLIPath         string              `json:"agyCliPath,omitempty"`
+		CopilotCLICommand  string              `json:"copilotCliCommand,omitempty"`
 	}
 
 	activeProfile, _ := ResolveActiveProfile(homeDir)
@@ -1063,6 +1080,8 @@ func cmdStatus(args []string) error {
 		rep.OtlpForwardedCount = health.OtlpForwardedCount
 		rep.LastOtlpSuccessAt = health.LastOtlpSuccessAt
 	}
+	copilotCommand, copilotErr := cfgMgr.CopilotCLICommand()
+	rep.CopilotCLICommand = copilotCommand
 	if creds != nil {
 		rep.UserEmail = creds.UserEmail
 		rep.TeamName = creds.TeamName
@@ -1209,6 +1228,7 @@ func cmdStatus(args []string) error {
 	} else {
 		fmt.Println("  agy CLI:      not found on PATH")
 	}
+	fmt.Printf("  Copilot CLI:  %s\n", describeCopilotCLI(copilotCommand, copilotErr))
 	return nil
 }
 
@@ -1290,6 +1310,12 @@ func cmdRevert(args []string, isUninstall bool) error {
 	if revertRes.RemovedFishConfig {
 		fmt.Printf("[OK] Removed %s\n", cfgMgr.FishConfigPath())
 	}
+	if revertRes.RemovedCopilotCLI {
+		fmt.Printf("[OK] %s\n", copilotCLIRemoved)
+	}
+	for _, w := range revertRes.Warnings {
+		fmt.Fprintf(os.Stderr, "[WARN] %s\n", w)
+	}
 	for _, prof := range revertRes.CleanedProfiles {
 		fmt.Printf("[OK] Removed agy-connect source block from %s\n", prof)
 	}
@@ -1323,6 +1349,7 @@ func cmdLogout(args []string) error {
 	if err != nil {
 		if errors.Is(err, ErrCredentialsNotFound) {
 			fmt.Println("Already logged out (no stored device credentials found).")
+			removeCopilotCLIOnLogout()
 			return nil
 		}
 		return fmt.Errorf("load credentials: %w", err)
@@ -1334,11 +1361,28 @@ func cmdLogout(args []string) error {
 		fmt.Printf("[OK] Revoked device %s on Control Plane\n", creds.DeviceID)
 	}
 
-	if err := store.Delete(); err != nil {
+	err = store.Delete()
+	// Not earlier: a running service would add the models again.
+	removeCopilotCLIOnLogout()
+	if err != nil {
 		return fmt.Errorf("clear credentials from %s: %w", store.BackendName(), err)
 	}
 	fmt.Printf("[OK] Cleared credentials from %s (binary and config files preserved).\n", store.BackendName())
 	return nil
+}
+
+func removeCopilotCLIOnLogout() {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	removed, err := NewConfigManager(homeDir).RemoveCopilotCLI()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[WARN] %s: %v\n", copilotCLINotRemoved, err)
+	}
+	if removed {
+		fmt.Printf("[OK] %s\n", copilotCLIRemoved)
+	}
 }
 
 func revokeDeviceBestEffort(creds *StoredCredentials) error {

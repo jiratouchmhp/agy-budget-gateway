@@ -971,7 +971,7 @@ function TokenBrokerPolicyCard() {
               <SwitchRow
                 id="toggle-copilot-enabled"
                 label="GitHub Copilot"
-                hint="Developers can pick your models in Copilot Chat in VS Code."
+                hint="Developers can pick your models in Copilot Chat and the Copilot CLI."
                 mark={<IconTile icon={MessagesSquare} tone="plain" size="sm" />}
                 canEdit={canEdit}
                 checked={card.value.copilot}

@@ -25,6 +25,7 @@ Environment (local copies instead of downloads; these are not checksum-checked):
   AGY_E2E_VSCODE             unpacked VS Code folder, or the .app on macOS
   AGY_E2E_ANTIGRAVITY_VSIX   Antigravity extension
   AGY_E2E_AGY                agy binary
+  AGY_E2E_COPILOT_CLI        Copilot CLI binary
   AGY_E2E_CACHE              download cache. Default: a folder in the system's temporary folder.
 
 Nothing outside temporary folders is touched. Exit code 1 means at least one row failed.`;

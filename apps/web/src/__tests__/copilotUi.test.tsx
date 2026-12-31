@@ -365,7 +365,7 @@ describe('The Copilot switch in Settings', () => {
     const { page } = await openSettings({});
     expect(page.text('approved-tools')).toBe(
       'Tools Antigravity Always on ' +
-        'GitHub Copilot Developers can pick your models in Copilot Chat in VS Code. ' +
+        'GitHub Copilot Developers can pick your models in Copilot Chat and the Copilot CLI. ' +
         'Approved tools only Only Antigravity and the tools switched on here can use the gateway.',
     );
     expect(page.text()).not.toContain('Antigravity IDE only');
@@ -453,7 +453,7 @@ describe('The Copilot switch in Settings', () => {
     expect(page.find('toggle-copilot-enabled')).toBeUndefined();
     expect(page.find('toggle-enforce-antigravity-client')).toBeUndefined();
     expect(page.find('btn-save-broker-policy')).toBeUndefined();
-    expect(page.text('approved-tools')).toMatch(/VS Code\. Off Approved tools only .* use the gateway\. On$/);
+    expect(page.text('approved-tools')).toMatch(/Copilot CLI\. Off Approved tools only .* use the gateway\. On$/);
   });
 });
 
@@ -511,8 +511,10 @@ describe('GitHub Copilot on Connect tools', () => {
   it('is there once a device is connected, with three steps and the heading in the file', async () => {
     const page = await openConnect();
     expect(page.text('portal-copilot-card')).toBe(
-      'GitHub Copilot The same sign-in also covers Copilot Chat in VS Code. ' +
-        '1 Sign in with the extension 2 Open Copilot Chat 3 Pick a model under Acme Models missing?',
+      'GitHub Copilot The same sign-in covers Copilot Chat in VS Code and the Copilot CLI. ' +
+        '1 Sign in with the extension 2 Open Copilot Chat 3 Pick a model under Acme ' +
+        'For the Copilot CLI, choose Start Copilot CLI in the Antigravity panel (version 1.5.0 or newer). ' +
+        'Models missing?',
     );
     expect(page.find('portal-copilot-off')).toBeUndefined();
   });
@@ -543,7 +545,9 @@ describe('GitHub Copilot on Connect tools', () => {
 
   it('names no heading that it does not know', async () => {
     const page = await openConnect({ heading: null });
-    expect(page.text('portal-copilot-card')).toContain('3 Pick one of your company’s models Models missing?');
+    expect(page.text('portal-copilot-card')).toContain(
+      '3 Pick one of your company’s models For the Copilot CLI,',
+    );
   });
 
   it('keeps the reasons for missing models folded until somebody asks', async () => {
@@ -551,7 +555,7 @@ describe('GitHub Copilot on Connect tools', () => {
     expect(page.find('portal-copilot-missing-panel')).toBeUndefined();
     await page.press('portal-copilot-missing-toggle');
     expect(page.text('portal-copilot-missing-panel')).toBe(
-      'You need version 1.4.0 or newer of the extension. ' +
+      'Copilot Chat needs version 1.4.0 or newer. The Copilot CLI needs version 1.5.0 or newer. ' +
         'You need VS Code 1.147 or newer. ' +
         'If your company has Copilot Business or Enterprise, a GitHub admin must turn on "Bring Your Own Language Model Key in VS Code". ' +
         'Copilot does not show these models in SSH, WSL or dev container windows yet.',
@@ -570,8 +574,8 @@ describe('GitHub Copilot on Connect tools', () => {
     const page = await openConnect({ devices: [...devices, gone] });
     await page.press('portal-copilot-missing-toggle');
     const reasons = page.text('portal-copilot-missing-panel');
-    expect(reasons.startsWith('None of your devices has version 1.4.0 or newer of the extension yet.')).toBe(old);
-    expect(reasons.startsWith('You need version 1.4.0 or newer of the extension.')).toBe(!old);
+    expect(reasons.startsWith('None of your devices has version 1.4.0 or newer yet.')).toBe(old);
+    expect(reasons.startsWith('Copilot Chat needs version 1.4.0 or newer.')).toBe(!old);
   });
 
   it('speaks Thai, and keeps the names people see in VS Code', async () => {

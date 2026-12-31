@@ -37,6 +37,16 @@ const AGY = {
   'win32-x64': ['windows-x64/cli_windows_x64.exe', 'a96005a611213c9136a0d54c3b842076c2ee93ee7fd40455e24bd84da1203018'],
 };
 
+// GitHub's own builds from the public npm registry. Only the row about the Copilot CLI needs one.
+const COPILOT_CLI_VERSION = '1.0.129';
+const COPILOT_CLI = {
+  'linux-x64': '5ba0ebcdd6c60e35137f17396b1dd7eaf9d1c00cd86e0b9b98295c2e1ddf903a',
+  'linux-arm64': '1bc81a192e5f7088b878f95cd77d26c937cad449d034f970d8ee8a1ba36eb4a4',
+  'darwin-x64': '234e512739fba36c3c13c59a67427e0f41f38bc879a12ef6a369a59ed0b74748',
+  'darwin-arm64': '46fadf38f617932319e431219628286cef58d66be912ce45e7bc7e0becbc7b16',
+  'win32-x64': '4398ba6d3be99b9f89f189dbf779dd8da9d8f0677e4a2d8a734e590ad069e0d6',
+};
+
 const cacheDir = () => path.resolve(process.env.AGY_E2E_CACHE || path.join(os.tmpdir(), 'agy-connect-e2e-cache'));
 
 export async function sha256(file) {
@@ -118,6 +128,18 @@ function locateVsCode(root) {
     .find((f) => fs.existsSync(f));
   if (!cli) throw new Error(`No VS Code command line script in ${home}`);
   return { exe, cli };
+}
+
+export async function getCopilotCli() {
+  if (process.env.AGY_E2E_COPILOT_CLI) return path.resolve(process.env.AGY_E2E_COPILOT_CLI);
+  const name = `copilot-${platform}`;
+  const archive = await download(
+    `https://registry.npmjs.org/@github/${name}/-/${name}-${COPILOT_CLI_VERSION}.tgz`,
+    pinned(COPILOT_CLI, 'Copilot CLI'),
+    `${name}-${COPILOT_CLI_VERSION}.tgz`,
+  );
+  const folder = await extract(archive, `${name}-${COPILOT_CLI_VERSION}`);
+  return path.join(folder, 'package', isWindows ? 'copilot.exe' : 'copilot');
 }
 
 export async function getTools() {

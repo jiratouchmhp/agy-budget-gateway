@@ -1,12 +1,14 @@
 'use strict';
 
 const http = require('node:http');
+const { COPILOT_CLI_SURFACE, deriveCopilotCliKey } = require('./copilotCli');
 const {
   BROKER_TOKEN_PREFIX,
   createDpopProof,
   parseBrokerTokenExpiryMs,
   timingSafeEqualStrings,
 } = require('./dpopCrypto');
+const { describeProblem } = require('./gatewayProblems');
 const {
   createUsageTracker,
   extractRequestedModelFromPath,
@@ -19,7 +21,7 @@ const {
   validateTrustedExternalUrl,
 } = require('./uriValidator');
 
-let PACKAGE_VERSION = '1.4.0';
+let PACKAGE_VERSION = '1.5.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -37,6 +39,9 @@ const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_BROKER_TIMEOUT_MS = 30 * 1000;
 const DEFAULT_PERMANENT_ERROR_BACKOFF_MS = 60 * 1000; // 60 seconds
 const LOCAL_SECRET_HEADER = 'x-agy-local-secret';
+const CLIENT_SURFACE_HEADER = 'x-agy-client-surface';
+const COPILOT_CLI_ROUTES = new Set(['POST /v1/chat/completions', 'GET /v1/models']);
+const MAX_REFUSAL_BYTES = 64 * 1024;
 const MIN_CLIENT_VERSION_HEADER = 'x-agy-min-client-version';
 const BARE_OTLP_PATH_REWRITES = Object.freeze({
   'v1/logs': 'agy-otel/v1/logs',
@@ -904,6 +909,20 @@ function writeJson(res, statusCode, payload, extraHeaders = {}) {
 }
 
 /**
+ * Tells the Copilot CLI why a call was refused. It repeats 429 for almost a minute and shows its own
+ * text for 401 and 403, but it shows ours for 400 and 402. Returns false (writing nothing) when a
+ * refusal may pass, so the caller can forward the original status and body unchanged.
+ */
+function sendRefusalToCopilotCli(res, { statusCode, headers = {}, body }) {
+  const reason = describeProblem({ statusCode, headers, body });
+  if (!reason.isFinal) return false;
+  const isBudget = String(headers['x-agy-block-category'] || '').toLowerCase() === 'budget';
+  const type = isBudget ? 'budget_exceeded' : 'gateway_refused';
+  writeJson(res, isBudget ? 402 : 400, { error: { message: reason.text, type } });
+  return true;
+}
+
+/**
  * Hardened 127.0.0.1 loopback DPoP-signing proxy server.
  *
  * - Strictly binds to `127.0.0.1`
@@ -962,6 +981,7 @@ class LoopbackProxy {
     this._configuredPort = options.port !== undefined ? options.port : DEFAULT_PORT;
     this._boundPort = null;
     this._localSecret = options.localSecret.trim();
+    this._copilotCliKey = deriveCopilotCliKey(this._localSecret);
     this._deviceId = String(options.deviceId || '');
     this._privateJwk = options.privateJwk;
     this._publicJwk = options.publicJwk;
@@ -1779,6 +1799,12 @@ class LoopbackProxy {
     });
   }
 
+  _isCopilotCliRequest(req, decodedPath) {
+    const route = `${(req.method || 'GET').toUpperCase()} ${decodedPath}`;
+    const [, key = ''] = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization || '').trim()) || [];
+    return COPILOT_CLI_ROUTES.has(route) && timingSafeEqualStrings(key, this._copilotCliKey);
+  }
+
   /**
    * @param {http.IncomingMessage} req
    * @param {http.ServerResponse} res
@@ -1874,12 +1900,19 @@ class LoopbackProxy {
       return;
     }
 
-    // 5. Mandatory constant-time X-AGY-Local-Secret authentication (403 otherwise)
+    // 5. Mandatory constant-time X-AGY-Local-Secret authentication (403 otherwise). The Copilot CLI
+    //    has a key of its own, which only opens the chat.
     const rawSecret = req.headers[LOCAL_SECRET_HEADER];
     const providedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret || '').trim();
-    if (!timingSafeEqualStrings(providedSecret, this._localSecret)) {
+    const isCopilotCli = rawSecret === undefined && this._isCopilotCliRequest(req, decodedPath);
+    if (!isCopilotCli && !timingSafeEqualStrings(providedSecret, this._localSecret)) {
       writeJson(res, 403, { error: 'Forbidden: invalid or missing X-AGY-Local-Secret' });
       return;
+    }
+    if (isCopilotCli) {
+      req.headers[CLIENT_SURFACE_HEADER] = COPILOT_CLI_SURFACE;
+      // Avoid compressed upstream refusals so we can inspect and map them for the CLI.
+      delete req.headers['accept-encoding'];
     }
 
     // 5b. Authenticated local usage endpoint (exact shared contract with Go CLI daemon)
@@ -1966,6 +1999,10 @@ class LoopbackProxy {
       accessToken = await this.getValidAccessToken();
     } catch (err) {
       if (err instanceof BrokerAuthError) {
+        if (isCopilotCli) {
+          const body = JSON.stringify({ error: err.message, code: err.code });
+          if (sendRefusalToCopilotCli(res, { statusCode: err.httpStatus, body })) return;
+        }
         const retryAfterSec =
           typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0
             ? err.retryAfterSec
@@ -2055,6 +2092,16 @@ class LoopbackProxy {
       if (this._clientVersion) {
         upstreamHeaders['X-AGY-Client-Version'] = this._clientVersion;
       }
+      if (isCopilotCli) {
+        // Re-apply after sanitizeRequestHeaders (Connection: hopping) and attribution defaults.
+        for (const key of Object.keys(upstreamHeaders)) {
+          const lower = key.toLowerCase();
+          if (lower === CLIENT_SURFACE_HEADER || lower === 'accept-encoding') {
+            delete upstreamHeaders[key];
+          }
+        }
+        upstreamHeaders['X-AGY-Client-Surface'] = COPILOT_CLI_SURFACE;
+      }
 
       return new Promise((resolve) => {
         let settled = false;
@@ -2098,7 +2145,7 @@ class LoopbackProxy {
                   startedAtMs: requestStartedAtMs,
                   statusCode,
                   responseHeaders: upRes.headers,
-                  clientSurface: req.headers['x-agy-client-surface'],
+                  clientSurface: req.headers[CLIENT_SURFACE_HEADER],
                 })
               : null;
 
@@ -2131,7 +2178,7 @@ class LoopbackProxy {
                   blockCategory: hdrGet('x-agy-block-category'),
                   retryAfter: hdrGet('retry-after'),
                   portalUrl: this._portalUrl,
-                  clientSurface: req.headers['x-agy-client-surface'],
+                  clientSurface: req.headers[CLIENT_SURFACE_HEADER],
                 });
               } catch {
                 // Never break proxy response streaming on UI alert callback errors
@@ -2143,24 +2190,98 @@ class LoopbackProxy {
               upRes.on('end', () => streamTap.onEnd());
             }
 
-            const outHeaders = sanitizeResponseHeaders(upRes.headers);
-            if (res.socket && typeof res.socket.setNoDelay === 'function') {
-              res.socket.setNoDelay(true);
-            }
-            res.writeHead(statusCode, outHeaders);
-            res.flushHeaders();
-
-            upRes.on('error', () => {
-              if (streamTap) {
-                streamTap.onError();
+            const streamUpstream = (prefixBuffers = [], alreadyEnded = false) => {
+              const outHeaders = sanitizeResponseHeaders(upRes.headers);
+              if (res.socket && typeof res.socket.setNoDelay === 'function') {
+                res.socket.setNoDelay(true);
               }
-              if (!res.writableEnded) {
+              res.writeHead(statusCode, outHeaders);
+              res.flushHeaders();
+              for (const buf of prefixBuffers) {
+                if (buf.length > 0) res.write(buf);
+              }
+              if (alreadyEnded) {
+                res.on('finish', () => done({ retry401: false }));
                 res.end();
+                return;
               }
-              done({ retry401: false });
-            });
-            res.on('finish', () => done({ retry401: false }));
-            upRes.pipe(res);
+              upRes.on('error', () => {
+                if (streamTap) {
+                  streamTap.onError();
+                }
+                if (!res.writableEnded) {
+                  res.end();
+                }
+                done({ retry401: false });
+              });
+              res.on('finish', () => done({ retry401: false }));
+              upRes.pipe(res);
+            };
+
+            // After a 401 the CLI tries again by itself, and then this proxy has a new token.
+            if (isCopilotCli && statusCode >= 400 && statusCode !== 401) {
+              const buffered = [];
+              const prefix = [];
+              let prefixBytes = 0;
+              let decided = false;
+              const decide = (alreadyEnded) => {
+                if (decided) return;
+                decided = true;
+                upRes.removeListener('data', onData);
+                upRes.removeListener('end', onEnd);
+                upRes.removeListener('error', onError);
+                const body = Buffer.concat(prefix).toString('utf8');
+                if (
+                  !res.headersSent &&
+                  sendRefusalToCopilotCli(res, { statusCode, headers: upRes.headers, body })
+                ) {
+                  if (streamTap && !alreadyEnded) streamTap.onEnd();
+                  if (!alreadyEnded) upRes.destroy();
+                  done({ retry401: false });
+                  return;
+                }
+                if (!res.headersSent) {
+                  streamUpstream(buffered, alreadyEnded);
+                } else {
+                  done({ retry401: false });
+                }
+              };
+              const onData = (chunk) => {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                buffered.push(buf);
+                if (prefixBytes < MAX_REFUSAL_BYTES) {
+                  const take = buf.subarray(0, MAX_REFUSAL_BYTES - prefixBytes);
+                  prefix.push(take);
+                  prefixBytes += take.length;
+                }
+                if (prefixBytes >= MAX_REFUSAL_BYTES) {
+                  upRes.pause();
+                  decide(false);
+                }
+              };
+              const onEnd = () => decide(true);
+              const onError = () => {
+                if (decided) return;
+                decided = true;
+                upRes.removeListener('data', onData);
+                upRes.removeListener('end', onEnd);
+                if (streamTap) {
+                  streamTap.onError();
+                }
+                if (!res.headersSent) {
+                  writeJson(res, 502, { error: 'Upstream gateway response interrupted' });
+                } else if (!res.writableEnded) {
+                  res.end();
+                }
+                done({ retry401: false });
+              };
+              upRes.on('data', onData);
+              upRes.on('end', onEnd);
+              upRes.on('error', onError);
+              return;
+            }
+
+            streamUpstream();
           },
         );
 
@@ -2226,6 +2347,10 @@ class LoopbackProxy {
         refreshedToken = await this.getValidAccessToken();
       } catch (err) {
         if (err instanceof BrokerAuthError) {
+          if (isCopilotCli) {
+            const body = JSON.stringify({ error: err.message, code: err.code });
+            if (sendRefusalToCopilotCli(res, { statusCode: err.httpStatus, body })) return;
+          }
           const retryAfterSec =
             typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0
               ? err.retryAfterSec

@@ -47,14 +47,16 @@ function isAtLeastVersion(version, wanted) {
 /** A Gateway from before this version sends IDs only, so every other field has a careful default. */
 function readModel(entry) {
   if (!isObject(entry) || typeof entry.id !== 'string' || !entry.id.trim()) return null;
+  const id = entry.id.trim();
+  const displayName = typeof entry.display_name === 'string' ? entry.display_name.trim() : '';
   const contextWindow = toCount(entry.context_window, 128000);
   const maxOutputTokens = Math.min(toCount(entry.max_output_tokens, 8192), Math.floor(contextWindow / 2));
   const effortLevels = (Array.isArray(entry.effort_levels) ? entry.effort_levels : []).filter(
-    (level) => EFFORT_LABELS[level],
+    (level) => typeof level === 'string' && Object.hasOwn(EFFORT_LABELS, level),
   );
   return {
-    id: entry.id.trim(),
-    name: String(entry.display_name || entry.id).trim(),
+    id,
+    name: displayName || id,
     maxInputTokens: contextWindow - maxOutputTokens,
     maxOutputTokens,
     supportsImages: entry.supports_images === true,
@@ -164,6 +166,7 @@ function startNote(answer) {
  *   isSignedIn?: () => boolean,
  *   getAttribution?: () => Record<string, string>,
  *   onStatusChange?: () => void,
+ *   onList?: (models: object[]) => void,
  *   log?: (level: string, message: string) => void,
  *   nowFn?: () => number,
  *   answerSilenceMs?: number,
@@ -175,6 +178,7 @@ function createCopilotProvider({
   isSignedIn = () => false,
   getAttribution = () => ({}),
   onStatusChange = () => {},
+  onList = () => {},
   log = () => {},
   nowFn = Date.now,
   answerSilenceMs = ANSWER_SILENCE_MS,
@@ -232,6 +236,7 @@ function createCopilotProvider({
       });
       result = {
         statusCode: response.statusCode,
+        headers: response.headers,
         json: parseJson(await readText(response, MAX_LIST_BYTES)),
       };
     } catch (err) {
@@ -241,10 +246,20 @@ function createCopilotProvider({
 
     loadedAt = nowFn();
     if (result.statusCode === 200 && isObject(result.json) && Array.isArray(result.json.data)) {
-      return setList(result.json.data.map(readModel).filter(Boolean), null);
+      const isChanged = setList(result.json.data.map(readModel).filter(Boolean), null);
+      onList(models);
+      return isChanged;
     }
-    if (result.statusCode === 403 && readErrorMessage(result.json).startsWith('COPILOT_DISABLED')) {
-      return setList([], 'off');
+    const errorCode = String(
+      result.headers?.['x-agy-error-code'] || result.json?.code || result.json?.error?.code || '',
+    ).toUpperCase();
+    if (
+      result.statusCode === 403 &&
+      (errorCode === 'COPILOT_DISABLED' || readErrorMessage(result.json).startsWith('COPILOT_DISABLED'))
+    ) {
+      const isChanged = setList([], 'off');
+      onList(models);
+      return isChanged;
     }
     if (result.statusCode === 401) return setList([], 'signed_out');
     log(
@@ -467,6 +482,8 @@ function createCopilotProvider({
     connectionChanged,
     leave,
     refresh,
+    getModels: () => models,
+    isDisabled: () => problem === 'off',
     getStatus,
     dispose: () => changed.dispose(),
   };

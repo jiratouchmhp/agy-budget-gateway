@@ -29,6 +29,7 @@ const (
 	DefaultTokenExpiryGrace      = 5 * time.Second
 	DefaultPermanentErrorBackoff = 60 * time.Second
 	MaxProxyRequestBodySize      = 64 * 1024 * 1024 // 64 MiB
+	maxRefusalBodySize           = 64 * 1024
 	MinClientVersionHeader       = "X-AGY-Min-Client-Version"
 )
 
@@ -1037,10 +1038,11 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 5. Per-install X-AGY-Local-Secret validation (constant-time comparison).
+	// 5. Per-install X-AGY-Local-Secret validation (constant-time comparison). The Copilot CLI has a key of its own.
 	_, _, gatewayURL, localSecret, _ := p.tokens.SnapshotMetadata()
+	isCopilotCLI := isCopilotCLIRequest(r, localSecret)
 	providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
-	if localSecret == "" || subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) != 1 {
+	if !isCopilotCLI && (localSecret == "" || subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) != 1) {
 		writeJSONError(w, http.StatusUnauthorized, "Invalid or missing X-AGY-Local-Secret")
 		return
 	}
@@ -1085,6 +1087,10 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var brokerErr *BrokerRefreshError
 		if errors.As(err, &brokerErr) && brokerErr.Permanent {
+			refusal := gatewayRefusal{status: brokerErr.HTTPStatus, code: brokerErr.Code, message: brokerErr.Message}
+			if isCopilotCLI && writeCopilotCLIRefusal(w, refusal) {
+				return
+			}
 			writeGoogleAPIError(
 				w,
 				brokerErr.HTTPStatus,
@@ -1135,6 +1141,11 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upReq.Header.Set("Authorization", "Bearer "+accessToken)
 	upReq.Header.Set("DPoP", dpopProof)
 	upReq.Header.Set("X-AGY-Client-Version", Version)
+	if isCopilotCLI {
+		upReq.Header.Set(AttributionClientSurfaceHeader, copilotCLISurface)
+		// We could not read the reason in a packed refusal.
+		upReq.Header.Del("Accept-Encoding")
+	}
 
 	isOTLP := strings.HasPrefix(cleanPath, "agy-otel/")
 	if isOTLP {
@@ -1177,14 +1188,58 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		obs = p.usage.BeginCall(cleanPath, reqStarted, upResp.StatusCode, upResp.Header)
 	}
 
+	upBody := io.Reader(upResp.Body)
+	// After a 401 the Copilot CLI tries again by itself, and then there is a new token.
+	if isCopilotCLI && upResp.StatusCode >= 400 && upResp.StatusCode != http.StatusUnauthorized {
+		start, _ := io.ReadAll(io.LimitReader(upResp.Body, maxRefusalBodySize))
+		if writeCopilotCLIRefusal(w, readGatewayRefusal(upResp.StatusCode, upResp.Header, start)) {
+			obs.Finish()
+			return
+		}
+		upBody = io.MultiReader(bytes.NewReader(start), upResp.Body)
+	}
+
 	copySanitizedResponseHeaders(w.Header(), upResp.Header)
 	w.WriteHeader(upResp.StatusCode)
 
 	// 12. Stream upstream response body unbuffered via http.Flusher (SSE-safe) while tapping usage passively.
-	streamWithFlush(w, upResp.Body, obs)
+	streamWithFlush(w, upBody, obs)
 	if obs != nil {
 		obs.Finish()
 	}
+}
+
+// isCopilotCLIRequest is true for a call with the Copilot CLI's own key. That key opens the chat and the list of
+// models, and nothing else.
+func isCopilotCLIRequest(r *http.Request, localSecret string) bool {
+	if localSecret == "" || len(r.Header.Values(LocalSecretHeaderName)) > 0 {
+		return false
+	}
+	route := r.Method + " " + r.URL.Path
+	if route != "POST /v1/chat/completions" && route != "GET /v1/models" {
+		return false
+	}
+	scheme, key, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	return strings.EqualFold(scheme, "Bearer") &&
+		subtle.ConstantTimeCompare([]byte(strings.TrimSpace(key)), []byte(deriveCopilotCLIKey(localSecret))) == 1
+}
+
+// writeCopilotCLIRefusal tells the Copilot CLI why a call was refused. The CLI repeats a 429 for almost a minute
+// and hides our words for 401 and 403, but it shows them at once for 400 and 402. It returns false, and writes
+// nothing, when another try may work.
+func writeCopilotCLIRefusal(w http.ResponseWriter, refusal gatewayRefusal) bool {
+	reason := refusal.finalReason()
+	if reason == "" {
+		return false
+	}
+	status, kind := http.StatusBadRequest, "gateway_refused"
+	if refusal.category == "budget" {
+		status, kind = http.StatusPaymentRequired, "budget_exceeded"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": reason, "type": kind}})
+	return true
 }
 
 func streamWithFlush(w http.ResponseWriter, body io.Reader, obs *StreamUsageObserver) {

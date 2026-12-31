@@ -497,7 +497,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.4.0',
+            '1.5.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -847,7 +847,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.4.0');
+      assert.equal(result.version, '1.5.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -937,7 +937,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.4.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.5.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -946,7 +946,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.4.0');
+      assert.equal(inspected.pkg.version, '1.5.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -9327,15 +9327,7 @@ describe('PR48: neutral enterprise publisher, application-scoped security harden
       },
       window: {
         state: { focused: true },
-        onDidChangeWindowState: (listener) => {
-          windowStateListeners.push(listener);
-          return {
-            dispose() {
-              const idx = windowStateListeners.indexOf(listener);
-              if (idx >= 0) windowStateListeners.splice(idx, 1);
-            },
-          };
-        },
+
         createOutputChannel: () => ({
           appendLine: (line) => outputLines.push(line),
           dispose() {},
@@ -10552,9 +10544,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.4.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.5.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.4.0');
+    assert.equal(pkg.version, '1.5.0');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -10620,15 +10612,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       },
       window: {
         state: { focused: true },
-        onDidChangeWindowState: (listener) => {
-          windowStateListeners.push(listener);
-          return {
-            dispose() {
-              const idx = windowStateListeners.indexOf(listener);
-              if (idx >= 0) windowStateListeners.splice(idx, 1);
-            },
-          };
-        },
+        onDidChangeWindowState: () => ({ dispose() {} }),
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
       },
     };
@@ -10815,15 +10799,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       },
       window: {
         state: { focused: true },
-        onDidChangeWindowState: (listener) => {
-          windowStateListeners.push(listener);
-          return {
-            dispose() {
-              const idx = windowStateListeners.indexOf(listener);
-              if (idx >= 0) windowStateListeners.splice(idx, 1);
-            },
-          };
-        },
+        onDidChangeWindowState: () => ({ dispose() {} }),
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
         registerUriHandler: () => ({ dispose() {} }),
@@ -11718,15 +11694,7 @@ describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-
       },
       window: {
         state: { focused: true },
-        onDidChangeWindowState: (listener) => {
-          windowStateListeners.push(listener);
-          return {
-            dispose() {
-              const idx = windowStateListeners.indexOf(listener);
-              if (idx >= 0) windowStateListeners.splice(idx, 1);
-            },
-          };
-        },
+        onDidChangeWindowState: () => ({ dispose() {} }),
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
         registerUriHandler: () => ({ dispose() {} }),
@@ -12059,15 +12027,7 @@ describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-
       },
       window: {
         state: { focused: true },
-        onDidChangeWindowState: (listener) => {
-          windowStateListeners.push(listener);
-          return {
-            dispose() {
-              const idx = windowStateListeners.indexOf(listener);
-              if (idx >= 0) windowStateListeners.splice(idx, 1);
-            },
-          };
-        },
+        onDidChangeWindowState: () => ({ dispose() {} }),
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
         registerUriHandler: () => ({ dispose() {} }),
@@ -12292,15 +12252,7 @@ describe('v1.2.1 uninstall/reinstall stuck-login fix & terminal revocation self-
       },
       window: {
         state: { focused: true },
-        onDidChangeWindowState: (listener) => {
-          windowStateListeners.push(listener);
-          return {
-            dispose() {
-              const idx = windowStateListeners.indexOf(listener);
-              if (idx >= 0) windowStateListeners.splice(idx, 1);
-            },
-          };
-        },
+        onDidChangeWindowState: () => ({ dispose() {} }),
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         createStatusBarItem: () => ({ text: '', tooltip: '', command: '', show() {}, dispose() {} }),
         registerUriHandler: () => ({ dispose() {} }),

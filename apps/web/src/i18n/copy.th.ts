@@ -310,15 +310,18 @@ export const TH_COPY: PortalCopy = {
     step3CheckConnectionBtn: 'ตรวจสอบการเชื่อมต่อ',
     step3CheckingConnectionBtn: 'กำลังตรวจสอบ…',
     copilotTitle: 'GitHub Copilot',
-    copilotFinding: 'การเข้าสู่ระบบเดียวกันนี้ใช้กับ Copilot Chat ใน VS Code ได้ด้วย',
+    copilotFinding: 'การเข้าสู่ระบบเดียวกันนี้ใช้กับ Copilot Chat ใน VS Code และ Copilot CLI ได้ด้วย',
     copilotStepSignIn: 'เข้าสู่ระบบในส่วนขยาย',
     copilotStepOpenChat: 'เปิด Copilot Chat',
     copilotStepPickModel: 'เลือกโมเดลใต้หัวข้อ **{company}**',
     copilotStepPickAnyModel: 'เลือกโมเดลของหน่วยงานคุณ',
+    copilotCliNote:
+      'สำหรับ Copilot CLI ให้เลือก **Start Copilot CLI** ในแผง Antigravity (ต้องใช้เวอร์ชัน 1.5.0 ขึ้นไป)',
     copilotMissingTitle: 'ไม่เห็นโมเดล?',
-    copilotMissingExtension: 'ต้องใช้ส่วนขยายเวอร์ชัน 1.4.0 ขึ้นไป',
+    copilotMissingExtension:
+      'Copilot Chat ต้องใช้ส่วนขยายเวอร์ชัน 1.4.0 ขึ้นไป ส่วน Copilot CLI ต้องใช้เวอร์ชัน 1.5.0 ขึ้นไป',
     copilotExtensionTooOld:
-      'อุปกรณ์ของคุณยังไม่มีเครื่องใดใช้ส่วนขยายเวอร์ชัน 1.4.0 ขึ้นไป กรุณาอัปเดตส่วนขยายก่อน',
+      'อุปกรณ์ของคุณยังไม่มีเครื่องใดใช้เวอร์ชัน 1.4.0 ขึ้นไป กรุณาอัปเดตเป็น 1.4.0 สำหรับ Chat หรือ 1.5.0 สำหรับ CLI',
     copilotMissingVersion: 'ต้องใช้ VS Code 1.147 ขึ้นไป',
     copilotMissingPolicy:
       'หากหน่วยงานของคุณใช้ Copilot Business หรือ Enterprise ผู้ดูแล GitHub ต้องเปิด "Bring Your Own Language Model Key in VS Code" ก่อน',

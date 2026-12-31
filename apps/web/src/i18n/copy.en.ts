@@ -307,15 +307,18 @@ export const EN_COPY = {
     step3CheckConnectionBtn: 'Check connection',
     step3CheckingConnectionBtn: 'Checking…',
     copilotTitle: 'GitHub Copilot',
-    copilotFinding: 'The same sign-in also covers Copilot Chat in VS Code.',
+    copilotFinding: 'The same sign-in covers Copilot Chat in VS Code and the Copilot CLI.',
     copilotStepSignIn: 'Sign in with the extension',
     copilotStepOpenChat: 'Open Copilot Chat',
     copilotStepPickModel: 'Pick a model under **{company}**',
     copilotStepPickAnyModel: 'Pick one of your company’s models',
+    copilotCliNote:
+      'For the Copilot CLI, choose **Start Copilot CLI** in the Antigravity panel (version 1.5.0 or newer).',
     copilotMissingTitle: 'Models missing?',
-    copilotMissingExtension: 'You need version 1.4.0 or newer of the extension.',
+    copilotMissingExtension:
+      'Copilot Chat needs version 1.4.0 or newer. The Copilot CLI needs version 1.5.0 or newer.',
     copilotExtensionTooOld:
-      'None of your devices has version 1.4.0 or newer of the extension yet. Update it first.',
+      'None of your devices has version 1.4.0 or newer yet. Update to 1.4.0 for Chat or 1.5.0 for the CLI.',
     copilotMissingVersion: 'You need VS Code 1.147 or newer.',
     copilotMissingPolicy:
       'If your company has Copilot Business or Enterprise, a GitHub admin must turn on "Bring Your Own Language Model Key in VS Code".',

@@ -100,8 +100,10 @@ type RevertResult struct {
 	RemovedGatewayEnv bool
 	RemovedLinuxEnvD  bool
 	RemovedFishConfig bool
+	RemovedCopilotCLI bool
 	CleanedProfiles   []string
 	ClearedBackup     bool
+	Warnings          []string
 }
 
 // BackupStatus summarizes current pre-install backup presence for `agy-connect status`.
@@ -116,9 +118,10 @@ type BackupStatus struct {
 // ConfigManager manages atomic backups, merges, and clean reverts of Antigravity user config.
 type ConfigManager struct {
 	HomeDir       string
-	ShellProfiles []string                  // optional override for deterministic tests
-	ShellEnv      string                    // optional SHELL env override for deterministic tests
-	GOOS          string                    // defaults to runtime.GOOS
+	ShellProfiles []string                   // optional override for deterministic tests
+	ShellEnv      string                     // optional SHELL env override for deterministic tests
+	EnvLookup     func(string) string        // optional env lookup override for deterministic tests
+	GOOS          string                     // defaults to runtime.GOOS
 	LaunchctlFn   func(args ...string) error // optional launchctl runner override for deterministic tests
 }
 
@@ -375,7 +378,8 @@ func (m *ConfigManager) RevertConfig() (*RevertResult, error) {
 // Revert restores the user's original ~/.gemini/config/config.json cleanly (or removes it if
 // metadata records existedBefore=false), UNLESS the user edited other settings since login —
 // in which case only `gateway` and `models` are removed while preserving all other user settings.
-// It also deletes ~/.config/antigravity/gateway.env and removes guarded shell profile markers.
+// It also deletes ~/.config/antigravity/gateway.env, removes guarded shell profile markers, and takes
+// our models out of the GitHub Copilot CLI.
 func (m *ConfigManager) Revert() (*RevertResult, error) {
 	result := &RevertResult{}
 	meta, err := m.loadMetadata()
@@ -485,6 +489,13 @@ func (m *ConfigManager) Revert() (*RevertResult, error) {
 		if removed {
 			result.CleanedProfiles = append(result.CleanedProfiles, prof)
 		}
+	}
+
+	// A problem with somebody else's file should not stop the revert of Antigravity.
+	removed, copilotErr := m.RemoveCopilotCLI()
+	result.RemovedCopilotCLI = removed
+	if copilotErr != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", copilotCLINotRemoved, copilotErr))
 	}
 
 	// Clean up backup files after successful restore so future logins take a fresh baseline.

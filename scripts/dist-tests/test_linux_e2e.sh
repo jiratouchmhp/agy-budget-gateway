@@ -201,7 +201,7 @@ DEB_FILE="${DIST_DIR}/agy-connect-linux-${ARCH}.deb"
 RPM_FILE="${DIST_DIR}/agy-connect-linux-${ARCH}.rpm"
 
 echo "==> Running IDE extension unit tests & building .vsix..."
-node --test "${REPO_ROOT}/client/agy-connect-vscode/test/extension.test.mjs" "${REPO_ROOT}/client/agy-connect-vscode/test/copilot.test.mjs"
+node --test "${REPO_ROOT}/client/agy-connect-vscode/test/extension.test.mjs" "${REPO_ROOT}/client/agy-connect-vscode/test/copilot.test.mjs" "${REPO_ROOT}/client/agy-connect-vscode/test/copilotCli.test.mjs"
 VSIX_FILE="${DIST_DIR}/agy-connect.vsix"
 node "${REPO_ROOT}/client/agy-connect-vscode/scripts/build_vsix.mjs" --out "${VSIX_FILE}"
 

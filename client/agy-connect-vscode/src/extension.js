@@ -76,6 +76,11 @@ const {
   parseRetryAfterSeconds,
 } = require('./usageTracker');
 const {
+  addToCopilotCli,
+  getCopilotCliCommand,
+  isInCopilotCli,
+} = require('./copilotCli');
+const {
   createCopilotProvider,
   hasCopilot,
   registerCopilotProvider,
@@ -91,7 +96,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.4.0';
+let PACKAGE_VERSION = '1.5.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -253,6 +258,8 @@ let ownRoutingChanges = 0;
 let signOutPending = false;
 let profileStoreQueue = Promise.resolve();
 let copilot = null;
+// Why this window could not give the Copilot CLI our models: null, 'unreadable' or 'name_taken'
+let copilotCliProblem = null;
 let copilotRefreshTimer = null;
 let copilotWelcomeTimer = null;
 let copilotWindowListener = null;
@@ -3657,7 +3664,7 @@ async function welcomeCopilot(context) {
 function scheduleCopilotWelcome(context) {
   clearTimeout(copilotWelcomeTimer);
   copilotWelcomeTimer = setTimeout(() => {
-    if (!copilot || copilot.getStatus().state !== 'ready') return;
+    if (!copilot || !hasCopilot(vscode) || copilot.getStatus().state !== 'ready') return;
     if (ownRoutingChanges > 0 || windowRestartTimer || keepConfigOnDeactivate) {
       scheduleCopilotWelcome(context);
       return;
@@ -3667,26 +3674,66 @@ function scheduleCopilotWelcome(context) {
   if (typeof copilotWelcomeTimer.unref === 'function') copilotWelcomeTimer.unref();
 }
 
+/** Gives the Copilot CLI the same models. Only the window that runs the local proxy does this. */
+function syncCopilotCli(models) {
+  if (!activeProxy) return;
+  const homeDir = activeHomeDir || os.homedir();
+  const wasReady = isInCopilotCli({ homeDir });
+  let result = null;
+  withRoutingLock(homeDir, () => {
+    // Another window may have signed out in the meantime
+    if (!holdsSharedSession(homeDir)) return;
+    result = addToCopilotCli({ homeDir, port: activePort, localSecret: activeLocalSecret, models });
+  });
+  const isReady = isInCopilotCli({ homeDir });
+  const problem = result === 'unreadable' || result === 'name_taken' ? result : null;
+  if (problem && problem !== copilotCliProblem) {
+    logMessage('WARN', `Copilot CLI: providers.json was not changed (${problem})`);
+  }
+  if (problem === copilotCliProblem && isReady === wasReady) return;
+  copilotCliProblem = problem;
+  if (usageViewProvider) usageViewProvider.refresh();
+}
+
+function getCopilotState() {
+  if (!copilot) return null;
+  const isRemote = Boolean(vscode.env && vscode.env.remoteName);
+  const disabled = typeof copilot.isDisabled === 'function' && copilot.isDisabled();
+  const cli =
+    isRemote || disabled || !isExtensionConnected()
+      ? 'none'
+      : copilotCliProblem ||
+        (isInCopilotCli({ homeDir: activeHomeDir || os.homedir() }) ? 'ready' : 'none');
+  const cliModelCount = copilot.getModels().filter((model) => model.supportsTools !== false).length;
+  return { ...copilot.getStatus(), hasChat: hasCopilot(vscode), cli, cliModelCount };
+}
+
 function startCopilot(context) {
   stopCopilot();
-  if (!hasCopilot(vscode)) return;
   copilot = createCopilotProvider({
     vscodeApi: vscode,
     getConnection: getCopilotConnection,
     isSignedIn: () => Boolean(readSavedSession(context)),
     getAttribution: () => getOrCreateWorkspaceAttributionResolver().getHeaders(),
     log: logMessage,
+    onList: (models) => {
+      try {
+        syncCopilotCli(models);
+      } catch (err) {
+        logMessage('WARN', `Copilot CLI: ${err.message}`);
+      }
+    },
     onStatusChange: () => {
       if (usageViewProvider) usageViewProvider.refresh();
       if (copilot && copilot.getStatus().state === 'ready') scheduleCopilotWelcome(context);
     },
   });
   const registration = registerCopilotProvider(vscode, copilot);
-  if (!registration) return;
-  context.subscriptions.push(registration);
-  // An admin can change the models or switch Copilot off at any time. Only the window in use asks.
+  if (registration) context.subscriptions.push(registration);
+  // An admin can change the models or switch Copilot off at any time. Only the window in use asks, and
+  // the one that keeps the Copilot CLI up to date.
   const checkList = () => {
-    if (!copilot || !vscode.window.state.focused) return;
+    if (!copilot || (!vscode.window.state?.focused && !activeProxy)) return;
     copilot.refresh({ maxAgeMs: COPILOT_LIST_MAX_AGE_MS }).catch(() => {});
   };
   copilotRefreshTimer = setInterval(checkList, COPILOT_LIST_CHECK_MS);
@@ -3707,6 +3754,7 @@ function stopCopilot() {
   copilotWindowListener = null;
   if (copilot) copilot.dispose();
   copilot = null;
+  copilotCliProblem = null;
 }
 
 /** Takes the models out of Copilot and gives the user's own chat setting back. */
@@ -3718,8 +3766,23 @@ async function leaveCopilot(context) {
   );
 }
 
+async function handleStartCopilotCli(context) {
+  if (!isExtensionConnected()) {
+    await handleSignInFromExtension(context);
+    return;
+  }
+  const terminal = vscode.window.createTerminal({ name: 'Copilot CLI' });
+  terminal.show();
+  terminal.sendText(
+    getCopilotCliCommand({
+      homeDir: activeHomeDir || os.homedir(),
+      models: copilot ? copilot.getModels() : [],
+    }),
+  );
+}
+
 async function handleOpenCopilotChat(context) {
-  if (!copilot) {
+  if (!copilot || !hasCopilot(vscode)) {
     await vscode.window.showInformationMessage('GitHub Copilot is only part of VS Code.');
     return;
   }
@@ -7175,7 +7238,7 @@ async function activate(context, options = {}) {
             }
           : null,
         updateState: getAutoUpdateState(context),
-        copilot: copilot ? copilot.getStatus() : null,
+        copilot: getCopilotState(),
       };
     },
     onAction: async (msg) => {
@@ -7206,6 +7269,8 @@ async function activate(context, options = {}) {
         await handleRestartAntigravity(context);
       } else if (msg.type === 'openCopilotChat') {
         await handleOpenCopilotChat(context);
+      } else if (msg.type === 'startCopilotCli') {
+        await handleStartCopilotCli(context);
       } else if (msg.type === 'installAntigravity') {
         await handleInstallAntigravity();
       } else if (msg.type === 'checkForUpdates') {
@@ -7424,6 +7489,9 @@ async function activate(context, options = {}) {
     ),
     vscode.commands.registerCommand('agyConnect.openCopilotChat', () =>
       handleOpenCopilotChat(context),
+    ),
+    vscode.commands.registerCommand('agyConnect.startCopilotCli', () =>
+      handleStartCopilotCli(context),
     ),
     vscode.commands.registerCommand('agyConnect.installAntigravity', () =>
       handleInstallAntigravity(),

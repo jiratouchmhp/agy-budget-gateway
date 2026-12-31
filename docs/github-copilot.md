@@ -1,22 +1,23 @@
-# GitHub Copilot in VS Code
+# GitHub Copilot
 
-Developers can use your company's models in GitHub Copilot Chat in VS Code. They install the same extension that connects Antigravity and sign in once.
+Developers can use your company's models in GitHub Copilot Chat in VS Code and in the GitHub Copilot CLI. They install the same extension or `agy-connect` program that connects Antigravity and sign in once.
 
 This page is for the IT admin who sets it up. Follow it from top to bottom.
 
 ## What you get
 
-| What | In Copilot Chat |
+| What | In Copilot Chat and Copilot CLI |
 | :--- | :--- |
-| **Models** | Developers see the models you allow for their team, listed under your company's name. Effort levels, context size, pictures, and tools work. |
-| **Sign-in** | One sign-in covers Antigravity and Copilot. No API key is stored on the laptop. The models disappear when the developer signs out. |
-| **Budgets and safety checks** | The same as for Antigravity. When a budget is used up, the chat shows the reason right away. |
-| **Reports** | Cost and usage reports list GitHub Copilot as its own app. |
+| **Models** | Developers see the models you allow for their team. In VS Code they appear under your company's name; in the CLI they appear under `company-gateway`. Effort levels, context size, pictures, and tools work. |
+| **Sign-in** | One sign-in covers Antigravity and Copilot. No long-lived API key is stored on the laptop. The models disappear when the developer signs out. |
+| **Budgets and safety checks** | The same as for Antigravity. When a budget is used up, Copilot shows the reason right away. |
+| **Reports** | Cost and usage reports list **GitHub Copilot** (VS Code Chat) and **GitHub Copilot CLI** as their own apps. |
 | **GitHub account** | Not needed to chat with your models. A Copilot seat is not needed either. |
 
 ```mermaid
 flowchart LR
-    CHAT["Copilot Chat\nin VS Code"] -->|"your models"| EXT["Antigravity Connect\nextension"]
+    CHAT["Copilot Chat\nin VS Code"] -->|"your models"| EXT["Antigravity Connect\n(extension or agy-connect)"]
+    CLI["Copilot CLI\nin terminal"] -->|"your models"| EXT
     EXT --> GW["Your gateway\n(budgets, safety checks, reports)"]
     GW --> MODELS["Your models"]
     CHAT -.->|"GitHub's own models"| GH["GitHub"]
@@ -27,8 +28,8 @@ Chats with your models go straight from the laptop to your gateway. Everything o
 
 ## Before you start
 
-- **VS Code 1.147 or newer** on the laptops. We tested with 1.151.1. Antigravity keeps working on older versions.
-- **Antigravity Connect extension 1.4.0 or newer.** It updates itself unless you turned that off. Copilot gets the models from this extension, so the `agy-connect` program alone is not enough.
+- **For Copilot Chat in VS Code:** VS Code **1.147 or newer** (tested with 1.151.1) and the **Antigravity Connect extension 1.4.0 or newer**. It updates itself unless you turned that off. Copilot Chat reads the models from the extension, so the `agy-connect` program alone is not enough for VS Code Chat. Antigravity keeps working on older VS Code versions.
+- **For the Copilot CLI:** Antigravity Connect **extension 1.5.0 or newer**, or the **`agy-connect` program 1.5.0 or newer**, plus the Copilot CLI (`@github/copilot`).
 - **A gateway and console that know Copilot.** Open **Settings → Workstations** in the console. If you see a **GitHub Copilot** switch, you are ready. If not, [upgrade](operations.md#upgrades-and-cloud-sql-backups) first.
 - **A GitHub admin**, if your company has Copilot Business or Copilot Enterprise.
 - **`NO_PROXY` on laptops that find their proxy through an automatic script (PAC).** Without it, chats with your models fail there. See [Fix problems](#fix-problems).
@@ -74,11 +75,38 @@ Developers who already use the extension for Antigravity start at step 3.
 
 [Onboarding](onboarding.md#3-zero-terminal-rollout-and-agy-connect-cli) has more ways to install the extension. MDM kits stop working after an upgrade, a new organization name, or a second organization, so download them again. Laptops that already have the extension show a new name after its next update.
 
+## GitHub Copilot CLI
+
+The Copilot CLI needs version **1.5.0 or newer** of either the Antigravity Connect extension or the `agy-connect` program.
+
+1. Install the Copilot CLI on the laptop:
+
+   ```bash
+   npm install -g @github/copilot
+   ```
+
+2. Sign in with the Antigravity Connect extension or with `agy-connect login`.
+   - Your team's tool-capable models are added to `~/.copilot/providers.json` under the provider name `company-gateway` (or to the path in `COPILOT_PROVIDERS_CONFIG` or `COPILOT_HOME` when set to an absolute path).
+   - No key is written into `providers.json`. The CLI runs a small command before each request to read a derived, localhost-only key from `~/.config/antigravity/copilot-cli.key` (mode `0600`). That key opens only the chat and model list on the local proxy.
+3. Start the CLI with one of your models:
+   - In VS Code, open the **GitHub Copilot** card on the **Connection** tab of the Antigravity panel and choose **Start Copilot CLI** (or run **Antigravity Connect: Start Copilot CLI**).
+   - In a terminal, run `copilot --model company-gateway/<model-id>`.
+4. To keep a model as the default so developers can run `copilot` without `--model`, run this inside the CLI:
+
+   ```text
+   /config model company-gateway/<model-id>
+   ```
+
+**Using the CLI while VS Code is closed:** The extension's local proxy stops when VS Code closes. Developers who use the Copilot CLI without VS Code open should install `agy-connect` and sign in so its background service stays running. Both clients share the same `providers.json` entry and derived key, so a laptop can switch between them at any time.
+
+**What happens on sign-out and existing files:** Signing out, disconnecting, reverting, uninstalling the extension, closing the last VS Code window (when the standalone `agy-connect` service is not running), or switching off **GitHub Copilot** in the console deletes `copilot-cli.key` and restores `providers.json` to its previous state (byte for byte if nothing else changed, or keeping any other providers and edits the developer added). If `providers.json` is not valid JSON or already contains another provider named `company-gateway`, Antigravity Connect leaves it untouched.
+
 ## Check that it works
 
 1. Pick one of your models in Copilot Chat and ask "What is in this folder?" Copilot looks at the folder and answers.
-2. Open **Costs** in the console. **GitHub Copilot** is listed under **Apps**.
-3. In **Budgets → User caps**, set the cap of a test user to `$0` and send a message as that user. The chat says why it stopped. Put the old cap back afterwards.
+2. Optional, for the CLI: run `copilot --model company-gateway/<model-id>` and ask the same question.
+3. Open **Costs** in the console. **GitHub Copilot** (and **GitHub Copilot CLI** if you tested it) are listed under **Apps**.
+4. In **Budgets → User caps**, set the cap of a test user to `$0` and send a message as that user. Copilot says why it stopped. Put the old cap back afterwards.
 
 ## What stays with GitHub
 
@@ -92,10 +120,9 @@ These limits come from GitHub and VS Code.
 
 Not covered:
 
-- **SSH, WSL, and dev container windows.** VS Code does not show models from extensions there yet ([open issue](https://github.com/microsoft/vscode/issues/348630)).
-- **Stop in the middle of an answer.** Stop ends Copilot's work, but VS Code does not tell the extension yet. The answer that is being written at that moment runs to its end and counts toward the budget ([open issue](https://github.com/microsoft/vscode/issues/340983)).
+- **SSH, WSL, and dev container windows in VS Code Copilot Chat.** VS Code does not show models from extensions there yet ([open issue](https://github.com/microsoft/vscode/issues/348630)). The Copilot CLI works in any terminal where Antigravity Connect is signed in and running.
+- **Stop in the middle of an answer in VS Code Copilot Chat.** Stop ends Copilot's work, but VS Code does not tell the extension yet. The answer that is being written at that moment runs to its end and counts toward the budget ([open issue](https://github.com/microsoft/vscode/issues/340983)).
 - **The old Local mode.** Only **Copilot** is supported as the **Session Target**. VS Code [removes Local by February 2027](https://code.visualstudio.com/docs/agents/run/move-to-copilot).
-- **The Copilot CLI.** It is planned for the next client version.
 - **JetBrains, Visual Studio, Xcode, and the Copilot desktop app.**
 
 ## Fix problems
@@ -114,10 +141,13 @@ Look first at the **GitHub Copilot** card on the **Connection** tab of the Antig
 | The chat says the budget is used up | A personal, team, or company limit is reached | The developer asks for more in the Antigravity panel. An admin approves it in **Inbox**. |
 | Long chats fail, or pictures are left out | The gateway has wrong limits for this model | Correct them in **Models**. |
 | Chat titles or commit messages still use GitHub's models | The developer has their own value for `chat.byokUtilityModelDefault`, `chat.utilityModel`, or `chat.utilitySmallModel` | Set `chat.byokUtilityModelDefault` to `mainAgent` and reset the other two. |
+| Copilot CLI cannot connect to the local provider | The local proxy is not running (for example, VS Code is closed and the `agy-connect` service is not installed) | Open VS Code while signed in, or install `agy-connect` 1.5.0+ and run `agy-connect login`. |
+| Copilot CLI has no company models, and the panel or `agy-connect doctor` warns about `providers.json` | `providers.json` is not valid strict JSON (for example, it has a comment), or already has another provider named `company-gateway` | Fix the JSON syntax or rename the other provider, then refresh or wait for the next sync. |
+| Copilot CLI shows `400` or `402` with a plain message | The local proxy translates final gateway refusals into `400` (or `402` for budget limits) so the CLI prints the reason right away instead of retrying | Follow the printed message (for example, ask for more budget or ask an admin to check the **GitHub Copilot** switch). |
 
 ## Turn it off
 
 - **For everyone:** Switch off **GitHub Copilot** in **Settings → Workstations** and save. The models leave Copilot within about five minutes, and the gateway refuses calls that come from Copilot. Antigravity keeps working. Scripts can send `{"copilotEnabled": false}` to `PUT /api/v1/ops/settings`.
-- **On one laptop:** Run **Antigravity Connect: Disconnect & Restore Original Config** in VS Code. This also disconnects Antigravity, because both use the same sign-in.
+- **On one laptop:** Run **Antigravity Connect: Disconnect & Restore Original Config** in VS Code (or `agy-connect revert --yes` for the standalone program). This also disconnects Antigravity and restores `providers.json`, because they use the same sign-in.
 
 If you turned off GitHub's own models, turn them back on first. Otherwise Copilot has no models left.

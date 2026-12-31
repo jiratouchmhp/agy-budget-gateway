@@ -780,9 +780,7 @@ func (u *UsageTracker) refresh(ctx context.Context, includeDetails bool, force b
 	return err
 }
 
-// fetchBrokerPersonalUsage calls GET <brokerUrl>/me/usage (with optional ?details=1)
-// using Bearer agy_bt_ + ES256 DPoP (ath). On HTTP 401, it invalidates the cached RAM
-// token once and retries with a fresh token.
+// fetchBrokerPersonalUsage calls GET <brokerUrl>/me/usage (with optional ?details=1).
 func fetchBrokerPersonalUsage(
 	ctx context.Context,
 	tokens *TokenManager,
@@ -793,74 +791,91 @@ func fetchBrokerPersonalUsage(
 	if tokens == nil {
 		return nil, errors.New("token manager required")
 	}
+	brokerURL := strings.TrimRight(strings.TrimSpace(tokens.BrokerURL()), "/")
+	if brokerURL == "" {
+		return nil, errors.New("brokerUrl is not configured")
+	}
+	endpoint := brokerURL + "/me/usage"
+	query := ""
+	if includeDetails {
+		query = "details=1"
+	}
+
+	status, _, body, err := getWithDeviceToken(ctx, tokens, httpClient, nowFn, endpoint, query, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from %s: %s", status, endpoint, strings.TrimSpace(string(body)))
+	}
+	var parsed BrokerPersonalUsageResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("parse /me/usage response: %w", err)
+	}
+	return &parsed, nil
+}
+
+// getWithDeviceToken sends a GET with Bearer agy_bt_ + ES256 DPoP (ath). On HTTP 401, it invalidates
+// the cached RAM token once and retries with a fresh token.
+func getWithDeviceToken(
+	ctx context.Context,
+	tokens *TokenManager,
+	httpClient *http.Client,
+	nowFn func() time.Time,
+	endpoint string,
+	query string,
+	extraHeaders map[string]string,
+) (status int, headers http.Header, body []byte, err error) {
 	if httpClient == nil {
 		httpClient = newUpstreamHTTPClient()
 	}
 	if nowFn == nil {
 		nowFn = tokens.now
 	}
-
-	brokerURL := strings.TrimRight(strings.TrimSpace(tokens.BrokerURL()), "/")
-	if brokerURL == "" {
-		return nil, errors.New("brokerUrl is not configured")
-	}
-	endpoint := brokerURL + "/me/usage"
 	requestURL := endpoint
-	if includeDetails {
-		requestURL += "?details=1"
+	if query != "" {
+		requestURL += "?" + query
 	}
 
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; ; attempt++ {
 		accessToken, err := tokens.GetToken(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("acquire broker token: %w", err)
+			return 0, nil, nil, fmt.Errorf("acquire broker token: %w", err)
 		}
 
 		// Sign the DPoP proof against the query-free endpoint per RFC 9449 Section 4.2.
 		dpopProof, err := SignDPoPProof(tokens.PrivateKey(), http.MethodGet, endpoint, accessToken, nowFn())
 		if err != nil {
-			return nil, fmt.Errorf("sign DPoP proof for /me/usage: %w", err)
+			return 0, nil, nil, fmt.Errorf("sign DPoP proof for %s: %w", endpoint, err)
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 		if err != nil {
-			return nil, fmt.Errorf("create /me/usage request: %w", err)
+			return 0, nil, nil, fmt.Errorf("create request for %s: %w", endpoint, err)
 		}
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("DPoP", dpopProof)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("X-AGY-Client-Version", Version)
+		for name, value := range extraHeaders {
+			req.Header.Set(name, value)
+		}
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("GET %s failed: %w", endpoint, err)
+			return 0, nil, nil, fmt.Errorf("GET %s failed: %w", endpoint, err)
 		}
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if readErr != nil {
-			return nil, fmt.Errorf("read /me/usage response: %w", readErr)
+			return 0, nil, nil, fmt.Errorf("read response from %s: %w", endpoint, readErr)
 		}
-
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			tokens.Invalidate(accessToken)
-			lastErr = fmt.Errorf("HTTP 401 from %s: %s", endpoint, strings.TrimSpace(string(bodyBytes)))
 			continue
 		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, endpoint, strings.TrimSpace(string(bodyBytes)))
-		}
-
-		var parsed BrokerPersonalUsageResponse
-		if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
-			return nil, fmt.Errorf("parse /me/usage response: %w", err)
-		}
-		return &parsed, nil
+		return resp.StatusCode, resp.Header, bodyBytes, nil
 	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, errors.New("failed to fetch /me/usage")
 }
 
 // Snapshot returns a thread-safe deep-enough copy of LocalUsageResponse for /_agy_connect/usage.

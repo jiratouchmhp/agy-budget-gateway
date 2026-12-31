@@ -753,7 +753,9 @@ describe('Copilot model provider', () => {
 
 describe('Copilot in the usage panel', () => {
   const render = (copilot, snapshot = { cloud: null, localSession: null }) =>
-    renderUsageWebviewHtml(snapshot, { state: { connected: true, port: 8787, copilot } });
+    renderUsageWebviewHtml(snapshot, {
+      state: { connected: true, port: 8787, copilot: copilot && { hasChat: true, cli: 'none', ...copilot } },
+    });
 
   it('shows the models and a button when they are ready', () => {
     const html = render({ state: 'ready', modelCount: 6, minVersion: '1.147' });
