@@ -3,6 +3,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import type { FastifyBaseLogger } from 'fastify';
 import {
+  BRAND_NAME,
   isSafeHttpsIssuerUrl,
   type AlertChannelHealthSummary,
   type BudgetAlertEvent,
@@ -898,7 +899,7 @@ export async function sendTestEmail(
     };
   }
 
-  const title = 'Test email from Antigravity budget alerts';
+  const title = `Test email from ${BRAND_NAME} budget alerts`;
   const result = await sendEmail(
     setup,
     recipients,

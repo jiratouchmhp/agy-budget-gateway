@@ -10,7 +10,7 @@ import { IdePanel } from './IdePanel';
 import { Disclosure } from './parts';
 import { useLaptopLink } from './useLaptopLink';
 
-/** Single-path Antigravity Connect IDE extension onboarding. Folded away once connected. */
+/** Single-path AI Enterprise Gateway IDE extension onboarding. Folded away once connected. */
 export function ConnectLaptopCard({
   connection,
   activeDevices,

@@ -1,4 +1,4 @@
--- Antigravity Enterprise Hierarchical Budget & IdP Control Plane Schema (PostgreSQL 16)
+-- AI Enterprise Gateway Hierarchical Budget & IdP Control Plane Schema (PostgreSQL 16)
 -- Database: agy_control_plane
 -- Kept strictly synchronized with `apps/api/src/db/pgRepository.ts` (`PgControlPlaneRepository.init()`).
 

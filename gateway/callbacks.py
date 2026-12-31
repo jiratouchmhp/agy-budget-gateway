@@ -1,4 +1,4 @@
-"""LiteLLM OSS custom callbacks for Google Antigravity Enterprise Gateway.
+"""LiteLLM OSS custom callbacks for AI Enterprise Gateway.
 
 Provides three production hooks:
 1. AntigravityCompatCallback:
@@ -4393,7 +4393,7 @@ class AntigravityCompatCallback(CustomLogger):
         _strip_client_internal_metadata(data)
         _ensure_openai_stream_include_usage(data, call_type)
 
-        # 1. Preserve Antigravity Enterprise Gateway attribution headers upstream
+        # 1. Preserve AI Enterprise Gateway attribution headers upstream
         proxy_req = data.get("proxy_server_request") or {}
         incoming_headers = {
             k.lower(): v for k, v in (proxy_req.get("headers") or {}).items()

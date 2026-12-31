@@ -1,8 +1,8 @@
 {
   "name": "agy-connect",
   "publisher": "antigravity-gateway",
-  "version": "1.5.0",
-  "displayName": "Antigravity Connect",
+  "version": "1.5.1",
+  "displayName": "AI Enterprise Gateway",
   "icon": "assets/icon.png",
   "description": "Connect Antigravity, GitHub Copilot and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
   "license": "Apache-2.0",
@@ -55,8 +55,8 @@
       "activitybar": [
         {
           "id": "agyConnect",
-          "title": "Antigravity",
-          "icon": "assets/antigravity-activitybar.svg"
+          "title": "AI Enterprise Gateway",
+          "icon": "assets/gateway-activitybar.svg"
         }
       ]
     },
@@ -72,65 +72,65 @@
     "commands": [
       {
         "command": "agyConnect.connect",
-        "title": "Antigravity Connect: Sign In & Connect"
+        "title": "AI Enterprise Gateway: Sign In & Connect"
       },
       {
         "command": "agyConnect.connectWithCode",
-        "title": "Antigravity Connect: Connect with Link or Code"
+        "title": "AI Enterprise Gateway: Connect with Link or Code"
       },
       {
         "command": "agyConnect.switchProfile",
-        "title": "Antigravity Connect: Switch Gateway Profile"
+        "title": "AI Enterprise Gateway: Switch Gateway Profile"
       },
       {
         "command": "agyConnect.status",
-        "title": "Antigravity Connect: Connection & Usage Status"
+        "title": "AI Enterprise Gateway: Connection & Usage Status"
       },
       {
         "command": "agyConnect.revert",
-        "title": "Antigravity Connect: Disconnect & Restore Original Config"
+        "title": "AI Enterprise Gateway: Disconnect & Restore Original Config"
       },
       {
         "command": "agyConnect.openUsageMonitor",
-        "title": "Antigravity Connect: Open Usage Monitor"
+        "title": "AI Enterprise Gateway: Open Usage Monitor"
       },
       {
         "command": "agyConnect.refreshUsage",
-        "title": "Antigravity Connect: Refresh Usage"
+        "title": "AI Enterprise Gateway: Refresh Usage"
       },
       {
         "command": "agyConnect.requestTopUp",
-        "title": "Antigravity Connect: Request Budget Top-Up"
+        "title": "AI Enterprise Gateway: Request Budget Top-Up"
       },
       {
         "command": "agyConnect.verifyRoute",
-        "title": "Antigravity Connect: Verify Gateway Routing"
+        "title": "AI Enterprise Gateway: Verify Gateway Routing"
       },
       {
         "command": "agyConnect.restartAntigravity",
-        "title": "Antigravity Connect: Restart Antigravity"
+        "title": "AI Enterprise Gateway: Restart Antigravity"
       },
       {
         "command": "agyConnect.openCopilotChat",
-        "title": "Antigravity Connect: Open Copilot Chat"
+        "title": "AI Enterprise Gateway: Open Copilot Chat"
       },
       {
         "command": "agyConnect.startCopilotCli",
-        "title": "Antigravity Connect: Start Copilot CLI"
+        "title": "AI Enterprise Gateway: Start Copilot CLI"
       },
       {
         "command": "agyConnect.checkForUpdates",
-        "title": "Antigravity Connect: Check for Extension Updates"
+        "title": "AI Enterprise Gateway: Check for Extension Updates"
       }
     ],
     "configuration": {
-      "title": "Antigravity Connect",
+      "title": "AI Enterprise Gateway",
       "properties": {
         "agyConnect.defaultPortalUrl": {
           "type": "string",
           "scope": "application",
           "default": "",
-          "description": "Default Antigravity Portal URL (for example, https://ai-portal.example.com/me)."
+          "description": "Default AI Enterprise Gateway portal URL (for example, https://ai-portal.example.com/me)."
         },
         "agyConnect.trustedBrokerHosts": {
           "type": "array",
@@ -151,7 +151,7 @@
           "type": "string",
           "scope": "application",
           "default": "",
-          "description": "Optional default Antigravity Enterprise Gateway base URL override."
+          "description": "Optional default AI Enterprise Gateway base URL override."
         },
         "agyConnect.localPort": {
           "type": "number",
@@ -231,7 +231,7 @@
             "off"
           ],
           "default": "auto",
-          "description": "Automatically check for, SHA-256 verify, and install newer Antigravity Connect extension releases from your pinned organization server."
+          "description": "Automatically check for, SHA-256 verify, and install newer AI Enterprise Gateway extension releases from your pinned organization server."
         }
       }
     }

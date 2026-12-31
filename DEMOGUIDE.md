@@ -1,8 +1,8 @@
-# Antigravity Enterprise Budget Gateway — Demo Guide
+# AI Enterprise Gateway — Demo Guide
 
 ## Executive Summary & Pitch Context
 
-This guide covers how to deploy, access, and present Antigravity Enterprise Budget Gateway in a 10-minute executive briefing or a 20-minute technical deep-dive.
+This guide covers how to deploy, access, and present AI Enterprise Gateway in a 10-minute executive briefing or a 20-minute technical deep-dive.
 
 ### Target Buyer Personas
 
@@ -24,7 +24,7 @@ Organizations adopting agentic coding tools on Pay-As-You-Go APIs usually hit fo
 
 ### Value Proposition
 
-Antigravity Enterprise Budget Gateway adds a governed Pay-As-You-Go Vertex AI layer in front of Antigravity App, `agy` CLI, VS Code, and Visual Studio. No IDE binary patching or fixed seat licenses are required.
+AI Enterprise Gateway adds a governed Pay-As-You-Go Vertex AI layer in front of Antigravity App, `agy` CLI, VS Code, and Visual Studio. No IDE binary patching or fixed seat licenses are required.
 
 - **Hierarchical spend caps:** Every request checks four budget tiers (`Org → BU → Team → User`) plus a daily loop cap in Redis. Requests step down to `gemini-4-hydrogen` at 90% and hit a hard HTTP `429` stop at 100%.
 - **No static API keys on laptops:** The `agy-connect` broker and VS Code extension store a device key in the OS Keychain, sign short-lived tokens in RAM, and show live personal spend in the IDE and terminal.
@@ -97,7 +97,7 @@ Developers and program participants connect without storing static API keys in `
 | Component | Key Files & Capabilities |
 | :--- | :--- |
 | **Go DPoP Broker CLI** (`client/agy-connect/`) | `main.go`, `dpop.go`, `proxy.go`, `keychain_*.go`, `config_backup.go`, `uri_handler.go`, `doctor.go`, `usage.go`, `tui.go`, `wrap.go`. Stores a P-256 key in OS Keychain / DPAPI / `libsecret`, runs a local `127.0.0.1:8787` proxy with `/agy-otel` forwarding, backs up and restores config automatically, and provides `agy-connect usage` (`--once`, `--prompt`) and `agy-connect wrap -- agy ...`. |
-| **IDE Extension** (`client/agy-connect-vscode/`) | `src/extension.js`, `loopbackProxy.js`, `copilotProvider.js`, `dpopCrypto.js`, `usageTracker.js`, `usageWebview.js`, `uriValidator.js`, `configBackup.js`. Builds `agy-connect.vsix` (`antigravity-gateway.agy-connect`; legacy `gov-agy.agy-connect` installs auto-prompt for 1-click upgrade) with zero external npm dependencies, an **Antigravity Usage** sidebar, a status bar meter, your models in [GitHub Copilot Chat](docs/github-copilot.md), broker host checks, and 1-click config restore. |
+| **IDE Extension** (`client/agy-connect-vscode/`) | `src/extension.js`, `loopbackProxy.js`, `copilotProvider.js`, `dpopCrypto.js`, `usageTracker.js`, `usageWebview.js`, `uriValidator.js`, `configBackup.js`. Builds `agy-connect.vsix` (`antigravity-gateway.agy-connect`; legacy `gov-agy.agy-connect` installs auto-prompt for 1-click upgrade) with zero external npm dependencies, an **AI Enterprise Gateway Usage** sidebar, a status bar meter, your models in [GitHub Copilot Chat](docs/github-copilot.md), broker host checks, and 1-click config restore. |
 | **Native Installers & MDM** (`packaging/`, `client/mdm/`) | macOS `.pkg` (`packaging/macos/`), Windows per-user WiX v4 `.msi` (`packaging/windows/`), Linux `.deb`/`.rpm` (`packaging/linux/`), Homebrew and winget manifests (`packaging/homebrew/`, `packaging/winget/`), plus Jamf, Microsoft Intune (including `export_windows_scep_cert.ps1`), and Linux `systemd`/Ansible MDM kits (`client/mdm/`). |
 
 ### Step 5: Test & Deploy on Google Cloud
@@ -446,7 +446,7 @@ Pick one or two questions tailored to the leaders in the room before sharing you
   ```
 - **Expected Visual Outcome:**
   - **My usage** shows a self-only dashboard with Alex's burn bars, remaining quota, and installers that need no terminal scripts.
-  - The IDE (`agy-connect.vsix`) and CLI (`agy-connect usage --once` / `--prompt` / `wrap`) display live token breakdowns (uncached, cached, thinking, output), status bar spend (`AGY $89.60/$100 (90%)`), and downgrade notices.
+  - The IDE (`agy-connect.vsix`) and CLI (`agy-connect usage --once` / `--prompt` / `wrap`) display live token breakdowns (uncached, cached, thinking, output), status bar spend (`AI $89.60/$100 (90%)`), and downgrade notices.
   - `~/.gemini/config/config.json` points only to `http://127.0.0.1:8787` with no static API keys on disk.
 - **What to Say (Seller Talking Script & Business ROI):**
   > *"Developers push back when security forces them to switch IDEs, and CISOs push back when static API keys sit in home directories. With `agy-connect`—shipped as a 1-click IDE extension or a signed OS installer—the laptop creates a P-256 key inside the OS Keychain and signs each request with a 15-minute token kept only in RAM. No static key ever hits disk, no IDE binary is patched, and if a laptop goes missing, an admin revokes it in **Identity and access → Devices** in under a second. Developers also see their own spend and cache hit rate right inside the IDE and terminal, turning cost awareness into an everyday habit."*

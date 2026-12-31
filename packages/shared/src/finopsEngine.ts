@@ -1096,7 +1096,7 @@ export function buildDeveloperCoachingSummary(params: {
         severity: 'warning',
         title: `Prompt cache hit (${params.personalCacheHitRatePct.toFixed(0)}%) trails team avg (${params.teamAvgCacheHitPct.toFixed(0)}%)`,
         detail:
-          'Keep related edits in a single Antigravity thread instead of resetting context frequently so prompt cache reads earn up to 90% input discounts.',
+          'Keep related edits in a single thread instead of resetting context frequently so prompt cache reads earn up to 90% input discounts.',
       });
     } else if (params.personalCacheHitRatePct < 35) {
       tips.push({
@@ -1104,7 +1104,7 @@ export function buildDeveloperCoachingSummary(params: {
         severity: 'info',
         title: `Prompt cache hit is ${params.personalCacheHitRatePct.toFixed(0)}%`,
         detail:
-          'Reuse active Antigravity sessions for multi-step refactors so static codebase context stays warm in Vertex AI prompt cache.',
+          'Reuse active coding sessions for multi-step refactors so static codebase context stays warm in Vertex AI prompt cache.',
       });
     }
 

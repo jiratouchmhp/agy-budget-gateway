@@ -88,6 +88,12 @@ const {
   useChosenModelForSmallTasks,
 } = require('./copilotProvider');
 const {
+  BRAND_NAME,
+  BRAND_SHORT,
+  PANEL_TITLE,
+  STATUS_TAG,
+} = require('./brand');
+const {
   createUsageViewProvider,
   formatResetCountdown,
   formatSharedPoolNoticeText,
@@ -96,7 +102,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.5.0';
+let PACKAGE_VERSION = '1.5.1';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -373,7 +379,7 @@ function buildEnrollmentConfirmation(brokerHost, trustedBrokerHosts = [], option
       requirePinnedHost,
       severity: 'info',
       label: 'Verified Trusted Host',
-      message: `Verified Trusted Host: Connect Antigravity to '${brokerHost}'? Your current ~/.gemini/config/config.json will be backed up automatically.`,
+      message: `Verified Trusted Host: Connect ${BRAND_NAME} to '${brokerHost}'? Your current ~/.gemini/config/config.json will be backed up automatically.`,
       detail: `Host '${brokerHost}' matched agyConnect.trustedBrokerHosts.`,
       buttons: [
         { title: 'Connect' },
@@ -389,7 +395,7 @@ function buildEnrollmentConfirmation(brokerHost, trustedBrokerHosts = [], option
     requirePinnedHost: false,
     severity: 'warning',
     label: 'Unverified Host',
-    message: `Unverified Host: Connect Antigravity to unverified host '${brokerHost}'? Only continue if this is your organization's official domain. Your current ~/.gemini/config/config.json will be backed up automatically.`,
+    message: `Unverified Host: Connect ${BRAND_NAME} to unverified host '${brokerHost}'? Only continue if this is your organization's official domain. Your current ~/.gemini/config/config.json will be backed up automatically.`,
     detail:
       'agyConnect.trustedBrokerHosts is empty, so this broker domain has not been pinned by your organization.',
     buttons: [
@@ -2159,7 +2165,7 @@ async function runVerifyGatewayRoute(
     const secret = activeLocalSecret || readConfiguredLocalSecret({ homeDir: targetHomeDir }) || '';
     result = await fetchExternalDaemonVerifyRoute(activePort, secret);
   } else {
-    result = { ok: false, error: 'Antigravity Connect is not connected to a running proxy.' };
+    result = { ok: false, error: `${BRAND_NAME} is not connected to a running proxy.` };
   }
 
   if (gen !== sessionGeneration) {
@@ -2226,7 +2232,7 @@ async function handleVerifyRoute(context, options = {}) {
       );
     } else {
       vscode.window.showErrorMessage(
-        `Antigravity Connect: Gateway route verification failed: ${(result && result.error) || 'Unknown error'}`,
+        `${BRAND_NAME}: Gateway route verification failed: ${(result && result.error) || 'Unknown error'}`,
       );
     }
   }
@@ -2251,7 +2257,7 @@ async function handleRestartAntigravity(context, options = {}) {
   if (!options.silent) {
     if (res && res.restarted) {
       vscode.window.showInformationMessage(
-        'Antigravity Connect: Restarted Antigravity.',
+        `${BRAND_NAME}: Restarted Antigravity.`,
       );
     } else if (res && res.upToDate) {
       vscode.window.showInformationMessage(
@@ -2273,7 +2279,7 @@ async function handleRestartAntigravity(context, options = {}) {
         .catch(() => {});
     } else if (res && res.error) {
       vscode.window.showErrorMessage(
-        `Antigravity Connect: Could not restart Antigravity: ${res.error}`,
+        `${BRAND_NAME}: Could not restart Antigravity: ${res.error}`,
       );
     }
   }
@@ -2770,7 +2776,7 @@ function notifyUpdateInstalledReloadRequired(info) {
   }
   Promise.resolve(
     vscode.window.showInformationMessage(
-      `Antigravity Connect v${info.version} installed. Reload window to activate.`,
+      `${BRAND_NAME} v${info.version} installed. Reload window to activate.`,
       'Reload Now',
       'Later',
     ),
@@ -2848,7 +2854,7 @@ async function handleInstallPendingUpdate(context, options = {}) {
   refreshUsageUi();
   if (!res.ok && options.silent !== true) {
     vscode.window.showWarningMessage(
-      `Antigravity Connect update failed: ${res.error || 'Could not verify or install update.'}`,
+      `${BRAND_NAME} update failed: ${res.error || 'Could not verify or install update.'}`,
     );
   }
   return res;
@@ -2871,7 +2877,7 @@ async function handleCheckForUpdates(context, options = {}) {
 
   if (res.skipped && res.reason === 'no_manifest_url') {
     vscode.window.showInformationMessage(
-      'Antigravity Connect: Sign in or configure your server URL first to check for updates.',
+      `${BRAND_NAME}: Sign in or configure your server URL first to check for updates.`,
     );
     return res;
   }
@@ -2879,13 +2885,13 @@ async function handleCheckForUpdates(context, options = {}) {
   const st = res.state || activeAutoUpdater.getState();
   if (st.status === 'up_to_date') {
     vscode.window.showInformationMessage(
-      `Antigravity Connect v${EXTENSION_VERSION} is up to date.`,
+      `${BRAND_NAME} v${EXTENSION_VERSION} is up to date.`,
     );
   } else if (st.status === 'available') {
     const verLabel = st.remoteVersion ? `v${st.remoteVersion}` : 'a newer release';
     const msg = st.mandatory
-      ? `Antigravity Connect ${verLabel} is required by your organization policy (current: v${EXTENSION_VERSION}).`
-      : `Antigravity Connect ${verLabel} is available (current: v${EXTENSION_VERSION}).`;
+      ? `${BRAND_NAME} ${verLabel} is required by your organization policy (current: v${EXTENSION_VERSION}).`
+      : `${BRAND_NAME} ${verLabel} is available (current: v${EXTENSION_VERSION}).`;
     const promptFn = st.mandatory
       ? vscode.window.showWarningMessage
       : vscode.window.showInformationMessage;
@@ -2895,7 +2901,7 @@ async function handleCheckForUpdates(context, options = {}) {
     }
   } else if (st.status === 'error') {
     vscode.window.showWarningMessage(
-      `Antigravity Connect update check failed: ${st.error || 'Unable to reach update manifest.'}`,
+      `${BRAND_NAME} update check failed: ${st.error || 'Unable to reach update manifest.'}`,
     );
   }
 
@@ -3004,14 +3010,14 @@ async function checkForUpdatesOnce(context, options = {}) {
 
   if (evaluation.belowMinimum) {
     const targetVer = evaluation.latestVersion || evaluation.minSupportedVersion;
-    const msg = `Antigravity Connect v${evaluation.currentVersion} is below the minimum supported version (v${evaluation.minSupportedVersion}). Please update to v${targetVer}.`;
+    const msg = `${BRAND_NAME} v${evaluation.currentVersion} is below the minimum supported version (v${evaluation.minSupportedVersion}). Please update to v${targetVer}.`;
     const actions = evaluation.downloadUrl ? ['Download Update'] : [];
     const choice = await vscode.window.showWarningMessage(msg, ...actions);
     if (choice === 'Download Update') {
       await openDownload();
     }
   } else if (evaluation.updateAvailable) {
-    const msg = `Antigravity Connect v${evaluation.latestVersion} is available (current: v${evaluation.currentVersion}).`;
+    const msg = `${BRAND_NAME} v${evaluation.latestVersion} is available (current: v${evaluation.currentVersion}).`;
     const actions = evaluation.downloadUrl ? ['View Update'] : [];
     const choice = await vscode.window.showInformationMessage(msg, ...actions);
     if (choice === 'View Update') {
@@ -3042,21 +3048,21 @@ function formatPctShort(pct) {
 const STATUS_BAR_ANTIGRAVITY = {
   restart_gateway: {
     icon: '$(sync)',
-    text: 'Restart to load gateway models',
+    text: 'Restart Antigravity to load models',
     hint: 'Antigravity started before you signed in or your settings changed. Click to restart.',
     command: 'agyConnect.restartAntigravity',
     warn: true,
   },
   restart_native: {
     icon: '$(sync)',
-    text: 'Restart to load your own models',
+    text: 'Restart Antigravity to load your own models',
     hint: 'Antigravity still has the gateway settings loaded. Click to restart.',
     command: 'agyConnect.restartAntigravity',
     warn: true,
   },
   restarting: {
     icon: '$(sync~spin)',
-    text: 'Restarting...',
+    text: 'Restarting Antigravity...',
     hint: 'Loading the current settings.',
     command: 'agyConnect.openUsageMonitor',
   },
@@ -3107,8 +3113,8 @@ function formatStatusBarPresentation({
   if (antigravity && (state === 'connected' || state === 'disconnected')) {
     const line = STATUS_BAR_ANTIGRAVITY[antigravity];
     return {
-      text: `${line.icon} Antigravity: ${line.text}`,
-      tooltipText: ['Antigravity Connect', creds && creds.userEmail, line.hint]
+      text: `${line.icon} ${BRAND_SHORT}: ${line.text}`,
+      tooltipText: [BRAND_NAME, creds && creds.userEmail, line.hint]
         .filter(Boolean)
         .join('\n'),
       tooltipMarkdown: null,
@@ -3119,8 +3125,8 @@ function formatStatusBarPresentation({
 
   if (state === 'connecting') {
     return {
-      text: '$(sync~spin) Antigravity: Connecting...',
-      tooltipText: 'Completing Antigravity Connect device sign-in...',
+      text: `$(sync~spin) ${BRAND_SHORT}: Connecting...`,
+      tooltipText: `Completing ${BRAND_NAME} device sign-in...`,
       tooltipMarkdown: null,
       backgroundColorId: null,
       command: 'agyConnect.status',
@@ -3136,7 +3142,7 @@ function formatStatusBarPresentation({
         authError.code === 'CLIENT_UPGRADE_REQUIRED'))
   ) {
     const err = authError;
-    const lines = ['Antigravity Connect — Upgrade Required'];
+    const lines = [`${BRAND_NAME} — Upgrade Required`];
     if (err && err.minClientVersion) {
       lines.push(`Minimum Supported Version: v${err.minClientVersion} (current: v${EXTENSION_VERSION})`);
     }
@@ -3149,7 +3155,7 @@ function formatStatusBarPresentation({
     lines.push('Click to view upgrade details.');
 
     return {
-      text: '$(arrow-circle-up) Antigravity: Upgrade Required',
+      text: `$(arrow-circle-up) ${BRAND_SHORT}: Upgrade Required`,
       tooltipText: lines.join('\n'),
       tooltipMarkdown: null,
       backgroundColorId: 'statusBarItem.errorBackground',
@@ -3159,7 +3165,7 @@ function formatStatusBarPresentation({
 
   if (state === 're_enroll') {
     const err = authError;
-    const lines = ['Antigravity Connect — Reconnect Required'];
+    const lines = [`${BRAND_NAME} — Reconnect Required`];
     if (err && err.code) {
       lines.push(`Reason: ${err.code}`);
     }
@@ -3172,7 +3178,7 @@ function formatStatusBarPresentation({
     lines.push('Click to reconnect this workstation.');
 
     return {
-      text: '$(warning) Antigravity: Reconnect Required',
+      text: `$(warning) ${BRAND_SHORT}: Reconnect Required`,
       tooltipText: lines.join('\n'),
       tooltipMarkdown: null,
       backgroundColorId: 'statusBarItem.errorBackground',
@@ -3201,7 +3207,7 @@ function formatStatusBarPresentation({
 
     if (!hasUsageData) {
       const plainLines = [
-        'Antigravity Connect',
+        BRAND_NAME,
         `User: ${creds.userEmail || 'Unknown'}`,
       ];
       if (profileName && profileName !== DEFAULT_PROFILE_NAME) {
@@ -3211,10 +3217,10 @@ function formatStatusBarPresentation({
       if (creds.cohortExpiresAt) plainLines.push(`Access Expires: ${creds.cohortExpiresAt}`);
       plainLines.push(`Device ID: ${creds.deviceId}`);
       plainLines.push(`Proxy: ${proxyDesc}`);
-      plainLines.push('Click to open Antigravity Usage Monitor.');
+      plainLines.push(`Click to open ${PANEL_TITLE}.`);
 
       return {
-        text: '$(shield) Antigravity: Connected',
+        text: `$(shield) ${BRAND_SHORT}: Connected`,
         tooltipText: plainLines.join('\n'),
         tooltipMarkdown: null,
         backgroundColorId: null,
@@ -3482,34 +3488,34 @@ function formatStatusBarPresentation({
           ? Math.ceil(local.lastRetryAfterSec)
           : null;
       text = retrySec
-        ? `$(warning) AGY Rate limited · retry ${retrySec}s`
-        : '$(warning) AGY Rate limited · retry shortly';
+        ? `$(warning) ${STATUS_TAG} Rate limited · retry ${retrySec}s`
+        : `$(warning) ${STATUS_TAG} Rate limited · retry shortly`;
     } else if (format === 'minimal') {
       text =
         activePct !== null
-          ? `${icon} AGY ${formatPctShort(activePct)}`
-          : `${icon} AGY $${activeSpendUsd.toFixed(2)}`;
+          ? `${icon} ${STATUS_TAG} ${formatPctShort(activePct)}`
+          : `${icon} ${STATUS_TAG} $${activeSpendUsd.toFixed(2)}`;
     } else if (format === 'compact') {
       text =
         activePct !== null
           ? activePct > 0
-            ? `${icon} AGY $${activeSpendUsd.toFixed(2)} (${formatPctShort(activePct)})${tokSuffix}`
+            ? `${icon} ${STATUS_TAG} $${activeSpendUsd.toFixed(2)} (${formatPctShort(activePct)})${tokSuffix}`
             : activeLimitUsd !== null
-              ? `${icon} AGY $${activeSpendUsd.toFixed(2)}/${formatCapShort(activeLimitUsd)}${tokSuffix}`
-              : `${icon} AGY $${activeSpendUsd.toFixed(2)}${tokSuffix}`
-          : `${icon} AGY $${activeSpendUsd.toFixed(2)}${tokSuffix}`;
+              ? `${icon} ${STATUS_TAG} $${activeSpendUsd.toFixed(2)}/${formatCapShort(activeLimitUsd)}${tokSuffix}`
+              : `${icon} ${STATUS_TAG} $${activeSpendUsd.toFixed(2)}${tokSuffix}`
+          : `${icon} ${STATUS_TAG} $${activeSpendUsd.toFixed(2)}${tokSuffix}`;
     } else if (activeLimitUsd !== null && activePct !== null) {
       const pctSuffix =
         activeSpendUsd === 0 && activePct === 0 && activeLimitUsd > 0
           ? ''
           : ` (${formatPctShort(activePct)})`;
-      text = `${icon} AGY $${activeSpendUsd.toFixed(2)}/${formatCapShort(activeLimitUsd)}${pctSuffix}${tokSuffix}`;
+      text = `${icon} ${STATUS_TAG} $${activeSpendUsd.toFixed(2)}/${formatCapShort(activeLimitUsd)}${pctSuffix}${tokSuffix}`;
     } else if (useDailyHeadline && dailySpendUsd !== null) {
-      text = `${icon} AGY $${dailySpendUsd.toFixed(2)} today${tokSuffix}`;
+      text = `${icon} ${STATUS_TAG} $${dailySpendUsd.toFixed(2)} today${tokSuffix}`;
     } else if (monthlySpendUsd > 0 || cloudMonthly) {
-      text = `${icon} AGY $${monthlySpendUsd.toFixed(2)} MTD${tokSuffix}`;
+      text = `${icon} ${STATUS_TAG} $${monthlySpendUsd.toFixed(2)} MTD${tokSuffix}`;
     } else {
-      text = `${icon} AGY ${formatTokensCompact((local && local.totalTokens) || 0)} tok${tokSuffix}`;
+      text = `${icon} ${STATUS_TAG} ${formatTokensCompact((local && local.totalTokens) || 0)} tok${tokSuffix}`;
     }
 
     // Build rich Markdown tooltip: Today's daily allowance + reset countdown, informational MTD,
@@ -3517,7 +3523,7 @@ function formatStatusBarPresentation({
     const profileSuffix =
       profileName && profileName !== DEFAULT_PROFILE_NAME ? ` · profile: \`${profileName}\`` : '';
     const mdLines = [
-      `**Antigravity Usage Monitor**`,
+      `**${PANEL_TITLE}**`,
       `${creds.userEmail || 'Developer'}${creds.teamName ? ` · ${creds.teamName}` : ''}${profileSuffix}`,
       '',
     ];
@@ -3571,7 +3577,7 @@ function formatStatusBarPresentation({
     mdLines.push('');
     mdLines.push(`Proxy: \`${proxyDesc}\``);
     mdLines.push('');
-    mdLines.push('_Click to open Antigravity Usage Monitor_');
+    mdLines.push(`_Click to open ${PANEL_TITLE}_`);
 
     const mdJoined = mdLines.join('\n');
     return {
@@ -3584,8 +3590,8 @@ function formatStatusBarPresentation({
   }
 
   return {
-    text: '$(shield) Antigravity: Not Connected',
-    tooltipText: 'Antigravity Connect — click to sign in and connect',
+    text: `$(shield) ${BRAND_SHORT}: Not Connected`,
+    tooltipText: `${BRAND_NAME} — click to sign in and connect`,
     tooltipMarkdown: null,
     backgroundColorId: null,
     command: 'agyConnect.connect',
@@ -4470,7 +4476,7 @@ async function ensureLoopbackProxyRunning(
       },
       onUpgradeRequired: (info) => {
         if (!info) return;
-        logMessage('WARN', info.upgradeHint || 'Antigravity Connect upgrade required');
+        logMessage('WARN', info.upgradeHint || `${BRAND_NAME} upgrade required`);
         if (info.hardBlock) {
           lastAuthError = {
             code: 'CLIENT_VERSION_UNSUPPORTED',
@@ -4493,7 +4499,7 @@ async function ensureLoopbackProxyRunning(
         }
         vscode.window.showWarningMessage(
           info.upgradeHint ||
-            `Antigravity Connect v${info.currentVersion} is below minimum supported version v${info.minClientVersion}. Please update.`,
+            `${BRAND_NAME} v${info.currentVersion} is below minimum supported version v${info.minClientVersion}. Please update.`,
         );
       },
       onUpstreamAlert: (alert) => {
@@ -4811,10 +4817,10 @@ async function saveLastPortalUrl(context, rawUrl) {
 }
 
 /**
- * Opens the Antigravity Portal in the user's browser:
+ * Opens the AI Enterprise Gateway portal in the user's browser:
  * - Disconnected (or `options.mode === 'connect'`): `/connect?connect=ide&from=extension&editor=<uriScheme>`
  * - Connected (or `options.mode === 'usage'` / `'me'`): `/me`
- * Prompts ONCE for the Antigravity Portal URL only when not pre-configured or remembered.
+ * Prompts ONCE for the AI Enterprise Gateway portal URL only when not pre-configured or remembered.
  */
 async function openPortalInBrowser(context, options = {}) {
   const cfg = getExtensionConfig({ context, defaultsPath: options.defaultsPath });
@@ -4843,8 +4849,8 @@ async function openPortalInBrowser(context, options = {}) {
   if (!candidateUrl) {
     prompted = true;
     const entered = await vscode.window.showInputBox({
-      title: 'Open Antigravity Portal',
-      prompt: 'Enter your Antigravity Portal URL (https://...)',
+      title: `Open ${BRAND_NAME} Portal`,
+      prompt: `Enter your ${BRAND_NAME} portal URL (https://...)`,
       placeHolder: 'https://ai-portal.example.com',
       ignoreFocusOut: true,
       validateInput: (val) => {
@@ -4917,10 +4923,10 @@ function describeSignIn(creds) {
   const teamSuffix = creds.teamName ? ` (${creds.teamName})` : '';
   const who = `${creds.userEmail || creds.deviceId}${teamSuffix}`;
   if (routingState.modelCount === 0) {
-    return `Antigravity Connect: Signed in as ${who}. No models are enabled for your team yet.`;
+    return `${BRAND_NAME}: Signed in as ${who}. No models are enabled for your team yet.`;
   }
   const state = routingState.reloadRecommended ? 'Signed in' : 'Connected';
-  return `Antigravity Connect: ${state} as ${who}. Your previous config was backed up automatically.`;
+  return `${BRAND_NAME}: ${state} as ${who}. Your previous config was backed up automatically.`;
 }
 
 async function finalizeEnrolledCredentialsNow(
@@ -5204,8 +5210,8 @@ async function handleSignInFromExtension(context, options = {}) {
 
   if (!rawBrokerCandidate) {
     const rawPortalInput = await vscode.window.showInputBox({
-      title: 'Antigravity Connect: Sign In',
-      prompt: 'Enter your Antigravity Portal URL (https://...)',
+      title: `${BRAND_NAME}: Sign In`,
+      prompt: `Enter your ${BRAND_NAME} portal URL (https://...)`,
       placeHolder: 'https://ai-portal.example.com',
       ignoreFocusOut: true,
       validateInput: (val) => {
@@ -5229,7 +5235,7 @@ async function handleSignInFromExtension(context, options = {}) {
       validatedPortal = validateEndpointUrl(rawPortalInput, 'portal', { allowInsecureLocalhost });
     } catch (err) {
       vscode.window.showErrorMessage(
-        `Invalid Antigravity Portal URL: ${err instanceof Error ? err.message : String(err)}`,
+        `Invalid ${BRAND_NAME} portal URL: ${err instanceof Error ? err.message : String(err)}`,
       );
       return false;
     }
@@ -5542,7 +5548,7 @@ async function handleSignInFromExtension(context, options = {}) {
     if (!cancelled) {
       refreshUsageUi();
       vscode.window.showErrorMessage(
-        `Antigravity Connect sign-in failed: ${err instanceof Error ? err.message : String(err)}`,
+        `${BRAND_NAME} sign-in failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
     return false;
@@ -5634,7 +5640,7 @@ async function performEnrollment(
   } catch (err) {
     const errCode = err && typeof err.code === 'string' ? ` [${err.code}]` : '';
     vscode.window.showErrorMessage(
-      `Antigravity Connect rejected enrollment endpoints${errCode}: ${err instanceof Error ? err.message : String(err)}`,
+      `${BRAND_NAME} rejected enrollment endpoints${errCode}: ${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
   }
@@ -5686,7 +5692,7 @@ async function performEnrollment(
       activePort || cfg.localPort,
     );
     vscode.window.showErrorMessage(
-      `Antigravity Connect enrollment failed: ${err instanceof Error ? err.message : String(err)}`,
+      `${BRAND_NAME} enrollment failed: ${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
   }
@@ -5703,7 +5709,7 @@ async function handleConnectWithCode(context, options = {}) {
   }
 
   const rawInput = await vscode.window.showInputBox({
-    title: 'Antigravity Connect: Connect with Link or Code',
+    title: `${BRAND_NAME}: Connect with Link or Code`,
     prompt:
       'Paste a full antigravity:// or vscode:// link from your portal, or a 5-minute code (boot_...)',
     placeHolder:
@@ -5748,7 +5754,7 @@ async function handleConnectWithCode(context, options = {}) {
     } catch (err) {
       const errCode = err && typeof err.code === 'string' ? ` [${err.code}]` : '';
       vscode.window.showErrorMessage(
-        `Antigravity Connect rejected enrollment link${errCode}: ${err instanceof Error ? err.message : String(err)}`,
+        `${BRAND_NAME} rejected enrollment link${errCode}: ${err instanceof Error ? err.message : String(err)}`,
       );
       return false;
     }
@@ -5795,7 +5801,7 @@ async function handleConnectWithCode(context, options = {}) {
 
   if (!validatedBroker) {
     const rawBroker = await vscode.window.showInputBox({
-      title: 'Antigravity Connect: Broker URL',
+      title: `${BRAND_NAME}: Broker URL`,
       prompt: 'Enter your organization or government program Token Broker URL (https://...)',
       value: cfg.defaultBrokerUrl,
       placeHolder: 'https://ai-portal.example.com/api/v1/broker',
@@ -5885,7 +5891,7 @@ async function handleSwitchProfile(context, options = {}) {
   }
 
   const picked = await vscode.window.showQuickPick(items, {
-    title: 'Antigravity Connect: Switch Gateway Profile',
+    title: `${BRAND_NAME}: Switch Gateway Profile`,
     placeHolder: `Active profile: ${activeProfile} — choose a profile or create a new one`,
   });
   if (!picked) return null;
@@ -5894,11 +5900,11 @@ async function handleSwitchProfile(context, options = {}) {
     const res = await switchProfile(context, picked.profileName, options);
     if (res.creds) {
       vscode.window.showInformationMessage(
-        `Antigravity Connect: Switched to profile "${res.activeProfile}" (${res.creds.gatewayUrl}).`,
+        `${BRAND_NAME}: Switched to profile "${res.activeProfile}" (${res.creds.gatewayUrl}).`,
       );
     } else {
       vscode.window.showInformationMessage(
-        `Antigravity Connect: Active profile set to "${res.activeProfile}". Sign in to enroll this profile.`,
+        `${BRAND_NAME}: Active profile set to "${res.activeProfile}". Sign in to enroll this profile.`,
       );
     }
     return res;
@@ -5906,7 +5912,7 @@ async function handleSwitchProfile(context, options = {}) {
 
   if (picked.action === 'add') {
     const newName = await vscode.window.showInputBox({
-      title: 'Antigravity Connect: New Profile Name',
+      title: `${BRAND_NAME}: New Profile Name`,
       prompt: 'Enter a profile name (1-32 lowercase letters, digits, underscores, or hyphens)',
       placeHolder: 'staging',
       ignoreFocusOut: true,
@@ -5932,14 +5938,14 @@ async function handleSwitchProfile(context, options = {}) {
         profileName: p.name,
       })),
       {
-        title: 'Antigravity Connect: Delete Profile',
+        title: `${BRAND_NAME}: Delete Profile`,
         placeHolder: 'Select the profile credentials to remove',
       },
     );
     if (!target) return null;
     const delRes = await deleteProfile(context, target.profileName, options);
     vscode.window.showInformationMessage(
-      `Antigravity Connect: Removed profile "${target.profileName}" (active: "${delRes.activeProfile}").`,
+      `${BRAND_NAME}: Removed profile "${target.profileName}" (active: "${delRes.activeProfile}").`,
     );
     return delRes;
   }
@@ -5964,12 +5970,12 @@ async function handleConnectMenu(context) {
     },
     {
       label: `$(layers) Switch gateway profile (active: ${activeProfileName})`,
-      description: 'Switch between saved Antigravity gateway profiles',
+      description: 'Switch between saved gateway profiles',
       action: 'profile',
     },
     {
       label: '$(globe) Open web portal',
-      description: cfg.defaultPortalUrl || cfg.defaultBrokerUrl || 'Open your Antigravity portal in browser',
+      description: cfg.defaultPortalUrl || cfg.defaultBrokerUrl || `Open your ${BRAND_NAME} portal in browser`,
       action: 'portal',
     },
     {
@@ -5980,8 +5986,8 @@ async function handleConnectMenu(context) {
   ];
 
   const picked = await vscode.window.showQuickPick(items, {
-    title: 'Antigravity Connect',
-    placeHolder: 'Choose how to connect Antigravity',
+    title: BRAND_NAME,
+    placeHolder: 'Choose how to connect to the gateway',
   });
   if (!picked) return;
 
@@ -6538,7 +6544,7 @@ async function handleRequestTopUp(context, options = {}) {
 
     if (!targetUrl) {
       vscode.window.showInformationMessage(
-        'Antigravity Connect: Sign in first to open your Developer Portal top-up page.',
+        `${BRAND_NAME}: Sign in first to open your Developer Portal top-up page.`,
       );
       return false;
     }
@@ -6579,7 +6585,7 @@ async function handleRequestTopUp(context, options = {}) {
       },
     ],
     {
-      title: 'Antigravity Connect: Request Budget Top-Up',
+      title: `${BRAND_NAME}: Request Budget Top-Up`,
       placeHolder: 'Choose how to submit your temporary budget top-up request',
     },
   );
@@ -6746,12 +6752,12 @@ async function handleRequestTopUp(context, options = {}) {
       ? `+$${requestedUsd.toFixed(2)}/day (${durationDays}d daily allowance boost)`
       : `+$${requestedUsd.toFixed(2)} (${scopeType}, ${durationDays}d)`;
     vscode.window.showInformationMessage(
-      `Antigravity Connect: Top-up request submitted for ${amountDesc} — Request ID: ${reqId}${statusLabel}.`,
+      `${BRAND_NAME}: Top-up request submitted for ${amountDesc} — Request ID: ${reqId}${statusLabel}.`,
     );
     return { ok: true, mode: 'in_ide', topup: created };
   } catch (err) {
     vscode.window.showErrorMessage(
-      `Antigravity Connect: Top-up request failed: ${err instanceof Error ? err.message : String(err)}`,
+      `${BRAND_NAME}: Top-up request failed: ${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
   }
@@ -6853,7 +6859,7 @@ async function handleStatus(context) {
     }
     items.push({
       label: '$(circle-slash) Not Connected',
-      description: 'No connected Antigravity Connect device found',
+      description: `No connected ${BRAND_NAME} device found`,
       action: 'noop',
     });
     items.push({
@@ -6881,7 +6887,7 @@ async function handleStatus(context) {
   }
 
   const picked = await vscode.window.showQuickPick(items, {
-    title: 'Antigravity Connect: Connection & Usage Status',
+    title: `${BRAND_NAME}: Connection & Usage Status`,
     placeHolder: creds
       ? `Connected to ${creds.gatewayUrl}`
       : 'Not connected — choose an action',
@@ -6906,7 +6912,7 @@ async function handleStatus(context) {
     try {
       const restarted = await ensureLoopbackProxyRunning(context, creds);
       vscode.window.showInformationMessage(
-        `Antigravity Connect: Local DPoP proxy running on 127.0.0.1:${restarted.port}.`,
+        `${BRAND_NAME}: Local DPoP proxy running on 127.0.0.1:${restarted.port}.`,
       );
     } catch (err) {
       vscode.window.showErrorMessage(
@@ -6921,7 +6927,7 @@ async function handleRevert(context, options = {}) {
   const homeDir = options.homeDir || activeLeaseHomeDir || activeHomeDir || os.homedir();
   if (!options.skipConfirm) {
     const confirm = await vscode.window.showWarningMessage(
-      'Disconnect Antigravity Connect, revoke this device, clear saved credentials, and restore your original ~/.gemini/config/config.json?',
+      `Disconnect ${BRAND_NAME}, revoke this device, clear saved credentials, and restore your original ~/.gemini/config/config.json?`,
       { modal: true },
       'Disconnect & Restore',
     );
@@ -7032,7 +7038,7 @@ async function disconnectAndRestore(context, cfg, homeDir) {
     usageViewProvider.refresh();
   }
   vscode.window.showInformationMessage(
-    `Antigravity Connect: Disconnected. ${revertSummary}`,
+    `${BRAND_NAME}: Disconnected. ${revertSummary}`,
   );
 
   // 6. Switch Google Antigravity back to native default models
@@ -7078,7 +7084,7 @@ async function activate(context, options = {}) {
       : DEFAULT_BUNDLED_DEFAULTS_PATH;
   activePendingSignIn = null;
   if (typeof vscode.window.createOutputChannel === 'function') {
-    outputChannel = vscode.window.createOutputChannel('Antigravity Connect');
+    outputChannel = vscode.window.createOutputChannel(BRAND_NAME);
     context.subscriptions.push(outputChannel);
   }
 
@@ -7132,7 +7138,7 @@ async function activate(context, options = {}) {
         if (vscode.window && typeof vscode.window.showWarningMessage === 'function') {
           Promise.resolve(
             vscode.window.showWarningMessage(
-              'Legacy extension gov-agy.agy-connect is still installed alongside Antigravity Connect. Uninstall the legacy version to avoid duplicate sidebars.',
+              `Legacy extension gov-agy.agy-connect is still installed alongside ${BRAND_NAME}. Uninstall the legacy version to avoid duplicate sidebars.`,
               'Uninstall Legacy Extension',
             ),
           )
@@ -7441,7 +7447,7 @@ async function activate(context, options = {}) {
       } catch (err) {
         const errCode = err && typeof err.code === 'string' ? ` [${err.code}]` : '';
         vscode.window.showErrorMessage(
-          `Antigravity Connect rejected enrollment link${errCode}: ${err instanceof Error ? err.message : String(err)}`,
+          `${BRAND_NAME} rejected enrollment link${errCode}: ${err instanceof Error ? err.message : String(err)}`,
         );
         return;
       }
@@ -7587,7 +7593,7 @@ async function activate(context, options = {}) {
     const cfg = getExtensionConfig();
     updateStatusBar('disconnected', null, cfg.localPort);
     vscode.window.showWarningMessage(
-      `Antigravity Connect could not auto-start local DPoP proxy: ${err instanceof Error ? err.message : String(err)}`,
+      `${BRAND_NAME} could not auto-start local DPoP proxy: ${err instanceof Error ? err.message : String(err)}`,
     );
     if (prepared && !isExtensionConnected()) {
       restoreConfigIfLastWindow(startupHomeDir);

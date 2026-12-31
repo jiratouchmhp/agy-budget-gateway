@@ -530,7 +530,7 @@ describe('Copilot model provider', () => {
     assert.equal(parts.length, 1);
     assert.equal(
       parts[0].value,
-      'You have used your $25.00 budget for today. It resets on January 1 at 00:00 (UTC). You can ask for more in the Antigravity panel.',
+      'You have used your $25.00 budget for today. It resets on January 1 at 00:00 (UTC). You can ask for more in the AI Enterprise Gateway panel.',
     );
     assert.equal(requests.filter((request) => request.url !== '/v1/models').length, 1);
     await assert.rejects(ask(provider, { tools: [] }), /budget for today/, 'must not become a chat title');

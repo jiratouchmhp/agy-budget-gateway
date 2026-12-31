@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  EXTENSION_DISPLAY_NAME,
   EXTENSION_PUBLISHER_ID_REGEX,
   describeConnections,
   describeDuration,
@@ -15,7 +16,6 @@ import {
   Download,
   KeyRound,
   Laptop,
-  MessagesSquare,
   Minus,
   Network,
   PlugZap,
@@ -32,10 +32,10 @@ import { type RouteInput } from '../../routes';
 import { useSession } from '../../session';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
-import { AntigravityLogo } from '../icons/BrandIcons';
+import { AntigravityLogo, GitHubCopilotLogo } from '../icons/BrandIcons';
 import { useToast } from '../ToastProvider';
 import { Card, Grid } from '../ui/Card';
-import { Chip, IconTile } from '../ui/Chip';
+import { Chip } from '../ui/Chip';
 import { ConnectionPicture } from './ConnectionPicture';
 import { ManagedKitsCard } from './ManagedKitsCard';
 import { Code, ConfirmDialog, CopyButton, Field, SettingsCard, SwitchRow } from './SettingsCard';
@@ -410,7 +410,7 @@ function SecurityPostureCard({ manifest }: { manifest: SetupManifestResponse | n
   );
 }
 
-/** Card 2 (`span=7`): Antigravity Connect Extension (.vsix) distribution, stamping, and single minimum version policy. */
+/** Card 2 (`span=7`): AI Enterprise Gateway Extension (.vsix) distribution, stamping, and single minimum version policy. */
 function ExtensionPackageCard({
   manifest,
   extension,
@@ -447,7 +447,7 @@ function ExtensionPackageCard({
       icon={Puzzle}
       tone="blue"
       testId="dist-card-ide-extension"
-      title="Antigravity Connect Extension (.vsix)"
+      title={`${EXTENSION_DISPLAY_NAME} Extension (.vsix)`}
       finding={
         preconfiguredHost
           ? `Pre-configured for **${preconfiguredHost}** with automatic in-IDE updates.`
@@ -972,7 +972,11 @@ function TokenBrokerPolicyCard() {
                 id="toggle-copilot-enabled"
                 label="GitHub Copilot"
                 hint="Developers can pick your models in Copilot Chat and the Copilot CLI."
-                mark={<IconTile icon={MessagesSquare} tone="plain" size="sm" />}
+                mark={
+                  <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-lg bg-well text-ink">
+                    <GitHubCopilotLogo size={16} />
+                  </span>
+                }
                 canEdit={canEdit}
                 checked={card.value.copilot}
                 onChange={(copilot) => card.set({ copilot })}

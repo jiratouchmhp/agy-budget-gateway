@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { BRAND_NAME } from '@agy/shared';
 import { sanitizeSecretValue, type AppConfig } from '../config.js';
 
 export const TOTP_DEFAULT_PERIOD = 30;
@@ -107,7 +108,7 @@ export function buildOtpauthUri(params: {
   period?: number;
   digits?: number;
 }): string {
-  const issuer = (params.issuer?.trim() || 'Antigravity AI Governance').slice(0, 80);
+  const issuer = (params.issuer?.trim() || BRAND_NAME).slice(0, 80);
   const account = params.accountName.trim();
   const period = params.period ?? TOTP_DEFAULT_PERIOD;
   const digits = params.digits ?? TOTP_DEFAULT_DIGITS;

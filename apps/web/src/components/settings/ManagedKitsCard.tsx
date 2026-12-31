@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { MdmBundleResponse, WorkstationOs } from '@agy/shared';
+import { EXTENSION_DISPLAY_NAME, type MdmBundleResponse, type WorkstationOs } from '@agy/shared';
 import {
   Download,
   Laptop,
@@ -113,7 +113,7 @@ export function ManagedKitsCard() {
         tone={on ? 'blue' : 'plain'}
         testId="turnkey-mdm-kits-card"
         title="IT Fleet Rollout (Extension-Only MDM)"
-        finding="Silently push the pre-configured Antigravity Connect extension and host-pinning policy across managed laptops — no extra background daemon required."
+        finding={`Silently push the pre-configured ${EXTENSION_DISPLAY_NAME} extension and host-pinning policy across managed laptops — no extra background daemon required.`}
         info="Each kit downloads the verified .vsix package, checks its SHA-256 digest, installs it into Antigravity IDE or VS Code, and writes the locked trusted-host JSON policy."
         action={
           <div className="flex flex-wrap items-center gap-2">

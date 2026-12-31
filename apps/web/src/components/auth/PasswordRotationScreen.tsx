@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { formatPageTitle } from '@agy/shared';
 import { Check, Circle, KeyRound, LogOut, ShieldCheck } from 'lucide-react';
 import { changeOwnPassword } from '../../api/client';
 import { usePortalLocale } from '../../i18n/portalCopy';
@@ -61,7 +62,7 @@ export function PasswordRotationScreen({
       : 'Set a new password';
 
   useEffect(() => {
-    document.title = `${title} · Antigravity FinOps`;
+    document.title = formatPageTitle(title);
   }, [title]);
 
   async function handleSubmit(e: FormEvent) {

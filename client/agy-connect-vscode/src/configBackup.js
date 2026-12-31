@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { BRAND_NAME } = require('./brand');
 const { removeFromCopilotCli } = require('./copilotCli');
 const {
   parseJsonObjectOrNull,
@@ -170,7 +171,7 @@ function renderGatewayEnv({
     resolvedModels || (omitDefaultModelsWhenEmpty ? null : defaultAntigravityModelsConfig());
 
   const lines = [
-    '# Antigravity Connect — Zero-Key-Exposure Local Loopback Configuration',
+    `# ${BRAND_NAME} — Zero-Key-Exposure Local Loopback Configuration`,
     '# Permissions: chmod 600 (contains ZERO upstream tokens or static API keys)',
     `export AGY_LLM_GATEWAY_URL=${posixShellQuote(localBaseUrl)}`,
     `export AGY_LLM_GATEWAY_API_KEY=${posixShellQuote(LOCAL_BROKER_MANAGED_API_KEY)}`,
@@ -1424,7 +1425,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     if (currExists) {
       fs.unlinkSync(paths.configPath);
       action = 'removed_created_config';
-      description = 'Removed config.json (did not exist before Antigravity Connect enrollment)';
+      description = `Removed config.json (did not exist before ${BRAND_NAME} enrollment)`;
     } else {
       action = 'already_absent';
       description = 'config.json already absent';

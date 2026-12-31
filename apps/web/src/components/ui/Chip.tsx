@@ -1,7 +1,9 @@
-import type { ReactNode } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { TONE_SOFT, type Tone } from './tones';
+
+export type IconGlyph = ComponentType<{ className?: string; strokeWidth?: number }>;
 
 /** A short label with a soft background, for a status or a comparison. */
 export function Chip({
@@ -45,7 +47,7 @@ export function IconTile({
   size = 'md',
   className,
 }: {
-  icon: LucideIcon;
+  icon: IconGlyph;
   tone?: Tone;
   size?: keyof typeof TILE_SIZE;
   className?: string;

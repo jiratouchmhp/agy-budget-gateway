@@ -538,7 +538,7 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/linux-signing-key.asc"
 
-      - name: Build and verify Antigravity IDE extension (.vsix)
+      - name: Build and verify IDE extension (.vsix)
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
@@ -706,11 +706,11 @@ jobs:
           DIST_DIR="${RUNNER_TEMP}/release-dist"
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           cat > "${NOTES_FILE}" <<EOF
-          ## Antigravity Connect ${RELEASE_TAG}
+          ## AI Enterprise Gateway ${RELEASE_TAG}
 
           Multi-OS zero-key-exposure client artifacts (ES256 + RFC 9449 DPoP):
 
-          - **Antigravity IDE Extension:** \`agy-connect.vsix\`
+          - **IDE Extension (AI Enterprise Gateway):** \`agy-connect.vsix\`
           - **macOS Universal Installer:** \`agy-connect-macos-universal.pkg\`
           - **Windows Per-User Installers:** \`agy-connect-windows-amd64.msi\`, \`agy-connect-windows-arm64.msi\`
           - **Linux Native Packages:** \`agy-connect-linux-amd64.{deb,rpm}\`, \`agy-connect-linux-arm64.{deb,rpm}\`
@@ -724,6 +724,6 @@ jobs:
             gh release upload "${RELEASE_TAG}" "${DIST_DIR}"/* --clobber
           else
             gh release create "${RELEASE_TAG}" "${DIST_DIR}"/* \
-              --title "Antigravity Connect ${RELEASE_TAG}" \
+              --title "AI Enterprise Gateway ${RELEASE_TAG}" \
               --notes-file "${NOTES_FILE}"
           fi

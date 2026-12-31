@@ -2,6 +2,14 @@
 
 const crypto = require('node:crypto');
 const {
+  BRAND_NAME,
+  BRAND_PRIMARY,
+  BRAND_SECONDARY,
+  PANEL_TITLE,
+  renderGitHubCopilotLogoSvg,
+  renderPlatformLogoSvg,
+} = require('./brand');
+const {
   formatBlockReason,
 } = require('./usageTracker');
 const {
@@ -49,7 +57,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.5.0';
+let DEFAULT_EXTENSION_VERSION = '1.5.1';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -418,7 +426,7 @@ function renderUpdateBanner(updateState) {
       <div class="banner banner-ok anim-rise d-0" data-testid="vsix-update-banner" data-update-status="installed_reload_required" role="status">
         <div class="banner-head">
           <span class="dot dot-ok" aria-hidden="true"></span>
-          <span>Antigravity Connect ${escapeHtml(verTag)} ready</span>
+          <span>${escapeHtml(BRAND_NAME)} ${escapeHtml(verTag)} ready</span>
         </div>
         <div class="banner-actions">
           <button type="button" class="btn btn-primary" data-action="reloadWindow">Reload Window</button>
@@ -496,59 +504,6 @@ function renderExtensionUpdatesCard(updateState, { compact = false } = {}) {
       </div>
     </section>
   `;
-}
-
-/**
- * Renders the official multi-color Google Antigravity A-arch vector mark
- * aligned with the Antigravity FinOps web console (`BrandIcons.tsx`).
- * Uses a scoped ID prefix so multiple marks never collide in the DOM.
- * @param {number} size
- * @param {string} uidPrefix
- * @returns {string}
- */
-function renderAntigravityLogoSvg(size = 20, uidPrefix = 'agy') {
-  const safePrefix = String(uidPrefix || 'agy').replace(/[^A-Za-z0-9_-]/g, '');
-  const m0 = `${safePrefix}-m0`;
-  const f1 = `${safePrefix}-f1`;
-  const f2 = `${safePrefix}-f2`;
-  const f3 = `${safePrefix}-f3`;
-  const f5 = `${safePrefix}-f5`;
-  const f6 = `${safePrefix}-f6`;
-  const f7 = `${safePrefix}-f7`;
-  const f8 = `${safePrefix}-f8`;
-  const f9 = `${safePrefix}-f9`;
-  const f10 = `${safePrefix}-f10`;
-  const f11 = `${safePrefix}-f11`;
-
-  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="brand-svg">
-    <mask id="${m0}" height="23" maskUnits="userSpaceOnUse" width="24" x="0" y="1">
-      <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="#fff" />
-    </mask>
-    <g mask="url(#${m0})">
-      <g filter="url(#${f1})"><path d="M-1.018-3.992c-.408 3.591 2.686 6.89 6.91 7.37 4.225.48 7.98-2.043 8.387-5.633.408-3.59-2.686-6.89-6.91-7.37-4.225-.479-7.98 2.043-8.387 5.633z" fill="#FFE432" /></g>
-      <g filter="url(#${f2})"><path d="M15.269 7.747c1.058 4.557 5.691 7.374 10.348 6.293 4.657-1.082 7.575-5.653 6.516-10.21-1.058-4.556-5.691-7.374-10.348-6.292-4.657 1.082-7.575 5.653-6.516 10.21z" fill="#FC413D" /></g>
-      <g filter="url(#${f3})"><path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C" /></g>
-      <g filter="url(#${f5})"><path d="M-7.608 14.703c3.352 3.424 9.126 3.208 12.896-.483 3.77-3.69 4.108-9.459.756-12.883C2.69-2.087-3.083-1.871-6.853 1.82c-3.77 3.69-4.108 9.458-.755 12.883z" fill="#00B95C" /></g>
-      <g filter="url(#${f6})"><path d="M9.932 27.617c1.04 4.482 5.384 7.303 9.7 6.3 4.316-1.002 6.971-5.448 5.93-9.93-1.04-4.483-5.384-7.304-9.7-6.301-4.316 1.002-6.971 5.448-5.93 9.93z" fill="#3186FF" /></g>
-      <g filter="url(#${f7})"><path d="M2.572-8.185C.392-3.329 2.778 2.472 7.9 4.771c5.122 2.3 11.042.227 13.222-4.63 2.18-4.855-.205-10.656-5.327-12.955-5.122-2.3-11.042-.227-13.222 4.63z" fill="#FBBC04" /></g>
-      <g filter="url(#${f8})"><path d="M-3.267 38.686c-5.277-2.072 3.742-19.117 5.984-24.83 2.243-5.712 8.34-8.664 13.616-6.592 5.278 2.071 11.533 13.482 9.29 19.195-2.242 5.713-23.613 14.298-28.89 12.227z" fill="#3186FF" /></g>
-      <g filter="url(#${f9})"><path d="M28.71 17.471c-1.413 1.649-5.1.808-8.236-1.878-3.135-2.687-4.531-6.201-3.118-7.85 1.412-1.649 5.1-.808 8.235 1.878s4.532 6.2 3.119 7.85z" fill="#749BFF" /></g>
-      <g filter="url(#${f10})"><path d="M18.163 9.077c5.81 3.93 12.502 4.19 14.946.577 2.443-3.612-.287-9.727-6.098-13.658-5.81-3.931-12.502-4.19-14.946-.577-2.443 3.612.287 9.727 6.098 13.658z" fill="#FC413D" /></g>
-      <g filter="url(#${f11})"><path d="M-.915 2.684c-1.44 3.473-.97 6.967 1.05 7.804 2.02.837 4.824-1.3 6.264-4.772 1.44-3.473.97-6.967-1.05-7.804-2.02-.837-4.824 1.3-6.264 4.772z" fill="#FFEE48" /></g>
-    </g>
-    <defs>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="17.587" id="${f1}" width="19.838" x="-3.288" y="-11.917"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="1.117" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="38.565" id="${f2}" width="38.9" x="4.251" y="-13.493"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="5.4" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id="${f3}" width="40.955" x="-21.889" y="-10.592"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.591" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.595" id="${f5}" width="36.632" x="-19.099" y="-10.278"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.591" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="34.087" id="${f6}" width="33.533" x=".981" y="8.758"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.363" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="35.276" id="${f7}" width="35.978" x="-6.143" y="-21.659"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.954" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="46.523" id="${f8}" width="45.114" x="-11.96" y="-.46"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.531" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="24.054" id="${f9}" width="25.094" x="10.485" y=".58"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.159" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="30.007" id="${f10}" width="33.508" x="5.833" y="-12.467"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="2.669" /></filter>
-      <filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="26.151" id="${f11}" width="22.194" x="-8.355" y="-8.876"><feFlood flood-opacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.303" /></filter>
-    </defs>
-  </svg>`;
 }
 
 /**
@@ -649,7 +604,7 @@ function renderCopilotCard(copilot) {
   return `
           <section class="card" aria-label="GitHub Copilot">
             <div class="section-head">
-              <span>GitHub Copilot</span>
+              <span class="section-head-title">${renderGitHubCopilotLogoSvg(14)}<span>GitHub Copilot</span></span>
               ${showCount ? `<span class="pill mono">${escapeHtml(count)}</span>` : ''}
             </div>
             ${chatView ? row(chatView) : ''}
@@ -1187,7 +1142,7 @@ function renderDailyBurnChart(dailyBurn14d, currency, dailyLimitUsd = null, down
 }
 
 /**
- * Renders the complete self-contained HTML for the Antigravity Usage Monitor Webview
+ * Renders the complete self-contained HTML for the AI Enterprise Gateway Usage Monitor Webview
  * with strict nonce-based CSP, zero inline styles, official provider icons, animated
  * SVG visualizations, and instant 3-tab navigation.
  *
@@ -1682,6 +1637,16 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       font-size: 11px;
       font-weight: 600;
       color: var(--agy-fg);
+    }
+    .section-head-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .copilot-svg {
+      flex: none;
+      display: block;
     }
     .section-count {
       font-size: 10.5px;
@@ -2794,8 +2759,11 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       font-size: 12.5px;
       font-weight: 600;
       letter-spacing: -0.015em;
+      white-space: nowrap;
+      max-width: 100%;
       color: var(--agy-fg);
     }
+    .brand-lockup > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     .brand-lockup-sub { font-weight: 400; color: var(--agy-muted); }
     .brand-svg { display: block; flex-shrink: 0; }
     .empty-title { font-size: 15px; font-weight: 650; margin: 0; letter-spacing: -0.015em; }
@@ -3077,8 +3045,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         <div class="empty-state anim-rise d-0">
           ${renderSceneGraphic('pending', { uidPrefix: 'sc-pend' })}
           <div class="brand-lockup">
-            ${renderAntigravityLogoSvg(18, 'pending')}
-            <span>Antigravity <span class="brand-lockup-sub">Connect</span></span>
+            ${renderPlatformLogoSvg(18, 'pending')}
+            <span>${escapeHtml(BRAND_PRIMARY)} <span class="brand-lockup-sub">${escapeHtml(BRAND_SECONDARY)}</span></span>
           </div>
           <h2 class="empty-title">Approve this device</h2>
           <p class="empty-desc">Match this code in the browser tab we opened.</p>
@@ -3137,8 +3105,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         <div class="empty-state anim-rise d-0">
           ${renderSceneGraphic('disconnected', { uidPrefix: 'sc-disc' })}
           <div class="brand-lockup">
-            ${renderAntigravityLogoSvg(20, 'disc')}
-            <span>Antigravity <span class="brand-lockup-sub">Connect</span></span>
+            ${renderPlatformLogoSvg(20, 'disc')}
+            <span>${escapeHtml(BRAND_PRIMARY)} <span class="brand-lockup-sub">${escapeHtml(BRAND_SECONDARY)}</span></span>
           </div>
           <h2 class="empty-title">Connect to your team gateway</h2>
           <p class="empty-desc">Sign in once in your browser to use team models and track spend — no API keys needed.</p>
@@ -3980,7 +3948,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       <div class="${rootAnimCls}">
         <header class="compact-header">
           <div class="hdr-identity">
-            ${renderAntigravityLogoSvg(20, 'connected')}
+            ${renderPlatformLogoSvg(20, 'connected')}
             <div class="hdr-stack">
               <span class="hdr-primary" title="${escapeHtml(primaryIdentity)}">${escapeHtml(primaryIdentity)}</span>
               ${secondaryIdentity ? `<span class="hdr-secondary" title="${escapeHtml(secondaryIdentity)}">${escapeHtml(secondaryIdentity)}</span>` : ''}
@@ -4171,7 +4139,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
-  <title>Antigravity Usage</title>
+  <title>${escapeHtml(PANEL_TITLE)}</title>
   <style nonce="${nonce}">${finalStyles}</style>
 </head>
 <body>
@@ -4352,7 +4320,7 @@ function createUsageViewProvider({ getUsageSnapshot, getUiState, onAction } = {}
 }
 
 /**
- * Opens or reveals the standalone Antigravity Usage WebviewPanel editor tab.
+ * Opens or reveals the standalone AI Enterprise Gateway Usage WebviewPanel editor tab.
  * @param {{
  *   vscodeApi: any,
  *   provider: ReturnType<typeof createUsageViewProvider>
@@ -4376,7 +4344,7 @@ function openUsagePanel({ vscodeApi, provider }) {
       : 2;
   const panel = vscodeApi.window.createWebviewPanel(
     'agyConnect.usagePanel',
-    'Antigravity Usage',
+    PANEL_TITLE,
     viewCol,
     {
       enableScripts: true,

@@ -1940,7 +1940,7 @@ Zero-Key-Exposure Developer Onboarding (v1.1.0 — ES256 + RFC 9449 DPoP, Zero S
           - Install in Antigravity IDE / VS Code:
               Extensions -> "..." -> Install from VSIX... (or \`code --install-extension agy-connect.vsix\`)
           - In the Developer Portal, click "Connect Antigravity IDE" (or copy the \`antigravity://\`
-            enrollment link into "Antigravity Connect: Connect with Enrollment Code").
+            enrollment link into "AI Enterprise Gateway: Connect with Link or Code").
           - Monitor live spend & request budget top-ups directly from the Activity Bar Usage Monitor.
 
   Step 2) Option B — Standalone \`agy-connect\` CLI / Signed OS Installers (macOS / Linux / Windows):

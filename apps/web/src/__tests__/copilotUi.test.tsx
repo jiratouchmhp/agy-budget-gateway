@@ -16,6 +16,7 @@ import type { EntityDrawerState, EntityForm } from '../components/budgets/entity
 import { CommandSearchModal } from '../components/CommandSearchModal';
 import { AppsTable } from '../components/costs/BreakdownTables';
 import { AppsCard } from '../components/costs/OverviewCards';
+import { CopilotCard } from '../components/me/connect/CopilotCard';
 import { ModelDrawer } from '../components/models/catalog/ModelDrawer';
 import {
   findLimitProblems,
@@ -24,6 +25,8 @@ import {
   type ModelLimitsDraft,
 } from '../components/models/catalog/ModelLimitsSection';
 import type { ModelCatalogState } from '../components/models/catalog/useModelCatalog';
+import { SettingsProvider } from '../components/settings/settingsStore';
+import { SettingsWorkstationsView } from '../components/settings/SettingsWorkstationsView';
 import { EN_COPY } from '../i18n/copy.en';
 import { TH_COPY } from '../i18n/copy.th';
 import { ConnectToolsPage } from '../pages/ConnectToolsPage';
@@ -513,7 +516,7 @@ describe('GitHub Copilot on Connect tools', () => {
     expect(page.text('portal-copilot-card')).toBe(
       'GitHub Copilot The same sign-in covers Copilot Chat in VS Code and the Copilot CLI. ' +
         '1 Sign in with the extension 2 Open Copilot Chat 3 Pick a model under Acme ' +
-        'For the Copilot CLI, choose Start Copilot CLI in the Antigravity panel (version 1.5.0 or newer). ' +
+        'For the Copilot CLI, choose Start Copilot CLI in the AI Enterprise Gateway panel (version 1.5.0 or newer). ' +
         'Models missing?',
     );
     expect(page.find('portal-copilot-off')).toBeUndefined();
@@ -599,6 +602,68 @@ describe('GitHub Copilot on Connect tools', () => {
       if (key !== 'copilotTitle') expect(th, key).not.toBe(en);
       expect(th.match(/\{\w+\}/g), key).toEqual(en.match(/\{\w+\}/g));
       expect(`${en}${th}`, key).not.toMatch(/[!—]/);
+    }
+  });
+
+  it('renders AntigravityLogo and GitHubCopilotLogo in SettingsWorkstationsView and CopilotCard', () => {
+    const extractSvgs = (markup: string): string[] =>
+      markup
+        .split('</svg>')
+        .slice(0, -1)
+        .map((chunk) => {
+          const start = chunk.lastIndexOf('<svg');
+          return start === -1 ? '' : `${chunk.slice(start)}</svg>`;
+        })
+        .filter(Boolean);
+
+    const expectCopilotSvg = (markup: string) => {
+      const copilotSvg = extractSvgs(markup).find((svg) => svg.includes('M19.245 5.364'));
+      expect(copilotSvg).toBeDefined();
+      expect(copilotSvg).toContain('viewBox="0 0 24 24"');
+      expect(copilotSvg).toContain('fill-rule="evenodd"');
+      expect(copilotSvg).not.toContain('<title>');
+    };
+
+    openBrowser('/settings/workstations');
+    const settings: OpsSettings = { ...DEFAULT_OPS_SETTINGS, updatedAt: '2026-12-31T04:00:00.000Z' };
+    const store = {
+      owner: 'user-admin',
+      settings,
+      drafts: {},
+      open: [],
+      canEdit: true,
+      setDraft: noop,
+      setOpen: noop,
+      save: async () => settings,
+      reload: async () => {},
+    };
+    const wsHtml = renderToStaticMarkup(
+      inApp(
+        createElement(SettingsProvider, {
+          store,
+          children: createElement(SettingsWorkstationsView),
+        }),
+        makeSession(),
+      ),
+    );
+    const start = wsHtml.indexOf('data-testid="approved-tools"');
+    const end = wsHtml.indexOf('All broker, device and tool policies are saved.', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const approvedToolsHtml = wsHtml.slice(start, end);
+    expect(approvedToolsHtml).toContain('<title>Antigravity</title>');
+    expectCopilotSvg(approvedToolsHtml);
+
+    for (const enabled of [true, false]) {
+      const cardHtml = renderToStaticMarkup(
+        createElement(CopilotCard, {
+          enabled,
+          heading: 'Acme',
+          extensionVersions: ['1.5.0'],
+          copy: EN_COPY,
+        }),
+      );
+      expectCopilotSvg(cardHtml);
     }
   });
 });

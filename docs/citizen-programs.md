@@ -4,7 +4,7 @@ Public-sector AI grant programs run on unmanaged personal laptops with no MDM or
 
 This platform solves all three constraints:
 
-- **Zero-terminal onboarding:** Citizens install the Antigravity IDE extension (`antigravity-gateway.agy-connect`; legacy `gov-agy.agy-connect` installs auto-prompt for 1-click upgrade) or a signed OS package and enroll with one click via deep link.
+- **Zero-terminal onboarding:** Citizens install the AI Enterprise Gateway IDE extension (`antigravity-gateway.agy-connect`; legacy `gov-agy.agy-connect` installs auto-prompt for 1-click upgrade) or a signed OS package and enroll with one click via deep link.
 - **No static API keys on laptops:** Workstations mint 15-minute `agy_bt_<jwt>` tokens bound to a local P-256 device key in OS Keychain, Windows DPAPI, or VS Code `SecretStorage`.
 - **PDPA-safe deduplication:** National ID claims are hashed in memory with a keyed HMAC-SHA256 digest before storage, so raw 13-digit IDs never touch PostgreSQL, Redis, BigQuery, or logs.
 

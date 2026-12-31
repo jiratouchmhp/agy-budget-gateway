@@ -497,7 +497,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.5.0',
+            '1.5.1',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -847,7 +847,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.5.0');
+      assert.equal(result.version, '1.5.1');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -913,6 +913,7 @@ describe('build_vsix.mjs', () => {
         'extension/README.md',
         'extension/src/antigravityBridge.js',
         'extension/src/autoUpdater.js',
+        'extension/src/brand.js',
         'extension/src/configBackup.js',
         'extension/src/dpopCrypto.js',
         'extension/src/extension.js',
@@ -925,8 +926,8 @@ describe('build_vsix.mjs', () => {
         'extension/src/usageTracker.js',
         'extension/src/usageWebview.js',
         'extension/src/workspaceAttribution.js',
-        'extension/assets/antigravity-activitybar.svg',
-        'extension/assets/antigravity-icon.svg',
+        'extension/assets/gateway-activitybar.svg',
+        'extension/assets/gateway-icon.svg',
         'extension/assets/icon.png',
       ]) {
         assert.ok(
@@ -937,7 +938,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.5.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.5.1"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -946,7 +947,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.5.0');
+      assert.equal(inspected.pkg.version, '1.5.1');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -1066,7 +1067,7 @@ describe('extension.js lifecycle & secret hygiene', () => {
       ]) {
         assert.ok(registeredCommands.has(cmd), `Command ${cmd} must be registered`);
       }
-      assert.equal(statusBar.text, '$(shield) Antigravity: Not Connected');
+      assert.equal(statusBar.text, '$(shield) AI Gateway: Not Connected');
 
       // Exercise completeBootstrapEnrollment + revokeDeviceBestEffort + probeLocalHealth against local stub
       const kp = dpopCrypto.generateDeviceKeypair();
@@ -1357,7 +1358,7 @@ describe('EUX-02 & EUX-09: paste full deep-link fallback & unpinned host warning
       assert.ok(warn.msg.includes('Unverified Host'), 'Modal must clearly label Unverified Host');
       assert.ok(
         warn.msg.includes(
-          "Connect Antigravity to unverified host 'ai.dga.go.th'? Only continue if this is your organization's official domain.",
+          "Connect AI Enterprise Gateway to unverified host 'ai.dga.go.th'? Only continue if this is your organization's official domain.",
         ),
       );
       assert.equal(warn.items[0].title, 'Cancel');
@@ -1452,7 +1453,7 @@ describe('EUX-02 & EUX-09: paste full deep-link fallback & unpinned host warning
           'claude-sonnet-4-5-max',
         ],
       );
-      assert.equal(verifiedHarness.statusBar.text, '$(shield) Antigravity: Connected');
+      assert.equal(verifiedHarness.statusBar.text, '$(shield) AI Gateway: Connected');
     } finally {
       await verifiedHarness.cleanup();
       fs.rmSync(homeDir, { recursive: true, force: true });
@@ -1631,7 +1632,7 @@ describe('EUX-07: loopback proxy deviceId ownership check & ephemeral port fallb
         assert.equal(reused.externalDaemon, true);
         assert.equal(reused.portConflict, false);
         assert.equal(reused.port, occupiedPort);
-        assert.equal(hReuse.statusBar.text, '$(shield) Antigravity: Connected');
+        assert.equal(hReuse.statusBar.text, '$(shield) AI Gateway: Connected');
       } finally {
         await hReuse.cleanup();
       }
@@ -1786,7 +1787,7 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
     }
   });
 
-  it('immediately updates VS Code status bar to "$(warning) Antigravity: Reconnect Required" on onAuthFailure', async () => {
+  it('immediately updates VS Code status bar to "$(warning) AI Gateway: Reconnect Required" on onAuthFailure', async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-eux03-sb-'));
     const freePort = await allocateFreeLocalPort();
     const kp = dpopCrypto.generateDeviceKeypair();
@@ -1833,7 +1834,7 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
         0,
         { homeDir },
       );
-      assert.equal(harness.statusBar.text, '$(shield) Antigravity: Connected');
+      assert.equal(harness.statusBar.text, '$(shield) AI Gateway: Connected');
 
       assert.equal(await harness.mockContext.secrets.get(harness.ext.LOCAL_SECRET_KEY), undefined);
       const localSecret = harness.ext.getActiveLocalSecret();
@@ -1846,7 +1847,7 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
       });
       assert.equal(res.statusCode, 401);
       assert.equal(res.json.code, 'DEVICE_REVOKED');
-      assert.equal(harness.statusBar.text, '$(warning) Antigravity: Reconnect Required');
+      assert.equal(harness.statusBar.text, '$(warning) AI Gateway: Reconnect Required');
       assert.ok(harness.statusBar.tooltip.includes('DEVICE_REVOKED'));
       assert.ok(harness.statusBar.tooltip.includes('https://portal.example.go.th'));
     } finally {
@@ -2992,7 +2993,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'detailed',
         nowMs,
       });
-      assert.equal(detailed.text, '$(pulse) AGY $0.42/$25 (1.7%) · 72 tok/s');
+      assert.equal(detailed.text, '$(pulse) AI $0.42/$25 (1.7%) · 72 tok/s');
       assert.equal(detailed.backgroundColorId, null);
       assert.equal(detailed.command, 'agyConnect.openUsageMonitor');
       assert.ok(detailed.tooltipMarkdown.includes('**Daily:**'));
@@ -3041,7 +3042,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'detailed',
         nowMs,
       });
-      assert.equal(detailedQuiet.text, '$(pulse) AGY $0.42/$25 (1.7%)');
+      assert.equal(detailedQuiet.text, '$(pulse) AI $0.42/$25 (1.7%)');
 
       // Compact & Minimal formats
       const compact = ext.formatStatusBarPresentation({
@@ -3052,7 +3053,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'compact',
         nowMs,
       });
-      assert.equal(compact.text, '$(pulse) AGY $0.42 (1.7%)');
+      assert.equal(compact.text, '$(pulse) AI $0.42 (1.7%)');
 
       const minimal = ext.formatStatusBarPresentation({
         state: 'connected',
@@ -3062,7 +3063,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'minimal',
         nowMs,
       });
-      assert.equal(minimal.text, '$(pulse) AGY 1.7%');
+      assert.equal(minimal.text, '$(pulse) AI 1.7%');
 
       // >= 85% warning background (daily cap)
       const warnCloud = makeSampleCloudUsage();
@@ -3076,7 +3077,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'detailed',
         nowMs,
       });
-      assert.equal(warnPres.text, '$(warning) AGY $22.00/$25 (88%)');
+      assert.equal(warnPres.text, '$(warning) AI $22.00/$25 (88%)');
       assert.equal(warnPres.backgroundColorId, 'statusBarItem.warningBackground');
 
       // 100% blocked error background (daily cap reached)
@@ -3097,7 +3098,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
         format: 'detailed',
         nowMs,
       });
-      assert.equal(blockPres.text, '$(error) AGY $25.00/$25 (100%)');
+      assert.equal(blockPres.text, '$(error) AI $25.00/$25 (100%)');
       assert.equal(blockPres.backgroundColorId, 'statusBarItem.errorBackground');
 
       // Disconnected & Re-enroll click commands
@@ -3322,7 +3323,7 @@ describe('extension.js v1.1.0 live status bar, external daemon sync & commands',
       await registeredCommands.get('agyConnect.refreshUsage')();
       assert.equal(daemonUsageHits, 1);
       assert.ok(
-        statusBar.text.startsWith('$(warning) AGY $0.42/$25 (1.7%)'),
+        statusBar.text.startsWith('$(warning) AI $0.42/$25 (1.7%)'),
         `Expected daily-first warning status bar, got ${statusBar.text}`,
       );
       assert.equal(statusBar.backgroundColor.id, 'statusBarItem.warningBackground');
@@ -4432,7 +4433,7 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
 
       // Activate with EMPTY credentials in SecretStorage -> seamlessly adopts CLI Go daemon!
       await ext.activate(mockContext, { homeDir });
-      assert.equal(statusBar.text, '$(shield) Antigravity: Connected');
+      assert.equal(statusBar.text, '$(shield) AI Gateway: Connected');
 
       // Refresh usage uses config.json secret (NOT stale SecretStorage secret)
       const usageSnap = await ext.handleRefreshUsage(mockContext, { force: true });
@@ -4500,7 +4501,7 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
           fix: 'Please update to v2.0.0',
         },
       });
-      assert.equal(upgradePres.text, '$(arrow-circle-up) Antigravity: Upgrade Required');
+      assert.equal(upgradePres.text, '$(arrow-circle-up) AI Gateway: Upgrade Required');
       assert.equal(upgradePres.backgroundColorId, 'statusBarItem.errorBackground');
 
       await ext.deactivate();
@@ -5200,8 +5201,38 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
     );
-    assert.equal(pkg.displayName, 'Antigravity Connect');
+    assert.equal(pkg.version, '1.5.1');
+    assert.equal(pkg.displayName, 'AI Enterprise Gateway');
+    assert.equal(pkg.contributes.viewsContainers.activitybar[0].title, 'AI Enterprise Gateway');
+    assert.equal(
+      pkg.contributes.viewsContainers.activitybar[0].icon,
+      'assets/gateway-activitybar.svg',
+    );
+    assert.equal(pkg.contributes.configuration.title, 'AI Enterprise Gateway');
     assert.equal(JSON.stringify(pkg).includes('AI Grant'), false);
+    assert.ok(
+      pkg.contributes.commands.every((c) => c.title.startsWith('AI Enterprise Gateway: ')),
+      'All contributed command titles must use the AI Enterprise Gateway prefix',
+    );
+    assert.ok(
+      pkg.contributes.commands.some(
+        (c) =>
+          c.command === 'agyConnect.connectWithCode' &&
+          c.title === 'AI Enterprise Gateway: Connect with Link or Code',
+      ),
+    );
+    const copilotHtml = usageWebview.renderUsageWebviewHtml(null, {
+      nonce: 'BrandCopilotNonce1',
+      state: {
+        connected: true,
+        port: 8787,
+        copilot: { hasChat: true, state: 'ready', modelCount: 2, cli: 'none' },
+      },
+    });
+    assert.ok(copilotHtml.includes('<title>AI Enterprise Gateway Usage</title>'));
+    assert.ok(copilotHtml.includes('M19.245 5.364'));
+    assert.ok(copilotHtml.includes('viewBox="0 0 24 24"'));
+    assert.match(copilotHtml, /class="copilot-svg"[^>]*><path d="M19\.245 5\.364/);
     assert.equal(
       pkg.contributes.configuration.properties['agyConnect.defaultPortalUrl'].type,
       'string',
@@ -5605,7 +5636,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
       assert.equal(storedCreds.refreshToken, 'rt_native_flow_secret_1');
       assert.equal('accessToken' in storedCreds, false);
       // The standalone IDE read its settings before this sign-in, so it still has to reload
-      assert.equal(statusBar.text, '$(sync) Antigravity: Restart to load gateway models');
+      assert.equal(statusBar.text, '$(sync) AI Gateway: Restart Antigravity to load models');
       assert.ok(executedCommands.includes('workbench.view.extension.agyConnect'));
       assert.ok(envCollectionMap.has('ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT'));
       assert.equal(fs.existsSync(configBackup.getBackupPaths(homeDir).configPath), true);
@@ -6898,7 +6929,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
           windowId: 'go-win-1',
           backgroundVerifyDelayMs: 60_000,
         });
-        assert.equal(hGo.statusBar.text, '$(shield) Antigravity: Connected');
+        assert.equal(hGo.statusBar.text, '$(shield) AI Gateway: Connected');
 
         await hGo.dispose();
         assert.equal(
@@ -7738,7 +7769,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
   };
   const assertLive = (win) => {
     assert.equal(win.ext.getRoutingState().status, 'active');
-    assert.equal(win.statusBar.text, '$(shield) Antigravity: Connected');
+    assert.equal(win.statusBar.text, '$(shield) AI Gateway: Connected');
     assert.ok(win.renderView().includes('Live'));
   };
 
@@ -7885,7 +7916,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         await win.open();
         await win.signIn();
         assertNotLive(win);
-        assert.equal(win.statusBar.text, '$(sync) Antigravity: Restart to load gateway models');
+        assert.equal(win.statusBar.text, '$(sync) AI Gateway: Restart Antigravity to load models');
         await win.dispose();
         assert.ok(pc.userConfigIsBack(), outcome);
       });
@@ -7956,7 +7987,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       assert.equal(win.count(HOST_RESTART), 0);
       assert.equal(win.prompts().length, 1);
       assertNotLive(win);
-      assert.equal(win.statusBar.text, '$(sync) Antigravity: Restart to load gateway models');
+      assert.equal(win.statusBar.text, '$(sync) AI Gateway: Restart Antigravity to load models');
       assert.equal(win.statusBar.command, 'agyConnect.restartAntigravity');
       const html = win.renderView();
       assert.ok(html.includes('Restart to load gateway models'));
@@ -8048,7 +8079,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       await pause(100);
       assert.equal(b.prompts().length, 1);
       assert.match(b.prompts()[0].msg, /go back to your own Antigravity models/);
-      assert.equal(b.statusBar.text, '$(sync) Antigravity: Restart to load your own models');
+      assert.equal(b.statusBar.text, '$(sync) AI Gateway: Restart Antigravity to load your own models');
       assert.equal(b.count(HOST_RESTART), 0);
       assert.ok(pc.userConfigIsBack());
     });
@@ -8106,7 +8137,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       await win.ext.switchProfile(win.mockContext, 'empty');
       assert.ok(pc.userConfigIsBack());
       assert.equal(win.count(SERVER_RESTART), 3);
-      assert.equal(win.statusBar.text, '$(shield) Antigravity: Not Connected');
+      assert.equal(win.statusBar.text, '$(shield) AI Gateway: Not Connected');
     });
   });
 
@@ -8248,7 +8279,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       const html = win.renderView();
       assert.ok(html.includes('No models are enabled for your team yet'));
       assert.equal(/Live|native|You're connected|Gateway routing active/.test(html), false);
-      assert.equal(win.statusBar.text, '$(info) Antigravity: No models enabled yet');
+      assert.equal(win.statusBar.text, '$(info) AI Gateway: No models enabled yet');
       assert.ok(win.infoMessages.some((m) => /No models are enabled for your team yet/.test(m.msg)));
       await win.ext.handleVerifyRoute(win.mockContext);
       assert.equal(win.infoMessages.at(-1).msg, 'No models are enabled for your team yet.');
@@ -8381,7 +8412,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       assert.ok(pc.userConfigIsBack());
       assert.equal(after.ext.isExtensionConnected(), false);
       assert.equal(after.prompts().length, 0);
-      assert.equal(after.statusBar.text, '$(shield) Antigravity: Not Connected');
+      assert.equal(after.statusBar.text, '$(shield) AI Gateway: Not Connected');
     });
   });
 
@@ -8543,7 +8574,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       };
       await broken.open();
       assert.ok(pc.userConfigIsBack());
-      assert.equal(broken.statusBar.text, '$(sync) Antigravity: Restart to load your own models');
+      assert.equal(broken.statusBar.text, '$(sync) AI Gateway: Restart Antigravity to load your own models');
       void broken.registeredCommands.get(broken.statusBar.command)();
       await broken.shutDown();
 
@@ -8560,7 +8591,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       await signedInBefore(pc);
       await win.open();
       await win.ext.switchProfile(win.mockContext, 'empty');
-      assert.equal(win.statusBar.text, '$(sync) Antigravity: Restart to load your own models');
+      assert.equal(win.statusBar.text, '$(sync) AI Gateway: Restart Antigravity to load your own models');
     });
   });
 
@@ -8737,7 +8768,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       await before.shutDown();
       const after = pc.window('w', { antigravityStarted: 'starting' });
       await after.open();
-      assert.equal(after.statusBar.text, '$(info) Antigravity: No models enabled yet');
+      assert.equal(after.statusBar.text, '$(info) AI Gateway: No models enabled yet');
       const messages = after.infoMessages.map((m) => m.msg).join('\n');
       assert.match(messages, /No models are enabled for your team yet/);
       assert.equal(/Connected as/.test(messages), false);
@@ -8765,7 +8796,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
       assert.ok(pc.userConfigIsBack());
       assert.equal(pc.leases().length, 0);
       assert.equal(win.count(SERVER_RESTART), 2);
-      assert.equal(win.statusBar.text, '$(shield) Antigravity: Not Connected');
+      assert.equal(win.statusBar.text, '$(shield) AI Gateway: Not Connected');
     });
   });
 
@@ -10544,16 +10575,16 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.5.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.5.1, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.5.0');
+    assert.equal(pkg.version, '1.5.1');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
       commands.some(
         (c) =>
           c.command === 'agyConnect.checkForUpdates' &&
-          c.title === 'Antigravity Connect: Check for Extension Updates',
+          c.title === 'AI Enterprise Gateway: Check for Extension Updates',
       ),
       'package.json must register agyConnect.checkForUpdates command',
     );
@@ -11425,7 +11456,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('Antigravity Connect v1.9.0 installed. Reload window to activate.') &&
+              t.msg.includes('AI Enterprise Gateway v1.9.0 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -11602,7 +11633,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       },
     );
     assertStrictCsp(readyHtml, n4);
-    assert.ok(readyHtml.includes('Antigravity Connect v1.2.1 ready'));
+    assert.ok(readyHtml.includes('AI Enterprise Gateway v1.2.1 ready'));
     assert.ok(readyHtml.includes('data-action="reloadWindow"'));
     assert.ok(readyHtml.includes('Reload Window'));
 
@@ -12474,7 +12505,7 @@ describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & h
       const nowMs = Date.parse('2026-12-18T10:00:00.000Z');
       const creds = { deviceId: 'dev-p5', userEmail: 'dev@acme.example', teamName: 'Core' };
 
-      // 1. $0.00/$25 daily allowance with uncapped monthly -> clean "AGY $0.00/$25" + informational MTD in tooltip
+      // 1. $0.00/$25 daily allowance with uncapped monthly -> clean "AI $0.00/$25" + informational MTD in tooltip
       const zeroDailyCloud = makeSampleCloudUsage();
       zeroDailyCloud.limits.daily.spendUsd = 0;
       zeroDailyCloud.limits.daily.limitUsd = 25;
@@ -12505,7 +12536,7 @@ describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & h
         format: 'detailed',
         nowMs,
       });
-      assert.equal(zeroPres.text, '$(pulse) AGY $0.00/$25');
+      assert.equal(zeroPres.text, '$(pulse) AI $0.00/$25');
       assert.equal(zeroPres.backgroundColorId, null);
       assert.ok(zeroPres.tooltipMarkdown.includes('$1.35 (no personal monthly cap)'));
       assert.equal(zeroPres.tooltipMarkdown.includes('$3.38'), false, 'Stale header spend must not pin over fresher cloud sync');
@@ -12526,7 +12557,7 @@ describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & h
         format: 'detailed',
         nowMs,
       });
-      assert.equal(activePres.text, '$(pulse) AGY $4.20/$25 (17%)');
+      assert.equal(activePres.text, '$(pulse) AI $4.20/$25 (17%)');
 
       // 3. Live X-AGY-User-Daily-Spend-Usd & X-AGY-User-Daily-Limit-Usd overlay when newer than cloud sync
       const liveDailyHdrPres = ext.formatStatusBarPresentation({
@@ -12548,7 +12579,7 @@ describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & h
         format: 'detailed',
         nowMs,
       });
-      assert.equal(liveDailyHdrPres.text, '$(pulse) AGY $4.20/$25 (17%)');
+      assert.equal(liveDailyHdrPres.text, '$(pulse) AI $4.20/$25 (17%)');
 
       // 4. Fallback to monthly quota ONLY when daily is unavailable AND monthly is explicitly capped
       const monthlyFallbackCloud = makeSampleCloudUsage();
@@ -12565,7 +12596,7 @@ describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & h
         format: 'detailed',
         nowMs,
       });
-      assert.equal(monthlyFallbackPres.text, '$(pulse) AGY $2.27/$200 (1.1%)');
+      assert.equal(monthlyFallbackPres.text, '$(pulse) AI $2.27/$200 (1.1%)');
     } finally {
       Module._load = origLoad;
       delete require.cache[require.resolve('../src/extension.js')];
@@ -12678,7 +12709,7 @@ describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & h
         snapshot: rlSnap,
         nowMs: fakeNowMs + 3_000,
       });
-      assert.equal(duringRl.text, '$(warning) AGY Rate limited · retry 5s');
+      assert.equal(duringRl.text, '$(warning) AI Rate limited · retry 5s');
       assert.equal(duringRl.backgroundColorId, 'statusBarItem.warningBackground');
 
       // After 15s elapses, status bar auto-clears back to healthy daily allowance!
@@ -12689,7 +12720,7 @@ describe('v1.2.2 Phase 5: daily-first quota, transient rate-limit auto-clear & h
         snapshot: rlSnap,
         nowMs: fakeNowMs + 16_000,
       });
-      assert.equal(after15s.text, '$(pulse) AGY $0.00/$25');
+      assert.equal(after15s.text, '$(pulse) AI $0.00/$25');
       assert.equal(after15s.backgroundColorId, null);
     } finally {
       Module._load = origLoad;

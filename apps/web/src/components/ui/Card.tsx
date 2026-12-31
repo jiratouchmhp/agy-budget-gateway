@@ -1,7 +1,7 @@
 import { Fragment, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Info, type LucideIcon } from 'lucide-react';
+import { Info } from 'lucide-react';
 import { cn } from '../../utils/cn';
-import { IconTile } from './Chip';
+import { IconTile, type IconGlyph } from './Chip';
 import { Popover } from './Popover';
 import type { Tone } from './tones';
 import { useUiWords } from './words';
@@ -87,7 +87,7 @@ export interface CardProps {
   span?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 12;
   /** Take the full row at medium width instead of half. */
   wide?: boolean;
-  icon?: LucideIcon;
+  icon?: IconGlyph;
   tone?: Tone;
   title?: ReactNode;
   /** One short sentence with what the chart shows. Leave it out when there is nothing worth saying. */
@@ -181,7 +181,7 @@ export function Outlook({
   action,
   testId,
 }: {
-  icon: LucideIcon;
+  icon: IconGlyph;
   tone?: Tone;
   title: ReactNode;
   detail?: ReactNode;

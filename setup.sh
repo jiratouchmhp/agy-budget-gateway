@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Antigravity Enterprise Budget Gateway — Day-0 Preflight & Setup Wizard
+# AI Enterprise Gateway — Day-0 Preflight & Setup Wizard
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -99,7 +99,7 @@ DETECTED_ACCOUNT=""; DETECTED_PROJECT=""; DETECTED_CUSTOMER_ID=""; DETECTED_DOMA
 
 run_doctor() {
   local fails=0 ver="" cfg=""
-  echo "Antigravity Budget Gateway — Preflight Check"
+  echo "AI Enterprise Gateway — Preflight Check"
   echo "------------------------------------------------------------"
   if command -v gcloud >/dev/null 2>&1; then
     ver="$(gcloud --version 2>/dev/null | head -n1 || echo "installed")"
@@ -180,7 +180,7 @@ ask() {
 
 if [[ "${NON_INTERACTIVE}" != "true" && "${AUTO_YES}" != "true" ]]; then
   if [[ "${STARTER_MODE}" == "true" ]]; then
-    echo "Antigravity Enterprise Budget Gateway — Platform Auth First Quick Starter"
+    echo "AI Enterprise Gateway — Platform Auth First Quick Starter"
     echo "============================================================"
     echo "Zero fake data, zero IdP/IAP prereqs. Forced first-login password rotation + 2FA; connect OIDC/SAML IdP later in UI."
     echo ""
@@ -195,7 +195,7 @@ if [[ "${NON_INTERACTIVE}" != "true" && "${AUTO_YES}" != "true" ]]; then
     SIZING="${SIZING:-pilot}"
     ACCESS_MODE="${ACCESS_MODE:-multi_device}"
   else
-    echo "Antigravity Enterprise Budget Gateway — Environment Setup"
+    echo "AI Enterprise Gateway — Environment Setup"
     echo "============================================================"
     ENV_NAME="$(ask "1. Environment name (pilot, staging, prod)" "${ENV_NAME:-pilot}")"
     PROJECT_ID="$(ask "2. Target GCP Project ID" "${PROJECT_ID:-${DETECTED_PROJECT}}")"

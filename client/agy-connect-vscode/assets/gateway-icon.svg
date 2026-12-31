@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <title>AI Enterprise Gateway</title>
+  <defs>
+    <linearGradient id="gateway-tile-bg" x1="19" y1="8" x2="237" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" />
+      <stop offset="52%" stop-color="#155dfc" />
+      <stop offset="100%" stop-color="#1447e6" />
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#gateway-tile-bg)" />
+  <rect x="10.5" y="10.5" width="235" height="235" rx="53.5" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="5" />
+  <g transform="translate(128 128) scale(10.909) translate(-12 -12)">
+    <circle cx="6.75" cy="8.25" r="1.7" fill="#ffffff" />
+    <circle cx="6.75" cy="15.75" r="1.7" fill="#ffffff" />
+    <path d="M8.45 8.25C10.95 8.25 11.45 12 13.85 12H17.35" fill="none" stroke="#ffffff" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M8.45 15.75C10.95 15.75 11.45 12 13.85 12" fill="none" stroke="#ffffff" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M15.05 9.35L17.75 12L15.05 14.65" fill="none" stroke="#ffffff" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+  </g>
+</svg>

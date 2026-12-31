@@ -10,6 +10,7 @@ const {
   normalizeTrustedBrokerHosts,
   validateTrustedExternalUrl,
 } = require('./uriValidator');
+const { BRAND_NAME } = require('./brand');
 const { createOutboundRequest } = require('./netTransport');
 
 const LOCAL_FILE_HEADER_SIG = 0x04034b50;
@@ -923,7 +924,7 @@ function createAutoUpdater(options = {}) {
         : options.allowInsecureLocalhost,
     );
     const currentVersion = String(
-      dyn.currentVersion || options.currentVersion || '1.5.0',
+      dyn.currentVersion || options.currentVersion || '1.5.1',
     ).trim();
     const currentBuildHash =
       typeof (dyn.currentBuildHash !== undefined ? dyn.currentBuildHash : options.currentBuildHash) ===
@@ -1076,7 +1077,7 @@ function createAutoUpdater(options = {}) {
 
         log(
           'INFO',
-          `Installed verified Antigravity Connect v${verified.version} (sha256=${verified.sha256.slice(0, 12)}…). Reload window to activate.`,
+          `Installed verified ${BRAND_NAME} v${verified.version} (sha256=${verified.sha256.slice(0, 12)}…). Reload window to activate.`,
         );
 
         const nextState = updateState({

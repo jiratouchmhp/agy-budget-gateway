@@ -5,6 +5,7 @@ import {
   AuthDiscoverInputSchema,
   AuthLoginInputSchema,
   AuthRegisterInputSchema,
+  BRAND_NAME,
   ChangeOwnPasswordInputSchema,
   DEFAULT_DOWNGRADE_MAP,
   type AuthDiscoverResponse,
@@ -765,7 +766,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     const otpauthUri = buildOtpauthUri({
       secretBase32,
       accountName: authUser.email,
-      issuer: 'Antigravity AI Governance',
+      issuer: BRAND_NAME,
     });
 
     const response: MfaSetupResponse = {

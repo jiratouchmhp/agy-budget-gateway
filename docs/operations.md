@@ -1,6 +1,6 @@
 # Day-2 Operations and Runbook
 
-Use this runbook to manage budgets, models, credentials, directory sync, offboarding, observability, and incidents on a running Antigravity Enterprise Budget Gateway deployment.
+Use this runbook to manage budgets, models, credentials, directory sync, offboarding, observability, and incidents on a running AI Enterprise Gateway deployment.
 
 For citizen-program specifics (pipe-to-shell guardrails, `PinnedBrokerHosts`, cohort `expiresAt`, and ThaID National ID pepper rules), see the [Citizen Programs Guide](citizen-programs.md).
 

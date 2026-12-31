@@ -7,7 +7,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import type { Redis } from 'ioredis';
-import type { AuthMethod, User, UserRole } from '@agy/shared';
+import { BRAND_NAME, type AuthMethod, type User, type UserRole } from '@agy/shared';
 import {
   isPostgresUrl,
   loadConfig,
@@ -2323,7 +2323,7 @@ if (isMainModule()) {
   const start = async () => {
     const { app, services } = await buildApp();
     const shutdown = async (signal: string) => {
-      app.log.info({ signal }, 'Shutting down Antigravity Control Plane');
+      app.log.info({ signal }, `Shutting down ${BRAND_NAME} control plane`);
       await app.close();
       process.exit(0);
     };

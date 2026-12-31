@@ -6,7 +6,7 @@ ENV_FILE := environments/$(ENV)/deploy.env
 VERIFY_ARGS ?=
 
 help:
-	@echo "Antigravity Enterprise Budget Gateway"
+	@echo "AI Enterprise Gateway"
 	@echo ""
 	@echo "GCP Setup & Lifecycle (override with ENV=staging|prod):"
 	@echo "  make doctor            Check local prerequisites (gcloud, terraform, python3, openssl)"
@@ -26,7 +26,7 @@ help:
 	@echo "  make test              Run TypeScript (Vitest) and Python test suites"
 	@echo "  make test-all          Run all 4 test suites (TypeScript, Python, VS Code VSIX, Go CLI -race)"
 	@echo "  make test-py           Run Python gateway and loopback helper unit tests"
-	@echo "  make test-vsix         Run Antigravity IDE extension (agy-connect.vsix) unit tests"
+	@echo "  make test-vsix         Run IDE extension (agy-connect.vsix) unit tests"
 	@echo "  make test-go           Run Go agy-connect CLI tests with race detector"
 	@echo "  make docker-up         Start local Postgres, Redis, LiteLLM Gateway, and Control Plane"
 	@echo "  make docker-down       Stop and remove local Docker Compose containers and volumes"
@@ -84,7 +84,7 @@ start-local:
 	fi
 	@echo ""
 	@echo "=================================================================="
-	@echo "  Antigravity Enterprise Budget Gateway - Clean Local Starter"
+	@echo "  AI Enterprise Gateway - Clean Local Starter"
 	@echo "  Admin Console: http://localhost:5173"
 	@echo "  My Workspace:  http://localhost:5173/?mode=portal"
 	@echo "  API Health:    http://localhost:8080/healthz"
@@ -102,7 +102,7 @@ demo-local:
 	fi
 	@echo ""
 	@echo "=================================================================="
-	@echo "  Antigravity Enterprise Budget Gateway — Local Seeded Demo"
+	@echo "  AI Enterprise Gateway — Local Seeded Demo"
 	@echo "  Admin Console: http://localhost:5173"
 	@echo "  My Workspace:  http://localhost:5173/?mode=portal"
 	@echo "  API Health:    http://localhost:8080/healthz"

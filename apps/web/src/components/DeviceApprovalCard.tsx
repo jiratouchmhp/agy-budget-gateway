@@ -15,7 +15,7 @@ import {
   type PortalCopy,
 } from '../i18n/portalCopy';
 import { cn } from '../utils/cn';
-import { AntigravityLogo } from './icons/BrandIcons';
+import { BrandMark } from './auth/AuthShell';
 import { osName } from './me/connect/connection';
 import { makeMyFormat } from './me/format';
 import { ThemeSegmentedToggle } from './ThemeProvider';
@@ -179,12 +179,7 @@ export function DeviceApprovalCard({
     <div data-testid="device-approval-page" className="flex min-h-screen flex-col bg-canvas text-ink">
       <header className="border-b border-line bg-card">
         <div className="mx-auto flex h-14 max-w-[960px] items-center justify-between gap-3 px-4 sm:px-8">
-          <span className="flex min-w-0 items-center gap-2.5 text-lead font-semibold tracking-[-0.01em] text-ink">
-            <AntigravityLogo size={22} />
-            <span className="truncate">
-              Antigravity <span className="font-normal text-muted">FinOps</span>
-            </span>
-          </span>
+          <BrandMark size={22} hideNameOnMobile={false} subTone="muted" />
           <div className="flex shrink-0 items-center gap-2">
             <ThemeSegmentedToggle size="sm" />
             <PortalLocaleToggle locale={locale} onChange={setLocale} />

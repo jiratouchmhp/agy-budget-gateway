@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Zero-dependency visual primitives for the Antigravity Connect VS Code sidebar:
+ * Zero-dependency visual primitives for the AI Enterprise Gateway VS Code sidebar:
  * - All 20 official model provider SVG marks (exact path parity with apps/web BrandIcons.tsx)
  * - Adaptive model display name + reasoning effort extraction
  * - Tool category, device OS, and crisp UI icons

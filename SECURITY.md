@@ -1,6 +1,6 @@
 # Security Policy
 
-This document outlines the security controls built into Antigravity Enterprise Budget Gateway, our production hardening checklist, and how to report vulnerabilities privately.
+This document outlines the security controls built into AI Enterprise Gateway, our production hardening checklist, and how to report vulnerabilities privately.
 
 ## Security architecture
 

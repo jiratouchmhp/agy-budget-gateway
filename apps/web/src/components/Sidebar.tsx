@@ -6,7 +6,7 @@ import { MENU, PAGES, canOpenPage, type PageId } from '../routes';
 import { useSession } from '../session';
 import { cn } from '../utils/cn';
 import { AccountMenu } from './AccountMenu';
-import { AntigravityLogo } from './icons/BrandIcons';
+import { BrandMark } from './auth/AuthShell';
 import { PAGE_ICONS } from './pageIcons';
 import { SidebarBudget } from './SidebarBudget';
 import { useClosingCopy, useSlider } from './ui/motion';
@@ -21,14 +21,8 @@ interface ShellActions {
 
 function Brand({ to }: { to: PageId }) {
   return (
-    <Link
-      to={{ page: to }}
-      className="flex min-w-0 items-center gap-2.5 rounded-md text-lead font-semibold tracking-[-0.02em] text-secondary-ink"
-    >
-      <AntigravityLogo size={22} className="shrink-0" />
-      <span className="truncate">
-        Antigravity <span className="font-normal text-mid">FinOps</span>
-      </span>
+    <Link to={{ page: to }} className="flex min-w-0 items-center rounded-md">
+      <BrandMark size={22} hideNameOnMobile={false} compact />
     </Link>
   );
 }
@@ -184,7 +178,7 @@ export function Sidebar({
         Skip to content
       </a>
       <aside className="sticky top-0 z-30 hidden h-screen w-[236px] shrink-0 flex-col border-r border-line bg-card lg:flex">
-        <div className="flex h-[58px] shrink-0 items-center border-b border-line px-[18px]">
+        <div className="flex h-[58px] shrink-0 items-center border-b border-line px-4">
           <Brand to="home" />
         </div>
         <SidebarBody onOpenSearch={onOpenSearch} onSignOut={onSignOut} signingOut={signingOut} />
@@ -254,13 +248,13 @@ function MobileMenu({
         tabIndex={-1}
         className="anim-drawer-left relative z-10 flex h-full w-[280px] max-w-[85vw] flex-col border-r border-line bg-card shadow-[var(--shadow-popover)] focus:outline-none"
       >
-        <div className="flex h-[58px] shrink-0 items-center justify-between border-b border-line pr-3 pl-[18px]">
+        <div className="flex h-[58px] shrink-0 items-center justify-between gap-2 border-b border-line pr-3 pl-[18px]">
           <Brand to="home" />
           <button
             type="button"
             onClick={onClose}
             aria-label="Close menu"
-            className="grid size-10 place-items-center rounded-lg text-mid transition-colors hover:bg-well hover:text-ink"
+            className="grid size-10 shrink-0 place-items-center rounded-lg text-mid transition-colors hover:bg-well hover:text-ink"
           >
             <X className="size-4" strokeWidth={1.75} aria-hidden="true" />
           </button>

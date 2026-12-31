@@ -1,4 +1,4 @@
-# Contributing to Antigravity Enterprise Budget Gateway
+# Contributing to AI Enterprise Gateway
 
 This guide explains how to set up your workstation, run all four test suites, follow project conventions, and submit a pull request.
 

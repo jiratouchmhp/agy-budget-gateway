@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import {
+  BRAND_NAME,
   ChargebackQuerySchema,
   EFFORT_TIER_LABELS,
   FORECAST_HISTORY_DAYS,
@@ -3147,7 +3148,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       formatDigestMoney(usd, digestCurrency, digestFxRate, decimals);
 
     const summaryLines = [
-      `*Antigravity FinOps Digest — ${digest.scopeName}* (${digest.periodLabel})`,
+      `*${BRAND_NAME} Digest — ${digest.scopeName}* (${digest.periodLabel})`,
       `• MTD Spend: *${fmtMoney(digest.mtdSpendUsd, 2)}*${digest.effectiveBudgetUsd ? ` / ${fmtMoney(digest.effectiveBudgetUsd, 0)} (${digest.utilizationPct?.toFixed(0)}%)` : ''} · Month-end forecast: *${fmtMoney(digest.projectedEomUsd, 0)}*`,
       `• Savings: Cache *${fmtMoney(digest.cacheSavingsUsd, 2)}* + Auto-Downgrade *${fmtMoney(digest.downgradeSavingsUsd, 2)}*${digest.paygVsSeatsSavingsUsd !== null ? ` · PAYG vs Seats: *${digest.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}${fmtMoney(Math.abs(digest.paygVsSeatsSavingsUsd), 0)}*` : ''}`,
       `• Adoption: *${digest.activeUsersCount}/${digest.provisionedUsersCount}* active devs · Pending top-ups: *${digest.pendingTopupsCount}* · Runaway bursts: *${digest.runawayBurstsCount}*`,
@@ -3175,9 +3176,9 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
           : {
               '@type': 'MessageCard',
               '@context': 'http://schema.org/extensions',
-              summary: `Antigravity FinOps Digest — ${digest.scopeName}`,
+              summary: `${BRAND_NAME} Digest — ${digest.scopeName}`,
               themeColor: digest.anomalyDetected || digest.runawayBurstsCount > 0 ? 'D97706' : '2E6FFF',
-              title: `Antigravity FinOps Digest — ${digest.scopeName} (${digest.periodLabel})`,
+              title: `${BRAND_NAME} Digest — ${digest.scopeName} (${digest.periodLabel})`,
               text: summaryLines.slice(1).join('\n\n'),
             };
       try {

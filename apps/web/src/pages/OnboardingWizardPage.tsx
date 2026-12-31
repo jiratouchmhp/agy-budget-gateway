@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { OnboardingHierarchySummary, OnboardingState, OnboardingStatusResponse } from '@agy/shared';
+import {
+  formatPageTitle,
+  type OnboardingHierarchySummary,
+  type OnboardingState,
+  type OnboardingStatusResponse,
+} from '@agy/shared';
 import { ArrowLeft, ArrowRight, Check } from 'lucide-react';
 import { getHierarchy, getOnboardingStatus } from '../api/client';
 import { BrandMark } from '../components/auth/AuthShell';
@@ -137,7 +142,7 @@ export function OnboardingWizardPage({ adminEmail, onSkip, onCompleted }: Onboar
   }, [load]);
 
   useEffect(() => {
-    document.title = `Setup (${step} of 4): ${STEPS[step - 1].label} · Antigravity FinOps`;
+    document.title = formatPageTitle(`Setup (${step} of 4): ${STEPS[step - 1].label}`);
   }, [step]);
 
   function goTo(next: WizardStep) {

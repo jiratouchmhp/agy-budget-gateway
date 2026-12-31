@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('node:http');
+const { BRAND_NAME } = require('./brand');
 const { COPILOT_CLI_SURFACE, deriveCopilotCliKey } = require('./copilotCli');
 const {
   BROKER_TOKEN_PREFIX,
@@ -21,7 +22,7 @@ const {
   validateTrustedExternalUrl,
 } = require('./uriValidator');
 
-let PACKAGE_VERSION = '1.5.0';
+let PACKAGE_VERSION = '1.5.1';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -67,8 +68,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     title: 'Device enrollment revoked or expired',
     buildFix: (portalUrl) =>
       portalUrl
-        ? `This workstation's enrollment was revoked or expired. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
-        : 'This workstation\'s enrollment was revoked or expired. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+        ? `This workstation's enrollment was revoked or expired. Visit ${portalUrl} and run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`
+        : `This workstation's enrollment was revoked or expired. Run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`,
   }),
   DEVICE_REAUTH_REQUIRED: Object.freeze({
     httpStatus: 401,
@@ -76,8 +77,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     title: 'Sign in again to continue',
     buildFix: (portalUrl) =>
       portalUrl
-        ? `Your sign-in reached the 30-day limit for your identity provider. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to sign in again.`
-        : 'Your sign-in reached the 30-day limit for your identity provider. Run "Antigravity Connect: Sign In & Connect" to sign in again.',
+        ? `Your sign-in reached the 30-day limit for your identity provider. Visit ${portalUrl} and run "${BRAND_NAME}: Sign In & Connect" to sign in again.`
+        : `Your sign-in reached the 30-day limit for your identity provider. Run "${BRAND_NAME}: Sign In & Connect" to sign in again.`,
   }),
   DEVICE_NOT_FOUND: Object.freeze({
     httpStatus: 401,
@@ -85,8 +86,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     title: 'Workstation enrollment not found',
     buildFix: (portalUrl) =>
       portalUrl
-        ? `This workstation enrollment was not found on the server. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
-        : 'This workstation enrollment was not found on the server. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+        ? `This workstation enrollment was not found on the server. Visit ${portalUrl} and run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`
+        : `This workstation enrollment was not found on the server. Run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`,
   }),
   TOKEN_REUSE_DETECTED: Object.freeze({
     httpStatus: 401,
@@ -94,8 +95,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     title: 'Session revoked for security (refresh token reuse detected)',
     buildFix: (portalUrl) =>
       portalUrl
-        ? `A previously rotated refresh token was replayed, so this device session was revoked for security. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
-        : 'A previously rotated refresh token was replayed, so this device session was revoked for security. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+        ? `A previously rotated refresh token was replayed, so this device session was revoked for security. Visit ${portalUrl} and run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`
+        : `A previously rotated refresh token was replayed, so this device session was revoked for security. Run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`,
   }),
   REFRESH_TOKEN_REUSE: Object.freeze({
     httpStatus: 401,
@@ -103,8 +104,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     title: 'Session revoked for security (refresh token reuse detected)',
     buildFix: (portalUrl) =>
       portalUrl
-        ? `A previously rotated refresh token was replayed, so this device session was revoked for security. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
-        : 'A previously rotated refresh token was replayed, so this device session was revoked for security. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+        ? `A previously rotated refresh token was replayed, so this device session was revoked for security. Visit ${portalUrl} and run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`
+        : `A previously rotated refresh token was replayed, so this device session was revoked for security. Run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`,
   }),
   COHORT_EXPIRED: Object.freeze({
     httpStatus: 403,
@@ -112,8 +113,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     title: 'AI Grant cohort has expired',
     buildFix: (portalUrl) =>
       portalUrl
-        ? `Your program or team AI Grant cohort has expired. Check grant renewal options at ${portalUrl}, or run "Antigravity Connect: Disconnect & Restore Original Config" to restore your personal config.`
-        : 'Your program or team AI Grant cohort has expired. Contact your program administrator for renewal or run "Antigravity Connect: Disconnect & Restore Original Config".',
+        ? `Your program or team AI Grant cohort has expired. Check grant renewal options at ${portalUrl}, or run "${BRAND_NAME}: Disconnect & Restore Original Config" to restore your personal config.`
+        : `Your program or team AI Grant cohort has expired. Contact your program administrator for renewal or run "${BRAND_NAME}: Disconnect & Restore Original Config".`,
   }),
   USER_INACTIVE: Object.freeze({
     httpStatus: 403,
@@ -139,8 +140,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     title: 'Organization switched to corporate SSO',
     buildFix: (portalUrl) =>
       portalUrl
-        ? `Your organization switched to corporate SSO. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to sign in via SSO.`
-        : 'Your organization switched to corporate SSO. Run "Antigravity Connect: Sign In & Connect" to sign in via SSO.',
+        ? `Your organization switched to corporate SSO. Visit ${portalUrl} and run "${BRAND_NAME}: Sign In & Connect" to sign in via SSO.`
+        : `Your organization switched to corporate SSO. Run "${BRAND_NAME}: Sign In & Connect" to sign in via SSO.`,
   }),
   BROKER_DISABLED: Object.freeze({
     httpStatus: 403,
@@ -159,8 +160,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     buildFix: (portalUrl, minVersion) => {
       const verNote = minVersion ? ` (minimum supported version: v${minVersion})` : '';
       return portalUrl
-        ? `Your Antigravity Connect extension is below the minimum supported version${verNote}. Download the latest version from ${portalUrl}.`
-        : `Your Antigravity Connect extension is below the minimum supported version${verNote}. Please install the latest Antigravity Connect update.`;
+        ? `Your ${BRAND_NAME} extension is below the minimum supported version${verNote}. Download the latest version from ${portalUrl}.`
+        : `Your ${BRAND_NAME} extension is below the minimum supported version${verNote}. Please install the latest ${BRAND_NAME} update.`;
     },
   }),
   CLIENT_UPGRADE_REQUIRED: Object.freeze({
@@ -171,8 +172,8 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
     buildFix: (portalUrl, minVersion) => {
       const verNote = minVersion ? ` (minimum supported version: v${minVersion})` : '';
       return portalUrl
-        ? `Your Antigravity Connect extension is below the minimum supported version${verNote}. Download the latest version from ${portalUrl}.`
-        : `Your Antigravity Connect extension is below the minimum supported version${verNote}. Please install the latest Antigravity Connect update.`;
+        ? `Your ${BRAND_NAME} extension is below the minimum supported version${verNote}. Download the latest version from ${portalUrl}.`
+        : `Your ${BRAND_NAME} extension is below the minimum supported version${verNote}. Please install the latest ${BRAND_NAME} update.`;
     },
   }),
 });
@@ -1377,8 +1378,8 @@ class LoopbackProxy {
     if (needsUpgrade) {
       this._upgradeRequired = true;
       this._upgradeHint = cleaned
-        ? `Antigravity Connect v${this._clientVersion} is below minimum supported version v${cleaned}. Please install the latest update.`
-        : `Antigravity Connect v${this._clientVersion} requires an upgrade (HTTP 426 Upgrade Required).`;
+        ? `${BRAND_NAME} v${this._clientVersion} is below minimum supported version v${cleaned}. Please install the latest update.`
+        : `${BRAND_NAME} v${this._clientVersion} requires an upgrade (HTTP 426 Upgrade Required).`;
       const notifyKey = cleaned || '426';
       if (this._onUpgradeRequired && this._lastNotifiedMinVersion !== notifyKey) {
         this._lastNotifiedMinVersion = notifyKey;

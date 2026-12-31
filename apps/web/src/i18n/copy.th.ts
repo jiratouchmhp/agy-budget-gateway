@@ -1,3 +1,4 @@
+import { BRAND_NAME, EXTENSION_DISPLAY_NAME } from '@agy/shared';
 import type { PortalCopy } from './copy.en';
 
 /** Every text of sign-in, My usage and device approval in Thai. */
@@ -20,7 +21,7 @@ export const TH_COPY: PortalCopy = {
   },
   authGate: {
     badgeInitialSetup: 'กำลังตั้งค่าระบบ',
-    ssoTitle: 'เข้าสู่ระบบ Antigravity',
+    ssoTitle: `เข้าสู่ระบบ ${BRAND_NAME}`,
     ssoSubtitle: 'ใช้บัญชีที่ทำงานหรือดิจิทัลไอดีของคุณ',
     hybridSetupSubtitle: 'ใช้บัญชีที่ทำงานหรือบัญชีผู้ดูแลระบบเพื่อตั้งค่าให้เสร็จ',
     localSetupSubtitle: 'ใช้อีเมลและรหัสผ่านผู้ดูแลระบบเพื่อตั้งค่าให้เสร็จ',
@@ -47,7 +48,7 @@ export const TH_COPY: PortalCopy = {
     breakGlassSubmitBusy: 'กำลังเข้าสู่ระบบ…',
     tabSignIn: 'เข้าสู่ระบบ',
     tabRegister: 'สร้างบัญชีใหม่',
-    localSignInTitle: 'เข้าสู่ระบบ Antigravity',
+    localSignInTitle: `เข้าสู่ระบบ ${BRAND_NAME}`,
     localSignInSubtitle: 'ใช้อีเมลที่ทำงานและรหัสผ่านของคุณ',
     workEmailLabel: 'อีเมลทำงาน',
     passwordLabel: 'รหัสผ่าน',
@@ -79,7 +80,7 @@ export const TH_COPY: PortalCopy = {
     errTeamRequired: 'กรุณาเลือกทีมก่อนสร้างบัญชี',
     errInviteRequired: 'กรุณากรอกรหัสเชิญของหน่วยงานก่อนดำเนินการต่อ',
     errRegisterFailed: 'สร้างบัญชีไม่สำเร็จ กรุณาตรวจสอบข้อมูลแล้วลองอีกครั้ง',
-    footerSecurity: 'Antigravity FinOps · เซสชันเข้าสู่ระบบแบบเข้ารหัส',
+    footerSecurity: `${BRAND_NAME} · เซสชันเข้าสู่ระบบแบบเข้ารหัส`,
     urlErrors: {
       unmapped_group: {
         title: 'ต้องอยู่ในกลุ่มที่ได้รับอนุญาต',
@@ -200,7 +201,7 @@ export const TH_COPY: PortalCopy = {
     recentRequestsSubtitle: 'ผลลัพธ์คำขอ การเลือกเส้นทางโมเดล และปริมาณการใช้โทเค็น',
     recentRequestsEmptyTitle: 'ยังไม่มีคำขอใช้งาน',
     recentRequestsEmptyBody:
-      'เมื่อเชื่อมต่ออุปกรณ์และส่งพรอมต์จาก Antigravity หรือ CLI รายการคำขอล่าสุดจะปรากฏที่นี่',
+      'เมื่อเชื่อมต่ออุปกรณ์และส่งพรอมต์จากตัวแก้ไขโค้ดหรือ CLI ที่เชื่อมต่อ รายการคำขอล่าสุดจะปรากฏที่นี่',
     colTime: 'เวลา',
     colModel: 'โมเดล',
     colResult: 'ผลลัพธ์',
@@ -280,8 +281,8 @@ export const TH_COPY: PortalCopy = {
     btnMintingLink: 'กำลังเตรียมลิงก์…',
     ideFallbackHeading: 'โปรแกรมแก้ไขโค้ดไม่เปิดขึ้นอัตโนมัติ?',
     desktopFallbackHeading: 'แอปเดสก์ท็อปไม่เปิดขึ้นอัตโนมัติ?',
-    ideFallbackDesc: 'ในแถบด้านข้าง Antigravity Usage คลิก **Paste Link or Code** แล้ววางข้อความด้านล่าง:',
-    ideFallbackCommandName: 'Antigravity Connect: Connect with Enrollment Code',
+    ideFallbackDesc: `ในแถบด้านข้าง ${EXTENSION_DISPLAY_NAME} Usage คลิก **Paste Link or Code** แล้ววางข้อความด้านล่าง:`,
+    ideFallbackCommandName: `${EXTENSION_DISPLAY_NAME}: Connect with Link or Code`,
     ideFallbackCodeNote: 'ใช้งานรหัสสั้นได้ทันทีเมื่อติดตั้งไฟล์ VSIX ที่ตั้งค่าล่วงหน้าแล้ว',
     btnLaunchAntigravityAgain: 'เปิดใน Antigravity IDE',
     btnLaunchVsCode: 'เปิดใน VS Code',
@@ -316,7 +317,7 @@ export const TH_COPY: PortalCopy = {
     copilotStepPickModel: 'เลือกโมเดลใต้หัวข้อ **{company}**',
     copilotStepPickAnyModel: 'เลือกโมเดลของหน่วยงานคุณ',
     copilotCliNote:
-      'สำหรับ Copilot CLI ให้เลือก **Start Copilot CLI** ในแผง Antigravity (ต้องใช้เวอร์ชัน 1.5.0 ขึ้นไป)',
+      `สำหรับ Copilot CLI ให้เลือก **Start Copilot CLI** ในแผง ${EXTENSION_DISPLAY_NAME} (ต้องใช้เวอร์ชัน 1.5.0 ขึ้นไป)`,
     copilotMissingTitle: 'ไม่เห็นโมเดล?',
     copilotMissingExtension:
       'Copilot Chat ต้องใช้ส่วนขยายเวอร์ชัน 1.4.0 ขึ้นไป ส่วน Copilot CLI ต้องใช้เวอร์ชัน 1.5.0 ขึ้นไป',
@@ -382,7 +383,7 @@ export const TH_COPY: PortalCopy = {
       'ระบบสำรองการตั้งค่าเดิมของคุณไว้ก่อนเชื่อมต่อ เมื่อยกเลิกการเชื่อมต่อหรือถอนการติดตั้ง ระบบจะหยุดพร็อกซีบนเครื่องและคืนค่าโมเดลเริ่มต้นเดิมพร้อมการตั้งค่าก่อนหน้าให้อัตโนมัติ',
     revertIdeTitle: 'ในส่วนขยาย IDE',
     revertIdeDesc:
-      'คลิก Antigravity Connect ที่แถบสถานะด้านล่าง → Disconnect and restore original config หรือเพียงปิดใช้งานหรือถอนการติดตั้งส่วนขยาย เพื่อคืนค่าโมเดลเริ่มต้นเดิมให้อัตโนมัติ',
+      `คลิกรายการ ${EXTENSION_DISPLAY_NAME} (AI Gateway หรือ AI) ที่แถบสถานะด้านล่าง → Disconnect and restore original config หรือเพียงปิดใช้งานหรือถอนการติดตั้งส่วนขยาย เพื่อคืนค่าโมเดลเริ่มต้นเดิมให้อัตโนมัติ`,
     revertDesktopTitle: 'ผ่านตัวช่วยเดสก์ท็อปหรือ CLI',
     revertDesktopDesc: 'ถอนการติดตั้งจากรายการแอปของเครื่อง หรือรันคำสั่ง:',
     advancedLegacyTitle: 'คีย์ส่วนบุคคล (แบบเดิม)',
@@ -474,7 +475,7 @@ export const TH_COPY: PortalCopy = {
     sharedPoolBlocked: '{scope}ใช้งานครบวงเงินแล้ว — ระบบระงับคำขอชั่วคราวจนกว่าจะรีเซ็ตหรือเพิ่มวงเงิน',
     daysTitle: '14 วันล่าสุดของคุณ',
     daysInfo: 'ค่าใช้จ่ายของคำขอในแต่ละวันเทียบกับวงเงินรายวันของคุณ แท่งสุดท้ายคือวันนี้ซึ่งยังไม่จบวัน',
-    daysEmptyDetail: 'แต่ละวันที่คุณใช้ Antigravity จะแสดงเป็นแท่งกราฟที่นี่',
+    daysEmptyDetail: 'แต่ละวันที่คุณใช้งานผ่านเครื่องมือที่เชื่อมต่อจะแสดงเป็นแท่งกราฟที่นี่',
     dailyCapLineLabel: 'วงเงินรายวัน {cap}',
     daysStatToday: 'วันนี้',
     daysStatDailyAvg: 'เฉลี่ยต่อวัน',
@@ -498,7 +499,7 @@ export const TH_COPY: PortalCopy = {
     cacheYou: 'คุณ',
     cacheTeam: 'ทีมของคุณ',
     toolsFailed: 'ล้มเหลว {pct}',
-    toolsInfo: 'จำนวนครั้งที่ Antigravity ใช้เครื่องมือแต่ละตัวในคำขอของคุณ',
+    toolsInfo: 'จำนวนครั้งที่เครื่องมือของคุณเรียกใช้การทำงานแต่ละแบบในคำขอของคุณ',
     speedLimits: 'ขีดจำกัดอัตราการใช้งาน',
     tipsNoneTitle: 'ยังไม่มีคำแนะนำเพิ่มเติม',
     tipsNoneDetail: 'คำแนะนำจะแสดงที่นี่เมื่อตรวจพบรูปแบบการใช้งานที่ช่วยลดค่าใช้จ่ายได้',

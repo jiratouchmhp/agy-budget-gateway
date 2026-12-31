@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+  <title>AI Enterprise Gateway</title>
+  <defs>
+    <linearGradient id="aeg-brand-grad" x1="2" y1="1" x2="22" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" />
+      <stop offset="52%" stop-color="#155dfc" />
+      <stop offset="100%" stop-color="#1447e6" />
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="22" height="22" rx="6" fill="url(#aeg-brand-grad)" />
+  <rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="none" stroke="#ffffff" stroke-opacity="0.2" stroke-width="1" />
+  <circle cx="6.75" cy="8.25" r="1.7" fill="#ffffff" />
+  <circle cx="6.75" cy="15.75" r="1.7" fill="#ffffff" />
+  <path d="M8.45 8.25C10.95 8.25 11.45 12 13.85 12H17.35" fill="none" stroke="#ffffff" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M8.45 15.75C10.95 15.75 11.45 12 13.85 12" fill="none" stroke="#ffffff" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M15.05 9.35L17.75 12L15.05 14.65" fill="none" stroke="#ffffff" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -1,3 +1,5 @@
+import { BRAND_NAME, EXTENSION_DISPLAY_NAME } from '@agy/shared';
+
 /** Every text of sign-in, My usage and device approval in English. `copy.th.ts` has the same keys. */
 export const EN_COPY = {
   common: {
@@ -18,7 +20,7 @@ export const EN_COPY = {
   },
   authGate: {
     badgeInitialSetup: 'Setup in progress',
-    ssoTitle: 'Sign in to Antigravity',
+    ssoTitle: `Sign in to ${BRAND_NAME}`,
     ssoSubtitle: 'Use your work or national digital ID account.',
     hybridSetupSubtitle: 'Use your work or administrator account to finish setup.',
     localSetupSubtitle: 'Use your administrator email and password to finish setup.',
@@ -45,7 +47,7 @@ export const EN_COPY = {
     breakGlassSubmitBusy: 'Signing in…',
     tabSignIn: 'Sign in',
     tabRegister: 'Create account',
-    localSignInTitle: 'Sign in to Antigravity',
+    localSignInTitle: `Sign in to ${BRAND_NAME}`,
     localSignInSubtitle: 'Use your work email and password.',
     workEmailLabel: 'Work email',
     passwordLabel: 'Password',
@@ -77,7 +79,7 @@ export const EN_COPY = {
     errTeamRequired: 'Choose a team before creating your account.',
     errInviteRequired: 'Enter your organization invite code to continue.',
     errRegisterFailed: 'Could not create your account. Review the fields and try again.',
-    footerSecurity: 'Antigravity FinOps · Encrypted sign-in session',
+    footerSecurity: `${BRAND_NAME} · Encrypted sign-in session`,
     urlErrors: {
       unmapped_group: {
         title: 'Group membership required',
@@ -197,7 +199,7 @@ export const EN_COPY = {
     recentRequestsSubtitle: 'Request outcomes, routing decisions, and token usage.',
     recentRequestsEmptyTitle: 'No requests yet',
     recentRequestsEmptyBody:
-      'After you connect a device and send a prompt from Antigravity or the CLI, your recent calls appear here.',
+      'After you connect a device and send a prompt from a connected editor or CLI, your recent calls appear here.',
     colTime: 'Time',
     colModel: 'Model',
     colResult: 'Result',
@@ -277,8 +279,8 @@ export const EN_COPY = {
     btnMintingLink: 'Preparing link…',
     ideFallbackHeading: 'Editor didn’t open?',
     desktopFallbackHeading: 'Desktop app didn’t open?',
-    ideFallbackDesc: 'In the Antigravity Usage sidebar, click **Paste Link or Code** and paste:',
-    ideFallbackCommandName: 'Antigravity Connect: Connect with Enrollment Code',
+    ideFallbackDesc: `In the ${EXTENSION_DISPLAY_NAME} Usage sidebar, click **Paste Link or Code** and paste:`,
+    ideFallbackCommandName: `${EXTENSION_DISPLAY_NAME}: Connect with Link or Code`,
     ideFallbackCodeNote: 'Works standalone with the pre-configured VSIX.',
     btnLaunchAntigravityAgain: 'Open Antigravity IDE',
     btnLaunchVsCode: 'Open VS Code',
@@ -313,7 +315,7 @@ export const EN_COPY = {
     copilotStepPickModel: 'Pick a model under **{company}**',
     copilotStepPickAnyModel: 'Pick one of your company’s models',
     copilotCliNote:
-      'For the Copilot CLI, choose **Start Copilot CLI** in the Antigravity panel (version 1.5.0 or newer).',
+      `For the Copilot CLI, choose **Start Copilot CLI** in the ${EXTENSION_DISPLAY_NAME} panel (version 1.5.0 or newer).`,
     copilotMissingTitle: 'Models missing?',
     copilotMissingExtension:
       'Copilot Chat needs version 1.4.0 or newer. The Copilot CLI needs version 1.5.0 or newer.',
@@ -379,7 +381,7 @@ export const EN_COPY = {
       'Your original settings are backed up automatically before connecting. Disconnecting or uninstalling stops the local proxy and restores your default native models and previous settings automatically.',
     revertIdeTitle: 'In the IDE extension',
     revertIdeDesc:
-      'Click Antigravity Connect in the bottom status bar → Disconnect and restore original config, or disable or uninstall the extension to restore your default native models automatically.',
+      `Click the ${EXTENSION_DISPLAY_NAME} item (AI Gateway or AI) in the bottom status bar → Disconnect and restore original config, or disable or uninstall the extension to restore your default native models automatically.`,
     revertDesktopTitle: 'From the desktop helper or CLI',
     revertDesktopDesc: 'Uninstall from your system apps list, or run:',
     advancedLegacyTitle: 'Personal keys (legacy)',
@@ -472,7 +474,7 @@ export const EN_COPY = {
     sharedPoolBlocked: '{scope} has reached its limit — new requests are paused until it resets or is topped up.',
     daysTitle: 'Last 14 days',
     daysInfo: 'Daily spend over the last 14 days against your daily allowance. Today’s bar reflects partial spend.',
-    daysEmptyDetail: 'A column appears here for every day you use Antigravity.',
+    daysEmptyDetail: 'A column appears here for every day you use a connected tool.',
     dailyCapLineLabel: 'Daily allowance {cap}',
     daysStatToday: 'Today',
     daysStatDailyAvg: 'Daily average',
@@ -495,7 +497,7 @@ export const EN_COPY = {
     cacheYou: 'You',
     cacheTeam: 'Team',
     toolsFailed: '{pct} failed',
-    toolsInfo: 'How often Antigravity used each tool in your requests.',
+    toolsInfo: 'How often your coding tools used each action in your requests.',
     speedLimits: 'Rate limits',
     tipsNoneTitle: 'No tips',
     tipsNoneDetail: 'Recommendations appear when lower-cost usage patterns are detected.',

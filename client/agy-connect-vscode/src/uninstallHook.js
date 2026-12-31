@@ -5,7 +5,7 @@ const { isManagedByExtension, revertGatewayConfig } = require('./configBackup');
 const { clearAllSessionLeases } = require('./sessionLease');
 
 /**
- * Safely reverts Antigravity gateway configuration when VS Code / Antigravity uninstalls
+ * Safely reverts AI Enterprise Gateway configuration when VS Code / Antigravity uninstalls
  * the `antigravity-gateway.agy-connect` extension (`vscode:uninstall` lifecycle hook).
  *
  * - Runs with zero external dependencies and no VS Code API dependency.

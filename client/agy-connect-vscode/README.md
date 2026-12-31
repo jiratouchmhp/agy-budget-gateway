@@ -1,6 +1,6 @@
-# Antigravity Zero-Key Connect (`antigravity-gateway.agy-connect`)
+# AI Enterprise Gateway (`antigravity-gateway.agy-connect`)
 
-Official VS Code and Antigravity IDE extension for connecting to Antigravity Enterprise Budget Gateway and Government Citizen AI Grants without static API keys on disk. It includes live personal usage monitoring, automatic config backups, and 1-click config restore.
+Official VS Code and Antigravity IDE extension for connecting Antigravity, GitHub Copilot, and the `agy` CLI to AI Enterprise Gateway without static API keys on disk. It includes live personal usage monitoring, automatic config backups, and 1-click config restore.
 
 ## Core capabilities
 
@@ -32,7 +32,7 @@ You can enroll a workstation in two ways:
    The extension checks the URI scheme, bootstrap code format, HTTPS URLs (rejecting embedded credentials), and `agyConnect.trustedBrokerHosts`. Before changing any files, it prompts with **Verified Trusted Host** (when the host is pinned) or an **Unverified Host** warning (with **Cancel** selected by default when `trustedBrokerHosts` is empty).
 
 2. **Command Palette (paste link or code):**
-   Run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`). Paste either a full `antigravity://...` / `vscode://...` enrollment link (parsed automatically with no extra Broker URL prompt) or a 5-minute single-use bootstrap code (uses `agyConnect.defaultBrokerUrl` when set, or prompts only if needed).
+   Run **AI Enterprise Gateway: Connect with Link or Code** (`agyConnect.connectWithCode`). Paste either a full `antigravity://...` / `vscode://...` enrollment link (parsed automatically with no extra Broker URL prompt) or a 5-minute single-use bootstrap code (uses `agyConnect.defaultBrokerUrl` when set, or prompts only if needed).
 
 ### After you sign in or out
 
@@ -44,9 +44,9 @@ In the Antigravity IDE, the extension asks you to reload the window instead of r
 
 ### GitHub Copilot Chat and CLI
 
-In VS Code 1.147 or newer, your team's models are also in Copilot Chat after you sign in. Run **Antigravity Connect: Open Copilot Chat** and pick one from the model list. You do not need a GitHub account for this. The models disappear when you sign out.
+In VS Code 1.147 or newer, your team's models are also in Copilot Chat after you sign in. Run **AI Enterprise Gateway: Open Copilot Chat** and pick one from the model list. You do not need a GitHub account for this. The models disappear when you sign out.
 
-Starting with version 1.5.0, the extension also configures the GitHub Copilot CLI (`@github/copilot`). `src/copilotCli.js` adds a `company-gateway` provider to `~/.copilot/providers.json` (or `COPILOT_PROVIDERS_CONFIG` / `COPILOT_HOME` when absolute) pointing at the local proxy, with a derived, localhost-only key stored in `~/.config/antigravity/copilot-cli.key` (mode `0600`) and read through `apiKeyCommand`. Run **Antigravity Connect: Start Copilot CLI** (`agyConnect.startCopilotCli`) to open a terminal with the launch command, and run `/config model company-gateway/<id>` inside the CLI to save a default model. If you use the Copilot CLI while VS Code is closed, install and sign in with `agy-connect` 1.5.0+ so its background service stays running (both clients share the same files and derived key). Signing out, reverting, uninstalling, or closing the last VS Code window (when the `agy-connect` service is not running) removes the key and restores `providers.json`.
+Starting with version 1.5.0, the extension also configures the GitHub Copilot CLI (`@github/copilot`). `src/copilotCli.js` adds a `company-gateway` provider to `~/.copilot/providers.json` (or `COPILOT_PROVIDERS_CONFIG` / `COPILOT_HOME` when absolute) pointing at the local proxy, with a derived, localhost-only key stored in `~/.config/antigravity/copilot-cli.key` (mode `0600`) and read through `apiKeyCommand`. Run **AI Enterprise Gateway: Start Copilot CLI** (`agyConnect.startCopilotCli`) to open a terminal with the launch command, and run `/config model company-gateway/<id>` inside the CLI to save a default model. If you use the Copilot CLI while VS Code is closed, install and sign in with `agy-connect` 1.5.0+ so its background service stays running (both clients share the same files and derived key). Signing out, reverting, uninstalling, or closing the last VS Code window (when the `agy-connect` service is not running) removes the key and restores `providers.json`.
 
 - `src/copilotProvider.js` offers the models through VS Code's Language Model Chat Provider API. It reads the list from `GET /v1/models` and sends each request to `POST /v1/chat/completions`, both through the local proxy. `src/chatMessages.js` translates the messages.
 - Only Copilot may use the models. The extension refuses other extensions, because VS Code does not ask the user.
@@ -58,7 +58,7 @@ Starting with version 1.5.0, the extension also configures the GitHub Copilot CL
 
 You signed in, but Antigravity still lists its built-in models instead of the ones your team set up.
 
-- **Version 1.2.3 or later:** The window you signed in from restarts Antigravity by itself. If the status bar or the **Antigravity Usage** view says **Restart to load gateway models**, click it to restart. You may see this in other open windows, or if you chose not to restart earlier.
+- **Version 1.2.3 or later:** The window you signed in from restarts Antigravity by itself. If the status bar says **Restart Antigravity to load models** or the **AI Enterprise Gateway Usage** view says **Restart to load gateway models**, click it to restart. You may see this in other open windows, or if you chose not to restart earlier.
 - **Version 1.2.2 or older:** Update the extension. Until then, quit VS Code completely and open it again after signing in. Avoid **Reload Window**, which can bring the native models back.
 - **Still built-in names after a restart?** Your team may have no models enabled yet. Antigravity then shows built-in names even though you are connected. Version 1.2.3 says **No models are enabled for your team yet**. Ask your admin to enable one.
 
@@ -68,14 +68,14 @@ Once enrolled, the extension polls `GET <brokerUrl>/me/usage` using your existin
 
 ### Status bar meter
 
-- Shows current spend, monthly cap percentage, and recent throughput (for example, `AGY $2.27/$200 (1.1%) · 72 tok/s`).
+- Shows current spend, monthly cap percentage, and recent throughput (for example, `AI $2.27/$200 (1.1%) · 72 tok/s`).
 - Switches to warning styling at 85%+ and error styling at 100%.
 - Hovering displays Daily and Monthly personal allowance bars plus prompt cache hit rate (and a quiet non-dollar notice only if a shared guardrail is actively throttling); clicking opens the Usage Monitor.
 - Configure density with `agyConnect.statusBarFormat` (`detailed`, `compact`, or `minimal`).
 
-### Activity Bar sidebar (`Antigravity Usage`)
+### Activity Bar sidebar (`AI Enterprise Gateway Usage`)
 
-Open from the Activity Bar or as a pop-out tab via **Antigravity Connect: Open Usage Monitor**. The view adapts to VS Code Light and Dark themes and shows:
+Open from the Activity Bar or as a pop-out tab via **AI Enterprise Gateway: Open Usage Monitor**. The view adapts to VS Code Light and Dark themes and shows:
 
 - `Today`, `Month`, and `14d` window switcher with total tokens, spend, cache hit rate, and live `tok/s`.
 - 4-segment token breakdown (**Uncached Input**, **Cached Input**, **Thinking**, **Output**) with cache dollar savings.
@@ -91,7 +91,7 @@ Open from the Activity Bar or as a pop-out tab via **Antigravity Connect: Open U
 
 ## Permanent refresh error handling
 
-When the token broker returns a permanent error, the proxy responds with plain-language JSON and the portal URL instead of masking it as `502`. It caches the failure for 60 seconds, exposes `lastErrorCode` and `lastErrorMessage` on `/healthz` and `/_agy_connect/health`, and switches the status bar to `$(warning) AI Grant: Re-enroll Required`.
+When the token broker returns a permanent error, the proxy responds with plain-language JSON and the portal URL instead of masking it as `502`. It caches the failure for 60 seconds, exposes `lastErrorCode` and `lastErrorMessage` on `/healthz` and `/_agy_connect/health`, and switches the status bar to `$(warning) AI Gateway: Reconnect Required`.
 
 | HTTP Status | Broker Error Codes | Meaning |
 | :--- | :--- | :--- |
@@ -102,15 +102,15 @@ When the token broker returns a permanent error, the proxy responds with plain-l
 
 | Command ID | Title | Description |
 | :--- | :--- | :--- |
-| `agyConnect.connect` | Antigravity Connect: Sign In & Connect | Quick menu to enroll with a code, open the portal, or view status |
-| `agyConnect.connectWithCode` | Antigravity Connect: Connect with Enrollment Code | Enroll by pasting a full `antigravity://` / `vscode://` link or a bootstrap code |
-| `agyConnect.openUsageMonitor` | Antigravity Connect: Open Usage Monitor | Focus the Antigravity Usage sidebar panel (or open it in an editor tab) |
-| `agyConnect.openCopilotChat` | Antigravity Connect: Open Copilot Chat | Open GitHub Copilot Chat, or sign in first if you are signed out |
-| `agyConnect.startCopilotCli` | Antigravity Connect: Start Copilot CLI | Open a terminal with the command to start the GitHub Copilot CLI using a company model |
-| `agyConnect.refreshUsage` | Antigravity Connect: Refresh Usage | Force an immediate usage sync from the gateway |
-| `agyConnect.requestTopUp` | Antigravity Connect: Request Budget Top-Up | Open the Developer Portal top-up flow in your browser |
-| `agyConnect.status` | Antigravity Connect: Connection & Grant Status | View user, team, grant expiry, proxy health, backup state, and 1-click revert |
-| `agyConnect.revert` | Antigravity Connect: Disconnect & Restore Original Config | Revoke device (best-effort), stop proxy, clear secrets, and restore `~/.gemini/config/config.json` and Copilot CLI `providers.json` |
+| `agyConnect.connect` | AI Enterprise Gateway: Sign In & Connect | Quick menu to enroll with a code, open the portal, or view status |
+| `agyConnect.connectWithCode` | AI Enterprise Gateway: Connect with Link or Code | Enroll by pasting a full `antigravity://` / `vscode://` link or a bootstrap code |
+| `agyConnect.openUsageMonitor` | AI Enterprise Gateway: Open Usage Monitor | Focus the AI Enterprise Gateway Usage sidebar panel (or open it in an editor tab) |
+| `agyConnect.openCopilotChat` | AI Enterprise Gateway: Open Copilot Chat | Open GitHub Copilot Chat, or sign in first if you are signed out |
+| `agyConnect.startCopilotCli` | AI Enterprise Gateway: Start Copilot CLI | Open a terminal with the command to start the GitHub Copilot CLI using a company model |
+| `agyConnect.refreshUsage` | AI Enterprise Gateway: Refresh Usage | Force an immediate usage sync from the gateway |
+| `agyConnect.requestTopUp` | AI Enterprise Gateway: Request Budget Top-Up | Open the Developer Portal top-up flow in your browser |
+| `agyConnect.status` | AI Enterprise Gateway: Connection & Usage Status | View user, team, grant expiry, proxy health, backup state, and 1-click revert |
+| `agyConnect.revert` | AI Enterprise Gateway: Disconnect & Restore Original Config | Revoke device (best-effort), stop proxy, clear secrets, and restore `~/.gemini/config/config.json` and Copilot CLI `providers.json` |
 
 ## Settings
 

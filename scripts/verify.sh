@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Antigravity Enterprise Budget Gateway — Unified 8-Gate E2E Verification Suite
+# AI Enterprise Gateway — Unified 8-Gate E2E Verification Suite
 # ==============================================================================
 # Verifies a deployed Cloud Run Control Plane + LiteLLM Gateway over live HTTPS
 # across all auth modes (gcp_identity IAP, oidc_sso, local_pilot / self_serve).
@@ -910,7 +910,7 @@ PYEOF
 }
 
 echo "================================================================================"
-echo " Antigravity Enterprise Budget Gateway — Unified E2E Verification"
+echo " AI Enterprise Gateway — Unified E2E Verification"
 echo " Project / Region : ${PROJECT_ID:-<unset>} / ${REGION} (env=${ENV_NAME})"
 echo " Auth Mode        : ${AUTH_MODE}"
 if [[ "${PROD_SAFE}" == "true" ]]; then

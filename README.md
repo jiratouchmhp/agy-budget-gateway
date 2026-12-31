@@ -1,4 +1,4 @@
-# Antigravity Enterprise Budget Gateway
+# AI Enterprise Gateway
 
 Pay-As-You-Go Vertex AI avoids fixed Antigravity seat licenses, but teams still need hard spend limits, enterprise SSO, and prompt protection. This gateway sits in front of your models to enforce budgets, keep static API keys off laptops, and redact sensitive data inline.
 

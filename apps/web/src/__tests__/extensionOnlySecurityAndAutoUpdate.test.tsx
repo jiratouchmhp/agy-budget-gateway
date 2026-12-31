@@ -347,7 +347,7 @@ describe('Extension-Only Web Console UI, Zero Static Keys & Anti-Phishing Approv
       hardenedSettings,
     );
     expect(hardenedHtml).toContain('dist-card-ide-extension');
-    expect(hardenedHtml).toContain('Antigravity Connect Extension (.vsix)');
+    expect(hardenedHtml).toContain('AI Enterprise Gateway Extension (.vsix)');
     expect(hardenedHtml).toContain('v1.2.0');
     expect(hardenedHtml).toContain('Build 9f8e7d6c5b');
     expect(hardenedHtml).toContain('Host-pinned &amp; verified');

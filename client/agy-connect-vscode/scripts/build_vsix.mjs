@@ -12,6 +12,7 @@ const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
 export const REQUIRED_SRC_FILES = [
   'antigravityBridge.js',
   'autoUpdater.js',
+  'brand.js',
   'chatMessages.js',
   'configBackup.js',
   'copilotCli.js',
@@ -31,7 +32,7 @@ export const REQUIRED_SRC_FILES = [
   'workspaceAttribution.js',
 ];
 
-export const REQUIRED_ASSET_FILES = ['antigravity-activitybar.svg', 'icon.png'];
+export const REQUIRED_ASSET_FILES = ['gateway-activitybar.svg', 'icon.png'];
 
 // Precompute standard IEEE 802.3 CRC-32 lookup table (polynomial 0xedb88320).
 const CRC32_TABLE = (() => {

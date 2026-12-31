@@ -10,7 +10,7 @@ import { UsageUnavailableBanner } from '../costs/parts';
 import { formatHumanDate, sanitizePlainText } from '../finops/finopsFormat';
 import { Loaded } from '../finops/parts';
 import type { Request } from '../finops/useRequest';
-import { AntigravityLogo } from '../icons/BrandIcons';
+import { PlatformLogo } from '../icons/BrandIcons';
 import { useToast } from '../ToastProvider';
 import { CapMeter } from '../ui/Bars';
 import { Card } from '../ui/Card';
@@ -136,7 +136,7 @@ export function SummaryMessageCard({
               return (
                 <div className="flex gap-3 rounded-xl border border-line bg-paper p-4">
                   <span className="grid size-9 shrink-0 place-items-center rounded-[10px] border border-line bg-card">
-                    <AntigravityLogo size={20} />
+                    <PlatformLogo size={20} />
                   </span>
                   <div className="min-w-0 flex-1 text-small text-mid [&_strong]:font-mono-tabular [&_strong]:font-semibold [&_strong]:text-ink">
                     <p className="text-body font-semibold text-secondary-ink">

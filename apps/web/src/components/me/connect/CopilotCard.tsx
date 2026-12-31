@@ -1,7 +1,13 @@
-import { Building2, CircleHelp, CodeXml, MessagesSquare, Puzzle, Server, Terminal, type LucideIcon } from 'lucide-react';
+import { Building2, CircleHelp, CodeXml, Puzzle, Server, Terminal, type LucideIcon } from 'lucide-react';
 import { fill, type PortalCopy } from '../../../i18n/portalCopy';
+import { cn } from '../../../utils/cn';
+import { GitHubCopilotLogo } from '../../icons/BrandIcons';
 import { Card, Marked } from '../../ui/Card';
 import { Disclosure } from './parts';
+
+function CopilotTileGlyph({ className }: { className?: string }) {
+  return <GitHubCopilotLogo className={cn(className, 'text-ink')} />;
+}
 
 /** Copilot support came with version 1.4.0. A device that sent no version number counts as new enough. */
 const knowsCopilot = (extensionVersion: string) =>
@@ -26,7 +32,7 @@ export function CopilotCard({
   if (!enabled) {
     return (
       <p data-testid="portal-copilot-off" className="flex items-center gap-2 px-[18px] text-small text-muted">
-        <MessagesSquare className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+        <GitHubCopilotLogo size={14} className="size-3.5 shrink-0" />
         {tp.copilotOff}
       </p>
     );
@@ -48,7 +54,7 @@ export function CopilotCard({
   ];
 
   return (
-    <Card span={12} flush icon={MessagesSquare} title={tp.copilotTitle} finding={tp.copilotFinding} testId="portal-copilot-card">
+    <Card span={12} flush icon={CopilotTileGlyph} tone="plain" title={tp.copilotTitle} finding={tp.copilotFinding} testId="portal-copilot-card">
       <ol className="grid grid-cols-1 gap-2.5 px-[18px] pb-3 sm:grid-cols-3">
         {steps.map((step, i) => (
           <li key={i} className="flex min-w-0 items-center gap-2.5 rounded-xl border border-line bg-paper px-3 py-2.5">

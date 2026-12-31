@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Antigravity Enterprise Gateway — Pilot / Demo mTLS Certificate Generator
+# AI Enterprise Gateway — Pilot / Demo mTLS Certificate Generator
 # ==============================================================================
 # Generates a self-contained test Root CA (ca.pem / ca.key) and a workstation
 # client certificate (client.pem / client.key) containing the user's corporate
@@ -24,7 +24,7 @@ EMAIL=""
 OUT_DIR="./certs/pilot-mtls"
 DAYS="365"
 CA_DAYS="1825"
-ORG_NAME="Antigravity Enterprise Pilot PKI"
+ORG_NAME="AI Enterprise Gateway Pilot PKI"
 
 usage() {
   cat <<'EOF'
@@ -36,7 +36,7 @@ Required:
 Options:
   --out-dir <dir>       Output directory (default: ./certs/pilot-mtls; never commit to git)
   --days <int>          Client certificate validity in days (default: 365)
-  --org <name>          Certificate Organization name (default: "Antigravity Enterprise Pilot PKI")
+  --org <name>          Certificate Organization name (default: "AI Enterprise Gateway Pilot PKI")
   -h, --help            Show this help message
 EOF
 }

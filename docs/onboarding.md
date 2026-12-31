@@ -394,12 +394,12 @@ Use **Manual Self-Serve** for BYOD laptops and fast pilots (no admin elevation).
 
 Determine `<SETUP_BASE>` from your deployment: `https://<OFFICIAL_DOWNLOAD_DOMAIN>/agy-broker/setup` (or `/api/v1/setup` without IAP) when `officialDownloadDomain` is set, `https://<GATEWAY_HOST>/agy-broker/setup` when Cloud Run IAP is enabled, or `https://<CONTROL_PLANE_HOST>/api/v1/setup` when IAP is disabled.
 
-#### Option A: Antigravity IDE Extension (`antigravity-gateway.agy-connect`, Default)
+#### Option A: AI Enterprise Gateway IDE Extension (`antigravity-gateway.agy-connect`, Default)
 
 Best for Antigravity IDE or VS Code users who want zero terminal commands and no separate binary. See [client/agy-connect-vscode/README.md](../client/agy-connect-vscode/README.md) for settings.
 
-1. Install **Antigravity Zero-Key Connect** (`antigravity-gateway.agy-connect`) from Open VSX, or download `<SETUP_BASE>/extension.vsix` and choose **Extensions → `...` → Install from VSIX...**. Existing legacy `gov-agy.agy-connect` installs auto-prompt for a 1-click upgrade on activation.
-2. Sign in to **My usage** (`/me`, calls `POST /api/v1/broker/self-bootstrap`) and click **Connect IDE** to launch `antigravity://antigravity-gateway.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...`. If custom links are blocked, run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`) from the Command Palette.
+1. Install **AI Enterprise Gateway** (`antigravity-gateway.agy-connect`) from Open VSX, or download `<SETUP_BASE>/extension.vsix` and choose **Extensions → `...` → Install from VSIX...**. Existing legacy `gov-agy.agy-connect` installs auto-prompt for a 1-click upgrade on activation.
+2. Sign in to **My usage** (`/me`, calls `POST /api/v1/broker/self-bootstrap`) and click **Connect IDE** to launch `antigravity://antigravity-gateway.agy-connect/enroll?code=...&broker=...&gateway=...&controlPlane=...`. If custom links are blocked, run **AI Enterprise Gateway: Connect with Link or Code** (`agyConnect.connectWithCode`) from the Command Palette.
 3. Confirm the broker hostname in the modal prompt (validated against `https://` and `agyConnect.trustedBrokerHosts`).
 
 The extension backs up `config.json`, creates a P-256 keypair inside VS Code `SecretStorage`, starts a loopback proxy on `127.0.0.1:8787` (`agyConnect.localPort`), keeps 15-minute `agy_bt_<jwt>` tokens in RAM, and signs inference and `/agy-otel/*` traffic with DPoP proofs.
@@ -408,7 +408,7 @@ The extension backs up `config.json`, creates a P-256 keypair inside VS Code `Se
 
 **Still seeing native models?** The developer signed in, but Antigravity still lists its built-in models instead of the team's models.
 
-- **Version 1.2.3 or later:** The extension restarts Antigravity by itself after sign-in and sign-out. Other open windows ask first. If the status bar or the **Antigravity Usage** view says **Restart to load gateway models**, click it to restart. The Antigravity IDE asks to reload the window instead, and may ask again each time it opens.
+- **Version 1.2.3 or later:** The extension restarts Antigravity by itself after sign-in and sign-out. Other open windows ask first. If the status bar says **Restart Antigravity to load models** or the **AI Enterprise Gateway Usage** view says **Restart to load gateway models**, click it to restart. The Antigravity IDE asks to reload the window instead, and may ask again each time it opens.
 - **Version 1.2.2 or older:** Update the extension. Until then, quit VS Code completely and open it again after signing in. Avoid **Reload Window**, which can bring the native models back.
 - **Still built-in names after a restart?** The team may have no models enabled. Antigravity then shows built-in names even though the developer is connected. Check **Models** in the Admin Console and enable at least one for the team.
 
@@ -467,8 +467,8 @@ Both the IDE extension and `agy-connect` reuse your workstation's DPoP session a
 
 #### In VS Code / Antigravity IDE
 
-- **Status Bar meter:** Displays `AGY $spend/$cap (pct) · tok/s`, shows Daily/Monthly/Team/cache bars on hover, and switches to warning/error colors at 85% and 100%. Adjust density with `agyConnect.statusBarFormat` (`detailed`, `compact`, `minimal`).
-- **Activity Bar panel:** Open **Antigravity Usage** (**Antigravity Connect: Open Usage Monitor**) for `Today / Month / 14d` views, 4-segment token anatomy (Uncached Input, Cached Input, Thinking, Output), budget bars with reset countdown, 14-day burn chart, top models/tools, recent calls, enrolled devices, and 1-click **Request Top-Up**.
+- **Status Bar meter:** Displays `AI $spend/$cap (pct) · tok/s`, shows Daily/Monthly/Team/cache bars on hover, and switches to warning/error colors at 85% and 100%. Adjust density with `agyConnect.statusBarFormat` (`detailed`, `compact`, `minimal`).
+- **Activity Bar panel:** Open **AI Enterprise Gateway Usage** (**AI Enterprise Gateway: Open Usage Monitor**) for `Today / Month / 14d` views, 4-segment token anatomy (Uncached Input, Cached Input, Thinking, Output), budget bars with reset countdown, 14-day burn chart, top models/tools, recent calls, enrolled devices, and 1-click **Request Top-Up**.
 - **Threshold alerts:** Fires once per scope and cycle at **70%**, **85%**, **90%**, and **100%** (`agyConnect.usageAlertsEnabled`, `agyConnect.usageRefreshSeconds`).
 
 #### In Terminal and `agy` CLI
@@ -492,7 +492,7 @@ Before the first write, every installer copies `~/.gemini/config/config.json` to
 
 When reverting, if you modified other keys in `config.json` after enrolling (`sha256(current) != writtenConfigSha256`), revert strips only `gateway` and `models` to keep your themes, MCP servers, and hooks. Otherwise it restores the byte-for-byte backup (or removes `config.json` if `existedBefore: false`), revokes the device server-side, stops the proxy/service, clears Keychain/DPAPI/`libsecret`/`SecretStorage`, deletes `gateway.env`, and strips only the `# >>> agy-connect initialize >>>` shell block.
 
-- **IDE Extension:** Click **Antigravity Connect** in the status bar → **Disconnect & Restore Original Config** (`agyConnect.revert`).
+- **IDE Extension:** Click the **AI Enterprise Gateway** item in the status bar (`AI Gateway` or `AI $...`) → **Disconnect & Restore Original Config** (`agyConnect.revert`).
 - **Windows MSI:** Uninstall **Antigravity Connect** in **Settings → Apps → Installed apps** (automatically invokes `agy-connect.exe revert --yes` via `RunAgyConnectRevertOnUninstall`).
 - **CLI / Package Removal:** Run the revert command for your OS, then restart Antigravity:
 

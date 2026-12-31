@@ -1,16 +1,18 @@
 'use strict';
 
+const { BRAND_NAME } = require('./brand');
+
 /**
  * Turns an answer in which the Gateway refuses a call into words for a developer.
  */
 
 const TEXT = {
-  signedOut: 'You are signed out. Sign in again in the Antigravity panel, then send your message once more.',
+  signedOut: `You are signed out. Sign in again in the ${BRAND_NAME} panel, then send your message once more.`,
   off: 'Your admin has turned off GitHub Copilot for company models.',
   notApproved: 'Your company only allows approved tools for its models. Ask your admin about GitHub Copilot.',
   noAccess: 'Your company does not let you use its models right now. Ask your admin.',
   budget: 'You have used your allowance.',
-  askForMore: 'You can ask for more in the Antigravity panel.',
+  askForMore: `You can ask for more in the ${BRAND_NAME} panel.`,
   tooExpensive:
     'This request costs more than your company allows for one request. Start a new chat or pick a cheaper model.',
   chatTooLong: 'This chat is too long for one request. Start a new chat.',
@@ -21,7 +23,7 @@ const TEXT = {
   answerStopped: 'A safety check stopped this answer. Try to ask in a different way.',
   checkDown: 'The safety check does not answer right now. Try again in a moment.',
   gatewayDown: 'Your company gateway has a problem right now. Try again in a moment.',
-  update: 'This version of Antigravity Connect is too old. Update it in the Antigravity panel.',
+  update: `This version of ${BRAND_NAME} is too old. Update it in the ${BRAND_NAME} panel.`,
   busy: 'Too many calls are running at once. Try again in a few seconds.',
   unreachable: 'Your company gateway cannot be reached. Check your network or VPN, then try again.',
   lost: 'The connection to your company gateway was lost. Try again.',

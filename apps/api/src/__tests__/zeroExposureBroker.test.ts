@@ -1219,7 +1219,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       expect(blockedRes.statusCode).toBe(403);
       expect(blockedRes.json()).toEqual({
         error:
-          'Pipe-to-shell scripts are disabled by distribution policy. Use the official Antigravity IDE extension or signed OS installer.',
+          'Pipe-to-shell scripts are disabled by distribution policy. Use the official IDE extension or signed OS installer.',
         code: 'PIPE_TO_SHELL_DISABLED',
         manifestUrl: 'https://cp.corp.example/api/v1/setup/manifest',
       });

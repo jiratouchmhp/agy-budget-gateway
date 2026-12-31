@@ -128,7 +128,7 @@ async function runRow(row, shared, outDir) {
 
 function printSummary({ versions, vsix, rows }) {
   console.log(`\nVS Code ${versions.vscode}, Antigravity ${versions.antigravity}, agy ${versions.agy}, on ${process.platform}-${process.arch}`);
-  console.log(`Antigravity Connect ${vsix.version} (${vsix.file}, sha256 ${vsix.sha256.slice(0, 12)})\n`);
+  console.log(`AI Enterprise Gateway ${vsix.version} (${vsix.file}, sha256 ${vsix.sha256.slice(0, 12)})\n`);
   const width = Math.max(...rows.map((r) => r.title.length));
   for (const r of rows) {
     const score = r.status === 'skip' ? r.reason : `${r.passed}/${r.total}  ${r.seconds}s`;

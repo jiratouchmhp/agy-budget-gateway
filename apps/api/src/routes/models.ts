@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
+  BRAND_NAME,
   CreateModelCatalogInputSchema,
   CreateProviderCredentialInputSchema,
   DEFAULT_BUDGET_THRESHOLDS,
@@ -6531,14 +6532,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const payload =
       input.channel === 'slack'
         ? {
-            text: `Antigravity FinOps webhook test — connection verified (${hostLabel}).`,
+            text: `${BRAND_NAME} webhook test — connection verified (${hostLabel}).`,
           }
         : {
             '@type': 'MessageCard',
             '@context': 'http://schema.org/extensions',
-            summary: 'Antigravity FinOps Webhook Test',
+            summary: `${BRAND_NAME} Webhook Test`,
             themeColor: '2E6FFF',
-            title: 'Antigravity FinOps Alert Webhook Verified',
+            title: `${BRAND_NAME} Alert Webhook Verified`,
             text: `Budget guardrail notifications from ${hostLabel} are connected and delivering properly.`,
           };
 

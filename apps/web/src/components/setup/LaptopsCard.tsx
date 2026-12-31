@@ -1,4 +1,4 @@
-import type { ModelCatalogEntry } from '@agy/shared';
+import { BRAND_NAME, type ModelCatalogEntry } from '@agy/shared';
 import { Laptop, MessageSquareText, Puzzle, RefreshCw, ShieldCheck } from 'lucide-react';
 import { Card } from '../ui/Card';
 import { Chip } from '../ui/Chip';
@@ -57,7 +57,7 @@ export function buildWorkstationRolloutPlan({
     snippetKind: 'message',
     copyLabel: 'Copy onboarding message',
     snippet: [
-      'You now have access to Antigravity through our enterprise gateway. Follow these 3 steps to get started:',
+      `You now have access to ${BRAND_NAME}. Follow these 3 steps to get started:`,
       '',
       `1. Open ${portal}, sign in, and download the pre-configured, auto-updating agy-connect.vsix extension.`,
       '2. Install agy-connect.vsix in Antigravity IDE or VS Code, then click "Sign In & Connect" in the sidebar (or "Connect in Antigravity IDE / VS Code" on the portal).',

@@ -1,6 +1,6 @@
 # Infrastructure, Architecture, and Security
 
-This guide explains how Antigravity Enterprise Budget Gateway runs on Google Cloud. It covers service topology, broker-based authentication without static API keys, the 5-layer threat model, the IAP relay, signed client releases, Terraform modules, IAM, sizing profiles, and runtime enforcement.
+This guide explains how AI Enterprise Gateway runs on Google Cloud. It covers service topology, broker-based authentication without static API keys, the 5-layer threat model, the IAP relay, signed client releases, Terraform modules, IAM, sizing profiles, and runtime enforcement.
 
 ## System Topology
 
@@ -81,7 +81,7 @@ When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identit
 | Gateway Relay Route | Upstream Control Plane Route | Purpose |
 | :--- | :--- | :--- |
 | `GET`/`HEAD /agy-broker/setup/manifest` | `/api/v1/setup/manifest` | Public distribution flags, endpoints, and SHA-256 metadata |
-| `GET`/`HEAD /agy-broker/setup/extension.vsix` | `/api/v1/setup/extension.vsix` | Streaming Antigravity IDE extension download (`.vsix`). The public file contains the name of the organization, because GitHub Copilot shows it above the models. |
+| `GET`/`HEAD /agy-broker/setup/extension.vsix` | `/api/v1/setup/extension.vsix` | Streaming IDE extension download (`.vsix`). The public file contains the name of the organization, because GitHub Copilot shows it above the models. |
 | `GET`/`HEAD /agy-broker/setup/package/{pkg_format}` | `/api/v1/setup/package/{pkg_format}` | Streaming signed installers or redirects to `CLIENT_RELEASE_BASE_URL` (`macos-pkg`, `windows[-arm64]-msi`, `linux[-arm64]-{deb,rpm}`) |
 | `GET`/`HEAD /agy-broker/setup/checksums.txt` | `/api/v1/setup/checksums.txt` | Unified `SHA256SUMS` for binaries, `.vsix`, and OS packages |
 | `GET`/`HEAD /agy-broker/setup/binary/{os}/{arch}` | `/api/v1/setup/binary/{os}/{arch}` | Allowlisted binaries (`darwin\|linux\|windows` × `amd64\|arm64`) |

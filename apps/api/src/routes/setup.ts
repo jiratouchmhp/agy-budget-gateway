@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  BRAND_NAME,
   DEFAULT_LAPTOP_SAFETY_POLICY,
   DirectPaygoMdmQuerySchema,
+  EXTENSION_DISPLAY_NAME,
   LaptopSafetyPolicySchema,
   MINIMUM_ANTIGRAVITY_CLI_VERSION_FOR_LAPTOP_SAFETY,
   MtlsMdmQuerySchema,
@@ -647,7 +649,7 @@ function replyPipeToShellDisabled(reply: FastifyReply, setupBaseUrl: string) {
   reply.header('Cache-Control', 'no-store');
   return reply.code(403).send({
     error:
-      'Pipe-to-shell scripts are disabled by distribution policy. Use the official Antigravity IDE extension or signed OS installer.',
+      'Pipe-to-shell scripts are disabled by distribution policy. Use the official IDE extension or signed OS installer.',
     code: 'PIPE_TO_SHELL_DISABLED',
     manifestUrl: `${setupBaseUrl}/manifest`,
   });
@@ -772,7 +774,7 @@ function renderInstallSh(params: {
   bootstrapCode: string;
 }): string {
   return `#!/usr/bin/env bash
-# Antigravity Enterprise & Citizen Zero-Key-Exposure Installer (macOS / Linux)
+# ${BRAND_NAME} Zero-Key-Exposure Installer (macOS / Linux)
 # Bash 3.2 portable — automatically backs up existing ~/.gemini/config/config.json.
 set -euo pipefail
 
@@ -866,7 +868,7 @@ function renderInstallPs1(params: {
   setupBaseUrl: string;
   bootstrapCode: string;
 }): string {
-  return `# Antigravity Enterprise & Citizen Zero-Key-Exposure Installer (Windows PowerShell)
+  return `# ${BRAND_NAME} Zero-Key-Exposure Installer (Windows PowerShell)
 $ErrorActionPreference = 'Stop'
 
 $ControlPlaneUrl = '${params.controlPlaneUrl}'
@@ -950,7 +952,7 @@ finally {
 
 function renderUninstallSh(): string {
   return `#!/usr/bin/env bash
-# Antigravity Enterprise & Citizen 1-Command Clean Revert (macOS / Linux)
+# ${BRAND_NAME} 1-Command Clean Revert (macOS / Linux)
 # Bash 3.2 portable — restores backed-up ~/.gemini/config/config.json even if agy-connect was deleted.
 set -euo pipefail
 
@@ -1048,12 +1050,12 @@ rm -f \\
   "\${HOME}/.config/antigravity/active_profile" \\
   "\${HOME}/.config/antigravity/device.json" \\
   "\${HOME}/.local/bin/agy-connect"
-echo "[OK] Antigravity Enterprise Gateway configuration reverted cleanly."
+echo "[OK] ${BRAND_NAME} configuration reverted cleanly."
 `;
 }
 
 function renderUninstallPs1(): string {
-  return `# Antigravity Enterprise & Citizen 1-Command Clean Revert (Windows PowerShell)
+  return `# ${BRAND_NAME} 1-Command Clean Revert (Windows PowerShell)
 $ErrorActionPreference = 'Stop'
 
 $BinCmd = Get-Command agy-connect.exe -ErrorAction SilentlyContinue
@@ -1165,7 +1167,7 @@ if (Test-Path -LiteralPath $ConfigDir) {
 $DpapiCreds = Join-Path (Join-Path $env:LOCALAPPDATA 'Antigravity\\agy-connect') 'credentials.dpapi'
 Remove-Item -LiteralPath $DpapiCreds -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $LocalBin -Force -ErrorAction SilentlyContinue
-Write-Host "[OK] Antigravity Enterprise Gateway configuration reverted cleanly." -ForegroundColor Green
+Write-Host "[OK] ${BRAND_NAME} configuration reverted cleanly." -ForegroundColor Green
 `;
 }
 
@@ -1571,7 +1573,7 @@ function renderLinuxMdmBundle(params: {
   const targetPath = MTLS_DEFAULT_PATHS.linux.adminSettingsPath;
 
   const systemdUnit = `[Unit]
-Description=Antigravity Zero-Key-Exposure Local DPoP Broker (agy-connect)
+Description=${BRAND_NAME} Zero-Key-Exposure Local DPoP Broker (agy-connect)
 After=network-online.target
 
 [Service]
@@ -1590,7 +1592,7 @@ WantedBy=default.target
   const urlHandlerDesktop = `[Desktop Entry]
 Version=1.0
 Type=Application
-Name=Antigravity Connect URL Handler
+Name=${EXTENSION_DISPLAY_NAME} URL Handler
 Comment=Enroll workstation via agy-connect:// deep link
 Exec=/usr/local/bin/agy-connect enroll-uri %u
 Terminal=false
@@ -1761,7 +1763,7 @@ function renderExtensionOnlyMdmBundle(
   if (os === 'macos') {
     const policyPath = '/Library/Application Support/Antigravity/managed_extension_settings.json';
     const installScriptContent = `#!/usr/bin/env bash
-# Jamf Pro Postinstall Script — Antigravity Connect IDE Extension (extension_only, macOS)
+# Jamf Pro Postinstall Script — ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only, macOS)
 # Bash 3.2 portable. Verifies live stamped SHA-256, installs .vsix into installed editors,
 # and writes minimal pinned-host managed policy JSON (zero extra background daemon).
 set -euo pipefail
@@ -1860,7 +1862,7 @@ echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated:
 `;
 
     const detectScript = `#!/usr/bin/env bash
-# Jamf Extension Attribute / Compliance Check — Antigravity Connect Extension (extension_only)
+# Jamf Extension Attribute / Compliance Check — ${EXTENSION_DISPLAY_NAME} Extension (extension_only)
 set -euo pipefail
 POLICY_FILE="${policyPath}"
 if [ -f "\${POLICY_FILE}" ] && grep -q '"agyConnect.requirePinnedHost": true' "\${POLICY_FILE}"; then
@@ -1879,7 +1881,7 @@ fi
       detectOrServiceFilename: 'jamf_detect_antigravity_extension.sh',
       detectOrServiceContent: detectScript,
       notes: [
-        'Extension-only fleet push: installs the pre-configured Antigravity Connect (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or OS installer notarization.',
+        `Extension-only fleet push: installs the pre-configured ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or OS installer notarization.`,
         'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `shasum -a 256` before calling `--install-extension` (failing closed on mismatch).',
         'Writes minimal host-pinning JSON (`agyConnect.requirePinnedHost: true`, `agyConnect.autoUpdate: "auto"`) so future updates apply automatically inside the IDE.',
       ],
@@ -1888,7 +1890,7 @@ fi
 
   if (os === 'windows') {
     const policyPath = 'C:\\ProgramData\\Antigravity\\managed_extension_settings.json';
-    const installScriptContent = `# Microsoft Intune Win32 Install Script — Antigravity Connect IDE Extension (extension_only, Windows)
+    const installScriptContent = `# Microsoft Intune Win32 Install Script — ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only, Windows)
 # Verifies live stamped SHA-256, installs .vsix via antigravity/code CLI, and writes pinned-host policy JSON (zero extra daemon).
 $ErrorActionPreference = 'Stop'
 
@@ -1989,7 +1991,7 @@ finally {
 }
 `;
 
-    const detectScript = `# Microsoft Intune Win32 Detection Script — Antigravity Connect Extension (extension_only)
+    const detectScript = `# Microsoft Intune Win32 Detection Script — ${EXTENSION_DISPLAY_NAME} Extension (extension_only)
 $ErrorActionPreference = 'Stop'
 $PolicyFile = '${policyPath}'
 try {
@@ -2014,7 +2016,7 @@ try {
       detectOrServiceFilename: 'intune_detect_antigravity_extension.ps1',
       detectOrServiceContent: detectScript,
       notes: [
-        'Extension-only Intune deployment: installs the pre-configured Antigravity Connect (.vsix) directly into Antigravity IDE / VS Code with zero extra daemon or background service.',
+        `Extension-only Intune deployment: installs the pre-configured ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero extra daemon or background service.`,
         'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `Get-FileHash -Algorithm SHA256` before calling `--install-extension` (failing closed on mismatch).',
         'Writes C:\\ProgramData\\Antigravity\\managed_extension_settings.json with strict NTFS ACLs (SYSTEM:F, Administrators:F, Users:R) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "auto"`.',
       ],
@@ -2024,7 +2026,7 @@ try {
   // Linux (Ansible / Bash)
   const policyPath = '/etc/antigravity/managed_extension_settings.json';
   const installScriptContent = `#!/usr/bin/env bash
-# Linux Ansible / Fleet Install Script — Antigravity Connect IDE Extension (extension_only)
+# Linux Ansible / Fleet Install Script — ${EXTENSION_DISPLAY_NAME} IDE Extension (extension_only)
 # Bash 3.2 portable. Verifies live stamped SHA-256, installs .vsix into installed editors,
 # and writes minimal pinned-host managed policy JSON (zero extra background daemon).
 set -euo pipefail
@@ -2082,7 +2084,7 @@ echo "[OK] Deployed pinned extension policy to \${POLICY_FILE} (editors updated:
 `;
 
   const verifyScript = `#!/usr/bin/env bash
-# Linux Compliance Verification Script — Antigravity Connect Extension (extension_only)
+# Linux Compliance Verification Script — ${EXTENSION_DISPLAY_NAME} Extension (extension_only)
 set -euo pipefail
 test -f "${policyPath}"
 grep -q '"agyConnect.requirePinnedHost": true' "${policyPath}"
@@ -2098,7 +2100,7 @@ echo "OK: ${policyPath} present (mode=extension_only, extension=${safePublisherI
     detectOrServiceFilename: 'verify_antigravity_extension_linux.sh',
     detectOrServiceContent: verifyScript,
     notes: [
-      'Extension-only Ansible/Bash rollout: installs the pre-configured Antigravity Connect (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or system service.',
+      `Extension-only Ansible/Bash rollout: installs the pre-configured ${EXTENSION_DISPLAY_NAME} (.vsix) directly into Antigravity IDE / VS Code with zero background daemon or system service.`,
       'Verifies the downloaded .vsix against its exact stamped SHA-256 checksum via `sha256sum` before calling `--install-extension` (failing closed on mismatch).',
       'Deploys /etc/antigravity/managed_extension_settings.json (root:root 0644) pinning `agyConnect.requirePinnedHost: true` and `agyConnect.autoUpdate: "auto"`.',
     ],

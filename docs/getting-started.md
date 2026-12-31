@@ -1,6 +1,6 @@
 # Getting Started (Day 0)
 
-Use this guide to deploy Antigravity Enterprise Budget Gateway to Google Cloud, verify the live stack, and tear it down cleanly. Deploying creates billable GCP resources: Cloud Run, Cloud SQL, Memorystore Redis, Cloud NAT, BigQuery, Secret Manager, and Cloud KMS.
+Use this guide to deploy AI Enterprise Gateway to Google Cloud, verify the live stack, and tear it down cleanly. Deploying creates billable GCP resources: Cloud Run, Cloud SQL, Memorystore Redis, Cloud NAT, BigQuery, Secret Manager, and Cloud KMS.
 
 > **Want a local run first?** Run `make start-local` for a clean starter workspace with zero mock data and a ready admin login (`admin@local.dev` / `local-admin-password-change-me`), or run `make demo-local` to explore the seeded Acme Global Financial dataset. See the [Demo Guide](../DEMOGUIDE.md) and [Local Development](local-development.md).
 

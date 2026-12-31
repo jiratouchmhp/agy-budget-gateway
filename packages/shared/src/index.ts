@@ -16,6 +16,7 @@ import type {
 } from './types.js';
 
 export * from './types.js';
+export * from './brand.js';
 export * from './blockReason.js';
 export * from './memberAllowance.js';
 export * from './rbac.js';

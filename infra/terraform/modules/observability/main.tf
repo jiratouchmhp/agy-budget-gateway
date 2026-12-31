@@ -18,7 +18,7 @@ terraform {
 resource "google_bigquery_dataset" "ag_finops" {
   project       = var.project_id
   dataset_id    = "ag_finops"
-  friendly_name = "Antigravity FinOps & Hierarchical Cost Attribution (Metadata Only)"
+  friendly_name = "AI Enterprise Gateway & Hierarchical Cost Attribution (Metadata Only)"
   location      = var.region
 
   access {
@@ -57,7 +57,7 @@ resource "google_bigquery_table" "inference_usage_events" {
   project             = var.project_id
   dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
   table_id            = "inference_usage_events"
-  friendly_name       = "Antigravity FinOps Inference Usage Events (Metadata Only)"
+  friendly_name       = "AI Enterprise Gateway Inference Usage Events (Metadata Only)"
   deletion_protection = var.bq_deletion_protection
 
   time_partitioning {
@@ -170,7 +170,7 @@ resource "google_bigquery_table" "v_finops_hierarchy_monthly" {
   project             = var.project_id
   dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
   table_id            = "v_finops_hierarchy_monthly"
-  friendly_name       = "Antigravity FinOps Monthly Hierarchy Rollup View"
+  friendly_name       = "AI Enterprise Gateway Monthly Hierarchy Rollup View"
   deletion_protection = false
 
   view {
@@ -248,7 +248,7 @@ resource "google_bigquery_table" "v_finops_focus_daily" {
   project             = var.project_id
   dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
   table_id            = "v_finops_focus_daily"
-  friendly_name       = "Antigravity FinOps FOCUS 1.2 Normalized Daily View"
+  friendly_name       = "AI Enterprise Gateway FOCUS 1.2 Normalized Daily View"
   deletion_protection = false
 
   view {

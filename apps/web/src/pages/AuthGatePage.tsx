@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import type {
-  AuthDiscoverResponse,
-  AuthLoginMethodProvider,
-  AuthPostureMode,
-  AuthSessionResponse,
-  OpsCapabilities,
-  PublicLoginMethodsResponse,
+import {
+  formatPageTitle,
+  type AuthDiscoverResponse,
+  type AuthLoginMethodProvider,
+  type AuthPostureMode,
+  type AuthSessionResponse,
+  type OpsCapabilities,
+  type PublicLoginMethodsResponse,
 } from '@agy/shared';
 import {
   ArrowLeft,
@@ -272,7 +273,7 @@ export function AuthGatePage({
         : t.localSignInTitle;
 
   useEffect(() => {
-    document.title = `${title} · Antigravity FinOps`;
+    document.title = formatPageTitle(title);
   }, [title]);
 
   function dismissUrlError() {

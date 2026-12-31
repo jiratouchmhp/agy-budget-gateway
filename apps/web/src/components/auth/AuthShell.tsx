@@ -1,21 +1,40 @@
 import type { ReactNode } from 'react';
+import { BRAND_NAME, BRAND_PRIMARY, BRAND_SECONDARY } from '@agy/shared';
 import type { LucideIcon } from 'lucide-react';
 import { PortalLocaleToggle, type PortalLocale } from '../../i18n/portalCopy';
 import { cn } from '../../utils/cn';
-import { AntigravityLogo } from '../icons/BrandIcons';
+import { PlatformLogo } from '../icons/BrandIcons';
 import { ThemeSegmentedToggle } from '../ThemeProvider';
 import { IconTile } from '../ui/Chip';
 import type { Tone } from '../ui/tones';
 
 /** Logo and product name. On phones the name gives way to the buttons next to it. */
-export function BrandMark() {
+export function BrandMark({
+  size = 24,
+  hideNameOnMobile = true,
+  compact = false,
+  subTone = 'mid',
+}: {
+  size?: number;
+  hideNameOnMobile?: boolean;
+  compact?: boolean;
+  subTone?: 'mid' | 'muted';
+}) {
   return (
-    <span className="flex min-w-0 items-center gap-2.5 text-lead font-semibold tracking-[-0.02em] text-secondary-ink">
-      <AntigravityLogo size={24} className="shrink-0" />
-      <span className="hidden truncate sm:inline">
-        Antigravity <span className="font-normal text-mid">FinOps</span>
+    <span
+      className={cn(
+        'flex min-w-0 items-center font-semibold tracking-[-0.02em] text-secondary-ink',
+        compact ? 'gap-2 text-body' : 'gap-2.5 text-lead',
+      )}
+    >
+      <PlatformLogo size={size} className="shrink-0" />
+      <span title={BRAND_NAME} className={cn('truncate', hideNameOnMobile && 'hidden sm:inline')}>
+        {BRAND_PRIMARY}{' '}
+        <span className={cn('font-normal', subTone === 'muted' ? 'text-muted' : 'text-mid')}>
+          {BRAND_SECONDARY}
+        </span>
       </span>
-      <span className="sr-only sm:hidden">Antigravity FinOps</span>
+      {hideNameOnMobile ? <span className="sr-only sm:hidden">{BRAND_NAME}</span> : null}
     </span>
   );
 }

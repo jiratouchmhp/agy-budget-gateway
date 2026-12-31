@@ -416,7 +416,7 @@ describe('the Copilot CLI at the local proxy', () => {
   it('answers a refusal so that the CLI shows the reason at once', async () => {
     const budget = 'You have used your $25.00 budget for today. It resets on January 1 at 00:00 (UTC).';
     const cases = [
-      [429, budget, { 'x-agy-block-category': 'budget' }, 402, `${budget} You can ask for more in the Antigravity panel.`],
+      [429, budget, { 'x-agy-block-category': 'budget' }, 402, `${budget} You can ask for more in the AI Enterprise Gateway panel.`],
       [403, 'COPILOT_DISABLED: x', {}, 400, 'Your admin has turned off GitHub Copilot for company models.'],
       [403, 'MODEL_DISABLED: x', { 'x-agy-block-category': 'model_policy' }, 400, 'You cannot use this model right now. Pick another model.'],
     ];

@@ -154,7 +154,7 @@ When using Google Cloud Identity, grant **Groups Reader** to the printed `Contro
 1. **Identity and RBAC:** Open **Identity and access → Sign-in** to show synced IdP groups and role mappings. Verify that `finops_viewer` sees cost reports and CSV export with no prompt text or write actions, while `developer` sees only **My usage** (`/me`).
 2. **Workstation onboarding (no static API keys on disk):**
    - Open **My usage** (`/me`) and run 1-click `antigravity://` enrollment into `agy-connect.vsix`, or enroll `agy-connect` CLI with hardware-bound ES256 DPoP tokens.
-   - Send a live prompt to `gemini-4-hydrogen`, then view personal spend, token breakdown, and remaining budget in the VS Code **Antigravity Usage** sidebar or with `agy-connect usage --once`.
+   - Send a live prompt to `gemini-4-hydrogen`, then view personal spend, token breakdown, and remaining budget in the VS Code **AI Enterprise Gateway Usage** sidebar or with `agy-connect usage --once`.
    - Optional: open Copilot Chat in VS Code (or start the Copilot CLI with `copilot --model company-gateway/<id>`), pick one of your models, and show **GitHub Copilot** or **GitHub Copilot CLI** under **Apps** in **Costs**.
    - For a fast pilot shortcut, mint a temporary Phase 1 static key in **My usage**, run `client/setup/setup_laptop_unix.sh` or `.ps1`, and run `agy models`.
 3. **Progressive budget enforcement:** Lower a test user's monthly cap in **People** (or org/BU/team caps in **Budgets**).

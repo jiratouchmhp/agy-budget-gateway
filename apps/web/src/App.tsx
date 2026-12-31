@@ -1,6 +1,7 @@
 import { MotionConfig } from 'framer-motion';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  formatPageTitle,
   getRoleCapabilities,
   type AuthSessionResponse,
   type HierarchyTreeResponse,
@@ -369,15 +370,15 @@ function Console() {
 
   useEffect(() => {
     if (mustChangePassword) {
-      document.title = 'Update your password · Antigravity FinOps';
+      document.title = formatPageTitle('Update your password');
     } else if (approvingDevice) {
-      document.title = 'Approve a device · Antigravity FinOps';
+      document.title = formatPageTitle('Approve a device');
     } else if (ready && allowedRoute) {
       const view = PAGES[allowedRoute.page].views.find((v) => v.id === activeView(allowedRoute));
       const label = allowedRoute.view && view ? view.label : PAGES[allowedRoute.page].label;
-      document.title = `${label} · Antigravity FinOps`;
+      document.title = formatPageTitle(label);
     } else {
-      document.title = 'Antigravity FinOps';
+      document.title = formatPageTitle();
     }
   }, [mustChangePassword, approvingDevice, ready, allowedRoute]);
 
