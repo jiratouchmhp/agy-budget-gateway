@@ -1733,6 +1733,12 @@ export interface OpsSettings {
   claudeCodeSonnetModelId?: string | null;
   /** When true, instructs Claude Code clients to disable non-essential outbound traffic (default false). */
   claudeCodeDisableNonessentialTraffic?: boolean;
+  /** Lets OpenAI Codex use the company's models (default false). When false, the Gateway refuses requests from Codex. */
+  codexEnabled?: boolean;
+  /** Optional default model ID suggested to OpenAI Codex clients (`null` = unset). */
+  codexDefaultModelId?: string | null;
+  /** Optional default reasoning effort suggested to OpenAI Codex clients (`null` = unset). */
+  codexReasoningEffort?: CodexReasoningEffort | null;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -1807,6 +1813,9 @@ export interface UpdateOpsSettingsInput {
   claudeCodeOpusModelId?: string | null;
   claudeCodeSonnetModelId?: string | null;
   claudeCodeDisableNonessentialTraffic?: boolean;
+  codexEnabled?: boolean;
+  codexDefaultModelId?: string | null;
+  codexReasoningEffort?: CodexReasoningEffort | null;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
   expectedUpdatedAt?: string;
   updatedBy?: string;
@@ -3491,6 +3500,12 @@ export interface OpsCapabilities {
   claudeCodeSonnetModelId?: string | null;
   /** True when an admin disabled non-essential outbound traffic for Claude Code. */
   claudeCodeDisableNonessentialTraffic?: boolean;
+  /** True when an admin turned OpenAI Codex on. Omitted or false means off. */
+  codexEnabled?: boolean;
+  /** Optional default model ID configured for OpenAI Codex (`null` = unset). */
+  codexDefaultModelId?: string | null;
+  /** Optional default reasoning effort configured for OpenAI Codex (`null` = unset). */
+  codexReasoningEffort?: CodexReasoningEffort | null;
   primaryDistributionChannel?: PrimaryDistributionChannel;
   extensionPublisherId?: string;
   extensionMarketplaceUrl?: string | null;
@@ -5240,6 +5255,14 @@ export interface BrokerClaudeCodeSettings {
   disableNonessentialTraffic: boolean;
 }
 
+export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+
+export interface BrokerCodexSettings {
+  enabled: boolean;
+  defaultModelId: string | null;
+  reasoningEffort: CodexReasoningEffort | null;
+}
+
 export interface BrokerModelPricingEntry {
   inputUsdPer1m: number;
   outputUsdPer1m: number;
@@ -5310,6 +5333,8 @@ export interface BrokerPersonalUsageResponse {
   copilotSettings?: BrokerCopilotSettings;
   /** Organization-level Claude Code settings for client configuration. */
   claudeCodeSettings?: BrokerClaudeCodeSettings;
+  /** Organization-level OpenAI Codex settings for client configuration. */
+  codexSettings?: BrokerCodexSettings;
   /** Per-model catalog pricing (enabled models) for client-side call cost calculation. */
   modelPricing?: Record<string, BrokerModelPricingEntry>;
   links: {
@@ -5473,6 +5498,8 @@ export interface PortalMeResponse {
   allowPipeToShellInstallers?: boolean;
   /** True when an admin turned Claude Code on. */
   claudeCodeEnabled?: boolean;
+  /** True when an admin turned OpenAI Codex on. */
+  codexEnabled?: boolean;
   primaryDistributionChannel?: PrimaryDistributionChannel;
   extensionPublisherId?: string;
   extensionMarketplaceUrl?: string | null;
@@ -5510,6 +5537,14 @@ export type MdmBundleMode =
   | 'mtls'
   | 'direct_paygo';
 
+export interface MdmManagedToolPolicyFile {
+  tool: 'claude-code' | 'codex';
+  filename: string;
+  targetPath: string;
+  content: string;
+  format: 'json' | 'toml';
+}
+
 export interface MdmBundleResponse {
   os: 'macos' | 'windows' | 'linux';
   mode: MdmBundleMode;
@@ -5519,6 +5554,7 @@ export interface MdmBundleResponse {
   installScriptContent: string;
   detectOrServiceFilename?: string;
   detectOrServiceContent?: string;
+  managedToolPolicies?: MdmManagedToolPolicyFile[];
   notes: string[];
 }
 

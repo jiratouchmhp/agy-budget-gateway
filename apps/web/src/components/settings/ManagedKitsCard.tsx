@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { EXTENSION_DISPLAY_NAME, type MdmBundleResponse, type WorkstationOs } from '@agy/shared';
+import {
+  EXTENSION_DISPLAY_NAME,
+  type MdmBundleResponse,
+  type MdmManagedToolPolicyFile,
+  type WorkstationOs,
+} from '@agy/shared';
 import {
   AlertTriangle,
   Download,
@@ -22,6 +27,11 @@ import { ToggleSwitch, downloadTextFile } from './SettingsShared';
 import { useSettings, useSettingsCard } from './settingsStore';
 
 type RolloutKitMode = 'extension_only' | 'extension_and_agent';
+
+const POLICY_TOOL_LABELS: Record<MdmManagedToolPolicyFile['tool'], string> = {
+  'claude-code': 'Claude Code',
+  codex: 'Codex',
+};
 
 const SYSTEMS: ReadonlyArray<{ os: WorkstationOs; name: string; tool: string; icon: LucideIcon }> = [
   { os: 'macos', name: 'macOS', tool: 'Jamf Pro', icon: Laptop },
@@ -61,8 +71,10 @@ export function ManagedKitsCard() {
 
   const [mode, setMode] = useState<RolloutKitMode>('extension_only');
   const [scope, setScope] = useState('');
+  const [includeToolPolicies, setIncludeToolPolicies] = useState(false);
   const [busy, setBusy] = useState<WorkstationOs | 'preview' | null>(null);
   const [kit, setKit] = useState<MdmBundleResponse | null>(null);
+  const [activePolicyKey, setActivePolicyKey] = useState<string>('');
 
   const scopes = useMemo(
     () =>
@@ -92,8 +104,11 @@ export function ManagedKitsCard() {
         mode,
         buId: chosen?.buId,
         teamId: chosen?.teamId,
+        includeToolPolicies: includeToolPolicies || undefined,
       });
       setKit(next);
+      const firstPolicy = next.managedToolPolicies?.[0];
+      setActivePolicyKey(firstPolicy ? `${firstPolicy.tool}:${firstPolicy.filename}` : '');
       if (what === 'preview') return;
       downloadKit(next, timersRef.current);
       pushToast({
@@ -112,6 +127,11 @@ export function ManagedKitsCard() {
   }
 
   const shown = SYSTEMS.find((s) => s.os === kit?.os);
+  const managedPolicies = kit?.managedToolPolicies ?? [];
+  const activePolicy =
+    managedPolicies.find((file) => `${file.tool}:${file.filename}` === activePolicyKey) ??
+    managedPolicies[0] ??
+    null;
 
   return (
     <div data-span="12" data-wide="" className="flex flex-col" data-testid="dist-card-mdm-kits">
@@ -255,6 +275,29 @@ export function ManagedKitsCard() {
                 </div>
               </div>
 
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-line bg-paper px-3.5 py-2.5 text-small text-ink">
+                <input
+                  id="mdm-include-tool-policies"
+                  data-testid="mdm-include-tool-policies"
+                  type="checkbox"
+                  checked={includeToolPolicies}
+                  onChange={(e) => {
+                    setIncludeToolPolicies(e.target.checked);
+                    setKit(null);
+                    setActivePolicyKey('');
+                  }}
+                  className="mt-0.5 size-4 shrink-0 accent-plot"
+                />
+                <span className="min-w-0 space-y-0.5">
+                  <span className="block font-medium text-ink">
+                    Include Claude Code and Codex managed policy files
+                  </span>
+                  <span className="block text-caption text-muted">
+                    Adds optional system-level policy templates that block reading secret and .env files and turn off non-essential Claude telemetry.
+                  </span>
+                </span>
+              </label>
+
               <div className="grid gap-2.5 sm:grid-cols-3">
                 {SYSTEMS.map(({ os, name, tool, icon: Icon }) => (
                   <button
@@ -323,6 +366,62 @@ export function ManagedKitsCard() {
                   >
                     {kit.adminSettingsJson}
                   </pre>
+
+                  {activePolicy ? (
+                    <div
+                      data-testid="mdm-tool-policies-preview"
+                      className="space-y-2.5 border-t border-line pt-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <p className="text-small font-semibold text-ink">
+                            Managed tool policy files ({shown.name})
+                          </p>
+                          <p className="text-caption text-muted">
+                            {POLICY_TOOL_LABELS[activePolicy.tool]} ·{' '}
+                            <span data-testid="mdm-tool-policy-filename" className="font-medium text-ink">
+                              {activePolicy.filename}
+                            </span>
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {managedPolicies.length > 1 ? (
+                            <Segmented
+                              label="Managed tool policy files"
+                              testId="mdm-tool-policy-tabs"
+                              value={`${activePolicy.tool}:${activePolicy.filename}`}
+                              onChange={setActivePolicyKey}
+                              options={managedPolicies.map((file) => ({
+                                id: `${file.tool}:${file.filename}`,
+                                label: file.filename,
+                                testId: `mdm-tool-policy-tab-${file.tool}`,
+                              }))}
+                            />
+                          ) : null}
+                          <CopyButton
+                            text={activePolicy.content}
+                            label={`Copy ${activePolicy.filename}`}
+                          />
+                        </div>
+                      </div>
+                      <p className="text-caption text-muted">
+                        Target path:{' '}
+                        <code
+                          data-testid="mdm-tool-policy-target-path"
+                          className="font-code break-all text-ink"
+                        >
+                          {activePolicy.targetPath}
+                        </code>
+                      </p>
+                      <pre
+                        data-testid={`mdm-tool-policy-content-${activePolicy.tool}`}
+                        tabIndex={0}
+                        className="max-h-64 overflow-auto rounded-lg border border-line bg-card p-3 font-code text-caption text-ink"
+                      >
+                        {activePolicy.content}
+                      </pre>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>

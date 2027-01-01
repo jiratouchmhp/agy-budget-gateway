@@ -165,6 +165,7 @@ export function ConnectToolsPage() {
     const canConnect = me.zeroExposureBrokerEnabled ?? capabilities.zeroExposureBrokerEnabled ?? true;
     const showCopilot = connection.channels.includes('ide_extension');
     const claudeCodeEnabled = me.claudeCodeEnabled ?? capabilities.claudeCodeEnabled ?? false;
+    const codexEnabled = me.codexEnabled ?? capabilities.codexEnabled ?? false;
     const shared = { copy, format };
 
     body = (
@@ -185,12 +186,13 @@ export function ConnectToolsPage() {
               fromExtension={appliedConnect?.fromExtension ?? false}
             />
           ) : null}
-          {canConnect && activeDevices > 0 && (showCopilot || claudeCodeEnabled) ? (
+          {canConnect && activeDevices > 0 && (showCopilot || claudeCodeEnabled || codexEnabled) ? (
             <ConnectedToolsGrid
               showCopilot={showCopilot}
               copilotEnabled={capabilities.copilotEnabled ?? true}
               copilotHeading={manifest?.copilotModelHeading}
               claudeCodeEnabled={claudeCodeEnabled}
+              codexEnabled={codexEnabled}
               extensionVersions={connected.map((d) => d.clientVersion)}
               copy={copy}
             />

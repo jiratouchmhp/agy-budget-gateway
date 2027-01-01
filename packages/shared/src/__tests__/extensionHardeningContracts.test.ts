@@ -177,6 +177,28 @@ describe('MdmBundleModeSchema & MdmBundleResponseSchema', () => {
       notes: ['Installs stamped .vsix and managed pinned-host policy JSON.'],
     });
     assert.equal(bundle.mode, 'extension_only');
+    assert.equal(bundle.managedToolPolicies, undefined);
+
+    const withPolicies = MdmBundleResponseSchema.parse({
+      ...bundle,
+      managedToolPolicies: [
+        {
+          tool: 'claude-code',
+          filename: 'managed-settings.json',
+          targetPath: '/Library/Application Support/ClaudeCode/managed-settings.json',
+          content: '{}\n',
+          format: 'json',
+        },
+        {
+          tool: 'codex',
+          filename: 'requirements.toml',
+          targetPath: '/etc/codex/requirements.toml',
+          content: 'allowed_approval_policies = ["on-request"]\n',
+          format: 'toml',
+        },
+      ],
+    });
+    assert.equal(withPolicies.managedToolPolicies?.length, 2);
 
     assert.equal(MdmBundleModeSchema.safeParse('pipe_to_shell').success, false);
     assert.equal(MdmBundleModeSchema.safeParse('legacy_static').success, false);

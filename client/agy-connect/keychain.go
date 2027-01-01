@@ -481,6 +481,7 @@ type StoredCredentials struct {
 	AllowedModels         []AllowedModelEntry       `json:"allowedModels,omitempty"`
 	CopilotSettings       *CopilotSettings          `json:"copilotSettings,omitempty"`
 	ClaudeCodeSettings    *BrokerClaudeCodeSettings `json:"claudeCodeSettings,omitempty"`
+	CodexSettings         *BrokerCodexSettings      `json:"codexSettings,omitempty"`
 	UpdatedAt             string                    `json:"updatedAt,omitempty"`
 }
 
@@ -544,6 +545,9 @@ func (c *StoredCredentials) Clone() *StoredCredentials {
 	}
 	if c.ClaudeCodeSettings != nil {
 		cp.ClaudeCodeSettings = cloneClaudeCodeSettings(c.ClaudeCodeSettings)
+	}
+	if c.CodexSettings != nil {
+		cp.CodexSettings = cloneCodexSettings(c.CodexSettings)
 	}
 	return &cp
 }

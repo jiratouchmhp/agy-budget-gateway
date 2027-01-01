@@ -15,7 +15,7 @@ Validates every Pillar 1 Gateway hardening control across:
    delta reconciliation.
 4. Strict inference route allowlist in `_AdminUiLockdownASGI` (HTTP 403
    `ENDPOINT_NOT_ALLOWED` on `/vertex_ai/*`, `/v1/batches*`, `/v1/images/*`,
-   `/v1/responses*`, `/v1beta/cachedContents*`, traversal), `pass_through_endpoint`
+   `/v1/responses/*`, `/v1beta/cachedContents*`, traversal), `pass_through_endpoint`
    rejection, OpenAI streaming `stream_options.include_usage` auto-injection,
    conservative HTTP 200 zero-usage cost floor, and OpenAI Responses usage parsing.
 5. Closing mid-stream free thinking/tool-call abort fraud: reasoning & tool-arg
@@ -818,7 +818,6 @@ class TestRouteAllowlistAndOpenAiMetering(unittest.IsolatedAsyncioTestCase):
             "/v1/audio/transcriptions",
             "/v1/rerank",
             "/v1/moderations",
-            "/v1/responses",
             "/v1/responses/resp_123",
             "/v1beta/cachedContents",
             "/v1beta/cachedContents/cache_1",
@@ -837,6 +836,7 @@ class TestRouteAllowlistAndOpenAiMetering(unittest.IsolatedAsyncioTestCase):
             ("GET", "/healthz"),
             ("GET", "/health/readiness"),
             ("POST", "/v1/chat/completions"),
+            ("POST", "/v1/responses"),
             ("POST", "/v1/messages"),
             ("POST", "/v1/embeddings"),
             ("POST", "/v1beta/models/gemini-4-neon:streamGenerateContent"),
@@ -848,6 +848,9 @@ class TestRouteAllowlistAndOpenAiMetering(unittest.IsolatedAsyncioTestCase):
         for method, path in (("GET", "/health"), ("POST", "/v1/completions")):
             st, _, _ = await _run_asgi_http(app, method=method, path=path)
             self.assertEqual(st, 403, f"Expected 403 ENDPOINT_NOT_ALLOWED for {method} {path}")
+        st_get_resp, hdrs_get_resp, _ = await _run_asgi_http(app, method="GET", path="/v1/responses")
+        self.assertEqual(st_get_resp, 405, "Expected 405 METHOD_NOT_ALLOWED for GET /v1/responses")
+        self.assertEqual(hdrs_get_resp.get("allow"), "POST")
         for method, path in allowed_routes:
             st, _, _ = await _run_asgi_http(app, method=method, path=path)
             self.assertEqual(st, 200, f"Expected 200 allowed for {method} {path}")

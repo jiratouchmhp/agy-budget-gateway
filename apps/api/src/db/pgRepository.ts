@@ -45,6 +45,7 @@ import {
   type BudgetEnforcementMode,
   type BudgetPolicy,
   type BusinessUnit,
+  type CodexReasoningEffort,
   type CommitmentPool,
   type CommitmentPoolStatus,
   type CommitmentType,
@@ -1128,9 +1129,24 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.claude_code_disable_nonessential_traffic === null
         ? false
         : toBool(r.claude_code_disable_nonessential_traffic),
+    codexEnabled:
+      r.codex_enabled === undefined || r.codex_enabled === null
+        ? false
+        : toBool(r.codex_enabled),
+    codexDefaultModelId: toNullStr(r.codex_default_model_id),
+    codexReasoningEffort: toCodexReasoningEffort(r.codex_reasoning_effort),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
+}
+
+function toCodexReasoningEffort(raw: unknown): CodexReasoningEffort | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (s === 'low' || s === 'medium' || s === 'high' || s === 'xhigh') {
+    return s;
+  }
+  return null;
 }
 
 function mapOnboardingRow(r: PgRow): OnboardingState {
@@ -2931,6 +2947,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         claude_code_opus_model_id           TEXT,
         claude_code_sonnet_model_id         TEXT,
         claude_code_disable_nonessential_traffic BOOLEAN NOT NULL DEFAULT FALSE,
+        codex_enabled                       BOOLEAN NOT NULL DEFAULT FALSE,
+        codex_default_model_id              TEXT,
+        codex_reasoning_effort              TEXT,
         updated_by                          TEXT,
         updated_at                          TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -3003,6 +3022,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_opus_model_id TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_sonnet_model_id TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_disable_nonessential_traffic BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS codex_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS codex_default_model_id TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS codex_reasoning_effort TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_daily_usd_limit NUMERIC(14, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_usd_limit NUMERIC(14, 4);
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_uncapped BOOLEAN;
@@ -7329,6 +7351,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.claudeCodeDisableNonessentialTraffic ??
         current.claudeCodeDisableNonessentialTraffic ??
         false,
+      codexEnabled: input.codexEnabled ?? current.codexEnabled ?? false,
+      codexDefaultModelId:
+        input.codexDefaultModelId !== undefined
+          ? toTrimmedNull(input.codexDefaultModelId)
+          : (current.codexDefaultModelId ?? null),
+      codexReasoningEffort:
+        input.codexReasoningEffort !== undefined
+          ? toCodexReasoningEffort(input.codexReasoningEffort)
+          : (current.codexReasoningEffort ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -7351,8 +7382,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          topup_auto_approve_max_usd, topup_bu_admin_threshold_usd, topup_org_admin_threshold_usd,
-         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, copilot_enabled, copilot_default_model_id, copilot_small_task_model_id, dist_terminal_agent_enabled, claude_code_enabled, claude_code_default_model_id, claude_code_small_task_model_id, claude_code_opus_model_id, claude_code_sonnet_model_id, claude_code_disable_nonessential_traffic, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, NOW())
+         min_client_version, billing_cycle_start_day, default_downgrade_model_id, default_fallback_model_ids_json, allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd, updated_by, model_armor_tool_result_pi_action, pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, copilot_enabled, copilot_default_model_id, copilot_small_task_model_id, dist_terminal_agent_enabled, claude_code_enabled, claude_code_default_model_id, claude_code_small_task_model_id, claude_code_opus_model_id, claude_code_sonnet_model_id, claude_code_disable_nonessential_traffic, codex_enabled, codex_default_model_id, codex_reasoning_effort, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51::jsonb, $52, $53, $54, $55, $56, $57, $58::timestamptz, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -7422,6 +7453,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          claude_code_opus_model_id = EXCLUDED.claude_code_opus_model_id,
          claude_code_sonnet_model_id = EXCLUDED.claude_code_sonnet_model_id,
          claude_code_disable_nonessential_traffic = EXCLUDED.claude_code_disable_nonessential_traffic,
+         codex_enabled = EXCLUDED.codex_enabled,
+         codex_default_model_id = EXCLUDED.codex_default_model_id,
+         codex_reasoning_effort = EXCLUDED.codex_reasoning_effort,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -7495,6 +7529,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.claudeCodeOpusModelId ?? null,
         next.claudeCodeSonnetModelId ?? null,
         next.claudeCodeDisableNonessentialTraffic ?? false,
+        next.codexEnabled ?? false,
+        next.codexDefaultModelId ?? null,
+        next.codexReasoningEffort ?? null,
       ],
     );
     return mapOpsRow(res.rows[0]);

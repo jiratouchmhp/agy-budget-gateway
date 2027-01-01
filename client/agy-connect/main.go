@@ -25,7 +25,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.8.0"
+var Version = "1.9.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
@@ -89,6 +89,7 @@ type deviceCompleteResponse struct {
 	AllowedModels      []AllowedModelEntry       `json:"allowedModels,omitempty"`
 	CopilotSettings    *CopilotSettings          `json:"copilotSettings,omitempty"`
 	ClaudeCodeSettings *BrokerClaudeCodeSettings `json:"claudeCodeSettings,omitempty"`
+	CodexSettings      *BrokerCodexSettings      `json:"codexSettings,omitempty"`
 }
 
 type revokeRequest struct {
@@ -637,6 +638,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		AllowedModels:         normalizeAllowedModels(enrolled.AllowedModels),
 		CopilotSettings:       cloneCopilotSettings(enrolled.CopilotSettings),
 		ClaudeCodeSettings:    cloneClaudeCodeSettings(enrolled.ClaudeCodeSettings),
+		CodexSettings:         cloneCodexSettings(enrolled.CodexSettings),
 		UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := store.Save(creds); err != nil {
@@ -663,6 +665,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	cfgMgr.ClearVSCodeExtensionRoutingFiles()
 	fmt.Fprintf(stdout, "[OK] Updated %s and %s (0600)\n", cfgMgr.GeminiConfigPath(), cfgMgr.GatewayEnvPath())
 	syncClaudeCodeAfterLogin(cfgMgr, targetPort, localSecret, enrolled.ClaudeCodeSettings, stdout, stderr)
+	syncCodexAfterLogin(cfgMgr, targetPort, localSecret, enrolled.CodexSettings, codexModelsFromAllowed(enrolled.AllowedModels), stdout, stderr)
 
 	// 5. Install & start user background service unless --no-service.
 	if !opts.NoService {
@@ -732,6 +735,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 				}
 				cfgMgr.ClearVSCodeExtensionRoutingFiles()
 				syncClaudeCodeAfterLogin(cfgMgr, targetPort, localSecret, enrolled.ClaudeCodeSettings, stdout, stderr)
+				syncCodexAfterLogin(cfgMgr, targetPort, localSecret, enrolled.CodexSettings, codexModelsFromAllowed(enrolled.AllowedModels), stdout, stderr)
 				if svcRes2, svcErr2 := installSvc("", targetPort, homeDir); svcErr2 != nil {
 					fmt.Fprintf(stderr, "[WARN] Background service setup on fallback port %d failed: %v\n", targetPort, svcErr2)
 					fmt.Fprintf(stderr, "       Start the local proxy manually with: agy-connect serve --port %d\n", targetPort)
@@ -980,9 +984,12 @@ func cmdServe(args []string) error {
 		proxy.SetNoAttribution(true)
 	}
 	var claudeSync *claudeCodeSync
+	var codexMgrSync *codexSync
 	if cfgMgr != nil {
 		claudeSync = newClaudeCodeSync(cfgMgr, tokenMgr, port, os.Stderr)
 		tokenMgr.SetClaudeCodeSettingsHandler(claudeSync.sync)
+		codexMgrSync = newCodexSync(cfgMgr, tokenMgr, brokerHTTPClient, port, os.Stderr)
+		tokenMgr.SetCodexSettingsHandler(codexMgrSync.sync)
 	}
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	defer cancelServe()
@@ -1004,6 +1011,7 @@ func cmdServe(args []string) error {
 			log:        os.Stderr,
 			onTick: func() {
 				claudeSync.sync(nil)
+				codexMgrSync.refreshModels(serveCtx)
 			},
 		}
 		stopCopilotCLI := copilotCLI.start(serveCtx)
@@ -1107,6 +1115,7 @@ func cmdStatus(args []string) error {
 		AgyCLIPath         string              `json:"agyCliPath,omitempty"`
 		CopilotCLICommand  string              `json:"copilotCliCommand,omitempty"`
 		ClaudeCodeStatus   string              `json:"claudeCodeStatus,omitempty"`
+		CodexStatus        string              `json:"codexStatus,omitempty"`
 	}
 
 	activeProfile, _ := ResolveActiveProfile(homeDir)
@@ -1133,6 +1142,8 @@ func cmdStatus(args []string) error {
 	rep.CopilotCLICommand = copilotCommand
 	claudeInfo := cfgMgr.InspectClaudeCodeConfig()
 	rep.ClaudeCodeStatus = claudeInfo.Status
+	codexInfo := cfgMgr.InspectCodexConfig()
+	rep.CodexStatus = codexInfo.Status
 	if creds != nil {
 		rep.UserEmail = creds.UserEmail
 		rep.TeamName = creds.TeamName
@@ -1281,6 +1292,7 @@ func cmdStatus(args []string) error {
 	}
 	fmt.Printf("  Copilot CLI:  %s\n", describeCopilotCLI(copilotCommand, copilotErr))
 	fmt.Printf("  Claude Code:  %s\n", describeClaudeCodeStatus(claudeInfo))
+	fmt.Printf("  Codex:        %s\n", describeCodexStatus(codexInfo))
 	return nil
 }
 
@@ -1368,6 +1380,9 @@ func cmdRevert(args []string, isUninstall bool) error {
 	if revertRes.RemovedClaudeCode {
 		fmt.Printf("[OK] %s\n", claudeCodeRemoved)
 	}
+	if revertRes.RemovedCodex {
+		fmt.Printf("[OK] %s\n", codexRemoved)
+	}
 	for _, w := range revertRes.Warnings {
 		fmt.Fprintf(os.Stderr, "[WARN] %s\n", w)
 	}
@@ -1406,6 +1421,7 @@ func cmdLogout(args []string) error {
 			fmt.Println("Already logged out (no stored device credentials found).")
 			removeCopilotCLIOnLogout()
 			removeClaudeCodeOnLogout(nil)
+			removeCodexOnLogout(nil)
 			return nil
 		}
 		return fmt.Errorf("load credentials: %w", err)
@@ -1421,6 +1437,7 @@ func cmdLogout(args []string) error {
 	// Not earlier: a running service would add the models again.
 	removeCopilotCLIOnLogout()
 	removeClaudeCodeOnLogout(creds)
+	removeCodexOnLogout(creds)
 	if err != nil {
 		return fmt.Errorf("clear credentials from %s: %w", store.BackendName(), err)
 	}
@@ -1474,6 +1491,41 @@ func syncClaudeCodeAfterLogin(cfgMgr *ConfigManager, port int, localSecret strin
 		fmt.Fprintf(stdout, "[OK] Updated Claude Code settings (%s)\n", res.SettingsPath)
 	case ClaudeCodeStatusSkippedConflict, ClaudeCodeStatusSkippedInvalid:
 		fmt.Fprintf(stderr, "[WARN] Skipped Claude Code settings (%s): %s\n", res.SettingsPath, res.Reason)
+	}
+}
+
+func removeCodexOnLogout(creds *StoredCredentials) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	cfgMgr := NewConfigManager(homeDir)
+	if isCodexOwnedByAnotherSession(cfgMgr, creds) {
+		return
+	}
+	removed, err := cfgMgr.RemoveCodexConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[WARN] %s: %v\n", codexNotRemoved, err)
+	}
+	if removed {
+		fmt.Printf("[OK] %s\n", codexRemoved)
+	}
+}
+
+func syncCodexAfterLogin(cfgMgr *ConfigManager, port int, localSecret string, settings *BrokerCodexSettings, models []CodexModelInput, stdout, stderr io.Writer) {
+	if cfgMgr == nil {
+		return
+	}
+	res, err := cfgMgr.SyncCodexConfig(port, localSecret, settings, models)
+	if err != nil {
+		fmt.Fprintf(stderr, "[WARN] Could not update Codex settings (%s): %v\n", res.ConfigPath, err)
+		return
+	}
+	switch res.Status {
+	case CodexStatusReady:
+		fmt.Fprintf(stdout, "[OK] Updated Codex settings (%s)\n", res.ConfigPath)
+	case CodexStatusSkippedConflict, CodexStatusSkippedInvalid:
+		fmt.Fprintf(stderr, "[WARN] Skipped Codex settings (%s): %s\n", res.ConfigPath, res.Reason)
 	}
 }
 

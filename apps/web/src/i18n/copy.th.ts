@@ -374,6 +374,23 @@ export const TH_COPY: PortalCopy = {
       'หาก settings.json ไม่ใช่ JSON ที่ถูกต้อง หรือมีค่า ANTHROPIC_BASE_URL หรือ apiKeyHelper อื่นอยู่แล้ว AI Enterprise Gateway จะไม่แก้ไขไฟล์นั้น',
     claudeCodeHelpRestore:
       'เมื่อออกจากระบบหรือยกเลิกการเชื่อมต่อ ระบบจะลบคีย์ชั่วคราวบนเครื่องและคืนค่า settings.json กลับเป็นสภาพเดิม',
+    codexTitle: 'Codex',
+    codexFinding: 'การเข้าสู่ระบบเดียวกันนี้เชื่อมต่อทั้ง OpenAI Codex CLI ส่วนขยายในโปรแกรมแก้ไขโค้ด และแอปเดสก์ท็อป',
+    codexReadyChip: 'พร้อมใช้อัตโนมัติ',
+    codexUpdateChip: 'อัปเดตเป็น 1.9.0 ขึ้นไป',
+    codexStepInstall: 'ติดตั้ง OpenAI Codex CLI หรือส่วนขยายในโปรแกรมแก้ไขโค้ด',
+    codexStepSignIn: 'เข้าสู่ระบบครั้งเดียวผ่านส่วนขยายหรือเอเจนต์เทอร์มินัล',
+    codexStepStart: 'เปิด Codex แล้วเริ่มใช้งานโมเดลของหน่วยงานคุณ',
+    codexHelpTitle: 'ต้องการความช่วยเหลือ?',
+    codexHelpVersion: 'การใช้งาน Codex ต้องใช้ส่วนขยายหรือเอเจนต์เทอร์มินัลเวอร์ชัน 1.9.0 ขึ้นไป',
+    codexHelpVersionOld:
+      'อุปกรณ์ของคุณยังไม่มีเครื่องใดใช้เวอร์ชัน 1.9.0 ขึ้นไป กรุณาอัปเดตส่วนขยายหรือเอเจนต์เทอร์มินัลเพื่อเชื่อมต่อ Codex',
+    codexHelpBackup:
+      'ระบบจะสำรองไฟล์ ~/.codex/config.toml เดิมของคุณ (หรือ CODEX_HOME เมื่อระบุเป็นพาธเต็ม) ก่อนแก้ไขทุกครั้ง',
+    codexHelpConflict:
+      'หาก config.toml มีผู้ให้บริการ company_gateway ที่ไม่ได้จัดการโดยระบบอยู่แล้ว หรือมีเครื่องหมายส่วนจัดการที่ไม่สมบูรณ์ AI Enterprise Gateway จะไม่แก้ไขไฟล์นั้น',
+    codexHelpRestore:
+      'เมื่อออกจากระบบหรือยกเลิกการเชื่อมต่อ ระบบจะลบคีย์ชั่วคราวบนเครื่องและคืนค่า config.toml กลับเป็นสภาพเดิม',
     desktopStep3Desc: 'ตรวจสอบสถานะตัวช่วยบนเครื่องและลองส่งพรอมต์ทดสอบจากเทอร์มินัล',
     desktopStep3DoctorTitle: 'ตรวจสอบสถานะตัวช่วยบนเครื่อง',
     desktopStep3PromptTitle: 'ส่งพรอมต์ทดสอบ',

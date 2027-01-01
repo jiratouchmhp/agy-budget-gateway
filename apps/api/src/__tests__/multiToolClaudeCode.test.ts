@@ -168,9 +168,9 @@ afterEach(async () => {
 
 describe('Release 1: Multi-tool Claude Code and optional terminal agent contracts', () => {
   it('defaults all seven ops_settings columns to off or null and keeps PG, schema.sql, and SQLite DDL in sync', async () => {
-    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.8.0');
+    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.9.0');
     const dockerfile = fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
-    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=1\.8\.0/g)).toHaveLength(2);
+    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=1\.9\.0/g)).toHaveLength(2);
 
     expect(DEFAULT_OPS_SETTINGS.claudeCodeEnabled).toBe(false);
     expect(DEFAULT_OPS_SETTINGS.distTerminalAgentEnabled).toBe(false);
@@ -207,7 +207,7 @@ describe('Release 1: Multi-tool Claude Code and optional terminal agent contract
       .map((s) => s.trim())
       .filter(Boolean);
     const pgPlaceholders = Array.from(pgInsert![2].matchAll(/\$(\d+)/g)).map((m) => Number(m[1]));
-    expect(pgPlaceholders).toEqual(Array.from({ length: 69 }, (_, i) => i + 1));
+    expect(pgPlaceholders).toEqual(Array.from({ length: 72 }, (_, i) => i + 1));
     expect(pgCols.length).toBe(pgPlaceholders.length + 2);
 
     const sqliteInsert = sqliteSrc.match(
@@ -551,7 +551,7 @@ describe('Release 1: Multi-tool Claude Code and optional terminal agent contract
         deviceName: 'Dev Laptop',
         os: 'darwin',
         arch: 'arm64',
-        clientVersion: '1.8.0',
+        clientVersion: '1.9.0',
         publicJwk: kp.publicJwk,
       },
     });
@@ -702,6 +702,7 @@ describe('Release 1: Multi-tool Claude Code and optional terminal agent contract
       teamId: team.teamId,
       buId: bu.buId,
       includeSafety: false,
+      includeToolPolicies: false,
     });
 
     const brokerAudit = mdmAudits.events.find((e) => e.targetId === 'linux:broker');
@@ -712,6 +713,7 @@ describe('Release 1: Multi-tool Claude Code and optional terminal agent contract
       teamId: null,
       buId: null,
       includeSafety: false,
+      includeToolPolicies: false,
     });
 
     // Clearing a Claude Code model ID via blank string or null persists and syncs empty string to Redis

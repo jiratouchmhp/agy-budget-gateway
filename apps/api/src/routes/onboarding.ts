@@ -1272,6 +1272,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         claudeCodeSonnetModelId: opsSettings.claudeCodeSonnetModelId ?? null,
         claudeCodeDisableNonessentialTraffic:
           opsSettings.claudeCodeDisableNonessentialTraffic ?? false,
+        codexEnabled: opsSettings.codexEnabled ?? false,
+        codexDefaultModelId: opsSettings.codexDefaultModelId ?? null,
+        codexReasoningEffort: opsSettings.codexReasoningEffort ?? null,
         primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
         extensionPublisherId: resolveEffectiveExtensionPublisherId(
           opsSettings.extensionPublisherId,

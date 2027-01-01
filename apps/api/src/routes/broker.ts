@@ -24,6 +24,7 @@ import {
   resolveModelEffortLevels,
   type BrokerAllowedModelEntry,
   type BrokerClaudeCodeSettings,
+  type BrokerCodexSettings,
   type BrokerCopilotSettings,
   type BrokerLatestTopUpRequest,
   type BrokerModelPricingEntry,
@@ -826,6 +827,14 @@ function buildBrokerClaudeCodeSettings(opsSettings: OpsSettings): BrokerClaudeCo
   };
 }
 
+function buildBrokerCodexSettings(opsSettings: OpsSettings): BrokerCodexSettings {
+  return {
+    enabled: opsSettings.codexEnabled ?? false,
+    defaultModelId: opsSettings.codexDefaultModelId ?? null,
+    reasoningEffort: opsSettings.codexReasoningEffort ?? null,
+  };
+}
+
 async function enrollDeviceAndMintTokens(params: {
   req: FastifyRequest;
   services: AppServices;
@@ -943,6 +952,7 @@ async function enrollDeviceAndMintTokens(params: {
     allowedModels,
     copilotSettings: buildBrokerCopilotSettings(opsSettings),
     claudeCodeSettings: buildBrokerClaudeCodeSettings(opsSettings),
+    codexSettings: buildBrokerCodexSettings(opsSettings),
   };
 }
 
@@ -1928,6 +1938,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       allowedModels,
       copilotSettings: buildBrokerCopilotSettings(opsSettings),
       claudeCodeSettings: buildBrokerClaudeCodeSettings(opsSettings),
+      codexSettings: buildBrokerCodexSettings(opsSettings),
     };
   };
 
@@ -2484,6 +2495,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         telemetryHealth,
         copilotSettings: buildBrokerCopilotSettings(authCtx.opsSettings),
         claudeCodeSettings: buildBrokerClaudeCodeSettings(authCtx.opsSettings),
+        codexSettings: buildBrokerCodexSettings(authCtx.opsSettings),
         modelPricing,
       };
     },

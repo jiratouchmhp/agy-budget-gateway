@@ -1158,6 +1158,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         distTerminalAgentEnabled: opsSettings.distTerminalAgentEnabled ?? false,
         allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
         claudeCodeEnabled: opsSettings.claudeCodeEnabled ?? false,
+        codexEnabled: opsSettings.codexEnabled ?? false,
         primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
         extensionPublisherId,
         extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,

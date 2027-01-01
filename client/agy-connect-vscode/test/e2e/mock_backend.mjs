@@ -21,6 +21,7 @@ const DEFAULTS = {
   graceMs: 60_000,
   copilotEnabled: true,
   claudeCodeEnabled: false,
+  codexEnabled: false,
   budgetUsedUp: false,
 };
 const EFFORT_LEVELS = ['low', 'medium', 'high'];
@@ -114,6 +115,9 @@ export async function startBackend({ dir, logFile }) {
     }
     if (surface?.startsWith('claude-code') && !options.claudeCodeEnabled) {
       return send(403, { error: { message: 'CLAUDE_CODE_DISABLED: Your admin has turned off Claude Code for company models.' } });
+    }
+    if (surface?.startsWith('codex') && !options.codexEnabled) {
+      return send(403, { error: { message: 'CODEX_DISABLED: Your admin has turned off Codex for company models.' } });
     }
     if (route.endsWith('/device/complete-bootstrap')) {
       tokens = { current: newRefreshToken(), previous: null, replacedAt: 0, revoked: false };

@@ -14,6 +14,7 @@ const (
 	problemSignedOut     = "You are signed out. Run agy-connect login, then try again."
 	problemCopilotOff    = "Your admin has turned off GitHub Copilot for company models."
 	problemClaudeCodeOff = "Your admin has turned off Claude Code for company models."
+	problemCodexOff      = "Your admin has turned off Codex for company models."
 	problemNotApproved   = "Your company only allows approved tools for its models. Ask your admin about GitHub Copilot."
 	problemProjectTeam   = "This repository charges a project team you cannot use any more. Ask the project owner, or remove .agy-project."
 	problemNoAccess      = "Your company does not let you use its models right now. Ask your admin."
@@ -37,10 +38,11 @@ const (
 )
 
 var (
-	firstEventRE     = regexp.MustCompile(`(?m)^data:\s*(.+)$`)
-	tooLongRE        = regexp.MustCompile(`(?i)ContextWindowExceeded|(?:prompt|input) is too long|maximum context length|input token count.*exceeds|exceeds the maximum number of tokens`)
-	modelArmorTempRE = regexp.MustCompile(`Model Armor .*temporarily`)
-	technicalRE      = regexp.MustCompile(`^[A-Z][A-Z0-9_]{3,}:|litellm|[{}<>]|\w(?:Error|Exception)\b`)
+	firstEventRE        = regexp.MustCompile(`(?m)^data:\s*(.+)$`)
+	tooLongRE           = regexp.MustCompile(`(?i)ContextWindowExceeded|(?:prompt|input) is too long|maximum context length|input token count.*exceeds|exceeds the maximum number of tokens`)
+	modelArmorTempRE    = regexp.MustCompile(`Model Armor .*temporarily`)
+	technicalRE         = regexp.MustCompile(`^[A-Z][A-Z0-9_]{3,}:|litellm|[{}<>]|\w(?:Error|Exception)\b`)
+	refusalCodePrefixRE = regexp.MustCompile(`^([A-Z][A-Z0-9_]{2,}):`)
 )
 
 // gatewayRefusal is an answer in which the Gateway, or the broker, refuses a call.
@@ -198,6 +200,8 @@ func (r gatewayRefusal) finalReasonWithPortal(portalURL string) string {
 		return problemCopilotOff
 	case r.is("CLAUDE_CODE_DISABLED"):
 		return problemClaudeCodeOff
+	case r.is("CODEX_DISABLED"):
+		return problemCodexOff
 	case r.is("NON_ANTIGRAVITY_CLIENT_BLOCKED"):
 		if customTool != "" {
 			return fmt.Sprintf("Your company only allows approved tools for its models. Ask your admin about %s.", customTool)

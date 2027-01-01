@@ -439,6 +439,9 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   claudeCodeOpusModelId: null,
   claudeCodeSonnetModelId: null,
   claudeCodeDisableNonessentialTraffic: false,
+  codexEnabled: false,
+  codexDefaultModelId: null,
+  codexReasoningEffort: null,
   updatedBy: 'system-seed',
 };
 

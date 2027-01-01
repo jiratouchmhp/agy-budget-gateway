@@ -368,6 +368,9 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     claude_code_opus_model_id       TEXT,
     claude_code_sonnet_model_id     TEXT,
     claude_code_disable_nonessential_traffic BOOLEAN NOT NULL DEFAULT FALSE,
+    codex_enabled                   BOOLEAN NOT NULL DEFAULT FALSE,
+    codex_default_model_id          TEXT,
+    codex_reasoning_effort          TEXT,
     pending_default_daily_usd_limit   NUMERIC(14, 4),
     pending_default_monthly_usd_limit NUMERIC(14, 4),
     pending_default_monthly_uncapped  BOOLEAN,
@@ -860,6 +863,9 @@ ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_small_task_model_i
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_opus_model_id TEXT;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_sonnet_model_id TEXT;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS claude_code_disable_nonessential_traffic BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS codex_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS codex_default_model_id TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS codex_reasoning_effort TEXT;
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_daily_usd_limit NUMERIC(14, 4);
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_usd_limit NUMERIC(14, 4);
 ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS pending_default_monthly_uncapped BOOLEAN;

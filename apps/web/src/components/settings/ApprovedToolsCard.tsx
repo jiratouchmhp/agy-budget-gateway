@@ -2,21 +2,39 @@ import { useMemo, useState, type FormEvent } from 'react';
 import {
   isModelSelectableForRouting,
   normalizeClientSurface,
+  type CodexReasoningEffort,
   type ModelCatalogEntry,
   type SurfaceUsageRow,
 } from '@agy/shared';
 import { AlertTriangle, Blocks, ChevronDown } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { pluralize } from '../../utils/format';
-import { AntigravityLogo, ClaudeIcon, GitHubCopilotLogo } from '../icons/BrandIcons';
+import { AntigravityLogo, ClaudeIcon, GitHubCopilotLogo, OpenAiIcon } from '../icons/BrandIcons';
 import { Card } from '../ui/Card';
 import { Chip } from '../ui/Chip';
 import { Field, OnOff } from './SettingsCard';
 import { ToggleSwitch } from './SettingsShared';
 import { useSettings, useSettingsCard, type SettingsPatch } from './settingsStore';
 
+const CODEX_EFFORT_OPTIONS: ReadonlyArray<{ value: '' | CodexReasoningEffort; label: string }> = [
+  { value: '', label: 'Default' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'Extra high' },
+];
+
+const CODEX_EFFORT_LABELS = new Map<string, string>(
+  CODEX_EFFORT_OPTIONS.map((option) => [option.value, option.label]),
+);
+
+function parseCodexReasoningEffort(value: string): CodexReasoningEffort | null {
+  const match = CODEX_EFFORT_OPTIONS.find((option) => option.value === value);
+  return match && match.value !== '' ? match.value : null;
+}
+
 interface UsageSegment {
-  id: 'antigravity' | 'copilot' | 'claude-code' | 'other';
+  id: 'antigravity' | 'copilot' | 'claude-code' | 'codex' | 'other';
   label: string;
   count: number;
   pct: number;
@@ -35,29 +53,33 @@ const ANTIGRAVITY_SURFACES = new Set([
 
 const COPILOT_SURFACES = new Set(['copilot-vscode', 'copilot-cli']);
 const CLAUDE_CODE_SURFACES = new Set(['claude-code', 'claude-code-cli', 'claude-code-vscode']);
+const CODEX_SURFACES = new Set(['codex', 'codex-cli', 'codex-vscode', 'codex-cli-rs', 'openai-codex']);
 
 function buildUsageSegments(rows: readonly SurfaceUsageRow[] | undefined): {
   total: number;
   segments: UsageSegment[];
 } {
   if (!rows || rows.length === 0) return { total: 0, segments: [] };
-  const counts = { antigravity: 0, copilot: 0, 'claude-code': 0, other: 0 };
+  const counts = { antigravity: 0, copilot: 0, 'claude-code': 0, codex: 0, other: 0 };
   for (const row of rows) {
     const count = Number.isFinite(row.requestCount) && row.requestCount > 0 ? row.requestCount : 0;
     if (count === 0) continue;
     const normalized = normalizeClientSurface(row.clientSurface);
-    if (CLAUDE_CODE_SURFACES.has(normalized)) counts['claude-code'] += count;
+    if (CODEX_SURFACES.has(normalized)) counts.codex += count;
+    else if (CLAUDE_CODE_SURFACES.has(normalized)) counts['claude-code'] += count;
     else if (COPILOT_SURFACES.has(normalized)) counts.copilot += count;
     else if (ANTIGRAVITY_SURFACES.has(normalized)) counts.antigravity += count;
     else counts.other += count;
   }
-  const total = counts.antigravity + counts.copilot + counts['claude-code'] + counts.other;
+  const total =
+    counts.antigravity + counts.copilot + counts['claude-code'] + counts.codex + counts.other;
   if (total <= 0) return { total: 0, segments: [] };
 
   const definitions: ReadonlyArray<{ id: UsageSegment['id']; label: string; color: string }> = [
     { id: 'antigravity', label: 'Antigravity', color: 'var(--blue-4)' },
     { id: 'copilot', label: 'GitHub Copilot', color: 'var(--blue-3)' },
     { id: 'claude-code', label: 'Claude Code', color: 'var(--blue-2)' },
+    { id: 'codex', label: 'Codex', color: 'var(--blue-1)' },
     { id: 'other', label: 'Other', color: 'var(--viz-0)' },
   ];
 
@@ -76,6 +98,18 @@ function buildUsageSegments(rows: readonly SurfaceUsageRow[] | undefined): {
 
 function isAnthropicModel(model: ModelCatalogEntry): boolean {
   return model.provider === 'anthropic' || model.modelId.toLowerCase().startsWith('claude');
+}
+
+function isOpenAiModel(model: ModelCatalogEntry): boolean {
+  if (model.provider === 'openai' || model.provider === 'azure_openai') return true;
+  const id = model.modelId.toLowerCase();
+  return (
+    id.startsWith('gpt-') ||
+    id.startsWith('o1') ||
+    id.startsWith('o3') ||
+    id.startsWith('o4') ||
+    id.startsWith('codex')
+  );
 }
 
 function ModelSelectField({
@@ -156,6 +190,8 @@ export function ApprovedToolsCard({
   const savedClaudeSmall = settings.claudeCodeSmallTaskModelId?.trim() ?? '';
   const savedClaudeOpus = settings.claudeCodeOpusModelId?.trim() ?? '';
   const savedClaudeSonnet = settings.claudeCodeSonnetModelId?.trim() ?? '';
+  const savedCodexDefault = settings.codexDefaultModelId?.trim() ?? '';
+  const savedCodexEffort = settings.codexReasoningEffort?.trim() ?? '';
 
   const card = useSettingsCard('approved-tools', {
     approvedToolsOnly: settings.enforceAntigravityClientOnly ?? false,
@@ -168,6 +204,9 @@ export function ApprovedToolsCard({
     claudeCodeOpusModelId: savedClaudeOpus,
     claudeCodeSonnetModelId: savedClaudeSonnet,
     claudeCodeDisableNonessentialTraffic: settings.claudeCodeDisableNonessentialTraffic ?? false,
+    codex: settings.codexEnabled ?? false,
+    codexDefaultModelId: savedCodexDefault,
+    codexReasoningEffort: savedCodexEffort,
   });
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -191,9 +230,14 @@ export function ApprovedToolsCard({
     () => enabledModels.some((model) => isAnthropicModel(model)),
     [enabledModels],
   );
+  const hasOpenAiModel = useMemo(
+    () => enabledModels.some((model) => isOpenAiModel(model)),
+    [enabledModels],
+  );
 
   const usage = useMemo(() => buildUsageSegments(surfaceUsage), [surfaceUsage]);
-  const enabledCount = 1 + (card.value.copilot ? 1 : 0) + (card.value.claudeCode ? 1 : 0);
+  const enabledCount =
+    1 + (card.value.copilot ? 1 : 0) + (card.value.claudeCode ? 1 : 0) + (card.value.codex ? 1 : 0);
 
   function handleSave(e: FormEvent) {
     e.preventDefault();
@@ -205,12 +249,15 @@ export function ApprovedToolsCard({
       const nextClaudeSmall = card.value.claudeCodeSmallTaskModelId.trim();
       const nextClaudeOpus = card.value.claudeCodeOpusModelId.trim();
       const nextClaudeSonnet = card.value.claudeCodeSonnetModelId.trim();
+      const nextCodexDefault = card.value.codexDefaultModelId.trim();
+      const nextCodexEffort = card.value.codexReasoningEffort.trim();
 
       const patch: SettingsPatch = {
         enforceAntigravityClientOnly: card.value.approvedToolsOnly,
         copilotEnabled: card.value.copilot,
         claudeCodeEnabled: card.value.claudeCode,
         claudeCodeDisableNonessentialTraffic: card.value.claudeCodeDisableNonessentialTraffic,
+        codexEnabled: card.value.codex,
         ...(nextCopilotDefault !== savedCopilotDefault
           ? { copilotDefaultModelId: nextCopilotDefault || null }
           : {}),
@@ -229,6 +276,12 @@ export function ApprovedToolsCard({
         ...(nextClaudeSonnet !== savedClaudeSonnet
           ? { claudeCodeSonnetModelId: nextClaudeSonnet || null }
           : {}),
+        ...(nextCodexDefault !== savedCodexDefault
+          ? { codexDefaultModelId: nextCodexDefault || null }
+          : {}),
+        ...(nextCodexEffort !== savedCodexEffort
+          ? { codexReasoningEffort: parseCodexReasoningEffort(nextCodexEffort) }
+          : {}),
       };
       return patch;
     }, 'Approved tools saved');
@@ -242,7 +295,7 @@ export function ApprovedToolsCard({
       tone="blue"
       testId="approved-tools"
       title="Approved AI tools"
-      finding={`**${enabledCount} of 3** tools enabled`}
+      finding={`**${enabledCount} of 4** tools enabled`}
       info='Controls which coding tools may call company models through the gateway. "Approved tools only" does not check CI tokens and static keys.'
       action={
         <div className="flex flex-wrap items-center gap-2">
@@ -361,7 +414,7 @@ export function ApprovedToolsCard({
           )}
         </div>
 
-        {/* 2-column tool grid (3 active slots, leaving the 4th slot open for Release 2) */}
+        {/* 2x2 tool grid */}
         <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
           {/* Antigravity */}
           <div
@@ -628,6 +681,113 @@ export function ApprovedToolsCard({
                       </div>
                     </div>
                   ) : null}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Codex */}
+          <div
+            data-testid="tool-card-codex"
+            className={cn(
+              'space-y-4 rounded-xl border p-4 transition-[border-color,background-color] duration-200',
+              card.value.codex ? 'border-accent-border bg-card' : 'border-line bg-paper',
+            )}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <span
+                  aria-hidden="true"
+                  className="grid size-9 shrink-0 place-items-center rounded-xl border border-line bg-paper text-ink"
+                >
+                  <OpenAiIcon size={18} />
+                </span>
+                <div className="min-w-0">
+                  <h3 className="text-body font-semibold text-secondary-ink">Codex</h3>
+                  <p id="toggle-codex-enabled-hint" className="text-caption text-muted">
+                    Command line, editor extension, and desktop app.
+                  </p>
+                </div>
+              </div>
+              {canEdit ? (
+                <ToggleSwitch
+                  id="toggle-codex-enabled"
+                  testId="toggle-codex-enabled"
+                  label="Codex"
+                  describedBy="toggle-codex-enabled-hint"
+                  checked={card.value.codex}
+                  onChange={(codex) => card.set({ codex })}
+                />
+              ) : (
+                <OnOff on={card.value.codex} />
+              )}
+            </div>
+
+            {card.value.codex ? (
+              <div
+                data-testid="codex-model-settings"
+                className="anim-fade space-y-3.5 border-t border-line pt-3.5 [--d:0ms]"
+              >
+                {modelsLoaded && !hasOpenAiModel ? (
+                  <div
+                    role="status"
+                    data-testid="codex-no-openai-notice"
+                    className="flex items-start gap-2.5 rounded-xl border border-status-alert-border bg-warn-soft/45 px-3.5 py-2.5 text-small text-ink"
+                  >
+                    <AlertTriangle
+                      className="mt-0.5 size-4 shrink-0 text-warn"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <p className="text-caption text-ink">
+                      No OpenAI model is currently enabled in the catalog. Add one in Models or pick another enabled model below for testing.
+                    </p>
+                  </div>
+                ) : null}
+
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                  <ModelSelectField
+                    id="ops-codex-default-model"
+                    label="Default model"
+                    blankLabel="Let Codex choose"
+                    value={card.value.codexDefaultModelId}
+                    canEdit={canEdit}
+                    enabledModels={enabledModels}
+                    enabledModelIds={enabledModelIds}
+                    modelLabels={modelLabels}
+                    onChange={(codexDefaultModelId) => card.set({ codexDefaultModelId })}
+                  />
+                  <Field label="Reasoning effort" htmlFor="ops-codex-reasoning-effort">
+                    {canEdit ? (
+                      <select
+                        id="ops-codex-reasoning-effort"
+                        data-testid="ops-codex-reasoning-effort"
+                        value={card.value.codexReasoningEffort}
+                        onChange={(e) => card.set({ codexReasoningEffort: e.target.value })}
+                        className="ledger-input"
+                      >
+                        {CODEX_EFFORT_OPTIONS.map((option) => (
+                          <option key={option.value || 'default'} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                        {card.value.codexReasoningEffort &&
+                        !CODEX_EFFORT_LABELS.has(card.value.codexReasoningEffort) ? (
+                          <option value={card.value.codexReasoningEffort}>
+                            {card.value.codexReasoningEffort}
+                          </option>
+                        ) : null}
+                      </select>
+                    ) : (
+                      <p
+                        data-testid="ops-codex-reasoning-effort-value"
+                        className="rounded-lg border border-line bg-paper px-3 py-2 text-small font-medium text-ink"
+                      >
+                        {CODEX_EFFORT_LABELS.get(card.value.codexReasoningEffort) ??
+                          (card.value.codexReasoningEffort || 'Default')}
+                      </p>
+                    )}
+                  </Field>
                 </div>
               </div>
             ) : null}

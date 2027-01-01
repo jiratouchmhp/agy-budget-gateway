@@ -54,6 +54,7 @@ type TokenRefreshResponse struct {
 	AllowedModels      []AllowedModelEntry       `json:"allowedModels,omitempty"`
 	CopilotSettings    *CopilotSettings          `json:"copilotSettings,omitempty"`
 	ClaudeCodeSettings *BrokerClaudeCodeSettings `json:"claudeCodeSettings,omitempty"`
+	CodexSettings      *BrokerCodexSettings      `json:"codexSettings,omitempty"`
 }
 
 // HealthResponse is returned by authenticated loopback GET /_agy_connect/health (strictly no secrets).
@@ -114,6 +115,7 @@ type TokenManager struct {
 	configMgr            *ConfigManager
 	lockPath             string
 	onClaudeCodeSettings func(*BrokerClaudeCodeSettings)
+	onCodexSettings      func(*BrokerCodexSettings)
 
 	accessToken          string
 	expiresAt            time.Time
@@ -264,6 +266,61 @@ func (m *TokenManager) ClaudeCodeSettingsSnapshot() *BrokerClaudeCodeSettings {
 		return nil
 	}
 	return cloneClaudeCodeSettings(m.creds.ClaudeCodeSettings)
+}
+
+// SetCodexSettingsHandler registers a callback invoked outside the lock whenever
+// cached Codex settings are updated from a broker response or reloaded credentials.
+func (m *TokenManager) SetCodexSettingsHandler(fn func(*BrokerCodexSettings)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onCodexSettings = fn
+}
+
+// SetCodexSettings updates cached Codex settings safely under lock and notifies
+// any registered sync handler without holding the lock.
+func (m *TokenManager) SetCodexSettings(settings *BrokerCodexSettings) {
+	if m == nil || settings == nil {
+		return
+	}
+	cloned := cloneCodexSettings(settings)
+	m.mu.Lock()
+	if m.creds != nil {
+		m.creds.CodexSettings = cloned
+	}
+	handler := m.onCodexSettings
+	m.mu.Unlock()
+	if handler != nil {
+		handler(cloneCodexSettings(cloned))
+	}
+}
+
+// CodexSettingsSnapshot returns a cloned copy of cached Codex settings, or nil if unset.
+func (m *TokenManager) CodexSettingsSnapshot() *BrokerCodexSettings {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.creds == nil {
+		return nil
+	}
+	return cloneCodexSettings(m.creds.CodexSettings)
+}
+
+// AllowedModelsSnapshot returns a cloned copy of cached allowed models, or nil if unset.
+func (m *TokenManager) AllowedModelsSnapshot() []AllowedModelEntry {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.creds == nil || len(m.creds.AllowedModels) == 0 {
+		return nil
+	}
+	return cloneAllowedModels(m.creds.AllowedModels)
 }
 
 // PermanentRetryAfterSec returns the remaining permanent-error backoff in seconds (at least 1).
@@ -535,6 +592,7 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 				m.creds.AccessTokenExpiresAt = fresh.AccessTokenExpiresAt
 			}
 			var reloadedClaudeSettings *BrokerClaudeCodeSettings
+			var reloadedCodexSettings *BrokerCodexSettings
 			if fresh.CopilotSettings != nil {
 				m.creds.CopilotSettings = cloneCopilotSettings(fresh.CopilotSettings)
 			}
@@ -542,7 +600,12 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 				m.creds.ClaudeCodeSettings = cloneClaudeCodeSettings(fresh.ClaudeCodeSettings)
 				reloadedClaudeSettings = cloneClaudeCodeSettings(fresh.ClaudeCodeSettings)
 			}
+			if fresh.CodexSettings != nil {
+				m.creds.CodexSettings = cloneCodexSettings(fresh.CodexSettings)
+				reloadedCodexSettings = cloneCodexSettings(fresh.CodexSettings)
+			}
 			handler := m.onClaudeCodeSettings
+			codexHandler := m.onCodexSettings
 			reusable := unexpired && trimmedAccess != invalidatedTok && trimmedAccess != m.lastInvalidatedToken
 			if reusable {
 				exp, _ := fresh.ResolvedAccessTokenExpiry()
@@ -559,6 +622,9 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 				m.mu.Unlock()
 				if reloadedClaudeSettings != nil && handler != nil {
 					handler(reloadedClaudeSettings)
+				}
+				if reloadedCodexSettings != nil && codexHandler != nil {
+					codexHandler(reloadedCodexSettings)
 				}
 				return
 			}
@@ -603,6 +669,7 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 			m.creds.AllowedModels = normalizeAllowedModels(resp.AllowedModels)
 		}
 		var updatedClaudeSettings *BrokerClaudeCodeSettings
+		var updatedCodexSettings *BrokerCodexSettings
 		if resp.CopilotSettings != nil {
 			m.creds.CopilotSettings = cloneCopilotSettings(resp.CopilotSettings)
 		}
@@ -610,6 +677,11 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 			m.creds.ClaudeCodeSettings = cloneClaudeCodeSettings(resp.ClaudeCodeSettings)
 			updatedClaudeSettings = cloneClaudeCodeSettings(resp.ClaudeCodeSettings)
 		}
+		if resp.CodexSettings != nil {
+			m.creds.CodexSettings = cloneCodexSettings(resp.CodexSettings)
+			updatedCodexSettings = cloneCodexSettings(resp.CodexSettings)
+		}
+		codexEnabledAfter := m.creds.CodexSettings != nil && m.creds.CodexSettings.Enabled
 		var credsToPersist *StoredCredentials
 		if m.store != nil {
 			m.creds.UpdatedAt = now.Format(time.RFC3339)
@@ -618,6 +690,7 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		cfgMgr := m.configMgr
 		allowedModels := resp.AllowedModels
 		claudeHandler := m.onClaudeCodeSettings
+		codexHandler := m.onCodexSettings
 		m.mu.Unlock()
 
 		// Persist rotated refresh token & fresh access token while STILL holding the
@@ -630,6 +703,13 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		}
 		if updatedClaudeSettings != nil && claudeHandler != nil {
 			claudeHandler(updatedClaudeSettings)
+		}
+		if codexHandler != nil {
+			if updatedCodexSettings != nil {
+				codexHandler(updatedCodexSettings)
+			} else if len(allowedModels) > 0 && codexEnabledAfter {
+				codexHandler(nil)
+			}
 		}
 
 		m.mu.Lock()
@@ -1169,9 +1249,15 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p.tokens != nil {
 			_, _, _, localSecret, _ = p.tokens.SnapshotMetadata()
 		}
-		if derived := parseDerivedToolRequest(r, localSecret); derived.surface == claudeCodeSurface && !derived.routeAllowed {
-			writeJSONError(w, http.StatusForbidden, "Route not allowed for Claude Code")
-			return
+		if derived := parseDerivedToolRequest(r, localSecret); !derived.routeAllowed {
+			switch derived.surface {
+			case claudeCodeSurface:
+				writeJSONError(w, http.StatusForbidden, "Route not allowed for Claude Code")
+				return
+			case codexSurface:
+				writeJSONError(w, http.StatusForbidden, "Route not allowed for Codex")
+				return
+			}
 		}
 		providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
 		hasValidSecret := localSecret != "" && subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) == 1
@@ -1192,20 +1278,35 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5. Per-install X-AGY-Local-Secret validation (constant-time comparison). Derived tool keys
-	//    (Copilot CLI and Claude Code) are strictly scoped to their own route allowlists.
+	//    (Copilot CLI, Claude Code, and Codex) are strictly scoped to their own route allowlists.
 	_, _, gatewayURL, localSecret, _ := p.tokens.SnapshotMetadata()
 	derived := parseDerivedToolRequest(r, localSecret)
 	if derived.surface == claudeCodeSurface && !derived.routeAllowed {
 		writeJSONError(w, http.StatusForbidden, "Route not allowed for Claude Code")
 		return
 	}
+	if derived.surface == codexSurface {
+		if isWebSocketUpgradeRequest(r) && (r.URL.Path == "/v1/responses" || r.URL.Path == "/v1/models") {
+			writeCodexWebSocketRejected(w)
+			return
+		}
+		if !derived.routeAllowed {
+			writeJSONError(w, http.StatusForbidden, "Route not allowed for Codex")
+			return
+		}
+	}
 	isCopilotCLI := derived.surface == copilotCLISurface && derived.routeAllowed
 	isClaudeCode := derived.surface == claudeCodeSurface && derived.routeAllowed
-	isDerivedTool := isCopilotCLI || isClaudeCode
+	isCodex := derived.surface == codexSurface && derived.routeAllowed
+	isDerivedTool := isCopilotCLI || isClaudeCode || isCodex
 	derivedCWD := derived.cwd
 	providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
 	if !isDerivedTool && (localSecret == "" || subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) != 1) {
 		writeJSONError(w, http.StatusUnauthorized, "Invalid or missing X-AGY-Local-Secret")
+		return
+	}
+	if !isDerivedTool && isWebSocketUpgradeRequest(r) && (r.URL.Path == "/v1/responses" || r.URL.Path == "/responses") {
+		writeCodexWebSocketRejected(w)
 		return
 	}
 
@@ -1267,6 +1368,9 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if isClaudeCode && writeClaudeCodeRefusal(w, refusal) {
 				return
 			}
+			if isCodex && writeCodexRefusal(w, refusal) {
+				return
+			}
 			writeGoogleAPIError(
 				w,
 				brokerErr.HTTPStatus,
@@ -1301,13 +1405,14 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	isCopilotVSCode := !isDerivedTool && strings.EqualFold(strings.TrimSpace(r.Header.Get(AttributionClientSurfaceHeader)), copilotVSCodeSurface)
 	isCopilotChat := (isCopilotCLI || isCopilotVSCode) && r.Method == http.MethodPost && cleanPath == "v1/chat/completions"
+	isCodexResponses := isCodex && r.Method == http.MethodPost && cleanPath == "v1/responses"
 
 	var reqBody io.Reader
 	var requestedModel string
 	contentLength := r.ContentLength
 	if r.Body != nil && r.Body != http.NoBody {
 		limited := http.MaxBytesReader(w, r.Body, p.maxBody)
-		if isCopilotChat {
+		if isCopilotChat || isCodexResponses {
 			peek, readErr := io.ReadAll(io.LimitReader(limited, maxCopilotModelPeekBytes+1))
 			if readErr != nil {
 				var maxBytesErr *http.MaxBytesError
@@ -1351,6 +1456,10 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if isClaudeCode {
 		upReq.Header.Set(AttributionClientSurfaceHeader, claudeCodeSurface)
 		// Strip Accept-Encoding after sanitizeRequestHeaders so final refusals can be inspected.
+		upReq.Header.Del("Accept-Encoding")
+	} else if isCodex {
+		upReq.Header.Set(AttributionClientSurfaceHeader, resolveCodexClientSurface(r.Header.Get("User-Agent")))
+		// Strip Accept-Encoding after sanitization so final refusals and downgrade SSE can be inspected.
 		upReq.Header.Del("Accept-Encoding")
 	} else if isCopilotChat {
 		upReq.Header.Del("Accept-Encoding")
@@ -1431,7 +1540,7 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		upBody = io.MultiReader(bytes.NewReader(start), upResp.Body)
-	} else if isClaudeCode && upResp.StatusCode >= 400 && upResp.StatusCode != http.StatusUnauthorized {
+	} else if (isClaudeCode || isCodex) && upResp.StatusCode >= 400 && upResp.StatusCode != http.StatusUnauthorized {
 		// Stream compressed, SSE, >64 KiB, 401, and retryable 429/5xx bodies through unchanged.
 		contentEncoding := strings.TrimSpace(upResp.Header.Get("Content-Encoding"))
 		uncompressed := contentEncoding == "" || strings.EqualFold(contentEncoding, "identity")
@@ -1441,12 +1550,50 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if len(start) <= maxRefusalBodySize {
 				refusal := readGatewayRefusal(upResp.StatusCode, upResp.Header, start)
 				refusal.portalURL = p.portalURLForRefusal()
-				if writeClaudeCodeRefusal(w, refusal) {
+				wrote := false
+				if isCodex {
+					wrote = writeCodexRefusal(w, refusal)
+				} else {
+					wrote = writeClaudeCodeRefusal(w, refusal)
+				}
+				if wrote {
 					obs.Finish()
 					return
 				}
 			}
 			upBody = io.MultiReader(bytes.NewReader(start), upResp.Body)
+		}
+	}
+
+	if isCodexResponses && upResp.StatusCode == http.StatusOK {
+		conversationID := strings.TrimSpace(upReq.Header.Get(AttributionConversationHeader))
+		if requestedModel == "" {
+			requestedModel = strings.TrimSpace(upResp.Header.Get("X-AGY-Requested-Model"))
+		}
+		servedModel := sanitizeInlineLabel(upResp.Header.Get("X-AGY-Served-Model"), maxTeamNameRunes)
+		mediaType, _, _ := mime.ParseMediaType(upResp.Header.Get("Content-Type"))
+		contentEncoding := strings.TrimSpace(upResp.Header.Get("Content-Encoding"))
+		uncompressed := contentEncoding == "" || strings.EqualFold(contentEncoding, "identity")
+		if uncompressed && strings.EqualFold(mediaType, "text/event-stream") &&
+			conversationID != "" && !p.isDowngradeNoticed(conversationID) &&
+			isDowngradeBudgetAction(upResp.Header.Get("X-AGY-Budget-Action")) &&
+			servedModel != "" && (requestedModel == "" || !strings.EqualFold(requestedModel, servedModel)) {
+			downgradeNotice := formatDowngradeNotice(servedModel)
+			copySanitizedResponseHeaders(w.Header(), upResp.Header)
+			w.Header().Del("Content-Length")
+			w.WriteHeader(upResp.StatusCode)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			streamCodexResponsesSSE(w, upBody, obs, func(meta codexDeltaMeta, withEventHeader bool) {
+				if p.markDowngradeNoticedIfNew(conversationID) {
+					writeCodexOutputTextDeltaSSE(w, meta, downgradeNotice, withEventHeader)
+				}
+			})
+			if obs != nil {
+				obs.Finish()
+			}
+			return
 		}
 	}
 
@@ -1558,9 +1705,37 @@ func isAllowedClaudeCodeRoute(method, path string) bool {
 	}
 }
 
-// parseDerivedToolRequest validates derived keys for Copilot CLI (Authorization: Bearer) and
-// Claude Code (X-Api-Key or Authorization: Bearer) in constant time. It rejects derived-key
-// auth whenever X-AGY-Local-Secret is present on the request.
+func isAllowedCodexRoute(method, path string) bool {
+	switch method + " " + path {
+	case "POST /v1/responses", "GET /v1/models":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWebSocketUpgradeRequest(r *http.Request) bool {
+	for _, val := range r.Header.Values("Upgrade") {
+		for _, tok := range strings.Split(val, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "websocket") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resolveCodexClientSurface(userAgent string) string {
+	lower := strings.ToLower(userAgent)
+	if strings.Contains(lower, "codex_vscode") || strings.Contains(lower, "codex-vscode") {
+		return codexVSCodeSurface
+	}
+	return codexCLISurface
+}
+
+// parseDerivedToolRequest validates derived keys for Copilot CLI (Authorization: Bearer),
+// Claude Code (X-Api-Key or Authorization: Bearer), and Codex (Authorization: Bearer) in
+// constant time. It rejects derived-key auth whenever X-AGY-Local-Secret is present.
 func parseDerivedToolRequest(r *http.Request, localSecret string) derivedToolAuth {
 	if localSecret == "" || len(r.Header.Values(LocalSecretHeaderName)) > 0 {
 		return derivedToolAuth{}
@@ -1585,6 +1760,10 @@ func parseDerivedToolRequest(r *http.Request, localSecret string) derivedToolAut
 	}
 	if ok, cwd := matchDerivedToolKey(bearerToken, claudeKey); ok {
 		return derivedToolAuth{surface: claudeCodeSurface, cwd: cwd, routeAllowed: isAllowedClaudeCodeRoute(r.Method, r.URL.Path)}
+	}
+
+	if ok, cwd := matchDerivedToolKey(bearerToken, deriveCodexKey(localSecret)); ok {
+		return derivedToolAuth{surface: codexSurface, cwd: cwd, routeAllowed: isAllowedCodexRoute(r.Method, r.URL.Path)}
 	}
 	return derivedToolAuth{}
 }
@@ -1669,6 +1848,65 @@ func writeClaudeCodeRefusal(w http.ResponseWriter, refusal gatewayRefusal) bool 
 	_ = enc.Encode(map[string]any{
 		"type":  "error",
 		"error": map[string]string{"type": kind, "message": reason},
+	})
+	return true
+}
+
+func writeCodexWebSocketRejected(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusUpgradeRequired)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{
+		"error": map[string]string{
+			"message": "WebSocket connections are not supported here. Use standard HTTP requests.",
+			"type":    "invalid_request_error",
+			"code":    "websocket_not_supported",
+		},
+	})
+}
+
+// writeCodexRefusal maps final non-retryable gateway refusals to the OpenAI error envelope
+// (HTTP 402 for budget, HTTP 400 otherwise). Returns false when another try may work.
+func writeCodexRefusal(w http.ResponseWriter, refusal gatewayRefusal) bool {
+	if strings.TrimSpace(refusal.toolLabel) == "" {
+		refusal.toolLabel = "Codex"
+	}
+	reason := refusal.finalReason()
+	if reason == "" {
+		return false
+	}
+	status, kind := http.StatusBadRequest, "invalid_request_error"
+	if refusal.category == "budget" {
+		status, kind = http.StatusPaymentRequired, "rate_limit_error"
+	}
+	code := strings.ToUpper(strings.TrimSpace(refusal.code))
+	if code == "" {
+		if match := refusalCodePrefixRE.FindStringSubmatch(strings.TrimSpace(refusal.message)); match != nil {
+			code = match[1]
+		}
+	}
+	if code == "" {
+		switch {
+		case status == http.StatusPaymentRequired:
+			code = "budget_exceeded"
+		case strings.TrimSpace(refusal.category) != "":
+			code = strings.ToLower(strings.TrimSpace(refusal.category))
+		default:
+			code = "policy"
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{
+		"error": map[string]string{
+			"message": reason,
+			"type":    kind,
+			"code":    code,
+		},
 	})
 	return true
 }
@@ -1889,7 +2127,7 @@ func writeCopilotChatChunkSSE(w http.ResponseWriter, id string, created int64, m
 
 func isModelArmorBlockedSSELine(line []byte) bool {
 	trimmed := bytes.TrimSpace(line)
-	if !bytes.HasPrefix(trimmed, []byte("data:")) || !bytes.Contains(trimmed, []byte("MODEL_ARMOR_RESPONSE_BLOCKED")) {
+	if !bytes.HasPrefix(trimmed, []byte("data:")) || !bytes.Contains(bytes.ToUpper(trimmed), []byte("MODEL_ARMOR_RESPONSE_BLOCKED")) {
 		return false
 	}
 	data := bytes.TrimSpace(trimmed[len("data:"):])
@@ -1937,6 +2175,221 @@ func sseLineHasAssistantText(line []byte) bool {
 		return false
 	}
 	return len(parsed.Choices[0].Delta.Content) > 0
+}
+
+type codexDeltaMeta struct {
+	itemID       *string
+	outputIndex  *int
+	contentIndex *int
+}
+
+func isCodexBlockedSSELine(line []byte) bool {
+	if isModelArmorBlockedSSELine(line) {
+		return true
+	}
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) || !bytes.Contains(bytes.ToUpper(trimmed), []byte("MODEL_ARMOR_RESPONSE_BLOCKED")) {
+		return false
+	}
+	data := bytes.TrimSpace(trimmed[len("data:"):])
+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		return false
+	}
+	var parsed struct {
+		Response *struct {
+			Error *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil || parsed.Response == nil || parsed.Response.Error == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(parsed.Response.Error.Code), "MODEL_ARMOR_RESPONSE_BLOCKED") ||
+		strings.Contains(parsed.Response.Error.Message, "MODEL_ARMOR_RESPONSE_BLOCKED")
+}
+
+func parseCodexOutputTextDelta(line []byte) (codexDeltaMeta, bool) {
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) || !bytes.Contains(trimmed, []byte("response.output_text.delta")) {
+		return codexDeltaMeta{}, false
+	}
+	data := bytes.TrimSpace(trimmed[len("data:"):])
+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		return codexDeltaMeta{}, false
+	}
+	var parsed struct {
+		Type         string  `json:"type"`
+		Delta        string  `json:"delta"`
+		ItemID       *string `json:"item_id"`
+		OutputIndex  *int    `json:"output_index"`
+		ContentIndex *int    `json:"content_index"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return codexDeltaMeta{}, false
+	}
+	if parsed.Type != "response.output_text.delta" || len(parsed.Delta) == 0 {
+		return codexDeltaMeta{}, false
+	}
+	return codexDeltaMeta{
+		itemID:       parsed.ItemID,
+		outputIndex:  parsed.OutputIndex,
+		contentIndex: parsed.ContentIndex,
+	}, true
+}
+
+func writeCodexOutputTextDeltaSSE(w http.ResponseWriter, meta codexDeltaMeta, notice string, withEventHeader bool) bool {
+	payload := map[string]any{
+		"type":  "response.output_text.delta",
+		"delta": notice,
+	}
+	if meta.itemID != nil {
+		payload["item_id"] = *meta.itemID
+	}
+	if meta.outputIndex != nil {
+		payload["output_index"] = *meta.outputIndex
+	}
+	if meta.contentIndex != nil {
+		payload["content_index"] = *meta.contentIndex
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	if withEventHeader {
+		if _, err := io.WriteString(w, "event: response.output_text.delta\n"); err != nil {
+			return false
+		}
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", encoded); err != nil {
+		return false
+	}
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	return true
+}
+
+// streamCodexResponsesSSE forwards Responses API SSE lines incrementally and invokes
+// onFirstText strictly before the first non-empty, non-blocked response.output_text.delta event.
+func streamCodexResponsesSSE(w http.ResponseWriter, body io.Reader, obs *StreamUsageObserver, onFirstText func(codexDeltaMeta, bool)) {
+	flusher, canFlush := w.(http.Flusher)
+	writeRaw := func(chunk []byte) bool {
+		if len(chunk) == 0 {
+			return true
+		}
+		if _, err := w.Write(chunk); err != nil {
+			return false
+		}
+		if canFlush {
+			flusher.Flush()
+		}
+		if obs != nil {
+			obs.ObserveChunk(chunk)
+		}
+		return true
+	}
+
+	var pendingLines [][]byte
+	pendingBytes := 0
+	pendingHasEvent := false
+	flushPending := func() bool {
+		if len(pendingLines) == 0 {
+			return true
+		}
+		for _, pending := range pendingLines {
+			if !writeRaw(pending) {
+				pendingLines = nil
+				pendingBytes = 0
+				pendingHasEvent = false
+				return false
+			}
+		}
+		pendingLines = nil
+		pendingBytes = 0
+		pendingHasEvent = false
+		return true
+	}
+
+	streamBlocked := false
+	handleLine := func(line []byte) bool {
+		if onFirstText != nil && !streamBlocked {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 && !bytes.HasPrefix(trimmed, []byte("data:")) {
+				if pendingBytes+len(line) > maxCopilotCLISSELineBytes {
+					if !flushPending() {
+						return false
+					}
+					return writeRaw(line)
+				}
+				if bytes.HasPrefix(trimmed, []byte("event:")) {
+					pendingHasEvent = true
+				}
+				pendingLines = append(pendingLines, append([]byte(nil), line...))
+				pendingBytes += len(line)
+				return true
+			}
+			if isCodexBlockedSSELine(line) {
+				streamBlocked = true
+				onFirstText = nil
+				if !flushPending() {
+					return false
+				}
+				return writeRaw(line)
+			}
+			if meta, ok := parseCodexOutputTextDelta(line); ok {
+				cb := onFirstText
+				onFirstText = nil
+				cb(meta, pendingHasEvent)
+			}
+		}
+		if !flushPending() {
+			return false
+		}
+		return writeRaw(line)
+	}
+
+	buf := make([]byte, 4096)
+	var carry []byte
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			data := buf[:n]
+			if len(carry) > 0 {
+				carry = append(carry, data...)
+				data = carry
+			}
+			for {
+				idx := bytes.IndexByte(data, '\n')
+				if idx < 0 {
+					break
+				}
+				line := data[:idx+1]
+				data = data[idx+1:]
+				if !handleLine(line) {
+					return
+				}
+			}
+			if len(data) > maxCopilotCLISSELineBytes {
+				if !flushPending() || !writeRaw(data) {
+					return
+				}
+				carry = carry[:0]
+			} else if len(data) > 0 {
+				carry = append(carry[:0], data...)
+			} else {
+				carry = carry[:0]
+			}
+		}
+		if err != nil {
+			if len(carry) > 0 {
+				_ = handleLine(carry)
+			}
+			_ = flushPending()
+			return
+		}
+	}
 }
 
 // streamCopilotSSE forwards SSE lines immediately on every newline (preserving incremental streaming),

@@ -104,6 +104,7 @@ type RevertResult struct {
 	RemovedFishConfig bool
 	RemovedCopilotCLI bool
 	RemovedClaudeCode bool
+	RemovedCodex      bool
 	CleanedProfiles   []string
 	ClearedBackup     bool
 	Warnings          []string
@@ -526,6 +527,11 @@ func (m *ConfigManager) Revert() (*RevertResult, error) {
 	result.RemovedClaudeCode = removedClaude
 	if claudeErr != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", claudeCodeNotRemoved, claudeErr))
+	}
+	removedCodex, codexErr := m.RemoveCodexConfig()
+	result.RemovedCodex = removedCodex
+	if codexErr != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", codexNotRemoved, codexErr))
 	}
 
 	// Clean up backup files after successful restore so future logins take a fresh baseline.

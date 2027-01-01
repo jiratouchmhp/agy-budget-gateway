@@ -372,6 +372,23 @@ export const EN_COPY = {
       'If settings.json is not valid JSON or already sets another ANTHROPIC_BASE_URL or apiKeyHelper, AI Enterprise Gateway leaves it untouched.',
     claudeCodeHelpRestore:
       'Signing out or disconnecting removes the local derived key and restores settings.json to its previous state.',
+    codexTitle: 'Codex',
+    codexFinding: 'The same sign-in connects OpenAI Codex CLI, the editor extension, and the desktop app.',
+    codexReadyChip: 'Ready automatically',
+    codexUpdateChip: 'Update to 1.9.0 or newer',
+    codexStepInstall: 'Install OpenAI Codex CLI or editor extension',
+    codexStepSignIn: 'Sign in once with the extension or terminal agent',
+    codexStepStart: 'Open Codex and start chatting with your company models',
+    codexHelpTitle: 'Need help?',
+    codexHelpVersion: 'Codex routing needs version 1.9.0 or newer of the extension or terminal agent.',
+    codexHelpVersionOld:
+      'None of your devices has version 1.9.0 or newer yet. Update the extension or terminal agent to connect Codex.',
+    codexHelpBackup:
+      'Your existing ~/.codex/config.toml file (or CODEX_HOME when set to an absolute path) is backed up before any change is made.',
+    codexHelpConflict:
+      'If config.toml already defines an unmanaged company_gateway provider or has invalid managed markers, AI Enterprise Gateway leaves it untouched.',
+    codexHelpRestore:
+      'Signing out or disconnecting removes the local derived key and restores config.toml to its previous state.',
     desktopStep3Desc: 'Verify the local helper health and send a quick test prompt from any terminal.',
     desktopStep3DoctorTitle: 'Check local helper health',
     desktopStep3PromptTitle: 'Send a test prompt',

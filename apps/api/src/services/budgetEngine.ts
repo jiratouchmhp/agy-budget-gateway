@@ -1936,6 +1936,9 @@ export class BudgetEngine {
       claude_code_sonnet_model_id: settings.claudeCodeSonnetModelId ?? '',
       claude_code_disable_nonessential_traffic:
         (settings.claudeCodeDisableNonessentialTraffic ?? false) ? 'true' : 'false',
+      codex_enabled: (settings.codexEnabled ?? false) ? 'true' : 'false',
+      codex_default_model_id: settings.codexDefaultModelId ?? '',
+      codex_reasoning_effort: settings.codexReasoningEffort ?? '',
       allow_pipe_to_shell_installers:
         (settings.allowPipeToShellInstallers ?? false) ? 'true' : 'false',
       primary_distribution_channel:

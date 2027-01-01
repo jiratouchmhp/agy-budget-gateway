@@ -19,6 +19,7 @@ import {
   type AntigravityAdminSafetySettings,
   type MdmBundleMode,
   type MdmBundleResponse,
+  type MdmManagedToolPolicyFile,
   type ModelCatalogEntry,
   type ModelRouteSyncStatus,
   type OpsSettings,
@@ -2319,6 +2320,133 @@ echo "Installed:extension_and_agent:${safePublisherId}"
   };
 }
 
+const MANAGED_CLAUDE_CODE_SETTINGS_JSON = `${JSON.stringify(
+  {
+    env: {
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    },
+    permissions: {
+      deny: [
+        'Read(./.env)',
+        'Read(./.env.*)',
+        'Read(**/.env)',
+        'Read(**/.env.*)',
+        'Read(./secrets/**)',
+        'Read(**/secrets/**)',
+        'Read(~/.config/antigravity/*.key)',
+        'Read(/etc/shadow)',
+      ],
+      disableBypassPermissionsMode: 'disable',
+    },
+    allowManagedMcpServersOnly: true,
+    allowedMcpServers: [],
+  },
+  null,
+  2,
+)}\n`;
+
+const MANAGED_CODEX_REQUIREMENTS_TOML = [
+  '# Managed by AI Enterprise Gateway: baseline guardrails for OpenAI Codex.',
+  'allowed_approval_policies = ["on-request"]',
+  '',
+  '[permissions.filesystem]',
+  'deny_read = [',
+  '  "/**/*.env",',
+  '  "/**/*.env.*",',
+  '  "/**/secrets/**",',
+  '  "~/.config/antigravity/*.key",',
+  '  "~/.ssh",',
+  '  "/etc/shadow",',
+  ']',
+  '',
+].join('\n');
+
+function buildMdmManagedToolPolicies(os: WorkstationOs): MdmManagedToolPolicyFile[] {
+  const claudeTargetPath =
+    os === 'macos'
+      ? '/Library/Application Support/ClaudeCode/managed-settings.json'
+      : os === 'windows'
+        ? 'C:\\Program Files\\ClaudeCode\\managed-settings.json'
+        : '/etc/claude-code/managed-settings.json';
+  const codexTargetPath =
+    os === 'windows'
+      ? '%ProgramData%\\OpenAI\\Codex\\requirements.toml'
+      : '/etc/codex/requirements.toml';
+
+  return [
+    {
+      tool: 'claude-code',
+      filename: 'managed-settings.json',
+      targetPath: claudeTargetPath,
+      content: MANAGED_CLAUDE_CODE_SETTINGS_JSON,
+      format: 'json',
+    },
+    {
+      tool: 'codex',
+      filename: 'requirements.toml',
+      targetPath: codexTargetPath,
+      content: MANAGED_CODEX_REQUIREMENTS_TOML,
+      format: 'toml',
+    },
+  ];
+}
+
+function renderManagedToolPoliciesScriptSnippet(
+  os: WorkstationOs,
+  policies: readonly MdmManagedToolPolicyFile[],
+): string {
+  const claudePolicy = policies.find((p) => p.tool === 'claude-code');
+  const codexPolicy = policies.find((p) => p.tool === 'codex');
+  if (!claudePolicy || !codexPolicy) return '';
+  const claudeB64 = Buffer.from(claudePolicy.content, 'utf8').toString('base64');
+  const codexB64 = Buffer.from(codexPolicy.content, 'utf8').toString('base64');
+
+  if (os === 'macos') {
+    return `
+# Optional managed tool lock-down policies (Claude Code and OpenAI Codex, macOS)
+mkdir -p "/Library/Application Support/ClaudeCode"
+printf '%s' '${claudeB64}' | base64 -D > "\${TMP_DIR}/claude-managed-settings.json"
+install -o root -g wheel -m 0644 "\${TMP_DIR}/claude-managed-settings.json" "/Library/Application Support/ClaudeCode/managed-settings.json"
+mkdir -p "/etc/codex"
+printf '%s' '${codexB64}' | base64 -D > "\${TMP_DIR}/codex-requirements.toml"
+install -o root -g wheel -m 0644 "\${TMP_DIR}/codex-requirements.toml" "/etc/codex/requirements.toml"
+echo "[OK] Deployed managed tool policy files for Claude Code and Codex"
+`;
+  }
+
+  if (os === 'windows') {
+    return `
+# Optional managed tool lock-down policies (Claude Code and OpenAI Codex, Windows)
+$Utf8NoBom        = New-Object System.Text.UTF8Encoding($false)
+$ClaudePolicyDir  = 'C:\\Program Files\\ClaudeCode'
+$ClaudePolicyFile = 'C:\\Program Files\\ClaudeCode\\managed-settings.json'
+New-Item -ItemType Directory -Path $ClaudePolicyDir -Force | Out-Null
+$ClaudePolicyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${claudeB64}'))
+[System.IO.File]::WriteAllText($ClaudePolicyFile, $ClaudePolicyText, $Utf8NoBom)
+& icacls $ClaudePolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+
+$CodexPolicyFile = Join-Path $env:ProgramData 'OpenAI\\Codex\\requirements.toml'
+$CodexPolicyDir  = Split-Path -Parent $CodexPolicyFile
+New-Item -ItemType Directory -Path $CodexPolicyDir -Force | Out-Null
+$CodexPolicyText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${codexB64}'))
+[System.IO.File]::WriteAllText($CodexPolicyFile, $CodexPolicyText, $Utf8NoBom)
+& icacls $CodexPolicyFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+Write-Host "[OK] Deployed managed tool policy files to $ClaudePolicyFile and $CodexPolicyFile"
+`;
+  }
+
+  return `
+# Optional managed tool lock-down policies (Claude Code and OpenAI Codex, Linux)
+mkdir -p "/etc/claude-code"
+printf '%s' '${claudeB64}' | base64 -d > "\${TMP_DIR}/claude-managed-settings.json"
+install -o root -g root -m 0644 "\${TMP_DIR}/claude-managed-settings.json" "/etc/claude-code/managed-settings.json"
+mkdir -p "/etc/codex"
+printf '%s' '${codexB64}' | base64 -d > "\${TMP_DIR}/codex-requirements.toml"
+install -o root -g root -m 0644 "\${TMP_DIR}/codex-requirements.toml" "/etc/codex/requirements.toml"
+echo "[OK] Deployed managed tool policy files for Claude Code and Codex"
+`;
+}
+
 export function registerSetupRoutes(app: FastifyInstance, services: AppServices): void {
   // 1. Hosted macOS / Linux 1-line installer (hard server-side kill switch + Bash 3.2 portable + strict ?code= guard)
   app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.sh', async (req, reply) => {
@@ -2792,6 +2920,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       caCertPath?: string;
       routeWebFetch?: string;
       includeSafety?: string;
+      includeToolPolicies?: string;
     };
   }>('/api/v1/ops/mdm-bundle/:os', async (req, reply) => {
     const parsedOs = WorkstationOsSchema.safeParse(req.params.os.trim().toLowerCase());
@@ -2818,6 +2947,9 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
     const mode: MdmBundleMode = rawMode;
+    const rawIncludeToolPolicies = req.query.includeToolPolicies?.trim().toLowerCase();
+    const includeToolPolicies = rawIncludeToolPolicies === 'true' || rawIncludeToolPolicies === '1';
+    const managedToolPolicies = includeToolPolicies ? buildMdmManagedToolPolicies(os) : undefined;
 
     const isRelay = isRelayRequest(req);
     const [opsSettings, models, orgs, servedSet] = await Promise.all([
@@ -2940,9 +3072,22 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         mode === 'extension_and_agent'
           ? renderExtensionAndAgentMdmBundle(os, bundleParams)
           : renderExtensionOnlyMdmBundle(os, bundleParams);
+      const installScriptContent = managedToolPolicies
+        ? bundleCore.installScriptContent +
+          renderManagedToolPoliciesScriptSnippet(os, managedToolPolicies)
+        : bundleCore.installScriptContent;
+      const notes = managedToolPolicies
+        ? [
+            ...bundleCore.notes,
+            'Includes optional managed baseline policy files for Claude Code and OpenAI Codex written to their system directories without modifying per-user configuration files.',
+          ]
+        : bundleCore.notes;
 
       const response: MdmBundleResponse = {
         ...bundleCore,
+        installScriptContent,
+        notes,
+        ...(managedToolPolicies ? { managedToolPolicies } : {}),
         generatedAt: new Date().toISOString(),
       };
       await recordAdminAudit(services, req, {
@@ -2957,6 +3102,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
           teamId: reqTeamId || null,
           buId: resolvedBuId || null,
           includeSafety: false,
+          includeToolPolicies,
         },
       });
       return response;
@@ -3216,8 +3362,17 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
               setupBaseUrl: safeSetupBaseUrl,
             });
 
+    const notes = managedToolPolicies
+      ? [
+          ...bundleCore.notes,
+          'Optional managed tool policy files (managed-settings.json and requirements.toml) are returned in managedToolPolicies; deploy them to their targetPath locations separately or switch to extension_only or extension_and_agent mode to write them automatically from the install script.',
+        ]
+      : bundleCore.notes;
+
     const response: MdmBundleResponse = {
       ...bundleCore,
+      notes,
+      ...(managedToolPolicies ? { managedToolPolicies } : {}),
       generatedAt: new Date().toISOString(),
     };
     await recordAdminAudit(services, req, {
@@ -3232,6 +3387,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         teamId: reqTeamId || null,
         buId: resolvedBuId || null,
         includeSafety,
+        includeToolPolicies,
       },
     });
     return response;

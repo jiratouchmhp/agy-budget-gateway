@@ -1,10 +1,10 @@
 {
   "name": "agy-connect",
   "publisher": "antigravity-gateway",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "displayName": "AI Enterprise Gateway",
   "icon": "assets/icon.png",
-  "description": "Connect Antigravity, GitHub Copilot, Claude Code, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
+  "description": "Connect Antigravity, GitHub Copilot, Claude Code, Codex, and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",
   "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
@@ -15,6 +15,7 @@
   "keywords": [
     "antigravity",
     "claude-code",
+    "codex",
     "connect",
     "copilot",
     "enterprise",
@@ -41,7 +42,7 @@
   },
   "scripts": {
     "vscode:uninstall": "node ./src/uninstallHook.js",
-    "test": "node --test test/extension.test.mjs test/copilot.test.mjs test/copilotCli.test.mjs test/claudeCode.test.mjs",
+    "test": "node --test test/extension.test.mjs test/copilot.test.mjs test/copilotCli.test.mjs test/claudeCode.test.mjs test/codexCli.test.mjs",
     "package": "node scripts/build_vsix.mjs"
   },
   "contributes": {
@@ -122,6 +123,10 @@
       {
         "command": "agyConnect.openClaudeCode",
         "title": "AI Enterprise Gateway: Open Claude Code"
+      },
+      {
+        "command": "agyConnect.openCodex",
+        "title": "AI Enterprise Gateway: Open Codex"
       },
       {
         "command": "agyConnect.checkForUpdates",

@@ -223,6 +223,7 @@ type BrokerPersonalUsageResponse struct {
 	Links              BrokerUsageLinks          `json:"links"`
 	CopilotSettings    *CopilotSettings          `json:"copilotSettings,omitempty"`
 	ClaudeCodeSettings *BrokerClaudeCodeSettings `json:"claudeCodeSettings,omitempty"`
+	CodexSettings      *BrokerCodexSettings      `json:"codexSettings,omitempty"`
 	SyncedAt           string                    `json:"syncedAt"`
 	DetailsLoaded      *bool                     `json:"detailsLoaded,omitempty"`
 }
@@ -817,12 +818,16 @@ func (u *UsageTracker) refresh(ctx context.Context, includeDetails bool, force b
 	}
 	var syncedCopilotSettings *CopilotSettings
 	var syncedClaudeCodeSettings *BrokerClaudeCodeSettings
+	var syncedCodexSettings *BrokerCodexSettings
 	if err == nil && resp != nil {
 		if resp.CopilotSettings != nil {
 			syncedCopilotSettings = cloneCopilotSettings(resp.CopilotSettings)
 		}
 		if resp.ClaudeCodeSettings != nil {
 			syncedClaudeCodeSettings = cloneClaudeCodeSettings(resp.ClaudeCodeSettings)
+		}
+		if resp.CodexSettings != nil {
+			syncedCodexSettings = cloneCodexSettings(resp.CodexSettings)
 		}
 	}
 	tokens := u.tokens
@@ -835,6 +840,9 @@ func (u *UsageTracker) refresh(ctx context.Context, includeDetails bool, force b
 	}
 	if syncedClaudeCodeSettings != nil && tokens != nil {
 		tokens.SetClaudeCodeSettings(syncedClaudeCodeSettings)
+	}
+	if syncedCodexSettings != nil && tokens != nil {
+		tokens.SetCodexSettings(syncedCodexSettings)
 	}
 
 	return err
@@ -973,6 +981,9 @@ func (u *UsageTracker) Snapshot() LocalUsageResponse {
 		}
 		if u.cloud.ClaudeCodeSettings != nil {
 			cp.ClaudeCodeSettings = cloneClaudeCodeSettings(u.cloud.ClaudeCodeSettings)
+		}
+		if u.cloud.CodexSettings != nil {
+			cp.CodexSettings = cloneCodexSettings(u.cloud.CodexSettings)
 		}
 		cloudCopy = &cp
 	}

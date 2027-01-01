@@ -457,7 +457,7 @@ func TestProxyMinClientVersionHeaderAndHTTP426UpgradeHint(t *testing.T) {
 			})
 			return
 		}
-		w.Header().Set(MinClientVersionHeader, "1.9.0")
+		w.Header().Set(MinClientVersionHeader, "1.10.0")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(TokenRefreshResponse{
 			DeviceID:     "dev-upg-1",
@@ -489,7 +489,7 @@ func TestProxyMinClientVersionHeaderAndHTTP426UpgradeHint(t *testing.T) {
 		t.Fatalf("GetToken soft-warn failed: %v", err)
 	}
 	health1 := tm1.SnapshotHealth()
-	if !health1.UpgradeRequired || health1.MinClientVersion != "1.9.0" || !strings.Contains(health1.UpgradeHint, "agy-connect update") {
+	if !health1.UpgradeRequired || health1.MinClientVersion != "1.10.0" || !strings.Contains(health1.UpgradeHint, "agy-connect update") {
 		t.Fatalf("expected upgrade hint in health snapshot, got: %+v", health1)
 	}
 

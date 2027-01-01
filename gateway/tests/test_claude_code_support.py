@@ -486,7 +486,6 @@ class RouteAllowlistAndLoggingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(otel_ingest.is_allowed_gateway_path(path))
 
         for path in (
-            "/v1/responses",
             "/v1/responses/resp_1",
             "/v1/messages/msg_123",
             "/v1/messages/count_tokens/extra",
@@ -507,7 +506,7 @@ class RouteAllowlistAndLoggingTests(unittest.IsolatedAsyncioTestCase):
             status, _, _ = await _route_tests._run_asgi_http(
                 app,
                 method="POST",
-                path="/v1/responses?token=qs-leak",
+                path="/v1/responses/resp_1?token=qs-leak",
                 headers=[(b"authorization", f"Bearer {secret}".encode("ascii"))],
             )
             self.assertEqual(status, 403)
@@ -523,7 +522,7 @@ class RouteAllowlistAndLoggingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 403)
 
         self.assertEqual(len(emitted), 2)
-        for line, expected_path in zip(emitted, ("/v1/responses", "/v1/messages/msg_123")):
+        for line, expected_path in zip(emitted, ("/v1/responses/resp_1", "/v1/messages/msg_123")):
             entry = json.loads(line)
             self.assertEqual(entry["severity"], "WARNING")
             self.assertEqual(entry["agy_siem_event"], "policy_rejection")

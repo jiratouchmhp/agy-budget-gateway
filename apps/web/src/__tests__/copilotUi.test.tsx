@@ -374,10 +374,11 @@ describe('The Copilot switch in Settings', () => {
     const { page } = await openSettings(saved);
     const toolsText = page.text('approved-tools');
     expect(toolsText).toContain('Approved AI tools');
-    expect(toolsText).toContain('2 of 3 tools enabled');
+    expect(toolsText).toContain('2 of 4 tools enabled');
     expect(toolsText).toContain('Antigravity Editor and command line via extension or agent Always on');
     expect(toolsText).toContain('GitHub Copilot Editor chat and command line.');
     expect(toolsText).toContain('Claude Code Command line and editor extensions.');
+    expect(toolsText).toContain('Codex Command line, editor extension, and desktop app.');
     expect(toolsText).toContain(
       'Approved tools only Only Antigravity and the tools switched on here can use the gateway.',
     );
@@ -391,6 +392,7 @@ describe('The Copilot switch in Settings', () => {
     for (const [id, name] of [
       ['toggle-copilot-enabled', 'GitHub Copilot'],
       ['toggle-claude-code-enabled', 'Claude Code'],
+      ['toggle-codex-enabled', 'Codex'],
       ['toggle-enforce-antigravity-client', 'Approved tools only'],
     ]) {
       const { props } = page.get(id);

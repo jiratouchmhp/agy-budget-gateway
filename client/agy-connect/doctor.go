@@ -193,7 +193,10 @@ func runDoctorChecks(ctx context.Context, opts doctorOptions) DoctorReport {
 	// 9. Claude Code local settings status (read-only, never prints key bytes).
 	check8 := doctorCheckClaudeCode(cfgMgr)
 
-	checks := []DoctorCheck{check1, check2, check3, checkClock, check4, check5, check6, check7, check8}
+	// 10. Codex local settings status (read-only, never prints key bytes).
+	check9 := doctorCheckCodex(cfgMgr)
+
+	checks := []DoctorCheck{check1, check2, check3, checkClock, check4, check5, check6, check7, check8, check9}
 	var summary DoctorSummary
 	for _, c := range checks {
 		switch c.Status {
@@ -644,6 +647,23 @@ func doctorCheckClaudeCode(cfgMgr *ConfigManager) DoctorCheck {
 	if info.Status == ClaudeCodeStatusSkippedConflict ||
 		info.Status == ClaudeCodeStatusSkippedInvalid ||
 		(info.Status == ClaudeCodeStatusNotConfigured && info.Reason != "") {
+		check.Status = DoctorStatusWarn
+	}
+	return check
+}
+
+// doctorCheckCodex reports read-only Codex settings status without printing key contents.
+func doctorCheckCodex(cfgMgr *ConfigManager) DoctorCheck {
+	info := cfgMgr.InspectCodexConfig()
+	check := DoctorCheck{
+		ID:      "codex",
+		Name:    "Codex",
+		Status:  DoctorStatusPass,
+		Message: describeCodexStatus(info),
+	}
+	if info.Status == CodexStatusSkippedConflict ||
+		info.Status == CodexStatusSkippedInvalid ||
+		(info.Status == CodexStatusNotConfigured && info.Reason != "") {
 		check.Status = DoctorStatusWarn
 	}
 	return check

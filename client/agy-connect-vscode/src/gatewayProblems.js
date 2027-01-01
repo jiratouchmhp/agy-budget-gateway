@@ -10,6 +10,7 @@ const TEXT = {
   signedOut: `You are signed out. Sign in again in the ${BRAND_NAME} panel, then send your message once more.`,
   off: 'Your admin has turned off GitHub Copilot for company models.',
   claudeCodeOff: 'Your admin has turned off Claude Code for company models.',
+  codexOff: 'Your admin has turned off Codex for company models.',
   notApproved: 'Your company only allows approved tools for its models. Ask your admin about GitHub Copilot.',
   noAccess: 'Your company does not let you use its models right now. Ask your admin.',
   projectTeamUnavailable:
@@ -106,6 +107,7 @@ function explain({ statusCode, headers = {}, modelName = 'this model', toolLabel
 
   if (is('COPILOT_DISABLED')) return final(TEXT.off, { listChanged: true });
   if (is('CLAUDE_CODE_DISABLED')) return final(TEXT.claudeCodeOff, { listChanged: true });
+  if (is('CODEX_DISABLED')) return final(TEXT.codexOff, { listChanged: true });
   if (is('NON_ANTIGRAVITY_CLIENT_BLOCKED')) {
     return final(
       customTool

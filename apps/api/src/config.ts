@@ -146,7 +146,7 @@ export interface AppConfig {
   logLevel: string;
 }
 
-export const DEFAULT_CLIENT_LATEST_VERSION = '1.8.0';
+export const DEFAULT_CLIENT_LATEST_VERSION = '1.9.0';
 export const CLIENT_LATEST_VERSION =
   (process.env.AGY_CONNECT_VERSION?.trim() || DEFAULT_CLIENT_LATEST_VERSION).replace(/^v/i, '');
 export const DEFAULT_EXTENSION_PUBLISHER_ID = 'antigravity-gateway.agy-connect';

@@ -327,6 +327,12 @@ async function mount(root: ReactElement) {
       get(id).props.onChange({ target: { value } });
       await settle();
     },
+    async check(id: string, checked?: boolean) {
+      const input = get(id);
+      const next = checked ?? !input.props.checked;
+      input.props.onChange({ target: { checked: next } });
+      await settle();
+    },
   };
 }
 
@@ -359,6 +365,11 @@ const MIXED_MODELS: ModelCatalogEntry[] = [
   makeModel({ modelId: 'claude-opus-4-5', displayName: 'Claude Opus 4.5', provider: 'anthropic', tier: 'pro' }),
   makeModel({ modelId: 'claude-haiku-4-5', displayName: 'Claude Haiku 4.5', provider: 'anthropic', tier: 'flash' }),
   makeModel({ modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'google' }),
+];
+
+const ALL_MODELS: ModelCatalogEntry[] = [
+  ...MIXED_MODELS,
+  makeModel({ modelId: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'openai', tier: 'pro' }),
 ];
 
 const BINARY_ARTIFACTS: SetupManifestArtifact[] = [
@@ -439,9 +450,9 @@ const MANIFEST = {
   gatewayUrl: 'https://gateway.acme.example',
   controlPlaneUrl: 'https://console.acme.example',
   checksumsUrl: 'https://console.acme.example/api/v1/setup/checksums.txt',
-  extensionVersion: '1.8.0',
+  extensionVersion: '1.9.0',
   extensionBuildHash: 'abcdef123456',
-  minClientVersion: '1.8.0',
+  minClientVersion: '1.9.0',
   vsixSha256: 'a'.repeat(64),
   autoUpdateSupported: true,
   artifacts: BINARY_ARTIFACTS,
@@ -466,6 +477,9 @@ function makeSettings(overrides: Partial<OpsSettings> = {}): OpsSettings {
     claudeCodeOpusModelId: null,
     claudeCodeSonnetModelId: null,
     claudeCodeDisableNonessentialTraffic: false,
+    codexEnabled: false,
+    codexDefaultModelId: null,
+    codexReasoningEffort: null,
     distTerminalAgentEnabled: false,
     updatedAt: '2027-01-01T00:00:00Z',
     ...overrides,
@@ -499,7 +513,7 @@ describe('ApprovedToolsCard', () => {
     return { page, sent };
   }
 
-  it('renders 3 tool cards, Day-0 empty usage strip, and places AntigravityLogo strictly on Antigravity', () => {
+  it('renders 4 tool cards in a 2x2 grid, Day-0 empty usage strip, and places AntigravityLogo strictly on Antigravity', () => {
     openBrowser('/settings/workstations');
     const settings = makeSettings();
     const html = renderToStaticMarkup(
@@ -522,10 +536,12 @@ describe('ApprovedToolsCard', () => {
     );
 
     expect(html).toContain('Approved AI tools');
-    expect(html).toContain('2 of 3');
+    expect(html).toContain('2 of 4');
     expect(html).toContain('data-testid="tool-card-antigravity"');
     expect(html).toContain('data-testid="tool-card-copilot"');
     expect(html).toContain('data-testid="tool-card-claude-code"');
+    expect(html).toContain('data-testid="tool-card-codex"');
+    expect(html).toContain('Command line, editor extension, and desktop app.');
     expect(html).toContain('data-testid="approved-tools-usage-empty"');
     expect(html).toContain('Usage by tool appears here after people run calls.');
     expect(html).not.toContain('data-testid="approved-tools-usage-bar"');
@@ -540,13 +556,15 @@ describe('ApprovedToolsCard', () => {
     expect(html.slice(copilotStart)).not.toContain('<title>Antigravity</title>');
   });
 
-  it('renders the cobalt-blue distribution bar when real 7-day surface usage rows are supplied', () => {
+  it('renders the cobalt-blue distribution bar including Codex when real 7-day surface usage rows are supplied', () => {
     openBrowser('/settings/workstations');
-    const settings = makeSettings({ claudeCodeEnabled: true });
+    const settings = makeSettings({ claudeCodeEnabled: true, codexEnabled: true });
     const rows: SurfaceUsageRow[] = [
-      { clientSurface: 'antigravity-ide', requestCount: 60, totalTokens: 100_000, totalUsd: 10, sharePct: 60 },
+      { clientSurface: 'antigravity-ide', requestCount: 50, totalTokens: 100_000, totalUsd: 10, sharePct: 50 },
       { clientSurface: 'copilot-vscode', requestCount: 25, totalTokens: 50_000, totalUsd: 5, sharePct: 25 },
       { clientSurface: 'claude-code', requestCount: 15, totalTokens: 30_000, totalUsd: 3, sharePct: 15 },
+      { clientSurface: 'codex-cli', requestCount: 6, totalTokens: 12_000, totalUsd: 1.2, sharePct: 6 },
+      { clientSurface: 'codex-vscode', requestCount: 4, totalTokens: 8_000, totalUsd: 0.8, sharePct: 4 },
     ];
     const html = renderToStaticMarkup(
       inApp(
@@ -562,7 +580,7 @@ describe('ApprovedToolsCard', () => {
             save: async () => settings,
             reload: async () => {},
           },
-          children: createElement(ApprovedToolsCard, { models: MIXED_MODELS, surfaceUsage: rows }),
+          children: createElement(ApprovedToolsCard, { models: ALL_MODELS, surfaceUsage: rows }),
         }),
       ),
     );
@@ -571,9 +589,12 @@ describe('ApprovedToolsCard', () => {
     expect(html).toContain('data-testid="approved-tools-usage-seg-antigravity"');
     expect(html).toContain('data-testid="approved-tools-usage-seg-copilot"');
     expect(html).toContain('data-testid="approved-tools-usage-seg-claude-code"');
+    expect(html).toContain('data-testid="approved-tools-usage-seg-codex"');
     expect(html).toContain('var(--blue-4)');
     expect(html).toContain('var(--blue-3)');
     expect(html).toContain('var(--blue-2)');
+    expect(html).toContain('var(--blue-1)');
+    expect(html).toContain('Codex: 10% (10 calls)');
     expect(html).toContain('100 calls');
   });
 
@@ -585,7 +606,7 @@ describe('ApprovedToolsCard', () => {
     expect(page.find('btn-save-approved-tools')).toBeUndefined();
 
     await page.press('toggle-claude-code-enabled');
-    expect(page.text('approved-tools')).toContain('3 of 3 tools enabled');
+    expect(page.text('approved-tools')).toContain('3 of 4 tools enabled');
     expect(page.find('claude-code-no-anthropic-notice')).toBeUndefined();
     expect(page.get('ops-claude-code-default-model').props.value).toBe('');
     expect(page.get('ops-claude-code-small-task-model').props.value).toBe('');
@@ -637,6 +658,69 @@ describe('ApprovedToolsCard', () => {
     await page.press('btn-discard-approved-tools');
     expect(page.get('toggle-claude-code-enabled').props['aria-checked']).toBe(false);
     expect(sent).toHaveLength(0);
+  });
+
+  it('toggles Codex, reveals model and reasoning effort selectors, and saves payload', async () => {
+    const { page, sent } = await openWorkstations({}, ALL_MODELS);
+
+    expect(page.get('toggle-codex-enabled').props['aria-checked']).toBe(false);
+    expect(page.find('codex-model-settings')).toBeUndefined();
+    expect(page.find('btn-save-approved-tools')).toBeUndefined();
+
+    await page.press('toggle-codex-enabled');
+    expect(page.text('approved-tools')).toContain('3 of 4 tools enabled');
+    expect(page.find('codex-no-openai-notice')).toBeUndefined();
+    expect(page.get('ops-codex-default-model').props.value).toBe('');
+    expect(page.get('ops-codex-reasoning-effort').props.value).toBe('');
+
+    const effortOptions = page
+      .all(page.get('ops-codex-reasoning-effort').children)
+      .filter((n) => n.tag === 'option')
+      .map((n) => [n.props.value, n.children.join('')]);
+    expect(effortOptions).toEqual([
+      ['', 'Default'],
+      ['low', 'Low'],
+      ['medium', 'Medium'],
+      ['high', 'High'],
+      ['xhigh', 'Extra high'],
+    ]);
+
+    await page.select('ops-codex-default-model', 'gpt-5.4');
+    await page.select('ops-codex-reasoning-effort', 'xhigh');
+    await page.press('btn-save-approved-tools');
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0].path).toBe('/api/v1/ops/settings');
+    expect(sent[0].body).toMatchObject({
+      codexEnabled: true,
+      codexDefaultModelId: 'gpt-5.4',
+      codexReasoningEffort: 'xhigh',
+    });
+
+    await page.select('ops-codex-default-model', '');
+    await page.select('ops-codex-reasoning-effort', '');
+    await page.press('btn-save-approved-tools');
+    expect(sent).toHaveLength(2);
+    expect(sent[1].body.codexDefaultModelId).toBeNull();
+    expect(sent[1].body.codexReasoningEffort).toBeNull();
+  });
+
+  it('shows an amber notice when Codex is enabled with no OpenAI model in catalog and hides it for azure_openai or prefix matches', async () => {
+    const { page, sent } = await openWorkstations({}, MIXED_MODELS);
+    await page.press('toggle-codex-enabled');
+    expect(page.text('codex-no-openai-notice')).toContain(
+      'No OpenAI model is currently enabled in the catalog.',
+    );
+    await page.press('btn-discard-approved-tools');
+    expect(page.get('toggle-codex-enabled').props['aria-checked']).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    const azureModels = [
+      makeModel({ modelId: 'corp-chat', displayName: 'Corp Chat', provider: 'azure_openai' }),
+    ];
+    const azure = await openWorkstations({}, azureModels);
+    await azure.page.press('toggle-codex-enabled');
+    expect(azure.page.find('codex-no-openai-notice')).toBeUndefined();
   });
 });
 
@@ -711,6 +795,26 @@ describe('ManagedKitsCard mode toggle', () => {
         installScriptFilename: 'install.sh',
         installScriptContent: '#!/bin/sh\n',
         adminSettingsJson: '{"ok":true}',
+        ...(url.includes('includeToolPolicies=true')
+          ? {
+              managedToolPolicies: [
+                {
+                  tool: 'claude-code',
+                  filename: 'managed-settings.json',
+                  targetPath: '/Library/Application Support/ClaudeCode/managed-settings.json',
+                  content: '{"allowManagedMcpServersOnly":true,"allowedMcpServers":[]}',
+                  format: 'json',
+                },
+                {
+                  tool: 'codex',
+                  filename: 'requirements.toml',
+                  targetPath: '/etc/codex/requirements.toml',
+                  content: 'allowed_approval_policies = ["on-request"]\n',
+                  format: 'toml',
+                },
+              ],
+            }
+          : {}),
       }),
     });
     const settings = makeSettings({ distMdmKitsEnabled: true });
@@ -737,8 +841,15 @@ describe('ManagedKitsCard mode toggle', () => {
     expect(page.text('mdm-kit-settings-remark')).toContain('1 January 2027');
     expect(page.get('mdm-bundle-mode-extension_only').props['aria-pressed']).toBe(true);
 
+    expect(page.get('mdm-include-tool-policies').props.checked).toBe(false);
+    expect(page.text('dist-card-mdm-kits')).toContain(
+      'Include Claude Code and Codex managed policy files',
+    );
+
     await page.press('btn-preview-mdm-json');
     expect(requests.some((r) => r.includes('/api/v1/ops/mdm-bundle/macos?mode=extension_only'))).toBe(true);
+    expect(requests.some((r) => r.includes('includeToolPolicies=true'))).toBe(false);
+    expect(page.find('mdm-tool-policies-preview')).toBeUndefined();
 
     expect(page.find('mdm-kit-agent-service-note')).toBeUndefined();
 
@@ -746,8 +857,25 @@ describe('ManagedKitsCard mode toggle', () => {
     expect(page.get('mdm-bundle-mode-extension_and_agent').props['aria-pressed']).toBe(true);
     expect(page.text('mdm-kit-agent-service-note')).toContain('agy-connect service install');
     expect(page.text('mdm-kit-agent-service-note')).toContain('agy-connect login');
+    await page.check('mdm-include-tool-policies', true);
     await page.press('btn-preview-mdm-json');
-    expect(requests.some((r) => r.includes('/api/v1/ops/mdm-bundle/macos?mode=extension_and_agent'))).toBe(true);
+    expect(
+      requests.some(
+        (r) =>
+          r.includes('/api/v1/ops/mdm-bundle/macos?mode=extension_and_agent') &&
+          r.includes('includeToolPolicies=true'),
+      ),
+    ).toBe(true);
+    expect(page.text('mdm-tool-policy-filename')).toBe('managed-settings.json');
+    expect(page.text('mdm-tool-policy-target-path')).toBe(
+      '/Library/Application Support/ClaudeCode/managed-settings.json',
+    );
+    expect(page.text('mdm-tool-policy-content-claude-code')).toContain('allowManagedMcpServersOnly');
+
+    await page.press('mdm-tool-policy-tab-codex');
+    expect(page.text('mdm-tool-policy-filename')).toBe('requirements.toml');
+    expect(page.text('mdm-tool-policy-target-path')).toBe('/etc/codex/requirements.toml');
+    expect(page.text('mdm-tool-policy-content-codex')).toContain('allowed_approval_policies');
   });
 });
 
@@ -761,9 +889,9 @@ describe('ConnectLaptopCard 2-mode pill toggle', () => {
       cloudIdeUrl: '',
       marketplaceUrl: '',
       checksumsUrl: 'https://console.acme.example/api/v1/setup/checksums.txt',
-      extensionVersion: '1.8.0',
+      extensionVersion: '1.9.0',
       extensionBuildHash: 'abcdef1234',
-      minClientVersion: '1.8.0',
+      minClientVersion: '1.9.0',
       vsixSha256: 'a'.repeat(64),
       autoUpdateSupported: true,
       artifacts: BINARY_ARTIFACTS,
@@ -893,7 +1021,13 @@ describe('ConnectedToolsGrid and EN/TH copy', () => {
     revokeReason: null,
   };
 
-  it('renders Copilot and Claude Code in EN and TH, handles disabled/terminal-only, and checks 1.8.0 version', async () => {
+  const DEVICE_190: EnrolledDevice = {
+    ...DEVICE_180,
+    deviceId: 'dev-190',
+    clientVersion: '1.9.0',
+  };
+
+  it('renders Copilot, Claude Code, and Codex in EN and TH, handles disabled/terminal-only, and checks 1.8.0/1.9.0 versions', async () => {
     openBrowser('/connect', 'en');
     const enGrid = await mount(
       createElement(ConnectedToolsGrid, {
@@ -901,7 +1035,8 @@ describe('ConnectedToolsGrid and EN/TH copy', () => {
         copilotEnabled: true,
         copilotHeading: 'Acme',
         claudeCodeEnabled: true,
-        extensionVersions: ['1.8.0'],
+        codexEnabled: true,
+        extensionVersions: ['1.9.0'],
         copy: EN_COPY,
       }),
     );
@@ -915,19 +1050,32 @@ describe('ConnectedToolsGrid and EN/TH copy', () => {
     expect(helpText).toContain('ANTHROPIC_BASE_URL');
     expect(helpText).toContain('restores');
 
+    expect(enGrid.text('portal-codex-card')).toContain('Codex');
+    expect(enGrid.text('portal-codex-card')).toContain('Ready automatically');
+    expect(enGrid.find('portal-codex-help-panel')).toBeUndefined();
+    await enGrid.press('portal-codex-help-toggle');
+    const codexHelpText = enGrid.text('portal-codex-help-panel');
+    expect(codexHelpText).toContain('~/.codex/config.toml');
+    expect(codexHelpText).toContain('company_gateway');
+    expect(codexHelpText).toContain('restores');
+
     const thHtml = renderToStaticMarkup(
       createElement(ConnectedToolsGrid, {
         showCopilot: true,
         copilotEnabled: true,
         copilotHeading: 'Acme',
         claudeCodeEnabled: true,
-        extensionVersions: ['1.8.0'],
+        codexEnabled: true,
+        extensionVersions: ['1.9.0'],
         copy: TH_COPY,
       }),
     );
     expect(thHtml).toContain('Claude Code');
     expect(thHtml).toContain(TH_COPY.portal.claudeCodeReadyChip);
     expect(thHtml).toContain(TH_COPY.portal.claudeCodeStepStart);
+    expect(thHtml).toContain('Codex');
+    expect(thHtml).toContain(TH_COPY.portal.codexReadyChip);
+    expect(thHtml).toContain(TH_COPY.portal.codexStepStart);
     expect(thHtml).toContain(TH_COPY.portal.copilotStepSignIn);
 
     const oldVersionHtml = renderToStaticMarkup(
@@ -936,13 +1084,28 @@ describe('ConnectedToolsGrid and EN/TH copy', () => {
         copilotEnabled: false,
         copilotHeading: null,
         claudeCodeEnabled: true,
+        codexEnabled: true,
         extensionVersions: ['1.7.0'],
         copy: EN_COPY,
       }),
     );
     expect(oldVersionHtml).toContain('Update to 1.8.0 or newer');
+    expect(oldVersionHtml).toContain('Update to 1.9.0 or newer');
     expect(oldVersionHtml).not.toContain('portal-copilot-card');
     expect(oldVersionHtml).not.toContain('portal-copilot-off');
+
+    const codexNeedsUpdateHtml = renderToStaticMarkup(
+      createElement(ConnectedToolsGrid, {
+        showCopilot: false,
+        copilotEnabled: false,
+        copilotHeading: null,
+        claudeCodeEnabled: false,
+        codexEnabled: true,
+        extensionVersions: ['1.8.0'],
+        copy: EN_COPY,
+      }),
+    );
+    expect(codexNeedsUpdateHtml).toContain('Update to 1.9.0 or newer');
 
     const hiddenHtml = renderToStaticMarkup(
       createElement(ConnectedToolsGrid, {
@@ -950,7 +1113,8 @@ describe('ConnectedToolsGrid and EN/TH copy', () => {
         copilotEnabled: false,
         copilotHeading: null,
         claudeCodeEnabled: false,
-        extensionVersions: ['1.8.0'],
+        codexEnabled: false,
+        extensionVersions: ['1.9.0'],
         copy: EN_COPY,
       }),
     );
@@ -1039,16 +1203,80 @@ describe('ConnectedToolsGrid and EN/TH copy', () => {
     expect(disabledFromMe.find('portal-claude-code-card')).toBeUndefined();
   });
 
-  it('keeps EN and TH copy parity for terminalAgent and claudeCode keys without em-dashes or exclamation marks', () => {
+  it('shows Codex when ide_extension is off and prefers me.codexEnabled over capabilities.codexEnabled', async () => {
+    openBrowser('/connect', 'en');
+    serve({
+      'GET /api/v1/setup/manifest': () => ({
+        ...MANIFEST,
+        channels: { ideExtension: false, terminalAgent: true },
+      }),
+      'GET /api/v1/portal/me': () => ({
+        user: { userId: 'user-codex-on', email: 'dev@acme.example', userStatus: 'active' },
+        org: { orgId: 'org-acme', name: 'Acme' },
+        enrolledDevices: [DEVICE_190],
+        distIdeExtensionEnabled: false,
+        codexEnabled: true,
+        keys: [],
+      }),
+    });
+    const enabledFromMe = await mount(
+      inApp(
+        createElement(ConnectToolsPage),
+        makeSession({
+          role: 'developer',
+          userId: 'user-codex-on',
+          capabilities: {
+            codexEnabled: false,
+            distTerminalAgentEnabled: true,
+          },
+        }),
+      ),
+    );
+    expect(enabledFromMe.find('portal-codex-card')).toBeDefined();
+    expect(enabledFromMe.find('portal-copilot-card')).toBeUndefined();
+    expect(enabledFromMe.find('connect-terminal-agent-panel')).toBeDefined();
+
+    serve({
+      'GET /api/v1/setup/manifest': () => ({
+        ...MANIFEST,
+        channels: { ideExtension: false, terminalAgent: true },
+      }),
+      'GET /api/v1/portal/me': () => ({
+        user: { userId: 'user-codex-off', email: 'dev@acme.example', userStatus: 'active' },
+        org: { orgId: 'org-acme', name: 'Acme' },
+        enrolledDevices: [DEVICE_190],
+        distIdeExtensionEnabled: false,
+        codexEnabled: false,
+        keys: [],
+      }),
+    });
+    const disabledFromMe = await mount(
+      inApp(
+        createElement(ConnectToolsPage),
+        makeSession({
+          role: 'developer',
+          userId: 'user-codex-off',
+          capabilities: {
+            codexEnabled: true,
+            distTerminalAgentEnabled: true,
+          },
+        }),
+      ),
+    );
+    expect(disabledFromMe.find('portal-codex-card')).toBeUndefined();
+  });
+
+  it('keeps EN and TH copy parity for terminalAgent, claudeCode, and codex keys without em-dashes or exclamation marks', () => {
     const keys = (Object.keys(EN_COPY.portal) as Array<keyof typeof EN_COPY.portal>).filter(
       (key) =>
         key.startsWith('claudeCode') ||
+        key.startsWith('codex') ||
         key.startsWith('terminalAgent') ||
         key === 'channelTerminalAgent' ||
         key === 'connectModeAria' ||
         key === 'badgeAlwaysOn',
     );
-    expect(keys.length).toBeGreaterThan(20);
+    expect(keys.length).toBeGreaterThan(33);
     for (const key of keys) {
       const en = EN_COPY.portal[key] as string;
       const th = TH_COPY.portal[key] as string;

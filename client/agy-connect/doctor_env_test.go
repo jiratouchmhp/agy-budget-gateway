@@ -133,8 +133,8 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	if !otlpProbeSeen.Load() {
 		t.Fatal("expected Check 6 OTLP probe to hit /agy-otel/v1/logs")
 	}
-	if report.Summary.Pass != 9 || report.Summary.Warn != 0 || report.Summary.Fail != 0 {
-		t.Fatalf("expected 9/0/0 summary, got %+v", report.Summary)
+	if report.Summary.Pass != 10 || report.Summary.Warn != 0 || report.Summary.Fail != 0 {
+		t.Fatalf("expected 10/0/0 summary, got %+v", report.Summary)
 	}
 
 	var humanBuf bytes.Buffer
@@ -142,7 +142,7 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 		t.Fatalf("writeDoctorReport human: %v", err)
 	}
 	humanOut := humanBuf.String()
-	for _, want := range []string{"[PASS]", "Credentials & Cohort", "Local Loopback Proxy", "Remote Gateway TLS", "Clock Skew", "TLS 1.", "Antigravity Config", "0600", "agy 2.4.1", "OTLP Tool Telemetry", "GitHub Copilot CLI", "Claude Code", "Summary: 9 PASS, 0 WARN, 0 FAIL"} {
+	for _, want := range []string{"[PASS]", "Credentials & Cohort", "Local Loopback Proxy", "Remote Gateway TLS", "Clock Skew", "TLS 1.", "Antigravity Config", "0600", "agy 2.4.1", "OTLP Tool Telemetry", "GitHub Copilot CLI", "Claude Code", "Codex", "Summary: 10 PASS, 0 WARN, 0 FAIL"} {
 		if !strings.Contains(humanOut, want) {
 			t.Errorf("human doctor output missing %q:\n%s", want, humanOut)
 		}
@@ -156,7 +156,7 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
 		t.Fatalf("unmarshal doctor JSON: %v\nraw:\n%s", err, jsonBuf.String())
 	}
-	if !decoded.OK || len(decoded.Checks) != 9 {
+	if !decoded.OK || len(decoded.Checks) != 10 {
 		t.Fatalf("unexpected decoded JSON doctor report: %+v", decoded)
 	}
 }

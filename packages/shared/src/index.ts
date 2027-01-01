@@ -7,6 +7,7 @@ import {
 import { DEFAULT_OPS_SETTINGS as BASE_DEFAULT_OPS_SETTINGS } from './pricing.js';
 import { DEFAULT_EXTENSION_PUBLISHER_ID, DEFAULT_LAPTOP_SAFETY_POLICY } from './schemas.js';
 import type {
+  CodexReasoningEffort,
   DeploymentProfile,
   DisplayCurrency,
   LaptopSafetyPolicy,
@@ -140,6 +141,9 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   claudeCodeOpusModelId: string | null;
   claudeCodeSonnetModelId: string | null;
   claudeCodeDisableNonessentialTraffic: boolean;
+  codexEnabled: boolean;
+  codexDefaultModelId: string | null;
+  codexReasoningEffort: CodexReasoningEffort | null;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   modelArmorToolResultPiAction: 'leave_out',
@@ -182,4 +186,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   claudeCodeOpusModelId: null,
   claudeCodeSonnetModelId: null,
   claudeCodeDisableNonessentialTraffic: false,
+  codexEnabled: false,
+  codexDefaultModelId: null,
+  codexReasoningEffort: null,
 };

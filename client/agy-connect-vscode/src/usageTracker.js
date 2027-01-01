@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { normalizeClaudeCodeSettings } = require('./claudeCode');
+const { normalizeCodexSettings } = require('./codexCli');
 const { createDpopProof } = require('./dpopCrypto');
 const { createOutboundRequest } = require('./netTransport');
 
@@ -1573,6 +1574,10 @@ function sanitizeCloudUsageResponse(raw) {
   const normalizedClaudeCode = normalizeClaudeCodeSettings(raw.claudeCodeSettings);
   if (normalizedClaudeCode) {
     out.claudeCodeSettings = normalizedClaudeCode;
+  }
+  const normalizedCodex = normalizeCodexSettings(raw.codexSettings);
+  if (normalizedCodex) {
+    out.codexSettings = normalizedCodex;
   }
   if (raw.latestTopUpRequest === null) {
     out.latestTopUpRequest = null;

@@ -56,6 +56,8 @@ const CLIENT_APPS = indexSpellings([
   ],
   ['cursor', 'Cursor', []],
   ['claude-code', 'Claude Code', ['claude-cli', 'claude-code-cli', 'claude-code-vscode']],
+  ['codex-cli', 'Codex CLI', ['codex', 'codex_cli_rs', 'openai-codex']],
+  ['codex-vscode', 'Codex', ['codex_vscode']],
   ['web', 'Browser workspace', ['browser', 'website', 'browser-workspace', 'web-browser']],
   ['ci', 'CI runner', ['ci-agent', 'ci-runner', 'ci-workload']],
   ['api', 'API client', ['sdk', 'api-client']],

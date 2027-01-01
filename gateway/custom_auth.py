@@ -198,6 +198,20 @@ CLAUDE_CODE_ALLOWED_PATHS: Tuple[str, ...] = (
     "/v1/models",
     "/models",
 )
+CODEX_CLIENT_SURFACES: Tuple[str, ...] = ("codex", "codex-cli", "codex-vscode")
+CODEX_USER_AGENT_INDICATORS: Tuple[str, ...] = (
+    "codex_cli_rs",
+    "codex_vscode",
+    "codex-vscode",
+    "codex-cli",
+    "openai-codex",
+)
+CODEX_ALLOWED_PATHS: Tuple[str, ...] = (
+    "/v1/responses",
+    "/responses",
+    "/v1/models",
+    "/models",
+)
 
 _TOOL_SWITCH_CONFIG: Dict[str, Dict[str, Any]] = {
     "copilot": {
@@ -217,6 +231,15 @@ _TOOL_SWITCH_CONFIG: Dict[str, Dict[str, Any]] = {
         "allowed_paths": CLAUDE_CODE_ALLOWED_PATHS,
         "error_code": "CLAUDE_CODE_DISABLED",
         "message": "CLAUDE_CODE_DISABLED: Your admin has turned off Claude Code for company models.",
+    },
+    "codex": {
+        "surfaces": CODEX_CLIENT_SURFACES,
+        "ua_indicators": CODEX_USER_AGENT_INDICATORS,
+        "redis_field": "codex_enabled",
+        "default_when_absent": False,
+        "allowed_paths": CODEX_ALLOWED_PATHS,
+        "error_code": "CODEX_DISABLED",
+        "message": "CODEX_DISABLED: Your admin has turned off Codex for company models.",
     },
 }
 
@@ -1073,6 +1096,8 @@ def _safe_client_surface_for_log(
         return "claude-code"
     if tool_id == "copilot":
         return "copilot"
+    if tool_id == "codex":
+        return "codex"
     return "unknown"
 
 
@@ -1191,7 +1216,7 @@ async def _is_copilot_enabled(r: Any) -> bool:
 
 
 def _detect_managed_tool(headers: Mapping[str, str]) -> Optional[str]:
-    """Identify a managed third-party tool (`copilot` or `claude_code`) by header or User-Agent."""
+    """Identify a managed third-party tool (`copilot`, `claude_code`, or `codex`) by header or User-Agent."""
     surface = ""
     user_agent = ""
     for k, v in headers.items():
@@ -1437,10 +1462,10 @@ async def _enforce_antigravity_client_policy(
     """
     Enforce managed tool switches and "approved tools only" consistently across DPoP & mTLS.
 
-    - Managed tool switch (`copilot_enabled`, `claude_code_enabled`) off: refused in every mode.
+    - Managed tool switch (`copilot_enabled`, `claude_code_enabled`, `codex_enabled`) off: refused in every mode.
     - `agy:ops:settings.enforce_antigravity_client_only` on: only Antigravity may call the gateway,
       plus enabled managed tools on their configured `allowed_paths` (`COPILOT_ALLOWED_PATHS`,
-      `CLAUDE_CODE_ALLOWED_PATHS`).
+      `CLAUDE_CODE_ALLOWED_PATHS`, `CODEX_ALLOWED_PATHS`).
 
     `User-Agent` / `X-AGY-Client-Surface` are policy guardrails while DPoP identity, revocation,
     RBAC, budgets, route allowlist, and Model Armor are the server-side security boundary.

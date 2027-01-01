@@ -4347,8 +4347,6 @@ _BLOCKED_UNMETERED_EXACT_PATHS = frozenset({
     "/rerank",
     "/v1/moderations",
     "/moderations",
-    "/v1/responses",
-    "/responses",
     "/v1beta/cachedcontents",
     "/v1beta1/cachedcontents",
 })
@@ -4382,6 +4380,8 @@ _ALLOWED_EXACT_INFERENCE_PATHS = frozenset({
     "/health/readiness",
     "/v1/chat/completions",
     "/chat/completions",
+    "/v1/responses",
+    "/responses",
     "/v1/messages",
     "/messages",
     "/v1/messages/count_tokens",
@@ -4442,8 +4442,10 @@ def is_allowed_gateway_path(raw_path: str, *, is_master: bool = False) -> bool:
 
     Blocks unguarded passthrough/unmetered LiteLLM routes (`/vertex_ai/*`, `/gemini/*`,
     `/anthropic/*`, `/openai/*`, `/bedrock/*`, `/v1/batches*`, `/v1/files*`, `/v1/images/*`,
-    `/v1/audio/*`, `/v1/rerank`, `/v1/moderations`, `/v1/responses*`, `/v1beta/cachedContents*`)
+    `/v1/audio/*`, `/v1/rerank`, `/v1/moderations`, `/v1/responses/*`, `/v1beta/cachedContents*`)
     and any unknown endpoints fail-closed with HTTP 403 `ENDPOINT_NOT_ALLOWED`.
+    Exact `/v1/responses` and `/responses` are allowed statelessly for HTTP `POST` only;
+    non-`POST` methods and WebSocket upgrades are rejected by the gateway middleware.
     """
     cleaned, has_traversal = _normalize_gateway_route_path(raw_path)
     if not cleaned or has_traversal:
@@ -4463,12 +4465,56 @@ def is_allowed_gateway_path(raw_path: str, *, is_master: bool = False) -> bool:
     return False
 
 
+_RESPONSES_EXACT_PATHS = frozenset({"/v1/responses", "/responses"})
 _ENDPOINT_NOT_ALLOWED_BODY = json.dumps({
     "error": {
         "code": "ENDPOINT_NOT_ALLOWED",
         "message": "Endpoint is not allowed by enterprise gateway policy.",
     }
 }).encode("utf-8")
+_WEBSOCKET_NOT_ALLOWED_BODY = json.dumps({
+    "error": {
+        "code": "WEBSOCKET_NOT_ALLOWED",
+        "type": "invalid_request_error",
+        "message": "WebSocket upgrades are not allowed on /v1/responses by enterprise gateway policy.",
+    }
+}).encode("utf-8")
+_METHOD_NOT_ALLOWED_BODY = json.dumps({
+    "error": {
+        "code": "METHOD_NOT_ALLOWED",
+        "type": "invalid_request_error",
+        "message": "Only HTTP POST is allowed on /v1/responses.",
+    }
+}).encode("utf-8")
+
+
+def _is_responses_exact_path(raw_path: str) -> bool:
+    """True when `raw_path` normalizes to exact `/v1/responses` or `/responses` without traversal."""
+    cleaned, has_traversal = _normalize_gateway_route_path(raw_path)
+    return (not has_traversal) and cleaned in _RESPONSES_EXACT_PATHS
+
+
+def _has_websocket_upgrade_header(headers: Any) -> bool:
+    """True when an HTTP header mapping or ASGI header list requests a WebSocket upgrade."""
+    if not headers:
+        return False
+    if isinstance(headers, Mapping):
+        for k, v in headers.items():
+            if str(k).strip().lower() == "upgrade" and "websocket" in str(v or "").lower():
+                return True
+        return False
+    if isinstance(headers, (list, tuple)):
+        for pair in headers:
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                continue
+            raw_k, raw_v = pair[0], pair[1]
+            k_str = raw_k.decode("latin-1", errors="ignore") if isinstance(raw_k, (bytes, bytearray)) else str(raw_k)
+            if k_str.strip().lower() != "upgrade":
+                continue
+            v_str = raw_v.decode("latin-1", errors="ignore") if isinstance(raw_v, (bytes, bytearray)) else str(raw_v)
+            if "websocket" in v_str.lower():
+                return True
+    return False
 
 
 async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
@@ -4515,6 +4561,64 @@ async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
                 status_code=403,
                 detail="ENDPOINT_NOT_ALLOWED: Endpoint is not allowed by enterprise gateway policy.",
             )
+        if _is_responses_exact_path(req_path):
+            safe_req_path = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", str(req_path).split("?", 1)[0])[:256]
+            req_scope = getattr(request, "scope", None)
+            is_ws_upgrade = (
+                isinstance(req_scope, Mapping)
+                and str(req_scope.get("type") or "").strip().lower() == "websocket"
+            ) or _has_websocket_upgrade_header(getattr(request, "headers", None))
+            if is_ws_upgrade:
+                _log_structured(
+                    "WARNING",
+                    "Blocked WebSocket upgrade on /v1/responses",
+                    agy_siem_event="policy_rejection",
+                    http_status=426,
+                    error_code="WEBSOCKET_NOT_ALLOWED",
+                    path=safe_req_path,
+                )
+                ws_headers = {
+                    "X-AGY-Error-Code": "WEBSOCKET_NOT_ALLOWED",
+                    "X-AGY-Triggered-Scope": "request_validation",
+                    "X-AGY-Block-Category": "system",
+                }
+                if JSONResponse is not None:
+                    return JSONResponse(
+                        json.loads(_WEBSOCKET_NOT_ALLOWED_BODY.decode("utf-8")),
+                        status_code=426,
+                        headers=ws_headers,
+                    )
+                raise HTTPException(
+                    status_code=426,
+                    detail="WEBSOCKET_NOT_ALLOWED: WebSocket upgrades are not allowed on /v1/responses by enterprise gateway policy.",
+                )
+            req_method = str(getattr(request, "method", None) or "GET").strip().upper()
+            if req_method != "POST":
+                _log_structured(
+                    "WARNING",
+                    "Blocked disallowed HTTP method on /v1/responses",
+                    agy_siem_event="policy_rejection",
+                    http_status=405,
+                    error_code="METHOD_NOT_ALLOWED",
+                    method=req_method,
+                    path=safe_req_path,
+                )
+                method_headers = {
+                    "Allow": "POST",
+                    "X-AGY-Error-Code": "METHOD_NOT_ALLOWED",
+                    "X-AGY-Triggered-Scope": "request_validation",
+                    "X-AGY-Block-Category": "system",
+                }
+                if JSONResponse is not None:
+                    return JSONResponse(
+                        json.loads(_METHOD_NOT_ALLOWED_BODY.decode("utf-8")),
+                        status_code=405,
+                        headers=method_headers,
+                    )
+                raise HTTPException(
+                    status_code=405,
+                    detail="METHOD_NOT_ALLOWED: Only HTTP POST is allowed on /v1/responses.",
+                )
     return await call_next(request)
 
 
@@ -4558,6 +4662,24 @@ class _AdminUiLockdownASGI:
                 await send(msg)
 
             await self.app(scope, _wrapped_receive, _wrapped_send)
+            return
+
+        if isinstance(scope, Mapping) and scope.get("type") == "websocket":
+            raw_ws_path = str(scope.get("path", ""))
+            safe_ws_path = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", raw_ws_path.split("?", 1)[0])[:256]
+            _log_structured(
+                "WARNING",
+                "Blocked WebSocket connection",
+                agy_siem_event="policy_rejection",
+                http_status=426,
+                error_code="WEBSOCKET_NOT_ALLOWED",
+                path=safe_ws_path,
+            )
+            await send({
+                "type": "websocket.close",
+                "code": 1008,
+                "reason": "WEBSOCKET_NOT_ALLOWED",
+            })
             return
 
         if isinstance(scope, Mapping) and scope.get("type") == "http":
@@ -4608,6 +4730,58 @@ class _AdminUiLockdownASGI:
                 await send({"type": "http.response.body", "body": body})
                 return
             method = str(scope.get("method") or "GET").upper()
+            if _is_responses_exact_path(raw_path):
+                safe_resp_path = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", str(raw_path).split("?", 1)[0])[:256]
+                if _has_websocket_upgrade_header(scope.get("headers")):
+                    _log_structured(
+                        "WARNING",
+                        "Blocked WebSocket upgrade on /v1/responses",
+                        agy_siem_event="policy_rejection",
+                        http_status=426,
+                        error_code="WEBSOCKET_NOT_ALLOWED",
+                        path=safe_resp_path,
+                    )
+                    ws_body = _WEBSOCKET_NOT_ALLOWED_BODY
+                    await send({
+                        "type": "http.response.start",
+                        "status": 426,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(ws_body)).encode("ascii")),
+                            (b"cache-control", b"no-store"),
+                            (b"x-agy-error-code", b"WEBSOCKET_NOT_ALLOWED"),
+                            (b"x-agy-triggered-scope", b"request_validation"),
+                            (b"x-agy-block-category", b"system"),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": ws_body})
+                    return
+                if method != "POST":
+                    _log_structured(
+                        "WARNING",
+                        "Blocked disallowed HTTP method on /v1/responses",
+                        agy_siem_event="policy_rejection",
+                        http_status=405,
+                        error_code="METHOD_NOT_ALLOWED",
+                        method=method,
+                        path=safe_resp_path,
+                    )
+                    m_body = _METHOD_NOT_ALLOWED_BODY
+                    await send({
+                        "type": "http.response.start",
+                        "status": 405,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(m_body)).encode("ascii")),
+                            (b"cache-control", b"no-store"),
+                            (b"allow", b"POST"),
+                            (b"x-agy-error-code", b"METHOD_NOT_ALLOWED"),
+                            (b"x-agy-triggered-scope", b"request_validation"),
+                            (b"x-agy-block-category", b"system"),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": m_body})
+                    return
             models_path = is_filtered_models_list_path(raw_path) if method == "GET" else None
             if models_path is not None:
                 req = _AsgiRequest(scope, receive)

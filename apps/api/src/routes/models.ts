@@ -1174,6 +1174,9 @@ export async function buildOpsCapabilities(
     claudeCodeOpusModelId: opsSettings.claudeCodeOpusModelId ?? null,
     claudeCodeSonnetModelId: opsSettings.claudeCodeSonnetModelId ?? null,
     claudeCodeDisableNonessentialTraffic: opsSettings.claudeCodeDisableNonessentialTraffic ?? false,
+    codexEnabled: opsSettings.codexEnabled ?? false,
+    codexDefaultModelId: opsSettings.codexDefaultModelId ?? null,
+    codexReasoningEffort: opsSettings.codexReasoningEffort ?? null,
     primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
     extensionPublisherId: resolveEffectiveExtensionPublisherId(
       opsSettings.extensionPublisherId,
@@ -6388,6 +6391,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       ['claudeCodeSmallTaskModelId', input.claudeCodeSmallTaskModelId],
       ['claudeCodeOpusModelId', input.claudeCodeOpusModelId],
       ['claudeCodeSonnetModelId', input.claudeCodeSonnetModelId],
+      ['codexDefaultModelId', input.codexDefaultModelId],
     ] as const) {
       if (typeof modelId === 'string' && modelId.length > 0 && modelId !== (before[field] ?? null)) {
         const found = await services.repo.getModel(modelId);

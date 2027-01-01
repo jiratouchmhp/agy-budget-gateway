@@ -3450,6 +3450,7 @@ export interface MdmBundleParams {
   keyPath?: string;
   caCertPath?: string;
   routeWebFetch?: boolean;
+  includeToolPolicies?: boolean;
 }
 
 export async function getMdmBundle(
@@ -3468,6 +3469,7 @@ export async function getMdmBundle(
     caCertPath: params.caCertPath?.trim() || undefined,
     routeWebFetch:
       params.routeWebFetch === undefined ? undefined : params.routeWebFetch ? 'true' : 'false',
+    includeToolPolicies: params.includeToolPolicies ? 'true' : undefined,
   });
   return requestJson<MdmBundleResponse>(`/api/v1/ops/mdm-bundle/${encodeURIComponent(os)}${qs}`);
 }

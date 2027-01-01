@@ -66,7 +66,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 from typing import AbstractSet, Any, AsyncGenerator, Callable, Deque, Dict, Iterator, List, Mapping, Optional, Set, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 
 def _resolve_org_tz(tz_name: Optional[str]) -> dt.tzinfo:
@@ -1314,6 +1314,12 @@ def _merge_stream_usage(
             candidate = _usage_obj_to_dict(_safe_field(msg, "usage"))
             if candidate:
                 usage_meta = candidate
+    if usage_meta is None:
+        resp = _safe_field(frame, "response")
+        if resp is not None:
+            candidate = _usage_obj_to_dict(_safe_field(resp, "usage"))
+            if candidate:
+                usage_meta = candidate
     if not usage_meta:
         return
     live_ctx = ctx if isinstance(ctx, _RequestState) else _resolve_global_trusted_ctx(request_data)
@@ -1675,6 +1681,21 @@ def _inject_effort_into_payload(
             return False
         openai_effort = "high" if effort_lower in ("xhigh", "max") else effort_lower
         payload["reasoning_effort"] = openai_effort
+        return True
+
+    if _is_responses_request(payload, call_type=call_type):
+        existing_reasoning = payload.get("reasoning")
+        if isinstance(existing_reasoning, dict) and str(existing_reasoning.get("effort") or "").strip():
+            return False
+        if existing_reasoning is not None and not isinstance(existing_reasoning, dict):
+            return False
+        if effort_lower == "max" and "gemini" in str(target_model or "").lower():
+            resp_effort = "xhigh" if _supports_gemini_xhigh_effort(target_model) else "high"
+        else:
+            resp_effort = effort_lower
+        new_reasoning = dict(existing_reasoning) if isinstance(existing_reasoning, dict) else {}
+        new_reasoning["effort"] = resp_effort
+        payload["reasoning"] = new_reasoning
         return True
 
     return False
@@ -2130,6 +2151,8 @@ def _ensure_openai_stream_include_usage(data: Dict[str, Any], call_type: str = "
     if not isinstance(data, dict) or data.get("stream") is not True:
         return False
     if _is_genai_effort_payload(data, call_type=call_type):
+        return False
+    if _is_responses_request(data, call_type=call_type):
         return False
     ct = str(call_type or "").strip().lower()
     if "anthropic" in ct:
@@ -2971,6 +2994,10 @@ def _claimed_client_surface(data: Any, user_api_key_dict: Any = None) -> str:
         return "copilot-vscode"
     if "claude-code" in ua or "claude-cli" in ua:
         return "claude-code"
+    if "codex_vscode" in ua or "codex-vscode" in ua:
+        return "codex-vscode"
+    if "codex_cli_rs" in ua or "codex-cli" in ua or "openai-codex" in ua:
+        return "codex-cli"
     if "vscode" in ua or "visual studio" in ua:
         return "vscode"
     if "jetbrains" in ua or "intellij" in ua or "acp" in ua or "zed" in ua:
@@ -3476,6 +3503,15 @@ def _set_field(obj: Any, key: str, value: Any) -> None:
         obj[key] = value
     else:
         setattr(obj, key, value)
+
+
+def _can_set_field(obj: Any, key: str) -> bool:
+    if isinstance(obj, dict):
+        return True
+    attr = getattr(type(obj), key, None)
+    if isinstance(attr, property) and attr.fset is None:
+        return False
+    return True
 
 
 def _safe_int(val: Any) -> int:
@@ -4418,6 +4454,110 @@ def _scan_sse_payload_for_tools(
                         partial.encode("utf-8", errors="ignore")
                     )
 
+    # 2b. OpenAI Responses API SSE `response.output_item.added` / `response.output_item.done` (deduplicated)
+    elif frame_type in ("response.output_item.added", "response.output_item.done"):
+        item = _safe_field(frame, "item")
+        item_type = str(_safe_field(item, "type") or "").strip().lower() if item is not None else ""
+        if item is not None and item_type in ("function_call", "mcp_call"):
+            raw_name = _safe_field(item, "name")
+            name, cat, mcp_srv = _classify_wire_tool(raw_name) if raw_name else ("", "other", None)
+            if item_type == "mcp_call":
+                srv_label = _safe_field(item, "server_label") or _safe_field(item, "mcp_server")
+                if srv_label:
+                    cleaned_srv = re.sub(r"[^a-z0-9._-]", "-", str(srv_label).strip().lower())[:64]
+                    if cleaned_srv:
+                        mcp_srv = cleaned_srv
+                        cat = "mcp"
+                elif not mcp_srv:
+                    cat = "mcp"
+                    mcp_srv = "mcp-server"
+            raw_item_id = _normalize_tool_call_id(_safe_field(item, "id"))
+            raw_call_id = _normalize_tool_call_id(_safe_field(item, "call_id"))
+            dedup_id = raw_call_id or raw_item_id
+            raw_args = _safe_field(item, "arguments")
+            if raw_args is None:
+                raw_args = _safe_field(item, "input")
+            arg_bytes = 0
+            if raw_args not in (None, {}, "", []):
+                arg_bytes = (
+                    len(raw_args.encode("utf-8", errors="ignore"))
+                    if isinstance(raw_args, str)
+                    else _estimate_json_bytes_and_tokens(raw_args)[0]
+                )
+            matched_idx: Optional[int] = None
+            for existing_idx, existing_entry in openai_accum.items():
+                if existing_entry.get("_source") != "responses":
+                    continue
+                if (dedup_id and existing_entry.get("tool_call_id") == dedup_id) or (
+                    raw_item_id and existing_entry.get("_item_id") == raw_item_id
+                ):
+                    matched_idx = existing_idx
+                    break
+            raw_out_idx = _safe_field(frame, "output_index")
+            if matched_idx is None:
+                if raw_out_idx is not None:
+                    cand_idx = _safe_int(raw_out_idx)
+                    existing_at_idx = openai_accum.get(cand_idx)
+                    if existing_at_idx is None:
+                        matched_idx = cand_idx
+                    elif (
+                        existing_at_idx.get("_source") == "responses"
+                        and not dedup_id
+                        and not raw_item_id
+                        and not existing_at_idx.get("tool_call_id")
+                        and not existing_at_idx.get("_item_id")
+                    ):
+                        matched_idx = cand_idx
+                if matched_idx is None:
+                    matched_idx = (max(openai_accum.keys()) + 1) if openai_accum else 0
+            existing = openai_accum.get(matched_idx)
+            is_done_ev = frame_type == "response.output_item.done"
+            if existing is not None and existing.get("_source") == "responses":
+                if name and not existing.get("tool_name"):
+                    existing["tool_name"] = name
+                    existing["tool_category"] = cat
+                    existing["mcp_server"] = mcp_srv
+                if dedup_id and not existing.get("tool_call_id"):
+                    existing["tool_call_id"] = dedup_id
+                if raw_item_id and not existing.get("_item_id"):
+                    existing["_item_id"] = raw_item_id
+                if arg_bytes > int(existing.get("arg_bytes") or 0):
+                    existing["arg_bytes"] = arg_bytes
+                if is_done_ev:
+                    existing["_saw_done"] = True
+            elif name:
+                openai_accum[matched_idx] = {
+                    "tool_name": name,
+                    "tool_category": cat,
+                    "mcp_server": mcp_srv,
+                    "tool_call_id": dedup_id,
+                    "arg_bytes": arg_bytes,
+                    "_item_id": raw_item_id,
+                    "_source": "responses",
+                    "_saw_done": is_done_ev,
+                }
+    elif frame_type == "response.function_call_arguments.delta":
+        delta_str = _safe_field(frame, "delta")
+        if isinstance(delta_str, str) and delta_str:
+            target_item_id = _normalize_tool_call_id(_safe_field(frame, "item_id"))
+            target_entry: Optional[Dict[str, Any]] = None
+            if target_item_id:
+                for existing_entry in openai_accum.values():
+                    if existing_entry.get("_source") == "responses" and (
+                        existing_entry.get("_item_id") == target_item_id
+                        or existing_entry.get("tool_call_id") == target_item_id
+                    ):
+                        target_entry = existing_entry
+                        break
+            if target_entry is None and _safe_field(frame, "output_index") is not None:
+                cand_entry = openai_accum.get(_safe_int(_safe_field(frame, "output_index")))
+                if cand_entry is not None and cand_entry.get("_source") == "responses":
+                    target_entry = cand_entry
+            if target_entry is not None and not target_entry.get("_saw_done"):
+                target_entry["arg_bytes"] = int(target_entry.get("arg_bytes") or 0) + len(
+                    delta_str.encode("utf-8", errors="ignore")
+                )
+
     # 3. OpenAI choices[*].delta.tool_calls / terminal choices[*].message.tool_calls (deduplicated)
     choices = _safe_field(frame, "choices")
     if isinstance(choices, list):
@@ -4558,9 +4698,10 @@ def _extract_proxy_request_path(data: Any) -> str:
         path_only = urlparse(path_only).path or ""
     if not path_only:
         return ""
-    if not path_only.startswith("/"):
-        path_only = "/" + path_only
-    cleaned = re.sub(r"/+", "/", path_only).lower()
+    decoded = unquote(path_only)
+    if not decoded.startswith("/"):
+        decoded = "/" + decoded
+    cleaned = re.sub(r"/+", "/", decoded).lower()
     if len(cleaned) > 1:
         cleaned = cleaned.rstrip("/")
     return cleaned
@@ -4627,6 +4768,21 @@ def _format_refusal_detail(
             },
         }
     return message
+
+
+def _is_responses_request(data: Any, call_type: str = "") -> bool:
+    """True for exact OpenAI Responses API routes (`/v1/responses`, `/responses`)."""
+    path = _extract_proxy_request_path(data)
+    if path:
+        if ".." in path.split("/"):
+            return False
+        return path in ("/v1/responses", "/responses")
+    return str(call_type or "").strip().lower() in (
+        "responses",
+        "aresponses",
+        "responses_api",
+        "aresponses_api",
+    )
 
 
 def _is_chat_completions_request(data: Mapping[str, Any], call_type: str = "") -> bool:
@@ -5070,6 +5226,13 @@ class AntigravityCompatCallback(CustomLogger):
             and raw_effort.strip().lower() == "max"
             and "gemini" in target_model_lower
         )
+        raw_reasoning = kwargs.get("reasoning")
+        reasoning_max_on_gemini = (
+            isinstance(raw_reasoning, dict)
+            and isinstance(raw_reasoning.get("effort"), str)
+            and raw_reasoning["effort"].strip().lower() == "max"
+            and "gemini" in target_model_lower
+        )
         gemini_configs = {
             key: fixed
             for key in ("config", "generationConfig", "generation_config")
@@ -5100,6 +5263,7 @@ class AntigravityCompatCallback(CustomLogger):
             and not cache_points
             and not gemini_configs
             and not max_on_gemini
+            and not reasoning_max_on_gemini
         ):
             _mark_forwarded()
             return None
@@ -5108,6 +5272,10 @@ class AntigravityCompatCallback(CustomLogger):
         adapted.update(gemini_configs)
         if max_on_gemini:
             adapted["reasoning_effort"] = "xhigh" if allow_xhigh else "high"
+        if reasoning_max_on_gemini and isinstance(raw_reasoning, dict):
+            adapted_reasoning = dict(raw_reasoning)
+            adapted_reasoning["effort"] = "xhigh" if allow_xhigh else "high"
+            adapted["reasoning"] = adapted_reasoning
         if cache_points:
             adapted["cache_control_injection_points"] = cache_points
         if drop_cache_points:
@@ -5516,6 +5684,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
     def _is_non_native_chat_request(data: Any, call_type: str = "") -> bool:
         if not isinstance(data, dict):
             return False
+        if _is_responses_request(data, call_type):
+            return True
         if isinstance(data.get("messages"), list):
             return True
         if isinstance(data.get("system"), (str, list)):
@@ -6407,7 +6577,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if stage == "response":
                 stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
                 usage_info = HierarchicalBudgetCallback._extract_usage_details(
-                    response_obj, stream_usage=stream_usage
+                    response_obj,
+                    stream_usage=stream_usage,
+                    wire_protocol=(
+                        (ctx.get("request_wire_protocol") or ctx.get("wire_protocol"))
+                        if ctx
+                        else HierarchicalBudgetCallback._infer_request_wire_protocol(data, "", None)
+                    ),
                 )
                 in_t = usage_info["input_tokens"]
                 out_t = usage_info["output_tokens"]
@@ -6687,7 +6863,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if stage == "response":
                 stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
                 usage_info = HierarchicalBudgetCallback._extract_usage_details(
-                    response_obj, stream_usage=stream_usage
+                    response_obj,
+                    stream_usage=stream_usage,
+                    wire_protocol=(
+                        (ctx.get("request_wire_protocol") or ctx.get("wire_protocol"))
+                        if ctx
+                        else HierarchicalBudgetCallback._infer_request_wire_protocol(data, "", None)
+                    ),
                 )
                 in_t = usage_info["input_tokens"]
                 out_t = usage_info["output_tokens"]
@@ -6767,7 +6949,13 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if stage == "response":
                 stream_usage = _resolve_trusted_stream_usage(data, ctx=ctx)
                 usage_info = HierarchicalBudgetCallback._extract_usage_details(
-                    response_obj, stream_usage=stream_usage
+                    response_obj,
+                    stream_usage=stream_usage,
+                    wire_protocol=(
+                        (ctx.get("request_wire_protocol") or ctx.get("wire_protocol"))
+                        if ctx
+                        else HierarchicalBudgetCallback._infer_request_wire_protocol(data, "", None)
+                    ),
                 )
                 in_t = usage_info["input_tokens"]
                 out_t = usage_info["output_tokens"]
@@ -7259,37 +7447,307 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         "apply_mask": lambda masked, arr=raw_prompt, i=idx: arr.__setitem__(i, masked),
                     })
 
-        # 6. `/v1/embeddings` `input` (str or list of str/dict with `text`)
-        raw_input = data.get("input")
-        if isinstance(raw_input, str) and raw_input:
+        # 5b. OpenAI Responses API `instructions` and `input`
+        raw_instructions = data.get("instructions")
+        if isinstance(raw_instructions, str) and raw_instructions:
             items.append({
-                "role": "user",
-                "text": raw_input,
-                "is_system": False,
+                "role": "system",
+                "text": raw_instructions,
+                "is_system": True,
                 "is_prior_turn": False,
                 "is_tool_result": False,
-                "apply_mask": lambda masked, d=data: d.__setitem__("input", masked),
+                "apply_mask": lambda masked, d=data: d.__setitem__("instructions", masked),
             })
-        elif isinstance(raw_input, list):
-            for idx, entry in enumerate(raw_input):
-                if isinstance(entry, str) and entry:
+
+        raw_input = data.get("input")
+        handled_responses_input = False
+        is_responses_payload = (
+            _is_responses_request(data)
+            or data.get("instructions") is not None
+            or (
+                isinstance(raw_input, list)
+                and any(
+                    isinstance(entry, dict)
+                    and ("type" in entry or "role" in entry or "content" in entry)
+                    for entry in raw_input
+                )
+            )
+        )
+        if is_responses_payload and isinstance(raw_input, (str, list)):
+            handled_responses_input = True
+            if isinstance(raw_input, str):
+                if raw_input:
                     items.append({
                         "role": "user",
-                        "text": entry,
+                        "text": raw_input,
                         "is_system": False,
                         "is_prior_turn": False,
                         "is_tool_result": False,
-                        "apply_mask": lambda masked, arr=raw_input, i=idx: arr.__setitem__(i, masked),
+                        "apply_mask": lambda masked, d=data: d.__setitem__("input", masked),
                     })
-                elif isinstance(entry, dict) and isinstance(entry.get("text"), str) and entry["text"]:
-                    items.append({
-                        "role": "user",
-                        "text": entry["text"],
-                        "is_system": False,
-                        "is_prior_turn": False,
-                        "is_tool_result": False,
-                        "apply_mask": lambda masked, e=entry: e.__setitem__("text", masked),
-                    })
+            else:
+                last_assistant_idx = -1
+                for idx, it in enumerate(raw_input):
+                    if (
+                        isinstance(it, dict)
+                        and str(it.get("role") or "").strip().lower() == "assistant"
+                    ):
+                        last_assistant_idx = idx
+                def _append_responses_tool_output(
+                    out_val: Any, owner: Dict[str, Any], prior_flag: bool
+                ) -> None:
+                    if isinstance(out_val, str) and out_val:
+                        items.append({
+                            "role": "tool",
+                            "text": out_val,
+                            "is_system": False,
+                            "is_prior_turn": prior_flag,
+                            "is_tool_result": True,
+                            "apply_mask": lambda masked, obj=owner: obj.__setitem__("output", masked),
+                        })
+                    elif isinstance(out_val, list):
+                        for b_idx, blk in enumerate(out_val):
+                            if isinstance(blk, str) and blk:
+                                items.append({
+                                    "role": "tool",
+                                    "text": blk,
+                                    "is_system": False,
+                                    "is_prior_turn": prior_flag,
+                                    "is_tool_result": True,
+                                    "apply_mask": lambda masked, arr=out_val, i=b_idx: arr.__setitem__(i, masked),
+                                })
+                            elif isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"]:
+                                items.append({
+                                    "role": "tool",
+                                    "text": blk["text"],
+                                    "is_system": False,
+                                    "is_prior_turn": prior_flag,
+                                    "is_tool_result": True,
+                                    "apply_mask": lambda masked, b=blk: b.__setitem__("text", masked),
+                                })
+
+                for idx, it in enumerate(raw_input):
+                    is_prior = idx <= last_assistant_idx
+                    if isinstance(it, str):
+                        if it:
+                            items.append({
+                                "role": "user",
+                                "text": it,
+                                "is_system": False,
+                                "is_prior_turn": is_prior,
+                                "is_tool_result": False,
+                                "apply_mask": lambda masked, arr=raw_input, i=idx: arr.__setitem__(i, masked),
+                            })
+                        continue
+                    if not isinstance(it, dict):
+                        continue
+                    it_type = str(it.get("type") or "").strip().lower()
+                    if it_type == "function_call":
+                        args_val = it.get("arguments")
+                        if isinstance(args_val, str) and args_val:
+                            items.append({
+                                "role": "assistant",
+                                "text": args_val,
+                                "is_system": False,
+                                "is_prior_turn": is_prior,
+                                "is_tool_result": False,
+                                "apply_mask": lambda masked, obj=it: obj.__setitem__("arguments", masked),
+                            })
+                        continue
+                    if it_type == "custom_tool_call":
+                        in_val = it.get("input")
+                        if isinstance(in_val, str) and in_val:
+                            items.append({
+                                "role": "assistant",
+                                "text": in_val,
+                                "is_system": False,
+                                "is_prior_turn": is_prior,
+                                "is_tool_result": False,
+                                "apply_mask": lambda masked, obj=it: obj.__setitem__("input", masked),
+                            })
+                        elif isinstance(in_val, (dict, list)):
+                            for slot_txt, slot_setter in NativeGenAIModelArmorCallback._collect_json_string_slots(
+                                in_val
+                            ):
+                                items.append({
+                                    "role": "assistant",
+                                    "text": slot_txt,
+                                    "is_system": False,
+                                    "is_prior_turn": is_prior,
+                                    "is_tool_result": False,
+                                    "apply_mask": slot_setter,
+                                })
+                        continue
+                    if it_type == "mcp_call":
+                        args_val = it.get("arguments")
+                        if isinstance(args_val, str) and args_val:
+                            items.append({
+                                "role": "assistant",
+                                "text": args_val,
+                                "is_system": False,
+                                "is_prior_turn": is_prior,
+                                "is_tool_result": False,
+                                "apply_mask": lambda masked, obj=it: obj.__setitem__("arguments", masked),
+                            })
+                        elif isinstance(args_val, (dict, list)):
+                            for slot_txt, slot_setter in NativeGenAIModelArmorCallback._collect_json_string_slots(
+                                args_val
+                            ):
+                                items.append({
+                                    "role": "assistant",
+                                    "text": slot_txt,
+                                    "is_system": False,
+                                    "is_prior_turn": is_prior,
+                                    "is_tool_result": False,
+                                    "apply_mask": slot_setter,
+                                })
+                        _append_responses_tool_output(it.get("output"), it, is_prior)
+                        continue
+                    if it_type == "local_shell_call":
+                        action = it.get("action")
+                        if isinstance(action, list):
+                            for c_idx, c_val in enumerate(action):
+                                if isinstance(c_val, str) and c_val:
+                                    items.append({
+                                        "role": "assistant",
+                                        "text": c_val,
+                                        "is_system": False,
+                                        "is_prior_turn": is_prior,
+                                        "is_tool_result": False,
+                                        "apply_mask": lambda masked, arr=action, i=c_idx: arr.__setitem__(i, masked),
+                                    })
+                        elif isinstance(action, dict):
+                            cmd = action.get("command")
+                            if isinstance(cmd, str) and cmd:
+                                items.append({
+                                    "role": "assistant",
+                                    "text": cmd,
+                                    "is_system": False,
+                                    "is_prior_turn": is_prior,
+                                    "is_tool_result": False,
+                                    "apply_mask": lambda masked, a=action: a.__setitem__("command", masked),
+                                })
+                            elif isinstance(cmd, list):
+                                for c_idx, c_val in enumerate(cmd):
+                                    if isinstance(c_val, str) and c_val:
+                                        items.append({
+                                            "role": "assistant",
+                                            "text": c_val,
+                                            "is_system": False,
+                                            "is_prior_turn": is_prior,
+                                            "is_tool_result": False,
+                                            "apply_mask": lambda masked, arr=cmd, i=c_idx: arr.__setitem__(i, masked),
+                                        })
+                        continue
+                    if it_type in (
+                        "function_call_output",
+                        "custom_tool_call_output",
+                        "local_shell_call_output",
+                    ):
+                        _append_responses_tool_output(it.get("output"), it, is_prior)
+                        continue
+                    if it_type == "reasoning":
+                        for section_key in ("summary", "content"):
+                            blocks = it.get(section_key)
+                            if isinstance(blocks, list):
+                                for blk in blocks:
+                                    if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"]:
+                                        items.append({
+                                            "role": "assistant",
+                                            "text": blk["text"],
+                                            "is_system": False,
+                                            "is_prior_turn": is_prior,
+                                            "is_tool_result": False,
+                                            "apply_mask": lambda masked, b=blk: b.__setitem__("text", masked),
+                                        })
+                        continue
+                    if "content" in it or it_type == "message":
+                        role = str(it.get("role") or "user").strip().lower() or "user"
+                        is_sys = role in ("system", "developer")
+                        role_lbl = "system" if is_sys else role
+                        msg_prior = False if is_sys else is_prior
+                        content = it.get("content")
+                        if isinstance(content, str) and content:
+                            items.append({
+                                "role": role_lbl,
+                                "text": content,
+                                "is_system": is_sys,
+                                "is_prior_turn": msg_prior,
+                                "is_tool_result": False,
+                                "apply_mask": lambda masked, obj=it: obj.__setitem__("content", masked),
+                            })
+                        elif isinstance(content, list):
+                            for blk in content:
+                                if not isinstance(blk, dict):
+                                    continue
+                                blk_type = str(blk.get("type") or "").strip().lower()
+                                if (
+                                    blk_type == "refusal"
+                                    and isinstance(blk.get("refusal"), str)
+                                    and blk["refusal"]
+                                ):
+                                    items.append({
+                                        "role": role_lbl,
+                                        "text": blk["refusal"],
+                                        "is_system": is_sys,
+                                        "is_prior_turn": msg_prior,
+                                        "is_tool_result": False,
+                                        "apply_mask": lambda masked, b=blk: b.__setitem__("refusal", masked),
+                                    })
+                                elif (
+                                    blk_type in ("input_text", "output_text", "text", "refusal")
+                                    or isinstance(blk.get("text"), str)
+                                ) and isinstance(blk.get("text"), str) and blk["text"]:
+                                    items.append({
+                                        "role": role_lbl,
+                                        "text": blk["text"],
+                                        "is_system": is_sys,
+                                        "is_prior_turn": msg_prior,
+                                        "is_tool_result": False,
+                                        "apply_mask": lambda masked, b=blk: b.__setitem__("text", masked),
+                                    })
+                        continue
+                    if isinstance(it.get("text"), str) and it["text"]:
+                        items.append({
+                            "role": "user",
+                            "text": it["text"],
+                            "is_system": False,
+                            "is_prior_turn": is_prior,
+                            "is_tool_result": False,
+                            "apply_mask": lambda masked, obj=it: obj.__setitem__("text", masked),
+                        })
+
+        # 6. `/v1/embeddings` `input` (str or list of str/dict with `text`)
+        if not handled_responses_input:
+            if isinstance(raw_input, str) and raw_input:
+                items.append({
+                    "role": "user",
+                    "text": raw_input,
+                    "is_system": False,
+                    "is_prior_turn": False,
+                    "is_tool_result": False,
+                    "apply_mask": lambda masked, d=data: d.__setitem__("input", masked),
+                })
+            elif isinstance(raw_input, list):
+                for idx, entry in enumerate(raw_input):
+                    if isinstance(entry, str) and entry:
+                        items.append({
+                            "role": "user",
+                            "text": entry,
+                            "is_system": False,
+                            "is_prior_turn": False,
+                            "is_tool_result": False,
+                            "apply_mask": lambda masked, arr=raw_input, i=idx: arr.__setitem__(i, masked),
+                        })
+                    elif isinstance(entry, dict) and isinstance(entry.get("text"), str) and entry["text"]:
+                        items.append({
+                            "role": "user",
+                            "text": entry["text"],
+                            "is_system": False,
+                            "is_prior_turn": False,
+                            "is_tool_result": False,
+                            "apply_mask": lambda masked, e=entry: e.__setitem__("text", masked),
+                        })
 
         return items
 
@@ -7326,6 +7784,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             # They list every word of the answer again, also the ones that get masked.
             data.pop("logprobs", None)
             data.pop("top_logprobs", None)
+        if not observe_only and isinstance(data.get("include"), list):
+            filtered_include = [
+                entry
+                for entry in data["include"]
+                if str(entry).strip().lower() != "message.output_text.logprobs"
+            ]
+            if len(filtered_include) != len(data["include"]):
+                if filtered_include:
+                    data["include"] = filtered_include
+                else:
+                    data.pop("include", None)
 
         ma_state = self._ensure_ma_state(data)
         scan_items = self._extract_prompt_scan_items(data)
@@ -8015,6 +8484,164 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         sanitized_texts.extend(fc_texts)
         return mutated, sanitized_texts
 
+    async def _sanitize_responses_output_item(
+        self,
+        item: Any,
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> Tuple[bool, List[str]]:
+        """Sanitize one OpenAI Responses API output item (dict or object) in-place."""
+        if item is None:
+            return False, []
+        mutated = False
+        sanitized_texts: List[str] = []
+        who = {
+            "observe_only": observe_only,
+            "request_data": request_data,
+            "user_api_key_dict": user_api_key_dict,
+        }
+        item_type = str(_safe_field(item, "type") or "").strip().lower()
+        if item_type == "function_call":
+            raw_args = _safe_field(item, "arguments")
+            if raw_args is not None:
+                fc_mut, fc_texts = await self._sanitize_tool_args_value(
+                    raw_args,
+                    functools.partial(_set_field, item, "arguments"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or fc_mut
+                sanitized_texts.extend(fc_texts)
+        elif item_type == "mcp_call":
+            for arg_key in ("arguments", "input"):
+                raw_args = _safe_field(item, arg_key)
+                if raw_args is not None:
+                    mc_mut, mc_texts = await self._sanitize_tool_args_value(
+                        raw_args,
+                        functools.partial(_set_field, item, arg_key),
+                        ma_state,
+                        **who,
+                    )
+                    mutated = mutated or mc_mut
+                    sanitized_texts.extend(mc_texts)
+        elif item_type == "custom_tool_call":
+            raw_input = _safe_field(item, "input")
+            if raw_input is not None:
+                ct_mut, ct_texts = await self._sanitize_tool_args_value(
+                    raw_input,
+                    functools.partial(_set_field, item, "input"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or ct_mut
+                sanitized_texts.extend(ct_texts)
+        elif item_type == "local_shell_call":
+            action = _safe_field(item, "action")
+            if isinstance(action, list):
+                ls_mut, ls_texts = await self._sanitize_tool_args_value(
+                    action,
+                    functools.partial(_set_field, item, "action"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or ls_mut
+                sanitized_texts.extend(ls_texts)
+            elif action is not None:
+                cmd = _safe_field(action, "command")
+                if cmd is not None:
+                    ls_mut, ls_texts = await self._sanitize_tool_args_value(
+                        cmd,
+                        functools.partial(_set_field, action, "command"),
+                        ma_state,
+                        **who,
+                    )
+                    mutated = mutated or ls_mut
+                    sanitized_texts.extend(ls_texts)
+        elif item_type == "message":
+            content = _safe_field(item, "content")
+            if isinstance(content, list):
+                for blk in content:
+                    for txt_key in ("text", "refusal"):
+                        txt = _safe_field(blk, txt_key)
+                        if isinstance(txt, str) and txt and txt != "redacted-by-litellm":
+                            did_mut, san_txt = await self._scan_response_text_slot(
+                                txt,
+                                functools.partial(_set_field, blk, txt_key),
+                                ma_state,
+                                **who,
+                            )
+                            mutated = mutated or did_mut
+                            sanitized_texts.append(san_txt)
+        elif item_type == "reasoning":
+            for section_key in ("summary", "content"):
+                blocks = _safe_field(item, section_key)
+                if isinstance(blocks, list):
+                    for blk in blocks:
+                        txt = _safe_field(blk, "text")
+                        if isinstance(txt, str) and txt and txt != "redacted-by-litellm":
+                            did_mut, _ = await self._scan_response_text_slot(
+                                txt,
+                                functools.partial(_set_field, blk, "text"),
+                                ma_state,
+                                **who,
+                            )
+                            mutated = mutated or did_mut
+        return mutated, sanitized_texts
+
+    async def _sanitize_responses_envelope(
+        self,
+        container: Any,
+        ma_state: Dict[str, Any],
+        *,
+        observe_only: bool = False,
+        request_data: Optional[Dict[str, Any]] = None,
+        user_api_key_dict: Any = None,
+    ) -> Tuple[bool, List[str]]:
+        """Sanitize an OpenAI Responses API response object (`output[*]` and `output_text`)."""
+        if container is None:
+            return False, []
+        mutated = False
+        sanitized_texts: List[str] = []
+        who = {
+            "observe_only": observe_only,
+            "request_data": request_data,
+            "user_api_key_dict": user_api_key_dict,
+        }
+        output_items = _safe_field(container, "output")
+        has_output_items = isinstance(output_items, list) and len(output_items) > 0
+        if isinstance(output_items, list):
+            for item in output_items:
+                it_mut, it_texts = await self._sanitize_responses_output_item(
+                    item, ma_state, **who
+                )
+                mutated = mutated or it_mut
+                sanitized_texts.extend(it_texts)
+        top_out_txt = _safe_field(container, "output_text")
+        if isinstance(top_out_txt, str) and top_out_txt and top_out_txt != "redacted-by-litellm":
+            if _can_set_field(container, "output_text"):
+                ot_mut, ot_txt = await self._scan_response_text_slot(
+                    top_out_txt,
+                    functools.partial(_set_field, container, "output_text"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or ot_mut
+                if not has_output_items:
+                    sanitized_texts.append(ot_txt)
+            elif not has_output_items:
+                ot_mut, ot_txt = await self._scan_response_text_slot(
+                    top_out_txt,
+                    lambda _masked: None,
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or ot_mut
+                sanitized_texts.append(ot_txt)
+        return mutated, sanitized_texts
+
     async def _sanitize_non_native_response(
         self,
         response_obj: Any,
@@ -8173,6 +8800,149 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 mutated = mutated or pj_mut
                 sanitized_texts.extend(pj_texts)
 
+        # 4. OpenAI Responses API `output[*]`, `output_text`, and non-SSE Responses event objects
+        if isinstance(_safe_field(response_obj, "output"), list) or isinstance(
+            _safe_field(response_obj, "output_text"), str
+        ):
+            r_mut, r_texts = await self._sanitize_responses_envelope(response_obj, ma_state, **who)
+            mutated = mutated or r_mut
+            sanitized_texts.extend(r_texts)
+
+        resp_ev_type = str(_safe_field(response_obj, "type") or "")
+        if resp_ev_type in ("response.output_text.delta", "response.refusal.delta"):
+            if isinstance(top_delta, str) and top_delta and top_delta != "redacted-by-litellm":
+                did_mut, san_txt = await self._scan_response_text_slot(
+                    top_delta,
+                    functools.partial(_set_field, response_obj, "delta"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or did_mut
+                sanitized_texts.append(san_txt)
+        elif resp_ev_type in (
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
+        ):
+            if isinstance(top_delta, str) and top_delta and top_delta != "redacted-by-litellm":
+                did_mut, _ = await self._scan_response_text_slot(
+                    top_delta,
+                    functools.partial(_set_field, response_obj, "delta"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or did_mut
+        elif resp_ev_type in (
+            "response.function_call_arguments.delta",
+            "response.mcp_call_arguments.delta",
+            "response.custom_tool_call_input.delta",
+        ):
+            if isinstance(top_delta, str) and top_delta and top_delta != "redacted-by-litellm":
+                fc_mut, fc_texts = await self._sanitize_tool_args_value(
+                    top_delta,
+                    functools.partial(_set_field, response_obj, "delta"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or fc_mut
+                sanitized_texts.extend(fc_texts)
+        elif resp_ev_type in (
+            "response.function_call_arguments.done",
+            "response.mcp_call_arguments.done",
+        ):
+            done_args = _safe_field(response_obj, "arguments")
+            if done_args is not None:
+                fc_mut, fc_texts = await self._sanitize_tool_args_value(
+                    done_args,
+                    functools.partial(_set_field, response_obj, "arguments"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or fc_mut
+                sanitized_texts.extend(fc_texts)
+        elif resp_ev_type == "response.custom_tool_call_input.done":
+            done_input = _safe_field(response_obj, "input")
+            if done_input is not None:
+                ct_mut, ct_texts = await self._sanitize_tool_args_value(
+                    done_input,
+                    functools.partial(_set_field, response_obj, "input"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or ct_mut
+                sanitized_texts.extend(ct_texts)
+        elif resp_ev_type in (
+            "response.output_text.done",
+            "response.reasoning_summary_text.done",
+            "response.reasoning_text.done",
+        ):
+            done_txt = _safe_field(response_obj, "text")
+            if isinstance(done_txt, str) and done_txt and done_txt != "redacted-by-litellm":
+                did_mut, san_txt = await self._scan_response_text_slot(
+                    done_txt,
+                    functools.partial(_set_field, response_obj, "text"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or did_mut
+                if resp_ev_type == "response.output_text.done":
+                    sanitized_texts.append(san_txt)
+        elif resp_ev_type == "response.refusal.done":
+            done_ref = _safe_field(response_obj, "refusal")
+            if isinstance(done_ref, str) and done_ref and done_ref != "redacted-by-litellm":
+                did_mut, san_txt = await self._scan_response_text_slot(
+                    done_ref,
+                    functools.partial(_set_field, response_obj, "refusal"),
+                    ma_state,
+                    **who,
+                )
+                mutated = mutated or did_mut
+                sanitized_texts.append(san_txt)
+        elif resp_ev_type in ("response.content_part.done", "response.content_part.added"):
+            ev_part = _safe_field(response_obj, "part")
+            if ev_part is not None:
+                for txt_key in ("text", "refusal"):
+                    p_txt = _safe_field(ev_part, txt_key)
+                    if isinstance(p_txt, str) and p_txt and p_txt != "redacted-by-litellm":
+                        did_mut, san_txt = await self._scan_response_text_slot(
+                            p_txt,
+                            functools.partial(_set_field, ev_part, txt_key),
+                            ma_state,
+                            **who,
+                        )
+                        mutated = mutated or did_mut
+                        sanitized_texts.append(san_txt)
+        elif resp_ev_type in (
+            "response.reasoning_summary_part.done",
+            "response.reasoning_summary_part.added",
+        ):
+            ev_part = _safe_field(response_obj, "part")
+            if ev_part is not None:
+                p_txt = _safe_field(ev_part, "text")
+                if isinstance(p_txt, str) and p_txt and p_txt != "redacted-by-litellm":
+                    did_mut, _ = await self._scan_response_text_slot(
+                        p_txt,
+                        functools.partial(_set_field, ev_part, "text"),
+                        ma_state,
+                        **who,
+                    )
+                    mutated = mutated or did_mut
+        elif resp_ev_type == "response.output_item.done":
+            ev_item = _safe_field(response_obj, "item")
+            if ev_item is not None:
+                it_mut, it_texts = await self._sanitize_responses_output_item(
+                    ev_item, ma_state, **who
+                )
+                mutated = mutated or it_mut
+                sanitized_texts.extend(it_texts)
+        elif resp_ev_type in ("response.completed", "response.incomplete", "response.failed"):
+            inner_resp = _safe_field(response_obj, "response")
+            if inner_resp is not None:
+                ir_mut, ir_texts = await self._sanitize_responses_envelope(
+                    inner_resp, ma_state, **who
+                )
+                mutated = mutated or ir_mut
+                sanitized_texts.extend(ir_texts)
+
         return mutated, sanitized_texts
 
     async def async_post_call_success_hook(
@@ -8190,6 +8960,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         has_non_native = (
             _safe_field(response, "choices") is not None
             or isinstance(_safe_field(response, "content"), list)
+            or isinstance(_safe_field(response, "output"), list)
+            or isinstance(_safe_field(response, "output_text"), str)
         )
         if not has_candidates and not has_non_native:
             return response
@@ -8279,6 +9051,214 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if isinstance(findings, list) and findings:
             headers["X-AGY-Model-Armor-Findings"] = ",".join(str(f) for f in findings)
         return headers
+
+    @classmethod
+    def _extract_responses_event_channels(cls, frame: Any) -> Optional[Dict[str, Any]]:
+        """Extract buffered channel entries and structured slots for a Responses `response.*` event."""
+        ev_type = str(_safe_field(frame, "type") or "")
+        if not ev_type.startswith("response."):
+            return None
+
+        texts: List[Tuple[Tuple[Any, ...], str, Callable[[Any], None]]] = []
+        structured_tool_slots: List[Tuple[str, Callable[[str], None]]] = []
+        flush_channels: List[Tuple[Any, ...]] = []
+        is_terminal = False
+
+        def _collect_responses_output_item_slots(item_obj: Any) -> None:
+            if item_obj is None:
+                return
+            item_type = str(_safe_field(item_obj, "type") or "").strip().lower()
+            if item_type == "function_call":
+                raw_args = _safe_field(item_obj, "arguments")
+                if isinstance(raw_args, (dict, list)):
+                    structured_tool_slots.extend(cls._collect_json_string_slots(raw_args))
+                elif isinstance(raw_args, str) and raw_args:
+                    structured_tool_slots.append(
+                        (raw_args, functools.partial(_set_field, item_obj, "arguments"))
+                    )
+            elif item_type == "mcp_call":
+                for arg_key in ("arguments", "input"):
+                    raw_args = _safe_field(item_obj, arg_key)
+                    if isinstance(raw_args, (dict, list)):
+                        structured_tool_slots.extend(cls._collect_json_string_slots(raw_args))
+                    elif isinstance(raw_args, str) and raw_args:
+                        structured_tool_slots.append(
+                            (raw_args, functools.partial(_set_field, item_obj, arg_key))
+                        )
+            elif item_type == "custom_tool_call":
+                raw_in = _safe_field(item_obj, "input")
+                if isinstance(raw_in, (dict, list)):
+                    structured_tool_slots.extend(cls._collect_json_string_slots(raw_in))
+                elif isinstance(raw_in, str) and raw_in:
+                    structured_tool_slots.append(
+                        (raw_in, functools.partial(_set_field, item_obj, "input"))
+                    )
+            elif item_type == "local_shell_call":
+                action = _safe_field(item_obj, "action")
+                if isinstance(action, list):
+                    structured_tool_slots.extend(cls._collect_json_string_slots(action))
+                elif action is not None:
+                    cmd = _safe_field(action, "command")
+                    if isinstance(cmd, (dict, list)):
+                        structured_tool_slots.extend(cls._collect_json_string_slots(cmd))
+                    elif isinstance(cmd, str) and cmd:
+                        structured_tool_slots.append(
+                            (cmd, functools.partial(_set_field, action, "command"))
+                        )
+            elif item_type == "message":
+                content_list = _safe_field(item_obj, "content")
+                if isinstance(content_list, list):
+                    for blk in content_list:
+                        if blk is None:
+                            continue
+                        for txt_key in ("text", "refusal"):
+                            txt_val = _safe_field(blk, txt_key)
+                            if isinstance(txt_val, str) and txt_val:
+                                structured_tool_slots.append(
+                                    (txt_val, functools.partial(_set_field, blk, txt_key))
+                                )
+            elif item_type == "reasoning":
+                for section_key in ("summary", "content"):
+                    blocks = _safe_field(item_obj, section_key)
+                    if isinstance(blocks, list):
+                        for blk in blocks:
+                            if blk is None:
+                                continue
+                            txt_val = _safe_field(blk, "text")
+                            if isinstance(txt_val, str) and txt_val:
+                                structured_tool_slots.append(
+                                    (txt_val, functools.partial(_set_field, blk, "text"))
+                                )
+
+        def _responses_tool_key(src: Any, fallback_src: Any, key_name: str = "item_id") -> Any:
+            val = _safe_field(src, key_name)
+            if val is not None and val != "":
+                return val
+            return _safe_field(fallback_src, "output_index")
+
+        if ev_type in ("response.output_text.delta", "response.refusal.delta"):
+            r_delta = _safe_field(frame, "delta")
+            if isinstance(r_delta, str) and r_delta:
+                texts.append(((0, "content"), r_delta, functools.partial(_set_field, frame, "delta")))
+        elif ev_type in (
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
+        ):
+            r_delta = _safe_field(frame, "delta")
+            if isinstance(r_delta, str) and r_delta:
+                texts.append(((0, "thoughts"), r_delta, functools.partial(_set_field, frame, "delta")))
+        elif ev_type in (
+            "response.function_call_arguments.delta",
+            "response.mcp_call_arguments.delta",
+            "response.custom_tool_call_input.delta",
+        ):
+            r_delta = _safe_field(frame, "delta")
+            if isinstance(r_delta, str):
+                texts.append((
+                    (0, "tool", _responses_tool_key(frame, frame)),
+                    r_delta,
+                    functools.partial(_set_field, frame, "delta"),
+                ))
+        elif ev_type in (
+            "response.function_call_arguments.done",
+            "response.mcp_call_arguments.done",
+        ):
+            r_args = _safe_field(frame, "arguments")
+            if isinstance(r_args, str) and r_args:
+                structured_tool_slots.append(
+                    (r_args, functools.partial(_set_field, frame, "arguments"))
+                )
+            elif isinstance(r_args, (dict, list)):
+                structured_tool_slots.extend(cls._collect_json_string_slots(r_args))
+            flush_channels.append((0, "tool", _responses_tool_key(frame, frame)))
+        elif ev_type == "response.custom_tool_call_input.done":
+            r_in = _safe_field(frame, "input")
+            if isinstance(r_in, str) and r_in:
+                structured_tool_slots.append(
+                    (r_in, functools.partial(_set_field, frame, "input"))
+                )
+            elif isinstance(r_in, (dict, list)):
+                structured_tool_slots.extend(cls._collect_json_string_slots(r_in))
+            flush_channels.append((0, "tool", _responses_tool_key(frame, frame)))
+        elif ev_type == "response.output_text.done":
+            r_txt = _safe_field(frame, "text")
+            if isinstance(r_txt, str) and r_txt:
+                structured_tool_slots.append((r_txt, functools.partial(_set_field, frame, "text")))
+            flush_channels.append((0, "content"))
+        elif ev_type == "response.refusal.done":
+            r_ref = _safe_field(frame, "refusal")
+            if isinstance(r_ref, str) and r_ref:
+                structured_tool_slots.append((r_ref, functools.partial(_set_field, frame, "refusal")))
+            flush_channels.append((0, "content"))
+        elif ev_type in (
+            "response.reasoning_summary_text.done",
+            "response.reasoning_text.done",
+        ):
+            r_txt = _safe_field(frame, "text")
+            if isinstance(r_txt, str) and r_txt:
+                structured_tool_slots.append((r_txt, functools.partial(_set_field, frame, "text")))
+            flush_channels.append((0, "thoughts"))
+        elif ev_type in ("response.content_part.done", "response.content_part.added"):
+            part_obj = _safe_field(frame, "part")
+            if part_obj is not None:
+                for txt_key in ("text", "refusal"):
+                    p_txt = _safe_field(part_obj, txt_key)
+                    if isinstance(p_txt, str) and p_txt and p_txt != "redacted-by-litellm":
+                        structured_tool_slots.append(
+                            (p_txt, functools.partial(_set_field, part_obj, txt_key))
+                        )
+            if ev_type == "response.content_part.done":
+                flush_channels.append((0, "content"))
+        elif ev_type in (
+            "response.reasoning_summary_part.done",
+            "response.reasoning_summary_part.added",
+        ):
+            part_obj = _safe_field(frame, "part")
+            if part_obj is not None:
+                p_txt = _safe_field(part_obj, "text")
+                if isinstance(p_txt, str) and p_txt and p_txt != "redacted-by-litellm":
+                    structured_tool_slots.append(
+                        (p_txt, functools.partial(_set_field, part_obj, "text"))
+                    )
+            if ev_type == "response.reasoning_summary_part.done":
+                flush_channels.append((0, "thoughts"))
+        elif ev_type == "response.output_item.done":
+            item_obj = _safe_field(frame, "item")
+            if item_obj is not None:
+                item_type = str(_safe_field(item_obj, "type") or "").strip().lower()
+                _collect_responses_output_item_slots(item_obj)
+                if item_type in ("function_call", "mcp_call", "custom_tool_call", "local_shell_call"):
+                    flush_channels.append((0, "tool", _responses_tool_key(item_obj, frame, "id")))
+                elif item_type == "message":
+                    flush_channels.append((0, "content"))
+                elif item_type == "reasoning":
+                    flush_channels.append((0, "thoughts"))
+        elif ev_type in ("response.completed", "response.incomplete", "response.failed"):
+            is_terminal = True
+            resp_obj = _safe_field(frame, "response")
+            if resp_obj is not None:
+                resp_output = _safe_field(resp_obj, "output")
+                if isinstance(resp_output, list):
+                    for out_item in resp_output:
+                        _collect_responses_output_item_slots(out_item)
+                resp_out_txt = _safe_field(resp_obj, "output_text")
+                if isinstance(resp_out_txt, str) and resp_out_txt:
+                    ot_setter: Callable[[str], None] = (
+                        functools.partial(_set_field, resp_obj, "output_text")
+                        if _can_set_field(resp_obj, "output_text")
+                        else (lambda _masked: None)
+                    )
+                    structured_tool_slots.append((resp_out_txt, ot_setter))
+
+        return {
+            "frame": frame,
+            "other_lines": [],
+            "texts": texts,
+            "structured_tool_slots": structured_tool_slots,
+            "is_terminal": is_terminal,
+            "flush_channels": flush_channels,
+            "closed_block_index": None,
+        }
 
     @classmethod
     def _parse_sse_frame_channels(
@@ -8433,6 +9413,14 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             (b_in, lambda val, b=blk: b.__setitem__("input", val))
                         )
 
+        # 5. OpenAI Responses API SSE frames
+        resp_ch = cls._extract_responses_event_channels(frame)
+        if resp_ch is not None:
+            texts.extend(resp_ch["texts"])
+            structured_tool_slots.extend(resp_ch["structured_tool_slots"])
+            flush_channels.extend(resp_ch["flush_channels"])
+            is_terminal = is_terminal or bool(resp_ch["is_terminal"])
+
         return {
             "frame": frame,
             "other_lines": other_lines,
@@ -8502,7 +9490,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         Returns the same as `_parse_sse_frame_channels`, or None for an object that is checked alone.
         """
         choices = _safe_field(chunk, "choices")
-        if not isinstance(choices, list) or any(_safe_field(choice, "message") for choice in choices):
+        if not isinstance(choices, list):
+            return cls._extract_responses_event_channels(chunk)
+        if any(_safe_field(choice, "message") for choice in choices):
             return None
         texts = cls._read_chat_texts(choices)
         if not all(isinstance(text, str) for _, text, _ in texts):
@@ -8544,18 +9534,19 @@ class NativeGenAIModelArmorCallback(CustomLogger):
 
     async def _sanitize_sse_structured_tools(
         self,
-        frame: Dict[str, Any],
+        frame: Any,
         ma_state: Dict[str, Any],
         *,
         observe_only: bool = False,
         request_data: Optional[Dict[str, Any]] = None,
         user_api_key_dict: Any = None,
     ) -> bool:
-        """Sanitize structured tool-call objects (GenAI functionCall.args / Anthropic tool_use.input) in-place."""
+        """Sanitize structured tool-call objects (GenAI functionCall.args / Anthropic tool_use.input / Responses frames) in-place."""
         mutated = False
         texts: List[str] = []
-        if isinstance(frame.get("candidates"), list):
-            for cand in frame["candidates"]:
+        candidates = _safe_field(frame, "candidates")
+        if isinstance(candidates, list):
+            for cand in candidates:
                 if not isinstance(cand, dict):
                     continue
                 content = cand.get("content")
@@ -8578,8 +9569,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         mutated = mutated or fc_mut
                         texts.extend(fc_texts)
 
-        if isinstance(frame.get("choices"), list):
-            for ch in frame["choices"]:
+        choices = _safe_field(frame, "choices")
+        if isinstance(choices, list):
+            for ch in choices:
                 if not isinstance(ch, dict):
                     continue
                 for container in (ch.get("message"), ch.get("delta")):
@@ -8610,7 +9602,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                             mutated = mutated or tc_mut
                             texts.extend(tc_texts)
 
-        cb_obj = frame.get("content_block")
+        cb_obj = _safe_field(frame, "content_block")
         if (
             isinstance(cb_obj, dict)
             and str(cb_obj.get("type") or "").strip().lower() == "tool_use"
@@ -8627,8 +9619,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             mutated = mutated or cb_mut
             texts.extend(cb_texts)
 
-        if isinstance(frame.get("content"), list):
-            for blk in frame["content"]:
+        content_blocks = _safe_field(frame, "content")
+        if isinstance(content_blocks, list):
+            for blk in content_blocks:
                 if (
                     isinstance(blk, dict)
                     and str(blk.get("type") or "").strip().lower() == "tool_use"
@@ -8644,6 +9637,34 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     )
                     mutated = mutated or b_mut
                     texts.extend(b_texts)
+
+        ev_type = str(_safe_field(frame, "type") or "")
+        if ev_type in (
+            "response.function_call_arguments.done",
+            "response.mcp_call_arguments.done",
+            "response.custom_tool_call_input.done",
+            "response.output_text.done",
+            "response.refusal.done",
+            "response.reasoning_summary_text.done",
+            "response.reasoning_text.done",
+            "response.content_part.done",
+            "response.content_part.added",
+            "response.reasoning_summary_part.done",
+            "response.reasoning_summary_part.added",
+            "response.output_item.done",
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+        ):
+            r_mut, r_texts = await self._sanitize_non_native_response(
+                frame,
+                ma_state,
+                observe_only=observe_only,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+            )
+            mutated = mutated or r_mut
+            texts.extend(r_texts)
 
         if texts:
             ma_state["sanitized_response_chunks"].extend(texts)
@@ -8747,13 +9768,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             for channel in list(waiting):
                 await _check(channel)
             texts: List[str] = []
+            ev_type = str(_safe_field(chunk, "type") or "")
             if _safe_field(chunk, "candidates") is not None:
                 _, texts = await self._sanitize_genai_candidates(chunk, ma_state, **who)
             elif (
                 _safe_field(chunk, "choices") is not None
                 or isinstance(_safe_field(chunk, "content"), list)
+                or isinstance(_safe_field(chunk, "output"), list)
+                or isinstance(_safe_field(chunk, "output_text"), str)
                 or _safe_field(chunk, "content_block") is not None
                 or _safe_field(chunk, "delta") is not None
+                or ev_type.startswith("response.")
             ):
                 _, texts = await self._sanitize_non_native_response(chunk, ma_state, **who)
             if texts:
@@ -8843,10 +9868,25 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             """Return something harmless for a client that has not heard anything for a while."""
             if time.monotonic() - last_sent < STREAM_KEEPALIVE_SEC:
                 return []
-            if not isinstance(raw, str):
+            if not isinstance(raw, (str, bytes, bytearray)):
+                if str(_safe_field(ch["frame"], "type") or "").startswith("response."):
+                    return []
                 return [(False, self._empty_chat_piece(raw))]
-            if str(_safe_field(ch["frame"], "type") or "").startswith("content_block"):
+            ev_type = str(_safe_field(ch["frame"], "type") or "")
+            if ev_type.startswith("content_block"):
                 return [(False, _encode_out('event: ping\ndata: {"type": "ping"}'))]
+            if ev_type.startswith("response.") or (
+                isinstance(raw, str)
+                and raw.lstrip().startswith(("event:", "data:"))
+                and "response." in raw
+            ) or (
+                isinstance(raw, (bytes, bytearray))
+                and bytes(raw).lstrip().startswith((b"event:", b"data:"))
+                and b"response." in bytes(raw)
+            ):
+                if isinstance(raw, (bytes, bytearray)):
+                    return [(False, b": keepalive\n\n")]
+                return [(False, _encode_out(": keepalive"))]
             return []
 
         def _split(chunk: Any) -> Iterator[Tuple[Any, Optional[Dict[str, Any]]]]:
@@ -9365,7 +10405,11 @@ class HierarchicalBudgetCallback(CustomLogger):
                 )
                 pricing_ovr = self._lookup_cached_model_pricing(served_model)
                 stream_usage = _resolve_trusted_stream_usage(req_data, ctx=ctx)
-                usage_info = self._extract_usage_details(None, stream_usage=stream_usage)
+                usage_info = self._extract_usage_details(
+                    None,
+                    stream_usage=stream_usage,
+                    wire_protocol=ctx.get("request_wire_protocol") or ctx.get("wire_protocol"),
+                )
                 in_t = usage_info["input_tokens"]
                 out_t = usage_info["output_tokens"]
                 cache_t = usage_info["cached_tokens"]
@@ -10159,6 +11203,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "systemInstruction",
             "system_instruction",
             "system",
+            "instructions",
             "tools",
             "prompt",
             "input",
@@ -10409,7 +11454,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         tc[tk] = affordable_tokens
             return affordable_tokens
 
-        target_key = "max_tokens"
+        target_key = "max_output_tokens" if _is_responses_request(data, call_type) else "max_tokens"
         for cand_key in ("max_completion_tokens", "max_output_tokens", "max_tokens"):
             if cand_key in data and data.get(cand_key) is not None:
                 target_key = cand_key
@@ -11272,6 +12317,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         model_cfg: Optional[Dict[str, str]] = None,
         attribution: Optional[Dict[str, Optional[str]]] = None,
         effort: Optional[str] = None,
+        call_type: str = "",
     ) -> Dict[str, Any]:
         """Build a lightweight fail-open `_agy_ctx` so FinOps & SOC telemetry still emit cleanly."""
         req_tool_meta = _extract_request_tool_metadata(data)
@@ -11281,6 +12327,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             else _extract_attribution_headers(data, client_surface=client_surface)
         )
         egress_boundary, wire_protocol = self._extract_model_routing_metadata(model_cfg)
+        request_wire_protocol = self._infer_request_wire_protocol(data, call_type or "", model_cfg)
         is_deprecated = bool(
             isinstance(model_cfg, dict)
             and str(model_cfg.get("lifecycle_status") or "").strip().lower() == "deprecated"
@@ -11320,6 +12367,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "effort": effort,
             "egress_boundary": egress_boundary,
             "wire_protocol": wire_protocol,
+            "request_wire_protocol": request_wire_protocol,
             "budget_action": "ALLOW",
             "shadow_decision": None,
             "downgraded": False,
@@ -11726,7 +12774,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         tp = str(target_proto or "").strip().lower()
         if not rp or not tp or rp == tp:
             return True
-        if rp == "openai":
+        if rp in ("openai", "openai_responses"):
             return True
         if rp == "genai":
             return tp == "genai"
@@ -11740,6 +12788,8 @@ class HierarchicalBudgetCallback(CustomLogger):
         call_type: str,
         model_cfg: Optional[Mapping[str, Any]],
     ) -> Optional[str]:
+        if _is_responses_request(data, call_type):
+            return "openai_responses"
         if isinstance(data, Mapping):
             proxy_req = data.get("proxy_server_request")
             url = (
@@ -13265,6 +14315,102 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "agy.conversation_id": conversation_id,
             },
         ) as span:
+            async def _enforce_responses_stateless() -> None:
+                if not _is_responses_request(data, call_type):
+                    return
+                prev_resp_id = data.get("previous_response_id")
+                if prev_resp_id is not None and prev_resp_id != "":
+                    check_ms_r = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "UNSUPPORTED_PARAMETER")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="request_validation",
+                        http_status=400,
+                        error_code="UNSUPPORTED_PARAMETER",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms_r + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms_r,
+                        model_armor_ms=ma_prompt_ms,
+                        message="Rejected stateful previous_response_id on /v1/responses",
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
+                        effort=effort,
+                    )
+                    raise HTTPException(
+                        status_code=400,
+                        detail="UNSUPPORTED_PARAMETER: Stateful previous_response_id is not supported by enterprise gateway policy.",
+                        headers=_build_rejection_headers(
+                            "UNSUPPORTED_PARAMETER",
+                            "request_validation",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
+                    )
+                bg_val = data.get("background")
+                if (
+                    bg_val is True
+                    or (
+                        isinstance(bg_val, (int, float))
+                        and not isinstance(bg_val, bool)
+                        and bg_val != 0
+                    )
+                    or (
+                        isinstance(bg_val, str)
+                        and bg_val.strip().lower() in ("true", "1", "yes")
+                    )
+                ):
+                    check_ms_r = int(round((time.monotonic() - budget_t0) * 1000.0))
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "UNSUPPORTED_PARAMETER")
+                            span.set_attribute("agy.budget.action", "BLOCK")
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="request_validation",
+                        http_status=400,
+                        error_code="UNSUPPORTED_PARAMETER",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms_r + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms_r,
+                        model_armor_ms=ma_prompt_ms,
+                        message="Rejected background detached response on /v1/responses",
+                        repo_slug=repo_slug,
+                        project_tag=project_tag,
+                        workflow_type=workflow_type,
+                        conversation_id=conversation_id,
+                        effort=effort,
+                    )
+                    raise HTTPException(
+                        status_code=400,
+                        detail="UNSUPPORTED_PARAMETER: Background detached responses are not supported by enterprise gateway policy.",
+                        headers=_build_rejection_headers(
+                            "UNSUPPORTED_PARAMETER",
+                            "request_validation",
+                            request_id=request_id,
+                            trace_id=trace_id,
+                        ),
+                    )
+                data["store"] = False
+
             # 0. Fast-fail immediately if 5-second Redis circuit breaker is open (<1ms)
             if self._is_redis_circuit_open():
                 cached_ops = self._ops_cache[1] if self._ops_cache is not None else {}
@@ -13319,6 +14465,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     if cached_model_entry is not None and cached_model_entry[1] is not None:
                         cached_model_cfg = cached_model_entry[1]
                         break
+                await _enforce_responses_stateless()
                 fail_open_ctx = self._build_fail_open_ctx(
                     data=data,
                     request_id=request_id,
@@ -13338,6 +14485,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     model_cfg=cached_model_cfg,
                     attribution=attribution,
                     effort=effort,
+                    call_type=call_type,
                 )
                 self._register_trusted_ctx(fail_open_ctx, data)
                 self._set_request_fallbacks(data, call_type, [])
@@ -13708,6 +14856,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             authorized_team_ids = self._extract_user_authorized_team_ids(
                 user_api_key_dict, hierarchy, vk_user_rec
             )
+
+            # 0c. Stateless guard for OpenAI Responses API (`/v1/responses`, `/responses`)
+            await _enforce_responses_stateless()
 
             # Pipeline cold pre-call model, ops, bootstrap-ready, and scope allowlist lookups in 1 Redis RTT
             lookup_model_input = str(raw_requested_model or requested_model)
@@ -14563,6 +15714,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                             extra={"Retry-After": "5"},
                         ),
                     ) from exc
+                await _enforce_responses_stateless()
                 fail_open_ctx = self._build_fail_open_ctx(
                     data=data,
                     request_id=request_id,
@@ -14580,6 +15732,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     model_cfg=model_cfg,
                     attribution=attribution,
                     effort=effort,
+                    call_type=call_type,
                 )
                 if web_search_rerouted:
                     fail_open_ctx["served_model"] = routing_model
@@ -14914,6 +16067,20 @@ class HierarchicalBudgetCallback(CustomLogger):
                         detail=_format_refusal_detail(
                             429, plain_reason, data=data, call_type=call_type
                         ),
+                        headers=block_headers,
+                    )
+                if _is_responses_request(data, call_type):
+                    if topup_url:
+                        block_headers["X-AGY-Topup-Url"] = topup_url
+                    raise HTTPException(
+                        status_code=429,
+                        detail={
+                            "error": {
+                                "message": plain_reason,
+                                "type": "rate_limit_error",
+                                "code": "BUDGET_EXCEEDED",
+                            }
+                        },
                         headers=block_headers,
                     )
                 if _is_chat_completions_request(data, call_type):
@@ -15266,7 +16433,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             "audit_test_actor_email": audit_test_actor_email,
             "fallback_models": fallback_models,
             "egress_boundary": egress_boundary,
-            "wire_protocol": wire_protocol,
+            "wire_protocol": wire_protocol
+            or ("openai_responses" if fallback_req_proto == "openai_responses" else None),
+            "request_wire_protocol": fallback_req_proto,
             "budget_action": effective_action,
             "shadow_decision": shadow_decision,
             "downgraded": downgraded,
@@ -15333,7 +16502,14 @@ class HierarchicalBudgetCallback(CustomLogger):
         """Capture pre-redaction usage & proposed tool calls before `turn_off_message_logging` strips them."""
         if isinstance(data, dict) and response is not None and response != "redacted-by-litellm":
             raw_ctx = self._resolve_trusted_ctx(data)
-            usage_details = self._extract_usage_details(response)
+            sync_wire_proto = (
+                (raw_ctx.get("request_wire_protocol") or raw_ctx.get("wire_protocol"))
+                if raw_ctx is not None
+                else self._infer_request_wire_protocol(
+                    data, str(kwargs.get("call_type") or ""), None
+                )
+            )
+            usage_details = self._extract_usage_details(response, wire_protocol=sync_wire_proto)
             if (
                 usage_details["input_tokens"]
                 or usage_details["output_tokens"]
@@ -15513,6 +16689,54 @@ class HierarchicalBudgetCallback(CustomLogger):
                     txt = _safe_field(blk, "text")
                     if isinstance(txt, str) and txt != "redacted-by-litellm":
                         output_chars += len(txt)
+
+        # 4. OpenAI Responses API streaming delta frames and non-stream output[]
+        if frame_type in (
+            "response.output_text.delta",
+            "response.refusal.delta",
+            "response.function_call_arguments.delta",
+            "response.mcp_call_arguments.delta",
+            "response.custom_tool_call_input.delta",
+        ):
+            r_delta = _safe_field(frame, "delta")
+            if isinstance(r_delta, str) and r_delta != "redacted-by-litellm":
+                output_chars += len(r_delta)
+        elif frame_type in (
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
+        ):
+            r_delta = _safe_field(frame, "delta")
+            if isinstance(r_delta, str) and r_delta != "redacted-by-litellm":
+                thinking_chars += len(r_delta)
+
+        output_items = _safe_field(frame, "output")
+        if isinstance(output_items, list):
+            for item in output_items:
+                item_type = str(_safe_field(item, "type") or "").strip().lower()
+                if item_type in ("function_call", "mcp_call"):
+                    tname = _safe_field(item, "name")
+                    if isinstance(tname, str):
+                        output_chars += len(tname)
+                    targs = _safe_field(item, "arguments")
+                    if targs is None:
+                        targs = _safe_field(item, "input")
+                    if targs is not None:
+                        output_chars += _val_char_len(targs)
+                elif item_type == "reasoning":
+                    summary = _safe_field(item, "summary")
+                    if isinstance(summary, list):
+                        for blk in summary:
+                            stxt = _safe_field(blk, "text")
+                            if isinstance(stxt, str) and stxt != "redacted-by-litellm":
+                                thinking_chars += len(stxt)
+                else:
+                    icontent = _safe_field(item, "content")
+                    if isinstance(icontent, list):
+                        for blk in icontent:
+                            for tkey in ("text", "refusal"):
+                                btxt = _safe_field(blk, tkey)
+                                if isinstance(btxt, str) and btxt != "redacted-by-litellm":
+                                    output_chars += len(btxt)
 
         return output_chars, thinking_chars
 
@@ -15741,7 +16965,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                         or "unknown"
                     )
                     stream_usage = _resolve_trusted_stream_usage(req_data, ctx=ctx_now)
-                    usage_info = self._extract_usage_details(None, stream_usage=stream_usage)
+                    usage_info = self._extract_usage_details(
+                        None,
+                        stream_usage=stream_usage,
+                        wire_protocol=ctx_now.get("request_wire_protocol")
+                        or ctx_now.get("wire_protocol"),
+                    )
                     err_cost_micro, err_tokens, err_tpm_tokens = (
                         self._compute_stream_error_settlement(
                             served_model=served_model,
@@ -15801,7 +17030,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     )
                     stream_usage = _resolve_trusted_stream_usage(req_data, ctx=ctx_now)
                     usage_info = self._extract_usage_details(
-                        None, stream_usage=stream_usage
+                        None,
+                        stream_usage=stream_usage,
+                        wire_protocol=ctx_now.get("request_wire_protocol")
+                        or ctx_now.get("wire_protocol"),
                     )
                     in_t = usage_info["input_tokens"]
                     out_t = usage_info["output_tokens"]
@@ -16873,6 +18105,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         cls,
         response_obj: Any,
         stream_usage: Any = None,
+        wire_protocol: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Extract token counts plus detected wire usage shape (`openai` | `anthropic` | `genai`)."""
         def _extract_cache_tiers(usage_obj: Any, details_obj: Any = None) -> Tuple[int, int]:
@@ -16905,6 +18138,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         for usage in (_safe_field(response_obj, "usage"), stream_usage):
             if usage is None:
                 continue
+            is_responses_proto = str(wire_protocol or "").strip().lower() == "openai_responses"
             has_openai = (
                 _safe_field(usage, "prompt_tokens") is not None
                 or _safe_field(usage, "completion_tokens") is not None
@@ -16912,6 +18146,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                 or _safe_field(usage, "completion_tokens_details") is not None
                 or _safe_field(usage, "input_tokens_details") is not None
                 or _safe_field(usage, "output_tokens_details") is not None
+                or (
+                    is_responses_proto
+                    and (
+                        _safe_field(usage, "input_tokens") is not None
+                        or _safe_field(usage, "output_tokens") is not None
+                    )
+                )
             )
             has_anthropic = (
                 _safe_field(usage, "input_tokens") is not None
@@ -17047,9 +18288,12 @@ class HierarchicalBudgetCallback(CustomLogger):
         cls,
         response_obj: Any,
         stream_usage: Any = None,
+        wire_protocol: Optional[str] = None,
     ) -> Tuple[int, int, int, int]:
         """Extract (input, output, cached, thinking) tokens from OpenAI, Anthropic, or native GenAI shapes."""
-        details = cls._extract_usage_details(response_obj, stream_usage=stream_usage)
+        details = cls._extract_usage_details(
+            response_obj, stream_usage=stream_usage, wire_protocol=wire_protocol
+        )
         return (
             details["input_tokens"],
             details["output_tokens"],
@@ -17092,6 +18336,24 @@ class HierarchicalBudgetCallback(CustomLogger):
                     anth_parts.append(text)
             if anth_parts:
                 return "".join(anth_parts)
+
+        out_text = _safe_field(response_obj, "output_text")
+        if isinstance(out_text, str) and out_text and out_text != "redacted-by-litellm":
+            return out_text
+
+        output_items = _safe_field(response_obj, "output")
+        if isinstance(output_items, list):
+            resp_parts: List[str] = []
+            for item in output_items:
+                item_content = _safe_field(item, "content")
+                if not isinstance(item_content, list):
+                    continue
+                for blk in item_content:
+                    text = _safe_field(blk, "text")
+                    if isinstance(text, str) and text and text != "redacted-by-litellm":
+                        resp_parts.append(text)
+            if resp_parts:
+                return "".join(resp_parts)
         return ""
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
@@ -17111,7 +18373,16 @@ class HierarchicalBudgetCallback(CustomLogger):
         sync_tool_calls = ctx.get("_sync_tool_calls") or _lookup_metadata_key(
             kwargs, "_agy_sync_tool_calls"
         )
-        usage_details = self._extract_usage_details(response_obj, stream_usage=stream_usage)
+        usage_wire_proto = (
+            ctx.get("request_wire_protocol")
+            or self._infer_request_wire_protocol(
+                kwargs, str(kwargs.get("call_type") or ""), None
+            )
+            or ctx.get("wire_protocol")
+        )
+        usage_details = self._extract_usage_details(
+            response_obj, stream_usage=stream_usage, wire_protocol=usage_wire_proto
+        )
         if (
             not (
                 usage_details["input_tokens"]
@@ -17123,6 +18394,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             and sync_usage is not None
         ):
             if "usage_format" in sync_usage and "input_tokens" in sync_usage:
+                sync_fmt = str(sync_usage.get("usage_format") or "genai")
+                if (
+                    str(usage_wire_proto or "").strip().lower() == "openai_responses"
+                    and sync_fmt == "anthropic"
+                ):
+                    sync_fmt = "openai"
                 usage_details = {
                     "input_tokens": _safe_int(sync_usage.get("input_tokens")),
                     "output_tokens": _safe_int(sync_usage.get("output_tokens")),
@@ -17130,10 +18407,12 @@ class HierarchicalBudgetCallback(CustomLogger):
                     "thinking_tokens": _safe_int(sync_usage.get("thinking_tokens")),
                     "cache_creation_tokens": _safe_int(sync_usage.get("cache_creation_tokens")),
                     "cache_creation_1h_tokens": _safe_int(sync_usage.get("cache_creation_1h_tokens")),
-                    "usage_format": str(sync_usage.get("usage_format") or "genai"),
+                    "usage_format": sync_fmt,
                 }
             else:
-                usage_details = self._extract_usage_details(None, stream_usage=sync_usage)
+                usage_details = self._extract_usage_details(
+                    None, stream_usage=sync_usage, wire_protocol=usage_wire_proto
+                )
         _record_web_search_queries(ctx, response_obj)
         web_search_queries = self._get_ctx_web_search_query_count(ctx)
         in_tok = usage_details["input_tokens"]

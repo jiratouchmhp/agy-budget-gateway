@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  CodexReasoningEffortSchema,
   CreateModelCatalogInputSchema,
   DEFAULT_OPS_SETTINGS,
   MODEL_LIMIT_BOUNDS,
@@ -306,5 +307,78 @@ describe('Claude Code contracts and terminal agent defaults', () => {
       assert.equal(formatClientSurfaceLabel(s), 'Claude Code', s);
     }
     assert.deepEqual(clientSurfaceSpellings('claude-code').sort(), [...spellings].sort());
+  });
+});
+
+describe('Codex contracts and defaults', () => {
+  it('defaults all three Codex OpsSettings fields to off or null', () => {
+    assert.equal(DEFAULT_OPS_SETTINGS.codexEnabled, false);
+    assert.equal(DEFAULT_OPS_SETTINGS.codexDefaultModelId, null);
+    assert.equal(DEFAULT_OPS_SETTINGS.codexReasoningEffort, null);
+
+    const {
+      codexEnabled: _a,
+      codexDefaultModelId: _b,
+      codexReasoningEffort: _c,
+      ...legacy
+    } = DEFAULT_OPS_SETTINGS;
+    const parsed = OpsSettingsSchema.parse({ ...legacy, updatedAt: '2027-01-01T00:00:00.000Z' });
+    assert.equal(parsed.codexEnabled, false);
+    assert.equal(parsed.codexDefaultModelId, null);
+    assert.equal(parsed.codexReasoningEffort, null);
+  });
+
+  it('validates codexReasoningEffort enum and trims codexDefaultModelId', () => {
+    for (const effort of ['low', 'medium', 'high', 'xhigh'] as const) {
+      assert.equal(CodexReasoningEffortSchema.parse(effort), effort);
+    }
+    assert.equal(CodexReasoningEffortSchema.safeParse('ultra').success, false);
+    assert.equal(CodexReasoningEffortSchema.safeParse('').success, false);
+
+    assert.deepEqual(
+      UpdateOpsSettingsInputSchema.parse({
+        codexEnabled: true,
+        codexDefaultModelId: '  gpt-6.3-astra  ',
+        codexReasoningEffort: 'xhigh',
+      }),
+      {
+        codexEnabled: true,
+        codexDefaultModelId: 'gpt-6.3-astra',
+        codexReasoningEffort: 'xhigh',
+      },
+    );
+    assert.deepEqual(
+      UpdateOpsSettingsInputSchema.parse({
+        codexDefaultModelId: '   ',
+        codexReasoningEffort: null,
+      }),
+      {
+        codexDefaultModelId: null,
+        codexReasoningEffort: null,
+      },
+    );
+    assert.equal(
+      UpdateOpsSettingsInputSchema.safeParse({ codexDefaultModelId: 'a'.repeat(129) }).success,
+      false,
+    );
+    assert.equal(
+      UpdateOpsSettingsInputSchema.safeParse({ codexReasoningEffort: 'minimal' }).success,
+      false,
+    );
+  });
+
+  it('normalizes Codex client surface aliases', () => {
+    const cliSpellings = ['codex-cli', 'codex', 'codex-cli-rs', 'openai-codex'];
+    for (const s of [...cliSpellings, 'codex_cli_rs', 'OPENAI_CODEX']) {
+      assert.equal(normalizeClientSurface(s), 'codex-cli', s);
+      assert.equal(formatClientSurfaceLabel(s), 'Codex CLI', s);
+    }
+    assert.deepEqual(clientSurfaceSpellings('codex-cli').sort(), [...cliSpellings].sort());
+
+    for (const s of ['codex-vscode', 'codex_vscode', 'CODEX_VSCODE']) {
+      assert.equal(normalizeClientSurface(s), 'codex-vscode', s);
+      assert.equal(formatClientSurfaceLabel(s), 'Codex', s);
+    }
+    assert.deepEqual(clientSurfaceSpellings('codex-vscode'), ['codex-vscode']);
   });
 });

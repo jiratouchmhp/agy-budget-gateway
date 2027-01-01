@@ -3363,6 +3363,8 @@ export const PromoteModelLifecycleInputSchema = z
 // (d) Operations & Guardrail Settings CRUD Schemas
 // ---------------------------------------------------------------------------
 
+export const CodexReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh']);
+
 export const OpsSettingsSchema = z.object({
   modelArmorMode: ModelArmorModeSchema,
   modelArmorTemplateId: z.string().trim().min(1).max(128),
@@ -3430,6 +3432,9 @@ export const OpsSettingsSchema = z.object({
   claudeCodeOpusModelId: z.string().nullable().optional().default(null),
   claudeCodeSonnetModelId: z.string().nullable().optional().default(null),
   claudeCodeDisableNonessentialTraffic: z.boolean().optional().default(false),
+  codexEnabled: z.boolean().optional().default(false),
+  codexDefaultModelId: z.string().nullable().optional().default(null),
+  codexReasoningEffort: CodexReasoningEffortSchema.nullable().optional().default(null),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -3570,6 +3575,18 @@ export const UpdateOpsSettingsInputSchema = z.object({
     ])
     .optional(),
   claudeCodeDisableNonessentialTraffic: z.boolean().optional(),
+  codexEnabled: z.boolean().optional(),
+  codexDefaultModelId: z
+    .union([
+      z.null(),
+      z
+        .string()
+        .trim()
+        .max(128)
+        .transform((val) => (val === '' ? null : val)),
+    ])
+    .optional(),
+  codexReasoningEffort: CodexReasoningEffortSchema.nullable().optional(),
   expectedUpdatedAt: z.string().trim().max(64).optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
@@ -5183,6 +5200,9 @@ export const OpsCapabilitiesSchema = z.object({
   claudeCodeOpusModelId: z.string().nullable().optional(),
   claudeCodeSonnetModelId: z.string().nullable().optional(),
   claudeCodeDisableNonessentialTraffic: z.boolean().optional(),
+  codexEnabled: z.boolean().optional(),
+  codexDefaultModelId: z.string().nullable().optional(),
+  codexReasoningEffort: CodexReasoningEffortSchema.nullable().optional(),
   primaryDistributionChannel: PrimaryDistributionChannelSchema.optional(),
   extensionPublisherId: z.string().optional(),
   extensionMarketplaceUrl: z.string().nullable().optional(),
@@ -6138,6 +6158,14 @@ export const MdmBundleModeSchema = z.enum([
   'direct_paygo',
 ]);
 
+export const MdmManagedToolPolicyFileSchema = z.object({
+  tool: z.enum(['claude-code', 'codex']),
+  filename: z.string().min(1),
+  targetPath: z.string().min(1),
+  content: z.string(),
+  format: z.enum(['json', 'toml']),
+});
+
 export const MdmBundleResponseSchema = z.object({
   os: z.enum(['macos', 'windows', 'linux']),
   mode: MdmBundleModeSchema,
@@ -6147,6 +6175,7 @@ export const MdmBundleResponseSchema = z.object({
   installScriptContent: z.string(),
   detectOrServiceFilename: z.string().min(1).optional(),
   detectOrServiceContent: z.string().optional(),
+  managedToolPolicies: z.array(MdmManagedToolPolicyFileSchema).optional(),
   notes: z.array(z.string()),
 });
 

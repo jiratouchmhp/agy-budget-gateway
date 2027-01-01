@@ -497,7 +497,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.8.0',
+            '1.9.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -856,7 +856,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.8.0');
+      assert.equal(result.version, '1.9.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -924,6 +924,7 @@ describe('build_vsix.mjs', () => {
         'extension/src/autoUpdater.js',
         'extension/src/brand.js',
         'extension/src/claudeCode.js',
+        'extension/src/codexCli.js',
         'extension/src/configBackup.js',
         'extension/src/dpopCrypto.js',
         'extension/src/extension.js',
@@ -948,7 +949,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.8.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.9.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -957,7 +958,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.8.0');
+      assert.equal(inspected.pkg.version, '1.9.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -3861,7 +3862,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
     const openedUrls = [];
     let manifestHits = 0;
     let manifestBody = {
-      latestVersion: '1.9.0',
+      latestVersion: '1.10.0',
       minSupportedVersion: '1.0.0',
       controlPlaneUrl: 'https://portal.example.com',
       artifacts: [
@@ -3943,7 +3944,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
         secrets: { get: async () => undefined, store: async () => {}, delete: async () => {} },
       };
 
-      // 2. First check: latestVersion (1.9.0) > EXTENSION_VERSION -> calm info toast
+      // 2. First check: latestVersion (1.10.0) > EXTENSION_VERSION -> calm info toast
       const firstCheck = await ext.checkForUpdatesOnce(mockContext, { creds });
       assert.equal(firstCheck.skipped, false);
       assert.equal(firstCheck.status, 'available');
@@ -3951,7 +3952,7 @@ describe('extension.js multi-profile switching & non-intrusive update toast', ()
       assert.equal(firstCheck.belowMinimum, false);
       assert.equal(manifestHits, 1);
       assert.equal(infoToasts.length, 1);
-      assert.ok(infoToasts[0].msg.includes('1.9.0'));
+      assert.ok(infoToasts[0].msg.includes('1.10.0'));
       assert.deepEqual(openedUrls, ['https://portal.example.com/api/v1/setup/extension.vsix']);
 
       // 3. Second check in same session -> skipped with ZERO extra HTTP hits or toasts!
@@ -5236,7 +5237,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
     );
-    assert.equal(pkg.version, '1.8.0');
+    assert.equal(pkg.version, '1.9.0');
     assert.equal(pkg.displayName, 'AI Enterprise Gateway');
     assert.equal(pkg.contributes.viewsContainers.activitybar[0].title, 'AI Enterprise Gateway');
     assert.equal(
@@ -10612,9 +10613,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.8.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.9.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.8.0');
+    assert.equal(pkg.version, '1.9.0');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -11235,7 +11236,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
           JSON.stringify({
             publisher: 'antigravity-gateway',
             name: 'agy-connect',
-            version: '1.9.0',
+            version: '1.10.0',
           }),
           'utf8',
         ),
@@ -11263,7 +11264,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         res.end(
           JSON.stringify(
             manifestPayload || {
-              extensionVersion: '1.9.0',
+              extensionVersion: '1.10.0',
               extensionBuildHash: 'build_123_verified',
               minClientVersion: '1.2.2',
               vsixSha256,
@@ -11284,13 +11285,13 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       if (reqUrl.pathname === '/api/v1/broker/token') {
         res.writeHead(426, {
           'Content-Type': 'application/json',
-          'X-AGY-Min-Client-Version': '1.9.0',
+          'X-AGY-Min-Client-Version': '1.10.0',
         });
         res.end(
           JSON.stringify({
             code: 'CLIENT_VERSION_UNSUPPORTED',
-            error: 'Upgrade to v1.9.0 required',
-            minClientVersion: '1.9.0',
+            error: 'Upgrade to v1.10.0 required',
+            minClientVersion: '1.10.0',
           }),
         );
         return;
@@ -11340,7 +11341,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
       const res = await updater.checkForUpdates({ installIfAuto: true });
       assert.equal(res.ok, true);
       assert.equal(updater.getState().status, 'installed_reload_required');
-      assert.equal(updater.getState().installedVersion, '1.9.0');
+      assert.equal(updater.getState().installedVersion, '1.10.0');
       assert.equal(installedCalls.length, 1);
       assert.equal(
         fs.existsSync(path.dirname(installedCalls[0].tmpPath)),
@@ -11348,7 +11349,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         'Temp update directory MUST be cleaned up in finally after install',
       );
       assert.equal(installedNotifications.length, 1);
-      assert.equal(installedNotifications[0].version, '1.9.0');
+      assert.equal(installedNotifications[0].version, '1.10.0');
       assert.ok(observedStates.includes('checking'));
       assert.ok(observedStates.includes('installing'));
       assert.ok(observedStates.includes('installed_reload_required'));
@@ -11481,7 +11482,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.ok(webviewHtmlHistory.at(-1).includes('data-testid="vsix-update-banner"'));
-        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.9.0'));
+        assert.ok(webviewHtmlHistory.at(-1).includes('Update available · v1.10.0'));
 
         // Trigger webview installUpdate -> installs via workbench.extensions.installExtension & prompts Reload Now
         await capturedMsgHandler({ type: 'installUpdate' });
@@ -11494,7 +11495,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         assert.ok(
           infoToasts.some(
             (t) =>
-              t.msg.includes('AI Enterprise Gateway v1.9.0 installed. Reload window to activate.') &&
+              t.msg.includes('AI Enterprise Gateway v1.10.0 installed. Reload window to activate.') &&
               t.buttons.includes('Reload Now') &&
               t.buttons.includes('Later'),
           ),
@@ -11506,9 +11507,9 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
 
         // 4. Verify 426 CLIENT_VERSION_UNSUPPORTED from LoopbackProxy (onUpgradeRequired) immediately triggers auto-updater check
         manifestPayload = {
-          extensionVersion: '1.9.0',
+          extensionVersion: '1.10.0',
           extensionBuildHash: 'build_123_verified',
-          minClientVersion: '1.9.0',
+          minClientVersion: '1.10.0',
           vsixSha256,
           artifacts: [
             {
@@ -11559,7 +11560,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         }
         assert.equal(ext.getAutoUpdateState().status, 'available');
         assert.equal(ext.getAutoUpdateState().mandatory, true);
-        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.9.0');
+        assert.equal(ext.getAutoUpdateState().remoteVersion, '1.10.0');
       } finally {
         if (ext) await ext.deactivate().catch(() => {});
         Module._load = origLoad;
@@ -14504,8 +14505,8 @@ describe('Release 2: connections that hold', () => {
 
   it('A3: flags serverBehindMinVersion without looping install when server version is below minClientVersion', async () => {
     const decision = autoUpdater.shouldOfferUpdate({
-      currentVersion: '1.8.0',
-      remoteVersion: '1.8.0',
+      currentVersion: '1.9.0',
+      remoteVersion: '1.9.0',
       minClientVersion: '1.60.0',
     });
     assert.equal(decision.available, false);
@@ -14525,7 +14526,7 @@ describe('Release 2: connections that hold', () => {
         homeDir,
         updateCheckDelayMs: 60_000,
         fetchManifest: async () => ({
-          extensionVersion: '1.8.0',
+          extensionVersion: '1.9.0',
           minClientVersion: '1.60.0',
           vsixSha256: 'a'.repeat(64),
           vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
@@ -14538,7 +14539,7 @@ describe('Release 2: connections that hold', () => {
       assert.equal(installs, 0);
       assert.ok(
         h.warningModals.some(
-          (m) => m.msg === 'Your company asks for v1.60.0, but its server only has v1.8.0. Tell your admin.',
+          (m) => m.msg === 'Your company asks for v1.60.0, but its server only has v1.9.0. Tell your admin.',
         ),
       );
     } finally {
@@ -14910,13 +14911,13 @@ describe('Release 2: connections that hold', () => {
     const pres = h.ext.formatStatusBarPresentation({
       state: 'connected',
       creds: { userEmail: 'dev@acme.test' },
-      updateReadyVersion: '1.9.0',
+      updateReadyVersion: '1.10.0',
     });
     assert.ok(pres.text.includes('Update ready, reload'));
     assert.ok(pres.tooltipText.includes('stops any running agent'));
 
     const vsixBuf = createZipBuffer([
-      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.9.0' }), 'utf8') },
+      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.10.0' }), 'utf8') },
       { name: 'extension/defaults.json', data: Buffer.from(JSON.stringify({ requirePinnedHost: true, trustedBrokerHosts: ['ai.acme.test'] }), 'utf8') },
     ]);
     const sha256 = crypto.createHash('sha256').update(vsixBuf).digest('hex');
@@ -14926,7 +14927,7 @@ describe('Release 2: connections that hold', () => {
         homeDir,
         updateCheckDelayMs: 60_000,
         fetchManifest: async () => ({
-          extensionVersion: '1.9.0',
+          extensionVersion: '1.10.0',
           vsixSha256: sha256,
           vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
         }),
@@ -14940,24 +14941,24 @@ describe('Release 2: connections that hold', () => {
       await h.ext.handleCheckForUpdates(h.mockContext, { interactive: true });
       assert.ok(
         h.infoModals.some(
-          (m) => m.msg === 'v1.9.0 is installed. Reload the window to use it (this stops any running agent).',
+          (m) => m.msg === 'v1.10.0 is installed. Reload the window to use it (this stops any running agent).',
         ),
       );
 
       // Re-prompt blocked within 24h and when a model call ran <3m ago
       nowMs = Date.now() + 2 * 60 * 60 * 1000;
-      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '1.9.0' }, { nowMs }), false);
+      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '1.10.0' }, { nowMs }), false);
       nowMs = Date.now() + 25 * 60 * 60 * 1000;
       assert.equal(
         h.ext.notifyUpdateInstalledReloadRequired(
-          { version: '1.9.0' },
+          { version: '1.10.0' },
           { nowMs, lastModelCallAtMs: nowMs - 60_000 },
         ),
         false,
       );
       assert.equal(
         h.ext.notifyUpdateInstalledReloadRequired(
-          { version: '1.9.0' },
+          { version: '1.10.0' },
           { nowMs, lastModelCallAtMs: nowMs - 4 * 60_000 },
         ),
         true,

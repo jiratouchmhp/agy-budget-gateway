@@ -53,6 +53,7 @@ import {
   type BudgetEnforcementMode,
   type BudgetPolicy,
   type BusinessUnit,
+  type CodexReasoningEffort,
   type CommitmentPool,
   type CommitmentPoolStatus,
   type CommitmentType,
@@ -2652,6 +2653,9 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     claudeCodeSonnetModelId: DEFAULT_OPS_SETTINGS.claudeCodeSonnetModelId ?? null,
     claudeCodeDisableNonessentialTraffic:
       DEFAULT_OPS_SETTINGS.claudeCodeDisableNonessentialTraffic ?? false,
+    codexEnabled: DEFAULT_OPS_SETTINGS.codexEnabled ?? false,
+    codexDefaultModelId: DEFAULT_OPS_SETTINGS.codexDefaultModelId ?? null,
+    codexReasoningEffort: DEFAULT_OPS_SETTINGS.codexReasoningEffort ?? null,
     updatedAt: nowIso,
   };
 }
@@ -3496,9 +3500,24 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.claude_code_disable_nonessential_traffic === null
         ? false
         : toBool(r.claude_code_disable_nonessential_traffic),
+    codexEnabled:
+      r.codex_enabled === undefined || r.codex_enabled === null
+        ? false
+        : toBool(r.codex_enabled),
+    codexDefaultModelId: toNullStr(r.codex_default_model_id),
+    codexReasoningEffort: toCodexReasoningEffort(r.codex_reasoning_effort),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
+}
+
+function toCodexReasoningEffort(raw: unknown): CodexReasoningEffort | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (s === 'low' || s === 'medium' || s === 'high' || s === 'xhigh') {
+    return s;
+  }
+  return null;
 }
 
 function mapOnboardingRow(r: SqlRow): OnboardingState {
@@ -5081,6 +5100,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         claude_code_opus_model_id       TEXT,
         claude_code_sonnet_model_id     TEXT,
         claude_code_disable_nonessential_traffic INTEGER NOT NULL DEFAULT 0,
+        codex_enabled                   INTEGER NOT NULL DEFAULT 0,
+        codex_default_model_id          TEXT,
+        codex_reasoning_effort          TEXT,
         pending_default_daily_usd_limit   REAL,
         pending_default_monthly_usd_limit REAL,
         pending_default_monthly_uncapped  INTEGER,
@@ -6077,6 +6099,25 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ],
     ];
     for (const [colName, ddl] of r1ClaudeCodeOpsMigrations) {
+      if (!opsCols.some((c) => toStr(c.name) === colName)) {
+        this.db.exec(ddl);
+      }
+    }
+    const r2CodexOpsMigrations: Array<[string, string]> = [
+      [
+        'codex_enabled',
+        'ALTER TABLE ops_settings ADD COLUMN codex_enabled INTEGER NOT NULL DEFAULT 0;',
+      ],
+      [
+        'codex_default_model_id',
+        'ALTER TABLE ops_settings ADD COLUMN codex_default_model_id TEXT;',
+      ],
+      [
+        'codex_reasoning_effort',
+        'ALTER TABLE ops_settings ADD COLUMN codex_reasoning_effort TEXT;',
+      ],
+    ];
+    for (const [colName, ddl] of r2CodexOpsMigrations) {
       if (!opsCols.some((c) => toStr(c.name) === colName)) {
         this.db.exec(ddl);
       }
@@ -10219,6 +10260,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.claudeCodeDisableNonessentialTraffic ??
         current.claudeCodeDisableNonessentialTraffic ??
         false,
+      codexEnabled: input.codexEnabled ?? current.codexEnabled ?? false,
+      codexDefaultModelId:
+        input.codexDefaultModelId !== undefined
+          ? toTrimmedNull(input.codexDefaultModelId)
+          : (current.codexDefaultModelId ?? null),
+      codexReasoningEffort:
+        input.codexReasoningEffort !== undefined
+          ? toCodexReasoningEffort(input.codexReasoningEffort)
+          : (current.codexReasoningEffort ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -10250,8 +10300,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            dist_terminal_agent_enabled, claude_code_enabled, claude_code_default_model_id,
            claude_code_small_task_model_id, claude_code_opus_model_id, claude_code_sonnet_model_id,
            claude_code_disable_nonessential_traffic,
+           codex_enabled, codex_default_model_id, codex_reasoning_effort,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -10321,6 +10372,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            claude_code_opus_model_id = excluded.claude_code_opus_model_id,
            claude_code_sonnet_model_id = excluded.claude_code_sonnet_model_id,
            claude_code_disable_nonessential_traffic = excluded.claude_code_disable_nonessential_traffic,
+           codex_enabled = excluded.codex_enabled,
+           codex_default_model_id = excluded.codex_default_model_id,
+           codex_reasoning_effort = excluded.codex_reasoning_effort,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -10393,6 +10447,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.claudeCodeOpusModelId ?? null,
         next.claudeCodeSonnetModelId ?? null,
         (next.claudeCodeDisableNonessentialTraffic ?? false) ? 1 : 0,
+        (next.codexEnabled ?? false) ? 1 : 0,
+        next.codexDefaultModelId ?? null,
+        next.codexReasoningEffort ?? null,
         next.updatedBy ?? null,
         next.updatedAt,
       );

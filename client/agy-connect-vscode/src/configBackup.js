@@ -7,6 +7,7 @@ const path = require('node:path');
 const { BRAND_NAME } = require('./brand');
 const { removeFromCopilotCli } = require('./copilotCli');
 const { removeClaudeCodeConfig } = require('./claudeCode');
+const { removeCodexConfig } = require('./codexCli');
 const {
   parseJsonObjectOrNull,
   readFileOrNull,
@@ -1517,6 +1518,14 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     claudeCodeWarning = err instanceof Error ? err.message : String(err);
   }
 
+  let codexWarning = null;
+  try {
+    removeCodexConfig({ homeDir });
+  } catch (err) {
+    // A problem with Codex's config.toml must not abort Antigravity backup/manifest cleanup.
+    codexWarning = err instanceof Error ? err.message : String(err);
+  }
+
   let clearedBackup = false;
   for (const p of [
     paths.manifestPath,
@@ -1545,6 +1554,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     clearedBackup,
     ...(copilotCliWarning ? { copilotCliWarning } : {}),
     ...(claudeCodeWarning ? { claudeCodeWarning } : {}),
+    ...(codexWarning ? { codexWarning } : {}),
   };
 }
 

@@ -8,6 +8,7 @@ const {
   PANEL_TITLE,
   renderClaudeIconSvg,
   renderGitHubCopilotLogoSvg,
+  renderOpenAiIconSvg,
   renderPlatformLogoSvg,
 } = require('./brand');
 const {
@@ -59,7 +60,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.8.0';
+let DEFAULT_EXTENSION_VERSION = '1.9.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -1162,6 +1163,56 @@ function renderClaudeCodeCard(claudeCode) {
 `;
 }
 
+/** Shows on the Connection tab whether Codex is configured to use the gateway. */
+function renderCodexCard(codex) {
+  if (!codex || typeof codex !== 'object') return '';
+  const status = typeof codex.status === 'string' ? codex.status : 'disabled';
+  const enabled = Boolean(codex.enabled);
+  const isSkipped =
+    status === 'skipped_conflict' || status === 'skipped_invalid' || status === 'unwritable';
+  const isReady = status === 'ready';
+  if (!enabled && !isReady && !isSkipped) return '';
+
+  const dotClass = isReady ? 'dot-live' : isSkipped ? 'dot-warn' : 'dot-muted';
+  const statusLabel = isReady ? 'Ready' : isSkipped ? 'Config skipped' : 'Turned off';
+  const summaryText = isReady
+    ? 'Your company models are ready in Codex'
+    : isSkipped
+      ? 'Codex settings were left unchanged'
+      : 'Your admin has turned off Codex';
+  const defaultModel =
+    typeof codex.defaultModelId === 'string' && codex.defaultModelId.trim()
+      ? codex.defaultModelId.trim()
+      : '';
+  const configPathLabel =
+    typeof codex.path === 'string' && codex.path.trim()
+      ? codex.path.trim()
+      : '~/.codex/config.toml';
+  const hint =
+    status === 'skipped_conflict'
+      ? 'Check ~/.codex/config.toml for an unmanaged [model_providers.company_gateway] entry or incomplete gateway markers.'
+      : status === 'skipped_invalid'
+        ? 'Check ~/.codex/config.toml because it could not be read as valid UTF-8 text.'
+        : status === 'unwritable'
+          ? 'Could not update ~/.codex/config.toml. Check file permissions and try again.'
+          : '';
+  return `
+          <section class="card" aria-label="Codex">
+            <div class="section-head">
+              <span class="section-head-title">${renderOpenAiIconSvg(16)}<span>Codex</span></span>
+              <span class="pill">${escapeHtml(statusLabel)}</span>
+            </div>
+            <div class="routing-status-row">
+              <span class="dot ${dotClass}"></span>
+              <span class="routing-status-text">${escapeHtml(summaryText)}</span>
+            </div>
+            ${defaultModel && isReady ? `<div class="routing-note">Default model: <span class="mono">${escapeHtml(defaultModel)}</span></div>` : ''}
+            ${hint ? `<div class="routing-note" title="${escapeHtml(configPathLabel)}">${escapeHtml(hint)}</div>` : ''}
+            ${isReady ? '<button type="button" class="btn" data-action="open-codex">Open Codex</button>' : ''}
+          </section>
+`;
+}
+
 /**
  * Merges local wire-tap calls with authoritative cloud `recentRequests`, deduplicating by
  * `requestId` or `traceId`, sorted newest-first.
@@ -2214,7 +2265,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       min-width: 0;
     }
     .copilot-svg,
-    .claude-svg {
+    .claude-svg,
+    .openai-svg {
       flex: none;
       display: block;
     }
@@ -4964,6 +5016,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
 
           ${renderCopilotCard(state.copilot)}
           ${renderClaudeCodeCard(state.claudeCode)}
+          ${renderCodexCard(state.codex)}
 
           <section class="card" aria-label="Telemetry and workspace">
             <div class="telemetry-row" title="${escapeHtml(otlpTitle)}">

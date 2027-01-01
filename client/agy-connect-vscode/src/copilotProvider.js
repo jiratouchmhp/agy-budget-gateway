@@ -255,7 +255,7 @@ function createCopilotProvider({
     loadedAt = nowFn();
     if (result.statusCode === 200 && isObject(result.json) && Array.isArray(result.json.data)) {
       const isChanged = setList(result.json.data.map(readModel).filter(Boolean), null);
-      onList(models);
+      onList(models, result.json.data);
       return isChanged;
     }
     const errorCode = String(
@@ -266,7 +266,7 @@ function createCopilotProvider({
       (errorCode === 'COPILOT_DISABLED' || readErrorMessage(result.json).startsWith('COPILOT_DISABLED'))
     ) {
       const isChanged = setList([], 'off');
-      onList(models);
+      onList(models, null);
       return isChanged;
     }
     if (result.statusCode === 401) return setList([], 'signed_out');

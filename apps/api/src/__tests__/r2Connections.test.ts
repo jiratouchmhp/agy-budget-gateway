@@ -836,15 +836,15 @@ describe('Release 2: Connections that hold (A10, A11, C3, C7, C9)', () => {
       .map((s) => s.trim())
       .filter(Boolean);
     const placeholders = Array.from(insertMatch![2].matchAll(/\$(\d+)/g)).map((m) => Number(m[1]));
-    expect(placeholders).toEqual(Array.from({ length: 69 }, (_, i) => i + 1));
+    expect(placeholders).toEqual(Array.from({ length: 72 }, (_, i) => i + 1));
     // 'default' for id and NOW() for updated_at account for the other 2 columns.
     expect(cols.length).toBe(placeholders.length + 2);
   });
 
-  it('bumps server-side client version to 1.8.0 and updates leftover observability friendly_name', () => {
-    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.8.0');
+  it('bumps server-side client version to 1.9.0 and updates leftover observability friendly_name', () => {
+    expect(DEFAULT_CLIENT_LATEST_VERSION).toBe('1.9.0');
     const dockerfile = fs.readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
-    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=1\.8\.0/g)).toHaveLength(2);
+    expect(dockerfile.match(/ARG AGY_CONNECT_VERSION=1\.9\.0/g)).toHaveLength(2);
 
     const obsTf = fs.readFileSync(
       new URL('../../../../infra/terraform/modules/observability/main.tf', import.meta.url),

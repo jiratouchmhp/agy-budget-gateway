@@ -1512,7 +1512,7 @@ func setTestHome(t *testing.T) *ConfigManager {
 	if runtime.GOOS != "linux" {
 		t.Skip("would use the real key store")
 	}
-	for _, name := range []string{"DBUS_SESSION_BUS_ADDRESS", copilotHomeEnv, copilotProvidersEnv, claudeCodeConfigDirEnv, ProfileEnvVar} {
+	for _, name := range []string{"DBUS_SESSION_BUS_ADDRESS", copilotHomeEnv, copilotProvidersEnv, claudeCodeConfigDirEnv, codexHomeEnv, ProfileEnvVar} {
 		t.Setenv(name, "")
 	}
 	home := t.TempDir()

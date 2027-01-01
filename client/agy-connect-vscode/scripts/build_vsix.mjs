@@ -15,6 +15,7 @@ export const REQUIRED_SRC_FILES = [
   'brand.js',
   'chatMessages.js',
   'claudeCode.js',
+  'codexCli.js',
   'configBackup.js',
   'copilotCli.js',
   'copilotProvider.js',

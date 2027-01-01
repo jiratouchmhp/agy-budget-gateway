@@ -6,6 +6,7 @@ const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 const { BRAND_NAME } = require('./brand');
 const { CLAUDE_CODE_SURFACE, deriveClaudeCodeKey } = require('./claudeCode');
+const { deriveCodexKey, isCodexSurface, resolveCodexSurface } = require('./codexCli');
 const { COPILOT_CLI_SURFACE, deriveCopilotCliKey } = require('./copilotCli');
 const {
   BROKER_TOKEN_PREFIX,
@@ -13,7 +14,7 @@ const {
   parseBrokerTokenExpiryMs,
   timingSafeEqualStrings,
 } = require('./dpopCrypto');
-const { describeProblem } = require('./gatewayProblems');
+const { describeProblem, readErrorMessage } = require('./gatewayProblems');
 const { formatModelDisplay } = require('./modelVisuals');
 const {
   createUsageTracker,
@@ -31,7 +32,7 @@ const {
   findProjectConfigUpward,
 } = require('./workspaceAttribution');
 
-let PACKAGE_VERSION = '1.8.0';
+let PACKAGE_VERSION = '1.9.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -56,6 +57,7 @@ const CLAUDE_CODE_ROUTES = new Set([
   'POST /v1/messages/count_tokens',
   'GET /v1/models',
 ]);
+const CODEX_ROUTES = new Set(['POST /v1/responses', 'GET /v1/models']);
 const MAX_REFUSAL_BYTES = 64 * 1024;
 const MIN_CLIENT_VERSION_HEADER = 'x-agy-min-client-version';
 const BARE_OTLP_PATH_REWRITES = Object.freeze({
@@ -1043,13 +1045,25 @@ function isModelArmorBlockedSseEvent(rawEvent) {
     const parsed = JSON.parse(dataText);
     if (!parsed || typeof parsed !== 'object') return false;
     const errObj = parsed.error && typeof parsed.error === 'object' ? parsed.error : null;
-    const errCode = String((errObj && errObj.code) || parsed.code || '').toUpperCase();
+    const respErr =
+      parsed.response &&
+      typeof parsed.response === 'object' &&
+      parsed.response.error &&
+      typeof parsed.response.error === 'object'
+        ? parsed.response.error
+        : null;
+    const errCode = String(
+      (errObj && errObj.code) || (respErr && respErr.code) || parsed.code || '',
+    ).toUpperCase();
     const errMsg = String(
-      (errObj && errObj.message) || (typeof parsed.error === 'string' ? parsed.error : '') || '',
+      (errObj && errObj.message) ||
+        (respErr && respErr.message) ||
+        (typeof parsed.error === 'string' ? parsed.error : '') ||
+        '',
     );
     return (
       errCode === 'MODEL_ARMOR_RESPONSE_BLOCKED' ||
-      (Boolean(errObj) && errMsg.includes('MODEL_ARMOR_RESPONSE_BLOCKED'))
+      (Boolean(errObj || respErr) && errMsg.includes('MODEL_ARMOR_RESPONSE_BLOCKED'))
     );
   } catch {
     return false;
@@ -1075,11 +1089,92 @@ function sendRefusalToClaudeCode(res, { statusCode, headers = {}, body }) {
   return true;
 }
 
+function sendRefusalToCodex(res, { statusCode, headers = {}, body }) {
+  const problem = describeProblem({ statusCode, headers, body, toolLabel: 'Codex' });
+  if (!problem.isFinal) return false;
+  const category = String(headers['x-agy-block-category'] || '').trim().toLowerCase();
+  const isBudget = category === 'budget';
+  const status = isBudget ? 402 : 400;
+  const type = status === 402 ? 'rate_limit_error' : 'invalid_request_error';
+  let parsed = null;
+  try {
+    const candidate = JSON.parse(String(body || ''));
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      parsed = candidate;
+    }
+  } catch {
+    parsed = null;
+  }
+  const detailObj =
+    parsed && parsed.detail && typeof parsed.detail === 'object' && !Array.isArray(parsed.detail)
+      ? parsed.detail
+      : null;
+  const detailErr =
+    detailObj && detailObj.error && typeof detailObj.error === 'object' ? detailObj.error : null;
+  const rawHeaderCode = Array.isArray(headers['x-agy-error-code'])
+    ? headers['x-agy-error-code'][0]
+    : headers['x-agy-error-code'];
+  const codeCandidates = [
+    rawHeaderCode,
+    parsed && parsed.code,
+    parsed && parsed.error && parsed.error.code,
+    detailObj && detailObj.code,
+    detailErr && detailErr.code,
+  ];
+  let errCode = String(
+    codeCandidates.find((value) => typeof value === 'string' && value.trim()) || '',
+  )
+    .trim()
+    .toUpperCase();
+  if (!errCode) {
+    const msg = readErrorMessage(parsed);
+    const prefix = /^([A-Z][A-Z0-9_]{2,}):/.exec(msg);
+    if (prefix) errCode = prefix[1];
+  }
+  if (!errCode) {
+    errCode = status === 402 ? 'budget_exceeded' : category || 'policy';
+  }
+  writeJson(res, status, { error: { message: problem.text, type, code: errCode } });
+  return true;
+}
+
 function sendRefusalToDerivedTool(surface, res, info) {
   if (surface === CLAUDE_CODE_SURFACE) {
     return sendRefusalToClaudeCode(res, info);
   }
+  if (isCodexSurface(surface)) {
+    return sendRefusalToCodex(res, info);
+  }
   return sendRefusalToCopilotCli(res, info);
+}
+
+const WEBSOCKET_REJECT_BODY = Object.freeze({
+  error: {
+    message: 'WebSocket upgrades are not supported for this endpoint. Use HTTP POST instead.',
+    type: 'invalid_request_error',
+    code: 'websocket_not_supported',
+  },
+});
+
+function isWebSocketUpgradeRequest(req) {
+  const raw = req && req.headers ? req.headers.upgrade : '';
+  const value = Array.isArray(raw) ? raw.join(',') : String(raw || '');
+  return value.toLowerCase().includes('websocket');
+}
+
+function writeRawHttpJson(socket, statusCode, reasonPhrase, payload) {
+  if (!socket || socket.destroyed || !socket.writable) return;
+  const body = JSON.stringify(payload);
+  const bodyBytes = Buffer.byteLength(body, 'utf8');
+  socket.end(
+    `HTTP/1.1 ${statusCode} ${reasonPhrase}\r\n` +
+      'Content-Type: application/json; charset=utf-8\r\n' +
+      `Content-Length: ${bodyBytes}\r\n` +
+      'Cache-Control: no-store\r\n' +
+      'Connection: close\r\n' +
+      '\r\n' +
+      body,
+  );
 }
 
 /**
@@ -1143,6 +1238,7 @@ class LoopbackProxy {
     this._localSecret = options.localSecret.trim();
     this._copilotCliKey = deriveCopilotCliKey(this._localSecret);
     this._claudeCodeKey = deriveClaudeCodeKey(this._localSecret);
+    this._codexKey = deriveCodexKey(this._localSecret);
     this._deviceId = String(options.deviceId || '');
     this._privateJwk = options.privateJwk;
     this._publicJwk = options.publicJwk;
@@ -1175,6 +1271,8 @@ class LoopbackProxy {
       typeof options.onCopilotSettings === 'function' ? options.onCopilotSettings : null;
     this._onClaudeCodeSettings =
       typeof options.onClaudeCodeSettings === 'function' ? options.onClaudeCodeSettings : null;
+    this._onCodexSettings =
+      typeof options.onCodexSettings === 'function' ? options.onCodexSettings : null;
     this._onUpgradeRequired =
       typeof options.onUpgradeRequired === 'function' ? options.onUpgradeRequired : null;
     this._onUpstreamAlert =
@@ -1981,6 +2079,18 @@ class LoopbackProxy {
         }
       }
 
+      if (data.codexSettings && typeof data.codexSettings === 'object' && this._onCodexSettings) {
+        try {
+          await this._onCodexSettings(data.codexSettings);
+        } catch (cbErr) {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `onCodexSettings callback threw: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`,
+            );
+          }
+        }
+      }
+
       return this._accessToken;
     }
 
@@ -2017,6 +2127,59 @@ class LoopbackProxy {
             res.end();
           }
         });
+      });
+
+      server.on('upgrade', (req, socket) => {
+        const hostInfo = parseLoopbackHost(req.headers.host);
+        if (!hostInfo) {
+          writeRawHttpJson(socket, 403, 'Forbidden', { error: 'Forbidden Host header' });
+          return;
+        }
+        const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+        if (secFetchSite === 'cross-site') {
+          writeRawHttpJson(socket, 403, 'Forbidden', { error: 'Cross-site request blocked' });
+          return;
+        }
+        const origin = String(req.headers.origin || '').trim();
+        if (origin && !isAllowedLoopbackOrigin(origin, hostInfo.port)) {
+          writeRawHttpJson(socket, 403, 'Forbidden', { error: 'Cross-origin request blocked' });
+          return;
+        }
+        const rawReqUrl = String(req.url || '/');
+        const qIdx = rawReqUrl.indexOf('?');
+        const rawPathPart = qIdx >= 0 ? rawReqUrl.slice(0, qIdx) : rawReqUrl;
+        if (hasPathTraversal(rawPathPart)) {
+          writeRawHttpJson(socket, 400, 'Bad Request', { error: 'Invalid path traversal segment' });
+          return;
+        }
+        let decodedPath;
+        try {
+          decodedPath = decodeURIComponent(rawPathPart);
+        } catch {
+          writeRawHttpJson(socket, 400, 'Bad Request', { error: 'Malformed URL path encoding' });
+          return;
+        }
+        if (hasPathTraversal(decodedPath)) {
+          writeRawHttpJson(socket, 400, 'Bad Request', { error: 'Invalid path traversal segment' });
+          return;
+        }
+        const rawSecret = req.headers[LOCAL_SECRET_HEADER];
+        const providedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret || '').trim();
+        const hasValidSecret = timingSafeEqualStrings(providedSecret, this._localSecret);
+        const identified = rawSecret === undefined ? this._identifyDerivedTool(req) : null;
+        if (!identified && !hasValidSecret) {
+          writeRawHttpJson(socket, 403, 'Forbidden', {
+            error: 'Forbidden: invalid or missing X-AGY-Local-Secret',
+          });
+          return;
+        }
+        const isCodexId = Boolean(identified && isCodexSurface(identified.surface));
+        const isCodexWsPath = decodedPath === '/v1/responses' || decodedPath === '/v1/models';
+        if (isWebSocketUpgradeRequest(req) && (hasValidSecret || (isCodexId && isCodexWsPath))) {
+          writeRawHttpJson(socket, 426, 'Upgrade Required', WEBSOCKET_REJECT_BODY);
+          return;
+        }
+        writeRawHttpJson(socket, 403, 'Forbidden', { error: 'Forbidden: upgrade not allowed' });
       });
 
       server.requestTimeout = 0; // Never cut off long-running SSE inference streams
@@ -2118,6 +2281,16 @@ class LoopbackProxy {
       }
     }
 
+    if (bearerToken && this._codexKey) {
+      const { keyPart, cwdPart } = splitToken(bearerToken);
+      if (timingSafeEqualStrings(keyPart, this._codexKey)) {
+        const rawUa = Array.isArray(req.headers['user-agent'])
+          ? req.headers['user-agent'][0]
+          : req.headers['user-agent'];
+        return { surface: resolveCodexSurface(rawUa), cwdPart };
+      }
+    }
+
     return null;
   }
 
@@ -2128,7 +2301,9 @@ class LoopbackProxy {
     const allowed =
       identified.surface === COPILOT_CLI_SURFACE
         ? COPILOT_CLI_ROUTES.has(route)
-        : CLAUDE_CODE_ROUTES.has(route);
+        : identified.surface === CLAUDE_CODE_SURFACE
+          ? CLAUDE_CODE_ROUTES.has(route)
+          : CODEX_ROUTES.has(route);
     if (!allowed) return null;
     return {
       surface: identified.surface,
@@ -2260,15 +2435,30 @@ class LoopbackProxy {
     }
 
     // 5. Mandatory constant-time X-AGY-Local-Secret authentication (403 otherwise). Derived CLI
-    //    keys (Copilot CLI and Claude Code) open only their allowlisted routes (optionally carrying
-    //    base64url(cwd)).
+    //    keys (Copilot CLI, Claude Code, and Codex) open only their allowlisted routes (optionally
+    //    carrying base64url(cwd)).
     const rawSecret = req.headers[LOCAL_SECRET_HEADER];
     const providedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret || '').trim();
+    const hasValidLocalSecret = timingSafeEqualStrings(providedSecret, this._localSecret);
+    const identifiedDerivedTool = rawSecret === undefined ? this._identifyDerivedTool(req) : null;
+    const isCodexIdentified = Boolean(
+      identifiedDerivedTool && isCodexSurface(identifiedDerivedTool.surface),
+    );
+    const isResponsesPath = decodedPath === '/v1/responses' || decodedPath === '/responses';
+    const isCodexWsPath = decodedPath === '/v1/responses' || decodedPath === '/v1/models';
+    if (
+      isWebSocketUpgradeRequest(req) &&
+      ((isCodexIdentified && isCodexWsPath) || (hasValidLocalSecret && isResponsesPath))
+    ) {
+      writeJson(res, 426, WEBSOCKET_REJECT_BODY, { 'Cache-Control': 'no-store' });
+      return;
+    }
     const derivedTool = rawSecret === undefined ? this._parseDerivedToolRequest(req, decodedPath) : null;
     const isDerivedTool = Boolean(derivedTool);
     const isCopilotCli = Boolean(derivedTool && derivedTool.surface === COPILOT_CLI_SURFACE);
     const isClaudeCode = Boolean(derivedTool && derivedTool.surface === CLAUDE_CODE_SURFACE);
-    if (!isDerivedTool && !timingSafeEqualStrings(providedSecret, this._localSecret)) {
+    const isCodex = Boolean(derivedTool && isCodexSurface(derivedTool.surface));
+    if (!isDerivedTool && !hasValidLocalSecret) {
       writeJson(res, 403, { error: 'Forbidden: invalid or missing X-AGY-Local-Secret' });
       return;
     }
@@ -2423,6 +2613,10 @@ class LoopbackProxy {
       rawClientSurface === 'copilot-vscode' || rawClientSurface === 'copilot-cli';
     const isCopilotChatRequest =
       isCopilotSurface && method === 'POST' && /(?:^|\/)chat\/completions$/i.test(upstreamCleanPath);
+    const isCodexResponsesRequest =
+      isCodexSurface(rawClientSurface) &&
+      method === 'POST' &&
+      /(?:^|\/)responses$/i.test(upstreamCleanPath);
     const rawConvId = req.headers['x-agy-conversation-id'] || req.headers['x-client-session-id'];
     const requestConversationId = String(
       Array.isArray(rawConvId) ? rawConvId[0] : rawConvId || '',
@@ -2485,7 +2679,7 @@ class LoopbackProxy {
           }
         }
         upstreamHeaders['X-AGY-Client-Surface'] = derivedTool.surface;
-      } else if (isCopilotChatRequest) {
+      } else if (isCopilotChatRequest || isCodexResponsesRequest) {
         for (const key of Object.keys(upstreamHeaders)) {
           if (key.toLowerCase() === 'accept-encoding') {
             delete upstreamHeaders[key];
@@ -2619,7 +2813,8 @@ class LoopbackProxy {
               String(upRes.headers['content-length'] || ''),
               10,
             );
-            const canBufferClaudeCodeRefusal =
+            const isStrictRefusalBuffer = isClaudeCode || isCodex;
+            const canBufferDerivedRefusal =
               isIdentityEncoding &&
               !isSseResponse &&
               !(Number.isFinite(upstreamContentLength) && upstreamContentLength > MAX_REFUSAL_BYTES);
@@ -2629,7 +2824,7 @@ class LoopbackProxy {
               isDerivedTool &&
               statusCode >= 400 &&
               statusCode !== 401 &&
-              (!isClaudeCode || canBufferClaudeCodeRefusal)
+              (!isStrictRefusalBuffer || canBufferDerivedRefusal)
             ) {
               const buffered = [];
               const prefix = [];
@@ -2667,7 +2862,7 @@ class LoopbackProxy {
                 const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 buffered.push(buf);
                 totalBytes += buf.length;
-                if (isClaudeCode && totalBytes > MAX_REFUSAL_BYTES) {
+                if (isStrictRefusalBuffer && totalBytes > MAX_REFUSAL_BYTES) {
                   upRes.pause();
                   decide(false, true);
                   return;
@@ -2677,7 +2872,7 @@ class LoopbackProxy {
                   prefix.push(take);
                   prefixBytes += take.length;
                 }
-                if (!isClaudeCode && prefixBytes >= MAX_REFUSAL_BYTES) {
+                if (!isStrictRefusalBuffer && prefixBytes >= MAX_REFUSAL_BYTES) {
                   upRes.pause();
                   decide(false);
                 }
@@ -2709,7 +2904,7 @@ class LoopbackProxy {
             const respRequestedModel = hdrGet('x-agy-requested-model') || requestedModelHint || '';
             const shouldInjectDowngrade = Boolean(
               statusCode === 200 &&
-                isCopilotChatRequest &&
+                (isCopilotChatRequest || isCodexResponsesRequest) &&
                 isIdentityEncoding &&
                 (respBudgetAction === 'DOWNGRADE' || respBudgetAction === 'DOWNGRADED') &&
                 respServedModel &&
@@ -2759,10 +2954,32 @@ class LoopbackProxy {
               let sseBuffer = '';
               let finishedStream = false;
               let downgradeInjected = false;
-              const emitDowngradeNotice = () => {
+              let blockedSeen = false;
+              const emitDowngradeNotice = (deltaMeta = null) => {
                 if (!downgradeNoticeText || downgradeInjected) return;
                 downgradeInjected = true;
                 markDowngradeNotified();
+                if (isCodexResponsesRequest) {
+                  const noticePayload = {
+                    type: 'response.output_text.delta',
+                    ...(deltaMeta && deltaMeta.item_id !== undefined
+                      ? { item_id: deltaMeta.item_id }
+                      : {}),
+                    ...(deltaMeta && deltaMeta.output_index !== undefined
+                      ? { output_index: deltaMeta.output_index }
+                      : {}),
+                    ...(deltaMeta && deltaMeta.content_index !== undefined
+                      ? { content_index: deltaMeta.content_index }
+                      : {}),
+                    delta: downgradeNoticeText,
+                  };
+                  if (!res.writableEnded) {
+                    res.write(
+                      `event: response.output_text.delta\ndata: ${JSON.stringify(noticePayload)}\n\n`,
+                    );
+                  }
+                  return;
+                }
                 const noticeChunk = {
                   id: `chatcmpl-downgrade-${this._nowFn()}`,
                   object: 'chat.completion.chunk',
@@ -2779,6 +2996,33 @@ class LoopbackProxy {
                 if (!res.writableEnded) {
                   res.write(`data: ${JSON.stringify(noticeChunk)}\n\n`);
                 }
+              };
+              const extractResponsesTextDeltaMeta = (rawEvent) => {
+                const dataText = String(rawEvent || '')
+                  .split(/\r?\n/)
+                  .filter((line) => line.startsWith('data:'))
+                  .map((line) => line.slice(5).trimStart())
+                  .join('\n')
+                  .trim();
+                if (!dataText || dataText === '[DONE]') return null;
+                try {
+                  const parsed = JSON.parse(dataText);
+                  if (
+                    parsed &&
+                    parsed.type === 'response.output_text.delta' &&
+                    typeof parsed.delta === 'string' &&
+                    parsed.delta.length > 0
+                  ) {
+                    return {
+                      item_id: parsed.item_id,
+                      output_index: parsed.output_index,
+                      content_index: parsed.content_index,
+                    };
+                  }
+                } catch {
+                  // Ignore unparseable SSE frames
+                }
+                return null;
               };
               const sseEventHasAssistantText = (rawEvent) => {
                 const lines = String(rawEvent || '').split(/\r?\n/);
@@ -2848,12 +3092,20 @@ class LoopbackProxy {
                   const rawEvent = sseBuffer.slice(0, sep.index);
                   const fullFrame = sseBuffer.slice(0, sep.index + sep[0].length);
                   sseBuffer = sseBuffer.slice(sep.index + sep[0].length);
-                  if (isCopilotCli && isModelArmorBlockedSseEvent(rawEvent)) {
+                  const isBlocked = isModelArmorBlockedSseEvent(rawEvent);
+                  if (isCopilotCli && isBlocked) {
                     emitBlockedAndClose();
                     return;
                   }
-                  if (sseEventHasAssistantText(rawEvent)) {
-                    emitDowngradeNotice();
+                  if (isBlocked) {
+                    blockedSeen = true;
+                  } else if (!blockedSeen) {
+                    if (isCodexResponsesRequest) {
+                      const deltaMeta = extractResponsesTextDeltaMeta(rawEvent);
+                      if (deltaMeta) emitDowngradeNotice(deltaMeta);
+                    } else if (sseEventHasAssistantText(rawEvent)) {
+                      emitDowngradeNotice();
+                    }
                   }
                   if (!res.writableEnded) {
                     res.write(fullFrame);
@@ -2868,12 +3120,20 @@ class LoopbackProxy {
                 if (flushTail && !finishedStream && sseBuffer.length > 0) {
                   const tail = sseBuffer;
                   sseBuffer = '';
-                  if (isCopilotCli && isModelArmorBlockedSseEvent(tail)) {
+                  const isTailBlocked = isModelArmorBlockedSseEvent(tail);
+                  if (isCopilotCli && isTailBlocked) {
                     emitBlockedAndClose();
                     return;
                   }
-                  if (sseEventHasAssistantText(tail)) {
-                    emitDowngradeNotice();
+                  if (isTailBlocked) {
+                    blockedSeen = true;
+                  } else if (!blockedSeen) {
+                    if (isCodexResponsesRequest) {
+                      const deltaMeta = extractResponsesTextDeltaMeta(tail);
+                      if (deltaMeta) emitDowngradeNotice(deltaMeta);
+                    } else if (sseEventHasAssistantText(tail)) {
+                      emitDowngradeNotice();
+                    }
                   }
                   if (!res.writableEnded) {
                     res.write(tail);

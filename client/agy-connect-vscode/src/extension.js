@@ -82,6 +82,13 @@ const {
   syncClaudeCodeConfig,
 } = require('./claudeCode');
 const {
+  CODEX_VSCODE_SURFACE,
+  inspectCodexConfig,
+  normalizeCodexSettings,
+  removeCodexConfig,
+  syncCodexConfig,
+} = require('./codexCli');
+const {
   addToCopilotCli,
   getCopilotCliCommand,
   isInCopilotCli,
@@ -112,7 +119,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.8.0';
+let PACKAGE_VERSION = '1.9.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -270,6 +277,10 @@ let serverBehindNotifiedKey = null;
 let activeCopilotSettings = null;
 let activeClaudeCodeSettings = null;
 let claudeCodeStatus = null;
+let activeCodexSettings = null;
+let codexStatus = null;
+let cachedCodexModels = null;
+let codexModelsRefreshPromise = null;
 let lastBrokerModelIdsByProfile = new Map();
 let lastUpstreamAlertByKey = new Map();
 let lastBudgetUpstreamAlertByScope = new Map();
@@ -1410,6 +1421,10 @@ async function switchProfileNow(context, profileName, options) {
   activeCopilotSettings = null;
   activeClaudeCodeSettings = null;
   claudeCodeStatus = null;
+  activeCodexSettings = null;
+  codexStatus = null;
+  cachedCodexModels = null;
+  codexModelsRefreshPromise = null;
   cliTakeoverPending = false;
   latestUsageSnapshot = null;
   lastUpstreamAlertByKey = new Map();
@@ -1817,6 +1832,18 @@ function clearClaudeCodeIfUnheld(homeDir, { force = false } = {}) {
   }
 }
 
+function clearCodexIfUnheld(homeDir, { force = false } = {}) {
+  if (!homeDir || isOwnedByStandaloneCli(homeDir)) return;
+  try {
+    removeCodexConfig({ homeDir, env: process.env, preserveIfLeaseHeld: !force });
+  } catch (err) {
+    logMessage(
+      'WARN',
+      `Codex: could not remove settings (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+}
+
 /**
  * Runs `fn` under a short lock shared by all windows. Synchronous, because activate() and
  * deactivate() need it before their first await. Goes ahead without the lock rather than wait long.
@@ -1891,6 +1918,7 @@ function restoreConfigIfLastWindow(homeDir, { alwaysRevert = false } = {}) {
       }
     } else if (remaining === 0 || alwaysRevert) {
       clearClaudeCodeIfUnheld(homeDir, { force: alwaysRevert });
+      clearCodexIfUnheld(homeDir, { force: alwaysRevert });
     }
   });
 }
@@ -2068,6 +2096,10 @@ async function leaveGateway(context, { homeDir, alwaysRevert = false }) {
   activeLocalSecret = null;
   activeClaudeCodeSettings = null;
   claudeCodeStatus = null;
+  activeCodexSettings = null;
+  codexStatus = null;
+  cachedCodexModels = null;
+  codexModelsRefreshPromise = null;
   lastAuthError = null;
   lastRefreshFailure = null;
   cliTakeoverPending = false;
@@ -2108,6 +2140,9 @@ async function followRoutingChange(context) {
     const prevCreds = activeCreds;
     const hadOwnProxy = Boolean(activeProxy || hasActiveLease || adoptedSiblingProxy);
     claudeCodeStatus = null;
+    codexStatus = null;
+    cachedCodexModels = null;
+    codexModelsRefreshPromise = null;
     if (hadOwnProxy) {
       await stopActiveProxy();
       releaseWindowLease(homeDir);
@@ -2251,6 +2286,9 @@ async function syncVerifiedModelsToConfigAndCache(
     await saveCachedAllowedModels(context, mergedModels, targetProfile);
   }
   await setGatewayVerifiedModels(context, targetProfile, true);
+  if (activeCodexSettings && activeCodexSettings.enabled && activeProxy) {
+    syncCodex();
+  }
 
   let synced = false;
   if (!externalDaemonHealthy && targetHomeDir && isManagedByExtension({ homeDir: targetHomeDir })) {
@@ -2647,6 +2685,7 @@ async function handleLiveUninstallDetected(context) {
     }
   } else if (!externalDaemonHealthy || adoptedSiblingProxy) {
     clearClaudeCodeIfUnheld(leaseHomeDir);
+    clearCodexIfUnheld(leaseHomeDir);
   }
 
   clearOtlpEnvironmentCollection(ctx);
@@ -2672,6 +2711,10 @@ async function handleLiveUninstallDetected(context) {
   activeLocalSecret = null;
   activeClaudeCodeSettings = null;
   claudeCodeStatus = null;
+  activeCodexSettings = null;
+  codexStatus = null;
+  cachedCodexModels = null;
+  codexModelsRefreshPromise = null;
   lastAuthError = null;
   latestUsageSnapshot = null;
   routingState = createDefaultRoutingState();
@@ -2788,6 +2831,7 @@ async function handleTerminalRevocation(context, err, options = {}) {
     }
   } else if (leaseRes.remainingActiveLeases === 0) {
     clearClaudeCodeIfUnheld(leaseHomeDir);
+    clearCodexIfUnheld(leaseHomeDir);
   }
   clearOtlpEnvironmentCollection(ctx);
 
@@ -2825,6 +2869,10 @@ async function handleTerminalRevocation(context, err, options = {}) {
   activeLocalSecret = null;
   activeClaudeCodeSettings = null;
   claudeCodeStatus = null;
+  activeCodexSettings = null;
+  codexStatus = null;
+  cachedCodexModels = null;
+  codexModelsRefreshPromise = null;
   lastRefreshFailure = null;
   latestUsageSnapshot = null;
   routingState = createDefaultRoutingState();
@@ -4407,6 +4455,245 @@ async function handleOpenClaudeCode(context) {
   if (created && typeof terminal.sendText === 'function') terminal.sendText('claude');
 }
 
+function getAvailableCodexModels(modelsOverride = null) {
+  if (Array.isArray(modelsOverride)) {
+    return modelsOverride;
+  }
+  if (Array.isArray(cachedCodexModels)) {
+    return cachedCodexModels;
+  }
+  const cached = getCachedAllowedModels(activeExtensionContext, activeProfileName);
+  if (Array.isArray(cached) && cached.length > 0) {
+    return cached;
+  }
+  if (copilot && typeof copilot.getModels === 'function') {
+    const copilotModels = copilot.getModels();
+    if (Array.isArray(copilotModels) && copilotModels.length > 0) {
+      return copilotModels;
+    }
+  }
+  return [];
+}
+
+/**
+ * Fetches raw `/v1/models` entries through the local proxy with `codex-vscode` attribution so
+ * Codex preserves omitted vs explicit `effort_levels` and `default_effort` even when Copilot
+ * is disabled or has not loaded the list yet.
+ */
+function refreshCodexModels({ force = false } = {}) {
+  const targetProxy = activeProxy;
+  const port = activePort;
+  const secret = typeof activeLocalSecret === 'string' ? activeLocalSecret.trim() : '';
+  if (!targetProxy || !port || !secret || !activeCodexSettings || !activeCodexSettings.enabled) {
+    return;
+  }
+  if (codexModelsRefreshPromise && !force) return;
+  const run = new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/v1/models',
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-AGY-Local-Secret': secret,
+          'X-AGY-Client-Surface': CODEX_VSCODE_SURFACE,
+        },
+        timeout: 10_000,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        const maxBytes = 2 * 1024 * 1024;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total <= maxBytes) chunks.push(chunk);
+        });
+        res.on('end', () => {
+          if (res.statusCode !== 200 || total > maxBytes) {
+            resolve(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (parsed && typeof parsed === 'object' && Array.isArray(parsed.data)) {
+              resolve(parsed.data);
+              return;
+            }
+          } catch {
+            // Ignore malformed JSON
+          }
+          resolve(null);
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    req.end();
+  })
+    .then((rawModels) => {
+      if (activeProxy !== targetProxy || !Array.isArray(rawModels)) return;
+      cachedCodexModels = rawModels;
+      if (activeCodexSettings && activeCodexSettings.enabled) {
+        syncCodex(rawModels);
+      }
+    })
+    .finally(() => {
+      if (codexModelsRefreshPromise === run) {
+        codexModelsRefreshPromise = null;
+      }
+    });
+  codexModelsRefreshPromise = run;
+}
+
+/** Keeps Codex settings aligned with the running local proxy, models, and admin settings. */
+function syncCodex(modelsOverride = null) {
+  if (!activeProxy) return;
+  const isRemote = Boolean(vscode.env && vscode.env.remoteName);
+  if (isRemote) return;
+  const homeDir = activeHomeDir || os.homedir();
+  const prevKey = JSON.stringify(codexStatus);
+  let nextStatus = null;
+  let writeError = null;
+  const models = getAvailableCodexModels(modelsOverride);
+  try {
+    withRoutingLock(homeDir, () => {
+      if (!holdsSharedSession(homeDir)) return;
+      nextStatus = syncCodexConfig({
+        homeDir,
+        env: process.env,
+        platform: process.platform,
+        port: activePort,
+        localSecret: activeLocalSecret,
+        settings: activeCodexSettings,
+        models,
+      });
+    });
+  } catch (err) {
+    writeError = err instanceof Error ? err.message : String(err);
+    nextStatus = { status: 'unwritable', path: null, defaultModelId: null };
+  }
+  if (writeError && (!codexStatus || codexStatus.status !== 'unwritable')) {
+    logMessage('WARN', `Codex: could not update config.toml (${writeError})`);
+  } else if (
+    nextStatus &&
+    (nextStatus.status === 'skipped_conflict' || nextStatus.status === 'skipped_invalid') &&
+    (!codexStatus || codexStatus.status !== nextStatus.status)
+  ) {
+    logMessage('WARN', `Codex: config.toml was not changed (${nextStatus.status})`);
+  }
+  if (nextStatus !== null) {
+    codexStatus = nextStatus;
+  }
+  if (JSON.stringify(codexStatus) !== prevKey && usageViewProvider) {
+    usageViewProvider.refresh();
+  }
+}
+
+function updateCodexSettings(rawSettings) {
+  const normalized = normalizeCodexSettings(rawSettings);
+  if (!normalized) return;
+  const changed = JSON.stringify(activeCodexSettings) !== JSON.stringify(normalized);
+  activeCodexSettings = normalized;
+  if (activeProxy) {
+    syncCodex();
+    if (normalized.enabled && cachedCodexModels === null) {
+      refreshCodexModels();
+    }
+  } else if (changed && usageViewProvider) {
+    usageViewProvider.refresh();
+  }
+}
+
+function getCodexState() {
+  if (!isExtensionConnected()) return null;
+  const isRemote = Boolean(vscode.env && vscode.env.remoteName);
+  if (isRemote) return null;
+  if (activeCodexSettings && activeCodexSettings.enabled === false) return null;
+  const homeDir = activeHomeDir || os.homedir();
+  const enabled = Boolean(activeCodexSettings && activeCodexSettings.enabled);
+  if (!enabled && !activeCodexSettings) {
+    try {
+      const inspected = inspectCodexConfig({ homeDir, env: process.env });
+      if (inspected && inspected.status === 'ready') {
+        return {
+          enabled: true,
+          status: 'ready',
+          path: inspected.path,
+          defaultModelId: inspected.defaultModelId || null,
+        };
+      }
+    } catch {
+      // Ignore read errors
+    }
+    return null;
+  }
+  let inspected = null;
+  try {
+    inspected = inspectCodexConfig({ homeDir, env: process.env });
+  } catch {
+    inspected = null;
+  }
+  const status =
+    codexStatus && codexStatus.status === 'unwritable'
+      ? 'unwritable'
+      : inspected && ['ready', 'skipped_conflict', 'skipped_invalid'].includes(inspected.status)
+        ? inspected.status
+        : codexStatus && codexStatus.status
+          ? codexStatus.status
+          : 'disabled';
+  return {
+    enabled: true,
+    status,
+    path: (codexStatus && codexStatus.path) || (inspected && inspected.path) || null,
+    defaultModelId:
+      (activeCodexSettings && activeCodexSettings.defaultModelId) ||
+      (inspected && inspected.defaultModelId) ||
+      null,
+  };
+}
+
+async function handleOpenCodex(context) {
+  if (!isExtensionConnected()) {
+    await handleSignInFromExtension(context);
+    return;
+  }
+  const ext =
+    vscode.extensions && typeof vscode.extensions.getExtension === 'function'
+      ? vscode.extensions.getExtension('openai.chatgpt')
+      : null;
+  if (ext && vscode.commands && typeof vscode.commands.executeCommand === 'function') {
+    for (const cmd of [
+      'chatgpt.sidebarView.focus',
+      'chatgpt.openSidebar',
+      'chatgpt.newCodexPanel',
+      'workbench.view.extension.chatgpt',
+    ]) {
+      try {
+        await vscode.commands.executeCommand(cmd);
+        return;
+      } catch {
+        // Try next command or fall back to an integrated terminal
+      }
+    }
+  }
+  if (!vscode.window) return;
+  const terminals = Array.isArray(vscode.window.terminals) ? vscode.window.terminals : [];
+  let terminal = terminals.find((t) => t && t.name === 'Codex') || null;
+  let created = false;
+  if (!terminal && typeof vscode.window.createTerminal === 'function') {
+    terminal = vscode.window.createTerminal({ name: 'Codex' });
+    created = Boolean(terminal);
+  }
+  if (!terminal) return;
+  if (typeof terminal.show === 'function') terminal.show();
+  if (created && typeof terminal.sendText === 'function') terminal.sendText('codex');
+}
+
 function startCopilot(context) {
   stopCopilot();
   copilot = createCopilotProvider({
@@ -4415,7 +4702,7 @@ function startCopilot(context) {
     isSignedIn: () => Boolean(readSavedSession(context)),
     getAttribution: () => getOrCreateWorkspaceAttributionResolver().getHeaders(),
     log: logMessage,
-    onList: (models) => {
+    onList: (models, rawModels) => {
       if (
         Array.isArray(models) &&
         activeProxy &&
@@ -4428,6 +4715,18 @@ function startCopilot(context) {
         syncCopilotCli(models);
       } catch (err) {
         logMessage('WARN', `Copilot CLI: ${err.message}`);
+      }
+      if (Array.isArray(rawModels)) {
+        cachedCodexModels = rawModels;
+        if (activeCodexSettings && activeCodexSettings.enabled && activeProxy) {
+          syncCodex(rawModels);
+        }
+      } else if (activeCodexSettings && activeCodexSettings.enabled && activeProxy) {
+        if (copilot && typeof copilot.isDisabled === 'function' && copilot.isDisabled()) {
+          refreshCodexModels({ force: true });
+        } else if (Array.isArray(models) && models.length > 0) {
+          syncCodex(models);
+        }
       }
       if (
         activeCopilotSettings &&
@@ -4947,6 +5246,9 @@ async function pollExternalDaemonOnce(
     if (snap.cloud && snap.cloud.claudeCodeSettings) {
       updateClaudeCodeSettings(snap.cloud.claudeCodeSettings);
     }
+    if (snap.cloud && snap.cloud.codexSettings) {
+      updateCodexSettings(snap.cloud.codexSettings);
+    }
     refreshUsageUi({ animate });
     maybeNotifyTopUpDecision(context, snap);
     maybeNotifyThresholdAlert(context, snap, externalAlertEvaluator);
@@ -5355,6 +5657,10 @@ async function ensureLoopbackProxyRunning(
         if (createdProxy !== activeProxy) return;
         updateClaudeCodeSettings(settings);
       },
+      onCodexSettings: (settings) => {
+        if (createdProxy !== activeProxy) return;
+        updateCodexSettings(settings);
+      },
       onAuthFailure: (err) => {
         lastRefreshFailure = null;
         const shortMessage =
@@ -5467,6 +5773,9 @@ async function ensureLoopbackProxyRunning(
                 incomingById.has(entry.modelId) ? { ...entry, ...incomingById.get(entry.modelId) } : entry,
               );
               await saveCachedAllowedModels(context, enriched, targetProfile);
+              if (activeCodexSettings && activeCodexSettings.enabled && activeProxy) {
+                syncCodex();
+              }
             }
             const nextBrokerIds = Array.from(incomingById.keys()).sort();
             const prevBrokerIds = lastBrokerModelIdsByProfile.get(targetProfile);
@@ -5477,6 +5786,9 @@ async function ensureLoopbackProxyRunning(
             return;
           }
           await saveCachedAllowedModels(context, modelsList, targetProfile);
+          if (activeCodexSettings && activeCodexSettings.enabled && activeProxy) {
+            syncCodex();
+          }
           // Another window may have restored the user's own files since this refresh began
           const syncRes = withRoutingLock(homeDir, () =>
             createdProxy === activeProxy && holdsSharedSession(homeDir)
@@ -5633,6 +5945,12 @@ async function ensureLoopbackProxyRunning(
   if (activeClaudeCodeSettings !== null) {
     syncClaudeCode();
   }
+  if (activeCodexSettings !== null) {
+    syncCodex();
+    if (activeCodexSettings.enabled && cachedCodexModels === null) {
+      refreshCodexModels();
+    }
+  }
 
   if (proxy.usageTracker) {
     usageUnsubscribe = proxy.usageTracker.subscribe((snap) => {
@@ -5642,6 +5960,9 @@ async function ensureLoopbackProxyRunning(
       }
       if (snap && snap.cloud && snap.cloud.claudeCodeSettings) {
         updateClaudeCodeSettings(snap.cloud.claudeCodeSettings);
+      }
+      if (snap && snap.cloud && snap.cloud.codexSettings) {
+        updateCodexSettings(snap.cloud.codexSettings);
       }
       refreshUsageUi();
       maybeNotifyTopUpDecision(context, snap);
@@ -6001,6 +6322,9 @@ async function finalizeEnrolledCredentialsNow(
   }
   if (enrolled.claudeCodeSettings) {
     updateClaudeCodeSettings(enrolled.claudeCodeSettings);
+  }
+  if (enrolled.codexSettings) {
+    updateCodexSettings(enrolled.codexSettings);
   }
   const effectiveAllowedModels =
     enrolledAllowedModels || getCachedAllowedModels(context, targetProfile);
@@ -8186,6 +8510,10 @@ async function disconnectAndRestore(context, cfg, homeDir) {
   );
   activeClaudeCodeSettings = null;
   claudeCodeStatus = null;
+  activeCodexSettings = null;
+  codexStatus = null;
+  cachedCodexModels = null;
+  codexModelsRefreshPromise = null;
   await leaveCopilot(context);
 
   // 4. Cleanly restore or surgically revert ~/.gemini/config/config.json & gateway.env
@@ -8197,6 +8525,7 @@ async function disconnectAndRestore(context, cfg, homeDir) {
         return revertGatewayConfig({ homeDir });
       }
       clearClaudeCodeIfUnheld(homeDir);
+      clearCodexIfUnheld(homeDir);
       return null;
     });
     revertSummary = revertResult
@@ -8380,6 +8709,10 @@ async function activate(context, options = {}) {
   activeCopilotSettings = null;
   activeClaudeCodeSettings = null;
   claudeCodeStatus = null;
+  activeCodexSettings = null;
+  codexStatus = null;
+  cachedCodexModels = null;
+  codexModelsRefreshPromise = null;
   lastBrokerModelIdsByProfile = new Map();
   clearReloadPromptTimer();
   reloadPromptLastShownAt = 0;
@@ -8440,6 +8773,7 @@ async function activate(context, options = {}) {
         updateState: getAutoUpdateState(context),
         copilot: getCopilotState(),
         claudeCode: getClaudeCodeState(),
+        codex: getCodexState(),
       };
     },
     onAction: async (msg) => {
@@ -8478,6 +8812,8 @@ async function activate(context, options = {}) {
         await handleStartCopilotCli(context);
       } else if (msg.type === 'open-claude-code' || msg.type === 'openClaudeCode') {
         await handleOpenClaudeCode(context);
+      } else if (msg.type === 'open-codex' || msg.type === 'openCodex') {
+        await handleOpenCodex(context);
       } else if (msg.type === 'installAntigravity') {
         await handleInstallAntigravity();
       } else if (msg.type === 'checkForUpdates') {
@@ -8703,6 +9039,9 @@ async function activate(context, options = {}) {
     vscode.commands.registerCommand('agyConnect.openClaudeCode', () =>
       handleOpenClaudeCode(context),
     ),
+    vscode.commands.registerCommand('agyConnect.openCodex', () =>
+      handleOpenCodex(context),
+    ),
     vscode.commands.registerCommand('agyConnect.installAntigravity', () =>
       handleInstallAntigravity(),
     ),
@@ -8792,7 +9131,10 @@ async function activate(context, options = {}) {
         if (readSavedSession(context)) await writeGlobalState(context, SAVED_SESSION_STATE_KEY, null);
         activeClaudeCodeSettings = null;
         claudeCodeStatus = null;
+        activeCodexSettings = null;
+        codexStatus = null;
         clearClaudeCodeIfUnheld(startupHomeDir);
+        clearCodexIfUnheld(startupHomeDir);
         await leaveCopilot(context);
       }
     }
@@ -8868,6 +9210,10 @@ async function deactivate() {
   activeCopilotSettings = null;
   activeClaudeCodeSettings = null;
   claudeCodeStatus = null;
+  activeCodexSettings = null;
+  codexStatus = null;
+  cachedCodexModels = null;
+  codexModelsRefreshPromise = null;
   lastBrokerModelIdsByProfile = new Map();
   externalDaemonStopped = false;
   cliTakeoverPending = false;
@@ -9027,6 +9373,7 @@ module.exports = {
   handleRestartAntigravity,
   handleInstallAntigravity,
   handleOpenClaudeCode,
+  handleOpenCodex,
   handleUpstreamAlert,
   maybeNotifyThresholdAlert,
   maybeNotifyTopUpDecision,

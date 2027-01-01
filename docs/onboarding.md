@@ -208,6 +208,7 @@ Review **Settings → Installers** (`/settings/distribution`) before sharing **M
 | `allowManagedVaultApiKeys` | `true` | Allows storing external model keys in LiteLLM's encrypted vault (**Guardrails & Models**). Set `false` to enforce GCP Secret Manager (`agy-ext-*`) only. |
 | `copilotEnabled` | `true` | Lets developers use your models in GitHub Copilot Chat in VS Code and the Copilot CLI (**Settings → Workstations → Approved AI tools**). See [GitHub Copilot](github-copilot.md). |
 | `claudeCodeEnabled` | `false` | Lets developers use your models in Claude Code CLI and editor extensions on client 1.8.0+ (**Settings → Workstations → Approved AI tools**). See [Claude Code](claude-code.md). |
+| `codexEnabled` | `false` | Lets developers use your models in OpenAI Codex CLI, VS Code, and Desktop on client 1.9.0+ (**Settings → Workstations → Approved AI tools**). See [OpenAI Codex](codex.md). |
 
 Use **Artifact Availability** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm packaged files. Every Control Plane image bundles `agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` packages in `/app/client-downloads`. Signed or unsigned macOS `.pkg` and Windows `.msi` installers are built and smoke-tested on native runners by `.github/workflows/release-client.yml`; point **Settings → Installers → Download address** (`officialDownloadDomain`) or `CLIENT_RELEASE_BASE_URL` at your GitHub Release or static CDN URL so `/manifest` advertises them and `/package/:format` redirects cleanly.
 
@@ -351,7 +352,7 @@ Once `~/.gemini/config/config.json` or MDM `admin_settings.json` points to the g
 
 | Deployment Pattern | Billing Model | Sign-In Inside Antigravity | Per-Dev GCP IAM? | Real-Time USD Caps, 90% Downgrade & Model Armor | Supported Surfaces |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **Governed PAYG via Gateway (Recommended)** | Vertex AI PAYG (`agy-gateway-sa`) | **None** (skips Google Cloud / WIF / Billing screens) | **No** | **Yes** | App, CLI, VS Code, Visual Studio, JetBrains, Zed, [GitHub Copilot (VS Code Chat & CLI)](github-copilot.md), [Claude Code](claude-code.md) |
+| **Governed PAYG via Gateway (Recommended)** | Vertex AI PAYG (`agy-gateway-sa`) | **None** (skips Google Cloud / WIF / Billing screens) | **No** | **Yes** | App, CLI, VS Code, Visual Studio, JetBrains, Zed, [GitHub Copilot (VS Code Chat & CLI)](github-copilot.md), [Claude Code](claude-code.md), [OpenAI Codex](codex.md) |
 | **Direct GCP PAYG (Standard)** | Vertex AI PAYG (user Google identity) | **Continue with Google Cloud** → **Pay As You Go** | Yes (`roles/aiplatform.user`) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
 | **Direct GCP PAYG (BYOID / WIF)** | Vertex AI PAYG (federated WIF principal) | **Use Advanced SSO Config** → **WIF Config** → **Pay As You Go** | Yes (`roles/aiplatform.user` on WIF) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
 
@@ -410,6 +411,8 @@ The extension backs up `config.json`, creates a P-256 keypair inside VS Code `Se
 **GitHub Copilot (Chat and CLI):** The same sign-in also adds the team's models to Copilot Chat in VS Code (1.4.0+) and the Copilot CLI (1.5.0+). With Copilot Business or Copilot Enterprise, a GitHub admin must turn on a policy first for VS Code Chat. See [GitHub Copilot](github-copilot.md).
 
 **Claude Code (CLI and editor extensions):** When turned on in **Settings → Workstations → Approved AI tools**, the same sign-in configures `~/.claude/settings.json` on client 1.8.0+ with no stored API keys. See [Claude Code](claude-code.md).
+
+**OpenAI Codex (CLI, VS Code, and Desktop):** When turned on in **Settings → Workstations → Approved AI tools**, the same sign-in configures `~/.codex/config.toml` on client 1.9.0+ over stateless `/v1/responses` with no stored API keys. See [OpenAI Codex](codex.md).
 
 **Still seeing native models?** The developer signed in, but Antigravity still lists its built-in models instead of the team's models.
 
@@ -611,6 +614,7 @@ bash scripts/dist-tests/test_live_distribution.sh --gateway-url "https://agy-gat
 - [Getting Started](getting-started.md): Day-0 deployment and smoke verification.
 - [GitHub Copilot](github-copilot.md): Setup for VS Code Chat and the Copilot CLI, what stays with GitHub, and fixes.
 - [Claude Code](claude-code.md): Setup for Claude Code CLI and editor extensions, always-on terminal agent, security boundary, and fixes.
+- [OpenAI Codex](codex.md): Setup for Codex CLI, VS Code, and Desktop, stateless Responses API, MDM policy templates, security boundary, and fixes.
 - [Citizen and Public-Sector Programs](citizen-programs.md): ThaID OIDC, Partner Portal handoff, distribution guardrails, and cohort lifecycles.
 - [Day-2 Operations](operations.md): Instant device revocation, key rotation, model ops, and troubleshooting.
 - [Infrastructure and Security](infrastructure.md): Architecture, threat model, IAP relay, signed release pipeline, and Terraform modules.
