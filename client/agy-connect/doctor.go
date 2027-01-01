@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -117,9 +118,6 @@ func runDoctorChecks(ctx context.Context, opts doctorOptions) DoctorReport {
 	now := nowFn()
 
 	fetchHealth := opts.FetchHealthFn
-	if fetchHealth == nil {
-		fetchHealth = fetchLocalHealth
-	}
 	findAgy := opts.FindAgyPathFn
 	if findAgy == nil {
 		findAgy = findAgyCLIPath
@@ -166,24 +164,33 @@ func runDoctorChecks(ctx context.Context, opts doctorOptions) DoctorReport {
 	}
 
 	// 2. Local loopback proxy /_agy_connect/health reachability & deviceId ownership verification (EUX-07).
+	if fetchHealth == nil {
+		secret := resolveLocalSecretForHealth(opts.HomeDir, creds)
+		fetchHealth = func(p int) (*HealthResponse, error) {
+			return fetchLocalHealthWithSecret(p, secret, 2*time.Second)
+		}
+	}
 	check2 := doctorCheckLocalProxy(port, creds, fetchHealth)
 
 	// 3. Remote Gateway /healthz or /agy-broker/jwks.json TLS reachability.
 	check3 := doctorCheckRemoteGateway(ctx, httpClient, creds)
 
-	// 4. ~/.gemini/config/config.json existence, 0600 perms, X-AGY-Local-Secret presence, and backup manifest status.
+	// 4. System clock skew against the control plane HTTP Date header.
+	checkClock := doctorCheckClockSkew(ctx, httpClient, creds, nowFn)
+
+	// 5. ~/.gemini/config/config.json existence, 0600 perms, X-AGY-Local-Secret presence, and backup manifest status.
 	check4 := doctorCheckConfigAndBackup(cfgMgr, creds, effectiveOS)
 
-	// 5. agy CLI detection & version.
+	// 6. agy CLI detection & version.
 	check5 := doctorCheckAgyCLI(opts.HomeDir, findAgy, agyVersion)
 
-	// 6. OTLP Tool Telemetry config + authenticated empty-batch JSON probe to /agy-otel/v1/logs.
+	// 7. OTLP Tool Telemetry config + authenticated empty-batch JSON probe to /agy-otel/v1/logs.
 	check6 := doctorCheckOTLPTelemetry(ctx, cfgMgr, creds, opts.Store, port, check2.Status == DoctorStatusPass, httpClient, opts)
 
-	// 7. Company models in the GitHub Copilot CLI.
-	check7 := doctorCheckCopilotCLI(cfgMgr)
+	// 8. Company models in the GitHub Copilot CLI.
+	check7 := doctorCheckCopilotCLI(cfgMgr, creds.CopilotDefaultModelID())
 
-	checks := []DoctorCheck{check1, check2, check3, check4, check5, check6, check7}
+	checks := []DoctorCheck{check1, check2, check3, checkClock, check4, check5, check6, check7}
 	var summary DoctorSummary
 	for _, c := range checks {
 		switch c.Status {
@@ -278,7 +285,11 @@ func doctorCheckLocalProxy(port int, creds *StoredCredentials, fetchHealth func(
 	}
 	if health.Status != "ok" {
 		check.Status = DoctorStatusFail
-		check.Message = fmt.Sprintf("unhealthy status %q at http://127.0.0.1:%d/_agy_connect/health", health.Status, port)
+		if health.OK {
+			check.Message = fmt.Sprintf("local proxy on 127.0.0.1:%d rejected stored %s (belongs to another session or device); restart service or re-run 'agy-connect login'", port, LocalSecretHeaderName)
+		} else {
+			check.Message = fmt.Sprintf("unhealthy status %q at http://127.0.0.1:%d/_agy_connect/health", health.Status, port)
+		}
 		return check
 	}
 	if creds != nil && creds.DeviceID != "" && health.DeviceID != creds.DeviceID {
@@ -380,6 +391,134 @@ func doctorCheckRemoteGateway(ctx context.Context, client *http.Client, creds *S
 	return check
 }
 
+const maxAllowedClockSkew = 120 * time.Second
+
+func doctorCheckClockSkew(ctx context.Context, client *http.Client, creds *StoredCredentials, nowFn func() time.Time) DoctorCheck {
+	check := DoctorCheck{
+		ID:   "clock_skew",
+		Name: "Clock Skew",
+	}
+	if creds == nil {
+		check.Status = DoctorStatusWarn
+		check.Message = "skipped (no server URL configured in stored credentials)"
+		return check
+	}
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	var candidates []string
+	addHealthCandidates := func(base string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(base), "/")
+		if trimmed == "" {
+			return
+		}
+		candidates = appendUniqueString(candidates, trimmed+"/api/v1/health")
+		candidates = appendUniqueString(candidates, trimmed+"/healthz")
+	}
+	addHealthCandidates(creds.ControlPlaneURL)
+	if origin, err := extractOrigin(creds.BrokerURL); err == nil && origin != "" {
+		addHealthCandidates(origin)
+	}
+	addHealthCandidates(creds.GatewayURL)
+
+	if len(candidates) == 0 {
+		check.Status = DoctorStatusWarn
+		check.Message = "skipped (no server URL configured in stored credentials)"
+		return check
+	}
+
+	var (
+		hasServerTime bool
+		serverTime    time.Time
+		sampleNow     time.Time
+		hasFallback   bool
+		fallbackTime  time.Time
+		fallbackNow   time.Time
+		lastFailure   string
+	)
+	for _, probeURL := range candidates {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
+		if err != nil {
+			cancel()
+			lastFailure = fmt.Sprintf("%s: %v", probeURL, err)
+			continue
+		}
+		reqStart := nowFn()
+		resp, err := client.Do(req)
+		reqEnd := nowFn()
+		if err != nil {
+			cancel()
+			lastFailure = fmt.Sprintf("%s: %v", probeURL, err)
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+
+		dateHdr := strings.TrimSpace(resp.Header.Get("Date"))
+		if dateHdr == "" {
+			lastFailure = fmt.Sprintf("%s returned no Date header", probeURL)
+			continue
+		}
+		parsed, parseErr := http.ParseTime(dateHdr)
+		if parseErr != nil {
+			lastFailure = fmt.Sprintf("%s returned invalid Date header %q", probeURL, dateHdr)
+			continue
+		}
+		mid := reqStart.Add(reqEnd.Sub(reqStart) / 2)
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			serverTime = parsed.UTC()
+			sampleNow = mid.UTC()
+			hasServerTime = true
+			break
+		}
+		if !hasFallback {
+			fallbackTime = parsed.UTC()
+			fallbackNow = mid.UTC()
+			hasFallback = true
+		}
+		lastFailure = fmt.Sprintf("%s returned HTTP %d", probeURL, resp.StatusCode)
+	}
+
+	if !hasServerTime && hasFallback {
+		serverTime = fallbackTime
+		sampleNow = fallbackNow
+		hasServerTime = true
+	}
+	if !hasServerTime {
+		check.Status = DoctorStatusWarn
+		if lastFailure != "" {
+			check.Message = fmt.Sprintf("could not check clock skew (%s)", lastFailure)
+		} else {
+			check.Message = "could not check clock skew (no Date header received from server)"
+		}
+		return check
+	}
+
+	skew := sampleNow.Sub(serverTime)
+	absSkew := skew
+	direction := "ahead"
+	if absSkew < 0 {
+		absSkew = -absSkew
+		direction = "behind"
+	}
+	if absSkew > maxAllowedClockSkew {
+		mins := int(math.Round(absSkew.Minutes()))
+		if mins < 1 {
+			mins = 1
+		}
+		check.Status = DoctorStatusWarn
+		check.Message = fmt.Sprintf("Your computer's clock is %d minutes %s.", mins, direction)
+		return check
+	}
+
+	check.Status = DoctorStatusPass
+	check.Message = fmt.Sprintf("in sync with server (%ds offset)", int(math.Round(absSkew.Seconds())))
+	return check
+}
+
 func doctorCheckConfigAndBackup(cfgMgr *ConfigManager, creds *StoredCredentials, effectiveOS string) DoctorCheck {
 	check := DoctorCheck{
 		ID:   "antigravity_config",
@@ -476,8 +615,8 @@ func doctorCheckAgyCLI(homeDir string, findAgy func(string) string, getVersion f
 }
 
 // doctorCheckCopilotCLI passes without models too. Many people do not use Copilot, and an admin can turn it off.
-func doctorCheckCopilotCLI(cfgMgr *ConfigManager) DoctorCheck {
-	command, err := cfgMgr.CopilotCLICommand()
+func doctorCheckCopilotCLI(cfgMgr *ConfigManager, preferredModelID ...string) DoctorCheck {
+	command, err := cfgMgr.CopilotCLICommand(preferredModelID...)
 	check := DoctorCheck{
 		ID:      "copilot_cli",
 		Name:    "GitHub Copilot CLI",

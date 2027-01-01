@@ -322,7 +322,7 @@ func TestConfigRevertWithoutBackupStripsOnlyGatewayAndModels(t *testing.T) {
 
 	manualCfg := `{
   "keepMe": true,
-  "gateway": { "enabled": true, "url": "http://127.0.0.1:8787" },
+  "gateway": { "enabled": true, "url": "http://127.0.0.1:8787", "apiKey": "local-broker-managed" },
   "models": { "defaultModelId": "gemini-4-hydrogen" }
 }
 `

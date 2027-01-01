@@ -487,6 +487,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         models,
         enrolledDevicesPage,
         servedSet,
+        userMemberships,
       ] = await Promise.all([
         services.budgetEngine.getUserScopeSnapshots(targetUser),
         services.repo.getBudgetPolicy('user', targetUser.userId),
@@ -501,7 +502,11 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         services.litellmClient.isRemote
           ? services.litellmClient.listServedModels().catch(() => null)
           : Promise.resolve(null),
+        services.repo.listUserMemberships(targetUser.userId).catch(() => []),
       ]);
+      const allUserTeamIds = Array.from(
+        new Set([targetUser.teamId, ...userMemberships.map((m) => m.teamId)].filter(Boolean)),
+      );
 
       // Compute effective allowed models via strict intersection: Org ∩ BU ∩ Team ∩ User
       const allowLists = [
@@ -548,6 +553,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             { ...m, routeSyncStatus },
             {
               teamId: targetUser.teamId,
+              teamIds: allUserTeamIds,
               allowedModelIds: effectiveAllowedSet,
             },
           );

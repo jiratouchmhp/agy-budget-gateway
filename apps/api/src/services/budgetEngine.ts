@@ -1887,6 +1887,11 @@ export class BudgetEngine {
       enforce_antigravity_client_only:
         (settings.enforceAntigravityClientOnly ?? false) ? 'true' : 'false',
       copilot_enabled: (settings.copilotEnabled ?? true) ? 'true' : 'false',
+      copilot_default_model_id: settings.copilotDefaultModelId ?? '',
+      copilot_small_task_model_id:
+        settings.copilotSmallTaskModelId !== undefined
+          ? (settings.copilotSmallTaskModelId ?? '')
+          : 'gemini-4-hydrogen',
       allow_pipe_to_shell_installers:
         (settings.allowPipeToShellInstallers ?? false) ? 'true' : 'false',
       primary_distribution_channel:

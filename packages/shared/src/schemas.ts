@@ -3396,6 +3396,8 @@ export const OpsSettingsSchema = z.object({
   pendingBillingCycleEffectiveAt: z.string().nullable().optional().default(null),
   laptopSafetyPolicy: LaptopSafetyPolicySchema.optional().default(() => cloneLaptopSafetyPolicy()),
   copilotEnabled: z.boolean().optional().default(true),
+  copilotDefaultModelId: z.string().nullable().optional().default(null),
+  copilotSmallTaskModelId: z.string().nullable().optional().default('gemini-4-hydrogen'),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -3473,6 +3475,26 @@ export const UpdateOpsSettingsInputSchema = z.object({
   pendingBillingCycleEffectiveAt: OptionalNullableIsoDatetimeSchema.optional(),
   laptopSafetyPolicy: LaptopSafetyPolicySchema.nullable().optional(),
   copilotEnabled: z.boolean().optional(),
+  copilotDefaultModelId: z
+    .union([
+      z.null(),
+      z
+        .string()
+        .trim()
+        .max(128)
+        .transform((val) => (val === '' ? null : val)),
+    ])
+    .optional(),
+  copilotSmallTaskModelId: z
+    .union([
+      z.null(),
+      z
+        .string()
+        .trim()
+        .max(128)
+        .transform((val) => (val === '' ? null : val)),
+    ])
+    .optional(),
   expectedUpdatedAt: z.string().trim().max(64).optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
@@ -5063,6 +5085,8 @@ export const OpsCapabilitiesSchema = z.object({
   distBrowserWorkspaceEnabled: z.boolean().optional(),
   allowPipeToShellInstallers: z.boolean().optional(),
   copilotEnabled: z.boolean().optional(),
+  copilotDefaultModelId: z.string().nullable().optional(),
+  copilotSmallTaskModelId: z.string().nullable().optional(),
   primaryDistributionChannel: PrimaryDistributionChannelSchema.optional(),
   extensionPublisherId: z.string().optional(),
   extensionMarketplaceUrl: z.string().nullable().optional(),
@@ -5705,6 +5729,14 @@ export const BrokerDeviceApproveInputSchema = z
     message: 'Either enrollmentId or userCode is required',
   });
 
+export const PendingDeviceEvictionPreviewSchema = z.object({
+  deviceId: z.string().min(1),
+  deviceName: z.string().min(1),
+  os: z.string().min(1),
+  arch: z.string().min(1),
+  lastSeenAt: z.string().nullable(),
+});
+
 export const PendingDeviceEnrollmentInfoSchema = z.object({
   enrollmentId: z.string().min(1),
   deviceName: z.string().min(1),
@@ -5714,6 +5746,9 @@ export const PendingDeviceEnrollmentInfoSchema = z.object({
   requestIpPrefix: z.string().nullable(),
   approverIpPrefix: z.string().nullable().optional(),
   ipPrefixMismatch: z.boolean().optional(),
+  maxDevicesPerUser: z.number().int().min(1).max(10).optional(),
+  activeDeviceCount: z.number().int().min(0).optional(),
+  willSignOutDevices: z.array(PendingDeviceEvictionPreviewSchema).optional(),
   createdAt: z.string().min(1),
   expiresAt: z.string().min(1),
 });

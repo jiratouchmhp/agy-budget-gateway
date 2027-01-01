@@ -183,6 +183,7 @@ type BrokerPersonalUsageResponse struct {
 	RecentRequests   []BrokerRecentRequest   `json:"recentRequests"`
 	Devices          []BrokerEnrolledDevice  `json:"devices"`
 	Links            BrokerUsageLinks        `json:"links"`
+	CopilotSettings  *CopilotSettings        `json:"copilotSettings,omitempty"`
 	SyncedAt         string                  `json:"syncedAt"`
 	DetailsLoaded    *bool                   `json:"detailsLoaded,omitempty"`
 }
@@ -772,10 +773,18 @@ func (u *UsageTracker) refresh(ctx context.Context, includeDetails bool, force b
 	} else if err != nil {
 		u.lastCloudErr = err.Error()
 	}
+	var syncedCopilotSettings *CopilotSettings
+	if err == nil && resp != nil && resp.CopilotSettings != nil {
+		syncedCopilotSettings = cloneCopilotSettings(resp.CopilotSettings)
+	}
+	tokens := u.tokens
 	flight.err = err
 	u.inFlightSync = nil
 	close(flight.done)
 	u.mu.Unlock()
+	if syncedCopilotSettings != nil && tokens != nil {
+		tokens.SetCopilotSettings(syncedCopilotSettings)
+	}
 
 	return err
 }
@@ -903,6 +912,9 @@ func (u *UsageTracker) Snapshot() LocalUsageResponse {
 		if u.cloud.SharedPoolNotice != nil {
 			np := *u.cloud.SharedPoolNotice
 			cp.SharedPoolNotice = &np
+		}
+		if u.cloud.CopilotSettings != nil {
+			cp.CopilotSettings = cloneCopilotSettings(u.cloud.CopilotSettings)
 		}
 		cloudCopy = &cp
 	}
@@ -2538,7 +2550,9 @@ func submitTopUpViaLocalDaemon(
 	// Verify daemon health & deviceId ownership before delegating.
 	healthCtx, healthCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	var health HealthResponse
-	healthErr := getJSON(healthCtx, client, base+"/_agy_connect/health", &health)
+	healthErr := getJSONWithHeaders(healthCtx, client, base+"/_agy_connect/health", map[string]string{
+		LocalSecretHeaderName: secret,
+	}, &health)
 	healthCancel()
 	if healthErr != nil || health.Status != "ok" {
 		return nil, false, nil

@@ -190,10 +190,18 @@ function shouldOfferUpdate({
       remHash &&
       curHash !== remHash,
   );
-  const available = mandatory || newerVersion || sameVersionNewerBuild;
+  const serverBehindMinVersion = Boolean(
+    mandatory &&
+      (!remVer ||
+        compareSemver(remVer, minVer) < 0 ||
+        (compareSemver(remVer, curVer) === 0 && !sameVersionNewerBuild)),
+  );
+  const available = !serverBehindMinVersion && (mandatory || newerVersion || sameVersionNewerBuild);
 
   let reason = 'up_to_date';
-  if (mandatory) {
+  if (serverBehindMinVersion) {
+    reason = 'server_below_min_client_version';
+  } else if (mandatory) {
     reason = 'below_min_client_version';
   } else if (newerVersion) {
     reason = 'newer_version';
@@ -204,6 +212,7 @@ function shouldOfferUpdate({
   return {
     available,
     mandatory,
+    serverBehindMinVersion,
     reason,
     targetVersion: remVer || minVer || curVer || null,
     targetBuildHash: remHash || null,
@@ -481,6 +490,9 @@ function verifyVsixPackageIntegrity(vsixBuffer, options = {}) {
     expectedName = DEFAULT_EXPECTED_NAME,
     requiredTrustedHosts = [],
     requirePinnedHost = false,
+    allowTrustedHostRotation = false,
+    sourceHostTrusted = false,
+    downloadUrl = null,
   } = options;
 
   if (!Buffer.isBuffer(vsixBuffer) || vsixBuffer.length === 0) {
@@ -550,12 +562,27 @@ function verifyVsixPackageIntegrity(vsixBuffer, options = {}) {
       );
     }
     if (cleanedRequired.length > 0) {
-      for (const hostRule of pkgTrusted) {
-        if (!isHostRuleAuthorizedByPolicy(hostRule, cleanedRequired)) {
-          throw new AutoUpdateError(
-            `VSIX update rejected: package introduces untrusted host "${hostRule}" outside pinned policy`,
-            'PACKAGE_PINNING_DOWNGRADE',
-          );
+      let rotationAuthorized = false;
+      if (allowTrustedHostRotation === true || sourceHostTrusted === true) {
+        if (typeof downloadUrl === 'string' && downloadUrl.trim()) {
+          try {
+            const parsedDownload = new URL(downloadUrl.trim());
+            rotationAuthorized =
+              parsedDownload.protocol === 'https:' &&
+              isHostRuleAuthorizedByPolicy(parsedDownload.hostname, cleanedRequired);
+          } catch {
+            rotationAuthorized = false;
+          }
+        }
+      }
+      if (!rotationAuthorized) {
+        for (const hostRule of pkgTrusted) {
+          if (!isHostRuleAuthorizedByPolicy(hostRule, cleanedRequired)) {
+            throw new AutoUpdateError(
+              `VSIX update rejected: package introduces untrusted host "${hostRule}" outside pinned policy`,
+              'PACKAGE_PINNING_DOWNGRADE',
+            );
+          }
         }
       }
     }
@@ -821,7 +848,7 @@ function fetchTrustedBuffer(
  * Downloads a `.vsix` package buffer after validating `downloadUrl` against `trustedBrokerHosts`
  * and blocking any untrusted or insecure HTTP redirects.
  */
-async function downloadVsixBuffer(downloadUrl, options = {}) {
+async function downloadVsixBufferWithMeta(downloadUrl, options = {}) {
   const resp = await fetchTrustedBuffer(downloadUrl, {
     fieldName: 'downloadUrl',
     trustedBrokerHosts: options.trustedBrokerHosts || [],
@@ -841,7 +868,12 @@ async function downloadVsixBuffer(downloadUrl, options = {}) {
       'DOWNLOAD_FAILED',
     );
   }
-  return resp.buffer;
+  return { buffer: resp.buffer, finalUrl: resp.url };
+}
+
+async function downloadVsixBuffer(downloadUrl, options = {}) {
+  const { buffer } = await downloadVsixBufferWithMeta(downloadUrl, options);
+  return buffer;
 }
 
 /**
@@ -924,7 +956,7 @@ function createAutoUpdater(options = {}) {
         : options.allowInsecureLocalhost,
     );
     const currentVersion = String(
-      dyn.currentVersion || options.currentVersion || '1.5.1',
+      dyn.currentVersion || options.currentVersion || '1.6.0',
     ).trim();
     const currentBuildHash =
       typeof (dyn.currentBuildHash !== undefined ? dyn.currentBuildHash : options.currentBuildHash) ===
@@ -957,6 +989,7 @@ function createAutoUpdater(options = {}) {
     installedBuildHash: null,
     minClientVersion: null,
     mandatory: false,
+    serverBehindMinVersion: false,
     reason: 'up_to_date',
     checkedAt: null,
     error: null,
@@ -1046,16 +1079,32 @@ function createAutoUpdater(options = {}) {
 
         updateState({ status: 'installing', error: null, errorCode: null });
 
-        const vsixBuffer =
-          typeof options.downloadVsix === 'function'
-            ? await options.downloadVsix(validatedDownload.url)
-            : await downloadVsixBuffer(validatedDownload.url, {
-                trustedBrokerHosts: cfg.trustedBrokerHosts,
-                requirePinnedHost: cfg.requirePinnedHost,
-                allowInsecureLocalhost: cfg.allowInsecureLocalhost,
-                clientVersion: cfg.currentVersion,
-                timeoutMs: options.downloadTimeoutMs || DEFAULT_DOWNLOAD_TIMEOUT_MS,
-              });
+        let vsixBuffer;
+        let finalDownloadUrl = validatedDownload.url;
+        if (typeof options.downloadVsix === 'function') {
+          vsixBuffer = await options.downloadVsix(validatedDownload.url);
+        } else {
+          const downloaded = await downloadVsixBufferWithMeta(validatedDownload.url, {
+            trustedBrokerHosts: cfg.trustedBrokerHosts,
+            requirePinnedHost: cfg.requirePinnedHost,
+            allowInsecureLocalhost: cfg.allowInsecureLocalhost,
+            clientVersion: cfg.currentVersion,
+            timeoutMs: options.downloadTimeoutMs || DEFAULT_DOWNLOAD_TIMEOUT_MS,
+          });
+          vsixBuffer = downloaded.buffer;
+          finalDownloadUrl = downloaded.finalUrl || validatedDownload.url;
+        }
+
+        let allowTrustedHostRotation = false;
+        try {
+          const parsedFinal = new URL(finalDownloadUrl);
+          allowTrustedHostRotation =
+            parsedFinal.protocol === 'https:' &&
+            cfg.trustedBrokerHosts.length > 0 &&
+            isHostRuleAuthorizedByPolicy(parsedFinal.hostname, cfg.trustedBrokerHosts);
+        } catch {
+          allowTrustedHostRotation = false;
+        }
 
         const verified = verifyVsixPackageIntegrity(vsixBuffer, {
           expectedSha256: targetSha256,
@@ -1063,6 +1112,8 @@ function createAutoUpdater(options = {}) {
           expectedName,
           requiredTrustedHosts: cfg.trustedBrokerHosts,
           requirePinnedHost: cfg.requirePinnedHost,
+          allowTrustedHostRotation,
+          downloadUrl: finalDownloadUrl,
         });
 
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-connect-update-'));
@@ -1242,6 +1293,7 @@ function createAutoUpdater(options = {}) {
           remoteBuildHash: parsed.remoteBuildHash,
           minClientVersion: parsed.minClientVersion,
           mandatory: decision.mandatory,
+          serverBehindMinVersion: Boolean(decision.serverBehindMinVersion),
           reason: decision.reason,
           checkedAt,
           downloadUrl: parsed.downloadUrl,
@@ -1254,11 +1306,12 @@ function createAutoUpdater(options = {}) {
 
       if (!decision.available) {
         updateState({
-          status: 'up_to_date',
+          status: decision.serverBehindMinVersion ? 'server_behind_min_version' : 'up_to_date',
           remoteVersion: parsed.remoteVersion,
           remoteBuildHash: parsed.remoteBuildHash,
           minClientVersion: parsed.minClientVersion,
-          mandatory: false,
+          mandatory: Boolean(decision.serverBehindMinVersion && decision.mandatory),
+          serverBehindMinVersion: Boolean(decision.serverBehindMinVersion),
           reason: decision.reason,
           checkedAt,
           downloadUrl: parsed.downloadUrl,
@@ -1275,6 +1328,7 @@ function createAutoUpdater(options = {}) {
         remoteBuildHash: decision.targetBuildHash,
         minClientVersion: parsed.minClientVersion,
         mandatory: decision.mandatory,
+        serverBehindMinVersion: false,
         reason: decision.reason,
         checkedAt,
         downloadUrl: parsed.downloadUrl,

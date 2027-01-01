@@ -146,7 +146,9 @@ function rmdirIfEmptySilent(dirPath) {
  *
  * @param {{
  *   homeDir?: string,
- *   isPidAliveFn?: (pid: number) => boolean
+ *   isPidAliveFn?: (pid: number) => boolean,
+ *   nowFn?: () => number,
+ *   uptimeFn?: () => number
  * }} [options={}]
  * @returns {Array<{
  *   pid: number,
@@ -157,9 +159,20 @@ function rmdirIfEmptySilent(dirPath) {
  *   acquiredAt: string | null
  * }>}
  */
-function pruneDeadLeases({ homeDir = os.homedir(), isPidAliveFn = isPidAlive } = {}) {
+function pruneDeadLeases({
+  homeDir = os.homedir(),
+  isPidAliveFn = isPidAlive,
+  nowFn = Date.now,
+  uptimeFn = os.uptime,
+} = {}) {
   const leaseDir = getLeaseDir(homeDir);
   const checkPid = typeof isPidAliveFn === 'function' ? isPidAliveFn : isPidAlive;
+  const nowMs = typeof nowFn === 'function' ? Number(nowFn()) : Date.now();
+  const uptimeSec = typeof uptimeFn === 'function' ? Number(uptimeFn()) : os.uptime();
+  const bootCutoffMs =
+    Number.isFinite(nowMs) && Number.isFinite(uptimeSec) && uptimeSec >= 0
+      ? nowMs - uptimeSec * 1000 - 5000
+      : null;
 
   let entries;
   try {
@@ -205,6 +218,21 @@ function pruneDeadLeases({ homeDir = os.homedir(), isPidAliveFn = isPidAlive } =
     ) {
       unlinkSilent(fullPath);
       continue;
+    }
+
+    // Ignore leases written before the current system boot so reused PIDs never keep stale leases alive.
+    if (bootCutoffMs !== null) {
+      const rawTs = parsed.updatedAt ?? parsed.startedAt ?? parsed.createdAt ?? parsed.acquiredAt;
+      let leaseTsMs = NaN;
+      if (typeof rawTs === 'string' && rawTs.trim()) {
+        leaseTsMs = Date.parse(rawTs);
+      } else if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+        leaseTsMs = rawTs;
+      }
+      if (Number.isFinite(leaseTsMs) && leaseTsMs < bootCutoffMs) {
+        unlinkSilent(fullPath);
+        continue;
+      }
     }
 
     let alive = false;

@@ -50,9 +50,14 @@ function deriveCopilotCliKey(localSecret) {
   return crypto.createHmac('sha256', localSecret).update('copilot-cli').digest('hex');
 }
 
-/** The CLI runs this with `sh`, or with `cmd.exe` on Windows. */
+/** The CLI runs this with `sh`, or with `cmd.exe` on Windows. Appends base64url(cwd) for attribution. */
 function getKeyCommand(keyPath, platform) {
-  return platform === 'win32' ? `type "${keyPath}"` : `cat '${keyPath.replaceAll("'", "'\\''")}'`;
+  if (platform === 'win32') {
+    const psQuoted = String(keyPath).replaceAll("'", "''");
+    return `powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath '${psQuoted}' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`;
+  }
+  const shQuoted = String(keyPath).replaceAll("'", "'\\''");
+  return `sh -c 'printf "%s.%s\\n" "$(cat "$1")" "$(printf "%s" "$(pwd)" | base64 | tr "+/" "-_" | tr -d "=\\n")"' _ '${shQuoted}'`;
 }
 
 function buildEntry({ homeDir, port, models, platform }) {
@@ -66,6 +71,9 @@ function buildEntry({ homeDir, port, models, platform }) {
     },
     models: models.map((model) => ({
       id: model.id,
+      ...(typeof model.id === 'string' && /^claude-opus-5[.-]6/i.test(model.id)
+        ? { modelId: 'claude-opus-5.5' }
+        : {}),
       name: model.name,
       provider: PROVIDER_NAME,
       maxPromptTokens: model.maxInputTokens,
@@ -201,22 +209,25 @@ function addToCopilotCli({
     current.providers.some(isOurs) ||
     current.models.some((model) => isObject(model) && model.provider === PROVIDER_NAME);
 
-  const key = `${deriveCopilotCliKey(localSecret)}\n`;
-  if (String(readFileOrNull(files.key)) !== key) writeFileAtomic(files.key, key);
-
   const entry = buildEntry({ homeDir, port, models: usable, platform });
   const next = {
     ...rest,
     providers: [...rest.providers, entry.provider],
     models: [...rest.models, ...entry.models],
   };
+  // Write providers.json before the key and state markers so an unwritable file never marks the CLI ready.
+  if (stableJsonStringify(next) !== stableJsonStringify(current)) {
+    writeProviders(providersPath, `${JSON.stringify(next, null, 2)}\n`);
+  }
+
+  const key = `${deriveCopilotCliKey(localSecret)}\n`;
+  if (String(readFileOrNull(files.key)) !== key) writeFileAtomic(files.key, key);
+
   if (!state) {
     // If the state file was deleted while our entry was still there, recreate it so sign-out cleans up.
     const original = hadOurs ? textOrNull(rest) : bytes === null ? null : bytes.toString('utf8');
     writeFileAtomic(files.state, `${JSON.stringify({ providersPath, original })}\n`);
   }
-  if (stableJsonStringify(next) === stableJsonStringify(current)) return 'ready';
-  writeProviders(providersPath, `${JSON.stringify(next, null, 2)}\n`);
   return 'ready';
 }
 
@@ -269,12 +280,24 @@ function isInCopilotCli({ homeDir = os.homedir() } = {}) {
  * The command that starts the CLI with one of our models. Without `--model` the CLI would use the
  * last chosen model, or none at all for people without a GitHub account.
  */
-function getCopilotCliCommand({ homeDir = os.homedir(), env = process.env, models }) {
+function getCopilotCliCommand({
+  homeDir = os.homedir(),
+  env = process.env,
+  models,
+  defaultModelId = null,
+}) {
   const settings = parseJsonObjectOrNull(
     readFileOrNull(path.join(getCopilotFolder(homeDir, env), 'settings.json')),
   );
   const ids = models.filter((model) => model.supportsTools).map((model) => `${PROVIDER_NAME}/${model.id}`);
   if (settings && ids.includes(settings.model)) return 'copilot';
+  const preferred =
+    typeof defaultModelId === 'string' && defaultModelId.trim()
+      ? `${PROVIDER_NAME}/${defaultModelId.trim()}`
+      : null;
+  if (preferred && ids.includes(preferred) && /^[\w./:@-]+$/.test(preferred)) {
+    return `copilot --model ${preferred}`;
+  }
   // The ID comes from the Gateway and ends up in a shell
   const first = ids.find((id) => /^[\w./:@-]+$/.test(id));
   return first ? `copilot --model ${first}` : 'copilot';

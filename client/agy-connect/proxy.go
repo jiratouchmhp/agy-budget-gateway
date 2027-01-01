@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/hmac"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,10 +19,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -35,17 +39,19 @@ const (
 
 // TokenRefreshResponse matches Control Plane POST /api/v1/broker/token & Gateway /agy-broker/token.
 type TokenRefreshResponse struct {
-	DeviceID      string              `json:"deviceId"`
-	AccessToken   string              `json:"accessToken"`
-	RefreshToken  string              `json:"refreshToken"`
-	ExpiresIn     int                 `json:"expiresIn"`
-	GatewayURL    string              `json:"gatewayUrl,omitempty"`
-	OTLPEndpoint  string              `json:"otlpEndpoint,omitempty"`
-	AllowedModels []AllowedModelEntry `json:"allowedModels,omitempty"`
+	DeviceID        string              `json:"deviceId"`
+	AccessToken     string              `json:"accessToken"`
+	RefreshToken    string              `json:"refreshToken"`
+	ExpiresIn       int                 `json:"expiresIn"`
+	GatewayURL      string              `json:"gatewayUrl,omitempty"`
+	OTLPEndpoint    string              `json:"otlpEndpoint,omitempty"`
+	AllowedModels   []AllowedModelEntry `json:"allowedModels,omitempty"`
+	CopilotSettings *CopilotSettings    `json:"copilotSettings,omitempty"`
 }
 
-// HealthResponse is returned by loopback GET /_agy_connect/health (strictly no secrets).
+// HealthResponse is returned by authenticated loopback GET /_agy_connect/health (strictly no secrets).
 type HealthResponse struct {
+	OK                 bool   `json:"ok,omitempty"`
 	Status             string `json:"status"`
 	DeviceID           string `json:"deviceId"`
 	UserEmail          string `json:"userEmail"`
@@ -185,6 +191,51 @@ func (m *TokenManager) BrokerURL() string {
 	return m.creds.BrokerURL
 }
 
+// SetCopilotSettings updates the cached Copilot settings safely under lock.
+func (m *TokenManager) SetCopilotSettings(settings *CopilotSettings) {
+	if m == nil || settings == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.creds != nil {
+		m.creds.CopilotSettings = cloneCopilotSettings(settings)
+	}
+}
+
+// CopilotSettingsSnapshot returns a cloned copy of cached Copilot settings, or nil if unset.
+func (m *TokenManager) CopilotSettingsSnapshot() *CopilotSettings {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.creds == nil {
+		return nil
+	}
+	return cloneCopilotSettings(m.creds.CopilotSettings)
+}
+
+// PermanentRetryAfterSec returns the remaining permanent-error backoff in seconds (at least 1).
+func (m *TokenManager) PermanentRetryAfterSec() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.permanentErrUntil.IsZero() {
+		if rem := m.permanentErrUntil.Sub(m.now()); rem > 0 {
+			sec := int((rem + time.Second - 1) / time.Second)
+			if sec > 0 {
+				return sec
+			}
+		}
+	}
+	if m.permanentBackoff > 0 {
+		if sec := int(m.permanentBackoff.Seconds()); sec > 0 {
+			return sec
+		}
+	}
+	return int(DefaultPermanentErrorBackoff.Seconds())
+}
+
 // SnapshotMetadata returns non-secret identity/routing metadata safely under lock.
 func (m *TokenManager) SnapshotMetadata() (deviceID, userEmail, gatewayURL, localSecret string, tokenRemainingSec int64) {
 	m.mu.Lock()
@@ -211,6 +262,7 @@ func (m *TokenManager) SnapshotHealth() HealthResponse {
 		}
 	}
 	return HealthResponse{
+		OK:                true,
 		Status:            "ok",
 		DeviceID:          m.creds.DeviceID,
 		UserEmail:         m.creds.UserEmail,
@@ -432,6 +484,9 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 				m.creds.AccessToken = fresh.AccessToken
 				m.creds.AccessTokenExpiresAt = fresh.AccessTokenExpiresAt
 			}
+			if fresh.CopilotSettings != nil {
+				m.creds.CopilotSettings = cloneCopilotSettings(fresh.CopilotSettings)
+			}
 			reusable := unexpired && trimmedAccess != invalidatedTok && trimmedAccess != m.lastInvalidatedToken
 			if reusable {
 				exp, _ := fresh.ResolvedAccessTokenExpiry()
@@ -487,6 +542,9 @@ func (m *TokenManager) runRefresh(call *refreshCall, params refreshParams) {
 		}
 		if len(resp.AllowedModels) > 0 {
 			m.creds.AllowedModels = normalizeAllowedModels(resp.AllowedModels)
+		}
+		if resp.CopilotSettings != nil {
+			m.creds.CopilotSettings = cloneCopilotSettings(resp.CopilotSettings)
 		}
 		var credsToPersist *StoredCredentials
 		if m.store != nil {
@@ -819,7 +877,7 @@ type LoopbackProxy struct {
 
 func NewLoopbackProxy(tokens *TokenManager, httpClient *http.Client) *LoopbackProxy {
 	if httpClient == nil {
-		httpClient = newUpstreamHTTPClient()
+		httpClient = newProxyHTTPClient()
 	}
 	noAttr := false
 	if tokens != nil {
@@ -960,7 +1018,7 @@ func loadCorporateRootCAsFromPaths(envBundlePath string, adminSettingsPaths []st
 	return pool, nil
 }
 
-func newUpstreamHTTPClient() *http.Client {
+func newUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 	}
@@ -969,7 +1027,7 @@ func newUpstreamHTTPClient() *http.Client {
 	} else if pool != nil {
 		tlsCfg.RootCAs = pool
 	}
-	transport := &http.Transport{
+	return &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   15 * time.Second,
@@ -980,13 +1038,21 @@ func newUpstreamHTTPClient() *http.Client {
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 120 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		DisableCompression:    true,
 		TLSClientConfig:       tlsCfg,
 	}
-	// No total Timeout on client so long-running SSE inference streams never time out mid-turn.
-	return &http.Client{Transport: transport}
+}
+
+func newUpstreamHTTPClient() *http.Client {
+	// Bounded response-header timeout for broker sign-in, refresh, doctor, and control-plane calls.
+	return &http.Client{Transport: newUpstreamTransport(120 * time.Second)}
+}
+
+func newProxyHTTPClient() *http.Client {
+	// No ResponseHeaderTimeout or total Timeout so long-thinking models and SSE inference streams never time out.
+	return &http.Client{Transport: newUpstreamTransport(0)}
 }
 
 // ServeHTTP enforces loopback DNS-rebinding, CSRF, path-traversal, and X-AGY-Local-Secret checks
@@ -1021,26 +1087,38 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. Loopback health endpoint (requires loopback Host + CSRF check, exposes zero secrets).
-	if r.URL.Path == "/_agy_connect/health" {
+	// 4. Loopback health endpoints (requires loopback Host + CSRF check).
+	// Without a valid X-AGY-Local-Secret, return only {"ok": true|false} with no identity/URL metadata.
+	if r.URL.Path == "/healthz" || r.URL.Path == "/_agy_connect/health" {
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
+			return
+		}
+		var localSecret string
+		if p.tokens != nil {
+			_, _, _, localSecret, _ = p.tokens.SnapshotMetadata()
+		}
+		providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
+		hasValidSecret := localSecret != "" && subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) == 1
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if !hasValidSecret {
+			healthy := p.tokens != nil && p.tokens.SnapshotHealth().Status == "ok"
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": healthy})
 			return
 		}
 		health := p.tokens.SnapshotHealth()
 		if p.usage != nil {
 			health.OtlpForwardedCount, health.LastOtlpSuccessAt = p.usage.SnapshotOTLPStats()
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(health)
 		return
 	}
 
 	// 5. Per-install X-AGY-Local-Secret validation (constant-time comparison). The Copilot CLI has a key of its own.
 	_, _, gatewayURL, localSecret, _ := p.tokens.SnapshotMetadata()
-	isCopilotCLI := isCopilotCLIRequest(r, localSecret)
+	isCopilotCLI, copilotCWD := parseCopilotCLIRequest(r, localSecret)
 	providedSecret := strings.TrimSpace(r.Header.Get(LocalSecretHeaderName))
 	if !isCopilotCLI && (localSecret == "" || subtle.ConstantTimeCompare([]byte(providedSecret), []byte(localSecret)) != 1) {
 		writeJSONError(w, http.StatusUnauthorized, "Invalid or missing X-AGY-Local-Secret")
@@ -1057,6 +1135,12 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//     running daemon's single-flight TokenManager instead of racing refresh-token rotation.
 	if r.URL.Path == "/_agy_connect/topup" {
 		p.handleLocalTopUpEndpoint(w, r)
+		return
+	}
+
+	// 5d. Authenticated end-to-end gateway route verification (matching the VS Code extension contract).
+	if r.URL.Path == "/_agy_connect/verify-route" {
+		p.handleVerifyRouteEndpoint(w, r)
 		return
 	}
 
@@ -1152,9 +1236,32 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ensureOTLPUserAgent(upReq.Header)
 	}
 	noAttr, workDir := p.attributionConfig()
-	for k, v := range ResolveAttributionHeaders(workDir, !noAttr) {
-		if strings.TrimSpace(upReq.Header.Get(k)) == "" && v != "" {
-			upReq.Header.Set(k, v)
+	if isCopilotCLI {
+		// Map Copilot CLI's per-session ID header to X-AGY-Conversation-Id when not already set.
+		if strings.TrimSpace(upReq.Header.Get(AttributionConversationHeader)) == "" {
+			if sessionID := strings.TrimSpace(r.Header.Get("X-Client-Session-Id")); sessionID != "" && !containsControlChars(sessionID) {
+				if len(sessionID) > 128 {
+					sessionID = sessionID[:128]
+				}
+				upReq.Header.Set(AttributionConversationHeader, sessionID)
+			}
+		}
+		// Never apply the daemon's startup cwd attribution to Copilot CLI requests.
+		if !noAttr && copilotCWD != "" {
+			for k, v := range ResolveDirectoryAttributionHeaders(copilotCWD) {
+				if strings.TrimSpace(upReq.Header.Get(k)) == "" && v != "" {
+					upReq.Header.Set(k, v)
+				}
+			}
+		}
+		if strings.TrimSpace(upReq.Header.Get(AttributionWorkflowHeader)) == "" {
+			upReq.Header.Set(AttributionWorkflowHeader, DetectWorkflowType())
+		}
+	} else {
+		for k, v := range ResolveAttributionHeaders(workDir, !noAttr) {
+			if strings.TrimSpace(upReq.Header.Get(k)) == "" && v != "" {
+				upReq.Header.Set(k, v)
+			}
 		}
 	}
 
@@ -1209,19 +1316,61 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const maxCopilotCLICWDBytes = 4096
+
 // isCopilotCLIRequest is true for a call with the Copilot CLI's own key. That key opens the chat and the list of
 // models, and nothing else.
 func isCopilotCLIRequest(r *http.Request, localSecret string) bool {
+	ok, _ := parseCopilotCLIRequest(r, localSecret)
+	return ok
+}
+
+// parseCopilotCLIRequest validates `<hmacHex>` or `<hmacHex>.<base64urlNoPad(utf8(cwd))>` in constant time.
+// When the optional second segment decodes to an existing absolute directory (<= 4096 bytes, no NUL),
+// it is returned as cwd; otherwise cwd is empty and the request is still accepted with home-team attribution.
+func parseCopilotCLIRequest(r *http.Request, localSecret string) (bool, string) {
 	if localSecret == "" || len(r.Header.Values(LocalSecretHeaderName)) > 0 {
-		return false
+		return false, ""
 	}
 	route := r.Method + " " + r.URL.Path
 	if route != "POST /v1/chat/completions" && route != "GET /v1/models" {
-		return false
+		return false, ""
 	}
-	scheme, key, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-	return strings.EqualFold(scheme, "Bearer") &&
-		subtle.ConstantTimeCompare([]byte(strings.TrimSpace(key)), []byte(deriveCopilotCLIKey(localSecret))) == 1
+	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !strings.EqualFold(scheme, "Bearer") {
+		return false, ""
+	}
+	keyPart, encodedCWD, hasDot := strings.Cut(strings.TrimSpace(token), ".")
+	if !hmac.Equal([]byte(keyPart), []byte(deriveCopilotCLIKey(localSecret))) {
+		return false, ""
+	}
+	if !hasDot || encodedCWD == "" {
+		return true, ""
+	}
+	return true, decodeCopilotCLICWD(encodedCWD)
+}
+
+func decodeCopilotCLICWD(encoded string) string {
+	// Allow up to 2 extra raw bytes (trailing \r\n from `pwd | base64`) before enforcing the 4096-byte cap.
+	if len(encoded) == 0 || len(encoded) > base64.RawURLEncoding.EncodedLen(maxCopilotCLICWDBytes+2) {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(raw) == 0 || len(raw) > maxCopilotCLICWDBytes+2 {
+		return ""
+	}
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		return ""
+	}
+	cwd := strings.TrimRight(string(raw), "\r\n")
+	if cwd == "" || len(cwd) > maxCopilotCLICWDBytes || containsControlChars(cwd) || !filepath.IsAbs(cwd) {
+		return ""
+	}
+	info, err := os.Stat(cwd)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return cwd
 }
 
 // writeCopilotCLIRefusal tells the Copilot CLI why a call was refused. The CLI repeats a 429 for almost a minute
@@ -1542,6 +1691,272 @@ func (p *LoopbackProxy) handleLocalTopUpEndpoint(w http.ResponseWriter, r *http.
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(created)
+}
+
+func (p *LoopbackProxy) handleVerifyRouteEndpoint(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+
+	writeVerify := func(status int, payload map[string]any, retryAfterSec int) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if retryAfterSec > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(payload)
+	}
+
+	startedAt := p.tokens.now()
+	_, _, gatewayURL, _, _ := p.tokens.SnapshotMetadata()
+	upstreamBase := strings.TrimRight(strings.TrimSpace(gatewayURL), "/")
+	if upstreamBase == "" {
+		endedAt := p.tokens.now()
+		writeVerify(http.StatusBadGateway, map[string]any{
+			"ok":         false,
+			"verifiedAt": endedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+			"latencyMs":  max(int64(0), endedAt.Sub(startedAt).Milliseconds()),
+			"error":      "Gateway URL is not configured",
+			"httpStatus": http.StatusBadGateway,
+			"gatewayUrl": "",
+		}, 0)
+		return
+	}
+
+	endpoint := upstreamBase + "/v1/models"
+	verifyCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		accessToken, err := p.tokens.GetToken(verifyCtx)
+		if err != nil {
+			endedAt := p.tokens.now()
+			latencyMs := max(int64(0), endedAt.Sub(startedAt).Milliseconds())
+			verifiedAt := endedAt.UTC().Format("2006-01-02T15:04:05.000Z")
+			var brokerErr *BrokerRefreshError
+			if errors.As(err, &brokerErr) {
+				status := brokerErr.HTTPStatus
+				if status == 0 {
+					status = http.StatusUnauthorized
+				}
+				retryAfterSec := 0
+				if brokerErr.Permanent {
+					retryAfterSec = p.tokens.PermanentRetryAfterSec()
+				}
+				code := strings.ToUpper(strings.TrimSpace(brokerErr.Code))
+				upgradeRequired := status == http.StatusUpgradeRequired || code == "CLIENT_UPGRADE_REQUIRED" || code == "CLIENT_VERSION_UNSUPPORTED"
+				reEnrollRequired := code == "DEVICE_REVOKED" || code == "DEVICE_REAUTH_REQUIRED" || code == "TOKEN_REUSE_DETECTED" || code == "DEVICE_NOT_FOUND" || code == "LOCAL_AUTH_DISABLED"
+				payload := map[string]any{
+					"ok":               false,
+					"verifiedAt":       verifiedAt,
+					"latencyMs":        latencyMs,
+					"error":            brokerErr.Message,
+					"code":             brokerErr.Code,
+					"status":           brokerErr.GRPCStatus,
+					"portalUrl":        brokerErr.ControlPlaneURL,
+					"upgradeRequired":  upgradeRequired,
+					"minClientVersion": p.tokens.SnapshotHealth().MinClientVersion,
+					"reEnrollRequired": reEnrollRequired,
+					"httpStatus":       status,
+					"gatewayUrl":       upstreamBase,
+				}
+				if retryAfterSec > 0 {
+					payload["retryAfterSec"] = retryAfterSec
+				}
+				writeVerify(status, payload, retryAfterSec)
+				return
+			}
+			writeVerify(http.StatusBadGateway, map[string]any{
+				"ok":         false,
+				"verifiedAt": verifiedAt,
+				"latencyMs":  latencyMs,
+				"error":      "Unable to obtain broker access token: " + err.Error(),
+				"httpStatus": http.StatusBadGateway,
+				"gatewayUrl": upstreamBase,
+			}, 0)
+			return
+		}
+
+		dpopProof, err := SignDPoPProof(p.tokens.PrivateKey(), http.MethodGet, endpoint, accessToken, p.tokens.now())
+		if err != nil {
+			endedAt := p.tokens.now()
+			writeVerify(http.StatusInternalServerError, map[string]any{
+				"ok":         false,
+				"verifiedAt": endedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+				"latencyMs":  max(int64(0), endedAt.Sub(startedAt).Milliseconds()),
+				"error":      "Failed to sign DPoP proof",
+				"httpStatus": http.StatusInternalServerError,
+				"gatewayUrl": upstreamBase,
+			}, 0)
+			return
+		}
+
+		upReq, err := http.NewRequestWithContext(verifyCtx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			endedAt := p.tokens.now()
+			writeVerify(http.StatusBadGateway, map[string]any{
+				"ok":         false,
+				"verifiedAt": endedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+				"latencyMs":  max(int64(0), endedAt.Sub(startedAt).Milliseconds()),
+				"error":      "Gateway route verification failed: " + err.Error(),
+				"httpStatus": nil,
+				"gatewayUrl": upstreamBase,
+			}, 0)
+			return
+		}
+		upReq.Header.Set("Authorization", "Bearer "+accessToken)
+		upReq.Header.Set("DPoP", dpopProof)
+		upReq.Header.Set("Accept", "application/json")
+		upReq.Header.Set("User-Agent", fmt.Sprintf("agy-connect/%s", Version))
+		upReq.Header.Set("X-AGY-Client-Version", Version)
+
+		upResp, err := p.httpClient.Do(upReq)
+		if err != nil {
+			endedAt := p.tokens.now()
+			writeVerify(http.StatusBadGateway, map[string]any{
+				"ok":         false,
+				"verifiedAt": endedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+				"latencyMs":  max(int64(0), endedAt.Sub(startedAt).Milliseconds()),
+				"error":      "Gateway route verification failed: " + err.Error(),
+				"httpStatus": nil,
+				"gatewayUrl": upstreamBase,
+			}, 0)
+			return
+		}
+		respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, 4<<20))
+		_ = upResp.Body.Close()
+		if readErr != nil {
+			endedAt := p.tokens.now()
+			writeVerify(http.StatusBadGateway, map[string]any{
+				"ok":         false,
+				"verifiedAt": endedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+				"latencyMs":  max(int64(0), endedAt.Sub(startedAt).Milliseconds()),
+				"error":      "Gateway route verification failed: " + readErr.Error(),
+				"httpStatus": nil,
+				"gatewayUrl": upstreamBase,
+			}, 0)
+			return
+		}
+
+		minVer := strings.TrimSpace(upResp.Header.Get(MinClientVersionHeader))
+		if minVer == "" && upResp.StatusCode == http.StatusUpgradeRequired {
+			minVer = extractMinClientVersionFromBody(respBody)
+		}
+		if minVer != "" || upResp.StatusCode == http.StatusUpgradeRequired {
+			p.tokens.RecordMinClientVersion(minVer, upResp.StatusCode == http.StatusUpgradeRequired)
+		}
+
+		if upResp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			p.tokens.Invalidate(accessToken)
+			continue
+		}
+
+		endedAt := p.tokens.now()
+		latencyMs := max(int64(0), endedAt.Sub(startedAt).Milliseconds())
+		verifiedAt := endedAt.UTC().Format("2006-01-02T15:04:05.000Z")
+
+		if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
+			code, msg := extractBrokerErrorCodeAndMsg(respBody)
+			if msg == "" {
+				msg = fmt.Sprintf("Gateway returned HTTP %d", upResp.StatusCode)
+			}
+			payload := map[string]any{
+				"ok":         false,
+				"verifiedAt": verifiedAt,
+				"latencyMs":  latencyMs,
+				"error":      msg,
+				"httpStatus": upResp.StatusCode,
+				"gatewayUrl": upstreamBase,
+			}
+			if code != "" {
+				payload["code"] = code
+			}
+			writeVerify(http.StatusBadGateway, payload, 0)
+			return
+		}
+
+		var parsed map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(respBody), &parsed); err != nil || parsed == nil {
+			writeVerify(http.StatusBadGateway, map[string]any{
+				"ok":         false,
+				"verifiedAt": verifiedAt,
+				"latencyMs":  latencyMs,
+				"error":      "Gateway returned non-JSON response from /v1/models",
+				"httpStatus": upResp.StatusCode,
+				"gatewayUrl": upstreamBase,
+			}, 0)
+			return
+		}
+
+		modelIDs := extractModelIDsFromResponse(parsed)
+		writeVerify(http.StatusOK, map[string]any{
+			"ok":         true,
+			"verifiedAt": verifiedAt,
+			"latencyMs":  latencyMs,
+			"modelCount": len(modelIDs),
+			"modelIds":   modelIDs,
+			"gatewayUrl": upstreamBase,
+		}, 0)
+		return
+	}
+
+	endedAt := p.tokens.now()
+	writeVerify(http.StatusBadGateway, map[string]any{
+		"ok":         false,
+		"verifiedAt": endedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+		"latencyMs":  max(int64(0), endedAt.Sub(startedAt).Milliseconds()),
+		"error":      "Gateway route verification failed after retry",
+		"httpStatus": http.StatusUnauthorized,
+		"gatewayUrl": upstreamBase,
+	}, 0)
+}
+
+func extractModelIDsFromResponse(obj map[string]any) []string {
+	seen := map[string]struct{}{}
+	if data, ok := obj["data"].([]any); ok {
+		for _, item := range data {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			if rawID, ok := m["id"].(string); ok {
+				if trimmed := strings.TrimSpace(rawID); trimmed != "" {
+					seen[trimmed] = struct{}{}
+				}
+			}
+		}
+	}
+	if models, ok := obj["models"].([]any); ok {
+		for _, item := range models {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			rawName := ""
+			if s, ok := m["name"].(string); ok && strings.TrimSpace(s) != "" {
+				trimmed := strings.TrimSpace(s)
+				if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "models/") {
+					trimmed = trimmed[7:]
+				}
+				rawName = trimmed
+			} else if s, ok := m["modelId"].(string); ok && strings.TrimSpace(s) != "" {
+				rawName = strings.TrimSpace(s)
+			} else if s, ok := m["id"].(string); ok && strings.TrimSpace(s) != "" {
+				rawName = strings.TrimSpace(s)
+			}
+			if rawName != "" {
+				seen[rawName] = struct{}{}
+			}
+		}
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func writeGoogleAPIError(w http.ResponseWriter, httpStatus int, grpcStatus, reason, message, controlPlaneURL string) {

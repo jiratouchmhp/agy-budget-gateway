@@ -25,7 +25,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.5.1"
+var Version = "1.6.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.example.com,*.example.com") baked at compile time via:
@@ -87,6 +87,7 @@ type deviceCompleteResponse struct {
 	TeamName        string              `json:"teamName,omitempty"`
 	CohortExpiresAt string              `json:"cohortExpiresAt,omitempty"`
 	AllowedModels   []AllowedModelEntry `json:"allowedModels,omitempty"`
+	CopilotSettings *CopilotSettings    `json:"copilotSettings,omitempty"`
 }
 
 type revokeRequest struct {
@@ -554,11 +555,13 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		}
 	}
 
-	// 2b. Port ownership verification (EUX-07): detect if a different agy-connect device already
-	// owns the requested loopback port so requests never hit a stale foreign proxy.
+	// 2b. Port ownership verification (EUX-07): detect if a different agy-connect device or
+	// another non-agy-connect program already owns the requested loopback port.
 	fetchHealth := opts.FetchHealthFn
 	if fetchHealth == nil {
-		fetchHealth = fetchLocalHealth
+		fetchHealth = func(p int) (*HealthResponse, error) {
+			return fetchLocalHealthWithSecret(p, localSecret, 2*time.Second)
+		}
 	}
 	findFreePort := opts.FindFreePortFn
 	if findFreePort == nil {
@@ -571,12 +574,37 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 
 	targetPort := opts.Port
 	portConflict := false
-	if existingHealth, hErr := fetchHealth(targetPort); hErr == nil && existingHealth != nil &&
-		existingHealth.DeviceID != "" && existingHealth.DeviceID != enrolled.DeviceID {
+	occupiedByOther := false
+	var existingHealth *HealthResponse
+	var hErr error
+	if opts.FetchHealthFn != nil {
+		existingHealth, hErr = fetchHealth(targetPort)
+		if (hErr != nil || !isHealthyProxyResponse(existingHealth)) && !isLoopbackPortAvailable(targetPort) {
+			occupiedByOther = true
+		}
+	} else if !isLoopbackPortAvailable(targetPort) {
+		existingHealth, hErr = fetchHealth(targetPort)
+		if hErr != nil || !isHealthyProxyResponse(existingHealth) {
+			occupiedByOther = true
+		}
+	}
+
+	if occupiedByOther {
+		altPort, pErr := findFreePort(targetPort + 1)
+		if pErr != nil {
+			return fmt.Errorf("port 127.0.0.1:%d is already in use by another program and no free loopback port was found: %w", targetPort, pErr)
+		}
+		fmt.Fprintf(stderr, "[WARN] Port 127.0.0.1:%d is already in use by another program; switching to available loopback port 127.0.0.1:%d.\n", targetPort, altPort)
+		targetPort = altPort
+	} else if hErr == nil && isForeignProxyHealth(existingHealth, enrolled.DeviceID) {
 		portConflict = true
+		foreignLabel := existingHealth.DeviceID
+		if foreignLabel == "" {
+			foreignLabel = "another local proxy"
+		}
 		fmt.Fprintf(stderr,
 			"[WARN] Port 127.0.0.1:%d is currently serving a different agy-connect device (%s != %s).\n",
-			targetPort, existingHealth.DeviceID, enrolled.DeviceID,
+			targetPort, foreignLabel, enrolled.DeviceID,
 		)
 		if opts.NoService {
 			if altPort, pErr := findFreePort(targetPort + 1); pErr == nil && altPort != targetPort {
@@ -606,6 +634,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		ExportStandardOtel:    opts.ExportStandardOtel,
 		NoAttribution:         opts.NoAttribution,
 		AllowedModels:         normalizeAllowedModels(enrolled.AllowedModels),
+		CopilotSettings:       cloneCopilotSettings(enrolled.CopilotSettings),
 		UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := store.Save(creds); err != nil {
@@ -628,6 +657,8 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	if err := cfgMgr.ApplyConfig(applyOpts); err != nil {
 		return fmt.Errorf("configure Antigravity local settings: %w", err)
 	}
+	// Take ownership of config.json from the VS Code extension (keep original-config.json and metadata.json).
+	cfgMgr.ClearVSCodeExtensionRoutingFiles()
 	fmt.Fprintf(stdout, "[OK] Updated %s and %s (0600)\n", cfgMgr.GeminiConfigPath(), cfgMgr.GatewayEnvPath())
 
 	// 5. Install & start user background service unless --no-service.
@@ -646,7 +677,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 
 		if svcErr != nil {
 			fmt.Fprintf(stderr, "[WARN] Background service setup failed: %v\n", svcErr)
-			if h, hErr := fetchHealth(targetPort); hErr == nil && h != nil && h.DeviceID != "" && h.DeviceID != creds.DeviceID {
+			if h, hErr := fetchHealth(targetPort); hErr == nil && isForeignProxyHealth(h, creds.DeviceID) {
 				needFallbackPort = true
 				foreignDeviceID = h.DeviceID
 			} else {
@@ -662,14 +693,14 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 				if matched {
 					serviceReady = true
 					fmt.Fprintf(stdout, "[OK] Local DPoP proxy is healthy at http://127.0.0.1:%d (device=%s)\n", targetPort, creds.DeviceID)
-				} else if h != nil && h.DeviceID != "" && h.DeviceID != creds.DeviceID {
+				} else if isForeignProxyHealth(h, creds.DeviceID) {
 					needFallbackPort = true
 					foreignDeviceID = h.DeviceID
 				} else {
 					fmt.Fprintf(stdout, "[INFO] Service started; verify readiness shortly with: agy-connect status\n")
 				}
 			} else if portConflict {
-				if h, hErr := fetchHealth(targetPort); hErr == nil && h != nil && h.DeviceID != "" && h.DeviceID != creds.DeviceID {
+				if h, hErr := fetchHealth(targetPort); hErr == nil && isForeignProxyHealth(h, creds.DeviceID) {
 					needFallbackPort = true
 					foreignDeviceID = h.DeviceID
 				}
@@ -678,6 +709,9 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 
 		// If the port is still held by a foreign proxy after restart, pick an available loopback port.
 		if needFallbackPort {
+			if foreignDeviceID == "" {
+				foreignDeviceID = "another local proxy"
+			}
 			if altPort, pErr := findFreePort(targetPort + 1); pErr == nil && altPort != targetPort {
 				fmt.Fprintf(stderr,
 					"[WARN] Port 127.0.0.1:%d is still owned by foreign device %s; switching to available port 127.0.0.1:%d.\n",
@@ -693,6 +727,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 				if err := cfgMgr.ApplyConfig(applyOpts); err != nil {
 					return fmt.Errorf("update Antigravity config for fallback port %d: %w", targetPort, err)
 				}
+				cfgMgr.ClearVSCodeExtensionRoutingFiles()
 				if svcRes2, svcErr2 := installSvc("", targetPort, homeDir); svcErr2 != nil {
 					fmt.Fprintf(stderr, "[WARN] Background service setup on fallback port %d failed: %v\n", targetPort, svcErr2)
 					fmt.Fprintf(stderr, "       Start the local proxy manually with: agy-connect serve --port %d\n", targetPort)
@@ -723,7 +758,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	}
 
 	fmt.Fprintln(stdout, "")
-	fmt.Fprintln(stdout, "Antigravity Connect enrollment complete!")
+	fmt.Fprintln(stdout, "AI Enterprise Gateway enrollment complete.")
 	fmt.Fprintf(stdout, "  User:         %s", creds.UserEmail)
 	if creds.TeamName != "" {
 		fmt.Fprintf(stdout, " (Team: %s)", creds.TeamName)
@@ -925,8 +960,9 @@ func cmdServe(args []string) error {
 		return fmt.Errorf("--port must be between 1 and 65535 (got %d)", port)
 	}
 
-	httpClient := newUpstreamHTTPClient()
-	tokenMgr, err := NewTokenManager(store, creds, httpClient)
+	brokerHTTPClient := newUpstreamHTTPClient()
+	proxyHTTPClient := newProxyHTTPClient()
+	tokenMgr, err := NewTokenManager(store, creds, brokerHTTPClient)
 	if err != nil {
 		return err
 	}
@@ -935,7 +971,7 @@ func cmdServe(args []string) error {
 		cfgMgr = NewConfigManager(homeDir)
 		tokenMgr.SetConfigManager(cfgMgr)
 	}
-	proxy := NewLoopbackProxy(tokenMgr, httpClient)
+	proxy := NewLoopbackProxy(tokenMgr, proxyHTTPClient)
 	if *noAttributionFlag || creds.NoAttribution {
 		proxy.SetNoAttribution(true)
 	}
@@ -953,7 +989,7 @@ func cmdServe(args []string) error {
 		copilotCLI := &copilotCLISync{
 			cfgMgr:     cfgMgr,
 			tokens:     tokenMgr,
-			httpClient: httpClient,
+			httpClient: brokerHTTPClient,
 			port:       port,
 			interval:   copilotCLISyncInterval,
 			log:        os.Stderr,
@@ -1023,7 +1059,7 @@ func cmdStatus(args []string) error {
 		}
 	}
 
-	health, healthErr := fetchLocalHealth(port)
+	health, healthErr := fetchLocalHealthWithSecret(port, resolveLocalSecretForHealth(homeDir, creds), 2*time.Second)
 	backup := cfgMgr.GetBackupStatus()
 	agyPath := findAgyCLIPath(homeDir)
 
@@ -1080,7 +1116,7 @@ func cmdStatus(args []string) error {
 		rep.OtlpForwardedCount = health.OtlpForwardedCount
 		rep.LastOtlpSuccessAt = health.LastOtlpSuccessAt
 	}
-	copilotCommand, copilotErr := cfgMgr.CopilotCLICommand()
+	copilotCommand, copilotErr := cfgMgr.CopilotCLICommand(creds.CopilotDefaultModelID())
 	rep.CopilotCLICommand = copilotCommand
 	if creds != nil {
 		rep.UserEmail = creds.UserEmail
@@ -1509,11 +1545,20 @@ func (e *httpStatusError) Error() string {
 }
 
 func getJSON(ctx context.Context, client *http.Client, endpoint string, out any) error {
+	return getJSONWithHeaders(ctx, client, endpoint, nil, out)
+}
+
+func getJSONWithHeaders(ctx context.Context, client *http.Client, endpoint string, headers map[string]string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
+	for k, v := range headers {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1542,15 +1587,62 @@ func getJSON(ctx context.Context, client *http.Client, endpoint string, out any)
 }
 
 func fetchLocalHealth(port int) (*HealthResponse, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	return fetchLocalHealthWithSecret(port, "", 2*time.Second)
+}
+
+func fetchLocalHealthWithSecret(port int, localSecret string, timeout time.Duration) (*HealthResponse, error) {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	healthURL := fmt.Sprintf("http://127.0.0.1:%d/_agy_connect/health", port)
+	var headers map[string]string
+	if secret := strings.TrimSpace(localSecret); secret != "" {
+		headers = map[string]string{LocalSecretHeaderName: secret}
+	}
 	var h HealthResponse
-	if err := getJSON(ctx, client, healthURL, &h); err != nil {
+	if err := getJSONWithHeaders(ctx, client, healthURL, headers, &h); err != nil {
 		return nil, err
 	}
 	return &h, nil
+}
+
+func resolveLocalSecretForHealth(homeDir string, creds *StoredCredentials) string {
+	if creds != nil && strings.TrimSpace(creds.LocalSecret) != "" {
+		return strings.TrimSpace(creds.LocalSecret)
+	}
+	if strings.TrimSpace(homeDir) != "" {
+		if _, cfgSecret, err := readLocalGatewayConfig(NewConfigManager(homeDir).GeminiConfigPath()); err == nil && cfgSecret != "" {
+			return cfgSecret
+		}
+	}
+	return ""
+}
+
+func isHealthyProxyResponse(h *HealthResponse) bool {
+	return h != nil && (h.Status == "ok" || h.OK)
+}
+
+func isForeignProxyHealth(h *HealthResponse, expectedDeviceID string) bool {
+	if !isHealthyProxyResponse(h) {
+		return false
+	}
+	if h.DeviceID != "" {
+		return expectedDeviceID != "" && h.DeviceID != expectedDeviceID
+	}
+	// Under S5, a healthy proxy that did not accept our X-AGY-Local-Secret returns {"ok": true} with no status/deviceId.
+	return h.OK && h.Status != "ok"
+}
+
+func isLoopbackPortAvailable(port int) bool {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
 }
 
 func waitForLocalHealthDevice(
@@ -1565,9 +1657,9 @@ func waitForLocalHealthDevice(
 	deadline := time.Now().Add(timeout)
 	var lastHealth *HealthResponse
 	for {
-		if h, err := fetchFn(port); err == nil && h != nil && h.Status == "ok" {
+		if h, err := fetchFn(port); err == nil && isHealthyProxyResponse(h) {
 			lastHealth = h
-			if expectedDeviceID == "" || h.DeviceID == expectedDeviceID {
+			if h.Status == "ok" && (expectedDeviceID == "" || h.DeviceID == expectedDeviceID) {
 				return h, true
 			}
 		}
@@ -2162,7 +2254,7 @@ func writeHeadlessWorkloadConfigWithOptions(
 		return fmt.Errorf("marshal headless config.json: %w", err)
 	}
 	encodedCfg = append(encodedCfg, '\n')
-	if err := writeFileAtomic(cfgMgr.GeminiConfigPath(), encodedCfg, 0o600, 0o700); err != nil {
+	if err := writeConfigFileAtomic(cfgMgr.GeminiConfigPath(), encodedCfg, 0o600, 0o700); err != nil {
 		return fmt.Errorf("write %s: %w", cfgMgr.GeminiConfigPath(), err)
 	}
 	if meta != nil {
@@ -2171,7 +2263,7 @@ func writeHeadlessWorkloadConfigWithOptions(
 	}
 
 	var envBuf strings.Builder
-	envBuf.WriteString("# Antigravity Connect — Headless CI/CD Workload Configuration\n")
+	envBuf.WriteString("# AI Enterprise Gateway - Headless CI/CD Workload Configuration\n")
 	envBuf.WriteString("# Permissions: chmod 600 (short-lived scoped agy_bt_ workload token)\n")
 	fmt.Fprintf(&envBuf, "export AGY_LLM_GATEWAY_URL=%s\n", posixShellQuote(gatewayURL))
 	fmt.Fprintf(&envBuf, "export AGY_LLM_GATEWAY_API_KEY=%s\n", posixShellQuote(workloadToken))

@@ -226,8 +226,29 @@ func TestProxySecurityGates_HostCSRFTraversalAndLocalSecret(t *testing.T) {
 		t.Fatalf("expected 401 when X-AGY-Local-Secret wrong, got %d", resp.StatusCode)
 	}
 
-	// 6. Health endpoint works on loopback without secret and leaks ZERO secrets
-	resp, err = client.Get(proxySrv.URL + "/_agy_connect/health")
+	// 6. Health endpoints return only {"ok": true} without X-AGY-Local-Secret (and full snapshot with it).
+	for _, hPath := range []string{"/healthz", "/_agy_connect/health"} {
+		resp, err = client.Get(proxySrv.URL + hPath)
+		if err != nil {
+			t.Fatalf("unauthenticated %s error: %v", hPath, err)
+		}
+		minBytes, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on %s, got %d", hPath, resp.StatusCode)
+		}
+		var minMap map[string]any
+		if err := json.Unmarshal(minBytes, &minMap); err != nil {
+			t.Fatalf("parse unauthenticated %s JSON: %v", hPath, err)
+		}
+		if len(minMap) != 1 || minMap["ok"] != true {
+			t.Fatalf("expected only {\"ok\":true} on unauthenticated %s, got %s", hPath, string(minBytes))
+		}
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/health", nil)
+	req.Header.Set(LocalSecretHeaderName, localSecret)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatalf("health request error: %v", err)
 	}
@@ -244,7 +265,7 @@ func TestProxySecurityGates_HostCSRFTraversalAndLocalSecret(t *testing.T) {
 	if err := json.Unmarshal(bodyBytes, &health); err != nil {
 		t.Fatalf("parse health JSON: %v", err)
 	}
-	if health.Status != "ok" || health.DeviceID != "dev-001" || health.UserEmail != "alice@example.com" {
+	if !health.OK || health.Status != "ok" || health.DeviceID != "dev-001" || health.UserEmail != "alice@example.com" {
 		t.Fatalf("unexpected health payload: %+v", health)
 	}
 
@@ -767,8 +788,10 @@ func TestProxyPermanentRefreshErrorMappingAnd60sBackoff(t *testing.T) {
 				t.Errorf("unexpected error details: %+v", gErr.Error.Details)
 			}
 
-			// 2. /_agy_connect/health exposes lastErrorCode & lastErrorMessage with zero secret leakage
-			hResp, err := proxySrv.Client().Get(proxySrv.URL + "/_agy_connect/health")
+			// 2. Authenticated /_agy_connect/health exposes lastErrorCode & lastErrorMessage with zero secret leakage
+			hReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/health", nil)
+			hReq.Header.Set(LocalSecretHeaderName, localSecret)
+			hResp, err := proxySrv.Client().Do(hReq)
 			if err != nil {
 				t.Fatalf("health GET: %v", err)
 			}
@@ -808,7 +831,9 @@ func TestProxyPermanentRefreshErrorMappingAnd60sBackoff(t *testing.T) {
 				t.Fatalf("expected 2nd broker hit after 60s backoff expired, got %d", got)
 			}
 
-			hResp2, _ := proxySrv.Client().Get(proxySrv.URL + "/_agy_connect/health")
+			hReq2, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/health", nil)
+			hReq2.Header.Set(LocalSecretHeaderName, localSecret)
+			hResp2, _ := proxySrv.Client().Do(hReq2)
 			var health2 HealthResponse
 			_ = json.NewDecoder(hResp2.Body).Decode(&health2)
 			hResp2.Body.Close()
@@ -1142,7 +1167,9 @@ func TestProxyClientVersionBareOTLPRewriteUAAndAttribution(t *testing.T) {
 
 	// 4. Verify local status (/health and /usage) tracks otlpForwardedCount=4, lastOtlpSuccessAt set,
 	//    and OTLP requests did NOT inflate inference RequestCount (only 1 inference call).
-	hResp, err := client.Get(proxySrv.URL + "/_agy_connect/health")
+	hReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/health", nil)
+	hReq.Header.Set(LocalSecretHeaderName, localSecret)
+	hResp, err := client.Do(hReq)
 	if err != nil {
 		t.Fatalf("GET health: %v", err)
 	}

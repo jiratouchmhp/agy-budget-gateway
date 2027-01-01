@@ -637,6 +637,12 @@ export const EN_COPY = {
     ipMismatchTitle: 'Network mismatch detected',
     ipMismatchBody:
       'Network mismatch: this request came from {requestIp} while your browser is on {approverIp}. Only approve if you started this sign-in on your own laptop.',
+    evictionWarning:
+      'Approving this sign-in will sign out {devices} (least recently used), because your company allows {limit}.',
+    evictionWarningNoLimit:
+      'Approving this sign-in will sign out {devices} (least recently used).',
+    evictionLimitOne: '1 device',
+    evictionLimitMany: '{max} devices',
     signedInAs: 'Signed in as',
     deviceDetailsTitle: 'Device requesting access',
     loadingDeviceDetails: 'Loading device details…',

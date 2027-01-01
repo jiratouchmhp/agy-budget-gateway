@@ -1,7 +1,7 @@
 {
   "name": "agy-connect",
   "publisher": "antigravity-gateway",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "displayName": "AI Enterprise Gateway",
   "icon": "assets/icon.png",
   "description": "Connect Antigravity, GitHub Copilot and the agy CLI to your team AI gateway with browser sign-in, live usage tracking, and automatic config restore.",

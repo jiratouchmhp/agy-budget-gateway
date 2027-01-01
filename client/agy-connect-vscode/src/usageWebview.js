@@ -57,7 +57,7 @@ const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 const GAUGE_RADIUS = 15;
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
 
-let DEFAULT_EXTENSION_VERSION = '1.5.1';
+let DEFAULT_EXTENSION_VERSION = '1.6.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -376,8 +376,122 @@ function formatVersionTag(ver) {
 }
 
 /**
+ * Formats a plain, one-sentence explanation for a sign-in renewal or device revocation failure.
+ * @param {{ clockSkewSec?: number | null, authError?: any }} [input={}]
+ * @returns {string}
+ */
+function formatRenewalFailureMessage({ clockSkewSec = null, authError = null } = {}) {
+  const err = authError && typeof authError === 'object' ? authError : null;
+  const code = err && typeof err.code === 'string' ? err.code.trim().toUpperCase() : '';
+  const reason =
+    err && typeof err.revokeReason === 'string' ? err.revokeReason.trim().toLowerCase() : '';
+
+  if (code === 'DEVICE_REVOKED') {
+    if (reason === 'max_devices_exceeded') {
+      const max =
+        typeof err.maxDevicesPerUser === 'number' &&
+        Number.isFinite(err.maxDevicesPerUser) &&
+        err.maxDevicesPerUser > 0
+          ? Math.floor(err.maxDevicesPerUser)
+          : 2;
+      return `You signed in on another computer. Your company allows ${max}, so this one was signed out.`;
+    }
+    if (reason === 'inactivity_expired') {
+      const days =
+        typeof err.refreshTokenTtlDays === 'number' &&
+        Number.isFinite(err.refreshTokenTtlDays) &&
+        err.refreshTokenTtlDays > 0
+          ? Math.floor(err.refreshTokenTtlDays)
+          : 14;
+      return `Signed out after ${days} days without use. Sign in again to reconnect.`;
+    }
+  }
+
+  if (typeof clockSkewSec === 'number' && Number.isFinite(clockSkewSec) && Math.abs(clockSkewSec) > 120) {
+    const mins = Math.max(1, Math.round(Math.abs(clockSkewSec) / 60));
+    const aheadOrBehind = clockSkewSec > 0 ? 'ahead' : 'behind';
+    return `Your computer's clock is ${mins} minutes ${aheadOrBehind}. Sync your clock and try again.`;
+  }
+
+  if (code === 'INVALID_REFRESH_TOKEN') {
+    return 'Your saved sign-in is no longer valid. Sign in again to reconnect.';
+  }
+
+  return 'Cannot renew your sign-in right now. Check your network and try again.';
+}
+
+/**
+ * Reusable single top status card for auth, renewal, service, update, routing, and future budget stops.
+ * Strict nonce-only CSP: zero inline `style=` or `on*=` attributes.
+ *
+ * @param {{
+ *   kind?: string,
+ *   tone?: 'error' | 'warn' | 'info' | 'ok',
+ *   title: string,
+ *   message?: string,
+ *   actionsHtml?: string,
+ *   extraHtml?: string,
+ *   testId?: string,
+ *   role?: string,
+ *   ariaLabel?: string,
+ *   spinner?: boolean,
+ *   dataAttrs?: Record<string, string | null | undefined>
+ * } | null} card
+ * @returns {string}
+ */
+function renderTopStatusCard(card) {
+  if (!card || typeof card !== 'object' || !card.title) return '';
+  const tone = card.tone || 'error';
+  const bannerCls =
+    tone === 'warn'
+      ? 'status-card banner banner-warn anim-rise d-0'
+      : tone === 'info'
+        ? 'status-card banner banner-info anim-rise d-0'
+        : tone === 'ok'
+          ? 'status-card banner banner-ok anim-rise d-0'
+          : 'status-card banner anim-rise d-0';
+  const dotCls =
+    tone === 'warn'
+      ? 'dot-warn'
+      : tone === 'info'
+        ? 'dot-accent'
+        : tone === 'ok'
+          ? 'dot-ok'
+          : 'dot-err';
+  const indicator = card.spinner
+    ? '<span class="spinner-dot" aria-hidden="true"></span>'
+    : `<span class="dot ${dotCls}" aria-hidden="true"></span>`;
+  const testId = card.testId || 'top-status-card';
+  const kind = card.kind || tone;
+  const role = card.role || (tone === 'error' ? 'alert' : 'status');
+  const ariaAttr = card.ariaLabel ? ` aria-label="${escapeHtml(card.ariaLabel)}"` : '';
+  const extraData = card.dataAttrs
+    ? Object.entries(card.dataAttrs)
+        .filter(([, v]) => v !== null && v !== undefined && v !== '')
+        .map(([k, v]) => ` data-${k}="${escapeHtml(String(v))}"`)
+        .join('')
+    : '';
+  const messageHtml = card.message
+    ? `<div class="muted">${escapeHtml(card.message)}</div>`
+    : '';
+  const bodyExtra = card.extraHtml || '';
+  const actions = card.actionsHtml ? `<div class="banner-actions">${card.actionsHtml}</div>` : '';
+  return `
+      <div class="${bannerCls}" data-testid="${escapeHtml(testId)}" data-status-card="${escapeHtml(kind)}"${extraData} role="${escapeHtml(role)}"${ariaAttr}>
+        <div class="banner-head">
+          ${indicator}
+          <span>${escapeHtml(card.title)}</span>
+        </div>
+        ${messageHtml}
+        ${bodyExtra}
+        ${actions}
+      </div>
+    `;
+}
+
+/**
  * Renders the top compact VSIX auto-update banner (`data-testid="vsix-update-banner"`)
- * when an update is available, currently installing, or ready for reload.
+ * when an update is available, currently installing, ready for reload, or blocked by server version.
  * Strict nonce-only CSP: zero inline `style=` or `on*=` attributes.
  *
  * @param {any} updateState
@@ -388,51 +502,68 @@ function renderUpdateBanner(updateState) {
     return '';
   }
   const status = typeof updateState.status === 'string' ? updateState.status.trim() : 'idle';
+  if (status === 'server_behind_min_version' || updateState.serverBehindMinVersion) {
+    const minVer = String(updateState.minClientVersion || '').replace(/^[vV]/, '');
+    const availVer = String(
+      updateState.remoteVersion || updateState.currentVersion || DEFAULT_EXTENSION_VERSION,
+    ).replace(/^[vV]/, '');
+    const msg = minVer
+      ? `Your company asks for v${minVer}, but its server only has v${availVer}. Tell your admin.`
+      : `Your server only has v${availVer} right now. Tell your admin.`;
+    return renderTopStatusCard({
+      kind: 'update',
+      tone: 'warn',
+      title: 'Update blocked by server version',
+      message: msg,
+      testId: 'vsix-update-banner',
+      role: 'alert',
+      dataAttrs: { 'update-status': 'server_behind_min_version' },
+    });
+  }
   if (status === 'available') {
     const mandatory = Boolean(updateState.mandatory);
     const verTag = updateState.remoteVersion ? formatVersionTag(updateState.remoteVersion) : 'new release';
-    const bannerCls = mandatory ? 'banner banner-warn anim-rise d-0' : 'banner banner-info anim-rise d-0';
-    const dotCls = mandatory ? 'dot-err' : 'dot-accent';
     const headline = mandatory
       ? `Mandatory update · ${verTag}`
       : `Update available · ${verTag}`;
-    return `
-      <div class="${bannerCls}" data-testid="vsix-update-banner" data-update-status="available"${mandatory ? ' data-update-mandatory="true"' : ''} role="${mandatory ? 'alert' : 'status'}">
-        <div class="banner-head">
-          <span class="dot ${dotCls}" aria-hidden="true"></span>
-          <span>${escapeHtml(headline)}</span>
-        </div>
-        <div class="banner-actions">
-          <button type="button" class="btn btn-primary" data-action="installUpdate">Install update</button>
-        </div>
-      </div>
-    `;
+    return renderTopStatusCard({
+      kind: 'update',
+      tone: mandatory ? 'warn' : 'info',
+      title: headline,
+      testId: 'vsix-update-banner',
+      role: mandatory ? 'alert' : 'status',
+      dataAttrs: {
+        'update-status': 'available',
+        ...(mandatory ? { 'update-mandatory': 'true' } : {}),
+      },
+      actionsHtml:
+        '<button type="button" class="btn btn-primary" data-action="installUpdate">Install update</button>',
+    });
   }
 
   if (status === 'installing') {
-    return `
-      <div class="banner banner-info anim-rise d-0" data-testid="vsix-update-banner" data-update-status="installing" role="status">
-        <div class="banner-head">
-          <span class="spinner-dot" aria-hidden="true"></span>
-          <span>Verifying SHA-256 &amp; installing update…</span>
-        </div>
-      </div>
-    `;
+    return renderTopStatusCard({
+      kind: 'update',
+      tone: 'info',
+      title: 'Verifying SHA-256 & installing update…',
+      testId: 'vsix-update-banner',
+      spinner: true,
+      dataAttrs: { 'update-status': 'installing' },
+    });
   }
 
   if (status === 'installed_reload_required') {
     const verTag = formatVersionTag(updateState.installedVersion || updateState.remoteVersion);
-    return `
-      <div class="banner banner-ok anim-rise d-0" data-testid="vsix-update-banner" data-update-status="installed_reload_required" role="status">
-        <div class="banner-head">
-          <span class="dot dot-ok" aria-hidden="true"></span>
-          <span>${escapeHtml(BRAND_NAME)} ${escapeHtml(verTag)} ready</span>
-        </div>
-        <div class="banner-actions">
-          <button type="button" class="btn btn-primary" data-action="reloadWindow">Reload Window</button>
-        </div>
-      </div>
-    `;
+    return renderTopStatusCard({
+      kind: 'update',
+      tone: 'ok',
+      title: `${BRAND_NAME} ${verTag} ready`,
+      message: 'Update ready, reload to use it. Reloading stops any running agent.',
+      testId: 'vsix-update-banner',
+      dataAttrs: { 'update-status': 'installed_reload_required' },
+      actionsHtml:
+        '<button type="button" class="btn btn-primary" data-action="reloadWindow">Reload Window</button>',
+    });
   }
 
   return '';
@@ -467,6 +598,9 @@ function renderExtensionUpdatesCard(updateState, { compact = false } = {}) {
   } else if (status === 'installed_reload_required') {
     statusPillText = 'Reload required';
     statusPillCls = 'pill pill-saved';
+  } else if (status === 'server_behind_min_version' || st.serverBehindMinVersion) {
+    statusPillText = 'Update blocked';
+    statusPillCls = 'pill pill-warn';
   } else if (status === 'available') {
     statusPillText = st.mandatory ? 'Mandatory update' : 'Update available';
     statusPillCls = st.mandatory ? 'pill pill-warn' : 'pill pill-accent';
@@ -475,10 +609,16 @@ function renderExtensionUpdatesCard(updateState, { compact = false } = {}) {
     statusPillCls = 'pill pill-warn';
   }
 
+  const serverBehindText =
+    (status === 'server_behind_min_version' || st.serverBehindMinVersion) && st.minClientVersion
+      ? `Your company asks for ${formatVersionTag(st.minClientVersion)}, but its server only has ${formatVersionTag(st.remoteVersion || st.currentVersion || DEFAULT_EXTENSION_VERSION)}. Tell your admin.`
+      : '';
   const errorLine =
     status === 'error' && typeof st.error === 'string' && st.error.trim()
       ? `<div class="update-error muted">${escapeHtml(st.error.trim())}</div>`
-      : '';
+      : serverBehindText
+        ? `<div class="update-error muted">${escapeHtml(serverBehindText)}</div>`
+        : '';
 
   const extraActionBtn =
     status === 'available'
@@ -580,6 +720,7 @@ function renderCopilotCard(copilot) {
     ready: ['dot-live', 'Your models are ready in the Copilot CLI'],
     unreadable: ['dot-warn', 'The Copilot CLI has no models yet, because its providers.json has a mistake in it'],
     name_taken: ['dot-warn', 'The Copilot CLI already has another provider called company-gateway'],
+    unwritable: ['dot-warn', 'The Copilot CLI has no models yet, because providers.json could not be updated'],
   };
   const chatView = hasChat ? chat[state] : null;
   const cliView = ['off', 'signed_out', 'remote', 'connecting'].includes(state) ? null : terminal[cli];
@@ -1191,6 +1332,20 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
   const nowMs =
     typeof state.nowMs === 'number' && Number.isFinite(state.nowMs) ? state.nowMs : Date.now();
   const authError = state.authError && typeof state.authError === 'object' ? state.authError : null;
+  const refreshError =
+    state.refreshError && typeof state.refreshError === 'object'
+      ? state.refreshError
+      : state.renewalFailure && typeof state.renewalFailure === 'object'
+        ? state.renewalFailure
+        : null;
+  const hasValidToken = state.hasValidToken !== undefined ? Boolean(state.hasValidToken) : true;
+  const clockSkewSec =
+    typeof state.clockSkewSec === 'number' && Number.isFinite(state.clockSkewSec)
+      ? state.clockSkewSec
+      : refreshError && typeof refreshError.clockSkewSec === 'number' && Number.isFinite(refreshError.clockSkewSec)
+        ? refreshError.clockSkewSec
+        : null;
+  const externalDaemonStopped = Boolean(state.externalDaemonStopped);
   const preconfiguredHost =
     typeof state.preconfiguredHost === 'string' && state.preconfiguredHost.trim()
       ? state.preconfiguredHost.trim()
@@ -1285,7 +1440,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       --agy-btn-sec-bg: var(--vscode-button-secondaryBackground, rgba(255, 255, 255, 0.07));
       --agy-btn-sec-fg: var(--vscode-button-secondaryForeground, var(--agy-fg));
       --agy-accent: #155dfc;
-      --agy-accent-2: #2b7fff;
+      --agy-accent-2: #60a5fa;
       --agy-sky: #38bdf8;
       --agy-cached: #0ea5e9;
       --agy-thinking: #6366f1;
@@ -1315,6 +1470,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       --agy-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
       --agy-shadow-hover: 0 4px 12px rgba(15, 23, 42, 0.08);
       --agy-btn-sec-bg: var(--vscode-button-secondaryBackground, #f3f4f6);
+      --agy-accent-2: var(--vscode-textLink-foreground, #1447e6);
       --agy-green-fg: #15803d;
       --agy-amber-fg: #b45309;
       --agy-red-fg: #b91c1c;
@@ -1609,8 +1765,9 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       align-items: center;
       flex-shrink: 0;
     }
-    body.vscode-light .pill-effort {
-      color: #4f46e5;
+    body.vscode-light .pill-effort,
+    body.vscode-high-contrast-light .pill-effort {
+      color: #4338ca;
       background: rgba(99, 102, 241, 0.10);
     }
 
@@ -2184,6 +2341,29 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     .mv-badge.mv-p-minimax { background: rgba(225, 29, 72, 0.14); color: #f43f5e; }
     .mv-badge.mv-p-custom_openai { background: rgba(100, 116, 139, 0.16); color: #94a3b8; }
     .mv-badge.mv-p-vertex_partner { background: rgba(43, 127, 255, 0.14); color: #2b7fff; }
+    body.vscode-light .mv-badge,
+    body.vscode-high-contrast-light .mv-badge {
+      background: rgba(20, 71, 230, 0.10);
+      color: var(--vscode-textLink-foreground, #1447e6);
+    }
+    body.vscode-light .mv-badge.mv-p-google,
+    body.vscode-high-contrast-light .mv-badge.mv-p-google,
+    body.vscode-light .mv-badge.mv-p-meta,
+    body.vscode-high-contrast-light .mv-badge.mv-p-meta,
+    body.vscode-light .mv-badge.mv-p-vertex_partner,
+    body.vscode-high-contrast-light .mv-badge.mv-p-vertex_partner,
+    body.vscode-light .mv-badge.mv-p-together,
+    body.vscode-high-contrast-light .mv-badge.mv-p-together,
+    body.vscode-light .mv-badge.mv-p-moonshot,
+    body.vscode-high-contrast-light .mv-badge.mv-p-moonshot {
+      color: var(--vscode-textLink-foreground, #1447e6);
+    }
+    body.vscode-light .mv-badge.mv-p-anthropic,
+    body.vscode-high-contrast-light .mv-badge.mv-p-anthropic { color: #9a3412; }
+    body.vscode-light .mv-badge.mv-p-openai,
+    body.vscode-high-contrast-light .mv-badge.mv-p-openai { color: #047857; }
+    body.vscode-light .mv-badge.mv-p-custom_openai,
+    body.vscode-high-contrast-light .mv-badge.mv-p-custom_openai { color: #334155; }
 
     .tool-chip-icon, .os-chip-icon {
       width: 22px;
@@ -3072,30 +3252,46 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       : '';
     const disconnectedAuthFallback = (() => {
       const code = authError && typeof authError.code === 'string' ? authError.code.trim().toUpperCase() : '';
+      const reason =
+        authError && typeof authError.revokeReason === 'string'
+          ? authError.revokeReason.trim().toLowerCase()
+          : '';
+      if (code === 'DEVICE_REVOKED' && (reason === 'max_devices_exceeded' || reason === 'inactivity_expired')) {
+        return formatRenewalFailureMessage({ authError });
+      }
       if (code === 'DEVICE_REVOKED') {
-        return 'Previous device revoked (DEVICE_REVOKED) — sign in again to reconnect.';
+        return 'Previous device was signed out. Sign in again to reconnect.';
       }
       if (code === 'DEVICE_NOT_FOUND') {
-        return 'Previous device registration was removed (DEVICE_NOT_FOUND) — sign in again to reconnect.';
+        return 'Previous device registration was removed. Sign in again to reconnect.';
+      }
+      if (code === 'INVALID_REFRESH_TOKEN') {
+        return 'Your saved sign-in is no longer valid. Sign in again to reconnect.';
       }
       if (code === 'REFRESH_TOKEN_REUSE' || code === 'TOKEN_REUSE_DETECTED') {
-        return `Previous session revoked for security (${code}) — sign in again to reconnect.`;
+        return 'Previous session was signed out for security. Sign in again to reconnect.';
       }
       if (code === 'USER_INACTIVE') {
-        return 'Account is inactive (USER_INACTIVE) — contact your administrator, then sign in again.';
+        return 'Your account is inactive. Contact your administrator, then sign in again.';
       }
-      return 'Previous session ended — sign in again to reconnect.';
+      return 'Previous session ended. Sign in again to reconnect.';
     })();
+    const disconnectedAuthMessage =
+      (authError && authError.shortMessage) ||
+      (authError && authError.code === 'DEVICE_REVOKED' && authError.revokeReason
+        ? formatRenewalFailureMessage({ authError })
+        : '') ||
+      (authError && (authError.fix || authError.message)) ||
+      disconnectedAuthFallback;
     const disconnectedAuthBannerHtml = authError
-      ? `
-        <div class="banner anim-rise d-0" role="alert" data-testid="disconnected-auth-banner">
-          <div class="banner-head">
-            <span class="dot dot-err"></span>
-            <span>Reconnect required${authError.code ? ` (${escapeHtml(authError.code)})` : ''}</span>
-          </div>
-          <div class="muted">${escapeHtml(authError.shortMessage || authError.fix || authError.message || disconnectedAuthFallback)}</div>
-        </div>
-      `
+      ? renderTopStatusCard({
+          kind: 'auth',
+          tone: 'error',
+          title: `Reconnect required${authError.code ? ` (${authError.code})` : ''}`,
+          message: disconnectedAuthMessage,
+          testId: 'disconnected-auth-banner',
+          role: 'alert',
+        })
       : '';
     const disconnectedUpdateFooterHtml = renderExtensionUpdatesCard(updateState, { compact: true });
     bodyHtml = `
@@ -3167,6 +3363,21 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       (routing && routing.reloadRecommended) || routingStatus === 'reload_needed',
     );
 
+    const copilotState = state.copilot && typeof state.copilot === 'object' ? state.copilot : null;
+    const copilotReady = Boolean(
+      copilotState &&
+        (copilotState.state === 'ready' ||
+          (copilotState.cli === 'ready' &&
+            !['off', 'signed_out', 'remote', 'connecting'].includes(copilotState.state))),
+    );
+    const renewalFailed = Boolean(!authError && !hasValidToken && refreshError);
+    const renewalMessage = renewalFailed
+      ? formatRenewalFailureMessage({ clockSkewSec, authError: null })
+      : '';
+    const copilotOnlyReady = Boolean(
+      routingExtensionMissing && copilotReady && hasValidToken && !authError && !externalDaemonStopped,
+    );
+
     const routingRestarting = routingStatus === 'restarting';
     const noModels =
       routingModelCount === 0 && !routingReloadRecommended && !routingRestarting && !authError;
@@ -3190,7 +3401,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     const routingNeedsAttention =
       routingStatus === 'restarting' ||
       routingReloadRecommended ||
-      routingExtensionMissing ||
+      (routingExtensionMissing && !copilotOnlyReady) ||
       noModels ||
       routingStatus === 'error';
 
@@ -3202,13 +3413,28 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     let healthPillTone = 'pill-ok';
     let healthDotClass = 'dot-live';
     let healthPillLabel = 'Live';
-    let healthPillTitle = 'Connection healthy — click to inspect routing and devices';
+    let healthPillTitle = 'Connection healthy. Click to inspect routing and devices.';
 
     if (authError) {
       healthPillTone = 'pill-err';
       healthDotClass = 'dot-err';
       healthPillLabel = 'Error';
-      healthPillTitle = authError.message || 'Authentication error — reconnect required';
+      healthPillTitle = authError.shortMessage || authError.message || 'Sign in again to reconnect.';
+    } else if (renewalFailed) {
+      healthPillTone = 'pill-err';
+      healthDotClass = 'dot-err';
+      healthPillLabel = 'Cannot renew';
+      healthPillTitle = renewalMessage;
+    } else if (!hasValidToken) {
+      healthPillTone = 'pill-warn';
+      healthDotClass = 'dot-warn';
+      healthPillLabel = 'Sign-in expired';
+      healthPillTitle = 'Waiting for a fresh sign-in token.';
+    } else if (externalDaemonStopped) {
+      healthPillTone = 'pill-err';
+      healthDotClass = 'dot-err';
+      healthPillLabel = 'Service stopped';
+      healthPillTitle = 'The agy-connect service is stopped.';
     } else if (routingStatus === 'error') {
       healthPillTone = 'pill-err';
       healthDotClass = 'dot-err';
@@ -3219,7 +3445,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       healthDotClass = 'dot-warn';
       healthPillLabel = 'Restart';
       healthPillTitle = restartText;
-    } else if (routingExtensionMissing) {
+    } else if (routingExtensionMissing && !copilotOnlyReady) {
       healthPillTone = 'pill-warn';
       healthDotClass = 'dot-warn';
       healthPillLabel = 'Check route';
@@ -3251,111 +3477,138 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
     const primaryIdentity = teamName || userEmail;
     const secondaryIdentity = teamName && userEmail && teamName !== userEmail ? userEmail : '';
 
-    // Conditional Attention Banners
+    // Single reusable top status card (highest priority wins)
+    const authCardMessage =
+      authError && authError.shortMessage
+        ? authError.shortMessage
+        : authError &&
+            (authError.code === 'DEVICE_REVOKED' || authError.code === 'INVALID_REFRESH_TOKEN') &&
+            (authError.revokeReason || authError.code === 'INVALID_REFRESH_TOKEN')
+          ? formatRenewalFailureMessage({ clockSkewSec, authError })
+          : authError && (authError.fix || authError.message)
+            ? authError.fix || authError.message
+            : 'Sign in again to reconnect this device.';
     const authBannerHtml = authError
-      ? `
-        <div class="banner anim-rise d-0" role="alert">
-          <div class="banner-head">
-            <span class="dot dot-err"></span>
-            <span>Reconnect required${authError.code ? ` (${escapeHtml(authError.code)})` : ''}</span>
-          </div>
-          <div class="muted">${escapeHtml(authError.fix || authError.message || 'Sign in again to reconnect this device.')}</div>
-          <div class="banner-actions">
-            <button type="button" class="btn btn-primary" data-action="signIn">Reconnect device</button>
-          </div>
-        </div>
-      `
+      ? renderTopStatusCard({
+          kind: 'auth',
+          tone: 'error',
+          title: `Reconnect required${authError.code ? ` (${authError.code})` : ''}`,
+          message: authCardMessage,
+          role: 'alert',
+          actionsHtml:
+            '<button type="button" class="btn btn-primary" data-action="signIn">Reconnect device</button>',
+        })
       : '';
 
+    const renewalBannerHtml = renewalFailed
+      ? renderTopStatusCard({
+          kind: 'renewal',
+          tone: 'error',
+          title: 'Cannot renew your sign-in',
+          message: renewalMessage,
+          role: 'alert',
+          actionsHtml:
+            '<button type="button" class="btn btn-primary" data-action="refresh">Try again</button>' +
+            '<button type="button" class="btn" data-action="signIn">Sign in again</button>',
+        })
+      : '';
+
+    const serviceStoppedBannerHtml =
+      !authError && !renewalFailed && externalDaemonStopped
+        ? renderTopStatusCard({
+            kind: 'service_stopped',
+            tone: 'error',
+            title: 'Service stopped',
+            message: 'The agy-connect service is not running. Start it again to keep using company models.',
+            role: 'alert',
+            actionsHtml:
+              '<button type="button" class="btn btn-primary" data-action="refresh">Check again</button>' +
+              '<button type="button" class="btn" data-action="status">Connection details</button>',
+          })
+        : '';
+
     const cloudErrorBannerHtml =
-      !authError && snapshot && snapshot.lastCloudError
-        ? `
-          <div class="banner banner-warn anim-rise d-0" role="status">
-            <div class="banner-head">
-              <span class="dot dot-warn"></span>
-              <span>Cloud sync paused</span>
-            </div>
-            <div class="muted">Showing local data — ${escapeHtml(snapshot.lastCloudError)}</div>
-          </div>
-        `
+      !authError && !renewalFailed && !externalDaemonStopped && snapshot && snapshot.lastCloudError
+        ? renderTopStatusCard({
+            kind: 'cloud_sync',
+            tone: 'warn',
+            title: 'Cloud sync paused',
+            message: `Showing local data. ${snapshot.lastCloudError}`,
+            role: 'status',
+          })
         : '';
 
     let routingAttentionBannerHtml = '';
-    if (!authError && routingNeedsAttention) {
+    if (!authError && !renewalFailed && !externalDaemonStopped && routingNeedsAttention) {
       if (routingStatus === 'restarting') {
-        routingAttentionBannerHtml = `
-          <div class="banner banner-warn anim-rise d-0" role="status" aria-label="Gateway routing status">
-            <div class="banner-head">
-              <span class="spinner-dot" aria-hidden="true"></span>
-              <span>Restarting Antigravity…</span>
-            </div>
-          </div>
-        `;
+        routingAttentionBannerHtml = renderTopStatusCard({
+          kind: 'routing',
+          tone: 'warn',
+          title: 'Restarting Antigravity…',
+          spinner: true,
+          ariaLabel: 'Gateway routing status',
+        });
       } else if (routingReloadRecommended) {
-        routingAttentionBannerHtml = `
-          <div class="banner banner-warn anim-rise d-0" role="alert" aria-label="Gateway routing action required">
-            <div class="banner-head">
-              <span class="dot dot-warn"></span>
-              <span>${restartText}</span>
-            </div>
-            ${
-              modelCountText || latencyText
-                ? `<div class="routing-metrics">
+        routingAttentionBannerHtml = renderTopStatusCard({
+          kind: 'routing',
+          tone: 'warn',
+          title: restartText,
+          role: 'alert',
+          ariaLabel: 'Gateway routing action required',
+          extraHtml:
+            modelCountText || latencyText
+              ? `<div class="routing-metrics">
                     ${modelCountText ? `<span class="pill mono">${escapeHtml(modelCountText)} verified</span>` : ''}
                     ${latencyText ? `<span class="pill mono">${escapeHtml(latencyText)}</span>` : ''}
                   </div>`
-                : ''
-            }
-            <div class="banner-actions">
-              ${restartButtonHtml}
-              <button type="button" class="btn" data-action="verifyRoute">Check connection</button>
-            </div>
-          </div>
-        `;
-      } else if (routingExtensionMissing) {
-        routingAttentionBannerHtml = `
-          <div class="banner banner-warn anim-rise d-0" role="alert" aria-label="Gateway routing action required">
-            <div class="banner-head">
-              <span class="dot dot-warn"></span>
-              <span>Install Google Antigravity to chat in VS Code</span>
-            </div>
-            <div class="banner-actions">
-              <button type="button" class="btn btn-primary" data-action="installAntigravity">Install Antigravity</button>
-              <button type="button" class="btn" data-action="verifyRoute">Check connection</button>
-            </div>
-          </div>
-        `;
+              : '',
+          actionsHtml: `${restartButtonHtml}<button type="button" class="btn" data-action="verifyRoute">Check connection</button>`,
+        });
+      } else if (routingExtensionMissing && !copilotOnlyReady) {
+        routingAttentionBannerHtml = renderTopStatusCard({
+          kind: 'routing',
+          tone: 'warn',
+          title: 'Install Google Antigravity to chat in VS Code',
+          role: 'alert',
+          ariaLabel: 'Gateway routing action required',
+          actionsHtml:
+            '<button type="button" class="btn btn-primary" data-action="installAntigravity">Install Antigravity</button>' +
+            '<button type="button" class="btn" data-action="verifyRoute">Check connection</button>',
+        });
       } else if (routingStatus === 'error') {
         const errTitle = routingLastError
           ? `Gateway route error: ${routingLastError}`
           : 'Gateway route check failed';
-        routingAttentionBannerHtml = `
-          <div class="banner anim-rise d-0" role="alert" aria-label="Gateway routing error">
-            <div class="banner-head">
-              <span class="dot dot-err"></span>
-              <span>${escapeHtml(errTitle)}</span>
-            </div>
-            <div class="banner-actions">
-              <button type="button" class="btn btn-primary" data-action="verifyRoute">Check connection</button>
-              <button type="button" class="btn" data-action="restartAntigravity">${restartLabel}</button>
-            </div>
-          </div>
-        `;
+        routingAttentionBannerHtml = renderTopStatusCard({
+          kind: 'routing',
+          tone: 'error',
+          title: errTitle,
+          role: 'alert',
+          ariaLabel: 'Gateway routing error',
+          actionsHtml:
+            `<button type="button" class="btn btn-primary" data-action="verifyRoute">Check connection</button>` +
+            `<button type="button" class="btn" data-action="restartAntigravity">${restartLabel}</button>`,
+        });
       } else if (noModels) {
-        routingAttentionBannerHtml = `
-          <div class="banner banner-warn anim-rise d-0" role="status" aria-label="Gateway models">
-            <div class="banner-head">
-              <span class="dot dot-warn"></span>
-              <span>${noModelsText}</span>
-            </div>
-            <div class="muted">Ask your administrator to enable one, then check again.</div>
-            <div class="banner-actions">
-              <button type="button" class="btn btn-primary" data-action="verifyRoute">Check again</button>
-            </div>
-          </div>
-        `;
+        routingAttentionBannerHtml = renderTopStatusCard({
+          kind: 'routing',
+          tone: 'warn',
+          title: noModelsText,
+          message: 'Ask your administrator to enable one, then check again.',
+          ariaLabel: 'Gateway models',
+          actionsHtml:
+            '<button type="button" class="btn btn-primary" data-action="verifyRoute">Check again</button>',
+        });
       }
     }
+
+    const topStatusCardHtml =
+      authBannerHtml ||
+      renewalBannerHtml ||
+      serviceStoppedBannerHtml ||
+      updateBannerHtml ||
+      routingAttentionBannerHtml ||
+      cloudErrorBannerHtml;
 
     // Zero-request Ready-to-Code card
     const cloudTodayReqs =
@@ -3381,6 +3634,9 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
 
     const readyCardHtml =
       !authError &&
+      !renewalFailed &&
+      !externalDaemonStopped &&
+      hasValidToken &&
       !routingReloadRecommended &&
       !routingRestarting &&
       !noModels &&
@@ -3854,7 +4110,14 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       <button type="button" class="btn" data-action="restartAntigravity">${restartLabel}</button>
     `;
 
-    if (routingStatus === 'restarting') {
+    let antigravityQuietHintHtml = '';
+    if (externalDaemonStopped) {
+      routingDotEl = '<span class="dot dot-err"></span>';
+      routingSummaryText = 'The agy-connect service stopped';
+      routingButtonsHtml = `
+        <button type="button" class="btn btn-primary" data-action="refresh">Check again</button>
+      `;
+    } else if (routingStatus === 'restarting') {
       routingDotEl = '<span class="spinner-dot" aria-hidden="true"></span>';
       routingSummaryText = 'Restarting Antigravity…';
     } else if (routingReloadRecommended) {
@@ -3864,6 +4127,14 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
         ${restartButtonHtml}
         <button type="button" class="btn" data-action="verifyRoute">Check connection</button>
       `;
+    } else if (routingExtensionMissing && copilotOnlyReady) {
+      routingDotEl = '<span class="dot dot-live"></span>';
+      routingSummaryText = 'Gateway routing active for Copilot';
+      routingButtonsHtml = `
+        <button type="button" class="btn" data-action="verifyRoute">Check connection</button>
+      `;
+      antigravityQuietHintHtml =
+        '<div class="routing-note">Want Antigravity too? <button type="button" class="btn-link" data-action="installAntigravity">Install Google Antigravity</button>.</div>';
     } else if (routingExtensionMissing) {
       routingDotEl = '<span class="dot dot-warn"></span>';
       routingSummaryText = 'Install Google Antigravity to chat in VS Code';
@@ -3888,13 +4159,15 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
       routingSummaryText = 'Gateway routing active';
     }
 
-    const topoStatus = routingReloadRecommended || noModels
-      ? 'reload_needed'
-      : routingExtensionMissing
-        ? 'extension_missing'
-        : routingStatus === 'idle'
-          ? 'active'
-          : routingStatus;
+    const topoStatus = externalDaemonStopped
+      ? 'error'
+      : routingReloadRecommended || noModels
+        ? 'reload_needed'
+        : routingExtensionMissing && !copilotOnlyReady
+          ? 'extension_missing'
+          : routingStatus === 'idle' || copilotOnlyReady
+            ? 'active'
+            : routingStatus;
 
     // Telemetry & workspace card
     const otlpEventsSent = Math.max(0, Math.round(toSafeNumber(local && local.otlpEventsSent, 0)));
@@ -3965,10 +4238,7 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
           </div>
         </header>
 
-        ${updateBannerHtml}
-        ${authBannerHtml}
-        ${cloudErrorBannerHtml}
-        ${routingAttentionBannerHtml}
+        ${topStatusCardHtml}
         ${readyCardHtml}
 
         <div class="switcher-row">
@@ -4086,6 +4356,8 @@ function renderUsageWebviewHtml(snapshot, options = {}) {
               ${routingButtonsHtml}
             </div>
             <div class="routing-note">Disconnecting or uninstalling restores your default models automatically.</div>
+            <div class="routing-note">The agy CLI and desktop app route through the gateway while VS Code is open. Install agy-connect to keep them routed after closing VS Code.</div>
+            ${antigravityQuietHintHtml}
           </section>
 
           ${renderCopilotCard(state.copilot)}
@@ -4378,6 +4650,8 @@ module.exports = {
   buildModelCatalogMap,
   mergeRecentCalls,
   resolveWindowMetrics,
+  formatRenewalFailureMessage,
+  renderTopStatusCard,
   renderUsageWebviewHtml,
   createUsageViewProvider,
   openUsagePanel,

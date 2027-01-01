@@ -359,6 +359,8 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     pending_billing_cycle_effective_at TIMESTAMPTZ,
     laptop_safety_policy_json       TEXT,
     copilot_enabled                 BOOLEAN NOT NULL DEFAULT TRUE,
+    copilot_default_model_id        TEXT,
+    copilot_small_task_model_id     TEXT DEFAULT 'gemini-4-hydrogen',
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -830,6 +832,8 @@ BEGIN
         UPDATE ops_settings SET copilot_enabled = FALSE WHERE enforce_antigravity_client_only;
     END IF;
 END $$;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_default_model_id TEXT;
+ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS copilot_small_task_model_id TEXT DEFAULT 'gemini-4-hydrogen';
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS context_window_tokens INTEGER;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS max_output_tokens INTEGER;
 ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS supports_images BOOLEAN;

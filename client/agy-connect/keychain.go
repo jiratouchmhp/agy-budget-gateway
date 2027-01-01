@@ -479,6 +479,7 @@ type StoredCredentials struct {
 	ExportStandardOtel    bool                `json:"exportStandardOtel,omitempty"`
 	NoAttribution         bool                `json:"noAttribution,omitempty"`
 	AllowedModels         []AllowedModelEntry `json:"allowedModels,omitempty"`
+	CopilotSettings       *CopilotSettings    `json:"copilotSettings,omitempty"`
 	UpdatedAt             string              `json:"updatedAt,omitempty"`
 }
 
@@ -537,7 +538,18 @@ func (c *StoredCredentials) Clone() *StoredCredentials {
 	if len(c.AllowedModels) > 0 {
 		cp.AllowedModels = cloneAllowedModels(c.AllowedModels)
 	}
+	if c.CopilotSettings != nil {
+		cp.CopilotSettings = cloneCopilotSettings(c.CopilotSettings)
+	}
 	return &cp
+}
+
+// CopilotDefaultModelID returns the trimmed default Copilot model ID stored on the credentials, if any.
+func (c *StoredCredentials) CopilotDefaultModelID() string {
+	if c == nil || c.CopilotSettings == nil || c.CopilotSettings.DefaultModelID == nil {
+		return ""
+	}
+	return strings.TrimSpace(*c.CopilotSettings.DefaultModelID)
 }
 
 // SecretStore abstracts OS-native credential storage (Keychain / DPAPI / libsecret + encrypted fallback).

@@ -636,6 +636,12 @@ export const TH_COPY: PortalCopy = {
     ipMismatchTitle: 'ตรวจพบเครือข่ายไม่ตรงกัน',
     ipMismatchBody:
       'เครือข่ายไม่ตรงกัน: คำขอนี้มาจาก {requestIp} ขณะที่เบราว์เซอร์ของคุณอยู่ที่ {approverIp} อนุมัติเฉพาะเมื่อคุณเริ่มการเข้าสู่ระบบนี้จากเครื่องของคุณเองเท่านั้น',
+    evictionWarning:
+      'การอนุมัตินี้จะออกจากระบบบน {devices} (ไม่ได้ใช้งานนานที่สุด) เนื่องจากหน่วยงานของคุณอนุญาตได้สูงสุด {limit}',
+    evictionWarningNoLimit:
+      'การอนุมัตินี้จะออกจากระบบบน {devices} (ไม่ได้ใช้งานนานที่สุด)',
+    evictionLimitOne: '1 อุปกรณ์',
+    evictionLimitMany: '{max} อุปกรณ์',
     signedInAs: 'เข้าสู่ระบบในนาม',
     deviceDetailsTitle: 'อุปกรณ์ที่กำลังขอสิทธิ์เข้าถึง',
     loadingDeviceDetails: 'กำลังโหลดข้อมูลอุปกรณ์…',

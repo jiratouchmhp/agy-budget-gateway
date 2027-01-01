@@ -23,6 +23,8 @@ import {
   resolveModelAlias,
   resolveModelEffortLevels,
   type BrokerAllowedModelEntry,
+  type BrokerCopilotSettings,
+  type BrokerModelPricingEntry,
   type IdpConfig,
   type IdpSourceConfig,
   type ModelCatalogEntry,
@@ -459,16 +461,26 @@ async function computeEffectiveAllowedModelsForUser(
   services: AppServices,
   user: Pick<User, 'orgId' | 'buId' | 'teamId' | 'userId'>,
 ): Promise<BrokerAllowedModelEntry[]> {
-  const [orgPolicy, buPolicy, teamPolicy, userPolicy, models, servedSet] = await Promise.all([
-    services.repo.getBudgetPolicy('org', user.orgId),
-    services.repo.getBudgetPolicy('bu', user.buId),
-    services.repo.getBudgetPolicy('team', user.teamId),
-    services.repo.getBudgetPolicy('user', user.userId),
-    services.repo.listModels(),
-    services.litellmClient.isRemote
-      ? services.litellmClient.listServedModels().catch(() => null)
-      : Promise.resolve(null),
-  ]);
+  const [orgPolicy, buPolicy, teamPolicy, userPolicy, memberships, models, servedSet] =
+    await Promise.all([
+      services.repo.getBudgetPolicy('org', user.orgId),
+      services.repo.getBudgetPolicy('bu', user.buId),
+      services.repo.getBudgetPolicy('team', user.teamId),
+      services.repo.getBudgetPolicy('user', user.userId),
+      services.repo.listUserMemberships(user.userId),
+      services.repo.listModels(),
+      services.litellmClient.isRemote
+        ? services.litellmClient.listServedModels().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+  const userTeamIds = Array.from(
+    new Set(
+      [user.teamId, ...memberships.map((m) => m.teamId)]
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0),
+    ),
+  );
 
   const allowLists = [
     orgPolicy?.allowedModelIds,
@@ -516,6 +528,7 @@ async function computeEffectiveAllowedModelsForUser(
         { ...m, routeSyncStatus },
         {
           teamId: user.teamId,
+          teamIds: userTeamIds,
           allowedModelIds: effectiveAllowedSet,
         },
       );
@@ -760,6 +773,42 @@ async function isExternalUserWithoutAutoOffboarding(
   return !providerSupportsAutoOffboarding(idpConfig, idpSources, user);
 }
 
+function parseDeviceActivityMs(
+  device: Pick<EnrolledDeviceRecord, 'lastSeenAt' | 'prevRefreshRotatedAt' | 'createdAt'>,
+): number {
+  for (const raw of [device.lastSeenAt, device.prevRefreshRotatedAt, device.createdAt]) {
+    if (!raw) continue;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return 0;
+}
+
+function sortDevicesLeastRecentlyUsed<
+  T extends Pick<EnrolledDeviceRecord, 'deviceId' | 'lastSeenAt' | 'prevRefreshRotatedAt' | 'createdAt'>,
+>(devices: readonly T[]): T[] {
+  return [...devices].sort((a, b) => {
+    const activityDiff = parseDeviceActivityMs(a) - parseDeviceActivityMs(b);
+    if (activityDiff !== 0) return activityDiff;
+    const createdA = Date.parse(a.createdAt);
+    const createdB = Date.parse(b.createdAt);
+    const createdDiff = (Number.isFinite(createdA) ? createdA : 0) - (Number.isFinite(createdB) ? createdB : 0);
+    if (createdDiff !== 0) return createdDiff;
+    return a.deviceId.localeCompare(b.deviceId);
+  });
+}
+
+function buildBrokerCopilotSettings(opsSettings: OpsSettings): BrokerCopilotSettings {
+  return {
+    enabled: opsSettings.copilotEnabled ?? true,
+    defaultModelId: opsSettings.copilotDefaultModelId ?? null,
+    smallTaskModelId:
+      opsSettings.copilotSmallTaskModelId !== undefined
+        ? opsSettings.copilotSmallTaskModelId
+        : 'gemini-4-hydrogen',
+  };
+}
+
 async function enrollDeviceAndMintTokens(params: {
   req: FastifyRequest;
   services: AppServices;
@@ -795,7 +844,7 @@ async function enrollDeviceAndMintTokens(params: {
         const evictedIds: string[] = [];
         if (activeDevices.length >= maxDevices) {
           const evictCount = activeDevices.length - maxDevices + 1;
-          const toEvict = activeDevices.slice(0, evictCount);
+          const toEvict = sortDevicesLeastRecentlyUsed(activeDevices).slice(0, evictCount);
           const evictedAt = new Date().toISOString();
           for (const oldDevice of toEvict) {
             await services.repo.revokeEnrolledDevice(
@@ -875,6 +924,7 @@ async function enrollDeviceAndMintTokens(params: {
     teamName: team.name,
     cohortExpiresAt: team.expiresAt ?? null,
     allowedModels,
+    copilotSettings: buildBrokerCopilotSettings(opsSettings),
   };
 }
 
@@ -1106,10 +1156,28 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       }
 
       const requestIpPrefix = enrollment.requestIpPrefix ?? null;
-      const approverIpPrefix = await deriveRequestIpPrefix(req, services);
+      const [approverIpPrefix, opsSettings, activeDevices] = await Promise.all([
+        deriveRequestIpPrefix(req, services),
+        services.repo.getOpsSettings(),
+        services.repo.listActiveDevicesForUser(authUser.userId),
+      ]);
       const ipPrefixMismatch = Boolean(
         requestIpPrefix && approverIpPrefix && requestIpPrefix !== approverIpPrefix,
       );
+      const maxDevicesPerUser = Math.min(10, Math.max(1, opsSettings.maxDevicesPerUser ?? 2));
+      const activeDeviceCount = activeDevices.length;
+      const willSignOutDevices =
+        activeDeviceCount >= maxDevicesPerUser
+          ? sortDevicesLeastRecentlyUsed(activeDevices)
+              .slice(0, activeDeviceCount - maxDevicesPerUser + 1)
+              .map((d) => ({
+                deviceId: d.deviceId,
+                deviceName: d.deviceName,
+                os: d.os,
+                arch: d.arch,
+                lastSeenAt: d.lastSeenAt || null,
+              }))
+          : [];
 
       return {
         enrollmentId: enrollment.enrollmentId,
@@ -1120,6 +1188,9 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         requestIpPrefix,
         approverIpPrefix,
         ipPrefixMismatch,
+        maxDevicesPerUser,
+        activeDeviceCount,
+        willSignOutDevices,
         createdAt: enrollment.createdAt,
         expiresAt: enrollment.expiresAt,
       };
@@ -1648,7 +1719,13 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
-    if (device.status !== 'active' || Date.parse(device.refreshExpiresAt) <= Date.now()) {
+    const maxDevicesPerUser = Math.min(10, Math.max(1, opsSettings.maxDevicesPerUser ?? 2));
+    const refreshTokenTtlDays = Math.min(
+      90,
+      Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 14),
+    );
+    const refreshExpired = Date.parse(device.refreshExpiresAt) <= Date.now();
+    if (device.status !== 'active' || refreshExpired) {
       if (device.revokeReason === 'idp_only_cutover') {
         return reply.code(403).send({
           error:
@@ -1656,9 +1733,16 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           code: 'LOCAL_AUTH_DISABLED',
         });
       }
+      const revokeReason =
+        device.status === 'active' && refreshExpired
+          ? 'inactivity_expired'
+          : (device.revokeReason ?? null);
       return reply.code(401).send({
         error: 'Device enrollment has been revoked or expired. Re-authenticate with agy-connect login.',
         code: 'DEVICE_REVOKED',
+        revokeReason,
+        maxDevicesPerUser,
+        refreshTokenTtlDays,
       });
     }
 
@@ -1787,9 +1871,16 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         }
       }
       if (!rotated) {
+        const revokeReason =
+          latest && latest.status === 'active' && Date.parse(latest.refreshExpiresAt) <= Date.now()
+            ? 'inactivity_expired'
+            : (latest?.revokeReason ?? null);
         return reply.code(401).send({
           error: 'Device enrollment has been revoked or rotated concurrently',
           code: 'DEVICE_REVOKED',
+          revokeReason,
+          maxDevicesPerUser,
+          refreshTokenTtlDays,
         });
       }
     }
@@ -1817,6 +1908,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       gatewayUrl: endpoints.gatewayPublicHost,
       otlpEndpoint: endpoints.otlpEndpoint,
       allowedModels,
+      copilotSettings: buildBrokerCopilotSettings(opsSettings),
     };
   };
 
@@ -2243,12 +2335,33 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           .catch(() => ({ ...EMPTY_PORTAL_TELEMETRY_HEALTH }));
       }
 
-      const [usage, telemetryHealth] = await Promise.all([usagePromise, telemetryHealthPromise]);
+      const [usage, telemetryHealth, catalogModels] = await Promise.all([
+        usagePromise,
+        telemetryHealthPromise,
+        services.repo.listModels(),
+      ]);
+
+      const modelPricing: Record<string, BrokerModelPricingEntry> = {};
+      for (const m of catalogModels) {
+        if (!m.enabled) continue;
+        modelPricing[m.modelId] = {
+          inputUsdPer1m: m.inputUsdPer1m,
+          outputUsdPer1m: m.outputUsdPer1m,
+          cachedInputUsdPer1m: m.cachedInputUsdPer1m,
+          thinkingOutputUsdPer1m: m.thinkingOutputUsdPer1m,
+          cacheWriteUsdPer1m: m.cacheWriteUsdPer1m ?? null,
+          cacheWriteEffectiveAt: m.cacheWriteEffectiveAt ?? null,
+          longContextThreshold: m.longContextThreshold,
+          longContextMultiplier: m.longContextMultiplier,
+        };
+      }
 
       reply.header('Cache-Control', 'no-store');
       return {
         ...usage,
         telemetryHealth,
+        copilotSettings: buildBrokerCopilotSettings(authCtx.opsSettings),
+        modelPricing,
       };
     },
   );

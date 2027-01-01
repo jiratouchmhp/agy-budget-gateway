@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
-    Name="Antigravity Connect"
+    Name="AI Enterprise Gateway"
     Manufacturer="Antigravity Enterprise Platform"
     Version="$(var.Version)"
     UpgradeCode="7E9C4B2A-61B4-4F8C-9E3A-1D5B8F02A941"
     Scope="perUser">
 
     <SummaryInformation
-      Description="Antigravity Connect Zero-Key-Exposure Local DPoP Broker and URL Handler"
+      Description="AI Enterprise Gateway Local Broker and URL Handler"
       Manufacturer="Antigravity Enterprise Platform" />
 
     <MajorUpgrade

@@ -97,7 +97,15 @@ function readAssistant(parts, context) {
         arguments: toJsonText(part.input ?? {}) || '{}',
       });
     } else if (isPart(context.vscodeApi, 'LanguageModelThinkingPart', part)) {
-      const saved = part.metadata && part.metadata[CLAUDE_THINKING_KEY];
+      let saved = part.metadata && part.metadata[CLAUDE_THINKING_KEY];
+      if (!saved && part.metadata && typeof part.metadata.encrypted_content === 'string') {
+        try {
+          const parsed = JSON.parse(part.metadata.encrypted_content);
+          saved = parsed && typeof parsed === 'object' ? parsed[CLAUDE_THINKING_KEY] : null;
+        } catch {
+          saved = null;
+        }
+      }
       if (
         saved &&
         saved.modelId === context.modelId &&
@@ -237,7 +245,12 @@ function buildChatRequest({ vscodeApi, model, messages, options }) {
     : model.defaultEffort;
   // Without tools it is a chat title or a commit message. The lowest level is enough for those.
   const effort = tools.length > 0 ? chosen : model.effortLevels[0];
-  const wantedOutput = Number(options.modelOptions && options.modelOptions.max_tokens);
+  const rawWantedOutput = Number(options.modelOptions && options.modelOptions.max_tokens);
+  // Thinking models need headroom beyond Copilot's 32-token title limit so short outputs are not cut off.
+  const wantedOutput =
+    tools.length === 0 && rawWantedOutput > 0 && rawWantedOutput < 256
+      ? Math.min(256, model.maxOutputTokens > 0 ? model.maxOutputTokens : 256)
+      : rawWantedOutput;
 
   return {
     model: model.id,
@@ -349,7 +362,7 @@ function createAnswerReader(modelId) {
     pieces.forEach(readThought);
     if (pieces.some((piece) => piece.signature || piece.data)) {
       const blocks = thoughts.filter((thought) => thought && (thought.signature || thought.data));
-      const metadata = { [CLAUDE_THINKING_KEY]: { modelId, blocks: structuredClone(blocks) } };
+      const metadata = { encrypted_content: JSON.stringify({ [CLAUDE_THINKING_KEY]: { modelId, blocks } }) };
       steps.push({ type: 'thinking', id, text: '', metadata });
     }
     return steps;

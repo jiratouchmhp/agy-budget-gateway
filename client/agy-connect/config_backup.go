@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -186,6 +188,14 @@ func (m *ConfigManager) BackupMetadataPath() string {
 	return filepath.Join(m.BackupDir(), "metadata.json")
 }
 
+// ClearVSCodeExtensionRoutingFiles removes the VS Code extension's routing ownership
+// markers (backups/manifest.json and vscode-routing.json) when agy-connect takes over
+// config.json, preserving original-config.json and metadata.json for restore.
+func (m *ConfigManager) ClearVSCodeExtensionRoutingFiles() {
+	_ = removeIfThere(filepath.Join(m.BackupDir(), "manifest.json"))
+	_ = removeIfThere(filepath.Join(m.AntigravityConfigDir(), "vscode-routing.json"))
+}
+
 // GetBackupStatus inspects the backup directory without modifying files.
 func (m *ConfigManager) GetBackupStatus() BackupStatus {
 	status := BackupStatus{
@@ -243,7 +253,11 @@ func (m *ConfigManager) EnsureBackup() (*BackupMetadata, bool, error) {
 		BackedUpAt: time.Now().UTC().Format(time.RFC3339),
 	}
 
-	if origBytes, err := os.ReadFile(m.GeminiConfigPath()); err == nil {
+	if existingOrig, backupErr := os.ReadFile(m.BackupConfigPath()); backupErr == nil {
+		// Preserve an existing pre-install backup (e.g. written by the VS Code extension before takeover).
+		meta.ExistedBefore = true
+		meta.OriginalConfigSHA256 = sha256Hex(existingOrig)
+	} else if origBytes, err := os.ReadFile(m.GeminiConfigPath()); err == nil {
 		meta.ExistedBefore = true
 		meta.OriginalConfigSHA256 = sha256Hex(origBytes)
 		if err := writeFileAtomic(m.BackupConfigPath(), origBytes, 0o600, 0o700); err != nil {
@@ -322,7 +336,7 @@ func (m *ConfigManager) ApplyConfig(opts ApplyConfigOptions) error {
 		return fmt.Errorf("marshal config.json: %w", err)
 	}
 	encodedCfg = append(encodedCfg, '\n')
-	if err := writeFileAtomic(m.GeminiConfigPath(), encodedCfg, 0o600, 0o700); err != nil {
+	if err := writeConfigFileAtomic(m.GeminiConfigPath(), encodedCfg, 0o600, 0o700); err != nil {
 		return fmt.Errorf("write %s: %w", m.GeminiConfigPath(), err)
 	}
 
@@ -398,21 +412,29 @@ func (m *ConfigManager) Revert() (*RevertResult, error) {
 
 	// Compares the settings and not a hash of the file. The user may have installed a plugin before we
 	// wrote the file for the last time, and then our own last version already contains it.
-	userEditedOtherSettings := currExists && meta != nil &&
-		hasOtherSettingsChanged(currBytes, origBytes, hasOrigBackup && meta.ExistedBefore)
+	hasBackup := meta != nil || hasOrigBackup
+	hadOriginal := hasOrigBackup && (meta == nil || meta.ExistedBefore)
+	createdByUs := meta != nil && !meta.ExistedBefore
+	userEditedOtherSettings := currExists && hasBackup &&
+		hasOtherSettingsChanged(currBytes, origBytes, hadOriginal)
 
 	switch {
 	case userEditedOtherSettings:
-		// User edited non-gateway/models settings after login: preserve their edits and strip only gateway/models.
-		stripped, changed, stripErr := stripGatewayAndModels(currBytes)
-		if stripErr != nil {
-			return nil, fmt.Errorf("strip gateway/models from edited config.json: %w", stripErr)
+		// User edited non-gateway/models settings after login: preserve their edits and restore the
+		// original gateway/models keys when present (or strip only agy-connect's managed keys).
+		updated, restoredOrig, changed, mergeErr := revertGatewayAndModels(currBytes, origBytes, hadOriginal, createdByUs)
+		if mergeErr != nil {
+			return nil, fmt.Errorf("strip gateway/models from edited config.json: %w", mergeErr)
 		}
 		if changed {
-			if err := writeFileAtomic(m.GeminiConfigPath(), stripped, 0o600, 0o700); err != nil {
+			if err := writeConfigFileAtomic(m.GeminiConfigPath(), updated, 0o600, 0o700); err != nil {
 				return nil, err
 			}
-			result.ConfigAction = "removed gateway and models keys while preserving user edits made after login"
+			if restoredOrig {
+				result.ConfigAction = "restored original gateway and models keys while preserving user edits made after login"
+			} else {
+				result.ConfigAction = "removed gateway and models keys while preserving user edits made after login"
+			}
 		} else {
 			result.ConfigAction = "preserved user-edited config.json (no gateway/models keys found)"
 		}
@@ -428,21 +450,23 @@ func (m *ConfigManager) Revert() (*RevertResult, error) {
 		}
 
 	case hasOrigBackup:
-		if err := writeFileAtomic(m.GeminiConfigPath(), origBytes, 0o600, 0o700); err != nil {
+		if err := writeConfigFileAtomic(m.GeminiConfigPath(), origBytes, 0o600, 0o700); err != nil {
 			return nil, fmt.Errorf("restore original config.json: %w", err)
 		}
 		result.ConfigAction = "restored exact pre-install backup of config.json (0600)"
 
 	case currExists:
-		stripped, changed, stripErr := stripGatewayAndModels(currBytes)
+		stripped, changed, managed, stripErr := stripManagedGatewayAndModels(currBytes)
 		if stripErr != nil {
 			return nil, fmt.Errorf("strip gateway/models from config.json: %w", stripErr)
 		}
 		if changed {
-			if err := writeFileAtomic(m.GeminiConfigPath(), stripped, 0o600, 0o700); err != nil {
+			if err := writeConfigFileAtomic(m.GeminiConfigPath(), stripped, 0o600, 0o700); err != nil {
 				return nil, err
 			}
 			result.ConfigAction = "removed gateway and models keys from config.json (preserved other settings)"
+		} else if !managed {
+			result.ConfigAction = "preserved config.json (no backup found and gateway is not managed by agy-connect)"
 		} else {
 			result.ConfigAction = "no gateway or models keys present in config.json"
 		}
@@ -512,7 +536,7 @@ func (m *ConfigManager) Revert() (*RevertResult, error) {
 func RenderGatewayEnv(opts ApplyConfigOptions) string {
 	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
 	var b strings.Builder
-	b.WriteString("# Antigravity Connect — Zero-Key-Exposure Local Loopback Configuration\n")
+	b.WriteString("# AI Enterprise Gateway - Zero-Key-Exposure Local Loopback Configuration\n")
 	b.WriteString("# Permissions: chmod 600 (contains ZERO upstream tokens or static API keys)\n")
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_URL=%s\n", posixShellQuote(localBaseURL))
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_API_KEY=%s\n", posixShellQuote(LocalBrokerManagedAPIKey))
@@ -543,7 +567,7 @@ func RenderGatewayEnv(opts ApplyConfigOptions) string {
 func RenderLinuxEnvironmentD(opts ApplyConfigOptions) string {
 	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
 	var b strings.Builder
-	b.WriteString("# Antigravity Connect — Linux GUI Session Environment (systemd environment.d)\n")
+	b.WriteString("# AI Enterprise Gateway - Linux GUI Session Environment (systemd environment.d)\n")
 	b.WriteString("# Permissions: chmod 600 (contains ZERO upstream tokens or static API keys)\n")
 	fmt.Fprintf(&b, "AGY_LLM_GATEWAY_URL=%s\n", localBaseURL)
 	fmt.Fprintf(&b, "AGY_LLM_GATEWAY_API_KEY=%s\n", LocalBrokerManagedAPIKey)
@@ -568,7 +592,7 @@ func RenderFishGatewayConfig(opts ApplyConfigOptions) string {
 	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
 	modelsCSV, flashLiteTier, flashTier, proTier := envModelSettingsForOptions(opts.AllowedModels)
 	var b strings.Builder
-	b.WriteString("# Antigravity Connect — Fish Shell Configuration (chmod 600, zero upstream tokens)\n")
+	b.WriteString("# AI Enterprise Gateway - Fish Shell Configuration (chmod 600, zero upstream tokens)\n")
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_URL %s\n", fishShellQuote(localBaseURL))
 	fmt.Fprintf(&b, "set -gx AGY_LLM_GATEWAY_API_KEY %s\n", fishShellQuote(LocalBrokerManagedAPIKey))
 	b.WriteString("set -gx AGY_LLM_GATEWAY_WIRE_PROTOCOL 'genai'\n")
@@ -1172,7 +1196,7 @@ func (m *ConfigManager) SyncAllowedModels(allowed []AllowedModelEntry) (bool, er
 	}
 
 	prevHash := sha256Hex(raw)
-	if err := writeFileAtomic(m.GeminiConfigPath(), encoded, 0o600, 0o700); err != nil {
+	if err := writeConfigFileAtomic(m.GeminiConfigPath(), encoded, 0o600, 0o700); err != nil {
 		return false, fmt.Errorf("write synced %s: %w", m.GeminiConfigPath(), err)
 	}
 
@@ -1408,6 +1432,126 @@ func stripGatewayAndModels(raw []byte) ([]byte, bool, error) {
 	}
 	encoded = append(encoded, '\n')
 	return encoded, true, nil
+}
+
+func isManagedLocalGateway(obj map[string]any) bool {
+	if obj == nil {
+		return false
+	}
+	gw, ok := obj["gateway"].(map[string]any)
+	if !ok || gw == nil {
+		return false
+	}
+	apiKey, _ := gw["apiKey"].(string)
+	if strings.TrimSpace(apiKey) != LocalBrokerManagedAPIKey {
+		return false
+	}
+	rawURL, _ := gw["url"].(string)
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	return u.Hostname() == "127.0.0.1"
+}
+
+func stripManagedGatewayAndModels(raw []byte) ([]byte, bool, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return raw, false, false, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil, false, false, err
+	}
+	if !isManagedLocalGateway(obj) {
+		return raw, false, false, nil
+	}
+	stripped, changed, err := stripGatewayAndModels(raw)
+	return stripped, changed, true, err
+}
+
+func revertGatewayAndModels(currBytes, origBytes []byte, hadOriginal, createdByUs bool) ([]byte, bool, bool, error) {
+	trimmed := bytes.TrimSpace(currBytes)
+	if len(trimmed) == 0 {
+		return currBytes, false, false, nil
+	}
+	var currObj map[string]any
+	if err := json.Unmarshal(trimmed, &currObj); err != nil {
+		return nil, false, false, err
+	}
+	if currObj == nil {
+		return currBytes, false, false, nil
+	}
+
+	var origObj map[string]any
+	if hadOriginal {
+		origTrimmed := bytes.TrimSpace(origBytes)
+		if len(origTrimmed) > 0 {
+			var parsed map[string]any
+			if err := json.Unmarshal(origTrimmed, &parsed); err == nil && parsed != nil {
+				origObj = parsed
+			}
+		}
+	}
+
+	changed := false
+	restoredOrig := false
+	if origObj != nil {
+		for _, key := range []string{"gateway", "models"} {
+			origVal, origHas := origObj[key]
+			currVal, currHas := currObj[key]
+			if origHas {
+				if !currHas || !reflect.DeepEqual(currVal, origVal) {
+					currObj[key] = origVal
+					changed = true
+					restoredOrig = true
+				}
+			} else if currHas {
+				delete(currObj, key)
+				changed = true
+			}
+		}
+	} else if createdByUs || isManagedLocalGateway(currObj) {
+		for _, key := range []string{"gateway", "models"} {
+			if _, currHas := currObj[key]; currHas {
+				delete(currObj, key)
+				changed = true
+			}
+		}
+	}
+
+	if !changed {
+		return currBytes, false, false, nil
+	}
+	encoded, err := json.MarshalIndent(currObj, "", "  ")
+	if err != nil {
+		return nil, false, false, err
+	}
+	encoded = append(encoded, '\n')
+	return encoded, restoredOrig, true, nil
+}
+
+// writeConfigFileAtomic preserves an existing symlink at targetPath (e.g. a dotfiles symlink)
+// by writing the temp file in the resolved target's directory and renaming onto the resolved path.
+func writeConfigFileAtomic(targetPath string, content []byte, fileMode, dirMode os.FileMode) error {
+	resolved := targetPath
+	effectiveDirMode := dirMode
+	if info, err := os.Lstat(targetPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if realPath, evalErr := filepath.EvalSymlinks(targetPath); evalErr == nil && realPath != "" {
+			resolved = realPath
+		} else {
+			resolved = followLink(targetPath)
+		}
+		if resolved != targetPath {
+			if dirInfo, statErr := os.Stat(filepath.Dir(resolved)); statErr == nil && dirInfo.IsDir() {
+				effectiveDirMode = dirInfo.Mode().Perm()
+			}
+		}
+	}
+	return writeFileAtomic(resolved, content, fileMode, effectiveDirMode)
 }
 
 func sha256Hex(b []byte) string {

@@ -29,6 +29,10 @@ const PICTURE_TOKENS = 1120;
 const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 const SMALL_TASKS_SETTING = 'byokUtilityModelDefault';
 const SMALL_TASKS_STATE_KEY = 'agyConnect.copilotSmallTasks.v1';
+const DEFAULT_MODEL_SETTING = 'defaultModel';
+const UTILITY_MODEL_SETTING = 'utilityModel';
+const UTILITY_SMALL_MODEL_SETTING = 'utilitySmallModel';
+const ADMIN_MODELS_STATE_KEY = 'agyConnect.copilotAdminModels.v1';
 
 const NOT_READY = 'The connection to your company gateway is not ready yet. Try again in a few seconds.';
 const EMPTY_ANSWER = 'The model sent an empty answer. Try again.';
@@ -65,6 +69,7 @@ function readModel(entry) {
     defaultEffort: effortLevels.includes(entry.default_effort)
       ? entry.default_effort
       : (effortLevels[0] ?? null),
+    ...(isObject(entry.pricing) ? { pricing: entry.pricing } : {}),
   };
 }
 
@@ -195,6 +200,8 @@ function createCopilotProvider({
   let loading = null;
   let lastConnectionKey = '';
   let hasLeft = false;
+  /** Models that a chat of this window has used. Without them VS Code asks for a GitHub sign-in. */
+  const usedModels = new Map();
 
   const connectionKey = (connection) =>
     connection ? `${connection.port}|${connection.localSecret}|${connection.account}` : '';
@@ -215,6 +222,7 @@ function createCopilotProvider({
     let removedOld = false;
     if (connection.account !== account) {
       account = connection.account;
+      usedModels.clear();
       removedOld = setList([], null);
     }
     const isNew = await requestList(connection);
@@ -277,6 +285,7 @@ function createCopilotProvider({
       if (isConnecting()) return Promise.resolve(false);
       account = null;
       loadedAt = 0;
+      usedModels.clear();
       return Promise.resolve(setList([], null));
     }
     const key = connectionKey(connection);
@@ -307,6 +316,7 @@ function createCopilotProvider({
   /** Signed out. The models go at once, even if another account is still saved. */
   function leave() {
     hasLeft = true;
+    usedModels.clear();
     connectionChanged();
   }
 
@@ -315,7 +325,10 @@ function createCopilotProvider({
       await vscodeApi.commands.executeCommand('agyConnect.connect');
     }
     await loadList();
-    return models.map(toChatInformation);
+    const gone = [...usedModels.values()].filter((used) => !models.some((entry) => entry.id === used.id));
+    return [...models, ...gone.map((used) => ({ ...used, name: `${used.name} (not available)` }))].map(
+      toChatInformation,
+    );
   }
 
   async function provideLanguageModelChatResponse(information, messages, options, progress, token) {
@@ -337,11 +350,18 @@ function createCopilotProvider({
       say(startNote(written) + text);
     };
 
-    const model = models.find((entry) => entry.id === information.id) || {
+    const rawModel = models.find((entry) => entry.id === information.id) || {
       ...readModel({ id: information.id, display_name: information.name }),
       maxOutputTokens: information.maxOutputTokens,
       supportsImages: Boolean(information.capabilities && information.capabilities.imageInput),
     };
+    const model = {
+      ...rawModel,
+      name: String(rawModel.name || rawModel.id).replace(/ \(not available\)$/, ''),
+    };
+    if (getConnection() || isConnecting()) {
+      usedModels.set(model.id, model);
+    }
     const body = JSON.stringify(buildChatRequest({ vscodeApi, model, messages, options }));
     /** Shows why a call failed. Copilot tries again by itself when this throws. */
     const explain = (failure) => {
@@ -510,7 +530,14 @@ function registerCopilotProvider(vscodeApi, provider) {
  * It is set once for each sign-in. VS Code saves "GitHub Copilot" as no value at all, so a value that
  * is gone later was the choice of the user.
  */
-async function useChosenModelForSmallTasks(vscodeApi, state) {
+async function useChosenModelForSmallTasks(vscodeApi, state, options = null) {
+  if (
+    options &&
+    typeof options === 'object' &&
+    (options.defaultModelId || options.smallTaskModelId)
+  ) {
+    return applyAdminCopilotModels(vscodeApi, state, options);
+  }
   if (state.get(SMALL_TASKS_STATE_KEY)) return false;
   const settings = vscodeApi.workspace.getConfiguration('chat');
   const current = settings.inspect(SMALL_TASKS_SETTING);
@@ -529,8 +556,134 @@ async function useChosenModelForSmallTasks(vscodeApi, state) {
   return true;
 }
 
+function readManagedAdminModels(state) {
+  const raw = state && typeof state.get === 'function' ? state.get(ADMIN_MODELS_STATE_KEY) : null;
+  if (!isObject(raw)) return {};
+  const out = {};
+  for (const key of [DEFAULT_MODEL_SETTING, UTILITY_MODEL_SETTING, UTILITY_SMALL_MODEL_SETTING]) {
+    if (typeof raw[key] === 'string' && raw[key]) out[key] = raw[key];
+  }
+  return out;
+}
+
+async function applyAdminCopilotModels(
+  vscodeApi,
+  state,
+  { defaultModelId = null, smallTaskModelId = null, models = [] } = {},
+) {
+  const allowedIds = new Set(
+    (Array.isArray(models) ? models : [])
+      .map((entry) => (typeof entry === 'string' ? entry : entry && (entry.id || entry.modelId)))
+      .filter((id) => typeof id === 'string' && id.trim())
+      .map((id) => id.trim()),
+  );
+  const validDefault =
+    typeof defaultModelId === 'string' && defaultModelId.trim() && allowedIds.has(defaultModelId.trim())
+      ? `${COPILOT_VENDOR}/${defaultModelId.trim()}`
+      : null;
+  const validSmall =
+    typeof smallTaskModelId === 'string' &&
+    smallTaskModelId.trim() &&
+    allowedIds.has(smallTaskModelId.trim())
+      ? `${COPILOT_VENDOR}/${smallTaskModelId.trim()}`
+      : null;
+
+  const settings = vscodeApi.workspace.getConfiguration('chat');
+  const managed = readManagedAdminModels(state);
+  let changed = false;
+
+  const syncSetting = async (settingKey, wanted) => {
+    const current = settings.inspect(settingKey);
+    if (!current) return false;
+    const prevManaged = Object.prototype.hasOwnProperty.call(managed, settingKey)
+      ? managed[settingKey]
+      : undefined;
+
+    if (!wanted) {
+      if (prevManaged === undefined) return false;
+      const snapshot = { ...managed };
+      delete managed[settingKey];
+      await state.update(ADMIN_MODELS_STATE_KEY, Object.keys(managed).length ? { ...managed } : undefined);
+      try {
+        if (current.globalValue === prevManaged) {
+          await settings.update(settingKey, undefined, vscodeApi.ConfigurationTarget.Global);
+          return true;
+        }
+        return false;
+      } catch (err) {
+        Object.assign(managed, snapshot);
+        await state.update(ADMIN_MODELS_STATE_KEY, snapshot);
+        throw err;
+      }
+    }
+
+    if (prevManaged !== undefined) {
+      if (current.globalValue !== prevManaged || prevManaged === wanted) {
+        return false;
+      }
+    } else {
+      const isSet = [current.globalValue, current.workspaceValue, current.workspaceFolderValue].some(
+        (value) => value !== undefined && value !== null && value !== '',
+      );
+      if (isSet) return false;
+    }
+
+    const snapshot = { ...managed };
+    managed[settingKey] = wanted;
+    await state.update(ADMIN_MODELS_STATE_KEY, { ...managed });
+    try {
+      await settings.update(settingKey, wanted, vscodeApi.ConfigurationTarget.Global);
+      return true;
+    } catch (err) {
+      for (const k of Object.keys(managed)) delete managed[k];
+      Object.assign(managed, snapshot);
+      await state.update(ADMIN_MODELS_STATE_KEY, Object.keys(snapshot).length ? snapshot : undefined);
+      throw err;
+    }
+  };
+
+  if (await syncSetting(DEFAULT_MODEL_SETTING, validDefault)) changed = true;
+  if (validSmall) {
+    const updatedUtil = await syncSetting(UTILITY_MODEL_SETTING, validSmall);
+    const updatedSmall = await syncSetting(UTILITY_SMALL_MODEL_SETTING, validSmall);
+    if (updatedUtil || updatedSmall) changed = true;
+    if (managed[UTILITY_MODEL_SETTING] === validSmall && state.get(SMALL_TASKS_STATE_KEY)) {
+      const byokCur = settings.inspect(SMALL_TASKS_SETTING);
+      if (byokCur && byokCur.globalValue === 'mainAgent') {
+        await settings.update(SMALL_TASKS_SETTING, undefined, vscodeApi.ConfigurationTarget.Global);
+      }
+      await state.update(SMALL_TASKS_STATE_KEY, undefined);
+      changed = true;
+    }
+  } else {
+    if (await syncSetting(UTILITY_MODEL_SETTING, null)) changed = true;
+    if (await syncSetting(UTILITY_SMALL_MODEL_SETTING, null)) changed = true;
+    if (await useChosenModelForSmallTasks(vscodeApi, state)) changed = true;
+  }
+
+  return changed;
+}
+
+async function restoreAdminCopilotModels(vscodeApi, state) {
+  const managed = readManagedAdminModels(state);
+  const keys = Object.keys(managed);
+  if (keys.length === 0) return false;
+  const settings = vscodeApi.workspace.getConfiguration('chat');
+  let restored = false;
+  for (const settingKey of keys) {
+    const current = settings.inspect(settingKey);
+    if (current && current.globalValue === managed[settingKey]) {
+      await settings.update(settingKey, undefined, vscodeApi.ConfigurationTarget.Global);
+      restored = true;
+    }
+  }
+  await state.update(ADMIN_MODELS_STATE_KEY, undefined);
+  return restored;
+}
+
 async function restoreSmallTasksModel(vscodeApi, state) {
-  if (!state.get(SMALL_TASKS_STATE_KEY)) return false;
+  const restoredAdmin = await restoreAdminCopilotModels(vscodeApi, state);
+  if (!state.get(SMALL_TASKS_STATE_KEY)) return restoredAdmin;
   const settings = vscodeApi.workspace.getConfiguration('chat');
   const current = settings.inspect(SMALL_TASKS_SETTING);
   if (current && current.globalValue === 'mainAgent') {
@@ -544,10 +697,12 @@ module.exports = {
   COPILOT_CLIENT_SURFACE,
   COPILOT_VENDOR,
   MIN_COPILOT_VSCODE_VERSION,
+  applyAdminCopilotModels,
   createCopilotProvider,
   hasCopilot,
   readModel,
   registerCopilotProvider,
+  restoreAdminCopilotModels,
   restoreSmallTasksModel,
   toChatInformation,
   useChosenModelForSmallTasks,

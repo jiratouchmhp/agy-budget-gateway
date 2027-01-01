@@ -497,7 +497,7 @@ describe('loopbackProxy end-to-end', () => {
           refreshCallCount += 1;
           assert.equal(
             req.headers['x-agy-client-version'],
-            '1.5.1',
+            '1.6.0',
             'Broker token refresh must include X-AGY-Client-Version header',
           );
           // Small delay so concurrent requests genuinely overlap on the single-flight lock
@@ -615,8 +615,17 @@ describe('loopbackProxy end-to-end', () => {
 
     const { port: proxyPort } = await proxy.start();
     try {
-      // 1. /healthz returns non-secret metadata
-      const health = await rawHttpRequest({ port: proxyPort, method: 'GET', path: '/healthz' });
+      // 1. /healthz returns only { ok: true } without X-AGY-Local-Secret, and full non-secret metadata with it
+      const unauthHealth = await rawHttpRequest({ port: proxyPort, method: 'GET', path: '/healthz' });
+      assert.equal(unauthHealth.statusCode, 200);
+      assert.deepEqual(unauthHealth.json, { ok: true });
+
+      const health = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/healthz',
+        headers: { 'X-AGY-Local-Secret': localSecret },
+      });
       assert.equal(health.statusCode, 200);
       assert.equal(health.json.ok, true);
       assert.equal(health.json.mode, 'vscode_extension_dpop');
@@ -847,7 +856,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'antigravity-gateway');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.5.1');
+      assert.equal(result.version, '1.6.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -938,7 +947,7 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="antigravity-gateway"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.5.1"'));
+      assert.ok(inspected.manifest.includes('Version="1.6.0"'));
       assert.ok(inspected.manifest.includes('<Icon>extension/assets/icon.png</Icon>'));
       assert.ok(inspected.manifest.includes('Microsoft.VisualStudio.Services.Icons.Default'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
@@ -947,7 +956,7 @@ describe('build_vsix.mjs', () => {
       assert.equal(inspected.pkg.icon, 'assets/icon.png');
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'antigravity-gateway');
-      assert.equal(inspected.pkg.version, '1.5.1');
+      assert.equal(inspected.pkg.version, '1.6.0');
       assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
@@ -1604,6 +1613,7 @@ describe('EUX-07: loopback proxy deviceId ownership check & ephemeral port fallb
           port: started.port,
           method: 'GET',
           path: '/healthz',
+          headers: { 'X-AGY-Local-Secret': ourSecret },
         });
         assert.equal(ownHealth.statusCode, 200);
         assert.equal(ownHealth.json.deviceId, 'dev-mine-001');
@@ -1741,9 +1751,18 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
         assert.equal(authFailures[0].code, testCase.code);
         assert.equal(authFailures[0].httpStatus, testCase.expectedStatus);
 
-        // 2. Both /healthz and /_agy_connect/health expose lastErrorCode & lastErrorMessage
+        // 2. Both /healthz and /_agy_connect/health expose lastErrorCode & lastErrorMessage when authenticated
         for (const hp of ['/healthz', '/_agy_connect/health']) {
-          const h = await rawHttpRequest({ port: proxyPort, method: 'GET', path: hp });
+          const hUnauth = await rawHttpRequest({ port: proxyPort, method: 'GET', path: hp });
+          assert.equal(hUnauth.statusCode, 200);
+          assert.deepEqual(hUnauth.json, { ok: true });
+
+          const h = await rawHttpRequest({
+            port: proxyPort,
+            method: 'GET',
+            path: hp,
+            headers: { 'X-AGY-Local-Secret': localSecret },
+          });
           assert.equal(h.statusCode, 200);
           assert.equal(h.json.lastErrorCode, testCase.code);
           assert.ok(typeof h.json.lastErrorMessage === 'string' && h.json.lastErrorMessage.length > 0);
@@ -1777,7 +1796,12 @@ describe('EUX-03: permanent broker refresh errors, 60s backoff, /healthz metadat
         assert.equal(refreshHits, 2);
         assert.equal(recoveredCount, 1);
 
-        const hAfter = await rawHttpRequest({ port: proxyPort, method: 'GET', path: '/healthz' });
+        const hAfter = await rawHttpRequest({
+          port: proxyPort,
+          method: 'GET',
+          path: '/healthz',
+          headers: { 'X-AGY-Local-Secret': localSecret },
+        });
         assert.equal(hAfter.json.lastErrorCode, null);
         assert.equal(hAfter.json.lastErrorMessage, null);
       } finally {
@@ -4130,6 +4154,7 @@ describe('PR37 audit remediation (daemon adoption, /_agy_connect/topup, HTTP 426
         port: started.port,
         path: '/_agy_connect/health',
         method: 'GET',
+        headers: { 'X-AGY-Local-Secret': localSecret },
       });
       assert.equal(healthResp.json.upgradeRequired, true);
       assert.equal(healthResp.json.minClientVersion, '2.5.0');
@@ -5201,7 +5226,7 @@ describe('Track 1: bundled defaults.json precedence, native PKCE+DPoP sign-in & 
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'),
     );
-    assert.equal(pkg.version, '1.5.1');
+    assert.equal(pkg.version, '1.6.0');
     assert.equal(pkg.displayName, 'AI Enterprise Gateway');
     assert.equal(pkg.contributes.viewsContainers.activitybar[0].title, 'AI Enterprise Gateway');
     assert.equal(
@@ -7395,6 +7420,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         port: proxyPort,
         method: 'GET',
         path: '/_agy_connect/health',
+        headers: { 'X-AGY-Local-Secret': localSecret },
       });
       assert.equal(healthBefore.statusCode, 200);
       assert.equal(healthBefore.json.routedClientRequests, 0);
@@ -7433,6 +7459,7 @@ describe('VSX Gateway Routing, Auto-Restart & 4-Layer Zero-Manual-Restore', () =
         port: proxyPort,
         method: 'GET',
         path: '/_agy_connect/health',
+        headers: { 'X-AGY-Local-Secret': localSecret },
       });
       assert.equal(healthAfter.statusCode, 200);
       assert.equal(healthAfter.json.routedClientRequests, 2);
@@ -10575,9 +10602,9 @@ describe('usageWebview v2 UX (donuts, 2x2 gauges, 14d hover chart, 3-tab persist
 // 16. Extension Security Hardening (Gaps 1, 2, 4, 6) & Verified In-IDE .vsix Auto-Updater
 // ---------------------------------------------------------------------------
 describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-updater', () => {
-  it('declares version 1.5.1, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
+  it('declares version 1.6.0, agyConnect.checkForUpdates command, and all 10 application-scoped security settings without allowing bundled requirePinnedHost downgrade', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.5.1');
+    assert.equal(pkg.version, '1.6.0');
 
     const commands = pkg.contributes?.commands || [];
     assert.ok(
@@ -10996,6 +11023,7 @@ describe('Security hardening (Gaps 1, 2, 4, 6) & verified in-IDE .vsix auto-upda
         port: enrolledRes.started.port,
         method: 'GET',
         path: '/_agy_connect/health',
+        headers: { 'X-AGY-Local-Secret': secret1 },
       });
       assert.equal(
         healthAfterRefresh.json.gatewayUrl,
@@ -14344,6 +14372,694 @@ describe('v1.3.0 project budgets X-AGY-Team-Id attribution (#93 pg2)', () => {
       );
     } finally {
       fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Release 2: Connections that hold (A2, A3, A4, A5, A6, A7, A10, A11, A12, C3, S5, leftovers)
+// ---------------------------------------------------------------------------
+describe('Release 2: connections that hold', () => {
+  it('A2: allows trustedBrokerHosts rotation only when authorized from a trusted HTTPS host with matching SHA-256, still rejecting empty hosts or requirePinnedHost=false', async () => {
+    const makeVsix = (defaultsObj) => {
+      const buf = createZipBuffer([
+        {
+          name: 'extension/package.json',
+          data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.7.0' }), 'utf8'),
+        },
+        { name: 'extension/defaults.json', data: Buffer.from(JSON.stringify(defaultsObj), 'utf8') },
+      ]);
+      return { buf, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
+    };
+
+    const rotated = makeVsix({ requirePinnedHost: true, trustedBrokerHosts: ['ai.newco.test'] });
+    // Rejected by default
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
+          expectedSha256: rotated.sha256,
+          requiredTrustedHosts: ['ai.oldco.test'],
+          requirePinnedHost: true,
+        }),
+      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
+    );
+    // Allowed with allowTrustedHostRotation / sourceHostTrusted from HTTPS trusted host
+    const ok1 = autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
+      expectedSha256: rotated.sha256,
+      requiredTrustedHosts: ['ai.oldco.test'],
+      requirePinnedHost: true,
+      allowTrustedHostRotation: true,
+      downloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
+    });
+    assert.equal(ok1.version, '1.7.0');
+    assert.equal(
+      autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
+        expectedSha256: rotated.sha256,
+        requiredTrustedHosts: ['ai.oldco.test'],
+        requirePinnedHost: true,
+        sourceHostTrusted: true,
+        downloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
+      }).version,
+      '1.7.0',
+    );
+    // Rejected when sourceHostTrusted/allowTrustedHostRotation is passed without downloadUrl (fail closed)
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
+          expectedSha256: rotated.sha256,
+          requiredTrustedHosts: ['ai.oldco.test'],
+          requirePinnedHost: true,
+          sourceHostTrusted: true,
+        }),
+      (err) => err && err.code === 'PACKAGE_PINNING_DOWNGRADE',
+    );
+    // Rejected over plain HTTP even when allowTrustedHostRotation is passed
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(rotated.buf, {
+          expectedSha256: rotated.sha256,
+          requiredTrustedHosts: ['ai.oldco.test'],
+          requirePinnedHost: true,
+          allowTrustedHostRotation: true,
+          downloadUrl: 'http://ai.oldco.test/api/v1/setup/extension.vsix',
+        }),
+      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
+    );
+    // Still rejects requirePinnedHost: false and empty trustedBrokerHosts
+    const stripped = makeVsix({ requirePinnedHost: false, trustedBrokerHosts: ['ai.newco.test'] });
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(stripped.buf, {
+          expectedSha256: stripped.sha256,
+          requiredTrustedHosts: ['ai.oldco.test'],
+          requirePinnedHost: true,
+          allowTrustedHostRotation: true,
+        }),
+      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
+    );
+    const emptyHosts = makeVsix({ requirePinnedHost: true, trustedBrokerHosts: [] });
+    assert.throws(
+      () =>
+        autoUpdater.verifyVsixPackageIntegrity(emptyHosts.buf, {
+          expectedSha256: emptyHosts.sha256,
+          requiredTrustedHosts: ['ai.oldco.test'],
+          requirePinnedHost: true,
+          allowTrustedHostRotation: true,
+        }),
+      (err) => err.code === 'PACKAGE_PINNING_DOWNGRADE',
+    );
+    // createAutoUpdater passes allowTrustedHostRotation=true when downloading from trusted HTTPS host
+    let installedVer = null;
+    const updater = autoUpdater.createAutoUpdater({
+      currentVersion: '1.6.0',
+      manifestUrl: 'https://ai.oldco.test/api/v1/setup/manifest',
+      trustedBrokerHosts: ['ai.oldco.test'],
+      requirePinnedHost: true,
+      autoUpdateMode: 'auto',
+      fetchManifest: async () => ({
+        extensionVersion: '1.7.0',
+        vsixSha256: rotated.sha256,
+        vsixDownloadUrl: 'https://ai.oldco.test/api/v1/setup/extension.vsix',
+      }),
+      downloadVsix: async () => rotated.buf,
+      installExtensionFn: async (_p, v) => {
+        installedVer = v.version;
+      },
+    });
+    const res = await updater.checkForUpdates({ installIfAuto: true });
+    assert.equal(res.ok, true);
+    assert.equal(installedVer, '1.7.0');
+    updater.dispose();
+  });
+
+  it('A3: flags serverBehindMinVersion without looping install when server version is below minClientVersion', async () => {
+    const decision = autoUpdater.shouldOfferUpdate({
+      currentVersion: '1.6.0',
+      remoteVersion: '1.6.0',
+      minClientVersion: '1.60.0',
+    });
+    assert.equal(decision.available, false);
+    assert.equal(decision.mandatory, true);
+    assert.equal(decision.serverBehindMinVersion, true);
+    assert.equal(decision.reason, 'server_below_min_client_version');
+
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-a3-'));
+    const h = loadExtensionWithMockVscode({
+      defaultBrokerUrl: 'https://ai.acme.test/api/v1/broker',
+      trustedBrokerHosts: ['ai.acme.test'],
+      localPort: await allocateFreeLocalPort(),
+    });
+    let installs = 0;
+    try {
+      await h.ext.activate(h.mockContext, {
+        homeDir,
+        updateCheckDelayMs: 60_000,
+        fetchManifest: async () => ({
+          extensionVersion: '1.6.0',
+          minClientVersion: '1.60.0',
+          vsixSha256: 'a'.repeat(64),
+          vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
+        }),
+        installExtensionFn: async () => {
+          installs += 1;
+        },
+      });
+      await h.ext.handleCheckForUpdates(h.mockContext, { interactive: true, installIfAuto: true });
+      assert.equal(installs, 0);
+      assert.ok(
+        h.warningModals.some(
+          (m) => m.msg === 'Your company asks for v1.60.0, but its server only has v1.6.0. Tell your admin.',
+        ),
+      );
+    } finally {
+      await h.cleanup();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A4: follows agy-connect takeover without deleting config.json and marks failed external polls as service stopped', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-a4-'));
+    const h = loadExtensionWithMockVscode({ localPort: await allocateFreeLocalPort() });
+    const paths = configBackup.getBackupPaths(homeDir);
+    const kp = dpopCrypto.generateDeviceKeypair();
+    let daemonAlive = true;
+    const daemonSecret = 'cli-takeover-secret-0123456789abcdef';
+    const daemon = http.createServer((req, res) => {
+      if (req.url === '/healthz' || req.url === '/_agy_connect/health') {
+        if (req.headers['x-agy-local-secret'] !== daemonSecret) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, mode: 'standalone_daemon', deviceId: 'dev-cli-takeover', userEmail: 'cli@acme.test', gatewayUrl: 'https://gw.acme.test' }));
+        return;
+      }
+      if (req.url.startsWith('/_agy_connect/usage')) {
+        if (!daemonAlive) {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, source: 'local_only', cloud: null, localSession: {} }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, modelCount: 1, modelIds: ['gemini-4-hydrogen'] }));
+    });
+    await new Promise((r) => daemon.listen(0, '127.0.0.1', r));
+    const daemonPort = daemon.address().port;
+
+    try {
+      await h.ext.activate(h.mockContext, { homeDir, routingWatchIntervalMs: 30, backgroundVerifyDelayMs: 60_000 });
+      await h.ext.ensureLoopbackProxyRunning(
+        h.mockContext,
+        {
+          deviceId: 'dev-ext-before',
+          privateJwk: kp.privateJwk,
+          publicJwk: kp.publicJwk,
+          refreshToken: 'rt_1',
+          brokerUrl: 'https://ai.acme.test/api/v1/broker',
+          gatewayUrl: 'https://gw.acme.test',
+          userEmail: 'dev@acme.test',
+        },
+        makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900),
+        900,
+        { homeDir },
+      );
+
+      // Simulate `agy-connect login` takeover: write CLI config, remove manifest.json and vscode-routing.json
+      const cliCfg = JSON.stringify({
+        gateway: {
+          enabled: true,
+          url: `http://127.0.0.1:${daemonPort}`,
+          apiKey: 'local-broker-managed',
+          headers: { 'X-AGY-Local-Secret': daemonSecret },
+        },
+      });
+      fs.writeFileSync(paths.configPath, cliCfg);
+      fs.rmSync(paths.manifestPath, { force: true });
+      fs.rmSync(path.join(paths.antigravityConfigDir, 'vscode-routing.json'), { force: true });
+
+      const deadline = Date.now() + 2000;
+      while (h.ext.getActiveLocalSecret() !== daemonSecret && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(h.ext.getActiveLocalSecret(), daemonSecret, 'Extension should adopt external agy-connect daemon');
+      assert.equal(fs.readFileSync(paths.configPath, 'utf8'), cliCfg);
+
+      // Stopping the external daemon flips UI/status bar to "Service stopped" (not "Live")
+      daemonAlive = false;
+      const pollRes = await h.ext.handleRefreshUsage(h.mockContext, { force: true });
+      assert.equal(pollRes, null);
+      assert.match(h.statusBar.text, /Service stopped/i);
+      const stoppedHtml = h.getLatestWebviewHtml ? h.getLatestWebviewHtml() : usageWebview.renderUsageWebviewHtml(null, { state: { connected: true, externalDaemonStopped: true } });
+      assert.match(stoppedHtml, /Service stopped/);
+      assert.equal(/class="health-pill pill-ok"/.test(stoppedHtml), false);
+
+      // Closing VS Code leaves CLI config.json intact
+      await h.ext.deactivate();
+      assert.equal(fs.readFileSync(paths.configPath, 'utf8'), cliCfg);
+    } finally {
+      daemon.closeAllConnections();
+      await new Promise((r) => daemon.close(r));
+      await h.cleanup();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A5: reloads latest refreshToken from secretStore.loadLatest before refresh and treats INVALID_REFRESH_TOKEN as permanent', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const seenTokens = [];
+    let failInvalid = false;
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url === '/broker/token') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          seenTokens.push(body.refreshToken);
+          if (failInvalid) {
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 'INVALID_REFRESH_TOKEN', error: 'Invalid refresh token' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900),
+            refreshToken: 'rt_newest',
+            expiresIn: 900,
+          }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const failures = [];
+    let storedRefresh = 'rt_rotated_by_other_window';
+    const proxy = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret: 's'.repeat(32),
+      deviceId: 'dev-a5',
+      privateJwk: kp.privateJwk,
+      publicJwk: kp.publicJwk,
+      brokerUrl: `http://127.0.0.1:${port}/broker`,
+      gatewayUrl: `http://127.0.0.1:${port}`,
+      refreshToken: 'rt_stale_in_memory',
+      secretStore: {
+        loadLatest: async () => ({ deviceId: 'dev-a5', refreshToken: storedRefresh }),
+        saveCredentials: async (u) => {
+          storedRefresh = u.refreshToken;
+        },
+      },
+      onAuthFailure: (err) => failures.push(err),
+    });
+    try {
+      const tok = await proxy.getValidAccessToken();
+      assert.ok(tok.startsWith('agy_bt_'));
+      assert.equal(seenTokens[0], 'rt_rotated_by_other_window');
+
+      failInvalid = true;
+      proxy.invalidateAccessToken(tok);
+      await assert.rejects(() => proxy.getValidAccessToken(), (err) => err.code === 'INVALID_REFRESH_TOKEN' && err.permanent === true);
+      assert.equal(failures[0].code, 'INVALID_REFRESH_TOKEN');
+    } finally {
+      await proxy.stop();
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('A6 & A11: tracks clockSkewSec from Date header, parses DEVICE_REVOKED metadata, suppresses Live without valid token, and formats plain causes', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const serverNowMs = Date.parse('2027-01-01T12:00:00Z');
+    const localNowMs = serverNowMs + 16 * 60 * 1000; // 16 minutes ahead
+    let mode = 'skew';
+    const srv = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (mode === 'skew') {
+          res.writeHead(401, {
+            'content-type': 'application/json',
+            date: new Date(serverNowMs).toUTCString(),
+          });
+          res.end(JSON.stringify({ error: 'DPoP iat is outside the allowed window' }));
+          return;
+        }
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 'DEVICE_REVOKED',
+          error: 'revoked',
+          revokeReason: 'max_devices_exceeded',
+          maxDevicesPerUser: 2,
+          refreshTokenTtlDays: 14,
+        }));
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const refreshFailures = [];
+    const authFailures = [];
+    const proxy = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret: 'k'.repeat(32),
+      deviceId: 'dev-a6',
+      privateJwk: kp.privateJwk,
+      publicJwk: kp.publicJwk,
+      brokerUrl: `http://127.0.0.1:${port}/broker`,
+      gatewayUrl: `http://127.0.0.1:${port}`,
+      refreshToken: 'rt_1',
+      nowFn: () => localNowMs,
+      onRefreshFailure: (info) => refreshFailures.push(info),
+      onAuthFailure: (err) => authFailures.push(err),
+    });
+    try {
+      await assert.rejects(() => proxy.getValidAccessToken());
+      assert.equal(proxy.getHealthSnapshot().clockSkewSec, 960);
+      assert.equal(proxy.getHealthSnapshot().hasValidToken, false);
+      assert.equal(refreshFailures[0].clockSkewSec, 960);
+
+      // Webview top status card + no green Live pill
+      const html = usageWebview.renderUsageWebviewHtml(null, {
+        state: { connected: true, hasValidToken: false, refreshError: refreshFailures[0] },
+      });
+      assert.ok(html.includes('Cannot renew your sign-in'));
+      assert.ok(html.includes("Your computer&#39;s clock is 16 minutes ahead. Sync your clock and try again."));
+      assert.equal(html.includes('class="health-pill pill-ok"'), false);
+      assert.equal(html.includes("You&#39;re connected"), false);
+
+      // Revocation metadata
+      mode = 'revoked';
+      await assert.rejects(() => proxy.getValidAccessToken(), (err) => err.code === 'DEVICE_REVOKED');
+      assert.equal(authFailures[0].revokeReason, 'max_devices_exceeded');
+      assert.equal(authFailures[0].maxDevicesPerUser, 2);
+      assert.equal(authFailures[0].refreshTokenTtlDays, 14);
+      assert.equal(
+        usageWebview.formatRenewalFailureMessage({ authError: authFailures[0] }),
+        'You signed in on another computer. Your company allows 2, so this one was signed out.',
+      );
+      assert.equal(
+        usageWebview.formatRenewalFailureMessage({
+          authError: { code: 'DEVICE_REVOKED', revokeReason: 'inactivity_expired', refreshTokenTtlDays: 14 },
+        }),
+        'Signed out after 14 days without use. Sign in again to reconnect.',
+      );
+      assert.equal(
+        usageWebview.formatRenewalFailureMessage({}),
+        'Cannot renew your sign-in right now. Check your network and try again.',
+      );
+    } finally {
+      await proxy.stop();
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('A7: ignores session leases older than system boot and shows CLI routing note on Connection tab', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-a7-'));
+    try {
+      const leaseDir = sessionLease.getLeaseDir(homeDir);
+      fs.mkdirSync(leaseDir, { recursive: true });
+      const nowMs = Date.parse('2027-01-01T12:00:00Z');
+      // Boot was 10 minutes ago (600s) -> cutoff is 11:49:55Z
+      fs.writeFileSync(
+        path.join(leaseDir, '1111-preboot.json'),
+        JSON.stringify({ pid: 1111, windowId: 'preboot', updatedAt: '2027-01-01T11:30:00Z' }),
+      );
+      fs.writeFileSync(
+        path.join(leaseDir, '2222-postboot.json'),
+        JSON.stringify({ pid: 2222, windowId: 'postboot', acquiredAt: '2027-01-01T11:55:00Z' }),
+      );
+      const live = sessionLease.pruneDeadLeases({
+        homeDir,
+        isPidAliveFn: () => true,
+        nowFn: () => nowMs,
+        uptimeFn: () => 600,
+      });
+      assert.deepEqual(live.map((l) => l.windowId), ['postboot']);
+      assert.equal(fs.existsSync(path.join(leaseDir, '1111-preboot.json')), false);
+
+      const connHtml = usageWebview.renderUsageWebviewHtml(null, { state: { connected: true, tab: 'connection' } });
+      assert.ok(connHtml.includes('while VS Code is open'));
+      assert.ok(connHtml.includes('Install agy-connect'));
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A10: does not let broker /token allowedModels overwrite gateway-verified config.json models', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-a10-'));
+    const h = loadExtensionWithMockVscode({ localPort: await allocateFreeLocalPort() });
+    const gState = new Map();
+    h.mockContext.globalState = {
+      get: (k) => gState.get(k),
+      update: async (k, v) => (v === undefined ? gState.delete(k) : gState.set(k, v)),
+    };
+    const kp = dpopCrypto.generateDeviceKeypair();
+    let modelsHits = 0;
+    let tokenHits = 0;
+    const srv = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (req.url === '/api/v1/broker/token') {
+          tokenHits += 1;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900),
+            refreshToken: `rt_next_${tokenHits}`,
+            expiresIn: 900,
+            allowedModels: [{ modelId: 'gemini-4-hydrogen', displayName: 'Hydrogen', provider: 'google' }],
+          }));
+          return;
+        }
+        if (req.url === '/v1/models') {
+          modelsHits += 1;
+          if (modelsHits === 2) {
+            // Force a 401 -> /token refresh whose allowedModels omits the pilot model
+            res.writeHead(401, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'expired' }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            data: [
+              { id: 'gemini-4-hydrogen' },
+              { id: 'claude-sonnet-5-5' },
+            ],
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      await h.ext.activate(h.mockContext, { homeDir, backgroundVerifyDelayMs: 60_000, routingWatchIntervalMs: 60_000 });
+      await h.ext.finalizeEnrolledCredentials(
+        h.mockContext,
+        {
+          deviceId: 'dev-a10',
+          accessToken: makeStubBrokerAccessToken(Math.floor(Date.now() / 1000) + 900),
+          refreshToken: 'rt_1',
+          expiresIn: 900,
+          brokerUrl: `http://127.0.0.1:${port}/api/v1/broker`,
+          gatewayUrl: `http://127.0.0.1:${port}`,
+          allowedModels: [{ modelId: 'gemini-4-hydrogen', displayName: 'Hydrogen', provider: 'google' }],
+        },
+        kp,
+        { homeDir, allowInsecureLocalhost: true },
+      );
+      const cfgPath = configBackup.getBackupPaths(homeDir).configPath;
+      const before = fs.readFileSync(cfgPath, 'utf8');
+      assert.ok(before.includes('claude-sonnet-5-5'));
+      const routingBefore = configBackup.readRoutingState({ homeDir });
+
+      // Force /v1/models 401 -> /token refresh returning only [gemini-4-hydrogen]
+      await h.ext.handleVerifyRoute(h.mockContext, { silent: true, homeDir });
+      assert.equal(tokenHits, 1);
+      assert.equal(fs.readFileSync(cfgPath, 'utf8'), before);
+      assert.equal(configBackup.readRoutingState({ homeDir }).changedAt, routingBefore.changedAt);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      await h.cleanup();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('A12: shows Update ready, reload in status bar and top card, throttles re-prompts to 24h + 3m idle, and answers Check for Updates', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-a12-'));
+    const h = loadExtensionWithMockVscode({
+      defaultBrokerUrl: 'https://ai.acme.test/api/v1/broker',
+      trustedBrokerHosts: ['ai.acme.test'],
+      localPort: await allocateFreeLocalPort(),
+    });
+    const pres = h.ext.formatStatusBarPresentation({
+      state: 'connected',
+      creds: { userEmail: 'dev@acme.test' },
+      updateReadyVersion: '1.7.0',
+    });
+    assert.ok(pres.text.includes('Update ready, reload'));
+    assert.ok(pres.tooltipText.includes('stops any running agent'));
+
+    const vsixBuf = createZipBuffer([
+      { name: 'extension/package.json', data: Buffer.from(JSON.stringify({ publisher: 'antigravity-gateway', name: 'agy-connect', version: '1.7.0' }), 'utf8') },
+      { name: 'extension/defaults.json', data: Buffer.from(JSON.stringify({ requirePinnedHost: true, trustedBrokerHosts: ['ai.acme.test'] }), 'utf8') },
+    ]);
+    const sha256 = crypto.createHash('sha256').update(vsixBuf).digest('hex');
+    let nowMs = Date.parse('2027-01-01T10:00:00Z');
+    try {
+      await h.ext.activate(h.mockContext, {
+        homeDir,
+        updateCheckDelayMs: 60_000,
+        fetchManifest: async () => ({
+          extensionVersion: '1.7.0',
+          vsixSha256: sha256,
+          vsixDownloadUrl: 'https://ai.acme.test/ext.vsix',
+        }),
+        downloadVsix: async () => vsixBuf,
+        installExtensionFn: async () => {},
+      });
+      await h.ext.handleCheckForUpdates(h.mockContext, { interactive: false, installIfAuto: true });
+      assert.ok(h.statusBar.text.includes('Update ready, reload'));
+
+      // Reset via interactive check -> exact prompt text
+      await h.ext.handleCheckForUpdates(h.mockContext, { interactive: true });
+      assert.ok(
+        h.infoModals.some(
+          (m) => m.msg === 'v1.7.0 is installed. Reload the window to use it (this stops any running agent).',
+        ),
+      );
+
+      // Re-prompt blocked within 24h and when a model call ran <3m ago
+      nowMs = Date.now() + 2 * 60 * 60 * 1000;
+      assert.equal(h.ext.notifyUpdateInstalledReloadRequired({ version: '1.7.0' }, { nowMs }), false);
+      nowMs = Date.now() + 25 * 60 * 60 * 1000;
+      assert.equal(
+        h.ext.notifyUpdateInstalledReloadRequired(
+          { version: '1.7.0' },
+          { nowMs, lastModelCallAtMs: nowMs - 60_000 },
+        ),
+        false,
+      );
+      assert.equal(
+        h.ext.notifyUpdateInstalledReloadRequired(
+          { version: '1.7.0' },
+          { nowMs, lastModelCallAtMs: nowMs - 4 * 60_000 },
+        ),
+        true,
+      );
+    } finally {
+      await h.cleanup();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('C3: computes call cost strictly from console pricing (never header delta or stale Opus rates), returning 0 when unknown', () => {
+    const nowMs = Date.parse('2027-02-01T00:00:00Z');
+    const pricing = usageTracker.normalizePricingMap({
+      'claude-opus-5-6': {
+        inputUsdPer1m: 4,
+        outputUsdPer1m: 20,
+        cachedInputUsdPer1m: 0.4,
+        thinkingOutputUsdPer1m: 20,
+        cacheWriteUsdPer1m: null,
+        cacheWriteEffectiveAt: null,
+        longContextThreshold: 200000,
+        longContextMultiplier: 2,
+      },
+      'gemini-4-neon': {
+        input_usd_per_1m: 1.25,
+        output_usd_per_1m: 10,
+        cached_input_usd_per_1m: 0.3125,
+        thinking_output_usd_per_1m: 10,
+        cache_write_usd_per_1m: 0.5,
+        cache_write_effective_at: '2027-01-15T00:00:00Z',
+        long_context_threshold: 200000,
+        long_context_multiplier: 2,
+      },
+    });
+    // Unknown model -> 0
+    assert.equal(
+      usageTracker.computeCallCostUsd('unknown-model', { inputTokens: 1_000_000, outputTokens: 1_000_000 }, pricing, nowMs),
+      0,
+    );
+    // Claude 5m (1.25x = $5) + 1h (2x = $8) cache creation
+    assert.equal(
+      usageTracker.computeCallCostUsd(
+        'claude-opus-5-6',
+        { inputTokens: 1000, cachedInputTokens: 1000, cacheCreationTokens: 300, cacheCreation1hTokens: 100, outputTokens: 100, thinkingTokens: 50, usageFormat: 'anthropic' },
+        pricing,
+        nowMs,
+      ),
+      0.0092,
+    );
+    // Gemini cache-write after effective date with >= 4096 input tokens
+    assert.equal(
+      usageTracker.computeCallCostUsd(
+        'gemini-4-neon-high',
+        { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 0, thinkingTokens: 0, usageFormat: 'genai' },
+        pricing,
+        nowMs,
+      ),
+      0.005,
+    );
+    // Gemini before effective date uses regular input rate
+    assert.equal(
+      usageTracker.computeCallCostUsd(
+        'gemini-4-neon',
+        { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 0, thinkingTokens: 0, usageFormat: 'genai' },
+        pricing,
+        Date.parse('2027-01-01T00:00:00Z'),
+      ),
+      0.0125,
+    );
+    // Stream tap ignores inflated spend header delta and prefers /me/usage modelPricing over /v1/models pricing
+    const tracker = usageTracker.createUsageTracker({
+      getAccessToken: async () => 'agy_bt_x',
+      getAuthContext: () => ({ brokerUrl: 'https://b.test', privateJwk: {}, publicJwk: {} }),
+      nowFn: () => nowMs,
+    });
+    tracker.setModelPricing([{ id: 'claude-opus-5-6', pricing: { input_usd_per_1m: 10, output_usd_per_1m: 50 } }], { source: 'catalog' });
+    tracker.setModelPricing({ 'claude-opus-5-6': { inputUsdPer1m: 4, outputUsdPer1m: 20 } }, { source: 'cloud' });
+    const tap = tracker.createStreamTap({
+      requestedModel: 'claude-opus-5-6',
+      startedAtMs: nowMs,
+      statusCode: 200,
+      responseHeaders: { 'x-agy-served-model': 'claude-opus-5-6', 'x-agy-user-spend-usd': '10.00' },
+    });
+    tap.onChunk('data: {"usage":{"prompt_tokens":1000,"completion_tokens":100}}\n\n');
+    const rec = tap.onEnd();
+    assert.equal(rec.costUsd, 0.006);
+    tracker.stop();
+  });
+
+  it('Leftovers: preserves config.json symlink on atomic write/revert and raises light-theme accent contrast', { skip: process.platform === 'win32' }, () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-sym-'));
+    try {
+      const dotfiles = path.join(homeDir, 'dotfiles', 'config.json');
+      fs.mkdirSync(path.dirname(dotfiles), { recursive: true });
+      fs.writeFileSync(dotfiles, '{\n  "theme": "light"\n}\n');
+      const paths = configBackup.getBackupPaths(homeDir);
+      fs.mkdirSync(path.dirname(paths.configPath), { recursive: true });
+      fs.symlinkSync(dotfiles, paths.configPath);
+
+      configBackup.applyGatewayConfig({ homeDir, port: 8787, localSecret: 's'.repeat(32) });
+      assert.equal(fs.lstatSync(paths.configPath).isSymbolicLink(), true);
+      assert.ok(fs.readFileSync(dotfiles, 'utf8').includes('127.0.0.1:8787'));
+
+      configBackup.revertGatewayConfig({ homeDir });
+      assert.equal(fs.lstatSync(paths.configPath).isSymbolicLink(), true);
+      assert.equal(fs.readFileSync(dotfiles, 'utf8'), '{\n  "theme": "light"\n}\n');
+
+      const html = usageWebview.renderUsageWebviewHtml(null, { state: { connected: true } });
+      assert.ok(html.includes('--agy-accent-2: var(--vscode-textLink-foreground, #1447e6);'));
+      assert.ok(html.includes('body.vscode-light .mv-badge'));
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
     }
   });
 });

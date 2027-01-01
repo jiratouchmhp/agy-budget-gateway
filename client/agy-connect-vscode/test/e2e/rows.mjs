@@ -303,7 +303,13 @@ export const ROWS = [
 
         ctx.backend.configure({ copilotEnabled: false });
         await sb.command('ws1', 'agyConnect.refreshUsage');
-        await expectCopilotModels(sb, 0, 'After the admin switched Copilot off');
+        // C4 keeps the single previously used model in the list marked "(not available)" so an open
+        // chat explains why it stopped instead of prompting for GitHub sign-in; sign-out clears it.
+        const whileOff = await expectCopilotModels(sb, 1, 'After the admin switched Copilot off');
+        check(
+          whileOff.names.every((n) => /\(not available\)$/i.test(String(n || ''))),
+          `Expected retained model to be marked "(not available)", got: ${JSON.stringify(whileOff.names)}`,
+        );
         ctx.backend.configure({ copilotEnabled: true });
         await sb.command('ws1', 'agyConnect.refreshUsage');
         await expectCopilotModels(sb, 3, 'After the admin switched Copilot on again');

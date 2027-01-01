@@ -1259,6 +1259,11 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
         allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
         copilotEnabled: opsSettings.copilotEnabled ?? true,
+        copilotDefaultModelId: opsSettings.copilotDefaultModelId ?? null,
+        copilotSmallTaskModelId:
+          opsSettings.copilotSmallTaskModelId !== undefined
+            ? opsSettings.copilotSmallTaskModelId
+            : 'gemini-4-hydrogen',
         primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
         extensionPublisherId: resolveEffectiveExtensionPublisherId(
           opsSettings.extensionPublisherId,

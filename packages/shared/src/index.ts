@@ -131,6 +131,8 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   evalHardMaxBudgetUsd: number;
   laptopSafetyPolicy: LaptopSafetyPolicy;
   copilotEnabled: boolean;
+  copilotDefaultModelId: string | null;
+  copilotSmallTaskModelId: string | null;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   modelArmorToolResultPiAction: 'leave_out',
@@ -164,4 +166,6 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   evalHardMaxBudgetUsd: 25.0,
   laptopSafetyPolicy: DEFAULT_LAPTOP_SAFETY_POLICY,
   copilotEnabled: true,
+  copilotDefaultModelId: null,
+  copilotSmallTaskModelId: 'gemini-4-hydrogen',
 };

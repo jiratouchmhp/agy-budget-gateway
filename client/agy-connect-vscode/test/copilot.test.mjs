@@ -7,9 +7,12 @@ import './own_home.mjs';
 const require = createRequire(import.meta.url);
 const { buildChatRequest, createAnswerReader, createEventParser } = require('../src/chatMessages.js');
 const {
+  applyAdminCopilotModels,
   createCopilotProvider,
   hasCopilot,
+  readModel,
   registerCopilotProvider,
+  restoreAdminCopilotModels,
   restoreSmallTasksModel,
   useChosenModelForSmallTasks,
 } = require('../src/copilotProvider.js');
@@ -307,7 +310,8 @@ describe('answers from the chat route', () => {
     assert.deepEqual(steps.slice(0, 3).map((step) => step.text), ['One ', 'two', '']);
     assert.equal(new Set(steps.slice(0, 3).map((step) => step.id)).size, 1);
     const lastMeta = steps.at(-1).metadata;
-    assert.deepEqual(lastMeta, {
+    assert.equal(typeof lastMeta.encrypted_content, 'string');
+    assert.deepEqual(JSON.parse(lastMeta.encrypted_content), {
       agyClaudeThinking: {
         modelId: 'claude-opus-5-6',
         blocks: [
@@ -726,7 +730,10 @@ describe('Copilot model provider', () => {
       },
     });
     const parts = await ask(makeProvider(port).provider);
-    assert.equal(parts.some((p) => p.metadata && p.metadata.agyClaudeThinking), false);
+    assert.equal(
+      parts.some((p) => p.metadata && (p.metadata.agyClaudeThinking || p.metadata.encrypted_content)),
+      false,
+    );
   });
 
   it('refuses other extensions', async () => {
@@ -899,5 +906,218 @@ describe('model for chat titles and commit messages', () => {
     api.workspace.getConfiguration = () => ({ inspect: () => undefined, update: () => assert.fail('no update') });
     assert.equal(await useChosenModelForSmallTasks(api, memory), false);
     assert.equal(saved.value, undefined);
+  });
+});
+
+describe('Release 2 Copilot fixes (C3 pricing, C4 usedModels, C5 encrypted_content, C7/C9 admin models, C11 Live, C14a max_tokens)', () => {
+  const servers = [];
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((s) => new Promise((done) => {
+      s.closeAllConnections();
+      s.close(done);
+    })));
+  });
+
+  it('C14a: raises max_tokens to at least 256 for tool-less requests below 256', () => {
+    const messages = [user(text('Write a short title'))];
+    assert.equal(build(messages, GEMINI, { modelOptions: { max_tokens: 32 } }).max_tokens, 256);
+    assert.equal(build(messages, GEMINI, { modelOptions: { max_tokens: 255 } }).max_tokens, 256);
+    assert.equal(build(messages, GEMINI, { modelOptions: { max_tokens: 300 } }).max_tokens, 300);
+    assert.equal(
+      build(messages, GEMINI, { tools: [{ name: 'view' }], modelOptions: { max_tokens: 32 } }).max_tokens,
+      32,
+    );
+    assert.equal(
+      'max_tokens' in build(messages, { ...GEMINI, maxOutputTokens: 128 }, { modelOptions: { max_tokens: 32 } }),
+      false,
+    );
+  });
+
+  it('C5: round-trips Claude thinking blocks via metadata.encrypted_content while keeping legacy fallback', () => {
+    const reader = createAnswerReader('claude-opus-5-6');
+    const chunk = (delta) => ({ json: { choices: [{ delta, finish_reason: null }] } });
+    const steps = [
+      ...reader.read(chunk({ reasoning_content: 'Plan', thinking_blocks: [{ index: 0, thinking: 'Plan' }] })),
+      ...reader.read(chunk({ thinking_blocks: [{ index: 0, signature: 'sig-abc' }] })),
+    ];
+    const meta = steps.at(-1).metadata;
+    assert.equal(typeof meta.encrypted_content, 'string');
+    assert.equal('agyClaudeThinking' in meta, false);
+
+    const chat = [
+      user(text('Hi')),
+      assistant(
+        new LanguageModelThinkingPart('Plan', 't_0', meta),
+        new LanguageModelToolCallPart('c1', 'view', { path: 'a' }),
+      ),
+      user(new LanguageModelToolResultPart('c1', [text('ok')])),
+    ];
+    assert.deepEqual(build(chat, CLAUDE).messages[1].thinking_blocks, [
+      { type: 'thinking', thinking: 'Plan', signature: 'sig-abc' },
+    ]);
+    assert.equal('thinking_blocks' in build(chat, GEMINI).messages[1], false);
+
+    // Malformed encrypted_content is safely ignored
+    const broken = [
+      user(text('Hi')),
+      assistant(new LanguageModelThinkingPart('x', 't_0', { encrypted_content: '{bad json' }), text('ok')),
+    ];
+    assert.equal('thinking_blocks' in build(broken, CLAUDE).messages[1], false);
+  });
+
+  it('C3: preserves pricing field in readModel when supplied by /v1/models', () => {
+    const pricing = { input_usd_per_1m: 4, output_usd_per_1m: 20, cached_input_usd_per_1m: 0.4 };
+    const m = readModel({ id: 'claude-opus-5-6', display_name: 'GW Opus', pricing });
+    assert.deepEqual(m.pricing, pricing);
+    assert.equal('pricing' in readModel({ id: 'plain' }), false);
+  });
+
+  it('C4: keeps used models with (not available) suffix when removed, and clears on account change or sign-out', async () => {
+    let list = [{ id: 'claude-opus-5-6', display_name: 'GW Opus' }];
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (req.url === '/v1/models') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ data: list }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      });
+    });
+    await new Promise((done) => server.listen(0, '127.0.0.1', done));
+    servers.push(server);
+
+    const state = { connection: { port: server.address().port, localSecret: 's', account: 'dev-a' } };
+    const provider = createCopilotProvider({
+      vscodeApi: makeVscode(),
+      getConnection: () => state.connection,
+    });
+    const [opus] = await provider.provideLanguageModelChatInformation({ silent: true });
+    const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+    await provider.provideLanguageModelChatResponse(
+      opus,
+      [user(text('hi'))],
+      { tools: [{ name: 'view' }], requestInitiator: 'core' },
+      { report() {} },
+      token,
+    );
+
+    // Admin removes Opus -> stays listed with "(not available)" so VS Code doesn't prompt GitHub sign-in
+    list = [{ id: 'gemini-4-hydrogen', display_name: 'GW Hydrogen' }];
+    await provider.refresh();
+    const afterRemove = await provider.provideLanguageModelChatInformation({ silent: true });
+    assert.deepEqual(
+      afterRemove.map((m) => [m.id, m.name]),
+      [
+        ['gemini-4-hydrogen', 'GW Hydrogen'],
+        ['claude-opus-5-6', 'GW Opus (not available)'],
+      ],
+    );
+
+    // Switching account clears usedModels
+    state.connection = { port: server.address().port, localSecret: 's2', account: 'dev-b' };
+    await provider.refresh();
+    const afterSwitch = await provider.provideLanguageModelChatInformation({ silent: true });
+    assert.deepEqual(afterSwitch.map((m) => m.id), ['gemini-4-hydrogen']);
+
+    // Use Hydrogen then leave() -> clears usedModels on sign-out
+    await provider.provideLanguageModelChatResponse(
+      afterSwitch[0],
+      [user(text('hi'))],
+      { tools: [{ name: 'view' }], requestInitiator: 'core' },
+      { report() {} },
+      token,
+    );
+    state.connection = null;
+    provider.leave();
+    assert.deepEqual(await provider.provideLanguageModelChatInformation({ silent: true }), []);
+  });
+
+  it('C7/C9: applies admin defaultModel and utilityModel settings when unset, respects user choices, and restores on sign-out', async () => {
+    const store = new Map();
+    const values = {
+      defaultModel: undefined,
+      utilityModel: undefined,
+      utilitySmallModel: undefined,
+      byokUtilityModelDefault: undefined,
+    };
+    const defaults = {
+      defaultModel: '',
+      utilityModel: '',
+      utilitySmallModel: '',
+      byokUtilityModelDefault: 'copilot',
+    };
+    const state = { get: (k) => store.get(k), update: async (k, v) => (v === undefined ? store.delete(k) : store.set(k, v)) };
+    const api = makeVscode({
+      workspace: {
+        getConfiguration: () => ({
+          inspect: (k) => (k in defaults ? { defaultValue: defaults[k], globalValue: values[k] } : undefined),
+          update: async (k, v) => void (values[k] = v),
+        }),
+      },
+    });
+    const allowed = [{ id: 'gemini-4-neon' }, { id: 'gemini-4-hydrogen' }];
+
+    // Ignores models not in the user's allowed list; falls back to byokUtilityModelDefault = mainAgent
+    await applyAdminCopilotModels(api, state, {
+      defaultModelId: 'not-allowed',
+      smallTaskModelId: null,
+      models: allowed,
+    });
+    assert.equal(values.defaultModel, undefined);
+    assert.equal(values.byokUtilityModelDefault, 'mainAgent');
+
+    // Sets defaultModel, utilityModel, utilitySmallModel when allowed, and clears mainAgent fallback
+    await applyAdminCopilotModels(api, state, {
+      defaultModelId: 'gemini-4-neon',
+      smallTaskModelId: 'gemini-4-hydrogen',
+      models: allowed,
+    });
+    assert.equal(values.defaultModel, 'agy-gateway/gemini-4-neon');
+    assert.equal(values.utilityModel, 'agy-gateway/gemini-4-hydrogen');
+    assert.equal(values.utilitySmallModel, 'agy-gateway/gemini-4-hydrogen');
+    assert.equal(values.byokUtilityModelDefault, undefined);
+
+    // User overrides defaultModel -> restore leaves user's choice untouched, restores only our values
+    values.defaultModel = 'user/custom-model';
+    await restoreAdminCopilotModels(api, state);
+    assert.equal(values.defaultModel, 'user/custom-model');
+    assert.equal(values.utilityModel, undefined);
+    assert.equal(values.utilitySmallModel, undefined);
+
+    // Re-applying respects pre-existing user defaultModel
+    await applyAdminCopilotModels(api, state, {
+      defaultModelId: 'gemini-4-neon',
+      smallTaskModelId: 'gemini-4-hydrogen',
+      models: allowed,
+    });
+    assert.equal(values.defaultModel, 'user/custom-model');
+    assert.equal(values.utilityModel, 'agy-gateway/gemini-4-hydrogen');
+
+    // restoreSmallTasksModel also restores admin-managed utility models
+    await restoreSmallTasksModel(api, state);
+    assert.equal(values.utilityModel, undefined);
+    assert.equal(values.utilitySmallModel, undefined);
+    assert.equal(values.defaultModel, 'user/custom-model');
+  });
+
+  it('C11: shows Live (not Check route) for Copilot-only users when Antigravity is missing and token is valid', () => {
+    const html = renderUsageWebviewHtml(
+      { cloud: null, localSession: null },
+      {
+        state: {
+          connected: true,
+          hasValidToken: true,
+          routing: { status: 'extension_missing', extensionMissing: true, modelCount: 3 },
+          copilot: { state: 'ready', modelCount: 3, minVersion: '1.147', hasChat: true, cli: 'none' },
+        },
+      },
+    );
+    assert.ok(html.includes('Live · 3 models'));
+    assert.equal(html.includes('Check route'), false);
+    assert.equal(html.includes('aria-label="Gateway routing action required"'), false);
+    assert.ok(html.includes('Install Google Antigravity'));
   });
 });

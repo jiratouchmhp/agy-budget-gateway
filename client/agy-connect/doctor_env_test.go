@@ -48,7 +48,11 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	var otlpProbeSeen atomic.Bool
 
 	gwSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", fixedNow.UTC().Format(http.TimeFormat))
 		switch r.URL.Path {
+		case "/api/v1/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/agy-broker/jwks.json":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"keys":[]}`))
@@ -85,6 +89,7 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	defer gwSrv.Close()
 
 	creds := makeTestStoredCreds(t, gwSrv.URL, gwSrv.URL+"/agy-broker")
+	creds.ControlPlaneURL = gwSrv.URL
 	store := NewMemorySecretStore(creds)
 
 	cfgMgr := &ConfigManager{
@@ -128,8 +133,8 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	if !otlpProbeSeen.Load() {
 		t.Fatal("expected Check 6 OTLP probe to hit /agy-otel/v1/logs")
 	}
-	if report.Summary.Pass != 7 || report.Summary.Warn != 0 || report.Summary.Fail != 0 {
-		t.Fatalf("expected 7/0/0 summary, got %+v", report.Summary)
+	if report.Summary.Pass != 8 || report.Summary.Warn != 0 || report.Summary.Fail != 0 {
+		t.Fatalf("expected 8/0/0 summary, got %+v", report.Summary)
 	}
 
 	var humanBuf bytes.Buffer
@@ -137,7 +142,7 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 		t.Fatalf("writeDoctorReport human: %v", err)
 	}
 	humanOut := humanBuf.String()
-	for _, want := range []string{"[PASS]", "Credentials & Cohort", "Local Loopback Proxy", "Remote Gateway TLS", "TLS 1.", "Antigravity Config", "0600", "agy 2.4.1", "OTLP Tool Telemetry", "GitHub Copilot CLI", "Summary: 7 PASS, 0 WARN, 0 FAIL"} {
+	for _, want := range []string{"[PASS]", "Credentials & Cohort", "Local Loopback Proxy", "Remote Gateway TLS", "Clock Skew", "TLS 1.", "Antigravity Config", "0600", "agy 2.4.1", "OTLP Tool Telemetry", "GitHub Copilot CLI", "Summary: 8 PASS, 0 WARN, 0 FAIL"} {
 		if !strings.Contains(humanOut, want) {
 			t.Errorf("human doctor output missing %q:\n%s", want, humanOut)
 		}
@@ -151,7 +156,7 @@ func TestDoctorAllChecksPassAndJSONOutput(t *testing.T) {
 	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
 		t.Fatalf("unmarshal doctor JSON: %v\nraw:\n%s", err, jsonBuf.String())
 	}
-	if !decoded.OK || len(decoded.Checks) != 7 {
+	if !decoded.OK || len(decoded.Checks) != 8 {
 		t.Fatalf("unexpected decoded JSON doctor report: %+v", decoded)
 	}
 }
@@ -165,6 +170,7 @@ func TestDoctorDetectsFailuresAndWarnings(t *testing.T) {
 	deadSrv.Close()
 
 	creds := makeTestStoredCreds(t, deadURL, deadURL+"/agy-broker")
+	creds.ControlPlaneURL = deadURL
 	creds.CohortExpiresAt = "2026-05-01T00:00:00Z" // expired relative to NowFn below
 	store := NewMemorySecretStore(creds)
 

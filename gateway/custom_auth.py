@@ -2320,7 +2320,7 @@ async def _authenticate_mtls_workstation(
 
     if not record:
         raise ProxyException(
-            message=f"Workstation certificate identity '{email}' is not enrolled in Antigravity Control Plane.",
+            message=f"Workstation certificate identity '{email}' is not enrolled in AI Enterprise Gateway.",
             type="auth_error",
             param="client_certificate",
             code=403,

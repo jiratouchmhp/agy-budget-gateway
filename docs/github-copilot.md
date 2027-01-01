@@ -29,7 +29,7 @@ Chats with your models go straight from the laptop to your gateway. Everything o
 ## Before you start
 
 - **For Copilot Chat in VS Code:** VS Code **1.147 or newer** (tested with 1.151.1) and the **AI Enterprise Gateway extension 1.4.0 or newer**. It updates itself unless you turned that off. Copilot Chat reads the models from the extension, so the `agy-connect` program alone is not enough for VS Code Chat. Antigravity keeps working on older VS Code versions.
-- **For the Copilot CLI:** AI Enterprise Gateway **extension 1.5.0 or newer**, or the **`agy-connect` program 1.5.0 or newer**, plus the Copilot CLI (`@github/copilot`).
+- **For the Copilot CLI:** AI Enterprise Gateway **extension 1.5.0 or newer**, or the **`agy-connect` program 1.5.0 or newer**, plus the Copilot CLI (`@github/copilot`). Install `agy-connect` if developers run `copilot` outside VS Code, so traffic stays routed after VS Code closes.
 - **A gateway and console that know Copilot.** Open **Settings → Workstations** in the console. If you see a **GitHub Copilot** switch, you are ready. If not, [upgrade](operations.md#upgrades-and-cloud-sql-backups) first.
 - **A GitHub admin**, if your company has Copilot Business or Copilot Enterprise.
 - **`NO_PROXY` on laptops that find their proxy through an automatic script (PAC).** Without it, chats with your models fail there. See [Fix problems](#fix-problems).
@@ -50,15 +50,28 @@ Skip this step if nobody has a Copilot Business or Copilot Enterprise seat.
 
 If your organization belongs to an enterprise, the enterprise setting wins.
 
+**Per-organization model rules end on 12 January 2027:** GitHub ends per-organization model targeting rules on 12 January 2027. If you relied on those rules to hide GitHub's models from specific organizations, verify that GitHub's own models remain switched off in your enterprise or organization settings.
+
+**Additional GitHub and VS Code admin settings for routing all Copilot chat through your gateway:**
+
+| Setting | What to configure |
+| :--- | :--- |
+| `ChatApprovedAccountOrganizations` | Limit VS Code Copilot to accounts in your approved GitHub organizations so developers cannot bypass policy with a personal account. |
+| `ChatDefaultModel` | Set to `agy-gateway/<model>` (for example `agy-gateway/gemini-4-hydrogen`) so new chats start on one of your gateway models. |
+| `ChatSessionsDecisionModels` | Turn off so VS Code does not send session titles to a GitHub decision model. |
+
 We have not tested this step with a real Copilot Business or Copilot Enterprise account. Try it with one developer before you tell everyone.
 
 ### 2. In the console
 
 1. Open **Units & teams** and set the name of your organization before the rollout. Copilot shows it above your models, cut to 40 characters. A new installation says **Enterprise AI Platform**.
 2. Open **Settings → Workstations** and check that **GitHub Copilot** is on. The switch covers the whole company. It is on by default, but stays off after an upgrade if only Antigravity was allowed before.
-3. Turn on **Approved tools only** if the gateway should refuse every tool except Antigravity and the ones switched on here. CI tokens and static keys are not checked.
-4. Save. Changes reach laptops within about five minutes.
-5. Open **Models** and check that every team has at least one model it may use.
+3. Optional (client 1.6.0 or newer): choose the default Copilot models in the **Tools** box while **GitHub Copilot** is on:
+   - **Start model for Copilot:** used for new Copilot chats and **Start Copilot CLI** when the developer has not picked a model yet. Leave it on **No default (use picker)** to let developers choose.
+   - **Model for small Copilot tasks:** used for chat titles and commit messages (defaults to `gemini-4-hydrogen` on new installations; choose **Same as chat model** to keep using the picked model). Risky command checks stay on the chosen model.
+4. Turn on **Approved tools only** if the gateway should refuse every tool except Antigravity and the ones switched on here. CI tokens and static keys are not checked.
+5. Save. Changes reach laptops within about five minutes.
+6. Open **Models** and check that every team has at least one model it may use.
 
 The gateway looks up each model's context size, longest answer, and picture support in LiteLLM's model data. If one of them is wrong, correct it in **Models**. The longest answer always stays below half of the context size.
 
@@ -114,9 +127,10 @@ These limits come from GitHub and VS Code.
 
 | What | What happens |
 | :--- | :--- |
-| **Inline suggestions** (the grey text while you type) and semantic search | They always use GitHub and need a Copilot seat ([VS Code docs](https://code.visualstudio.com/docs/agent-customization/model-providers#_bring-your-own-language-model-key)). |
+| **Inline ghost-text suggestions** (the grey text while you type) and semantic search | They always go to GitHub and need a Copilot seat ([VS Code docs](https://code.visualstudio.com/docs/agent-customization/model-providers#_bring-your-own-language-model-key)). |
+| **`github.com` chat, cloud agent, and mobile app** | They always go to GitHub. Your budgets, safety checks, and reports do not cover them. |
 | **GitHub's own models** | They stay in the list until a GitHub admin [turns them off](#1-on-github). Chats with them go to GitHub. Your budgets, safety checks, and reports do not cover them. |
-| **Chat titles and commit messages** | VS Code uses GitHub's models for them [by default](https://code.visualstudio.com/docs/agent-customization/language-models#_change-the-model-for-utility-tasks). On the first sign-in, if the developer has not set `chat.byokUtilityModelDefault`, the extension sets it to `mainAgent`, so they use the chosen model instead. If the developer changes it back later, their choice is kept. It removes `mainAgent` at sign-out (and tries again on the next start if `settings.json` could not be saved). If the developer uninstalls the extension while VS Code is closed, the setting may stay. |
+| **Chat titles and commit messages** | VS Code uses GitHub's models for them [by default](https://code.visualstudio.com/docs/agent-customization/language-models#_change-the-model-for-utility-tasks). On client 1.6.0 or newer, you can assign a gateway model using **Model for small Copilot tasks** in **Settings → Workstations** (risky command checks stay on the chosen model). On the first sign-in, if the developer has not set `chat.byokUtilityModelDefault`, the extension sets it to `mainAgent`, so they use the chosen model instead. If the developer changes it back later, their choice is kept. It removes `mainAgent` at sign-out (and tries again on the next start if `settings.json` could not be saved). If the developer uninstalls the extension while VS Code is closed, the setting may stay. |
 
 Not covered:
 

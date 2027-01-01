@@ -404,6 +404,8 @@ Best for Antigravity IDE or VS Code users who want zero terminal commands and no
 
 The extension backs up `config.json`, creates a P-256 keypair inside VS Code `SecretStorage`, starts a loopback proxy on `127.0.0.1:8787` (`agyConnect.localPort`), keeps 15-minute `agy_bt_<jwt>` tokens in RAM, and signs inference and `/agy-otel/*` traffic with DPoP proofs.
 
+**CLI and desktop app outside VS Code:** While VS Code is open, the `agy` CLI and desktop app route through the gateway using the extension's local proxy. That proxy stops when VS Code closes, so install `agy-connect` (Option B below) for standalone CLI and desktop app use when VS Code is closed.
+
 **GitHub Copilot (Chat and CLI):** The same sign-in also adds the team's models to Copilot Chat in VS Code (1.4.0+) and the Copilot CLI (1.5.0+). With Copilot Business or Copilot Enterprise, a GitHub admin must turn on a policy first for VS Code Chat. See [GitHub Copilot](github-copilot.md).
 
 **Still seeing native models?** The developer signed in, but Antigravity still lists its built-in models instead of the team's models.
@@ -417,9 +419,13 @@ The extension backs up `config.json`, creates a P-256 keypair inside VS Code `Se
 > - **Keychain-backed PKCE + DPoP auth:** Device EC P-256 private keys and rotating refresh tokens live in OS Keychain / DPAPI / `libsecret` via VS Code `SecretStorage`; short-lived 15-minute `agy_bt_` tokens stay in RAM only, and loopback requests require a `0600` per-machine `X-AGY-Local-Secret` on `127.0.0.1`.
 > - **Voluntary channel vs. mandatory corporate lock-down:** Because users control their own VS Code extensions, the `.vsix` is a self-service onboarding channel (disabling or uninstalling it cleanly restores native config). Organizations requiring non-bypassable enforcement should pair it with OS MDM `admin_settings.json` (`authControls.disableConsumerLogin: true`, `gateway.enabled: true` — Section 6 below), and orgs requiring static offline package signatures can distribute a static signed `.vsix` paired with VS Code Enterprise MDM policy (`agyConnect.defaultBrokerUrl` and `trustedBrokerHosts`) instead of portal-stamped `.vsix` downloads.
 
+#### Remote windows (SSH, WSL, Dev Containers)
+
+Clients on **1.6.0 or newer** share sign-in renewals safely across local and remote windows, so renewing a session in one window does not sign out the other. Install the AI Enterprise Gateway extension on the remote host as well so Antigravity routes through the gateway inside that window. Note that GitHub Copilot extension models are still limited in SSH, WSL, and dev container windows by VS Code (see [GitHub Copilot](github-copilot.md#what-stays-with-github)).
+
 #### Option B: Signed Desktop Installers and Package Managers (`agy-connect://`)
 
-Best for developers using the `agy` CLI, Antigravity Desktop App, or multiple IDEs without shell scripts.
+Best for developers using the `agy` CLI, Antigravity Desktop App, Copilot CLI, or multiple IDEs without shell scripts, including standalone CLI and desktop use when VS Code is closed.
 
 1. Install the signed package for your OS:
    - **macOS:** Download `<SETUP_BASE>/package/macos-pkg` (`agy-connect-macos-universal.pkg`) or run `brew install agy-connect`.
@@ -454,7 +460,7 @@ irm "<SETUP_BASE>/install.ps1" | iex                                            
 | `agy-connect usage [--once \| --json \| --prompt] [--period today\|month\|14d]` | Launch live usage TUI (`monitor`, `top`), print one-shot summary (`--once`), dump JSON (`--json`), or output a 1-line prompt segment (`--prompt`). |
 | `agy-connect wrap [--no-footer] -- <agy args...>` | Run `agy` with exact exit-code passthrough and print a dim 1-line usage footer to `stderr` on TTYs. |
 | `agy-connect shell-init <zsh\|bash\|powershell> [--with-prompt]` | Print opt-in shell wrapper code for `agy` without modifying rc files automatically. |
-| `agy-connect doctor [--json] [--port 8787]` | Check local proxy reachability, credential store, NTP clock drift, `config.json`, and `agy` CLI version. |
+| `agy-connect doctor [--json] [--port 8787]` | Check local proxy reachability, credential store, computer clock skew (`±120s`), `config.json`, and `agy` CLI version. |
 | `agy-connect env [--format shell\|jetbrains]` | Print copy-ready env vars (including `X-AGY-Local-Secret` for JetBrains / Zed ACP). |
 | `agy-connect logout` | Revoke device on Control Plane and wipe OS Keychain without altering `config.json`. |
 | `agy-connect revert --yes` | Revoke device, stop service, clear Keychain, restore original `config.json`, and clean shell profiles. |

@@ -191,8 +191,9 @@ func runWrap(childArgs []string, opts wrapOptions) error {
 	// 2. Non-blocking local proxy health check (warns softly if stopped, still runs agy).
 	fetchHealth := opts.FetchHealthFn
 	if fetchHealth == nil {
+		secret := resolveLocalSecretForHealth(opts.HomeDir, nil)
 		fetchHealth = func(p int) (*HealthResponse, error) {
-			return fetchLocalHealthWithTimeout(p, 400*time.Millisecond)
+			return fetchLocalHealthWithSecret(p, secret, 400*time.Millisecond)
 		}
 	}
 	fetchUsage := opts.FetchUsageFn
@@ -208,7 +209,7 @@ func runWrap(childArgs []string, opts wrapOptions) error {
 	}
 
 	proxyHealthy := false
-	if h, hErr := fetchHealth(port); hErr == nil && h != nil && h.Status == "ok" {
+	if h, hErr := fetchHealth(port); hErr == nil && isHealthyProxyResponse(h) {
 		proxyHealthy = true
 	} else {
 		fmt.Fprintf(stderr, "[agy-connect] Note: local proxy at 127.0.0.1:%d is not running (run 'agy-connect serve' or 'agy-connect login').\n", port)
@@ -291,15 +292,7 @@ func runWrap(childArgs []string, opts wrapOptions) error {
 }
 
 func fetchLocalHealthWithTimeout(port int, timeout time.Duration) (*HealthResponse, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	client := newLocalFastHTTPClient(timeout)
-	healthURL := fmt.Sprintf("http://127.0.0.1:%d/_agy_connect/health", port)
-	var h HealthResponse
-	if err := getJSON(ctx, client, healthURL, &h); err != nil {
-		return nil, err
-	}
-	return &h, nil
+	return fetchLocalHealthWithSecret(port, "", timeout)
 }
 
 func newLocalFastHTTPClient(timeout time.Duration) *http.Client {
@@ -861,7 +854,7 @@ func renderShellInit(shellName string, withPrompt bool) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(shellName)) {
 	case "zsh":
 		var b strings.Builder
-		b.WriteString("# Antigravity Connect opt-in CLI usage wrapper (disable footer: AGY_USAGE_FOOTER=0)\n")
+		b.WriteString("# AI Enterprise Gateway opt-in CLI usage wrapper (disable footer: AGY_USAGE_FOOTER=0)\n")
 		b.WriteString("agy() {\n")
 		b.WriteString("  agy-connect wrap -- \"$@\"\n")
 		b.WriteString("}\n")
@@ -879,7 +872,7 @@ func renderShellInit(shellName string, withPrompt bool) (string, error) {
 
 	case "bash":
 		var b strings.Builder
-		b.WriteString("# Antigravity Connect opt-in CLI usage wrapper (disable footer: AGY_USAGE_FOOTER=0)\n")
+		b.WriteString("# AI Enterprise Gateway opt-in CLI usage wrapper (disable footer: AGY_USAGE_FOOTER=0)\n")
 		b.WriteString("agy() {\n")
 		b.WriteString("  agy-connect wrap -- \"$@\"\n")
 		b.WriteString("}\n")
@@ -896,7 +889,7 @@ func renderShellInit(shellName string, withPrompt bool) (string, error) {
 
 	case "powershell", "pwsh":
 		var b strings.Builder
-		b.WriteString("# Antigravity Connect opt-in CLI usage wrapper (disable footer: $env:AGY_USAGE_FOOTER = '0')\n")
+		b.WriteString("# AI Enterprise Gateway opt-in CLI usage wrapper (disable footer: $env:AGY_USAGE_FOOTER = '0')\n")
 		b.WriteString("function agy {\n")
 		b.WriteString("  & agy-connect wrap -- @args\n")
 		b.WriteString("}\n")

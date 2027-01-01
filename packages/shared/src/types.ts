@@ -1692,6 +1692,10 @@ export interface OpsSettings {
   laptopSafetyPolicy?: LaptopSafetyPolicy;
   /** Lets GitHub Copilot use the company's models (default true). When false, the Gateway refuses requests from Copilot. */
   copilotEnabled?: boolean;
+  /** Optional default model ID suggested to GitHub Copilot clients (`null` = unset). */
+  copilotDefaultModelId?: string | null;
+  /** Optional small/fast task model ID suggested to GitHub Copilot clients (default `'gemini-4-hydrogen'`, `null` = cleared). */
+  copilotSmallTaskModelId?: string | null;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -1757,6 +1761,8 @@ export interface UpdateOpsSettingsInput {
   /** Full workstation safety policy to store, or `null` to reset to defaults. */
   laptopSafetyPolicy?: LaptopSafetyPolicy | null;
   copilotEnabled?: boolean;
+  copilotDefaultModelId?: string | null;
+  copilotSmallTaskModelId?: string | null;
   /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
   expectedUpdatedAt?: string;
   updatedBy?: string;
@@ -3416,6 +3422,10 @@ export interface OpsCapabilities {
   allowPipeToShellInstallers?: boolean;
   /** False when an admin turned GitHub Copilot off. Omitted means on. */
   copilotEnabled?: boolean;
+  /** Optional default model ID configured for GitHub Copilot (`null` = unset). */
+  copilotDefaultModelId?: string | null;
+  /** Optional small-task model ID configured for GitHub Copilot (`null` = cleared). */
+  copilotSmallTaskModelId?: string | null;
   primaryDistributionChannel?: PrimaryDistributionChannel;
   extensionPublisherId?: string;
   extensionMarketplaceUrl?: string | null;
@@ -4819,6 +4829,14 @@ export interface PaginatedDevicesResponse {
   totalPages: number;
 }
 
+export interface PendingDeviceEvictionPreview {
+  deviceId: string;
+  deviceName: string;
+  os: string;
+  arch: string;
+  lastSeenAt: string | null;
+}
+
 export interface PendingDeviceEnrollmentInfo {
   enrollmentId: string;
   deviceName: string;
@@ -4830,6 +4848,12 @@ export interface PendingDeviceEnrollmentInfo {
   approverIpPrefix?: string | null;
   /** True when the requesting workstation and approving browser come from different IP prefixes. */
   ipPrefixMismatch?: boolean;
+  /** Maximum active enrolled devices allowed per user under current settings. */
+  maxDevicesPerUser?: number;
+  /** Count of the approving user's currently active enrolled devices. */
+  activeDeviceCount?: number;
+  /** Least-recently-used active devices that will be signed out if this enrollment is approved. */
+  willSignOutDevices?: PendingDeviceEvictionPreview[];
   createdAt: string;
   expiresAt: string;
 }
@@ -5114,6 +5138,23 @@ export interface PersonalUsageTeamOption {
   redacted?: boolean;
 }
 
+export interface BrokerCopilotSettings {
+  enabled: boolean;
+  defaultModelId: string | null;
+  smallTaskModelId: string | null;
+}
+
+export interface BrokerModelPricingEntry {
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m: number;
+  thinkingOutputUsdPer1m: number;
+  cacheWriteUsdPer1m: number | null;
+  cacheWriteEffectiveAt: string | null;
+  longContextThreshold: number;
+  longContextMultiplier: number;
+}
+
 export interface BrokerPersonalUsageResponse {
   user: {
     userId: string;
@@ -5161,6 +5202,10 @@ export interface BrokerPersonalUsageResponse {
   selectedTeamName?: string | null;
   /** Active primary and secondary team memberships available to charge work to. */
   availableTeams?: PersonalUsageTeamOption[];
+  /** Organization-level GitHub Copilot settings for client configuration. */
+  copilotSettings?: BrokerCopilotSettings;
+  /** Per-model catalog pricing (enabled models) for client-side call cost calculation. */
+  modelPricing?: Record<string, BrokerModelPricingEntry>;
   links: {
     portalUrl: string;
     topUpUrl: string;

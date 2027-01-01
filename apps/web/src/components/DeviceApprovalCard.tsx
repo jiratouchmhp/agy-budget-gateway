@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import type { DeploymentProfile } from '@agy/shared';
-import { AlertCircle, Check, Laptop, MonitorSmartphone, ShieldAlert } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Check, Laptop, MonitorSmartphone, ShieldAlert } from 'lucide-react';
 import {
   ApiError,
   approveBrokerDevice,
@@ -13,6 +13,7 @@ import {
   fill,
   usePortalLocale,
   type PortalCopy,
+  type PortalLocale,
 } from '../i18n/portalCopy';
 import { cn } from '../utils/cn';
 import { BrandMark } from './auth/AuthShell';
@@ -24,15 +25,38 @@ import { IconTile } from './ui/Chip';
 import { Face } from './ui/Face';
 import { FactList, Skeleton } from './ui/Page';
 
+interface PendingEvictedDevice {
+  deviceId: string;
+  deviceName: string;
+  os: string;
+  arch: string;
+  lastSeenAt: string | null;
+}
+
+type PendingDeviceMeta = PendingDeviceEnrollmentResponse & {
+  maxDevicesPerUser?: number;
+  activeDeviceCount?: number;
+  willSignOutDevices?: PendingEvictedDevice[];
+};
+
 interface DeviceApprovalCardProps {
   initialEnrollmentId?: string | null;
   initialUserCode?: string | null;
   /** Optional preloaded pending metadata (used by server-side/unit rendering tests). */
-  initialPendingMeta?: PendingDeviceEnrollmentResponse | null;
+  initialPendingMeta?: PendingDeviceMeta | null;
   userEmail: string;
   userDisplayName?: string | null;
   deploymentProfile?: DeploymentProfile;
   onDone: () => void;
+}
+
+function formatDeviceNames(names: string[], locale: PortalLocale): string {
+  if (names.length <= 1) return names[0] ?? '';
+  if (names.length === 2) {
+    return locale === 'th' ? `${names[0]} และ ${names[1]}` : `${names[0]} and ${names[1]}`;
+  }
+  const lastSeparator = locale === 'th' ? ' และ ' : ', and ';
+  return `${names.slice(0, -1).join(', ')}${lastSeparator}${names[names.length - 1]}`;
 }
 
 function formatUserCodeInput(raw: string): string {
@@ -95,7 +119,7 @@ export function DeviceApprovalCard({
   const [userCode, setUserCode] = useState(
     !hasEnrollmentId && initialUserCode ? formatUserCodeInput(initialUserCode) : '',
   );
-  const [pendingMeta, setPendingMeta] = useState<PendingDeviceEnrollmentResponse | null>(initialPendingMeta);
+  const [pendingMeta, setPendingMeta] = useState<PendingDeviceMeta | null>(initialPendingMeta);
   const [loadingPending, setLoadingPending] = useState(hasEnrollmentId && !initialPendingMeta);
   const [pendingErrorRaw, setPendingErrorRaw] = useState<unknown>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -174,6 +198,24 @@ export function DeviceApprovalCard({
 
   const person = userDisplayName || userEmail;
   const cell = (testId: string, value: ReactNode) => <span data-testid={testId}>{value}</span>;
+  const willSignOutDevices = pendingMeta?.willSignOutDevices ?? [];
+  const evictionMessage =
+    willSignOutDevices.length > 0
+      ? (() => {
+          const devices = formatDeviceNames(
+            willSignOutDevices.map((device) => device.deviceName.trim() || osName(device.os)),
+            locale,
+          );
+          if (typeof pendingMeta?.maxDevicesPerUser === 'number') {
+            const limit =
+              pendingMeta.maxDevicesPerUser === 1
+                ? t.evictionLimitOne
+                : fill(t.evictionLimitMany, { max: pendingMeta.maxDevicesPerUser });
+            return fill(t.evictionWarning, { devices, limit });
+          }
+          return fill(t.evictionWarningNoLimit, { devices });
+        })()
+      : null;
 
   return (
     <div data-testid="device-approval-page" className="flex min-h-screen flex-col bg-canvas text-ink">
@@ -342,6 +384,17 @@ export function DeviceApprovalCard({
                     <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                     <span>{error}</span>
                   </p>
+                ) : null}
+
+                {evictionMessage ? (
+                  <div
+                    role="status"
+                    data-testid="device-approval-eviction-warning"
+                    className="flex items-start gap-2.5 rounded-xl border border-status-alert-border bg-warn-soft/45 px-3.5 py-2.5 text-small text-ink"
+                  >
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{evictionMessage}</span>
+                  </div>
                 ) : null}
 
                 <div className="flex flex-col gap-2.5 sm:flex-row-reverse">

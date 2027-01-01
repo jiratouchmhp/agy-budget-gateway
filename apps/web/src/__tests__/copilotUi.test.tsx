@@ -365,11 +365,19 @@ describe('The Copilot switch in Settings', () => {
   });
 
   it('says in plain words what the rule and the tools are', async () => {
-    const { page } = await openSettings({});
+    const saved: Partial<
+      OpsSettings & { copilotDefaultModelId?: string | null; copilotSmallTaskModelId?: string | null }
+    > = {
+      copilotDefaultModelId: null,
+      copilotSmallTaskModelId: null,
+    };
+    const { page } = await openSettings(saved);
     expect(page.text('approved-tools')).toBe(
       'Tools Antigravity Always on ' +
         'GitHub Copilot Developers can pick your models in Copilot Chat and the Copilot CLI. ' +
-        'Approved tools only Only Antigravity and the tools switched on here can use the gateway.',
+        'Approved tools only Only Antigravity and the tools switched on here can use the gateway. ' +
+        'Start model for Copilot No default (use picker) Used for new Copilot chats and Start Copilot CLI when the user has not picked one. ' +
+        'Model for small Copilot tasks Same as chat model Used for chat titles and commit messages. Risky command checks stay on the picked model.',
     );
     expect(page.text()).not.toContain('Antigravity IDE only');
     for (const [id, name] of [

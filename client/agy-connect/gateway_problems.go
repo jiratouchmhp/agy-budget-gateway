@@ -22,7 +22,7 @@ const (
 	problemPromptStopped = "A safety check stopped this message. It may hold a password, personal data, or text that looks like an attack. Change it and try again."
 	problemAnswerStopped = "A safety check stopped this answer. Try to ask in a different way."
 	problemWrongModel    = "You cannot use this model right now. Pick another model."
-	problemUpdate        = "This version of Antigravity Connect is too old. Run agy-connect update, then try again."
+	problemUpdate        = "This version of AI Enterprise Gateway is too old. Run agy-connect update, then try again."
 	problemBadRequest    = "The gateway could not use this request"
 
 	maxProblemMessageRunes = 300

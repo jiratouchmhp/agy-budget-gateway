@@ -493,6 +493,16 @@ class ModelListTests(unittest.IsolatedAsyncioTestCase):
                         "supports_tools": True,
                         "effort_levels": ["low", "medium", "high", "max"],
                         "default_effort": "medium",
+                        "pricing": {
+                            "input_usd_per_1m": 2.0,
+                            "output_usd_per_1m": 10.0,
+                            "cached_input_usd_per_1m": 0.2,
+                            "thinking_output_usd_per_1m": 10.0,
+                            "cache_write_usd_per_1m": None,
+                            "cache_write_effective_at": None,
+                            "long_context_threshold": 1_000_000,
+                            "long_context_multiplier": 1.0,
+                        },
                     },
                 )
 

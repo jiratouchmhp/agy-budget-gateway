@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   EXTENSION_DISPLAY_NAME,
   EXTENSION_PUBLISHER_ID_REGEX,
   describeConnections,
   describeDuration,
+  isModelSelectableForRouting,
+  type ModelCatalogEntry,
   type OpsSettings,
   type SetupManifestArtifact,
   type SetupManifestResponse,
@@ -26,7 +28,7 @@ import {
   Timer,
   UserCheck,
 } from 'lucide-react';
-import { getSetupManifest, revokePhase1Keys } from '../../api/client';
+import { getModels, getSetupManifest, revokePhase1Keys } from '../../api/client';
 import { Link } from '../../router';
 import { type RouteInput } from '../../routes';
 import { useSession } from '../../session';
@@ -40,7 +42,7 @@ import { ConnectionPicture } from './ConnectionPicture';
 import { ManagedKitsCard } from './ManagedKitsCard';
 import { Code, ConfirmDialog, CopyButton, Field, SettingsCard, SwitchRow } from './SettingsCard';
 import { DEFAULT_PUBLISHER } from './installChannels';
-import { Invalid, httpsAddress, useSettings, useSettingsCard } from './settingsStore';
+import { Invalid, httpsAddress, useSettings, useSettingsCard, type SettingsPatch } from './settingsStore';
 
 const TTL = { min: 300, max: 3600, usual: 900 };
 const REFRESH_TTL_DAYS = { min: 1, max: 90, usual: 14 };
@@ -638,19 +640,32 @@ const shareRefresh = (days: number) =>
   (100 * (Math.min(REFRESH_TTL_DAYS.max, Math.max(REFRESH_TTL_DAYS.min, days)) - REFRESH_TTL_DAYS.min)) /
   (REFRESH_TTL_DAYS.max - REFRESH_TTL_DAYS.min);
 
+type CopilotModelSettings = OpsSettings & {
+  copilotDefaultModelId?: string | null;
+  copilotSmallTaskModelId?: string | null;
+};
+
+type CopilotModelSettingsPatch = SettingsPatch & {
+  copilotDefaultModelId?: string | null;
+  copilotSmallTaskModelId?: string | null;
+};
+
 /**
  * Card 3 (`span=12`): Merged inline Token Broker & Device Policy.
  * Replaces 4 separate cards (Connection, Access TTL, Refresh TTL, Device Limits) with
  * a live visual flow strip + 3-column always-interactive inline controls, the tools that
  * may use the gateway, and ONE Save bar.
  */
-function TokenBrokerPolicyCard() {
+function TokenBrokerPolicyCard({ models }: { models: ModelCatalogEntry[] }) {
   const { settings, canEdit } = useSettings();
   const { capabilities } = useSession();
 
   const savedAccess = settings.brokerAccessTokenTtlSeconds ?? TTL.usual;
   const savedRefresh = settings.brokerRefreshTokenTtlDays ?? REFRESH_TTL_DAYS.usual;
   const savedMax = settings.maxDevicesPerUser ?? 2;
+  const copilotSettings = settings as CopilotModelSettings;
+  const savedCopilotDefaultModel = copilotSettings.copilotDefaultModelId?.trim() ?? '';
+  const savedCopilotSmallTaskModel = copilotSettings.copilotSmallTaskModelId?.trim() ?? '';
 
   const card = useSettingsCard('broker-device-policy', {
     broker: settings.zeroExposureBrokerEnabled ?? true,
@@ -659,7 +674,22 @@ function TokenBrokerPolicyCard() {
     maxDevices: String(savedMax),
     approvedToolsOnly: settings.enforceAntigravityClientOnly ?? false,
     copilot: settings.copilotEnabled ?? true,
+    copilotDefaultModelId: savedCopilotDefaultModel,
+    copilotSmallTaskModelId: savedCopilotSmallTaskModel,
   });
+
+  const enabledModels = useMemo(
+    () =>
+      models
+        .filter((model) => isModelSelectableForRouting(model))
+        .sort((a, b) => (a.displayName || a.modelId).localeCompare(b.displayName || b.modelId)),
+    [models],
+  );
+  const enabledModelIds = useMemo(() => new Set(enabledModels.map((model) => model.modelId)), [enabledModels]);
+  const modelLabels = useMemo(
+    () => new Map(models.map((model) => [model.modelId, model.displayName || model.modelId])),
+    [models],
+  );
 
   const [askingTurnOff, setAskingTurnOff] = useState(false);
 
@@ -698,14 +728,23 @@ function TokenBrokerPolicyCard() {
       if (!accessValid) throw new Invalid('Enter an access token lifetime from 300 to 3,600 seconds.');
       if (!refreshValid) throw new Invalid('Enter a refresh token lifetime from 1 to 90 days.');
       if (!devicesValid) throw new Invalid('Enter between 1 and 10 devices per person.');
-      return {
+      const nextDefaultModel = card.value.copilotDefaultModelId.trim();
+      const nextSmallTaskModel = card.value.copilotSmallTaskModelId.trim();
+      const patch: CopilotModelSettingsPatch = {
         zeroExposureBrokerEnabled: card.value.broker,
         brokerAccessTokenTtlSeconds: Math.round(parsedAccess),
         brokerRefreshTokenTtlDays: parsedRefresh,
         maxDevicesPerUser: parsedDevices,
         enforceAntigravityClientOnly: card.value.approvedToolsOnly,
         copilotEnabled: card.value.copilot,
+        ...(nextDefaultModel !== savedCopilotDefaultModel
+          ? { copilotDefaultModelId: nextDefaultModel || null }
+          : {}),
+        ...(nextSmallTaskModel !== savedCopilotSmallTaskModel
+          ? { copilotSmallTaskModelId: nextSmallTaskModel || null }
+          : {}),
       };
+      return patch;
     }, 'Token broker & device policy saved');
   }
 
@@ -1020,6 +1059,86 @@ function TokenBrokerPolicyCard() {
               />
             </div>
           </div>
+          {card.value.copilot ? (
+            <div
+              data-testid="copilot-model-settings"
+              className="mt-3 grid grid-cols-1 gap-4 border-t border-line pt-3 sm:grid-cols-2"
+            >
+              <Field
+                label="Start model for Copilot"
+                htmlFor="ops-copilot-default-model"
+                hint="Used for new Copilot chats and Start Copilot CLI when the user has not picked one."
+              >
+                {canEdit ? (
+                  <select
+                    id="ops-copilot-default-model"
+                    data-testid="ops-copilot-default-model"
+                    value={card.value.copilotDefaultModelId}
+                    onChange={(e) => card.set({ copilotDefaultModelId: e.target.value })}
+                    className="ledger-input"
+                  >
+                    <option value="">No default (use picker)</option>
+                    {card.value.copilotDefaultModelId && !enabledModelIds.has(card.value.copilotDefaultModelId) ? (
+                      <option value={card.value.copilotDefaultModelId}>
+                        {modelLabels.get(card.value.copilotDefaultModelId) ?? card.value.copilotDefaultModelId}
+                      </option>
+                    ) : null}
+                    {enabledModels.map((model) => (
+                      <option key={model.modelId} value={model.modelId}>
+                        {model.displayName || model.modelId}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <p
+                    data-testid="ops-copilot-default-model-value"
+                    className="rounded-lg border border-line bg-card px-3 py-2 text-small font-medium text-ink"
+                  >
+                    {card.value.copilotDefaultModelId
+                      ? (modelLabels.get(card.value.copilotDefaultModelId) ?? card.value.copilotDefaultModelId)
+                      : 'No default (use picker)'}
+                  </p>
+                )}
+              </Field>
+              <Field
+                label="Model for small Copilot tasks"
+                htmlFor="ops-copilot-small-task-model"
+                hint="Used for chat titles and commit messages. Risky command checks stay on the picked model."
+              >
+                {canEdit ? (
+                  <select
+                    id="ops-copilot-small-task-model"
+                    data-testid="ops-copilot-small-task-model"
+                    value={card.value.copilotSmallTaskModelId}
+                    onChange={(e) => card.set({ copilotSmallTaskModelId: e.target.value })}
+                    className="ledger-input"
+                  >
+                    <option value="">Same as chat model</option>
+                    {card.value.copilotSmallTaskModelId &&
+                    !enabledModelIds.has(card.value.copilotSmallTaskModelId) ? (
+                      <option value={card.value.copilotSmallTaskModelId}>
+                        {modelLabels.get(card.value.copilotSmallTaskModelId) ?? card.value.copilotSmallTaskModelId}
+                      </option>
+                    ) : null}
+                    {enabledModels.map((model) => (
+                      <option key={model.modelId} value={model.modelId}>
+                        {model.displayName || model.modelId}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <p
+                    data-testid="ops-copilot-small-task-model-value"
+                    className="rounded-lg border border-line bg-card px-3 py-2 text-small font-medium text-ink"
+                  >
+                    {card.value.copilotSmallTaskModelId
+                      ? (modelLabels.get(card.value.copilotSmallTaskModelId) ?? card.value.copilotSmallTaskModelId)
+                      : 'Same as chat model'}
+                  </p>
+                )}
+              </Field>
+            </div>
+          ) : null}
         </div>
 
         {canEdit ? (
@@ -1086,12 +1205,16 @@ function TokenBrokerPolicyCard() {
 
 export function SettingsWorkstationsView({
   initialManifest = null,
+  initialModels,
 }: {
   /** Optional preloaded setup manifest (used by tests). */
   initialManifest?: SetupManifestResponse | null;
+  /** Optional preloaded model catalog (used by tests). */
+  initialModels?: ModelCatalogEntry[];
 }) {
   const { settings } = useSettings();
   const [manifest, setManifest] = useState<SetupManifestResponse | null>(initialManifest);
+  const [models, setModels] = useState<ModelCatalogEntry[]>(initialModels ?? []);
 
   useEffect(() => {
     if (initialManifest) return;
@@ -1103,6 +1226,17 @@ export function SettingsWorkstationsView({
       active = false;
     };
   }, [settings.updatedAt, initialManifest]);
+
+  useEffect(() => {
+    if (initialModels) return;
+    let active = true;
+    getModels()
+      .then((list) => active && setModels(list))
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [initialModels]);
 
   const ready = (manifest?.artifacts ?? []).filter((a) => a.available);
   const extension = ready.find((a) => a.kind === 'vsix');
@@ -1117,7 +1251,7 @@ export function SettingsWorkstationsView({
           extension={extension}
           preconfiguredHost={preconfiguredHost}
         />
-        <TokenBrokerPolicyCard />
+        <TokenBrokerPolicyCard models={models} />
         <ManagedKitsCard />
       </Grid>
     </div>

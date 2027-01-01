@@ -2626,6 +2626,11 @@ export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
     pendingBillingCycleEffectiveAt: null,
     laptopSafetyPolicy: cloneLaptopSafetyPolicy(),
     copilotEnabled: DEFAULT_OPS_SETTINGS.copilotEnabled ?? true,
+    copilotDefaultModelId: DEFAULT_OPS_SETTINGS.copilotDefaultModelId ?? null,
+    copilotSmallTaskModelId:
+      DEFAULT_OPS_SETTINGS.copilotSmallTaskModelId !== undefined
+        ? DEFAULT_OPS_SETTINGS.copilotSmallTaskModelId
+        : 'gemini-4-hydrogen',
     updatedAt: nowIso,
   };
 }
@@ -3448,6 +3453,11 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.copilot_enabled === undefined || r.copilot_enabled === null
         ? true
         : toBool(r.copilot_enabled),
+    copilotDefaultModelId: toNullStr(r.copilot_default_model_id),
+    copilotSmallTaskModelId:
+      r.copilot_small_task_model_id === undefined
+        ? 'gemini-4-hydrogen'
+        : toNullStr(r.copilot_small_task_model_id),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -5024,6 +5034,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         pending_billing_cycle_effective_at TEXT,
         laptop_safety_policy_json       TEXT,
         copilot_enabled                 INTEGER NOT NULL DEFAULT 1,
+        copilot_default_model_id        TEXT,
+        copilot_small_task_model_id     TEXT DEFAULT 'gemini-4-hydrogen',
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -5967,6 +5979,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       // Where just Antigravity was allowed, the new switch starts off.
       this.db.exec(
         'UPDATE ops_settings SET copilot_enabled = 0 WHERE enforce_antigravity_client_only = 1;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'copilot_default_model_id')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN copilot_default_model_id TEXT;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'copilot_small_task_model_id')) {
+      this.db.exec(
+        "ALTER TABLE ops_settings ADD COLUMN copilot_small_task_model_id TEXT DEFAULT 'gemini-4-hydrogen';",
       );
     }
     const evalCaseCols = this.db.prepare('PRAGMA table_info(eval_cases)').all() as SqlRow[];
@@ -9916,6 +9936,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
           : (current.pendingBillingCycleEffectiveAt ?? null),
       laptopSafetyPolicy: resolvedLaptopSafety.policy,
       copilotEnabled: input.copilotEnabled ?? current.copilotEnabled ?? true,
+      copilotDefaultModelId:
+        input.copilotDefaultModelId !== undefined
+          ? toTrimmedNull(input.copilotDefaultModelId)
+          : (current.copilotDefaultModelId ?? null),
+      copilotSmallTaskModelId:
+        input.copilotSmallTaskModelId !== undefined
+          ? toTrimmedNull(input.copilotSmallTaskModelId)
+          : current.copilotSmallTaskModelId !== undefined
+            ? current.copilotSmallTaskModelId
+            : 'gemini-4-hydrogen',
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -9943,8 +9973,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            allow_org_admin_self_approval, eval_default_max_budget_usd, eval_hard_max_budget_usd,
            min_client_version, billing_cycle_start_day, model_armor_tool_result_pi_action,
            pending_billing_cycle_start_day, pending_billing_cycle_effective_at, laptop_safety_policy_json, copilot_enabled,
+           copilot_default_model_id, copilot_small_task_model_id,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -10005,6 +10036,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            pending_billing_cycle_effective_at = excluded.pending_billing_cycle_effective_at,
            laptop_safety_policy_json = excluded.laptop_safety_policy_json,
            copilot_enabled = excluded.copilot_enabled,
+           copilot_default_model_id = excluded.copilot_default_model_id,
+           copilot_small_task_model_id = excluded.copilot_small_task_model_id,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -10068,6 +10101,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.pendingBillingCycleEffectiveAt ?? null,
         resolvedLaptopSafety.rawJson,
         (next.copilotEnabled ?? true) ? 1 : 0,
+        next.copilotDefaultModelId ?? null,
+        next.copilotSmallTaskModelId ?? null,
         next.updatedBy ?? null,
         next.updatedAt,
       );

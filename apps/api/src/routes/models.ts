@@ -1162,6 +1162,11 @@ export async function buildOpsCapabilities(
     distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
     allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
     copilotEnabled: opsSettings.copilotEnabled ?? true,
+    copilotDefaultModelId: opsSettings.copilotDefaultModelId ?? null,
+    copilotSmallTaskModelId:
+      opsSettings.copilotSmallTaskModelId !== undefined
+        ? opsSettings.copilotSmallTaskModelId
+        : 'gemini-4-hydrogen',
     primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
     extensionPublisherId: resolveEffectiveExtensionPublisherId(
       opsSettings.extensionPublisherId,
@@ -6367,6 +6372,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           code: 'MIN_VERSION_TOO_HIGH',
           error: `Your server hands out version ${servedVersion}. A higher minimum would stop everyone.`,
         });
+      }
+    }
+    for (const [field, modelId] of [
+      ['copilotDefaultModelId', input.copilotDefaultModelId],
+      ['copilotSmallTaskModelId', input.copilotSmallTaskModelId],
+    ] as const) {
+      if (typeof modelId === 'string' && modelId.length > 0 && modelId !== (before[field] ?? null)) {
+        const found = await services.repo.getModel(modelId);
+        if (!found) {
+          return reply.code(400).send({
+            code: 'MODEL_NOT_FOUND',
+            error: `Model '${modelId}' in ${field} was not found in the model catalog.`,
+          });
+        }
       }
     }
     const { expectedUpdatedAt: _expectedUpdatedAt, ...updatePayload } = input;

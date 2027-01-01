@@ -7700,6 +7700,99 @@ def _lookup_litellm_model_limits(names: Iterable[str]) -> Dict[str, Any]:
     return limits
 
 
+def _safe_nonneg_int(raw: Any) -> Optional[int]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return int(val)
+
+
+def _describe_model_pricing(model_id: str, cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return catalog pricing for one model from Redis config, falling back to `callbacks` defaults."""
+    cb_mod = sys.modules.get("callbacks")
+    if cb_mod is None:
+        try:
+            import callbacks as cb_mod  # type: ignore[import-not-found,no-redef]
+        except Exception:
+            cb_mod = None
+
+    normalize_fn = getattr(cb_mod, "_normalize_model_id", None) if cb_mod is not None else None
+    norm_model = (
+        normalize_fn(model_id) if callable(normalize_fn) else str(model_id or "").strip().lower()
+    )
+    fallback_map = getattr(cb_mod, "FALLBACK_PRICING_PER_1M", {}) if cb_mod is not None else {}
+    static_rates = fallback_map.get(norm_model) if isinstance(fallback_map, Mapping) else None
+    if static_rates is not None:
+        default_in = float(static_rates[0])
+        default_out = float(static_rates[1])
+        default_cached = float(static_rates[2])
+    else:
+        env_in = _safe_nonneg_float(os.getenv("FALLBACK_INPUT_USD_PER_1M"))
+        env_out = _safe_nonneg_float(os.getenv("FALLBACK_OUTPUT_USD_PER_1M"))
+        env_cached = _safe_nonneg_float(os.getenv("FALLBACK_CACHED_INPUT_USD_PER_1M"))
+        default_in = 2.00 if env_in is None else env_in
+        default_out = 10.00 if env_out is None else env_out
+        default_cached = 0.20 if env_cached is None else env_cached
+
+    lc_map = getattr(cb_mod, "FALLBACK_LONG_CONTEXT_RULES", {}) if cb_mod is not None else {}
+    lc_rule = lc_map.get(norm_model) if isinstance(lc_map, Mapping) else None
+    default_lc_thresh = int(lc_rule[0]) if lc_rule is not None else 1_000_000
+    default_lc_mult = float(lc_rule[1]) if lc_rule is not None else 1.0
+
+    in_parsed = _safe_nonneg_float(cfg.get("input_usd_per_1m"))
+    out_parsed = _safe_nonneg_float(cfg.get("output_usd_per_1m"))
+    cached_parsed = _safe_nonneg_float(cfg.get("cached_input_usd_per_1m"))
+    in_rate = default_in if in_parsed is None else in_parsed
+    out_rate = default_out if out_parsed is None else out_parsed
+    cached_rate = default_cached if cached_parsed is None else cached_parsed
+
+    think_parsed = _safe_nonneg_float(cfg.get("thinking_output_usd_per_1m"))
+    think_rate = think_parsed if (think_parsed is not None and think_parsed > 0.0) else out_rate
+
+    if "cache_write_usd_per_1m" in cfg:
+        cache_write_rate = _safe_nonneg_float(cfg.get("cache_write_usd_per_1m"))
+        raw_eff = cfg.get("cache_write_effective_at")
+        if isinstance(raw_eff, bytes):
+            eff_str = raw_eff.decode("utf-8", errors="ignore").strip()
+        elif raw_eff is None:
+            eff_str = ""
+        else:
+            eff_str = str(raw_eff).strip()
+        cache_write_eff: Optional[str] = eff_str or None
+    else:
+        cw_map = (
+            getattr(cb_mod, "FALLBACK_CACHE_WRITE_SCHEDULE", {}) if cb_mod is not None else {}
+        )
+        cw_sched = cw_map.get(norm_model) if isinstance(cw_map, Mapping) else None
+        if cw_sched is not None:
+            cache_write_rate = float(cw_sched[0])
+            cache_write_eff = str(cw_sched[1])
+        else:
+            cache_write_rate = None
+            cache_write_eff = None
+
+    thresh_parsed = _safe_nonneg_int(cfg.get("long_context_threshold"))
+    lc_thresh = default_lc_thresh if thresh_parsed is None else thresh_parsed
+    mult_parsed = _safe_nonneg_float(cfg.get("long_context_multiplier"))
+    lc_mult = mult_parsed if (mult_parsed is not None and mult_parsed > 0.0) else default_lc_mult
+
+    return {
+        "input_usd_per_1m": float(in_rate),
+        "output_usd_per_1m": float(out_rate),
+        "cached_input_usd_per_1m": float(cached_rate),
+        "thinking_output_usd_per_1m": float(think_rate),
+        "cache_write_usd_per_1m": float(cache_write_rate) if cache_write_rate is not None else None,
+        "cache_write_effective_at": cache_write_eff,
+        "long_context_threshold": int(lc_thresh),
+        "long_context_multiplier": float(lc_mult),
+    }
+
+
 def _describe_catalog_model(
     model_id: str,
     cfg: Mapping[str, str],
@@ -7753,6 +7846,7 @@ def _describe_catalog_model(
         "supports_tools": known.get("supports_function_calling") is not False,
         "effort_levels": levels,
         "default_effort": "medium" if "medium" in levels else next(iter(levels), None),
+        "pricing": _describe_model_pricing(model_id, cfg),
     }
 
 

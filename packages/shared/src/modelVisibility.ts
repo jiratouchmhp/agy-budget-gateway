@@ -48,11 +48,13 @@ export type ModelVisibilityCandidate = Pick<
 >;
 
 export interface ModelVisibilityOptions {
-  /** Caller's team ID (required to see `pilot` models whose `pilotTeamIds` includes this team). */
+  /** Caller's primary team ID (required to see `pilot` models whose `pilotTeamIds` includes this team unless `teamIds` is supplied). */
   teamId?: string | null;
+  /** All of the caller's team IDs (primary and secondary); unioned with `teamId` when checking `pilotTeamIds`. */
+  teamIds?: ReadonlyArray<string>;
   /** Effective scope allowlist (`null` / `undefined` = unrestricted; non-null Set = explicit allowlist). */
   allowedModelIds?: ReadonlySet<string> | null;
-  /** Set `false` to exclude `pilot` models even when `teamId` matches (e.g. org-wide lists). */
+  /** Set `false` to exclude `pilot` models even when `teamId` or `teamIds` matches (e.g. org-wide lists). */
   allowPilot?: boolean;
 }
 
@@ -77,7 +79,7 @@ export function isModelConnectionComplete(model: ModelConnectionState): boolean 
  * Canonical developer/user visibility predicate:
  * - Requires `isModelConnectionComplete(model)`
  * - For `pilot` models: fails closed when `allowPilot === false`, `pilotTeamIds` is empty,
- *   or `opts.teamId` is missing / not in `pilotTeamIds`
+ *   or none of `opts.teamId` / `opts.teamIds` is in `pilotTeamIds`
  * - Enforces `opts.allowedModelIds` allowlist when provided (matching exact ID or canonical alias)
  */
 export function isModelVisibleToUser(
@@ -92,7 +94,18 @@ export function isModelVisibleToUser(
       ? model.pilotTeamIds.map((t) => t.trim()).filter(Boolean)
       : [];
     if (pilotTeams.length === 0) return false; // fail-closed on empty pilotTeamIds
-    if (!opts.teamId || !pilotTeams.includes(opts.teamId)) return false;
+    const callerTeams = new Set<string>();
+    if (typeof opts.teamId === 'string' && opts.teamId.trim().length > 0) {
+      callerTeams.add(opts.teamId.trim());
+    }
+    if (Array.isArray(opts.teamIds)) {
+      for (const rawTeamId of opts.teamIds) {
+        if (typeof rawTeamId === 'string' && rawTeamId.trim().length > 0) {
+          callerTeams.add(rawTeamId.trim());
+        }
+      }
+    }
+    if (callerTeams.size === 0 || !pilotTeams.some((t) => callerTeams.has(t))) return false;
   }
 
   if (opts.allowedModelIds !== undefined && opts.allowedModelIds !== null) {

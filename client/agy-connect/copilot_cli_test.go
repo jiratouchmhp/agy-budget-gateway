@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -124,9 +125,21 @@ func TestCopilotCLIKeyIsTheSameInBothClients(t *testing.T) {
 
 func TestCopilotKeyCommand(t *testing.T) {
 	cases := []struct{ goos, path, want string }{
-		{"linux", "/home/me/k", `cat '/home/me/k'`},
-		{"darwin", "/Users/Ann O'Neil/k", `cat '/Users/Ann O'\''Neil/k'`},
-		{"windows", `C:\Users\Ann O'Neil\k`, `type "C:\Users\Ann O'Neil\k"`},
+		{
+			"linux",
+			"/home/me/k",
+			`sh -c 'printf "%s.%s\n" "$(cat "$1")" "$(printf "%s" "$(pwd)" | base64 | tr "+/" "-_" | tr -d "=\n")"' _ '/home/me/k'`,
+		},
+		{
+			"darwin",
+			"/Users/Ann O'Neil/k",
+			`sh -c 'printf "%s.%s\n" "$(cat "$1")" "$(printf "%s" "$(pwd)" | base64 | tr "+/" "-_" | tr -d "=\n")"' _ '/Users/Ann O'\''Neil/k'`,
+		},
+		{
+			"windows",
+			`C:\Users\Ann O'Neil\k`,
+			`powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath 'C:\Users\Ann O''Neil\k' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`,
+		},
 	}
 	for _, tc := range cases {
 		if got := copilotKeyCommand(tc.goos, tc.path); got != tc.want {
@@ -140,10 +153,17 @@ func TestCopilotKeyCommand(t *testing.T) {
 	m := newCopilotManager(t, nil)
 	m.HomeDir = filepath.Join(m.HomeDir, "Ann O'Neil $HOME `x`")
 	addTestModels(t, m)
+	workDir := filepath.Join(t.TempDir(), "my project + ไทย")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	command := copilotKeyCommand(m.GOOS, m.CopilotCLIKeyPath())
-	out, err := exec.Command("sh", "-c", command).CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != deriveCopilotCLIKey(copilotTestSecret) {
-		t.Fatalf("%s printed %q, %v", command, out, err)
+	cmd := exec.Command("sh", "-c", command)
+	cmd.Dir = workDir
+	out, err := cmd.CombinedOutput()
+	want := deriveCopilotCLIKey(copilotTestSecret) + "." + base64.RawURLEncoding.EncodeToString([]byte(workDir))
+	if err != nil || strings.TrimSpace(string(out)) != want {
+		t.Fatalf("%s printed %q, want %q, err=%v", command, strings.TrimSpace(string(out)), want, err)
 	}
 }
 
@@ -246,7 +266,7 @@ func TestAddCopilotCLIWritesTheWholeEntry(t *testing.T) {
       "name": "company-gateway",
       "type": "openai",
       "baseUrl": "http://127.0.0.1:8787/v1",
-      "apiKeyCommand": "cat '` + m.HomeDir + `/.config/antigravity/copilot-cli.key'",
+      "apiKeyCommand": ` + string(plainJSON(copilotKeyCommand(m.GOOS, m.CopilotCLIKeyPath()))) + `,
       "headers": {
         "X-AGY-Client-Surface": "copilot-cli"
       }
@@ -1307,6 +1327,10 @@ func TestServiceKeepsTheCopilotCLIUpToDate(t *testing.T) {
 	stop := service.start(context.Background())
 	defer stop()
 	waitFor(t, "the models", hasModels(copilotTestIDs...))
+	waitFor(t, "the key", func() bool {
+		text, _ := readTextFile(service.cfgMgr.CopilotCLIKeyPath())
+		return text != nil
+	})
 	if got := mustRead(t, service.cfgMgr.CopilotCLIKeyPath()); got != deriveCopilotCLIKey("local-secret-doctor-xyz")+"\n" {
 		t.Fatalf("key file: %q", got)
 	}
@@ -1528,7 +1552,8 @@ func TestServeAndLogoutCommands(t *testing.T) {
 	go func() { done <- cmdServe(nil) }()
 	waitFor(t, "the models", func() bool {
 		command, _ := m.CopilotCLICommand()
-		return command == "copilot --model company-gateway/gemini-4-neon"
+		keyText, _ := readTextFile(m.CopilotCLIKeyPath())
+		return command == "copilot --model company-gateway/gemini-4-neon" && keyText != nil
 	})
 	base := fmt.Sprintf("http://127.0.0.1:%d/v1", creds.Port)
 	if !strings.Contains(mustRead(t, defaultProvidersPath(m)), `"baseUrl": "`+base+`"`) {

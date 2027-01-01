@@ -2,6 +2,8 @@
 
 Official VS Code and Antigravity IDE extension for connecting Antigravity, GitHub Copilot, and the `agy` CLI to AI Enterprise Gateway without static API keys on disk. It includes live personal usage monitoring, automatic config backups, and 1-click config restore.
 
+> **Note:** The `agy` CLI and desktop app route through the gateway while VS Code is open. To keep them routed after closing VS Code, install and sign in with `agy-connect`.
+
 ## Core capabilities
 
 - **No static API keys on disk:** Generates an EC P-256 keypair on the device and stores only the keypair and rotating refresh token in OS Keychain via VS Code `SecretStorage`. Short-lived `agy_bt_<jwt>` access tokens stay in RAM only and sign requests with ES256 DPoP proofs.
@@ -17,7 +19,7 @@ The extension runs a hardened local proxy with the following protections:
 | Capability | Behavior |
 | :--- | :--- |
 | **Loopback & header checks** | Binds only to `127.0.0.1`, validates `Host` (DNS rebinding) and `Origin` / `Sec-Fetch-Site` (CSRF), and checks `X-AGY-Local-Secret` in constant time. |
-| **Port ownership guard** | Checks `deviceId` on `/healthz` before reusing `agyConnect.localPort`. If another device owns that port, it binds an ephemeral port (`0`), updates `~/.gemini/config/config.json` with its own `X-AGY-Local-Secret`, and logs the fallback. |
+| **Port ownership guard** | Returns only `{ "ok": true }` from `/healthz` and `/_agy_connect/health` unless `X-AGY-Local-Secret` matches. When reusing `agyConnect.localPort`, checks `deviceId` with the configured secret; if another device owns that port, binds an ephemeral port (`0`), updates `~/.gemini/config/config.json` with its own `X-AGY-Local-Secret`, and logs the fallback. |
 | **Streaming & OTLP** | Streams SSE responses unbuffered and forwards `/agy-otel/*` OpenTelemetry tool metrics to the gateway. |
 | **Token rotation & model sync** | Uses single-flight refresh token rotation and atomically updates `models.list` in `~/.gemini/config/config.json` whenever `/bootstrap/complete` or `/token/refresh` returns `allowedModels` (leaving the backup untouched). |
 
@@ -95,7 +97,7 @@ When the token broker returns a permanent error, the proxy responds with plain-l
 
 | HTTP Status | Broker Error Codes | Meaning |
 | :--- | :--- | :--- |
-| `401` | `DEVICE_REVOKED`, `TOKEN_REUSE_DETECTED` | Device was revoked or a stale refresh token was replayed; re-enroll from the portal. |
+| `401` | `DEVICE_REVOKED`, `INVALID_REFRESH_TOKEN`, `TOKEN_REUSE_DETECTED` | Device was revoked, the saved refresh token is no longer valid, or a stale refresh token was replayed; sign in again from the portal. |
 | `403` | `COHORT_EXPIRED`, `USER_INACTIVE`, `BROKER_DISABLED` | Grant window ended, account was deactivated, or broker access was disabled by an admin. |
 
 ## Commands

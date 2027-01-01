@@ -81,9 +81,11 @@ const {
   isInCopilotCli,
 } = require('./copilotCli');
 const {
+  applyAdminCopilotModels,
   createCopilotProvider,
   hasCopilot,
   registerCopilotProvider,
+  restoreAdminCopilotModels,
   restoreSmallTasksModel,
   useChosenModelForSmallTasks,
 } = require('./copilotProvider');
@@ -95,6 +97,7 @@ const {
 } = require('./brand');
 const {
   createUsageViewProvider,
+  formatRenewalFailureMessage,
   formatResetCountdown,
   formatSharedPoolNoticeText,
   formatTokensCompact,
@@ -102,7 +105,7 @@ const {
   resolveSharedPoolNotice,
 } = require('./usageWebview');
 
-let PACKAGE_VERSION = '1.5.1';
+let PACKAGE_VERSION = '1.6.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -120,6 +123,7 @@ const PROFILES_SECRET_KEY = 'agyConnect.profiles.v1';
 const LOCAL_SECRET_KEY = 'agyConnect.localSecret.v1';
 const LAST_PORTAL_URL_STATE_KEY = 'agyConnect.lastPortalUrl';
 const CACHED_ALLOWED_MODELS_STATE_KEY = 'agyConnect.cachedAllowedModels.v1';
+const CACHED_MODELS_SOURCE_STATE_KEY = 'agyConnect.cachedModelsSource.v1';
 // Non-secret hint { profile, port, localPort } that lets activate() write the gateway settings at once.
 const SAVED_SESSION_STATE_KEY = 'agyConnect.session.v1';
 // Left for activate() when we restart this window ourselves: 'connected' and 'no_models' welcome the
@@ -134,6 +138,8 @@ const LIVE_SPEED_RECENCY_MS = 30 * 1000;
 const UPDATE_CHECK_DELAY_MS = DEFAULT_INITIAL_DELAY_MS;
 const UPDATE_CHECK_INTERVAL_MS = DEFAULT_CHECK_INTERVAL_MS;
 const UPDATE_CHECK_TIMEOUT_MS = 8000;
+const UPDATE_REPROMPT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const UPDATE_IDLE_BEFORE_PROMPT_MS = 3 * 60 * 1000;
 const UPSTREAM_ALERT_COOLDOWN_MS = 60 * 1000;
 const DEVICE_POLL_INTERVAL_MS = 2500;
 const DEVICE_POLL_MAX_MS = 3 * 60 * 1000;
@@ -176,21 +182,32 @@ function isTerminalRevocationError(err) {
 
 function formatTerminalRevocationNotice(err) {
   const code = err && typeof err.code === 'string' ? err.code.trim().toUpperCase() : '';
+  const reason =
+    err && typeof err.revokeReason === 'string' ? err.revokeReason.trim().toLowerCase() : '';
+  if (
+    code === 'DEVICE_REVOKED' &&
+    (reason === 'max_devices_exceeded' || reason === 'inactivity_expired')
+  ) {
+    return formatRenewalFailureMessage({ authError: err });
+  }
   if (code === 'DEVICE_REVOKED') {
-    return 'Previous device revoked (DEVICE_REVOKED) — sign in again to reconnect.';
+    return 'Previous device was signed out. Sign in again to reconnect.';
   }
   if (code === 'DEVICE_NOT_FOUND') {
-    return 'Previous device registration was removed (DEVICE_NOT_FOUND) — sign in again to reconnect.';
+    return 'Previous device registration was removed. Sign in again to reconnect.';
+  }
+  if (code === 'INVALID_REFRESH_TOKEN') {
+    return 'Your saved sign-in is no longer valid. Sign in again to reconnect.';
   }
   if (code === 'REFRESH_TOKEN_REUSE' || code === 'TOKEN_REUSE_DETECTED') {
-    return `Previous session revoked for security (${code}) — sign in again to reconnect.`;
+    return 'Previous session was signed out for security. Sign in again to reconnect.';
   }
   if (code === 'USER_INACTIVE') {
-    return 'Account is inactive (USER_INACTIVE) — contact your administrator, then sign in again.';
+    return 'Your account is inactive. Contact your administrator, then sign in again.';
   }
   return (
     (err && (err.shortMessage || err.fix || err.message)) ||
-    'Previous session ended — sign in again to reconnect.'
+    'Previous session ended. Sign in again to reconnect.'
   );
 }
 
@@ -217,7 +234,10 @@ let activeHomeDir = os.homedir();
 let statusBarItem = null;
 let outputChannel = null;
 let externalDaemonHealthy = false;
+let externalDaemonStopped = false;
+let cliTakeoverPending = false;
 let lastAuthError = null;
+let lastRefreshFailure = null;
 let latestUsageSnapshot = null;
 let usageViewProvider = null;
 let usagePanelVisible = false;
@@ -232,6 +252,12 @@ let updateCheckDoneThisSession = false;
 let updateCheckTimer = null;
 let activeAutoUpdater = null;
 let reloadPromptShownVersion = null;
+let reloadPromptLastShownAt = 0;
+let reloadPromptTimer = null;
+let checkingUpdatesInteractively = false;
+let serverBehindNotifiedKey = null;
+let activeCopilotSettings = null;
+let lastBrokerModelIdsByProfile = new Map();
 let lastUpstreamAlertByKey = new Map();
 let activeBundledDefaultsPath = DEFAULT_BUNDLED_DEFAULTS_PATH;
 let activePendingSignIn = null;
@@ -960,7 +986,25 @@ function fetchExternalDaemonVerifyRoute(port, localSecret, { timeoutMs = 15000 }
  * @param {number} [timeoutMs=1500]
  * @returns {Promise<{ healthy: boolean, endpoint: string | null, data: any }>}
  */
-async function probeLocalHealth(port, timeoutMs = 1500) {
+async function probeLocalHealth(port, timeoutMs = 1500, localSecret = null) {
+  let effectiveSecret =
+    typeof localSecret === 'string' && localSecret.trim() ? localSecret.trim() : null;
+  if (!effectiveSecret) {
+    if (activeProxy && activeProxy.isRunning && activeProxy.port === port && activeLocalSecret) {
+      effectiveSecret = activeLocalSecret;
+    } else if (externalDaemonHealthy && activePort === port && activeLocalSecret) {
+      effectiveSecret = activeLocalSecret;
+    } else {
+      try {
+        const gwInfo = readConfiguredGatewayInfo({ homeDir: activeHomeDir || os.homedir() });
+        if (gwInfo && gwInfo.url === `http://127.0.0.1:${port}` && gwInfo.localSecret) {
+          effectiveSecret = gwInfo.localSecret;
+        }
+      } catch {
+        // Ignore config lookup errors
+      }
+    }
+  }
   for (const healthPath of ['/healthz', '/_agy_connect/health']) {
     const result = await new Promise((resolve) => {
       const req = http.request(
@@ -969,7 +1013,10 @@ async function probeLocalHealth(port, timeoutMs = 1500) {
           port,
           path: healthPath,
           method: 'GET',
-          headers: { Accept: 'application/json' },
+          headers: {
+            Accept: 'application/json',
+            ...(effectiveSecret ? { 'X-AGY-Local-Secret': effectiveSecret } : {}),
+          },
           timeout: timeoutMs,
         },
         (res) => {
@@ -1341,6 +1388,9 @@ async function switchProfileNow(context, profileName, options) {
   const targetCreds = store.profiles[target] || null;
   await stopActiveProxy();
   lastAuthError = null;
+  lastRefreshFailure = null;
+  activeCopilotSettings = null;
+  cliTakeoverPending = false;
   latestUsageSnapshot = null;
   lastUpstreamAlertByKey = new Map();
   externalAlertEvaluator.reset();
@@ -1566,12 +1616,49 @@ async function saveCachedAllowedModels(context, allowedModels, profileName = nul
   return normalized;
 }
 
-async function clearCachedAllowedModels(context, profileName = null) {
+function hasGatewayVerifiedModels(context, profileName = null) {
+  const ctx = context || activeExtensionContext;
+  if (!ctx || !ctx.globalState || typeof ctx.globalState.get !== 'function') {
+    return false;
+  }
+  const target = profileName
+    ? normalizeProfileName(profileName)
+    : normalizeProfileName(activeProfileName);
+  const rawMap = ctx.globalState.get(CACHED_MODELS_SOURCE_STATE_KEY);
+  return Boolean(rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap) && rawMap[target] === 'gateway');
+}
+
+async function setGatewayVerifiedModels(context, profileName, isGatewayVerified) {
   const ctx = context || activeExtensionContext;
   if (!ctx || !ctx.globalState || typeof ctx.globalState.update !== 'function') {
     return;
   }
+  const target = profileName
+    ? normalizeProfileName(profileName)
+    : normalizeProfileName(activeProfileName);
+  const existing = ctx.globalState.get(CACHED_MODELS_SOURCE_STATE_KEY);
+  const nextMap =
+    existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...existing } : {};
+  if (isGatewayVerified) {
+    nextMap[target] = 'gateway';
+  } else {
+    delete nextMap[target];
+  }
+  try {
+    await ctx.globalState.update(CACHED_MODELS_SOURCE_STATE_KEY, nextMap);
+  } catch {
+    // Ignore globalState cleanup errors
+  }
+}
+
+async function clearCachedAllowedModels(context, profileName = null) {
+  const ctx = context || activeExtensionContext;
   const target = profileName ? normalizeProfileName(profileName) : normalizeProfileName(activeProfileName);
+  lastBrokerModelIdsByProfile.delete(target);
+  await setGatewayVerifiedModels(ctx, target, false);
+  if (!ctx || !ctx.globalState || typeof ctx.globalState.update !== 'function') {
+    return;
+  }
   const existing = ctx.globalState.get(CACHED_ALLOWED_MODELS_STATE_KEY);
   if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
     return;
@@ -1932,6 +2019,9 @@ async function leaveGateway(context, { homeDir, alwaysRevert = false }) {
   activeCreds = null;
   activeLocalSecret = null;
   lastAuthError = null;
+  lastRefreshFailure = null;
+  cliTakeoverPending = false;
+  externalDaemonStopped = false;
   routingState = createDefaultRoutingState();
   clearOtlpEnvironmentCollection(context);
   activePort = getExtensionConfig({ context }).localPort;
@@ -1944,12 +2034,66 @@ function routingWatchKey(state) {
   return state ? `${state.changedAt}|${state.deviceId}` : null;
 }
 
-/** Follows a sign-in, sign-out or settings change made by another window (or by a model update). */
+/** Follows a sign-in, sign-out, CLI takeover, or settings change made outside this window. */
 async function followRoutingChange(context) {
   const homeDir = activeHomeDir || os.homedir();
   const state = readRoutingState({ homeDir });
   const seen = routingWatchKey(state);
-  if (seen === lastSeenRouting) return;
+  const cliOwned = !state && isConfigOwnedByCli(homeDir);
+  if (!cliOwned && cliTakeoverPending) {
+    cliTakeoverPending = false;
+    externalDaemonStopped = false;
+  }
+  if (
+    seen === lastSeenRouting &&
+    !(cliOwned && !activeProxy && (!externalDaemonHealthy || externalDaemonStopped) && (cliTakeoverPending || externalDaemonStopped))
+  ) {
+    return;
+  }
+
+  // Standalone `agy-connect login` removes manifest.json and vscode-routing.json while keeping
+  // metadata.json and config.json. Release our lease and proxy without fighting over config.json,
+  // then follow the external service cleanly.
+  if (cliOwned) {
+    const prevCreds = activeCreds;
+    const hadOwnProxy = Boolean(activeProxy || hasActiveLease || adoptedSiblingProxy);
+    if (hadOwnProxy) {
+      await stopActiveProxy();
+      releaseWindowLease(homeDir);
+    }
+    const adopted = await adoptExternalDaemonIfRunning(context, { homeDir });
+    lastSeenRouting = seen;
+    if (adopted && adopted.adopted) {
+      if (
+        prevCreds &&
+        !prevCreds.externalManaged &&
+        adopted.creds &&
+        adopted.creds.deviceId === prevCreds.deviceId
+      ) {
+        activeCreds = prevCreds;
+      }
+      cliTakeoverPending = false;
+      externalDaemonStopped = false;
+      await reconcileAntigravity(context, {
+        mode: 'gateway',
+        reason: 'changed_elsewhere',
+        homeDir,
+        askOnly: true,
+      });
+      scheduleBackgroundVerify(context, { homeDir });
+    } else {
+      cliTakeoverPending = true;
+      externalDaemonStopped = true;
+      externalDaemonHealthy = false;
+      adoptedSiblingProxy = false;
+      activeLocalSecret = null;
+      if (hadOwnProxy || !activeCreds) {
+        activeCreds = prevCreds && prevCreds.externalManaged ? prevCreds : null;
+      }
+      refreshUsageUi();
+    }
+    return;
+  }
 
   const signedIn = Boolean(activeCreds && !activeCreds.externalManaged);
   const usesCliDaemon = externalDaemonHealthy && !adoptedSiblingProxy;
@@ -2055,6 +2199,7 @@ async function syncVerifiedModelsToConfigAndCache(
   if (!haveSameModelIdSet(existingCached, modelIds)) {
     await saveCachedAllowedModels(context, mergedModels, targetProfile);
   }
+  await setGatewayVerifiedModels(context, targetProfile, true);
 
   let synced = false;
   if (!externalDaemonHealthy && targetHomeDir && isManagedByExtension({ homeDir: targetHomeDir })) {
@@ -2327,11 +2472,21 @@ function startSiblingProxyWatcher(
       }
 
       try {
-        const probe = await probeLocalHealth(port, 1500);
-        if (probe.healthy) {
+        const probeSecret = activeLocalSecret || readConfiguredLocalSecret({ homeDir });
+        const probe = await probeLocalHealth(port, 1500, probeSecret);
+        if (probe.healthy && probe.data && probe.data.deviceId === creds.deviceId) {
           if (gen === sessionGeneration && adoptedSiblingProxy && !activeProxy) {
             scheduleNext();
           }
+          return;
+        }
+
+        if (isConfigOwnedByCli(homeDir)) {
+          adoptedSiblingProxy = false;
+          externalDaemonHealthy = false;
+          stopExternalUsagePoller();
+          releaseWindowLease(homeDir);
+          await adoptExternalDaemonIfRunning(context, { homeDir });
           return;
         }
 
@@ -2611,6 +2766,7 @@ async function handleTerminalRevocation(context, err, options = {}) {
 
   activeCreds = null;
   activeLocalSecret = null;
+  lastRefreshFailure = null;
   latestUsageSnapshot = null;
   routingState = createDefaultRoutingState();
   activePort = cfg.localPort;
@@ -2625,6 +2781,9 @@ async function handleTerminalRevocation(context, err, options = {}) {
     shortMessage,
     fix: (err && err.fix) || shortMessage,
     portalUrl: (err && err.portalUrl) || '',
+    revokeReason: (err && err.revokeReason) || null,
+    maxDevicesPerUser: (err && err.maxDevicesPerUser) || null,
+    refreshTokenTtlDays: (err && err.refreshTokenTtlDays) || null,
     reEnrollRequired: true,
     terminalRevoked: true,
   };
@@ -2763,20 +2922,101 @@ function getAutoUpdateState(context = activeExtensionContext) {
   };
 }
 
-function notifyUpdateInstalledReloadRequired(info) {
-  if (!info || !info.version) return;
+function formatServerBehindMinVersionMessage(minVer, availVer) {
+  const cleanMin = String(minVer || '').trim().replace(/^[vV]/, '');
+  const cleanAvail = String(availVer || EXTENSION_VERSION).trim().replace(/^[vV]/, '');
+  return `Your company asks for v${cleanMin}, but its server only has v${cleanAvail}. Tell your admin.`;
+}
+
+function notifyServerBehindMinVersion(st, { force = false } = {}) {
+  if (!st || !st.minClientVersion) return false;
+  const availVer = st.remoteVersion || st.currentVersion || EXTENSION_VERSION;
+  const key = `${st.minClientVersion}|${availVer}`;
+  if (!force && serverBehindNotifiedKey === key) return false;
+  serverBehindNotifiedKey = key;
+  if (vscode.window && typeof vscode.window.showWarningMessage === 'function') {
+    vscode.window.showWarningMessage(
+      formatServerBehindMinVersionMessage(st.minClientVersion, availVer),
+    );
+  }
+  return true;
+}
+
+function clearReloadPromptTimer() {
+  if (reloadPromptTimer) {
+    clearTimeout(reloadPromptTimer);
+    reloadPromptTimer = null;
+  }
+}
+
+function getLastModelCallAtMs() {
+  let latest = 0;
+  if (activeProxy && typeof activeProxy.getHealthSnapshot === 'function') {
+    const raw = activeProxy.getHealthSnapshot().lastClientRequestAt;
+    const parsed = raw ? Date.parse(raw) : NaN;
+    if (Number.isFinite(parsed) && parsed > latest) latest = parsed;
+  }
+  const snapRaw =
+    latestUsageSnapshot &&
+    latestUsageSnapshot.localSession &&
+    latestUsageSnapshot.localSession.lastCallAt;
+  const snapParsed = snapRaw ? Date.parse(snapRaw) : NaN;
+  if (Number.isFinite(snapParsed) && snapParsed > latest) latest = snapParsed;
+  return latest;
+}
+
+function scheduleReloadPromptRetry(info, delayMs) {
+  clearReloadPromptTimer();
+  const safeDelay = Math.max(100, Math.min(delayMs, UPDATE_REPROMPT_INTERVAL_MS));
+  reloadPromptTimer = setTimeout(() => {
+    reloadPromptTimer = null;
+    const st = getAutoUpdateState();
+    if (st && st.status === 'installed_reload_required') {
+      notifyUpdateInstalledReloadRequired({
+        version: st.installedVersion || st.remoteVersion || (info && info.version),
+        buildHash: st.installedBuildHash || (info && info.buildHash) || null,
+      });
+    }
+  }, safeDelay);
+  if (typeof reloadPromptTimer.unref === 'function') {
+    reloadPromptTimer.unref();
+  }
+}
+
+function notifyUpdateInstalledReloadRequired(
+  info,
+  { nowMs = Date.now(), force = false, lastModelCallAtMs = null } = {},
+) {
+  if (!info || !info.version) return false;
   const dedupeKey = `${info.version}:${info.buildHash || ''}`;
-  if (reloadPromptShownVersion === dedupeKey) {
-    return;
+  if (!force) {
+    if (
+      reloadPromptShownVersion === dedupeKey &&
+      reloadPromptLastShownAt > 0 &&
+      nowMs - reloadPromptLastShownAt < UPDATE_REPROMPT_INTERVAL_MS
+    ) {
+      return false;
+    }
+    const lastCallMs =
+      typeof lastModelCallAtMs === 'number' && Number.isFinite(lastModelCallAtMs)
+        ? lastModelCallAtMs
+        : getLastModelCallAtMs();
+    if (lastCallMs > 0 && nowMs - lastCallMs < UPDATE_IDLE_BEFORE_PROMPT_MS) {
+      const waitMs = UPDATE_IDLE_BEFORE_PROMPT_MS - (nowMs - lastCallMs) + 500;
+      scheduleReloadPromptRetry(info, waitMs);
+      return false;
+    }
   }
   reloadPromptShownVersion = dedupeKey;
+  reloadPromptLastShownAt = nowMs;
+  scheduleReloadPromptRetry(info, UPDATE_REPROMPT_INTERVAL_MS);
 
   if (!vscode.window || typeof vscode.window.showInformationMessage !== 'function') {
-    return;
+    return true;
   }
   Promise.resolve(
     vscode.window.showInformationMessage(
-      `${BRAND_NAME} v${info.version} installed. Reload window to activate.`,
+      `${BRAND_NAME} v${info.version} installed. Reload window to activate. Reloading stops any running agent.`,
       'Reload Now',
       'Later',
     ),
@@ -2792,6 +3032,7 @@ function notifyUpdateInstalledReloadRequired(info) {
       return undefined;
     })
     .catch(() => {});
+  return true;
 }
 
 function createExtensionAutoUpdater(context, options = {}) {
@@ -2815,6 +3056,7 @@ function createExtensionAutoUpdater(context, options = {}) {
     },
     fetchManifest: options.fetchManifest,
     downloadVsix: options.downloadVsix,
+    nowFn: options.nowFn,
     installExtensionFn:
       typeof options.installExtensionFn === 'function'
         ? options.installExtensionFn
@@ -2831,12 +3073,32 @@ function createExtensionAutoUpdater(context, options = {}) {
               fileUri,
             );
           },
-    onStateChange: () => {
+    onStateChange: (st) => {
       refreshUsageUi();
+      if (!checkingUpdatesInteractively && st && st.serverBehindMinVersion) {
+        notifyServerBehindMinVersion(st);
+      }
+      if (
+        !checkingUpdatesInteractively &&
+        st &&
+        st.status === 'installed_reload_required' &&
+        reloadPromptLastShownAt > 0
+      ) {
+        notifyUpdateInstalledReloadRequired(
+          {
+            version: st.installedVersion || st.remoteVersion,
+            buildHash: st.installedBuildHash || null,
+          },
+          typeof options.nowFn === 'function' ? { nowMs: options.nowFn() } : undefined,
+        );
+      }
     },
     onInstalled: (info) => {
       refreshUsageUi();
-      notifyUpdateInstalledReloadRequired(info);
+      notifyUpdateInstalledReloadRequired(
+        info,
+        typeof options.nowFn === 'function' ? { nowMs: options.nowFn() } : undefined,
+      );
     },
     logger: {
       info: (msg) => logMessage('INFO', msg),
@@ -2865,13 +3127,37 @@ async function handleCheckForUpdates(context, options = {}) {
     activeAutoUpdater = createExtensionAutoUpdater(context, options);
   }
   const interactive = options.interactive !== false;
-  const res = await activeAutoUpdater.checkForUpdates({
-    installIfAuto: Boolean(options.installIfAuto),
-    background: Boolean(options.background),
-  });
+  let res;
+  const prevInteractive = checkingUpdatesInteractively;
+  if (interactive) checkingUpdatesInteractively = true;
+  try {
+    res = await activeAutoUpdater.checkForUpdates({
+      installIfAuto: Boolean(options.installIfAuto),
+      background: Boolean(options.background),
+    });
+  } finally {
+    checkingUpdatesInteractively = prevInteractive;
+  }
   refreshUsageUi();
 
   if (!interactive) {
+    return res;
+  }
+
+  const st = (res && res.state) || activeAutoUpdater.getState();
+  if (st.status === 'installed_reload_required') {
+    const ver = String(st.installedVersion || st.remoteVersion || EXTENSION_VERSION).replace(/^[vV]/, '');
+    reloadPromptShownVersion = `${ver}:${st.installedBuildHash || ''}`;
+    reloadPromptLastShownAt = Date.now();
+    scheduleReloadPromptRetry({ version: ver, buildHash: st.installedBuildHash || null }, UPDATE_REPROMPT_INTERVAL_MS);
+    const choice = await vscode.window.showInformationMessage(
+      `v${ver} is installed. Reload the window to use it (this stops any running agent).`,
+      'Reload Now',
+      'Later',
+    );
+    if (choice === 'Reload Now' && vscode.commands && typeof vscode.commands.executeCommand === 'function') {
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    }
     return res;
   }
 
@@ -2882,8 +3168,9 @@ async function handleCheckForUpdates(context, options = {}) {
     return res;
   }
 
-  const st = res.state || activeAutoUpdater.getState();
-  if (st.status === 'up_to_date') {
+  if (st.serverBehindMinVersion || (res.decision && res.decision.serverBehindMinVersion)) {
+    notifyServerBehindMinVersion(st, { force: true });
+  } else if (st.status === 'up_to_date') {
     vscode.window.showInformationMessage(
       `${BRAND_NAME} v${EXTENSION_VERSION} is up to date.`,
     );
@@ -3009,6 +3296,19 @@ async function checkForUpdatesOnce(context, options = {}) {
   };
 
   if (evaluation.belowMinimum) {
+    const serverBehind = Boolean(
+      !evaluation.latestVersion ||
+        compareSemver(evaluation.latestVersion, evaluation.minSupportedVersion) < 0,
+    );
+    if (serverBehind) {
+      await vscode.window.showWarningMessage(
+        formatServerBehindMinVersionMessage(
+          evaluation.minSupportedVersion,
+          evaluation.latestVersion || evaluation.currentVersion,
+        ),
+      );
+      return { skipped: false, ...evaluation, serverBehindMinVersion: true, manifestUrl };
+    }
     const targetVer = evaluation.latestVersion || evaluation.minSupportedVersion;
     const msg = `${BRAND_NAME} v${evaluation.currentVersion} is below the minimum supported version (v${evaluation.minSupportedVersion}). Please update to v${targetVer}.`;
     const actions = evaluation.downloadUrl ? ['Download Update'] : [];
@@ -3103,8 +3403,12 @@ function formatStatusBarPresentation({
   creds = null,
   port = DEFAULT_PORT,
   authError = null,
+  renewalFailure = null,
+  hasValidToken = true,
   snapshot = null,
   externalDaemon = false,
+  externalDaemonStopped = false,
+  updateReadyVersion = null,
   format = 'detailed',
   profileName = DEFAULT_PROFILE_NAME,
   nowMs = Date.now(),
@@ -3130,6 +3434,41 @@ function formatStatusBarPresentation({
       tooltipMarkdown: null,
       backgroundColorId: null,
       command: 'agyConnect.status',
+    };
+  }
+
+  if (state === 'renewal_failed' || (state === 'connected' && renewalFailure && !hasValidToken)) {
+    const reason = formatRenewalFailureMessage({
+      clockSkewSec: renewalFailure && renewalFailure.clockSkewSec,
+      authError: null,
+    });
+    return {
+      text: `$(warning) ${BRAND_SHORT}: Cannot renew your sign-in`,
+      tooltipText: `${BRAND_NAME}\n${reason}\nClick to open ${PANEL_TITLE}.`,
+      tooltipMarkdown: null,
+      backgroundColorId: 'statusBarItem.errorBackground',
+      command: 'agyConnect.openUsageMonitor',
+    };
+  }
+
+  if (state === 'service_stopped' || (state === 'connected' && externalDaemonStopped)) {
+    return {
+      text: `$(warning) ${BRAND_SHORT}: Service stopped`,
+      tooltipText: `${BRAND_NAME}\nThe agy-connect service stopped. Start it again to reconnect.`,
+      tooltipMarkdown: null,
+      backgroundColorId: 'statusBarItem.warningBackground',
+      command: 'agyConnect.status',
+    };
+  }
+
+  if (updateReadyVersion && state !== 're_enroll' && !antigravity) {
+    const cleanVer = String(updateReadyVersion).trim().replace(/^[vV]/, '');
+    return {
+      text: `$(sync) ${BRAND_SHORT}: Update ready, reload`,
+      tooltipText: `${BRAND_NAME} v${cleanVer} is installed.\nReload the window to use it. Reloading stops any running agent.`,
+      tooltipMarkdown: null,
+      backgroundColorId: 'statusBarItem.warningBackground',
+      command: 'agyConnect.checkForUpdates',
     };
   }
 
@@ -3169,8 +3508,8 @@ function formatStatusBarPresentation({
     if (err && err.code) {
       lines.push(`Reason: ${err.code}`);
     }
-    if (err && (err.fix || err.message)) {
-      lines.push(err.fix || err.message);
+    if (err && (err.shortMessage || err.fix || err.message)) {
+      lines.push(err.shortMessage || err.fix || err.message);
     }
     if (err && err.portalUrl) {
       lines.push(`Portal: ${err.portalUrl}`);
@@ -3607,6 +3946,31 @@ function isUpgradeRequiredError(err) {
   );
 }
 
+function getTokenHealthState() {
+  if (activeProxy && activeProxy.isRunning && typeof activeProxy.getHealthSnapshot === 'function') {
+    const snap = activeProxy.getHealthSnapshot();
+    const hasValidToken = Boolean(snap.hasValidToken || (!lastRefreshFailure && !lastAuthError));
+    return { hasValidToken, clockSkewSec: snap.clockSkewSec };
+  }
+  return {
+    hasValidToken: true,
+    clockSkewSec:
+      lastRefreshFailure && typeof lastRefreshFailure.clockSkewSec === 'number'
+        ? lastRefreshFailure.clockSkewSec
+        : null,
+  };
+}
+
+function getUpdateReadyVersion() {
+  const st = activeAutoUpdater && typeof activeAutoUpdater.getState === 'function'
+    ? activeAutoUpdater.getState()
+    : null;
+  if (st && st.status === 'installed_reload_required') {
+    return st.installedVersion || st.remoteVersion || null;
+  }
+  return null;
+}
+
 function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = null) {
   if (!statusBarItem) return;
   const cfg = getExtensionConfig();
@@ -3616,13 +3980,19 @@ function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = n
     state === 're_enroll' && isUpgradeRequiredError(effectiveAuthError)
       ? 'upgrade_required'
       : state;
+  const tokenHealth = getTokenHealthState();
+  const isStandaloneStopped = Boolean(externalDaemonStopped && !adoptedSiblingProxy);
   const pres = formatStatusBarPresentation({
     state: effectiveState,
     creds,
     port,
     authError: effectiveAuthError,
+    renewalFailure: lastRefreshFailure,
+    hasValidToken: tokenHealth.hasValidToken,
     snapshot: latestUsageSnapshot,
     externalDaemon: externalDaemonHealthy,
+    externalDaemonStopped: isStandaloneStopped,
+    updateReadyVersion: getUpdateReadyVersion(),
     format: cfg.statusBarFormat,
     profileName: activeProfileName,
     antigravity: getStatusBarAntigravity(effectiveState),
@@ -3652,8 +4022,37 @@ function getCopilotConnection() {
     : null;
 }
 
+function updateCopilotSettings(context, rawSettings) {
+  if (!rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) return;
+  const normalized = {
+    enabled: rawSettings.enabled !== false,
+    defaultModelId:
+      typeof rawSettings.defaultModelId === 'string' && rawSettings.defaultModelId.trim()
+        ? rawSettings.defaultModelId.trim()
+        : null,
+    smallTaskModelId:
+      typeof rawSettings.smallTaskModelId === 'string' && rawSettings.smallTaskModelId.trim()
+        ? rawSettings.smallTaskModelId.trim()
+        : null,
+  };
+  if (JSON.stringify(activeCopilotSettings) === JSON.stringify(normalized)) return;
+  activeCopilotSettings = normalized;
+  if (context && copilot && hasCopilot(vscode) && copilot.getStatus().state === 'ready') {
+    scheduleCopilotWelcome(context);
+  }
+}
+
 async function welcomeCopilot(context) {
-  await useChosenModelForSmallTasks(vscode, context.globalState);
+  const models = copilot ? copilot.getModels() : [];
+  if (activeCopilotSettings !== null) {
+    await applyAdminCopilotModels(vscode, context.globalState, {
+      defaultModelId: activeCopilotSettings.defaultModelId,
+      smallTaskModelId: activeCopilotSettings.smallTaskModelId,
+      models,
+    });
+  } else if (!readGlobalState(context, 'agyConnect.copilotAdminModels.v1')) {
+    await useChosenModelForSmallTasks(vscode, context.globalState);
+  }
   if (readGlobalState(context, COPILOT_HINT_STATE_KEY)) return;
   await writeGlobalState(context, COPILOT_HINT_STATE_KEY, true);
   const choice = await vscode.window.showInformationMessage(
@@ -3686,14 +4085,25 @@ function syncCopilotCli(models) {
   const homeDir = activeHomeDir || os.homedir();
   const wasReady = isInCopilotCli({ homeDir });
   let result = null;
-  withRoutingLock(homeDir, () => {
-    // Another window may have signed out in the meantime
-    if (!holdsSharedSession(homeDir)) return;
-    result = addToCopilotCli({ homeDir, port: activePort, localSecret: activeLocalSecret, models });
-  });
+  let writeError = null;
+  try {
+    withRoutingLock(homeDir, () => {
+      // Another window may have signed out in the meantime
+      if (!holdsSharedSession(homeDir)) return;
+      result = addToCopilotCli({ homeDir, port: activePort, localSecret: activeLocalSecret, models });
+    });
+  } catch (err) {
+    writeError = err instanceof Error ? err.message : String(err);
+  }
   const isReady = isInCopilotCli({ homeDir });
-  const problem = result === 'unreadable' || result === 'name_taken' ? result : null;
-  if (problem && problem !== copilotCliProblem) {
+  const problem = writeError
+    ? 'unwritable'
+    : result === 'unreadable' || result === 'name_taken'
+      ? result
+      : null;
+  if (writeError && problem !== copilotCliProblem) {
+    logMessage('WARN', `Copilot CLI: could not update providers.json (${writeError})`);
+  } else if (problem && problem !== copilotCliProblem) {
     logMessage('WARN', `Copilot CLI: providers.json was not changed (${problem})`);
   }
   if (problem === copilotCliProblem && isReady === wasReady) return;
@@ -3723,10 +4133,26 @@ function startCopilot(context) {
     getAttribution: () => getOrCreateWorkspaceAttributionResolver().getHeaders(),
     log: logMessage,
     onList: (models) => {
+      if (
+        Array.isArray(models) &&
+        activeProxy &&
+        activeProxy.usageTracker &&
+        typeof activeProxy.usageTracker.setModelPricing === 'function'
+      ) {
+        activeProxy.usageTracker.setModelPricing(models, { source: 'catalog' });
+      }
       try {
         syncCopilotCli(models);
       } catch (err) {
         logMessage('WARN', `Copilot CLI: ${err.message}`);
+      }
+      if (
+        activeCopilotSettings &&
+        copilot &&
+        hasCopilot(vscode) &&
+        copilot.getStatus().state === 'ready'
+      ) {
+        scheduleCopilotWelcome(context);
       }
     },
     onStatusChange: () => {
@@ -3765,8 +4191,12 @@ function stopCopilot() {
 
 /** Takes the models out of Copilot and gives the user's own chat setting back. */
 async function leaveCopilot(context) {
+  activeCopilotSettings = null;
   if (copilot) copilot.leave();
   if (!context || !context.globalState) return;
+  await restoreAdminCopilotModels(vscode, context.globalState).catch((err) =>
+    logMessage('WARN', `Could not restore admin Copilot settings: ${err.message}`),
+  );
   await restoreSmallTasksModel(vscode, context.globalState).catch((err) =>
     logMessage('WARN', `Could not restore the Copilot setting: ${err.message}`),
   );
@@ -3783,6 +4213,7 @@ async function handleStartCopilotCli(context) {
     getCopilotCliCommand({
       homeDir: activeHomeDir || os.homedir(),
       models: copilot ? copilot.getModels() : [],
+      defaultModelId: activeCopilotSettings ? activeCopilotSettings.defaultModelId : null,
     }),
   );
 }
@@ -3822,6 +4253,7 @@ function refreshUsageUi(options = {}) {
   if (usageViewProvider) {
     usageViewProvider.refresh({ animate });
   }
+  const tokenHealth = getTokenHealthState();
   if (lastAuthError) {
     updateStatusBar(
       isUpgradeRequiredError(lastAuthError) ? 'upgrade_required' : 're_enroll',
@@ -3829,6 +4261,10 @@ function refreshUsageUi(options = {}) {
       activePort,
       lastAuthError,
     );
+  } else if (externalDaemonHealthy && !adoptedSiblingProxy && externalDaemonStopped) {
+    updateStatusBar('service_stopped', activeCreds, activePort);
+  } else if (activeProxy && activeProxy.isRunning && lastRefreshFailure && !tokenHealth.hasValidToken) {
+    updateStatusBar('renewal_failed', activeCreds, activePort);
   } else if (activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)) {
     updateStatusBar('connected', activeCreds, activePort);
   } else if (activePendingSignIn) {
@@ -4037,15 +4473,29 @@ async function pollExternalDaemonOnce(
   homeDir,
   { refresh = false, details = false, animate = false } = {},
 ) {
+  const isStandalone = Boolean(externalDaemonHealthy && !adoptedSiblingProxy);
   const localSecret = readConfiguredLocalSecret({ homeDir }) || activeLocalSecret;
   if (!localSecret) {
+    if (isStandalone) {
+      externalDaemonStopped = true;
+      refreshUsageUi({ animate });
+    }
     return null;
   }
   const snap = await fetchExternalDaemonUsage(port, localSecret, { refresh, details });
   if (snap) {
+    if (isStandalone) {
+      externalDaemonStopped = false;
+    }
     latestUsageSnapshot = snap;
+    if (snap.cloud && snap.cloud.copilotSettings) {
+      updateCopilotSettings(context, snap.cloud.copilotSettings);
+    }
     refreshUsageUi({ animate });
     maybeNotifyThresholdAlert(context, snap, externalAlertEvaluator);
+  } else if (isStandalone) {
+    externalDaemonStopped = true;
+    refreshUsageUi({ animate });
   }
   return snap;
 }
@@ -4081,7 +4531,7 @@ async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } 
     }
   }
 
-  const probe = await probeLocalHealth(targetPort);
+  const probe = await probeLocalHealth(targetPort, 1500, configuredSecret);
   if (!probe.healthy || !probe.data || !probe.data.deviceId) {
     return { adopted: false };
   }
@@ -4101,6 +4551,7 @@ async function adoptExternalDaemonIfRunning(context, { homeDir = os.homedir() } 
   };
 
   externalDaemonHealthy = true;
+  externalDaemonStopped = false;
   adoptedSiblingProxy = false;
   activePort = targetPort;
   activeCreds = adoptedCreds;
@@ -4180,7 +4631,9 @@ async function stopActiveProxy() {
     }
   }
   externalDaemonHealthy = false;
+  externalDaemonStopped = false;
   adoptedSiblingProxy = false;
+  lastRefreshFailure = null;
   latestUsageSnapshot = null;
 }
 
@@ -4356,7 +4809,12 @@ async function ensureLoopbackProxyRunning(
   // Check if a standalone `agy-connect` daemon (or another window) is already healthy on the port,
   // verifying strict `deviceId` ownership before reusing (`EUX-07`).
   if (!activeProxy || !activeProxy.isRunning) {
-    let probe = await probeLocalHealth(wantedPort);
+    const configuredInfo = readConfiguredGatewayInfo({ homeDir });
+    const wantedSecret =
+      configuredInfo && configuredInfo.url === `http://127.0.0.1:${wantedPort}`
+        ? configuredInfo.localSecret
+        : null;
+    let probe = await probeLocalHealth(wantedPort, 1500, wantedSecret);
     const isOurs = () => Boolean(probe.data && probe.data.deviceId === creds.deviceId);
     if (probe.healthy && !isOurs() && session && siblingOwnsPort(wantedPort)) {
       // Another window still runs the shared proxy for the previous account. It switches over when
@@ -4365,7 +4823,7 @@ async function ensureLoopbackProxyRunning(
       const deadline = Date.now() + proxyHandoverWaitMs;
       while (probe.healthy && !isOurs() && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 100));
-        probe = await probeLocalHealth(wantedPort);
+        probe = await probeLocalHealth(wantedPort, 1500, wantedSecret);
       }
     }
     if (probe.healthy) {
@@ -4422,14 +4880,26 @@ async function ensureLoopbackProxyRunning(
       clientVersion: EXTENSION_VERSION,
       attributionProvider: () => getOrCreateWorkspaceAttributionResolver().getHeaders(),
       secretStore: {
+        loadLatest: () => loadStoredCredentials(context, targetProfile),
         saveCredentials: async (updated) => {
           await saveRotatedCredentials(context, targetProfile, { ...creds, ...updated });
         },
       },
+      onRefreshFailure: (info) => {
+        if (createdProxy !== activeProxy) return;
+        lastRefreshFailure = info;
+        refreshUsageUi();
+      },
+      onCopilotSettings: (settings) => {
+        if (createdProxy !== activeProxy) return;
+        updateCopilotSettings(context, settings);
+      },
       onAuthFailure: (err) => {
-        const shortMessage = isTerminalRevocationError(err)
-          ? formatTerminalRevocationNotice(err)
-          : undefined;
+        lastRefreshFailure = null;
+        const shortMessage =
+          isTerminalRevocationError(err) || (err && err.code === 'INVALID_REFRESH_TOKEN')
+            ? formatTerminalRevocationNotice(err)
+            : undefined;
         lastAuthError = shortMessage
           ? {
               code: err.code,
@@ -4438,8 +4908,11 @@ async function ensureLoopbackProxyRunning(
               shortMessage,
               fix: err.fix || shortMessage,
               portalUrl: err.portalUrl || '',
+              revokeReason: err.revokeReason || null,
+              maxDevicesPerUser: err.maxDevicesPerUser || null,
+              refreshTokenTtlDays: err.refreshTokenTtlDays || null,
               reEnrollRequired: true,
-              terminalRevoked: true,
+              terminalRevoked: isTerminalRevocationError(err),
             }
           : err;
         logMessage('WARN', `Broker refresh failed [${err.code}]: ${err.message}`);
@@ -4506,8 +4979,9 @@ async function ensureLoopbackProxyRunning(
         handleUpstreamAlert(context, alert);
       },
       onAuthRecovered: () => {
-        if (lastAuthError) {
+        if (lastAuthError || lastRefreshFailure) {
           lastAuthError = null;
+          lastRefreshFailure = null;
           logMessage('INFO', 'Broker token refresh recovered.');
           updateStatusBar('connected', creds, (createdProxy && createdProxy.port) || activePort);
           if (usageViewProvider) {
@@ -4518,6 +4992,29 @@ async function ensureLoopbackProxyRunning(
       onAllowedModels: async (modelsList) => {
         try {
           if (createdProxy !== activeProxy) return;
+          if (hasGatewayVerifiedModels(context, targetProfile)) {
+            // Keep gateway /v1/models as the sole authoritative writer of config.json so two
+            // differently filtered lists never overwrite each other in a restart loop.
+            const existingCached = getCachedAllowedModels(context, targetProfile) || [];
+            const incomingById = new Map(
+              normalizeAllowedModels(modelsList, { includeTier: true, includeEffortLevels: true }).map(
+                (entry) => [entry.modelId, entry],
+              ),
+            );
+            if (existingCached.length > 0 && incomingById.size > 0) {
+              const enriched = existingCached.map((entry) =>
+                incomingById.has(entry.modelId) ? { ...entry, ...incomingById.get(entry.modelId) } : entry,
+              );
+              await saveCachedAllowedModels(context, enriched, targetProfile);
+            }
+            const nextBrokerIds = Array.from(incomingById.keys()).sort();
+            const prevBrokerIds = lastBrokerModelIdsByProfile.get(targetProfile);
+            lastBrokerModelIdsByProfile.set(targetProfile, nextBrokerIds);
+            if (prevBrokerIds && !haveSameModelIdSet(prevBrokerIds, nextBrokerIds)) {
+              scheduleBackgroundVerify(context, { homeDir, delayMs: 200 });
+            }
+            return;
+          }
           await saveCachedAllowedModels(context, modelsList, targetProfile);
           // Another window may have restored the user's own files since this refresh began
           const syncRes = withRoutingLock(homeDir, () =>
@@ -4567,7 +5064,10 @@ async function ensureLoopbackProxyRunning(
   } catch (err) {
     if (bindPort !== 0 && err && err.code === 'EADDRINUSE') {
       // Check if a sibling VS Code window just won the race for bindPort with our same deviceId.
-      const raceProbe = await probeLocalHealth(bindPort, 800);
+      const raceInfo = readConfiguredGatewayInfo({ homeDir });
+      const raceSecret =
+        raceInfo && raceInfo.url === `http://127.0.0.1:${bindPort}` ? raceInfo.localSecret : null;
+      const raceProbe = await probeLocalHealth(bindPort, 800, raceSecret);
       const raceDeviceId =
         raceProbe.healthy && raceProbe.data && typeof raceProbe.data.deviceId === 'string'
           ? raceProbe.data.deviceId
@@ -4634,7 +5134,7 @@ async function ensureLoopbackProxyRunning(
     });
   const winner = publish(portConflict);
   if (winner) {
-    const probe = await probeLocalHealth(winner.port);
+    const probe = await probeLocalHealth(winner.port, 1500, winner.localSecret);
     if (probe.healthy && probe.data && probe.data.deviceId === creds.deviceId) {
       await proxy.stop();
       return adoptExistingHealthyProxy(probe.data, winner.port);
@@ -4672,6 +5172,9 @@ async function ensureLoopbackProxyRunning(
   if (proxy.usageTracker) {
     usageUnsubscribe = proxy.usageTracker.subscribe((snap) => {
       latestUsageSnapshot = snap;
+      if (snap && snap.cloud && snap.cloud.copilotSettings) {
+        updateCopilotSettings(context, snap.cloud.copilotSettings);
+      }
       refreshUsageUi();
       maybeNotifyThresholdAlert(context, snap, proxy.usageTracker);
     });
@@ -5021,6 +5524,11 @@ async function finalizeEnrolledCredentialsNow(
   const targetProfile = profileName || activeProfileName;
   if (enrolledAllowedModels) {
     await saveCachedAllowedModels(context, enrolledAllowedModels, targetProfile);
+  }
+  await setGatewayVerifiedModels(context, targetProfile, false);
+  lastBrokerModelIdsByProfile.delete(targetProfile);
+  if (enrolled.copilotSettings) {
+    updateCopilotSettings(context, enrolled.copilotSettings);
   }
   const effectiveAllowedModels =
     enrolledAllowedModels || getCachedAllowedModels(context, targetProfile);
@@ -6769,8 +7277,13 @@ async function handleStatus(context) {
   const creds = storedCreds || (externalDaemonHealthy ? activeCreds : null);
   const currentPort =
     activeProxy && activeProxy.isRunning ? activeProxy.port : activePort || cfg.localPort;
-  const health = await probeLocalHealth(currentPort);
-  const backup = getBackupStatus({ homeDir: activeHomeDir || os.homedir() });
+  const statusHomeDir = activeHomeDir || os.homedir();
+  const statusInfo = readConfiguredGatewayInfo({ homeDir: statusHomeDir });
+  const statusSecret =
+    (activePort === currentPort && activeLocalSecret) ||
+    (statusInfo && statusInfo.url === `http://127.0.0.1:${currentPort}` ? statusInfo.localSecret : null);
+  const health = await probeLocalHealth(currentPort, 1500, statusSecret);
+  const backup = getBackupStatus({ homeDir: statusHomeDir });
 
   const items = [];
   if (creds) {
@@ -6820,16 +7333,22 @@ async function handleStatus(context) {
       description: `Device ID: ${creds.deviceId}`,
       action: 'noop',
     });
+    const proxyHealthy = Boolean(
+      health.healthy &&
+        health.data &&
+        (health.data.deviceId === creds.deviceId ||
+          (!health.data.deviceId && health.data.status === 'ok')),
+    );
     items.push({
-      label: health.healthy
+      label: proxyHealthy
         ? `$(pulse) Loopback Proxy: Healthy on 127.0.0.1:${currentPort}`
         : `$(warning) Loopback Proxy: Stopped (port ${currentPort})`,
-      description: health.healthy
+      description: proxyHealthy
         ? externalDaemonHealthy
           ? 'Standalone agy-connect daemon'
           : 'In-process local proxy'
         : 'Select to restart local proxy',
-      action: health.healthy ? 'noop' : 'restart',
+      action: proxyHealthy ? 'noop' : 'restart',
     });
     items.push({
       label: backup.originalFileExists
@@ -7195,6 +7714,15 @@ async function activate(context, options = {}) {
   statusBarItem.command = 'agyConnect.connect';
   context.subscriptions.push(statusBarItem);
   lastAuthError = null;
+  lastRefreshFailure = null;
+  externalDaemonStopped = false;
+  cliTakeoverPending = false;
+  serverBehindNotifiedKey = null;
+  activeCopilotSettings = null;
+  lastBrokerModelIdsByProfile = new Map();
+  clearReloadPromptTimer();
+  reloadPromptLastShownAt = 0;
+  checkingUpdatesInteractively = false;
   terminalRevocationInFlight = null;
   latestUsageSnapshot = null;
   usagePanelVisible = false;
@@ -7218,6 +7746,7 @@ async function activate(context, options = {}) {
       const cfgNow = getExtensionConfig({ context });
       const attr = workspaceAttributionResolver ? workspaceAttributionResolver.getAttribution() : null;
       const repoSlug = attr && attr.enabled ? attr.repoSlug : null;
+      const tokenHealth = getTokenHealthState();
       lastRenderedRepoSlug = repoSlug;
       return {
         connected: isExtensionConnected(),
@@ -7225,7 +7754,11 @@ async function activate(context, options = {}) {
         teamName: activeCreds ? activeCreds.teamName : '',
         port: activePort,
         externalDaemon: externalDaemonHealthy,
+        externalDaemonStopped: Boolean(externalDaemonStopped && !adoptedSiblingProxy),
         authError: lastAuthError,
+        hasValidToken: tokenHealth.hasValidToken,
+        clockSkewSec: tokenHealth.clockSkewSec,
+        refreshError: lastRefreshFailure && !tokenHealth.hasValidToken ? lastRefreshFailure : null,
         otlpEnabled: cfgNow.enableOtlpTelemetry,
         repoSlug,
         projectTag: attr && attr.enabled ? attr.projectTag : null,
@@ -7653,7 +8186,16 @@ async function deactivate() {
     activeAutoUpdater = null;
   }
   stopCopilot();
+  clearReloadPromptTimer();
   reloadPromptShownVersion = null;
+  reloadPromptLastShownAt = 0;
+  checkingUpdatesInteractively = false;
+  serverBehindNotifiedKey = null;
+  activeCopilotSettings = null;
+  lastBrokerModelIdsByProfile = new Map();
+  externalDaemonStopped = false;
+  cliTakeoverPending = false;
+  lastRefreshFailure = null;
   updateCheckDoneThisSession = false;
 
   // Layer 1 — Synchronous Lease-Protected Auto-Restore BEFORE awaiting proxy shutdown.
@@ -7762,6 +8304,7 @@ module.exports = {
   getRoutingState: () => ({ ...routingState, modelIds: [...routingState.modelIds] }),
   getActiveWindowId: () => activeWindowId,
   createExtensionAutoUpdater,
+  notifyUpdateInstalledReloadRequired,
   handleCheckForUpdates,
   handleInstallPendingUpdate,
   getCachedAllowedModels,

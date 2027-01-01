@@ -1,6 +1,9 @@
 'use strict';
 
+const fs = require('node:fs');
 const http = require('node:http');
+const path = require('node:path');
+const { StringDecoder } = require('node:string_decoder');
 const { BRAND_NAME } = require('./brand');
 const { COPILOT_CLI_SURFACE, deriveCopilotCliKey } = require('./copilotCli');
 const {
@@ -21,8 +24,12 @@ const {
   normalizeTrustedBrokerHosts,
   validateTrustedExternalUrl,
 } = require('./uriValidator');
+const {
+  findGitRepoSlugUpward,
+  findProjectConfigUpward,
+} = require('./workspaceAttribution');
 
-let PACKAGE_VERSION = '1.5.1';
+let PACKAGE_VERSION = '1.6.0';
 try {
   const pkg = require('../package.json');
   if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
@@ -88,6 +95,15 @@ const PERMANENT_REFRESH_ERRORS = Object.freeze({
       portalUrl
         ? `This workstation enrollment was not found on the server. Visit ${portalUrl} and run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`
         : `This workstation enrollment was not found on the server. Run "${BRAND_NAME}: Sign In & Connect" to re-enroll.`,
+  }),
+  INVALID_REFRESH_TOKEN: Object.freeze({
+    httpStatus: 401,
+    grpcStatus: 'UNAUTHENTICATED',
+    title: 'Sign in again to reconnect',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `Your saved sign-in is no longer valid. Visit ${portalUrl} and run "${BRAND_NAME}: Sign In & Connect" to sign in again.`
+        : `Your saved sign-in is no longer valid. Run "${BRAND_NAME}: Sign In & Connect" to sign in again.`,
   }),
   TOKEN_REUSE_DETECTED: Object.freeze({
     httpStatus: 401,
@@ -280,6 +296,22 @@ class BrokerAuthError extends Error {
       details.reEnrollRequired !== undefined
         ? Boolean(details.reEnrollRequired)
         : !this.upgradeRequired;
+    this.revokeReason =
+      typeof details.revokeReason === 'string' && details.revokeReason.trim()
+        ? details.revokeReason.trim()
+        : null;
+    this.maxDevicesPerUser =
+      typeof details.maxDevicesPerUser === 'number' &&
+      Number.isFinite(details.maxDevicesPerUser) &&
+      details.maxDevicesPerUser > 0
+        ? Math.floor(details.maxDevicesPerUser)
+        : null;
+    this.refreshTokenTtlDays =
+      typeof details.refreshTokenTtlDays === 'number' &&
+      Number.isFinite(details.refreshTokenTtlDays) &&
+      details.refreshTokenTtlDays > 0
+        ? Math.floor(details.refreshTokenTtlDays)
+        : null;
     this.retryAfterSec =
       typeof details.retryAfterSec === 'number' && details.retryAfterSec > 0
         ? details.retryAfterSec
@@ -400,6 +432,9 @@ function mapPermanentBrokerError(
     upgradeRequired: Boolean(spec.upgradeRequired),
     minClientVersion: minVer,
     reEnrollRequired: !spec.upgradeRequired,
+    revokeReason: extra && extra.revokeReason ? extra.revokeReason : null,
+    maxDevicesPerUser: extra && extra.maxDevicesPerUser ? extra.maxDevicesPerUser : null,
+    refreshTokenTtlDays: extra && extra.refreshTokenTtlDays ? extra.refreshTokenTtlDays : null,
     retryAfterSec,
   });
 }
@@ -914,6 +949,102 @@ function writeJson(res, statusCode, payload, extraHeaders = {}) {
  * text for 401 and 403, but it shows ours for 400 and 402. Returns false (writing nothing) when a
  * refusal may pass, so the caller can forward the original status and body unchanged.
  */
+const MAX_COPILOT_CLI_CWD_BYTES = 4096;
+const MAX_COPILOT_CLI_CWD_B64_CHARS = 5468;
+const BASE64URL_NO_PAD_RE = /^[A-Za-z0-9_-]+$/;
+const COPILOT_CLI_BLOCKED_TEXT = 'A safety check stopped this answer. Try asking in a different way.';
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+const MAX_COPILOT_CLI_SSE_BUFFER_CHARS = 512 * 1024;
+
+function decodeCopilotCliCwd(encoded) {
+  if (
+    typeof encoded !== 'string' ||
+    !encoded ||
+    encoded.length > MAX_COPILOT_CLI_CWD_B64_CHARS ||
+    !BASE64URL_NO_PAD_RE.test(encoded)
+  ) {
+    return null;
+  }
+  let buf;
+  try {
+    buf = Buffer.from(encoded, 'base64url');
+  } catch {
+    return null;
+  }
+  if (buf.length === 0 || buf.length > MAX_COPILOT_CLI_CWD_BYTES + 2 || buf.includes(0)) {
+    return null;
+  }
+  // Strip any trailing CR/LF produced by POSIX `pwd | base64` before validating length and path.
+  let end = buf.length;
+  while (end > 0 && (buf[end - 1] === 0x0a || buf[end - 1] === 0x0d)) {
+    end -= 1;
+  }
+  if (end === 0 || end > MAX_COPILOT_CLI_CWD_BYTES) {
+    return null;
+  }
+  let decoded;
+  try {
+    decoded = STRICT_UTF8_DECODER.decode(buf.subarray(0, end));
+  } catch {
+    return null;
+  }
+  if (
+    !decoded ||
+    decoded.includes('\0') ||
+    HEADER_CONTROL_CHAR_RE.test(decoded) ||
+    !path.isAbsolute(decoded)
+  ) {
+    return null;
+  }
+  try {
+    if (!fs.statSync(decoded).isDirectory()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return decoded;
+}
+
+function resolveCopilotCliCwdHeaders(cwd) {
+  if (!cwd) return {};
+  const headers = {};
+  const { repoSlug, gitRoot } = findGitRepoSlugUpward(cwd);
+  const { projectTag, teamId } = findProjectConfigUpward(cwd, { stopDir: gitRoot || cwd });
+  if (repoSlug) headers['X-AGY-Repo'] = repoSlug;
+  if (projectTag) headers['X-AGY-Project'] = projectTag;
+  if (teamId) headers['X-AGY-Team-Id'] = teamId;
+  return headers;
+}
+
+function isModelArmorBlockedSseEvent(rawEvent) {
+  if (typeof rawEvent !== 'string' || !rawEvent.includes('MODEL_ARMOR_RESPONSE_BLOCKED')) {
+    return false;
+  }
+  const dataText = rawEvent
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trimStart())
+    .join('\n')
+    .trim();
+  if (!dataText || dataText === '[DONE]') return false;
+  try {
+    const parsed = JSON.parse(dataText);
+    if (!parsed || typeof parsed !== 'object') return false;
+    const errObj = parsed.error && typeof parsed.error === 'object' ? parsed.error : null;
+    const errCode = String((errObj && errObj.code) || parsed.code || '').toUpperCase();
+    const errMsg = String(
+      (errObj && errObj.message) || (typeof parsed.error === 'string' ? parsed.error : '') || '',
+    );
+    return (
+      errCode === 'MODEL_ARMOR_RESPONSE_BLOCKED' ||
+      (Boolean(errObj) && errMsg.includes('MODEL_ARMOR_RESPONSE_BLOCKED'))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function sendRefusalToCopilotCli(res, { statusCode, headers = {}, body }) {
   const reason = describeProblem({ statusCode, headers, body });
   if (!reason.isFinal) return false;
@@ -1005,10 +1136,14 @@ class LoopbackProxy {
         : DEFAULT_CLIENT_VERSION;
     this._secretStore = options.secretStore || null;
     this._onAuthFailure = typeof options.onAuthFailure === 'function' ? options.onAuthFailure : null;
+    this._onRefreshFailure =
+      typeof options.onRefreshFailure === 'function' ? options.onRefreshFailure : null;
     this._onAuthRecovered =
       typeof options.onAuthRecovered === 'function' ? options.onAuthRecovered : null;
     this._onAllowedModels =
       typeof options.onAllowedModels === 'function' ? options.onAllowedModels : null;
+    this._onCopilotSettings =
+      typeof options.onCopilotSettings === 'function' ? options.onCopilotSettings : null;
     this._onUpgradeRequired =
       typeof options.onUpgradeRequired === 'function' ? options.onUpgradeRequired : null;
     this._onUpstreamAlert =
@@ -1050,6 +1185,8 @@ class LoopbackProxy {
     this._permanentErrorExpiresAtMs = 0;
     this._lastErrorCode = null;
     this._lastErrorMessage = null;
+    this._clockSkewSec = null;
+    this._lastRefreshError = null;
     this._minClientVersion = null;
     this._upgradeRequired = false;
     this._upgradeHint = null;
@@ -1076,6 +1213,7 @@ class LoopbackProxy {
           publicJwk: this._publicJwk,
         }),
         onUnauthorizedAccessToken: (failedTok) => this.invalidateAccessToken(failedTok),
+        onResponseHeaders: (hdrs) => this._recordServerDate(hdrs),
         nowFn: this._nowFn,
         logger: this._logger,
         ...(options.usageTrackerOptions && typeof options.usageTrackerOptions === 'object'
@@ -1126,10 +1264,8 @@ class LoopbackProxy {
   getHealthSnapshot() {
     const nowMs = this._nowFn();
     const hasToken = Boolean(this._accessToken && this._tokenExpiresAtMs > 0);
-    const remainingSec =
-      hasToken && this._tokenExpiresAtMs > nowMs
-        ? Math.floor((this._tokenExpiresAtMs - nowMs) / 1000)
-        : 0;
+    const hasValidToken = Boolean(hasToken && this._tokenExpiresAtMs > nowMs);
+    const remainingSec = hasValidToken ? Math.floor((this._tokenExpiresAtMs - nowMs) / 1000) : 0;
     return {
       ok: true,
       mode: 'vscode_extension_dpop',
@@ -1137,10 +1273,16 @@ class LoopbackProxy {
       userEmail: this._userEmail,
       teamName: this._teamName,
       port: this._boundPort || this._configuredPort,
+      hasValidToken,
+      clockSkewSec: this._clockSkewSec,
       tokenExpiresAt: hasToken ? new Date(this._tokenExpiresAtMs).toISOString() : null,
       tokenExpiresInSec: remainingSec,
       lastErrorCode: this._lastErrorCode,
       lastErrorMessage: this._lastErrorMessage,
+      lastErrorRevokeReason: this._permanentError ? this._permanentError.revokeReason : null,
+      lastErrorMaxDevices: this._permanentError ? this._permanentError.maxDevicesPerUser : null,
+      lastErrorRefreshTtlDays: this._permanentError ? this._permanentError.refreshTokenTtlDays : null,
+      lastRefreshError: this._lastRefreshError ? { ...this._lastRefreshError } : null,
       minClientVersion: this._minClientVersion,
       upgradeRequired: this._upgradeRequired,
       upgradeHint: this._upgradeHint,
@@ -1164,6 +1306,44 @@ class LoopbackProxy {
    * @param {string} decodedPath
    * @param {http.IncomingHttpHeaders} headers
    */
+  _recordServerDate(headers) {
+    if (!headers || typeof headers !== 'object') return;
+    let rawDate = null;
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === 'date') {
+        rawDate = Array.isArray(v) ? v[0] : v;
+        break;
+      }
+    }
+    if (typeof rawDate !== 'string' || !rawDate.trim()) return;
+    const serverDateMs = Date.parse(rawDate.trim());
+    if (!Number.isFinite(serverDateMs)) return;
+    this._clockSkewSec = Math.round((this._nowFn() - serverDateMs) / 1000);
+  }
+
+  _recordRefreshFailure({ message, statusCode = 0 }) {
+    const nowMs = this._nowFn();
+    const hasValidToken = Boolean(this._accessToken && this._tokenExpiresAtMs > nowMs);
+    this._lastRefreshError = {
+      message: String(message || 'Broker token refresh failed').slice(0, 300),
+      statusCode: Number(statusCode) || 0,
+      clockSkewSec: this._clockSkewSec,
+      hasValidToken,
+      at: new Date(nowMs).toISOString(),
+    };
+    if (this._onRefreshFailure) {
+      try {
+        this._onRefreshFailure({ ...this._lastRefreshError });
+      } catch (cbErr) {
+        if (this._logger && typeof this._logger.warn === 'function') {
+          this._logger.warn(
+            `onRefreshFailure callback threw: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`,
+          );
+        }
+      }
+    }
+  }
+
   _recordClientRequest(decodedPath, headers) {
     this._routedClientRequests += 1;
     this._lastClientRequestAt = new Date(this._nowFn()).toISOString();
@@ -1327,6 +1507,13 @@ class LoopbackProxy {
       }
 
       const modelIds = extractModelIdsFromResponse(resp.json);
+      if (
+        Array.isArray(resp.json.data) &&
+        this._usageTracker &&
+        typeof this._usageTracker.setModelPricing === 'function'
+      ) {
+        this._usageTracker.setModelPricing(resp.json.data, { source: 'catalog' });
+      }
       const success = {
         ok: true,
         verifiedAt,
@@ -1503,6 +1690,12 @@ class LoopbackProxy {
   }
 
   async _executeTokenRefresh() {
+    if (this._secretStore && typeof this._secretStore.loadLatest === 'function') {
+      const saved = await Promise.resolve(this._secretStore.loadLatest()).catch(() => null);
+      if (saved && saved.deviceId === this._deviceId && saved.refreshToken) {
+        this._refreshToken = saved.refreshToken;
+      }
+    }
     if (!this._deviceId || !this._refreshToken) {
       throw new Error('Cannot refresh broker token: missing deviceId or refreshToken');
     }
@@ -1511,6 +1704,7 @@ class LoopbackProxy {
     // clean HTTP 404 route fallback to POST <brokerUrl>/token/refresh.
     const candidatePaths = ['/token', '/token/refresh'];
     let lastError = null;
+    let lastStatusCode = 0;
 
     for (let i = 0; i < candidatePaths.length; i += 1) {
       const endpoint = `${this._brokerUrl}${candidatePaths[i]}`;
@@ -1523,22 +1717,32 @@ class LoopbackProxy {
         nowSec: Math.floor(this._nowFn() / 1000),
       });
 
-      const resp = await postJsonBuiltin(
-        endpoint,
-        {
-          deviceId: this._deviceId,
-          refreshToken: this._refreshToken,
-        },
-        {
-          DPoP: dpopProof,
-          ...(this._clientVersion ? { 'X-AGY-Client-Version': this._clientVersion } : {}),
-        },
-        this._brokerTimeoutMs,
-        {
-          caCertPath: this._caCertPath,
-          adminSettingsPaths: this._adminSettingsPaths,
-        },
-      );
+      let resp;
+      try {
+        resp = await postJsonBuiltin(
+          endpoint,
+          {
+            deviceId: this._deviceId,
+            refreshToken: this._refreshToken,
+          },
+          {
+            DPoP: dpopProof,
+            ...(this._clientVersion ? { 'X-AGY-Client-Version': this._clientVersion } : {}),
+          },
+          this._brokerTimeoutMs,
+          {
+            caCertPath: this._caCertPath,
+            adminSettingsPaths: this._adminSettingsPaths,
+          },
+        );
+      } catch (netErr) {
+        lastError = netErr instanceof Error ? netErr : new Error(String(netErr));
+        lastStatusCode = 0;
+        break;
+      }
+
+      this._recordServerDate(resp.headers);
+      lastStatusCode = resp.statusCode || 0;
 
       const minClientVer = extractMinClientVersion(resp.headers, resp.json);
       if (minClientVer || resp.statusCode === 426) {
@@ -1571,6 +1775,18 @@ class LoopbackProxy {
           {
             minClientVersion: minClientVer,
             statusCode: resp.statusCode,
+            revokeReason:
+              resp.json && typeof resp.json.revokeReason === 'string'
+                ? resp.json.revokeReason
+                : null,
+            maxDevicesPerUser:
+              resp.json && typeof resp.json.maxDevicesPerUser === 'number'
+                ? resp.json.maxDevicesPerUser
+                : null,
+            refreshTokenTtlDays:
+              resp.json && typeof resp.json.refreshTokenTtlDays === 'number'
+                ? resp.json.refreshTokenTtlDays
+                : null,
           },
         );
         if (permErr) {
@@ -1620,7 +1836,9 @@ class LoopbackProxy {
         expMs = jwtExpMs;
       }
 
-      const hadAuthFailure = Boolean(this._lastErrorCode || this._permanentError);
+      const hadAuthFailure = Boolean(
+        this._lastErrorCode || this._permanentError || this._lastRefreshError,
+      );
       if (!this._stopped) {
         this._accessToken = data.accessToken;
         this._tokenExpiresAtMs = expMs;
@@ -1629,6 +1847,7 @@ class LoopbackProxy {
       this._permanentErrorExpiresAtMs = 0;
       this._lastErrorCode = null;
       this._lastErrorMessage = null;
+      this._lastRefreshError = null;
 
       if (hadAuthFailure && this._onAuthRecovered) {
         try {
@@ -1705,10 +1924,27 @@ class LoopbackProxy {
         }
       }
 
+      if (data.copilotSettings && typeof data.copilotSettings === 'object' && this._onCopilotSettings) {
+        try {
+          await this._onCopilotSettings(data.copilotSettings);
+        } catch (cbErr) {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `onCopilotSettings callback threw: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`,
+            );
+          }
+        }
+      }
+
       return this._accessToken;
     }
 
-    throw lastError || new Error('Broker token refresh failed');
+    const finalErr = lastError || new Error('Broker token refresh failed');
+    this._recordRefreshFailure({
+      message: finalErr instanceof Error ? finalErr.message : String(finalErr),
+      statusCode: lastStatusCode,
+    });
+    throw finalErr;
   }
 
   /**
@@ -1779,6 +2015,8 @@ class LoopbackProxy {
     this._permanentErrorExpiresAtMs = 0;
     this._lastErrorCode = null;
     this._lastErrorMessage = null;
+    this._clockSkewSec = null;
+    this._lastRefreshError = null;
     this._minClientVersion = null;
     this._upgradeRequired = false;
     this._upgradeHint = null;
@@ -1800,10 +2038,17 @@ class LoopbackProxy {
     });
   }
 
-  _isCopilotCliRequest(req, decodedPath) {
+  _parseCopilotCliRequest(req, decodedPath) {
     const route = `${(req.method || 'GET').toUpperCase()} ${decodedPath}`;
-    const [, key = ''] = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization || '').trim()) || [];
-    return COPILOT_CLI_ROUTES.has(route) && timingSafeEqualStrings(key, this._copilotCliKey);
+    if (!COPILOT_CLI_ROUTES.has(route)) return null;
+    const [, token = ''] =
+      /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization || '').trim()) || [];
+    if (!token) return null;
+    const dotIdx = token.indexOf('.');
+    const keyPart = dotIdx >= 0 ? token.slice(0, dotIdx) : token;
+    if (!timingSafeEqualStrings(keyPart, this._copilotCliKey)) return null;
+    const cwd = dotIdx >= 0 ? decodeCopilotCliCwd(token.slice(dotIdx + 1)) : null;
+    return { cwd };
   }
 
   /**
@@ -1852,13 +2097,21 @@ class LoopbackProxy {
       return;
     }
 
-    // 4. Secret-free health endpoints
+    // 4. Health endpoints: return `{ ok }` only unless a valid X-AGY-Local-Secret is supplied.
     if (decodedPath === '/healthz' || decodedPath === '/_agy_connect/health') {
       if ((req.method || 'GET').toUpperCase() !== 'GET') {
         writeJson(res, 405, { error: 'Method not allowed' });
         return;
       }
+      const rawHealthSecret = req.headers[LOCAL_SECRET_HEADER];
+      const providedHealthSecret = (
+        Array.isArray(rawHealthSecret) ? rawHealthSecret[0] : rawHealthSecret || ''
+      ).trim();
       const snap = this.getHealthSnapshot();
+      if (!timingSafeEqualStrings(providedHealthSecret, this._localSecret)) {
+        writeJson(res, 200, { ok: Boolean(snap.ok) }, { 'Cache-Control': 'no-store' });
+        return;
+      }
       const body =
         decodedPath === '/healthz'
           ? {
@@ -1868,9 +2121,14 @@ class LoopbackProxy {
               userEmail: snap.userEmail,
               teamName: snap.teamName,
               port: snap.port,
+              hasValidToken: snap.hasValidToken,
+              clockSkewSec: snap.clockSkewSec,
               tokenExpiresAt: snap.tokenExpiresAt,
               lastErrorCode: snap.lastErrorCode,
               lastErrorMessage: snap.lastErrorMessage,
+              lastErrorRevokeReason: snap.lastErrorRevokeReason,
+              lastErrorMaxDevices: snap.lastErrorMaxDevices,
+              lastErrorRefreshTtlDays: snap.lastErrorRefreshTtlDays,
               minClientVersion: snap.minClientVersion,
               upgradeRequired: snap.upgradeRequired,
               upgradeHint: snap.upgradeHint,
@@ -1884,10 +2142,16 @@ class LoopbackProxy {
               teamName: snap.teamName,
               gatewayUrl: this._gatewayUrl,
               port: snap.port,
+              hasValidToken: snap.hasValidToken,
+              clockSkewSec: snap.clockSkewSec,
               tokenExpiresAt: snap.tokenExpiresAt,
               tokenExpiresInSec: snap.tokenExpiresInSec,
               lastErrorCode: snap.lastErrorCode,
               lastErrorMessage: snap.lastErrorMessage,
+              lastErrorRevokeReason: snap.lastErrorRevokeReason,
+              lastErrorMaxDevices: snap.lastErrorMaxDevices,
+              lastErrorRefreshTtlDays: snap.lastErrorRefreshTtlDays,
+              lastRefreshError: snap.lastRefreshError,
               minClientVersion: snap.minClientVersion,
               upgradeRequired: snap.upgradeRequired,
               upgradeHint: snap.upgradeHint,
@@ -1902,10 +2166,11 @@ class LoopbackProxy {
     }
 
     // 5. Mandatory constant-time X-AGY-Local-Secret authentication (403 otherwise). The Copilot CLI
-    //    has a key of its own, which only opens the chat.
+    //    has a key of its own, which only opens the chat (optionally carrying base64url(cwd)).
     const rawSecret = req.headers[LOCAL_SECRET_HEADER];
     const providedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret || '').trim();
-    const isCopilotCli = rawSecret === undefined && this._isCopilotCliRequest(req, decodedPath);
+    const copilotCli = rawSecret === undefined ? this._parseCopilotCliRequest(req, decodedPath) : null;
+    const isCopilotCli = Boolean(copilotCli);
     if (!isCopilotCli && !timingSafeEqualStrings(providedSecret, this._localSecret)) {
       writeJson(res, 403, { error: 'Forbidden: invalid or missing X-AGY-Local-Secret' });
       return;
@@ -2054,7 +2319,15 @@ class LoopbackProxy {
     const requestedModelHint = extractRequestedModelFromPath(upstreamCleanPath);
 
     let resolvedAttributionHeaders = null;
-    if (this._attributionProvider) {
+    if (isCopilotCli) {
+      // Never leak the open VS Code window's repo, team, language, or conversation ID to Copilot CLI.
+      resolvedAttributionHeaders = resolveCopilotCliCwdHeaders(copilotCli.cwd);
+      const rawSessionId = req.headers['x-client-session-id'];
+      const sessionId = (Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId || '').trim();
+      if (sessionId && !HEADER_CONTROL_CHAR_RE.test(sessionId)) {
+        resolvedAttributionHeaders['X-AGY-Conversation-Id'] = sessionId.slice(0, 128);
+      }
+    } else if (this._attributionProvider) {
       try {
         if (typeof this._attributionProvider === 'function') {
           resolvedAttributionHeaders = this._attributionProvider();
@@ -2279,6 +2552,121 @@ class LoopbackProxy {
               upRes.on('data', onData);
               upRes.on('end', onEnd);
               upRes.on('error', onError);
+              return;
+            }
+
+            const contentType = String(upRes.headers['content-type'] || '');
+            const contentEncoding = String(upRes.headers['content-encoding'] || '').trim().toLowerCase();
+            if (
+              isCopilotCli &&
+              statusCode === 200 &&
+              /\btext\/event-stream\b/i.test(contentType) &&
+              (!contentEncoding || contentEncoding === 'identity')
+            ) {
+              const outHeaders = sanitizeResponseHeaders(upRes.headers);
+              for (const k of Object.keys(outHeaders)) {
+                if (k.toLowerCase() === 'content-length') delete outHeaders[k];
+              }
+              if (res.socket && typeof res.socket.setNoDelay === 'function') {
+                res.socket.setNoDelay(true);
+              }
+              res.writeHead(statusCode, outHeaders);
+              res.flushHeaders();
+
+              const decoder = new StringDecoder('utf8');
+              let sseBuffer = '';
+              let finishedStream = false;
+              const emitBlockedAndClose = () => {
+                if (finishedStream) return;
+                finishedStream = true;
+                const chunkId = `chatcmpl-blocked-${this._nowFn()}`;
+                const created = Math.floor(this._nowFn() / 1000);
+                const model = requestedModelHint || 'company-gateway';
+                const deltaChunk = {
+                  id: chunkId,
+                  object: 'chat.completion.chunk',
+                  created,
+                  model,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: { content: COPILOT_CLI_BLOCKED_TEXT },
+                      finish_reason: null,
+                    },
+                  ],
+                };
+                const stopChunk = {
+                  id: chunkId,
+                  object: 'chat.completion.chunk',
+                  created,
+                  model,
+                  choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                };
+                if (!res.writableEnded) {
+                  res.write(`data: ${JSON.stringify(deltaChunk)}\n\n`);
+                  res.write(`data: ${JSON.stringify(stopChunk)}\n\n`);
+                  res.end('data: [DONE]\n\n');
+                }
+                if (streamTap) streamTap.onEnd();
+                upRes.destroy();
+                done({ retry401: false });
+              };
+              const flushEvents = (flushTail) => {
+                for (;;) {
+                  if (finishedStream) return;
+                  const sep = /\r?\n\r?\n/.exec(sseBuffer);
+                  if (!sep) break;
+                  const rawEvent = sseBuffer.slice(0, sep.index);
+                  const fullFrame = sseBuffer.slice(0, sep.index + sep[0].length);
+                  sseBuffer = sseBuffer.slice(sep.index + sep[0].length);
+                  if (isModelArmorBlockedSseEvent(rawEvent)) {
+                    emitBlockedAndClose();
+                    return;
+                  }
+                  if (!res.writableEnded) {
+                    res.write(fullFrame);
+                  }
+                }
+                if (!flushTail && !finishedStream && sseBuffer.length > MAX_COPILOT_CLI_SSE_BUFFER_CHARS) {
+                  if (!res.writableEnded) {
+                    res.write(sseBuffer);
+                  }
+                  sseBuffer = '';
+                }
+                if (flushTail && !finishedStream && sseBuffer.length > 0) {
+                  const tail = sseBuffer;
+                  sseBuffer = '';
+                  if (isModelArmorBlockedSseEvent(tail)) {
+                    emitBlockedAndClose();
+                    return;
+                  }
+                  if (!res.writableEnded) {
+                    res.write(tail);
+                  }
+                }
+              };
+              upRes.on('data', (chunk) => {
+                if (finishedStream) return;
+                sseBuffer += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                flushEvents(false);
+              });
+              upRes.on('end', () => {
+                if (finishedStream) return;
+                sseBuffer += decoder.end();
+                flushEvents(true);
+                if (!finishedStream) {
+                  finishedStream = true;
+                  if (!res.writableEnded) res.end();
+                  done({ retry401: false });
+                }
+              });
+              upRes.on('error', () => {
+                if (finishedStream) return;
+                finishedStream = true;
+                if (streamTap) streamTap.onError();
+                if (!res.writableEnded) res.end();
+                done({ retry401: false });
+              });
               return;
             }
 

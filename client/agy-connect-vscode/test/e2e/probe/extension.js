@@ -103,7 +103,7 @@ async function copilotModels() {
       refused = String(err && err.message);
     }
   }
-  return { ids: models.map((m) => m.id), refused, smallTasks: vscode.workspace.getConfiguration('chat').get('byokUtilityModelDefault') };
+  return { ids: models.map((m) => m.id), names: models.map((m) => m.name), refused, smallTasks: vscode.workspace.getConfiguration('chat').get('byokUtilityModelDefault') };
 }
 
 let last = '';

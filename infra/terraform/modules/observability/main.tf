@@ -112,7 +112,7 @@ resource "google_bigquery_table" "tool_usage_events" {
   project             = var.project_id
   dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
   table_id            = "tool_usage_events"
-  friendly_name       = "Antigravity Tool & Agentic Usage Events (Metadata Only — Layer 1 Wire + Layer 2 Client OTLP)"
+  friendly_name       = "AI Enterprise Gateway Tool & Agentic Usage Events (Metadata Only: Layer 1 Wire + Layer 2 Client OTLP)"
   deletion_protection = var.bq_deletion_protection
 
   time_partitioning {

@@ -430,6 +430,8 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   displayCurrency: 'USD',
   exchangeRateToUsd: 1,
   allowOrgAdminSelfApproval: true,
+  copilotDefaultModelId: null,
+  copilotSmallTaskModelId: 'gemini-4-hydrogen',
   updatedBy: 'system-seed',
 };
 

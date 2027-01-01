@@ -101,7 +101,10 @@ describe('models in the Copilot CLI', () => {
     const shown = onWindows
       ? execFileSync('cmd.exe', ['/d', '/s', '/c', `"${apiKeyCommand}"`], { windowsVerbatimArguments: true })
       : execFileSync('sh', ['-c', apiKeyCommand]);
-    assert.equal(shown.toString().trim(), KEY);
+    assert.equal(
+      shown.toString().trim(),
+      `${KEY}.${Buffer.from(process.cwd(), 'utf8').toString('base64url')}`,
+    );
     assert.equal(deriveCopilotCliKey(SECRET), KEY);
     const everything = [files.key, files.state, files.providers].map((file) => fs.readFileSync(file, 'utf8')).join();
     assert.ok(!everything.includes(SECRET));
@@ -109,9 +112,15 @@ describe('models in the Copilot CLI', () => {
 
   it('quotes the path for the shell that runs the command', () => {
     add({ platform: 'linux' });
-    assert.match(read().providers[0].apiKeyCommand, /^cat '.*agy cli'\\''s home .*copilot-cli\.key'$/);
+    assert.match(
+      read().providers[0].apiKeyCommand,
+      /^sh -c 'printf "%s\.%s\\n" "\$\(cat "\$1"\)" "\$\(printf "%s" "\$\(pwd\)" \| base64 \| tr "\+\/" "-_" \| tr -d "=\\n"\)"' _ '.*agy cli'\\''s home .*copilot-cli\.key'$/,
+    );
     add({ platform: 'win32' });
-    assert.match(read().providers[0].apiKeyCommand, /^type ".*agy cli's home .*copilot-cli\.key"$/);
+    assert.match(
+      read().providers[0].apiKeyCommand,
+      /^powershell -NoProfile -NonInteractive -Command "\$k=\(Get-Content -LiteralPath '.*agy cli''s home .*copilot-cli\.key' -Raw\)\.Trim\(\); \$b=\[Convert\]::ToBase64String\(\[Text\.Encoding\]::UTF8\.GetBytes\(\(Get-Location\)\.Path\)\)\.TrimEnd\('='\)\.Replace\('\+','-'\)\.Replace\('\/','_'\); Write-Output \(\$k\+'\.'\+\$b\)"$/,
+    );
   });
 
   it('changes nothing on disk when nothing changed', () => {
@@ -581,5 +590,227 @@ describe('the Copilot CLI in the usage panel', () => {
     assert.doesNotMatch(render({ hasChat: false, cli: 'unreadable', modelCount: 3 }), /3 models/);
     assert.doesNotMatch(render({ state: 'old_vscode', cli: 'none', modelCount: 3 }), /3 models/);
     assert.match(render({ hasChat: false, cli: 'ready', modelCount: 3, cliModelCount: 2 }), /2 models/);
+    assert.match(render({ cli: 'unwritable' }), /providers\.json could not be updated/);
+  });
+});
+
+describe('Release 2 Copilot CLI fixes (C1 CWD attribution, C9 defaultModelId, C14b/c/d)', () => {
+  const opened = [];
+  afterEach(async () => {
+    for (const close of opened.splice(0)) await close();
+  });
+
+  it('C14b: adds modelId claude-opus-5.5 for claude-opus-5-6 and claude-opus-5.6 entries', () => {
+    add({
+      models: [
+        { id: 'claude-opus-5-6', name: 'Opus 5.6', maxInputTokens: 200000, maxOutputTokens: 16384, supportsImages: true, supportsTools: true, effortLevels: [] },
+        { id: 'claude-opus-5.6-20261201', name: 'Opus 5.6 dated', maxInputTokens: 200000, maxOutputTokens: 16384, supportsImages: true, supportsTools: true, effortLevels: [] },
+        MODELS[0],
+      ],
+    });
+    const written = read().models;
+    assert.equal(written[0].modelId, 'claude-opus-5.5');
+    assert.equal(written[1].modelId, 'claude-opus-5.5');
+    assert.equal('modelId' in written[2], false);
+  });
+
+  it('C14c: does not write key or state marker when providers.json cannot be written', { skip: onWindows || process.getuid?.() === 0 }, () => {
+    const roDir = path.join(homeDir, 'readonly-copilot');
+    fs.mkdirSync(roDir, { recursive: true, mode: 0o500 });
+    try {
+      assert.throws(() => add({ env: { COPILOT_HOME: roDir } }));
+      assert.equal(fs.existsSync(files.key), false);
+      assert.equal(fs.existsSync(files.state), false);
+      assert.equal(isInCopilotCli({ homeDir }), false);
+    } finally {
+      fs.chmodSync(roDir, 0o700);
+    }
+  });
+
+  it('C9: getCopilotCliCommand prefers admin defaultModelId when available in tool-capable models', () => {
+    assert.equal(
+      getCopilotCliCommand({ homeDir, env: {}, models: MODELS, defaultModelId: 'plain' }),
+      'copilot --model company-gateway/plain',
+    );
+    assert.equal(
+      getCopilotCliCommand({ homeDir, env: {}, models: MODELS, defaultModelId: 'missing' }),
+      'copilot --model company-gateway/gemini-4-neon',
+    );
+    assert.equal(
+      getCopilotCliCommand({ homeDir, env: {}, models: MODELS, defaultModelId: 'no-tools' }),
+      'copilot --model company-gateway/gemini-4-neon',
+    );
+  });
+
+  it('C1: attributes Copilot CLI calls from token cwd and x-client-session-id without leaking VS Code window attribution', async () => {
+    const projectDir = path.join(homeDir, 'payments-svc');
+    fs.mkdirSync(path.join(projectDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(projectDir, '.git', 'config'), '[remote "origin"]\n\turl = git@github.com:acme/payments.git\n');
+    fs.writeFileSync(path.join(projectDir, '.agy-project'), 'project: payments-core\nteam: team-payments\n');
+
+    const seen = [];
+    const gateway = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        seen.push(req.headers);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.address().port}`;
+    const keys = generateDeviceKeypair();
+    const proxy = createLoopbackProxy({
+      port: 0,
+      localSecret: SECRET,
+      deviceId: 'dev-cli-c1',
+      privateJwk: keys.privateJwk,
+      publicJwk: keys.publicJwk,
+      brokerUrl: `${base}/api/v1/broker`,
+      gatewayUrl: base,
+      refreshToken: 'rt_1',
+      accessToken: 'agy_bt_x.y.z',
+      accessTokenExpiresAt: Date.now() + 600_000,
+      attributionProvider: () => ({
+        'X-AGY-Repo': 'acme/wrong-vscode-repo',
+        'X-AGY-Team-Id': 'team-wrong-vscode',
+        'X-AGY-Project': 'wrong-proj',
+        'X-AGY-Programming-Language': 'css',
+        'X-AGY-Conversation-Id': 'vscode-window-conv',
+      }),
+    });
+    const { port } = await proxy.start();
+    opened.push(() => proxy.stop(), () => new Promise((resolve) => gateway.close(resolve)));
+
+    // 1. Plain key: no VS Code leakage, uses x-client-session-id
+    const rPlain = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}`, 'x-client-session-id': 'cli-sess-1', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(rPlain.status, 200);
+    assert.equal(seen[0]['x-agy-repo'], undefined);
+    assert.equal(seen[0]['x-agy-team-id'], undefined);
+    assert.equal(seen[0]['x-agy-programming-language'], undefined);
+    assert.equal(seen[0]['x-agy-conversation-id'], 'cli-sess-1');
+    assert.equal(seen[0]['x-agy-client-surface'], 'copilot-cli');
+
+    // 2. Extended key with base64url(cwd): resolves .git and .agy-project from cwd
+    const encodedCwd = Buffer.from(projectDir, 'utf8').toString('base64url');
+    const rCwd = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}.${encodedCwd}`, 'x-client-session-id': 'cli-sess-2', 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(rCwd.status, 200);
+    assert.equal(seen[1]['x-agy-repo'], 'acme/payments');
+    assert.equal(seen[1]['x-agy-project'], 'payments-core');
+    assert.equal(seen[1]['x-agy-team-id'], 'team-payments');
+    assert.equal(seen[1]['x-agy-conversation-id'], 'cli-sess-2');
+    assert.equal(seen[1]['x-agy-programming-language'], undefined);
+
+    // 3. NUL byte or missing directory in cwd segment is ignored (books to home team, no 403)
+    const nulCwd = Buffer.from(`${projectDir}\0bad`, 'utf8').toString('base64url');
+    const rNul = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}.${nulCwd}`, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(rNul.status, 200);
+    assert.equal(seen[2]['x-agy-repo'], undefined);
+    assert.equal(seen[2]['x-agy-team-id'], undefined);
+
+    // 4. Wrong key with valid cwd is still 403
+    const rBad = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${'0'.repeat(64)}.${encodedCwd}`, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(rBad.status, 403);
+  });
+
+  it('C14d: rewrites MODEL_ARMOR_RESPONSE_BLOCKED SSE events on HTTP 200 Copilot CLI streams into a clean stop', async () => {
+    const gateway = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"choices":[{"index":0,"delta":{"content":"Partial "},"finish_reason":null}]}\n\n');
+        // Send blocked event split across two chunks
+        const blocked = 'data: {"error":{"code":"MODEL_ARMOR_RESPONSE_BLOCKED","message":"Response blocked by policy"}}\n\n';
+        res.write(blocked.slice(0, 25));
+        res.write(blocked.slice(25));
+        res.end('data: {"choices":[{"index":0,"delta":{"content":"should-not-appear"}}]}\n\n');
+      });
+    });
+    await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.address().port}`;
+    const keys = generateDeviceKeypair();
+    const proxy = createLoopbackProxy({
+      port: 0,
+      localSecret: SECRET,
+      deviceId: 'dev-cli-c14d',
+      privateJwk: keys.privateJwk,
+      publicJwk: keys.publicJwk,
+      brokerUrl: `${base}/api/v1/broker`,
+      gatewayUrl: base,
+      refreshToken: 'rt_1',
+      accessToken: 'agy_bt_x.y.z',
+      accessTokenExpiresAt: Date.now() + 600_000,
+    });
+    const { port } = await proxy.start();
+    opened.push(() => proxy.stop(), () => new Promise((resolve) => gateway.close(resolve)));
+
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(resp.status, 200);
+    const body = await resp.text();
+    assert.match(body, /Partial /);
+    assert.match(body, /A safety check stopped this answer\. Try asking in a different way\./);
+    assert.match(body, /"finish_reason":"stop"/);
+    assert.match(body, /data: \[DONE\]/);
+    assert.equal(body.includes('MODEL_ARMOR_RESPONSE_BLOCKED'), false);
+    assert.equal(body.includes('should-not-appear'), false);
+  });
+
+  it('C1: rejects relative cwd segments (e.g. "." or "..") and invalid UTF-8 without leaking host cwd', async () => {
+    const seen = [];
+    const gateway = http.createServer((req, res) => {
+      seen.push({ ...req.headers });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"data":[]}');
+    });
+    await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.address().port}`;
+    const keys = generateDeviceKeypair();
+    const proxy = createLoopbackProxy({
+      port: 0,
+      localSecret: SECRET,
+      deviceId: 'dev-cli-rel',
+      privateJwk: keys.privateJwk,
+      publicJwk: keys.publicJwk,
+      brokerUrl: `${base}/api/v1/broker`,
+      gatewayUrl: base,
+      refreshToken: 'rt_1',
+      accessToken: 'agy_bt_x.y.z',
+      accessTokenExpiresAt: Date.now() + 600_000,
+    });
+    const { port } = await proxy.start();
+    opened.push(() => proxy.stop(), () => new Promise((resolve) => gateway.close(resolve)));
+
+    for (const seg of [Buffer.from('.').toString('base64url'), Buffer.from('..').toString('base64url'), Buffer.from([0xff, 0xfe]).toString('base64url')]) {
+      const r = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+        headers: { authorization: `Bearer ${KEY}.${seg}` },
+      });
+      assert.equal(r.status, 200);
+    }
+    assert.equal(seen.length, 3);
+    for (const h of seen) {
+      assert.equal(h['x-agy-repo'], undefined);
+      assert.equal(h['x-agy-team-id'], undefined);
+      assert.equal(h['x-agy-project'], undefined);
+    }
   });
 });

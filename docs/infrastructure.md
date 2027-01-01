@@ -291,6 +291,8 @@ To expose custom corporate or ministry hostnames (such as `https://agy-gateway.c
 2. Attach a Google Cloud Armor policy to the Gateway backend service (rate limits, national geo-fencing, or corporate IP allowlists).
 3. Update `GATEWAY_URL` and `PORTAL_URL` in `environments/<env>/deploy.env` and re-run `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env --skip-build` so CORS, OIDC redirects, MDM bundles, and 429 portal links reflect your custom domains.
 
+**Moving to a custom domain:** Clients on 1.6.0 or newer automatically accept the new host when they receive a verified update from an already-trusted host. Clients on 1.5.1 or earlier need the new host added to `agyConnect.trustedBrokerHosts` before cutover, or a fresh `.vsix` install or MDM push.
+
 > **Operational Note — Externally Managed Global External HTTPS Load Balancer + IAP:**
 > If IAP is managed outside this Terraform state, add `lifecycle { ignore_changes = [iap] }` on `google_compute_backend_service` so `terraform apply` never disables IAP. Set Cloud Run ingress to `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER` to prevent `*.run.app` bypass, and grant `roles/run.invoker` strictly to `service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com` — never `allUsers`.
 

@@ -195,7 +195,7 @@ func RenderSystemdEnvFile(envVars map[string]string) string {
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	b.WriteString("# Antigravity Connect service proxy and CA environment (mode 0600)\n")
+	b.WriteString("# AI Enterprise Gateway service proxy and CA environment (mode 0600)\n")
 	for _, k := range keys {
 		fmt.Fprintf(&b, "%s=%s\n", k, quoteSystemdEnvValue(envVars[k]))
 	}
@@ -225,7 +225,7 @@ func RenderSystemdUnitWithEnvFile(binaryPath string, port int, envFilePath strin
 	escapedBin = strings.ReplaceAll(escapedBin, `"`, `\"`)
 	envLine := formatSystemdEnvFileDirective(envFilePath)
 	return fmt.Sprintf(`[Unit]
-Description=Antigravity Connect Zero-Key-Exposure Local DPoP Proxy
+Description=AI Enterprise Gateway Local Proxy
 After=network-online.target
 
 [Service]
@@ -246,7 +246,7 @@ func RenderWindowsTaskXML(binaryPath string, port int) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Antigravity Connect Zero-Key-Exposure Local DPoP Proxy</Description>
+    <Description>AI Enterprise Gateway Local Proxy</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>

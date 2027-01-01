@@ -157,6 +157,38 @@ func ResolveAttributionHeaders(workDir string, enabled bool) map[string]string {
 	return headers
 }
 
+// ResolveDirectoryAttributionHeaders computes repo, project, and team headers strictly from
+// the supplied directory's `.git/config` and `.agy-project` without falling back to the
+// process working directory or daemon-level AGY_REPO_SLUG/AGY_PROJECT_TAG/AGY_TEAM_ID env vars.
+func ResolveDirectoryAttributionHeaders(workDir string) map[string]string {
+	if strings.TrimSpace(workDir) == "" {
+		return map[string]string{}
+	}
+	dirRepo, dirProject, dirTeam, gitRoot, resolvedDir := resolveCachedDirAttribution(workDir)
+	repoSlug := dirRepo
+	if repoSlug == "" {
+		repoSlug = fallbackRepoSlugFromProjectTag(dirProject)
+	}
+	if repoSlug == "" {
+		fallbackDir := gitRoot
+		if fallbackDir == "" {
+			fallbackDir = resolvedDir
+		}
+		repoSlug = fallbackRepoSlugFromDir(fallbackDir)
+	}
+	headers := map[string]string{}
+	if repoSlug != "" {
+		headers[AttributionRepoHeader] = repoSlug
+	}
+	if dirProject != "" {
+		headers[AttributionProjectHeader] = dirProject
+	}
+	if dirTeam != "" {
+		headers[AttributionTeamHeader] = dirTeam
+	}
+	return headers
+}
+
 // DetectWorkflowType returns X-AGY-Workflow: AGY_WORKFLOW_TYPE override (if allowlisted),
 // otherwise "ci_agent" when a standard CI environment variable is active, else "interactive_ide".
 func DetectWorkflowType() string {

@@ -64,11 +64,37 @@ type copilotProvider struct {
 // the money for all of it.
 type copilotModel struct {
 	ID                     string              `json:"id"`
+	ModelID                string              `json:"modelId,omitempty"`
 	Name                   string              `json:"name"`
 	Provider               string              `json:"provider"`
 	MaxPromptTokens        int64               `json:"maxPromptTokens"`
 	MaxContextWindowTokens int64               `json:"maxContextWindowTokens"`
 	Capabilities           copilotCapabilities `json:"capabilities"`
+}
+
+// CopilotSettings matches broker copilotSettings returned on POST /token and GET /me/usage.
+type CopilotSettings struct {
+	Enabled          bool    `json:"enabled"`
+	DefaultModelID   *string `json:"defaultModelId,omitempty"`
+	SmallTaskModelID *string `json:"smallTaskModelId,omitempty"`
+}
+
+func cloneCopilotSettings(src *CopilotSettings) *CopilotSettings {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.DefaultModelID = cloneStringPtr(src.DefaultModelID)
+	cp.SmallTaskModelID = cloneStringPtr(src.SmallTaskModelID)
+	return &cp
+}
+
+func copilotModelAlias(id string) string {
+	lower := strings.ToLower(id)
+	if strings.HasPrefix(lower, "claude-opus-5-6") || strings.HasPrefix(lower, "claude-opus-5.6") {
+		return "claude-opus-5.5"
+	}
+	return ""
 }
 
 type copilotCapabilities struct {
@@ -83,8 +109,9 @@ type copilotSupports struct {
 
 // copilotCLIState remembers the user's file from before our first change. Original is nil when there was none.
 type copilotCLIState struct {
-	ProvidersPath string  `json:"providersPath"`
-	Original      *string `json:"original"`
+	ProvidersPath  string  `json:"providersPath"`
+	Original       *string `json:"original"`
+	DefaultModelID string  `json:"defaultModelId,omitempty"`
 }
 
 // deriveCopilotCLIKey returns the key of the Copilot CLI. Everybody with the local secret can work it out, but
@@ -95,12 +122,14 @@ func deriveCopilotCLIKey(localSecret string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// copilotKeyCommand prints the key. The CLI runs it with sh, or with cmd.exe on Windows.
+// copilotKeyCommand prints "<hmacHex>.<base64urlNoPad(utf8(cwd))>" so the local proxy can attribute
+// each request to the directory the CLI ran in. The CLI runs it with sh, or with cmd.exe on Windows.
 func copilotKeyCommand(goos, keyPath string) string {
 	if goos == "windows" {
-		return `type "` + keyPath + `"`
+		escaped := strings.ReplaceAll(keyPath, "'", "''")
+		return `powershell -NoProfile -NonInteractive -Command "$k=(Get-Content -LiteralPath '` + escaped + `' -Raw).Trim(); $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-Location).Path)).TrimEnd('=').Replace('+','-').Replace('/','_'); Write-Output ($k+'.'+$b)"`
 	}
-	return "cat " + posixShellQuote(keyPath)
+	return `sh -c 'printf "%s.%s\n" "$(cat "$1")" "$(printf "%s" "$(pwd)" | base64 | tr "+/" "-_" | tr -d "=\n")"' _ ` + posixShellQuote(keyPath)
 }
 
 func (m *ConfigManager) CopilotCLIKeyPath() string {
@@ -131,6 +160,21 @@ func (m *ConfigManager) copilotProvidersPath() string {
 // AddCopilotCLI gives the models to the Copilot CLI or brings them up to date. It writes only when something
 // changed, so it can run often. Without models it takes our entry out.
 func (m *ConfigManager) AddCopilotCLI(port int, localSecret string, models []copilotModel) (bool, error) {
+	return m.addCopilotCLI(port, localSecret, models, "", false)
+}
+
+// AddCopilotCLIWithDefault updates Copilot CLI models and records the optional preferred default model ID
+// (clearing any cached default when defaultModelID is empty).
+func (m *ConfigManager) AddCopilotCLIWithDefault(port int, localSecret string, models []copilotModel, defaultModelID string) (bool, error) {
+	return m.addCopilotCLI(port, localSecret, models, defaultModelID, true)
+}
+
+func normalizeCopilotDefaultModelID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	return strings.TrimPrefix(trimmed, copilotProviderName+"/")
+}
+
+func (m *ConfigManager) addCopilotCLI(port int, localSecret string, models []copilotModel, defaultModelID string, setDefault bool) (bool, error) {
 	if len(models) == 0 {
 		return m.RemoveCopilotCLI()
 	}
@@ -154,13 +198,6 @@ func (m *ConfigManager) AddCopilotCLI(port int, localSecret string, models []cop
 		return false, fmt.Errorf("%s already has another provider called %s", path, copilotProviderName)
 	}
 
-	key := deriveCopilotCLIKey(localSecret) + "\n"
-	if saved, _ := readTextFile(m.CopilotCLIKeyPath()); saved == nil || *saved != key {
-		if err := writeFileAtomic(m.CopilotCLIKeyPath(), []byte(key), 0o600, 0o700); err != nil {
-			return false, err
-		}
-	}
-
 	next, hadOurs := current.withoutOurs()
 	if state == nil && hadOurs {
 		// Somebody deleted the state file. Without it our entry would stay for ever.
@@ -174,22 +211,48 @@ func (m *ConfigManager) AddCopilotCLI(port int, localSecret string, models []cop
 		Headers:       map[string]string{AttributionClientSurfaceHeader: copilotCLISurface},
 	}))
 	for _, model := range models {
+		if model.ModelID == "" {
+			model.ModelID = copilotModelAlias(model.ID)
+		}
 		next.models = append(next.models, plainJSON(model))
 	}
 
-	if state == nil {
-		content := append(plainJSON(copilotCLIState{ProvidersPath: path, Original: text}), '\n')
+	// Write providers.json BEFORE the key and state marker files so a write failure never
+	// falsely marks the Copilot CLI ready.
+	changed := !next.equals(current)
+	if changed {
+		if err := writeCopilotProviders(path, next.render()); err != nil {
+			return false, err
+		}
+	}
+
+	key := deriveCopilotCLIKey(localSecret) + "\n"
+	if saved, _ := readTextFile(m.CopilotCLIKeyPath()); saved == nil || *saved != key {
+		if err := writeFileAtomic(m.CopilotCLIKeyPath(), []byte(key), 0o600, 0o700); err != nil {
+			return false, err
+		}
+	}
+
+	normDefault := normalizeCopilotDefaultModelID(defaultModelID)
+	switch {
+	case state == nil:
+		newState := copilotCLIState{ProvidersPath: path, Original: text}
+		if setDefault {
+			newState.DefaultModelID = normDefault
+		}
+		content := append(plainJSON(newState), '\n')
+		if err := writeFileAtomic(m.CopilotCLIStatePath(), content, 0o600, 0o700); err != nil {
+			return false, err
+		}
+	case setDefault && state.DefaultModelID != normDefault:
+		updatedState := *state
+		updatedState.DefaultModelID = normDefault
+		content := append(plainJSON(updatedState), '\n')
 		if err := writeFileAtomic(m.CopilotCLIStatePath(), content, 0o600, 0o700); err != nil {
 			return false, err
 		}
 	}
-	if next.equals(current) {
-		return false, nil
-	}
-	if err := writeCopilotProviders(path, next.render()); err != nil {
-		return false, err
-	}
-	return true, nil
+	return changed, nil
 }
 
 // RemoveCopilotCLI takes the key and our entry away, and says whether there was an entry. The user's file is as
@@ -245,9 +308,10 @@ func (m *ConfigManager) restoreCopilotProviders(state *copilotCLIState) (bool, e
 	return hadOurs, nil
 }
 
-// CopilotCLICommand returns the command that starts the Copilot CLI with one of our models. It is empty when the
-// CLI does not have them.
-func (m *ConfigManager) CopilotCLICommand() (string, error) {
+// CopilotCLICommand returns the command that starts the Copilot CLI with one of our models. It prefers
+// an explicitly supplied or cached default model ID when available, otherwise the first shell-safe entry.
+// It is empty when the CLI does not have our models.
+func (m *ConfigManager) CopilotCLICommand(preferredModelID ...string) (string, error) {
 	path := m.copilotProvidersPath()
 	text, err := readTextFile(path)
 	if err != nil {
@@ -260,12 +324,27 @@ func (m *ConfigManager) CopilotCLICommand() (string, error) {
 	if current.hasForeignProvider() {
 		return "", fmt.Errorf("%s has another provider called %s", path, copilotProviderName)
 	}
+	var ids []string
 	for _, model := range current.models {
 		if id := textField(model, "id"); isOurModel(model) && shellSafeModelIDRE.MatchString(id) {
-			return "copilot --model " + copilotProviderName + "/" + id, nil
+			ids = append(ids, id)
 		}
 	}
-	if state, err := m.loadCopilotCLIState(); err == nil && state != nil && state.ProvidersPath != path {
+	state, stateErr := m.loadCopilotCLIState()
+	if len(ids) > 0 {
+		preferred := ""
+		if len(preferredModelID) > 0 {
+			preferred = normalizeCopilotDefaultModelID(preferredModelID[0])
+		}
+		if preferred == "" && stateErr == nil && state != nil {
+			preferred = normalizeCopilotDefaultModelID(state.DefaultModelID)
+		}
+		if preferred != "" && slices.Contains(ids, preferred) {
+			return "copilot --model " + copilotProviderName + "/" + preferred, nil
+		}
+		return "copilot --model " + copilotProviderName + "/" + ids[0], nil
+	}
+	if stateErr == nil && state != nil && state.ProvidersPath != path {
 		return "", fmt.Errorf("they are in %s, but here the CLI reads %s", state.ProvidersPath, path)
 	}
 	return "", nil
@@ -560,6 +639,7 @@ func readCopilotModel(entry map[string]any) (copilotModel, bool) {
 	}
 	return copilotModel{
 		ID:                     id,
+		ModelID:                copilotModelAlias(id),
 		Name:                   firstText(entry["display_name"], id),
 		Provider:               copilotProviderName,
 		MaxPromptTokens:        contextTokens - outputTokens,
@@ -628,8 +708,18 @@ func (s *copilotCLISync) update(ctx context.Context) {
 		return
 	}
 	_, _, _, localSecret, _ := s.tokens.SnapshotMetadata()
-	if _, err := s.cfgMgr.AddCopilotCLI(s.port, localSecret, models); err != nil {
-		s.report("could not update the models", err)
+	var updateErr error
+	if settings := s.tokens.CopilotSettingsSnapshot(); settings != nil {
+		defaultID := ""
+		if settings.DefaultModelID != nil {
+			defaultID = strings.TrimSpace(*settings.DefaultModelID)
+		}
+		_, updateErr = s.cfgMgr.AddCopilotCLIWithDefault(s.port, localSecret, models, defaultID)
+	} else {
+		_, updateErr = s.cfgMgr.AddCopilotCLI(s.port, localSecret, models)
+	}
+	if updateErr != nil {
+		s.report("could not update the models", updateErr)
 		return
 	}
 	s.reported = ""

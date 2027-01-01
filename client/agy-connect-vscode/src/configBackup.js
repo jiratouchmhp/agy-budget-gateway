@@ -46,6 +46,36 @@ const MANAGED_OTEL_ENV_KEYS = Object.freeze([
   ...STANDARD_OTEL_ENV_KEYS,
 ]);
 
+function resolveConfigWriteTarget(configPath) {
+  let current = configPath;
+  const seen = new Set();
+  for (let depth = 0; depth < 16; depth += 1) {
+    if (seen.has(current)) return configPath;
+    seen.add(current);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch {
+      return current;
+    }
+    if (!stat.isSymbolicLink()) return current;
+    let linkTarget;
+    try {
+      linkTarget = fs.readlinkSync(current);
+    } catch {
+      return current;
+    }
+    current = path.isAbsolute(linkTarget)
+      ? linkTarget
+      : path.resolve(path.dirname(current), linkTarget);
+  }
+  return configPath;
+}
+
+function writeConfigFileAtomic(configPath, content, fileMode = 0o600, dirMode = 0o700) {
+  writeFileAtomic(resolveConfigWriteTarget(configPath), content, fileMode, dirMode);
+}
+
 /**
  * Resolves exact Antigravity user config and backup paths matching `client/agy-connect/config_backup.go`.
  * @param {string} [homeDir=os.homedir()]
@@ -1165,7 +1195,7 @@ function syncAllowedModelsConfig({ homeDir = os.homedir(), allowedModels }) {
 
   existingCfg.models = nextModels;
   const encodedCfg = Buffer.from(`${JSON.stringify(existingCfg, null, 2)}\n`, 'utf8');
-  writeFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
+  writeConfigFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
   if (readFileOrNull(paths.manifestPath) !== null) {
     recordRoutingChange(paths);
   }
@@ -1291,7 +1321,7 @@ function applyGatewayConfig({
   }
 
   const encodedCfg = Buffer.from(`${JSON.stringify(existingCfg, null, 2)}\n`, 'utf8');
-  writeFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
+  writeConfigFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
 
   let wroteGatewayEnv = false;
   if (enableOtlpTelemetry) {
@@ -1404,7 +1434,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
       }
 
       if (hadGateway || hadModels || (origObj && (origObj.gateway || origObj.models))) {
-        writeFileAtomic(
+        writeConfigFileAtomic(
           paths.configPath,
           `${JSON.stringify(currObj, null, 2)}\n`,
           0o600,
@@ -1431,7 +1461,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
       description = 'config.json already absent';
     }
   } else if (hasOrigBackup) {
-    writeFileAtomic(paths.configPath, origBytes, 0o600, 0o700);
+    writeConfigFileAtomic(paths.configPath, origBytes, 0o600, 0o700);
     action = 'restored_exact';
     description = 'Restored original config.json byte-for-byte (0600)';
   } else if (currExists) {
@@ -1443,7 +1473,7 @@ function revertGatewayConfig({ homeDir = os.homedir() } = {}) {
     ) {
       delete currObj.gateway;
       delete currObj.models;
-      writeFileAtomic(
+      writeConfigFileAtomic(
         paths.configPath,
         `${JSON.stringify(currObj, null, 2)}\n`,
         0o600,

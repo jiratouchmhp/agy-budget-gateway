@@ -34,18 +34,39 @@ const KNOWN_BUDGET_SCOPES = new Set([
   'org_monthly',
 ]);
 
-// Conservative fallback pricing per 1M tokens when gateway spend-delta header is unavailable
-const FALLBACK_PRICING_PER_1M = Object.freeze({
-  hydrogen: { input: 0.3, cached: 0.075, output: 2.5, thinking: 2.5 },
-  flash: { input: 0.3, cached: 0.075, output: 2.5, thinking: 2.5 },
-  neon: { input: 1.25, cached: 0.3125, output: 10.0, thinking: 10.0 },
-  carbon: { input: 2.5, cached: 0.625, output: 15.0, thinking: 15.0 },
-  argon: { input: 2.5, cached: 0.625, output: 15.0, thinking: 15.0 },
-  pro: { input: 1.25, cached: 0.3125, output: 10.0, thinking: 10.0 },
-  sonnet: { input: 3.0, cached: 0.3, output: 15.0, thinking: 15.0 },
-  opus: { input: 15.0, cached: 1.5, output: 75.0, thinking: 75.0 },
-  default: { input: 0.5, cached: 0.125, output: 3.0, thinking: 3.0 },
-});
+const MIN_CACHED_PROMPT_TOKENS = 4096;
+const PRICING_MODEL_PREFIXES = Object.freeze([
+  'company-gateway/',
+  'agy-gateway/',
+  'vertex_ai/',
+  'gemini/',
+  'models/',
+  'google/',
+  'openai_compatible/',
+  'openai/',
+  'anthropic/',
+  'xai/',
+  'meta/',
+  'mistralai/',
+  'mistral/',
+  'deepseek-ai/',
+  'deepseek/',
+  'azure/',
+  'qwen/',
+  'bedrock/',
+  'groq/',
+  'together_ai/',
+  'together/',
+  'openrouter/',
+]);
+const PRICING_EFFORT_SUFFIXES = Object.freeze([
+  '-xhigh',
+  '-low',
+  '-medium',
+  '-high',
+  '-max',
+  '-thinking',
+]);
 
 function roundNumber(value, decimals = 4) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -658,6 +679,7 @@ function mergeUsageObject(obj, acc) {
 
     if (promptTotal > 0 || cached > 0 || candidates > 0 || thoughts > 0) {
       acc.found = true;
+      if (!acc.usageFormat) acc.usageFormat = 'genai';
       acc.inputTokens = Math.max(acc.inputTokens, uncached);
       acc.cachedInputTokens = Math.max(acc.cachedInputTokens, cached);
       acc.outputTokens = Math.max(acc.outputTokens, candidates);
@@ -698,6 +720,32 @@ function mergeUsageObject(obj, acc) {
   }
 }
 
+function extractCacheCreationTiers(usage, details) {
+  const candidates = [
+    usage && usage.cache_creation,
+    usage && usage.cache_creation_token_details,
+    details && details.cache_creation,
+    details && details.cache_creation_token_details,
+  ];
+  let eph5m = 0;
+  let eph1h = 0;
+  for (const obj of candidates) {
+    if (!obj || typeof obj !== 'object') continue;
+    if (eph5m === 0) eph5m = toFiniteInt(obj.ephemeral_5m_input_tokens);
+    if (eph1h === 0) eph1h = toFiniteInt(obj.ephemeral_1h_input_tokens);
+  }
+  if (eph1h === 0 && usage) {
+    eph1h = toFiniteInt(usage.cache_creation_1h_input_tokens ?? usage.cache_creation_1h_tokens);
+  }
+  if (eph5m === 0 && details && typeof details === 'object') {
+    eph5m = toFiniteInt(details.ephemeral_5m_input_tokens);
+  }
+  if (eph1h === 0 && details && typeof details === 'object') {
+    eph1h = toFiniteInt(details.ephemeral_1h_input_tokens ?? details.cache_creation_1h_input_tokens);
+  }
+  return { eph5m, eph1h };
+}
+
 function applyStandardUsageBlock(usage, acc, isAnthropicHint) {
   if (!usage || typeof usage !== 'object') return;
 
@@ -705,21 +753,31 @@ function applyStandardUsageBlock(usage, acc, isAnthropicHint) {
   if ('prompt_tokens' in usage || 'completion_tokens' in usage) {
     const promptTotal = toFiniteInt(usage.prompt_tokens);
     const completionTotal = toFiniteInt(usage.completion_tokens);
+    const promptDetails = usage.prompt_tokens_details || usage.input_tokens_details || null;
     const cached = toFiniteInt(
-      (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) ??
-        usage.cached_tokens,
+      (promptDetails && promptDetails.cached_tokens) ??
+        usage.cached_tokens ??
+        usage.cache_read_input_tokens,
     );
     const reasoning = toFiniteInt(
       (usage.completion_tokens_details && usage.completion_tokens_details.reasoning_tokens) ??
         usage.reasoning_tokens,
     );
-    const uncached = Math.max(0, promptTotal - cached);
+    const rawCacheCreate = toFiniteInt(
+      usage.cache_creation_input_tokens ?? (promptDetails && promptDetails.cache_creation_tokens),
+    );
+    const { eph5m, eph1h } = extractCacheCreationTiers(usage, promptDetails);
+    const cacheCreate = Math.max(rawCacheCreate, eph5m + eph1h);
+    const uncached = Math.max(0, promptTotal - cached - cacheCreate);
     const output = Math.max(0, completionTotal - reasoning);
 
-    if (promptTotal > 0 || completionTotal > 0 || cached > 0 || reasoning > 0) {
+    if (promptTotal > 0 || completionTotal > 0 || cached > 0 || reasoning > 0 || cacheCreate > 0) {
       acc.found = true;
+      acc.usageFormat = 'openai';
       acc.inputTokens = Math.max(acc.inputTokens, uncached);
       acc.cachedInputTokens = Math.max(acc.cachedInputTokens, cached);
+      acc.cacheCreationTokens = Math.max(acc.cacheCreationTokens, cacheCreate);
+      acc.cacheCreation1hTokens = Math.max(acc.cacheCreation1hTokens, eph1h);
       acc.outputTokens = Math.max(acc.outputTokens, output);
       acc.thinkingTokens = Math.max(acc.thinkingTokens, reasoning);
     }
@@ -731,10 +789,13 @@ function applyStandardUsageBlock(usage, acc, isAnthropicHint) {
     isAnthropicHint ||
     'input_tokens' in usage ||
     'output_tokens' in usage ||
-    'cache_read_input_tokens' in usage
+    'cache_read_input_tokens' in usage ||
+    'cache_creation_input_tokens' in usage
   ) {
     const rawInput = toFiniteInt(usage.input_tokens);
-    const cacheCreate = toFiniteInt(usage.cache_creation_input_tokens);
+    const rawCacheCreate = toFiniteInt(usage.cache_creation_input_tokens);
+    const { eph5m, eph1h } = extractCacheCreationTiers(usage, null);
+    const cacheCreate = Math.max(rawCacheCreate, eph5m + eph1h);
     const cacheRead = toFiniteInt(
       usage.cache_read_input_tokens ??
         (usage.input_tokens_details && usage.input_tokens_details.cached_tokens),
@@ -749,15 +810,16 @@ function applyStandardUsageBlock(usage, acc, isAnthropicHint) {
     const isResponsesApi = Boolean(
       usage.input_tokens_details && 'cached_tokens' in usage.input_tokens_details,
     );
-    const uncached = isResponsesApi
-      ? Math.max(0, rawInput - cacheRead)
-      : rawInput + cacheCreate;
+    const uncached = isResponsesApi ? Math.max(0, rawInput - cacheRead) : rawInput;
     const output = isResponsesApi ? Math.max(0, rawOutput - thinking) : rawOutput;
 
-    if (uncached > 0 || cacheRead > 0 || output > 0 || thinking > 0) {
+    if (uncached > 0 || cacheRead > 0 || cacheCreate > 0 || output > 0 || thinking > 0) {
       acc.found = true;
+      acc.usageFormat = isResponsesApi ? 'openai' : 'anthropic';
       acc.inputTokens = Math.max(acc.inputTokens, uncached);
       acc.cachedInputTokens = Math.max(acc.cachedInputTokens, cacheRead);
+      acc.cacheCreationTokens = Math.max(acc.cacheCreationTokens, cacheCreate);
+      acc.cacheCreation1hTokens = Math.max(acc.cacheCreation1hTokens, eph1h);
       acc.outputTokens = Math.max(acc.outputTokens, output);
       acc.thinkingTokens = Math.max(acc.thinkingTokens, thinking);
     }
@@ -833,8 +895,11 @@ function parseTruncatedUsageFragments(text, acc) {
 function parseUsageFromResponseText(text) {
   const acc = {
     found: false,
+    usageFormat: null,
     inputTokens: 0,
     cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+    cacheCreation1hTokens: 0,
     outputTokens: 0,
     thinkingTokens: 0,
     model: null,
@@ -877,11 +942,18 @@ function parseUsageFromResponseText(text) {
   }
 
   const totalTokens =
-    acc.inputTokens + acc.cachedInputTokens + acc.outputTokens + acc.thinkingTokens;
+    acc.inputTokens +
+    acc.cachedInputTokens +
+    acc.cacheCreationTokens +
+    acc.outputTokens +
+    acc.thinkingTokens;
   return {
     found: acc.found,
+    usageFormat: acc.usageFormat,
     inputTokens: acc.inputTokens,
     cachedInputTokens: acc.cachedInputTokens,
+    cacheCreationTokens: acc.cacheCreationTokens,
+    cacheCreation1hTokens: acc.cacheCreation1hTokens,
     outputTokens: acc.outputTokens,
     thinkingTokens: acc.thinkingTokens,
     totalTokens,
@@ -890,27 +962,254 @@ function parseUsageFromResponseText(text) {
 }
 
 /**
- * Estimates USD cost for a local call when authoritative spend-delta headers are absent.
- * @param {string | null} modelId
- * @param {{ inputTokens: number, cachedInputTokens: number, outputTokens: number, thinkingTokens: number }} tokens
- * @returns {number}
+ * Normalizes a provider-prefixed, path-qualified, or effort-suffixed model ID for pricing lookups.
+ * @param {unknown} rawModel
+ * @param {{ stripEffort?: boolean }} [opts]
+ * @returns {string}
  */
-function estimateLocalCostUsd(modelId, tokens) {
-  const lower = String(modelId || '').toLowerCase();
-  let rates = FALLBACK_PRICING_PER_1M.default;
-  for (const [key, candidate] of Object.entries(FALLBACK_PRICING_PER_1M)) {
-    if (key !== 'default' && lower.includes(key)) {
-      rates = candidate;
-      break;
+function normalizePricingModelId(rawModel, { stripEffort = true } = {}) {
+  if (!rawModel) return '';
+  let model = String(rawModel).trim();
+  if (!model) return '';
+  const modelsIdx = model.lastIndexOf('/models/');
+  if (modelsIdx >= 0) {
+    model = model.slice(modelsIdx + '/models/'.length);
+  }
+  const colonIdx = model.indexOf(':');
+  if (colonIdx >= 0) {
+    model = model.slice(0, colonIdx);
+  }
+  model = model.trim().toLowerCase();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const prefix of PRICING_MODEL_PREFIXES) {
+      if (model.startsWith(prefix)) {
+        model = model.slice(prefix.length);
+        changed = true;
+      }
     }
   }
+  if (stripEffort) {
+    for (const suffix of PRICING_EFFORT_SUFFIXES) {
+      if (model.endsWith(suffix) && model.length > suffix.length) {
+        model = model.slice(0, -suffix.length);
+        break;
+      }
+    }
+  }
+  return model;
+}
+
+/**
+ * Normalizes a pricing entry from either `/me/usage` (camelCase) or `/v1/models` (snake_case).
+ * @param {any} raw
+ */
+function normalizePricingEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const parsedIn = toFiniteNonNegativeNumber(raw.inputUsdPer1m ?? raw.input_usd_per_1m);
+  const parsedOut = toFiniteNonNegativeNumber(raw.outputUsdPer1m ?? raw.output_usd_per_1m);
+  if (parsedIn === null && parsedOut === null) return null;
+  const inputUsdPer1m = parsedIn ?? 0;
+  const outputUsdPer1m = parsedOut ?? 0;
+  const cachedInputUsdPer1m =
+    toFiniteNonNegativeNumber(raw.cachedInputUsdPer1m ?? raw.cached_input_usd_per_1m) ?? 0;
+  const rawThink = toFiniteNonNegativeNumber(
+    raw.thinkingOutputUsdPer1m ?? raw.thinking_output_usd_per_1m,
+  );
+  const thinkingOutputUsdPer1m = rawThink !== null && rawThink > 0 ? rawThink : outputUsdPer1m;
+  const cacheCreationInputUsdPer1m = toFiniteNonNegativeNumber(
+    raw.cacheCreationInputUsdPer1m ?? raw.cache_creation_input_usd_per_1m,
+  );
+  const rawCacheWrite =
+    raw.cacheWriteUsdPer1m !== undefined ? raw.cacheWriteUsdPer1m : raw.cache_write_usd_per_1m;
+  const cacheWriteUsdPer1m =
+    rawCacheWrite === null || rawCacheWrite === '' || rawCacheWrite === undefined
+      ? null
+      : toFiniteNonNegativeNumber(rawCacheWrite);
+  const rawEff =
+    raw.cacheWriteEffectiveAt !== undefined
+      ? raw.cacheWriteEffectiveAt
+      : raw.cache_write_effective_at;
+  const cacheWriteEffectiveAt = typeof rawEff === 'string' && rawEff.trim() ? rawEff.trim() : null;
+  const longContextThreshold = toFiniteInt(
+    raw.longContextThreshold ?? raw.long_context_threshold,
+  );
+  const rawLcMult = toFiniteNonNegativeNumber(
+    raw.longContextMultiplier ?? raw.long_context_multiplier,
+  );
+  const longContextMultiplier = rawLcMult !== null && rawLcMult > 0 ? rawLcMult : 1;
+  const rawLcOutMult = toFiniteNonNegativeNumber(
+    raw.longContextOutputMultiplier ?? raw.long_context_output_multiplier,
+  );
+  const longContextOutputMultiplier =
+    rawLcOutMult !== null && rawLcOutMult > 0 ? rawLcOutMult : longContextMultiplier;
+
+  return {
+    inputUsdPer1m,
+    outputUsdPer1m,
+    cachedInputUsdPer1m,
+    thinkingOutputUsdPer1m,
+    ...(cacheCreationInputUsdPer1m !== null ? { cacheCreationInputUsdPer1m } : {}),
+    cacheWriteUsdPer1m,
+    cacheWriteEffectiveAt,
+    longContextThreshold,
+    longContextMultiplier,
+    longContextOutputMultiplier,
+  };
+}
+
+/**
+ * Merges pricing entries from a map, plain record (`{ [modelId]: pricing }`), or `/v1/models` array.
+ * @param {any} input
+ * @param {Map<string, any>} [target]
+ * @returns {Map<string, any>}
+ */
+function normalizePricingMap(input, target = new Map()) {
+  if (!input) return target;
+  const put = (rawId, rawPricing) => {
+    const entry = normalizePricingEntry(rawPricing);
+    if (!entry) return;
+    const exactKey = normalizePricingModelId(rawId, { stripEffort: false });
+    const baseKey = normalizePricingModelId(rawId, { stripEffort: true });
+    if (exactKey) target.set(exactKey, entry);
+    if (baseKey && !target.has(baseKey)) target.set(baseKey, entry);
+  };
+  if (input instanceof Map) {
+    for (const [k, v] of input.entries()) put(k, v);
+  } else if (Array.isArray(input)) {
+    for (const item of input) {
+      if (item && typeof item === 'object' && item.pricing) {
+        put(item.id || item.modelId || item.name, item.pricing);
+      }
+    }
+  } else if (typeof input === 'object') {
+    for (const [k, v] of Object.entries(input)) put(k, v);
+  }
+  return target;
+}
+
+function lookupModelPricing(pricingSource, modelId) {
+  if (!pricingSource || !modelId) return null;
+  const exactKey = normalizePricingModelId(modelId, { stripEffort: false });
+  const baseKey = normalizePricingModelId(modelId, { stripEffort: true });
+  if (pricingSource instanceof Map) {
+    return (exactKey && pricingSource.get(exactKey)) || (baseKey && pricingSource.get(baseKey)) || null;
+  }
+  if (typeof pricingSource === 'object') {
+    const raw =
+      (exactKey && pricingSource[exactKey]) ||
+      (baseKey && pricingSource[baseKey]) ||
+      pricingSource[String(modelId).trim()] ||
+      null;
+    return normalizePricingEntry(raw);
+  }
+  return null;
+}
+
+function resolveActiveCacheWriteRate(rates, nowMs) {
+  if (!rates || rates.cacheWriteUsdPer1m === null || rates.cacheWriteUsdPer1m === undefined) {
+    return null;
+  }
+  if (!(typeof rates.cacheWriteUsdPer1m === 'number') || !Number.isFinite(rates.cacheWriteUsdPer1m) || rates.cacheWriteUsdPer1m <= 0) {
+    return null;
+  }
+  if (rates.cacheWriteEffectiveAt) {
+    const effMs = Date.parse(rates.cacheWriteEffectiveAt);
+    if (!Number.isFinite(effMs) || nowMs < effMs) {
+      return null;
+    }
+  }
+  return rates.cacheWriteUsdPer1m;
+}
+
+/**
+ * Computes USD cost for a single call strictly from token counts and console-provided model pricing.
+ * Returns `0` when pricing for `modelId` is unknown.
+ * @param {string | null} modelId
+ * @param {{
+ *   inputTokens?: number,
+ *   cachedInputTokens?: number,
+ *   outputTokens?: number,
+ *   thinkingTokens?: number,
+ *   cacheCreationTokens?: number,
+ *   cacheCreation1hTokens?: number,
+ *   usageFormat?: string | null
+ * }} tokens
+ * @param {Map<string, any> | Record<string, any> | null} [pricingMap=null]
+ * @param {number} [nowMs=Date.now()]
+ * @returns {number}
+ */
+function computeCallCostUsd(modelId, tokens, pricingMap = null, nowMs = Date.now()) {
+  if (!tokens || !pricingMap) return 0;
+  const rates = lookupModelPricing(pricingMap, modelId);
+  if (!rates) return 0;
+
+  const isClaude = /claude/i.test(String(modelId || ''));
+  let billableInput = toFiniteInt(tokens.inputTokens);
+  const cachedInput = toFiniteInt(tokens.cachedInputTokens);
+  const output = toFiniteInt(tokens.outputTokens);
+  const thinking = toFiniteInt(tokens.thinkingTokens);
+  let cacheCreate = toFiniteInt(tokens.cacheCreationTokens);
+  let cacheCreate1h = isClaude ? toFiniteInt(tokens.cacheCreation1hTokens) : 0;
+  if (cacheCreate1h > cacheCreate) {
+    cacheCreate = cacheCreate1h;
+  }
+  const contextTotal = billableInput + cachedInput + cacheCreate;
+
+  const inRate = rates.inputUsdPer1m;
+  let cacheCreate5mRate =
+    typeof rates.cacheCreationInputUsdPer1m === 'number'
+      ? rates.cacheCreationInputUsdPer1m
+      : inRate * 1.25;
+  const cacheCreate1hRate = inRate * 2.0;
+
+  if (!isClaude) {
+    const writeRate = resolveActiveCacheWriteRate(rates, nowMs);
+    if (writeRate !== null) {
+      if (contextTotal >= MIN_CACHED_PROMPT_TOKENS && cacheCreate === 0) {
+        cacheCreate = billableInput;
+        billableInput = 0;
+      }
+      cacheCreate5mRate = writeRate;
+    } else if (tokens.usageFormat !== 'anthropic' && tokens.usageFormat !== 'openai') {
+      billableInput += cacheCreate;
+      cacheCreate = 0;
+    }
+    cacheCreate1h = 0;
+  }
+
+  const cacheCreate5m = Math.max(0, cacheCreate - cacheCreate1h);
+  const inLongContext =
+    rates.longContextThreshold > 0 && contextTotal > rates.longContextThreshold;
+  const inMult =
+    inLongContext && rates.longContextMultiplier > 1 ? rates.longContextMultiplier : 1;
+  const outMult =
+    inLongContext && rates.longContextOutputMultiplier > 1
+      ? rates.longContextOutputMultiplier
+      : 1;
+
   const usd =
-    (tokens.inputTokens * rates.input +
-      tokens.cachedInputTokens * rates.cached +
-      tokens.outputTokens * rates.output +
-      tokens.thinkingTokens * rates.thinking) /
+    (billableInput * inRate * inMult +
+      cachedInput * rates.cachedInputUsdPer1m * inMult +
+      cacheCreate5m * cacheCreate5mRate * inMult +
+      cacheCreate1h * cacheCreate1hRate * inMult +
+      output * rates.outputUsdPer1m * outMult +
+      thinking * rates.thinkingOutputUsdPer1m * outMult) /
     1_000_000;
   return roundNumber(usd, 6);
+}
+
+/**
+ * Computes USD cost for a local call from console-provided model pricing (returns `0` if unknown).
+ * @param {string | null} modelId
+ * @param {object} tokens
+ * @param {Map<string, any> | Record<string, any> | null} [pricingMap=null]
+ * @param {number} [nowMs=Date.now()]
+ * @returns {number}
+ */
+function estimateLocalCostUsd(modelId, tokens, pricingMap = null, nowMs = Date.now()) {
+  return computeCallCostUsd(modelId, tokens, pricingMap, nowMs);
 }
 
 /**
@@ -1227,6 +1526,27 @@ function sanitizeCloudUsageResponse(raw) {
     out.links = {
       portalUrl: raw.links.portalUrl ? String(raw.links.portalUrl) : '',
       topUpUrl: raw.links.topUpUrl ? String(raw.links.topUpUrl) : '',
+    };
+  }
+  if (raw.modelPricing && typeof raw.modelPricing === 'object' && !Array.isArray(raw.modelPricing)) {
+    const normalizedMap = normalizePricingMap(raw.modelPricing);
+    if (normalizedMap.size > 0) {
+      out.modelPricing = Object.fromEntries(normalizedMap.entries());
+    }
+  }
+  if (raw.copilotSettings && typeof raw.copilotSettings === 'object' && !Array.isArray(raw.copilotSettings)) {
+    out.copilotSettings = {
+      enabled: raw.copilotSettings.enabled !== false,
+      defaultModelId:
+        typeof raw.copilotSettings.defaultModelId === 'string' &&
+        raw.copilotSettings.defaultModelId.trim()
+          ? raw.copilotSettings.defaultModelId.trim()
+          : null,
+      smallTaskModelId:
+        typeof raw.copilotSettings.smallTaskModelId === 'string' &&
+        raw.copilotSettings.smallTaskModelId.trim()
+          ? raw.copilotSettings.smallTaskModelId.trim()
+          : null,
     };
   }
   out.syncedAt = raw.syncedAt ? String(raw.syncedAt) : new Date().toISOString();
@@ -1587,6 +1907,8 @@ function createUsageTracker(options) {
   };
 
   let cloudData = null;
+  const cloudModelPricing = new Map();
+  const catalogModelPricing = new Map();
   let lastCloudSyncAtMs = null;
   let lastDetailsSyncAtMs = null;
   let lastCloudError = null;
@@ -1688,6 +2010,23 @@ function createUsageTracker(options) {
       lastCloudError,
       stale,
     };
+  }
+
+  function setModelPricing(entries, { source = 'catalog' } = {}) {
+    if (!entries) return;
+    const target = source === 'cloud' ? cloudModelPricing : catalogModelPricing;
+    if (source === 'cloud') {
+      target.clear();
+    }
+    normalizePricingMap(entries, target);
+  }
+
+  function resolveEffectivePricing(modelId, usage, timestampMs) {
+    const cloudRates = lookupModelPricing(cloudModelPricing, modelId);
+    if (cloudRates) {
+      return computeCallCostUsd(modelId, usage, cloudModelPricing, timestampMs);
+    }
+    return computeCallCostUsd(modelId, usage, catalogModelPricing, timestampMs);
   }
 
   function emitUpdate() {
@@ -1986,6 +2325,16 @@ function createUsageTracker(options) {
         }
 
         const syncedAtMs = nowFn();
+        if (sanitized.modelPricing) {
+          setModelPricing(sanitized.modelPricing, { source: 'cloud' });
+        }
+        if (options.onResponseHeaders && resp && resp.headers) {
+          try {
+            options.onResponseHeaders(resp.headers);
+          } catch {
+            // Ignore response header observer errors
+          }
+        }
         cloudData = sanitized;
         lastCloudSyncAtMs = syncedAtMs;
         if (wantDetails) {
@@ -2212,24 +2561,12 @@ function createUsageTracker(options) {
           ? roundNumber(usage.outputTokens / Math.max(0.05, durationSec), 1)
           : 0;
 
-      // Compute call spend from authoritative header delta when available, else fallback estimate
-      const prevKnownSpend =
-        localSession.lastHeaderSpendUsd !== null
-          ? localSession.lastHeaderSpendUsd
-          : cloudData && cloudData.limits && cloudData.limits.monthly
-            ? toFiniteNonNegativeNumber(cloudData.limits.monthly.spendUsd)
-            : null;
-
+      // Compute each call's cost directly from its token counts and console-provided model pricing
+      // (preferring /me/usage modelPricing over /v1/models pricing; never subtracting spend headers
+      // or falling back to stale hardcoded rates).
       let callCostUsd = 0;
-      if (
-        parsedHeaders.userSpendUsd !== null &&
-        prevKnownSpend !== null &&
-        parsedHeaders.userSpendUsd > prevKnownSpend &&
-        parsedHeaders.userSpendUsd - prevKnownSpend < 50
-      ) {
-        callCostUsd = roundNumber(parsedHeaders.userSpendUsd - prevKnownSpend, 6);
-      } else if (usage.totalTokens > 0) {
-        callCostUsd = estimateLocalCostUsd(effectiveServedModel, usage);
+      if (usage.totalTokens > 0) {
+        callCostUsd = resolveEffectivePricing(effectiveServedModel, usage, finishedAtMs);
       }
 
       const timestampIso = new Date(finishedAtMs).toISOString();
@@ -2455,6 +2792,7 @@ function createUsageTracker(options) {
     createStreamTap,
     recordOtlpExport,
     refreshCloud,
+    setModelPricing,
     getSnapshot,
     evaluateThresholdAlert,
     resetThresholdAlerts,
@@ -2478,6 +2816,7 @@ module.exports = {
   MAX_TAIL_BYTES,
   TRANSIENT_RATE_LIMIT_TTL_MS,
   ALERT_THRESHOLDS,
+  MIN_CACHED_PROMPT_TOKENS,
   getJsonBuiltin,
   extractRequestedModelFromPath,
   parseRetryAfterSeconds,
@@ -2487,6 +2826,10 @@ module.exports = {
   isOtlpPath,
   isInferenceRequest,
   parseUsageFromResponseText,
+  normalizePricingModelId,
+  normalizePricingEntry,
+  normalizePricingMap,
+  computeCallCostUsd,
   estimateLocalCostUsd,
   computeAdaptivePollIntervalMs,
   sanitizeCloudUsageResponse,

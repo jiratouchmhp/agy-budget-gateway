@@ -514,7 +514,9 @@ func TestProxyMinClientVersionHeaderAndHTTP426UpgradeHint(t *testing.T) {
 		t.Fatalf("expected HTTP 426 Upgrade Required, got %d", resp.StatusCode)
 	}
 
-	healthResp, err := proxySrv.Client().Get(proxySrv.URL + "/_agy_connect/health")
+	healthReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/_agy_connect/health", nil)
+	healthReq.Header.Set(LocalSecretHeaderName, localSecret)
+	healthResp, err := proxySrv.Client().Do(healthReq)
 	if err != nil {
 		t.Fatalf("health request: %v", err)
 	}

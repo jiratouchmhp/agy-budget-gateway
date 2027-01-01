@@ -472,7 +472,7 @@ func cmdEnrollURI(args []string) error {
 	params, err := ParseAndValidateEnrollURI(opts.RawURI, PinnedBrokerHosts, opts.AllowInsecureLocalhost)
 	if err != nil {
 		if !opts.Yes {
-			enrollURINotifyFunc(false, "Antigravity Connect Enrollment Failed", err.Error())
+			enrollURINotifyFunc(false, "AI Enterprise Gateway Enrollment Failed", err.Error())
 		}
 		return err
 	}
@@ -480,7 +480,7 @@ func cmdEnrollURI(args []string) error {
 	if !opts.Yes {
 		confirmed, confirmErr := enrollURIConfirmFunc(params)
 		if confirmErr != nil {
-			enrollURINotifyFunc(false, "Antigravity Connect Enrollment Failed", confirmErr.Error())
+			enrollURINotifyFunc(false, "AI Enterprise Gateway Enrollment Failed", confirmErr.Error())
 			return confirmErr
 		}
 		if !confirmed {
@@ -507,7 +507,7 @@ func cmdEnrollURI(args []string) error {
 	})
 	if runErr != nil {
 		if !opts.Yes {
-			enrollURINotifyFunc(false, "Antigravity Connect Enrollment Failed", runErr.Error())
+			enrollURINotifyFunc(false, "AI Enterprise Gateway Enrollment Failed", runErr.Error())
 		}
 		return runErr
 	}
@@ -519,14 +519,14 @@ func cmdEnrollURI(args []string) error {
 			params.GatewayURL,
 			opts.Port,
 		)
-		enrollURINotifyFunc(true, "Antigravity Connect Enrolled", successMsg)
+		enrollURINotifyFunc(true, "AI Enterprise Gateway Enrolled", successMsg)
 	}
 	return nil
 }
 
 func formatEnrollConfirmationMessage(params *EnrollURIParams) string {
 	var b strings.Builder
-	b.WriteString("Enroll this workstation with Antigravity Connect?\n\n")
+	b.WriteString("Enroll this workstation with AI Enterprise Gateway?\n\n")
 	if params.HostVerifiedByPin {
 		fmt.Fprintf(&b, "Verified Trusted Host: %s\n", params.BrokerHost)
 	} else {
@@ -583,7 +583,7 @@ func buildMacOSConfirmArgs(msg string, defaultCancel bool) []string {
 		iconClause = " with icon caution"
 	}
 	dialogLine := fmt.Sprintf(
-		`display dialog (item 1 of argv) with title "Antigravity Connect Enrollment" buttons {"Cancel", "Enroll"} default button "%s"%s`,
+		`display dialog (item 1 of argv) with title "AI Enterprise Gateway Enrollment" buttons {"Cancel", "Enroll"} default button "%s"%s`,
 		defaultBtn,
 		iconClause,
 	)
@@ -628,7 +628,7 @@ func buildWindowsConfirmScript(defaultCancel bool) string {
 		defaultResult = "No"
 	}
 	return fmt.Sprintf(
-		`Add-Type -AssemblyName PresentationFramework; $r = [System.Windows.MessageBox]::Show($env:AGY_DIALOG_MSG, 'Antigravity Connect Enrollment', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::%s, [System.Windows.MessageBoxResult]::%s); Write-Output $r`,
+		`Add-Type -AssemblyName PresentationFramework; $r = [System.Windows.MessageBox]::Show($env:AGY_DIALOG_MSG, 'AI Enterprise Gateway Enrollment', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::%s, [System.Windows.MessageBoxResult]::%s); Write-Output $r`,
 		image,
 		defaultResult,
 	)
@@ -662,7 +662,7 @@ func buildLinuxZenityConfirmArgs(msg string, defaultCancel bool) []string {
 	args := []string{
 		"--question",
 		"--no-markup",
-		"--title=Antigravity Connect Enrollment",
+		"--title=AI Enterprise Gateway Enrollment",
 		"--ok-label=Enroll",
 		"--cancel-label=Cancel",
 	}
@@ -700,7 +700,7 @@ func buildLinuxKdialogConfirmArgs(msg string, defaultCancel bool) []string {
 	}
 	args := []string{
 		mode, msg,
-		"--title", "Antigravity Connect Enrollment",
+		"--title", "AI Enterprise Gateway Enrollment",
 		"--yes-label", "Enroll",
 		"--no-label", "Cancel",
 	}
